@@ -3,6 +3,7 @@ import type { IterationCompleteContext } from "@mastra/core/agent";
 import {
   MASTRA_APPROVAL_TOOLS,
   mastraApprovalArgsTooLarge,
+  type MastraRefusedApprovalArgs,
 } from "../agentApprovalProtectedTools.js";
 import { canonical, sameJsonValue } from "./agentLanguageModel.js";
 import type { AgentWireBlock } from "./agentWire.js";
@@ -18,6 +19,10 @@ import type {
 } from "./napiMemoryBackend.js";
 
 type ToolResult = string | { type: "error-text"; value: string };
+
+export function mastraToolArgsDigest(input: unknown) {
+  return createHash("sha256").update(canonical(input)).digest("hex");
+}
 
 // 履歴の置換対象とは別に、版の欠けの後も保存物を書き換えない道具だけを許す。
 const allowedAfterMissingExposure = new Set([
@@ -39,6 +44,7 @@ export function createDurableMemorySteps(
   providerIdsBySdkId: ReadonlyMap<string, string>,
   getCounts?: (nextSend: number | null) => MemoryStepCounts,
   onMissingExposure?: () => void,
+  refusedApprovalArgs?: ReadonlyMap<string, MastraRefusedApprovalArgs>,
 ) {
   const providerId = (id: string) => providerIdsBySdkId.get(id) ?? id;
   const expected = new Map<
@@ -116,11 +122,7 @@ export function createDurableMemorySteps(
             MASTRA_APPROVAL_TOOLS.has(name) &&
             !mastraApprovalArgsTooLarge(name, input)
               ? input
-              : {
-                  digest: createHash("sha256")
-                    .update(canonical(input))
-                    .digest("hex"),
-                };
+              : { digest: mastraToolArgsDigest(input) };
           return [{ toolCallId: id, toolName: name, args }];
         });
         if (!calls.length) return;
@@ -232,6 +234,9 @@ export function createDurableMemorySteps(
             )
           )
             throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
+          // 原本で照合してから、SDK が次の送信と保存に使う部品だけを短くする。
+          const marker = refusedApprovalArgs?.get(id);
+          if (marker && part.state === "output-error") part.args = marker;
         }
         checkReceipt(await backend.memoryStepClose(stepKey()));
         expected.clear();

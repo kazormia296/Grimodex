@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import { AGENT_APPROVAL_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
 
@@ -34,6 +36,31 @@ export function mastraApprovalArgsTooLarge(
     Buffer.byteLength(json, "utf8") + extraBytes >
     AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES
   );
+}
+
+export type MastraRefusedApprovalArgs = {
+  reason: "request_too_large";
+  digest: string;
+};
+
+/** Native は失敗の文も JSON の照合値で保存する。印だけでは固定文に戻さない。 */
+export function recalledMastraApprovalError(call: Record<string, unknown>) {
+  const { toolName, state, args, errorText } = call;
+  if (
+    state !== "output-error" ||
+    typeof toolName !== "string" ||
+    !MASTRA_APPROVAL_TOOLS.has(toolName) ||
+    !hasFields(args, ["reason", "digest"]) ||
+    args.reason !== "request_too_large" ||
+    typeof args.digest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(args.digest)
+  )
+    return;
+  return Object.values(AGENT_APPROVAL_FIXED_TEXT_LOCALES).find(
+    ({ tooLarge }) =>
+      errorText ===
+      `sha256:${createHash("sha256").update(JSON.stringify(tooLarge)).digest("hex")}`,
+  )?.tooLarge;
 }
 
 export const AGENT_APPROVAL_VERSIONED_TOOLS: ReadonlySet<string> = new Set([
@@ -90,7 +117,10 @@ export function agentApprovalExpectedKind(
   }
 }
 
-function hasFields(value: unknown, fields: readonly string[]): boolean {
+function hasFields(
+  value: unknown,
+  fields: readonly string[],
+): value is Record<string, unknown> {
   return (
     value !== null &&
     typeof value === "object" &&

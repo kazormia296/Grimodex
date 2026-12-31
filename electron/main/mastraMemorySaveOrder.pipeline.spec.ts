@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { parseMetadataRecord } from "../../src/application/chat/chatMessageMetadata.js";
 import { loadMastraForTest } from "./mastra/agentModel.testSupport.js";
 import { forgetMastraRun } from "./mastraRunRegistry.js";
 import {
@@ -343,11 +344,16 @@ async function fixture(open = true, emptyResource = false) {
     const completed = result?.status === "completed" ? result : undefined;
     if (!completed?.memorySaved)
       await native.dbExecute(
-        "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant',?)",
+        "INSERT INTO chat_messages(id,session_id,role,content,metadata) VALUES (?,?,'assistant',?,?)",
         [
           args.chatMessageId,
           args.chatSessionId,
           completed?.loopResult?.finalText ?? "response",
+          completed?.loopResult
+            ? JSON.stringify({
+                tool_calls: completed.loopResult.toolCallRecords,
+              })
+            : null,
         ],
         "run",
       );
@@ -937,18 +943,24 @@ const treePlan = (synopsis: string) => ({
 });
 
 it.each([
-  ["記憶ありで9万字を断る", true, false, "ja"],
-  ["記憶なしで9万字を承認に進める", false, false, "ja"],
+  ["記憶ありで9万字を断る", true, false, "ja", false],
+  ["記憶の保存失敗後も会話に断りの印を残す", true, false, "ja", true],
+  ["記憶なしで9万字を承認に進める", false, false, "ja", false],
   [
     "1 byte 超えだけを断り、同じ応答の上限ちょうどは承認に進める",
     true,
     true,
     "en",
+    false,
   ],
 ] as const)(
   "構成案の引数: %s",
-  async (_, memory, mixed, language) => {
+  async (_, memory, mixed, language, fallback) => {
     const f = await fixture();
+    if (fallback) {
+      watchProcessorFailureLogs("storage");
+      f.before.mockRejectedValueOnce(new Error("storage"));
+    }
     await f.native.authorMemorySettingSet!(f.workspace, f.projectId, {
       key: "workingMemory",
       value: memory,
@@ -967,22 +979,33 @@ it.each([
     const room = argsLimit - bytes(treePlan("😀"));
     const edge =
       "あ".repeat(Math.floor(room / 3)) + "a".repeat(room % 3) + "😀";
-    const large = call("large", mixed ? `a${edge}` : "あ".repeat(90_000));
+    const synopsis = mixed ? `a${edge}` : "あ".repeat(90_000);
+    const large = call("large", synopsis);
     const exact = call("exact", edge);
+    const read = {
+      type: "tool_use",
+      name: "list_events",
+      id: "read",
+      input: { kind: "birth" },
+    } as const;
     if (mixed) {
       expect(bytes(exact.input)).toBe(262_144);
       expect(bytes(large.input)).toBe(262_145);
     }
     f.send.mockResolvedValueOnce(
       JSON.stringify({
-        blocks: mixed ? [large, exact] : [large],
+        blocks: mixed ? [large, exact, read] : [large],
         stopReason: "tool_use",
       }),
     );
     const request = {
       ...f.request,
-      tools: [name] as const,
-      loop: { ...f.request.loop, language, contextWindow: 1_000_000 },
+      tools: [name, read.name] as const,
+      loop: {
+        ...f.request.loop,
+        language,
+        contextWindow: memory && !mixed && !fallback ? 32_768 : 1_000_000,
+      },
     };
     const turn = f.generate(request);
     onTestFinished(async () => {
@@ -1023,32 +1046,48 @@ it.each([
         .all(),
     ).toEqual(waits ? [{ tool_call_id: mixed ? exact.id : large.id }] : []);
     expect(f.send).toHaveBeenCalledTimes(2);
-    const results = f.send.mock.calls[1]![0].messages.filter(
-      ({ role }) => role === "tool_result",
-    );
+    const digest = agentToolInputDigest(name, large.input);
+    const marker = { reason: "request_too_large", digest };
+    const uses = [
+      { id: large.id, name, input: memory ? marker : large.input },
+      ...(mixed
+        ? [
+            { id: exact.id, name, input: exact.input },
+            { id: read.id, name: read.name, input: read.input },
+          ]
+        : []),
+    ];
+    const tooLarge = AGENT_APPROVAL_FIXED_TEXT_LOCALES[language].tooLarge;
     const refusal = (toolUseId: string, text: string) => ({
       toolUseId,
       isError: true,
       content: `Error: ${text}`,
     });
-    expect(results).toMatchObject([
-      ...(memory
-        ? [
-            refusal(
-              large.id,
-              AGENT_APPROVAL_FIXED_TEXT_LOCALES[language].tooLarge,
-            ),
-          ]
-        : []),
-      ...(waits
-        ? [
-            refusal(
-              mixed ? exact.id : large.id,
-              AGENT_RUN_FIXED_TEXT_LOCALES[language].rejected,
-            ),
-          ]
-        : []),
-    ]);
+    const resultDigest = (text: string) =>
+      `sha256:${createHash("sha256").update(JSON.stringify(text)).digest("hex")}`;
+    const rejected = AGENT_RUN_FIXED_TEXT_LOCALES[language].rejected;
+    const checkSend = ({ messages }: AgentWireArgs, recalled = false) => {
+      expect(JSON.stringify(messages).includes(synopsis)).toBe(!memory);
+      expect(
+        messages.flatMap((m) =>
+          m.role === "assistant" ? (m.toolUses ?? []) : [],
+        ),
+      ).toEqual(uses);
+      expect(
+        messages.filter(({ role }) => role === "tool_result"),
+      ).toMatchObject([
+        ...(memory ? [refusal(large.id, tooLarge)] : []),
+        ...(waits
+          ? [
+              refusal(
+                mixed ? exact.id : large.id,
+                recalled ? resultDigest(rejected) : rejected,
+              ),
+            ]
+          : []),
+        ...(mixed ? [{ toolUseId: read.id, isError: false }] : []),
+      ]);
+    };
     const saved = await f.db
       .prepare("SELECT tool_call_ledger FROM agent_runs WHERE turn_id=?")
       .get(request.turnId);
@@ -1056,9 +1095,14 @@ it.each([
       {
         toolCallId: large.id,
         canonicalArgs: null,
-        argsDigest: agentToolInputDigest(name, large.input),
+        argsDigest: digest,
       },
-      ...(mixed ? [{ toolCallId: exact.id, canonicalArgs: exact.input }] : []),
+      ...(mixed
+        ? [
+            { toolCallId: exact.id, canonicalArgs: exact.input },
+            { toolCallId: read.id, canonicalArgs: null },
+          ]
+        : []),
     ]);
     const steps = await f.db
       .prepare(
@@ -1068,12 +1112,78 @@ it.each([
     expect(steps).toHaveLength(Number(memory));
     if (memory) {
       const { parts } = JSON.parse(String(steps[0]!.parts_json));
-      expect(parts[0].toolInvocation.args).toEqual({
-        digest: expect.stringMatching(/^[a-f0-9]{64}$/),
-      });
+      expect(digest).toMatch(/^[a-f0-9]{64}$/);
+      expect(parts[0].toolInvocation.args).toEqual({ digest });
       if (mixed) expect(parts[1].toolInvocation.args).toEqual(exact.input);
     }
-    await f.finish(request, f.context, "completed", result);
+    await f.finish(
+      request,
+      f.context,
+      "completed",
+      result,
+      fallback ? "failed" : "completed",
+    );
+    const rows = await f.db
+      .prepare(
+        `SELECT m.metadata,p.parts_json FROM chat_messages m
+         LEFT JOIN mastra_message_parts p ON p.message_id=m.id
+         WHERE m.session_id=? AND m.role='assistant'`,
+      )
+      .all(request.chatSessionId);
+    expect(rows).toHaveLength(1);
+    const { metadata, parts_json } = rows[0]!;
+    if (memory) {
+      expect(String(metadata).includes(synopsis)).toBe(false);
+      expect(String(parts_json).includes(synopsis)).toBe(false);
+      if (fallback) {
+        // chatTurnRecovery と同じ読み手と、再開時の道具の復元を通す。
+        const raw = String(metadata);
+        const resume = "../../src/application/chat/chatAgentResumeToolCalls.ts";
+        const { mergeResumeToolCalls } = await import(resume);
+        const calls = parseMetadataRecord(raw).tool_calls;
+        expect(calls).toMatchObject([
+          { name, params: marker, resultSummary: tooLarge },
+        ]);
+        expect(mergeResumeToolCalls([], raw)).toEqual(calls);
+      } else {
+        const { parts } = JSON.parse(String(parts_json));
+        const invocations = parts.flatMap((p: { toolInvocation?: unknown }) =>
+          p.toolInvocation ? [p.toolInvocation] : [],
+        );
+        expect(invocations).toMatchObject(
+          uses.map(({ id, name, input }) => ({
+            toolCallId: id,
+            toolName: name,
+            args: input,
+          })),
+        );
+        expect(invocations[0].args).toEqual(marker);
+        expect(invocations[0].errorText).toBe(resultDigest(tooLarge));
+      }
+    }
+    checkSend(f.send.mock.calls[1]![0]);
+    if (result.status !== "completed") throw new Error("回が未完了");
+    expect(
+      result.loopResult?.toolCallRecords.map(({ name, params }) => ({
+        name,
+        params,
+      })),
+    ).toEqual(uses.map(({ name, input }) => ({ name, params: input })));
+    if (memory && !fallback) {
+      const next = {
+        ...request,
+        turnId: randomUUID(),
+        chatMessageId: randomUUID(),
+        userMessageId: randomUUID(),
+      };
+      const recalled = await f.generate(next);
+      expect(recalled).toMatchObject({
+        status: "completed",
+        memorySaved: true,
+      });
+      checkSend(f.send.mock.calls[2]![0], true);
+      await f.finish(next, f.context, "completed", recalled);
+    }
   },
   60_000,
 );
