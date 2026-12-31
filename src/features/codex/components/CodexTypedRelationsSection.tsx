@@ -73,7 +73,9 @@ export function CodexTypedRelationsSection({
   const reload = useCallback(async () => {
     const requestId = ++reloadId.current;
     const rows = await listCodexRelationsForEntry(entry.id);
-    if (requestId === reloadId.current) setRelations(rows);
+    if (requestId !== reloadId.current) return;
+    setRelations(rows);
+    return rows;
   }, [entry.id]);
 
   useEffect(() => {
@@ -188,7 +190,7 @@ export function CodexTypedRelationsSection({
                       <Suspense fallback={null}>
                         <RelationCategoryEditor
                           projectId={entry.projectId}
-                          ids={[rel.id]}
+                          id={rel.id}
                           category={rel.category}
                           source={rel.categorySource}
                           onReload={reload}

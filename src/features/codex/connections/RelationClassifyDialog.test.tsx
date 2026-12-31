@@ -46,6 +46,17 @@ vi.mock("../relationClassify/classifyRelations", () => ({
   classifyRelations: io.classify,
   ConfirmationError: io.confirmation,
 }));
+vi.mock("../codexStore", () => ({
+  useCodexStore: (select: (state: unknown) => unknown) =>
+    select({
+      entries: [{ id: "a", name: "アキ" }],
+      completionTargets: [
+        { id: "a", name: "アキ" },
+        { id: "b", name: "ナツ" },
+        { id: "c", name: "ユキ" },
+      ],
+    }),
+}));
 vi.mock("../codexRelationApi", () => ({ listCodexRelations: io.read }));
 vi.mock("../relationClassify/editRelationCategory", () => ({
   editRelationCategory: io.edit,
@@ -65,13 +76,19 @@ const preview = {
   excluded: 4,
   deferred: 2,
 };
+const edge = {
+  id: "edge",
+  fromCodexId: "a",
+  toCodexId: "b",
+  directionality: "directed",
+};
 const result = {
   kind: "result",
   done: 1,
   skipped: 0,
   pending: 0,
   tried: ["師弟"],
-  groups: [{ name: "親子", category: "家族", ids: ["edge"] }],
+  groups: [{ name: "親子", category: "家族", relations: [edge] }],
 };
 const button = (name: string) => screen.getByRole("button", { name });
 const checkbox = (name: string) =>
@@ -89,7 +106,7 @@ beforeEach(() => {
   io.gate = "enabled";
   io.preview.mockReset().mockResolvedValue(preview);
   io.classify.mockReset().mockResolvedValue(result);
-  io.edit.mockReset().mockResolvedValue({ updated: ["edge"], pending: 0 });
+  io.edit.mockReset().mockResolvedValue(undefined);
   io.read
     .mockReset()
     .mockResolvedValue([
@@ -185,6 +202,103 @@ describe("関係分類の確認画面", () => {
     expect(io.classify).toHaveBeenCalledTimes(1);
   });
 
+  it.each([0, 2])("再確認の選択：再取得の失敗 %i 回", async (failures) => {
+    io.classify.mockResolvedValueOnce({ kind: "confirmationFailed" });
+    io.preview.mockResolvedValueOnce({
+      ...preview,
+      relationNames: ["師弟", "親子", "兄弟"],
+      existingCategories: ["家族", "親族"],
+    });
+    if (failures)
+      io.preview
+        .mockRejectedValueOnce(new io.confirmation())
+        .mockRejectedValueOnce(new Error());
+    io.preview.mockResolvedValueOnce({
+      ...preview,
+      relationNames: ["師弟", "友人"],
+      existingCategories: ["家族", "友好"],
+    });
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    for (const name of ["師弟", "兄弟", "家族", "親族"])
+      fireEvent.click(checkbox(name));
+    fireEvent.click(button(send));
+    for (let i = 0; i <= failures; i++) {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        i === 2 ? /分類できませんでした/ : /除外の設定/,
+      );
+      fireEvent.click(
+        within(screen.getByRole("dialog")).getByRole("button", { name: title }),
+      );
+    }
+    await screen.findByRole("button", { name: send });
+    expect(checkbox("師弟")).toBeChecked();
+    expect(checkbox("家族")).toBeChecked();
+    expect(checkbox("友人")).not.toBeChecked();
+    expect(checkbox("友好")).not.toBeChecked();
+    fireEvent.click(button(send));
+    expect(io.classify.mock.calls[1][0]).toMatchObject({
+      omitNames: new Set(["師弟", "兄弟"]),
+      omitCategories: new Set(["家族", "親族"]),
+    });
+  });
+
+  async function refreshPreview() {
+    fireEvent.click(button(send));
+    fireEvent.click(
+      await within(screen.getByRole("dialog")).findByRole("button", {
+        name: title,
+      }),
+    );
+    await screen.findByRole("button", { name: send });
+  }
+
+  it.each(["送信前の失敗", "送信後の失敗", "中止", "例外", "結果"])(
+    "次の一覧の初期選択：%s",
+    async (mode) => {
+      if (mode === "送信前の失敗")
+        io.classify.mockResolvedValueOnce({ kind: "failed", tried: [] });
+      if (mode === "送信後の失敗")
+        io.classify.mockResolvedValueOnce({ kind: "failed", tried: ["親子"] });
+      if (mode === "中止")
+        io.classify.mockResolvedValueOnce({ kind: "stopped" });
+      if (mode === "例外") io.classify.mockRejectedValueOnce(new Error());
+      await openDialog();
+      await screen.findByRole("button", { name: send });
+      fireEvent.click(checkbox("師弟"));
+      fireEvent.click(checkbox("家族"));
+      await refreshPreview();
+      for (const name of ["師弟", "家族"]) {
+        if (mode === "結果") expect(checkbox(name)).not.toBeChecked();
+        else expect(checkbox(name)).toBeChecked();
+      }
+    },
+  );
+
+  it("再確認の選択：三つの一覧での名前と分類", async () => {
+    io.classify.mockResolvedValue({ kind: "confirmationFailed" });
+    io.preview.mockResolvedValueOnce(preview).mockResolvedValueOnce({
+      ...preview,
+      relationNames: ["親子"],
+      existingCategories: [],
+    });
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    fireEvent.click(checkbox("師弟"));
+    fireEvent.click(checkbox("家族"));
+    await refreshPreview();
+    expect(screen.queryByText("師弟")).toBeNull();
+    expect(screen.queryByText("家族")).toBeNull();
+    await refreshPreview();
+    expect(checkbox("師弟")).toBeChecked();
+    expect(checkbox("家族")).toBeChecked();
+    fireEvent.click(button("閉じる"));
+    fireEvent.click(button(title));
+    await screen.findByRole("button", { name: send });
+    expect(checkbox("師弟")).not.toBeChecked();
+    expect(checkbox("家族")).not.toBeChecked();
+  });
+
   it("送る前の読取エラーを表示し、一覧を再度確認するまで送れない", async () => {
     io.preview.mockRejectedValueOnce(new io.confirmation()).mockResolvedValue({
       ...preview,
@@ -221,9 +335,10 @@ describe("関係分類の確認画面", () => {
     fireEvent.change(input, { target: { value: " 親族 " } });
     fireEvent.click(button("保存"));
     expect(await screen.findByText("自分で付けた分類")).toBeInTheDocument();
-    expect(io.edit).toHaveBeenCalledWith("work", ["edge"], "親族", {
+    expect(io.edit).toHaveBeenCalledWith("work", "edge", "親族", {
       name: "親子",
       category: "家族",
+      source: "ai",
     });
     expect(screen.queryByRole("button", { name: "分類を変える" })).toBeNull();
     fireEvent.click(
@@ -234,6 +349,110 @@ describe("関係分類の確認画面", () => {
     );
     expect(io.classify).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["変更", "未分類"])("同じ名前の関係の個別編集：%s", async (mode) => {
+    io.classify.mockResolvedValueOnce({
+      ...result,
+      done: 2,
+      groups: [
+        {
+          name: "親子",
+          category: "家族",
+          relations: [
+            edge,
+            {
+              id: "second",
+              fromCodexId: "b",
+              toCodexId: "c",
+              directionality: "symmetric",
+            },
+          ],
+        },
+      ],
+    });
+    const removing = mode === "未分類";
+    io.read.mockResolvedValueOnce([
+      { id: "edge", label: "親子", category: "家族", categorySource: "ai" },
+      {
+        id: "second",
+        label: "親子",
+        category: removing ? null : "親族",
+        categorySource: removing ? null : "human",
+      },
+    ]);
+    await openDialog();
+    fireEvent.click(await screen.findByRole("button", { name: send }));
+    const edits = await screen.findAllByRole("button", {
+      name: "分類を変える",
+    });
+    expect(edits).toHaveLength(2);
+    expect(edits[0]).toHaveAccessibleDescription("アキ → ナツ");
+    expect(edits[1]).toHaveAccessibleDescription("ナツ ↔ ユキ");
+    fireEvent.click(edits[1]);
+    const input = await screen.findByLabelText("分類");
+    if (!removing) fireEvent.change(input, { target: { value: "親族" } });
+    fireEvent.click(button(removing ? "未分類にする" : "保存"));
+    await waitFor(() => expect(io.read).toHaveBeenCalledTimes(1));
+    expect(io.edit).toHaveBeenCalledExactlyOnceWith(
+      "work",
+      "second",
+      removing ? null : "親族",
+      { name: "親子", category: "家族", source: "ai" },
+    );
+    expect(button("分類を変える")).toBe(edits[0]);
+    expect(screen.getByText("AI が付けた分類")).toBeInTheDocument();
+    expect(screen.getByText("家族", { selector: "bdi" })).toBeInTheDocument();
+    expect(
+      screen.getByText(removing ? "未分類" : "親族", { selector: "bdi" }),
+    ).toBeInTheDocument();
+    if (!removing)
+      expect(screen.getByText("自分で付けた分類")).toBeInTheDocument();
+  });
+
+  it.each(["作者", "別の分類", "改名", "削除", "同じ分類", "読取エラー"])(
+    "結果の編集と失敗の表示：%s",
+    async (mode) => {
+      const latest = {
+        id: "edge",
+        label: mode === "改名" ? "別名" : "親子",
+        category: mode === "別の分類" ? "親族" : "家族",
+        categorySource: mode === "作者" ? "human" : "ai",
+      };
+      io.edit.mockRejectedValueOnce(new Error());
+      if (mode === "読取エラー") io.read.mockRejectedValueOnce(new Error());
+      else io.read.mockResolvedValueOnce(mode === "削除" ? [] : [latest]);
+      await openDialog();
+      fireEvent.click(await screen.findByRole("button", { name: send }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "分類を変える" }),
+      );
+      const input = await screen.findByLabelText("分類");
+      fireEvent.change(input, { target: { value: "親友" } });
+      fireEvent.click(button("保存"));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "分類できませんでした。",
+      );
+      expect(io.read).toHaveBeenCalledTimes(1);
+      if (mode === "同じ分類" || mode === "読取エラー") {
+        expect(screen.getByLabelText("分類")).toHaveValue("親友");
+        return;
+      }
+      expect(screen.queryByLabelText("分類")).toBeNull();
+      expect(screen.queryByRole("button", { name: "分類を変える" })).toBeNull();
+      if (mode === "削除" || mode === "改名")
+        expect(screen.queryByText("親子")).toBeNull();
+      else {
+        expect(
+          screen.getByText(latest.category, { selector: "bdi" }),
+        ).toBeInTheDocument();
+        expect(
+          screen.getByText(
+            mode === "作者" ? "自分で付けた分類" : "AI が付けた分類",
+          ),
+        ).toBeInTheDocument();
+      }
+    },
+  );
 
   it("閉じて開き直した時に前の応答を表示しない", async () => {
     let finish!: (value: unknown) => void;

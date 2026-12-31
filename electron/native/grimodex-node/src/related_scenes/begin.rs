@@ -225,9 +225,10 @@ fn begin_blocking(
                 lease.data.join.notify();
             });
         };
-        let hits = state
+        let search = state
             .semantic
             .semantic_search_with_query(&query, RAW_LIMIT, None, None)?;
+        let hits = search.hits;
         // Raw R is a selection out of these hits; the Graph await accepts no
         // R outside them (P1-2).
         if graph_wire.is_some() {
@@ -268,6 +269,9 @@ fn begin_blocking(
             "supportedProfile":snapshot.supported_profile},"ir":ir,"ruleScenes":rule_scenes,
             "timing":{"clock":"native-monotonic","firstSnapshotElapsedMs":first_snapshot_elapsed_ms,
                 "rawReadyElapsedMs":accepted_at.elapsed().as_secs_f64()*1000.0}});
+        if !search.repair_scene_ids.is_empty() {
+            value["repairSceneIds"] = json!(search.repair_scene_ids);
+        }
         if let Some(graph) = &graph_wire {
             value["graph"] = graph.clone();
         }

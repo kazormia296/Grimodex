@@ -61,7 +61,8 @@ export function useConnectionsLookup({
   >({});
   const [filters, setFilters] = useState<{
     categories: string[];
-    value: SearchConnectionsFilter;
+    recorded?: ReadonlySet<string>;
+    result: SearchConnectionsResult;
   }>();
   const requestRef = useRef(0);
   const trimmed = query.trim();
@@ -127,7 +128,10 @@ export function useConnectionsLookup({
 
   const otherId = other?.id;
   useEffect(() => {
-    if (!otherId || !open) return;
+    if (!otherId || !open) {
+      setFilters(undefined);
+      return;
+    }
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = () => {
@@ -207,16 +211,27 @@ export function useConnectionsLookup({
               );
               setResultExcludedEntryIds(hidden);
               setResultUnverifiedEntryIds(unverified);
+              if (
+                (filter.categories?.length ?? 0) !==
+                (selection.categories?.length ?? 0)
+              )
+                setSelection({ ...selection, categories: filter.categories });
               setFilters(
                 recorded || categories.size
-                  ? { categories: [...categories].sort(), value: filter }
+                  ? {
+                      categories: [...categories].sort(),
+                      recorded,
+                      result: found,
+                    }
                   : undefined,
               );
               setResult(found);
             }
           } catch {
-            if (active && requestRef.current === request)
+            if (active && requestRef.current === request) {
+              setFilters(undefined);
               setResult({ kind: "read_error" });
+            }
           }
         })();
       }, 0);
@@ -246,17 +261,19 @@ export function useConnectionsLookup({
     candidateUnverifiedEntryIds,
     resultUnverifiedEntryIds,
     relationDetails,
-    filter:
-      filters &&
-      result &&
-      result.kind !== "searching" &&
-      result.kind !== "read_error"
-        ? {
-            result,
-            ...filters,
-            onChange: ({ evidence, categories }: SearchConnectionsFilter) =>
-              setSelection({ evidence, categories }),
-          }
-        : undefined,
+    filter: filters && {
+      result: filters.result,
+      categories: filters.categories,
+      value: {
+        categories: selection.categories,
+        evidence: filters.recorded && selection.evidence,
+        evidenceRelationIds: filters.recorded,
+      },
+      onChange: ({ evidence, categories }: SearchConnectionsFilter) =>
+        setSelection({
+          evidence: filters.recorded ? evidence : selection.evidence,
+          categories,
+        }),
+    },
   };
 }

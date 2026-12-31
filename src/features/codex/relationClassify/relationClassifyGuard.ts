@@ -21,7 +21,14 @@ import {
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
 import { useCodexStore } from "../codexStore";
-import { usePhaseStore } from "../phaseStore";
+import type { CodexMatchRow } from "../api";
+import {
+  captureEntryExclusionCheck,
+  isEntryUnverified,
+} from "../entryExclusion";
+import { capturePhaseExclusionCheck } from "../phaseExclusion";
+import { hasUnverifiedPhaseList, usePhaseStore } from "../phaseStore";
+import type { ClassificationList } from "./relationClassifyData";
 
 export function destination() {
   const ov = resolveRoleSendOverride("codex_relation_classify");
@@ -96,25 +103,62 @@ export function captureScope(projectId: string, isOpen: () => boolean) {
   return { authority, sameProject, current, restricted, notifyBlock, canWrite };
 }
 
+export function entriesReady(projectId: string) {
+  return useCodexStore.getState().completionTargetsProjectId === projectId;
+}
+
+export function refreshEntries(projectId: string, afterWrite: () => boolean) {
+  const state = useCodexStore.getState();
+  if (
+    !entriesReady(projectId) ||
+    state.completionTargets.some(({ id }) => isEntryUnverified(id))
+  )
+    return state.loadEntries({ afterWrite, propagateError: true });
+}
+
+function entriesChanged(rows: CodexMatchRow[], previous: CodexMatchRow[]) {
+  if (rows === previous) return false;
+  if (rows.length !== previous.length) return true;
+  const before = new Map(previous.map((row) => [row.id, row]));
+  return rows.some((row) => {
+    const old = before.get(row.id);
+    return (
+      !old ||
+      old.name !== row.name ||
+      old.aliases !== row.aliases ||
+      old.contextMode !== row.contextMode
+    );
+  });
+}
+
 export function watchClassification(projectId: string) {
+  const entryChanged = captureEntryExclusionCheck();
+  const phaseChanged = capturePhaseExclusionCheck();
+  const entryIds = new Set<string>();
+  const phaseIds = new Set<string>();
+  function unsettled(list?: ClassificationList) {
+    for (const { id } of useCodexStore.getState().completionTargets)
+      entryIds.add(id);
+    for (const id of list?.entryIds ?? []) entryIds.add(id);
+    for (const id of list?.phaseIds ?? []) phaseIds.add(id);
+    const { phasesByEntry } = usePhaseStore.getState();
+    for (const id of entryIds) {
+      if (entryChanged(id)) return true;
+      for (const phase of phasesByEntry[id] ?? []) phaseIds.add(phase.id);
+    }
+    return (
+      hasUnverifiedPhaseList([...entryIds]) || [...phaseIds].some(phaseChanged)
+    );
+  }
   let changed = false;
   const mark = () => {
     changed = true;
   };
   const stopEntries = useCodexStore.subscribe((state, prev) => {
-    if (changed || state.entries === prev.entries) return;
-    const before = new Map(prev.entries.map((row) => [row.id, row]));
+    if (changed) return;
     if (
-      state.entries.length !== prev.entries.length ||
-      state.entries.some((row) => {
-        const old = before.get(row.id);
-        return (
-          !old ||
-          old.name !== row.name ||
-          old.aliases !== row.aliases ||
-          old.contextMode !== row.contextMode
-        );
-      })
+      entriesChanged(state.entries, prev.entries) ||
+      entriesChanged(state.completionTargets, prev.completionTargets)
     )
       mark();
   });
@@ -127,6 +171,7 @@ export function watchClassification(projectId: string) {
   });
   const stopRelations = subscribeCodexRelationsChanged(projectId, mark);
   return {
+    unsettled,
     changed: () => changed,
     stop() {
       stopEntries();

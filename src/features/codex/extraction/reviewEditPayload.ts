@@ -44,20 +44,13 @@ export function patchBindCodexEntityPayload(
             : binding.entry.summary,
       },
     };
-  } else if (
-    binding.kind === "bind-existing" &&
-    patch.summary !== undefined &&
-    patch.summary !== null &&
-    patch.summary.trim()
-  ) {
+  } else if (binding.kind === "bind-existing" && patch.summary !== undefined) {
+    const value = patch.summary?.trim();
     nextBinding = {
       ...binding,
       enrichment: {
         ...binding.enrichment,
-        summary: {
-          kind: "fill-if-empty",
-          value: patch.summary.trim(),
-        },
+        summary: value ? { kind: "fill-if-empty", value } : { kind: "leave" },
       },
     };
   }

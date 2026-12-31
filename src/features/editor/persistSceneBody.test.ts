@@ -909,6 +909,17 @@ describe("persistSceneBody — DB-native scene", () => {
     expect(h.refreshAiRatio).toHaveBeenCalledWith("scene-1");
   });
 
+  it("索引の予約が投げても確定した本文の保存は成功する", async () => {
+    h.scheduleSceneIndex.mockImplementationOnce(() => {
+      throw new Error("scheduler stopped");
+    });
+    await expect(persistSceneBody("scene-1", fakeDoc)).resolves.toMatchObject({
+      contentJson: JSON.stringify(DOC_JSON),
+    });
+    expect(h.saveSceneContent).toHaveBeenCalledOnce();
+    expect(h.scheduleSceneIndex).toHaveBeenCalledExactlyOnceWith("scene-1");
+  });
+
   it("does not take the file-backed write-back path", async () => {
     await persistSceneBody("scene-1", fakeDoc);
     expect(h.scheduleWriteBack).not.toHaveBeenCalled();

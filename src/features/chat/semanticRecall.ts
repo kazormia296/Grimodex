@@ -30,6 +30,7 @@ export type SemanticRecallHitTransform = (
 ) => Promise<SemanticSearchHit[]>;
 
 export interface SemanticRecallChunk {
+  indexKey?: SemanticSearchHit["indexKey"];
   sceneId: string;
   sceneTitle: string;
   chunkText: string;
@@ -198,17 +199,15 @@ export function selectSemanticRecallChunks(
   const gateScore = opts.gateScore ?? SEMANTIC_RECALL_TOP1_GATE;
   const maxChunks = opts.maxChunks ?? SEMANTIC_RECALL_MAX_CHUNKS;
   const maxChunkChars = opts.maxChunkChars ?? SEMANTIC_RECALL_MAX_CHUNK_CHARS;
-  return selectDenseRecallHitsWithPolicy(hits, {
-    excludeSceneIds: opts.excludeSceneIds,
-    minScore,
-    gateScore,
-    maxChunks,
-  }).map((h) => ({
-    sceneId: h.sceneId,
-    sceneTitle: h.sceneTitle,
-    chunkText: truncateChunk(h.chunkText, maxChunkChars),
-    score: h.score,
-  }));
+  return recallHitsToChunks(
+    selectDenseRecallHitsWithPolicy(hits, {
+      excludeSceneIds: opts.excludeSceneIds,
+      minScore,
+      gateScore,
+      maxChunks,
+    }),
+    maxChunkChars,
+  );
 }
 
 function truncateChunk(text: string, maxChunkChars: number): string {
@@ -222,6 +221,7 @@ function recallHitsToChunks(
   maxChunkChars: number,
 ): SemanticRecallChunk[] {
   return hits.map((hit) => ({
+    indexKey: hit.indexKey,
     sceneId: hit.sceneId,
     sceneTitle: hit.sceneTitle,
     chunkText: truncateChunk(hit.chunkText, maxChunkChars),
@@ -264,19 +264,17 @@ export function selectHybridRecallChunks(
   const maxChunks = opts.maxChunks ?? SEMANTIC_RECALL_MAX_CHUNKS;
   const maxChunkChars = opts.maxChunkChars ?? SEMANTIC_RECALL_MAX_CHUNK_CHARS;
   const rescueMargin = opts.rescueMargin ?? SEMANTIC_RECALL_RESCUE_MARGIN;
-  return selectHybridRecallHitsWithPolicy(denseHits, sparseSceneIdsRanked, {
-    excludeSceneIds: opts.excludeSceneIds,
-    minScore,
-    gateScore,
-    maxChunks,
-    rescueMargin,
-    rrfK: RRF_K,
-  }).map((h) => ({
-    sceneId: h.sceneId,
-    sceneTitle: h.sceneTitle,
-    chunkText: truncateChunk(h.chunkText, maxChunkChars),
-    score: h.score,
-  }));
+  return recallHitsToChunks(
+    selectHybridRecallHitsWithPolicy(denseHits, sparseSceneIdsRanked, {
+      excludeSceneIds: opts.excludeSceneIds,
+      minScore,
+      gateScore,
+      maxChunks,
+      rescueMargin,
+      rrfK: RRF_K,
+    }),
+    maxChunkChars,
+  );
 }
 
 /** Return the exact production hybrid selection before text truncation. */

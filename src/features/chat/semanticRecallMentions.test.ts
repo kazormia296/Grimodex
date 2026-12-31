@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as visibility from "@/features/codex/context/codexHiddenFromAi";
 import * as search from "@/features/semantic-search/api";
 import * as tree from "@/features/tree/api";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   collectSceneContext,
   createSceneContextSourceDeps,
@@ -20,6 +21,13 @@ const doc = (...content: unknown[]) => JSON.stringify({ type: "doc", content });
 function hit(chunkText: string, charStart = 0, sceneId = "past") {
   return {
     sceneId,
+    indexKey: {
+      sceneId,
+      modelId: "m",
+      embeddingDim: 2,
+      chunkerVersion: "v1",
+      contentHash: "a".repeat(64),
+    },
     sceneTitle: sceneId,
     chunkText,
     charStart,
@@ -35,6 +43,7 @@ async function recall(...hits: search.SemanticSearchHit[]) {
     requestId: "request",
     purpose: "send",
     projectId: "project",
+    workspaceIdentity: { workspaceKey: "/workspace", workspaceOpenRevision: 1 },
     sceneId: "current",
     sessionId: null,
     mode: "chat",
@@ -94,6 +103,14 @@ describe("場面の抜粋の言及", () => {
   const bodies = new Map<string, string>();
   beforeEach(() => {
     bodies.clear();
+    setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+    vi.spyOn(search, "verifySemanticRecall").mockImplementation(
+      async (_, keys) => ({
+        sceneIds: keys.map((key) => key.sceneId),
+        messageIds: [],
+        repairSceneIds: [],
+      }),
+    );
     vi.spyOn(tree, "loadSceneContents").mockResolvedValue(bodies);
     vi.spyOn(visibility, "visibleCodexForAi").mockResolvedValue({
       ids: ["a", "c"],
@@ -102,7 +119,24 @@ describe("場面の抜粋の言及", () => {
     });
   });
   afterEach(() => {
+    setCurrentWorkspaceIdentity(null);
     vi.restoreAllMocks();
+  });
+
+  it("言及の解決後に索引との不一致が分かった抜粋は注入しない", async () => {
+    bodies.set("past", doc(paragraph(mention("a"))));
+    vi.mocked(search.verifySemanticRecall).mockResolvedValueOnce({
+      sceneIds: [],
+      messageIds: [],
+      repairSceneIds: ["past"],
+    });
+    const candidate = hit("@a");
+    expect(await recall(candidate)).toEqual([]);
+    expect(search.verifySemanticRecall).toHaveBeenCalledExactlyOnceWith(
+      "project",
+      [candidate.indexKey],
+      [],
+    );
   });
 
   it("保存時の表記と id だけの言及を現在の場面の名前で組み立てる", async () => {

@@ -1,9 +1,11 @@
 import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import type { CodexRelationRow } from "../codexRelationApi";
 import {
   editRelationCategory,
   listCategoryNames,
+  type CategoryAtOpen,
 } from "../relationClassify/editRelationCategory";
 import { CATEGORY_LENGTH, checkName } from "../relationClassify/names";
 import { ensureConnectionsTranslations } from "./connectionsTranslations";
@@ -15,36 +17,39 @@ function focusDraft(node: HTMLInputElement | null) {
   node?.select();
 }
 
-interface RelationCategoryEditorProps {
+interface RelationCategoryEditorProps extends CategoryAtOpen {
   projectId: string;
-  ids: readonly string[];
-  category: string | null;
-  source: "ai" | "human" | null;
-  expected?: { name: string; category: string };
-  onApplied?: (ids: string[], category: string | null, pending: number) => void;
-  onReload: () => Promise<void>;
+  id: string;
+  editable?: boolean;
+  describedBy?: string;
+  onApplied?: (category: string | null) => void;
+  onReload: () => Promise<CodexRelationRow[] | undefined>;
   onError?: (failed: boolean) => void;
 }
 
 export function RelationCategoryEditor({
   projectId,
-  ids,
+  id,
   category,
   source,
-  expected,
+  name,
+  editable = true,
+  describedBy,
   onApplied,
   onReload,
   onError,
 }: RelationCategoryEditorProps) {
   const { t } = useTranslation();
   const listId = useId();
-  const [draft, setDraft] = useState<string | null>(null);
+  const [expected, setExpected] = useState<CategoryAtOpen | null>(null);
+  const [draft, setDraft] = useState("");
+  const draftToResume = useRef<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [failed, setLocalFailure] = useState(false);
   const setFailed = onError ?? setLocalFailure;
   const pending = useRef(false);
-  const validation = checkName(draft ?? "", CATEGORY_LENGTH);
+  const validation = checkName(draft, CATEGORY_LENGTH);
   const label = "codex.connections.classify.";
 
   async function start() {
@@ -54,7 +59,9 @@ export function RelationCategoryEditor({
     setBusy(true);
     try {
       setSuggestions(await listCategoryNames(projectId));
-      setDraft(category ?? "");
+      setDraft(draftToResume.current ?? category ?? "");
+      draftToResume.current = null;
+      setExpected({ category, source, name });
     } catch {
       setFailed(true);
     } finally {
@@ -64,24 +71,32 @@ export function RelationCategoryEditor({
   }
 
   async function save(value: string | null) {
-    if (pending.current) return;
+    if (pending.current || !expected) return;
     pending.current = true;
     setBusy(true);
     setFailed(false);
+    let applied = false;
     try {
-      const { updated, pending: count } = await editRelationCategory(
-        projectId,
-        ids,
-        value,
-        expected,
-      );
-      onApplied?.(updated, value, count);
+      await editRelationCategory(projectId, id, value, expected);
+      applied = true;
+      setExpected(null);
+      onApplied?.(value);
     } catch {
       setFailed(true);
     } finally {
-      setDraft(null);
       try {
-        await onReload();
+        const rows = await onReload();
+        const row = rows?.find((item) => item.id === id);
+        if (
+          !applied &&
+          row &&
+          (row.category !== expected.category ||
+            row.categorySource !== expected.source)
+        ) {
+          if (draft !== (expected.category ?? ""))
+            draftToResume.current = draft;
+          setExpected(null);
+        }
       } catch {
         // 書込みの成否は保存時の応答で決める。
       }
@@ -99,13 +114,14 @@ export function RelationCategoryEditor({
       {source && category !== null && (
         <span className="text-muted-foreground">{t(label + source)}</span>
       )}
-      {ids.length > 0 &&
-        (draft === null ? (
+      {editable &&
+        (expected === null ? (
           <Button
             type="button"
             size="xs"
             variant="outline"
             disabled={busy}
+            aria-describedby={describedBy}
             onClick={() => void start()}
           >
             {t(label + "edit")}
@@ -128,6 +144,10 @@ export function RelationCategoryEditor({
                 disabled={busy}
                 aria-invalid={!!validation.error}
                 onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.repeat)
+                    event.preventDefault();
+                }}
               />
             </label>
             <datalist id={listId}>
@@ -158,7 +178,7 @@ export function RelationCategoryEditor({
               size="xs"
               variant="ghost"
               disabled={busy}
-              onClick={() => setDraft(null)}
+              onClick={() => setExpected(null)}
             >
               {t("common.cancel")}
             </Button>

@@ -373,10 +373,10 @@ vi.mock("@/features/codex/rustMatcher", () => ({
   findMentionedEntriesAsync: vi.fn(() => Promise.resolve([])),
 }));
 
-// semantic 検索は drizzle/IPC 直なので test では既定で空。buildPreviewPrompt の
-// テストでだけ mockResolvedValueOnce でヒットを差し込む。
+// 意味検索は既定で空。プレビューとコピーでは pastSceneHit で照合できる候補を用意する。
 vi.mock("@/features/semantic-search/api", () => ({
   semanticSearch: vi.fn(() => Promise.resolve([])),
+  verifySemanticRecall: vi.fn(),
   semanticIndexStatus: vi.fn(() => Promise.resolve(null)),
   semanticReindexAll: vi.fn(() => Promise.resolve(0)),
   chatMessageSearch: vi.fn(() => Promise.resolve([])),
@@ -401,6 +401,8 @@ const mockSendChatMessageStream = vi.mocked(chatApi.sendChatMessageStream);
 
 async function pastSceneHit(score: number) {
   const { loadSceneContents } = await import("@/features/tree/api");
+  const { verifySemanticRecall } =
+    await import("@/features/semantic-search/api");
   const sceneId = "other-scene";
   const chunkText = "関連する過去の抜粋";
   const content = JSON.stringify({
@@ -412,8 +414,20 @@ async function pastSceneHit(score: number) {
   vi.mocked(loadSceneContents).mockResolvedValueOnce(
     new Map([[sceneId, content]]),
   );
+  vi.mocked(verifySemanticRecall).mockImplementationOnce(async () => ({
+    sceneIds: getCurrentImeWorkspaceIdentity() ? [sceneId] : [],
+    messageIds: [],
+    repairSceneIds: [],
+  }));
   return {
     sceneId,
+    indexKey: {
+      sceneId,
+      modelId: "m",
+      embeddingDim: 2,
+      chunkerVersion: "v1",
+      contentHash: "a".repeat(64),
+    },
     sceneTitle: "過去シーン",
     chunkText,
     charStart: 0,
@@ -811,6 +825,8 @@ describe("useChatStore", () => {
     mockListAiModels.mockResolvedValue([]);
     // 再生成の保存は、元の user 行が DB にあるかを一覧で確かめる。
     mockListMessages.mockResolvedValue([]);
+    const previousWorkspace = getCurrentImeWorkspaceIdentity();
+    onTestFinished(() => setCurrentImeWorkspaceIdentity(previousWorkspace));
     setCurrentImeWorkspaceIdentity({
       path: "/workspace/chat-store-test",
       openRevision: 1,
