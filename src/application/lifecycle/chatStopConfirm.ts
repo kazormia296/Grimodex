@@ -72,9 +72,15 @@ export function confirmStopActiveTurn(
           return;
         }
         const stopper = getActiveTurnStopper();
-        if (stopper?.isActive()) {
-          if (stopper.stopAll) stopper.stopAll(cause, initial?.controls ?? []);
-          else stopper.stop(cause);
+        try {
+          if (stopper?.isActive()) {
+            if (stopper.stopAll)
+              stopper.stopAll(cause, initial?.controls ?? []);
+            else stopper.stop(cause);
+          }
+        } catch {
+          // 停止の途中の失敗では、確認の状態を残さず、断った扱いで終える。
+          return finish(false);
         }
         const stopped = () => canSwitch(true);
         finish(stopped() ? stopped : false);
