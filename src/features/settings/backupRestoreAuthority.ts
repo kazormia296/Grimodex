@@ -9,6 +9,7 @@ import {
 import { isUnsettledSaveError } from "@/lib/tauri";
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
+import { useTabStore } from "@/features/editor/tabStore";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
@@ -155,6 +156,7 @@ export async function restoreBackupWithWorkspaceAuthority(
   }, getLoadedProjectId);
   const stopWatchingProject = subscribeCurrentProjectChange(scope);
   let lease: QuiescenceLease | undefined;
+  let resumeTabAutoSave: ((restoreBinding: boolean) => void) | undefined;
   let saveRefused = false;
   let rendererTerminal = false;
   let rendererNotAdmitted = false;
@@ -169,6 +171,7 @@ export async function restoreBackupWithWorkspaceAuthority(
     await flushStrictQuiescence(undefined, {
       transition: lease.transition,
     });
+    resumeTabAutoSave = await useTabStore.getState().suspendTabAutoSave();
     clearRetainedEditorRecoveryDraftsForScopeChange();
 
     // Keep the old identity published while old-scope persistence drains. It
@@ -296,18 +299,15 @@ export async function restoreBackupWithWorkspaceAuthority(
     }
   } finally {
     stopWatchingProject();
-    if (switchStarted) {
-      endWorkspaceSwitch({
-        restoreBinding:
-          !rendererTerminal && !rendererNotAdmitted && restorePreviousBinding,
-      });
-    }
-    if (!rendererTerminal && !rendererNotAdmitted && restorePreviousBinding) {
-      setCurrentWorkspaceIdentity(previousIdentity);
-    }
+    const restoreBinding =
+      !rendererTerminal && !rendererNotAdmitted && restorePreviousBinding;
+    if (switchStarted) endWorkspaceSwitch({ restoreBinding });
+    if (restoreBinding) setCurrentWorkspaceIdentity(previousIdentity);
     if (saveRefused && restorePreviousBinding) {
       set({ workspaceHydrated: previousLifecycle.workspaceHydrated });
     }
+    // 差し替え後の購読は再読込みに任せ、旧配置は同じ束縛にだけ戻す。
+    resumeTabAutoSave?.(!switchStarted || restoreBinding);
     lease?.release({
       disposition: rendererTerminal ? "renderer-teardown" : "resume",
     });

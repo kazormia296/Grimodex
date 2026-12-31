@@ -256,8 +256,8 @@ interface TabState {
 
   /** Wait for issued writes and persist only a changed layout before reset. */
   flushPendingTabState: () => Promise<void>;
-  /** Stop persistence before a Workspace swap. Resume only on a proven refusal. */
-  suspendTabAutoSave: () => Promise<() => void>;
+  /** Release the pause after a swap; reuse the old subscription only if its binding survived. */
+  suspendTabAutoSave: () => Promise<(restoreBinding?: boolean) => void>;
 
   /** Start auto-saving tab state on changes (debounced). */
   initAutoSave: (projectId: string) => void;
@@ -896,10 +896,10 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       const epoch = ++tabStateAuthorityEpoch;
       suspended = true;
       disposeAutoSave?.();
-      return () => {
+      return (restoreBinding = true) => {
         if (epoch !== tabStateAuthorityEpoch || !suspended) return;
         suspended = false;
-        if (disposeAutoSave && tabStateProjectId) {
+        if (restoreBinding && disposeAutoSave && tabStateProjectId) {
           get().initAutoSave(tabStateProjectId);
         }
       };
@@ -919,11 +919,19 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
         if (timer !== null) clearTimeout(timer);
         timer = null;
       };
-      const savePending = async () => {
-        if (!pending) return;
+      const cancelPending = () => {
         cancelTimer();
         pending = false;
-        if (!current()) return disposeAutoSave();
+      };
+      const discardStaleChange = () => {
+        // 作業場の一時的な未公開中は予約だけを捨て、次の変更で再照合する。
+        if (getCurrentWorkspaceIdentity() === null) return cancelPending();
+        disposeAutoSave();
+      };
+      const savePending = async () => {
+        if (!pending) return;
+        if (!current()) return discardStaleChange();
+        cancelPending();
         await saveTabStateForAuthority(projectId, authorityEpoch);
       };
       flushAutoSave = () => {
@@ -940,7 +948,7 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       };
 
       const unsubscribe = useTabStore.subscribe((state, prev) => {
-        if (!current()) return disposeAutoSave();
+        if (!current()) return discardStaleChange();
         // Only save when tab-related state changes
         if (
           state.tabs === prev.tabs &&
@@ -963,8 +971,7 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       });
 
       const disposeAutoSave = () => {
-        cancelTimer();
-        pending = false;
+        cancelPending();
         unsubscribe();
         if (get().disposeAutoSave === disposeAutoSave) {
           flushAutoSave = undefined;

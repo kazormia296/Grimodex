@@ -668,12 +668,14 @@ describe("tabPersistence", () => {
       expect(saved.activeTabId).toBe("last");
     });
 
-    it.each([
+    const changedOwners = [
       ["別の作業場", { ...workspace, path: "copy" }, PROJECT_ID],
       ["同じ作業場の開き直し", { ...workspace, openRevision: 2 }, PROJECT_ID],
       ["作業場の解除", null, PROJECT_ID],
       ["別の作品", workspace, "project-2"],
-    ] as const)(
+    ] as const;
+
+    it.each(changedOwners)(
       "%sの後は旧配置を書かずに購読を外す",
       async (_, nextWorkspace, nextProject) => {
         vi.useFakeTimers();
@@ -686,6 +688,43 @@ describe("tabPersistence", () => {
         await vi.advanceTimersByTimeAsync(501);
         expect(mockSetProjectSetting).not.toHaveBeenCalled();
         expect(useTabStore.getState().disposeAutoSave).toBeUndefined();
+      },
+    );
+
+    it.each(changedOwners)(
+      "%sの後に予約だけが発火しても旧配置を書かない",
+      async (_, nextWorkspace, nextProject) => {
+        vi.useFakeTimers();
+        const tabs = useTabStore.getState();
+        tabs.initAutoSave(PROJECT_ID);
+        tabs.openPinned("scene-1");
+        publishCurrentProjectId(nextProject);
+        setCurrentWorkspaceIdentity(nextWorkspace);
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["予約の発火", "タブの変更"])(
+      "作業場が未公開の間に%sがあっても、同じ作業場に戻れば次の変更を保存する",
+      async (event) => {
+        vi.useFakeTimers();
+        const tabs = useTabStore.getState();
+        tabs.initAutoSave(PROJECT_ID);
+        if (event === "予約の発火") tabs.openPinned("before");
+        setCurrentWorkspaceIdentity(null);
+        if (event === "タブの変更") tabs.openPinned("during");
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).not.toHaveBeenCalled();
+
+        setCurrentWorkspaceIdentity(workspace);
+        tabs.openPinned("after");
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).toHaveBeenCalledExactlyOnceWith(
+          PROJECT_ID,
+          "editor.tabState",
+          expect.stringContaining('"activeTabId":"after"'),
+        );
       },
     );
 

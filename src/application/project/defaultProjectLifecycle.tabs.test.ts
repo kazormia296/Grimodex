@@ -57,7 +57,11 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}) {
   }
   if (cmd === "foreshadow_list_with_labels")
     return { ok: true, value: { foreshadows: [], setups: [] } };
-  if (cmd === "plot_thread_list" || cmd === "plot_thread_list_links")
+  if (
+    cmd === "plot_thread_list" ||
+    cmd === "plot_thread_list_links" ||
+    cmd === "plot_thread_plan_list"
+  )
     return { ok: true, value: [] };
   return { ok: true, value: await current.invoke(cmd, args) };
 }
