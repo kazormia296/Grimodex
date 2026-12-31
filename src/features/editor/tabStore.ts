@@ -4,10 +4,14 @@ import {
   getSetting,
   setProjectSetting,
 } from "@/features/settings/api";
-import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  getLoadedProjectId,
+  getProjectRevision,
+} from "@/application/project/currentProjectAuthority";
 import {
   getCurrentWorkspaceIdentity,
   isSameWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { markStart, markEnd } from "@/lib/perfLog";
@@ -991,9 +995,10 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
         }, SAVE_DEBOUNCE_MS);
       };
       const unsubscribe = useTabStore.subscribe(scheduleIfChanged);
-
+      let stopWaiting: (() => void) | undefined;
       const disposeAutoSave = () => {
         cancelPending();
+        stopWaiting?.();
         unsubscribe();
         if (get().disposeAutoSave === disposeAutoSave) {
           flushAutoSave = undefined;
@@ -1001,7 +1006,19 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
         }
       };
       set({ disposeAutoSave });
-      if (beforePause) scheduleIfChanged(get(), beforePause);
+      if (!beforePause) return;
+      if (!waitingForReady) return scheduleIfChanged(get(), beforePause);
+
+      // 最初の再公開で、Ready を待つ間の変更も含めて停止前と比べる。
+      const revision = getProjectRevision();
+      stopWaiting = subscribeCurrentWorkspaceIdentity((identity) => {
+        if (!identity) return;
+        stopWaiting?.();
+        stopWaiting = undefined;
+        if (revision !== getProjectRevision() || !current())
+          return disposeAutoSave();
+        scheduleIfChanged(get(), beforePause);
+      });
     },
   };
 };

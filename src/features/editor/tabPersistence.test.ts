@@ -728,6 +728,28 @@ describe("tabPersistence", () => {
       },
     );
 
+    it("停止中の変更を破棄すると、同じ作品の次の読込に旧予約を持ち越さない", async () => {
+      vi.useFakeTimers();
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      const resume = await tabs.suspendTabAutoSave();
+      tabs.openPinned("old");
+      resume(false);
+      tabs.resetForProject();
+      await tabs.loadTabState(PROJECT_ID);
+      tabs.initAutoSave(PROJECT_ID);
+      resume();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).not.toHaveBeenCalled();
+      tabs.openPinned("new");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mockSetProjectSetting).toHaveBeenCalledExactlyOnceWith(
+        PROJECT_ID,
+        "editor.tabState",
+        expect.stringContaining('"activeTabId":"new"'),
+      );
+    });
+
     it("切替時の書込みが順番を待つ間に作業場が替わっても書かない", async () => {
       const tabs = useTabStore.getState();
       tabs.initAutoSave(PROJECT_ID);
