@@ -53,6 +53,17 @@ vi.mock("./codexStructureExtractionApi", async (importOriginal) => {
   };
 });
 
+// この画面の run は試験内だけにある。送信失敗後の再読込も実 DB へ行かず、元の提案を残す。
+vi.mock(
+  "@/application/narrative-extraction/runRepository",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/narrative-extraction/runRepository")
+    >()),
+    getRun: vi.fn().mockRejectedValue(new Error("run not found")),
+  }),
+);
+
 const appendDecisionMock = vi.hoisted(() => vi.fn());
 const appendHumanDecisionMock = vi.hoisted(() => vi.fn());
 const appendRevisionMock = vi.hoisted(() => vi.fn());
@@ -478,7 +489,12 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     await waitFor(() =>
       expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
     );
+    const reject = within(
+      screen.getByTestId("codex-relation-proposal-card-rel-2"),
+    ).getByRole("button", { name: "拒否" });
+    expect(reject).toBeEnabled();
     fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    expect(reject).toBeDisabled();
     await act(async () => {
       send.reject(new Error("send failed"));
     });
@@ -493,6 +509,7 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     expect(applyMock).not.toHaveBeenCalled();
     expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
     expect(relationOf("rel-2")?.status).not.toBe("approved");
+    expect(reject).toBeEnabled();
   });
 
   it("名前の直しが送信中のまま承認し、そのまま適用を押しても、承認が済むまで適用は待ち、承認を含めて適用する", async () => {

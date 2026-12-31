@@ -280,6 +280,7 @@ export function CodexRelationProposalReview({
                 proposal={proposal}
                 selected={proposal.proposalId === selectedProposalId}
                 onSelect={() => handleSelect(proposal.proposalId)}
+                applying={applying}
                 approving={approvingIds.has(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
