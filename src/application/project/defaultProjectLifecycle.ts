@@ -143,6 +143,7 @@ const participants: readonly ProjectLifecycleParticipant[] = [
   { id: "command-panel", reset: () => usePanelStore.getState().reset() },
   { id: "results-panel", reset: () => useResultsPanelStore.getState().reset() },
   { id: "lint", reset: () => useLintStore.getState().clear() },
+  { id: "lint-scan", reset: () => useLintStore.getState().clearProjectScan() },
   {
     id: "term-dictionary",
     reset: () => useTermDictionaryStore.getState().resetForProject(),
