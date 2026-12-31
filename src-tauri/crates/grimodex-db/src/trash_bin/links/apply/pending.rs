@@ -160,12 +160,11 @@ impl Owner<'_> {
         }
         let id = match self.resolve(kind, peer)? {
             Resolution::Live(id) => id,
-            // 取り消しは保留を再開しない。別の削除で不在の相手はその場で数える。
-            Resolution::Waiting(_) if undo_edge => return Ok(Some(MISSING)),
             Resolution::Waiting(id) => {
                 let mut row = row.clone();
                 row[field] = json!(id);
-                return self.defer(name, row, index, kind, &id);
+                let reason = self.defer(name, row, index, kind, &id)?;
+                return Ok(if undo_edge { None } else { reason });
             }
             Resolution::Skip(reason) => return Ok(Some(reason)),
         };
@@ -201,6 +200,39 @@ impl Owner<'_> {
             ],
         )?;
         Ok(Some("pending"))
+    }
+
+    fn pending(&self) -> rusqlite::Result<Vec<(i64, Option<Pending>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rowid,rows_json FROM trash_pending_links
+             WHERE project_id=?1 AND kind=?2 AND original_id=?3 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([self.project, self.kind, self.original], |r| {
+            let pending = serde_json::from_str::<Pending>(&snapshot_json(r, 1)?).ok();
+            Ok((r.get(0)?, pending))
+        })?;
+        rows.collect()
+    }
+
+    // 再削除後の復元では線の番号が変わる。別の写しの保留は再開時と同じ解決先で区別する。
+    pub(super) fn clear_pending_edge(&self, row: &Value, peer: &str) -> anyhow::Result<()> {
+        let Some((kind, _)) = self.target("mapEdge", row) else {
+            return Ok(());
+        };
+        for (rowid, pending) in self.pending()? {
+            let Some(p) = pending else { continue };
+            if p.name == "mapEdge"
+                && !p.waiting_owner
+                && p.kind == kind
+                && p.row["peer_id"] == self.original
+                && p.row["board_id"] == row["board_id"]
+                && p.row["id"] == row["id"]
+                && matches!(self.resolve(kind, &p.id)?, Resolution::Live(id) if id == peer)
+            {
+                self.conn.execute("DELETE FROM trash_pending_links WHERE rowid=?1", [rowid])?;
+            }
+        }
+        Ok(())
     }
 
     fn link(
@@ -250,16 +282,7 @@ impl Owner<'_> {
 
 pub(super) fn resume(owner: &Owner<'_>, outcome: &mut Outcome) -> anyhow::Result<()> {
     let conn = owner.conn;
-    let mut stmt = conn.prepare(
-        "SELECT rowid,rows_json FROM trash_pending_links
-        WHERE project_id=?1 AND kind=?2 AND original_id=?3 ORDER BY rowid",
-    )?;
-    let mut rows = stmt
-        .query_map([owner.project, owner.kind, owner.original], |r| {
-            let pending = serde_json::from_str::<Pending>(&snapshot_json(r, 1)?).ok();
-            Ok((r.get::<_, i64>(0)?, pending))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = owner.pending()?;
     // 別の場面から後で保留された仕込み・回収も、組より先に戻す。
     rows.sort_by_key(|(_, p)| p.as_ref().is_some_and(|p| p.name == "payoffSupport"));
     for (rowid, pending) in rows {

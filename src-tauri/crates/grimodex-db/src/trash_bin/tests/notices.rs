@@ -891,15 +891,80 @@ fn 同じ両端に別の線があっても向きによらずその線を保ち�
 }
 
 #[test]
-fn 取り消す削除とは別に消した場面への線は保留せず一件知らせる() -> anyhow::Result<()> {
+fn 取り消しで別に削除した場面への線は相手がゴミ箱にある時だけ保留する() -> anyhow::Result<()> {
     for record in [false, true] {
         let db = test_db();
         run(&db, CHAPTER_MAP)?;
         let deleted = stage_tree(&db, "a", false)?;
         stage_tree(&db, "b", record)?;
         let undone = undo_node(&db, &deleted, "a", "scene", Some("chapter"), "a0")?;
+        if !record {
+            assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+            assert_eq!(undone["skippedLinks"], json!([{"kind":"mapEdge","reason":"missing","count":1}]));
+            continue;
+        }
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 0);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 1);
+        assert_eq!(undone["skippedLinks"], json!([]));
+        let peer = restore(&db, restore_request("item"))?;
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
         assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
-        assert_eq!(undone["skippedLinks"], json!([{"kind":"mapEdge","reason":"missing","count":1}]));
+        assert!(peer.skipped_links.is_empty(), "{:?}", peer.skipped_links);
     }
+    Ok(())
+}
+
+#[test]
+fn 取り消しで新しい写しを結んでも先の写しが待つ線は保留する() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, CHAPTER_MAP)?;
+    let deleted = stage_tree(&db, "chapter", true)?;
+    let copy = restore(&db, restore_request("a"))?;
+    let again = stage_tree(&db, &copy.new_id, true)?;
+    undo_node(&db, &again, &copy.new_id, "scene", None, "a0")?;
+    restore(&db, restore_request("item"))?;
+    undo_node(&db, &deleted, "chapter", "folder", None, "a0")?;
+    undo_node(&db, &deleted, "b", "scene", Some("chapter"), "a1")?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 1);
+    let peer = restore(&db, restore_request("b"))?;
+    let edge = db.execute(
+        "SELECT count(*) AS n FROM map_edges e
+         JOIN map_node_positions f ON f.id=e.from_position_id
+         JOIN map_node_positions t ON t.id=e.to_position_id
+         WHERE f.tree_node_id=?1 AND t.tree_node_id=?2",
+        &[json!(copy.new_id), json!(peer.new_id)], "get",
+    )?;
+    assert_eq!(edge[0]["n"], 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 復元と取り消しで結んだ線は両側を順に再削除して復元しても一本() -> anyhow::Result<()> {
+    let db = test_db();
+    run(&db, CHAPTER_MAP)?;
+    let deleted = stage_tree(&db, "chapter", true)?;
+    let a = restore(&db, restore_request("a"))?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 1);
+    undo_node(&db, &deleted, "chapter", "folder", None, "a0")?;
+    let undone = undo_node(&db, &deleted, "b", "scene", Some("chapter"), "a1")?;
+    assert_eq!(undone["skippedLinks"], json!([]));
+    assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+
+    let again = stage_tree(&db, &a.new_id, false)?;
+    let mut item = structure_payload("again", "scene", json!({
+        "originalId":a.new_id,"title":"場面","body":"{}"
+    }));
+    item.link_receipt_id = again["sceneLinkSnapshots"][0]["receiptId"].as_str().map(str::to_owned);
+    create(&db, item)?;
+    let a = restore(&db, restore_request("again"))?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+    stage_tree(&db, "b", true)?;
+    let b = restore(&db, restore_request("item"))?;
+    assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    assert!(a.skipped_links.is_empty(), "{:?}", a.skipped_links);
+    assert!(b.skipped_links.is_empty(), "{:?}", b.skipped_links);
     Ok(())
 }

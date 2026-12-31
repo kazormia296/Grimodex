@@ -211,6 +211,9 @@ impl Owner<'_> {
                 e.color, e.direction, e.created_at, e.updated_at,
             ],
         )?;
+        if changed > 0 && self.id == self.original {
+            self.clear_pending_edge(row, resolved.unwrap_or(original))?;
+        }
         outcome.wrote_links |= changed > 0;
         Ok((changed == 0).then_some(OCCUPIED))
     }
