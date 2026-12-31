@@ -1426,6 +1426,34 @@ export const plotThreadSceneLinks = sqliteTable(
   ],
 );
 
+// 作者の予定。書き込みは専用 IPC のみ。
+export const plotThreadPlans = sqliteTable(
+  "plot_thread_plans",
+  {
+    id: text("id").primaryKey(),
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => plotThreads.id, { onDelete: "cascade" }),
+    note: text("note").notNull().default(""),
+    phaseType: text("phase_type").$type<PlotPhaseType>(),
+    afterNodeId: text("after_node_id").references(() => treeNodes.id, {
+      onDelete: "set null",
+    }),
+    sortOrder: text("sort_order").notNull(),
+    version: integer("version").notNull().default(0),
+    createdAt: text("created_at").notNull().$defaultFn(nowInstantString),
+    updatedAt: text("updated_at").notNull().$defaultFn(nowInstantString),
+  },
+  (table) => [
+    index("idx_plot_thread_plans_thread").on(
+      table.threadId,
+      table.sortOrder,
+      table.id,
+    ),
+  ],
+);
+
+export type PlotThreadPlan = typeof plotThreadPlans.$inferSelect;
 export type PlotThread = typeof plotThreads.$inferSelect;
 export type NewPlotThread = typeof plotThreads.$inferInsert;
 export type PlotThreadSceneLink = typeof plotThreadSceneLinks.$inferSelect;

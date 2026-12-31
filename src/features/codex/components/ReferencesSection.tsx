@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { BookOpen } from "lucide-react";
+import { toast } from "sonner";
 import { buildCrossReferenceReportForProject } from "../crossReference";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { CodexEntry } from "../api";
@@ -21,6 +22,10 @@ export function ReferencesSection({ entry }: ReferencesSectionProps) {
     try {
       const report = await buildCrossReferenceReportForProject(entry.projectId);
       const found = report.find((r) => r.entryId === entry.id);
+      if (found?.unavailable) {
+        toast.error(t("integrity.crossRefError"));
+        return;
+      }
       setScenes(found?.scenes ?? []);
     } finally {
       setIsLoading(false);

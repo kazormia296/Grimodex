@@ -37,6 +37,45 @@ describe("extractPlainText", () => {
     expect(extractPlainText(doc)).toBe("Nested text");
   });
 
+  it("ルビの親文字だけを隣の文字につなぎ、通常の text 間と段落の区切りは残す", () => {
+    const ruby = {
+      type: "ruby",
+      attrs: { base: "東京", annotation: "とうきょう" },
+    };
+    const doc = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "次は" },
+            { type: "text", text: "新" },
+            ruby,
+            { type: "text", text: "駅" },
+            { type: "text", text: "です" },
+          ],
+        },
+        { type: "paragraph", content: [ruby, ruby] },
+        { type: "paragraph", content: [{ type: "text", text: "終点" }] },
+      ],
+    });
+    expect(extractPlainText(doc)).toBe("次は 新東京駅 です 東京東京 終点");
+  });
+
+  it("親文字のないルビや別のノードの base では text 間の空白を消さない", () => {
+    const doc = JSON.stringify({
+      type: "paragraph",
+      content: [
+        { type: "text", text: "前" },
+        { type: "ruby", attrs: { annotation: "よみ" } },
+        { type: "ruby", attrs: { base: 42 } },
+        { type: "mention", attrs: { base: "対象外" } },
+        { type: "text", text: "後" },
+      ],
+    });
+    expect(extractPlainText(doc)).toBe("前 後");
+  });
+
   it("extracts text from multiple paragraphs", () => {
     const doc = JSON.stringify({
       type: "doc",

@@ -41,6 +41,15 @@ beforeEach(() => {
 });
 
 describe("lintStore incremental scheduling", () => {
+  it("リセット後に旧シーンの校正が完了しても本文を戻さない", async () => {
+    const pending = useLintStore
+      .getState()
+      .runLint("scene-1", [block(0, "old", 0)], {}, "en", "old", []);
+    useLintStore.getState().clear();
+    await pending;
+    expect(useLintStore.getState().lastSceneText).toBe("");
+  });
+
   it("retains diagnostic identity when an edit does not change lint output", async () => {
     const initial = [block(0, "alpha", 0), block(1, "bravo", 6)];
     const unchangedDiagnostic = {

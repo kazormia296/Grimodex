@@ -50,6 +50,7 @@ export const BLOCKED: KouetsuRunOutcome = { ok: true, blocked: true };
  * onRunStarted は backend が採番した run_id を run 起動直後に通知する。
  */
 export interface KouetsuRunHooks {
+  canDispatch?: (projectId: string) => boolean;
   onRunStarted?: (runId: string) => void;
   beforeStart?: () => void | Promise<void>;
 }
@@ -120,8 +121,10 @@ export async function launchSingle(
 ): Promise<KouetsuRunOutcome> {
   if (req.scope_target_id && (await blockHiddenNote(req.scope_target_id)))
     return BLOCKED;
+  if (hooks?.canDispatch && !hooks.canDispatch(req.project_id)) return SKIPPED;
   return new Promise((resolve) => {
     runPostEffect(req, {
+      canDispatch: hooks?.canDispatch,
       onDone: (e) => resolve(normalizeDone(e)),
       onError: (e) => resolve({ ok: false, error: e.error }),
     })
@@ -154,6 +157,8 @@ export function launchMulti(
   req: StartPostEffectRunMultiRequest,
   hooks?: KouetsuRunHooks,
 ): Promise<KouetsuRunOutcome> {
+  if (hooks?.canDispatch && !hooks.canDispatch(req.project_id))
+    return Promise.resolve(SKIPPED);
   return new Promise((resolve) => {
     let started = false;
     let terminal: KouetsuRunOutcome | undefined;
@@ -162,6 +167,7 @@ export function launchMulti(
       else terminal = outcome;
     };
     runPostEffectMulti(req, {
+      canDispatch: hooks?.canDispatch,
       beforeStart: hooks?.beforeStart,
       onDone: (e) => finish(normalizeDone(e)),
       onError: (e) => finish(postEffectFailure(e.error)),

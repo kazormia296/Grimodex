@@ -1,25 +1,40 @@
 interface PMNode {
   type: string;
   text?: string;
+  attrs?: { base?: unknown };
   content?: PMNode[];
 }
 
-function collectText(node: PMNode, parts: string[]): void {
-  if (node.text) {
-    parts.push(node.text);
+function collectText(node: PMNode, includeRuby: boolean): string {
+  if (includeRuby && node.type === "ruby") {
+    return typeof node.attrs?.base === "string" ? node.attrs.base : "";
   }
-  if (node.content) {
-    for (const child of node.content) {
-      collectText(child, parts);
+  if (!node.content) return node.text ? String(node.text) : "";
+
+  const parts = node.text ? [node.text] : [];
+  // 同じ親の直下でルビと隣り合うときだけ、従来の区切りを入れない。
+  let previousInline: string | undefined;
+  for (const child of node.content) {
+    const text = collectText(child, includeRuby);
+    const inline =
+      includeRuby && text && (child.type === "text" || child.type === "ruby")
+        ? child.type
+        : undefined;
+    if (
+      previousInline &&
+      inline &&
+      (previousInline === "ruby" || inline === "ruby")
+    ) {
+      parts[parts.length - 1] += text;
+    } else if (text) {
+      parts.push(text);
     }
+    previousInline = inline;
   }
+  return parts.join(" ");
 }
 
-/**
- * Convert a ProseMirror JSON string to plain text.
- * Returns "" if the input is empty or invalid JSON.
- */
-export function extractPlainText(jsonStr: string): string {
+function extract(jsonStr: string, includeRuby: boolean): string {
   if (!jsonStr) return "";
 
   let doc: PMNode;
@@ -29,8 +44,15 @@ export function extractPlainText(jsonStr: string): string {
     return "";
   }
 
-  const parts: string[] = [];
-  collectText(doc, parts);
+  return collectText(doc, includeRuby).replace(/\s+/g, " ").trim();
+}
 
-  return parts.join(" ").replace(/\s+/g, " ").trim();
+/** ProseMirror 本文を、ルビは親文字だけ残して 1 行にする。 */
+export function extractPlainText(jsonStr: string): string {
+  return extract(jsonStr, true);
+}
+
+/** 保存済みの比較値や言及の照合には、従来どおり text だけを使う。 */
+export function extractTextNodesOnly(jsonStr: string): string {
+  return extract(jsonStr, false);
 }
