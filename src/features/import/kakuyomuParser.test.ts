@@ -103,6 +103,39 @@ describe("parseKakuyomuZip", () => {
     }
   });
 
+  it("本文中の見出しと空行を数え、タイトルを上書きしない", () => {
+    const body = "【タイトル】\n\n【本文（1行）】\n末尾";
+    const result = parseKakuyomuZip(
+      makeKakuyomuZip({
+        "about.txt": FLAT_ABOUT,
+        "episode_0001.txt":
+          `【タイトル】\n話1\n\n【本文（4行）】\n${body}\n`.replace(
+            /\n/g,
+            "\r\n",
+          ),
+      }),
+    );
+    expect(result.warnings).toEqual([]);
+    expect(result.tree).toMatchObject([{ children: [{ title: "話1", body }] }]);
+  });
+
+  it.each([2, 4])(
+    "本文が宣言の%d行と異なる場合も全行を残して警告する",
+    (lines) => {
+      const body = "冒頭\n【通知】\n末尾";
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【タイトル】\n話1\n\n【本文（${lines}行）】\n${body}`,
+        }),
+      );
+      expect(result.warnings).toEqual([
+        expect.stringContaining("episode_0001.txt"),
+      ]);
+      expect(result.tree).toMatchObject([{ children: [{ body }] }]);
+    },
+  );
+
   it("parses nested chapter structure from toc", () => {
     const zip = makeKakuyomuZip({
       "about.txt": NESTED_ABOUT,

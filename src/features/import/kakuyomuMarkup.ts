@@ -226,7 +226,11 @@ function trimSuffixFromLastText(nodes: InlineNode[], suffix: string): void {
 }
 
 /** Split Kakuyomu 【section】 formatted text into key→value map. */
-export function parseKakuyomuSections(text: string): Map<string, string> {
+export function parseKakuyomuSections(
+  text: string,
+  source: "about" | "episode" = "episode",
+  onLineCountMismatch?: (declared: number, actual: number) => void,
+): Map<string, string> {
   const normalized = text.replace(/\r\n/g, "\n").replace(/^\uFEFF/, "");
   const lines = normalized.split("\n");
   const sections = new Map<string, string>();
@@ -239,11 +243,21 @@ export function parseKakuyomuSections(text: string): Map<string, string> {
     valueLines = [];
   }
 
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
     const m = /^【([^】]+)】$/.exec(line);
     if (m) {
       flush();
       currentKey = m[1]!;
+      // 本文は最後の節。行数がずれていても【…】を見出しに戻さない。
+      if (source === "episode" && currentKey.startsWith("本文")) {
+        valueLines = lines.slice(index + 1);
+        if (valueLines.at(-1) === "") valueLines.pop();
+        const count = /^本文（(\d+)行）$/.exec(currentKey);
+        if (count && Number(count[1]) !== valueLines.length) {
+          onLineCountMismatch?.(Number(count[1]), valueLines.length);
+        }
+        break;
+      }
       continue;
     }
     if (currentKey !== null) {

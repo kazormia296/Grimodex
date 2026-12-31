@@ -541,6 +541,7 @@
       "success": "Import complete: {{folders}} folders / {{scenes}} scenes ({{imported}} nodes)",
       "warnings": {
         "emptyBody": "{{file}}: empty body",
+        "bodyLineCountMismatch": "{{file}}: The body line count differs from the heading. Declared: {{declared}}. Read: {{actual}}.",
         "missingEpisodeFile": "No {{file}} found for episode {{num}} in the table of contents",
         "titleMismatch": "episode {{num}}: TOC title \"{{tocTitle}}\" differs from file title \"{{fileTitle}}\" (using the file title)",
         "episodeNotInToc": "{{file}} was not found in the table of contents — appending it to the end of the tree"
