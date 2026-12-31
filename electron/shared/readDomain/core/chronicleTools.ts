@@ -329,15 +329,21 @@ export async function getEventDetail(
       tokensUsed: 0,
     };
 
-  const [{ names, rows }, allParticipants, allRelations, calendarRow] =
-    await Promise.all([
-      readNames(ctx, projectId, exposure),
-      CHRONICLE_AUTHOR_ORDERS_FOR_AI && ctx.listAuthorOrders
-        ? ctx.chronicle.listParticipants(projectId)
-        : ctx.chronicle.listParticipants(projectId, [eventId]),
-      ctx.chronicle.listRelations(projectId),
-      ctx.chronicle.getCalendar(projectId),
-    ]);
+  const [
+    { names, rows },
+    allParticipants,
+    allRelations,
+    calendarRow,
+    allSceneEvents,
+  ] = await Promise.all([
+    readNames(ctx, projectId, exposure),
+    CHRONICLE_AUTHOR_ORDERS_FOR_AI && ctx.listAuthorOrders
+      ? ctx.chronicle.listParticipants(projectId)
+      : ctx.chronicle.listParticipants(projectId, [eventId]),
+    ctx.chronicle.listRelations(projectId),
+    ctx.chronicle.getCalendar(projectId),
+    ctx.chronicle.getSceneEvents(projectId),
+  ]);
   const participants = allParticipants.filter((p) => p.eventId === eventId);
   const ids = [
     ...new Set(
@@ -360,7 +366,6 @@ export async function getEventDetail(
       events,
       allParticipants,
     );
-  const allSceneEvents = await ctx.chronicle.getSceneEvents(projectId);
   const view = readChronicleSceneView(ctx);
   const { currentScene, positionOf } = chronicleToolScene(
     view,

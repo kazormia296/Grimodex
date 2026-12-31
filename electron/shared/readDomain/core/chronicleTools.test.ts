@@ -2384,6 +2384,35 @@ describe("list_events", () => {
     ]);
   });
 
+  it("keeps disclosure marks consistent for kind-filtered rows and their detail endpoint", async () => {
+    const c = makeCtx({
+      events: [
+        event("birth", { kind: "birth", revealSceneId: "s3" }),
+        event("filtered-generic", { kind: "generic", revealSceneId: "s2" }),
+      ],
+      sceneEvents: [],
+      activeSceneId: "s1",
+    });
+    const listed = await c.executors.list_events({ kind: "generic" });
+    const { events: rows } = listed.content as {
+      events: Array<Record<string, unknown>>;
+    };
+    const row = rows[0];
+    const detail = await c.executors.get_event_detail({
+      eventId: "filtered-generic",
+    });
+    expect(row).toMatchObject({
+      id: "filtered-generic",
+      revealScene: {
+        id: "s2",
+        title: "scene-s2",
+        revealedToReader: false,
+      },
+    });
+    expect(detail.content).toMatchObject({ revealScene: row?.revealScene });
+    expect(row?.revealScene).not.toMatchObject({ id: "s3" });
+  });
+
   it("reads the events and position context before checking Codex visibility", async () => {
     const c = makeCtx(world);
     await c.executors.list_events({});
@@ -2646,7 +2675,7 @@ describe("get_event_detail", () => {
     ]);
   });
 
-  it("checks Codex visibility before loading scene links and titles", async () => {
+  it("loads scene links before Codex visibility, then reads the tree and view", async () => {
     const c = makeCtx(detailWorld());
     await c.executors.get_event_detail({ eventId: "e1" });
     expect(c.log).toEqual([
@@ -2656,8 +2685,8 @@ describe("get_event_detail", () => {
       "listParticipants",
       "listRelations",
       "getCalendar",
-      "listHiddenCodexIds",
       "getSceneEvents",
+      "listHiddenCodexIds",
       "getTreeState", // the nodes, for the scene titles
       "getReadingOrder",
     ]);
@@ -3074,7 +3103,7 @@ describe("get_chronicle_state", () => {
     }
   });
 
-  it("marks get_chronicle_state relative to the requested scene or the active scene", async () => {
+  it("marks endpoints relative to the requested scene, not the active scene", async () => {
     const world = {
       events: [
         event("e1", {
@@ -3090,13 +3119,15 @@ describe("get_chronicle_state", () => {
     const requested = await makeCtx(world).executors.get_chronicle_state({
       sceneId: "s1",
     });
-    expect(
-      (requested.content as { recentEvents: Array<Record<string, unknown>> })
-        .recentEvents[0]?.revealScene,
-    ).toEqual({
-      id: "s2",
-      title: "scene-s2",
-      revealedToReader: false,
+    const content = requested.content as {
+      recentEvents: Array<Record<string, unknown>>;
+    };
+    expect(content.recentEvents[0]).toMatchObject({
+      revealScene: {
+        id: "s2",
+        title: "scene-s2",
+        revealedToReader: false,
+      },
     });
     const active = await makeCtx(world).executors.get_chronicle_state({});
     expect(
