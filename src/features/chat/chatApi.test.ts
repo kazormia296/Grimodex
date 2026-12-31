@@ -118,6 +118,7 @@ import {
 import type { ChatSession } from "./chatTypes";
 import { useAiSettingsStore } from "./store";
 import { DEFAULT_AI_SETTINGS } from "./types";
+import { resolveChatTurnRoute } from "./turn/resolveTurnRoute";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 
 // Helper to set up chained drizzle query mock
@@ -998,6 +999,56 @@ describe("chatApi - session title usage scope", () => {
   afterEach(() => {
     useAiSettingsStore.setState({ settings: { ...DEFAULT_AI_SETTINGS } });
   });
+
+  it.each([false, true])(
+    "題名は Ollama の元の接続先だけを使う（URL 変更: %s）",
+    async (changed) => {
+      const route = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "ollama",
+          model: "local:latest",
+        },
+        taskEffort: "low",
+      });
+      if (changed) {
+        useAiSettingsStore.setState(({ settings }) => ({
+          settings: { ...settings!, ollamaEndpoint: "http://localhost:23456" },
+        }));
+      } else {
+        vi.mocked(invoke).mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "題" }],
+          stopReason: "end_turn",
+        });
+      }
+      const title = await generateSessionTitle(
+        "質問",
+        "返事",
+        route,
+        "ja",
+        "A",
+      );
+      if (changed) {
+        expect(title).toBeUndefined();
+        expect(invoke).not.toHaveBeenCalled();
+        return;
+      }
+      expect(title).toBe("題");
+      expect(invoke).toHaveBeenCalledExactlyOnceWith(
+        "send_chat_message",
+        expect.objectContaining({
+          provider: "ollama",
+          model: route.model,
+          expectedOllamaEndpoint: route.resolvedOllamaEndpoint,
+        }),
+        expect.anything(),
+      );
+      expect(mockRecordAiUsage).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "ollama", model: route.model }),
+      );
+    },
+  );
 
   it("records usage against the project captured by the chat turn", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({

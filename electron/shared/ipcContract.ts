@@ -15102,7 +15102,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_chat_message",
         true,
       );
-      return parseWire(await b.sendChatMessage(a, settings, apiKey));
+      // URL は設定との照合専用。native へ送信先の指定としては渡さない。
+      const { expectedOpenaiCompatibleBaseUrl: _expected, ...request } = a;
+      return parseWire(await b.sendChatMessage(request, settings, apiKey));
     },
   },
   send_chat_message_stream: {
@@ -15382,6 +15384,21 @@ function assertExplicitOpenaiCompatibleEndpointConfigured(
   cmd: string,
 ): void {
   const requestedEndpointId = args.endpointId;
+  const expectedUrl =
+    cmd === "send_chat_message"
+      ? optionalString(args, "expectedOpenaiCompatibleBaseUrl", cmd)
+      : undefined;
+  if (
+    expectedUrl !== undefined &&
+    (!expectedUrl.trim() ||
+      args.provider !== "openai-compatible" ||
+      typeof requestedEndpointId !== "string" ||
+      !requestedEndpointId.trim())
+  ) {
+    throw new Error(
+      `invalid args \`expectedOpenaiCompatibleBaseUrl\` for command \`${cmd}\``,
+    );
+  }
   if (
     typeof requestedEndpointId !== "string" ||
     requestedEndpointId.trim().length === 0
@@ -15401,30 +15418,34 @@ function assertExplicitOpenaiCompatibleEndpointConfigured(
   if (requestedProvider !== "openai-compatible") return;
 
   const configuredEndpoints = settingsRecord.openaiCompatibleEndpoints;
-  const endpointIsConfigured =
-    Array.isArray(configuredEndpoints) && configuredEndpoints.length > 0
-      ? configuredEndpoints.some(
-          (candidate) =>
-            typeof candidate === "object" &&
-            candidate !== null &&
-            !Array.isArray(candidate) &&
-            (candidate as Record<string, unknown>).id === requestedEndpointId,
-        )
-      : (() => {
-          const legacy = settingsRecord.openaiCompatible;
-          const legacyBaseUrl =
-            typeof legacy === "object" &&
-            legacy !== null &&
-            !Array.isArray(legacy)
-              ? (legacy as Record<string, unknown>).baseUrl
-              : undefined;
-          return (
-            typeof legacyBaseUrl === "string" &&
-            legacyBaseUrl.trim().length > 0 &&
-            requestedEndpointId === "default"
-          );
-        })();
-  if (!endpointIsConfigured) {
+  let endpoint: Record<string, unknown> | undefined;
+  if (Array.isArray(configuredEndpoints) && configuredEndpoints.length > 0) {
+    endpoint = configuredEndpoints.find(
+      (candidate) =>
+        typeof candidate === "object" &&
+        candidate !== null &&
+        !Array.isArray(candidate) &&
+        candidate.id === requestedEndpointId,
+    );
+  } else if (requestedEndpointId === "default") {
+    const legacy = settingsRecord.openaiCompatible;
+    if (
+      typeof legacy === "object" &&
+      legacy !== null &&
+      !Array.isArray(legacy) &&
+      "baseUrl" in legacy &&
+      typeof legacy.baseUrl === "string" &&
+      legacy.baseUrl.trim()
+    ) {
+      endpoint = legacy;
+    }
+  }
+  if (
+    !endpoint ||
+    (expectedUrl !== undefined &&
+      (typeof endpoint.baseUrl !== "string" ||
+        endpoint.baseUrl.trim() !== expectedUrl))
+  ) {
     throw new Error(
       `invalid args \`endpointId\` for command \`${cmd}\`: OpenAI-compatible endpoint is not configured`,
     );

@@ -26,7 +26,6 @@ import type {
   InputTokenEstimatorFamily,
   InputTokenRouteSnapshot,
 } from "@/features/ai-usage/inputTokenDrift";
-import { useAiSettingsStore } from "@/features/chat/store";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { isFinalizingWord, terminalWordForStop } from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
@@ -169,8 +168,8 @@ export function createTurnRecovery(input: {
   isAborted: () => boolean;
   transportStarted: () => boolean;
   isAgentPath: boolean;
-  mastraTurn?: boolean;
-  viewSwitchedSinceStart?: () => boolean;
+  mastraInBackground?: () => boolean;
+  titleRoute?: ResolvedChatTurnRoute | null;
   transport: string | null;
   getSessionId: () => string | null;
   chatScope: ChatState["chatScope"];
@@ -917,28 +916,25 @@ export function createTurnRecovery(input: {
         (session) => session.id === turn.sessionId,
       );
       // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
-      const mastraInBackground =
-        input.mastraTurn === true &&
-        (input.viewSwitchedSinceStart?.() ?? false);
       if (
         turn.generateTitle === false ||
-        mastraInBackground ||
+        input.mastraInBackground?.() ||
         !firstAgentResponse ||
         currentSession?.titleManual !== 0 ||
         hasManualSessionTitleInStore(turn.sessionId)
       ) {
         return;
       }
-      const titleModel = useAiSettingsStore.getState().settings?.model ?? "";
       const titleGeneration = chatApi
         .generateSessionTitle(
           content,
           turn.lastMessage.content,
-          titleModel,
+          input.titleRoute ?? null,
           turn.titleLanguage,
           projectId,
         )
         .then(async (title) => {
+          if (title === undefined) return;
           if (!title) title = content.slice(0, 30);
           const updated = await chatApi.updateSessionTitleIfAutomatic(
             turn.sessionId!,

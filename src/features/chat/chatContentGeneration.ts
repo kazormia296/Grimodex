@@ -16,6 +16,9 @@ import {
   getPromptCatalog,
 } from "@/prompts/index";
 import { resolveRoleSendOverride } from "./modelRouting";
+import { useAiSettingsStore } from "./store";
+import type { ResolvedChatTurnRoute } from "./turn/resolveTurnRoute";
+import { getOpenaiCompatibleEndpoints, type AiSettings } from "./types";
 import { sanitizeSceneContent } from "./contextBuilder";
 import { loadSingleShotTransport } from "./lazyTransportApi";
 
@@ -92,17 +95,21 @@ export async function generateSynopsisFromContent(
     .join("\n");
 }
 
-/**
- * セッションタイトルを軽量モデルで自動生成する (P1-2)
- * Returns the generated title, or null if generation failed.
- */
+// active や先頭への代替を許さず、同じ ID の URL 変更も検出する。
+function endpointUrl(settings: AiSettings, id: string | null) {
+  return getOpenaiCompatibleEndpoints(settings)
+    .find((endpoint) => endpoint.id === id)
+    ?.baseUrl?.trim();
+}
+
+/** HTTP の回は返事の経路で生成する。null は従来の仮題、undefined は題名を更新しない。 */
 export async function generateSessionTitle(
   userMessage: string,
   assistantReply: string,
-  model: string,
+  target: ResolvedChatTurnRoute | string | null,
   lang = "ja",
   projectId?: string | null,
-): Promise<string | null> {
+): Promise<string | null | undefined> {
   let titleProjectId: string;
   const allow = () =>
     !isAiFeatureBlockedByPolicy("chat", titleProjectId) &&
@@ -115,16 +122,53 @@ export async function generateSessionTitle(
   } catch {
     return null;
   }
+  if (target === null) return undefined;
+  const route = typeof target === "string" ? null : target;
+  // CLI は単発送信に対応しない。明示した HTTP ロールを使う既存の回も、既定の切替後は送らない。
+  const httpRoute = route?.provider === "cli" ? null : route;
+  const baseUrl =
+    route?.provider === "openai-compatible"
+      ? endpointUrl(route.effectiveSettings, route.resolvedEndpointId)
+      : undefined;
+  const routeAvailable = () => {
+    if (!route) return true;
+    const settings = useAiSettingsStore.getState().settings;
+    if (!settings) return false;
+    if (route.provider === "cli") return settings.provider === "cli";
+    if (!route.provider?.trim() || !route.model.trim()) return false;
+    if (route.provider === "openai-compatible") {
+      return (
+        !!route.resolvedEndpointId?.trim() &&
+        !!baseUrl &&
+        endpointUrl(settings, route.resolvedEndpointId) === baseUrl
+      );
+    }
+    if (route.provider === "ollama") {
+      return (
+        !!route.resolvedOllamaEndpoint &&
+        settings.ollamaEndpoint?.trim() === route.resolvedOllamaEndpoint
+      );
+    }
+    return true;
+  };
+  if (!routeAvailable()) return undefined;
   try {
-    // 開始時の権限確認の後に読む。日本語の読込に失敗したら、代わりの題（null）に落とす。
     if (lang !== "en") await ensurePromptsForLanguage(lang);
     const { invokeSingleShotChat } = await loadSingleShotTransport();
-    // 機能別モデル: session_title ロールが設定されていればそれを使い、未設定なら
-    // 呼び出し側が渡した既定モデル(model)へフォールバック（thinking/usage 表示用）。
-    // 実生成は invoke の model 引数（roleModel ?? null）で決まり、null は Rust 側で
-    // settings.model に解決される＝未設定時 byte-identical。
-    const ov = resolveRoleSendOverride("session_title");
-    const effectiveModel = ov.model ?? model;
+    const ov = httpRoute
+      ? {
+          provider: httpRoute.provider,
+          model: httpRoute.model,
+          apiVariant: httpRoute.apiVariant,
+          endpointId: httpRoute.resolvedEndpointId,
+          expectedOllamaEndpoint: httpRoute.resolvedOllamaEndpoint,
+          ...(baseUrl && { expectedOpenaiCompatibleBaseUrl: baseUrl }),
+        }
+      : resolveRoleSendOverride("session_title");
+    if (route?.provider === "cli" && (!ov.provider || !ov.model?.trim()))
+      return undefined;
+    const effectiveModel =
+      ov.model ?? (typeof target === "string" ? target : target.model);
     const thinkingParams = buildThinkingParams(
       effectiveModel,
       getEffortForTask("session_title"),
@@ -147,20 +191,21 @@ export async function generateSessionTitle(
         effort: thinkingParams.effort ?? null,
         reasoningEnabled: thinkingParams.reasoningEnabled ?? null,
         reasoningEffort: thinkingParams.reasoningEffort ?? null,
-        apiVariant: ov.apiVariant,
-        model: ov.model,
-        provider: ov.provider,
-        endpointId: ov.endpointId,
+        ...ov,
       },
       {
         projectId: titleProjectId,
         pathId: "session_title",
-        ipcDispatchGuard: { allow, cancellationReason: "send-authority-lost" },
+        ipcDispatchGuard: {
+          allow: () => allow() && routeAvailable(),
+          cancellationReason: "send-authority-lost",
+        },
       },
     );
     void recordAiUsage({
       surface: "session_title",
       model: effectiveModel,
+      ...(httpRoute && { provider: httpRoute.provider }),
       projectId,
       tokensIn: response.inputTokens,
       tokensOut: response.outputTokens,
@@ -172,6 +217,6 @@ export async function generateSessionTitle(
       .trim();
     return title || null;
   } catch {
-    return null;
+    return route ? undefined : null;
   }
 }

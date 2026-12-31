@@ -6759,6 +6759,63 @@ describe("useChatStore", () => {
       useAiSettingsStore.setState({ settings: null });
     });
 
+    it("Codex の返事中に HTTP に切り替えても、切替先に題名を送らない", async () => {
+      const { settings } = useAiSettingsStore.getState();
+      const { activeWorkspacePath } = useWorkspaceStore.getState();
+      onTestFinished(registerChatTurnContextFixture());
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+        useAiSettingsStore.setState({ settings });
+        useWorkspaceStore.setState({ activeWorkspacePath });
+      });
+      useWorkspaceStore.setState({
+        activeWorkspacePath: "/workspace/chat-store-test",
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        ragEnabled: false,
+      });
+      const bridge = installChatCaptureBridge(async () => ({
+        ok: true,
+        value: {},
+      }));
+      mockGenerateSessionTitle.mockImplementationOnce(generateSessionTitle);
+      mockSendCodexAppTurn.mockImplementationOnce(async (_, stream) => {
+        stream.onTextDelta("返事");
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openai",
+            model: "gpt-4o",
+          },
+        });
+        stream.onDone({ stopReason: "completed" });
+        return () => {};
+      });
+      await useChatStore.getState().sendMessage("質問");
+      expect(mockSendCodexAppTurn).toHaveBeenCalledOnce();
+      expect(mockGenerateSessionTitle).toHaveBeenCalledOnce();
+      await mockGenerateSessionTitle.mock.results[0]!.value;
+      expect(bridge.mock.calls.map(([cmd]) => cmd)).not.toContain(
+        "send_chat_message",
+      );
+      expect(mockUpdateSessionTitleIfAutomatic).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["policy", "during reply"],
       ["license", "during reply"],

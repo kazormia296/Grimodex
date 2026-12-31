@@ -115,7 +115,7 @@ import {
   computeChatHistoryRevision,
   createCompletedCodexBinding,
   createNormalTurnFinalize,
-  createViewSwitchCheck,
+  createMastraBackgroundCheck,
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -620,7 +620,8 @@ export function createChatTurnStoreActions(
         },
       };
       const mastraAttempted = Boolean(mastraTurnAttempt);
-      const viewSwitchedSinceStart = createViewSwitchCheck(
+      const mastraInBackground = createMastraBackgroundCheck(
+        () => mastraTurnAdmitted,
         () => ports.get().messages,
         sessionIdForPersist,
       );
@@ -656,8 +657,8 @@ export function createChatTurnStoreActions(
         authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
-        mastraTurn: mastraAttempted,
-        viewSwitchedSinceStart,
+        mastraInBackground,
+        titleRoute: turnRoute,
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
@@ -1814,12 +1815,11 @@ export function createChatTurnStoreActions(
                   turnProjectId,
                   sendTurnId,
                   titleEligibleAtTurnStart,
-                  mastraTurn: mastraAttempted,
-                  viewSwitchedSinceStart,
+                  mastraInBackground,
                   isFirstResponse,
                   lastMsg,
                   content,
-                  chatModel,
+                  titleRoute: turnRoute,
                   projectCtx,
                   isCodexAppServer,
                   turnWorkspaceIdentity,
