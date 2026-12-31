@@ -636,11 +636,16 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
     it.each([
       { label: "別の path", next: { path: "/copy", openRevision: 1 } },
       { label: "開き直し", next: { path: "/w", openRevision: 2 } },
-    ])("替わったら（$label）、承認を送らず、知らせない", async ({ next }) => {
-      await approveWhileReading(() => setCurrentWorkspaceIdentity(next));
-      expect(decideCodexStructureProposal).not.toHaveBeenCalled();
-      expect(toastMocks.error).not.toHaveBeenCalled();
-    });
+    ])(
+      "替わったら（$label）、承認を送らず、失敗を一度知らせる",
+      async ({ next }) => {
+        await approveWhileReading(() => setCurrentWorkspaceIdentity(next));
+        expect(decideCodexStructureProposal).not.toHaveBeenCalled();
+        expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+          "承認の保存に失敗しました",
+        );
+      },
+    );
 
     it("同じなら、承認を 1 回送る", async () => {
       await approveWhileReading(() => {});

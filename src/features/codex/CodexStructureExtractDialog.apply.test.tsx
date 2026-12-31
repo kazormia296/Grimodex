@@ -950,6 +950,143 @@ describe("CodexStructureExtractDialog の適用", () => {
         ? card("c1").getByRole("button", { name: "承認" })
         : screen.getByTestId("codex-bulk-approve-safe");
 
+    it("承認直後にタブを替えても、押した時の概要を保存して一度だけ承認し、戻ると承認済みになる", async () => {
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      reviseMock.mockImplementation(api.reviseCodexStructureProposal);
+      const edit = deferred();
+      appendRevisionMock.mockImplementationOnce(async () => {
+        await edit.promise;
+        return { revisionId: "rev-edited" };
+      });
+      openReview();
+      fireEvent.change(summary(), { target: { value: "騎士" } });
+      fireEvent.click(approve("承認"));
+      fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+      expect(screen.queryByTestId("codex-entity-summary-input")).toBeNull();
+      expect(approveMock).not.toHaveBeenCalled();
+      edit.resolve(true);
+      await flushAll();
+      expect(appendRevisionMock).toHaveBeenCalledTimes(1);
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(approveMock.mock.calls[0][0]).toMatchObject({
+        proposalId: "c1",
+        expectedCurrentRevisionId: "rev-edited",
+        payloadJson: { compiledOperation: { payload: { summary: "騎士" } } },
+      });
+      fireEvent.click(screen.getByTestId("codex-structure-tab-entity"));
+      expect(summary()).toHaveValue("騎士");
+      expect(card("c1").getByText("☑")).toBeInTheDocument();
+      expect(approve("承認")).toBeDisabled();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+    });
+
+    it("承認直後に概要を打ち直したら、保存が両方済んでも後の入力を承認しない", async () => {
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      reviseMock.mockImplementation(api.reviseCodexStructureProposal);
+      appendRevisionMock
+        .mockResolvedValueOnce({ revisionId: "rev-first" })
+        .mockResolvedValueOnce({ revisionId: "rev-next" });
+      openReview();
+      fireEvent.change(summary(), { target: { value: "騎士" } });
+      fireEvent.click(approve("承認"));
+      fireEvent.change(summary(), { target: { value: "騎士団長" } });
+      fireEvent.blur(summary());
+      await flushAll();
+      expect(appendRevisionMock).toHaveBeenCalledTimes(2);
+      expect(approveMock).not.toHaveBeenCalled();
+      expect(summary()).toHaveValue("騎士団長");
+      expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+        "承認の保存に失敗しました",
+      );
+    });
+
+    it("承認直後に閉じても、既存 Entry を読み終えて一度だけ承認する", async () => {
+      const view = openReview("bind-existing");
+      fireEvent.click(approve("承認"));
+      expect(readEntriesMock).toHaveBeenCalledWith("p1");
+      fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+      expect(view.onOpenChange).toHaveBeenCalledWith(false);
+      view.setOpen(false);
+      expect(screen.queryByTestId("codex-entity-summary-input")).toBeNull();
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(approveMock.mock.calls[0][0]).toMatchObject({
+        projectId: "p1",
+        proposalId: "c1",
+        expectedCurrentRevisionId: "rev-c1",
+      });
+      view.setOpen(true);
+      expect(card("c1").getByText("☑")).toBeInTheDocument();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["作品", "bind-existing"],
+      ["作品", undefined],
+      ["提案の版", "bind-existing"],
+    ] as const)(
+      "承認直後に%sが替わったら、承認せずに知らせ、戻っても未確認のままにする（%s）",
+      async (change, binding) => {
+        const view = openReview(binding);
+        fireEvent.click(approve("承認"));
+        expect(readEntriesMock).toHaveBeenCalledTimes(binding ? 1 : 0);
+        if (change === "作品") {
+          currentProjectIdMock.value = "p2";
+        } else {
+          const { projection, setProjection } =
+            useCodexStructureExtractionStore.getState();
+          if (!projection) throw new Error("projection を準備できていません");
+          const [first, second] = projection.proposals;
+          act(() =>
+            setProjection({
+              ...projection,
+              proposals: [{ ...first, revisionId: "rev-other" }, second],
+            }),
+          );
+        }
+        await flushAll();
+        expect(approveMock).not.toHaveBeenCalled();
+        expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+          "承認の保存に失敗しました",
+        );
+        view.setOpen(false);
+        currentProjectIdMock.value = "p1";
+        view.setOpen(true);
+        expect(card("c1").getByText("□")).toBeInTheDocument();
+        expect(approve("承認")).toBeEnabled();
+      },
+    );
+
+    it("承認を二度押ししても、判断もその後の適用も一度だけ送る", async () => {
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      applyMock.mockImplementationOnce(api.applyCodexStructureExtractionReview);
+      openReview();
+      const button = approve("承認");
+      fireEvent.click(button);
+      fireEvent.click(button);
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(button).toBeDisabled();
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await flushAll();
+      expect(commitMock).toHaveBeenCalledTimes(1);
+      expect(commitMock.mock.calls[0][0]).toMatchObject({
+        requestId: expect.any(String),
+        operations: expect.arrayContaining([
+          expect.objectContaining({
+            proposalId: "c1",
+            revisionId: "rev-approved",
+          }),
+        ]),
+      });
+    });
+
     it("結び付け済みの概要を空にすると、保存も承認も概要を補わない", async () => {
       const api = await vi.importActual<
         typeof import("./codexStructureExtractionApi")
@@ -1090,6 +1227,23 @@ describe("CodexStructureExtractDialog の適用", () => {
       expect(applyMock).not.toHaveBeenCalled();
       fireEvent.click(screen.getByTestId("codex-structure-tab-entity"));
       expect(summary()).toHaveValue("騎士");
+    });
+
+    it("承認直後にタブを替え、別の提案の適用が始まったら、読み込み待ちの承認は送らず知らせる", async () => {
+      const apply = deferred();
+      applyMock.mockReturnValueOnce(apply.promise);
+      openReview("bind-existing");
+      fireEvent.click(approve("承認"));
+      fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await flushAll();
+      expect(applyMock).toHaveBeenCalledTimes(1);
+      expect(approveMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+        "承認の保存に失敗しました",
+      );
+      apply.resolve(true);
+      await flushAll();
     });
 
     it.each(["承認", "一括承認"])(

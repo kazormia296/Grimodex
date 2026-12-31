@@ -202,6 +202,8 @@ export function CodexStructureExtractDialog({
   const [folderId, setFolderId] = useState(initialFolderId ?? "");
   const [analyzing, setAnalyzing] = useState(false);
   const [applying, setApplying] = useState(false);
+  // タブを離れた後も、先に押した承認から適用中かどうかを確かめられるようにする。
+  const applyingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [reviewTab, setReviewTab] = useState<"entity" | "relation" | "states">(
     "entity",
@@ -417,6 +419,7 @@ export function CodexStructureExtractDialog({
     }
     const pressedApproved = approvedApplicableKeys(pressedProjection);
     const pressedRelationContents = approvedRelationContents(pressedProjection);
+    applyingRef.current = true;
     setApplying(true);
     setError(null);
     try {
@@ -525,6 +528,7 @@ export function CodexStructureExtractDialog({
         );
       }
     } finally {
+      applyingRef.current = false;
       setApplying(false);
     }
   };
@@ -715,6 +719,7 @@ export function CodexStructureExtractDialog({
                 <CodexEntityProposalReview
                   boundToStore
                   applying={applying}
+                  isApplying={() => applyingRef.current}
                   onEvidenceClick={handleEvidenceClick}
                 />
               ) : visibleReviewTab === "relation" ? (
