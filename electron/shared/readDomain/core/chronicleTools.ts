@@ -184,7 +184,7 @@ async function readToolVisibility(
     throw new Error("Chronicle project changed");
   // 軸は登録と同じ時点のものを使い、別途読んだ場面の結び付きで補わない。
   const orderExposureIds = new Set<string>();
-  const ordersFor = () =>
+  const ordersFor = (fields = endpointFields) =>
     projectAuthorOrders(
       orders,
       projectId,
@@ -193,7 +193,7 @@ async function readToolVisibility(
       visibility.hidden,
       tree.nodes,
       ctx.chronicle.getReadingOrder(tree.nodes),
-      endpointFields,
+      fields,
       (event) => {
         if (event.primaryCodexId != null)
           orderExposureIds.add(event.primaryCodexId);
@@ -329,21 +329,15 @@ export async function getEventDetail(
       tokensUsed: 0,
     };
 
-  const [
-    { names, rows },
-    allParticipants,
-    allSceneEvents,
-    allRelations,
-    calendarRow,
-  ] = await Promise.all([
-    readNames(ctx, projectId, exposure),
-    CHRONICLE_AUTHOR_ORDERS_FOR_AI && ctx.listAuthorOrders
-      ? ctx.chronicle.listParticipants(projectId)
-      : ctx.chronicle.listParticipants(projectId, [eventId]),
-    ctx.chronicle.getSceneEvents(projectId),
-    ctx.chronicle.listRelations(projectId),
-    ctx.chronicle.getCalendar(projectId),
-  ]);
+  const [{ names, rows }, allParticipants, allRelations, calendarRow] =
+    await Promise.all([
+      readNames(ctx, projectId, exposure),
+      CHRONICLE_AUTHOR_ORDERS_FOR_AI && ctx.listAuthorOrders
+        ? ctx.chronicle.listParticipants(projectId)
+        : ctx.chronicle.listParticipants(projectId, [eventId]),
+      ctx.chronicle.listRelations(projectId),
+      ctx.chronicle.getCalendar(projectId),
+    ]);
   const participants = allParticipants.filter((p) => p.eventId === eventId);
   const ids = [
     ...new Set(
@@ -356,13 +350,6 @@ export async function getEventDetail(
   ];
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
-  const view = readChronicleSceneView(ctx);
-  const { currentScene, positionOf } = chronicleToolScene(
-    view,
-    { events, sceneEvents: allSceneEvents, calendar },
-    lang,
-  );
-  const revealOf = chronicleRevealMarks(events, () => view);
   const { hidden, finishExposure, ordersFor, orderExposureIds } =
     await readToolVisibility(
       ctx,
@@ -372,8 +359,16 @@ export async function getEventDetail(
       exposure,
       events,
       allParticipants,
-      (event) => ({ position: positionOf(event), ...revealOf(event.id) }),
     );
+  const allSceneEvents = await ctx.chronicle.getSceneEvents(projectId);
+  const view = readChronicleSceneView(ctx);
+  const { currentScene, positionOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents: allSceneEvents, calendar },
+    lang,
+  );
+  const revealOf = chronicleRevealMarks(events, () => view);
+
   const titleByEvent = new Map(events.map((e) => [e.id, e.title] as const));
   const nodes = new Map(view.nodes.map((n) => [n.id, n]));
   let sceneLinks = allSceneEvents.filter((s) => {
@@ -450,7 +445,10 @@ export async function getEventDetail(
       "get_event_detail",
       content,
       `Event '${ev.title}'`,
-      ordersFor?.(),
+      ordersFor?.((event) => ({
+        position: positionOf(event),
+        ...revealOf(event.id),
+      })),
     ),
     ...finishExposure?.([
       ...(content.primaryCharacter !== null && ev.primaryCodexId != null
@@ -489,6 +487,24 @@ export async function getCharacterTimeline(
       readNames(ctx, projectId, exposure),
     ]);
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
+  const { hidden, finishExposure, ordersFor, orderExposureIds } =
+    await readToolVisibility(
+      ctx,
+      projectId,
+      [codexId],
+      rows,
+      exposure,
+      events,
+      participants,
+    );
+  if (hidden.has(codexId))
+    return {
+      name: "get_character_timeline",
+      content: null,
+      summary: "Character not found",
+      tokensUsed: 0,
+      ...finishExposure?.([]),
+    };
   const sceneEvents = await ctx.chronicle.getSceneEvents(projectId);
   const participantEventIds = new Set(
     participants
@@ -505,25 +521,7 @@ export async function getCharacterTimeline(
     ctx.getUiLanguage(),
   );
   const revealOf = chronicleRevealMarks(events, () => view);
-  const { hidden, finishExposure, ordersFor, orderExposureIds } =
-    await readToolVisibility(
-      ctx,
-      projectId,
-      [codexId],
-      rows,
-      exposure,
-      events,
-      participants,
-      (event) => ({ position: markOf(event).position, ...revealOf(event.id) }),
-    );
-  if (hidden.has(codexId))
-    return {
-      name: "get_character_timeline",
-      content: null,
-      summary: "Character not found",
-      tokensUsed: 0,
-      ...finishExposure?.([]),
-    };
+
   // 誕生時刻（年齢算出基準）。出来事はすべて対象。
   let birthTime: number | null = null;
   for (const e of events)
@@ -563,7 +561,10 @@ export async function getCharacterTimeline(
     }),
     ctx.resultTokenCap,
     ctx.countTokens,
-    ordersFor?.(),
+    ordersFor?.((event) => ({
+      position: markOf(event).position,
+      ...revealOf(event.id),
+    })),
   );
   return {
     name: "get_character_timeline",

@@ -2646,7 +2646,7 @@ describe("get_event_detail", () => {
     ]);
   });
 
-  it("reads the five detail sources before Codex visibility and scene titles", async () => {
+  it("checks Codex visibility before loading scene links and titles", async () => {
     const c = makeCtx(detailWorld());
     await c.executors.get_event_detail({ eventId: "e1" });
     expect(c.log).toEqual([
@@ -2654,12 +2654,12 @@ describe("get_event_detail", () => {
       "getEvents",
       "getCodexNames",
       "listParticipants",
-      "getSceneEvents",
       "listRelations",
       "getCalendar",
+      "listHiddenCodexIds",
+      "getSceneEvents",
       "getTreeState", // the nodes, for the scene titles
       "getReadingOrder",
-      "listHiddenCodexIds",
     ]);
   });
 });
@@ -2773,6 +2773,7 @@ describe("get_character_timeline", () => {
         codexId,
       ]);
       expect(c.chronicle.listHiddenCodexIds.mock.calls[0]).toHaveLength(2);
+      expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
     }
   });
 
@@ -2873,7 +2874,7 @@ describe("get_character_timeline", () => {
     expect(events.map((e) => e.ordinal)).toEqual(["Zz", "a0", "a10", "a2"]);
   });
 
-  it("loads the four sources together, then checks only the requested Codex id", async () => {
+  it("checks only the requested Codex id before loading scene links", async () => {
     const c = makeCtx(timelineWorld);
     await c.executors.get_character_timeline({ codexId: "c1" });
     expect(c.log).toEqual([
@@ -2882,10 +2883,10 @@ describe("get_character_timeline", () => {
       "listParticipants",
       "getCalendar",
       "getCodexNames",
+      "listHiddenCodexIds",
       "getSceneEvents",
       "getTreeState",
       "getReadingOrder",
-      "listHiddenCodexIds",
     ]);
     expect(c.chronicle.listParticipants).toHaveBeenCalledWith("p1");
     expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledWith("p1", ["c1"]);
