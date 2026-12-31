@@ -10,6 +10,10 @@ import { page, userEvent } from "vitest/browser";
 import type { CodexEntry } from "../api";
 const store = vi.hoisted(() => ({
   entries: [] as CodexEntry[],
+  get completionTargets() {
+    return this.entries;
+  },
+  completionTargetsProjectId: "p",
   types: [] as never[],
   listRelations: vi.fn(),
   resolveHidden: vi.fn(),

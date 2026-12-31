@@ -8,7 +8,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useCodexStore } from "../codexStore";
-import type { CodexEntry } from "../api";
+import type { CodexEntry, CodexMatchRow } from "../api";
 import { ensureConnectionsTranslations } from "./connectionsTranslations";
 import { ConnectionsFilters } from "./ConnectionsFilters";
 import { ConnectionsResults } from "./ConnectionsResults";
@@ -30,13 +30,15 @@ export function ConnectionsDialog({
   onCloseAutoFocus,
 }: ConnectionsDialogProps) {
   const { t } = useTranslation();
-  const entries = useCodexStore((s) => s.entries);
   const types = useCodexStore((s) => s.types);
   const [query, setQuery] = useState("");
-  const [other, setOther] = useState<CodexEntry | null>(null);
+  const [other, setOther] = useState<CodexMatchRow | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const originRef = useRef({ id: entry.id, projectId: entry.projectId });
   const {
+    entries,
+    pending,
+    failed,
     candidates,
     result,
     candidateExcludedEntryIds,
@@ -47,7 +49,6 @@ export function ConnectionsDialog({
     filter,
   } = useConnectionsLookup({
     entry,
-    entries,
     query,
     open,
     other,
@@ -176,7 +177,14 @@ export function ConnectionsDialog({
                   ))}
                 </ul>
               )}
-              {query.trim() && candidates.length === 0 && (
+              {pending && (
+                <p role="status">
+                  {failed
+                    ? t("chat.relationPath.notice10")
+                    : t("common.loading")}
+                </p>
+              )}
+              {!pending && query.trim() && candidates.length === 0 && (
                 <p role="status">
                   {sameQuery
                     ? t("codex.connections.pickSame")

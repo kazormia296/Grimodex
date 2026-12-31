@@ -2,7 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { listCodexRelations } from "../codexRelationApi";
 import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
-import type { CodexEntry } from "../api";
+import {
+  listCodexMatchTargets,
+  type CodexEntry,
+  type CodexMatchRow,
+} from "../api";
+import { useCodexStore } from "../codexStore";
 import { resolveConnectionsHiddenEntryIds } from "./connectionsChatBridge";
 import { readRelationRecordIds } from "./readRelationRecordIds";
 import {
@@ -22,9 +27,71 @@ export interface RelationDetails {
   readonly directionality: "directed" | "symmetric";
 }
 
+function useProjectTargets(projectId: string, open: boolean) {
+  const targets = useCodexStore((s) => s.completionTargets);
+  const confirmed = useCodexStore(
+    (s) => s.completionTargetsProjectId === projectId,
+  );
+  const [last, setLast] = useState<{
+    projectId: string;
+    rows?: CodexMatchRow[];
+  }>();
+  const confirmedRows = useRef<{
+    projectId: string;
+    rows: CodexMatchRow[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      confirmedRows.current = null;
+      setLast(undefined);
+      return;
+    }
+    if (confirmed) {
+      confirmedRows.current = { projectId, rows: targets };
+      setLast(confirmedRows.current);
+      return;
+    }
+    // 一覧の読込開始だけでは、直前に確定した配列を読み直さない。
+    if (
+      confirmedRows.current?.projectId === projectId &&
+      confirmedRows.current.rows === targets
+    )
+      return;
+    confirmedRows.current = null;
+    setLast((prev) => (prev?.rows ? prev : undefined));
+    let active = true;
+    void listCodexMatchTargets(projectId).then(
+      (rows) => {
+        if (active) setLast({ projectId, rows });
+      },
+      () => {
+        if (active)
+          setLast((prev) =>
+            prev?.projectId === projectId && prev.rows ? prev : { projectId },
+          );
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [open, projectId, targets, confirmed]);
+
+  const previous = last?.projectId === projectId ? last : undefined;
+  const rows = confirmed ? targets : previous?.rows;
+  const entries = useMemo(
+    () => rows?.map((row) => ({ ...row, projectId })) ?? [],
+    [rows, projectId],
+  );
+  return { entries, confirmed, pending: !rows, failed: !rows && !!previous };
+}
+
+function excludedBySetting({ contextMode }: CodexMatchRow) {
+  return contextMode != null && isCodexContextModeHiddenFromAi(contextMode);
+}
+
 export function useConnectionsLookup({
   entry,
-  entries,
   query,
   open,
   other,
@@ -32,13 +99,16 @@ export function useConnectionsLookup({
   onOpenChange,
 }: {
   entry: CodexEntry;
-  entries: readonly CodexEntry[];
   query: string;
   open: boolean;
-  other: CodexEntry | null;
-  setOther: (entry: CodexEntry | null) => void;
+  other: CodexMatchRow | null;
+  setOther: (entry: CodexMatchRow | null) => void;
   onOpenChange: (open: boolean) => void;
 }) {
+  const { entries, confirmed, pending, failed } = useProjectTargets(
+    entry.projectId,
+    open,
+  );
   const [result, setResult] = useState<ConnectionsDialogResult | null>(null);
   // 候補と結果は別々に確かめるので、遅れた返答が互いを上書きしないよう分ける。
   const [candidateExcludedEntryIds, setCandidateExcludedEntryIds] = useState<
@@ -70,27 +140,20 @@ export function useConnectionsLookup({
     () =>
       trimmed
         ? entries
-            .filter(
-              (item) =>
-                item.projectId === entry.projectId && item.id !== entry.id,
-            )
+            .filter((item) => item.id !== entry.id)
             .filter((item) =>
               item.name.toLowerCase().includes(trimmed.toLowerCase()),
             )
             .sort((a, b) => a.name.localeCompare(b.name))
             .slice(0, 8)
         : [],
-    [trimmed, entries, entry.id, entry.projectId],
+    [trimmed, entries, entry.id],
   );
 
   useEffect(() => {
     const ids = candidates.map(({ id }) => id);
     const fallback = new Set(
-      candidates
-        .filter((candidate) =>
-          isCodexContextModeHiddenFromAi(candidate.contextMode),
-        )
-        .map(({ id }) => id),
+      candidates.filter(excludedBySetting).map(({ id }) => id),
     );
     setCandidateExcludedEntryIds(fallback);
     setCandidateUnverifiedEntryIds(new Set());
@@ -117,14 +180,15 @@ export function useConnectionsLookup({
       return;
     }
     const selected = entries.find((item) => item.id === other.id);
-    if (!selected || selected.projectId !== entry.projectId) {
+    if (!selected) {
+      if (!confirmed) return;
       setOther(null);
       setResult(null);
       onOpenChange(false);
       return;
     }
     if (selected !== other) setOther(selected);
-  }, [entries, entry.id, entry.projectId, open, other, onOpenChange, setOther]);
+  }, [entries, confirmed, open, other, onOpenChange, setOther]);
 
   const otherId = other?.id;
   useEffect(() => {
@@ -197,9 +261,7 @@ export function useConnectionsLookup({
               hidden = new Set(
                 entries
                   .filter(
-                    (item) =>
-                      ids.includes(item.id) &&
-                      isCodexContextModeHiddenFromAi(item.contextMode),
+                    (item) => ids.includes(item.id) && excludedBySetting(item),
                   )
                   .map(({ id }) => id),
               );
@@ -254,6 +316,9 @@ export function useConnectionsLookup({
   ]);
 
   return {
+    entries,
+    pending,
+    failed,
     candidates,
     result,
     candidateExcludedEntryIds,

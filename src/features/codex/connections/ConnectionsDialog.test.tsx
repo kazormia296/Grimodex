@@ -6,6 +6,10 @@ import type { CodexEntry } from "../api";
 
 const holder = vi.hoisted(() => ({
   entries: [] as CodexEntry[],
+  get completionTargets() {
+    return this.entries;
+  },
+  completionTargetsProjectId: "p",
   types: [] as { slug: string; label: string }[],
   relations: [] as Record<string, unknown>[],
   listRelations:
@@ -64,13 +68,12 @@ beforeEach(() => {
 });
 
 describe("相手の項目を選ぶ小窓", () => {
-  it("部分一致した同じ作品の項目を 8 件まで出し、この項目と別の作品の項目は出さない", async () => {
+  it("部分一致した作品の項目を 8 件まで出し、この項目は出さない", async () => {
     holder.entries = [
       self,
       ...Array.from({ length: 10 }, (_, i) =>
         entry(`e${i}`, `候補${String(i).padStart(2, "0")}`),
       ),
-      entry("else", "候補別作品", "q"),
     ];
     const user = userEvent.setup();
     open();
@@ -84,7 +87,6 @@ describe("相手の項目を選ぶ小窓", () => {
         .filter((button) => button.textContent?.includes("候補")),
     ).toHaveLength(8);
     expect(screen.queryByText("主人公")).toBeNull();
-    expect(screen.queryByText("候補別作品")).toBeNull();
   });
   it("AI から除外の項目にも札を付けて選べる", async () => {
     const hidden = entry("hidden", "秘密", "p", "hidden");
