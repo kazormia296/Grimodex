@@ -212,10 +212,14 @@ function planFields({
 export async function createPlotThreadPlan(
   projectId: string,
   plan: PlotPlanInput,
+  requestId = plan.id,
 ): Promise<PlotThreadPlan> {
   return normalizePlan(
     await invoke("plot_thread_plan_create", {
-      payload: { ...plotMutationIdentity(projectId), plan: planFields(plan) },
+      payload: {
+        ...plotMutationIdentity(projectId, { requestId }),
+        plan: planFields(plan),
+      },
     }),
   );
 }

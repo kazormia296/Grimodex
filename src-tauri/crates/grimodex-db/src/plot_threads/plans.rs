@@ -10,7 +10,7 @@ use crate::agent_writes::{
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanInput {
     pub id: String,
@@ -49,8 +49,34 @@ pub fn create(
 ) -> anyhow::Result<Value> {
     validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
     plan.validate()?;
-    db.with_conn(|conn| {
-        let inserted = conn.execute(
+    let domain = "plot_thread_plan_create";
+    let hash = super::payload_fingerprint(domain, &(project_id, plan))?;
+    let request = super::IdempotencyRequest {
+        domain,
+        request_id: Some(&context.request_id),
+        payload_hash: &hash,
+        conflict_marker: "PLOT_THREAD_PLAN_CREATE_IDEMPOTENCY_CONFLICT",
+    };
+    db.with_conn_mut(|conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if super::load_idempotent_response(&tx, &request)?.is_some() {
+            // 削除済みの行を再作成したり、別の作品の同じ ID を返したりしない。
+            let rows = Database::execute_with_conn(
+                &tx,
+                "SELECT p.* FROM plot_thread_plans p JOIN plot_threads t ON t.id=p.thread_id
+                 WHERE p.id=? AND p.thread_id=? AND t.project_id=?",
+                &[
+                    Value::from(plan.id.as_str()),
+                    Value::from(plan.thread_id.as_str()),
+                    Value::from(project_id),
+                ],
+                "get",
+            )?;
+            anyhow::ensure!(!rows.is_empty(), "plot plan no longer present");
+            tx.commit()?;
+            return Ok(super::one(rows));
+        }
+        let inserted = tx.execute(
             "INSERT INTO plot_thread_plans (id, thread_id, note, phase_type, sort_order)
              SELECT ?1, id, ?3, ?4, ?5 FROM plot_threads WHERE id = ?2 AND project_id = ?6",
             params![
@@ -63,7 +89,15 @@ pub fn create(
             ],
         )?;
         anyhow::ensure!(inserted == 1, "plot thread not found in project");
-        written_row(conn, &plan.id)
+        let row = written_row(&tx, &plan.id)?;
+        super::insert_idempotent_response(
+            &tx,
+            &request,
+            project_id,
+            &serde_json::json!({"id": plan.id}),
+        )?;
+        tx.commit()?;
+        Ok(row)
     })
 }
 

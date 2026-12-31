@@ -257,6 +257,43 @@ describe("plotThreadStore", () => {
     useGlobalHistoryStore.getState().clear();
   });
 
+  it("結果不明の予定の再試行だけが同じ作成 ID を使う", async () => {
+    const state = usePlotThreadStore.getState;
+    usePlotThreadStore.setState({ threads: [row("t1", "a0")] });
+    const fields = { note: "first", phaseType: null, sortOrder: "a0" };
+    const persisted = new Set<string>();
+    mock(createPlotThreadPlan).mockImplementation(async (_, plan) => {
+      persisted.add(plan.id);
+      if (mock(createPlotThreadPlan).mock.calls.length === 1) {
+        throw unknownCreateError("plot_thread_plan_create");
+      }
+      return { ...plan, version: 0, afterNodeId: null };
+    });
+    await expect(state().addPlan("t1", fields)).rejects.toThrow();
+    await state().addPlan("t1", { ...fields });
+    expect([...persisted]).toEqual(state().plans.map((plan) => plan.id));
+    expect(persisted.size).toBe(1);
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+    await state().addPlan("t1", fields);
+    expect(persisted.size).toBe(2);
+  });
+
+  it("同じ予定の応答が重なっても追加の履歴は一段にする", async () => {
+    const state = usePlotThreadStore.getState;
+    usePlotThreadStore.setState({ threads: [row("t1", "a0")] });
+    mock(createPlotThreadPlan).mockImplementation(async (_, plan) => ({
+      ...plan,
+      version: 0,
+    }));
+    const fields = { note: "first", phaseType: null, sortOrder: "a0" };
+    await Promise.all([
+      state().addPlan("t1", fields),
+      state().addPlan("t1", fields),
+    ]);
+    expect(state().plans).toHaveLength(1);
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+  });
+
   it("予定を作る・直す・消す操作は一つずつ取り消し、最新の版でやり直す", async () => {
     const state = usePlotThreadStore.getState;
     const history = useGlobalHistoryStore.getState;

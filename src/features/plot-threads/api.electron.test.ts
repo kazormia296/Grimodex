@@ -97,6 +97,10 @@ describe("plot-threads api は Electron でネイティブ backend (napi) へ in
       expect(payload).toMatchObject({ projectId: "p1", origin: "human" });
       if (payload.plan) expect(payload.plan).toEqual(plan);
     }
+    expect(invoke.mock.calls[1][1].payload).toMatchObject({
+      requestId: plan.id,
+      eventUid: plan.id,
+    });
     expect(invoke.mock.calls[3][1].payload).toMatchObject({
       id: "a",
       baseVersion: 1,

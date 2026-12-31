@@ -136,7 +136,11 @@ fn author_edits_unplaced_plans_without_feed_and_thread_delete_cascades() -> anyh
     let before = feed_rows()?;
     let mut first = plan("a");
     create(&db, "p", &first, &author)?;
-    create(&db, "p", &plan("b"), &author)?;
+    assert!(create(&db, "p", &plan("b"), &author).is_err());
+    let mut second = human()?;
+    second.request_id = "second".into();
+    second.event_uid = "second".into();
+    create(&db, "p", &plan("b"), &second)?;
     let rows = list(&db, "p")?;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "a");
@@ -144,8 +148,11 @@ fn author_edits_unplaced_plans_without_feed_and_thread_delete_cascades() -> anyh
     assert!(rows[0]["phase_type"].is_null());
     assert_eq!(rows[0].get("after_node_id"), Some(&serde_json::Value::Null));
     assert_eq!(rows[0]["version"], 0);
-    assert!(create(&db, "p", &first, &author).is_err());
+    assert_eq!(create(&db, "p", &first, &author)?, rows[0]);
+    assert_eq!(list(&db, "p")?, rows);
+    assert!(create(&db, "other", &first, &author).is_err());
     first.note = "予定の文".into();
+    assert!(create(&db, "p", &first, &author).is_err());
     first.phase_type = Some("turn".into());
     first.sort_order = "a1".into();
     update(&db, "p", &first, 0, &author)?;
@@ -156,6 +163,7 @@ fn author_edits_unplaced_plans_without_feed_and_thread_delete_cascades() -> anyh
     assert_eq!(rows[1]["phase_type"], "turn");
     assert_eq!(rows[1]["version"], 1);
     delete(&db, "p", "a", 1, &author)?;
+    assert!(create(&db, "p", &plan("a"), &author).is_err());
     assert_eq!(list(&db, "p")?, rows[..1]);
     assert_eq!(feed_rows()?, before);
     db.with_conn(|conn| {

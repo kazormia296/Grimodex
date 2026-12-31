@@ -240,6 +240,7 @@ interface PlotThreadState {
 }
 
 let plotLoadGeneration = 0;
+const pendingPlanCreates = createPendingCreateRequestRegistry<PlotPlanInput>();
 const pendingThreadCreates =
   createPendingCreateRequestRegistry<Parameters<typeof createPlotThread>[0]>();
 const pendingLinkCreates =
@@ -263,6 +264,7 @@ function shouldRetainPendingCreate(error: unknown): boolean {
 }
 
 function releasePlotCreateRequests(): void {
+  pendingPlanCreates.clear();
   pendingThreadCreates.clear();
   pendingLinkCreates.clear();
   pendingBranchCreates.clear();
@@ -540,15 +542,22 @@ async function changePlan(
   const authority = captureBoundPlotAuthority(get());
   if (!authority || (!before && !after)) return;
   const { projectId } = authority;
+  // 履歴で同じ行を作り直すたびに、元の追加とは別の要求にする。
+  let createRequestId = before ? undefined : id;
   const apply = async (from?: PlotPlanInput, to?: PlotPlanInput) => {
     const outcome = await runAuthoritativeMutation(authority, async () => {
-      if (!from && to) return createPlotThreadPlan(projectId, to);
+      if (!from && to) {
+        createRequestId ??= crypto.randomUUID();
+        return createPlotThreadPlan(projectId, to, createRequestId);
+      }
       const live = requiredCurrentPlotRow(get().plans, id, "plot plan");
       if (to) return updatePlotThreadPlan(projectId, to, live.version);
       await deletePlotThreadPlan(projectId, id, live.version);
       return null;
     });
     if (outcome.status !== "current") return false;
+    createRequestId = undefined;
+    if (!from && get().plans.some((p) => p.id === id)) return false;
     const plans = get().plans.filter((p) => p.id !== id);
     if (outcome.value) plans.push(outcome.value);
     plans.sort(
@@ -634,9 +643,29 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
   },
 
   addPlan: async (threadId, fields) => {
-    if (!get().threads.some((t) => t.id === threadId)) return;
-    const id = crypto.randomUUID();
-    await changePlan(get, set, id, undefined, { ...fields, id, threadId });
+    const authority = captureBoundPlotAuthority(get());
+    if (!authority || !get().threads.some((t) => t.id === threadId)) return;
+    const signature = JSON.stringify([
+      authority.projectId,
+      threadId,
+      fields.note,
+      fields.phaseType,
+      fields.sortOrder,
+    ]);
+    const pending = pendingPlanCreates.acquire(signature, signature, (id) => ({
+      ...fields,
+      id,
+      threadId,
+    }));
+    try {
+      await changePlan(get, set, pending.requestId, undefined, pending.payload);
+      pendingPlanCreates.release(pending);
+    } catch (error) {
+      if (!shouldRetainPendingCreate(error)) {
+        pendingPlanCreates.release(pending);
+      }
+      throw error;
+    }
   },
   updatePlan: async (id, patch) => {
     const before = get().plans.find((p) => p.id === id);
