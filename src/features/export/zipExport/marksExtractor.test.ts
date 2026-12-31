@@ -39,15 +39,43 @@ describe("marksExtractor", () => {
     expect(result.marks).toHaveLength(2);
     expect(result.marks[0]).toMatchObject({
       type: "authorship",
-      from: 2,
-      to: 7,
+      from: 1,
+      to: 6,
       attrs: { source: "ai", model: "test/model" },
     });
     expect(result.marks[1]).toMatchObject({
       type: "comment",
-      from: 7,
-      to: 13,
+      from: 6,
+      to: 12,
     });
+  });
+
+  it("counts empty blocks, skipped beats and inline atoms in PM positions", () => {
+    const comment = { type: "comment", attrs: { text: "note" } };
+    const doc = {
+      type: "doc",
+      content: [
+        { type: "paragraph" },
+        {
+          type: "sceneBeat",
+          content: [{ type: "text", text: "abc", marks: [comment] }],
+        },
+        { type: "horizontalRule" },
+        {
+          type: "paragraph",
+          content: [
+            { type: "ruby", attrs: { base: "日本語" } },
+            { type: "hardBreak" },
+            { type: "text", text: "A", marks: [comment] },
+          ],
+        },
+      ],
+    };
+
+    // 空段落 2 + beat 5 + 罫線 1 + 段落開始 1 + ルビ 1 + 改行 1
+    expect(extractMarksFromPmDoc(JSON.stringify(doc)).marks).toMatchObject([
+      { type: "comment", from: 11, to: 12 },
+    ]);
   });
 
   it("extracts annotation and lintDisable marks", () => {

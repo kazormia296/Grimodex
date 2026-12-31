@@ -1,3 +1,5 @@
+import { pmJsonNodeSize } from "@/features/attribution/sceneBeatRanges";
+
 interface PMNode {
   type: string;
   text?: string;
@@ -17,6 +19,7 @@ export type ExtractedMarkType =
   | "annotation"
   | "lintDisable";
 
+/** [from, to) は Markdown の文字位置ではなく、元の ProseMirror 文書の選択範囲。 */
 export interface ExtractedMark {
   type: ExtractedMarkType;
   from: number;
@@ -79,10 +82,6 @@ function normalizeAttrs(
   }
 }
 
-function isLeafBlock(type: string): boolean {
-  return type === "paragraph" || type === "heading" || type === "codeBlock";
-}
-
 /** Walk a ProseMirror JSON doc and collect exportable mark ranges. */
 export function extractMarksFromPmDoc(contentJson: string): MarksSidecar {
   if (!contentJson || contentJson === "{}") {
@@ -100,8 +99,7 @@ export function extractMarksFromPmDoc(contentJson: string): MarksSidecar {
 
   function walk(node: PMNode, pos: number): number {
     if (node.type === "text") {
-      const text = node.text ?? "";
-      const len = text.length;
+      const end = pos + pmJsonNodeSize(node);
       for (const mark of node.marks ?? []) {
         if (EXCLUDED_MARKS.has(mark.type)) continue;
         const mapped = mapMarkType(mark.type);
@@ -109,32 +107,24 @@ export function extractMarksFromPmDoc(contentJson: string): MarksSidecar {
         marks.push({
           type: mapped,
           from: pos,
-          to: pos + len,
+          to: end,
           attrs: normalizeAttrs(mapped, mark.attrs),
         });
       }
-      return pos + len;
+      return end;
     }
 
-    if (node.type === "ruby") {
-      const base = (node.attrs?.base as string) ?? "";
-      return pos + base.length;
+    // Beat のマークは出力しないが、後続の位置には中身も含める。
+    if (node.type === "sceneBeat" || !node.content?.length) {
+      return pos + pmJsonNodeSize(node);
     }
 
-    if (node.type === "sceneBeat" || node.type === "horizontalRule") {
-      return pos;
-    }
-
-    const children = node.content ?? [];
-    if (children.length === 0) {
-      return isLeafBlock(node.type) ? pos + 1 : pos;
-    }
-
-    let cursor = pos + 1;
-    for (const child of children) {
+    const boundary = node.type === "doc" ? 0 : 1;
+    let cursor = pos + boundary;
+    for (const child of node.content) {
       cursor = walk(child, cursor);
     }
-    return cursor + 1;
+    return cursor + boundary;
   }
 
   walk(doc, 0);
