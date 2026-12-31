@@ -560,13 +560,13 @@ it("場面を切り替えて戻すと提案を読み直して表示する", asyn
 it("知らせの文を日本語と英語で固定する", () => {
   expect(ja.inlineAi).toMatchObject({
     proposalSaveConfirmed:
-      "本文の保存を確認できました。止めていた提案は、場面を開き直すと表示されます。本文が変わって位置が合わない提案は表示されません。",
+      "本文の保存を確認できました。残っている提案は、場面を開き直すと表示されます。",
     proposalSaveConfirmedUnavailable:
       "本文の保存を確認できました。本文が変わったため、残っていた提案は表示できません。",
   });
   expect(en.inlineAi).toMatchObject({
     proposalSaveConfirmed:
-      "The text is saved. Paused proposals will appear when you reopen the scene. Proposals whose position no longer fits because the text changed will not appear.",
+      "The text is saved. Reopen the scene to see the remaining proposal.",
     proposalSaveConfirmedUnavailable:
       "The text is saved. The remaining proposal can no longer be shown because the text changed.",
   });

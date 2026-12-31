@@ -10,7 +10,11 @@ import { parseAgentRunErrorCode } from "../shared/agentRunTypes.js";
 
 export interface AgentRunApprovalPortHarness {
   readonly port: AgentRunApprovalPort;
-  createRunningRun(runId: string, rootRunId?: string): AgentRunState;
+  createRunningRun(
+    runId: string,
+    rootRunId?: string,
+    route?: "legacy" | "mastra",
+  ): AgentRunState;
   readRun(runId: string): AgentRunState;
   stopRun(runId: string): AgentRunState;
   interrupt(runId: string, expectedVersion: number): Promise<AgentRunState>;
@@ -132,6 +136,105 @@ export function describeAgentRunApprovalPortContract(
         request: "Apply the proposed change?",
         resolution: "",
       });
+    });
+
+    it.each(["approved", "rejected", "superseded", "expired"] as const)(
+      "keeps a detached approval bound to its execution through %s",
+      async (outcome) => {
+        const h = makeHarness();
+        const runId = "detached";
+        h.createRunningRun(runId, runId, "mastra");
+        const detached = { executionId: "e", toolCallId: "tool-call-1" };
+        const entry = ledgerEntry({
+          ...detached,
+          toolName: "update_entry",
+          argsDigest: "digest",
+        });
+        await h.port.appendToolCalls(runId, [entry]);
+        await expectCode(
+          open(h, runId, { detached: true }),
+          "AGENT_RUN_UNKNOWN_TOOL_CALL_ID",
+        );
+        await h.port.updateToolCall(runId, detached, {
+          capabilityState: "awaiting_approval",
+        });
+        expect(await open(h, runId, { detached: true })).toEqual({
+          runId,
+          version: 1,
+          status: "running",
+          interactionVersion: 0,
+        });
+        const other = { ...entry, executionId: "other" };
+        await h.port.appendToolCalls(runId, [other]);
+        expect(await h.port.getPendingApproval(runId)).toMatchObject(detached);
+        await expectCode(
+          h.port.updateToolCall(runId, other, {
+            capabilityState: "awaiting_approval",
+          }),
+          "AGENT_RUN_PENDING_INTERACTION_EXISTS",
+        );
+        await expectCode(
+          h.port.updateToolCall(runId, detached, { executionState: "failed" }),
+          "AGENT_RUN_PENDING_INTERACTION_EXISTS",
+        );
+        const cas = {
+          runId,
+          expectedVersion: 1,
+          interactionId: `interaction-${runId}`,
+          interactionVersion: 0,
+          detached,
+        };
+        await expectCode(
+          h.port.decideApproval({
+            ...cas,
+            detached: other,
+            decision: "approved",
+          }),
+          "AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH",
+        );
+        await expectCode(
+          h.port.invalidateApproval({
+            ...cas,
+            interactionVersion: 1,
+            outcome: "expired",
+          }),
+          "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        );
+        const resolved = outcome === "approved" || outcome === "rejected";
+        const result = resolved
+          ? await h.port.decideApproval({ ...cas, decision: outcome })
+          : await h.port.invalidateApproval({ ...cas, outcome });
+        expect(result).toEqual({ runId, version: 2, status: "running" });
+        expect(await h.port.getPendingApproval(runId)).toBeNull();
+        expect(h.readInteraction(cas.interactionId)).toMatchObject({
+          status: resolved ? "resolved" : outcome,
+          resolution: resolved ? outcome : "",
+        });
+        expect(h.readToolCall(runId, detached)).toMatchObject({
+          capabilityState: "awaiting_approval",
+          mainOwnedProvenanceId: "",
+        });
+      },
+    );
+
+    it("rejects detached approval on a legacy run", async () => {
+      const h = makeHarness();
+      h.createRunningRun("legacy");
+      await h.port.appendToolCalls("legacy", [
+        {
+          ...ledgerEntry({
+            executionId: "e",
+            toolCallId: "tool-call-1",
+            toolName: "update_entry",
+            argsDigest: "digest",
+          }),
+          capabilityState: "awaiting_approval",
+        },
+      ]);
+      await expectCode(
+        open(h, "legacy", { detached: true }),
+        "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+      );
     });
 
     it("rejects an approval whose tool call has no ledger row", async () => {

@@ -84,6 +84,38 @@ describe("createCloseQuiescenceController", () => {
     expect(cancelPendingRetry).not.toHaveBeenCalled();
   });
 
+  it("再確認の描画待ちに終了要求が取り消されたら、次の要求に持ち越さない", async () => {
+    let generation = 1;
+    const stop = vi.fn();
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+      stop,
+    });
+    const close = vi.fn(async () => {});
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: vi.fn(async () => {}),
+      close,
+      onFailure: vi.fn(),
+    });
+    const send = (phase: "request" | "continue" | "cancel") =>
+      controller.handleCloseRequest({
+        request: { requestId: 1, phase },
+        preventDefault: vi.fn(),
+      });
+    send("request");
+    send("continue");
+    generation++;
+    useChatStopConfirmStore.getState().request!.answer(true);
+    const pending = confirmStopActiveTurn("close");
+    send("cancel");
+    expect(await pending).toBe(false);
+    expect(useChatStopConfirmStore.getState().request).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it("asks again after a declined close without flushing or closing", async () => {
     registerActiveTurnStopper({ isActive: () => true, stop: vi.fn() });
     const flush = vi.fn(async () => {});

@@ -124,6 +124,22 @@ export const MASTRA_AGENT_TURN_PROVIDERS = [
 export type MastraAgentTurnProvider =
   (typeof MASTRA_AGENT_TURN_PROVIDERS)[number];
 
+/** 通常の Agent だけが追加4件を使える。省略時は Native が Hermes を選ぶことがある。 */
+export function isMastraAgentTurnProvider(
+  provider: unknown,
+  resolvedToolProtocol: unknown,
+  apiVariant: unknown,
+  agentOff: boolean,
+): provider is MastraAgentTurnProvider {
+  const providers =
+    !agentOff &&
+    resolvedToolProtocol === "native" &&
+    (provider !== "ai-novelist" || apiVariant === "v1")
+      ? MASTRA_AGENT_TURN_PROVIDERS
+      : MASTRA_AGENT_TURN_BASE_PROVIDERS;
+  return providers.some((name) => name === provider);
+}
+
 /**
  * Bounds of a request, in UTF-16 code units (`string.length`) and counts.
  * They are provisional (3b): a legacy turn carries the chat history, so the
@@ -796,11 +812,14 @@ function parseRoute(
   if (entries === null) return fail("route");
   const issue = keyIssue(entries, ROUTE_REQUIRED_KEYS, ROUTE_OPTIONAL_KEYS);
   if (issue !== null) return fail(issue === "missing-key" ? "route" : issue);
-  const provider = entries.get("provider");
-  const providers = agentOff
-    ? MASTRA_AGENT_TURN_BASE_PROVIDERS
-    : MASTRA_AGENT_TURN_PROVIDERS;
-  if (!providers.some((name) => name === provider)) {
+  if (
+    !isMastraAgentTurnProvider(
+      entries.get("provider"),
+      entries.get("resolvedToolProtocol"),
+      entries.get("apiVariant"),
+      agentOff,
+    )
+  ) {
     return fail("provider");
   }
   const checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]> =

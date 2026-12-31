@@ -263,8 +263,7 @@ export function createChatTurnStoreActions(
         useAgentPath,
         publicWebSearchPath,
         turnRouteAuthorityKey,
-        // Web検索設定（ai.webSearch.* のドメイン制御と content cap）は public RAG
-        // にだけ渡す。private Agent では常に null。
+        // ドメイン制御と上限を含む検索設定は公開 RAG 専用。非公開 Agent では常に null。
         webSearchConfigAtTurnStart: webSearchConfig,
         contextInputOverheadTokens,
         turnProjectId,
@@ -574,6 +573,7 @@ export function createChatTurnStoreActions(
         toast.error(i18next.t("agentRunInterrupt.rewriteRefused"));
       const admission = {
         turnId: sendTurnId,
+        route: turnRoute,
         provider: turnRoute?.provider,
         chatSessionId: sessionIdForPersist,
         projectId: turnProjectId,
@@ -586,19 +586,19 @@ export function createChatTurnStoreActions(
         cancelBeforeTransport,
       };
       const mastraTurnAttempt = useAgentPath
-        ? await turnRuntime.tryMastraTurn({
-            ...admission,
-            tools: turnAgentToolsSnapshot,
-          })
+        ? await turnRuntime.tryMastraTurn({ ...admission })
         : null;
       const mastraContext = {
         ...admission,
         automatic: !!options?._retryTurn,
-        currentSceneId: effectiveSceneId,
+        currentSceneId: publicWebSearchPath ? null : effectiveSceneId,
         chatMessageId: assistantMsg.id,
         userMessageId: userMsg.id,
         assistantMessage: assistantMsg,
-        route: turnRoute,
+        route:
+          publicWebSearchPath && turnRoute
+            ? { ...turnRoute, webSearch: webSearchConfig }
+            : turnRoute,
         set,
         userQuestionRuntime,
         assertAuthority: assertTurnAuthority,
@@ -782,7 +782,6 @@ export function createChatTurnStoreActions(
           if (await mastraTurnAttempt?.preflight) return;
           const projectCtx = await fetchRequiredProjectContext(turnProjectId);
           if (cancelBeforeTransport()) return;
-
           const projectCtxLang = projectCtx?.language ?? "ja";
           let agentMessages = publicWebSearchPath ? [] : prevMessages;
           if (sessionIdForPersist && !publicWebSearchPath) {
@@ -1246,9 +1245,10 @@ export function createChatTurnStoreActions(
           const agentModel = currentModel || undefined;
           await recovery.persistAgentTurn({
             memorySaved: completion?.memorySaved,
-            mastraWord: mastraTurnAdmitted
-              ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
-              : undefined,
+            mastraWord:
+              mastraTurnAdmitted && !publicWebSearchPath
+                ? mastraStopWord(stoppedAgentTurnCanFinalize, sendControl)
+                : undefined,
             terminalWord: agentRun?.terminalWordForLoop(
               agentLoopResult,
               sendControl,
