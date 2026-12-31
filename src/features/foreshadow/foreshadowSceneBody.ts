@@ -10,6 +10,7 @@ import {
   handOffSceneVersion,
   readOpenSceneBodies,
 } from "@/features/editor/sceneVersionHandoff";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { loadSceneFull, saveSceneContent } from "@/features/tree/api";
 import { rootCause } from "@/lib/debugLog";
 import { publishAuthoritativeForeshadowRows } from "./authoritativeRows";
@@ -88,6 +89,7 @@ export async function writeForeshadowBody(
     projectId,
   }).catch(rethrowConflict(sceneId));
   if (isCurrent()) {
+    scheduleCommittedSceneIndex(sceneId);
     // 本文の差し替えは選択を末尾へ動かす。選択の指定があるか、長さが同じ
     // （印だけの変更）なら、差し替えの後に戻す。
     const size = tr.doc.content.size;

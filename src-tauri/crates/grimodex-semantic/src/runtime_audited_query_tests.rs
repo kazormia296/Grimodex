@@ -93,6 +93,7 @@ fn raw_and_ir_share_one_durable_query_execution_without_loading_another_model() 
     assert!(runtime
         .semantic_search_with_query(&query, 30, None, Some(false))
         .expect("Raw search")
+        .hits
         .is_empty());
     let vector = vector_bytes(SPEC_JA.embedding_dim);
     assert_eq!(
