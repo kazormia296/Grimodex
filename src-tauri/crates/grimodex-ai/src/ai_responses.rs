@@ -939,14 +939,8 @@ pub async fn send_stream(
         if buf.len() > crate::MAX_SSE_BUFFER_BYTES
             && crate::find_sse_frame_separator(&buf).is_none()
         {
-            if terminal != ProviderTerminal::Pending {
-                terminal.on_failure(&mut stop_reason);
-                break 'responses_stream;
-            }
-            return Err(anyhow::anyhow!(
-                "SSE buffer exceeded {} bytes without a frame separator",
-                crate::MAX_SSE_BUFFER_BYTES
-            ));
+            terminal.on_buffer_overflow(abort_flag.load(Ordering::Acquire), &mut stop_reason)?;
+            break 'responses_stream;
         }
 
         // 正常な EOF に限り、空行のない末尾も終端判定の前に読み切る。
@@ -957,13 +951,12 @@ pub async fn send_stream(
             buf.drain(..pos + sep_len);
 
             for line in chunk_str.lines() {
-                let Some(rest) = line.strip_prefix("data: ") else {
+                let Some(rest) = line.strip_prefix("data:") else {
                     continue;
                 };
-                let data = rest.trim_end_matches('\r');
+                let data = rest.trim();
                 if data == "[DONE]" {
-                    terminal.observe();
-                    break;
+                    break 'responses_stream;
                 }
                 let Ok(json) = serde_json::from_str::<Value>(data) else {
                     continue;
@@ -1011,7 +1004,11 @@ pub async fn send_stream(
                         }
                     }
                     StreamAction::Failed(msg) => {
-                        handle_stream_failure(terminal, &mut stop_reason, msg)?;
+                        if abort_flag.load(Ordering::Acquire) {
+                            terminal.on_abort(&mut stop_reason);
+                        } else {
+                            handle_stream_failure(terminal, &mut stop_reason, msg)?;
+                        }
                         break 'responses_stream;
                     }
                     StreamAction::Ignore => {
