@@ -22,6 +22,8 @@ export interface ReindexProgressPayload {
 }
 
 interface ReindexProgressState {
+  /** 成功した一括再索引の世代。進捗表示を消しても戻さない。 */
+  indexGeneration: number;
   /** event を 1 度も受け取っていない / 既に消えた状態。 */
   active: boolean;
   current: ReindexProgressPayload | null;
@@ -88,6 +90,7 @@ const CLEARED_STATE = {
 export const useReindexProgressStore = create<ReindexProgressState>()(
   (set, get) => ({
     ...CLEARED_STATE,
+    indexGeneration: 0,
     begin: (workspaceKey, workspaceOpenRevision, projectId, runId) => {
       let claimed = false;
       set((state) => {
@@ -109,11 +112,12 @@ export const useReindexProgressStore = create<ReindexProgressState>()(
     },
     finish: (runId) => {
       set((state) => {
-        if (state.activeRunId !== runId) return state;
+        if (!state.running || state.activeRunId !== runId) return state;
+        // キャンセルでも done が届くので、fail で解除されなかった invoke の完了だけを数える。
         // EventQueue / TSFn delivery may lag behind invoke resolution. Keep the
         // correlation token so a delayed terminal progress event is accepted.
         // begin/clear/auto-clear owns the eventual token release.
-        return { running: false };
+        return { running: false, indexGeneration: state.indexGeneration + 1 };
       });
     },
     fail: (runId) => {
@@ -162,5 +166,5 @@ export const useReindexProgressStore = create<ReindexProgressState>()(
 /** テスト用: 内部の自動消滅タイマーを強制クリアする。 */
 export function _resetReindexProgressForTests(): void {
   cancelClearTimer();
-  useReindexProgressStore.setState(CLEARED_STATE);
+  useReindexProgressStore.setState({ ...CLEARED_STATE, indexGeneration: 0 });
 }

@@ -5,6 +5,11 @@ import {
   _clearProvidersForTests,
   registerProvider,
 } from "../providers/registry";
+import {
+  _resetReindexProgressForTests,
+  useReindexProgressStore,
+} from "@/features/semantic-search/reindexProgressStore";
+import { semanticSearchProvider } from "../providers/semanticSearchProvider";
 import { usePanelStore } from "../store/commandCenterStore";
 import type {
   CommandCenterProvider,
@@ -56,6 +61,7 @@ describe("useCommandCenterSearch", () => {
   });
 
   afterEach(() => {
+    _resetReindexProgressForTests();
     vi.useRealTimers();
     _clearProvidersForTests();
   });
@@ -233,6 +239,56 @@ describe("useCommandCenterSearch", () => {
     });
 
     expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it("replaces partial semantic results on successful reindex without a query change", async () => {
+    const progress = useReindexProgressStore.getState();
+    progress.begin("workspace", 1, "p1", "run");
+    const lexical = vi.fn(makeProvider("lexical").search);
+    const sceneIds = ["first"];
+    const search = vi.fn(async () => ({
+      id: "semantic",
+      title: "semantic",
+      order: 2,
+      items: sceneIds.map((id) => ({
+        id,
+        kind: "semantic-chunk" as const,
+        title: id,
+        onSelect: () => {},
+      })),
+    }));
+    registerProvider(makeProvider("lexical", { search: lexical }));
+    registerProvider({ ...semanticSearchProvider, search });
+    renderHook(() => useCommandCenterSearch(usePanelStore));
+    const results = () =>
+      usePanelStore
+        .getState()
+        .sections.find((s) => s.id === "semantic")
+        ?.items.map((item) => item.id);
+    const flush = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+
+    act(() => usePanelStore.getState().setQuery("hello"));
+    await flush();
+    expect(results()).toEqual(["first"]);
+    sceneIds.push("last");
+    act(() => progress.finish("old-run"));
+    await flush();
+    expect(results()).toEqual(["first"]);
+    act(() => progress.finish("run"));
+    await flush();
+    expect(results()).toEqual(["first", "last"]);
+    act(() => {
+      progress.finish("run");
+      progress.begin("workspace", 1, "p1", "failed");
+      progress.fail("failed");
+      progress.finish("failed");
+    });
+    await flush();
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(lexical).toHaveBeenCalledTimes(1);
   });
 
   it("busts memo only for a provider whose cacheKeyExtras changed", async () => {

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useReindexProgressStore } from "@/features/semantic-search/reindexProgressStore";
 import type { SearchStore } from "../store/commandCenterStore";
 import { getProviders } from "../providers/registry";
 import { parseCommandInput } from "../lib/parseCommandInput";
@@ -87,9 +88,9 @@ export function useCommandCenterSearch(
   const runtimesRef = useRef<Map<string, ProviderRuntime>>(new Map());
 
   const query = store((s) => s.query);
-  // descriptionMode は semantic provider の cacheKeyExtras で memo に影響する。
-  // ここで購読しないと変更が effect 再実行をトリガしないため、deps に含めて再評価させる。
+  // semantic の memo は、検索条件が同じでも一括再索引の成功時に更新する。
   const descriptionMode = store((s) => s.descriptionMode);
+  const indexGeneration = useReindexProgressStore((s) => s.indexGeneration);
 
   useEffect(() => {
     const parsed = parseCommandInput(query);
@@ -121,7 +122,7 @@ export function useCommandCenterSearch(
       }
     }
 
-    const extras: ProviderExtras = { descriptionMode };
+    const extras: ProviderExtras = { descriptionMode, indexGeneration };
     for (const provider of providers) {
       scheduleProvider(provider, store, runtimesRef.current, {
         query: trimmed,
@@ -130,7 +131,7 @@ export function useCommandCenterSearch(
         extras,
       });
     }
-  }, [store, query, limit, descriptionMode]);
+  }, [store, query, limit, descriptionMode, indexGeneration]);
 
   // unmount cleanup
   useEffect(() => {
