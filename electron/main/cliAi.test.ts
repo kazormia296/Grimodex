@@ -2971,6 +2971,61 @@ describe("CliAiManager", () => {
   });
 
   it.each([
+    [true, false, "end_turn", ["本文"]],
+    [false, false, "stopped", ["本文", "追加"]],
+    [true, true, "end_turn", ["本文"]],
+    [false, true, "stopped", ["本文", "追加"]],
+  ] as const)(
+    "Codex の追加出力後に利用者が停止（正常終端済み: %s、通信エラー: %s）なら %s",
+    async (terminalFirst, transportError, reason, deltas) => {
+      const { manager, runner, events } = createHarness();
+      const streamId = "stream-codex-stop";
+      const send = manager.handlers.send_cli_chat_stream({
+        streamId,
+        payload: { cli: "codex", prompt: "hello" },
+      });
+      await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
+      const { stdout } = runner.nextRunning;
+      const terminal =
+        '{"type":"turn.completed","usage":{"output_tokens":3}}\n';
+      stdout.write(
+        '{"type":"item.updated","item":{"type":"agent_message","delta":"本文"}}\n',
+      );
+      if (terminalFirst) stdout.write(terminal);
+      stdout.write(
+        '{"type":"item.updated","item":{"type":"agent_message","delta":"追加"}}\n',
+      );
+
+      // 読み取り失敗を catch する前に、同じターンで停止を知らせる。
+      if (transportError) stdout.emit("error", new Error("connection reset"));
+      const abort = manager.handlers.abort_cli_chat_stream({ streamId });
+      if (!terminalFirst && !transportError) stdout.write(terminal);
+      runner.nextRunning.finish(null, "SIGTERM");
+
+      await expect(send).resolves.toBeNull();
+      await expect(abort).resolves.toEqual({
+        abortCommandAcknowledged: true,
+        transportTerminationObserved: true,
+      });
+      expect(events).toEqual([
+        ...deltas.map((delta) => ({
+          channel: "cli:stream-chunk",
+          payload: { streamId, delta, block_type: "text" },
+        })),
+        {
+          channel: "cli:stream-done",
+          payload: {
+            streamId,
+            stop_reason: reason,
+            input_tokens: null,
+            output_tokens: terminalFirst ? 3 : null,
+          },
+        },
+      ]);
+    },
+  );
+
+  it.each([
     ["claude", "", '{"type":"result","is_error":true}', 0, "end_turn"],
     [
       "claude",
