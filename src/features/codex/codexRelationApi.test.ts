@@ -24,7 +24,16 @@ vi.mock("drizzle-orm", () => ({
 }));
 
 import { db } from "@/db/client";
-import { findCodexRelationByEdgeEndpoints } from "./codexRelationApi";
+vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+vi.mock("./codexRelationEvents", () => ({
+  notifyCodexRelationsChanged: vi.fn(),
+}));
+import { invoke } from "@/lib/tauri";
+import { notifyCodexRelationsChanged } from "./codexRelationEvents";
+import {
+  findCodexRelationByEdgeEndpoints,
+  setCodexRelationCategories,
+} from "./codexRelationApi";
 
 const mockDb = vi.mocked(db);
 
@@ -66,4 +75,27 @@ describe("findCodexRelationByEdgeEndpoints", () => {
     expect(chain.orderBy).toHaveBeenCalledOnce();
     expect(chain.limit).toHaveBeenCalledWith(1);
   });
+});
+
+describe("setCodexRelationCategories", () => {
+  it.each([true, false])(
+    "分類が付いた場合だけ作品ごとに一度通知する (%s)",
+    async (applied) => {
+      vi.clearAllMocks();
+      const ids = ["r1", "r2"];
+      const result = applied
+        ? { appliedIds: ids, skippedIds: [] }
+        : { appliedIds: [], skippedIds: ids };
+      vi.mocked(invoke).mockResolvedValueOnce(JSON.stringify(result));
+      const items = ids.map((id) => ({ id, baseVersion: 1, category: "家族" }));
+      expect(await setCodexRelationCategories("p", "ai", items)).toEqual(
+        result,
+      );
+      expect(notifyCodexRelationsChanged).toHaveBeenCalledTimes(
+        applied ? 1 : 0,
+      );
+      if (applied)
+        expect(notifyCodexRelationsChanged).toHaveBeenCalledWith("p");
+    },
+  );
 });

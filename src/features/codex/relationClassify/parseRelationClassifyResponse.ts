@@ -60,6 +60,7 @@ export function parseRelationClassifyResponse(
     categories.add(checked.name);
     assignments.set(name, checked.name);
   }
-  if (!assignments.size) throw new RelationClassifyResponseError();
+  if (rows.length && !assignments.size)
+    throw new RelationClassifyResponseError();
   return { assignments, discarded: rows.length - assignments.size };
 }
