@@ -3476,12 +3476,22 @@ impl VerifiedChronicleCommitDocumentAuthority {
             return Ok(BTreeSet::new());
         }
 
-        let scenes = flashback_only_scenes(&self.scene_by_source_ref, refs, &observations);
-        // 観測が一つなら封筒の枠も回想のときだけ採用する。複数なら代表値は使わない。
-        if refs.len() == 1 && assertion["narrativeFrame"] != "flashback" {
+        // 封筒の枠を持つ観測が一つも無ければ、帰属を決めず未分類にする（承認は止めない）。
+        let envelope_frame = &assertion["narrativeFrame"];
+        let framed = refs.iter().any(|r| {
+            observations
+                .iter()
+                .any(|o| o["localId"] == *r && o["assertion"]["narrativeFrame"] == *envelope_frame)
+        });
+        if !framed {
             return Ok(BTreeSet::new());
         }
-        Ok(scenes.unwrap_or_default())
+
+        // 観測の枠が回想のものだけを場面に結ぶ。封筒の枠は、一致する観測があることの確認にだけ使う。
+        Ok(
+            flashback_only_scenes(&self.scene_by_source_ref, refs, &observations)
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -3547,7 +3557,10 @@ fn only_the_approved_events_observations_count_for_a_scene() {
 #[test]
 fn ambiguous_or_missing_source_leaves_the_whole_event_unclassified() {
     // 一方の場面が回想と分かっても、もう一方の出典を特定できなければ採用しない。
-    let scenes = HashMap::from([("known".into(), Some("A".into())), ("ambiguous".into(), None)]);
+    let scenes = HashMap::from([
+        ("known".into(), Some("A".into())),
+        ("ambiguous".into(), None),
+    ]);
     for source in ["ambiguous", "missing"] {
         let observations = ["known", source].map(|id| {
             json!({

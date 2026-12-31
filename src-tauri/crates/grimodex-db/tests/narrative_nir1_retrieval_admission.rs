@@ -4514,6 +4514,40 @@ fn single_observation_frame_mismatch_applies_as_unclassified() -> anyhow::Result
 }
 
 #[test]
+fn multi_observation_frame_mismatch_applies_as_unclassified() -> anyhow::Result<()> {
+    // 観測が二つとも回想でも、封筒の枠がどの観測とも一致しなければ、帰属を決めず未分類にする。承認は止めない。
+    let fixture = Fixture::declared_scope("three", FIRE);
+    set_one_flashback(&fixture, 0)?;
+    set_one_flashback(&fixture, 1)?;
+    {
+        let conn = fixture.corruption_connection();
+        return_to_ai_root(&conn, fixture.root());
+        reseal_assertion_values(&conn, fixture.root(), &[("narrativeFrame", "story-world")]);
+        assert_sealed_chain_agrees(&conn, fixture.root());
+    }
+    let db = Database::new(&fixture.path)?;
+    db.migrate()?;
+    enable_manual_apply(&db);
+    let kinds = approve_and_read_scene_kinds(&fixture, &db, fixture.root())?;
+    assert!(
+        !kinds.is_empty() && kinds.iter().all(|k| k.as_str() == "unclassified"),
+        "{kinds:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn envelope_frame_held_by_one_observation_keeps_the_mixed_scenes() -> anyhow::Result<()> {
+    // 封筒の枠が観測の一つと一致するなら、今までどおり観測ごとに結ぶ。未確認の版のままでも同じ。
+    let (fixture, db) = mixed_frame_proposal(0)?;
+    assert_eq!(
+        approve_and_read_scene_kinds(&fixture, &db, fixture.root())?,
+        ["touch", "unclassified"]
+    );
+    Ok(())
+}
+
+#[test]
 fn chronicle_approval_only_marks_flashback_scene_links_as_touch() {
     let root = TWO_WINDOW_UNREVIEWED_REVISION;
     for (frame, expected) in [
