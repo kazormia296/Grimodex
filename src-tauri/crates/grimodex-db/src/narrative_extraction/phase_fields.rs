@@ -261,8 +261,8 @@ pub fn resolve_phase_field_value(
         .map_err(anyhow::Error::from)
     });
     let definition = match result.map_err(|error| match error.downcast::<PhaseFieldReadError>() {
-        Ok(PhaseFieldReadError::Database(_)) | Err(_) => PhaseFieldReadError::NotVisible,
         Ok(error) => error,
+        Err(error) => PhaseFieldReadError::Database(error.to_string()),
     }) {
         Ok(definition) => definition,
         Err(PhaseFieldReadError::Deleted) => {
@@ -652,6 +652,65 @@ mod tests {
                 resolve_phase_field_value(&db, "p1", "phase1", definition, 4, "主人公").unwrap_err();
             assert_eq!(error, PhaseFieldReadError::NotVisible);
             assert_eq!(error.to_string(), "phase field is not visible");
+        }
+        Ok(())
+    }
+
+    fn check_same_scene_visibility(first: (&str, &str), second: (&str, &str)) -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entry_phases
+                    (id, entry_id, anchor_node_id, context_mode_override, created_at)
+                 VALUES (?1, 'e1', 's1', ?2, '2026-01-01 00:00:01'),
+                        (?3, 'e1', 's1', ?4, '2026-01-01 00:00:02')",
+                params![first.0, first.1, second.0, second.1],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "a", "d5", 4, "主人公"),
+            Err(PhaseFieldReadError::NotVisible)
+        );
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "b", "d5", 4, "主人公"),
+            Ok(PhaseFieldOptionResolution::Resolved {
+                option_ref: "O001".into()
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_hidden_phase_before_same_scene_always() -> anyhow::Result<()> {
+        for mode in ["hidden", "suppress"] {
+            check_same_scene_visibility(("a", mode), ("b", "always"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_accepts_always_phase_before_same_scene_hidden() -> anyhow::Result<()> {
+        for mode in ["hidden", "suppress"] {
+            check_same_scene_visibility(("b", "always"), ("a", mode))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_preserves_database_errors_on_phase_and_definition_reads() -> anyhow::Result<()> {
+        for sql in [
+            "DROP TABLE codex_entry_phases",
+            "DROP TABLE codex_detail_semantic_bindings",
+        ] {
+            let db = fixture()?;
+            db.with_conn(|conn| Ok(conn.execute_batch(sql)?))?;
+            let error =
+                resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公").unwrap_err();
+            assert!(
+                matches!(error, PhaseFieldReadError::Database(_)),
+                "{sql}: {error:?}"
+            );
         }
         Ok(())
     }

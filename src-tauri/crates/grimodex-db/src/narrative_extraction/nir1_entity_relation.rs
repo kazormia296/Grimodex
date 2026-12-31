@@ -4102,7 +4102,19 @@ pub(super) fn a3_phase_context_mode_at_scene(
         &axis,
         &build_a3_story_status_index(&authority),
     );
-    // On failure A3 can still return the visible base mode.
+    // A3 keeps applicable phases only after validating the target and axis.
+    let Some(target) = resolution.applicable.iter().find(|phase| phase.id == phase_id) else {
+        return Ok(None);
+    };
+    if let Some(mode) = &target.context_mode_override {
+        if !is_a3_visible_context_mode(mode) {
+            return Ok(None);
+        }
+        // At its own anchor, the field follows its phase, not a sibling created later.
+        if target.anchor_scene_id.as_deref() == Some(scene_id) {
+            return Ok(Some(mode.clone()));
+        }
+    }
     Ok(resolution
         .reason
         .is_none()
