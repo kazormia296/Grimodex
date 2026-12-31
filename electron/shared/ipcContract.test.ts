@@ -8107,6 +8107,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("trash_bin_restore: 版の上限の知らせには整合する総数と復元数だけを添える", async () => {
+    const { backend } = fakeBackend();
+    const limit = { kind: "versions", reason: "limit", count: 1 };
+    const valid = { ...limit, versionCounts: { total: 3, restored: 2 } };
+    const trashBinRestore = async () =>
+      JSON.stringify({
+        skippedLinks: [
+          valid,
+          { ...limit, versionCounts: { total: 1, restored: 2 } },
+          { ...limit, versionCounts: { total: 3, restored: -1 } },
+        ],
+      });
+    const payload = {
+      requestId: "r",
+      sessionId: "s",
+      projectId: "p",
+      itemId: "t",
+    };
+    expect(
+      await dispatchInvoke(
+        "trash_bin_restore",
+        { payload },
+        { backend: { ...backend, trashBinRestore }, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: { skippedLinks: [valid, limit, limit] } });
+  });
+
   it("trash_bin_restore: payload 欠落は invalid args で backend を呼ばない", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(

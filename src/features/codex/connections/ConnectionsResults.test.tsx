@@ -155,11 +155,13 @@ describe("ConnectionsResults", () => {
     }
   });
 
-  it("renders no result when all paths are filtered out", () => {
+  it("shows filter-empty copy without saying the entries are disconnected", () => {
     const { container } = render(
       <ConnectionsResults result={{ kind: "filter_zero" }} {...base} />,
     );
-    expect(container.textContent).toBe("");
+    expect(container.textContent).toContain("codex.connections.filterZero");
+    expect(container.textContent).toContain("codex.connections.filterZeroHint");
+    expect(container.textContent).not.toContain("notConnected");
   });
 
   it("does not show not-connected copy on read failure", () => {
