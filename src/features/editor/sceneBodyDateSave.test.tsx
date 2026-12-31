@@ -129,6 +129,28 @@ async function open(mode: "central" | "linear", node: TreeNodeData) {
   return editorIn(view.container);
 }
 
+it.each(["[", "{}"])(
+  "DB の代役は配列でない列（%s）への別の列の書込みを拒む",
+  async (raw) => {
+    const storage = scene(raw);
+    const result = await storage.bridge.invoke("save_scene_body_bundle", {
+      payload: {
+        sceneId: ID,
+        projectId: PROJECT,
+        baseVersion: 0,
+        contentJson: doc("new"),
+        unplacedBeatsDoc: JSON.stringify([oldBeat]),
+      },
+    });
+    expect(result).toMatchObject({ ok: false });
+    expect(storage.row).toMatchObject({
+      version: 0,
+      content: doc("old body"),
+      unplacedBeatsDoc: raw,
+    });
+  },
+);
+
 describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   it.each([false, true])(
     "retries after another window's date change (already typing: %s)",
@@ -574,7 +596,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   });
 });
 
-it("saves after a date change when loading the scene backfilled the beat preview", async () => {
+it("saves after a date change while backfilling the loaded beat preview", async () => {
   const storage = scene();
   storage.row.content = JSON.stringify({
     type: "doc",
@@ -593,8 +615,10 @@ it("saves after a date change when loading the scene backfilled the beat preview
   );
   await waitFor(() => {
     expect(editorIn(view.container).isEditable).toBe(true);
-    // 読込みが版を 1 進めた。
+    // 列だけ DB に補完し、本文の保存は発生させない。
     expect(storage.row.version).toBe(1);
+    expect(storage.row).toHaveProperty("placedBeatPreview", '["placed beat"]');
+    expect(storage.bodyWrites()).toEqual([]);
   });
   const editor = editorIn(view.container);
   otherWindowDate(storage);

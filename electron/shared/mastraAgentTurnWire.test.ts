@@ -9,12 +9,16 @@ import {
   AGENT_WIRE_ARG_KEYS,
   type AgentAdapterOwnedKey,
 } from "../main/mastra/agentWire.js";
+import { allowedAgentProviders } from "../main/mastra/agentModelPolicy.js";
 import { M4_READ_TOOL_NAMES } from "./agentReadToolDefinitions.js";
 import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
 } from "./mastraUiToolDefinitions.js";
-import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
+import {
+  createMastraWriteToolDefinitions,
+  MASTRA_AGENT_WRITE_TOOL_NAMES,
+} from "./mastraWriteToolDefinitions.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -179,6 +183,28 @@ it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
       }),
     });
     expect(issueOf(request)).toBe("provider");
+  },
+);
+
+it.each(MASTRA_AGENT_TURN_PROVIDERS)(
+  "%s の通常 Agent の受付は Main の提供元方針に従う",
+  (provider) => {
+    for (const protocol of ["native", "hermes", undefined] as const) {
+      for (const apiVariant of [null, "legacy", "v1", "v2", "responses"]) {
+        const selection = {
+          provider,
+          apiVariant,
+          ...(protocol && { resolvedToolProtocol: protocol }),
+        };
+        const allowed = allowedAgentProviders(selection).includes(provider);
+        expect(
+          issueOf(start({ route: route(selection) })),
+          JSON.stringify(selection),
+        ).toBe(allowed ? null : "provider");
+      }
+    }
+    const invalid = route({ provider, resolvedToolProtocol: "auto" });
+    expect(issueOf(start({ route: invalid }))).not.toBeNull();
   },
 );
 
@@ -2285,4 +2311,15 @@ describe("parseMastraAgentTurnProgressPayload", () => {
       ),
     ).toMatchObject({ ok: false, issue: "progress-event" });
   });
+});
+
+it("書込みと画面の道具に関係の分類操作を含めない", () => {
+  expect(
+    JSON.stringify([
+      MASTRA_AGENT_WRITE_TOOL_NAMES,
+      MASTRA_UI_TOOL_NAMES,
+      createMastraWriteToolDefinitions(),
+      createMastraUiToolDefinitions(),
+    ]),
+  ).not.toMatch(/relation[._-]categor/iu);
 });

@@ -72,6 +72,26 @@ const layout: ChronicleTemporalLayoutResult = {
 };
 
 describe("ChronicleTemporalView", () => {
+  it("labels only app-provisional dates in the temporal event", () => {
+    const { getByText, getByTestId } = render(
+      <ChronicleTemporalView
+        events={[
+          event("before", "仮の日付あり", "c1"),
+          event("after", "通常の日付", "c1"),
+        ]}
+        provisionalEventIds={new Set(["before"])}
+        layout={{ ...layout, storageEventIds: [], sections: layout.sections }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    expect(getByText("アプリが仮に入れた日付")).toBeTruthy();
+    expect(getByTestId("temporal-node-after").textContent).not.toContain(
+      "アプリが仮に入れた日付",
+    );
+  });
+
   it("stacks events sharing a stage within their existing character lane", () => {
     const { getByTestId } = render(
       <ChronicleTemporalView

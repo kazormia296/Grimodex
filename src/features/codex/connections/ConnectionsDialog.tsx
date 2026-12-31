@@ -10,6 +10,7 @@ import {
 import { useCodexStore } from "../codexStore";
 import type { CodexEntry } from "../api";
 import { ensureConnectionsTranslations } from "./connectionsTranslations";
+import { ConnectionsFilters } from "./ConnectionsFilters";
 import { ConnectionsResults } from "./ConnectionsResults";
 import { useConnectionsLookup } from "./useConnectionsLookup";
 
@@ -43,6 +44,7 @@ export function ConnectionsDialog({
     candidateUnverifiedEntryIds,
     resultUnverifiedEntryIds,
     relationDetails,
+    filter,
   } = useConnectionsLookup({
     entry,
     entries,
@@ -93,6 +95,7 @@ export function ConnectionsDialog({
       result={result ?? { kind: "searching" }}
       entryNames={new Map(entries.map(({ id, name }) => [id, name]))}
       relationDetails={relationDetails}
+      evidenceRelationIds={filter?.value.evidenceRelationIds}
       excludedEntryIds={resultExcludedEntryIds}
       unverifiedEntryIds={resultUnverifiedEntryIds}
     />
@@ -187,6 +190,9 @@ export function ConnectionsDialog({
             {t("chat.relationPath.timing")}
           </DialogDescription>
         </DialogHeader>
+        {other && filter && (
+          <ConnectionsFilters {...filter} fields={["evidence", "categories"]} />
+        )}
         {!searching && results}
       </DialogContent>
     </Dialog>

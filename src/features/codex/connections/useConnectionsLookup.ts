@@ -4,8 +4,10 @@ import { listCodexRelations } from "../codexRelationApi";
 import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
 import type { CodexEntry } from "../api";
 import { resolveConnectionsHiddenEntryIds } from "./connectionsChatBridge";
+import { readRelationRecordIds } from "./readRelationRecordIds";
 import {
   searchConnections,
+  type SearchConnectionsFilter,
   type SearchConnectionsResult,
 } from "./searchConnections";
 
@@ -13,6 +15,12 @@ export type ConnectionsDialogResult =
   | SearchConnectionsResult
   | { readonly kind: "searching" }
   | { readonly kind: "read_error" };
+
+export interface RelationDetails {
+  readonly label?: string | null;
+  readonly relationType: string;
+  readonly directionality: "directed" | "symmetric";
+}
 
 export function useConnectionsLookup({
   entry,
@@ -46,15 +54,15 @@ export function useConnectionsLookup({
     ReadonlySet<string>
   >(new Set());
   const [relationDetails, setRelationDetails] = useState<
-    ReadonlyMap<
-      string,
-      {
-        label?: string | null;
-        relationType: string;
-        directionality: "directed" | "symmetric";
-      }
-    >
+    ReadonlyMap<string, RelationDetails>
   >(new Map());
+  const [selection, setSelection] = useState<
+    Pick<SearchConnectionsFilter, "categories" | "evidence">
+  >({});
+  const [filters, setFilters] = useState<{
+    categories: string[];
+    value: SearchConnectionsFilter;
+  }>();
   const requestRef = useRef(0);
   const trimmed = query.trim();
   const candidates = useMemo(
@@ -129,7 +137,12 @@ export function useConnectionsLookup({
       timer = setTimeout(() => {
         void (async () => {
           try {
-            const relations = await listCodexRelations(entry.projectId);
+            const [relations, recordIds] = await Promise.all([
+              listCodexRelations(entry.projectId),
+              // 読めなかった場合と、記録が 1 件もない場合を区別する。
+              readRelationRecordIds(entry.projectId).catch(() => undefined),
+            ]);
+            const recorded = recordIds && new Set(recordIds);
             if (
               relations.some(
                 (row) =>
@@ -142,12 +155,26 @@ export function useConnectionsLookup({
               ...row,
               directionality: row.directionality as "directed" | "symmetric",
             }));
+            const categories = new Set<string>();
+            for (const { category } of validRelations) {
+              if (category != null) categories.add(category);
+            }
+            const filter: SearchConnectionsFilter = {
+              evidenceRelationIds: recorded,
+              evidence: recorded && selection.evidence,
+              categories: categories.size
+                ? selection.categories?.filter(
+                    (name) => name === null || categories.has(name),
+                  )
+                : undefined,
+            };
             const found = searchConnections({
               relations: validRelations,
               entries,
               projectId: entry.projectId,
               startId: entry.id,
               endId: otherId,
+              filter,
             });
             const ids =
               found.kind === "list" ||
@@ -180,6 +207,11 @@ export function useConnectionsLookup({
               );
               setResultExcludedEntryIds(hidden);
               setResultUnverifiedEntryIds(unverified);
+              setFilters(
+                recorded || categories.size
+                  ? { categories: [...categories].sort(), value: filter }
+                  : undefined,
+              );
               setResult(found);
             }
           } catch {
@@ -196,7 +228,15 @@ export function useConnectionsLookup({
       if (timer !== undefined) clearTimeout(timer);
       unsubscribe();
     };
-  }, [entries, entry.id, entry.projectId, otherId, open, requestRef]);
+  }, [
+    entries,
+    entry.id,
+    entry.projectId,
+    otherId,
+    open,
+    selection,
+    requestRef,
+  ]);
 
   return {
     candidates,
@@ -206,5 +246,17 @@ export function useConnectionsLookup({
     candidateUnverifiedEntryIds,
     resultUnverifiedEntryIds,
     relationDetails,
+    filter:
+      filters &&
+      result &&
+      result.kind !== "searching" &&
+      result.kind !== "read_error"
+        ? {
+            result,
+            ...filters,
+            onChange: ({ evidence, categories }: SearchConnectionsFilter) =>
+              setSelection({ evidence, categories }),
+          }
+        : undefined,
   };
 }

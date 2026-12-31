@@ -1,4 +1,14 @@
 import { useTreeStore } from "@/features/tree/treeStore";
+import { isProjectLoading } from "@/features/project/projectLoadGate";
+import {
+  getProjectLoadGeneration,
+  useProjectStore,
+} from "@/features/project/projectStore";
+import {
+  getCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { useLintProjectStore } from "@/features/lint/lintProjectStore";
 import {
   runTypoCheck,
@@ -11,14 +21,16 @@ import {
   type KouetsuRunScope,
   type KouetsuRunOutcome,
 } from "./runners";
-import { useFullCheckStore, type FullCheckStepId } from "./fullCheckStore";
+import {
+  abortFullCheckRuns,
+  trackFullCheckRun,
+  useFullCheckStore,
+  type FullCheckStepId,
+} from "./fullCheckStore";
 
 /**
- * fullCheckSteps.ts — 全体チェック 1 観点分の実行と outcome 正規化。
- *
- * オーケストレータ本体（fullCheck.ts）から切り出す（200 行分割）。ここは
- * 「観点 → runner 呼び出し → StepResult」への写像だけを担い、進捗集約や
- * トーストは fullCheck.ts に残す。
+ * 全体チェックの開始時の作品に各工程を束縛し、観点ごとの結果を正規化する。
+ * 進捗集約とトーストは fullCheck.ts が担う。
  */
 
 /** 1 ステップの正規化結果。 */
@@ -29,6 +41,73 @@ export interface StepResult {
   error?: string;
   /** ガード拒否（全体を即中断。failures には積まない）。 */
   blocked?: boolean;
+}
+
+/** 同じ ID への再読込や作業場の開き直しでも、開始時の連続実行を失効させる。 */
+export function bindFullCheckSteps() {
+  const { projectId, revision } = useProjectStore.getState().projectPublication;
+  const generation = getProjectLoadGeneration();
+  const workspace = getCurrentWorkspaceIdentity();
+  const binding = getWorkspaceBindingRevision();
+  let closed = false;
+  function isCurrent(): boolean {
+    const { currentProjectId, projectPublication } = useProjectStore.getState();
+    const tree = useTreeStore.getState();
+    return (
+      !closed &&
+      !isProjectLoading() &&
+      !!projectId &&
+      currentProjectId === projectId &&
+      projectPublication.projectId === projectId &&
+      projectPublication.revision === revision &&
+      getProjectLoadGeneration() === generation &&
+      tree.projectId === projectId &&
+      !!workspace &&
+      tree.hydratedWorkspaceOpenRevision === workspace.openRevision &&
+      getWorkspaceBindingRevision() === binding
+    );
+  }
+  if (!isCurrent()) return null;
+
+  // 旧 run の終端は post-effect 側で処理し、切替先の操作は待たせない。
+  let interrupt!: () => void;
+  const interrupted = new Promise<StepResult>((resolve) => {
+    interrupt = () => resolve({ blocked: true });
+  });
+  const canContinue = () => {
+    const { cancelRequested, requestCancel } = useFullCheckStore.getState();
+    if (!closed && !isCurrent()) {
+      closed = true;
+      interrupt();
+      if (!cancelRequested) requestCancel();
+    }
+    return !closed && !cancelRequested;
+  };
+  const offProject = useProjectStore.subscribe(canContinue);
+  const offWorkspace = subscribeCurrentWorkspaceIdentity(canContinue);
+  const hooks: KouetsuRunHooks = {
+    canDispatch: (id) => canContinue() && id === projectId,
+    onRunStarted: (runId) => {
+      // 起動応答が中止より遅い場合、次の実行の追跡集合には入れない。
+      if (canContinue()) trackFullCheckRun(runId);
+      else abortFullCheckRuns([runId]);
+    },
+  };
+  return {
+    isCurrent,
+    execute(
+      step: FullCheckStepId,
+      scope: KouetsuRunScope,
+    ): Promise<StepResult> {
+      if (!canContinue()) return Promise.resolve({ blocked: true });
+      return Promise.race([executeStep(step, scope, hooks), interrupted]);
+    },
+    dispose() {
+      closed = true;
+      offProject();
+      offWorkspace();
+    },
+  };
 }
 
 /** 単一 outcome を StepResult へ。 */
@@ -78,10 +157,10 @@ async function runLintStep(): Promise<StepResult> {
  * run_id を通知し、全体チェックが「自分が起動した run だけ」を中止対象へ
  * 絞るために使う（無関係の並走 run を巻き込まない）。
  */
-export async function executeStep(
+async function executeStep(
   step: FullCheckStepId,
   runScope: KouetsuRunScope,
-  hooks?: KouetsuRunHooks,
+  hooks: KouetsuRunHooks,
 ): Promise<StepResult> {
   switch (step) {
     case "lint":
@@ -101,8 +180,8 @@ export async function executeStep(
     case "intent":
       return normalize(
         await runIntentDriftCheck(runScope, {
+          ...hooks,
           isCancelled: () => useFullCheckStore.getState().cancelRequested,
-          onRunStarted: hooks?.onRunStarted,
         }),
       );
   }

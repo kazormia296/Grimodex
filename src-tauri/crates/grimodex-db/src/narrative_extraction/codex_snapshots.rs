@@ -275,6 +275,7 @@ pub(crate) fn reapply_codex_relation_snapshot(
     conn: &Connection,
     project_id: &str,
     snapshot: &Value,
+    relation_category: &Value,
     now: &str,
 ) -> anyhow::Result<(i64, Value)> {
     let relation_id = snapshot
@@ -311,12 +312,13 @@ pub(crate) fn reapply_codex_relation_snapshot(
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("relation version overflow during redo"))?;
 
+    let (category, source) = crate::codex_writes::restored_relation_category(relation_category);
     conn.execute(
         "INSERT INTO codex_relations
             (id, project_id, from_codex_id, to_codex_id, relation_type, label,
              directionality, inverse_label, semantic_key, version,
-             depth_hint, source_map_edge_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11)",
+             depth_hint, source_map_edge_id, created_at, updated_at, category, category_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?11, ?12, ?13)",
         params![
             relation_id,
             project_id,
@@ -329,6 +331,8 @@ pub(crate) fn reapply_codex_relation_snapshot(
             semantic_key,
             replay_version,
             now,
+            category,
+            source,
         ],
     )?;
     let live = collect_codex_relation_snapshot(conn, relation_id)?;

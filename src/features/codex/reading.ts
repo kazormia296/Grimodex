@@ -120,31 +120,37 @@ export function surfacesForEntry(
   return out;
 }
 
-/** `readings` 列の生 JSON を安全に ReadingMap へ。破損/非オブジェクトは空。 */
-export function parseReadings(
-  raw: string[] | string | null | undefined,
-): ReadingMap {
-  if (!raw || typeof raw !== "string") return {};
+/** 未設定なら空のオブジェクト。列自体が読めない時だけ null を返す。 */
+export function parseReadingColumn(raw: string[] | string | null | undefined) {
+  if (raw != null && typeof raw !== "string") return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = raw == null ? {} : JSON.parse(raw);
   } catch {
-    return {};
+    return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
   // null-proto アキュムレータ: 表記が "__proto__" 等でも bracket 代入が
   // prototype setter を叩かず own プロパティになる (汚染・読み欠落を防ぐ)。
   const out: ReadingMap = Object.create(null);
-  for (const [surface, value] of Object.entries(
-    parsed as Record<string, unknown>,
-  )) {
+  const original = parsed as Record<string, unknown>;
+  for (const [surface, value] of Object.entries(original)) {
     if (!Array.isArray(value)) continue;
     const readings = value.filter(
       (r): r is string => typeof r === "string" && r.trim().length > 0,
     );
     if (readings.length > 0) out[surface] = readings;
   }
-  return out;
+  return { original, readings: out };
+}
+
+/** `readings` 列の生 JSON を安全に ReadingMap へ。破損/非オブジェクトは空。 */
+export function parseReadings(
+  raw: string[] | string | null | undefined,
+): ReadingMap {
+  return parseReadingColumn(raw)?.readings ?? {};
 }
 
 /** JSON 配列に混入した非文字列値を境界で落とし、安全な表記一覧にする。 */

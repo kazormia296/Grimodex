@@ -65,8 +65,12 @@ export function buildTreeIndex(
         aggregateFolder(child.id);
         sceneCount += descendantSceneCount.get(child.id) ?? 0;
         charCount += descendantCharCount.get(child.id) ?? 0;
-        sceneIds.push(...(subtreeSceneIds.get(child.id) ?? []));
-        leafIds.push(...(leafDescendantIds.get(child.id) ?? []));
+        for (const id of subtreeSceneIds.get(child.id) ?? []) {
+          sceneIds.push(id);
+        }
+        for (const id of leafDescendantIds.get(child.id) ?? []) {
+          leafIds.push(id);
+        }
         continue;
       }
 

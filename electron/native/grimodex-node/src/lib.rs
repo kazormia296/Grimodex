@@ -47,6 +47,7 @@ mod nir1_local_send_policy;
 mod nir1_local_transport;
 mod nir1_prepared_request;
 mod nir1_startup_barrier;
+mod plot_thread_plans;
 mod post_effect_runtime;
 mod profile_activation;
 mod profile_egress;

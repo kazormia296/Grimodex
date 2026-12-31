@@ -10,6 +10,7 @@ const holder = vi.hoisted(() => ({
   relations: [] as Record<string, unknown>[],
   listRelations:
     vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>[]>>(),
+  readRecords: vi.fn<(projectId: string) => Promise<string[]>>(),
   resolveHidden: vi.fn(),
   relationChanged: vi.fn(
     (_projectId: string, _callback: () => void) => () => {},
@@ -20,6 +21,9 @@ vi.mock("../codexStore", () => ({
 }));
 vi.mock("../codexRelationApi", () => ({
   listCodexRelations: (projectId: string) => holder.listRelations(projectId),
+}));
+vi.mock("./readRelationRecordIds", () => ({
+  readRelationRecordIds: holder.readRecords,
 }));
 vi.mock("../codexRelationEvents", () => ({
   subscribeCodexRelationsChanged: (projectId: string, callback: () => void) =>
@@ -50,6 +54,7 @@ beforeEach(() => {
   holder.entries = [self];
   holder.types = [];
   holder.relations = [];
+  holder.readRecords.mockReset().mockResolvedValue([]);
   holder.listRelations.mockClear();
   holder.resolveHidden.mockClear();
   holder.relationChanged.mockClear();
@@ -147,6 +152,94 @@ describe("相手の項目を選ぶ小窓", () => {
       screen.queryByText("この 2 つの項目は、つながっていません。"),
     ).toBeNull();
   });
+  it("根拠の記録で検索前に絞り込み、読み直しに失敗したら根拠の欄だけ隠す", async () => {
+    holder.entries = [self, entry("mid", "仲介"), entry("other", "ミナ")];
+    holder.listRelations.mockResolvedValue(
+      [
+        ["self", "mid"],
+        ["mid", "other"],
+      ].map(([fromCodexId, toCodexId]) => ({
+        id: `${fromCodexId}-${toCodexId}`,
+        fromCodexId,
+        toCodexId,
+        relationType: "友人",
+        directionality: "directed",
+      })),
+    );
+    holder.readRecords.mockResolvedValue(["self-mid"]);
+    const user = userEvent.setup();
+    open();
+    await user.type(screen.getByRole("textbox"), "ミナ");
+    await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    await screen.findByText("仲介");
+    expect(holder.readRecords).toHaveBeenCalledWith("p");
+    expect(screen.getByText("根拠の記録")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "分類" })).toBeNull();
+    await user.click(screen.getByText("根拠を見る"));
+    expect(screen.getByText(/^根拠の記録あり/)).toBeTruthy();
+    expect(screen.getByText(/^根拠の記録なし/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "記録あり" }));
+    await screen.findByText("絞り込みに合うつながりが見つかりません。");
+    await user.click(screen.getByRole("button", { name: "記録なし" }));
+    await screen.findByText("仲介");
+    await user.click(screen.getByRole("button", { name: "絞り込みを解除" }));
+    await screen.findByText("仲介");
+    holder.readRecords.mockRejectedValue(new Error("read failed"));
+    await act(async () => holder.relationChanged.mock.calls.at(-1)![1]());
+    await screen.findByText("仲介");
+    expect(screen.queryByText("根拠の記録")).toBeNull();
+    expect(screen.queryByText("根拠を見る")).toBeNull();
+    expect(screen.queryByText(/^根拠の記録なし/)).toBeNull();
+  });
+  it("記録が読めなくても作品の分類で絞り、未分類という名前と分類なしを区別する", async () => {
+    holder.entries = [self, entry("mid", "仲介"), entry("other", "ミナ")];
+    const relation = (
+      fromCodexId: string,
+      toCodexId: string,
+      category: string | null,
+    ) => ({
+      id: fromCodexId + toCodexId,
+      fromCodexId,
+      toCodexId,
+      category,
+      relationType: "友人",
+      directionality: "directed",
+    });
+    holder.listRelations.mockResolvedValue([
+      relation("self", "other", "未分類"),
+      relation("self", "mid", null),
+      relation("mid", "other", null),
+      relation("else", "extra", "別の分類"),
+      relation("extra", "else", "別の分類"),
+    ]);
+    holder.readRecords.mockRejectedValue(new Error("read failed"));
+    const user = userEvent.setup();
+    open();
+    await user.type(screen.getByRole("textbox"), "ミナ");
+    await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    const group = await screen.findByRole("group", { name: "分類" });
+    expect(screen.getAllByRole("group")).toHaveLength(1);
+    expect(within(group).getAllByRole("button")).toHaveLength(3);
+    expect(
+      within(group).getByRole("button", { name: "別の分類" }),
+    ).toBeTruthy();
+    await user.click(within(group).getByRole("button", { name: "未分類" }));
+    await screen.findByText("仲介");
+    expect(screen.queryByText("直接つながっている")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "絞り込みを解除" }));
+    await screen.findByText("直接つながっている");
+    await user.click(screen.getByRole("button", { name: /分類 .*未分類/ }));
+    await screen.findByText("直接つながっている");
+    expect(screen.queryByText("仲介")).toBeNull();
+    holder.listRelations.mockResolvedValue([
+      relation("self", "mid", null),
+      relation("mid", "other", null),
+    ]);
+    await act(async () => holder.relationChanged.mock.calls.at(-1)![1]());
+    await screen.findByText("仲介");
+    expect(screen.queryByRole("group", { name: "分類" })).toBeNull();
+  });
+
   it("調べている間の文を出す", async () => {
     holder.entries = [self, entry("other", "ミナ")];
     holder.listRelations.mockReturnValue(new Promise(() => {}));

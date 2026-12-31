@@ -763,6 +763,56 @@ describe("collectSceneContext", () => {
     expect(result.promptInput.scene.content).toBe("");
   });
 
+  it("送信対象の設定だけに親文字を残し、hidden・自動除外の設定と除外した場面本文を送らない", async () => {
+    const body = (base: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "新" },
+              { type: "ruby", attrs: { base, annotation: "ルビの読み" } },
+              { type: "text", text: "駅" },
+            ],
+          },
+        ],
+      });
+    const entries = [
+      entry({ id: "open", name: "Open", summary: null, content: body("東京") }),
+      entry({
+        id: "hidden",
+        name: "Hidden",
+        contextMode: "hidden",
+        summary: null,
+        content: body("非公開"),
+      }),
+      entry({
+        id: "skip",
+        name: "Skip",
+        contextMode: "always",
+        summary: null,
+        content: body("自動除外"),
+      }),
+    ];
+    const { promptInput } = await collectSceneContext(
+      request({
+        purpose: "send",
+        entries,
+        inputPinnedEntryIds: ["open", "hidden"],
+        excludedAutoEntryIds: ["skip"],
+        includeBodies: false,
+        sceneContent: "新場面除外駅",
+        sceneContentJson: body("場面除外"),
+      }),
+      phaseDeps([]),
+    );
+    expect(promptInput.codexEntries?.map(({ id }) => id)).toEqual(["open"]);
+    const { prompt } = buildSystemPrompt(promptInput);
+    expect(prompt).not.toMatch(/非公開|自動除外|場面除外|ルビの読み/);
+    expect(prompt).toContain("新東京駅");
+  });
+
   it("loads full Codex bodies only after metadata selection", async () => {
     const alice = entry({
       id: "alice",

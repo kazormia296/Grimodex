@@ -15,6 +15,7 @@ import {
   type ThinkingDisplay,
   type ThinkingParams,
 } from "../agent/modelLimits";
+import type { WebSearchConfig } from "../agent/agentTypes";
 import { resolveToolProtocol } from "../toolProtocolParse";
 import { isAinoveristV1Model } from "../aiNovelist";
 import {
@@ -73,6 +74,8 @@ export interface ResolvedChatTurnRoute extends ResolvedTurnRoute {
   contextWindowSource: ModelContextWindowSource;
   capabilities: ModelCapabilities;
   thinking: ThinkingParams;
+  /** 送信時に公開 RAG の判定を通った検索設定。 */
+  webSearch?: WebSearchConfig | null;
   outputBudget: OutputBudgetPlan;
   effectiveSettings: AiSettings;
 }

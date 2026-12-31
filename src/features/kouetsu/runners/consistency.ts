@@ -221,7 +221,10 @@ export async function runConsistencyCheck(
     codexAccepted.then(() => true),
     codexRun.then(() => false),
   ]);
-  const intra = wasAccepted ? await runOne("intra_scene_consistency") : SKIPPED;
+  const intra =
+    wasAccepted && hooks?.canDispatch?.(projectId) !== false
+      ? await runOne("intra_scene_consistency")
+      : SKIPPED;
   const codex = await codexRun;
   return { codex, intra, models };
 }

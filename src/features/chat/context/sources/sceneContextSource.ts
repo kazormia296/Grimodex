@@ -35,7 +35,10 @@ import {
   collectIntraContextRelations,
   type IntraContextRelationEdge,
 } from "@/features/codex/relationExpansion";
-import type { TreeNodeData } from "@/features/tree/treeStore";
+import {
+  getAncestorFolders,
+  type TreeNodeData,
+} from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
@@ -1072,18 +1075,17 @@ export async function collectSceneContext(
   const storySoFar = buildStorySoFar(scene.id, allNodes, budgets.l2);
   deps.markEnd("buildSceneCtx.buildStorySoFar");
   const chapterOutlines: Array<{ title: string; outline: string }> = [];
-  {
-    const path: Array<{ title: string; outline: string }> = [];
-    let cursor = currentScene;
-    while (cursor?.parentId) {
-      const parent = allNodes.find((node) => node.id === cursor!.parentId);
-      if (!parent) break;
-      if (parent.nodeType === "folder" && parent.synopsis?.trim()) {
-        path.push({ title: parent.title, outline: parent.synopsis.trim() });
-      }
-      cursor = parent;
-    }
-    chapterOutlines.push(...path.reverse());
+  const ancestors = getAncestorFolders(allNodes, scene.id, () => {
+    diagnostics.push({
+      source: "chapter-outlines",
+      severity: "warning",
+      code: "OPTIONAL_SCENE_CONTEXT_UNAVAILABLE",
+      message: "Optional scene context is unavailable; continuing without it.",
+    });
+  });
+  for (const folder of ancestors.reverse()) {
+    const outline = folder.synopsis?.trim();
+    if (outline) chapterOutlines.push({ title: folder.title, outline });
   }
   // 読む順（木の DFS 順）で直前の、あらすじのある場面。
   const previousReadingNode = currentScene

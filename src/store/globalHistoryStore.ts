@@ -526,6 +526,10 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
         contentAdded = true;
         toast.error(i18next.t("codex.history.createUndoContentAdded"));
+      } else if (hasIpcErrorCode(err, "PLOT_PLANS_UNREADABLE")) {
+        // 読めなかった予定は書き換えない。段を進めず、履歴をそのまま残す。
+        keepEntry = true;
+        throw err;
       } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
         // Native rolled the whole replay back (SRD/1 HK3). Checked before the
         // version-conflict wording; the entry keeps its requestId for a retry.
@@ -625,6 +629,10 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
         contentAdded = true;
         toast.error(i18next.t("codex.history.deleteRedoContentAdded"));
+      } else if (hasIpcErrorCode(err, "PLOT_PLANS_UNREADABLE")) {
+        // 読めなかった予定は書き換えない。段を進めず、履歴をそのまま残す。
+        keepEntry = true;
+        throw err;
       } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
         // Native rolled the whole replay back (SRD/1 HK3). Checked before the
         // version-conflict wording; the entry keeps its requestId for a retry.

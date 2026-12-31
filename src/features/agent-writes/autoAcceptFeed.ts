@@ -1,6 +1,11 @@
 import { setProseProposalHandler } from "@/features/concurrency/externalWriteFeed";
 import { loadAllProposedProse } from "@/features/agent-writes/prose";
 import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
+import {
+  captureProseOwner,
+  getProseAdmission,
+  PROSE_ADMISSION_ENABLED,
+} from "./proseAdmission";
 import { isProseDeferred } from "./proseDeferral";
 import {
   isAutoAcceptEnabled,
@@ -11,6 +16,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   useProseStagingStore,
   type PendingProseProposal,
+  type ProseWait,
 } from "@/features/agent-writes/proseStagingStore";
 
 /**
@@ -43,6 +49,7 @@ async function applyOne(
   projectId: string,
   isAuthoritative: () => boolean,
   checkAutoAccept = false,
+  wait?: ProseWait,
 ): Promise<boolean> {
   if (!isAuthoritative()) return false;
   try {
@@ -53,8 +60,44 @@ async function applyOne(
     return true;
   }
   if (!isAuthoritative()) return false;
-  if (checkAutoAccept && !(await isAutoAcceptEnabled(projectId))) return false;
-  if (!isAuthoritative() || !isHeadlessAppliable(proposal)) return false;
+  const enabled = !checkAutoAccept || (await isAutoAcceptEnabled(projectId));
+  if (wait) {
+    if (!isAuthoritative()) return true;
+    const admission = getProseAdmission();
+    const { owner, sceneId, stagingId } = wait;
+    const facts = {
+      enabled,
+      appliable: isHeadlessAppliable(proposal),
+      deferred: false,
+      stale: false,
+      sourceAllowsAuto: admission.sourceAllowsAuto(owner, sceneId, proposal),
+    };
+    const claim = admission.claimAuto(wait, facts);
+    if (!claim) {
+      const decision = admission.decide(wait, facts);
+      if (decision === "read" || decision === "manual")
+        admission.keepManual(owner, sceneId, stagingId);
+      return true;
+    }
+    let settlement: "finished" | "released" | "unapplied" = "unapplied";
+    try {
+      const result = await autoApplyProseProposal(proposal, isAuthoritative);
+      if (result.applied || result.reason === "already-finalized")
+        settlement = "finished";
+      else if (
+        result.reason === "deferred" ||
+        result.reason === "authority-changed"
+      )
+        settlement = "released";
+    } catch {
+      debugLog.error("autoAcceptProse", "auto-apply failed");
+    } finally {
+      admission.settleAuto(claim, settlement);
+    }
+    return true;
+  }
+  if (!enabled || !isAuthoritative() || !isHeadlessAppliable(proposal))
+    return false;
   if (inFlight.has(proposal.stagingId)) return true;
   inFlight.add(proposal.stagingId);
   setAutoApplyUnapplied(proposal.stagingId, false);
@@ -91,8 +134,11 @@ let registered = false;
 export function setupAutoAcceptProseConsumer(): void {
   if (registered) return;
   registered = true;
-  setProseProposalHandler((proposal, projectId, isAuthoritative = () => true) =>
-    applyOne(proposal, projectId, isAuthoritative, true),
+  setProseProposalHandler(
+    (proposal, projectId, isAuthoritative = () => true, wait) => {
+      if (PROSE_ADMISSION_ENABLED && !wait) return false;
+      return applyOne(proposal, projectId, isAuthoritative, true, wait);
+    },
   );
 }
 
@@ -102,6 +148,10 @@ export async function drainProposedProse(
   isAuthoritative: () => boolean = () => true,
 ): Promise<void> {
   if (!isAuthoritative()) return;
+  const owner = PROSE_ADMISSION_ENABLED && captureProseOwner();
+  if (owner !== false && owner?.projectId !== projectId) return;
+  const admission = owner && getProseAdmission();
+  if (admission) admission.discardStale();
   if (!(await isAutoAcceptEnabled(projectId))) return;
   if (!isAuthoritative()) return;
   let proposals: PendingProseProposal[];
@@ -112,6 +162,20 @@ export async function drainProposedProse(
     return;
   }
   if (proposals.length === 0) return;
+  if (owner && admission) {
+    if (!isAuthoritative()) return;
+    // 同じ読取で得た行は先頭の処理を始める前にまとめて受け付ける。
+    const waits = proposals.map(({ sceneId, stagingId }) =>
+      admission.admit(owner, sceneId, stagingId),
+    );
+    for (const [index, proposal] of proposals.entries()) {
+      if (!isAuthoritative()) return;
+      const wait = waits[index];
+      if (wait)
+        await applyOne(proposal, projectId, isAuthoritative, false, wait);
+    }
+    return;
+  }
   let consumed = 0;
   for (const proposal of proposals) {
     if (!isAuthoritative()) return;

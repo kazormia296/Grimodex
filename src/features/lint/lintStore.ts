@@ -15,6 +15,7 @@ import type {
   WireLintBlock,
 } from "./types";
 import { useLintIgnoreStore } from "./lintIgnoreStore";
+import { useLintProjectStore } from "./lintProjectStore";
 
 /**
  * One-off informational message pushed into the panel from UI actions
@@ -91,6 +92,7 @@ interface LintState {
 
   /** Reset state when a scene is closed or the linter is disabled. */
   clear: () => void;
+  clearProjectScan: () => void;
   setCurrentScene: (sceneId: string | null) => void;
 }
 
@@ -369,6 +371,8 @@ export const useLintStore = create<LintState>()((set, get) => {
       });
     },
 
+    clearProjectScan: () => useLintProjectStore.getState().clear(),
+
     clear: () => {
       blockDiagCache = new Map();
       lastConfigKey = "";
@@ -377,6 +381,7 @@ export const useLintStore = create<LintState>()((set, get) => {
       lastAnnouncedCount = null;
       lastAnnouncedError = null;
       set({
+        pendingRequestId: get().pendingRequestId + 1,
         rawDiagnostics: [],
         diagnostics: [],
         lastSceneText: "",

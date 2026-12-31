@@ -1,3 +1,4 @@
+import { sendableHistory } from "./chatAssistantRowReservation";
 import {
   isChatContextPreparationAuthorityCurrent,
   prepareChatContext,
@@ -149,7 +150,8 @@ export function createChatContextStoreActions(
         commandInstruction?: string;
       },
     ): Promise<string> => {
-      const { messages: previousMessages, agentMode, ragEnabled } = get();
+      const { messages, agentMode, ragEnabled } = get();
+      const previousMessages = sendableHistory(messages);
       const routePolicy = resolveCurrentChatTurnPolicy({
         agentMode,
         ragEnabled,

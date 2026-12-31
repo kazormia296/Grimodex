@@ -13,6 +13,8 @@ import {
   type CodexApproval,
 } from "./ChatPanel";
 import { useChatStore } from "./chatStore";
+import { usePageRevision } from "./page/pageRevision";
+import { getProjectRevision } from "@/application/project/currentProjectAuthority";
 import { changeUiLanguage } from "@/lib/i18n";
 import { createChatUserQuestionRuntime } from "@/application/chat/chatUserQuestionRuntime";
 import { buildAskUserResult } from "./agent/askUser";
@@ -690,6 +692,55 @@ describe("ChatPanel", () => {
       useChatStore.setState({ sendMessage: originalSendMessage });
     }
   });
+
+  it.each(["拒否", "失敗"])(
+    "受付前の%sでは「直す」を残し、再送が受け付けられたら消す",
+    async (result) => {
+      const user = userEvent.setup();
+      const { sendMessage } = useChatStore.getState();
+      const message = {
+        id: "reply",
+        sessionId: "chat",
+        role: "assistant" as const,
+        content: "返答",
+        createdAt: "1",
+      };
+      const selection = {
+        message,
+        index: 0,
+        title: "図",
+        revision: getProjectRevision(),
+      };
+      const send = vi
+        .fn<typeof sendMessage>()
+        .mockImplementationOnce(async () => {
+          if (result === "失敗") throw new Error("送信失敗");
+        })
+        .mockImplementationOnce(async (_, __, options) => {
+          options?._onAccepted?.();
+        });
+      useChatStore.setState({
+        activeSessionId: message.sessionId,
+        messages: [message],
+        sendMessage: send,
+      });
+      usePageRevision.setState(selection, true);
+      try {
+        render(<ChatPanel />);
+        const input = screen.getByRole("textbox");
+        await user.type(input, "修正{Enter}");
+        await waitFor(() => expect(send).toHaveBeenCalledOnce());
+        expect(usePageRevision.getState()).toBe(selection);
+        await user.type(input, "{Enter}");
+        await waitFor(() => expect(input).toHaveValue(""));
+        expect(send.mock.calls[1][2]?.pageRevision?.(message)).toBe(0);
+        expect(usePageRevision.getState()).toBeNull();
+      } finally {
+        usePageRevision.setState(null, true);
+        act(() => useChatStore.setState({ sendMessage }));
+      }
+    },
+  );
 
   it("flushes every Codex phase or the exact Snippet before a scoped send", async () => {
     const codexSave = vi.fn(async () => {});

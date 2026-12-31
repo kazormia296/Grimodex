@@ -2765,6 +2765,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       },
     };
 
+    it("dateOrigin は app-provisional のみ省略可能な画面用欄として受け入れる", async () => {
+      const method = vi.fn().mockResolvedValue(
+        JSON.stringify({
+          ...response,
+          events: [{ ...response.events[0], dateOrigin: "app-provisional" }],
+        }),
+      );
+      const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
+      expect(
+        await dispatchInvoke(command, request, { backend, shell: noShell }),
+      ).toMatchObject({
+        ok: true,
+        value: { events: [{ dateOrigin: "app-provisional" }] },
+      });
+      method.mockResolvedValue(
+        JSON.stringify({
+          ...response,
+          events: [{ ...response.events[0], dateOrigin: "human" }],
+        }),
+      );
+      const rejected = await dispatchInvoke(command, request, {
+        backend,
+        shell: noShell,
+      });
+      expect(rejected.ok).toBe(false);
+    });
+
     it("Main の識別だけを末尾に渡し、要求には入れない", async () => {
       const method = vi.fn().mockResolvedValue(JSON.stringify(response));
       const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
@@ -5416,6 +5443,20 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         },
       ],
     };
+    const privatePlan = await dispatchInvoke(
+      "project_snapshot_apply_restore",
+      {
+        payload: {
+          ...applyPayload,
+          inserts: [
+            { table: "plot_thread_plans", row: { id: "p" }, mode: "replace" },
+          ],
+        },
+      },
+      { backend, shell: noShell },
+    );
+    expect(privatePlan.ok).toBe(false);
+    expect(projectSnapshotApplyRestore).not.toHaveBeenCalled();
     const applied = await dispatchInvoke(
       "project_snapshot_apply_restore",
       { payload: applyPayload },
@@ -8516,6 +8557,12 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "plot_thread_list",
       "plot_thread_list_links",
       "plot_thread_move_marker_bundle",
+      "plot_thread_plan_create",
+      "plot_thread_plan_delete",
+      "plot_thread_plan_delete_snapshot",
+      "plot_thread_plan_list",
+      "plot_thread_plan_restore_snapshot",
+      "plot_thread_plan_update",
       "plot_thread_restore_snapshot",
       "plot_thread_update",
       "project_calendar_upsert",
@@ -10315,6 +10362,58 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(env).toEqual({
       ok: true,
       value: { id: "pl1", thread_id: "pt1", node_id: "s1" },
+    });
+  });
+
+  it("plot_thread_plan は作者・版・段階を検査して位置を拒む", async () => {
+    const write = vi.fn(async () => "{}");
+    const { backend } = fakeBackend({
+      plotThreadPlanCreate: write,
+      plotThreadPlanUpdate: write,
+      plotThreadPlanDelete: write,
+    });
+    const plan = {
+      id: "p",
+      threadId: "t",
+      note: "",
+      phaseType: null,
+      sortOrder: "a0",
+    };
+    const identity = bindCanonicalAuthorityContext(
+      mutationIdentity("plan"),
+      "human-direct",
+    );
+    const send = (command: string, fields: Record<string, unknown>) =>
+      dispatchInvoke(
+        `plot_thread_plan_${command}`,
+        { payload: { ...identity, ...fields } },
+        { backend, shell: noShell },
+      );
+    for (const fields of [
+      { plan, origin: "ai-apply" },
+      { plan, authorityRoute: "history-replay" },
+      { plan, caller: "mcp" },
+      { plan: { ...plan, phaseType: "other" } },
+      { plan: { ...plan, afterNodeId: "s" } },
+      { plan: { ...plan, after_node_id: "s" } },
+    ])
+      expect((await send("create", fields)).ok).toBe(false);
+    expect((await send("update", { plan })).ok).toBe(false);
+    expect((await send("delete", { id: "p", baseVersion: -1 })).ok).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect((await send("create", { plan })).ok).toBe(true);
+    expect((await send("update", { plan, baseVersion: 0 })).ok).toBe(true);
+    expect((await send("delete", { id: "p", baseVersion: 1 })).ok).toBe(true);
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(
+      await dispatchInvoke(
+        "plot_thread_plan_list",
+        { projectId: "p1" },
+        { backend: null, shell: noShell },
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} plot_thread_plan_list`,
     });
   });
 
@@ -13988,6 +14087,45 @@ describe("AI チャットコマンド", () => {
     expect(secrets.resolveApiKeyForRequest).not.toHaveBeenCalled();
     expect(calls.some((call) => call.method === "sendChatMessage")).toBe(false);
   });
+
+  it.each([
+    ["変更なし", "https://example.org/a", true],
+    ["同じ ID の別の URL", "https://example.org/b", false],
+    ["不正な照合値", 123, false],
+  ] as const)(
+    "send_chat_message は題名の接続先をキー解決前に照合する（%s）",
+    async (_, expectedOpenaiCompatibleBaseUrl, allowed) => {
+      const settings = {
+        provider: "openai",
+        openaiCompatibleEndpoints: [
+          { id: "saved", label: "A", baseUrl: "https://example.org/a" },
+        ],
+      };
+      const { backend, calls } = fakeBackend({
+        getAiSettings: vi.fn().mockResolvedValue(JSON.stringify(settings)),
+      });
+      const secrets = fakeSecrets("sk-compat");
+      const result = await dispatchInvoke(
+        "send_chat_message",
+        {
+          messages: [{ role: "user", content: "title" }],
+          provider: "openai-compatible",
+          model: "local-model",
+          endpointId: "saved",
+          expectedOpenaiCompatibleBaseUrl,
+          auditContext: nativeAiAuditContext,
+        },
+        { backend, shell: noShell, secrets },
+      );
+      expect(result.ok).toBe(allowed);
+      expect(secrets.resolveApiKeyForRequest).toHaveBeenCalledTimes(
+        Number(allowed),
+      );
+      expect(calls.filter((c) => c.method === "sendChatMessage")).toHaveLength(
+        Number(allowed),
+      );
+    },
+  );
 
   it("send_chat_message keeps a known explicit endpoint and preserves no-override compatibility", async () => {
     const settings = {

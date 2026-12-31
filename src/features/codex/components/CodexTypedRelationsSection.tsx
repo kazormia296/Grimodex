@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
@@ -14,7 +22,15 @@ import {
 import { slugifyRelationType } from "../relationExpansion";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { CodexEntityRelationReviewDialog } from "../CodexEntityRelationReviewDialog";
+import { CodexRelationReading } from "../CodexRelationReading";
 import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
+import { CODEX_CONNECTIONS_UI_ENABLED } from "../connections/connectionsAvailability";
+
+const RelationCategoryEditor = /* @__PURE__ */ lazy(() =>
+  import("../connections/RelationCategoryEditor")
+    .then((m) => ({ default: m.RelationCategoryEditor }))
+    .catch(() => ({ default: () => <></> })),
+);
 
 interface CodexTypedRelationsSectionProps {
   entry: CodexEntry;
@@ -76,6 +92,7 @@ export function CodexTypedRelationsSection({
     [entries, entry.projectId, entry.id],
   );
 
+  const target = targetOptions.find((option) => option.id === targetId);
   const resolveName = (id: string) =>
     entries.find((e) => e.id === id)?.name ?? id.slice(0, 8);
 
@@ -166,6 +183,18 @@ export function CodexTypedRelationsSection({
                     )}
                     )
                   </span>
+                  {CODEX_CONNECTIONS_UI_ENABLED &&
+                    rel.projectId === entry.projectId && (
+                      <Suspense fallback={null}>
+                        <RelationCategoryEditor
+                          projectId={entry.projectId}
+                          ids={[rel.id]}
+                          category={rel.category}
+                          source={rel.categorySource}
+                          onReload={reload}
+                        />
+                      </Suspense>
+                    )}
                 </div>
                 <button
                   type="button"
@@ -286,6 +315,13 @@ export function CodexTypedRelationsSection({
             {t("codex.relation.add")}
           </button>
         </div>
+        {target && (
+          <CodexRelationReading
+            from={direction === "outgoing" ? entry.name : target.name}
+            to={direction === "outgoing" ? target.name : entry.name}
+            label={label}
+          />
+        )}
       </form>
       <CodexEntityRelationReviewDialog
         entry={entry}
