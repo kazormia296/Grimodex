@@ -299,13 +299,17 @@ describe("Detached approval recording", () => {
       const request = f.request();
       await f.pending;
       expect(f.lookup()).toBe(runId);
-      if (kind === "timeout") f.expire();
-      else if (kind === "rejected") f.reject();
+      if (kind === "timeout") {
+        f.expire();
+        expect(f.approve()).toBe("unknown");
+      } else if (kind === "rejected") f.reject();
       else {
         f.readTarget.mockReturnValue(null);
         f.approve();
       }
-      expect(await request).toEqual({ kind });
+      expect(await request).toEqual(
+        kind === "timeout" ? { kind, expired: true } : { kind },
+      );
       expect(f.duringWrite).toEqual([runId, runId]);
       expect(f.lookup()).toBe(runId);
       expect(f.native.readRun(runId)).toEqual({
@@ -321,7 +325,13 @@ describe("Detached approval recording", () => {
         call,
         expect.objectContaining({ capabilityState: "issued" }),
       );
-      if (kind === "timeout") expect(f.update).toHaveBeenCalledTimes(1);
+      expect(f.activate).not.toHaveBeenCalled();
+      if (kind === "timeout") {
+        expect(f.update).toHaveBeenCalledTimes(1);
+        expect(f.state().capabilityState).toBe("awaiting_approval");
+        expect(await f.appendResponse()).toBe("recorded");
+        expect(f.lookup()).toBe(runId);
+      }
     },
   );
 
