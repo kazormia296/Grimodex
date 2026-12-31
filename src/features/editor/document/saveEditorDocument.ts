@@ -8,6 +8,7 @@ import {
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { beatsForBodySave } from "../beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
@@ -184,9 +185,13 @@ export async function saveEditorDocument(
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
     case "tree": {
-      const unplacedBeatsDoc =
+      const unplacedBeatsDoc = beatsForBodySave(
+        binding.id,
         stagedProse?.unplacedBeatsDoc ??
-        services.readUnplacedBeatsDoc(binding.id);
+          services.readUnplacedBeatsDoc(binding.id),
+        binding.loadedVersion,
+        sceneBodyBaseline,
+      );
       const watch =
         !stagedProse &&
         binding.storage === "database" &&

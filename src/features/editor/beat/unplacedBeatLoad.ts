@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
 import { create } from "zustand";
+import i18next from "@/lib/i18n";
 import {
   gridBeatMutationTail,
   isGridBeatMutationRunning,
 } from "./gridBeatMutationQueue";
+import { toInlineBeats } from "./inlineBeatContent";
 import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import {
   beatDocOf,
-  clearUnplacedBeatBasis,
+  beatDocOfList,
+  recordUnreadableBeats,
   recordUnplacedBeatBasis,
 } from "./unplacedBeatBasis";
 
@@ -107,7 +111,9 @@ export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
   // 配列でない列は読込みを見送る（置き場も保存も触らない）。
   if (!Array.isArray(beats)) return;
   // 壊れた行（null などの要素）は飛ばして開く。
-  const rows = beats.filter((beat) => beat != null && typeof beat === "object");
+  const rows = beats.filter(
+    (beat) => beat != null && typeof beat === "object" && !Array.isArray(beat),
+  );
   const store = useUnplacedBeatsStore.getState();
   const kept = store
     .getBeats(sceneId)
@@ -115,6 +121,55 @@ export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
       (beat) => keptIds.has(beat.id) && !rows.some((b) => b.id === beat.id),
     );
   store.setBeats(sceneId, [...rows, ...kept], "load");
+  return rows;
+}
+
+/** 本文とは別に列を読む。配列内の壊れた行だけなら、残りの行は従来どおり使える。 */
+export function loadUnplacedBeatDoc(
+  sceneId: string,
+  version: number,
+  raw: string,
+): boolean {
+  let readable = false;
+  let beats: unknown;
+  try {
+    beats = JSON.parse(raw);
+  } catch {
+    // 列全体が読めない場合は、置き場には触らない。
+  }
+  if (Array.isArray(beats)) {
+    let rows: UnplacedBeat[];
+    try {
+      rows = toInlineBeats(beats);
+      readable = true;
+    } catch {
+      // 変換できる行だけ表示する。部分的な結果は書き戻す列の基点にしない。
+      rows = beats.flatMap((beat) => {
+        try {
+          return toInlineBeats([beat]);
+        } catch {
+          return [];
+        }
+      });
+    }
+    const loaded = setLoadedBeats(sceneId, rows);
+    if (readable && loaded) {
+      recordUnplacedBeatBasis(sceneId, version, beatDocOfList(loaded));
+      if (loaded.length === beats.length) return true;
+    }
+  }
+  if (!readable) {
+    recordUnreadableBeats(
+      sceneId,
+      raw,
+      useUnplacedBeatsStore.getState().getBeats(sceneId),
+    );
+  }
+  toast.error(i18next.t("narrativeMaintenance.inbox.unrecognized"), {
+    description: i18next.t("externalWrite.merge.beats"),
+    id: `unplaced-beats-load:${sceneId}`,
+  });
+  return readable;
 }
 
 /** 読込みを出す直前の置き場の内容（基点と同じ正規化の形）。列が無ければ null。 */
@@ -198,18 +253,7 @@ export async function rereadUnplacedBeatList(
     if (isUnplacedBeatReadStale(sceneId, start, doc.unplacedBeatsDoc)) {
       continue;
     }
-    try {
-      const beats = JSON.parse(doc.unplacedBeatsDoc ?? "[]");
-      setLoadedBeats(sceneId, beats);
-      if (Array.isArray(beats)) {
-        recordUnplacedBeatBasis(sceneId, doc.version, beatDocOf(beats));
-      } else {
-        // 配列でない列は、読めなかった列と同じく基点を消す（前の基点で「戻す」を判定しない）。
-        clearUnplacedBeatBasis(sceneId);
-      }
-    } catch {
-      clearUnplacedBeatBasis(sceneId);
-    }
+    loadUnplacedBeatDoc(sceneId, doc.version, doc.unplacedBeatsDoc ?? "[]");
     return;
   }
 }

@@ -410,6 +410,97 @@ describe.each(["central", "linear"] as const)("%s", (mode) => {
     });
   });
 
+  it("読めない列は前の置き場で上書きせず、本文を続けて保存できる", async () => {
+    const damaged = JSON.stringify([{ ...saved, id: "other" }]).slice(0, -1);
+    const view = render(pane(mode));
+    await ready(view.container);
+    const notice = vi.spyOn(toast, "error");
+    db.outsideWrite({ unplacedBeatsDoc: damaged });
+    reload();
+    await waitFor(() => expect(getUnplacedBeatBasis(ID)).toBeUndefined());
+    await ready(view.container);
+    expect(current()).toEqual([saved]);
+    expect(notice).toHaveBeenCalled();
+    for (const text of ["a", "b"]) {
+      append(editorIn(view.container), text);
+      await flush();
+      expect(db.row.unplacedBeatsDoc).toBe(damaged);
+      expect(getUnplacedBeatBasis(ID)).toBeUndefined();
+    }
+    expect(docText(db.row.content)).toBe("old bodyab");
+    expect(db.bodyWrites()).toHaveLength(2);
+  });
+
+  it("読めない列を開いた後のビート編集は保存済みにしない", async () => {
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    const view = render(pane(mode));
+    await ready(view.container);
+    act(() => store().addBeat(ID, saved));
+    await expect(flush()).rejects.toThrow();
+    expect(db.bodyWrites()).toHaveLength(0);
+    expect(db.row.unplacedBeatsDoc).toBe("[");
+    expect(dirty()).toBe(true);
+    expect(current()).toEqual([saved]);
+  });
+
+  it("読めなかった列の置き場を手放した後は既定値で保存しない", async () => {
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    const view = render(pane(mode));
+    await ready(view.container);
+    append(editorIn(view.container), "x");
+    act(() => store().clearScene(ID));
+    await expect(flush()).rejects.toThrow();
+    expect(db.bodyWrites()).toHaveLength(0);
+    expect(db.row.unplacedBeatsDoc).toBe("[");
+    expect(dirty()).toBe(true);
+  });
+
+  it("他の窓で直した列に古い本文保存を再試行しない", async () => {
+    db.outsideWrite({ unplacedBeatsDoc: "[" });
+    const view = render(pane(mode));
+    await ready(view.container);
+    append(editorIn(view.container), "x");
+    const repaired = JSON.stringify([saved]);
+    db.outsideWrite({ unplacedBeatsDoc: repaired });
+    await expect(flush()).rejects.toThrow("scene content conflict");
+    expect(db.bodyWrites()).toHaveLength(1);
+    expect(db.bodyWrites()[0]?.unplacedBeatsDoc).toBe("[");
+    expect(db.row.unplacedBeatsDoc).toBe(repaired);
+    expect(docText(db.row.content)).toBe("old body");
+  });
+
+  it("読めない行を知らせ、前後の正常な行を表示する", async () => {
+    const notice = vi.spyOn(toast, "error");
+    const next = { ...saved, id: "next" };
+    db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([saved, null, next]) });
+    const view = render(pane(mode));
+    await ready(view.container);
+    expect(current()).toEqual([saved, next]);
+    expect(notice).toHaveBeenCalled();
+  });
+
+  it("欄への変換に失敗する行は飛ばし、本文の保存では原文を残す", async () => {
+    const broken = { id: "bad", content: [{ type: "paragraph", content: 1 }] };
+    const raw = JSON.stringify([broken, saved]);
+    db.outsideWrite({ unplacedBeatsDoc: raw });
+    const view = render(pane(mode));
+    await ready(view.container);
+    expect(current()).toEqual([saved]);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+    expect(docText(db.row.content)).toBe("old bodyx");
+  });
+
+  it("正常な列の最後のビートを消したら空配列を保存する", async () => {
+    const view = render(pane(mode));
+    await ready(view.container);
+    act(() => store().removeBeat(ID, saved.id));
+    await flush();
+    expect(db.bodyWrites()).toHaveLength(1);
+    expect(db.row.unplacedBeatsDoc).toBe("[]");
+  });
+
   it("読めない列を読み直しても、置き場の前の中身を変えない", async () => {
     header();
     const view = render(pane(mode));

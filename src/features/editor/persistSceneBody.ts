@@ -139,8 +139,8 @@ export interface PersistSceneBodyOptions {
    */
   writer?: "editor-autosave";
   /**
-   * 書き戻す未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。列を丸ごと
-   * 置き換えるので、呼び手が必ず渡す。editor の保存は呼ぶ時点の共有の置き場から、
+   * 未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。読めない列は原文を
+   * 渡し、更新しない。通常は editor の保存は呼ぶ時点の共有の置き場から、
    * 画面を持たない書き手は本文と同じ読みから取る（読み込んでいない場面の置き場は空）。
    */
   unplacedBeatsDoc: string;
@@ -199,7 +199,7 @@ async function revertSceneBody(
   }
 }
 
-/** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
+/** 読めない形の preview は null。保存済みの列と preview は Native が保持する。 */
 function previewOfUnplacedBeatsDoc(unplacedBeatsDoc: string) {
   try {
     return buildUnplacedBeatPreview(JSON.parse(unplacedBeatsDoc));
@@ -628,7 +628,7 @@ export async function persistSceneBody(
       } else {
         previews = await saveSceneContentInner(id, {
           content: sceneJsonStr,
-          unplacedBeatsDoc,
+          ...(writtenBasis !== null && { unplacedBeatsDoc }),
           charCount,
           updatedAt: contentUpdatedAt,
           ...(options.baseVersion !== undefined && {
@@ -863,8 +863,10 @@ export async function persistSceneBody(
     markStart("editor.coreSave.treeMirror");
     useTreeStore.getState().setNodePreview(id, {
       placed: placedBeatPreview ?? null,
-      unplaced: unplacedBeatPreview ?? null,
-      unplacedBeatIds,
+      ...(writtenBasis !== null && {
+        unplaced: unplacedBeatPreview ?? null,
+        unplacedBeatIds,
+      }),
     });
     markEnd("editor.coreSave.treeMirror");
     // Deferred body-mention scan — does not block the save response

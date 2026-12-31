@@ -12,17 +12,12 @@ import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForesh
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
   isUnplacedBeatReadStale,
+  loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
-  setLoadedBeats,
   startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
-import {
-  beatDocOf,
-  clearUnplacedBeatBasis,
-  getUnplacedBeatBasis,
-  recordUnplacedBeatBasis,
-} from "./beat/unplacedBeatBasis";
+import { getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -609,23 +604,11 @@ export function useEditorPaneDocumentLoad({
                   beatLoad?.settle();
                 });
             } else {
-              try {
-                const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-                setLoadedBeats(nodeId, beats);
-                // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
-                if (Array.isArray(beats)) {
-                  recordUnplacedBeatBasis(
-                    nodeId,
-                    loaded.binding.loadedVersion,
-                    beatDocOf(beats),
-                  );
-                } else {
-                  beatListUnread = true;
-                }
-              } catch {
-                // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
-                clearUnplacedBeatBasis(nodeId);
-              }
+              beatListUnread = !loadUnplacedBeatDoc(
+                nodeId,
+                loaded.binding.loadedVersion,
+                loaded.unplacedBeatsDoc ?? "[]",
+              );
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {

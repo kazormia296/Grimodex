@@ -655,19 +655,37 @@ fn write_scene_body_bundle(
                 )
                 .optional()?
                 .flatten();
+            // 読めない列は本文と一緒に更新しない。旧画面は読込み失敗時にも既定の [] を送る。
+            let stored_beats = before_scene["unplacedBeatsDoc"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing stored unplaced beats"))?;
+            let is_array = |doc: &str| {
+                doc == "[]" || serde_json::from_str::<Value>(doc).is_ok_and(|v| v.is_array())
+            };
+            let write_beats = is_array(stored_beats);
+            anyhow::ensure!(
+                payload.unplaced_beats_doc == stored_beats
+                    || payload.unplaced_beats_doc == "[]"
+                    || (write_beats && is_array(&payload.unplaced_beats_doc)),
+                "scene content conflict: unreadable unplaced beats"
+            );
+            let update = if write_beats {
+                "UPDATE tree_nodes
+                    SET content = ?1, unplaced_beats_doc = ?2, char_count = ?3,
+                        placed_beat_preview = ?4, unplaced_beat_preview = ?5,
+                        version = version + 1, updated_at = ?6
+                  WHERE id = ?7 AND project_id = ?8 AND (?9 IS NULL OR version = ?9)
+              RETURNING version, updated_at, unplaced_beat_preview"
+            } else {
+                "UPDATE tree_nodes
+                    SET content = ?1, char_count = ?3, placed_beat_preview = ?4,
+                        version = version + 1, updated_at = ?6
+                  WHERE id = ?7 AND project_id = ?8 AND (?9 IS NULL OR version = ?9)
+              RETURNING version, updated_at, unplaced_beat_preview"
+            };
             let updated = conn
                 .query_row(
-                    "UPDATE tree_nodes
-                        SET content = ?1,
-                            unplaced_beats_doc = ?2,
-                            char_count = ?3,
-                            placed_beat_preview = ?4,
-                            unplaced_beat_preview = ?5,
-                            version = version + 1,
-                            updated_at = ?6
-                      WHERE id = ?7 AND project_id = ?8
-                        AND (?9 IS NULL OR version = ?9)
-                  RETURNING version, updated_at",
+                    update,
                     params![
                         payload.content_json,
                         payload.unplaced_beats_doc,
@@ -679,7 +697,7 @@ fn write_scene_body_bundle(
                         payload.project_id,
                         payload.base_version,
                     ],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?)),
                 )
                 .optional()?
                 .ok_or_else(|| {
@@ -1079,20 +1097,23 @@ fn write_scene_body_bundle(
             }
 
             if !is_note {
+                let mut fields = vec![
+                    "/content",
+                    "/authorshipSpans",
+                    "/foreshadowSetups",
+                    "/foreshadowPayoffs",
+                    "/beatMentions",
+                    "/beatPovOverrides",
+                ];
+                if write_beats {
+                    fields.push("/unplacedBeatsDoc");
+                }
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     &payload.project_id,
                     "scene",
                     &payload.scene_id,
-                    &[
-                        "/content",
-                        "/unplacedBeatsDoc",
-                        "/authorshipSpans",
-                        "/foreshadowSetups",
-                        "/foreshadowPayoffs",
-                        "/beatMentions",
-                        "/beatPovOverrides",
-                    ],
+                    &fields,
                     &updated.1,
                 )?;
                 let source_key = format!("project:scene:{}", payload.scene_id);
@@ -1124,9 +1145,11 @@ fn write_scene_body_bundle(
                 "/charCount".to_string(),
                 "/content".to_string(),
                 "/placedBeatPreview".to_string(),
-                "/unplacedBeatPreview".to_string(),
-                "/unplacedBeatsDoc".to_string(),
             ];
+            if write_beats {
+                scene_paths.push("/unplacedBeatPreview".to_string());
+                scene_paths.push("/unplacedBeatsDoc".to_string());
+            }
             if payload.include_sidecars {
                 scene_paths.extend(
                     [
@@ -1266,7 +1289,7 @@ fn write_scene_body_bundle(
 
             let response = SaveSceneBodyBundleResult {
                 placed_beat_preview: payload.placed_beat_preview.clone(),
-                unplaced_beat_preview: payload.unplaced_beat_preview.clone(),
+                unplaced_beat_preview: updated.2,
                 content_version: updated.0,
                 content_updated_at: updated.1,
                 foreshadow_rows: authoritative_foreshadows,

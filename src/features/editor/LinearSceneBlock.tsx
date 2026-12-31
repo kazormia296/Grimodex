@@ -80,17 +80,12 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   isUnplacedBeatReadStale,
+  loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
-  setLoadedBeats,
   startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
-import {
-  beatDocOf,
-  clearUnplacedBeatBasis,
-  recordUnplacedBeatBasis,
-  retainedBeatsOf,
-} from "./beat/unplacedBeatBasis";
+import { beatsForBodySave, retainedBeatsOf } from "./beat/unplacedBeatBasis";
 import {
   useAutoSave,
   type AutoSave,
@@ -482,8 +477,11 @@ function MountedSceneBlock({
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
       const baselineAtStart = sceneBodyBaselineRef.current;
-      const unplacedBeatsDoc = JSON.stringify(
-        useUnplacedBeatsStore.getState().getBeats(sceneId),
+      const unplacedBeatsDoc = beatsForBodySave(
+        sceneId,
+        JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
+        sceneVersionRef.current,
+        baselineAtStart,
       );
       const persisted = await persistSceneBody(sceneId, docAtStart, {
         baseVersion: sceneVersionRef.current,
@@ -1338,18 +1336,7 @@ function MountedSceneBlock({
             })
             .finally(() => beatLoad?.settle());
         } else {
-          // 読めた列は store へ入れる。読めない列は見送り、置き場には入れない。
-          try {
-            const beats = JSON.parse(full.unplacedBeatsDoc);
-            setLoadedBeats(sceneId, beats);
-            // 読んだ列を基点にする（W10a-1 の R3）。配列でなければ置き場も基点も触らない。
-            if (Array.isArray(beats)) {
-              recordUnplacedBeatBasis(sceneId, full.version, beatDocOf(beats));
-            }
-          } catch {
-            // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
-            clearUnplacedBeatBasis(sceneId);
-          }
+          loadUnplacedBeatDoc(sceneId, full.version, full.unplacedBeatsDoc);
         }
         const parsed = blankIfEmptyDoc(
           content && content !== "{}" ? JSON.parse(content) : "",
