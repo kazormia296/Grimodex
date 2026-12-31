@@ -30,7 +30,7 @@ interface Pane {
   editor: () => Editor | null;
   composing: () => boolean;
   sameBody: (doc: Node, base: SavedBody) => boolean;
-  beatsChanged: () => boolean;
+  captureBeats: (chooseCurrent: boolean) => () => boolean;
   request?: { nonce: number; check: ReloadCheck };
 }
 
@@ -85,7 +85,8 @@ export function captureReload(
         : choice?.gate === gate
           ? choice.doc
           : (pending?.doc ?? saved.get(gate));
-    if (pane.composing() || (!choice && pane.beatsChanged())) return null;
+    const beatsChanged = pane.captureBeats(!!choice);
+    if (pane.composing() || beatsChanged()) return null;
     if (!base || !pane.sameBody(doc, base)) {
       if (choice || pending || !peerWrite || !pane.sameBody(doc, peerWrite.doc))
         return null;
@@ -100,7 +101,12 @@ export function captureReload(
       )
         return true;
       const now = gate.captureSave(editor);
-      if (!now || pane.composing() || (applying && pending && !pending.ok))
+      if (
+        !now ||
+        pane.composing() ||
+        beatsChanged() ||
+        (applying && pending && !pending.ok)
+      )
         return false;
       // 世代だけでは undo と、世代を進めない投影のどちらも判定できない。
       if (
@@ -160,12 +166,17 @@ export function reloadCheck(
   const pane = panes.get(encodeDocumentKey(key))?.get(instance);
   if (pane?.request?.nonce === nonce) return pane.request.check;
   // 通常の通知を経ない直接の再読でも、進行中の保存より後の打鍵は保護する。
-  const base = pane && writing.get(pane.gate)?.doc;
-  if (pane && base)
-    return () => {
-      const editor = pane.editor();
-      return (
-        !!editor && !pane.composing() && pane.sameBody(editor.state.doc, base)
-      );
-    };
+  const pending = pane && writing.get(pane.gate);
+  if (!pane || !pending) return;
+  const beatsChanged = pane.captureBeats(false);
+  return (applying) => {
+    const editor = pane.editor();
+    return (
+      !!editor &&
+      !pane.composing() &&
+      !beatsChanged() &&
+      (!applying || pending.ok === true) &&
+      pane.sameBody(editor.state.doc, pending.doc)
+    );
+  };
 }

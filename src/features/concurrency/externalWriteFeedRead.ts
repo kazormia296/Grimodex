@@ -324,6 +324,9 @@ export function notifyEditorDocument(
 ): void {
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
+  // 同じ poll で既に発行した番号に結び付く照合先を、次の行で替えない。
+  const key = encodeDocumentKey(documentKey);
+  if (reloaded?.has(key)) return;
   const state = useEditorSessionStore.getState();
   const dirty =
     state.isDocumentDirty?.(documentKey) ??
@@ -344,8 +347,8 @@ export function notifyEditorDocument(
       (event.domain === "codex" || isUnaddressedWrite(event)) &&
       // 既存の帯には「保持」中の再通知も従来どおり届ける。
       !extStore.conflicts.some(
-        ({ documentKey: key }) =>
-          key && encodeDocumentKey(key) === encodeDocumentKey(documentKey),
+        ({ documentKey }) =>
+          documentKey && encodeDocumentKey(documentKey) === key,
       )
     ) {
       const fields = [...(detailTargets.get(documentKey.id) ?? [])].filter(
@@ -362,9 +365,6 @@ export function notifyEditorDocument(
       entityId: event.entityId,
     });
   } else {
-    // 改名の元の行と宛先の行が同じ読取りに入っても、再読は一度で足りる。
-    const key = encodeDocumentKey(documentKey);
-    if (reloaded?.has(key)) return;
     reloaded?.add(key);
     extStore.bumpReloadNonce(documentKey);
   }

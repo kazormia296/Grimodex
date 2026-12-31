@@ -68,7 +68,12 @@ import {
   createRevision,
   getLatestRevisionContent,
 } from "@/features/revision/api";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  isUnplacedBeatListReplacedSince,
+  unplacedBeatEditRevision,
+  unplacedBeatListMark,
+  useUnplacedBeatsStore,
+} from "@/features/editor/beat/unplacedBeatsStore";
 import {
   announcePersistedBinding,
   registerLoadingSurface,
@@ -890,16 +895,37 @@ export function useEditorPaneSave({
         },
         composing: () =>
           !!editorRef.current && isEditorComposing(editorRef.current),
-        beatsChanged: () => {
+        captureBeats(chooseCurrent) {
           const binding = mutationGate.captureSave()?.binding;
-          return (
+          if (binding?.kind !== "tree" || binding.nodeType !== "scene")
+            return () => false;
+          const beats = () =>
+            useUnplacedBeatsStore.getState().getBeats(binding.id);
+          const selected = beats();
+          const mark = unplacedBeatListMark(binding.id);
+          const doc = beatDocOfList(selected);
+          if (
+            !chooseCurrent &&
             isDirtyRef.current &&
-            binding?.kind === "tree" &&
-            binding.nodeType === "scene" &&
-            beatDocOfList(
-              useUnplacedBeatsStore.getState().getBeats(binding.id),
-            ) !== getUnplacedBeatBasis(binding.id)?.doc
-          );
+            doc !== getUnplacedBeatBasis(binding.id)?.doc
+          )
+            return () => true;
+          return () => {
+            const now = beats();
+            if (!isDirtyRef.current || now === selected) return false;
+            // 分割の相手が先に列を読み込んだ時は、その列からの編集だけを見る。
+            if (isUnplacedBeatListReplacedSince(binding.id, mark))
+              return (
+                beatDocOfList(now) !== getUnplacedBeatBasis(binding.id)?.doc
+              );
+            // 読取り中の末尾への追加（生成・Grid）は列の再読が扱う。追加後に打った分は守る。
+            return (
+              beatDocOfList(now.slice(0, selected.length)) !== doc ||
+              now
+                .slice(selected.length)
+                .some((beat) => unplacedBeatEditRevision(beat.content) > 0)
+            );
+          };
         },
       },
     );

@@ -30,7 +30,7 @@ function pane() {
       composing: () => state.composing,
       sameBody: (current, base) =>
         current.eq(schema.nodeFromJSON(base.toJSON())),
-      beatsChanged: () => false,
+      captureBeats: () => () => false,
     }),
   );
   return { gate, state, id };
@@ -69,6 +69,20 @@ it("保存の応答が失敗なら、保存を頼んだ時の本文であって�
   finish(false);
   expect(reloadCheck(key, id, 1)!(true)).toBe(false);
 });
+
+it.each([true, false, undefined])(
+  "予約番号が異なる時も入替時に保存の成功を確認する（結果: %s）",
+  (result) => {
+    const { gate, state, id } = pane();
+    state.doc = doc("保存中");
+    const finish = startReloadBodySave(gate, state.doc);
+    expect(captureReload(key, undefined)!(2)).toBe(true);
+    const check = reloadCheck(key, id, 1)!;
+    expect(check()).toBe(true);
+    if (result !== undefined) finish(result);
+    expect(check(true)).toBe(result === true);
+  },
+);
 
 it("読込みの途中に次の保存が終わっても、照合先をその本文に変えない", () => {
   const { gate, state, id } = pane();
