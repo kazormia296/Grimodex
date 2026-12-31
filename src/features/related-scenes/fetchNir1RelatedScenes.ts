@@ -135,12 +135,16 @@ export async function fetchNir1RelatedPastScenes(
         ? ruleScenes
         : [];
     session?.completeFetch();
-    // A Graph-only row keeps its navigation handle in the Native operation, so
-    // the operation outlives an empty-IR "raw" result while the row is held.
+    // Both the single row and the separate list need the Native operation for
+    // invalidation, even though only the single row has a navigation handle.
     // Otherwise release it, but only after the Graph declaration has reached
     // Native: a release that overtakes `unused` would cancel the ticket and
     // lose the late Graph result's cache entry and graph-ready.
-    if (result.kind === "raw" && completed?.graph?.graphOnly == null) {
+    if (
+      result.kind === "raw" &&
+      completed?.graph?.graphOnly == null &&
+      !completed?.graph?.graphOnlyList?.length
+    ) {
       if (graphWait)
         void graphWait.settled().then(() => session?.releaseOperation());
       else session?.releaseOperation();

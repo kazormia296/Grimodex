@@ -1,18 +1,16 @@
 /**
  * 提案（`propose_scene_body`）と手順（session plan）の結び付け（D9a・D10・D50〜D53）。
  *
- * owner は、この口を注入された時だけ使う。注入しない既定では使わない（本番の配線は、門と
- * 旗と一緒に入れる、未接続）。注入しない既定では、ここの読みも書きも走らない。
+ * 計画の旗が閉じている時は、提案の結び付けも回の開始時の片付けも走らない。
  *
  * - `linkSessionPlanProposal`：同じ会話に active な plan がある時だけ、`in_progress`
- *   の手順を数える。1 件なら、pending の link（`tool_call`・`stage`・`pending`）を書く。
+ *   で承認待ちでない手順を Native が数える。1 件なら、pending の link（`tool_call`・`stage`・`pending`）を書く。
  *   0 件・2 件以上・書けない時は、提案を送らない（例外で拒む）。plan が無ければ null。
  * - `settleSessionPlanProposal`：提案の結果で、同じ ref の outcome を更新する。
  *
  * 文面は固定にする。Rust の文面は AI に渡さない（D43）。
  */
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
-import { parseSessionPlanReadResult } from "./sessionPlanRead.js";
 
 /**
  * 提案の道具のうち、stagingId と結び付けを受ける 1 本（D55）。
@@ -64,7 +62,7 @@ export interface SessionPlanSettleInput {
   readonly outcome: "proposed" | "failed";
 }
 
-/** owner に注入する口。いまはどこからも注入しない（未接続）。 */
+/** owner に注入する提案の口。 */
 export interface SessionPlanProposalPort {
   readonly stagingIdOf: (
     capability: string,
@@ -81,23 +79,59 @@ export interface SessionPlanProposalPort {
   readonly settle: (input: SessionPlanSettleInput) => Promise<void>;
 }
 
+function isWorkId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 512 &&
+    !value.includes("\0") &&
+    [...value].length <= 256
+  );
+}
+
 /** 読み・書きの呼出し。失敗は、Rust の文面を持たない固定の例外にする。 */
 async function callWorkMain(
   backend: WorkBackend,
   payload: Record<string, unknown>,
   onFailure: () => Error,
-): Promise<string> {
-  if (typeof backend.sessionWorkMain !== "function") throw onFailure();
+): Promise<unknown> {
+  if (
+    !isWorkId(payload.projectId) ||
+    !isWorkId(payload.chatSessionId) ||
+    typeof backend.sessionWorkMain !== "function"
+  )
+    throw onFailure();
   try {
-    return await backend.sessionWorkMain(payload);
+    const raw = await backend.sessionWorkMain(payload);
+    if (typeof raw !== "string") throw new TypeError();
+    return JSON.parse(raw);
   } catch {
     throw onFailure();
   }
 }
 
+/** 回の持ち主が確定した会話だけを渡す。計画や結び付きを呼び手には選ばせない。 */
+export async function resolveStaleApprovalLinks({
+  backend,
+  projectId,
+  chatSessionId,
+}: Pick<
+  SessionPlanLinkInput,
+  "backend" | "projectId" | "chatSessionId"
+>): Promise<void> {
+  const failed = () => new Error("MASTRA_AGENT_TURN_FAILED");
+  const count = await callWorkMain(
+    backend,
+    { projectId, chatSessionId, op: "resolve_stale_approval_links" },
+    failed,
+  );
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0)
+    throw failed();
+}
+
 /**
  * 提案を手順に結び付ける。plan が無い会話では null（従来どおり手順に結ばない）。
- * 1 件の `in_progress` 手順があれば、pending の link を書いて、その手順を返す。
+ * 承認待ちを除いて候補が 1 件なら、pending の link を書いて、その手順を返す。
  */
 export async function linkSessionPlanProposal(
   input: SessionPlanLinkInput,
@@ -108,32 +142,27 @@ export async function linkSessionPlanProposal(
   };
   const refuse = () =>
     new SessionPlanProposalRefused(SESSION_PLAN_PROPOSAL_LINK_REFUSAL);
-  const planText = await callWorkMain(
+  const candidate = await callWorkMain(
     input.backend,
-    { ...scope, op: "read_plan" },
+    { ...scope, op: "proposal_candidate" },
     refuse,
   );
-  let plan: ReturnType<typeof parseSessionPlanReadResult>;
-  try {
-    plan = parseSessionPlanReadResult(planText);
-  } catch {
-    throw refuse();
-  }
   input.assertLive();
-  if (plan === null) return null;
-  const inProgress = plan.tasks.filter((task) => task.status === "in_progress");
-  const [task] = inProgress;
-  if (inProgress.length !== 1 || task === undefined) {
+  if (candidate === null) return null;
+  if (typeof candidate !== "object" || !("taskId" in candidate)) throw refuse();
+  const { taskId } = candidate;
+  if (taskId === null) {
     throw new SessionPlanProposalRefused(
       SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
     );
   }
+  if (!isWorkId(taskId)) throw refuse();
   const written = await callWorkMain(
     input.backend,
     {
       ...scope,
       op: "record_task_link",
-      taskId: task.taskId,
+      taskId,
       kind: "tool_call",
       refId: input.stagingId,
       effect: "stage",
@@ -151,7 +180,7 @@ export async function linkSessionPlanProposal(
         ...scope,
         backend: input.backend,
         stagingId: input.stagingId,
-        taskId: task.taskId,
+        taskId,
         outcome: "failed",
       });
     } catch {
@@ -159,7 +188,7 @@ export async function linkSessionPlanProposal(
     }
     throw error;
   }
-  return { taskId: task.taskId };
+  return { taskId };
 }
 
 /** 提案の結果で、同じ link の outcome を更新する（同じ ref の再記録）。 */
@@ -184,13 +213,6 @@ export async function settleSessionPlanProposal(
   if (!isLinkWritten(written)) throw unsettled();
 }
 
-/** N-API の結果（JSON の文字列）が「記録された」「変わらなかった」かを見る。 */
-function isLinkWritten(raw: string): boolean {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return false;
-  }
+function isLinkWritten(value: unknown): boolean {
   return value === "recorded" || value === "unchanged";
 }
