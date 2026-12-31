@@ -417,7 +417,7 @@ export interface MastraTurnOwnerOptions {
     response: AgentWireResponse,
     backend: MastraTurnBackend,
     callerIdentity: unknown,
-    deferActivation?: (activate: () => void) => void,
+    deferActivation?: (activate: () => void, toolCallId: string) => void,
   ) => Promise<unknown>;
   readonly agentAuthorityRequestId?: (input: AgentToolRequestIdInput) => string;
   readonly bindWriteCapability?: (
@@ -563,6 +563,7 @@ interface Turn {
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
   missingExposure?: boolean;
+  deferredWriteGrants?: Map<string, () => void>;
   approval?: ReturnType<typeof createMastraApproval>;
   readOnlyContinuation?: boolean;
   memorySaveFailed: boolean;
@@ -1603,7 +1604,9 @@ export function createMastraTurnOwner(
         }
       }
       const guardGrants = !!(
-        turn.assertCurrentMemoryRun || turn.recordingStarted
+        turn.assertCurrentMemoryRun ||
+        turn.recordingStarted ||
+        turn.deferredWriteGrants
       );
       if (guardGrants) assertActionLive(turn);
       if (recording && turn.recordingStarted && !turn.recordingRefused) {
@@ -1641,7 +1644,8 @@ export function createMastraTurnOwner(
           .catch(() => undefined);
         assertActionLive(turn);
       }
-      // Policy checks can outlive the turn. Publish the whole batch only while live.
+      // 段を記録する回は、同じ応答の先行する読みで版が欠けることがある。
+      // 方針の検査は応答時に行い、発行は各道具の実行判定を通るまで待つ。
       const pendingGrants: Array<() => void> = [];
       const withCapabilities = options.issueWriteCapabilities
         ? await options.issueWriteCapabilities(
@@ -1651,7 +1655,14 @@ export function createMastraTurnOwner(
             backend,
             turn.identity,
             guardGrants
-              ? (activate) => pendingGrants.push(activate)
+              ? (activate, id) => {
+                  if (turn.deferredWriteGrants)
+                    turn.deferredWriteGrants.set(
+                      toolCallKey(args.auditContext.executionId, id),
+                      activate,
+                    );
+                  else pendingGrants.push(activate);
+                }
               : undefined,
           )
         : response;
@@ -2821,7 +2832,7 @@ export function createMastraTurnOwner(
       ) => {
         const key = toolCallKey(executionId, toolCallId);
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
-        if (turn.recordingRefused && !needsApproval)
+        if (turn.missingExposure || (turn.recordingRefused && !needsApproval))
           throw new Error(MASTRA_WRITE_REFUSED);
         const approval = turn.approval;
         const begin =
@@ -2845,6 +2856,14 @@ export function createMastraTurnOwner(
           ? exchange?.grant
           : writeCapabilities.get(key);
         writeCapabilities.delete(key);
+        if (!needsApproval && grant && turn.deferredWriteGrants) {
+          assertActionLive(turn);
+          const activate = turn.deferredWriteGrants.get(key);
+          if (!activate)
+            throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
+          turn.deferredWriteGrants.delete(key);
+          activate();
+        }
 
         const dispatchWrite = async (hold?: HoldWrite) => {
           if (needsApproval) {
@@ -3668,6 +3687,7 @@ export function createMastraTurnOwner(
               });
             }
             const runId = turn.recordingStarted?.runId ?? memoryRunId;
+            if (useSteps && runId) turn.deferredWriteGrants = new Map();
             turn.memorySaved = false;
             let saveThrew = false;
             const generation = runTurn({
@@ -3677,6 +3697,8 @@ export function createMastraTurnOwner(
                 isLimitResponse: () => loopState.limitMessageInserted,
                 onMissingExposure: () => {
                   turn.missingExposure = true;
+                  turn.deferredWriteGrants?.clear();
+                  writeCapabilities.clear();
                 },
                 onSaveOutcome: ({ refusedNewMessages, failedMessages }) => {
                   saveThrew = failedMessages > 0;

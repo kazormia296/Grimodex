@@ -98,8 +98,7 @@ export function createMastraAgentTools(input: {
             if (
               binding === undefined ||
               input.isToolDeclared?.(name) === false ||
-              (!binding.readOnly &&
-                input.steps?.canExecute(toolCallId, name) === false)
+              input.steps?.canExecute(toolCallId, name) === false
             ) {
               const message = `Tool not available this turn: ${name}`;
               input.onToolResult?.({

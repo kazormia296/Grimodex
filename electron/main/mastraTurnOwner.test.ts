@@ -105,6 +105,7 @@ import {
   agentAuthorityRequestId,
   agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
+  isAgentAuthorityGrantCurrent,
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
 import {
@@ -1207,11 +1208,11 @@ describe("Mastra の回の記録", () => {
         backend,
         identity as never,
         defer &&
-          ((publish) =>
+          ((publish, id) =>
             defer(() => {
               activate();
               publish();
-            })),
+            }, id)),
         { issuer: "mastra" },
       ),
     );
@@ -4827,17 +4828,44 @@ describe("M4 read bindings (T-b)", () => {
     expect(h.types()).toEqual([...audit, ...audit]);
   });
 
-  it("版を返せない読みの後は、次の応答で書込み許可を発行せず読みを続ける", async () => {
+  async function runWithCodexRead(verified: boolean) {
     const request = startRequest(TURN_A, {
-      tools: ["get_codex_entry", "create_foreshadow", "get_scene"],
+      tools: [
+        "get_codex_entry",
+        "create_foreshadow",
+        "get_scene",
+        "delete_event",
+      ],
     });
+    const { approval, begin } = approvalFixture();
+    const resolveRun = vi.spyOn(approval.recorder, "resolveRun");
+    const write = (id: string) => ({
+      type: "tool_use" as const,
+      id,
+      name: "create_foreshadow",
+      input: { title: id },
+    });
+    const writer = vi.fn(async () =>
+      JSON.stringify({ entityId: "clue", undoJournalId: "undo" }),
+    );
     const issue = vi.fn<
       NonNullable<MastraTurnOwnerOptions["issueWriteCapabilities"]>
-    >(async (_, __, response) => response);
+    >((sender, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        sender,
+        { ...args },
+        response,
+        backend,
+        identity as never,
+        defer,
+        { issuer: "mastra" },
+      ),
+    );
     const execute = vi.fn(async () => ({
       text: "read",
       summary: "read",
       tokensUsed: 1,
+      ...(verified && { exposure: [] }),
     }));
     const h = harness({
       memoryOwner: new MemoryRuntimeOwner({
@@ -4852,10 +4880,33 @@ describe("M4 read bindings (T-b)", () => {
       } as unknown as NativeMemoryBackend),
       memoryRunRecorder: admittedMemoryRun,
       nativeMemoryMethods: memorySettings(true),
+      approval,
       issueWriteCapabilities: issue,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      agentAuthorityRequestId,
+      nativeWriterMethods: { agentForeshadowCreate: writer },
       responses: [
-        responseWith("tool_use", "", ["get_codex_entry"]),
-        responseWith("tool_use", "", ["create_foreshadow", "get_scene"]),
+        {
+          stopReason: "tool_use",
+          blocks: [
+            write("before"),
+            ...responseWith("tool_use", "", ["get_codex_entry"]).blocks,
+            write("after"),
+          ],
+        },
+        {
+          stopReason: "tool_use",
+          blocks: [
+            write("later"),
+            {
+              type: "tool_use",
+              id: "delete",
+              name: "delete_event",
+              input: { eventId: "event" },
+            },
+            ...responseWith("tool_use", "", ["get_scene"]).blocks,
+          ],
+        },
         responseWith("end_turn", "done"),
       ],
       runTurn: async (input) => {
@@ -4874,10 +4925,34 @@ describe("M4 read bindings (T-b)", () => {
     );
     expect(result.loopResult?.finalText).toBe("done");
     expect(execute).toHaveBeenCalledTimes(2);
+    return { issue, writer, resolveRun, begin, approval };
+  }
+
+  it("版を返せない読みの後は、同じ応答の後続の許可を発行せず、次の応答の承認対象も observe しない", async () => {
+    const { issue, writer, resolveRun, begin, approval } =
+      await runWithCodexRead(false);
     expect(issue).toHaveBeenCalledOnce();
-    expect(issue.mock.calls[0]![2].blocks).toMatchObject([
-      { name: "get_codex_entry" },
-    ]);
+    expect(writer).toHaveBeenCalledOnce();
+    const reply = (await issue.mock.results[0]!.value) as AgentWireResponse;
+    const after = reply.agentAuthorityCapabilities!.after!;
+    expect(
+      isAgentAuthorityGrantCurrent(
+        after,
+        issue.mock.calls[0]![0],
+        PROJECT_ID,
+        "after",
+        "create_foreshadow",
+      ),
+    ).toBe(false);
+    expect(resolveRun).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(approval.recorder.openApproval).not.toHaveBeenCalled();
+  });
+
+  it("露出なしを確認できた時は後続の許可を発行し、次の応答の承認対象を observe する", async () => {
+    const { writer, resolveRun } = await runWithCodexRead(true);
+    expect(writer).toHaveBeenCalledTimes(3);
+    expect(resolveRun).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -7048,12 +7123,12 @@ describe("workspace lifecycle with the optional M participant", () => {
           response,
           backend,
           identity as never,
-          (publish) => {
+          (publish, id) => {
             stage();
             defer!(() => {
               activate();
               publish();
-            });
+            }, id);
           },
         );
         if (phase === "issuer") await Promise.resolve().then(memory.revoke);

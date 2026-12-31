@@ -123,6 +123,9 @@ describe("Mastra completed-batch history", () => {
         steps: [step(1), step(2, [call]), step(3)],
       }).then(send);
     await expect(replay(codex)).rejects.toThrow(
+      "MASTRA_MEMORY_REENTRY_UNVERIFIABLE",
+    );
+    await expect(replay({ ...codex, args: null })).rejects.toThrow(
       "MASTRA_MEMORY_REENTRY_HISTORY_INVALID",
     );
     expect(send).not.toHaveBeenCalled();

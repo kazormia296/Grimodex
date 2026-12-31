@@ -16,6 +16,17 @@ import type {
 
 type ToolResult = string | { type: "error-text"; value: string };
 
+// 履歴の置換対象とは別に、版の欠けの後も保存物を書き換えない道具だけを許す。
+const allowedAfterMissingExposure = new Set([
+  ...durableReadTools,
+  "get_ui_state",
+  "get_app_help_index",
+  "get_app_help",
+  "ask_user",
+  "show_figure",
+  "show_page",
+]);
+
 /** One instance per SDK generate. Only the completed iteration may release the next send. */
 export function createDurableMemorySteps(
   backend: ScopedMemoryBackend,
@@ -79,12 +90,12 @@ export function createDurableMemorySteps(
   return {
     assertReady,
     canExecute(id: string, name: string) {
-      // 保存失敗は回を止める。版の欠けは道具を断り、その結果も段に残す。
+      // 保存失敗は回を止める。版の欠けで断った結果は段に残す。
       assertHealthy();
       // 逐次実行なので、計数などで fill まで届かなかった読みもここで分かる。
       if (callFor(id, name).index !== filled)
         throw fail(new Error("MASTRA_MEMORY_STEP_INCOMPLETE"));
-      return !missingExposure || durableReadTools.has(name);
+      return !missingExposure || allowedAfterMissingExposure.has(name);
     },
     stopped() {
       fail(new Error("MASTRA_MEMORY_STEP_NOT_FILLED_ON_STOP"));

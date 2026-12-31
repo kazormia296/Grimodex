@@ -1553,7 +1553,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   response: unknown,
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
-  deferActivation?: (activate: () => void) => void,
+  deferActivation?: (activate: () => void, toolCallId: string) => void,
   {
     ledger,
     issuer,
@@ -1657,7 +1657,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
         if (record) record.turnHooks = turnHooks;
       }
     };
-    if (deferActivation) deferActivation(activate);
+    if (deferActivation) deferActivation(activate, toolCallId);
     else activate();
     issued.set(toolCallId, prepared.grant);
   }

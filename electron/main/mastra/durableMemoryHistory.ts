@@ -117,13 +117,14 @@ export async function restoreDurableMastraHistory(input: {
         !toolCallId.trim() ||
         toolCallId !== toolCallId.trim() ||
         !toolNames.has(toolName) ||
-        missingCodexExposure(toolName, result, saved.exposure) ||
         callsInBatch.has(toolCallId) ||
         !args ||
         typeof args !== "object" ||
         Array.isArray(args)
       )
         throw invalidHistory();
+      if (missingCodexExposure(toolName, result, saved.exposure))
+        throw new Error("MASTRA_MEMORY_REENTRY_UNVERIFIABLE");
       callsInBatch.add(toolCallId);
 
       const toolInput = structuredClone(args) as Record<string, unknown>;
