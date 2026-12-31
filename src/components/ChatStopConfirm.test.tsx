@@ -10,6 +10,7 @@ import {
 import "@/lib/i18n";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import {
+  canProceedAfterChatStop,
   confirmStopActiveTurn,
   useChatStopConfirmStore,
 } from "@/application/lifecycle/chatStopConfirm";
@@ -40,7 +41,7 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
 
   it("了承すると停止してから通す", async () => {
     render(<ChatStopConfirmHost />);
-    let decision!: Promise<boolean> | true;
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
     act(() => {
       decision = confirmStopActiveTurn("close");
     });
@@ -50,13 +51,13 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/中断して終了しますか/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "中断して終了" }));
-    await expect(Promise.resolve(decision)).resolves.toBe(true);
+    expect(canProceedAfterChatStop(await decision)).toBe(true);
     expect(stop).toHaveBeenCalledOnce();
   });
 
   it("断ると停止せずに取りやめる", async () => {
     render(<ChatStopConfirmHost />);
-    let decision!: Promise<boolean> | true;
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
     act(() => {
       decision = confirmStopActiveTurn("switch");
     });
@@ -72,9 +73,9 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
   });
 
   it("確認中に応答が自然に終わっても、違う種類の要求は通さない", async () => {
-    let first!: Promise<boolean> | true;
-    let same!: Promise<boolean> | true;
-    let other!: Promise<boolean> | true;
+    let first!: ReturnType<typeof confirmStopActiveTurn>;
+    let same!: typeof first;
+    let other!: typeof first;
     act(() => {
       first = confirmStopActiveTurn("switch");
     });
@@ -88,14 +89,14 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     act(() => {
       useChatStopConfirmStore.getState().request?.answer(true);
     });
-    await expect(Promise.resolve(first)).resolves.toBe(true);
+    expect(canProceedAfterChatStop(await first)).toBe(true);
     expect(stop).not.toHaveBeenCalled();
   });
 
   it("確認中の同じ種類は同じ答えを待ち、違う種類は取りやめる", async () => {
-    let first!: Promise<boolean> | true;
-    let same!: Promise<boolean> | true;
-    let other!: Promise<boolean> | true;
+    let first!: ReturnType<typeof confirmStopActiveTurn>;
+    let same!: typeof first;
+    let other!: typeof first;
     act(() => {
       first = confirmStopActiveTurn("switch");
       same = confirmStopActiveTurn("switch");
@@ -106,7 +107,7 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     act(() => {
       useChatStopConfirmStore.getState().request?.answer(true);
     });
-    await expect(Promise.resolve(first)).resolves.toBe(true);
+    expect(canProceedAfterChatStop(await first)).toBe(true);
     expect(stop).toHaveBeenCalledOnce();
   });
 });

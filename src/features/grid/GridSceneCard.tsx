@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useNodeBeatPreview, useTreeStore } from "@/features/tree/treeStore";
+import { hasSceneDeleteContent } from "@/features/tree/sceneDeleteConfirmation";
 import { StatusBadge } from "@/features/tree/StatusBadge";
 import {
   prepareUnplacedBeatsForGrid,
@@ -174,7 +175,11 @@ function GridSceneCardImpl({
     if (isMultiSelect) {
       onRequestDeleteConfirm?.(Array.from(selectedSceneIds));
     } else {
-      const needsConfirm = liveCharCount > 0 || !!scene.synopsis;
+      const needsConfirm = hasSceneDeleteContent(
+        liveCharCount,
+        scene.synopsis,
+        preview.placed,
+      );
       if (needsConfirm && onRequestDeleteConfirm) {
         onRequestDeleteConfirm([scene.id]);
       } else {

@@ -22429,7 +22429,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 </details>
 
-### ws (8.23.2)
+### ws (8.23.4)
 
 - License: MIT
 - Repository: https://github.com/websockets/ws

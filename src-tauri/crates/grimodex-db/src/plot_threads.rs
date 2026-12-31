@@ -399,6 +399,11 @@ where
     <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
+pub(crate) fn thread_has_plans(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM plot_thread_plans WHERE thread_id = ?1")?
+        .exists([thread_id])
+}
+
 fn delete_versioned_row(
     db: &Database,
     table: &str,
@@ -455,6 +460,12 @@ fn delete_versioned_row(
         );
         let before = load_row(conn, table, &id)?
             .ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
+        if table == "plot_threads" {
+            anyhow::ensure!(
+                !thread_has_plans(conn, &id)?,
+                "PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread plans changed since snapshot"
+            );
+        }
         let delete_sql = format!("DELETE FROM {table} WHERE id = ? AND version = ?");
         Database::execute_with_conn(
             conn,

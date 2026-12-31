@@ -93,6 +93,14 @@ pub struct SkippedLink {
     pub kind: String,
     pub reason: String,
     pub count: usize,
+    #[serde(default, rename = "versionCounts", skip_serializing_if = "Option::is_none")]
+    pub version_counts: Option<VersionCounts>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
+pub struct VersionCounts {
+    pub total: usize,
+    pub restored: usize,
 }
 
 fn require_non_empty(value: &str, name: &str) -> anyhow::Result<()> {

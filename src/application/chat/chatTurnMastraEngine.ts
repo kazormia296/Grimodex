@@ -19,6 +19,7 @@ import {
 } from "@/../electron/shared/mastraUiToolDefinitions";
 import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
 import {
+  isMastraAgentTurnProvider,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
   type MastraAgentTurnProgressUsage,
   type MastraAgentTurnStartRequest,
@@ -82,6 +83,9 @@ export interface MastraTurnEngineRuntimeValues {
 
 interface EligibilityInput {
   provider: string | null | undefined;
+  apiVariant?: string | null;
+  resolvedEndpointId?: string | null;
+  agentOff?: boolean;
   chatSessionId: string | null;
   projectId: string | null;
   projectLoaded: boolean;
@@ -96,6 +100,7 @@ interface EligibilityInput {
 
 export interface MastraTurnAdmissionInput {
   turnId: string;
+  route?: ResolvedChatTurnRoute | null;
   provider: string | null | undefined;
   chatSessionId: string | null;
   projectId: string | null;
@@ -179,7 +184,13 @@ export type MastraTurnResult =
 
 function shouldUse(input: EligibilityInput): boolean {
   if (
-    !["anthropic", "openai", "openrouter"].includes(input.provider ?? "") ||
+    !isMastraAgentTurnProvider(
+      input.provider,
+      input.toolProtocol,
+      input.apiVariant,
+      input.agentOff === true,
+    ) ||
+    (input.provider === "openai-compatible" && !input.resolvedEndpointId) ||
     !input.chatSessionId?.trim() ||
     !input.projectId ||
     (input.projectId === "default-project" && !input.projectLoaded) ||
@@ -330,6 +341,9 @@ export function createMastraTurnAttempt(
     !input.chatSessionId ||
     !shouldUse({
       provider: input.provider,
+      apiVariant: input.route?.apiVariant,
+      resolvedEndpointId: input.route?.resolvedEndpointId,
+      agentOff: input.route?.surface === "chat",
       chatSessionId: input.chatSessionId,
       projectId: input.projectId,
       projectLoaded: input.projectLoaded,

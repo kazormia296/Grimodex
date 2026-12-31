@@ -16,6 +16,14 @@ mod unsaved;
 
 pub(crate) use unsaved::foreshadow_unsaved;
 
+// delete_cv_on_* の保護条件と同じ。版の本文は削除の応答や履歴には載せない。
+const DELETED_VERSIONS: &str = "entity_id=?1
+    AND id NOT IN (SELECT version_id FROM project_snapshot_entries)
+    AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL)
+    AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL)
+    AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL)";
+const VERSION_BYTES: usize = 2 * 1024 * 1024;
+
 const SCENE_DIRECT: [&str; 2] = ["label", "scenePin"];
 const NEW_LINKS: &[&str] = &[
     "setups", "payoffs", "payoffScene", "payoffSupport", "sceneEvent", "plot", "plotBranch",
@@ -34,6 +42,8 @@ fn notice_kind(name: &str) -> &str {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     rows: BTreeMap<String, Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    versions_over_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     discarded: Vec<SkippedLink>,
     unreadable: BTreeMap<String, usize>,
@@ -72,6 +82,7 @@ impl Outcome {
                 kind: kind.into(),
                 reason: reason.into(),
                 count,
+                version_counts: None,
             });
         }
     }
@@ -115,6 +126,7 @@ impl Snapshot {
                 "detail" => ("codex_detail_definitions", "definition_id"),
                 "tag" => ("codex_tags", "tag_id"),
                 "label" => ("labels", "label_id"),
+                "mapPosition" | "mapEdge" => ("map_boards", "board_id"),
                 "scenePin" if kind == "scene" => ("codex_entries", "entry_id"),
                 "scenePin" => ("tree_nodes", "scene_id"),
                 "relation" | "dismissed" => ("codex_entries", ""),
@@ -151,6 +163,47 @@ impl Snapshot {
         Ok(())
     }
 
+    fn scene_versions(&mut self, conn: &Connection, original: &str) -> anyhow::Result<bool> {
+        // 種類別の索引を版番号順にたどり、本文全体を並べ替えずに済ませる。
+        let mut stmt = conn.prepare(&format!(
+            "SELECT * FROM content_versions WHERE entity_type='scene' AND {DELETED_VERSIONS}
+             UNION ALL SELECT * FROM content_versions WHERE entity_type='note' AND {DELETED_VERSIONS}
+             ORDER BY version_number DESC"
+        ))?;
+        let mut rows = stmt.query([original])?;
+        let mut remaining = VERSION_BYTES;
+        let mut seen = 0;
+        while let Some(row) = rows.next()? {
+            let ValueRef::Text(bytes) = row.get_ref("content")? else {
+                *self.unreadable.entry("versions".into()).or_default() += 1;
+                seen += 1;
+                continue;
+            };
+            if bytes.len() > remaining {
+                // 上限を過ぎた古い版は本文を読まず、件数だけを残す。
+                let total: i64 = conn.query_row(
+                    &format!("SELECT count(*) FROM content_versions
+                              WHERE entity_type IN ('scene','note') AND {DELETED_VERSIONS}"),
+                    [original], |r| r.get(0),
+                )?;
+                self.versions_over_limit = Some(usize::try_from(total)? - seen);
+                return Ok(true);
+            }
+            remaining -= bytes.len();
+            seen += 1;
+            self.record("versions", row);
+        }
+        Ok(seen != 0)
+    }
+
+    fn record(&mut self, kind: &str, row: &rusqlite::Row<'_>) {
+        if let Some(value) = read_row(row) {
+            self.rows.entry(kind.into()).or_default().push(value);
+        } else {
+            *self.unreadable.entry(kind.into()).or_default() += 1;
+        }
+    }
+
     fn collect(
         &mut self,
         conn: &Connection,
@@ -161,11 +214,7 @@ impl Snapshot {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(args)?;
         while let Some(row) = rows.next()? {
-            if let Some(value) = read_row(row) {
-                self.rows.entry(kind.into()).or_default().push(value);
-            } else {
-                *self.unreadable.entry(kind.into()).or_default() += 1;
-            }
+            self.record(kind, row);
         }
         Ok(())
     }
@@ -298,6 +347,30 @@ pub(crate) fn capture(
             [project, original],
         )?;
     }
+    let column = match kind {
+        "scene" => "tree_node_id",
+        "snippet" => "snippet_id",
+        _ => "codex_entry_id",
+    };
+    snapshot.collect(
+        conn,
+        "mapPosition",
+        &format!("SELECT * FROM map_node_positions WHERE {column}=?1"),
+        [original],
+    )?;
+    // 位置番号が同じでも参照先の変わった線を結ばないよう、相手の種類と番号も照合する。
+    snapshot.collect(
+        conn,
+        "mapEdge",
+        &format!("SELECT e.*, p.id AS owner_position_id, q.node_ref_type AS peer_type,
+                         coalesce(q.tree_node_id,q.codex_entry_id,q.snippet_id,q.sticky_id,q.ai_branch_id) AS peer_id
+                    FROM map_node_positions p
+                    JOIN map_edges e ON e.from_position_id=p.id OR e.to_position_id=p.id
+                    LEFT JOIN map_node_positions q ON q.id=CASE WHEN e.from_position_id=p.id
+                        THEN e.to_position_id ELSE e.from_position_id END AND q.board_id=e.board_id
+                   WHERE p.{column}=?1"),
+        [original],
+    )?;
     // 場面のラベルとピンは下の予約件数に含まれる。作品の照合で分ける前に一度だけ数える。
     let mut count = snapshot.rows.iter()
         .filter(|(name, _)| kind != "scene" || !SCENE_DIRECT.contains(&name.as_str()))
@@ -309,6 +382,10 @@ pub(crate) fn capture(
     if kind == "scene" {
         count += unsaved.get("scenePin").copied().unwrap_or_default()
             + unsaved.get("label").copied().unwrap_or_default();
+        // 版は紐づけの実数には加えず、履歴しかない場面でも記録を予約する。
+        if snapshot.scene_versions(conn, original)? {
+            count = count.max(1);
+        }
     }
     snapshot.unsaved = Some(unsaved);
     snapshot.journal_mark = history::mark(conn, project)?;

@@ -44,6 +44,15 @@ impl Owner<'_> {
             }
         };
         match name {
+            "mapEdge" if row["from_position_id"] != row["to_position_id"] => {
+                let kind = match key(row, "peer_type")? {
+                    "scene" => "scene",
+                    "codex" => "codex-entry",
+                    "snippet" => "snippet",
+                    _ => return None,
+                };
+                Some((kind, "peer_id"))
+            }
             "relation" if codex => edge("from_codex_id", "to_codex_id"),
             "dismissed" if codex => edge("entry_id", "dismissed_id"),
             "childEntry" if codex => edge("entry_id", "parent_id"),
@@ -145,8 +154,14 @@ impl Owner<'_> {
         let Some(peer) = key(row, field) else {
             return Ok(Some(UNREADABLE));
         };
+        let undo_edge = name == "mapEdge" && self.id == self.original;
+        if undo_edge && self.map_peer_awaits_undo(kind, peer)? {
+            return Ok(None);
+        }
         let id = match self.resolve(kind, peer)? {
             Resolution::Live(id) => id,
+            // 取り消しは保留を再開しない。別の削除で不在の相手はその場で数える。
+            Resolution::Waiting(_) if undo_edge => return Ok(Some(MISSING)),
             Resolution::Waiting(id) => {
                 let mut row = row.clone();
                 row[field] = json!(id);
@@ -196,6 +211,9 @@ impl Owner<'_> {
         (field, id): (&str, &str),
         outcome: &mut Outcome,
     ) -> anyhow::Result<Skip> {
+        if name == "mapEdge" {
+            return self.map_edge(row, Some(id), outcome);
+        }
         let original_foreshadow = key(row, "foreshadow_id");
         let mut row = row.clone();
         row[field] = json!(id);

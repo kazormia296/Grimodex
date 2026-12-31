@@ -45,7 +45,10 @@ vi.mock("@tiptap/react", async (importOriginal) => {
   };
 });
 
-vi.mock("@/features/tree/api", () => ({ loadSceneFull: mockLoadSceneFull }));
+vi.mock("@/features/tree/api", () => ({
+  loadSceneFull: mockLoadSceneFull,
+  savePlacedBeatPreviewOnly: vi.fn(),
+}));
 vi.mock("@/features/editor/persistSceneBody", () => ({
   persistSceneBody: mockPersist,
 }));

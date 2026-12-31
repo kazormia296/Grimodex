@@ -1,19 +1,14 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { SearchConnectionsResult } from "./searchConnections";
-
-type Result =
-  | SearchConnectionsResult
-  | { readonly kind: "searching" }
-  | { readonly kind: "read_error" };
-
-interface RelationDetails {
-  readonly label?: string | null;
-  readonly relationType: string;
-  readonly directionality: "directed" | "symmetric";
-}
+import type { RelationPathHop } from "../../../../electron/shared/codexRelationPaths";
+import type {
+  ConnectionsDialogResult,
+  RelationDetails,
+} from "./useConnectionsLookup";
 
 interface ConnectionsResultsProps {
-  readonly result: Result;
+  readonly result: ConnectionsDialogResult;
+  readonly evidenceRelationIds?: ReadonlySet<string>;
   readonly entryNames: ReadonlyMap<string, string>;
   readonly relationDetails: ReadonlyMap<string, RelationDetails>;
   readonly excludedEntryIds: ReadonlySet<string>;
@@ -24,10 +19,12 @@ export function ConnectionsResults({
   result,
   entryNames,
   relationDetails,
+  evidenceRelationIds,
   excludedEntryIds,
   unverifiedEntryIds,
 }: ConnectionsResultsProps) {
   const { t, i18n } = useTranslation();
+  const [expanded, setExpanded] = useState<number[]>([]);
   if (result.kind === "searching")
     return <p role="status">{t("codex.connections.searching")}</p>;
   if (result.kind === "read_error")
@@ -43,7 +40,13 @@ export function ConnectionsResults({
         </p>
       </div>
     );
-  if (result.kind === "filter_zero") return null;
+  if (result.kind === "filter_zero")
+    return (
+      <div>
+        <p>{t("codex.connections.filterZero")}</p>
+        <p>{t("codex.connections.filterZeroHint")}</p>
+      </div>
+    );
   if (result.kind === "no_path_within_limit")
     return (
       <p
@@ -57,6 +60,18 @@ export function ConnectionsResults({
       </p>
     );
 
+  const link = (relation: RelationPathHop["relations"][number]) => {
+    const { relationId, reversed } = relation;
+    const details = relationDetails.get(relationId);
+    const arrow =
+      details?.directionality === "symmetric" ? "↔" : reversed ? "←" : "→";
+    const label = details?.label?.trim() || details?.relationType || relationId;
+    return (
+      <span key={relationId} className="text-xs text-muted-foreground">
+        {t("codex.connections.link", { arrow, label })}
+      </span>
+    );
+  };
   const cutoff =
     result.kind === "cutoff_paths" || result.kind === "cutoff_expansions";
   const paths = result.paths;
@@ -89,6 +104,7 @@ export function ConnectionsResults({
       </div>
       <ul className="min-w-0 space-y-2">
         {paths.map((path, pathIndex) => {
+          const showEvidence = expanded.includes(pathIndex);
           const hasExcludedEntry = path.entryIds.some((id) =>
             excludedEntryIds.has(id),
           );
@@ -106,34 +122,29 @@ export function ConnectionsResults({
                   : t("codex.connections.between", {
                       count: path.hops.length - 1,
                     })}
+                {evidenceRelationIds && (
+                  <button
+                    type="button"
+                    className="ml-4 text-foreground underline"
+                    aria-expanded={showEvidence}
+                    onClick={() =>
+                      setExpanded(
+                        showEvidence
+                          ? expanded.filter((index) => index !== pathIndex)
+                          : [...expanded, pathIndex],
+                      )
+                    }
+                  >
+                    {showEvidence
+                      ? t("codex.connections.hideEvidence")
+                      : t("codex.connections.showEvidence")}
+                  </button>
+                )}
               </p>
               <div className="min-w-0 text-sm leading-6">
                 {path.entryIds.map((id, index) => (
                   <span key={`${id}-${index}`}>
-                    {index > 0 &&
-                      path.hops[index - 1].relations.map((relation) => {
-                        const details = relationDetails.get(
-                          relation.relationId,
-                        );
-                        const arrow =
-                          details?.directionality === "symmetric"
-                            ? "↔"
-                            : relation.reversed
-                              ? "←"
-                              : "→";
-                        const label =
-                          details?.label?.trim() ||
-                          details?.relationType ||
-                          relation.relationId;
-                        return (
-                          <span
-                            key={relation.relationId}
-                            className="text-xs text-muted-foreground"
-                          >
-                            {t("codex.connections.link", { arrow, label })}
-                          </span>
-                        );
-                      })}
+                    {index > 0 && path.hops[index - 1].relations.map(link)}
                     <span className="font-medium">
                       {entryNames.get(id) ?? id}
                     </span>
@@ -150,6 +161,26 @@ export function ConnectionsResults({
                   </span>
                 ))}
               </div>
+              {evidenceRelationIds && showEvidence && (
+                <div className="space-y-2 border-l-2 border-border pl-3">
+                  {path.hops.map(({ fromId, toId, relations }) =>
+                    relations.map((relation) => (
+                      <div key={relation.relationId}>
+                        <p className="text-sm font-medium">
+                          {entryNames.get(fromId) ?? fromId}
+                          {link(relation)}
+                          {entryNames.get(toId) ?? toId}
+                        </p>
+                        <p className="text-xs leading-5 text-muted-foreground">
+                          {evidenceRelationIds.has(relation.relationId)
+                            ? t("codex.connections.evidenceRecorded")
+                            : t("codex.connections.evidenceUnrecorded")}
+                        </p>
+                      </div>
+                    )),
+                  )}
+                </div>
+              )}
               {hasExcludedEntry && (
                 <p className="border-t border-border pt-2 text-xs leading-5 text-muted-foreground">
                   {t("chat.relationPath.notice8")}
