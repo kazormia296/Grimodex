@@ -79,6 +79,7 @@ import {
   type SemanticRerankerLanguage,
 } from "../../semanticRerankerMode";
 import type { ChatRecallMessage } from "../../chatRecall";
+import { verifiedRecall } from "../../verifiedRecall";
 import {
   allocateLayerBudgets,
   buildStorySoFar,
@@ -1648,20 +1649,12 @@ export async function collectSceneContext(
       alwaysNotes.length > 0 ? alwaysNotes.map((note) => note.id) : undefined,
     relationCodexEntries,
     intraContextRelations,
-    semanticRecall:
-      semanticRecall.length > 0
-        ? semanticRecall.map((chunk) => ({
-            sceneTitle: chunk.sceneTitle,
-            chunkText: chunk.chunkText,
-          }))
-        : undefined,
-    chatRecall:
-      episodicRecall.length > 0
-        ? episodicRecall.map((message) => ({
-            label: message.label,
-            text: message.text,
-          }))
-        : undefined,
+    ...(await verifiedRecall(
+      request.projectId,
+      request.workspaceIdentity,
+      semanticRecall,
+      episodicRecall,
+    )),
     plotThreadScenes,
     chronicleSnapshotText,
   };

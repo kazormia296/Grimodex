@@ -40,7 +40,7 @@ import { RootContextMenu } from "./RootContextMenu";
 import { ScenesToolbar } from "./ScenesToolbar";
 import { ScenesFilterBar } from "./ScenesFilterBar";
 import { DeleteConfirmDialog } from "./DeleteConfirmDialog";
-import { hasSceneDeleteContent } from "./sceneDeleteConfirmation";
+import { useSceneDeleteRequest } from "./useSceneDeleteRequest";
 import { countBeforeConfirm, type RevealCount } from "./deleteRevealText";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
@@ -184,22 +184,30 @@ export function ScenesPanel() {
     folderId: string;
     title: string;
   } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    ids: string[];
+    nonEmpty: ReadonlySet<string>;
+    reveal: RevealCount | null;
+    projectId: string;
+  } | null>(null);
+  const showDeleteConfirm = useCallback(
+    async (ids: string[], nonEmpty: ReadonlySet<string>) => {
+      const counted = await countBeforeConfirm(ids);
+      if (counted) setDeleteConfirm({ ids, nonEmpty, ...counted });
+    },
+    [],
+  );
+  const initiateDelete = useSceneDeleteRequest(showDeleteConfirm);
   const scenesPanelContextValue = useMemo(
     () => ({
+      initiateDelete,
       openManageLabels: () => setManageLabelsOpen(true),
       openAiTree: (args: OpenAiTreeArgs) => setAiTree(args),
       openChapterScopeDefault: (args: { folderId: string; title: string }) =>
         setChapterScope(args),
     }),
-    [],
+    [initiateDelete],
   );
-  const [deleteConfirm, setDeleteConfirm] = useState<{
-    ids: string[];
-    reveal: RevealCount | null;
-    projectId: string;
-  } | null>(null);
-  // 件数を数えている間は、二度目の削除の操作を受けない（連打で二重に開かない）。
-  const countingRef = useRef(false);
 
   const { childMap, nodeMap, flatRows, flatNodes } = useScenesDerivedData({
     nodes,
@@ -277,54 +285,6 @@ export function ScenesPanel() {
         .catch(() => {});
     },
     [createNode, activeSceneId, nodeMap],
-  );
-
-  const initiateDelete = useCallback(
-    (ids: string[]) => {
-      // Recursively collect all descendant IDs (inclusive)
-      function collectAll(id: string): string[] {
-        return [id, ...(childMap[id] ?? []).flatMap(collectAll)];
-      }
-
-      // Check all descendants (including folder contents) for content/synopsis
-      const { charCounts: liveCharCounts, nodePreviews } =
-        useTreeStore.getState();
-      const needsConfirm = ids.flatMap(collectAll).some((id) => {
-        const node = nodeMap[id];
-        if (!node || node.nodeType === "folder") return false;
-        return hasSceneDeleteContent(
-          liveCharCounts[id] ?? node.charCount ?? 0,
-          node.synopsis,
-          nodePreviews[id]?.placed,
-        );
-      });
-      if (needsConfirm) {
-        // 既存の確認を開く前に、開示場面の件数を数える（件数の行を足すため）。
-        if (countingRef.current) return;
-        countingRef.current = true;
-        void countBeforeConfirm(ids)
-          .then((counted) => {
-            // 数えている間に作品が変わっていたら、古い結果で確認を開かない。
-            if (counted) {
-              setDeleteConfirm({
-                ids,
-                reveal: counted.reveal,
-                projectId: counted.projectId,
-              });
-            }
-          })
-          .finally(() => {
-            countingRef.current = false;
-          });
-      } else {
-        // 確認が要るかはゲートで決める（件数 0 なら確認なし）。
-        useTreeStore
-          .getState()
-          .deleteNodes(ids)
-          .catch(() => {});
-      }
-    },
-    [nodeMap, childMap],
   );
 
   const handleTreeKeyDown = useScenesKeyboard({
@@ -501,6 +461,7 @@ export function ScenesPanel() {
           {deleteConfirm && (
             <DeleteConfirmDialog
               ids={deleteConfirm.ids}
+              nonEmpty={deleteConfirm.nonEmpty}
               reveal={deleteConfirm.reveal}
               projectId={deleteConfirm.projectId}
               childMap={childMap}

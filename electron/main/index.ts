@@ -681,8 +681,7 @@ if (!gotSingleInstanceLock) {
     // candidate. Closed, no recorder, egress participant or timer is created
     // and the shutdown step below does nothing.
     const AGENT_RUN_RECORDING_ENABLED = false;
-    // 開ける前に、旗 L（mastraAgentTurnOpen）と記録の旗（AGENT_RUN_RECORDING_ENABLED）を開き、
-    // memoryRunRecorder を配線し、どちらの記録が持つかを決める。
+    // 旗 L と記録の旗が前提。回の照合には runRecording 内の同じ記録器を使う。
     const MASTRA_MEMORY_OWNER_ENABLED = false;
     // A3 の記録の旗と 3-4② がそろってから開ける。
     const LEGACY_AGENT_APPROVAL_ENABLED = false;

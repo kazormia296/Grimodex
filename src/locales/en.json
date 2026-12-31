@@ -2614,6 +2614,7 @@
     "lore": "Lore",
     "aliasPlaceholder": "Alias...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "The saved aliases could not be read. Editing aliases here will replace the original content with a new list.",
     "addAlias": "Alias",
     "kicker": "Codex",
     "untitled": "Untitled",
@@ -6307,6 +6308,7 @@
       "reject": "Reject"
     },
     "correlation": {
+      "unreadableAliases": "The relationship map can't be created because the aliases of these items could not be read: {{items}}. Open each item and check its aliases.",
       "noTargetCharacters": "No target characters",
       "defaultBoardTitle": "Character Correlation Diagram"
     },

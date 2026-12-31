@@ -227,6 +227,14 @@ interface RendererModules {
     deleteMessage(id: string): Promise<void>;
     deleteMessages(ids: string[]): Promise<void>;
   };
+  "@/features/codex/tagApi": {
+    createCodexTag(data: {
+      id: string;
+      projectId: string;
+      name: string;
+    }): Promise<{ id: string }>;
+    setEntryTags(id: string, tagIds: string[]): Promise<number | undefined>;
+  };
   "@/features/codex/impactBaselineVisibility": {
     markImpactBaselinePhasesRestricted(entryId: string): Promise<void>;
     markImpactBaselinePhaseVisible(
@@ -1023,6 +1031,32 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     expect(
       sent.filter((s) => s.sql && /\b(insert|update|delete)\b/i.test(s.sql)),
     ).toEqual([]);
+  });
+
+  it("entity_tags_set: 画面には関連を変えた書込みの版だけを返す", async () => {
+    const w = await workspace();
+    await restrict(w);
+    const { createCodexTag, setEntryTags } = await renderer(
+      "@/features/codex/tagApi",
+    );
+    const tag = await createCodexTag({
+      id: "ui-tag",
+      projectId: w.projectId,
+      name: "UI",
+    });
+    const version = async () =>
+      (
+        await w.rows<{ version: number }>(
+          "SELECT version FROM codex_entries WHERE id = ?",
+          [w.codexId],
+        )
+      )[0].version;
+    const before = await version();
+    expect(await setEntryTags(w.codexId, [tag.id])).toBe(before + 1);
+    expect(await setEntryTags(w.codexId, [tag.id])).toBeUndefined();
+    expect(await version()).toBe(before + 1);
+    expect(await setEntryTags(w.codexId, [])).toBe(before + 2);
+    expect(await version()).toBe(before + 2);
   });
 
   // The Codex import sets each imported entry's tags with `entity_tags_set` in

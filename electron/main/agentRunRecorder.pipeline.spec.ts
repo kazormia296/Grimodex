@@ -403,7 +403,15 @@ async function checkReopenedDeletion(
   );
   const { stdout } = await promisify(execFile)(
     process.execPath,
-    [probe, ADDON, appData, workspacePath, turn.chatSessionId, eventId],
+    [
+      probe,
+      ADDON,
+      appData,
+      workspacePath,
+      turn.chatSessionId,
+      eventId,
+      "delete_event",
+    ],
     { timeout: 30_000, killSignal: "SIGKILL" },
   );
   const {
@@ -419,7 +427,7 @@ async function checkReopenedDeletion(
       receipt: string;
       changePayload: string | null;
     }[];
-    counts: { remaining: number; deletions: number };
+    counts: { remaining: number; writes: number };
   };
   expect(unfinished).toMatchObject({
     runId,
@@ -467,7 +475,82 @@ async function checkReopenedDeletion(
     expect(matching).toEqual([]);
   }
   expect(counts).toEqual(
-    committed ? { remaining: 0, deletions: 1 } : { remaining: 1, deletions: 0 },
+    committed ? { remaining: 0, writes: 1 } : { remaining: 1, writes: 0 },
+  );
+}
+
+async function checkReopenedWrite(
+  { native, appData, workspacePath, turn, runId }: Fixture,
+  toolName: "remove_event_relation" | "apply_ai_tree_plan",
+  targetId: string,
+  committed: boolean,
+) {
+  expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
+    "closed",
+  );
+  backend = undefined;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      path.resolve(
+        __dirname,
+        "../test-fixtures/inspect-reopened-event-deletion.cjs",
+      ),
+      ADDON,
+      appData,
+      workspacePath,
+      turn.chatSessionId,
+      targetId,
+      toolName,
+    ],
+    { timeout: 30_000, killSignal: "SIGKILL" },
+  );
+  const { run, ledger, receipts, counts } = JSON.parse(stdout) as {
+    run: { runId: string; projectId: string; resumable: boolean };
+    ledger: AgentRunLedgerEntry[];
+    receipts: { requestId: string; changePayload: string | null }[];
+    counts: { remaining: number; writes: number };
+  };
+  expect(run).toMatchObject({
+    runId,
+    projectId: turn.projectId,
+    resumable: false,
+  });
+  expect(ledger).toHaveLength(1);
+  const [call] = ledger;
+  if (!call) throw new Error("missing tool call after reopening");
+  expect(call).toMatchObject({
+    name: toolName,
+    canonicalArgs: null,
+    executionState: "pending",
+    mainOwnedProvenanceId: expect.stringMatching(/\S/),
+  });
+  // 開き直した台帳から requestId を作り直し、受領の記録で決着を確かめる。
+  const requestId = agentAuthorityRequestId({
+    toolName: call.name,
+    projectId: run.projectId,
+    executionId: call.executionId,
+    toolCallId: call.toolCallId,
+  });
+  const matching = receipts.filter((row) => row.requestId === requestId);
+  if (committed) {
+    expect(matching).toHaveLength(1);
+    expect(JSON.parse(matching[0]!.changePayload ?? "null")).toMatchObject({
+      authorityEvidence: {
+        validated: true,
+        provenance: {
+          requestId,
+          mainOwnedProvenanceId: call.mainOwnedProvenanceId,
+          toolCallId: call.toolCallId,
+          executionId: call.executionId,
+        },
+      },
+    });
+  } else {
+    expect(matching).toEqual([]);
+  }
+  expect(counts).toEqual(
+    committed ? { remaining: 0, writes: 1 } : { remaining: 1, writes: 0 },
   );
 }
 
@@ -1208,6 +1291,271 @@ describe("AgentRun recorder against the real Native addon", () => {
       await request;
     }
   });
+
+  it.each(
+    (["remove_event_relation", "apply_ai_tree_plan"] as const).flatMap(
+      (toolName) =>
+        (["rollback", "after"] as const).map((interruptAt) => ({
+          toolName,
+          interruptAt,
+        })),
+    ),
+  )(
+    "approved $toolName with memory off, settles after reopening (interrupted $interruptAt)",
+    async ({ toolName, interruptAt }) => {
+      const relation = toolName === "remove_event_relation";
+      const fixture = await openFixture({
+        route: "mastra",
+        projectId: randomUUID(),
+        toolInputDigest: agentToolInputDigest,
+        mastraMemoryEnabled: false,
+      });
+      const { native, recorder, turn, openResult, workspacePath, runId } =
+        fixture;
+      const { projectId, senderId } = turn;
+      const seedWrite = (id: string) =>
+        bindCanonicalAuthorityContext(
+          {
+            projectId,
+            requestId: `agent-tool:seed-${id}`,
+            sessionId: "seed-session",
+            executionId: `seed-execution-${id}`,
+            mainOwnedProvenanceId: `seed-provenance-${id}`,
+          },
+          "interactive-agent-command",
+        );
+      const causeId = "approval-cause";
+      const effectId = "approval-effect";
+      if (relation) {
+        for (const id of [causeId, effectId]) {
+          await native.agentEventCreate({
+            ...seedWrite(id),
+            eventId: id,
+            title: id,
+            startTime: 0,
+          });
+        }
+        await native.agentEventRelationAdd({
+          ...seedWrite("relation"),
+          causeEventId: causeId,
+          effectEventId: effectId,
+        });
+      }
+      const sceneId = "approval-scene";
+      if (!relation) {
+        // 人が作った題は AI の構成案で直せないので、AI が作った場面を用意する。
+        const scene = { id: sceneId, nodeType: "scene", title: "title" };
+        await native.aiTreePlanApply!({
+          ...seedWrite("scene"),
+          origin: "ai-apply",
+          eventUid: "approval-scene-create",
+          surface: "in-app-agent",
+          kind: "scaffold",
+          updatedAt: new Date().toISOString(),
+          model: turn.modelId,
+          traceId: "approval-scene-create",
+          creates: [
+            {
+              ...scene,
+              tempId: "tmp:scene",
+              parentId: null,
+              sortOrder: "a0",
+              synopsis: null,
+            },
+          ],
+          updates: [],
+          ops: [
+            {
+              op: "create",
+              tempId: "tmp:scene",
+              parentRef: null,
+              nodeType: "scene",
+              title: "title",
+              synopsis: null,
+              pos: {},
+            },
+          ],
+          redo: false,
+          originalTransactionId: null,
+          undoJournalId: null,
+        });
+      }
+      const sceneVersion = async () => {
+        const { rows } = JSON.parse(
+          await native.dbExecute(
+            "SELECT version FROM tree_nodes WHERE id = ?",
+            [sceneId],
+            "all",
+          ),
+        ) as { rows: { version: number }[] };
+        return rows[0]!.version;
+      };
+      const baseVersion = relation ? 0 : await sceneVersion();
+      const targetId = relation ? causeId : sceneId;
+      const modelInput: Record<string, unknown> = relation
+        ? { causeEventId: causeId, effectEventId: effectId }
+        : {
+            kind: "reorganize",
+            ops: [{ op: "rename", nodeId: sceneId, title: "approved title" }],
+          };
+
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const call = {
+        senderId,
+        projectId,
+        executionId: "write-execution",
+        toolCallId: "write-call",
+        toolName,
+        modelInput,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+      };
+      await recordToolCall(fixture, call, modelInput);
+      const run = recorder.resolveRun(call);
+      if (run.kind !== "recorded") throw new Error("expected a recorded Run");
+      const pending = deferred<AgentApprovalPendingInfo>();
+      const exchange = createMainAgentApprovalExchange(
+        {
+          backend: native,
+          profile,
+          identity: profile.issueCallerIdentity(senderId),
+          sender: { id: senderId, isDestroyed: () => false },
+          projectId,
+        },
+        {
+          port: recorder,
+          acquireWait: () => () => undefined,
+          onPending: pending.resolve,
+          setTimer: () => () => {},
+          newId: randomUUID,
+        },
+      );
+      const openApproval = await exchange.observeResponse(call);
+      if (!openApproval) throw new Error("承認対象を読み取れませんでした");
+      const controller = new AbortController();
+      const outcome = openApproval(run, controller.signal);
+      onTestFinished(async () => {
+        controller.abort();
+        await outcome;
+      });
+      const opened = await Promise.race([pending.promise, outcome]);
+      if (!("toolName" in opened))
+        throw new Error(`承認を開けませんでした (${opened.kind})`);
+      expect(
+        exchange.resolve({
+          senderId,
+          projectId,
+          interactionId: opened.interactionId,
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const approval = await outcome;
+      if (approval.kind !== "approved")
+        throw new Error(`expected approval, got ${approval.kind}`);
+      const { grant } = approval;
+
+      const command = relation
+        ? "agent_event_relation_remove"
+        : "ai_tree_plan_apply";
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId: grant.executionId,
+        toolCallId: call.toolCallId,
+      });
+      const context = {
+        projectId,
+        requestId,
+        sessionId: "writer-session",
+        origin: "ai-apply",
+        toolCallId: call.toolCallId,
+        executionId: grant.executionId,
+        chatMessageId: grant.chatMessageId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        agentAuthorityCapability: grant.capability,
+      };
+      const payload = relation
+        ? {
+            ...modelInput,
+            ...context,
+            eventUid: `${requestId}:event`,
+            originalTransactionId: null,
+            undoJournalId: null,
+          }
+        : {
+            ...modelInput,
+            ...context,
+            surface: "in-app-agent",
+            model: turn.modelId,
+            traceId: requestId,
+            redo: false,
+            updatedAt: new Date().toISOString(),
+            creates: [],
+            updates: [
+              {
+                id: sceneId,
+                baseVersion,
+                placement: null,
+                title: "approved title",
+              },
+            ],
+          };
+      const bound = await consumeAndBindAgentAuthorityCapability(
+        command,
+        payload,
+        senderId,
+        native,
+      );
+      if (!bound) throw new Error("expected a Main-bound write");
+      const write = () =>
+        NAPI_COMMANDS[command]!.run(
+          native,
+          { payload: bound },
+          { backend: native, shell: {} },
+        );
+      if (interruptAt === "rollback") {
+        // 承認の後に対象の版を進め、書き込みを版の不一致で取り消させる。
+        if (relation) {
+          await native.agentEventUpdate({
+            ...seedWrite("bump"),
+            eventId: causeId,
+            baseVersion: 1,
+            title: "bumped",
+          });
+        } else {
+          await native.treeNodePatch!(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                requestId: "approval-scene-bump",
+                sessionId: "author",
+                nodeId: sceneId,
+                baseVersion,
+                bumpVersion: true,
+                patch: { synopsis: "bumped" },
+                updatedAt: new Date().toISOString(),
+              },
+              "human-direct",
+            ),
+          );
+        }
+        await expect(write()).rejects.toThrow(/version/i);
+      } else {
+        await write();
+      }
+      // 書き込みの返信は記録器へ渡さず、workspace を閉じる。
+      expect(await readLedger(native, runId)).toEqual([
+        expect.objectContaining({ canonicalArgs: null }),
+      ]);
+      await checkReopenedWrite(
+        fixture,
+        toolName,
+        targetId,
+        interruptAt === "after",
+      );
+    },
+  );
 
   it.each([
     "allowed",

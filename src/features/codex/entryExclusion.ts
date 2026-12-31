@@ -33,6 +33,17 @@ export function isEntryUnverified(id: string): boolean {
   return unverified.has(id);
 }
 
+export function captureEntryExclusionCheck() {
+  const unsettled = new Set(unverified);
+  for (const { id } of pending) unsettled.add(id);
+  const generations = new Map(started);
+  return (id: string) =>
+    unsettled.has(id) ||
+    isEntryExclusionPending(id) ||
+    isEntryUnverified(id) ||
+    generations.get(id) !== started.get(id);
+}
+
 // AI への指定の保存が確定しなかった項目。画面の値と DB の値がずれたままなので、写しの元にしない。
 const contextModeUnsaved = new Set<string>();
 

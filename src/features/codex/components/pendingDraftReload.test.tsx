@@ -255,6 +255,37 @@ describe("項目の詳細欄の保存待ち", () => {
     expect(isDirty()).toBe(false);
   });
 
+  it.each(["タグだけ", "版と更新日時だけ", "古い版"])(
+    "自動読み直しが%sなら、概要の予約時刻と下書きを残す",
+    async (change) => {
+      render(detail());
+      const field = summary();
+      replaceSummary(field, "手元の概要");
+      await advance(700);
+      const latest = {
+        ...initial,
+        version: change === "古い版" ? 0 : 2,
+        updatedAt: "2026-01-02T00:00:00.000Z",
+        tagsCache: change === "版と更新日時だけ" ? initial.tagsCache : "[]",
+      };
+      if (change === "古い版") readEntry.mockResolvedValueOnce(latest);
+      else persisted = latest;
+      await bump(entryKey);
+      expect(external().conflicts).toEqual([]);
+      expect(summary()).toBe(field);
+      expect(isDirty()).toBe(true);
+      await advance(299);
+      expect(writeText).not.toHaveBeenCalled();
+      await advance(1);
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText.mock.calls[0][2]?.baseVersion).toBe(
+        change === "古い版" ? 1 : 2,
+      );
+      expect(summaryDisplay(persisted.summary)).toBe("手元の概要");
+      expect(isDirty()).toBe(false);
+    },
+  );
+
   it("帯なしの自動読み直しではメモを残し、帯の再読み込みで外のメモに替える", async () => {
     render(detail("research"));
     replaceRichText("手元のメモ");

@@ -7,6 +7,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import i18next from "i18next";
 import { toast } from "sonner";
@@ -21,7 +22,9 @@ import { useRevisionStore } from "./revisionStore";
 
 const mocks = vi.hoisted(() => ({
   getNode: vi.fn(),
+  getRevision: vi.fn(),
   restore: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
   notify: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
@@ -33,6 +36,11 @@ vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
   getNode: mocks.getNode,
 }));
+vi.mock("@/features/semantic-search/scheduler", async (original) => ({
+  ...(await original<typeof import("@/features/semantic-search/scheduler")>()),
+  scheduleSceneIndex: mocks.scheduleSceneIndex,
+}));
+vi.mock("./api", () => ({ getRevision: mocks.getRevision }));
 vi.mock("./revisionRestoreNative", () => ({
   restoreSceneRevisionNative: mocks.restore,
 }));
@@ -57,9 +65,26 @@ const doc = (text: string) =>
     type: "doc",
     content: [{ type: "paragraph", content: [{ type: "text", text }] }],
   });
+const rubyDoc = (base: string, annotation: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "前" },
+          { type: "ruby", attrs: { base, annotation: "はし" } },
+        ],
+      },
+      {
+        type: "paragraph",
+        content: [{ type: "ruby", attrs: { base: "空", annotation } }],
+      },
+    ],
+  });
 const setContent = vi.fn();
 
-function open(sourceUri: string | null) {
+function open(sourceUri: string | null, selectedContent = doc("previous")) {
   mocks.getNode.mockResolvedValue({
     id: "scene-b",
     projectId: "project-1",
@@ -81,7 +106,7 @@ function open(sourceUri: string | null) {
       },
     ] as never,
     selectedRevisionId: "revision-1",
-    selectedContent: doc("previous"),
+    selectedContent,
     isLoadingContent: false,
     isLoadingRevisions: false,
     hasMore: false,
@@ -121,7 +146,64 @@ afterEach(() => {
   useEditorStore.setState({ editor: null });
 });
 
+it("highlights changes to ruby bases but not readings in the comparison", async () => {
+  mocks.getRevision.mockResolvedValue({ content: rubyDoc("橋", "そら") });
+  open(null);
+  act(() => {
+    useRevisionStore.setState({
+      selectedRevisionId: null,
+      currentContent: rubyDoc("箸", "から"),
+    });
+  });
+  fireEvent.click(screen.getByRole("checkbox"));
+  await waitFor(() => {
+    expect(document.querySelectorAll(".diff-block-remove")).toHaveLength(1);
+    expect(document.querySelectorAll(".diff-block-add")).toHaveLength(1);
+  });
+  expect(document.querySelector(".diff-block-remove")).toHaveTextContent("橋");
+  expect(document.querySelector(".diff-block-add")).toHaveTextContent("箸");
+  expect(mocks.getRevision).toHaveBeenCalledWith("revision-1");
+});
+
 describe("version restore", () => {
+  it("DB の復元確定後にその場面だけを索引に予約する", async () => {
+    open(null);
+    await restore();
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
+  });
+
+  it("索引の予約が失敗しても確定した復元を成功として扱う", async () => {
+    mocks.scheduleSceneIndex.mockImplementationOnce(() => {
+      throw new Error("scheduler stopped");
+    });
+    open(null);
+    await restore();
+    expect(mocks.notify).toHaveBeenCalledOnce();
+    expect(toast.success).toHaveBeenCalledWith(i18next.t("revision.restored"));
+  });
+
+  it("復元の失敗時は索引を予約しない", async () => {
+    mocks.restore.mockRejectedValueOnce(new Error("failed"));
+    open(null);
+    await restore();
+    expect(mocks.restore).toHaveBeenCalledOnce();
+    expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
+  });
+
+  it("restores the selected body with only text nodes in the saved count", async () => {
+    const content = rubyDoc("橋", "そら");
+    open(null, content);
+    await restore();
+    expect(mocks.restore).toHaveBeenCalledWith(
+      expect.objectContaining({
+        revisionId: "revision-1",
+        content,
+        charCount: 1,
+      }),
+    );
+  });
+
   it("never writes into the primary editor, which may show another document", async () => {
     open(null);
     await restore();
@@ -147,6 +229,7 @@ describe("version restore", () => {
     await restore();
 
     expect(storageOf()).toBe("file");
+    expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
     expect(mocks.flushWriteBacks.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.getNode.mock.invocationCallOrder[0],
     );
@@ -197,6 +280,8 @@ describe("version restore", () => {
     open("external-root://root/a.md");
     await restore();
 
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith(
       i18next.t("revision.restoredFileNotWritten"),

@@ -9,12 +9,14 @@ import { armNotificationReload } from "@/features/editor/document/reloadGuard";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  canComparePendingEdits,
   registerExternalWriteTarget,
   useExternalWriteStore,
 } from "./externalWriteStore";
 import { setUnseenWriteDelivery } from "./keepConflictHold";
 import { and, asc, eq, gt, ne } from "drizzle-orm";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 
 export type ChangeEventRow = typeof changeEvents.$inferSelect;
 
@@ -253,6 +255,11 @@ function changesDetailDefinition(row: ExternalRowTarget) {
   );
 }
 
+/** タグの関連も項目の版を進める。断片のタグは版を進めない。 */
+export function isCodexEntryTarget(entityType: string | null) {
+  return entityType === "codex_entry" || entityType === "codex_tags";
+}
+
 export function mayRewriteDocument(
   row: ExternalRowTarget,
   document: DocumentKey,
@@ -294,7 +301,7 @@ export function mayRewriteDocument(
           );
         return (
           dirty &&
-          row.entityType === "codex_entry" &&
+          isCodexEntryTarget(row.entityType) &&
           [...(detailTargets.get(document.id) ?? [])].some((field) => {
             if (field.entryId !== row.entityId) return false;
             if (!row.detailDefinitionId) return true;
@@ -303,7 +310,7 @@ export function mayRewriteDocument(
         );
       }
       return (
-        row.entityType === "codex_entry" &&
+        isCodexEntryTarget(row.entityType) &&
         (row.entityId === document.id ||
           (!!document.draftOnly &&
             !!row.entityId &&
@@ -316,39 +323,70 @@ export function mayRewriteDocument(
   }
 }
 
+/** 後続の改名の波及などで共有の帯が出た鍵には、自動照合を送らない。 */
+export function flushDraftComparisons(
+  comparisons: ReadonlySet<string>,
+  isAuthoritative: () => boolean,
+) {
+  for (const key of comparisons) {
+    if (!isAuthoritative()) return;
+    if (!hasExternalEditConflictForStateKey(key))
+      useExternalWriteStore.getState().bumpReloadNonce(key);
+  }
+}
+
 export function notifyEditorDocument(
   documentKey: DocumentKey,
   event: ChangeEventRow,
   hold: boolean,
   reloaded?: Set<string>,
+  comparisons?: Set<string>,
 ): void {
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
-  // 同じ poll で既に発行した番号に結び付く照合先を、次の行で替えない。
   const key = encodeDocumentKey(documentKey);
-  if (reloaded?.has(key)) return;
+  // 比べるに回した文書は、同じ poll の後の行も帯や再読の判定へ進める。
+  const compared = comparisons?.has(key) ?? false;
+  // 読み直しを発行した文書だけ、同じ poll の後の行を早く返す。
+  if (reloaded?.has(key) && !compared) return;
   const state = useEditorSessionStore.getState();
   const dirty =
     state.isDocumentDirty?.(documentKey) ??
     state.dirtyDocumentIds.has(documentKey.id);
   const extStore = useExternalWriteStore.getState();
   if (
-    hold ||
-    !armNotificationReload(
-      documentKey,
-      dirty,
-      state.dirtyEditorInstances,
-      extStore.reloadNonce,
-    )
+    comparisons &&
+    dirty &&
+    !hold &&
+    documentKey.kind === "codex" &&
+    !documentKey.draftOnly &&
+    documentKey.phaseId === null &&
+    event.domain === "codex" &&
+    isCodexEntryTarget(event.entityType) &&
+    event.entityId === documentKey.id &&
+    !isUnaddressedWrite(event) &&
+    !extStore.conflicts.some(({ sceneId }) => sceneId === documentKey.id) &&
+    canComparePendingEdits(key, state.dirtyEditorInstances?.[key])
   ) {
+    if (!reloaded?.has(key)) comparisons.add(key);
+    reloaded?.add(key);
+    return;
+  }
+  // 比べる照合の後で、編集が無く保持でもない文書は、読み直しを増やさない。
+  if (compared && !dirty && !hold) return;
+  if (hold || compared || !armNotificationReload(
+    documentKey,
+    dirty,
+    state.dirtyEditorInstances,
+    extStore.reloadNonce,
+  )) {
     if (
       documentKey.kind === "codex" &&
       documentKey.draftOnly &&
       (event.domain === "codex" || isUnaddressedWrite(event)) &&
       // 既存の帯には「保持」中の再通知も従来どおり届ける。
       !extStore.conflicts.some(
-        ({ documentKey }) =>
-          documentKey && encodeDocumentKey(documentKey) === key,
+        ({ documentKey: other }) => other && encodeDocumentKey(other) === key,
       )
     ) {
       const fields = [...(detailTargets.get(documentKey.id) ?? [])].filter(
