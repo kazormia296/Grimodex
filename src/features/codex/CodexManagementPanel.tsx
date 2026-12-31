@@ -701,10 +701,11 @@ export function CodexManagementPanel({
 
   // 組み込みタイプの補完（言語の付け替えを含む）。一覧はストアの値を使う。
   useEffect(() => {
-    void ensureBuiltinTypes(
-      getCurrentProjectId(),
-      getCurrentProjectLanguage(),
-    ).catch(() => {});
+    void ensureBuiltinTypes(getCurrentProjectId(), getCurrentProjectLanguage())
+      .then(() =>
+        useCodexStore.getState().loadEntries({ afterWrite: () => true }),
+      )
+      .catch(() => {});
   }, []);
 
   // S1: collect all unique tag names from entries

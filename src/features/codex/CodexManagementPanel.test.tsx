@@ -338,7 +338,13 @@ describe("CodexManagementPanel", () => {
       expect(screen.getByTestId("codex-filter-lore")).toBeInTheDocument();
     });
 
-    it("開いたときに組み込みタイプの補完を、現在の作品で呼ぶ", async () => {
+    it("開いたときに組み込みタイプの補完を、現在の作品で呼ぶ", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      onTestFinished(() => {
+        publishCurrentProjectId(previous);
+      });
       publishCurrentProjectId("A");
       render(<CodexManagementPanel />);
       await waitFor(() =>
