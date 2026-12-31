@@ -1,4 +1,11 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+  useMemo,
+} from "react";
 import { Search, Trash2, Copy, Plus, GripVertical } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -17,6 +24,7 @@ import { PanelHeader } from "@/features/layout/PanelHeader";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { useProjectStore } from "@/features/project/projectStore";
 import { exportPlainText } from "@/features/export/exportPlainText";
 import {
   copyWithAttribution,
@@ -80,7 +88,8 @@ export function SnippetPanel() {
     y: number;
   } | null>(null);
 
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const publication = useProjectStore((s) => s.projectPublication);
+  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const panelRef = useRef<HTMLDivElement>(null);
   const listContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -341,14 +350,21 @@ export function SnippetPanel() {
     ],
   );
 
+  useLayoutEffect(() => {
+    return () => clearTimeout(debounceRef.current);
+  }, [publication]);
+
   const handleSearchChange = useCallback(
     (value: string) => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+      clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => {
-        search(value);
+        // 公開から再描画までの間に発火した予約も捨てる。
+        if (useProjectStore.getState().projectPublication === publication) {
+          void search(value);
+        }
       }, 300);
     },
-    [search],
+    [publication, search],
   );
 
   const handleDragStart = useCallback(
@@ -448,6 +464,7 @@ export function SnippetPanel() {
               <div className="relative">
                 <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                 <input
+                  key={publication.revision}
                   ref={searchInputRef}
                   data-testid="snippet-search-input"
                   type="text"

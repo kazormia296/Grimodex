@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  waitFor,
+  fireEvent,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type React from "react";
 import {
@@ -123,11 +129,8 @@ vi.mock("./search", () => ({
   searchCodexEntries: vi.fn(() => Promise.resolve([])),
 }));
 
-// loadEntries loads type rows in parallel, and the panel initializes builtin
-// types on mount. Keep both DB APIs resolved so this UI test never starts the
-// real browser DB or leaves a pending mount load for the next test.
+// Keep the store's type read off the real browser DB.
 vi.mock("./typeApi", () => ({
-  ensureBuiltinTypes: vi.fn(() => Promise.resolve()),
   listCodexTypes: vi.fn(() => Promise.resolve([])),
 }));
 
@@ -266,6 +269,7 @@ describe("CodexManagementPanel", () => {
     vi.clearAllMocks();
     useCodexStore.setState({
       entries: [],
+      types: [],
       searchQuery: "",
       filterType: null,
       isLoading: false,
@@ -331,6 +335,43 @@ describe("CodexManagementPanel", () => {
       expect(screen.getByTestId("codex-filter-location")).toBeInTheDocument();
       expect(screen.getByTestId("codex-filter-item")).toBeInTheDocument();
       expect(screen.getByTestId("codex-filter-lore")).toBeInTheDocument();
+    });
+
+    it("作品を切り替えると開いたままの一覧に新しいタイプだけが表示される", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      onTestFinished(() => {
+        publishCurrentProjectId(previous);
+        vi.mocked(listCodexTypes).mockResolvedValue([]);
+      });
+      vi.mocked(listCodexTypes).mockImplementation(async (projectId) => [
+        {
+          id: `type-${projectId}`,
+          projectId,
+          slug: `custom-${projectId}`,
+          label: projectId,
+          color: "#888888",
+          paletteIndex: null,
+          icon: null,
+          isBuiltin: 0,
+          sortOrder: 1,
+          createdAt: "2024-01-01T00:00:00Z",
+        },
+      ]);
+      publishCurrentProjectId("A");
+      render(<CodexManagementPanel />);
+      await screen.findByTestId("codex-filter-custom-A");
+
+      await act(async () => {
+        publishCurrentProjectId("B");
+        useCodexStore.getState().resetForProject();
+        await useCodexStore.getState().loadEntries();
+      });
+      expect(screen.queryByTestId("codex-filter-custom-A")).toBeNull();
+      expect(screen.getByTestId("codex-filter-custom-B")).toHaveTextContent(
+        "B",
+      );
     });
 
     it("filters entries when category button is clicked", async () => {
@@ -1218,7 +1259,6 @@ describe("CodexManagementPanel", () => {
       userEvent.click(await screen.findByTestId(testId));
 
     it("右クリックで種類を変えた直後の複製は、保存の後に作る", async () => {
-      // 一覧の読み込みと画面の両方が種類を読む。
       vi.mocked(listCodexTypes).mockResolvedValue([
         { slug: "location", label: "場所", color: "#888888" } as CodexType,
       ]);

@@ -43,7 +43,6 @@ import { CodexCandidatesReport } from "./CodexCandidatesReport";
 import { sortEntries, CODEX_SORT_OPTIONS } from "./codexSort";
 import type { CodexEntry, CodexEntryType, CodexMatchRow } from "./api";
 import type { CodexType } from "./typeApi";
-import { listCodexTypes, ensureBuiltinTypes } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { CodexDetailContent } from "./components/CodexDetailContent";
@@ -66,10 +65,7 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { EditorPane } from "@/features/editor/EditorPane";
 import { useMatrixStore } from "@/features/matrix/matrixStore";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
-import {
-  getCurrentProjectId,
-  getCurrentProjectLanguage,
-} from "@/features/project/projectStore";
+import { getCurrentProjectId } from "@/features/project/projectStore";
 
 let newEntryQueue: Promise<unknown> = Promise.resolve();
 /** 複製の保存待ちの間の項目。同じ項目の複製は重ねない。 */
@@ -558,6 +554,7 @@ export function CodexManagementPanel({
   }));
 
   const listed = useCodexStore((s) => s.entries);
+  const codexTypes = useCodexStore((s) => s.types);
   const [renameTarget, setRenameTarget] = useState<RenameTarget | null>(null);
   const failedRename = useRef<RenameTarget | null>(null);
   const renamingEntry = renameTarget?.entry;
@@ -613,7 +610,6 @@ export function CodexManagementPanel({
   const [fitsWide, setFitsWide] = useState(false);
   const fitsWideRef = useRef(false);
   const [showDetail, setShowDetail] = useState(false);
-  const [codexTypes, setCodexTypes] = useState<CodexType[]>([]);
   // Keep the detail tab shared while the selected Codex entry changes.
   const [activeDetailTab, setActiveDetailTab] = useState("details");
   // S1: tag filter
@@ -698,13 +694,6 @@ export function CodexManagementPanel({
     setScrollToEntryId(pendingEntryId);
     clearPendingEntry();
   }, [pendingEntryId, entries, handleSelectEntry, clearPendingEntry]);
-
-  useEffect(() => {
-    ensureBuiltinTypes(getCurrentProjectId(), getCurrentProjectLanguage())
-      .then(() => listCodexTypes(getCurrentProjectId()))
-      .then(setCodexTypes)
-      .catch(() => setCodexTypes([]));
-  }, []);
 
   // S1: collect all unique tag names from entries
   useEffect(() => {
