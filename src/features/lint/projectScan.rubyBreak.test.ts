@@ -57,6 +57,8 @@ function scene(
 }
 
 const sceneId = "scene";
+const partialRubyText =
+  "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。";
 let editor: Editor;
 beforeEach(() => {
   editor = new Editor({
@@ -219,6 +221,24 @@ it("段落末の親文字全体を別の語にする置換は読みを移さず�
     "置換できませんでした",
     expect.anything(),
   );
+  // 親文字の語を変える断りは、一部だけの文（問886）を出さない。
+  expect(toast.error).not.toHaveBeenCalledWith(expect.anything(), {
+    description: partialRubyText,
+  });
+});
+
+it("段落末の親文字を含めて書き換えても読みを残して成功する", async () => {
+  const original = scene();
+  original.content[0].content.splice(2);
+  editor.commands.setContent(original);
+  const [diag] = await scan((text) => [
+    diagnostic({ start: 0, end: text.length }, "手前山川𠮷"),
+  ]);
+  expect(await fix(diag)).toBe(true);
+  const expected = scene();
+  expected.content[0].content.splice(2);
+  expected.content[0].content[0].text = "手前";
+  expect(editor.getJSON()).toEqual(expected);
 });
 
 // 範囲に印があれば、ルビをまたぐ置換は断り、本文の文字も印も変えない。
