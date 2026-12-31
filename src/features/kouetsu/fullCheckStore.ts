@@ -149,8 +149,12 @@ function abortActiveWork(): void {
   // 全体チェック自身が起動した run に限定して abort する。集合に記録した runId を
   // runStore で引き、outcome 未確定（＝まだ実行中）のものだけを止める。既に終端した
   // 過去ステップの runId が集合に残っていても outcome フィルタで no-op になる。
-  for (const run of listRunningPostEffectRunTargets(activeFullCheckRunIds)) {
-    void abortPostEffectRun(run.runId, run.projectId);
+  abortFullCheckRuns(activeFullCheckRunIds);
+}
+
+export function abortFullCheckRuns(runIds: Iterable<string>): void {
+  for (const run of listRunningPostEffectRunTargets(runIds)) {
+    void abortPostEffectRun(run.runId, run.projectId).catch(() => undefined);
   }
 }
 
