@@ -43,7 +43,10 @@ import { ChatInput } from "@/features/chat/components/ChatInput";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import i18next from "@/lib/i18n";
-import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { AbChatDialog } from "./AbChatDialog";
 
 const mocks = vi.hoisted(() => ({
@@ -144,6 +147,13 @@ vi.mock("@/features/semantic-search/api", async (original) => ({
   semanticSearch: async () => [
     {
       sceneId: "past",
+      indexKey: {
+        sceneId: "past",
+        modelId: "m",
+        embeddingDim: 2,
+        chunkerVersion: "v1",
+        contentHash: "a".repeat(64),
+      },
       sceneTitle: "過去",
       chunkText: "想起した場面",
       charStart: 0,
@@ -155,11 +165,16 @@ vi.mock("@/features/semantic-search/api", async (original) => ({
     {
       messageId: "m",
       sessionId: "past",
+      contentHash: "b".repeat(64),
       role: "user",
       text: "想起した会話",
       score: 1,
     },
   ],
+  verifySemanticRecall: async () => {
+    if (!getCurrentWorkspaceIdentity()) throw new Error("作業場が未設定です");
+    return { sceneIds: ["past"], messageIds: ["m"], repairSceneIds: [] };
+  },
 }));
 vi.mock("@/features/chat/contextBuilder", async (original) => ({
   ...(await original()),
@@ -221,11 +236,13 @@ function saveDraft(sessionId: string, text: string) {
   return key;
 }
 
-beforeEach(async () => {
+beforeEach(async ({ onTestFinished }) => {
   vi.clearAllMocks();
   mocks.append.mockReset();
   await i18next.changeLanguage("ja");
   publishCurrentProjectId(projectId);
+  const previousWorkspace = getCurrentWorkspaceIdentity();
+  onTestFinished(() => setCurrentWorkspaceIdentity(previousWorkspace));
   setCurrentWorkspaceIdentity({ path: workspacePath, openRevision: 1 });
   useWorkspaceStore.setState({
     activeWorkspacePath: workspacePath,
@@ -257,7 +274,6 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
-  setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
 });
 
