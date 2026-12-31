@@ -39,6 +39,7 @@ import {
  */
 
 export interface ChatRecallMessage {
+  contentHash?: string;
   messageId: string;
   sessionId: string;
   role: string;
@@ -234,6 +235,7 @@ export function selectChatRecallMessages(
       const weight = hit ? chatRecallWeight(hit, weights) : 1;
       return {
         messageId: c.sceneId,
+        contentHash: hit?.contentHash,
         sessionId: hit?.sessionId ?? "",
         role: hit?.role ?? "user",
         label: c.sceneTitle,

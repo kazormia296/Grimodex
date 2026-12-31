@@ -210,6 +210,55 @@ describe("つながり小窓のブラウザ配置", () => {
     expect(screen.queryByRole("button", { name: "絞り込みを解除" })).toBeNull();
   });
 
+  it.each([
+    ["家族", "記録なし"],
+    ["記録なし", "家族"],
+  ])("絞り込みの焦点と連続選択（%s、%s）", async (first, second) => {
+    await page.viewport(720, 800);
+    store.entries = [self, { ...self, id: "other", name: "ミナ" }];
+    const link = {
+      id: "link",
+      fromCodexId: "self",
+      toCodexId: "other",
+      directionality: "directed",
+      relationType: "親子",
+      category: "家族",
+    };
+    const rows = [
+      link,
+      { ...link, id: "plain", category: null, relationType: "友人" },
+    ];
+    store.listRelations.mockResolvedValue(rows);
+    render(<ConnectionsDialog entry={self} open onOpenChange={() => {}} />);
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "ミナ" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: /ミナ/ }));
+    const one = await screen.findByRole("button", { name: first });
+    const two = screen.getByRole("button", { name: second });
+    let finish!: () => void;
+    store.listRelations.mockReturnValue(
+      new Promise((resolve) => {
+        finish = () => resolve(rows);
+      }),
+    );
+    try {
+      for (const button of [one, two]) {
+        await userEvent.click(button);
+        expect(screen.getByText("つながりを調べています…")).toBeTruthy();
+        expect(document.activeElement).toBe(button);
+        expect(button).toHaveAttribute("aria-pressed", "true");
+      }
+      expect(one).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      finish();
+    }
+    await screen.findByText("絞り込みに合うつながりが見つかりません。");
+    expect(document.activeElement).toBe(two);
+    expect(one).toHaveAttribute("aria-pressed", "true");
+    expect(two).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("英語の名前を単語の途中で折らない", async () => {
     await page.viewport(720, 800);
     const me = { ...self, name: "Minato Haibara" } as CodexEntry;

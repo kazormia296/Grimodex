@@ -22,6 +22,9 @@ export interface ReindexProgressPayload {
 }
 
 interface ReindexProgressState {
+  /** 一括再索引の終了世代。途中まで確定して失敗した場合も検索を更新する。 */
+  indexGeneration: number;
+  notifyPanelIndexChanged: () => void;
   /** event を 1 度も受け取っていない / 既に消えた状態。 */
   active: boolean;
   current: ReindexProgressPayload | null;
@@ -88,6 +91,9 @@ const CLEARED_STATE = {
 export const useReindexProgressStore = create<ReindexProgressState>()(
   (set, get) => ({
     ...CLEARED_STATE,
+    indexGeneration: 0,
+    notifyPanelIndexChanged: () =>
+      set((state) => ({ indexGeneration: state.indexGeneration + 1 })),
     begin: (workspaceKey, workspaceOpenRevision, projectId, runId) => {
       let claimed = false;
       set((state) => {
@@ -109,17 +115,18 @@ export const useReindexProgressStore = create<ReindexProgressState>()(
     },
     finish: (runId) => {
       set((state) => {
-        if (state.activeRunId !== runId) return state;
+        if (!state.running || state.activeRunId !== runId) return state;
         // EventQueue / TSFn delivery may lag behind invoke resolution. Keep the
         // correlation token so a delayed terminal progress event is accepted.
         // begin/clear/auto-clear owns the eventual token release.
-        return { running: false };
+        return { running: false, indexGeneration: state.indexGeneration + 1 };
       });
     },
     fail: (runId) => {
-      if (get().activeRunId !== runId) return;
+      const state = get();
+      if (!state.running || state.activeRunId !== runId) return;
       cancelClearTimer();
-      set(CLEARED_STATE);
+      set({ ...CLEARED_STATE, indexGeneration: state.indexGeneration + 1 });
     },
     setRunning: (running) => set({ running }),
     setProgress: (payload) => {
@@ -162,5 +169,5 @@ export const useReindexProgressStore = create<ReindexProgressState>()(
 /** テスト用: 内部の自動消滅タイマーを強制クリアする。 */
 export function _resetReindexProgressForTests(): void {
   cancelClearTimer();
-  useReindexProgressStore.setState(CLEARED_STATE);
+  useReindexProgressStore.setState({ ...CLEARED_STATE, indexGeneration: 0 });
 }

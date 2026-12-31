@@ -441,6 +441,7 @@ fn nir1_document_batch_yields_to_audited_raw_query_between_documents() {
     assert!(runtime
         .semantic_search_with_query(&query, 30, None, Some(false))
         .expect("Raw search")
+        .hits
         .is_empty());
     let audit = request
         .db()

@@ -16,6 +16,7 @@ import { revealNotice, type RevealCount } from "./deleteRevealText";
 
 interface DeleteConfirmDialogProps {
   ids: string[];
+  nonEmpty?: ReadonlySet<string>;
   childMap: Record<string, string[]>;
   nodeMap: Record<string, TreeNodeData>;
   onCancel: () => void;
@@ -30,6 +31,7 @@ interface DeleteConfirmDialogProps {
  *  Counts the leaves that have content/synopsis and asks the user to confirm. */
 export function DeleteConfirmDialog({
   ids,
+  nonEmpty,
   childMap,
   nodeMap,
   onCancel,
@@ -45,7 +47,8 @@ export function DeleteConfirmDialog({
     function collectAll(id: string): string[] {
       return [id, ...(childMap[id] ?? []).flatMap(collectAll)];
     }
-    return ids.flatMap(collectAll).filter((id) => {
+    return [...new Set(ids.flatMap(collectAll))].filter((id) => {
+      if (nonEmpty?.has(id)) return true;
       const node = nodeMap[id];
       if (!node || node.nodeType === "folder") return false;
       return hasSceneDeleteContent(

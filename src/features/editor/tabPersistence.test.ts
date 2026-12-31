@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTabStore } from "./tabStore";
 import {
   getProjectSetting,
@@ -17,12 +19,13 @@ vi.mock("@/features/settings/api", () => ({
 }));
 
 const PROJECT_ID = "project-1";
+const workspace = { path: "original", openRevision: 1 };
 const mockGetProjectSetting = vi.mocked(getProjectSetting);
 const mockGetSetting = vi.mocked(getSetting);
 const mockSetProjectSetting = vi.mocked(setProjectSetting);
 
 function resetStore() {
-  useTabStore.getState().disposeAutoSave?.();
+  useTabStore.getState().resetForProject();
   useTabStore.setState({
     tabs: [],
     activeTabId: null,
@@ -36,6 +39,8 @@ function resetStore() {
 
 describe("tabPersistence", () => {
   beforeEach(() => {
+    publishCurrentProjectId(PROJECT_ID);
+    setCurrentWorkspaceIdentity(workspace);
     resetStore();
     vi.clearAllMocks();
     mockGetProjectSetting.mockResolvedValue(null);
@@ -44,8 +49,9 @@ describe("tabPersistence", () => {
   });
 
   afterEach(() => {
-    // Clean up subscription if any
     useTabStore.getState().disposeAutoSave?.();
+    setCurrentWorkspaceIdentity(null);
+    publishCurrentProjectId(null);
     vi.useRealTimers();
   });
 
@@ -611,6 +617,162 @@ describe("tabPersistence", () => {
       expect(parsed.tabs).toHaveLength(3);
 
       vi.useRealTimers();
+    });
+
+    it("切替時は発行済みの保存を待ち、最後の変更だけを追加で書く", async () => {
+      vi.useFakeTimers();
+      let finish!: () => void;
+      const writing = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      mockSetProjectSetting.mockReturnValueOnce(writing);
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("first");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(1);
+
+      tabs.openPinned("second");
+      tabs.openPinned("last");
+      const flushed = vi.fn();
+      const flushing = tabs.flushPendingTabState().then(flushed);
+      try {
+        await vi.advanceTimersByTimeAsync(501);
+        expect(flushed).not.toHaveBeenCalled();
+        expect(mockSetProjectSetting).toHaveBeenCalledTimes(1);
+      } finally {
+        finish();
+      }
+      await flushing;
+      await tabs.flushPendingTabState();
+      tabs.resetForProject();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(2);
+      const saved = JSON.parse(mockSetProjectSetting.mock.calls[1][2]);
+      expect(saved.activeTabId).toBe("last");
+    });
+
+    it("切替前の書込み中に配置が変わっても最後の変更まで待つ", async () => {
+      vi.useFakeTimers();
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("first");
+      mockSetProjectSetting.mockImplementationOnce(async () => {
+        tabs.openPinned("last");
+      });
+      await tabs.suspendTabAutoSave();
+      tabs.resetForProject();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(2);
+      const saved = JSON.parse(mockSetProjectSetting.mock.calls[1][2]);
+      expect(saved.activeTabId).toBe("last");
+    });
+
+    const changedOwners = [
+      ["別の作業場", { ...workspace, path: "copy" }, PROJECT_ID],
+      ["同じ作業場の開き直し", { ...workspace, openRevision: 2 }, PROJECT_ID],
+      ["作業場の解除", null, PROJECT_ID],
+      ["別の作品", workspace, "project-2"],
+    ] as const;
+
+    it.each(changedOwners)(
+      "%sの後は旧配置を書かずに購読を外す",
+      async (_, nextWorkspace, nextProject) => {
+        vi.useFakeTimers();
+        const tabs = useTabStore.getState();
+        tabs.initAutoSave(PROJECT_ID);
+        tabs.openPinned("scene-1");
+        publishCurrentProjectId(nextProject);
+        setCurrentWorkspaceIdentity(nextWorkspace);
+        await tabs.flushPendingTabState();
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).not.toHaveBeenCalled();
+        expect(useTabStore.getState().disposeAutoSave).toBeUndefined();
+      },
+    );
+
+    it.each(changedOwners)(
+      "%sの後に予約だけが発火しても旧配置を書かない",
+      async (_, nextWorkspace, nextProject) => {
+        vi.useFakeTimers();
+        const tabs = useTabStore.getState();
+        tabs.initAutoSave(PROJECT_ID);
+        tabs.openPinned("scene-1");
+        publishCurrentProjectId(nextProject);
+        setCurrentWorkspaceIdentity(nextWorkspace);
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["予約の発火", "タブの変更"])(
+      "作業場が未公開の間に%sがあっても、同じ作業場に戻れば次の変更を保存する",
+      async (event) => {
+        vi.useFakeTimers();
+        const tabs = useTabStore.getState();
+        tabs.initAutoSave(PROJECT_ID);
+        if (event === "予約の発火") tabs.openPinned("before");
+        setCurrentWorkspaceIdentity(null);
+        if (event === "タブの変更") tabs.openPinned("during");
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).not.toHaveBeenCalled();
+
+        setCurrentWorkspaceIdentity(workspace);
+        tabs.openPinned("after");
+        await vi.advanceTimersByTimeAsync(501);
+        expect(mockSetProjectSetting).toHaveBeenCalledExactlyOnceWith(
+          PROJECT_ID,
+          "editor.tabState",
+          expect.stringContaining('"activeTabId":"after"'),
+        );
+      },
+    );
+
+    it("停止中の変更を破棄すると、同じ作品の次の読込に旧予約を持ち越さない", async () => {
+      vi.useFakeTimers();
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      const resume = await tabs.suspendTabAutoSave();
+      tabs.openPinned("old");
+      resume(false);
+      tabs.resetForProject();
+      await tabs.loadTabState(PROJECT_ID);
+      tabs.initAutoSave(PROJECT_ID);
+      resume();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).not.toHaveBeenCalled();
+      tabs.openPinned("new");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mockSetProjectSetting).toHaveBeenCalledExactlyOnceWith(
+        PROJECT_ID,
+        "editor.tabState",
+        expect.stringContaining('"activeTabId":"new"'),
+      );
+    });
+
+    it("切替時の書込みが順番を待つ間に作業場が替わっても書かない", async () => {
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("scene-1");
+      const saving = tabs.saveTabState(PROJECT_ID);
+      const flushing = tabs.flushPendingTabState();
+      setCurrentWorkspaceIdentity({ ...workspace, openRevision: 2 });
+      await Promise.all([saving, flushing]);
+      expect(mockSetProjectSetting).not.toHaveBeenCalled();
+    });
+
+    it("切替前に保存できなくても購読を外し、失敗した配置を再送しない", async () => {
+      vi.useFakeTimers();
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("scene-1");
+      mockSetProjectSetting.mockRejectedValueOnce(new Error("DB error"));
+      await tabs.suspendTabAutoSave();
+      expect(useTabStore.getState().disposeAutoSave).toBeUndefined();
+      setCurrentWorkspaceIdentity({ ...workspace, path: "copy" });
+      await tabs.flushPendingTabState();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(1);
     });
 
     it("disposeAutoSave stops future saves", async () => {

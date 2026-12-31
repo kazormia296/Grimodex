@@ -19,10 +19,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::search::dot_product;
+use crate::search::{current_top_hits, dot_product};
 use grimodex_db::{summary_document::summary_plain, Database};
 
 /// in-memory に保持される 1 entry のベクトル + 表示メタ。
@@ -31,10 +31,7 @@ pub struct CodexCachedChunk {
     pub entry_id: String,
     pub entry_name: String,
     pub entry_type: String,
-    /// 表示用 summary。**eventual consistency**: summary は content hash の一部
-    /// なので編集すれば最終的に再インデックスされてキャッシュは無効化されるが、
-    /// 編集〜再インデックスの間は dense ヒットが古い summary を見せ得る
-    /// (scene 検索パイプラインと同じ契約)。
+    /// 読み込み時の概要。検索結果には現在行の値を使う。
     pub summary: String,
     pub embedding: Vec<f32>,
 }
@@ -369,19 +366,25 @@ pub fn run_codex_search(
         scored.push((score, chunk));
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-
-    Ok(scored
-        .into_iter()
-        .map(|(score, chunk)| CodexSearchHit {
-            entry_id: chunk.entry_id.clone(),
-            entry_name: chunk.entry_name.clone(),
-            entry_type: chunk.entry_type.clone(),
-            summary: chunk.summary.clone(),
-            score,
+    current_top_hits(scored, limit, |score, chunk| {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT name, type, COALESCE(summary, '') FROM codex_entries
+                 WHERE id = ? AND project_id = ?",
+            )?;
+            Ok(stmt
+                .query_row(params![chunk.entry_id, project_id], |row| {
+                    Ok(CodexSearchHit {
+                        entry_id: chunk.entry_id.clone(),
+                        entry_name: row.get(0)?,
+                        entry_type: row.get(1)?,
+                        summary: summary_plain(&row.get::<_, String>(2)?),
+                        score,
+                    })
+                })
+                .optional()?)
         })
-        .collect())
+    })
 }
 
 #[cfg(test)]
@@ -464,6 +467,30 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].entry_id, "c1");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn reindex_search_uses_current_codex_fields() -> Result<()> {
+        let db = mem_db();
+        seed_codex(&db, "p1", "c1", "Before", "Old summary");
+        index_entry(&db, "c1", 1, &[1.0], MODEL_ID, VER);
+        let cache = CodexSearchCache::new();
+        let search = || run_codex_search(&db, &cache, &[1.0], "p1", 1, MODEL_ID, 1, VER);
+        assert_eq!(search()?[0].entry_name, "Before");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET name = 'After', summary = ? WHERE id = 'c1'",
+                params![summary_doc_from_plain("New summary")],
+            )?;
+            Ok(())
+        })?;
+        for _ in 0..2 {
+            let hits = search()?;
+            assert_eq!(hits[0].entry_name, "After");
+            assert_eq!(hits[0].summary, "New summary");
+            cache.clear()?;
+        }
+        Ok(())
     }
 
     #[test]

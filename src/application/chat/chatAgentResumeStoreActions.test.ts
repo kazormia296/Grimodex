@@ -1566,6 +1566,69 @@ it("passes the resumed loop's result cap and original scene to the chronicle too
   );
 });
 
+it.each([true, false])(
+  "再開を選んだ作業場と一致する時だけ場面を想起する（一致: %s）",
+  async (same) => {
+    const { resume, setCurrentWorkspaceIdentity } = await setup();
+    const { verifiedRecall } = await import("@/features/chat/verifiedRecall");
+    const search = await import("@/features/semantic-search/api");
+    const verify = vi.spyOn(search, "verifySemanticRecall").mockResolvedValue({
+      sceneIds: ["past"],
+      messageIds: [],
+      repairSceneIds: [],
+    });
+    const observed = vi.fn();
+    mocks.prepare.mockImplementationOnce(async (input) => {
+      if (!same)
+        setCurrentWorkspaceIdentity!({ path: "/next", openRevision: 1 });
+      const recall = await verifiedRecall(
+        input.projectId,
+        input.workspaceIdentity,
+        [
+          {
+            sceneId: "past",
+            sceneTitle: "場面",
+            chunkText: "抜粋",
+            score: 1,
+            indexKey: {
+              sceneId: "past",
+              modelId: "model",
+              embeddingDim: 2,
+              chunkerVersion: "v1",
+              contentHash: "a".repeat(64),
+            },
+          },
+        ],
+        [],
+      );
+      observed(recall.semanticRecall);
+      return {
+        ...preparedContext,
+        prompt: recall.semanticRecall?.[0]?.chunkText ?? "想起なし",
+      };
+    });
+    try {
+      await resume!();
+      expect(observed).toHaveBeenCalledExactlyOnceWith(
+        same ? [{ sceneTitle: "場面", chunkText: "抜粋" }] : undefined,
+      );
+      expect(mocks.prepare.mock.calls[0][0].workspaceIdentity).toEqual({
+        workspaceKey: "/workspace",
+        workspaceOpenRevision: 1,
+      });
+      expect(verify).toHaveBeenCalledTimes(same ? 1 : 0);
+      if (same)
+        expect(mocks.send.mock.calls[0][0][0]).toEqual({
+          role: "system",
+          content: "抜粋",
+        });
+      else expect(mocks.send).not.toHaveBeenCalled();
+    } finally {
+      verify.mockRestore();
+    }
+  },
+);
+
 it("場面の文脈準備は再開時だけ要約と別会話の検索を除く", async () => {
   const { resume } = await setup();
   await resume!();

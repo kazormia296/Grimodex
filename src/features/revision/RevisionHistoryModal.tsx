@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useState, useEffect, useCallback } from "react";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTranslation } from "react-i18next";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEditor, EditorContent, type JSONContent } from "@tiptap/react";
 import { toast } from "sonner";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { useRevisionStore } from "./revisionStore";
@@ -13,6 +13,7 @@ import { EditorContentSkeleton } from "@/features/editor/EditorContentSkeleton";
 import { RevisionRowSkeletonList } from "@/components/ui/skeleton-patterns";
 import type { RevisionMeta } from "./api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { getNode } from "@/features/tree/api";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
@@ -97,18 +98,18 @@ function RevisionListItem({
 // Block-level diff helpers
 // ---------------------------------------------------------------------------
 
-function extractNodeText(node: Record<string, unknown>): string {
-  if (node.type === "text") return (node.text as string) ?? "";
-  const children = (node.content as Record<string, unknown>[]) ?? [];
-  return children.map(extractNodeText).join("");
+function extractNodeText(node: JSONContent): string {
+  if (node.type === "text") return node.text ?? "";
+  if (node.type === "ruby") {
+    return typeof node.attrs?.base === "string" ? node.attrs.base : "";
+  }
+  return (node.content ?? []).map(extractNodeText).join("");
 }
 
 function extractTopLevelTexts(contentString: string): string[] {
   try {
-    const json = JSON.parse(contentString) as { content?: unknown[] };
-    return (json.content ?? []).map((n) =>
-      extractNodeText(n as Record<string, unknown>),
-    );
+    const json = JSON.parse(contentString) as JSONContent;
+    return (json.content ?? []).map(extractNodeText);
   } catch {
     return [];
   }
@@ -444,6 +445,12 @@ export function RevisionHistoryModal() {
         })(),
       });
 
+      // file の正常時は書き戻し側が予約する。失敗しても DB の復元は確定済み。
+      const schedule = () => {
+        if (node.projectId === getCurrentProjectId())
+          scheduleCommittedSceneIndex(entityId);
+      };
+      if (!fileUri) schedule();
       // 開いている画面は、Native の確定の後に文書ごとの再読込で変える。主の
       // エディタへ直接入れると、分割表示で別の場面の画面を書き換える。
       notifySameRendererDocumentWrite(documentKey, {
@@ -462,6 +469,7 @@ export function RevisionHistoryModal() {
           );
         } catch (writeError) {
           fileWritten = false;
+          schedule();
           debugLog.error(
             "RevisionHistory",
             "restored file was not written",

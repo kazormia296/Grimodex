@@ -3,7 +3,20 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { page, userEvent } from "vitest/browser";
 import type { CodexEntry } from "../api";
 
-const io = vi.hoisted(() => ({ classify: vi.fn(), edit: vi.fn() }));
+const io = vi.hoisted(() => ({
+  classify: vi.fn(),
+  edit: vi.fn(),
+  read: vi.fn(),
+  targets: [
+    { id: "a", name: "A".repeat(240) },
+    { id: "b", name: "B".repeat(240) },
+    { id: "c", name: "C".repeat(240) },
+  ],
+}));
+vi.mock("../codexStore", () => ({
+  useCodexStore: (select: (state: unknown) => unknown) =>
+    select({ entries: [], completionTargets: io.targets }),
+}));
 vi.mock("./connectionsAvailability", () => ({
   CODEX_CONNECTIONS_UI_ENABLED: true,
 }));
@@ -26,9 +39,7 @@ vi.mock("../relationClassify/classifyRelations", () => ({
   classifyRelations: io.classify,
 }));
 vi.mock("../codexRelationApi", () => ({
-  listCodexRelations: async () => [
-    { id: "edge", label: "親子", category: "Family", categorySource: "human" },
-  ],
+  listCodexRelations: io.read,
 }));
 vi.mock("../relationClassify/editRelationCategory", () => ({
   listCategoryNames: async () => ["家族"],
@@ -56,12 +67,46 @@ it("幅720pxで長い名前を表示し、キーボードで選択、送信、�
   io.classify.mockResolvedValue({
     kind: "result",
     tried: [],
-    done: 1,
+    done: 2,
     skipped: 0,
     pending: 0,
-    groups: [{ name: "親子", category: "家族", ids: ["edge"] }],
+    groups: [
+      {
+        name: "親子",
+        category: "家族",
+        relations: [
+          {
+            id: "edge",
+            fromCodexId: "a",
+            toCodexId: "b",
+            directionality: "directed",
+          },
+          {
+            id: "second",
+            fromCodexId: "b",
+            toCodexId: "c",
+            directionality: "symmetric",
+          },
+        ],
+      },
+    ],
   });
-  io.edit.mockResolvedValue({ updated: ["edge"], pending: 0 });
+  io.edit.mockResolvedValue(undefined);
+  const first = {
+    id: "edge",
+    label: "親子",
+    category: "Family",
+    categorySource: "human",
+  };
+  io.read
+    .mockResolvedValueOnce([
+      first,
+      { id: "second", label: "親子", category: "家族", categorySource: "ai" },
+    ])
+    .mockResolvedValueOnce([
+      first,
+      { id: "second", label: "親子", category: null, categorySource: null },
+    ]);
   render(
     <ConnectionsEntry
       entry={{ id: "self", projectId: "project" } as CodexEntry}
@@ -89,7 +134,18 @@ it("幅720pxで長い名前を表示し、キーボードで選択、送信、�
   expect(checkbox).toBeChecked();
   await tabTo(screen.getByRole("button", { name: "この名前を AI に送る" }));
   await userEvent.keyboard("{Enter}");
-  const edit = await screen.findByRole("button", { name: "分類を変える" });
+  const edits = await screen.findAllByRole("button", { name: "分類を変える" });
+  expect(edits).toHaveLength(2);
+  const [edit, second] = edits;
+  for (const node of screen.getAllByText(/^[ABC]{240}$/, { selector: "bdi" })) {
+    expect(node.getBoundingClientRect().right).toBeLessThanOrEqual(
+      dialog.getBoundingClientRect().right,
+    );
+    expect(node.parentElement!.scrollWidth).toBeLessThanOrEqual(
+      node.parentElement!.clientWidth,
+    );
+  }
+  expect(dialog.scrollWidth).toBeLessThanOrEqual(dialog.clientWidth);
   expect(io.classify).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ omitNames: new Set(["x".repeat(80)]) }),
   );
@@ -99,10 +155,20 @@ it("幅720pxで長い名前を表示し、キーボードで選択、送信、�
   await waitFor(() => expect(document.activeElement).toBe(input));
   await userEvent.keyboard("Family{Enter}");
   await screen.findByText("自分で付けた分類");
-  expect(io.edit).toHaveBeenCalledExactlyOnceWith(
-    "project",
-    ["edge"],
-    "Family",
-    { name: "親子", category: "家族" },
-  );
+  expect(io.edit).toHaveBeenCalledExactlyOnceWith("project", "edge", "Family", {
+    name: "親子",
+    category: "家族",
+    source: "ai",
+  });
+  await tabTo(second);
+  await userEvent.keyboard("{Enter}");
+  await screen.findByLabelText("分類");
+  await tabTo(screen.getByRole("button", { name: "未分類にする" }));
+  await userEvent.keyboard("{Enter}");
+  await screen.findByText("未分類");
+  expect(io.edit).toHaveBeenLastCalledWith("project", "second", null, {
+    name: "親子",
+    category: "家族",
+    source: "ai",
+  });
 });
