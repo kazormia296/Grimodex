@@ -546,6 +546,7 @@
       "folderOrZip": "フォルダ / ZIP",
       "folderOrZipHint": "Markdownファイルを含むZIP",
       "headingRule": "見出し: # タイトル / ## 章 / ### シーン（2段のみの場合は # 章 / ## シーン）",
+      "prefaceNotice": "最初の章より前の文を、最初の場面の先頭に入れます。",
       "pickFolder": "フォルダを選択…",
       "pickFolderBrowser": "フォルダを選択（ブラウザ）",
       "noFiles": "Markdownファイルが見つかりません",
