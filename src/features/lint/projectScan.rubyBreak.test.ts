@@ -5,6 +5,9 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { buildLintDecorations } from "@/features/editor/LintDecorationPlugin";
+import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { CommentMark } from "@/features/editor/CommentMark";
+import { EmphasisDotsMark } from "@/features/editor/EmphasisDotsMark";
 import { RubyNode } from "@/features/editor/RubyNode";
 import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorStore } from "@/features/editor/editorStore";
@@ -56,7 +59,16 @@ function scene(
 const sceneId = "scene";
 let editor: Editor;
 beforeEach(() => {
-  editor = new Editor({ extensions: [StarterKit, RubyNode], content: scene() });
+  editor = new Editor({
+    extensions: [
+      StarterKit,
+      RubyNode,
+      CommentMark,
+      EmphasisDotsMark,
+      AuthorshipMark,
+    ],
+    content: scene(),
+  });
   const key = encodeDocumentKey({
     kind: "tree",
     id: sceneId,
@@ -193,18 +205,72 @@ it("親文字内の指摘の下線とジャンプは隣の文字でなくルビ�
   expect(pmPosToStrOffset(buildOffsetMap(doc), 3)).toBe(5);
 });
 
-it("段落末の親文字全体を置換しても読みと次の段落を残す", async () => {
+it("段落末の親文字全体を別の語にする置換は読みを移さず断り、本文を変えない", async () => {
   const original = scene();
   original.content[0].content.splice(2);
   editor.commands.setContent(original);
+  const before = editor.getJSON();
   const [diag] = await scan((text) => [
     diagnostic({ start: 1, end: text.length }, "山川吉"),
   ]);
-  expect(await fix(diag)).toBe(true);
-  const expected = scene(undefined, undefined, undefined, "山川吉");
-  expected.content[0].content.splice(2);
-  expect(editor.getJSON()).toEqual(expected);
+  expect(await fix(diag)).toBe(false);
+  expect(editor.getJSON()).toEqual(before);
+  expect(toast.error).toHaveBeenCalledWith(
+    "置換できませんでした",
+    expect.anything(),
+  );
 });
+
+// 範囲に印があれば、ルビをまたぐ置換は断り、本文の文字も印も変えない。
+const rubyMarks = [
+  ["太字", { type: "bold" }],
+  ["傍点", { type: "emphasisDots", attrs: { style: "dot" } }],
+  ["コメント", { type: "comment", attrs: { id: "c1" } }],
+  ["出典", { type: "authorship", attrs: { source: "ai" } }],
+] as const;
+it.each(rubyMarks)(
+  "%s の印が範囲にあるルビをまたぐ置換は断り、本文と印を変えない",
+  async (_, mark) => {
+    const marked = scene();
+    marked.content[0].content[0] = {
+      type: "text",
+      text: "前",
+      marks: [mark],
+    } as (typeof marked.content)[0]["content"][0];
+    editor.commands.setContent(marked);
+    const before = editor.getJSON();
+    const [diag] = await scan((text) => [
+      diagnostic({ start: 0, end: text.lastIndexOf("川") + 1 }, "手前山川𠮷正"),
+    ]);
+    expect(await fix(diag)).toBe(false);
+    expect(editor.getJSON()).toEqual(before);
+  },
+);
+it.each(rubyMarks)(
+  "%s の印が範囲になければルビをまたぐ置換は置き換える",
+  async (_, mark) => {
+    // 印は範囲の外（後ろの段落）に置き、範囲の中には印を残さない。
+    const marked = scene();
+    marked.content[1].content[0] = {
+      type: "text",
+      text: "次段誤記",
+      marks: [mark],
+    } as (typeof marked.content)[1]["content"][0];
+    editor.commands.setContent(marked);
+    const [diag] = await scan((text) => [
+      diagnostic({ start: 0, end: text.lastIndexOf("川") + 1 }, "手前山川𠮷正"),
+    ]);
+    expect(await fix(diag)).toBe(true);
+    const expected = scene("正隣");
+    expected.content[0].content[0].text = "手前";
+    const after = editor.getJSON();
+    expect(after.content?.[0]).toEqual(expected.content[0]);
+    // 範囲の外の印は残す（属性の既定値は比べず、種類と文字で確かめる）。
+    const next = after.content?.[1]?.content?.[0];
+    expect(next?.text).toBe("次段誤記");
+    expect(next?.marks?.map((m) => m.type)).toEqual([mark.type]);
+  },
+);
 
 it("親文字をまたぐ置換で両側を直し、読みを元の親文字に残す", async () => {
   const [diag] = await scan((text) => [

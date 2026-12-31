@@ -103,12 +103,15 @@ function checkedReplacement(
   )
     return null;
 
-  // ルビ単体なら親文字だけを更新する。前後も含む時は読みの移し先を推測しない。
-  if (to === from + 1) {
-    if (/[\r\n]/.test(replacement)) return null;
-    const ruby = atoms[0].node;
-    return [{ ...ruby.toJSON(), attrs: { ...ruby.attrs, base: replacement } }];
-  }
+  // ルビ以外の印（太字・傍点・コメント・出典など）が範囲に 1 つでもあれば断る。
+  // 新しい文字の部品には印を付けないため、印ごと消えるのを防ぐ。
+  let marked = false;
+  doc.nodesBetween(from, to, (node) => {
+    if (node.isText && node.marks.length > 0) marked = true;
+    return !marked;
+  });
+  if (marked) return null;
+  // 親文字の文字は変えない。読みを残したまま語を変えると、読みの持ち主が変わるため。
   const content: JSONContent[] = [];
   let cursor = 0;
   for (const { node, text } of atoms) {
