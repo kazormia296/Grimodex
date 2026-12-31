@@ -1,6 +1,7 @@
 import { toast } from "sonner";
 import { aiFailureToastText, turnErrorText } from "./chatStoreSupport";
 import { getChatInputDraftPurges } from "@/features/chat/chatInputDraftPurge";
+import { isChatInputDraftPurged } from "@/features/chat/chatInputDraftStorage";
 import {
   draftScopeSlot,
   returnQueuedInput,
@@ -81,9 +82,9 @@ export function createChatSendQueue({
       queues.delete(sessionId);
       publish();
     };
-    function restore() {
+    function restore(first = pending) {
       if (queues.get(sessionId) !== queue) return;
-      const remaining = pending ? [pending, ...items] : items;
+      const remaining = first ? [first, ...items] : items;
       close();
       returnQueuedInput(
         target,
@@ -123,7 +124,16 @@ export function createChatSendQueue({
           undefined,
           {
             overrideAgentMode: item.overrideAgentMode,
-            _onCliNoResponse: item.onCliNoResponse,
+            _onCliNoResponse: (id, returnAs) => {
+              if (returnAs)
+                return item.onCliNoResponse?.(id, returnAs) ?? false;
+              if (isChatInputDraftPurged(target, purgeIndex)) return false;
+              // 受理で元の列が閉じた後に、同じ回に後続が並ぶこともある。
+              const following = queues.get(sessionId);
+              if (following?.owns(item.control)) following.restore(item);
+              else returnQueuedInput(target, purgeIndex, item.content);
+              return true;
+            },
             _onAccepted: () => {
               const next = turnRuntime.coordinator.current(sessionId);
               if (!next || !active()) return;
@@ -140,6 +150,7 @@ export function createChatSendQueue({
     }
     const queue = {
       items,
+      owns: (control?: TurnControl) => owner === control,
       restore,
       advance,
       cancel(id: string) {

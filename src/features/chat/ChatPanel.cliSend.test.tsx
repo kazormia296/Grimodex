@@ -22,6 +22,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { ChatPanel } from "./ChatPanel";
 import * as chatApi from "./chatApi";
 import { useChatStore } from "./chatStore";
+import { resetChatInputReturnsForTests } from "./chatInputReturns";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "./store";
 import { cliApi, codexAppApi } from "./lazyRuntimeApi";
 import { createTurnCoordinator } from "./turn/turnCoordinator";
@@ -130,6 +131,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetChatInputReturnsForTests();
   localStorage.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -211,30 +213,53 @@ it.each([
   expect(editor.getText()).toBe("質問B");
 });
 
-it("順番待ちから送った二件目の CLI が無応答なら、仮行を消して入力欄に戻す", async () => {
-  render(<ChatPanel />);
-  const { editor } = screen.getByRole("textbox") as HTMLElement & {
-    editor: Editor;
-  };
-  const calls = vi.mocked(cliApi.sendCliChatStream).mock.calls;
-  for (const text of ["最初", "続き"]) {
-    act(() => {
-      editor.commands.insertContent(text);
+it.each([
+  { later: "なし", draft: "", expected: "続き" },
+  { later: "なし", draft: "書きかけ", expected: "続き\n\n書きかけ" },
+  { later: "受理前", draft: "", expected: "続き\n\n最後" },
+  { later: "受理後", draft: "書きかけ", expected: "続き\n\n最後\n\n書きかけ" },
+])(
+  "順番待ちの二件目の CLI が無応答なら、仮行を消して送信順に戻す（後続: $later、入力: $draft）",
+  async ({ later, draft, expected }) => {
+    render(<ChatPanel />);
+    const input = screen.getByRole("textbox") as HTMLElement & {
+      editor: Editor;
+    };
+    const { editor } = input;
+    const calls = vi.mocked(cliApi.sendCliChatStream).mock.calls;
+    const send = async (text: string) => {
+      act(() => {
+        editor.commands.insertContent(text);
+      });
+      await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+      expect(editor.isEmpty).toBe(true);
+    };
+    await send("最初");
+    await send("続き");
+    if (later === "受理前") await send("最後");
+    await act(async () => {
+      calls[0][2].onTextDelta("返答");
+      calls[0][2].onDone({ stopReason: "end_turn" });
     });
-    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
-    expect(editor.isEmpty).toBe(true);
-  }
-  await act(async () => {
-    calls[0][2].onTextDelta("返答");
-    calls[0][2].onDone({ stopReason: "end_turn" });
-  });
-  await expectSettled(() => expect(calls).toHaveLength(2));
-  await act(async () => calls[1][2].onError("ENOENT"));
-  await expectSettled(() => expect(state().error).toBe("ENOENT"));
-  expect(editor.getText()).toBe("続き");
-  expect(state().messages.map((m) => m.content)).not.toContain("続き");
-  expect(calls).toHaveLength(2);
-});
+    await expectSettled(() => expect(calls).toHaveLength(2));
+    if (later === "受理後") await send("最後");
+    if (draft) {
+      act(() => {
+        editor.commands.insertContent(draft);
+      });
+      if (later === "なし") fireEvent.blur(input);
+    }
+    const stored = draft ? { doc: editor.getJSON(), commandId: null } : null;
+    await act(async () => calls[1][2].onError("ENOENT"));
+    await expectSettled(() => expect(state().error).toBe("ENOENT"));
+    expect(editor.getText()).toBe(expected);
+    expect(state().messages.map((m) => m.content)).not.toContain("続き");
+    expect(state().queuedMessages).toEqual([]);
+    expect(calls).toHaveLength(2);
+    fireEvent.blur(input);
+    expect(readChatInputDraft(key)).toEqual(stored);
+  },
+);
 
 it("順番待ちは Enter とボタンの両方から受け、停止で書きかけの前に戻す", async () => {
   render(<ChatPanel />);
