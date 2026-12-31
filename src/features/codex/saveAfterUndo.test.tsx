@@ -67,6 +67,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { HistoryButtons } from "@/features/history/HistoryButtons";
 import { CodexManagementPanel } from "./CodexManagementPanel";
+import { CodexDetailContent } from "./components/CodexDetailContent";
 import "@/application/composition/runtimeStoreComposition";
 import {
   startExternalWriteFeed,
@@ -1157,6 +1158,134 @@ it("keeps the input of a Tracking reading whose alias is removed by undo", async
   expect(screen.queryByTestId("reading-2-input")).toBeNull();
   expect(screen.queryByTestId("reading-2-add-button")).toBeNull();
   expect(row().aliases).toBe(entry.aliases);
+});
+
+describe("詳細の別名と読みの保存", () => {
+  async function openTracking() {
+    await useCodexStore.getState().loadEntries();
+    const [loaded] = useCodexStore.getState().entries;
+    await act(async () => {
+      render(
+        <CodexDetailContent
+          entry={loaded}
+          initialTab="tracking"
+          onDelete={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  it.each(["[", "{}", '"x"'])(
+    "別名が %s でも、改名で別名と除外別名の原文を保ち、名前の読みだけ移す",
+    async (aliases) => {
+      const excludedAliases = " [ ";
+      const others = {
+        別名: ["べつめい", " 別称 ", "べつめい"],
+        旧称: ["きゅうしょう"],
+      };
+      const primary = ["なまえ", "めい"];
+      db.prepare(
+        "UPDATE codex_entries SET aliases=?, excluded_aliases=?, readings=? WHERE id=?",
+      ).run(
+        aliases,
+        excludedAliases,
+        JSON.stringify({ [entry.name]: primary, ...others }),
+        entry.id,
+      );
+      await openTracking();
+      await rename();
+      expect(row()).toMatchObject({
+        name: "Renamed",
+        aliases,
+        excludedAliases,
+        version: 1,
+      });
+      expect(JSON.parse(String(row().readings))).toEqual({
+        Renamed: primary,
+        ...others,
+      });
+      expect(log[0].sent).not.toHaveProperty("aliases");
+      expect(log[0].sent).not.toHaveProperty("excludedAliases");
+    },
+  );
+
+  it.each(["[", "[]", '"x"'])(
+    "読みが %s なら改名しても読みの列を書かない",
+    async (readings) => {
+      db.prepare(
+        "UPDATE codex_entries SET aliases='[', readings=? WHERE id=?",
+      ).run(readings, entry.id);
+      await openTracking();
+      await rename();
+      expect(log[0].sent).toEqual({ name: "Renamed" });
+      expect(row()).toMatchObject({ aliases: "[", readings, version: 1 });
+    },
+  );
+
+  it("読めない別名の列に別名を足しても、読みの列は動かさない", async () => {
+    const readings = JSON.stringify({ 旧別名: ["ふるいよみ"] });
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[', readings=? WHERE id=?",
+    ).run(readings, entry.id);
+    await openTracking();
+    await addAlias("新しい別名");
+    await waitFor(() =>
+      expect(row()).toMatchObject({ aliases: '["新しい別名"]' }),
+    );
+    expect(row().readings).toBe(readings);
+  });
+
+  it("配列を読めない欄は、追加すると原文を新しい一覧に置き換えて保存する", async () => {
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[', excluded_aliases='{}' WHERE id=?",
+    ).run(entry.id);
+    await openTracking();
+    expect(log).toEqual([]);
+    expect(screen.getByTestId("aliases-add-button")).toBeEnabled();
+    expect(screen.getByTestId("excluded-aliases-add-button")).toBeEnabled();
+    await addAlias("追加");
+    await waitFor(() => expect(row()).toMatchObject({ aliases: '["追加"]' }));
+  });
+
+  it("有効な空配列なら改名時に表記のない読みを整理する", async () => {
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[]', readings=? WHERE id=?",
+    ).run(
+      JSON.stringify({ [entry.name]: ["なまえ"], 旧称: ["きゅうしょう"] }),
+      entry.id,
+    );
+    await openTracking();
+    await rename();
+    expect(JSON.parse(String(row().readings))).toEqual({ Renamed: ["なまえ"] });
+  });
+
+  it.each([
+    ["aliases", "aliases"],
+    ["excludedAliases", "excluded-aliases"],
+  ] as const)(
+    "%s の追加・削除で、表示の文字として保存する",
+    async (column, field) => {
+      const raw = JSON.stringify(["1", 1, true]);
+      db.prepare(
+        "UPDATE codex_entries SET aliases=?, excluded_aliases=? WHERE id=?",
+      ).run(raw, raw, entry.id);
+      await openTracking();
+      await click(screen.getByTestId(`${field}-add-button`));
+      const input = screen.getByTestId(`${field}-input`);
+      fireEvent.change(input, { target: { value: "x" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+      const saved = () => JSON.parse(String(row()[column]));
+      expect(saved()).toEqual(["1", "1", "true", "x"]);
+      await click(screen.getByTestId(`${field}-remove-0`));
+      expect(saved()).toEqual(["1", "true", "x"]);
+      await click(screen.getByTestId(`${field}-remove-0`));
+      expect(saved()).toEqual(["true", "x"]);
+      const other = column === "aliases" ? "excludedAliases" : "aliases";
+      expect(row()[other]).toBe(raw);
+    },
+  );
 });
 
 it("restores an originally empty alias list before the next alias is saved", async () => {

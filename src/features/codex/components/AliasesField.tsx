@@ -4,10 +4,12 @@ import { Plus, X } from "lucide-react";
 
 type Variant = "compact" | "hero";
 
-interface AliasesFieldProps {
+interface AliasesFieldProps<T> {
   label: string;
   aliases: string[];
-  onChange: (aliases: string[]) => void;
+  /** 表示が同じでも値は異なりうるため、編集は表示順の元の値に対して行う。 */
+  values?: (T | string)[] | null;
+  onChange: (aliases: (T | string)[]) => void;
   fieldId?: string;
   /** Input placeholder. Defaults to the alias-specific copy. */
   placeholder?: string;
@@ -15,14 +17,15 @@ interface AliasesFieldProps {
   variant?: Variant;
 }
 
-export function AliasesField({
+export function AliasesField<T = string>({
   label,
   aliases,
+  values = aliases,
   onChange,
   fieldId = "aliases",
   placeholder,
   variant = "compact",
-}: AliasesFieldProps) {
+}: AliasesFieldProps<T>) {
   const { t } = useTranslation();
   const inputPlaceholder = placeholder ?? t("codex.aliasPlaceholder");
   const [isAdding, setIsAdding] = useState(false);
@@ -36,8 +39,8 @@ export function AliasesField({
 
   const handleSubmit = () => {
     const trimmed = inputValue.trim();
-    if (trimmed) {
-      onChange([...aliases, trimmed]);
+    if (trimmed && values) {
+      onChange([...values, trimmed]);
     }
     setInputValue("");
     setIsAdding(false);
@@ -57,7 +60,7 @@ export function AliasesField({
   };
 
   const handleRemove = (index: number) => {
-    onChange(aliases.filter((_, i) => i !== index));
+    if (values) onChange(values.filter((_, i) => i !== index));
   };
 
   if (variant === "hero") {
@@ -113,6 +116,7 @@ export function AliasesField({
             type="button"
             data-testid={`${fieldId}-add-button`}
             onClick={handleAdd}
+            disabled={!values}
             className="inline-flex items-center gap-1 rounded border border-dashed border-border bg-transparent px-2 py-[3px] text-xs text-muted-foreground/70 transition-colors hover:border-muted-foreground/60 hover:text-foreground"
           >
             <Plus className="h-2.5 w-2.5" />
@@ -163,6 +167,7 @@ export function AliasesField({
             type="button"
             data-testid={`${fieldId}-add-button`}
             onClick={handleAdd}
+            disabled={!values}
             className="inline-flex items-center gap-0.5 rounded-full bg-muted px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground"
           >
             <Plus className="h-2.5 w-2.5" />

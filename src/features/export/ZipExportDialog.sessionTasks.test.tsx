@@ -63,11 +63,14 @@ it("does not announce a cancelled save", async () => {
 it("only shows the failure toast if the export fails after a notice", async () => {
   vi.mocked(buildArchive).mockImplementation(async ({ onNotice }) => {
     onNotice?.({ kind: "session_tasks_omitted" });
-    throw new Error("boom");
+    throw new Error("Duplicate archive path: codex/foreshadows/Key.md");
   });
   await submit();
   expect(saveBinaryFile).not.toHaveBeenCalled();
-  expect(toast.error).toHaveBeenCalledTimes(1);
+  expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("エクスポートに失敗しました"),
+  );
+  expect(toast.success).not.toHaveBeenCalled();
   expect(toast.info).not.toHaveBeenCalled();
 });
 

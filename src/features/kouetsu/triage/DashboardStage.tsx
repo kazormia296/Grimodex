@@ -3,11 +3,12 @@ import { useTranslation } from "react-i18next";
 import { CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
-  completedProjectScan,
+  projectScanStatus,
   useLintProjectStore,
 } from "@/features/lint/lintProjectStore";
+import { getSceneIdsForScope } from "@/features/post-effect/consistencyPayloadBuilder";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { useKouetsuStore } from "../kouetsuStore";
+import { useKouetsuStore, type KouetsuScope } from "../kouetsuStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
 import {
   CAT_ICON,
@@ -34,6 +35,25 @@ type RunHistory = Pick<
   "lastRuns" | "consistencyRuns" | "impactRuns"
 >;
 
+/** シーンはライブ校正、フォルダ・作品は範囲内の全章検査が有効なときだけ検査済み。 */
+export function useLintCurrent(scope: KouetsuScope): boolean {
+  return useLintStatus(scope) === "current";
+}
+
+export function useLintStatus(scope: KouetsuScope) {
+  const nodes = useTreeStore((s) => s.nodes);
+  const folderSceneIds = useMemo(
+    () =>
+      scope.type === "folder"
+        ? getSceneIdsForScope(nodes, "folder", scope.anchorId)
+        : null,
+    [scope, nodes],
+  );
+  return useLintProjectStore((s) =>
+    scope.type === "scene" ? "current" : projectScanStatus(s, folderSceneIds),
+  );
+}
+
 /**
  * 観点ダッシュボード（デザイン 1c / 2a）: 8 観点タイルのグリッド
  * （列数はパネル幅に応じて auto-fill で可変）。
@@ -45,6 +65,8 @@ export function DashboardStage({
   ...history
 }: RunHistory & { open: UnifiedIssue[] }) {
   const { t } = useTranslation();
+  const scope = useResolvedKouetsuScope();
+  const lintCurrent = useLintCurrent(scope);
   const byCat = useMemo(() => {
     const map = new Map<IssueCat, UnifiedIssue[]>();
     for (const issue of open) {
@@ -69,6 +91,8 @@ export function DashboardStage({
           <Tile
             key={cat}
             cat={cat}
+            scope={scope}
+            lintCurrent={lintCurrent}
             issues={byCat.get(cat) ?? []}
             {...history}
           />
@@ -80,20 +104,23 @@ export function DashboardStage({
 
 function Tile({
   cat,
+  scope,
+  lintCurrent,
   issues,
   lastRuns,
   consistencyRuns,
   impactRuns,
-}: RunHistory & { cat: IssueCat; issues: UnifiedIssue[] }) {
+}: RunHistory & {
+  cat: IssueCat;
+  scope: KouetsuScope;
+  lintCurrent: boolean;
+  issues: UnifiedIssue[];
+}) {
   const { t } = useTranslation();
-  const scope = useResolvedKouetsuScope();
   const activeSceneId = useTreeStore((s) => s.activeSceneId);
   const catFilter = useKouetsuStore((s) => s.catFilter);
   const setCatFilter = useKouetsuStore((s) => s.setCatFilter);
   const running = useIsCatRunning(cat);
-  const projectScanDone = useLintProjectStore(
-    (s) => completedProjectScan(s) !== null,
-  );
   const CatIcon = CAT_ICON[cat];
 
   const n = issues.length;
@@ -118,10 +145,9 @@ function Tile({
           : "";
   // 0 件を緑 OK と見せてよいのは「実際に検査済み」のときだけ（嘘バッジ禁止の
   // 不変条件）。linter は scene スコープなら live lint 済みで常に検査済み、
-  // folder/project では全章スキャン完了までは「未実行」。impact / AI 観点は
-  // 最終実行記録（post_effect_runs）が無ければ「未実行」。
-  const unrun =
-    cat === "linter" ? scope.type !== "scene" && !projectScanDone : !lastIso;
+  // folder/project では未完了または範囲内に無効な場面があれば「未実行」。
+  // impact / AI 観点は最終実行記録（post_effect_runs）が無ければ「未実行」。
+  const unrun = cat === "linter" ? !lintCurrent : !lastIso;
 
   const breakdown = (["high", "mid", "low"] as const)
     .filter((sev) => counts[sev] > 0)

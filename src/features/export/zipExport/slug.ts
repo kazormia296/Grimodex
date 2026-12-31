@@ -16,18 +16,39 @@ export function slugifyTitle(title: string): string {
   return slug;
 }
 
-/** Resolve duplicate slugs within a directory by appending -2, -3, … */
-export function resolveUniqueSlug(title: string, used: Set<string>): string {
-  const base = slugifyTitle(title);
-  if (!used.has(base)) {
-    used.add(base);
-    return base;
-  }
-  let n = 2;
-  while (used.has(`${base}-${n}`)) n += 1;
-  const unique = `${base}-${n}`;
-  used.add(unique);
-  return unique;
+/** Names that differ only in case or Unicode form share a file on some disks. */
+function pathKey(path: string): string {
+  return path.normalize("NFC").toLowerCase();
+}
+
+/**
+ * Reserve one namespace at a time. Sidecars share the selected stem.
+ * `used` holds comparison keys, not the paths themselves.
+ */
+export function reservePaths(
+  used: Set<string>,
+  stems: string[],
+  suffixes: string[],
+): string[] {
+  // A generated suffix must never take another item's original name.
+  const originals = new Set(stems.map(pathKey));
+  const next = new Map<string, number>();
+  return stems.map((stem) => {
+    let candidate = stem;
+    let n = next.get(pathKey(stem)) ?? 2;
+    while (suffixes.some((suffix) => used.has(pathKey(candidate + suffix)))) {
+      do {
+        candidate = `${stem}-${n++}`;
+      } while (originals.has(pathKey(candidate)));
+      next.set(pathKey(stem), n);
+    }
+    for (const suffix of suffixes) used.add(pathKey(candidate + suffix));
+    return candidate;
+  });
+}
+
+export function resolveSlugs(titles: string[]): string[] {
+  return reservePaths(new Set(), titles.map(slugifyTitle), [""]);
 }
 
 /** Zero-pad a sort index for file prefixes (01, 02, …). */

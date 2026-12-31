@@ -7,7 +7,11 @@ import path from "node:path";
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { loadMastraForTest } from "./mastra/agentModel.testSupport.js";
 import { forgetMastraRun } from "./mastraRunRegistry.js";
-import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  bindCanonicalAuthorityContext,
+  type CommandArgs,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
 import {
   agentAuthorityRequestId,
   consumeAndBindAgentAuthorityCapability,
@@ -16,8 +20,14 @@ import {
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
+import {
+  createAgentApprovalChangedHandler,
+  createAgentApprovalIpcWiring,
+} from "./agentApprovalWiring.js";
 import { notifyAgentRun } from "./agentRunLifecycleRoute.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
@@ -231,10 +241,22 @@ async function fixture(open = true, emptyResource = false) {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  const waits = createAgentApprovalWaits();
+  const approvalRuns = createAgentApprovalRuns({
+    onChanged: (change) => approvalChanged(change),
+  });
+  const approvalNotice = vi.fn(
+    (_id: number, _channel: string, _payload: unknown) => true,
+  );
+  const approvalChanged = createAgentApprovalChangedHandler({
+    runs: approvalRuns,
+    waits,
+    send: approvalNotice,
+  });
   const runRecording = createProductAgentRunRecording({
     backend,
     profile,
-    approvalRuns: createAgentApprovalRuns({ onChanged: () => undefined }),
+    approvalRuns,
     heartbeatIntervalMs: 0,
   });
   const legacy = runRecording.legacyRunRecording;
@@ -268,6 +290,11 @@ async function fixture(open = true, emptyResource = false) {
     memoryOwner,
     memoryRunRecorder: recorder,
     runRecording,
+    approval: {
+      runs: approvalRuns,
+      waits,
+      recorder: runRecording.approvalRecorder,
+    },
     appVersion: "test",
     secrets: { resolveApiKeyForRequest: () => "fixture" },
     tokenizer: createPerCodePointTokenizer(),
@@ -363,6 +390,9 @@ async function fixture(open = true, emptyResource = false) {
     contextFor,
     recorder,
     workspace,
+    projectId,
+    approvalNotice,
+    approval: createAgentApprovalIpcWiring({ runs: approvalRuns, waits }),
   };
 }
 
@@ -721,6 +751,223 @@ it.each([
       : 0,
   );
 });
+
+// Native の起点の上限（256 KiB、UTF-8 の byte 数）の両側。超えた回は起点と段ごとの計数を控えない。
+it.each([
+  ["ASCII で上限ちょうど", "a".repeat(262_144), true, false],
+  ["ASCII で 1 byte 超え", "a".repeat(262_145), false, false],
+  ["多 byte の文字で上限ちょうど", "あ".repeat(87_381) + "a", true, false],
+  ["多 byte の文字が境目を跨ぐ", "a".repeat(262_143) + "あ", false, false],
+  ["上限超えで作者が停止", "a".repeat(262_145), false, true],
+])(
+  "起点の発言の大きさ（%s）にかかわらず、送信・段の控え・保存が動く",
+  async (_, content, recorded, stopped) => {
+    const f = await fixture();
+    watchProcessorFailureLogs(
+      stopped ? "MASTRA_AGENT_TURN_CANCELLED" : undefined,
+    );
+    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+      key: "workingMemory",
+      value: true,
+    });
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          { type: "tool_use", name: "list_chapters", id: "tool", input: {} },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+    if (stopped)
+      f.send.mockImplementationOnce(async () => {
+        f.owner.cancel(f.context, { turnId: f.request.turnId });
+        return reply;
+      });
+    const request = {
+      ...f.request,
+      tools: ["list_chapters"] as const,
+      messages: [f.request.messages[0]!, { role: "user" as const, content }],
+      loop: { ...f.request.loop, contextWindow: 1_000_000 },
+    };
+    const outcome = f.generate(request).catch((error: unknown) => error);
+    // 開始の待ち上限は 30 秒（既定は 1 秒）。
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalled(), {
+      timeout: 30_000,
+    });
+    await expect(f.start.mock.results[0]!.value).resolves.toEqual(
+      expect.anything(),
+    );
+    const result = await outcome;
+    expect(result).toMatchObject({
+      status: "completed",
+      memorySaved: !stopped,
+    });
+    expect(f.send).toHaveBeenCalledTimes(2);
+
+    const saved = await f.db
+      .prepare("SELECT run_id,checkpoint FROM agent_runs WHERE turn_id=?")
+      .get(request.turnId);
+    const checkpoint = JSON.parse(String(saved!.checkpoint));
+    if (recorded) {
+      expect(checkpoint.format).toBe("mastra-resume-1");
+      expect(checkpoint.origin.request).toBe(content);
+      expect(checkpoint.counts).toBeDefined();
+    } else {
+      expect(checkpoint).not.toHaveProperty("format");
+      expect(checkpoint).not.toHaveProperty("origin");
+      expect(checkpoint).not.toHaveProperty("counts");
+    }
+    const steps = await f.db
+      .prepare("SELECT step_number FROM mastra_message_parts WHERE run_id=?")
+      .all(String(saved!.run_id));
+    expect(steps.length).toBeGreaterThan(0);
+
+    await f.finish(
+      request,
+      f.context,
+      stopped ? "author_stop" : "completed",
+      result as Awaited<ReturnType<typeof f.generate>>,
+    );
+    if (!stopped) await verifyWrites({ ...f, request });
+  },
+  60_000,
+);
+
+// 起点を控えない回でも、承認の道具は答えの通りに一度だけ決着し、同じ回の続きが動く。
+it.each([
+  ["at the origin limit", 262_144, "approved", true],
+  ["over the origin limit", 262_145, "approved", false],
+  ["over the origin limit", 262_145, "rejected", false],
+] as const)(
+  "an approval tool in a turn %s (%i bytes) settles once and continues: %s",
+  async (_, bytes, decision, originRecorded) => {
+    const f = await fixture();
+    await f.native.authorMemorySettingSet!(f.workspace, f.projectId, {
+      key: "workingMemory",
+      value: true,
+    });
+    const eventId = randomUUID();
+    await f.native.agentEventCreate!({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId: f.projectId,
+          requestId: randomUUID(),
+          sessionId: "writer",
+          executionId: randomUUID(),
+          mainOwnedProvenanceId: randomUUID(),
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: "Event",
+      startTime: 0,
+    });
+    const rows = (sql: string) => f.db.prepare(sql).all();
+    const undoEntries = async () =>
+      (await rows("SELECT * FROM undo_journal")).length;
+    const undoBefore = await undoEntries();
+    const remove = vi.spyOn(f.native, "agentEventDelete");
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          {
+            type: "tool_use",
+            id: "delete",
+            name: "delete_event",
+            input: { eventId },
+          },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+    const request = {
+      ...f.request,
+      tools: ["delete_event"] as const,
+      messages: [
+        f.request.messages[0]!,
+        { role: "user" as const, content: "a".repeat(bytes) },
+      ],
+      loop: { ...f.request.loop, contextWindow: 1_000_000 },
+    };
+    const turn = f.generate(request);
+    onTestFinished(async () => {
+      f.owner.forceStopForProfileEgress();
+      await turn.catch(() => undefined);
+    });
+    await Promise.race([
+      vi.waitFor(() => expect(f.approvalNotice).toHaveBeenCalledOnce(), {
+        timeout: 30_000,
+      }),
+      turn.then((result) => {
+        throw new Error(`approval expected: ${JSON.stringify(result)}`);
+      }),
+    ]);
+    const { interactionId } = f.approvalNotice.mock.calls[0]![2] as {
+      interactionId: string;
+    };
+    expect(await rows("SELECT status FROM agent_run_interactions")).toEqual([
+      { status: "pending" },
+    ]);
+    expect(remove).not.toHaveBeenCalled();
+
+    expect(
+      await f.approval.answer({
+        senderId: f.context.sender.id,
+        projectId: f.projectId,
+        interactionId,
+        decision,
+      }),
+    ).toBe("accepted");
+    const result = await turn;
+
+    expect(result).toMatchObject({ status: "completed", memorySaved: true });
+    expect(f.send).toHaveBeenCalledTimes(2);
+    const approved = decision === "approved";
+    expect(remove).toHaveBeenCalledTimes(approved ? 1 : 0);
+    expect(
+      await f.db.prepare("SELECT id FROM events WHERE id=?").all(eventId),
+    ).toHaveLength(approved ? 0 : 1);
+    expect((await undoEntries()) - undoBefore).toBe(approved ? 1 : 0);
+    expect(await rows("SELECT status FROM agent_run_interactions")).toEqual([
+      { status: "resolved" },
+    ]);
+    const saved = await f.db
+      .prepare("SELECT checkpoint FROM agent_runs WHERE turn_id=?")
+      .get(request.turnId);
+    const checkpoint = JSON.parse(String(saved!.checkpoint));
+    expect("origin" in checkpoint).toBe(originRecorded);
+    expect("counts" in checkpoint).toBe(originRecorded);
+    // 2 回目の送信には、道具の結果（削除した内容か、拒否の決まった文）が載る。
+    const [followUp] = f.send.mock.calls[1] as unknown as [
+      { messages: { role: string; content: string }[] },
+    ];
+    const toolResults = followUp.messages.filter(
+      ({ role }) => role === "tool_result",
+    );
+    expect(toolResults).toMatchObject([
+      { toolUseId: "delete", isError: !approved },
+    ]);
+    expect(toolResults[0]!.content).toContain(
+      approved ? eventId : AGENT_RUN_FIXED_TEXT_LOCALES.ja.rejected,
+    );
+    const [step] = await rows(
+      "SELECT parts_json FROM mastra_message_parts WHERE json_extract(parts_json,'$.format')=3",
+    );
+    expect(JSON.parse(String(step!.parts_json)).parts).toMatchObject([
+      {
+        toolInvocation: {
+          state: "result",
+          toolName: "delete_event",
+          args: { eventId },
+        },
+      },
+    ]);
+
+    await f.finish(request, f.context, "completed", result);
+    await verifyWrites({ ...f, request });
+  },
+  60_000,
+);
 
 it("開始の途中で止めた回の後も、同じ会話の次の回が始まって保存される", async () => {
   const f = await fixture();

@@ -11,6 +11,8 @@ import {
   listMessages,
   updateSessionTitleIfAutomatic,
 } from "@/features/chat/chatApi";
+import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
+import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { createBrowserMock } from "@/lib/browser-mock";
 import { invoke } from "@/lib/tauri";
@@ -382,6 +384,13 @@ describe("completed-turn retries during quiescence", () => {
       const invokeMock = vi.mocked(invoke);
       const { activeWorkspacePath, workspaceSwitchInProgress } =
         useWorkspaceStore.getState();
+      const { settings } = useAiSettingsStore.getState();
+      const titleRoute = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: { ...DEFAULT_AI_SETTINGS, model: "model" },
+        taskEffort: "low",
+      });
+      useAiSettingsStore.setState({ settings: titleRoute.effectiveSettings });
       const titleWriteStarted = deferred<void>();
       const releaseTitleWrite = deferred<void>();
       const insertAttempts: string[] = [];
@@ -393,6 +402,7 @@ describe("completed-turn retries during quiescence", () => {
         database.close();
         invokeMock.mockReset();
         beginAudit.mockRestore();
+        useAiSettingsStore.setState({ settings });
         useWorkspaceStore.setState({
           activeWorkspacePath,
           workspaceSwitchInProgress,
@@ -447,7 +457,7 @@ describe("completed-turn retries during quiescence", () => {
               generateSessionTitle(
                 "question",
                 "answer",
-                "model",
+                titleRoute,
                 "ja",
                 projectId,
               ).then(async (title) => {

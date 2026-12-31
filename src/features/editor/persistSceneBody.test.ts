@@ -323,6 +323,18 @@ describe("persistSceneBody — committed-body publication", () => {
 });
 
 describe("persistSceneBody — DB-native scene", () => {
+  it("ブラウザー互換保存では読めない列とプレビューを更新しない", async () => {
+    await persistSceneBody("scene-1", fakeDoc, {
+      baseVersion: 3,
+      unplacedBeatsDoc: "[",
+    });
+    expect(h.saveSceneContent).toHaveBeenCalledWith(
+      "scene-1",
+      expect.not.objectContaining({ unplacedBeatsDoc: expect.anything() }),
+    );
+    expect(h.setNodePreview).toHaveBeenCalledWith("scene-1", { placed: null });
+  });
+
   it.each([
     ["本文のあるビート", "展開の案", '["展開の案"]'],
     ["空のビート", "", null],

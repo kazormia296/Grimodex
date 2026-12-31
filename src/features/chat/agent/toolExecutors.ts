@@ -103,6 +103,7 @@ import {
 } from "@/../electron/shared/readDomain/core/chronicleSearchTools";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
 import { agentProposeSceneBody } from "@/features/agent-writes/prose";
+import { PROSE_ADMISSION_ENABLED } from "@/features/agent-writes/proseAdmission";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import type { EventSearchHit } from "@/features/semantic-search/api";
@@ -1181,6 +1182,7 @@ async function proposeSceneBodyTool(
   }
   const rawMode = params["mode"];
   const mode = rawMode === "insert" ? "insert" : "append";
+  const useAdmission = PROSE_ADMISSION_ENABLED;
   try {
     const result = await agentProposeSceneBody({
       requestId,
@@ -1193,12 +1195,14 @@ async function proposeSceneBodyTool(
       executionId: authorization?.executionId,
       mainOwnedProvenanceId: authorization?.mainOwnedProvenanceId,
     });
-    useProseStagingStore.getState().enqueueArrival({
-      stagingId: result.stagingId,
-      sceneId: result.sceneId,
-      text,
-      mode,
-    });
+    if (!useAdmission) {
+      useProseStagingStore.getState().enqueueArrival({
+        stagingId: result.stagingId,
+        sceneId: result.sceneId,
+        text,
+        mode,
+      });
+    }
     const content = {
       stagingId: result.stagingId,
       sceneId: result.sceneId,
