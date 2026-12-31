@@ -447,6 +447,8 @@ export function createWorkspaceOpenHandler(
         path,
         openRevision: nextOpenRevision,
       });
+      // タブの復元時はまだ作業場の識別情報がない。公開した今の束縛で購読を始める。
+      useTabStore.getState().initAutoSave(projectId);
       set({
         view: "editor",
         activeWorkspacePath: path,
