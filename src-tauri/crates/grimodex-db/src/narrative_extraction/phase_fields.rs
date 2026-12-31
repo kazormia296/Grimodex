@@ -1,6 +1,8 @@
 //! Read the definition and semantic target of a phase detail field.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{params, OptionalExtension};
+
+use super::nir1_entity_relation::{a3_phase_context_mode_at_scene, is_a3_visible_context_mode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhaseFieldStoredValue {
@@ -186,6 +188,8 @@ pub struct PhaseFieldDefinition {
 pub enum PhaseFieldReadError {
     #[error("phase not found")]
     NotFound,
+    #[error("phase field is not visible")]
+    NotVisible,
     #[error("detail definition belongs to another project")]
     OtherProject,
     #[error("detail definition is not for the phase target type")]
@@ -200,6 +204,46 @@ pub enum PhaseFieldReadError {
     Database(String),
 }
 
+/// This reader has no separate query scene: resolve at the phase's own anchor.
+fn visible_phase_entry_type(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    phase_id: &str,
+) -> anyhow::Result<String> {
+    let (entry_id, entry_type, same_project, anchor, mode) = conn
+        .query_row(
+            "SELECT e.id, e.type, e.project_id = ?2 AND (n.id IS NULL OR n.project_id = ?2),
+                    n.id, pr.phase_resolution_mode
+             FROM codex_entry_phases p
+             JOIN codex_entries e ON e.id = p.entry_id
+             JOIN projects pr ON pr.id = e.project_id
+             LEFT JOIN tree_nodes n ON n.id = p.anchor_node_id
+             WHERE p.id = ?1",
+            params![phase_id, project_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(PhaseFieldReadError::NotFound)?;
+    if !same_project {
+        return Err(PhaseFieldReadError::OtherProject.into());
+    }
+    let anchor = anchor.ok_or(PhaseFieldReadError::NotVisible)?;
+    let context =
+        a3_phase_context_mode_at_scene(conn, project_id, &entry_id, phase_id, &anchor, &mode)?;
+    if !context.as_deref().is_some_and(is_a3_visible_context_mode) {
+        return Err(PhaseFieldReadError::NotVisible.into());
+    }
+    Ok(entry_type)
+}
+
 /// Resolve the supplied label against the current phase field definition.
 pub fn resolve_phase_field_value(
     db: &crate::Database,
@@ -209,9 +253,17 @@ pub fn resolve_phase_field_value(
     definition_version: i64,
     label: &str,
 ) -> Result<PhaseFieldOptionResolution, PhaseFieldReadError> {
-    let definition = match read_phase_field_definition(
-        db, project_id, phase_id, definition_id, definition_version,
-    ) {
+    let result = db.with_read_transaction(|conn| {
+        let entry_type = visible_phase_entry_type(conn, project_id, phase_id)?;
+        read_phase_field_definition_in_tx(
+            conn, project_id, &entry_type, definition_id, definition_version,
+        )
+        .map_err(anyhow::Error::from)
+    });
+    let definition = match result.map_err(|error| match error.downcast::<PhaseFieldReadError>() {
+        Ok(PhaseFieldReadError::Database(_)) | Err(_) => PhaseFieldReadError::NotVisible,
+        Ok(error) => error,
+    }) {
         Ok(definition) => definition,
         Err(PhaseFieldReadError::Deleted) => {
             return Ok(PhaseFieldOptionResolution::Unresolved {
@@ -269,12 +321,18 @@ pub fn read_phase_field_definition(
     definition_version: i64,
 ) -> Result<PhaseFieldDefinition, PhaseFieldReadError> {
     db.with_read_transaction(|conn| {
+        let entry_type: String = conn
+            .query_row(
+                "SELECT e.type FROM codex_entry_phases p
+                 JOIN codex_entries e ON e.id = p.entry_id
+                 WHERE p.id = ?1 AND e.project_id = ?2",
+                params![phase_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(PhaseFieldReadError::NotFound)?;
         read_phase_field_definition_in_tx(
-            conn,
-            project_id,
-            phase_id,
-            definition_id,
-            definition_version,
+            conn, project_id, &entry_type, definition_id, definition_version,
         )
         .map_err(anyhow::Error::from)
     })
@@ -288,22 +346,10 @@ pub fn read_phase_field_definition(
 fn read_phase_field_definition_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
-    phase_id: &str,
+    entry_type: &str,
     definition_id: &str,
     expected_version: i64,
 ) -> Result<PhaseFieldDefinition, PhaseFieldReadError> {
-    let entry_type: Option<String> = conn
-        .query_row(
-            "SELECT e.type FROM codex_entry_phases p
-             JOIN codex_entries e ON e.id = p.entry_id
-             WHERE p.id = ?1 AND e.project_id = ?2",
-            params![phase_id, project_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| PhaseFieldReadError::Database(error.to_string()))?;
-    let entry_type = entry_type.ok_or(PhaseFieldReadError::NotFound)?;
-
     let definition: Option<(String, String, String, String, Option<String>, i64)> = conn
         .query_row(
             "SELECT project_id, type_slug, name, field_type, field_config, version
@@ -600,9 +646,11 @@ mod tests {
     fn resolve_rejects_hidden_phase_before_returning_any_label() -> anyhow::Result<()> {
         let db = fixture()?;
         set_context(&db, "always", "hidden")?;
+        assert_eq!(read(&db, "d5", 4)?.name, "Role");
         for definition in ["d5", "deleted"] {
-            let error = resolve_phase_field_value(&db, "p1", "phase1", definition, 4, "主人公")
-                .unwrap_err();
+            let error =
+                resolve_phase_field_value(&db, "p1", "phase1", definition, 4, "主人公").unwrap_err();
+            assert_eq!(error, PhaseFieldReadError::NotVisible);
             assert_eq!(error.to_string(), "phase field is not visible");
         }
         Ok(())
@@ -613,9 +661,10 @@ mod tests {
         let db = fixture()?;
         for base in ["hidden", "suppress"] {
             set_context(&db, base, "always")?;
-            let error =
-                resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公").unwrap_err();
-            assert_eq!(error.to_string(), "phase field is not visible");
+            assert_eq!(
+                resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公"),
+                Err(PhaseFieldReadError::NotVisible)
+            );
         }
         Ok(())
     }
@@ -650,14 +699,28 @@ mod tests {
             )?;
             Ok(())
         })?;
-        let error = resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公").unwrap_err();
-        assert_eq!(error.to_string(), "phase field is not visible");
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公"),
+            Err(PhaseFieldReadError::NotVisible)
+        );
         set_context(&db, "mentioned", "always")?;
         assert_eq!(
             resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
             PhaseFieldOptionResolution::Resolved { option_ref: "O001".into() }
         );
         Ok(())
+    }
+
+    #[test]
+    fn future_phase_does_not_expose_the_visible_base_mode() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_read_transaction(|conn| {
+            assert_eq!(
+                a3_phase_context_mode_at_scene(conn, "p1", "e1", "phase1", "s1", "reading")?,
+                None
+            );
+            Ok(())
+        })
     }
 
     #[test]
@@ -672,8 +735,10 @@ mod tests {
             Ok(())
         })?;
         for phase in ["phase1", "unanchored", "draft"] {
-            let error = resolve_phase_field_value(&db, "p1", phase, "d5", 4, "主人公").unwrap_err();
-            assert_eq!(error.to_string(), "phase field is not visible");
+            assert_eq!(
+                resolve_phase_field_value(&db, "p1", phase, "d5", 4, "主人公"),
+                Err(PhaseFieldReadError::NotVisible)
+            );
         }
         Ok(())
     }
