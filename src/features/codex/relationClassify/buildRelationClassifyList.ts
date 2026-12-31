@@ -3,7 +3,7 @@ import type {
   codexEntryPhases,
   codexRelations,
 } from "@/db/schema";
-import { parseAliases } from "../codexMatcher";
+import { readSurfaceArray } from "../newEntryName";
 import { canIncludeResolvedCodexContext } from "../context/codexVisibilityPolicy";
 import {
   CATEGORY_LENGTH,
@@ -43,6 +43,26 @@ export interface RelationClassifyInput {
   triedNames?: ReadonlySet<string>;
 }
 
+export class UnreadableAliasesError extends Error {
+  constructor() {
+    super("Cannot check private aliases");
+    this.name = "UnreadableAliasesError";
+  }
+}
+
+function relationNameInput(row: Pick<Relation, "label" | "relationType">) {
+  if (row.label?.trim()) return row.label;
+  return row.relationType === "custom" ? null : row.relationType;
+}
+
+export function matchesRelationName(
+  row: Pick<Relation, "label" | "relationType">,
+  name: string,
+) {
+  const input = relationNameInput(row);
+  return input !== null && checkName(input, RELATION_LENGTH).name === name;
+}
+
 function visibility(entries: readonly Entry[], phases: readonly Phase[]) {
   const closedByPhase = new Set<string>();
   for (const { entryId, contextModeOverride } of phases) {
@@ -64,8 +84,9 @@ function visibility(entries: readonly Entry[], phases: readonly Phase[]) {
       openIds.add(entry.id);
       continue;
     }
-    for (const name of [entry.name, ...parseAliases(entry.aliases)]) {
-      if (typeof name !== "string") continue;
+    const aliases = readSurfaceArray(entry.aliases);
+    if (!aliases.readable) throw new UnreadableAliasesError();
+    for (const name of [entry.name, ...aliases.values]) {
       const key = closedNameKey(name);
       if (key) keys.add(key);
     }
@@ -130,12 +151,12 @@ export function buildRelationClassifyList({
       continue;
     }
 
-    const label = row.label?.trim() ? row.label : null;
-    if (label === null && row.relationType === "custom") {
+    const label = relationNameInput(row);
+    if (label === null) {
       unnamedRelations++;
       continue;
     }
-    const name = labels.add(label ?? row.relationType, open);
+    const name = labels.add(label, open);
     if (!name || !open) continue;
     const group = candidates.get(name) ?? [];
     group.push({ id: row.id, baseVersion: row.version });

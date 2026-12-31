@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildRelationClassifyList,
   type RelationClassifyInput,
+  UnreadableAliasesError,
 } from "./buildRelationClassifyList";
 
 type Relation = RelationClassifyInput["relations"][number];
@@ -121,6 +122,35 @@ describe("関係の分類候補", () => {
     expect(result.excludedCategories.closedOnly).toBe(0);
   });
 
+  it.each(["broken", "[null,7,{}]", "{}"])(
+    "非公開の別名を読めないときだけ中断する (%#)",
+    (aliases) => {
+      const attempt = (mode: string) =>
+        list([relation("r", "親子")], {
+          entries: [...open, entry("x", mode, "別", aliases)],
+        });
+      expect(() => attempt("hidden")).toThrow(UnreadableAliasesError);
+      expect(attempt("mentioned").relationNames).toEqual(["親子"]);
+    },
+  );
+
+  it("空白の別名は空とし、不可視文字を除いてから合成した名前も除外する", () => {
+    const result = list(
+      [
+        relation("r", "é"),
+        relation("s", "\u3164"),
+        relation("c", "別", { category: "\u3164" }),
+      ],
+      {
+        entries: [...open, entry("x", "hidden", "e\u200b\u0301", "  ")],
+      },
+    );
+    expect(result.relationNames).toEqual([]);
+    expect(result.excluded.closedName).toBe(1);
+    expect(result.excluded.invalidCharacters).toBe(1);
+    expect(result.excludedCategories.invalidCharacters).toBe(1);
+  });
+
   it("関係のない非公開項目も含め、名前と別名の照合は表記を整えた全体で行う", () => {
     const secret = {
       ...entry(
@@ -133,9 +163,6 @@ describe("関係の分類候補", () => {
           "印\ufe0f",
           "E\u0301",
           "a\ud800c",
-          null,
-          7,
-          {},
           "   ",
         ]),
       ),
@@ -156,7 +183,7 @@ describe("関係の分類候補", () => {
         relation("q", "phase", { category: "PHASE" }),
       ],
       {
-        entries: [...open, secret, entry("y", "mentioned", "phase", "broken")],
+        entries: [...open, secret, entry("y", "mentioned", "phase", "[]")],
         phases: [{ entryId: "y", contextModeOverride: "hidden" }],
       },
     );

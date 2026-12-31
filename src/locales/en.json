@@ -1537,6 +1537,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "Proper-noun candidate judgment",
         "codex_yomi": "Reading estimation",
+        "codex_relation_classify": "Group relationship names",
         "plot_thread_extract": "Plot thread extraction",
         "chronicle_extract": "Chronicle event extraction",
         "narrative_observation_extract": "Narrative observation extract",
