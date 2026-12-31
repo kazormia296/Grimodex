@@ -4289,6 +4289,127 @@ fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
     );
 }
 
+/// 2 観測をまとめた合成結果の片方を回想にし、取り込みが照合する受領書と計画も結び直す。
+/// 版の代表値はどちらの並びでも実在する story-world のままにする。
+fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
+    let conn = Connection::open(&fixture.path)?;
+    let run = fixture.manifest["runId"].as_str().expect("run");
+    let mut terminal = Value::Null;
+    rewrite_run_artifact(
+        &conn,
+        run,
+        "chronicle.stage-synthesis-outputs@1",
+        |payload| {
+            let output = payload["outputs"]
+                .as_array_mut()
+                .expect("outputs")
+                .iter_mut()
+                .find(|o| o["output"]["observationCount"] == 2)
+                .expect("two observations");
+            output["rawObservations"]["observations"][index]["assertion"]["narrativeFrame"] =
+                json!("flashback");
+            output["output"]["rawObservationsDigest"] =
+                json!(canonical_json_digest(&output["rawObservations"]).unwrap());
+            let mut parsed = output["output"].clone();
+            parsed.as_object_mut().unwrap().remove("parsedOutputDigest");
+            parsed["domain"] = json!("chronicle.parsed-output/1");
+            output["output"]["parsedOutputDigest"] = json!(canonical_json_digest(&parsed).unwrap());
+            terminal = output.clone();
+        },
+    );
+    let execution = terminal["terminalStageExecutionId"]
+        .as_str()
+        .expect("terminal");
+    let raw: String = conn.query_row(
+        "SELECT receipt_json FROM narrative_extraction_stage_receipts
+          WHERE run_id = ?1 AND stage_execution_id = ?2",
+        params![run, execution],
+        |row| row.get(0),
+    )?;
+    let mut receipt: Value = serde_json::from_str(&raw)?;
+    for key in ["rawObservationsDigest", "parsedOutputDigest"] {
+        receipt[key] = terminal["output"][key].clone();
+    }
+    let mut basis = receipt.clone();
+    for key in [
+        "kind",
+        "version",
+        "modelExecutionBinding",
+        "stageExecutionReceiptDigest",
+    ] {
+        basis.as_object_mut().unwrap().remove(key);
+    }
+    basis["domain"] = json!("chronicle-stage-terminal-receipt/1");
+    let digest = canonical_json_digest(&basis)?;
+    receipt["stageExecutionReceiptDigest"] = json!(digest);
+    conn.execute(
+        "UPDATE narrative_extraction_stage_receipts SET receipt_json = ?3, receipt_digest = ?4
+          WHERE run_id = ?1 AND stage_execution_id = ?2",
+        params![run, execution, canonical_json_string(&receipt)?, digest],
+    )?;
+    let set = set_of_revision(&conn, fixture.child());
+    let summary: String = conn.query_row(
+        "SELECT summary_json FROM narrative_proposal_sets WHERE id = ?1",
+        [&set],
+        |row| row.get(0),
+    )?;
+    let mut summary: Value = serde_json::from_str(&summary)?;
+    let reference = summary["chronicleStageReceiptRefs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["stageExecutionId"] == execution)
+        .expect("receipt ref");
+    reference["stageExecutionReceiptDigest"] = json!(digest);
+    conn.execute(
+        "UPDATE narrative_proposal_sets SET summary_json = ?2 WHERE id = ?1",
+        params![set, canonical_json_string(&summary)?],
+    )?;
+    rebind_plan_manifest(&conn, &set);
+    Ok(())
+}
+
+#[test]
+fn chronicle_approval_classifies_each_scene_of_the_same_event() -> anyhow::Result<()> {
+    for (shape, title, index, expected) in [
+        ("three", FIRE, 0, vec!["touch", "unclassified"]),
+        ("three", FIRE, 1, vec!["unclassified", "touch"]),
+        ("long", SEAL, 0, vec!["unclassified"]),
+        ("long", SEAL, 1, vec!["unclassified"]),
+    ] {
+        let fixture = Fixture::declared_scope(shape, title);
+        set_one_flashback(&fixture, index)?;
+        let db = Database::new(&fixture.path)?;
+        db.migrate()?;
+        enable_manual_apply(&db);
+        let run = fixture.manifest["runId"].as_str().expect("run");
+        let revisions = approved_current_revisions_of_run(&db, run);
+        let prepare = chronicle_prepare_payload(&db, &fixture, "scene-frames", &revisions);
+        let applied = prepare_and_apply(&db, &prepare);
+        assert_eq!(applied["status"], "applied");
+        let check_links = || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT kind FROM scene_events WHERE event_id = (SELECT applied_entity_id
+                       FROM narrative_proposal_applications WHERE revision_id = ?1) ORDER BY scene_id",
+                )?;
+                let kinds = stmt
+                    .query_map([fixture.child()], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(kinds, expected, "{shape}: flashback at {index}");
+                Ok(())
+            })
+        };
+        check_links()?;
+        let id = applied["commitId"].as_str().expect("commit id");
+        let replay = |action| undo_replay(id, fixture.project(), &prepare.session_id, action);
+        narrative_extraction_undo_commit(&db, replay("undo"))?;
+        narrative_extraction_redo_commit(&db, replay("redo"))?;
+        check_links()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn chronicle_approval_only_marks_flashback_scene_links_as_touch() {
     let root = TWO_WINDOW_UNREVIEWED_REVISION;

@@ -165,7 +165,10 @@ struct VerifiedChronicleCommitDocumentAuthority {
     project_id: String,
     run_id: String,
     documents: HashMap<String, (String, u64)>,
+    scene_by_source_ref: HashMap<String, Option<String>>,
 }
+
+type FlashbackScenesByRevision = HashMap<String, BTreeSet<String>>;
 
 #[derive(Clone, Copy)]
 enum ChronicleCommitPlanAuthority<'a> {
@@ -286,6 +289,7 @@ pub fn narrative_extraction_prepare_commit_with_control(
                     &payload.project_id,
                     &payload.run_id,
                     &applications,
+                    None,
                     owner,
                 )?
             };
@@ -484,8 +488,9 @@ fn build_source_contract(
     project_id: &str,
     run_id: &str,
     applications: &[(String, String)],
+    chronicle: Option<&VerifiedChronicleCommitDocumentAuthority>,
     owner: &mut dyn GraphWorkControl,
-) -> anyhow::Result<(SealedSourceContract, BTreeSet<String>)> {
+) -> anyhow::Result<(SealedSourceContract, FlashbackScenesByRevision)> {
     if !owner.allows_full_eligibility() {
         return Err(validation_terminated(
             ValidationTerminationReason::ContextUnavailable,
@@ -494,7 +499,7 @@ fn build_source_contract(
     }
     let mut validation = validation_context(conn, owner);
     let mut revision_rows = Vec::with_capacity(applications.len());
-    let mut flashback_revisions = BTreeSet::new();
+    let mut flashback_scenes = HashMap::new();
     let mut source_rows = Vec::new();
     let mut read_rows = Vec::new();
 
@@ -597,21 +602,22 @@ fn build_source_contract(
         }
 
         if envelope_schema_version(&envelope) == Some(2) {
-            // 枠は検証済みの版からだけ取り、操作や保存する計画には足さない。
-            if envelope
-                .pointer("/assertion/payload/narrativeFrame")
-                .and_then(Value::as_str)
-                == Some("flashback")
-            {
-                flashback_revisions.insert(revision_id.clone());
-            }
-            for row in super::v2_apply_sources::load_v2_apply_sources_with_validation_context(
+            let sources = super::v2_apply_sources::load_v2_apply_sources_with_validation_context(
                 &mut validation,
                 project_id,
                 run_id,
                 revision_id,
                 &envelope,
-            )? {
+            )?;
+            // 種類は取り込み時だけ求め、操作や保存する計画には足さない。
+            if let Some(authority) = chronicle {
+                let scenes =
+                    authority.flashback_scenes(validation.connection(), &envelope, &sources)?;
+                if !scenes.is_empty() {
+                    flashback_scenes.insert(revision_id.clone(), scenes);
+                }
+            }
+            for row in sources {
                 read_rows.push(json!({
                     "proposalId": proposal_id, "revisionId": revision_id,
                     "inputRef": row.source_key, "kind": row.source_kind,
@@ -696,7 +702,7 @@ fn build_source_contract(
         aggregate_source_basis_digest: digest_contract_value(&Value::Array(source_rows)),
         aggregate_read_set_digest: digest_contract_value(&Value::Array(read_rows)),
     };
-    Ok((contract, flashback_revisions))
+    Ok((contract, flashback_scenes))
 }
 
 fn is_d4_foreshadow_revision(
@@ -1142,7 +1148,7 @@ pub fn narrative_extraction_apply_commit_with_control(
             };
             // Recheck live title matches under Apply's BEGIN IMMEDIATE, before plan DML.
             validate_current_chronicle_apply_review(conn, &validation_ctx)?;
-            validate_commit_plan(conn, validation_ctx)?;
+            let chronicle = validate_commit_plan(conn, validation_ctx)?;
             let applications = application_pairs(&sealed_plan.applications);
             validate_narrative_apply_authority_in_tx(
                 conn,
@@ -1175,7 +1181,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 existing.prepared_policy_version == Some(current_policy_version),
                 "NEX_PREPARED_POLICY_CHANGED: prepared policy version no longer matches"
             );
-            let (current_source_contract, flashback_revisions) = {
+            let (current_source_contract, flashback_scenes) = {
                 // Apply revalidates the sealed contract on the same
                 // transaction and borrowed owner as its DML.  A separate
                 // connection or nested maintenance admission is forbidden.
@@ -1192,6 +1198,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     &sealed_plan.project_id,
                     &sealed_plan.run_id,
                     &applications,
+                    chronicle.as_ref(),
                     owner,
                 )?
             };
@@ -1284,7 +1291,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                                 session_id: &payload.session_id,
                                 surface: payload.surface.as_deref(),
                                 payload: &event_payload,
-                                is_flashback: flashback_revisions.contains(&op.revision_id),
+                                flashback_scenes: flashback_scenes.get(&op.revision_id),
                                 ordinal,
                                 now: &now,
                                 timestamp,
@@ -2450,7 +2457,7 @@ fn replay_or_conflict(existing: CommitRow, plan_digest: &str) -> anyhow::Result<
 fn validate_commit_plan(
     conn: &Connection,
     ctx: CommitPlanValidationContext<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<VerifiedChronicleCommitDocumentAuthority>> {
     anyhow::ensure!(
         !ctx.operations.is_empty(),
         "commit requires at least one operation"
@@ -2739,7 +2746,7 @@ fn validate_commit_plan(
         // complete current Chronicle Snapshot a second time.
     }
 
-    Ok(())
+    Ok(chronicle_document_authority)
 }
 
 /// Verify review authority for the selected current Chronicle revisions under
@@ -3390,11 +3397,162 @@ fn load_verified_chronicle_commit_document_authority(
             "NEX_CHRONICLE_RESUME_SNAPSHOT_MISMATCH: Snapshot has duplicate document ref '{document_ref}'"
         );
     }
+    // 観測の出典は引用単位の ID、または以前の Source View の ID。曖昧な ID は使わない。
+    let mut scene_by_source_ref = HashMap::new();
+    for (path, key) in [
+        ("/evidence/catalog/entries", "sourceRef"),
+        ("/sourceViews", "ref"),
+    ] {
+        let Some(entries) = snapshot_payload.pointer(path).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(source) = entry[key].as_str() else {
+                continue;
+            };
+            let scene = entry["documentRef"]
+                .as_str()
+                .and_then(|doc| document_authority.get(doc))
+                .map(|(scene, _)| scene.clone());
+            scene_by_source_ref
+                .entry(source.to_owned())
+                .and_modify(|s| *s = None)
+                .or_insert(scene);
+        }
+    }
     Ok(VerifiedChronicleCommitDocumentAuthority {
         project_id: project_id.to_string(),
         run_id: run_id.to_string(),
         documents: document_authority,
+        scene_by_source_ref,
     })
+}
+
+impl VerifiedChronicleCommitDocumentAuthority {
+    fn flashback_scenes(
+        &self,
+        conn: &Connection,
+        envelope: &Value,
+        sources: &[SourceBasisRow],
+    ) -> anyhow::Result<BTreeSet<String>> {
+        let assertion = &envelope["assertion"]["payload"];
+        let material = &envelope["effectiveMaterialBasis"];
+        let Some(refs) = assertion["observationRefs"].as_array() else {
+            return Ok(BTreeSet::new());
+        };
+        // 観測が一つなら版の枠はその観測自身のもの。複数なら代表値は使わない。
+        if refs.len() == 1 {
+            let mut scenes = BTreeSet::new();
+            if assertion["narrativeFrame"] == "flashback" {
+                for evidence in material["evidenceSet"].as_array().into_iter().flatten() {
+                    if let Some((scene, _)) = evidence["documentRef"]
+                        .as_str()
+                        .and_then(|doc| self.documents.get(doc))
+                    {
+                        scenes.insert(scene.clone());
+                    }
+                }
+            }
+            return Ok(scenes);
+        }
+
+        // 作者が編集した版でも、同じ取引で受領書と照合した合成結果だけを読む。
+        let artifacts: Vec<_> = sources
+            .iter()
+            .filter(|row| row.source_kind == "narrative-artifact")
+            .collect();
+        let clusters: Vec<_> = material["dependencySet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["inputRef"].as_str()?.strip_prefix("cluster:"))
+            .collect();
+        let ([artifact], [cluster]) = (artifacts.as_slice(), clusters.as_slice()) else {
+            return Ok(BTreeSet::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(output.value, '$.rawObservations.observations')
+               FROM narrative_extraction_artifacts a, json_each(a.payload_json, '$.outputs') output
+              WHERE a.run_id = ?1 AND a.id = ?2 AND a.payload_digest = ?3
+                AND a.artifact_kind = 'chronicle.stage-synthesis-outputs@1'
+                AND json_extract(output.value, '$.clusterRef') = ?4",
+        )?;
+        let mut rows = stmt.query(params![
+            self.run_id,
+            artifact.source_key.strip_prefix("artifact:"),
+            artifact.revision_token,
+            cluster
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(BTreeSet::new());
+        };
+        let observations: Vec<Value> = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if rows.next()?.is_some() {
+            return Ok(BTreeSet::new());
+        }
+
+        let scenes = flashback_only_scenes(&self.scene_by_source_ref, refs, &observations);
+        Ok(scenes.unwrap_or_default())
+    }
+}
+
+/// 同じ合成に含まれる他の出来事の観測は数えない。帰属が不明なら「触れる」にしない。
+fn flashback_only_scenes(
+    scene_by_source_ref: &HashMap<String, Option<String>>,
+    refs: &[Value],
+    observations: &[Value],
+) -> Option<BTreeSet<String>> {
+    let mut pending: BTreeSet<_> = refs.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let mut all_flashback = HashMap::new();
+    for observation in observations {
+        if !pending.remove(observation["localId"].as_str()?) {
+            continue;
+        }
+        let flashback = observation["assertion"]["narrativeFrame"] == "flashback";
+        for evidence in observation["evidence"].as_array()? {
+            let source = evidence["sourceRef"].as_str()?;
+            let scene = scene_by_source_ref.get(source)?.as_ref()?;
+            *all_flashback.entry(scene).or_insert(true) &= flashback;
+        }
+    }
+    if !pending.is_empty() {
+        return None;
+    }
+    Some(
+        all_flashback
+            .into_iter()
+            .filter(|(_, all)| *all)
+            .map(|(scene, _)| scene.clone())
+            .collect(),
+    )
+}
+
+#[test]
+fn only_the_approved_events_observations_count_for_a_scene() {
+    let scenes = HashMap::from([
+        ("e1".into(), Some("A".into())),
+        ("e2".into(), Some("A".into())),
+    ]);
+    let observation = |id, source, frame| {
+        json!({
+            "localId": id, "evidence": [{"sourceRef": source}], "assertion": {"narrativeFrame": frame}
+        })
+    };
+    let observations = [
+        observation("other", "e1", "story-world"),
+        observation("a", "e1", "flashback"),
+        observation("b", "e2", "flashback"),
+    ];
+    let classify = |refs: &[Value]| flashback_only_scenes(&scenes, refs, &observations);
+    assert_eq!(
+        classify(&[json!("b"), json!("a")]),
+        Some(BTreeSet::from(["A".into()]))
+    );
+    assert_eq!(
+        classify(&[json!("b"), json!("other")]),
+        Some(BTreeSet::new())
+    );
+    assert_eq!(classify(&[json!("b"), json!("missing")]), None);
 }
 
 /// Reproduce `compileCreateChronicleEventOperation` from Native-owned inputs.

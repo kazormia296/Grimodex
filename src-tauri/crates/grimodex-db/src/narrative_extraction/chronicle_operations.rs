@@ -185,7 +185,7 @@ pub(crate) struct ChronicleEventCreateContext<'a> {
     pub session_id: &'a str,
     pub surface: Option<&'a str>,
     pub payload: &'a ChronicleEventCreatePayload,
-    pub is_flashback: bool,
+    pub flashback_scenes: Option<&'a std::collections::BTreeSet<String>>,
     pub ordinal: &'a str,
     pub now: &'a str,
     pub timestamp: i64,
@@ -268,11 +268,10 @@ pub(crate) fn apply_chronicle_event_create(
             reveal_scene_id: reveal_scene_id.as_deref(),
             participants: &ctx.payload.participants,
             scene_ids: &scene_ids,
-            scene_link_kind: if ctx.is_flashback {
-                InitialSceneLinkKind::Touch
-            } else {
-                InitialSceneLinkKind::Unclassified
-            },
+            scene_link_kind: ctx.flashback_scenes.map_or(
+                InitialSceneLinkKind::Unclassified,
+                InitialSceneLinkKind::TouchFor,
+            ),
             request_hash: None,
             now: ctx.now,
             timestamp: ctx.timestamp,

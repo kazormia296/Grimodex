@@ -8438,9 +8438,9 @@ fn batch_insert_event_participants(
 
 /// 「描く」は作者の明示的な選択であり、出来事の作成時には付けない。
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum InitialSceneLinkKind {
+pub(crate) enum InitialSceneLinkKind<'a> {
     Unclassified,
-    Touch,
+    TouchFor(&'a std::collections::BTreeSet<String>),
 }
 
 /// Bulk-insert fresh scene-link incarnations for one event. Every successful
@@ -8449,12 +8449,8 @@ fn batch_insert_scene_events(
     conn: &rusqlite::Connection,
     event_id: &str,
     scene_ids: &[&str],
-    kind: InitialSceneLinkKind,
+    kind: InitialSceneLinkKind<'_>,
 ) -> anyhow::Result<SceneEventIncarnations> {
-    let kind = match kind {
-        InitialSceneLinkKind::Unclassified => "unclassified",
-        InitialSceneLinkKind::Touch => "touch",
-    };
     let incarnations = scene_ids
         .iter()
         .map(|scene_id| ((*scene_id).to_string(), uuid::Uuid::new_v4().to_string()))
@@ -8472,7 +8468,10 @@ fn batch_insert_scene_events(
             params.push(scene_id);
             params.push(&event_id);
             params.push(token);
-            params.push(&kind);
+            params.push(match kind {
+                InitialSceneLinkKind::TouchFor(ids) if ids.contains(*scene_id) => &"touch",
+                _ => &"unclassified",
+            });
         }
         inserted += conn.execute(&sql, params.as_slice())?;
     }
@@ -10089,7 +10088,7 @@ pub(crate) struct EventCreateTxInput<'a> {
     pub reveal_scene_id: Option<&'a str>,
     pub participants: &'a [String],
     pub scene_ids: &'a [String],
-    pub scene_link_kind: InitialSceneLinkKind,
+    pub scene_link_kind: InitialSceneLinkKind<'a>,
     pub request_hash: Option<&'a str>,
     pub now: &'a str,
     pub timestamp: i64,
