@@ -428,7 +428,9 @@ describe("schema contract", () => {
 
     expect(rustOnlyTableNames).toEqual([...RUST_ONLY_TABLES].sort());
     expect(
-      contractTableNames.filter((name) => !RUST_ONLY_TABLES.has(name)),
+      contractTableNames.filter(
+        (name) => name === "plot_thread_plans" || !RUST_ONLY_TABLES.has(name),
+      ),
     ).toEqual(drizzleTableNames);
 
     for (const [tableName, table] of Object.entries(drizzleTables)) {

@@ -202,8 +202,10 @@ export function GridColumn({
     const result = new Map(base);
     for (const d of descendants) {
       if (result.has(d.node.id)) continue;
+      const visited = new Set<string>();
       let p = parentMap.get(d.node.id) ?? null;
-      while (p && p !== folder.id) {
+      while (p && p !== folder.id && !visited.has(p)) {
+        visited.add(p);
         if (result.has(p)) {
           result.set(d.node.id, result.get(p)!);
           break;
