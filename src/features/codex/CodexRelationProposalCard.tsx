@@ -9,6 +9,7 @@ import {
 export interface CodexRelationProposalCardProps {
   readonly proposal: CodexRelationReviewProposal;
   readonly selected?: boolean;
+  readonly applying?: boolean;
   readonly onSelect?: () => void;
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
@@ -44,6 +45,7 @@ function statusGlyph(proposal: CodexRelationReviewProposal): string {
 export function CodexRelationProposalCard({
   proposal,
   selected = false,
+  applying = false,
   onSelect,
   onDecide,
   approving = false,
@@ -111,6 +113,7 @@ export function CodexRelationProposalCard({
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
               disabled={
+                applying ||
                 blocked ||
                 registered ||
                 proposal.status === "approved" ||
@@ -124,7 +127,7 @@ export function CodexRelationProposalCard({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-              disabled={proposal.status === "rejected"}
+              disabled={applying || proposal.status === "rejected"}
               onClick={() => onDecide?.("rejected")}
             >
               {t("codex.structureReview.relationCard.reject")}
@@ -133,7 +136,9 @@ export function CodexRelationProposalCard({
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
               disabled={
-                proposal.status === "deferred" || proposal.status === "held"
+                applying ||
+                proposal.status === "deferred" ||
+                proposal.status === "held"
               }
               onClick={() => onDecide?.("deferred")}
             >
