@@ -853,7 +853,27 @@ fn 同じ章の二つの場面を順に復元しても線を戻せないと知�
 }
 
 #[test]
-fn 同じ両端に別の線があれば向きによらずその線を保ち一件知らせる() -> anyhow::Result<()> {
+fn 同じ両端を結ぶ複数の線は復元でも取り消しでも全部戻る() -> anyhow::Result<()> {
+    for undo in [false, true] {
+        let db = test_db();
+        run(&db, CHAPTER_MAP)?;
+        run(&db, "INSERT INTO map_edges(id,board_id,from_position_id,to_position_id) VALUES
+            ('second','board','pa','pb'),('reverse','board','pb','pa')")?;
+        let deleted = stage_tree(&db, "a", !undo)?;
+        let notices = if undo {
+            undo_node(&db, &deleted, "a", "scene", Some("chapter"), "a0")?["skippedLinks"].clone()
+        } else {
+            json!(restore(&db, restore_request("item"))?.skipped_links)
+        };
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges WHERE to_position_id='pb'")?, 2);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges WHERE from_position_id='pb'")?, 1);
+        assert_eq!(notices, json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn 同じ両端に別の線があっても向きによらずその線を保ち元の線も戻す() -> anyhow::Result<()> {
     for ends in ["'peer',NEW.id", "NEW.id,'peer'"] {
         let db = test_db();
         run(&db, SCENE)?;
@@ -863,9 +883,9 @@ fn 同じ両端に別の線があれば向きによらずその線を保ち一�
             INSERT INTO map_edges(id,board_id,from_position_id,to_position_id,forward_label)
               VALUES('current',NEW.board_id,{ends},'指定済み'); END;"))?;
         let result = restore(&db, restore_request("item"))?;
-        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 1);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges")?, 2);
         assert_eq!(scalar(&db, "SELECT count(*) FROM map_edges WHERE id='current' AND forward_label='指定済み'")?, 1);
-        assert_eq!(json!(result.skipped_links), json!([{"kind":"mapEdge","reason":"occupied","count":1}]));
+        assert!(result.skipped_links.is_empty(), "{:?}", result.skipped_links);
     }
     Ok(())
 }

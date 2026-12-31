@@ -188,20 +188,20 @@ impl Owner<'_> {
         } else {
             (peer, position)
         };
-        let digest = narrative_snapshot_digest(&json!([from, to, e.id]))?;
-        let restored_id = format!("restored-edge:{digest}");
-        // 両端の向きにかかわらず、同じ線の再開は成功、別の線なら上書きせずに知らせる。
-        let same_edge: Option<bool> = self.conn.query_row(
-            "SELECT max(id IN (?1,?2)) FROM map_edges WHERE board_id=?3 AND (
-                (from_position_id=?4 AND to_position_id=?5) OR
-                (from_position_id=?5 AND to_position_id=?4))",
-            params![e.id, restored_id, e.board_id, from, to],
+        let id = if self.id == self.original {
+            e.id
+        } else {
+            let digest = narrative_snapshot_digest(&json!([from, to, e.id]))?;
+            format!("restored-edge:{digest}")
+        };
+        // 同じ両端に複数の線を引けるので、今回戻す線の番号だけで再開を判定する。
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM map_edges WHERE id=?1)",
+            [&id],
             |r| r.get(0),
-        )?;
-        if let Some(same) = same_edge {
-            return Ok((!same).then_some(OCCUPIED));
+        )? {
+            return Ok(None);
         }
-        let id = if self.id == self.original { e.id } else { restored_id };
         let changed = self.conn.execute(
             "INSERT INTO map_edges(id,board_id,from_position_id,to_position_id,forward_label,backward_label,
                                    labels,style,color,direction,created_at,updated_at)
