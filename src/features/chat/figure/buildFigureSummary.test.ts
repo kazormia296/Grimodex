@@ -49,6 +49,48 @@ Links: 灰原 → 雪村 “疑っている”, 雪村 — 差出人不明の手
     );
   });
 
+  const uuid = "12345678-90ab-4cde-8fab-123456789011";
+  const referenced = { ...figure.nodes[0], codexId: uuid };
+
+  it.each(["1", "a"])(
+    "許可した参照の UUID 内だけに除外名 %s があれば項目を残す",
+    (name) => {
+      const input = { ...figure, nodes: [referenced] };
+      expect(buildFigureSummary(input, { ...none, names: [name] }, "ja")).toBe(
+        `## この会話で最後に出した図\n題: ${figure.title}\n項目: 灰原 (id: ${uuid})`,
+      );
+    },
+  );
+
+  it.each(["1", `id: ${uuid}`])(
+    "参照と同じ文字列 %s でも題・項目名・線に含む場合は落とす",
+    (text) => {
+      const input = {
+        ...figure,
+        title: `題${text}`,
+        nodes: [
+          referenced,
+          figure.nodes[1],
+          { ...figure.nodes[2], name: `手紙${text}` },
+        ],
+        edges: [{ ...figure.edges[0], label: `元${text}の仲間` }],
+      };
+      expect(buildFigureSummary(input, { ...none, names: ["1"] }, "ja")).toBe(
+        `## この会話で最後に出した図\n項目: 灰原 (id: ${uuid})、雪村 (id: yukimura)`,
+      );
+    },
+  );
+
+  it.each(["id:", "id:1", "1)", "作品に無い"])(
+    "UUID の境界や後続の定型文に除外名 %s が残れば全体を返さない",
+    (name) => {
+      const input = { ...figure, nodes: [referenced, figure.nodes[2]] };
+      expect(
+        buildFigureSummary(input, { ...none, names: [name] }, "ja"),
+      ).toBeNull();
+    },
+  );
+
   it("別 ID・ID なしの項目名、線、題に混じった別名を幅と大小をそろえて除く", () => {
     const input: ChatFigure = {
       ...figure,

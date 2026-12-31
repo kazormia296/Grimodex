@@ -4,6 +4,7 @@ import {
 } from "@/../electron/shared/chatFigure";
 
 const ignored = /[\p{White_Space}\p{Default_Ignorable_Code_Point}]/gu;
+const uuidPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 export function comparisonKey(text: string): string {
   return text.normalize("NFKC").toLowerCase().toUpperCase();
@@ -19,6 +20,24 @@ export function compactKey(text: string): string {
 }
 
 type ReferenceRange = { start: number; end: number };
+
+function matchesOutside(
+  key: string,
+  values: string[],
+  ranges: ReferenceRange[],
+): boolean {
+  for (const value of values) {
+    let at = key.indexOf(value);
+    while (at !== -1) {
+      const allowed = ranges.some(
+        ({ start, end }) => start <= at && at + value.length <= end,
+      );
+      if (!allowed) return true;
+      at = key.indexOf(value, at + 1);
+    }
+  }
+  return false;
+}
 
 export function buildFigureSummary(
   figure: ChatFigure,
@@ -45,22 +64,17 @@ export function buildFigureSummary(
       nameKeys: names.map(toKey).filter(hasContent),
       idKeys: ids.map(toKey).filter(hasContent),
       references: [] as ReferenceRange[],
+      uuidRanges: [] as ReferenceRange[],
     }));
     function containsExcluded(text: string, inSummary = false) {
-      for (const { toKey, nameKeys, idKeys, references } of comparisons) {
+      for (const comparison of comparisons) {
+        const { toKey, nameKeys, idKeys, references, uuidRanges } = comparison;
         const key = toKey(text);
-        if (nameKeys.some((name) => key.includes(name))) return true;
-        for (const id of idKeys) {
-          let at = key.indexOf(id);
-          while (at !== -1) {
-            if (!inSummary) return true;
-            const inReference = references.some(
-              ({ start, end }) => start <= at && at + id.length <= end,
-            );
-            if (!inReference) return true;
-            at = key.indexOf(id, at + 1);
-          }
-        }
+        if (
+          matchesOutside(key, nameKeys, inSummary ? uuidRanges : []) ||
+          matchesOutside(key, idKeys, inSummary ? references : [])
+        )
+          return true;
       }
       return false;
     }
@@ -84,11 +98,16 @@ export function buildFigureSummary(
       base += `${name} (`;
       if (codexId !== null) {
         const reference = `id: ${codexId}`;
-        for (const { toKey, idKeys, references } of comparisons) {
-          if (!idKeys.length) continue;
+        const uuid = uuidPattern.test(codexId);
+        for (const comparison of comparisons) {
+          const { toKey, idKeys, nameKeys } = comparison;
+          if (!idKeys.length && !(uuid && nameKeys.length)) continue;
           const start = toKey(base).length;
           const end = start + toKey(reference).length;
-          references.push({ start, end });
+          if (idKeys.length) comparison.references.push({ start, end });
+          // 除外名の照合では「id: 」を含めず、ASCII の UUID 値だけを外す。
+          if (uuid)
+            comparison.uuidRanges.push({ start: end - codexId.length, end });
         }
         base += reference;
       } else {
