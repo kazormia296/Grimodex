@@ -272,6 +272,31 @@ describe("generateNovelExport", () => {
     );
   });
 
+  it.each([
+    ["未入力", "{}", "SUMMARY-ONLY"],
+    ["本文を消した空段落", doc(para()), "SUMMARY-ONLY"],
+    ["空白と改行のみ", doc(para(text("　 ")), para()), "SUMMARY-ONLY"],
+    [
+      "空行を含む本文",
+      doc(para(text("前")), para(), para(text("後"))),
+      "前\n\n後",
+    ],
+  ])(".novel 往復で Codex の説明を保つ（%s）", (_, contentJson, expected) => {
+    const out = generateNovelExport({
+      ...baseInput,
+      codexEntries: [
+        {
+          name: "A",
+          aliases: [],
+          contentJson,
+          summary: summaryDocFromPlain("SUMMARY-ONLY"),
+        },
+      ],
+    });
+    const plan = buildNovelImportPlan(parseNovelFile(out).novel, "Test");
+    expect(plan.codexDrafts[0]?.description).toBe(expected);
+  });
+
   it("概要の文書を charBook の平文の説明に使い、空文書は囲まない", () => {
     const out = generateNovelExport({
       ...baseInput,
