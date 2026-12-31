@@ -1,4 +1,7 @@
-import { setCodexRelationCategories } from "../codexRelationApi";
+import {
+  setCodexRelationCategories,
+  type CodexRelationRow,
+} from "../codexRelationApi";
 import { closedNameKey } from "./names";
 import type { captureScope } from "./relationClassifyGuard";
 import {
@@ -14,7 +17,10 @@ import {
 export interface ClassifiedGroup {
   name: string;
   category: string;
-  ids: string[];
+  relations: Pick<
+    CodexRelationRow,
+    "id" | "fromCodexId" | "toCodexId" | "directionality"
+  >[];
 }
 export type WriteOutcome =
   | { kind: "stopped" }
@@ -102,12 +108,14 @@ export async function applyClassifications(
       const written = new Set(appliedIds);
       for (const { name, id, category } of batch) {
         if (!written.has(id)) continue;
-        const group = applied.get(name) ?? {
+        const relation = now.endpoints.get(id);
+        if (!relation) continue;
+        const group: ClassifiedGroup = applied.get(name) ?? {
           name,
           category,
-          ids: [] as string[],
+          relations: [],
         };
-        group.ids.push(id);
+        group.relations.push(relation);
         applied.set(name, group);
       }
     } catch {

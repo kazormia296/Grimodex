@@ -40,6 +40,7 @@ const m = vi.hoisted(() => {
       category,
       version: 1,
       relationType: "custom",
+      directionality: "directed",
       categorySource: category ? "human" : null,
     };
   }
@@ -228,7 +229,20 @@ it("確認した関係名と分類名だけを指定の送り先に送る", asyn
   expect(outcome).toMatchObject({
     kind: "result",
     done: 1,
-    groups: [{ name: "師弟", category: "教育", ids: ["private-id"] }],
+    groups: [
+      {
+        name: "師弟",
+        category: "教育",
+        relations: [
+          {
+            id: "private-id",
+            fromCodexId: "private-left",
+            toCodexId: "private-right",
+            directionality: "directed",
+          },
+        ],
+      },
+    ],
   });
   expect(m.dispatch).toHaveBeenCalledTimes(1);
   expect(m.dispatch).toHaveBeenCalledWith(
@@ -742,12 +756,11 @@ it("人が直した分類は次回の候補に使い、その関係には書か�
   m.s.rows[0].version = 9;
   m.s.rows.push(m.row("second", "師弟", "親類"));
   m.s.rows.push({ ...m.row("renamed", "先輩", "教育"), categorySource: "ai" });
-  await editRelationCategory(
-    "p",
-    ["private-id", "second", "renamed"],
-    " 指導 ",
-    { name: "師弟", category: "教育" },
-  );
+  await editRelationCategory("p", "private-id", " 指導 ", {
+    name: "師弟",
+    category: "教育",
+    source: "ai",
+  });
   expect(m.write).toHaveBeenCalledWith("p", "human", [
     { id: "private-id", baseVersion: 9, category: "指導" },
   ]);
@@ -761,39 +774,45 @@ it("人が直した分類は次回の候補に使い、その関係には書か�
   ]);
 });
 
-it("人の編集では AI の設定を使わず、未分類にする操作も500件で分ける", async () => {
+it("作者の編集には AI の設定を使わない", async () => {
   m.s.blocked = true;
-  m.s.rows = Array.from({ length: 501 }, (_, i) => ({
-    ...m.row(String(i), "師弟", "教育"),
-    categorySource: "ai",
-  }));
-  const ids = m.s.rows.map((r) => r.id);
-  await editRelationCategory("p", ids, null, {
+  m.s.rows = [{ ...m.row("edge", "師弟", "教育"), categorySource: "ai" }];
+  await editRelationCategory("p", "edge", null, {
     name: "師弟",
     category: "教育",
+    source: "ai",
   });
-  expect(m.write).toHaveBeenCalledTimes(2);
-  expect(m.write.mock.calls[0][2]).toHaveLength(500);
-  expect(m.write).toHaveBeenLastCalledWith("p", "human", [
-    { id: "500", baseVersion: 1, category: null },
+  expect(m.write).toHaveBeenCalledExactlyOnceWith("p", "human", [
+    { id: "edge", baseVersion: 1, category: null },
   ]);
 });
 
-it("人の変更の途中で書けなくなった場合にも適用済みの関係を返す", async () => {
-  const ids = Array.from({ length: 501 }, (_, i) => String(i));
-  m.s.rows = ids.map((id) => ({
-    ...m.row(id, "師弟", "教育"),
-    categorySource: "ai",
-  }));
-  m.write
-    .mockResolvedValueOnce({ appliedIds: ids.slice(0, 500) })
-    .mockRejectedValueOnce(new Error());
-  expect(
-    await editRelationCategory("p", ids, "指導", {
-      name: "師弟",
-      category: "教育",
-    }),
-  ).toEqual({ updated: ids.slice(0, 500), pending: 1 });
+it("分類の結果に書込み用の行の両端と向きを使う", async () => {
+  m.dispatch.mockImplementationOnce(() => {
+    m.read.mockReturnValueOnce(structuredClone(m.s.rows));
+    Object.assign(m.s.rows[0], {
+      fromCodexId: "private-right",
+      toCodexId: "private-left",
+      directionality: "symmetric",
+    });
+    return response();
+  });
+  expect(await send()).toMatchObject({
+    kind: "result",
+    groups: [
+      {
+        relations: [
+          {
+            id: "private-id",
+            fromCodexId: "private-right",
+            toCodexId: "private-left",
+            directionality: "symmetric",
+          },
+        ],
+      },
+    ],
+  });
+  expect(m.read).toHaveBeenCalledTimes(4);
 });
 
 it("応答待ちに候補が100種類以上増えても確認した関係に分類が付く", async () => {
@@ -804,6 +823,8 @@ it("応答待ちに候補が100種類以上増えても確認した関係に分�
   expect(await send()).toMatchObject({
     kind: "result",
     done: 1,
-    groups: [{ name: "師弟", category: "教育", ids: ["private-id"] }],
+    groups: [
+      { name: "師弟", category: "教育", relations: [{ id: "private-id" }] },
+    ],
   });
 });

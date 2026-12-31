@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { page, userEvent } from "vitest/browser";
 import type { CodexEntry } from "../api";
+import { notifyCodexRelationsChanged } from "../codexRelationEvents";
 
 const io = vi.hoisted(() => ({
   list: vi.fn(),
@@ -55,7 +56,7 @@ afterEach(() => {
 });
 
 it("関係の各行から、候補を見て作者の分類を外せる", async () => {
-  io.edit.mockResolvedValue({ updated: ["edge"], pending: 0 });
+  io.edit.mockResolvedValue(undefined);
   render(<CodexTypedRelationsSection entry={entry} />);
   expect(
     await screen.findByText("自分で付けた分類", {}, { timeout: 8000 }),
@@ -70,12 +71,10 @@ it("関係の各行から、候補を見て作者の分類を外せる", async (
   io.list.mockResolvedValue([{ ...row, category: null, categorySource: null }]);
   await userEvent.click(screen.getByRole("button", { name: "未分類にする" }));
   await screen.findByText("未分類");
-  expect(io.edit).toHaveBeenCalledExactlyOnceWith(
-    "project",
-    ["edge"],
-    null,
-    undefined,
-  );
+  expect(io.edit).toHaveBeenCalledExactlyOnceWith("project", "edge", null, {
+    category: "家族",
+    source: "human",
+  });
 });
 
 it("作者の変更が失敗したら通知して一覧を読み直す", async () => {
@@ -92,4 +91,54 @@ it("作者の変更が失敗したら通知して一覧を読み直す", async (
     "分類できませんでした。",
   );
   expect(screen.getByText("家族", { selector: "bdi" })).toBeInTheDocument();
+  expect(screen.getByLabelText("分類")).toHaveValue("Family");
 });
+
+it.each(["成功", "失敗"])(
+  "編集開始時の値と入力の保持：再取得の%s",
+  async (mode) => {
+    io.edit.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(undefined);
+    render(<CodexTypedRelationsSection entry={entry} />);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "分類を変える" }),
+    );
+    const input = await screen.findByLabelText("分類");
+    await userEvent.keyboard("Family");
+    io.list.mockResolvedValue([
+      { ...row, category: "友好", categorySource: "ai" },
+    ]);
+    notifyCodexRelationsChanged("project");
+    await screen.findByText("友好");
+    if (mode === "成功")
+      io.list.mockResolvedValueOnce([
+        { ...row, category: "親友", categorySource: "ai" },
+      ]);
+    else io.list.mockRejectedValueOnce(new Error());
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("alert");
+    expect(io.edit).toHaveBeenCalledExactlyOnceWith(
+      "project",
+      "edge",
+      "Family",
+      { category: "家族", source: "human" },
+    );
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(screen.getByLabelText("分類")).toBe(input);
+    expect(input).toHaveValue("Family");
+    expect(
+      screen.getByText(mode === "成功" ? "親友" : "友好"),
+    ).toBeInTheDocument();
+    io.list.mockResolvedValue([{ ...row, category: "Family" }]);
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(io.edit).toHaveBeenLastCalledWith(
+      "project",
+      "edge",
+      "Family",
+      mode === "成功"
+        ? { category: "親友", source: "ai" }
+        : { category: "家族", source: "human" },
+    );
+    await screen.findByText("Family");
+    expect(screen.queryByLabelText("分類")).toBeNull();
+  },
+);

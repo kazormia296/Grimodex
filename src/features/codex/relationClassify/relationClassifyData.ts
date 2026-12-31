@@ -12,15 +12,19 @@ export async function readClassificationList(
   triedNames?: ReadonlySet<string>,
   ids?: ReadonlySet<string>,
 ) {
-  const relations = await listCodexRelations(projectId);
+  const rows = await listCodexRelations(projectId);
+  const relations = ids ? rows.filter((row) => ids.has(row.id)) : rows;
   const { entries, phases } = await listCodexContextSnapshot(projectId);
   return {
-    ...buildRelationClassifyList({
-      entries,
-      phases,
-      triedNames,
-      relations: ids ? relations.filter((row) => ids.has(row.id)) : relations,
-    }),
+    ...buildRelationClassifyList({ entries, phases, triedNames, relations }),
+    endpoints: new Map(
+      ids
+        ? relations.map(
+            ({ id, fromCodexId, toCodexId, directionality }) =>
+              [id, { id, fromCodexId, toCodexId, directionality }] as const,
+          )
+        : [],
+    ),
     entryIds: entries.map(({ id }) => id),
     phaseIds: phases.map(({ id }) => id),
   };
