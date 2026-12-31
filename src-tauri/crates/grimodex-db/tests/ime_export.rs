@@ -1162,3 +1162,87 @@ fn project_id_path_traversal_is_rejected_without_touching_state() -> TestResult 
     assert_eq!(read_active_project(&fixture.ime_root)?, Some("safe".into()));
     Ok(())
 }
+
+#[test]
+fn non_string_alias_and_reading_values_are_skipped_per_item() -> TestResult {
+    let fixture = Fixture::new()?;
+    seed_project(
+        fixture.db(),
+        "p-mixed",
+        "Mixed Project",
+        "ja",
+        Some("Fantasy"),
+        Some("文字でない値が混じる行"),
+    )?;
+    seed_entry(
+        fixture.db(),
+        "entry-mixed",
+        "p-mixed",
+        "character",
+        "OO",
+        Some(r#"["XX",1,{"a":1},"ZZ",null]"#),
+        Some(r#"[3,"SKIP"]"#),
+        Some(r#"{"XX":["xx",2],"ZZ":"bad","OO":["oo",null]}"#),
+        "always",
+    )?;
+    refresh_project_export(
+        fixture.db(),
+        &fixture.ime_root,
+        "p-mixed",
+        &options(ImeIntegrationMode::On),
+    )?;
+
+    let snapshot = read_snapshot(&fixture.ime_root, "p-mixed")?;
+    assert!(find_entry(&snapshot, "entry-mixed", "XX", "xx").is_some());
+    assert!(
+        snapshot.entries.iter().all(|entry| entry.surface != "1"),
+        "a non-string alias must not become a surface"
+    );
+    assert!(
+        snapshot.entries.iter().all(|entry| entry.yomi != "bad"),
+        "a non-array reading value must not be used"
+    );
+    assert!(snapshot.entries.iter().any(|entry| entry.surface == "ZZ"));
+    assert!(find_entry(&snapshot, "entry-mixed", "OO", "oo").is_some());
+    Ok(())
+}
+
+#[test]
+fn broken_alias_column_keeps_only_the_entry_name() -> TestResult {
+    let fixture = Fixture::new()?;
+    seed_project(
+        fixture.db(),
+        "p-broken",
+        "Broken Project",
+        "ja",
+        Some("Fantasy"),
+        Some("列全体が壊れている行"),
+    )?;
+    seed_entry(
+        fixture.db(),
+        "entry-broken",
+        "p-broken",
+        "character",
+        "OO",
+        Some("["),
+        None,
+        None,
+        "always",
+    )?;
+    refresh_project_export(
+        fixture.db(),
+        &fixture.ime_root,
+        "p-broken",
+        &options(ImeIntegrationMode::On),
+    )?;
+
+    let snapshot = read_snapshot(&fixture.ime_root, "p-broken")?;
+    let surfaces: Vec<&str> = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.entry_id == "entry-broken")
+        .map(|entry| entry.surface.as_str())
+        .collect();
+    assert_eq!(surfaces, vec!["OO"]);
+    Ok(())
+}
