@@ -45,6 +45,7 @@ interface CodexEntryHeaderProps {
   type: CodexEntryType;
   icon: string | null;
   aliases: string[];
+  aliasValues?: unknown[] | null;
   readings: ReadingMap;
   showReading: boolean;
   selectedTags: CodexTag[];
@@ -54,7 +55,7 @@ interface CodexEntryHeaderProps {
   onPrimaryReadingCommit: (reading: string) => void;
   onTypeChange: (type: CodexEntryType) => void;
   onIconChange: (icon: string | null) => void;
-  onAliasesChange: (aliases: string[]) => void;
+  onAliasesChange: (aliases: unknown[]) => void;
   onOpenReadings: () => void;
   onTagsChange: TagsChangeHandler;
   /** Slot for top-right utility buttons (e.g. history / delete). */
@@ -69,6 +70,7 @@ export function CodexEntryHeader({
   type,
   icon,
   aliases,
+  aliasValues,
   readings,
   showReading,
   selectedTags,
@@ -232,11 +234,16 @@ export function CodexEntryHeader({
               <AliasesField
                 label={t("codex.aliasesLabel")}
                 aliases={aliases}
+                values={aliasValues}
                 onChange={onAliasesChange}
                 variant="hero"
               />
             ) : (
-              <AliasesChip aliases={aliases} onChange={onAliasesChange} />
+              <AliasesChip
+                aliases={aliases}
+                values={aliasValues}
+                onChange={onAliasesChange}
+              />
             )}
           </div>
 

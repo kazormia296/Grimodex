@@ -13,11 +13,12 @@ const LearnedRulesSection = lazy(
 interface TrackingTabProps {
   contextMode: CodexContextMode;
   excludedAliases: string[];
+  excludedAliasValues?: unknown[] | null;
   /** 読み対象の表記一覧 = [name, ...aliases]。 */
   surfaces: string[];
   readings: ReadingMap;
   onContextModeChange: (mode: CodexContextMode) => void;
-  onExcludedAliasesChange: (excluded: string[]) => void;
+  onExcludedAliasesChange: (excluded: unknown[]) => void;
   onReadingsChange: (next: ReadingMap) => void;
   onEstimateReadings: () => void;
   estimatingReadings: boolean;
@@ -33,6 +34,7 @@ interface TrackingTabProps {
 export function TrackingTab({
   contextMode,
   excludedAliases,
+  excludedAliasValues,
   surfaces,
   readings,
   onContextModeChange,
@@ -60,6 +62,7 @@ export function TrackingTab({
       )}
       <ExcludedAliasesField
         excludedAliases={excludedAliases}
+        values={excludedAliasValues}
         onChange={onExcludedAliasesChange}
       />
       {projectId && entryId && isCodexIdentityCorrectionUiEnabled() && (

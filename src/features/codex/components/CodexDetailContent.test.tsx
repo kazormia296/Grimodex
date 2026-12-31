@@ -513,6 +513,40 @@ describe("CodexDetailContent draft integrity", () => {
     );
   });
 
+  it("別名を読めず名前に読みがなければ、改名しても読みの列は送らない", async () => {
+    const entry = {
+      ...INITIAL_ENTRY,
+      aliases: "[",
+      readings: '{"別名":["べつめい"]}',
+    };
+    openAliasDetail(entry);
+    fireEvent.change(screen.getByTestId("draft-name"), {
+      target: { value: "新名" },
+    });
+    fireEvent.click(screen.getByTestId("commit-name"));
+    await act(awaitPendingEditorWrites);
+    expect(useCodexStore.getState().update).toHaveBeenCalledExactlyOnceWith(
+      entry.id,
+      { name: "新名" },
+      { baseVersion: entry.version },
+    );
+  });
+
+  it("読みの列が壊れていても別名の編集後に読みの原文のまま照合できる", async () => {
+    const entry = { ...INITIAL_ENTRY, readings: "[" };
+    const { matchesDetail } = openAliasDetail(entry);
+    fireEvent.click(screen.getByTestId("change-aliases"));
+    await act(awaitPendingEditorWrites);
+    expect(useCodexStore.getState().update).toHaveBeenCalledExactlyOnceWith(
+      entry.id,
+      { aliases: '["local-alias"]' },
+      { baseVersion: entry.version },
+    );
+    expect(
+      matchesDetail.current?.({ ...entry, aliases: '["local-alias"]' }),
+    ).toBe(true);
+  });
+
   it("別名の詳細編集: 再読込でも両欄を表示用に変換し、元の値を保つ", async () => {
     const latest = {
       ...INITIAL_ENTRY,
