@@ -6,7 +6,7 @@
 //!   chunker_version)。
 //! - `load_chat_chunk_from_db`: `chat_message_chunks` の 1 行を読む。text / signal /
 //!   session/role は全て同表に非正規化済みなので JOIN 不要。
-//! - `run_chat_search`: pure logic。**生 cosine と signal 列をそのまま返す**。
+//! - `run_chat_search`: 本文を照合し、生 cosine と最新の signal を返す。
 //!   「効いた発話」の重み付け (signals × cosine) と gate/floor は JS 側 chatRecall に
 //!   寄せ、閾値ロジックを 1 箇所に集約する (scene/codex の選別と同じ哲学)。
 //! - スコアは `crate::search::dot_product` を流用 (正規化済み → cosine)。
@@ -21,7 +21,8 @@ use anyhow::{anyhow, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use crate::search::dot_product;
+use crate::chat_index::read_chat_message_for_index;
+use crate::search::{current_top_hits, dot_product};
 use grimodex_db::Database;
 
 /// in-memory に保持される 1 メッセージのベクトル + 表示メタ + 効果信号。
@@ -372,27 +373,33 @@ pub fn run_chat_search(
         scored.push((score, chunk));
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-
-    Ok(scored
-        .into_iter()
-        .map(|(score, chunk)| ChatSearchHit {
+    current_top_hits(scored, limit, |score, chunk| {
+        let Some(current) = read_chat_message_for_index(db, &chunk.message_id)? else {
+            return Ok(None);
+        };
+        if current.project_id != project_id
+            || current.session_id != chunk.session_id
+            || current.role != chunk.role
+            || current.text != chunk.text
+        {
+            return Ok(None);
+        }
+        Ok(Some(ChatSearchHit {
             message_id: chunk.message_id.clone(),
-            session_id: chunk.session_id.clone(),
-            role: chunk.role.clone(),
-            text: chunk.text.clone(),
-            inserted_to_editor: chunk.inserted_to_editor,
-            extracted_count: chunk.extracted_count,
+            session_id: current.session_id,
+            role: current.role,
+            text: current.text,
+            inserted_to_editor: current.inserted_to_editor,
+            extracted_count: current.extracted_count,
             score,
-        })
-        .collect())
+        }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_index::{read_chat_message_for_index, upsert_chat_chunk};
+    use crate::chat_index::upsert_chat_chunk;
 
     const MODEL_ID: &str = "test/model";
     const VER: &str = "test-chunker-v1";
@@ -491,6 +498,29 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].message_id, "m1");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn reindex_search_skips_edited_chat_messages_before_limiting() -> Result<()> {
+        let db = mem_db();
+        let cache = ChatSearchCache::new();
+        seed_message(&db, "p1", "s1", "m1", "user", "Before", None);
+        seed_message(&db, "p1", "s1", "m2", "assistant", "Current", None);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        index_message(&db, "m2", 2, &[0.0, 1.0], MODEL_ID, VER);
+        let search = || run_chat_search(&db, &cache, &[1.0, 0.0], "p1", 1, MODEL_ID, 2, VER);
+        assert_eq!(search()?[0].text, "Before");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_messages SET content = 'After' WHERE id = 'm1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(search()?[0].text, "Current");
+        cache.clear()?;
+        assert_eq!(search()?[0].text, "Current");
+        Ok(())
     }
 
     #[test]

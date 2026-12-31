@@ -2572,6 +2572,58 @@ mod tests {
 
     #[cfg(feature = "semantic-embedding")]
     #[test]
+    fn reindex_search_never_returns_the_previous_event_title() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let db = request.db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO events (id, project_id, title, ordinal, kind, created_at, updated_at)
+                 VALUES ('a', 'p1', 'First', 'a0', 'generic', datetime('now'), datetime('now')),
+                        ('b', 'p1', 'Before', 'a1', 'generic', datetime('now'), datetime('now'));",
+            )?;
+            Ok(())
+        })?;
+        let index = |id: &str| -> Result<()> {
+            let (text, hash) = read_event_for_index(db, id)?.unwrap();
+            upsert_event_chunk(db, id, &hash, &1.0_f32.to_le_bytes(), &text, "m", 1, "v")?;
+            request.epoch.caches.events.invalidate(id)
+        };
+        let search =
+            |cache: &EventsSearchCache| run_events_search(db, cache, &[1.0], "p1", 10, "m", 1, "v");
+        let cache = &request.epoch.caches.events;
+        index("b")?;
+        assert_eq!(search(cache)?[0].title, "Before");
+
+        let ids = ["a".to_owned(), "b".to_owned()];
+        let spec = spec_for_language("ja");
+        let outcome = runtime.reindex_items(&request, "p1", spec, &ids, None, |id| {
+            index(id)?;
+            if id == "a" {
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE events SET title = 'After', kind = 'birth' WHERE id = 'b'",
+                        [],
+                    )?;
+                    Ok(())
+                })?;
+                for cache in [cache, &EventsSearchCache::new()] {
+                    let hits = search(cache)?;
+                    assert!(hits.iter().any(|hit| hit.event_id == "a"));
+                    let edited = hits.iter().find(|hit| hit.event_id == "b").unwrap();
+                    assert_eq!(edited.title, "After");
+                    assert_eq!(edited.kind, "birth");
+                }
+            }
+            Ok(Some(1))
+        })?;
+        assert_eq!(outcome.chunks_indexed, 2);
+        assert!(search(cache)?.iter().any(|hit| hit.title == "After"));
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
     fn reindex_reports_last_scene_on_cancellation_but_propagates_item_errors() -> Result<()> {
         let events = Arc::new(RecordingEvents::default());
         let runtime = runtime(Arc::clone(&events));

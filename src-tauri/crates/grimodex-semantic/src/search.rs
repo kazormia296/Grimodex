@@ -21,11 +21,11 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use grimodex_db::Database;
@@ -35,6 +35,7 @@ use grimodex_db::Database;
 pub struct CachedChunk {
     pub scene_id: String,
     pub scene_title: String,
+    pub content_hash: String,
     pub chunk_text: String,
     pub char_start: i64,
     pub char_end: i64,
@@ -183,7 +184,7 @@ pub fn load_scene_chunks_from_db(
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT sc.text, sc.char_start, sc.char_end, sc.dialogue_ratio,
-                    sc.embedding, tn.title
+                    sc.embedding, tn.title, sc.content_hash
              FROM scene_chunks sc
              JOIN tree_nodes tn ON sc.scene_id = tn.id
              WHERE sc.scene_id = ?
@@ -202,12 +203,14 @@ pub fn load_scene_chunks_from_db(
                     row.get::<_, f64>(3)? as f32,
                     row.get::<_, Vec<u8>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             },
         )?;
         let mut out = Vec::new();
         for r in rows {
-            let (text, char_start, char_end, dialogue_ratio, embedding_bytes, title) = r?;
+            let (text, char_start, char_end, dialogue_ratio, embedding_bytes, title, content_hash) =
+                r?;
             let expected_bytes = embedding_dim * 4;
             if embedding_bytes.len() != expected_bytes {
                 return Err(anyhow!(
@@ -230,6 +233,7 @@ pub fn load_scene_chunks_from_db(
             out.push(CachedChunk {
                 scene_id: scene_id.to_string(),
                 scene_title: title,
+                content_hash,
                 chunk_text: text,
                 char_start,
                 char_end,
@@ -272,6 +276,27 @@ pub fn list_indexed_scene_ids(
         }
         Ok(out)
     })
+}
+
+fn current_scene_title_and_hash(
+    db: &Database,
+    scene_id: &str,
+    project_id: &str,
+    include_archived: bool,
+) -> Result<Option<(String, String)>> {
+    let row = db.with_conn(|conn| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT title, content FROM tree_nodes
+             WHERE id = ? AND project_id = ? AND node_type = 'scene'
+               AND (archived_at IS NULL OR ?)",
+        )?;
+        Ok(stmt
+            .query_row(params![scene_id, project_id, include_archived], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?)
+    })?;
+    Ok(row.map(|(title, content)| (title, crate::index::compute_content_hash(&content))))
 }
 
 /// Verify that an explicitly scoped scene belongs to the requested project.
@@ -317,6 +342,20 @@ pub fn apply_dialogue_penalty(score: f32, dialogue_ratio: f32, description_mode:
 // ─────────────────────────────────────────────────────────────────────────────
 // オーケストレーション
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// 上位から現在行を照合し、古い候補を除いてから件数を制限する。
+pub(crate) fn current_top_hits<'a, T, H>(
+    mut scored: Vec<(f32, &'a T)>,
+    limit: usize,
+    mut current_hit: impl FnMut(f32, &'a T) -> Result<Option<H>>,
+) -> Result<Vec<H>> {
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+        .into_iter()
+        .filter_map(|(score, chunk)| current_hit(score, chunk).transpose())
+        .take(limit)
+        .collect()
+}
 
 /// 検索本体。`query_embedding` は呼び出し側で算出する (Embedder 経由)。
 ///
@@ -404,23 +443,34 @@ pub fn run_search(
         }
     }
 
-    // 4) Top-K (降順)
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-
-    // 5) SearchHit へ変換
-    Ok(scored
-        .into_iter()
-        .map(|(score, chunk)| SearchHit {
+    // 複数のチャンクが上位に入っても、本文の読み直しと hash 計算は場面ごとに一度。
+    let mut scenes = HashMap::new();
+    current_top_hits(scored, limit, |score, chunk| {
+        let scene = match scenes.entry(chunk.scene_id.as_str()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(current_scene_title_and_hash(
+                db,
+                &chunk.scene_id,
+                project_id,
+                scene_scope.is_some(),
+            )?),
+        };
+        let Some((title, hash)) = scene else {
+            return Ok(None);
+        };
+        if *hash != chunk.content_hash {
+            return Ok(None);
+        }
+        Ok(Some(SearchHit {
             scene_id: chunk.scene_id.clone(),
-            scene_title: chunk.scene_title.clone(),
+            scene_title: title.clone(),
             chunk_text: chunk.chunk_text.clone(),
             char_start: chunk.char_start,
             char_end: chunk.char_end,
             score,
             dialogue_ratio: chunk.dialogue_ratio,
-        })
-        .collect())
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -540,6 +590,7 @@ mod tests {
         let chunks = Arc::new(vec![CachedChunk {
             scene_id: "s1".into(),
             scene_title: "Scene".into(),
+            content_hash: compute_content_hash("{}"),
             chunk_text: "text".into(),
             char_start: 0,
             char_end: 4,
@@ -747,6 +798,44 @@ mod tests {
         assert!((hits[0].score - 1.0).abs() < 1e-5);
         // s2 は直交なので 0.0
         assert!(hits[1].score.abs() < 1e-5);
+    }
+
+    #[test]
+    fn reindex_search_checks_scene_content_and_uses_the_current_title() -> Result<()> {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_two_scenes_with_known_vectors(&db);
+        let query = unit_vec(4, 0);
+        let search = |scope| {
+            run_search(
+                &db,
+                &cache,
+                &query,
+                "p1",
+                scope,
+                1,
+                false,
+                MODEL_ID,
+                4,
+                CHUNKER_VERSION,
+            )
+        };
+        assert_eq!(search(None)?[0].scene_id, "s1");
+        db.with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content = '{}' WHERE id = 's1'", [])?;
+            conn.execute(
+                "UPDATE tree_nodes SET title = 'Renamed' WHERE id = 's2'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let hits = search(None)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].scene_id, "s2");
+        assert_eq!(hits[0].scene_title, "Renamed");
+        cache.clear()?;
+        assert!(search(Some("s1"))?.is_empty());
+        Ok(())
     }
 
     #[test]
