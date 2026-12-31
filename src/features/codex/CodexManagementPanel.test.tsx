@@ -355,6 +355,50 @@ describe("CodexManagementPanel", () => {
       );
     });
 
+    it("補完が何も書かない時は一覧を読み直さず、開いた右クリックのメニューを保つ", async () => {
+      vi.mocked(ensureBuiltinTypes).mockResolvedValue(false as never);
+      mockListCodexEntries.mockResolvedValue(mockEntries);
+      publishCurrentProjectId("A");
+      render(<CodexManagementPanel />);
+      fireEvent.contextMenu(await screen.findByTestId("codex-entry-codex-1"));
+      await screen.findByTestId("entry-context-menu-rename");
+      const readsBefore = mockListCodexEntries.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(
+        screen.getByTestId("entry-context-menu-rename"),
+      ).toBeInTheDocument();
+      expect(mockListCodexEntries.mock.calls.length).toBe(readsBefore);
+    });
+
+    it("補完が種類を書いた時は、新しい種類を一覧に出す", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      onTestFinished(() => {
+        publishCurrentProjectId(previous);
+        vi.mocked(ensureBuiltinTypes).mockResolvedValue(undefined as never);
+        vi.mocked(listCodexTypes).mockResolvedValue([]);
+      });
+      vi.mocked(ensureBuiltinTypes).mockResolvedValue(true as never);
+      vi.mocked(listCodexTypes).mockImplementation(async (projectId) => [
+        {
+          id: `builtin-${projectId}`,
+          projectId,
+          slug: "builtin-new",
+          label: "新しい組み込み",
+          color: "#888888",
+          paletteIndex: null,
+          icon: null,
+          isBuiltin: 1,
+          sortOrder: 1,
+          createdAt: "2024-01-01T00:00:00Z",
+        },
+      ]);
+      publishCurrentProjectId("A");
+      render(<CodexManagementPanel />);
+      await screen.findByTestId("codex-filter-builtin-new");
+    });
+
     it("作品を切り替えると開いたままの一覧に新しいタイプだけが表示される", async ({
       onTestFinished,
     }) => {

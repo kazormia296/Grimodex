@@ -42,7 +42,7 @@ import { CodexIntegrityReport } from "./CodexIntegrityReport";
 import { CodexCandidatesReport } from "./CodexCandidatesReport";
 import { sortEntries, CODEX_SORT_OPTIONS } from "./codexSort";
 import type { CodexEntry, CodexEntryType, CodexMatchRow } from "./api";
-import { ensureBuiltinTypes } from "./typeApi";
+import { ensureBuiltinTypes, listCodexTypes } from "./typeApi";
 import type { CodexType } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
@@ -701,11 +701,20 @@ export function CodexManagementPanel({
 
   // 組み込みタイプの補完（言語の付け替えを含む）。一覧はストアの値を使う。
   useEffect(() => {
-    void ensureBuiltinTypes(getCurrentProjectId(), getCurrentProjectLanguage())
-      .then(() =>
-        useCodexStore.getState().loadEntries({ afterWrite: () => true }),
-      )
+    // 補完が実際に書いた時だけ、種類の一覧を読み直す（一覧の読込みは外さない）。
+    const projectId = getCurrentProjectId();
+    let active = true;
+    void ensureBuiltinTypes(projectId, getCurrentProjectLanguage())
+      .then(async (wrote) => {
+        if (!wrote || !active || getCurrentProjectId() !== projectId) return;
+        const types = await listCodexTypes(projectId);
+        if (!active || getCurrentProjectId() !== projectId) return;
+        useCodexStore.setState({ types });
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   // S1: collect all unique tag names from entries
