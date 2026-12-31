@@ -129,6 +129,28 @@ async function open(mode: "central" | "linear", node: TreeNodeData) {
   return editorIn(view.container);
 }
 
+it.each(["[", "{}"])(
+  "DB の代役は配列でない列（%s）への別の列の書込みを拒む",
+  async (raw) => {
+    const storage = scene(raw);
+    const result = await storage.bridge.invoke("save_scene_body_bundle", {
+      payload: {
+        sceneId: ID,
+        projectId: PROJECT,
+        baseVersion: 0,
+        contentJson: doc("new"),
+        unplacedBeatsDoc: JSON.stringify([oldBeat]),
+      },
+    });
+    expect(result).toMatchObject({ ok: false });
+    expect(storage.row).toMatchObject({
+      version: 0,
+      content: doc("old body"),
+      unplacedBeatsDoc: raw,
+    });
+  },
+);
+
 describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   it.each([false, true])(
     "retries after another window's date change (already typing: %s)",

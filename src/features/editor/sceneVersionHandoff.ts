@@ -4,6 +4,7 @@
  * 拒まれ続ける。
  */
 import { toInlineBeats } from "@/features/editor/beat/inlineBeatContent";
+import { getUnreadableBeatBasis } from "./beat/unplacedBeatBasis";
 import type { Editor } from "@tiptap/core";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
@@ -64,12 +65,14 @@ export function handOffSceneVersion(
 ): void {
   // 置き場が書いた内容と違えば引き継がない。書込みより前の読込みが置き場を戻した
   // 画面の版を進めると、次の保存が書いた分を通知なく消す。
-  if (
-    handoff.contentJson === undefined &&
-    !handoff.storeEdited &&
-    !hasWrittenBeats(sceneId, handoff.unplacedBeatsDoc)
-  ) {
-    return;
+  if (handoff.contentJson === undefined) {
+    // 読めない列が同じ原文なら、未保存の編集は beatsForBodySave が守る。
+    const unreadable = getUnreadableBeatBasis(sceneId);
+    const matches = unreadable
+      ? unreadable.raw === handoff.unplacedBeatsDoc
+      : handoff.storeEdited ||
+        hasWrittenBeats(sceneId, handoff.unplacedBeatsDoc);
+    if (!matches) return;
   }
   for (const receiver of receivers.get(sceneId)?.keys() ?? [])
     receiver(handoff);
@@ -77,6 +80,10 @@ export function handOffSceneVersion(
 
 export function hasWrittenBeats(sceneId: string, doc: string): boolean {
   const beats = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  const unreadable = getUnreadableBeatBasis(sceneId);
+  if (unreadable) {
+    return unreadable.raw === doc && unreadable.shown === JSON.stringify(beats);
+  }
   try {
     // 置き場は読込みで以前の欄の block を文字に直す。DB の列をそのまま運ぶ書き手（自動反映）の
     // 列も、同じ形にしてから比べる。

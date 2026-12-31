@@ -34,6 +34,15 @@ export function docText(raw: string) {
     .join("");
 }
 
+function isBeatArray(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  try {
+    return Array.isArray(JSON.parse(raw));
+  } catch {
+    return false;
+  }
+}
+
 type WriteCommand =
   | "tree_node_patch"
   | "temporal_scene_patch"
@@ -154,9 +163,19 @@ export function installSceneStorage(
           };
         const error = beforeBodySave();
         if (error) return { ok: false, error };
+        const writeBeats = isBeatArray(row.unplacedBeatsDoc);
+        if (
+          payload.unplacedBeatsDoc !== row.unplacedBeatsDoc &&
+          !(writeBeats && isBeatArray(payload.unplacedBeatsDoc))
+        ) {
+          return {
+            ok: false,
+            error: "scene content conflict: unreadable unplaced beats",
+          };
+        }
         Object.assign(row, {
           content: payload.contentJson,
-          unplacedBeatsDoc: payload.unplacedBeatsDoc,
+          ...(writeBeats && { unplacedBeatsDoc: payload.unplacedBeatsDoc }),
           version: row.version + 1,
           updatedAt: payload.updatedAt,
         });
