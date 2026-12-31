@@ -101,6 +101,79 @@ const copy = {
   ],
 } as const;
 
+const classification = {
+  title: ["関係の名前を分類する", "Group relationship names"],
+  names: ["AI に送る名前", "Names to send to AI"],
+  description: [
+    "送るのは、下の関係の名前と、今ある分類の名前だけです。項目の名前や本文は送りません。",
+    "Only the relationship names and existing group names below are sent. Entry names and text are not sent.",
+  ],
+  destination: [
+    "送り先：{{provider}}（{{model}}）",
+    "Sent to: {{provider}} ({{model}})",
+  ],
+  existing: ["今ある分類", "Existing groups"],
+  excluded: [
+    "「AI から除外」や「手動のみ」の項目とだけ結ばれた名前など、{{count}} 件は送りません。",
+    '{{count}} name is not sent, such as a name used only with entries set to "Exclude from AI" or "Manual only".',
+    '{{count}} names are not sent, such as names used only with entries set to "Exclude from AI" or "Manual only".',
+  ],
+  deferred: [
+    "1 回に送れる関係の名前は {{max}} 件までです。あと {{count}} 件は、次に分類できます。",
+    "Up to {{max}} relationship names can be sent at once. {{count}} more can be grouped next time.",
+    "Up to {{max}} relationship names can be sent at once. {{count}} more can be grouped next time.",
+  ],
+  send: ["この名前を AI に送る", "Send these names to AI"],
+  notice: [
+    "送った後は取り消せません。送った名前は AI 監査の記録に入り、項目や作品を消しても残ります。返った分類は、分類の無い関係にそのまま付きます。まとめて外すことはできませんが、関係ごとに直せます。",
+    "Sending can't be undone. The names are kept in the AI audit log, even after you delete the entries or the work. The returned groups are added to ungrouped relationships right away. They can't be removed all at once, but you can change each one.",
+  ],
+  omit: ["この回は送らない", "Don't send this time"],
+  edit: ["分類を変える", "Change group"],
+  remove: ["未分類にする", "Remove from group"],
+  sending: ["分類しています…", "Grouping…"],
+  namesChanged: [
+    "送る名前が変わりました。もう一度確かめてください。",
+    "The names to send have changed. Please check them again.",
+  ],
+  confirmationFailed: [
+    "除外の設定を確かめられないため、送りませんでした。",
+    "Nothing was sent because the exclusion settings couldn't be checked.",
+  ],
+  empty: ["分類する名前はありません。", "There are no names to group."],
+  done: [
+    "{{count}} 件の関係に分類を付けました。",
+    "A group was added to {{count}} relationship.",
+    "Groups were added to {{count}} relationships.",
+  ],
+  skipped: [
+    "途中で変わった {{count}} 件には付けていません。",
+    "{{count}} relationship that changed in the meantime was skipped.",
+    "{{count}} relationships that changed in the meantime were skipped.",
+  ],
+  partial: [
+    "{{done}} 件に付けた所で止まりました。残りの {{count}} 件には付いていません。",
+    "Stopped after adding groups to {{done}} relationships. {{count}} is still ungrouped.",
+    "Stopped after adding groups to {{done}} relationships. {{count}} are still ungrouped.",
+  ],
+  failed: [
+    "分類できませんでした。関係は変わっていません。",
+    "Couldn't group the names. Your relationships are unchanged.",
+  ],
+  category: ["分類", "Group"],
+  ungrouped: ["未分類", "Ungrouped"],
+  ai: ["AI が付けた分類", "Added by AI"],
+  human: ["自分で付けた分類", "Added by you"],
+  noMatch: [
+    "分類できる名前はありませんでした。関係は変わっていません。",
+    "No names could be grouped. Your relationships are unchanged.",
+  ],
+  routeChanged: [
+    "送り先が変わりました。もう一度確かめてください。",
+    "The destination has changed. Please check it again.",
+  ],
+} as const;
+
 function relationPath(locale: "ja" | "en") {
   return JSON.parse(readFileSync(`src/locales/${locale}.json`, "utf8")).chat
     .relationPath as Record<string, string>;
@@ -108,9 +181,13 @@ function relationPath(locale: "ja" | "en") {
 
 describe("つながり画面の文", () => {
   it("画面の文に道・段・path の言い方が残らない", () => {
+    const { classify: jaLabels, ...jaOther } = ja.codex.connections;
+    const { classify: enLabels, ...enOther } = en.codex.connections;
     const values = [
-      ...Object.values(ja.codex.connections),
-      ...Object.values(en.codex.connections),
+      ...Object.values(jaLabels),
+      ...Object.values(enLabels),
+      ...Object.values(jaOther),
+      ...Object.values(enOther),
       ...Object.values(relationPath("ja")),
       ...Object.values(relationPath("en")),
     ];
@@ -125,6 +202,20 @@ describe("つながり画面の文", () => {
     expect(normalize(Object.keys(ja.codex.connections))).toEqual(
       normalize(Object.keys(en.codex.connections)),
     );
+  });
+
+  it("分類の文と単数・複数の表記がそろう", () => {
+    const japanese: Record<string, string> = {};
+    const english: Record<string, string> = {};
+    for (const [key, [jaText, one, other]] of Object.entries(classification)) {
+      japanese[key] = jaText;
+      if (other) {
+        english[key + "_one"] = one;
+        english[key + "_other"] = other;
+      } else english[key] = one;
+    }
+    expect(ja.codex.connections.classify).toEqual(japanese);
+    expect(en.codex.connections.classify).toEqual(english);
   });
 
   it("決まった文を一字ずつ保つ", () => {

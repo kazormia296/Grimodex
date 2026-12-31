@@ -1,0 +1,272 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { CodexEntry } from "../api";
+
+const io = vi.hoisted(() => ({
+  enabled: true,
+  gate: "enabled",
+  preview: vi.fn(),
+  classify: vi.fn(),
+  edit: vi.fn(),
+  read: vi.fn(),
+  confirmation: class extends Error {},
+}));
+vi.mock("./connectionsAvailability", () => ({
+  get CODEX_CONNECTIONS_UI_ENABLED() {
+    return io.enabled;
+  },
+}));
+vi.mock("@/features/layout/multiwindow/panelWindow", () => ({
+  isPanelWindow: () => false,
+}));
+vi.mock("@/runtime/useViewportProfile", () => ({
+  useViewportProfile: () => ({ profile: "desktop" }),
+}));
+vi.mock("@/features/ai-policy/useAiGate", () => ({
+  useAiGate: (feature: string) => {
+    expect(feature).toBe("knowledgeWrite");
+    return {
+      presentation: io.gate,
+      tooltip: io.gate === "disabled" ? "モデルの設定" : null,
+    };
+  },
+}));
+vi.mock("./ConnectionsDialog", () => ({ ConnectionsDialog: () => null }));
+vi.mock("../relationClassify/classifyRelations", () => ({
+  previewRelations: io.preview,
+  classifyRelations: io.classify,
+  ConfirmationError: io.confirmation,
+}));
+vi.mock("../codexRelationApi", () => ({ listCodexRelations: io.read }));
+vi.mock("../relationClassify/editRelationCategory", () => ({
+  editRelationCategory: io.edit,
+  listCategoryNames: async () => ["家族", "親族"],
+}));
+import { ConnectionsEntry } from "./ConnectionsEntry";
+
+const entry = { id: "self", projectId: "work" } as CodexEntry;
+const title = "関係の名前を分類する";
+const send = "この名前を AI に送る";
+const preview = {
+  relationNames: ["親子", "師弟"],
+  existingCategories: ["家族"],
+  route: { provider: "openai", model: "model-a" },
+  excluded: 4,
+  deferred: 2,
+};
+const result = {
+  kind: "result",
+  done: 1,
+  skipped: 0,
+  pending: 0,
+  tried: ["師弟"],
+  groups: [{ name: "親子", category: "家族", ids: ["edge"] }],
+};
+const button = (name: string) => screen.getByRole("button", { name });
+const checkbox = (name: string) =>
+  screen.getByRole("checkbox", { name: "この回は送らない " + name });
+
+async function openDialog() {
+  const view = render(<ConnectionsEntry entry={entry} />);
+  fireEvent.click(button(title));
+  await screen.findByRole("dialog", { name: title });
+  return view;
+}
+
+beforeEach(() => {
+  io.enabled = true;
+  io.gate = "enabled";
+  io.preview.mockReset().mockResolvedValue(preview);
+  io.classify.mockReset().mockResolvedValue(result);
+  io.edit.mockReset().mockResolvedValue({ updated: ["edge"], pending: 0 });
+  io.read
+    .mockReset()
+    .mockResolvedValue([
+      { id: "edge", label: "親子", category: "親族", categorySource: "human" },
+    ]);
+});
+afterEach(cleanup);
+
+describe("関係分類の確認画面", () => {
+  it("旗と AI の利用可否で入口を切り替える", () => {
+    io.enabled = false;
+    const view = render(<ConnectionsEntry entry={entry} />);
+    expect(screen.queryByRole("button", { name: title })).toBeNull();
+    io.enabled = true;
+    io.gate = "hidden";
+    view.rerender(<ConnectionsEntry entry={entry} />);
+    expect(screen.queryByRole("button", { name: title })).toBeNull();
+    io.gate = "disabled";
+    view.rerender(<ConnectionsEntry entry={entry} />);
+    expect(button(title)).toBeDisabled();
+    expect(screen.getByText("モデルの設定")).toBeInTheDocument();
+    expect(io.preview).not.toHaveBeenCalled();
+  });
+
+  it("送信前の一覧で個別に外せて、送信中は連打と選択の変更を受け付けない", async () => {
+    let finish!: (value: unknown) => void;
+    io.classify.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    expect(io.classify).not.toHaveBeenCalled();
+    expect(screen.getByText("送り先：OpenAI（model-a）")).toBeInTheDocument();
+    expect(screen.getByText(/4 件は送りません/)).toBeInTheDocument();
+    expect(screen.getByText(/あと 2 件/)).toBeInTheDocument();
+    fireEvent.click(checkbox("親子"));
+    fireEvent.click(checkbox("師弟"));
+    expect(screen.queryByRole("button", { name: send })).toBeNull();
+    fireEvent.click(checkbox("親子"));
+    fireEvent.click(checkbox("家族"));
+    const trigger = button(send);
+    act(() => {
+      trigger.click();
+      trigger.click();
+    });
+    expect(io.classify).toHaveBeenCalledTimes(1);
+    expect(checkbox("親子")).toBeDisabled();
+    expect(checkbox("家族")).toBeDisabled();
+    fireEvent.click(checkbox("親子"));
+    expect(io.classify.mock.calls[0][0]).toMatchObject({
+      projectId: "work",
+      omitNames: new Set(["師弟"]),
+      omitCategories: new Set(["家族"]),
+    });
+    await act(async () =>
+      finish({
+        kind: "result",
+        tried: ["親子"],
+        groups: [],
+        done: 0,
+        skipped: 0,
+        pending: 0,
+      }),
+    );
+    expect(screen.getByText(/分類できる名前はありません/)).toBeInTheDocument();
+  });
+
+  it("変更した一覧を見せ直す時は同じ名前の選択を保つ", async () => {
+    io.classify.mockResolvedValue({
+      kind: "changed",
+      namesChanged: true,
+      routeChanged: true,
+      preview: {
+        ...preview,
+        relationNames: ["師弟", "友人"],
+        route: { provider: "openai", model: "model-b" },
+      },
+    });
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    fireEvent.click(checkbox("師弟"));
+    fireEvent.click(checkbox("家族"));
+    fireEvent.click(button(send));
+    await screen.findByText(/送る名前が変わりました/);
+    expect(screen.getByText(/送り先が変わりました/)).toBeInTheDocument();
+    expect(screen.getByText(/model-b/)).toBeInTheDocument();
+    expect(checkbox("師弟")).toBeChecked();
+    expect(checkbox("家族")).toBeChecked();
+    expect(checkbox("友人")).not.toBeChecked();
+    expect(io.classify).toHaveBeenCalledTimes(1);
+  });
+
+  it("送る前の読取エラーを表示し、一覧を再度確認するまで送れない", async () => {
+    io.preview.mockRejectedValueOnce(new io.confirmation()).mockResolvedValue({
+      ...preview,
+      relationNames: [],
+      excluded: 0,
+      deferred: 0,
+    });
+    await openDialog();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/除外の設定/);
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: title }),
+    );
+    expect(
+      await screen.findByText("分類する名前はありません。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/件は送りません/)).toBeNull();
+    expect(screen.queryByRole("button", { name: send })).toBeNull();
+    expect(io.classify).not.toHaveBeenCalled();
+  });
+
+  it("結果から分類を直し、次の確認で未分類の名前を後に回す", async () => {
+    await openDialog();
+    fireEvent.click(await screen.findByRole("button", { name: send }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "分類を変える" }),
+    );
+    const input = await screen.findByLabelText("分類");
+    expect(input).toHaveValue("家族");
+    expect(screen.getByText("師弟")).toBeInTheDocument();
+    expect(screen.getByText("未分類")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "𠮷".repeat(41) } });
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(button("保存")).toBeDisabled();
+    fireEvent.change(input, { target: { value: " 親族 " } });
+    fireEvent.click(button("保存"));
+    expect(await screen.findByText("自分で付けた分類")).toBeInTheDocument();
+    expect(io.edit).toHaveBeenCalledWith("work", ["edge"], "親族", {
+      name: "親子",
+      category: "家族",
+    });
+    expect(screen.queryByRole("button", { name: "分類を変える" })).toBeNull();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: title }),
+    );
+    await waitFor(() =>
+      expect(io.preview).toHaveBeenLastCalledWith("work", new Set(["師弟"])),
+    );
+    expect(io.classify).toHaveBeenCalledTimes(1);
+  });
+
+  it("閉じて開き直した時に前の応答を表示しない", async () => {
+    let finish!: (value: unknown) => void;
+    io.classify.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await openDialog();
+    fireEvent.click(await screen.findByRole("button", { name: send }));
+    const { isOpen } = io.classify.mock.calls[0][0];
+    expect(isOpen()).toBe(true);
+    fireEvent.click(button("閉じる"));
+    expect(isOpen()).toBe(false);
+    fireEvent.click(button(title));
+    await screen.findByRole("button", { name: send });
+    await act(async () => finish(result));
+    expect(screen.queryByText("AI が付けた分類")).toBeNull();
+    fireEvent.click(button(send));
+    await screen.findByText("AI が付けた分類");
+    expect(io.classify).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [{ kind: "failed", tried: [] }, /分類できませんでした/],
+    [{ ...result, done: 0, skipped: 3, groups: [] }, /3 件には付けていません/],
+    [{ ...result, done: 500, pending: 1 }, /500 件に付けた所で止まりました/],
+  ] as const)(
+    "結果の件数に合わせた文を表示する (%#)",
+    async (outcome, message) => {
+      io.classify.mockResolvedValue(outcome);
+      await openDialog();
+      fireEvent.click(await screen.findByRole("button", { name: send }));
+      expect(await screen.findByText(message)).toBeInTheDocument();
+    },
+  );
+});
