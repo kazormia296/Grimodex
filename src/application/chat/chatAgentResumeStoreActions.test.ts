@@ -2261,6 +2261,61 @@ it.each(["author_stop", "provider_error"])(
   },
 );
 
+it.each(["provider_error"])(
+  "%s の上限超過は、保存の文を上限超過の文にする",
+  async (word) => {
+    const batch = seedResumeToolCalls(agentResumeBatch());
+    batch.turns.push({
+      executionId: "pending-execution",
+      text: "",
+      thinkingBlocks: [],
+      results: [],
+      toolUses: [{ id: "new", name: "list_chapters", input: {} }],
+    });
+    claimBatch(batch, approvalTimeoutWithTools, "");
+    batch.turns[0]!.text = "";
+    const { chat, actions, resume } = await setup();
+    const visibleMetadata = () =>
+      JSON.parse(
+        chat.getState().messages.find(({ id }) => id === assistant.id)!
+          .metadata!,
+      );
+    mocks.tool.mockImplementationOnce(async (name, toolCallId) => {
+      expect(visibleMetadata()).toEqual({ tool_calls: carriedToolCalls });
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: "今回の結果",
+        tokensUsed: 1,
+      };
+    });
+    const tool_calls = [
+      ...carriedToolCalls,
+      {
+        name: "list_chapters",
+        params: {},
+        resultSummary: "今回の結果",
+        tokensUsed: 1,
+      },
+    ];
+    mocks.send.mockImplementationOnce(async () => {
+      expect(visibleMetadata()).toEqual({ tool_calls });
+      if (word === "author_stop") actions.stopGeneration();
+      throw new Error("AI_CONTEXT_WINDOW_EXCEEDED");
+    });
+    await resume!();
+    expect(mocks.tool).toHaveBeenCalledOnce();
+    const metadata = JSON.parse(storedReply().metadata!);
+    const { default: i18next } = await import("@/lib/i18n");
+    expect(metadata).toEqual(
+      word === "author_stop"
+        ? { tool_calls, stopped: true }
+        : { tool_calls, runtime_error: i18next.t("chat.contextLimitExceeded") },
+    );
+  },
+);
+
 it("本文も道具の記録もない満了行は、作者 Stop の確定で印が残らない", async () => {
   const batch = agentResumeBatch();
   Object.assign(batch.turns[0]!, {

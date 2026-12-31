@@ -1013,7 +1013,7 @@ export async function resumeAgentRun(
           savedPartialReply =
             (await assistantRow.finalizeAfterFailure(
               error,
-              dependencies.support.turnFailure(error).msg,
+              chatFailure(error).msg,
               route.model,
             )) ?? savedPartialReply;
         }
