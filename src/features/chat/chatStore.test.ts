@@ -6940,12 +6940,14 @@ describe("useChatStore", () => {
     });
 
     it.each([
-      ["通常送信", null],
-      ["再生成", null],
-      ["再生成", "null"],
+      ["通常送信", null, "", "missing_terminal"],
+      ["再生成", null, "", "missing_terminal"],
+      ["再生成", "null", "", "missing_terminal"],
+      ["再生成", "", "", "missing_terminal"],
+      ["再生成", null, "data: [DONE]", "end_turn"],
     ] as const)(
-      "終端なしの互換 SSE でも%sの本文を保存し、元の返答を残す（finish_reason=%j）",
-      async (operation, reason) => {
+      "互換 SSE の%sで本文を保存し、終端があるときだけ元の返答を置き換える（finish_reason=%j、末尾=%j、%s）",
+      async (operation, reason, terminal, stopReason) => {
         useChatStore.setState({
           sessions: [session1],
           activeSessionId: session1.id,
@@ -6959,7 +6961,7 @@ describe("useChatStore", () => {
           .spyOn(globalThis, "fetch")
           .mockResolvedValueOnce(
             new Response(
-              `data: ${frame}\n\ndata: {"choices":[{"delta":{"content":"本文"}}]}\n\n`,
+              `data: ${frame}\n\ndata: {"choices":[{"delta":{"content":"本文"}}]}\n\n${terminal}`,
               { headers: { "content-type": "text/event-stream" } },
             ),
           );
@@ -6997,6 +6999,20 @@ describe("useChatStore", () => {
         const { messages, isStreaming, error } = useChatStore.getState();
         expect(error).toBeNull();
         expect(isStreaming).toBe(false);
+        if (stopReason === "end_turn") {
+          expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(
+            msg2.id,
+          );
+          expect(messages.some((message) => message.id === msg2.id)).toBe(
+            false,
+          );
+        } else {
+          expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+          expect(messages).toContainEqual(msg2);
+        }
+        expect(done).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ stopReason }),
+        );
         expect(mockAddMessage).toHaveBeenCalledWith(
           session1.id,
           "assistant",
@@ -7004,11 +7020,6 @@ describe("useChatStore", () => {
           expect.anything(),
         );
         expect(messages.at(-1)?.content).toBe("受信した本文");
-        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
-        expect(messages).toContainEqual(msg2);
-        expect(done).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({ stopReason: "missing_terminal" }),
-        );
       },
     );
 

@@ -1140,6 +1140,7 @@ async function streamBrowserAiRequest(
       if (
         !providerTerminalObserved &&
         typeof reason === "string" &&
+        reason !== "" &&
         reason !== "null"
       ) {
         stopReason = normalizeStopReason(reason);

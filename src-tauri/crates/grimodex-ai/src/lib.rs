@@ -5092,7 +5092,7 @@ fn observe_openai_terminal_marker(event: &serde_json::Value, stop_reason: &mut S
     let Some(reason) = event["choices"][0]["finish_reason"].as_str() else {
         return false;
     };
-    if reason == "null" {
+    if reason.is_empty() || reason == "null" {
         return false;
     }
     *stop_reason = if reason == "stop" {
@@ -5432,16 +5432,13 @@ pub async fn send_chat_stream(
                     chunk = stream.next() => chunk,
                     _ = wait_for_stream_abort(abort_flag.as_ref()) => None,
                 };
-                let Some(bytes) = resolve_provider_stream_item(
-                    next_chunk,
-                    abort_flag.load(Ordering::Acquire),
-                    provider_terminal_observed,
-                    &mut stop_reason,
-                )?
-                else {
-                    break;
-                };
-                buf.push_str(&String::from_utf8_lossy(&bytes));
+                let aborted = abort_flag.load(Ordering::Acquire);
+                let eof = next_chunk.is_none() && !aborted;
+                if let Some(Ok(bytes)) = &next_chunk {
+                    buf.push_str(&String::from_utf8_lossy(bytes));
+                } else if !eof {
+                    buf.clear();
+                }
                 // separator を含まないまま buf が上限を超えたら中断 (RUST-DOS-02)。
                 if buf.len() > MAX_SSE_BUFFER_BYTES && find_sse_frame_separator(&buf).is_none() {
                     if provider_terminal_observed {
@@ -5452,7 +5449,10 @@ pub async fn send_chat_stream(
                     ));
                 }
 
-                while let Some((pos, sep_len)) = find_sse_frame_separator(&buf) {
+                // 正常な EOF に限り、空行のない末尾も終端判定の前に読み切る。
+                while let Some((pos, sep_len)) = find_sse_frame_separator(&buf)
+                    .or_else(|| (eof && !buf.is_empty()).then_some((buf.len(), 0)))
+                {
                     let chunk_str = buf[..pos].to_string();
                     buf.drain(..pos + sep_len);
 
@@ -5540,6 +5540,17 @@ pub async fn send_chat_stream(
                             }
                         }
                     }
+                }
+
+                if resolve_provider_stream_item(
+                    next_chunk,
+                    aborted,
+                    provider_terminal_observed,
+                    &mut stop_reason,
+                )?
+                .is_none()
+                {
+                    break;
                 }
             }
 
@@ -10526,6 +10537,59 @@ mod tests {
 
     #[tokio::test]
     async fn openai_stream_keeps_text_and_distinguishes_missing_terminal() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"},\"finish_reason\":null}]}\n\n",
+            &[
+                ("data: [DONE]\n\n", "end_turn"),
+                (
+                    "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                    "end_turn",
+                ),
+                ("", "missing_terminal"),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn openai_stream_empty_finish_reason_is_not_terminal() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"},\"finish_reason\":\"\"}]}\n\n",
+            &[("", "missing_terminal"), ("data: [DONE]\n\n", "end_turn")],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn openai_stream_reads_last_frame_without_blank_line_at_eof() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"}}]}\n\n",
+            &[
+                ("data: [DONE]", "end_turn"),
+                ("data: [DONE]\r\n", "end_turn"),
+                (
+                    r#"data: {"choices":[{"finish_reason":"length"}]}"#,
+                    "length",
+                ),
+                ("data: [DON", "missing_terminal"),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn openai_stream_keeps_final_delta_without_terminal_at_eof() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            r#"data: {"choices":[{"delta":{"content":"本文"}}]}"#,
+            &[("", "missing_terminal")],
+        )
+        .await
+    }
+
+    async fn assert_openai_stream_endings(
+        body: &str,
+        endings: &[(&str, &str)],
+    ) -> anyhow::Result<()> {
         #[derive(Default)]
         struct Events(Mutex<Vec<(String, serde_json::Value)>>);
         impl emit::StreamEmitter for Events {
@@ -10534,14 +10598,7 @@ mod tests {
             }
         }
 
-        for (terminal, expected) in [
-            ("data: [DONE]\n\n", "end_turn"),
-            (
-                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
-                "end_turn",
-            ),
-            ("", "missing_terminal"),
-        ] {
+        for &(terminal, expected) in endings {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let mut settings = AiSettings::default();
             settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
@@ -10550,7 +10607,6 @@ mod tests {
             let server = async {
                 let (mut socket, _) = listener.accept().await?;
                 read_test_http_request(&mut socket).await?;
-                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"},\"finish_reason\":null}]}\n\n";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}{terminal}"
                 );
@@ -10570,7 +10626,7 @@ mod tests {
             assert_eq!(events[0].0, "chat:stream-chunk");
             assert_eq!(events[0].1["delta"], "本文");
             assert_eq!(events[1].0, "chat:stream-done");
-            assert_eq!(events[1].1["stop_reason"], expected);
+            assert_eq!(events[1].1["stop_reason"], expected, "{terminal:?}");
         }
         Ok(())
     }
