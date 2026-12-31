@@ -19,18 +19,19 @@ interface MarkdownProps {
 }
 
 function previewLine(line: string) {
-  const head = /^.{0,80}/su.exec(line)![0];
-  const text = head
-    .replace(/<\/?[a-z][^<>]*>/gi, "")
+  const text = line
     .replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, " ")
     .trim();
-  return head.length < line.length ? `${text}…` : text;
+  const head = /^.{0,80}/su.exec(text)![0];
+  return head.length < text.length ? `${head}…` : text;
 }
 
 export function ImportParsePreviewStep(props: Props | MarkdownProps) {
   const { t } = useTranslation();
   if ("markdown" in props) {
     const { markdown, folderCount, sceneCount } = props;
+    const excerpt = markdown.prefaceLines?.map(previewLine).join(" ");
+    const fileName = markdown.fileName?.replace(/<\/?[a-z][^<>]*>/gi, "");
     return (
       <div className="rounded-md border border-border p-4 text-sm">
         <p className="mb-2 font-medium">{t("import.preview")}</p>
@@ -53,12 +54,12 @@ export function ImportParsePreviewStep(props: Props | MarkdownProps) {
             <p className="text-amber-600 dark:text-amber-400">
               {t("import.markdown.prefaceNotice")}
             </p>
-            <p className="text-muted-foreground">
-              {markdown.fileName && (
-                <bdi>{previewLine(markdown.fileName)}: </bdi>
-              )}
-              <bdi>{markdown.prefaceLines.map(previewLine).join(" ")}</bdi>
-            </p>
+            {excerpt && (
+              <p className="text-muted-foreground">
+                {fileName && <bdi>{previewLine(fileName)}: </bdi>}
+                <bdi>{excerpt}</bdi>
+              </p>
+            )}
           </div>
         )}
       </div>

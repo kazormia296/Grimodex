@@ -99,7 +99,7 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
   it("英語でもファイル名と安全な抜粋を一度だけ表示し、行ごとに80字で切る", async () => {
     await i18n.changeLanguage("en");
     try {
-      await preview("single", `${decorated}\n# 章\n本文`);
+      await preview("single", `${decorated}\n## 章\n本文`);
       const note = screen.getByRole("note");
       expect(note).toHaveTextContent(
         "Text before the first chapter is placed at the start of the first scene.",
@@ -115,12 +115,64 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
     }
   });
 
+  it("H1 と H2 だけでも H2 より前の文を知らせる", async () => {
+    await preview("single", "# 作品\n序文\n## 章\n本文");
+    expect(screen.getByRole("note")).toHaveTextContent(notice);
+    expect(screen.getByText("序文")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["80字をまたぐタグ", `前<span style="${"x".repeat(90)}">後</span>`, "前後"],
+    ["HTML コメント", "前<!-- メモ -->後", "前後"],
+    ["閉じていないタグ", '前<span style="未完', "前"],
+    ["行をまたぐコメント", "前<!-- メモ\n非表示 -->後", "前 後"],
+    ["タグだけの行", "<Status>\n序文\n続き", "序文 続き"],
+    ["不可視文字だけの長い行", `${"\u200b".repeat(81)}\n序文`, "序文"],
+    ["空の二行目", "序文\n\n続き\n三行目", "序文 続き"],
+  ])("%s を除いた先頭二行までを抜粋する", async (_, preface, excerpt) => {
+    await preview("single", `# 作品\n${preface}\n${chapter}`);
+    expect(screen.getByText(excerpt)).toBeInTheDocument();
+  });
+
+  it("タグとコメントだけなら抜粋欄を出さずに知らせる", async () => {
+    await preview("single", `# 作品\n<Status>\n<!-- メモ -->\n${chapter}`);
+    const note = screen.getByRole("note");
+    expect(note.textContent).toBe(notice);
+    expect(note.querySelectorAll("p")).toHaveLength(1);
+  });
+
+  it("ゼロ幅文字だけなら知らせず、章・場面・本文をそのまま渡す", async () => {
+    await preview("single", `# 作品\n\u200b\n${chapter}`);
+    expect(screen.queryByRole("note")).toBeNull();
+    await confirmImport();
+    expect(vi.mocked(importChapters).mock.calls[0]?.[0]).toEqual([
+      {
+        id: expect.any(String),
+        title: "章",
+        scenes: [
+          {
+            id: expect.any(String),
+            title: "場面",
+            body: "",
+            bodyMarkdown: "\u200b\n本文",
+          },
+        ],
+      },
+    ]);
+  });
+
   it.each([
     ["前書きなし", `# 作品\n${chapter}`],
     ["空白のみ", ` \t\n\u3000\n${chapter}`],
     ["YAML のみ", `${yaml}${chapter}`],
     ["見出しなし", "本文だけ"],
-    ["章の直下の本文", "# 章\n本文\n## 場面\n続き"],
+    ["H1 だけ", "# 作品\n序文"],
+    ["H1 の前に文があっても H1 だけ", "序文\n# 作品\n本文"],
+    ["H1 と H4", "# 作品\n序文\n#### 小見出し\n本文"],
+    ["H1 と H3", "# 作品\n序文\n### 場面\n本文"],
+    ["最初の H2 より後の本文", "# 作品\n## 章\n本文\n## 次の章"],
+    ["不可視文字のみ", `# 作品\n\u200d\u202e\u2069\n${chapter}`],
+    ["章の直下の本文", "## 章\n本文\n### 場面\n続き"],
   ])("%s では知らせない", async (_, text) => {
     await preview("single", text);
     expect(screen.queryByRole("note")).toBeNull();

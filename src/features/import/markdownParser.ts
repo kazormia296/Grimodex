@@ -15,7 +15,7 @@ import {
 
 export interface MarkdownParseResult {
   projectTitle: string;
-  /** 確認画面用。最初の場面へ持ち越す章見出し前の本文（先頭2行）。 */
+  /** 確認画面用の前書き（最大2行）。空配列なら知らせだけを表示する。 */
   prefaceLines?: readonly string[];
   /** Flat chapters for single-file import (2-level). */
   chapters: ParsedChapter[];
@@ -113,6 +113,33 @@ function joinBodyLines(lines: string[]): string {
   return lines.slice(start, end).join("\n");
 }
 
+const visibleText = /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u;
+
+function prefacePreview(lines: readonly string[]): string[] | undefined {
+  if (!lines.some((line) => visibleText.test(line))) return;
+
+  const excerpt: string[] = [];
+  let inComment = false;
+  for (let line of lines) {
+    if (inComment) {
+      const end = line.indexOf("-->");
+      if (end === -1) continue;
+      line = line.slice(end + 3);
+      inComment = false;
+    }
+    const text = line
+      .replace(/<!--.*?(-->|$)/gs, (_, end: string) => {
+        inComment = !end;
+        return "";
+      })
+      // 属性値内の > では閉じず、閉じ忘れは行末まで除く。
+      .replace(/<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/gi, "");
+    if (visibleText.test(text)) excerpt.push(text);
+    if (excerpt.length === 2) break;
+  }
+  return excerpt;
+}
+
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
   const { lines, headings } = markdownContent(text, "single");
@@ -133,13 +160,12 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   let currentChapter: ParsedChapter | null = null;
   let currentScene: ParsedScene | null = null;
   let bodyLines: string[] = [];
+  // 取り込みでは H1 を章とする二段構成でも、知らせは H2 を章見出しとする。
+  const noticeChapterLevel = Math.max(2, chapterLevel);
+  let sawChapterHeading = false;
   let prefaceLines: string[] | undefined;
 
   function startChapter(title = "Untitled"): ParsedChapter {
-    // 見出しのないファイルでは本文全体が最初の場面で、前書きではない。
-    if (!chapters.length && headings.size && bodyLines.length) {
-      prefaceLines = bodyLines.slice(0, 2);
-    }
     const chapter = { id: crypto.randomUUID(), title, scenes: [] };
     chapters.push(chapter);
     return chapter;
@@ -175,6 +201,10 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
     const heading = headings.get(index);
     if (heading) {
       const { level, title } = heading;
+      if (!sawChapterHeading && level === noticeChapterLevel) {
+        sawChapterHeading = true;
+        prefaceLines = prefacePreview(bodyLines);
+      }
       if (level === minLevel && skipTitle && !titleSkipped) {
         if (title) projectTitle = title;
         titleSkipped = true;
