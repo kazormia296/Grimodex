@@ -589,11 +589,11 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
       append(editorIn(view.container), "x");
       await flush();
       await flushAllWriteBacksStrict();
-      expect(write).toHaveBeenCalledWith(
+      expect(write.mock.calls.map((call) => call.slice(0, 3))).toContainEqual([
         "root",
         "s.md",
         expect.stringContaining("old bodyx"),
-      );
+      ]);
       expect(sync).toHaveBeenCalledWith(ID, {
         sourceMtime: expect.any(String),
       });
@@ -630,11 +630,13 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
       expect(db.row.unplacedBeatsDoc).toBe(raw);
       if (external) {
         await flushAllWriteBacksStrict();
-        expect(external.write).toHaveBeenCalledWith(
+        expect(
+          external.write.mock.calls.map((call) => call.slice(0, 3)),
+        ).toContainEqual([
           "root",
           "s.md",
           expect.stringContaining("old bodyab"),
-        );
+        ]);
       }
     },
   );
