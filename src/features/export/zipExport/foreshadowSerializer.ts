@@ -88,8 +88,8 @@ export function serializeForeshadows(
   setupsByForeshadow: Map<string, ForeshadowSetupRow[]>,
   codexLinks: Map<string, string[]>,
   scenePathById: Map<string, ScenePathInfo>,
+  used = new Set<string>(),
 ): { path: string; content: string }[] {
-  const used = new Set<string>();
   return foreshadows.map((f) => {
     const slug = resolveUniqueSlug(f.title, used);
     return {

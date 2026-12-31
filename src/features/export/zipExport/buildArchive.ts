@@ -157,7 +157,9 @@ export async function buildArchive(
 
   report("codex", 0, 1);
   const codex = await listCodexEntries(projectId);
-  for (const entry of serializeCodexEntries(codex, settings)) {
+  // A custom Codex type can share the foreshadows directory.
+  const codexSlugsByDir = new Map<string, Set<string>>();
+  for (const entry of serializeCodexEntries(codex, settings, codexSlugsByDir)) {
     addFile(files, entry.path, entry.content);
   }
 
@@ -214,6 +216,7 @@ export async function buildArchive(
       setupsByForeshadow,
       codexLinks,
       scenePathById,
+      codexSlugsByDir.get("foreshadows"),
     )) {
       addFile(files, file.path, file.content);
     }
@@ -334,6 +337,8 @@ export async function buildArchive(
 
   const zipInput: Record<string, Uint8Array> = {};
   for (const f of files) {
+    if (Object.hasOwn(zipInput, f.path))
+      throw new Error("Duplicate archive path");
     zipInput[f.path] = f.content;
   }
 

@@ -55,8 +55,8 @@ export interface CodexFileEntry {
 export function serializeCodexEntries(
   entries: CodexEntry[],
   settings: ZipExportSettings,
+  usedByDir = new Map<string, Set<string>>(),
 ): CodexFileEntry[] {
-  const usedByDir = new Map<string, Set<string>>();
   const files: CodexFileEntry[] = [];
   const markdownOptions = {
     rubyStyle: settings.rubyFormatForArchive,
