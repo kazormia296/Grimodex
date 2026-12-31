@@ -5,7 +5,9 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
+import { closeHistory } from "@tiptap/pm/history";
 import { getTableColumns } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -30,6 +32,7 @@ import i18n from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
+import { EditorPane } from "./EditorPane";
 import { createEditorMutationGate } from "./document/mutationGate";
 import { createLoadedEditorBinding } from "./document/types";
 import { collectEditorRecoveryDrafts, saveScene } from "./editorSaveRegistry";
@@ -42,7 +45,11 @@ import {
   holdWriteResponse,
   installSceneStorage,
 } from "./sceneBodyDateSave.testSupport";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { notifyEditorDocument } from "@/features/concurrency/externalWriteFeedRead";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { treeDocumentKey } from "./document/treeDocumentStorage";
+import { useEditorSessionStore } from "./editorSessionStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useTabStore } from "./tabStore";
 
@@ -77,6 +84,7 @@ function selectRow(
 }
 
 afterEach(() => {
+  useExternalWriteStore.getState().clear();
   vi.restoreAllMocks();
   _resetWriteBackTimers();
   forgetDiskContents();
@@ -433,4 +441,303 @@ it("読み直しで鍵が変わり、打った文が残る時は、失敗とし�
   });
   expect(await second).toContain("before it is loaded");
   expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+  expect(editor.getText()).toBe(latest + "2");
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
 });
+
+const sources = ["外部の通知", "同じ画面の AI", "帯の読み直す"] as const;
+const key = treeDocumentKey(id);
+const write = { domain: "editor", opType: "doc.step", entityId: id };
+
+function requestReload(source: (typeof sources)[number]) {
+  if (source === "外部の通知") {
+    notifyEditorDocument(
+      key,
+      {
+        ...write,
+        id: 1,
+        eventUid: "event",
+        projectId,
+        sessionId: "other",
+        sequence: 1,
+        entityType: "scene",
+        sceneId: id,
+        payload: "{}",
+        timestamp: Date.now(),
+        prevHash: "0",
+        hash: "1",
+      },
+      false,
+    );
+  } else if (source === "同じ画面の AI") {
+    notifySameRendererDocumentWrite(key, write);
+  } else {
+    act(() =>
+      useExternalWriteStore.getState().pushConflict({
+        ...write,
+        documentKey: key,
+        sceneId: id,
+      }),
+    );
+    fireEvent.click(screen.getByTestId("external-edit-reload"));
+  }
+}
+
+async function expectKept({
+  storage,
+  editor,
+}: Awaited<ReturnType<typeof tabs>>) {
+  await waitFor(() => {
+    expect(editor.isEditable).toBe(true);
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    expect(editor.getText()).toBe(latest + "追記");
+    expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(true);
+  });
+  expect(docText(storage.row.content)).toBe("外の文");
+  await act(async () =>
+    fireEvent.click(screen.getByTestId("external-edit-keep")),
+  );
+  await waitFor(() =>
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull(),
+  );
+  await flush();
+  expect(docText(storage.row.content)).toBe(latest + "追記");
+  expect(editor.getText()).toBe(latest + "追記");
+}
+
+it.each(sources)(
+  "%s：保存の応答を待つ間の追記を保持して保存できる",
+  async (source) => {
+    const view = await tabs("database");
+    const { storage, editor } = view;
+    const { pending, release } = await holdWriteResponse(
+      storage,
+      "save_scene_body_bundle",
+      () => saveScene(id),
+    );
+    try {
+      storage.outsideWrite({ content: doc("外の文") });
+      if (source === "帯の読み直す") requestReload(source);
+      append(editor, "追記");
+      if (source !== "帯の読み直す") act(() => requestReload(source));
+    } finally {
+      await act(async () => {
+        release();
+        await pending;
+      });
+    }
+    await expectKept(view);
+  },
+);
+
+it.each(["外部の通知", "同じ画面の AI"] as const)(
+  "%s：保存の応答待ちに通知が届いた直後の打鍵も保持する",
+  async (source) => {
+    const view = await tabs("database");
+    const { storage, editor } = view;
+    const { pending, release } = await holdWriteResponse(
+      storage,
+      "save_scene_body_bundle",
+      () => saveScene(id),
+    );
+    try {
+      storage.outsideWrite({ content: doc("外の文") });
+      act(() => {
+        requestReload(source);
+        expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+        append(editor, "追記");
+      });
+    } finally {
+      await act(async () => {
+        release();
+        await pending;
+      });
+    }
+    await expectKept(view);
+  },
+);
+
+it.each(sources)(
+  "%s：保存を頼んだ後に打たなければ外の本文を読み直す",
+  async (source) => {
+    const { storage, editor } = await tabs("database");
+    const { pending, release } = await holdWriteResponse(
+      storage,
+      "save_scene_body_bundle",
+      () => saveScene(id),
+    );
+    try {
+      storage.outsideWrite({ content: doc("外の文") });
+      if (source === "帯の読み直す") requestReload(source);
+      else act(() => requestReload(source));
+    } finally {
+      await act(async () => {
+        release();
+        await pending;
+      });
+    }
+    await waitFor(() => expect(editor.getText()).toBe("外の文"));
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
+  },
+);
+
+function holdRead({ storage, invoke }: Awaited<ReturnType<typeof tabs>>) {
+  storage.outsideWrite({ content: doc("外の文") });
+  const original = invoke.getMockImplementation()!;
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  invoke.mockImplementation(async (command, args) => {
+    const result = await original(command, args);
+    if (
+      args?.sql?.includes('from "tree_nodes"') &&
+      args.sql.includes('"content"')
+    ) {
+      reads++;
+      await wait;
+    }
+    return result;
+  });
+  return {
+    started: (count = 1) => waitFor(() => expect(reads).toBe(count)),
+    finish: () => act(async () => release()),
+  };
+}
+
+it.each(sources)(
+  "%s：本文を読んでいる間の追記を保持して保存できる",
+  async (source) => {
+    const view = await tabs("database");
+    await flush();
+    const read = holdRead(view);
+    try {
+      if (source === "帯の読み直す") requestReload(source);
+      else act(() => requestReload(source));
+      await read.started();
+      append(view.editor, "追記");
+      expect(view.editor.getText()).toBe(latest + "追記");
+    } finally {
+      await read.finish();
+    }
+    await expectKept(view);
+  },
+);
+
+it("帯の読取り中に保持を選んだ時は先に頼んだ読み直しで予約を取り消さない", async () => {
+  const view = await tabs("database");
+  const read = holdRead(view);
+  try {
+    requestReload("帯の読み直す");
+    await read.started();
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("external-edit-conflict")).toBeNull(),
+    );
+  } finally {
+    await read.finish();
+  }
+  expect(view.editor.getText()).toBe(latest);
+  await flush();
+  expect(docText(view.storage.row.content)).toBe(latest);
+});
+
+it("分割の両方が保存を頼んだ本文を表示していれば、応答待ちの通知を帯なしで反映する", async () => {
+  const view = await tabs("database");
+  const right = render(
+    <EditorPane
+      nodeId={id}
+      contentType="scene"
+      groupIndex={1}
+      onFocus={() => {}}
+    />,
+  );
+  await waitFor(() => expect(editorIn(right.container).getText()).toBe(latest));
+  const { pending, release } = await holdWriteResponse(
+    view.storage,
+    "save_scene_body_bundle",
+    () => saveScene(id),
+  );
+  try {
+    view.storage.outsideWrite({ content: doc("外の文") });
+    act(() => requestReload("外部の通知"));
+    expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
+  } finally {
+    await act(async () => {
+      release();
+      await pending;
+    });
+  }
+  await waitFor(() => {
+    expect(view.editor.getText()).toBe("外の文");
+    expect(editorIn(right.container).getText()).toBe("外の文");
+  });
+  expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
+});
+
+it("分割の左で読み直すを選んだ後に右で打った文を右の帯から保存できる", async () => {
+  const view = await tabs("database");
+  await flush();
+  const right = render(
+    <EditorPane
+      nodeId={id}
+      contentType="scene"
+      groupIndex={1}
+      onFocus={() => {}}
+    />,
+  );
+  await waitFor(() => expect(editorIn(right.container).getText()).toBe(latest));
+  const peer = editorIn(right.container);
+  const read = holdRead(view);
+  try {
+    act(() =>
+      useExternalWriteStore.getState().pushConflict({
+        ...write,
+        documentKey: key,
+        sceneId: id,
+      }),
+    );
+    fireEvent.click(within(view.container).getByTestId("external-edit-reload"));
+    await read.started(2);
+    append(peer, "右の追記");
+  } finally {
+    await read.finish();
+  }
+  expect(peer.getText()).toBe(latest + "右の追記");
+  expect(view.editor.getText()).not.toBe("外の文");
+  expect(docText(view.storage.row.content)).toBe("外の文");
+  expect(screen.getAllByTestId("external-edit-conflict")).toHaveLength(2);
+  await act(async () =>
+    fireEvent.click(within(right.container).getByTestId("external-edit-keep")),
+  );
+  await waitFor(() =>
+    expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0),
+  );
+  await flush();
+  expect(docText(view.storage.row.content)).toBe(latest + "右の追記");
+});
+
+it.each(sources)(
+  "%s：保存の後で打って同じ本文にしたら帯なしで読み直す",
+  async (source) => {
+    const { storage, editor } = await tabs("database");
+    await flush();
+    act(() => editor.view.dispatch(closeHistory(editor.state.tr)));
+    append(editor, "仮");
+    act(() => {
+      editor.commands.undo();
+    });
+    expect(editor.getText()).toBe(latest);
+    storage.outsideWrite({ content: doc("外の文") });
+    if (source === "帯の読み直す") requestReload(source);
+    else act(() => requestReload(source));
+    await waitFor(() => expect(editor.getText()).toBe("外の文"));
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
+    expect(storage.bodyWrites()).toHaveLength(1);
+  },
+);

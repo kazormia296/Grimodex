@@ -56,6 +56,8 @@ export interface StagedProseApply {
 }
 
 export interface PreparedStagedProseReload {
+  /** 差分を閉じた画面の基点。投影した場合はその直後の本文。 */
+  expectedDoc: ProseMirrorNode;
   loaded: LoadedEditorDocument;
   sidecars: Awaited<ReturnType<typeof loadSceneSidecars>>;
   nonce?: number;
@@ -222,7 +224,7 @@ export async function applyStagedProse(
       currentDocument() &&
       useInlineAiStore.getState().status === "idle" &&
       // 当て込みの後に打たれた文は、読み直しで上書きしない。
-      editor.state.doc === docAfterProjection);
+      editor.state.doc.eq(docAfterProjection));
   const samePreview = () => sameDiff() && preview?.doc.eq(editor.state.doc);
   const model = ai.model;
   if (!sameDiff() || !preview || !ai.generatedRange || !model) return "unknown";
@@ -405,6 +407,9 @@ export async function applyStagedProse(
       if (sameDiff()) close();
       screenBehindStore = false;
       ports.reload({
+        expectedDoc: closedDuringProjection
+          ? docAfterProjection
+          : preview.baseDoc,
         loaded,
         sidecars,
         isCurrent: scopeIsCurrent,

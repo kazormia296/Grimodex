@@ -5,6 +5,7 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { armNotificationReload } from "@/features/editor/document/reloadGuard";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -328,7 +329,15 @@ export function notifyEditorDocument(
     state.isDocumentDirty?.(documentKey) ??
     state.dirtyDocumentIds.has(documentKey.id);
   const extStore = useExternalWriteStore.getState();
-  if (dirty || hold) {
+  if (
+    hold ||
+    !armNotificationReload(
+      documentKey,
+      dirty,
+      state.dirtyEditorInstances,
+      extStore.reloadNonce,
+    )
+  ) {
     if (
       documentKey.kind === "codex" &&
       documentKey.draftOnly &&

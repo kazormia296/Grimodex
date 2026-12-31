@@ -22,6 +22,7 @@ import { getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -71,6 +72,7 @@ import {
   type DocumentLoadFailure,
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
+import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -301,6 +303,7 @@ export function useEditorPaneDocumentLoad({
     if (!editor || editor.isDestroyed || !nodeId) return;
 
     let cancelled = false;
+    let guard: ReturnType<typeof reloadCheck>;
     const abandoned = new AbortController();
     setIsSceneContentLoading(true);
     setFailure(null);
@@ -312,6 +315,7 @@ export function useEditorPaneDocumentLoad({
       const tree = useTreeStore.getState();
       return (
         cancelled ||
+        guard?.cancelled === true ||
         workspace.workspaceSwitchInProgress ||
         workspace.activeWorkspacePath !== loadWorkspacePath ||
         workspace.workspaceOpenRevision !== loadWorkspaceRevision ||
@@ -339,6 +343,25 @@ export function useEditorPaneDocumentLoad({
       const prevId = prevSceneIdRef.current;
       const previousKey = loadedDocumentKeyRef.current;
       let loadStarted = false;
+      const keepCurrent = () => {
+        if (!previousKey) return;
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: previousKey,
+          sceneId: nodeId,
+          domain: "editor",
+          opType: "doc.step",
+          entityId: nodeId,
+        });
+        // 以前の投影で列に並んだ保存は通さず、今の本文と保存の束ねは保つ。
+        setLoadedProjection(
+          { ...previousKey },
+          loadedTimelapseDescriptorRef.current?.projectId ?? loadProjectId,
+          inputTargetProjectionKey,
+          effectiveInputScopeKey,
+        );
+        setIsSceneContentLoading(false);
+        committed.current = true;
+      };
       let attemptedKey: DocumentKey | null = null;
       let centerBody: CenterBodyAttempt | undefined;
       try {
@@ -372,14 +395,37 @@ export function useEditorPaneDocumentLoad({
           // 切替元の文書の binding が残る間は、切替先の通知で保存を打ち切らない。
           (loadedDocumentKeyRef.current === null ||
             loadedDocumentKeyRef.current.id === nodeId);
+        const held =
+          externalReloadRequested && previousKey
+            ? holdConflict(previousKey)
+            : null;
         externalReloadRef.current = {
           key: currentDocumentStateKey,
           nonce: externalReloadNonce,
         };
         if (externalReloadRequested) {
-          // The reload action chooses the persisted external version. Do not
-          // flush the stale local buffer immediately before replacing it.
-          cancel();
+          if (
+            previousKey &&
+            externalDocumentStateKey(previousKey) === currentDocumentStateKey
+          ) {
+            guard = reloadCheck(
+              previousKey,
+              editorInstanceIdRef.current,
+              externalReloadNonce,
+            );
+            if (guard) {
+              if (!guard()) return keepCurrent();
+              // 同じ文書の読取り中は入力と保存先を保つ。実際の入れ替えから入力を止める。
+              setLoadedProjection(
+                previousKey,
+                loadedTimelapseDescriptorRef.current?.projectId ??
+                  loadProjectId,
+                inputTargetProjectionKey,
+                effectiveInputScopeKey,
+              );
+              setIsSceneContentLoading(false);
+            }
+          }
         } else if (prevId && prevId !== nodeId) {
           // Save current cursor/scroll state before leaving this scene
           const ed = editorRef.current;
@@ -426,23 +472,23 @@ export function useEditorPaneDocumentLoad({
           }
         }
         centerBody.commit();
-        cancel();
-        saveSceneIdRef.current = nodeId;
-        // Invalidate the save binding before loading the next document. The
-        // old binding remains valid only until the pre-switch flush completes.
         loadStarted = true;
-        mutationGate.beginLoad();
-        splitLineage.reset();
-        // 再ロードする doc は DB の現在の version を持つ。古い pending の
-        // baseVersion で巻き戻さない。変換中に届いた peer の通知も無効。
-        if (editorRef.current)
-          discardPendingForeshadowRefresh(editorRef.current);
-        deferredPeerPersistRef.current = null;
-        loadedTimelapseDescriptorRef.current = null;
-        setLoadedProjection(null, null, "", "");
-        if (getFocusedEditor() === editorRef.current) {
-          useFocusedContentEditorStore.getState().setCurrent(null, null);
-        }
+        const beginReplacement = () => {
+          cancel();
+          saveSceneIdRef.current = nodeId;
+          mutationGate.beginLoad();
+          splitLineage.reset();
+          // 古い伏線の版と、変換中に届いた peer の通知は次の本文に適用しない。
+          if (editorRef.current)
+            discardPendingForeshadowRefresh(editorRef.current);
+          deferredPeerPersistRef.current = null;
+          loadedTimelapseDescriptorRef.current = null;
+          setLoadedProjection(null, null, "", "");
+          if (getFocusedEditor() === editorRef.current) {
+            useFocusedContentEditorStore.getState().setCurrent(null, null);
+          }
+        };
+        if (!guard) beginReplacement();
         // 鍵を手放すと拡張が切り替わる。次の本文は新しい editor の effect で読む。
         if (
           previousKey &&
@@ -475,7 +521,9 @@ export function useEditorPaneDocumentLoad({
         // (setContent + authorship load + foreshadow load). Releasing it earlier
         // lets a fast typist trigger autosave while marks are mid-load, which
         // would persist a doc with no setup marks and orphan every setup row.
-        const finishExternalUpdate = beginApplyingExternalUpdate();
+        let finishExternalUpdate = guard
+          ? undefined
+          : beginApplyingExternalUpdate();
         let onStagedProseLoaded: (() => void) | undefined;
         try {
           const phaseContext =
@@ -518,7 +566,6 @@ export function useEditorPaneDocumentLoad({
             }));
           releaseVersionHold();
           if (isLoadStale()) return;
-          sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           attemptedKey = documentKeyFromBinding(loaded.binding);
           const nextDocumentKey = attemptedKey;
           const committedProjectId = loaded.projectId ?? loadProjectId;
@@ -535,6 +582,14 @@ export function useEditorPaneDocumentLoad({
             if (!isLoadStale()) retryLoad();
             return;
           }
+          if (guard) {
+            if (!guard(true)) return keepCurrent();
+            guard = undefined;
+            setIsSceneContentLoading(true);
+            beginReplacement();
+            finishExternalUpdate = beginApplyingExternalUpdate();
+          }
+          sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
             setChronicleEventTitle(loaded.title);
@@ -679,7 +734,8 @@ export function useEditorPaneDocumentLoad({
               return;
             }
           }
-          // 下書きを戻す前の、読んだ本文の画面の形を控える（帯の「保持」が使う）。
+          // 下書きを戻す前の、印まで反映した本文を控える。
+          recordReloadBody(mutationGate, editor!.state.doc);
           if (sceneBodyBaselineRef.current) {
             sceneBodyBaselineRef.current = {
               ...sceneBodyBaselineRef.current,
@@ -851,7 +907,7 @@ export function useEditorPaneDocumentLoad({
           wasEmptyRef.current = count === 0;
           onStagedProseLoaded = prepared?.onLoaded;
         } finally {
-          finishExternalUpdate();
+          finishExternalUpdate?.();
         }
 
         // シーン/Codex ロード完了後: 使い回しエディタの undo スタックを空にする。
@@ -935,7 +991,9 @@ export function useEditorPaneDocumentLoad({
               documentSession.isDirtyRef.current,
               editorInstanceIdRef.current,
             );
-          useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
+          if (held) held.release();
+          else
+            useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
         }
         if (!isLoadStale()) {
           onStagedProseLoaded?.();
@@ -949,6 +1007,7 @@ export function useEditorPaneDocumentLoad({
         }
       } catch (err) {
         if (!isLoadStale()) {
+          if (guard && !guard()) return keepCurrent();
           if (!loadStarted) {
             // The old binding remains authoritative until the pre-switch
             // flush succeeds. Restore the tab target and keep the live draft;
@@ -1028,6 +1087,8 @@ export function useEditorPaneDocumentLoad({
             );
             return;
           }
+          // 本文に追記がないまま読込みが失敗した時は、読取り中の保存予約を通さない。
+          if (guard) cancel();
           loadedTimelapseDescriptorRef.current = null;
           mutationGate.failLoad();
           sceneBodyBaselineRef.current = null;
