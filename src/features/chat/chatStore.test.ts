@@ -10915,7 +10915,9 @@ describe("useChatStore", () => {
         chatScope: "scene",
         scopeAnchorId: null,
         isStreaming: true,
-        streamingSessionIds: new Set(["pending-session"]),
+        streamingSessionIds: new Set<string | null>([
+          null,
+        ]) as unknown as Set<string>,
       });
 
       useChatStore.getState().setChatScope("folder", "folder-b");
@@ -10923,6 +10925,30 @@ describe("useChatStore", () => {
       expect(useChatStore.getState()).toMatchObject({
         chatScope: "scene",
         scopeAnchorId: null,
+        activeSessionId: null,
+        isStreaming: true,
+      });
+    });
+
+    it("会話の行が無い送信中は、同じ種類の anchor の差し替えも切り替えない", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: null,
+        sessions: [],
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+        isStreaming: true,
+        streamingSessionIds: new Set<string | null>([
+          null,
+        ]) as unknown as Set<string>,
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
         activeSessionId: null,
         isStreaming: true,
       });
