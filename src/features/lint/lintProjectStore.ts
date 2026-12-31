@@ -85,13 +85,27 @@ function isCurrent(owner: ScanOwner): boolean {
   );
 }
 
-/** 未実行と、検査済みで指摘が 0 件の作品を区別する。 */
+/** 完了した検査のうち、無効化されていない場面の指摘は引き続き使える。 */
 export function completedProjectScan(
   state: LintProjectState,
 ): ScannedScene[] | null {
   return state.phase === "done" && state.owner && isCurrent(state.owner)
     ? state.scenes
     : null;
+}
+
+/** 無効化した場面を含む範囲は、指摘が残っていなくても検査済みではない。 */
+export function isProjectScanCurrent(
+  state: LintProjectState,
+  folderSceneIds: readonly string[] | null,
+): boolean {
+  if (!state.owner || completedProjectScan(state) === null) return false;
+  const { invalidatedSceneIds } = state.owner;
+  if (invalidatedSceneIds.size === 0) return true;
+  return (
+    folderSceneIds !== null &&
+    !folderSceneIds.some((id) => invalidatedSceneIds.has(id))
+  );
 }
 
 const emptyScan = {
@@ -224,8 +238,8 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
 
   invalidateScene: (sceneId, owner) => {
     if (!owner || get().owner !== owner || !isCurrent(owner)) return;
-    // 全章検査は先に全場面を読むため、修正後に届く途中結果・完了結果も古い。
-    if (get().phase === "running") owner.invalidatedSceneIds.add(sceneId);
+    // 検査中に届く古い結果を除き、完了後の修正も次の全章検査まで記録する。
+    owner.invalidatedSceneIds.add(sceneId);
     set((s) => ({
       scenes: s.scenes.filter((scene) => scene.sceneId !== sceneId),
     }));

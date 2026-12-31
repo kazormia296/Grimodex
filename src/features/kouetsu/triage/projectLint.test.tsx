@@ -186,6 +186,93 @@ it.each(["作品", "作業場"])(
   },
 );
 
+function renderLintTile() {
+  function Dashboard() {
+    const { open } = useUnifiedIssues();
+    return (
+      <DashboardStage
+        open={open}
+        lastRuns={{}}
+        consistencyRuns={[]}
+        impactRuns={[]}
+      />
+    );
+  }
+  const ui = render(<Dashboard />);
+  return ui.getByText("校正").closest('[role="button"]')!;
+}
+
+const cleanScene = { ...scene, sceneText: "X……Z", diagnostics: [] };
+
+it("全章の指摘10件のうち1件を直すと一覧から消え、再検査まで問題なしと表示しない", async () => {
+  const sceneText = scene.sceneText.repeat(10);
+  const diagnostics = Array.from({ length: 10 }, (_, i) => {
+    const start = i * scene.sceneText.length + 1;
+    const range = { start, end: start + 1 };
+    const d = scene.diagnostics[0];
+    return { ...d, range, fix: { ...d.fix, range } };
+  });
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [{ ...scene, sceneText, diagnostics }],
+  });
+  await scan().start("A");
+  const editor = openEditor(sceneId, 0, sceneText);
+  const tile = renderLintTile();
+  expect(tile.textContent).toContain("10");
+  const issue = fromLintDiagnostic(sceneId, 0, diagnostics[0]);
+  await act(async () => {
+    expect(await fixIssue(issue)).toBe(true);
+  });
+  expect(editor.getText()).toBe(sceneText.replace("…", "……"));
+  expect(scan().scenes).toEqual([]);
+  expect(tile.textContent).not.toContain("問題なし");
+  expect(tile.textContent).toContain("未実行");
+
+  editor.commands.setContent(`<p>${cleanScene.sceneText.repeat(10)}</p>`);
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [{ ...cleanScene, sceneText: editor.getText() }],
+  });
+  await act(() => scan().start("A"));
+  expect(tile.textContent).toContain("問題なし");
+});
+
+it("無効化のない全章検査で0件なら問題なしと表示する", async () => {
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [cleanScene],
+  });
+  await scan().start("A");
+  const tile = renderLintTile();
+  await act(async () => {});
+  expect(tile.textContent).toContain("問題なし");
+});
+
+it("無効化した場面を含むフォルダだけを未実行に戻す", async () => {
+  useTreeStore.setState({
+    nodes: [
+      makeNodeData({ id: "f", nodeType: "folder" }),
+      makeNodeData({ id: sceneId, parentId: "f" }),
+      makeNodeData({ id: "g", nodeType: "folder" }),
+      makeNodeData({ id: "other", parentId: "g" }),
+    ],
+  });
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [scene, { ...cleanScene, sceneId: "other" }],
+  });
+  await scan().start("A");
+  useKouetsuStore.getState().setScope({ type: "folder", anchorId: "f" });
+  const tile = renderLintTile();
+  await act(async () => scan().invalidateScene(sceneId, scan().owner));
+  expect(tile.textContent).toContain("未実行");
+  act(() =>
+    useKouetsuStore.getState().setScope({ type: "folder", anchorId: "g" }),
+  );
+  expect(tile.textContent).toContain("問題なし");
+});
+
 it("修正直前に本文・場面・診断の所属を確かめ、一致時だけ置換する", async () => {
   await scan().start("A");
   const issues = renderHook(useUnifiedIssues);

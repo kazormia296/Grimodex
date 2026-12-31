@@ -3,9 +3,10 @@ import { useTranslation } from "react-i18next";
 import { CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
-  completedProjectScan,
+  isProjectScanCurrent,
   useLintProjectStore,
 } from "@/features/lint/lintProjectStore";
+import { getSceneIdsForScope } from "@/features/post-effect/consistencyPayloadBuilder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useKouetsuStore } from "../kouetsuStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
@@ -91,8 +92,16 @@ function Tile({
   const catFilter = useKouetsuStore((s) => s.catFilter);
   const setCatFilter = useKouetsuStore((s) => s.setCatFilter);
   const running = useIsCatRunning(cat);
-  const projectScanDone = useLintProjectStore(
-    (s) => completedProjectScan(s) !== null,
+  const nodes = useTreeStore((s) => s.nodes);
+  const folderSceneIds = useMemo(
+    () =>
+      cat === "linter" && scope.type === "folder"
+        ? getSceneIdsForScope(nodes, "folder", scope.anchorId)
+        : null,
+    [cat, scope, nodes],
+  );
+  const projectScanCurrent = useLintProjectStore(
+    (s) => cat === "linter" && isProjectScanCurrent(s, folderSceneIds),
   );
   const CatIcon = CAT_ICON[cat];
 
@@ -118,10 +127,10 @@ function Tile({
           : "";
   // 0 件を緑 OK と見せてよいのは「実際に検査済み」のときだけ（嘘バッジ禁止の
   // 不変条件）。linter は scene スコープなら live lint 済みで常に検査済み、
-  // folder/project では全章スキャン完了までは「未実行」。impact / AI 観点は
-  // 最終実行記録（post_effect_runs）が無ければ「未実行」。
+  // folder/project では未完了または範囲内に無効な場面があれば「未実行」。
+  // impact / AI 観点は最終実行記録（post_effect_runs）が無ければ「未実行」。
   const unrun =
-    cat === "linter" ? scope.type !== "scene" && !projectScanDone : !lastIso;
+    cat === "linter" ? scope.type !== "scene" && !projectScanCurrent : !lastIso;
 
   const breakdown = (["high", "mid", "low"] as const)
     .filter((sev) => counts[sev] > 0)
