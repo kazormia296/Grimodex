@@ -10,6 +10,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { create } from "zustand";
 import {
   getCurrentWorkspaceIdentity,
   isSameWorkspaceIdentity,
@@ -89,32 +90,77 @@ const SURFACE_ALIAS_NOTE_KEYS: Partial<Record<SurfaceAliasDecline, string>> = {
 };
 const EMPTY_PROPOSALS: readonly CodexEntityReviewProposal[] = [];
 
+type EntityTextEdit = {
+  readonly value: string;
+  readonly status: "draft" | "saving" | "failed";
+};
+
+// タブやダイアログを閉じても、同じ抽出を確認し直す間は提案・欄ごとに残す。
+const useEntityTextEdits = create(() => new Map<string, EntityTextEdit>());
+useCodexStructureExtractionStore.subscribe(({ projection }, previous) => {
+  const before = previous.projection;
+  if (
+    projection?.runId !== before?.runId ||
+    projection?.projectId !== before?.projectId ||
+    projection?.workspacePath !== before?.workspacePath ||
+    projection?.openRevision !== before?.openRevision ||
+    projection?.folderId !== before?.folderId
+  ) {
+    useEntityTextEdits.setState(new Map(), true);
+  }
+});
+
+function updateTextEdit(key: string, edit: EntityTextEdit | null) {
+  const edits = new Map(useEntityTextEdits.getState());
+  if (edit) edits.set(key, edit);
+  else edits.delete(key);
+  useEntityTextEdits.setState(edits, true);
+}
+
+export function hasUnsavedEntityText(proposalId?: string) {
+  const edits = useEntityTextEdits.getState();
+  return proposalId === undefined
+    ? edits.size > 0
+    : edits.has(`canonicalName:${proposalId}`) ||
+        edits.has(`summary:${proposalId}`);
+}
+
 /** blur と適用で同じ入力を二度送らず、保存中に打ち直した分は残す。 */
 function useEntityTextDraft(
   proposalId: string | undefined,
   field: "canonicalName" | "summary",
   onError: (error: unknown) => void,
 ) {
-  const [draft, setDraft] = useState<{ value: string } | null>(null);
-  const submitted = useRef<typeof draft>(null);
-  const composition = useRef<{
-    base: typeof draft;
-    commitAfterEnd: boolean;
-  } | null>(null);
+  const key = `${field}:${proposalId}`;
+  const draft = useEntityTextEdits((edits) =>
+    proposalId ? edits.get(key) : undefined,
+  );
+  // 未確定の文字だけは欄に留め、変換前の入力を上書きしない。
+  const [localText, setLocalText] = useState<string>();
+  const composition = useRef<{ commitAfterEnd: boolean } | null>(null);
 
-  const submit = (edit: typeof draft) => {
-    if (!proposalId || !edit || submitted.current === edit) return;
-    submitted.current = edit;
+  const submit = (retry = false) => {
+    if (!proposalId) return;
+    const edit = useEntityTextEdits.getState().get(key);
+    if (!edit || edit.status === "saving") return;
+    // 離れるだけでは失敗した入力を再送しない。欄の再確定でやり直す。
+    if (edit.status === "failed" && !retry) return;
+    const saving = { value: edit.value, status: "saving" } as const;
+    updateTextEdit(key, saving);
     const save = reviseCodexStructureProposal({
       proposalId,
       patch: { [field]: edit.value },
     }).then(
       () => {
-        setDraft((current) => (current === edit ? null : current));
+        if (useEntityTextEdits.getState().get(key) === saving) {
+          updateTextEdit(key, null);
+        }
         return true;
       },
       (error: unknown) => {
-        if (submitted.current === edit) submitted.current = null;
+        if (useEntityTextEdits.getState().get(key) === saving) {
+          updateTextEdit(key, { value: edit.value, status: "failed" });
+        }
         onError(error);
         return false;
       },
@@ -123,45 +169,57 @@ function useEntityTextDraft(
     void trackDecisionForApply(save);
   };
 
-  const flush = (): RelationDraftFlush => {
+  const flush = (retry = false): RelationDraftFlush => {
     if (composition.current) {
       composition.current.commitAfterEnd = true;
       return "composing";
     }
-    submit(draft);
+    submit(retry);
     return "sent";
   };
 
   useLayoutEffect(() => {
-    if (proposalId && draft) return registerRelationDraftFlusher(flush);
+    if (proposalId && (draft || localText !== undefined)) {
+      return registerRelationDraftFlusher(flush);
+    }
   });
 
   // 欄が外れると確定イベントが届かない。未確定の文字は送らない。
   const leave = () => {
-    submit(composition.current ? composition.current.base : draft);
+    submit();
     composition.current = null;
   };
   const onClose = useEffectEvent(leave);
   useLayoutEffect(() => () => onClose(), []);
 
   return {
-    value: draft?.value,
+    value: localText ?? draft?.value,
+    isComposing: () => composition.current !== null,
     flush,
     clear: () => {
       leave();
-      setDraft(null);
+      setLocalText(undefined);
     },
     handlers: {
-      onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-        setDraft({ value: event.target.value }),
-      onBlur: flush,
+      onChange: (
+        event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
+      ) => {
+        const value = event.target.value;
+        if (composition.current || !proposalId) setLocalText(value);
+        else updateTextEdit(key, { value, status: "draft" });
+      },
+      onBlur: () => flush(true),
       onCompositionStart: () => {
-        composition.current = { base: draft, commitAfterEnd: false };
+        composition.current = { commitAfterEnd: false };
       },
       onCompositionEnd: () => {
         const pending = composition.current?.commitAfterEnd;
         composition.current = null;
-        if (pending) submit(draft);
+        if (proposalId && localText !== undefined) {
+          updateTextEdit(key, { value: localText, status: "draft" });
+          setLocalText(undefined);
+        }
+        if (pending) submit();
       },
     },
   };
@@ -256,13 +314,25 @@ export function CodexEntityProposalReview({
     else if (boundToStore) selectProposal(proposalId);
   };
 
-  const hasDraft =
-    draftName.value !== undefined || draftSummary.value !== undefined;
-  const saveBeforeApproval = async () => {
-    const name = draftName.flush();
-    const summary = draftSummary.flush();
-    // 変換中は保存だけ予約し、承認は確定後に押し直す。
-    if (name === "composing" || summary === "composing") return false;
+  const applyingRef = useRef(applying);
+  useLayoutEffect(() => {
+    applyingRef.current = applying;
+    return () => {
+      applyingRef.current = true;
+    };
+  }, [applying]);
+
+  const needsSave = (proposalId?: string) =>
+    hasUnsavedEntityText(proposalId) ||
+    ((!proposalId || proposalId === editableId) &&
+      (draftName.isComposing() || draftSummary.isComposing()));
+  const saveBeforeApproval = async (proposalId?: string) => {
+    if (!proposalId || proposalId === editableId) {
+      const name = draftName.flush();
+      const summary = draftSummary.flush();
+      // 変換中は保存だけ予約し、承認は確定後に押し直す。
+      if (name === "composing" || summary === "composing") return false;
+    }
     const workspace = getCurrentWorkspaceIdentity();
     const result = await settleRelationEdits({ includeDecisions: true });
     if (
@@ -272,8 +342,13 @@ export function CodexEntityProposalReview({
     ) {
       return false;
     }
-    if (result === "timeout") toast.error(t("codex.structureReview.errorSave"));
-    return result === "saved";
+    if (applyingRef.current) return false;
+    if (result === "failed") return false;
+    if (result === "timeout" || needsSave(proposalId)) {
+      toast.error(t("codex.structureReview.errorSave"));
+      return false;
+    }
+    return true;
   };
 
   const safeProposals = proposals.filter(
@@ -419,7 +494,7 @@ export function CodexEntityProposalReview({
               onClick={async () => {
                 if (applying) return;
                 setBulkApproving(true);
-                if (hasDraft && !(await saveBeforeApproval())) {
+                if (needsSave() && !(await saveBeforeApproval())) {
                   setBulkApproving(false);
                   return;
                 }
@@ -535,9 +610,8 @@ export function CodexEntityProposalReview({
                     const pressedWorkspace = getCurrentWorkspaceIdentity();
                     if (
                       status === "approved" &&
-                      proposal.proposalId === editableId &&
-                      hasDraft &&
-                      !(await saveBeforeApproval())
+                      needsSave(proposal.proposalId) &&
+                      !(await saveBeforeApproval(proposal.proposalId))
                     ) {
                       return;
                     }
@@ -555,7 +629,13 @@ export function CodexEntityProposalReview({
                       } catch {
                         entries = undefined;
                       }
-                      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
+                      if (
+                        !isSameWorkspaceIdentity(pressedWorkspace) ||
+                        applyingRef.current ||
+                        needsSave(proposal.proposalId)
+                      ) {
+                        return;
+                      }
                     }
                     await decideCodexStructureProposal({
                       proposalId: proposal.proposalId,
@@ -648,7 +728,7 @@ export function CodexEntityProposalReview({
               <textarea
                 className="min-h-[64px] rounded border border-input bg-background px-2 py-1 text-sm disabled:opacity-60"
                 value={summaryValue}
-                disabled={applied || applying}
+                disabled={applied || applying || !!unresolvedBinding}
                 {...draftSummary.handlers}
                 data-testid="codex-entity-summary-input"
               />

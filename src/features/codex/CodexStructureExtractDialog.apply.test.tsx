@@ -10,7 +10,11 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
-import { createNewBindCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import {
+  bindExistingCodexEntityProposal,
+  createNewBindCodexEntityProposal,
+  unresolvedBindCodexEntityProposal,
+} from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
 
 const toastMocks = vi.hoisted(() => ({
@@ -862,6 +866,253 @@ describe("CodexStructureExtractDialog の適用", () => {
         )?.status,
     ).toBe("unreviewed");
     expect(screen.getByTestId("codex-relation-approve-rel-1")).toBeDefined();
+  });
+
+  describe("Entity の保存と承認", () => {
+    function openReview(binding?: "bind-existing" | "unresolved") {
+      publishApprovedRelationProjection();
+      const { projection, setProjection } =
+        useCodexStructureExtractionStore.getState();
+      if (!projection) throw new Error("projection を準備できていません");
+      const [first, second] = projection.proposals;
+      const payload = first.proposal.payload;
+      const proposal =
+        binding === "bind-existing"
+          ? bindExistingCodexEntityProposal(
+              {
+                ...payload,
+                binding: {
+                  kind: binding,
+                  entityRef: "entry-riku",
+                  enrichment: {
+                    aliasesToAdd: [],
+                    summary: { kind: "fill-if-empty", value: "見習い" },
+                  },
+                },
+              },
+              { proposalId: first.proposalId },
+            )
+          : binding === "unresolved"
+            ? unresolvedBindCodexEntityProposal(
+                {
+                  ...payload,
+                  binding: {
+                    kind: binding,
+                    candidates: [],
+                    allowCreateNew: true,
+                  },
+                },
+                { proposalId: first.proposalId },
+              )
+            : first.proposal;
+      setProjection({
+        ...projection,
+        proposals: [
+          {
+            ...first,
+            proposal,
+            status: "unreviewed",
+            applicability: binding === "unresolved" ? "blocked" : "applicable",
+            compiledOperation: undefined,
+            evidence: [
+              {
+                anchorId: "anchor-1",
+                documentRef: "D000001",
+                quote: "ミナ",
+                method: "exact",
+              },
+            ],
+          },
+          second,
+        ],
+        relationProposals: [],
+      });
+      const onOpenChange = vi.fn();
+      const dialog = (open: boolean) => (
+        <CodexStructureExtractDialog
+          open={open}
+          onOpenChange={onOpenChange}
+          folderId="f1"
+        />
+      );
+      const view = render(dialog(true));
+      return {
+        onOpenChange,
+        setOpen: (open: boolean) => view.rerender(dialog(open)),
+      };
+    }
+
+    const summary = () => screen.getByTestId("codex-entity-summary-input");
+    const card = (id: string) =>
+      within(screen.getByTestId(`codex-entity-proposal-card-${id}`));
+    const approve = (action: string) =>
+      action === "承認"
+        ? card("c1").getByRole("button", { name: "承認" })
+        : screen.getByTestId("codex-bulk-approve-safe");
+
+    it("結び付け済みの概要を空にすると、保存も承認も概要を補わない", async () => {
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      reviseMock.mockImplementation(api.reviseCodexStructureProposal);
+      appendRevisionMock.mockResolvedValue({ revisionId: "rev-cleared" });
+      openReview("bind-existing");
+      expect(summary()).toHaveValue("見習い");
+      fireEvent.change(summary(), { target: { value: "" } });
+      fireEvent.click(approve("承認"));
+      await flushAll();
+      const empty = {
+        reviewPayload: {
+          binding: { enrichment: { summary: { kind: "leave" } } },
+        },
+      };
+      expect(appendRevisionMock.mock.calls[0][0].payloadJson).toMatchObject(
+        empty,
+      );
+      expect(approveMock.mock.calls[0][0]).toMatchObject({
+        expectedCurrentRevisionId: "rev-cleared",
+        payloadJson: {
+          ...empty,
+          compiledOperation: { kind: "codex.entity.bind-existing" },
+        },
+      });
+      expect(summary()).toHaveValue("");
+    });
+
+    it("結び付けが未解決なら保存先のない概要だけ入力できない", async () => {
+      openReview("unresolved");
+      expect(screen.getByTestId("codex-entity-name-input")).toBeEnabled();
+      expect(summary()).toBeDisabled();
+      await userEvent.setup().type(summary(), "騎士");
+      expect(summary()).toHaveValue("");
+      expect(reviseMock).not.toHaveBeenCalled();
+    });
+
+    it.each(["承認", "一括承認"])(
+      "別カードに移っても、元の提案の保存中と失敗後は%sを通さない",
+      async (action) => {
+        const edit = deferred();
+        reviseMock.mockImplementationOnce(async () => {
+          await edit.promise;
+          throw new Error("save failed");
+        });
+        openReview();
+        fireEvent.change(summary(), { target: { value: "騎士" } });
+        fireEvent.blur(summary());
+        fireEvent.click(card("c2").getByText("ヨル"));
+        expect(summary()).toHaveValue("");
+        expect(approve(action)).toBeEnabled();
+        fireEvent.click(approve(action));
+        await flushAll();
+        expect(approveMock).not.toHaveBeenCalled();
+        edit.resolve(false);
+        await flushAll();
+        expect(toastMocks.error).toHaveBeenCalledWith("save failed");
+        expect(approveMock).not.toHaveBeenCalled();
+        fireEvent.click(approve(action));
+        await flushAll();
+        expect(approveMock).not.toHaveBeenCalled();
+        expect(reviseMock).toHaveBeenCalledTimes(1);
+
+        const api = await vi.importActual<
+          typeof import("./codexStructureExtractionApi")
+        >("./codexStructureExtractionApi");
+        reviseMock.mockImplementation(api.reviseCodexStructureProposal);
+        appendRevisionMock.mockResolvedValue({ revisionId: "rev-retried" });
+        fireEvent.click(card("c1").getByText("ミナ"));
+        expect(summary()).toHaveValue("騎士");
+        fireEvent.blur(summary());
+        fireEvent.click(card("c2").getByText("ヨル"));
+        fireEvent.click(approve(action));
+        await flushAll();
+        expect(approveMock).toHaveBeenCalledTimes(1);
+        expect(approveMock.mock.calls[0][0]).toMatchObject({
+          expectedCurrentRevisionId: "rev-retried",
+          payloadJson: { compiledOperation: { payload: { summary: "騎士" } } },
+        });
+      },
+    );
+
+    it.each(["カード", "タブ", "閉じる", "Escape"])(
+      "保存失敗後に%sで離れて戻ると、元の欄に文が残り再送できる",
+      async (leave) => {
+        reviseMock.mockRejectedValueOnce(new Error("save failed"));
+        const view = openReview();
+        fireEvent.change(summary(), { target: { value: "騎士" } });
+        fireEvent.blur(summary());
+        await flushAll();
+        expect(toastMocks.error).toHaveBeenCalledWith("save failed");
+        if (leave === "カード") {
+          fireEvent.click(card("c2").getByText("ヨル"));
+          expect(summary()).toHaveValue("");
+          fireEvent.click(card("c1").getByText("ミナ"));
+        } else if (leave === "タブ") {
+          fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+          fireEvent.click(screen.getByTestId("codex-structure-tab-entity"));
+        } else {
+          if (leave === "Escape") {
+            fireEvent.keyDown(document.body, { key: "Escape" });
+          } else {
+            fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+          }
+          expect(view.onOpenChange).toHaveBeenCalledWith(false);
+          view.setOpen(false);
+          expect(screen.queryByTestId("codex-entity-summary-input")).toBeNull();
+          view.setOpen(true);
+        }
+        await flushAll();
+        expect(summary()).toHaveValue("騎士");
+        expect(reviseMock).toHaveBeenCalledTimes(1);
+        fireEvent.blur(summary());
+        await flushAll();
+        expect(reviseMock).toHaveBeenCalledTimes(2);
+        expect(reviseMock).toHaveBeenLastCalledWith({
+          proposalId: "c1",
+          patch: { summary: "騎士" },
+        });
+      },
+    );
+
+    it("タブを離れた後で保存が失敗したら、適用で打ちかけを破棄しない", async () => {
+      const edit = deferred();
+      reviseMock.mockImplementationOnce(async () => {
+        await edit.promise;
+        throw new Error("save failed");
+      });
+      openReview();
+      fireEvent.change(summary(), { target: { value: "騎士" } });
+      fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+      edit.resolve(false);
+      await flushAll();
+      expect(toastMocks.error).toHaveBeenCalledWith("save failed");
+      fireEvent.click(screen.getByTestId("codex-structure-apply"));
+      await flushAll();
+      expect(applyMock).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId("codex-structure-tab-entity"));
+      expect(summary()).toHaveValue("騎士");
+    });
+
+    it.each(["承認", "一括承認"])(
+      "%sの保存待ちで適用が始まったら、保存が済んでも承認しない",
+      async (action) => {
+        const edit = deferred();
+        const apply = deferred();
+        reviseMock.mockReturnValueOnce(edit.promise);
+        applyMock.mockReturnValueOnce(apply.promise);
+        openReview();
+        fireEvent.change(summary(), { target: { value: "騎士" } });
+        fireEvent.click(approve(action));
+        expect(reviseMock).toHaveBeenCalledTimes(1);
+        fireEvent.click(screen.getByTestId("codex-structure-apply"));
+        expectEntityInputsDisabled();
+        edit.resolve(true);
+        await flushAll();
+        expect(applyMock).toHaveBeenCalledTimes(1);
+        expect(approveMock).not.toHaveBeenCalled();
+        apply.resolve(true);
+        await flushAll();
+      },
+    );
   });
 
   describe("Entity の変換中の blur", () => {
