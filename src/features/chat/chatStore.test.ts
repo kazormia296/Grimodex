@@ -3155,6 +3155,134 @@ describe("useChatStore", () => {
       },
     );
 
+    function startDeletion(edit: boolean) {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      if (edit)
+        expect(chat().editUserMessage("A2").content).toBe("Aの別の依頼");
+      const done = edit ? gate.promise : chat().deleteMessage("A3");
+      expect(chatApi.deleteMessages).toHaveBeenCalledExactlyOnceWith(
+        edit ? ["A2", "A3"] : ["A3"],
+      );
+      return () => {
+        gate.resolve();
+        return done;
+      };
+    }
+
+    async function loadWhileDeleting(
+      rows: ChatMessage[],
+      finishDeletion: () => Promise<void>,
+    ) {
+      const summaries = deferred<[]>();
+      const readingSummaries = deferred<void>();
+      mockListMessages.mockResolvedValueOnce(rows);
+      vi.mocked(chatApi.listSummaries).mockImplementationOnce(() => {
+        readingSummaries.resolve();
+        return summaries.promise;
+      });
+      const { sessionId } = rows[0];
+      const loading = chat().selectSession(sessionId);
+      await readingSummaries.promise;
+      try {
+        expect(mockListMessages).toHaveBeenLastCalledWith(sessionId);
+        expect(chat().isLoadingMessages).toBe(true);
+        expect(chat().messages).toEqual([]);
+        await finishDeletion();
+      } finally {
+        summaries.resolve([]);
+        await loading;
+      }
+    }
+
+    it.each(["編集", "返答削除", "Agentで編集"])(
+      "%s：旧行の取得後、要約の読込み中に削除が完了したら一覧にも送信にも残さない",
+      async (operation) => {
+        const edit = operation !== "返答削除";
+        const agentMode = operation === "Agentで編集";
+        if (agentMode) {
+          const { settings } = useAiSettingsStore.getState();
+          onTestFinished(() => useAiSettingsStore.setState({ settings }));
+          useAiSettingsStore.setState({
+            settings: {
+              ...DEFAULT_AI_SETTINGS,
+              provider: "openrouter",
+              model: session1.model,
+            },
+          });
+          useChatStore.setState({ agentMode });
+          mockSendAgentMessage.mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "新回答" }],
+            stopReason: "end_turn",
+          });
+        }
+        const finish = startDeletion(edit);
+        await chat().selectSession(session2.id);
+        await loadWhileDeleting(historyA, finish);
+        const kept = historyA.slice(0, edit ? 2 : 3);
+        expect.soft(chat().messages).toEqual(kept);
+        const prompt = edit ? "編集後の依頼" : "Aの追加";
+        await chat().sendMessage(prompt);
+        const send = agentMode
+          ? mockSendAgentMessage
+          : mockSendChatMessageStream;
+        expect(send).toHaveBeenCalledOnce();
+        expect(
+          send.mock.calls[0][0]
+            .filter(({ role }) => role !== "system")
+            .map(({ content }) => content),
+        ).toEqual([...kept.map(({ content }) => content), prompt]);
+      },
+    );
+
+    it.each(["読込み済みの作品だけ", "表示中の作品", "作業場", "会話"])(
+      "編集の削除中に%sが替わったら、読込み先の同じ ID の行を残す",
+      async (change) => {
+        const finish = startDeletion(true);
+        if (change === "読込み済みの作品だけ") {
+          useProjectStore.setState({ currentProjectId: "proj-2" });
+        } else if (change === "表示中の作品") {
+          useChatStore.setState({ activeProjectId: "proj-2", sessions: [] });
+        } else if (change === "作業場") {
+          setCurrentImeWorkspaceIdentity({
+            path: "/workspace/chat-store-test",
+            openRevision: 2,
+          });
+        }
+        const current =
+          change === "会話"
+            ? historyB
+            : [{ ...historyA[3], content: "切替後の返答" }];
+        await loadWhileDeleting(current, finish);
+        expect(chat().messages).toBe(current);
+      },
+    );
+
+    it("編集の削除完了後、読込み済みの作品だけが替わっても旧一覧を反映しない", async () => {
+      const finish = startDeletion(true);
+      const current = [{ ...historyA[3], content: "別作品の返答" }];
+      await loadWhileDeleting(historyA, async () => {
+        await finish();
+        useProjectStore.setState({ currentProjectId: "proj-2" });
+        useChatStore.setState({ messages: current });
+      });
+      expect(chat().messages).toBe(current);
+      expect(chat().isLoadingMessages).toBe(false);
+    });
+
+    it("Aの編集の削除を待たずにBの履歴だけで送信できる", async () => {
+      const finish = startDeletion(true);
+      await chat().selectSession(session2.id);
+      try {
+        await chat().sendMessage("Bの追加");
+        expect(sentContents()).toEqual(["Bの依頼", "Bの返答", "Bの追加"]);
+        expect(mockAddMessage.mock.calls.at(-1)?.[0]).toBe(session2.id);
+      } finally {
+        await finish();
+      }
+      expect(chat().messages.slice(0, 2)).toEqual(historyB);
+    });
+
     it("編集して送るときは再選択後も削除を待ち、元の依頼と返答を送らない", async () => {
       const gate = deferred<void>();
       vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);

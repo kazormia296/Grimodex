@@ -72,8 +72,27 @@ function withRowsRemoved(
   current: ChatMessage[],
   deletedIds: ReadonlySet<string>,
 ): ChatMessage[] {
+  if (deletedIds.size === 0) return current;
   const kept = current.filter((row) => !deletedIds.has(row.id));
   return kept.length === current.length ? current : kept;
+}
+
+// selectSession は直列。読込みが終わるまでは、空の一覧から外せなかった ID も持つ。
+const loadingDeletions = new WeakMap<
+  ChatStoreActionPorts["get"],
+  { isCurrent: () => boolean; ids: Set<string> }
+>();
+
+export function trackDeletionsDuringLoad(
+  get: ChatStoreActionPorts["get"],
+  isCurrent: () => boolean,
+) {
+  const ids = new Set<string>();
+  loadingDeletions.set(get, { isCurrent, ids });
+  return {
+    apply: (messages: ChatMessage[]) => withRowsRemoved(messages, ids),
+    release: () => loadingDeletions.delete(get),
+  };
 }
 
 /** 一覧から外した行のうち、今の一覧に無いものを元の位置へ出す。 */
@@ -115,6 +134,10 @@ export function createChatPersistenceStoreActions(
         current.activeSessionId !== authority.sessionId
       )
         return;
+      const load = loadingDeletions.get(get);
+      if (load?.isCurrent()) {
+        for (const id of ids) load.ids.add(id);
+      }
       const messages = withRowsRemoved(current.messages, ids);
       if (messages !== current.messages) set({ messages });
     };
