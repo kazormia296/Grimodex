@@ -1,5 +1,5 @@
 import { verifySemanticRecall } from "@/features/semantic-search/api";
-import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { isSameWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { ChatRecallMessage } from "./chatRecall";
 import type { SemanticRecallChunk } from "./semanticRecall";
 import type { BuildSystemPromptInput } from "./contextBuilder";
@@ -14,12 +14,14 @@ export async function verifiedRecall(
   scenes: SemanticRecallChunk[],
   messages: ChatRecallMessage[],
 ): Promise<Pick<BuildSystemPromptInput, "semanticRecall" | "chatRecall">> {
-  if (!workspace || (!scenes.length && !messages.length)) return {};
-  const identity = {
-    path: workspace.workspaceKey,
-    openRevision: workspace.workspaceOpenRevision,
-  };
-  if (!isCurrentWorkspaceIdentity(identity)) return {};
+  if (!scenes.length && !messages.length) return {};
+  const identity = workspace
+    ? {
+        path: workspace.workspaceKey,
+        openRevision: workspace.workspaceOpenRevision,
+      }
+    : null;
+  if (!isSameWorkspaceIdentity(identity)) return {};
   const keys = scenes.flatMap(({ indexKey, sceneId }) =>
     indexKey?.sceneId === sceneId ? [indexKey] : [],
   );
@@ -29,7 +31,7 @@ export async function verifiedRecall(
   if (!keys.length && !chat.length) return {};
   try {
     const current = await verifySemanticRecall(projectId, keys, chat);
-    if (!isCurrentWorkspaceIdentity(identity)) return {};
+    if (!isSameWorkspaceIdentity(identity)) return {};
     const semanticRecall = scenes
       .filter(
         ({ sceneId, indexKey }) =>
