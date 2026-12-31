@@ -41,6 +41,7 @@ interface ScanOwner {
   projectRevision: number;
   workspaceRevision: number;
   controller: AbortController;
+  invalidatedSceneIds: Set<string>;
 }
 
 interface LintProjectState {
@@ -58,6 +59,7 @@ interface LintProjectState {
   start: (projectId: string) => Promise<void>;
   cancel: () => void;
   clear: () => void;
+  invalidateScene: (sceneId: string, owner: ScanOwner | null) => void;
   /**
    * Replace a scanned scene's diagnostics in place. `sceneText` may be
    * passed when the scene body changed (e.g. after a Fix re-lint) so the
@@ -157,6 +159,7 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
       projectRevision: getProjectRevision(),
       workspaceRevision: getWorkspaceBindingRevision(),
       controller: new AbortController(),
+      invalidatedSceneIds: new Set<string>(),
     };
     set({ ...emptyScan, owner, phase: "running" });
     const canPublish = () => {
@@ -176,7 +179,8 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
         if (canPublish()) set(progress);
       },
       onSceneComplete: (scene) => {
-        if (canPublish()) set((s) => ({ scenes: [...s.scenes, scene] }));
+        if (canPublish() && !owner.invalidatedSceneIds.has(scene.sceneId))
+          set((s) => ({ scenes: [...s.scenes, scene] }));
       },
     });
 
@@ -192,7 +196,9 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
     }
     set({
       phase: result.finished ? "done" : "cancelled",
-      scenes: result.scenes,
+      scenes: result.scenes.filter(
+        (scene) => !owner.invalidatedSceneIds.has(scene.sceneId),
+      ),
       completedAt: Date.now(),
       currentSceneId: null,
       currentSceneTitle: null,
@@ -214,6 +220,15 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
   clear: () => {
     get().owner?.controller.abort();
     set(emptyScan);
+  },
+
+  invalidateScene: (sceneId, owner) => {
+    if (!owner || get().owner !== owner || !isCurrent(owner)) return;
+    // 全章検査は先に全場面を読むため、修正後に届く途中結果・完了結果も古い。
+    if (get().phase === "running") owner.invalidatedSceneIds.add(sceneId);
+    set((s) => ({
+      scenes: s.scenes.filter((scene) => scene.sceneId !== sceneId),
+    }));
   },
 
   replaceSceneDiagnostics: (sceneId, diagnostics, sceneText) => {

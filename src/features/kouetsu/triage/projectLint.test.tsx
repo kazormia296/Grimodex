@@ -2,10 +2,15 @@
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { advanceProjectLoadGeneration } from "@/application/project/currentProjectAuthority";
 import { projectLifecycleParticipants } from "@/application/project/defaultProjectLifecycle";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorStore } from "@/features/editor/editorStore";
+import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
+import { useLinearEditorStore } from "@/features/editor/linearEditorStore";
+import { useTabStore } from "@/features/editor/tabStore";
 import { applyAllLintFixes, applyLintFix } from "@/features/lint/lintActions";
 import { useLintConfigStore } from "@/features/lint/lintConfigStore";
 import { useLintProjectStore } from "@/features/lint/lintProjectStore";
@@ -19,8 +24,10 @@ import { makeNodeData } from "@/test-utils/nodeFixture";
 import { useKouetsuStore } from "../kouetsuStore";
 import { DashboardStage } from "./DashboardStage";
 import { fixIssue } from "./issueActions";
+import { fromLintDiagnostic } from "./issueModel";
 import { useUnifiedIssues } from "./useUnifiedIssues";
 
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 vi.mock("@/features/lint/projectScan", () => ({ scanProject: vi.fn() }));
 vi.mock("@/features/lint/useLinter", () => ({ runLintNow: vi.fn() }));
 vi.mock("@/features/post-effect/api", () => ({
@@ -48,6 +55,22 @@ const scene = {
 };
 const result = { finished: true, fatalError: null, scenes: [scene] };
 
+function openEditor(id: string, group: 0 | 1 = 0, text = scene.sceneText) {
+  const editor = new Editor({
+    extensions: [StarterKit],
+    content: `<p>${text}</p>`,
+  });
+  const key = encodeDocumentKey({ kind: "tree", id, storage: "database" });
+  editor.on(
+    "destroy",
+    registerEditorDocument(editor, () => key),
+  );
+  const slots = useEditorStore.getState();
+  if (group === 0) slots.setEditor(editor);
+  else slots.setRightEditor(editor);
+  return editor;
+}
+
 function publish(projectId: string, revision: number) {
   useProjectStore.setState({
     currentProjectId: projectId,
@@ -70,9 +93,14 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  const editor = useEditorStore.getState().editor;
-  useEditorStore.getState().setEditor(null);
+  const { editor, rightEditor, setEditor, setRightEditor } =
+    useEditorStore.getState();
+  setEditor(null);
+  setRightEditor(null);
   editor?.destroy();
+  rightEditor?.destroy();
+  useTabStore.setState(useTabStore.getInitialState());
+  useLinearEditorStore.setState(useLinearEditorStore.getInitialState());
   scan().clear();
   useLintStore.getState().clear();
   setCurrentWorkspaceIdentity(null);
@@ -152,11 +180,7 @@ it.each(["作品", "作業場"])(
     });
     expect(issues.result.current.open).toEqual([]);
     expect(tile.textContent).toContain("未実行");
-    const editor = new Editor({
-      extensions: [StarterKit],
-      content: "<p>X…Z</p>",
-    });
-    useEditorStore.getState().setEditor(editor);
+    const editor = openEditor(sceneId);
     expect(applyLintFix(editor, sceneId, scene.diagnostics[0])).toBe(false);
     expect(editor.getText()).toBe("X…Z");
   },
@@ -167,11 +191,7 @@ it("修正直前に本文・場面・診断の所属を確かめ、一致時だ�
   const issues = renderHook(useUnifiedIssues);
   await act(async () => {});
   const issue = issues.result.current.open[0];
-  const editor = new Editor({
-    extensions: [StarterKit],
-    content: "<p>XYZ</p>",
-  });
-  useEditorStore.getState().setEditor(editor);
+  const editor = openEditor(sceneId, 0, "XYZ");
   expect(await fixIssue(issue)).toBe(false);
   expect(editor.getText()).toBe("XYZ");
   editor.commands.setContent("<p>X…Z</p>");
@@ -182,17 +202,127 @@ it("修正直前に本文・場面・診断の所属を確かめ、一致時だ�
   await act(() => scan().start("A"));
   expect(await fixIssue(issue)).toBe(false);
   expect(runLintNow).not.toHaveBeenCalled();
-  expect(await fixIssue(issues.result.current.open[0])).toBe(true);
+  await act(async () => {
+    expect(await fixIssue(issues.result.current.open[0])).toBe(true);
+  });
+  expect(issues.result.current.open).toEqual([]);
   expect(editor.getText()).toBe("X……Z");
   expect(runLintNow).toHaveBeenCalledOnce();
 });
 
-it("ライブ校正でも対象文字の変更後は単独・一括ともに置換しない", () => {
+it("全章の同じ修正を連打しても一度だけ置換し、その場面だけを無効にする", async () => {
+  const other = { ...structuredClone(scene), sceneId: "other" };
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [scene, other],
+  });
+  await scan().start("A");
+  const editor = openEditor(sceneId);
+  const issue = fromLintDiagnostic(sceneId, 0, scene.diagnostics[0]);
+  const clicks = await Promise.all([fixIssue(issue), fixIssue(issue)]);
+  expect(editor.getText()).toBe("X……Z");
+  expect(clicks).toEqual([true, false]);
+  expect(runLintNow).toHaveBeenCalledOnce();
+  expect(scan().scenes).toEqual([other]);
+  expect(editor.commands.undo()).toBe(true);
+  expect(editor.getText()).toBe("X…Z");
+  expect(await fixIssue(issue)).toBe(false);
+});
+
+it("全章の検査後に範囲外だけ書き換えた場合も、入力を残し置換失敗を知らせる", async () => {
+  await scan().start("A");
+  const editor = openEditor(sceneId);
+  editor.commands.insertContentAt(4, "追記");
+  const issue = fromLintDiagnostic(sceneId, 0, scene.diagnostics[0]);
+  expect(await fixIssue(issue)).toBe(false);
+  expect(editor.getText()).toBe("X…Z追記");
+  expect(toast.error).toHaveBeenCalledWith("置換できませんでした", {
+    description: "該当箇所が本文中で見つからないか変更されています",
+  });
+  expect(runLintNow).not.toHaveBeenCalled();
+  expect(editor.commands.undo()).toBe(true);
+  expect(editor.getText()).toBe("X…Z");
+});
+
+it.each([0, 1] as const)(
+  "分割表示で本文が同じでも区画 %i の指摘はその場面のエディタだけを置換する",
+  async (group) => {
+    await scan().start("A");
+    const left = openEditor(group === 0 ? sceneId : "other");
+    const right = openEditor(group === 1 ? sceneId : "other", 1);
+    useTabStore.setState({ secondaryGroupOpen: true, activeGroupIndex: group });
+    const issue = fromLintDiagnostic(sceneId, 0, scene.diagnostics[0]);
+    expect(await fixIssue(issue)).toBe(true);
+    expect(left.getText()).toBe(group === 0 ? "X……Z" : "X…Z");
+    expect(right.getText()).toBe(group === 1 ? "X……Z" : "X…Z");
+    if (group === 0) expect(runLintNow).toHaveBeenCalledWith(left, sceneId);
+    else expect(runLintNow).not.toHaveBeenCalled();
+  },
+);
+
+it.each([0, 1] as const)(
+  "分割表示の区画 %i が別の場面を読み込んでいれば、同じ本文でも置換しない",
+  async (group) => {
+    await scan().start("A");
+    const left = openEditor("other-left");
+    const right = openEditor("other-right", 1);
+    useTabStore.setState({ secondaryGroupOpen: true, activeGroupIndex: group });
+    const issue = fromLintDiagnostic(sceneId, 0, scene.diagnostics[0]);
+    expect(await fixIssue(issue)).toBe(false);
+    expect(
+      applyLintFix(group === 0 ? left : right, sceneId, scene.diagnostics[0]),
+    ).toBe(false);
+    expect(left.getText()).toBe("X…Z");
+    expect(right.getText()).toBe("X…Z");
+    expect(runLintNow).not.toHaveBeenCalled();
+  },
+);
+
+it("変換中は置換も全章の結果の破棄もしない", async () => {
+  await scan().start("A");
+  const editor = openEditor(sceneId);
+  vi.spyOn(editor.view, "composing", "get").mockReturnValue(true);
+  expect(applyLintFix(editor, sceneId, scene.diagnostics[0])).toBe(false);
+  expect(editor.getText()).toBe("X…Z");
+  expect(scan().scenes).toEqual([scene]);
+  expect(runLintNow).not.toHaveBeenCalled();
+});
+
+it("縦並びでは場面 ID に登録されたエディタだけが置換できる", async () => {
+  await scan().start("A");
   const editor = new Editor({
     extensions: [StarterKit],
-    content: "<p>XYZ</p>",
+    content: "<p>X…Z</p>",
   });
-  useEditorStore.getState().setEditor(editor);
+  useTabStore.setState({ isLinearMode: true });
+  useLinearEditorStore.getState().setFocusedEditor(editor, sceneId);
+  const issue = fromLintDiagnostic(sceneId, 0, scene.diagnostics[0]);
+  expect(await fixIssue(issue)).toBe(false);
+  useLinearEditorStore.getState().registerEditor(sceneId, editor);
+  expect(await fixIssue(issue)).toBe(true);
+  expect(editor.getText()).toBe("X……Z");
+});
+
+it("全章の検査中にライブで直した場面の古い結果は完了時にも戻さない", async () => {
+  const pending = scan().start("A");
+  const editor = openEditor(sceneId);
+  const diagnostics = structuredClone(scene.diagnostics);
+  useLintStore.setState({
+    currentSceneId: sceneId,
+    diagnostics,
+    lastSceneText: scene.sceneText,
+  });
+  expect(applyLintFix(editor, sceneId, diagnostics[0])).toBe(true);
+  vi.mocked(scanProject).mock.calls[0][0].onSceneComplete?.(scene);
+  expect(scan().scenes).toEqual([]);
+  await pending;
+  expect(scan().scenes).toEqual([]);
+  await scan().start("A");
+  expect(scan().scenes).toEqual([scene]);
+});
+
+it("ライブ校正でも対象文字の変更後は単独・一括ともに置換しない", () => {
+  const editor = openEditor(sceneId, 0, "XYZ");
   useLintStore.setState({
     currentSceneId: sceneId,
     diagnostics: scene.diagnostics,
@@ -201,6 +331,10 @@ it("ライブ校正でも対象文字の変更後は単独・一括ともに置�
   applyLintFix(editor, sceneId, scene.diagnostics[0]);
   applyAllLintFixes(editor, sceneId, scene.diagnostics);
   expect(editor.getText()).toBe("XYZ");
+  editor.commands.setContent("<p>X…Y</p>");
+  expect(applyLintFix(editor, sceneId, scene.diagnostics[0])).toBe(false);
+  applyAllLintFixes(editor, sceneId, scene.diagnostics);
+  expect(editor.getText()).toBe("X…Y");
   expect(runLintNow).not.toHaveBeenCalled();
   editor.commands.setContent("<p>X…Z</p>");
   applyAllLintFixes(editor, sceneId, scene.diagnostics);

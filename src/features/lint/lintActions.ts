@@ -1,5 +1,11 @@
 import type { Editor } from "@tiptap/core";
+import { toast } from "sonner";
 import i18next from "@/lib/i18n";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
+import { useEditorStore } from "@/features/editor/editorStore";
+import { getEditorDocumentKey } from "@/features/editor/inlineAi/editorDocumentRegistry";
+import { useLinearEditorStore } from "@/features/editor/linearEditorStore";
+import { isEditorComposing } from "@/features/editor/pendingForeshadowRefresh";
 import { buildOffsetMap, strOffsetToPmPos } from "@/features/editor/offsetMap";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import {
@@ -32,7 +38,7 @@ export function jumpToDiagnostic(editor: Editor, d: Diagnostic): void {
 
 /** 単一 Fix を適用する。 */
 export function applyLintFix(
-  editor: Editor,
+  editor: Editor | null,
   sceneId: string | null,
   d: Diagnostic,
 ): boolean {
@@ -51,45 +57,78 @@ export function applyAllLintFixes(
   applyFixes(editor, sceneId, diagnostics, true);
 }
 
+function ownsScene(editor: Editor, sceneId: string): boolean {
+  // タブの切替先ではなく、実際に読み込まれた本文を照合する。縦並びは場面別の登録を使う。
+  const key = getEditorDocumentKey(editor);
+  if (!key)
+    return useLinearEditorStore.getState().editorsById[sceneId] === editor;
+  return (
+    key ===
+      encodeDocumentKey({ kind: "tree", id: sceneId, storage: "database" }) ||
+    key === encodeDocumentKey({ kind: "tree", id: sceneId, storage: "file" })
+  );
+}
+
+function replacementFailed(): false {
+  toast.error(i18next.t("kouetsu.typo.replacementFailed"), {
+    description: i18next.t("kouetsu.typo.replacementFailedDesc"),
+  });
+  return false;
+}
+
 function applyFixes(
-  editor: Editor,
+  editor: Editor | null,
   sceneId: string | null,
   diagnostics: Diagnostic[],
   bulk: boolean,
 ): boolean {
-  if (!sceneId || editor.isDestroyed || guardInlineAiPending()) return false;
+  if (guardInlineAiPending()) return false;
+  if (
+    !sceneId ||
+    !editor ||
+    editor.isDestroyed ||
+    !editor.isEditable ||
+    !ownsScene(editor, sceneId) ||
+    isEditorComposing(editor)
+  )
+    return replacementFailed();
   const live = useLintStore.getState();
-  const scanned = completedProjectScan(useLintProjectStore.getState())?.find(
+  const project = useLintProjectStore.getState();
+  const scanned = completedProjectScan(project)?.find(
     (scene) => scene.sceneId === sceneId,
   );
   const doc = editor.state.doc;
   const map = buildOffsetMap(doc);
-  // 同じ位置・ルールの旧候補を受け取っても、現在の診断そのものしか使わない。
-  const fixes = diagnostics.flatMap((diag) => {
-    if (!diag.fix) return [];
-    const text =
-      live.currentSceneId === sceneId && live.diagnostics.includes(diag)
-        ? live.lastSceneText
-        : scanned?.diagnostics.includes(diag)
-          ? scanned.sceneText
-          : null;
+  const sceneText = map.blocks.map((block) => block.text).join("\n");
+  // 同じ位置に同じ文字が残っていても、検査時の全文と診断が一致しなければ使わない。
+  const liveDiagnostics =
+    live.currentSceneId === sceneId && live.lastSceneText === sceneText
+      ? live.diagnostics
+      : [];
+  const scannedDiagnostics =
+    scanned?.sceneText === sceneText ? scanned.diagnostics : [];
+  const fixes = [];
+  for (const diag of diagnostics) {
+    if (!diag.fix) continue;
+    if (!liveDiagnostics.includes(diag) && !scannedDiagnostics.includes(diag))
+      return replacementFailed();
     const {
       range: { start, end },
       replacement,
     } = diag.fix;
-    if (text === null || start < 0 || end < start || end > text.length)
-      return [];
+    if (start < 0 || end < start || end > sceneText.length)
+      return replacementFailed();
     const from = strOffsetToPmPos(map, start);
     const to = strOffsetToPmPos(map, end);
     if (from == null || to == null || from > to || to > doc.content.size)
-      return [];
-    // 挿入には比較する文字がないので、検査時の本文全体と照合する。
-    const matches =
-      start === end
-        ? map.blocks.map((b) => b.text).join("\n") === text
-        : doc.textBetween(from, to, "\n", "\ufffc") === text.slice(start, end);
-    return matches ? [{ from, to, replacement }] : [];
-  });
+      return replacementFailed();
+    if (
+      start !== end &&
+      doc.textBetween(from, to, "\n", "\ufffc") !== sceneText.slice(start, end)
+    )
+      return replacementFailed();
+    fixes.push({ from, to, replacement });
+  }
   if (!fixes.length) return false;
   const beforeDisableCount = map.disables.length;
   const autoResolveIds: string[] = [];
@@ -111,7 +150,8 @@ function applyFixes(
     );
     chain = chain.insertContentAt({ from, to }, replacement);
   }
-  if (!chain.run()) return false;
+  if (!chain.run() || editor.state.doc === doc) return replacementFailed();
+  project.invalidateScene(sceneId, project.owner);
   const afterDisableCount = buildOffsetMap(editor.state.doc).disables.length;
   const removed = beforeDisableCount - afterDisableCount;
   if (removed > 0) {
@@ -132,6 +172,8 @@ function applyFixes(
   if (autoResolveIds.length > 0) {
     void applyAutoResolvedTypos([...new Set(autoResolveIds)], editor, sceneId);
   }
-  void runLintNow(editor, sceneId);
+  // ライブ校正は左の区画専用。右の修正結果で左の診断を上書きしない。
+  if (editor !== useEditorStore.getState().rightEditor)
+    void runLintNow(editor, sceneId);
   return true;
 }
