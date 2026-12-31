@@ -2728,6 +2728,7 @@
       "targetRequired": "Select a target entry",
       "directionOutgoing": "This entry → target",
       "directionIncoming": "Target → this entry",
+      "reading": "{{to}} is {{from}}'s {{label}}",
       "labelPlaceholder": "Relation label (e.g. close friend)",
       "labelRequired": "Enter a label",
       "duplicate": "This relation already exists",
