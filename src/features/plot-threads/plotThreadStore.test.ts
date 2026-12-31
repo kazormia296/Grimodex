@@ -592,6 +592,65 @@ describe("plotThreadStore", () => {
     expect(usePlotThreadStore.getState().plans).toHaveLength(1);
   });
 
+  it("読めなくなった予定のやり直しは、書かずに履歴の段を残す", async () => {
+    currentProject.value = "p1";
+    usePlotThreadStore.getState().resetForProject("p1");
+    useGlobalHistoryStore.getState().clear();
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans).mockResolvedValueOnce([]);
+    await usePlotThreadStore.getState().load("p1");
+    mock(createPlotThreadPlan).mockImplementation(async (_, plan) => ({
+      ...plan,
+      version: 0,
+      afterNodeId: null,
+    }));
+    await usePlotThreadStore.getState().addPlan("t1", {
+      note: "作者の予定",
+      phaseType: null,
+      sortOrder: "a0",
+    });
+    await useGlobalHistoryStore.getState().undo();
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(1);
+
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans).mockRejectedValueOnce(
+      new Error("plans unavailable"),
+    );
+    await expect(usePlotThreadStore.getState().load("p1")).rejects.toThrow(
+      "plans unavailable",
+    );
+
+    await expect(useGlobalHistoryStore.getState().redo()).rejects.toThrow(
+      "plot plans are unreadable",
+    );
+    expect(createPlotThreadPlan).toHaveBeenCalledTimes(1);
+    expect(useGlobalHistoryStore.getState().future).toHaveLength(1);
+  });
+
+  it("新しい読込みに追い越された読込みも、予定の読込みの失敗を投げ直す", async () => {
+    currentProject.value = "p1";
+    usePlotThreadStore.getState().resetForProject("p1");
+    mock(listPlotThreads)
+      .mockResolvedValueOnce([row("t1", "a0")])
+      .mockResolvedValueOnce([row("t1", "a0")]);
+    let rejectStale: (error: Error) => void = () => {};
+    mock(listPlotThreadPlans)
+      .mockImplementationOnce(
+        () =>
+          new Promise<never>((_resolve, reject) => {
+            rejectStale = reject;
+          }),
+      )
+      .mockResolvedValueOnce([]);
+
+    const stale = usePlotThreadStore.getState().load("p1");
+    await usePlotThreadStore.getState().load("p1");
+    rejectStale(new Error("plans unavailable"));
+
+    await expect(stale).rejects.toThrow("plans unavailable");
+    expect(usePlotThreadStore.getState().plansReadable).toBe(true);
+  });
+
   it("予定の読み直しに成功すると、予定は普通に使える", async () => {
     currentProject.value = "p1";
     usePlotThreadStore.getState().resetForProject("p1");

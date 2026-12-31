@@ -12,13 +12,6 @@ type State =
   | { kind: "preview"; preview: Preview; notices: string[] }
   | Exclude<Outcome, { kind: "changed" }>;
 
-function selectionAfterRefresh(
-  previous: Set<string>,
-  names: readonly string[],
-) {
-  return new Set(names.filter((name) => previous.has(name)));
-}
-
 export function useRelationClassify(projectId: string) {
   const owner = useRef<{ closed: boolean } | null>(null);
   const busy = useRef(false);
@@ -31,8 +24,6 @@ export function useRelationClassify(projectId: string) {
   const load = useCallback(
     async (current: { closed: boolean }) => {
       setState({ kind: "loading" });
-      setOmitNames(new Set());
-      setOmitCategories(new Set());
       try {
         const preview = await previewRelations(
           projectId,
@@ -96,17 +87,12 @@ export function useRelationClassify(projectId: string) {
         if (outcome.namesChanged) notices.push("namesChanged");
         if (outcome.routeChanged) notices.push("routeChanged");
         if (!notices.length) notices.push("confirmationFailed");
-        setOmitNames(
-          selectionAfterRefresh(omitNames, outcome.preview.relationNames),
-        );
-        setOmitCategories(
-          selectionAfterRefresh(
-            omitCategories,
-            outcome.preview.existingCategories,
-          ),
-        );
         setState({ kind: "preview", preview: outcome.preview, notices });
       } else {
+        if (outcome.kind === "result") {
+          setOmitNames(new Set());
+          setOmitCategories(new Set());
+        }
         if ("tried" in outcome)
           for (const name of outcome.tried) tried.current.add(name);
         setState(outcome);

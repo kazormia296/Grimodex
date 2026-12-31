@@ -425,7 +425,11 @@ fn entity_tags_object_key(entity_kind: &str, entity_id: &str) -> anyhow::Result<
     }
 }
 
-pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::Result<()> {
+/// この操作で進めた項目の版だけを返す。再送や同じ集合では他の書込みの版を渡さない。
+pub fn set_entity_tags(
+    db: &Database,
+    payload: SetEntityTagsPayload,
+) -> anyhow::Result<Option<i64>> {
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.request_id, "requestId")?;
     require_non_empty(&payload.session_id, "sessionId")?;
@@ -475,7 +479,7 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
         let tx = conn.unchecked_transaction()?;
         if load_idempotent_response(&tx, &idempotency_request)?.is_some() {
             tx.commit()?;
-            return Ok(());
+            return Ok(None);
         }
         let project_id = entity_project_id(&tx, &payload.entity_kind, &payload.entity_id)?;
         anyhow::ensure!(
@@ -536,6 +540,19 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
 
         match payload.entity_kind.as_str() {
             "codex" => {
+                let changed = if payload.origin == NarrativeChangeOrigin::Human || replay {
+                    let current = grimodex_core::undo_journal::codex_tag_links(
+                        &tx,
+                        &project_id,
+                        &payload.entity_id,
+                    )?;
+                    current.len() != unique_tag_ids.len()
+                        || current
+                            .keys()
+                            .any(|id| !unique_tag_ids.contains(id.as_str()))
+                } else {
+                    false
+                };
                 tx.execute(
                     "DELETE FROM codex_entry_tags WHERE entry_id = ?1",
                     params![payload.entity_id],
@@ -549,13 +566,14 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
                 }
                 tx.execute(
                     "UPDATE codex_entries
-                        SET tags_cache = ?1, updated_at = ?2
+                        SET tags_cache = ?1, updated_at = ?2, version = version + ?5
                       WHERE id = ?3 AND project_id = ?4",
                     params![
                         tags_cache,
                         payload.updated_at,
                         payload.entity_id,
-                        project_id
+                        project_id,
+                        changed
                     ],
                 )?;
             }
@@ -654,8 +672,11 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
         if payload.entity_kind == "codex" {
             flush_codex_fts_before_commit(&tx);
         }
+        let written = after["version"]
+            .as_i64()
+            .filter(|_| before["version"] != after["version"]);
         tx.commit()?;
-        Ok(())
+        Ok(written)
     })
 }
 
@@ -10237,11 +10258,31 @@ mod tests {
             tag_ids: vec!["tag-b".to_string(), "tag-a".to_string()],
             updated_at: Some("new".to_string()),
         };
-        set_entity_tags(&db, payload.clone()).expect("set tags");
+        let version = || {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT version FROM codex_entries WHERE id = 'c1'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+        };
+        let initial = version();
+        let written = set_entity_tags(&db, payload.clone()).expect("set tags");
+        assert_eq!(written, Some(initial + 1));
+        assert_eq!(version(), initial + 1);
+        let mut reordered = payload.clone();
+        reordered.request_id = "same-tags".into();
+        reordered.event_uid = "same-tags-event".into();
+        reordered.tag_ids.reverse();
+        assert_eq!(set_entity_tags(&db, reordered).expect("same tags"), None);
+        assert_eq!(version(), initial + 1);
         let mut retry = payload;
         retry.session_id = "tags-session-after-restart".to_string();
         retry.event_uid = "tags-event-after-restart".to_string();
-        set_entity_tags(&db, retry).expect("retry tags");
+        assert_eq!(set_entity_tags(&db, retry).expect("retry tags"), None);
+        assert_eq!(version(), initial + 1);
         assert!(set_entity_tags(
             &db,
             SetEntityTagsPayload {
@@ -10296,11 +10337,15 @@ mod tests {
             Ok(())
         })
         .expect("read cache");
+        assert_eq!(version(), initial + 1);
     }
 
     #[test]
-    fn entity_tags_feed_failure_rolls_back_links_and_cache() {
+    fn entity_tags_feed_failure_rolls_back_links_cache_and_version() {
         let db = fixture();
+        let before = db
+            .with_conn(|conn| crate::agent_writes::collect_codex_entry_snapshot(conn, "c1"))
+            .unwrap();
         db.with_conn(|conn| {
             conn.execute_batch(
                 "CREATE TRIGGER fail_tags_feed
@@ -10333,13 +10378,11 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            let tags_cache: Option<String> = conn.query_row(
-                "SELECT tags_cache FROM codex_entries WHERE id = 'c1'",
-                [],
-                |row| row.get(0),
-            )?;
             assert_eq!(link_count, 0);
-            assert_eq!(tags_cache, None);
+            assert_eq!(
+                crate::agent_writes::collect_codex_entry_snapshot(conn, "c1")?,
+                before
+            );
             Ok(())
         })
         .expect("verify rollback");

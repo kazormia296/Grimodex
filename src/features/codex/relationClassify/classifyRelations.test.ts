@@ -5,6 +5,7 @@ import {
   previewRelations,
 } from "./classifyRelations";
 import { editRelationCategory } from "./editRelationCategory";
+import { beginEntryExclusion } from "../entryExclusion";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 
 const m = vi.hoisted(() => {
@@ -40,6 +41,7 @@ const m = vi.hoisted(() => {
       category,
       version: 1,
       relationType: "custom",
+      directionality: "directed",
       categorySource: category ? "human" : null,
     };
   }
@@ -102,8 +104,22 @@ vi.mock("../codexRelationApi", () => ({
 vi.mock("../codexRelationEvents", () => ({
   subscribeCodexRelationsChanged: m.relations,
 }));
-vi.mock("../codexStore", () => ({ useCodexStore: { subscribe: m.entries } }));
-vi.mock("../phaseStore", () => ({ usePhaseStore: { subscribe: m.phases } }));
+vi.mock("../codexStore", () => ({
+  useCodexStore: {
+    subscribe: m.entries,
+    getState: () => ({
+      completionTargets: m.s.entries,
+      completionTargetsProjectId: "p",
+    }),
+  },
+}));
+vi.mock("../phaseStore", () => ({
+  usePhaseStore: {
+    subscribe: m.phases,
+    getState: () => ({ phasesByEntry: {} }),
+  },
+  hasUnverifiedPhaseList: () => false,
+}));
 vi.mock("@/features/chat/modelRouting", () => ({
   resolveRoleSendOverride: () => m.s.override,
 }));
@@ -214,7 +230,20 @@ it("確認した関係名と分類名だけを指定の送り先に送る", asyn
   expect(outcome).toMatchObject({
     kind: "result",
     done: 1,
-    groups: [{ name: "師弟", category: "教育", ids: ["private-id"] }],
+    groups: [
+      {
+        name: "師弟",
+        category: "教育",
+        relations: [
+          {
+            id: "private-id",
+            fromCodexId: "private-left",
+            toCodexId: "private-right",
+            directionality: "directed",
+          },
+        ],
+      },
+    ],
   });
   expect(m.dispatch).toHaveBeenCalledTimes(1);
   expect(m.dispatch).toHaveBeenCalledWith(
@@ -247,6 +276,55 @@ it("確認した関係名と分類名だけを指定の送り先に送る", asyn
     tokensOut: 7,
   });
   expect(m.unsubscribe).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ["モデル", { model: "" }],
+  ["提供元", { provider: "unknown" }],
+] as const)("送り先の確認：%s", async (_, settings) => {
+  const input = await request();
+  Object.assign(m.s.settings, settings);
+  expect((await classifyRelations(input)).kind).toBe("failed");
+  expect(m.audit).not.toHaveBeenCalled();
+  expect(m.dispatch).not.toHaveBeenCalled();
+});
+
+it("送信前の確認：関係の版", async () => {
+  const input = await request();
+  m.s.rows[0].version++;
+  expect(await classifyRelations(input)).toMatchObject({
+    kind: "result",
+    done: 1,
+  });
+  expect(m.dispatch).toHaveBeenCalledTimes(1);
+});
+
+it("送信前の確認：作品の照合", async () => {
+  const input = await request();
+  m.project.mockImplementationOnce(async () => {
+    m.s.project = "other";
+    return { language: "ja" };
+  });
+  expect(await classifyRelations(input)).toEqual({ kind: "stopped" });
+  expect(m.audit).not.toHaveBeenCalled();
+  expect(m.dispatch).not.toHaveBeenCalled();
+  expect(m.unsubscribe).toHaveBeenCalledTimes(3);
+});
+
+it("監査時の確認：一覧の項目名", async () => {
+  m.audit.mockImplementationOnce(async (input) => {
+    const before = structuredClone(m.s.entries);
+    m.s.entries[0].name = "別の名前";
+    m.entries.mock.calls[0][0]({ entries: m.s.entries }, { entries: before });
+    return input;
+  });
+  expect(await send()).toMatchObject({
+    kind: "changed",
+    namesChanged: false,
+    routeChanged: false,
+  });
+  expect(m.dispatch).not.toHaveBeenCalled();
+  expect(m.cancel).toHaveBeenCalledTimes(1);
 });
 
 it("英語作品の割り当てと互換エンドポイントを使う", async () => {
@@ -323,6 +401,31 @@ it("確認時に別名や DB が読めない場合は送らない", async () => 
     kind: "confirmationFailed",
   });
   expect(m.dispatch).not.toHaveBeenCalled();
+});
+
+it.each(["購読直後", "再取得直後"])("再確認の購読解除：%s", async (when) => {
+  const input = await request();
+  const stops = [vi.fn(), vi.fn(), vi.fn()];
+  m.entries.mockReturnValueOnce(stops[0]);
+  m.phases.mockReturnValueOnce(stops[1]);
+  m.relations.mockReturnValueOnce(stops[2]);
+  let finish: (() => void) | undefined;
+  try {
+    if (when === "購読直後") finish = beginEntryExclusion("private-left");
+    else
+      m.project.mockImplementationOnce(async () => {
+        finish = beginEntryExclusion("private-left");
+        return { language: "ja" };
+      });
+    expect(await classifyRelations(input)).toEqual({
+      kind: "confirmationFailed",
+    });
+    expect(m.snapshot).toHaveBeenCalledTimes(when === "購読直後" ? 1 : 2);
+    for (const stop of stops) expect(stop).toHaveBeenCalledTimes(1);
+    expect(m.dispatch).not.toHaveBeenCalled();
+  } finally {
+    finish?.();
+  }
 });
 
 it("監査開始より前の変更で処理を止める", async () => {
@@ -610,18 +713,102 @@ it.each(["成功", "最初に失敗", "途中で失敗", "読み取り失敗"])(
   },
 );
 
+function notices() {
+  return [...m.policy.mock.results, ...m.license.mock.results].filter(
+    ({ value }) => value === true,
+  ).length;
+}
+
+it.each(["使用設定", "ライセンス", "画面", "作品"])(
+  "分類の書込みと件数：%s",
+  async (mode) => {
+    m.s.rows = Array.from({ length: 501 }, (_, i) => m.row(String(i)));
+    m.write.mockImplementationOnce(
+      async (_project, _source, items: { id: string }[]) => {
+        if (mode === "使用設定") m.s.blocked = true;
+        if (mode === "ライセンス") m.s.restricted = true;
+        if (mode === "画面") m.s.open = false;
+        if (mode === "作品") m.s.project = "other";
+        return { appliedIds: items.map((row) => row.id), skippedIds: [] };
+      },
+    );
+    const output = await send();
+    if (mode === "画面" || mode === "作品")
+      expect(output).toEqual({ kind: "stopped" });
+    else
+      expect(output).toMatchObject({ kind: "result", done: 500, pending: 1 });
+    expect(m.write).toHaveBeenCalledTimes(1);
+    expect(notices()).toBe(0);
+  },
+);
+
+it.each([0, 500])("分類の書込みと通知：適用 %i 件", async (done) => {
+  m.s.rows = Array.from({ length: 501 }, (_, i) => m.row(String(i)));
+  m.write.mockImplementationOnce(
+    async (_project, _source, items: { id: string }[]) => {
+      m.read.mockImplementationOnce(() => {
+        m.s.blocked = true;
+        throw new Error();
+      });
+      const ids = items.map((row) => row.id);
+      return { appliedIds: ids.slice(0, done), skippedIds: ids.slice(done) };
+    },
+  );
+  const output = await send();
+  if (done) expect(output).toMatchObject({ kind: "result", done, pending: 1 });
+  else expect(output).toEqual({ kind: "stopped" });
+  expect(m.write).toHaveBeenCalledTimes(1);
+  expect(notices()).toBe(done ? 0 : 1);
+});
+
+it("分類の書込み直前の使用設定：二つ目の塊", async () => {
+  m.s.rows = Array.from({ length: 501 }, (_, i) => m.row(String(i)));
+  m.write.mockImplementationOnce(
+    async (_project, _source, items: { id: string }[]) => {
+      m.snapshot.mockImplementationOnce(() => {
+        m.s.blocked = true;
+        return { entries: m.s.entries, phases: [] };
+      });
+      return { appliedIds: items.map((row) => row.id), skippedIds: [] };
+    },
+  );
+  expect(await send()).toMatchObject({
+    kind: "result",
+    done: 500,
+    skipped: 0,
+    pending: 1,
+  });
+  expect(m.s.blocked).toBe(true);
+  expect(m.write).toHaveBeenCalledTimes(1);
+  expect(notices()).toBe(0);
+});
+
+it("分類の書込み直前の使用設定", async () => {
+  m.dispatch.mockImplementationOnce(() => {
+    m.snapshot
+      .mockResolvedValueOnce({ entries: m.s.entries, phases: [] })
+      .mockImplementationOnce(() => {
+        m.s.blocked = true;
+        return { entries: m.s.entries, phases: [] };
+      });
+    return response();
+  });
+  expect(await send()).toEqual({ kind: "stopped" });
+  expect(m.write).not.toHaveBeenCalled();
+  expect(notices()).toBe(1);
+});
+
 it("人が直した分類は次回の候補に使い、その関係には書かない", async () => {
   m.s.rows[0].category = "教育";
   m.s.rows[0].categorySource = "ai";
   m.s.rows[0].version = 9;
   m.s.rows.push(m.row("second", "師弟", "親類"));
   m.s.rows.push({ ...m.row("renamed", "先輩", "教育"), categorySource: "ai" });
-  await editRelationCategory(
-    "p",
-    ["private-id", "second", "renamed"],
-    " 指導 ",
-    { name: "師弟", category: "教育" },
-  );
+  await editRelationCategory("p", "private-id", " 指導 ", {
+    name: "師弟",
+    category: "教育",
+    source: "ai",
+  });
   expect(m.write).toHaveBeenCalledWith("p", "human", [
     { id: "private-id", baseVersion: 9, category: "指導" },
   ]);
@@ -635,39 +822,45 @@ it("人が直した分類は次回の候補に使い、その関係には書か�
   ]);
 });
 
-it("人の編集では AI の設定を使わず、未分類にする操作も500件で分ける", async () => {
+it("作者の編集には AI の設定を使わない", async () => {
   m.s.blocked = true;
-  m.s.rows = Array.from({ length: 501 }, (_, i) => ({
-    ...m.row(String(i), "師弟", "教育"),
-    categorySource: "ai",
-  }));
-  const ids = m.s.rows.map((r) => r.id);
-  await editRelationCategory("p", ids, null, {
+  m.s.rows = [{ ...m.row("edge", "師弟", "教育"), categorySource: "ai" }];
+  await editRelationCategory("p", "edge", null, {
     name: "師弟",
     category: "教育",
+    source: "ai",
   });
-  expect(m.write).toHaveBeenCalledTimes(2);
-  expect(m.write.mock.calls[0][2]).toHaveLength(500);
-  expect(m.write).toHaveBeenLastCalledWith("p", "human", [
-    { id: "500", baseVersion: 1, category: null },
+  expect(m.write).toHaveBeenCalledExactlyOnceWith("p", "human", [
+    { id: "edge", baseVersion: 1, category: null },
   ]);
 });
 
-it("人の変更の途中で書けなくなった場合にも適用済みの関係を返す", async () => {
-  const ids = Array.from({ length: 501 }, (_, i) => String(i));
-  m.s.rows = ids.map((id) => ({
-    ...m.row(id, "師弟", "教育"),
-    categorySource: "ai",
-  }));
-  m.write
-    .mockResolvedValueOnce({ appliedIds: ids.slice(0, 500) })
-    .mockRejectedValueOnce(new Error());
-  expect(
-    await editRelationCategory("p", ids, "指導", {
-      name: "師弟",
-      category: "教育",
-    }),
-  ).toEqual({ updated: ids.slice(0, 500), pending: 1 });
+it("分類の結果に書込み用の行の両端と向きを使う", async () => {
+  m.dispatch.mockImplementationOnce(() => {
+    m.read.mockReturnValueOnce(structuredClone(m.s.rows));
+    Object.assign(m.s.rows[0], {
+      fromCodexId: "private-right",
+      toCodexId: "private-left",
+      directionality: "symmetric",
+    });
+    return response();
+  });
+  expect(await send()).toMatchObject({
+    kind: "result",
+    groups: [
+      {
+        relations: [
+          {
+            id: "private-id",
+            fromCodexId: "private-right",
+            toCodexId: "private-left",
+            directionality: "symmetric",
+          },
+        ],
+      },
+    ],
+  });
+  expect(m.read).toHaveBeenCalledTimes(4);
 });
 
 it("応答待ちに候補が100種類以上増えても確認した関係に分類が付く", async () => {
@@ -678,6 +871,8 @@ it("応答待ちに候補が100種類以上増えても確認した関係に分�
   expect(await send()).toMatchObject({
     kind: "result",
     done: 1,
-    groups: [{ name: "師弟", category: "教育", ids: ["private-id"] }],
+    groups: [
+      { name: "師弟", category: "教育", relations: [{ id: "private-id" }] },
+    ],
   });
 });

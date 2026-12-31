@@ -17,6 +17,7 @@ use crate::change_events::AppendChangeEvent;
 use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, payload_fingerprint, IdempotencyRequest,
 };
+use crate::migrate::{legacy_semantic_key_columns, LEGACY_DUPLICATE_TAG};
 use crate::narrative_extraction::change_feed::{
     append_snapshot_restore_in_tx, narrative_snapshot_digest,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
@@ -1279,9 +1280,14 @@ fn push_canonical_rows(
         return Ok(());
     }
     let primary_keys = table_primary_key_columns(conn, table.as_str())?;
-    rows.sort_by_cached_key(|row| {
-        row_primary_key(row, &primary_keys, table.as_str()).unwrap_or_default()
-    });
+    // 移行時の rowid 順に相当するのは、主キー順ではなく補助行の保存順。
+    let keep_snapshot_order = legacy_semantic_key_columns(table.as_str()).is_some()
+        && rows.iter().any(|row| !row.contains_key("semantic_key"));
+    if !keep_snapshot_order {
+        rows.sort_by_cached_key(|row| {
+            row_primary_key(row, &primary_keys, table.as_str()).unwrap_or_default()
+        });
+    }
     for row in rows {
         inserts.push(SnapshotInsertPlan { table, row, mode });
     }
@@ -3319,6 +3325,46 @@ fn validate_insert_project(
     Ok(())
 }
 
+fn fill_legacy_semantic_keys(inserts: &mut [SnapshotInsertPlan]) -> anyhow::Result<()> {
+    for group in inserts.chunk_by_mut(|a, b| a.table == b.table) {
+        let table = group[0].table;
+        let Some(columns) = legacy_semantic_key_columns(table.as_str()) else {
+            continue;
+        };
+        if group.iter().all(|i| i.row.contains_key("semantic_key")) {
+            continue;
+        }
+        // キーを持つ行は、空文字や重複用の接尾辞も含めてそのまま戻す。
+        let mut used = group
+            .iter()
+            .filter_map(|i| i.row.get("semantic_key")?.as_str().map(str::to_owned))
+            .collect::<HashSet<_>>();
+        for insert in group {
+            let row = &mut insert.row;
+            if row.contains_key("semantic_key") {
+                continue;
+            }
+            let mut key = String::new();
+            for (index, &column) in columns.iter().enumerate() {
+                if index != 0 {
+                    key.push('|');
+                }
+                match row.get(column) {
+                    Some(Value::String(s)) => key.push_str(s),
+                    Some(Value::Number(n)) if n.is_i64() => key.push_str(&n.to_string()),
+                    _ => anyhow::bail!("invalid snapshot key column '{}.{column}'", table.as_str()),
+                }
+            }
+            if !used.insert(key.clone()) {
+                key.push_str(LEGACY_DUPLICATE_TAG);
+                key.push_str(required_snapshot_row_id(row, "id", table)?);
+            }
+            row.insert("semantic_key".into(), Value::String(key));
+        }
+    }
+    Ok(())
+}
+
 fn assign_tree_orders(inserts: &[SnapshotInsertPlan]) -> anyhow::Result<BTreeMap<String, String>> {
     // 再表示したときも兄弟と鍵が重ならないよう、アーカイブ済みの行も位置を確保する。
     // 同じ鍵は配列の先頭が保持する。正本の取得順（ORDER BY node_id）をここでも保つ。
@@ -3458,6 +3504,7 @@ pub fn apply_project_snapshot_restore(
             canonical_inserts,
             plan_dropped,
         )?;
+        fill_legacy_semantic_keys(&mut canonical_inserts)?;
         let setting_notices = entity_settings::resolve(
             &transaction,
             &payload.project_id,
@@ -6688,6 +6735,111 @@ mod tests {
             assert_eq!(rows[0]["category"], name, "{id}");
             assert_eq!(rows[0]["category_source"], source, "{id}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn body_restore_fills_only_missing_marker_keys_after_plan_validation() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order) VALUES ('t','p1','T','a')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("markers"))?;
+        let aux = json!({"rows": [
+            {"id":"z", "thread_id":"t", "node_id":"t1", "phase_type":"turn"},
+            {"id":"a", "thread_id":"t", "node_id":"t1", "phase_type":"turn"},
+            {"id":"b", "thread_id":"t", "node_id":"t1", "phase_type":"resolve", "semantic_key":""},
+            {"id":"c", "thread_id":"t", "node_id":"t1", "phase_type":"develop", "semantic_key":"t|t1|develop#dup:c"}
+        ]});
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE project_snapshot_aux SET payload_json=?
+                 WHERE snapshot_id='markers' AND scope='plot_thread_scene_links'",
+                [aux.to_string()],
+            )?;
+            Ok(())
+        })?;
+        let mut request =
+            canonical_restore_payload(&db, "body", "markers", vec![RestoreScope::Body]);
+        request.inserts.reverse(); // 呼び出し側の並び順で重複の先頭は変わらない。
+        let mut forged = request.clone();
+        let marker = forged
+            .inserts
+            .iter_mut()
+            .find(|i| i.row.get("id").and_then(Value::as_str) == Some("z"))
+            .expect("legacy marker");
+        marker.row.insert("semantic_key".into(), json!("t|t1|turn"));
+        assert!(apply_project_snapshot_restore(&db, forged)
+            .unwrap_err()
+            .to_string()
+            .contains("does not match the owned snapshot"));
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            assert_eq!(
+                query_strings(
+                    conn,
+                    "SELECT semantic_key FROM plot_thread_scene_links ORDER BY id",
+                    &[],
+                )?,
+                ["t|t1|turn#dup:a", "", "t|t1|develop#dup:c", "t|t1|turn"]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn missing_semantic_keys_of_branches_and_setups_follow_the_migration_columns(
+    ) -> anyhow::Result<()> {
+        let plan = |table: SnapshotRestoreTable, row: Value| SnapshotInsertPlan {
+            table,
+            row: row.as_object().expect("row").clone(),
+            mode: SnapshotInsertMode::Insert,
+        };
+        let branch = |id: &str, kind: &str| {
+            json!({"id": id, "from_thread_id": "t1", "to_thread_id": "t2",
+                   "at_node_id": "n", "kind": kind})
+        };
+        let setup = |id: &str, from: i64| {
+            json!({"id": id, "foreshadow_id": "f", "scene_id": "s",
+                   "from_pos": from, "to_pos": 9})
+        };
+        let mut inserts = vec![
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("z", "split"),
+            ),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("a", "split"),
+            ),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("b", "merge"),
+            ),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("z", 3)),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("a", 3)),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("b", 4)),
+        ];
+        fill_legacy_semantic_keys(&mut inserts)?;
+        let keys = inserts
+            .iter()
+            .map(|insert| insert.row["semantic_key"].as_str().expect("key"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "t1|t2|n|split",
+                "t1|t2|n|split#dup:a",
+                "t1|t2|n|merge",
+                "f|s|3|9",
+                "f|s|3|9#dup:a",
+                "f|s|4|9",
+            ]
+        );
         Ok(())
     }
 

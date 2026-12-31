@@ -22,6 +22,7 @@ import {
 } from "@/features/chat/chatRecallPromote";
 import { countTokens } from "@/features/chat/contextBuilder";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { resolvedChatTurnRouteAuthorityKey } from "@/features/chat/turn/resolveTurnRoute";
 
 let contextRefreshGeneration = 0;
@@ -202,6 +203,14 @@ export function createChatContextStoreActions(
       const refreshGeneration = ++contextRefreshGeneration;
       const state = get();
       const seed = opts?.preparationSeed;
+      // 送信は開始時の値を維持し、他の経路も道具の読込で待つ前に固定する。
+      const workspace = seed ? null : getCurrentWorkspaceIdentity();
+      const workspaceIdentity = workspace
+        ? {
+            workspaceKey: workspace.path,
+            workspaceOpenRevision: workspace.openRevision,
+          }
+        : seed?.workspaceIdentity;
       const activeSceneId = seed?.activeSceneId ?? state.activeSceneId;
       const activeProjectId = seed
         ? seed.activeProjectId
@@ -340,9 +349,7 @@ export function createChatContextStoreActions(
           purpose,
           privacy: publicWebSearchPath ? "public-web" : "private",
           projectId,
-          ...(seed?.workspaceIdentity
-            ? { workspaceIdentity: { ...seed.workspaceIdentity } }
-            : {}),
+          ...(workspaceIdentity && { workspaceIdentity }),
           sessionId: activeSessionId,
           effectiveSceneId: publicWebSearchPath ? null : effectiveSceneId,
           activeSceneId,

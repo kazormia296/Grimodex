@@ -351,6 +351,40 @@ describe("Semantic Phase 3 Batch 4 N-API commands", () => {
     expect(native).toHaveBeenCalledTimes(2);
   });
 
+  it("semantic_search の再照合は作品に固定した識別子のみを渡し、不正な組を拒否する", async () => {
+    const native = vi.fn().mockResolvedValue("{}");
+    const backend = backendWith("semanticVerifyRecall", native);
+    const key = {
+      sceneId: "s",
+      contentHash: "a".repeat(64),
+      modelId: "m",
+      embeddingDim: 256,
+      chunkerVersion: "v1",
+    };
+    const verify = {
+      scenes: [key],
+      messages: [
+        { messageId: "m", sessionId: "s", contentHash: key.contentHash },
+      ],
+    };
+    const call = (keys: unknown) =>
+      dispatchInvoke(
+        "semantic_search",
+        { expectedWorkspacePath, projectId: "p1", verify: keys },
+        { backend, shell: noShell },
+      );
+    expect((await call(verify)).ok).toBe(true);
+    for (const scenes of [
+      [null],
+      [{ ...key, contentHash: "" }],
+      [{ ...key, embeddingDim: -1 }],
+      Array(17).fill(key),
+    ]) {
+      expect((await call({ ...verify, scenes })).ok).toBe(false);
+    }
+    expect(native.mock.calls).toEqual([[expectedWorkspacePath, "p1", verify]]);
+  });
+
   it("semantic_search のoptional引数はnull/undefinedをNoneへ写像し型不正を拒否する", async () => {
     const native = vi.fn().mockResolvedValue("[]");
     const backend = backendWith("semanticSearch", native);
@@ -392,6 +426,30 @@ describe("Semantic Phase 3 Batch 4 N-API commands", () => {
     }
     expect(native).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["semantic_index_status", "semanticIndexStatus", ["p1"]],
+    [
+      "semantic_reindex_all",
+      "semanticReindexAll",
+      [expectedWorkspacePath, "p1", undefined],
+    ],
+  ] as const)(
+    "%s は起動時の絞り込みを明示したときだけ渡す",
+    async (cmd, method, args) => {
+      const native = vi.fn().mockResolvedValue("0");
+      const backend = backendWith(method, native);
+      for (const onOpen of [true, "true"]) {
+        const env = await dispatchInvoke(
+          cmd,
+          { expectedWorkspacePath, projectId: "p1", onOpen },
+          { backend, shell: noShell },
+        );
+        expect(env.ok).toBe(onOpen === true);
+      }
+      expect(native.mock.calls).toEqual([[...args, true]]);
+    },
+  );
 
   it("semantic_reindex_all.runId はoptional stringを厳格検証する", async () => {
     const native = vi.fn().mockResolvedValue("0");

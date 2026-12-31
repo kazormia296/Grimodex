@@ -23,6 +23,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 const mockInvoke = vi.mocked(invoke);
 
 import type { SemanticSearchHit } from "../semantic-search/api";
+import { verifiedRecall } from "./verifiedRecall";
 import {
   buildSemanticRecallQuery,
   selectSemanticRecallChunks,
@@ -293,6 +294,55 @@ describe("fetchSemanticRecall", () => {
     });
     expect(chunks).toEqual([]);
     expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("検索後に変わった場面と移動した対話は省き、変換した現行の抜粋だけを注入する", async () => {
+    const indexKey = {
+      sceneId: "s",
+      modelId: "m",
+      embeddingDim: 2,
+      chunkerVersion: "v",
+      contentHash: "a".repeat(64),
+    };
+    const edited = { ...indexKey, sceneId: "edited" };
+    mockInvoke.mockResolvedValueOnce({
+      hits: [indexKey, edited].map((key) =>
+        makeHit({ sceneId: key.sceneId, indexKey: key, score: 0.99 }),
+      ),
+      repairSceneIds: [],
+    });
+    const chunks = await fetchSemanticRecall({
+      projectId: "p1",
+      query: "q",
+      excludeSceneIds: [],
+      transformHits: async (hits) =>
+        hits.map((hit) => ({ ...hit, chunkText: hit.sceneId })),
+    });
+    const message = {
+      messageId: "m",
+      sessionId: "chat",
+      contentHash: "b".repeat(64),
+    };
+    mockInvoke.mockResolvedValueOnce({
+      sceneIds: ["s"],
+      messageIds: [],
+      repairSceneIds: [],
+    });
+    const result = await verifiedRecall(
+      "p1",
+      { workspaceKey: "/workspace", workspaceOpenRevision: 3 },
+      chunks,
+      [{ ...message, label: "label", role: "user", score: 1, text: "moved" }],
+    );
+    expect(mockInvoke).toHaveBeenLastCalledWith("semantic_search", {
+      expectedWorkspacePath: "/workspace",
+      projectId: "p1",
+      verify: { scenes: [indexKey, edited], messages: [message] },
+    });
+    expect(result.semanticRecall).toEqual([
+      { sceneTitle: "過去のシーン", chunkText: "s" },
+    ]);
+    expect(result.chatRecall).toBeUndefined();
   });
 
   it("invokes semantic_search scoped to the project and filters the hits", async () => {

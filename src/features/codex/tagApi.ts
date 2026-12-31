@@ -165,9 +165,9 @@ export async function setEntryTags(
   entryId: string,
   tagIds: string[],
   options: EntityTagWriteOptions = {},
-): Promise<void> {
+): Promise<number | undefined> {
   const writeContext = options.writeContext ?? createCanonicalWriteContext();
-  await invoke("entity_tags_set", {
+  const version = await invoke<number | null>("entity_tags_set", {
     payload: {
       projectId: options.projectId ?? getCurrentProjectId(),
       ...writeContext,
@@ -177,4 +177,5 @@ export async function setEntryTags(
       updatedAt: new Date().toISOString(),
     },
   });
+  return version ?? undefined;
 }

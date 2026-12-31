@@ -34,7 +34,7 @@ import { upsertSceneBeatMentions } from "@/features/editor/beat/mentionApi";
 import { extractBeatPovOverrides } from "@/features/editor/beat/extractBeatPovOverrides";
 import { upsertSceneBeatPovOverrides } from "@/features/editor/beat/beatPovCacheApi";
 import { useChatStore } from "@/features/chat/chatStore";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import { isElectron } from "@/lib/shell";
@@ -820,12 +820,12 @@ export async function persistSceneBody(
     proseReverted,
     foreshadowRows,
   } = committed;
+  scheduleCommittedSceneIndex(id);
   if (fileBackedUri && isFileBacked) {
     markStart("editor.save.finalize");
     try {
       scheduleWriteBack(id, fileBackedUri, sceneJsonStr);
       useTreeStore.getState().setCharCount(id, charCount);
-      scheduleSceneIndex(id);
 
       // file-backed Scene でも schema 非依存の Codex 本文検出とチャット
       // context 再構築は実行する。他の schema 依存処理
@@ -886,11 +886,6 @@ export async function persistSceneBody(
         : { kind: "database" },
       refreshContextLayers: useChatStore.getState().activeSceneId === id,
     });
-    // セマンティック検索の再インデックスを debounce 付きで予約する。
-    // 連続入力中は 2.5s おきに後ろへずれ、ユーザが手を止めてから 1 度だけ
-    // Rust 側 `semantic_index_scene` を呼ぶ。正しさは Rust 側 content_hash
-    // 再検証で担保される (§3.4)。
-    scheduleSceneIndex(id);
   } finally {
     markEnd("editor.save.finalize");
   }

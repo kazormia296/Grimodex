@@ -41,6 +41,36 @@ describe("applyEntityTagChange", () => {
     });
   });
 
+  it("読みと保存の間に他所が同じ追加を済ませたら版も取り消しも引き取らない", async () => {
+    vi.mocked(listEntryTags)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "t1" } as never]);
+    vi.mocked(setEntryTags).mockResolvedValueOnce(undefined);
+    const onWritten = vi.fn();
+    const result = await applyEntityTagChange(
+      "codex",
+      "e1",
+      { add: ["t1"] },
+      onWritten,
+    );
+    expect(result).toMatchObject({
+      added: [],
+      removed: [],
+      tags: [{ id: "t1" }],
+    });
+    expect(onWritten).not.toHaveBeenCalled();
+  });
+
+  it("保存後に一覧を読めなくても、後続の保存より前に書いた版を伝える", async () => {
+    vi.mocked(listEntryTags)
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("read failed"));
+    vi.mocked(setEntryTags).mockResolvedValueOnce(4);
+    const onWritten = vi.fn();
+    await applyEntityTagChange("codex", "e1", { add: ["t1"] }, onWritten);
+    expect(onWritten).toHaveBeenCalledExactlyOnceWith(4, null);
+  });
+
   it("先の操作の結果に、次の操作を当てはめる", async () => {
     const stored: string[] = [];
     vi.mocked(listEntryTags).mockImplementation(async () =>
@@ -48,6 +78,7 @@ describe("applyEntityTagChange", () => {
     );
     vi.mocked(setEntryTags).mockImplementation(async (_id, ids) => {
       stored.splice(0, stored.length, ...ids);
+      return stored.length;
     });
     await Promise.all([
       applyEntityTagChange("codex", "e1", { add: ["t1"] }),

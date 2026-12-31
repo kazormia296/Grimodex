@@ -67,7 +67,8 @@ export const semanticSearchProvider: CommandCenterProvider = {
   order: PROVIDER_ORDER,
   title: "Semantic",
   hideWhenEmpty: true,
-  cacheKeyExtras: (extras) => `desc=${extras.descriptionMode ? "1" : "0"}`,
+  cacheKeyExtras: (extras) =>
+    `desc=${extras.descriptionMode ? "1" : "0"}::index=${extras.indexGeneration ?? 0}`,
   async search(ctx: ProviderSearchContext): Promise<CommandCenterSection> {
     const query = ctx.query.trim();
     if (query.length < MIN_QUERY_LENGTH) return emptySection();
