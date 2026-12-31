@@ -49,6 +49,11 @@ import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefau
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { shouldAbortMastraTurn } from "./shouldAbortMastraTurn";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
+import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import type { MastraAgentTurnStartOutcome } from "@/lib/mastraAgentTurn";
 import { parseMastraAgentTurnReplyTextPayload } from "@/../electron/shared/mastraAgentTurnReplyText";
 import {
@@ -1356,6 +1361,111 @@ describe("Mastra の道具だけの返答の保存", () => {
       }
       expect(lastReply().content).toBe("甲乙");
       expect(chat().streamingDraft).toBeNull();
+    });
+
+    it("終了確認中に表示中の回が始まれば、再確認して両方の保存を待って閉じる", async () => {
+      const close = vi.fn(async () => {});
+      const onFailure = vi.fn();
+      const controller = createCloseQuiescenceController({
+        hasImmediateVeto: () => false,
+        flush: () => flushQuiescenceProviderStage("scoped-mutations"),
+        close,
+        onFailure,
+      });
+      respond({ ...aborted, finalText: "途中 A" }, () => reply("途中 A"));
+      const finishA = holdReply();
+      const sendingA = chat().sendMessage("質問 A");
+      let sendingB: Promise<void> | undefined;
+      let finishB: (() => void) | undefined;
+      try {
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        const [, , { runtime, set }] = mastraMocks.registerQuestion.mock
+          .lastCall! as Parameters<
+          typeof import("./mastraAgentTurnResponder").registerMastraAgentTurnResponder
+        >;
+        const control = getActiveTurnStopper()!.scope!().controls![0];
+        const resolved = vi.fn(() => [control.stopCause, control.aborted]);
+        runtime.register(
+          {
+            sessionId: session.id,
+            projectId: session.projectId,
+            sceneId: session.nodeId,
+            toolCallId: "ask-a",
+            spec: {
+              questions: [
+                {
+                  question: "質問",
+                  kind: "text",
+                  options: [],
+                  allowFreeText: true,
+                },
+              ],
+            },
+            dismissNote: "",
+          },
+          resolved,
+          set,
+        );
+        await chat().selectSession(other.id);
+        controller.handleCloseRequest({ preventDefault: vi.fn() });
+        const first = useChatStopConfirmStore.getState().request;
+        expect(first?.kind).toBe("close");
+        useChatStore.setState({
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            ({ name }) => name === tool.name,
+          ),
+        });
+        respond({ ...aborted, finalText: "途中 B" }, () => reply("途中 B"));
+        finishB = holdReply();
+        sendingB = chat().sendMessage("質問 B");
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledTimes(2),
+        );
+        first?.answer(true);
+        await vi.waitFor(() =>
+          expect(useChatStopConfirmStore.getState().request?.kind).toBe(
+            "close",
+          ),
+        );
+        expect(mastraMocks.cancel).not.toHaveBeenCalled();
+        expect(close).not.toHaveBeenCalled();
+        expect(resolved).not.toHaveBeenCalled();
+        useChatStopConfirmStore.getState().request?.answer(true);
+        expect(resolved).toHaveReturnedWith(["window_close", true]);
+        expect(chat().pendingUserQuestionBySession.size).toBe(0);
+        await vi.waitFor(() =>
+          expect(mastraMocks.cancel).toHaveBeenCalledTimes(2),
+        );
+        expect(chat().streamingSessionIds).toEqual(
+          new Set([session.id, other.id]),
+        );
+        finishB();
+        await sendingB;
+        expect(close).not.toHaveBeenCalled();
+        finishA();
+        await sendingA;
+        await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+        expect(onFailure).not.toHaveBeenCalled();
+        expect(chat().streamingSessionIds.size).toBe(0);
+        expect(
+          savedAssistants().map(([id, , text, extra]) => [
+            id,
+            text,
+            JSON.parse(extra!.metadata!).stopped,
+          ]),
+        ).toEqual([
+          [other.id, "途中 B", true],
+          [session.id, "途中 A", true],
+        ]);
+      } finally {
+        controller.cancel();
+        finishA();
+        finishB?.();
+        await Promise.all([sendingA, sendingB]);
+        _resetQuiescenceLeasesForTests();
+      }
     });
 
     it.each([session.id, other.id])(
