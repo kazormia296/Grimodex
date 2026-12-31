@@ -36,6 +36,7 @@ export type ChronicleTemporalInputsV1 = {
     endMinute: number | null;
     endGranularity: string;
     precision: string;
+    dateOrigin?: "app-provisional";
     linkedSceneIds: string[];
     linkedSceneLinks?: {
       sceneId: string;

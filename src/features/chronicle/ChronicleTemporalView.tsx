@@ -21,6 +21,7 @@ import {
 interface ChronicleTemporalViewProps extends Partial<ChronicleSceneOrderProps> {
   empty?: React.ReactNode;
   events: readonly EventRow[];
+  provisionalEventIds?: ReadonlySet<string>;
   layout: ChronicleTemporalLayoutResult;
   lanes: readonly LayoutLane[];
   selectedEventId: string | null;
@@ -54,6 +55,7 @@ export function ChronicleTemporalView({
 
 function ChronicleTemporalGraph({
   events,
+  provisionalEventIds,
   layout,
   lanes,
   selectedEventId,
@@ -205,6 +207,14 @@ function ChronicleTemporalGraph({
                         t("chronicle.untitledScene", "無題のシーン"),
                     })
                   : event.title || t("chronicle.untitled", "無題のイベント")}
+                {provisionalEventIds?.has(section.eventId) && (
+                  <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                    {t(
+                      "chronicle.dateOrigin.provisional",
+                      "アプリが仮に入れた日付",
+                    )}
+                  </span>
+                )}
               </button>
             ));
           })}
