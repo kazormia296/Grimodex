@@ -96,6 +96,11 @@ export function buildBlocksFromJson(jsonText: string): {
   let nextId = 0;
 
   function textOf(node: PmNode): string {
+    if (node.type === "ruby") {
+      const base = node.attrs?.base;
+      return typeof base === "string" ? base : "";
+    }
+    if (node.type === "hardBreak") return "\n";
     if (node.text) return node.text;
     if (!node.content) return "";
     return node.content.map(textOf).join("");
@@ -122,15 +127,9 @@ export function buildBlocksFromJson(jsonText: string): {
 
     const walk = (n: PmNode) => {
       if (!n.type) return;
-      if (n.type === "ruby") {
+      if (n.type === "ruby" || n.type === "hardBreak") {
         acc.flush();
-        const base = (n.attrs?.base as string | undefined) ?? "";
-        inBlockOffset += utf16Length(base);
-        return;
-      }
-      if (n.type === "hardBreak") {
-        acc.flush();
-        inBlockOffset += 1;
+        inBlockOffset += utf16Length(textOf(n));
         return;
       }
       if (n.text !== undefined) {
