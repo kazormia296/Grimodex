@@ -794,16 +794,7 @@ fn detail_write_targets(
     }
 }
 
-fn run_mutation<F>(
-    db: &Database,
-    mut payload: AgentCodexMutationPayload,
-    operation: &'static str,
-    mutate: F,
-    renderer_context: Option<&RendererCanonicalWriteContext>,
-) -> anyhow::Result<Value>
-where
-    F: FnOnce(&Connection, &AgentCodexMutationPayload, &str) -> anyhow::Result<(String, i64)>,
-{
+fn validate_mutation_identity(payload: &AgentCodexMutationPayload) -> anyhow::Result<bool> {
     anyhow::ensure!(
         !payload.project_id.trim().is_empty(),
         "projectId is required"
@@ -836,6 +827,175 @@ where
                     && payload.undo_journal_id.is_none())),
         "undo/redo origin requires originalTransactionId and undoJournalId"
     );
+    Ok(is_replay)
+}
+
+fn mutation_request<'a>(request_id: &'a str, payload_hash: &'a str) -> IdempotencyRequest<'a> {
+    IdempotencyRequest {
+        domain: "agent_codex_mutate",
+        request_id: Some(request_id),
+        payload_hash,
+        conflict_marker: "CODEX_MUTATION_REQUEST_CONFLICT",
+    }
+}
+
+pub(crate) fn normalize_relation_category(raw: &str) -> anyhow::Result<String> {
+    use crate::narrative_extraction::scene_body_declaration::replaces_in_title;
+    use unicode_normalization::UnicodeNormalization;
+
+    let normalized: String = raw.nfc().collect();
+    let category = normalized.trim();
+    anyhow::ensure!(
+        (1..=40).contains(&category.chars().count()) && !category.chars().any(replaces_in_title),
+        "invalid relation category"
+    );
+    Ok(category.to_owned())
+}
+
+pub(crate) fn restored_relation_category(row: &Value) -> (Option<String>, Option<&str>) {
+    if let (Some(name), Some(source @ ("ai" | "human"))) =
+        (row["category"].as_str(), row["categorySource"].as_str())
+    {
+        if let Ok(category) = normalize_relation_category(name) {
+            return (Some(category), Some(source));
+        }
+    }
+    (None, None)
+}
+
+// 分類は関係の版・指紋・欄の権限から独立している。変更した関係だけを通知する。
+fn relation_category_set(
+    db: &Database,
+    payload: AgentCodexMutationPayload,
+    renderer_context: Option<&RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    let context = renderer_context.ok_or_else(|| anyhow::anyhow!("renderer context required"))?;
+    validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
+    anyhow::ensure!(
+        payload.origin == NarrativeChangeOrigin::Human
+            && payload.surface.as_deref() == Some("manual"),
+        "relation category requires a manual human write"
+    );
+    validate_mutation_identity(&payload)?;
+    let hash = canonical_write_payload_fingerprint("agent_codex_mutate", &payload)?;
+    let request = mutation_request(&payload.request_id, &hash);
+    db.with_conn(|conn| {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> anyhow::Result<Value> {
+            if let Some(response) = load_idempotent_response(conn, &request)? {
+                return Ok(response);
+            }
+            let response = apply_relation_categories(conn, &payload)?;
+            insert_idempotent_response(conn, &request, &payload.project_id, &response)?;
+            Ok(response)
+        })();
+        match result {
+            Ok(value) => {
+                grimodex_core::commit_or_rollback(conn)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    })
+}
+
+fn apply_relation_categories(
+    conn: &Connection,
+    payload: &AgentCodexMutationPayload,
+) -> anyhow::Result<Value> {
+    let source = required_string(&payload.fields, "source")?;
+    anyhow::ensure!(matches!(source.as_str(), "ai" | "human"), "invalid source");
+    let items = payload
+        .fields
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|items| (1..=500).contains(&items.len()))
+        .ok_or_else(|| anyhow::anyhow!("expected 1 to 500 relation category items"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    let mut changed = Vec::new();
+    let mut lookup =
+        conn.prepare("SELECT project_id, version FROM codex_relations WHERE id = ?1")?;
+    let mut update = conn.prepare(
+        "UPDATE codex_relations SET category = ?1, category_source = ?2
+          WHERE id = ?3 AND project_id = ?4 AND version = ?5
+            AND ((?6 = 'ai' AND category IS NULL)
+              OR (?6 = 'human' AND (category IS NOT ?1 OR category_source IS NOT ?2)))",
+    )?;
+    for item in items {
+        let id = item["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("relation id is required"))?;
+        anyhow::ensure!(seen.insert(id), "duplicate relation id");
+        let base = item["baseVersion"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("baseVersion is required"))?;
+        let category = match item.get("category") {
+            Some(Value::String(raw)) => Some(normalize_relation_category(raw)?),
+            Some(Value::Null) if source == "human" => None,
+            _ => anyhow::bail!("invalid relation category"),
+        };
+        let live = lookup
+            .query_row([id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        if let Some((project, _)) = &live {
+            anyhow::ensure!(
+                project == &payload.project_id,
+                "relation belongs to another project"
+            );
+        }
+        if source == "human" {
+            anyhow::ensure!(
+                live.is_some_and(|(_, version)| version == base),
+                "relation version conflict"
+            );
+        }
+        let author = category.as_ref().map(|_| source.as_str());
+        if update.execute(params![
+            category,
+            author,
+            id,
+            payload.project_id,
+            base,
+            source
+        ])? == 1
+        {
+            changed.push(CodexWriteTarget::Relation(id.to_owned()));
+        } else if source == "ai" {
+            skipped.push(id);
+            continue;
+        }
+        applied.push(id);
+    }
+    append_target_events(
+        conn,
+        &payload.project_id,
+        &payload.session_id,
+        chrono::Utc::now().timestamp_millis(),
+        &changed,
+    )?;
+    Ok(json!({"appliedIds": applied, "skippedIds": skipped}))
+}
+
+fn run_mutation<F>(
+    db: &Database,
+    mut payload: AgentCodexMutationPayload,
+    operation: &'static str,
+    mutate: F,
+    renderer_context: Option<&RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value>
+where
+    F: FnOnce(&Connection, &AgentCodexMutationPayload, &str) -> anyhow::Result<(String, i64)>,
+{
+    let is_replay = validate_mutation_identity(&payload)?;
     let forward_operation = phase_replay_forward_operation(&payload);
     let event_uid = payload.event_uid.clone();
     let request_id = payload.request_id.clone();
@@ -850,12 +1010,7 @@ where
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Value> {
-            let idempotency_request = IdempotencyRequest {
-                domain: "agent_codex_mutate",
-                request_id: Some(&request_id),
-                payload_hash: &payload_hash,
-                conflict_marker: "CODEX_MUTATION_REQUEST_CONFLICT",
-            };
+            let idempotency_request = mutation_request(&request_id, &payload_hash);
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
                 return Ok(response);
             }
@@ -1893,6 +2048,7 @@ fn agent_codex_mutate_internal(
     let operation = payload.operation.clone();
     let renderer_context = renderer_context.as_ref();
     match operation.as_str() {
+        "relation.category.set" => relation_category_set(db, payload, renderer_context),
         "relation.create" => run_mutation(
             db,
             payload,
@@ -1951,7 +2107,7 @@ fn agent_codex_mutate_internal(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_db() -> Database {
@@ -2159,6 +2315,262 @@ mod tests {
             &HISTORY_REPLAY_CONTROLS,
         );
         renderer_codex_mutate_impl(db, payload, context)
+    }
+
+    fn category_request(source: &str, items: Value) -> AgentCodexMutationPayload {
+        mutation(
+            "p1",
+            "relation.category.set",
+            json!({"source":source,"items":items}),
+        )
+    }
+
+    fn item(id: &str, category: impl Serialize) -> Value {
+        json!({"id":id,"baseVersion":1,"category":category})
+    }
+
+    pub(crate) fn set_category(
+        db: &Database,
+        project: &str,
+        id: &str,
+        source: &str,
+        category: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut request = category_request(source, json!([item(id, category)]));
+        request.project_id = project.into();
+        assert_eq!(
+            screen_write(db, request)?,
+            json!({"appliedIds":[id],"skippedIds":[]})
+        );
+        Ok(())
+    }
+
+    fn category_db() -> Database {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch("INSERT INTO codex_entries (id,project_id,type) VALUES
+                    ('a','p1','person'), ('b','p2','person');
+                INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,label) VALUES
+                    ('a1','p1','a','e1','A'),('b1','p1','a','e1','B'),
+                    ('c1','p1','a','e1','C'),('d1','p1','a','e1','D'),('foreign','p2','b','e2','E');")?;
+            Ok(())
+        }).unwrap();
+        db
+    }
+
+    fn category_rows(db: &Database) -> Vec<Map<String, Value>> {
+        db.execute("SELECT * FROM codex_relations ORDER BY id", &[], "all")
+            .unwrap()
+    }
+
+    fn category_counts(db: &Database) -> [usize; 4] {
+        [
+            "change_events",
+            "idempotency_requests",
+            "narrative_change_transactions",
+            "undo_journal",
+        ]
+        .map(|table| {
+            db.execute(&format!("SELECT 1 FROM {table}"), &[], "all")
+                .unwrap()
+                .len()
+        })
+    }
+
+    #[test]
+    fn relation_category_preserves_row_and_notifies_only_changes() -> anyhow::Result<()> {
+        let db = category_db();
+        let original = category_rows(&db);
+        let mut expected = original.clone();
+        let initial = category_counts(&db);
+        set_category(&db, "p1", "a1", "human", Some(" か\u{3099} "))?;
+        expected[0].insert("category".into(), json!("が"));
+        expected[0].insert("category_source".into(), json!("human"));
+        assert_eq!(category_rows(&db), expected);
+        let request = category_request("ai", json!([item("b1", "家族"), item("c1", "仲間")]));
+        let result = screen_write(&db, request.clone())?;
+        assert_eq!(result, json!({"appliedIds":["b1","c1"],"skippedIds":[]}));
+        let counts = category_counts(&db);
+        assert_eq!(
+            counts,
+            [initial[0] + 3, initial[1] + 2, initial[2], initial[3]]
+        );
+        for (index, name) in [(1, "家族"), (2, "仲間")] {
+            expected[index].insert("category".into(), json!(name));
+            expected[index].insert("category_source".into(), json!("ai"));
+        }
+        assert_eq!(category_rows(&db), expected);
+        assert_eq!(screen_write(&db, request.clone())?, result);
+        let mut conflict = request;
+        conflict.fields.insert("source".into(), json!("human"));
+        assert!(screen_write(&db, conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("CODEX_MUTATION_REQUEST_CONFLICT"));
+        assert_eq!(category_counts(&db), counts);
+        let mixed = category_request(
+            "ai",
+            json!([item("a1","X"),item("b1","家族"),item("c1","X"),
+            {"id":"d1","baseVersion":2,"category":"X"},item("missing","X")]),
+        );
+        assert_eq!(
+            screen_write(&db, mixed)?,
+            json!({"appliedIds":[],"skippedIds":["a1","b1","c1","d1","missing"]})
+        );
+        assert_eq!(category_rows(&db), expected);
+        assert_eq!(category_counts(&db)[0], counts[0]);
+        set_category(&db, "p1", "b1", "human", Some("家族"))?;
+        expected[1].insert("category_source".into(), json!("human"));
+        assert_eq!(category_rows(&db), expected);
+        assert_eq!(category_counts(&db)[0], counts[0] + 1);
+        db.execute(
+            "CREATE TRIGGER reject_same BEFORE UPDATE ON codex_relations WHEN OLD.id='b1'
+                    BEGIN SELECT RAISE(ABORT,'unexpected update'); END",
+            &[],
+            "run",
+        )?;
+        set_category(&db, "p1", "b1", "human", Some("家族"))?;
+        assert_eq!(category_counts(&db)[0], counts[0] + 1);
+        set_category(&db, "p1", "a1", "human", None)?;
+        assert_eq!(category_rows(&db)[0], original[0]);
+        assert_eq!(category_counts(&db)[0], counts[0] + 2);
+        assert_eq!(category_counts(&db)[2..], initial[2..]);
+        assert!(db.execute("SELECT id FROM codex_relations WHERE (category IS NULL) <> (category_source IS NULL) OR category=''",&[],"all")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn relation_category_refuses_invalid_batches_and_non_renderer_routes() {
+        let db = category_db();
+        let original = category_rows(&db);
+        let before = category_counts(&db);
+        let reject = |payload| {
+            assert!(screen_write(&db, payload).is_err());
+            assert_eq!(category_rows(&db), original);
+            assert_eq!(category_counts(&db), before);
+        };
+        for source in ["ai", "human"] {
+            let one = item("a1", "分類");
+            let request = || category_request(source, json!([one]));
+            let mut payload = request();
+            payload.origin = NarrativeChangeOrigin::AiApply;
+            reject(payload);
+            let mut payload = request();
+            payload.surface = Some("import".into());
+            reject(payload);
+            reject(category_request(source, json!([])));
+            reject(category_request(source, json!([one, one])));
+            reject(category_request(
+                source,
+                json!([one, item("foreign", "分類")]),
+            ));
+            reject(category_request(
+                source,
+                json!([one,{"id":"b1","baseVersion":1}]),
+            ));
+            reject(category_request(
+                source,
+                Value::Array((0..501).map(|i| item(&format!("r{i}"), "名")).collect()),
+            ));
+            for invalid in [
+                "",
+                "　 ",
+                "x\u{0}y",
+                "x\ny",
+                "x\u{200b}y",
+                "x\u{2028}y",
+                "x\u{2029}y",
+                &"字".repeat(41),
+            ] {
+                reject(category_request(source, json!([one, item("b1", invalid)])));
+            }
+            assert!(agent_codex_mutate_impl(&db, request()).is_err());
+            for (route, caller, origin, controls) in [
+                (
+                    "import-apply",
+                    "import-session",
+                    NarrativeChangeOrigin::Import,
+                    &[
+                        "import-policy",
+                        "source-package-evidence",
+                        "typed-writer",
+                        "occ",
+                        "change-event",
+                        "change-feed",
+                    ][..],
+                ),
+                (
+                    "restore-or-migration",
+                    "restore-controller",
+                    NarrativeChangeOrigin::Restore,
+                    &[
+                        "exclusive-system-operation",
+                        "semantic-epoch-event",
+                        "full-rebuild-marker",
+                    ][..],
+                ),
+                (
+                    "history-replay",
+                    "history-controller",
+                    NarrativeChangeOrigin::Undo,
+                    &HISTORY_REPLAY_CONTROLS[..],
+                ),
+                (
+                    "interactive-agent-command",
+                    "chat-tool-executor",
+                    NarrativeChangeOrigin::AiApply,
+                    &INTERACTIVE_AGENT_CONTROLS[..],
+                ),
+            ] {
+                let mut payload = request();
+                payload.origin = origin;
+                if route == "history-replay" {
+                    payload.original_transaction_id = Some("tx".into());
+                    payload.undo_journal_id = Some("journal".into());
+                }
+                let context = renderer_context(&payload, route, caller, controls);
+                validate_renderer_authority_context_for_routes(&context, &[route]).unwrap();
+                let result = if route == "interactive-agent-command" {
+                    renderer_agent_codex_mutate_impl(&db, payload, context)
+                } else {
+                    renderer_codex_mutate_impl(&db, payload, context)
+                };
+                assert!(result.is_err());
+                assert_eq!(category_rows(&db), original);
+                assert_eq!(category_counts(&db), before);
+            }
+        }
+        reject(category_request("other", json!([item("a1", "分類")])));
+        reject(category_request("ai", json!([item("a1", Value::Null)])));
+        reject(category_request(
+            "human",
+            json!([item("a1", "分類"), item("missing", "分類")]),
+        ));
+        reject(category_request(
+            "human",
+            json!([item("a1","分類"),{"id":"b1","baseVersion":2,"category":null}]),
+        ));
+    }
+
+    #[test]
+    fn relation_category_database_error_is_atomic_for_both_sources() -> anyhow::Result<()> {
+        let db = category_db();
+        db.execute(
+            "CREATE TRIGGER abort_second BEFORE UPDATE ON codex_relations WHEN OLD.id='b1'
+                    BEGIN SELECT RAISE(ABORT,'second item'); END",
+            &[],
+            "run",
+        )?;
+        let before = (category_rows(&db), category_counts(&db));
+        for source in ["human", "ai"] {
+            let request = category_request(source, json!([item("a1", "家族"), item("b1", "仲間")]));
+            assert!(screen_write(&db, request)
+                .unwrap_err()
+                .to_string()
+                .contains("second item"));
+            assert_eq!((category_rows(&db), category_counts(&db)), before);
+        }
+        Ok(())
     }
 
     fn transaction_id(response: &Value) -> String {

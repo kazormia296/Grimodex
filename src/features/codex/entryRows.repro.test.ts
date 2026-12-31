@@ -3,113 +3,101 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
 import { createBrowserMock } from "@/lib/browser-mock";
-import { buildCrossReferenceReportForProject } from "./crossReference";
+import { deriveColumns } from "@/features/matrix/lib/deriveColumns";
+import { buildCsvString } from "@/features/matrix/lib/exportCsv";
+import { setEntryTags } from "./tagApi";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@/lib/tauri", () => ({ invoke }));
 vi.mock("@/lib/shell", () => ({ isElectron: () => true }));
-vi.mock("@/features/project/projectStore", () => ({
-  getCurrentProjectId: () => "default-project",
-}));
-vi.mock("./api", () => import("./codexMatchTargets"));
-vi.mock("./mentionRescanQueue", () => ({}));
-vi.mock("./bodyMentionIndexState", () => ({}));
-vi.mock("@/features/tree/api", () => ({
-  loadSceneContents: async () =>
-    new Map([
-      [
-        "s",
-        JSON.stringify({
-          type: "doc",
-          content: [
-            { type: "paragraph", content: [{ type: "text", text: "正常" }] },
-          ],
-        }),
-      ],
-    ]),
-}));
 
 const projectId = "default-project";
 let browser: Awaited<ReturnType<typeof createBrowserMock>>;
 
-describe("Codex の参照一覧", () => {
+describe("Matrix のタグ列と CSV 出力", () => {
   beforeEach(async () => {
     browser = await createBrowserMock({
       allowProtectedWriterTestFixtures: true,
     });
-    invoke.mockImplementation((cmd, args) => {
-      if (cmd === "codex_rebuild_matcher") return Promise.resolve("key");
-      if (cmd === "codex_match_text")
-        return Promise.resolve([{ entryId: "a", from: 0, to: 2 }]);
-      return browser.invoke(cmd, args);
-    });
+    invoke.mockImplementation((cmd, args) => browser.invoke(cmd, args));
     await db.run(`INSERT INTO codex_entries (id, project_id, type, name, aliases) VALUES
       ('a','default-project','lore','正常',NULL), ('b','default-project','lore','別項目','[]')`);
-    await db.run(
-      "INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('s','default-project','scene')",
-    );
   });
+
   afterEach(() => {
     browser.close();
     invoke.mockReset();
   });
 
-  it("一件の除外別名の破損で別項目の参照一覧まで失わない", async () => {
-    const read = () => buildCrossReferenceReportForProject(projectId);
-    expect((await read())[0]?.entryId).toBe("a");
+  it("タグ列の SQL NULL と JSON null で subplot の一覧を止めない", async () => {
+    const onInvalidTags = vi.fn();
+    const read = async () =>
+      deriveColumns(
+        await db.select().from(codexEntries),
+        "subplot",
+        [],
+        false,
+        { onInvalidTags },
+      );
+    expect(await read()).toEqual([]);
+    expect(onInvalidTags).not.toHaveBeenCalled();
     await db
       .update(codexEntries)
-      .set({ excludedAliases: "[" })
+      .set({ tagsCache: "null" })
       .where(eq(codexEntries.id, "b"));
-    const report = await read();
-    expect(report[0]?.entryId).toBe("a");
-    expect(report[1]).toMatchObject({ entryId: "b", unavailable: true });
+    expect(await read()).toEqual([]);
+    expect(onInvalidTags).toHaveBeenCalledTimes(1);
   });
 
-  it("文字列配列でない項目を照合に渡さず、未登場と未集計を区別する", async () => {
-    await db
-      .update(codexEntries)
-      .set({ aliases: '["別名"]', excludedAliases: '["除外"]' })
-      .where(eq(codexEntries.id, "a"));
-    await db.run(`INSERT INTO codex_entries (id, project_id, name, aliases, excluded_aliases) VALUES
-      ('c','default-project','項目C','["別名",1]',NULL),
-      ('d','default-project','項目D',NULL,'null'),
-      ('e','default-project','項目E',NULL,'["除外",false]')`);
-    const report = await buildCrossReferenceReportForProject(projectId);
-    expect(invoke).toHaveBeenCalledWith("codex_rebuild_matcher", {
-      entries: [
-        expect.objectContaining({
-          id: "a",
-          aliases: ["別名"],
-          excludedAliases: ["除外"],
-        }),
-        expect.objectContaining({ id: "b", aliases: [], excludedAliases: [] }),
-      ],
-    });
-    expect(report.find((row) => row.entryId === "a")?.scenes).toMatchObject([
-      { sceneId: "s", count: 1 },
-    ]);
-    expect(report.find((row) => row.entryId === "b")?.scenes).toEqual([]);
-    expect(
-      report
-        .filter((row) => row.unavailable)
-        .map((row) => row.entryId)
-        .sort(),
-    ).toEqual(["c", "d", "e"]);
-  });
+  it.each(["codex-all", "subplot"] as const)(
+    "%s で保存したタグが一覧と CSV 列に表示される",
+    async (mode) => {
+      await db.run(
+        "INSERT INTO codex_tags (id, project_id, name) VALUES ('t','default-project','subplot')",
+      );
+      await setEntryTags("a", ["t"], { projectId });
+      await db
+        .update(codexEntries)
+        .set({ tagsCache: "null" })
+        .where(eq(codexEntries.id, "b"));
+      const rows = await db
+        .select()
+        .from(codexEntries)
+        .where(eq(codexEntries.projectId, projectId));
+      const tagged = rows.find((entry) => entry.id === "a")!;
+      expect(JSON.parse(tagged.tagsCache!)).toEqual([
+        { name: "subplot", color: null },
+      ]);
+      const cols = deriveColumns(
+        rows,
+        mode,
+        mode === "subplot" ? [] : ["subplot"],
+        false,
+      );
+      expect(cols.map((col) => col.key)).toEqual(["a"]);
+      expect(buildCsvString([], cols, new Map())).toBe(
+        "scene_id,scene_title,正常",
+      );
+    },
+  );
+});
 
-  it("全項目を保留した場合は空の照合器を作らない", async () => {
-    await db.update(codexEntries).set({ aliases: "[" });
-    const report = await buildCrossReferenceReportForProject(projectId);
-    expect(report).toHaveLength(2);
-    expect(report.every((row) => row.unavailable)).toBe(true);
-    expect(invoke).not.toHaveBeenCalledWith(
-      "codex_rebuild_matcher",
-      expect.anything(),
-    );
-    expect(invoke).not.toHaveBeenCalledWith(
-      "codex_match_text",
-      expect.anything(),
-    );
+it("タグ配列内の有効な名前だけを使い、非配列と壊れた JSON は除外する", () => {
+  const entries = [
+    '["main",null,{"name":1},{"name":"hero","color":"red"}]',
+    '"main hero"',
+    '{"name":"main"}',
+    "[",
+  ].map((tagsCache, i) => ({
+    id: String(i),
+    name: "項目",
+    type: "lore",
+    tagsCache,
+  }));
+  const onInvalidTags = vi.fn();
+  const cols = deriveColumns(entries, "codex-all", ["main", "hero"], false, {
+    onInvalidTags,
   });
+  expect(cols.map((col) => col.key)).toEqual(["0"]);
+  expect(onInvalidTags).toHaveBeenCalledTimes(4);
 });

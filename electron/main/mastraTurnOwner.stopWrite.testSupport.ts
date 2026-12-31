@@ -72,6 +72,9 @@ export function fixture(
       "memoryOwner" | "memoryRunRecorder" | "loadRuntime" | "approval"
     >
   > = {},
+  backendOverrides: Partial<
+    Pick<NapiBackendLike, "authorMemorySettingsGet">
+  > = {},
 ) {
   const callerIdentity: MainIssuedCallerIdentity = {
     profileId: "profile",
@@ -119,6 +122,7 @@ export function fixture(
   const backend = {
     aiAuditAppendBatch: async () => "{}",
     getAiSettings: async () => '{"provider":"anthropic"}',
+    ...backendOverrides,
     // 承認の前の読みは、参照先（親・直前の場面）が木に実在することを要する。
     dbExecute: async (sql: string, params?: unknown[]) => {
       if (/FROM tree_nodes/.test(sql)) {
