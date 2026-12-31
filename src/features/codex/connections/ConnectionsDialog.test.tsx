@@ -240,6 +240,88 @@ describe("相手の項目を選ぶ小窓", () => {
     expect(screen.queryByRole("group", { name: "分類" })).toBeNull();
   });
 
+  it.each(["家族", "未分類"])(
+    "作品の分類一覧に合わせて選択を更新する（%s）",
+    async (name) => {
+      holder.entries = [self, entry("other", "ミナ")];
+      const link = {
+        id: "family",
+        fromCodexId: "self",
+        toCodexId: "other",
+        directionality: "directed",
+        relationType: "親子",
+        category: "家族",
+      };
+      const other = {
+        ...link,
+        id: "other-link",
+        relationType: "友人",
+        category: name === "未分類" ? null : "知人",
+      };
+      holder.listRelations.mockResolvedValue([link, other]);
+      const user = userEvent.setup();
+      open();
+      await user.type(screen.getByRole("textbox"), "ミナ");
+      await user.click(screen.getByRole("button", { name: /ミナ/ }));
+      await user.click(await screen.findByRole("button", { name }));
+      await screen.findByText("直接つながっている");
+      expect(screen.getByRole("button", { name })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      const refresh = async () => {
+        await act(async () => holder.relationChanged.mock.calls.at(-1)![1]());
+        await screen.findByText("直接つながっている");
+      };
+      const reads = holder.listRelations.mock.calls.length;
+      holder.listRelations.mockResolvedValue([other]);
+      await refresh();
+      expect(screen.queryByRole("button", { name })).toBeNull();
+      holder.listRelations.mockResolvedValue([link, other]);
+      await refresh();
+      expect(screen.getByRole("button", { name })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+      expect(screen.getByText(/（親子）/)).toBeTruthy();
+      expect(screen.getByText(/（友人）/)).toBeTruthy();
+      expect(
+        holder.listRelations.mock.calls.length - reads,
+      ).toBeLessThanOrEqual(3);
+    },
+  );
+
+  it("同じ相手の選び直しと読取エラーでは絞り込み欄を表示しない", async () => {
+    holder.entries = [self, entry("other", "ミナ")];
+    const user = userEvent.setup();
+    open();
+    const pick = async () => {
+      await user.type(screen.getByRole("textbox"), "ミナ");
+      await user.click(screen.getByRole("button", { name: /ミナ/ }));
+    };
+    await pick();
+    await screen.findByRole("group", { name: "根拠の記録" });
+    await user.click(screen.getByRole("button", { name: "選び直す" }));
+    let finish!: () => void;
+    holder.listRelations.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      }),
+    );
+    try {
+      await pick();
+      await screen.findByText("つながりを調べています…");
+      expect(screen.queryByRole("group")).toBeNull();
+    } finally {
+      finish();
+    }
+    await screen.findByRole("group", { name: "根拠の記録" });
+    holder.listRelations.mockRejectedValueOnce(new Error());
+    await act(async () => holder.relationChanged.mock.calls.at(-1)![1]());
+    await screen.findByText(/内容を確かめられませんでした/);
+    expect(screen.queryByRole("group")).toBeNull();
+  });
+
   it("調べている間の文を出す", async () => {
     holder.entries = [self, entry("other", "ミナ")];
     holder.listRelations.mockReturnValue(new Promise(() => {}));
