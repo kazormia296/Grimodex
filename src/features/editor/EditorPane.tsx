@@ -1427,7 +1427,6 @@ export function EditorPane({
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
   });
-
   const loadFailure = useEditorPaneDocumentLoad({
     documentSession,
     editor,
@@ -1460,6 +1459,7 @@ export function EditorPane({
     loadedTimelapseDescriptorRef,
     deferredPeerPersistRef,
     splitLineage,
+    schedule,
     flush,
     cancel,
     beginApplyingExternalUpdate,

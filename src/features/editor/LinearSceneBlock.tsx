@@ -80,15 +80,15 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   isUnplacedBeatReadStale,
+  hasUnsavedUnreadableBeats,
+  loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
-  setLoadedBeats,
   startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
 import {
-  beatDocOf,
-  clearUnplacedBeatBasis,
-  recordUnplacedBeatBasis,
+  beatsForBodySave,
+  getUnreadableBeatBasis,
   retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import {
@@ -292,6 +292,8 @@ function MountedSceneBlock({
   const editorInstanceIdRef = useRef(createEditorInstanceId("linear"));
   const [documentSaveSession] = useState(createDocumentSaveSession);
   const isDirtyRef = useRef(false);
+  // この場面の購読（mount）ごとの印。画面を外れると後始末で替わる。
+  const mountTokenRef = useRef<object | null>(null);
   // 外部 write feed (別プロセスの MCP 等) が「dirty でない scene の外部更新」
   // を検知すると nonce を進める。dep に入れて DB から再ロードする
   // (EditorPane の externalReloadNonce と同じ契約)。conflict バナーの
@@ -482,8 +484,10 @@ function MountedSceneBlock({
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
       const baselineAtStart = sceneBodyBaselineRef.current;
-      const unplacedBeatsDoc = JSON.stringify(
-        useUnplacedBeatsStore.getState().getBeats(sceneId),
+      const unplacedBeatsDoc = beatsForBodySave(
+        sceneId,
+        JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
+        baselineAtStart,
       );
       const persisted = await persistSceneBody(sceneId, docAtStart, {
         baseVersion: sceneVersionRef.current,
@@ -518,6 +522,7 @@ function MountedSceneBlock({
             version: persisted.contentVersion,
             contentJson: persisted.contentJson,
             unplacedBeatsDoc,
+            shownDoc: docAtStart,
           };
         }
         announcePersistedBinding(
@@ -560,6 +565,24 @@ function MountedSceneBlock({
       context?: AutoSaveSaveOptions,
       direct?: AutoSave["captureReservation"],
     ) => {
+      // 閉じた画面の失敗分がビートだけで、その編集も取り消されたら古い本文を再送しない。
+      const baseline = sceneBodyBaselineRef.current;
+      const retired = !mountTokenRef.current && getUnreadableBeatBasis(sceneId);
+      if (
+        retired &&
+        baseline?.shownDoc &&
+        baseline.shownDoc === editorRef.current?.state.doc &&
+        baseline.version === sceneVersionRef.current &&
+        baseline.unplacedBeatsDoc === retired.raw &&
+        retired.shown ===
+          JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId))
+      ) {
+        clearRetainedEditorRecoveryDraft(
+          documentKey,
+          editorInstanceIdRef.current,
+        );
+        return;
+      }
       const canSave = context?.canSaveBeforeInlineAi;
       const saveLatest = (saveContext?: DocumentSaveContext) => {
         if (canSave && !canSave()) throw new SaveDeferredError();
@@ -578,7 +601,7 @@ function MountedSceneBlock({
         );
       }
     },
-    [coreSave, documentKey, documentSaveSession],
+    [coreSave, documentKey, documentSaveSession, sceneId],
   );
 
   const autoSave = useAutoSave(saveFn, editorSettings.autoSaveDelay, {
@@ -619,8 +642,6 @@ function MountedSceneBlock({
     else resume();
   }, [hasExternalConflict, pause, resume]);
 
-  // この場面の購読（mount）ごとの印。画面を外れると後始末で替わる。
-  const mountTokenRef = useRef<object | null>(null);
   const handleKeepExternalEdit = useCallback(async () => {
     const token = mountTokenRef.current;
     const held = holdConflict(documentKey);
@@ -639,14 +660,17 @@ function MountedSceneBlock({
   }, [cancel]);
 
   /** 保存の予約と未保存の印。本文の編集と未配置ビートの変更が同じものを立てる。 */
-  const markUnsaved = useCallback(() => {
-    schedule();
-    editGenerationRef.current += 1;
-    isDirtyRef.current = true;
-    useEditorSessionStore
-      .getState()
-      .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
-  }, [documentKey, schedule]);
+  const markUnsaved = useCallback(
+    (reason?: "keep") => {
+      schedule(reason);
+      editGenerationRef.current += 1;
+      isDirtyRef.current = true;
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
+    },
+    [documentKey, schedule],
+  );
 
   const editor = useEditor(
     {
@@ -1338,18 +1362,7 @@ function MountedSceneBlock({
             })
             .finally(() => beatLoad?.settle());
         } else {
-          // 読めた列は store へ入れる。読めない列は見送り、置き場には入れない。
-          try {
-            const beats = JSON.parse(full.unplacedBeatsDoc);
-            setLoadedBeats(sceneId, beats);
-            // 読んだ列を基点にする（W10a-1 の R3）。配列でなければ置き場も基点も触らない。
-            if (Array.isArray(beats)) {
-              recordUnplacedBeatBasis(sceneId, full.version, beatDocOf(beats));
-            }
-          } catch {
-            // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
-            clearUnplacedBeatBasis(sceneId);
-          }
+          loadUnplacedBeatDoc(sceneId, full.version, full.unplacedBeatsDoc);
         }
         const parsed = blankIfEmptyDoc(
           content && content !== "{}" ? JSON.parse(content) : "",
@@ -1443,10 +1456,19 @@ function MountedSceneBlock({
 
       if (!cancelled) {
         resetEditorHistory(editor!.view);
-        isDirtyRef.current = false;
+        // 再表示の前の未保存のビートは、共有の置き場が持っている。
+        const unreadable = getUnreadableBeatBasis(sceneId);
+        if (unreadable && sceneBodyBaselineRef.current) {
+          sceneBodyBaselineRef.current.shownDoc = editor!.state.doc;
+        }
+        isDirtyRef.current = hasUnsavedUnreadableBeats(sceneId);
         useEditorSessionStore
           .getState()
-          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+          .setDocumentDirty(
+            documentKey,
+            isDirtyRef.current,
+            editorInstanceIdRef.current,
+          );
         useExternalWriteStore.getState().shiftConflict(documentKey);
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are
@@ -1466,6 +1488,7 @@ function MountedSceneBlock({
         setLoadedProjectId(loadProjectId);
         setLoadedInputProjectionKey(inputTargetProjectionKey);
         publishLoadReady(true);
+        beatLoad?.onUnsaved(() => markUnsaved("keep"));
       }
     }
 
@@ -1482,6 +1505,7 @@ function MountedSceneBlock({
     sceneId,
     editor,
     cancel,
+    markUnsaved,
     isFileBacked,
     externalReloadNonce,
     saveFinishedNonce,

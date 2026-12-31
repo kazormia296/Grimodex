@@ -12,17 +12,13 @@ import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForesh
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
   isUnplacedBeatReadStale,
+  hasUnsavedUnreadableBeats,
+  loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
-  setLoadedBeats,
   startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
-import {
-  beatDocOf,
-  clearUnplacedBeatBasis,
-  getUnplacedBeatBasis,
-  recordUnplacedBeatBasis,
-} from "./beat/unplacedBeatBasis";
+import { getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -154,6 +150,7 @@ interface EditorPaneDocumentLoadOptions {
   loadedTimelapseDescriptorRef: RefObject<LoadedTimelapseDescriptor | null>;
   deferredPeerPersistRef: RefObject<DeferredPeerPersist | null>;
   splitLineage: SplitLineage;
+  schedule: AutoSave["schedule"];
   flush: AutoSave["flush"];
   cancel: AutoSave["cancel"];
   beginApplyingExternalUpdate: () => () => void;
@@ -200,6 +197,7 @@ export function useEditorPaneDocumentLoad({
   loadedTimelapseDescriptorRef,
   deferredPeerPersistRef,
   splitLineage,
+  schedule,
   flush,
   cancel,
   beginApplyingExternalUpdate,
@@ -617,23 +615,11 @@ export function useEditorPaneDocumentLoad({
                   beatLoad?.settle();
                 });
             } else {
-              try {
-                const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
-                setLoadedBeats(nodeId, beats);
-                // 読んだ列を基点にする（W10a-1 の R2）。配列でなければ置き場も基点も触らない。
-                if (Array.isArray(beats)) {
-                  recordUnplacedBeatBasis(
-                    nodeId,
-                    loaded.binding.loadedVersion,
-                    beatDocOf(beats),
-                  );
-                } else {
-                  beatListUnread = true;
-                }
-              } catch {
-                // 読めない列は読込みを見送る（置き場には入れない）。読んだ列の基点も消す（W10a-1）。
-                clearUnplacedBeatBasis(nodeId);
-              }
+              beatListUnread = !loadUnplacedBeatDoc(
+                nodeId,
+                loaded.binding.loadedVersion,
+                loaded.unplacedBeatsDoc ?? "[]",
+              );
             }
             const curPreview = useTreeStore.getState().nodePreviews[nodeId];
             if (!prepared && curPreview?.placed == null) {
@@ -838,7 +824,10 @@ export function useEditorPaneDocumentLoad({
           // 表示用の count 系は EditorStatsFooter が isLoading の false 遷移で
           // 再計算・tree 同期する。ここでは auto-draft 判定用の空判定だけ行う。
           const count = getDocText(editor!.state.doc).length;
-          setIsDirtyRef.current(!!loadedBinding.restoredFrom);
+          setIsDirtyRef.current(
+            !!loadedBinding.restoredFrom ||
+              (!!beatLoad && hasUnsavedUnreadableBeats(nodeId)),
+          );
           if (loadedBinding.restoredFrom) {
             useEditorSessionStore
               .getState()
@@ -943,7 +932,7 @@ export function useEditorPaneDocumentLoad({
             .getState()
             .setDocumentDirty(
               reloadedDocumentKey,
-              false,
+              documentSession.isDirtyRef.current,
               editorInstanceIdRef.current,
             );
           useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
@@ -951,6 +940,12 @@ export function useEditorPaneDocumentLoad({
         if (!isLoadStale()) {
           onStagedProseLoaded?.();
           committed.current = true;
+          beatLoad?.onUnsaved(() => {
+            if (isLoadStale()) return;
+            if (!documentSession.isDirtyRef.current)
+              setIsDirtyRef.current(true);
+            schedule("keep");
+          });
         }
       } catch (err) {
         if (!isLoadStale()) {
@@ -1086,6 +1081,7 @@ export function useEditorPaneDocumentLoad({
     editor,
     activeTreeProjectId,
     activeWorkspacePath,
+    schedule,
     flush,
     cancel,
     isCodexMode,
@@ -1110,6 +1106,7 @@ export function useEditorPaneDocumentLoad({
     sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
+    documentSession.isDirtyRef,
     setLoadedPhaseId,
     splitLineage,
     deferredPeerPersistRef,

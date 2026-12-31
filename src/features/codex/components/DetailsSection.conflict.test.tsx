@@ -42,6 +42,7 @@ import {
   discardAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
 } from "@/hooks/useAutoSave";
+import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
 import {
   hasExternalEditConflictForId,
   hasExternalEditConflictForKind,
@@ -281,7 +282,11 @@ afterEach(async () => {
   setCurrentWorkspaceIdentity(null);
   Reflect.deleteProperty(window, "grimodex");
   db.close();
+  // 偽時計と一緒に描画の予約だけが消え、次の試験に開始待ちが残るのを防ぐ。
+  _resetEditorAnalysisSchedulerForTests();
   vi.useRealTimers();
+  // 偽時計に替える前に張られた本物のタイマーも消す。
+  _resetEditorAnalysisSchedulerForTests();
 });
 
 function field(id = fieldId) {
@@ -854,6 +859,24 @@ it("定義を削除したら未編集の欄を外し、編集中の欄は帯と�
   expect(banner()).toBeInTheDocument();
   await clickFieldAction(reloadId);
   expect(screen.getByTestId("details-section-empty")).toBeInTheDocument();
+});
+
+it("複数の欄のハイライトが描画待ちでも入力から2秒で保存する", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  await notifyEntry();
+  const frame = vi
+    .spyOn(globalThis, "requestAnimationFrame")
+    .mockReturnValue(0);
+  try {
+    typeDetail(local);
+    await elapse();
+    expect(frame).toHaveBeenCalled();
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(savedDetail()?.value).toBe(doc(local));
+  } finally {
+    frame.mockRestore();
+  }
 });
 
 it.each([
