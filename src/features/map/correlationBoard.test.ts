@@ -202,7 +202,7 @@ describe("generateCorrelationBoard", () => {
     {
       scope: "only selected characters",
       characterIds: ["c0", "c1"],
-      third: { ...refEntry("c2", []), unavailable: true },
+      third: refEntry("c2", []),
     },
   ])(
     "saves co-occurrences when $scope are available",
@@ -231,6 +231,29 @@ describe("generateCorrelationBoard", () => {
       expect(captured.payload?.edges).toHaveLength(1);
     },
   );
+
+  it("rejects when an unselected entry has unavailable aliases", async () => {
+    listCodexEntriesMock.mockResolvedValue([
+      character("c0"),
+      character("c1"),
+      character("c2"),
+    ]);
+    buildReportMock.mockResolvedValue([
+      refEntry("c0", ["s1"]),
+      refEntry("c1", ["s1"]),
+      { ...refEntry("c2", []), unavailable: true },
+    ]);
+
+    await expect(
+      generateCorrelationBoard("p1", {
+        characterIds: ["c0", "c1"],
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      }),
+    ).rejects.toThrow();
+    expect(captured.payload).toBeNull();
+  });
 
   it("throws when there are no target characters", async () => {
     listCodexEntriesMock.mockResolvedValue([lore("org1", "組織A")]);
