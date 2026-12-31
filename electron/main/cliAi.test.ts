@@ -2410,7 +2410,10 @@ describe("CliAiManager", () => {
     ).resolves.toBeNull();
     expect(events).toMatchObject([
       { channel: "cli:stream-chunk", payload: { delta: "answer" } },
-      { channel: "cli:stream-done", payload: { streamId: "stream-test" } },
+      {
+        channel: "cli:stream-done",
+        payload: { streamId: "stream-test", stop_reason: "missing_terminal" },
+      },
     ]);
   });
 
