@@ -339,16 +339,17 @@ export function notifyEditorDocument(
   documentKey: DocumentKey,
   event: ChangeEventRow,
   hold: boolean,
-  reloaded?: Set<string>,
+  reloaded?: Map<string, "reload" | "compare">,
   comparisons?: Set<string>,
 ): void {
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
   const key = encodeDocumentKey(documentKey);
+  // 同じ poll で既に発行した印。読み直しを発行した文書だけを早く返す。
+  const issued = reloaded?.get(key);
+  if (issued === "reload") return;
   // 比べるに回した文書は、同じ poll の後の行も帯や再読の判定へ進める。
-  const compared = comparisons?.has(key) ?? false;
-  // 読み直しを発行した文書だけ、同じ poll の後の行を早く返す。
-  if (reloaded?.has(key) && !compared) return;
+  const compared = issued === "compare";
   const state = useEditorSessionStore.getState();
   const dirty =
     state.isDocumentDirty?.(documentKey) ??
@@ -368,8 +369,10 @@ export function notifyEditorDocument(
     !extStore.conflicts.some(({ sceneId }) => sceneId === documentKey.id) &&
     canComparePendingEdits(key, state.dirtyEditorInstances?.[key])
   ) {
-    if (!reloaded?.has(key)) comparisons.add(key);
-    reloaded?.add(key);
+    if (!issued) {
+      comparisons.add(key);
+      reloaded?.set(key, "compare");
+    }
     return;
   }
   // 比べる照合の後で、編集が無く保持でもない文書は、読み直しを増やさない。
@@ -403,7 +406,7 @@ export function notifyEditorDocument(
       entityId: event.entityId,
     });
   } else {
-    reloaded?.add(key);
+    reloaded?.set(key, "reload");
     extStore.bumpReloadNonce(documentKey);
   }
 }
