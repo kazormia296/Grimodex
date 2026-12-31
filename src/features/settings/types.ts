@@ -290,6 +290,7 @@ export const KEY_SCOPE: Record<string, "global" | "project"> = {
   "map.defaultEdgeStyle": "global",
   // Export — work-specific (project)
   "export.format": "project",
+  "export.paragraphIndent": "project",
   "export.folderHeading": "project",
   "export.folderHeadingStyle": "project",
   "export.sceneDivider": "project",
@@ -571,6 +572,7 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   "tree.numberingScope": "project",
   // Export
   "export.format": "plaintext",
+  "export.paragraphIndent": "none",
   "export.folderHeading": "true",
   "export.folderHeadingStyle": "squares",
   "export.sceneDivider": "blank",
