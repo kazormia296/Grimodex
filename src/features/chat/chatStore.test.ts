@@ -2986,6 +2986,125 @@ describe("useChatStore", () => {
     });
   });
 
+  describe("会話の選択と送信履歴", () => {
+    const chat = useChatStore.getState;
+    const historyA = [
+      makeMessage("user", "Aの依頼", "A0"),
+      makeMessage("assistant", "Aの返答", "A1"),
+      makeMessage("user", "Aの別の依頼", "A2"),
+      makeMessage("assistant", "削除対象", "A3"),
+    ];
+    const historyB = [
+      makeMessage("user", "Bの依頼", "B0"),
+      makeMessage("assistant", "Bの返答", "B1"),
+    ].map((row) => ({ ...row, sessionId: session2.id }));
+
+    beforeEach(() => {
+      useChatStore.setState({
+        sessions: [session1, session2],
+        activeSessionId: session1.id,
+        messages: historyA,
+        ragEnabled: false,
+      });
+      mockListMessages.mockImplementation(async (id) =>
+        id === session2.id ? historyB : historyA,
+      );
+      mockStreamResponse("新回答");
+    });
+
+    it.each([
+      ["A3", ["A3"]],
+      ["A2", ["A2", "A3"]],
+    ] as const)(
+      "%s からの削除が会話Bの読込みより遅くても、Bの送信にAを入れない",
+      async (id, ids) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        const deletion = chat().deleteMessage(id);
+        expect(chatApi.deleteMessages).toHaveBeenCalledWith(ids);
+        await chat().selectSession(session2.id);
+        expect(chat().messages).toEqual(historyB);
+        gate.resolve();
+        await deletion;
+        expect(chat().activeSessionId).toBe(session2.id);
+        expect(chat().messages).toEqual(historyB);
+        await chat().sendMessage("Bの追加");
+        expect(chat().error).toBeNull();
+        expect(mockAddMessage.mock.calls.at(-1)?.[0]).toBe(session2.id);
+        const payload = mockSendChatMessageStream.mock.calls[0][0];
+        expect(
+          payload
+            .filter(({ role }) => role !== "system")
+            .map(({ content }) => content),
+        ).toEqual(["Bの依頼", "Bの返答", "Bの追加"]);
+      },
+    );
+
+    it("会話が未選択なら残っている行を新規の会話に引き継がない", async () => {
+      useChatStore.setState({ activeSessionId: null });
+      await chat().sendMessage("別の依頼");
+      expect(mockCreateSession).not.toHaveBeenCalled();
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(chat().messages).toEqual([]);
+    });
+
+    it("会話を往復した後は元の削除完了で新しい選択を変更しない", async () => {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const deletion = chat().deleteMessage("A3");
+      await chat().selectSession(session2.id);
+      await chat().selectSession(session1.id);
+      gate.resolve();
+      await deletion;
+      expect(chat().messages).toBe(historyA);
+    });
+
+    it.each([false, true])(
+      "送信の準備中に別会話の行が入っても送らない（Agent=%s）",
+      async (agentMode) => {
+        useChatStore.setState({ agentMode });
+        vi.mocked(chatApi.listSummaries).mockImplementationOnce(async () => {
+          useChatStore.setState({
+            messages: [...chat().messages, historyB[0]],
+          });
+          return [];
+        });
+        const accepted = vi.fn();
+        await chat().sendMessage("Aの追加", undefined, {
+          _onAccepted: accepted,
+        });
+        expect(accepted).not.toHaveBeenCalled();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(mockListMessages).toHaveBeenCalledExactlyOnceWith(session1.id);
+        expect(chat().isStreaming).toBe(false);
+        expect(chat().messages).toEqual(historyA);
+      },
+    );
+
+    it.each([false, true])(
+      "別会話の行があれば受理せず選択先を読み直す（Agent=%s）",
+      async (agentMode) => {
+        useChatStore.setState({
+          activeSessionId: session2.id,
+          messages: [...historyB, historyA[0]],
+          agentMode,
+        });
+        const accepted = vi.fn();
+        await chat().sendMessage("Bの追加", undefined, {
+          _onAccepted: accepted,
+        });
+        expect(accepted).not.toHaveBeenCalled();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(mockListMessages).toHaveBeenCalledExactlyOnceWith(session2.id);
+        expect(chat().messages).toEqual(historyB);
+      },
+    );
+  });
+
   describe("selectSession", () => {
     it("does not stop or switch an active stream", async () => {
       useChatStore.setState({
@@ -10194,6 +10313,8 @@ describe("useChatStore", () => {
 
     it("passes full message history to API with system prompt prepended", async () => {
       useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
         messages: [
           makeMessage("user", "前の質問"),
           makeMessage("assistant", "前の回答"),
