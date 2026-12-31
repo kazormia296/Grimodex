@@ -3,21 +3,91 @@ import { describe, it, expect } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { SceneBeatNode } from "./SceneBeatNode";
+import { getDocText, RubyNode } from "./RubyNode";
 import { GeneratedProseBlockNode } from "./GeneratedProseBlockNode";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
-import { countSceneBodyChars } from "./charCountForBody";
+import {
+  countSceneBodyChars,
+  countSceneBodyCharsForDisplay,
+  getSceneBodyTextForDisplay,
+} from "./charCountForBody";
 
 function createEditor(content = "") {
   return new Editor({
     extensions: [
       StarterKit,
       SceneBeatNode,
+      RubyNode,
       GeneratedProseBlockNode,
       AuthorshipMark,
     ],
     content,
   });
 }
+
+describe("countSceneBodyCharsForDisplay", () => {
+  it("語数表示用本文は sceneBeat の文を除き、字数表示と同じ範囲になる", () => {
+    const editor = createEditor();
+    editor.commands.insertContent([
+      { type: "paragraph", content: [{ type: "text", text: "one two" }] },
+      {
+        type: "sceneBeat",
+        attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+        content: [{ type: "text", text: "frame instructions" }],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "three" }] },
+    ]);
+    const text = getSceneBodyTextForDisplay(editor.state.doc);
+    expect(text).toBe("one two\nthree");
+    expect(text.length).toBe(countSceneBodyCharsForDisplay(editor.state.doc));
+    editor.destroy();
+  });
+  it("sceneBeat を除き、ルビの親文字と段落境界を数える", () => {
+    const editor = createEditor();
+    editor.commands.insertContent([
+      { type: "paragraph", content: [{ type: "text", text: "本文" }] },
+      {
+        type: "sceneBeat",
+        attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+        content: [{ type: "text", text: "枠の文" }],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "後文" }] },
+    ]);
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(5);
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(
+      countSceneBodyChars(editor.state.doc) + 1,
+    );
+    editor.destroy();
+  });
+
+  it("ルビの親文字を含めて従来の本文文字数を返す", () => {
+    const editor = createEditor();
+    editor.commands.insertContent([
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "前" },
+          { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+        ],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "後" }] },
+    ]);
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(5);
+    editor.destroy();
+  });
+
+  it("枠だけの場面は0文字", () => {
+    const editor = createEditor();
+    editor.commands.insertContent({
+      type: "sceneBeat",
+      attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+      content: [{ type: "text", text: "枠の文" }],
+    });
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(0);
+    expect(getDocText(editor.state.doc).length).toBeGreaterThan(0);
+    editor.destroy();
+  });
+});
 
 describe("countSceneBodyChars", () => {
   it("通常段落のテキストを集計する", () => {

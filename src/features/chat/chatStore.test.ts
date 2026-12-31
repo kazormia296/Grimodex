@@ -73,10 +73,11 @@ import {
   isQuiescenceLeaseActive,
 } from "@/application/lifecycle/quiescenceLease";
 import {
+  canProceedAfterChatStop,
   confirmStopActiveTurn,
   useChatStopConfirmStore,
 } from "@/application/lifecycle/chatStopConfirm";
-import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import {
   isChatSceneTransitionBlocked,
   tryAcquireChatAnchorDeletionLease,
@@ -502,14 +503,10 @@ function switchAfterConfirmingStop(): {
   switching: Promise<void>;
   isSwitched: () => boolean;
 } {
-  registerActiveTurnStopper({
-    isActive: () => useChatStore.getState().isStreaming,
-    stop: () => useChatStore.getState().stopGeneration(),
-  });
   let switched = false;
   const switching = (async () => {
     const decision = confirmStopActiveTurn("switch");
-    if (decision !== true && !(await decision)) return;
+    if (decision !== true && !canProceedAfterChatStop(await decision)) return;
     const lease = acquireQuiescenceLease("project-load", {
       transition: {
         kind: "project",
@@ -1273,6 +1270,37 @@ describe("useChatStore", () => {
         useAiSettingsStore.setState({ settings: previousSettings });
         vi.unstubAllGlobals();
       }
+    });
+
+    it("retirePriorCapture 待ちの裏の回も、停止時に送信中の一覧から外す", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      const session = configurePlainCaptureTurn("https://api.example/v1");
+      const wait = deferred<void>();
+      const retire = vi.fn(async () => {
+        await wait.promise;
+        return { ok: true, value: { status: "legacy-only" } };
+      });
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }), retire);
+      const chat = useChatStore.getState;
+      const send = chat().sendMessage("質問");
+      try {
+        await vi.waitFor(() => expect(retire).toHaveBeenCalledOnce());
+        await chat().selectSession(null);
+        expect(chat().streamingSessionIds).toEqual(new Set([session.id]));
+        const decision = confirmStopActiveTurn("switch", "workspace_switch");
+        const request = useChatStopConfirmStore.getState().request;
+        expect(request?.kind).toBe("switch");
+        request?.answer(true);
+        expect(chat().streamingSessionIds.size).toBe(0);
+        expect(canProceedAfterChatStop(await decision)).toBe(true);
+      } finally {
+        wait.resolve();
+        await send;
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(chat().streamingSessionIds.size).toBe(0);
     });
 
     it("continues an unrestricted remote legacy send without retirement", async () => {
@@ -5718,6 +5746,96 @@ describe("useChatStore", () => {
         vi.unstubAllGlobals();
       }
     });
+
+    it.each(["了承", "断る", "保存失敗"])(
+      "裏の回だけの終了確認: %s",
+      async (choice) => {
+        const chat = useChatStore.getState;
+        useChatStore.setState({ sessions: [session2], activeSessionId: null });
+        const cleanup = vi.fn();
+        const started = deferred<void>();
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (_, __, callbacks) => {
+            callbacks.onTextDelta("途中の応答");
+            started.resolve();
+            return cleanup;
+          },
+        );
+        const close = vi.fn(async () => {});
+        const onFailure = vi.fn();
+        const controller = createCloseQuiescenceController({
+          hasImmediateVeto: () => false,
+          flush: () => flushStrictQuiescence(chatQuiescenceDependencies()),
+          close,
+          onFailure,
+        });
+        const send = chat()
+          .sendMessage("送信元の質問")
+          .catch((error: unknown) => error);
+        try {
+          await started.promise;
+          expect(chat().activeSessionId).toBe(session1.id);
+          await chat().selectSession(session2.id);
+          const shown = chat().messages;
+          expect(chat().streamingSessionIds).toEqual(new Set([session1.id]));
+          expect(chat().isStreaming).toBe(false);
+          controller.handleCloseRequest({ preventDefault: vi.fn() });
+          const request = useChatStopConfirmStore.getState().request;
+          expect(request?.kind).toBe("close");
+          if (choice === "保存失敗")
+            mockAddMessage.mockRejectedValueOnce(new Error("write failed"));
+          request?.answer(choice !== "断る");
+          if (choice === "断る") {
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(cleanup).not.toHaveBeenCalled();
+            expect(chat().streamingSessionIds).toEqual(new Set([session1.id]));
+            expect(mockAddMessage).not.toHaveBeenCalled();
+            expect(close).not.toHaveBeenCalled();
+            return;
+          }
+          expect(cleanup).toHaveBeenCalledOnce();
+          await send;
+          expect(chat().messages).toBe(shown);
+          expect(chat().streamingDraft).toBeNull();
+          expect(chat().isStreaming).toBe(false);
+          expect(chat().streamingSessionIds.size).toBe(0);
+          if (choice === "保存失敗") {
+            await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+            expect(close).not.toHaveBeenCalled();
+            expect(collectQuiescenceProviderRecovery()).toContainEqual(
+              expect.objectContaining({
+                sessionId: session1.id,
+                assistantMessage: expect.objectContaining({
+                  content: "途中の応答",
+                }),
+              }),
+            );
+          } else {
+            await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+            expect(onFailure).not.toHaveBeenCalled();
+            expect(mockAddMessage).toHaveBeenCalledTimes(2);
+            expect(mockAddMessage).toHaveBeenCalledWith(
+              session1.id,
+              "assistant",
+              "途中の応答",
+              expect.objectContaining({
+                metadata: JSON.stringify({ stopped: true }),
+              }),
+            );
+          }
+        } finally {
+          controller.cancel();
+          _resetQuiescenceLeasesForTests();
+          if (chat().streamingSessionIds.has(session1.id)) {
+            await chat().selectSession(session1.id);
+            chat().stopGeneration();
+          }
+          await send;
+          __discardPendingCompletedChatTurnsForTests();
+        }
+      },
+    );
 
     it("keeps a switch waiting for the chat turn stopped by its confirmation", async () => {
       Object.assign(globalThis, { [LIFECYCLE_TRACE_OPT_IN_KEY]: true });

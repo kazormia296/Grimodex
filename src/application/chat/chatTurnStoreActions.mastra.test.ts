@@ -51,6 +51,11 @@ import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefau
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { shouldAbortMastraTurn } from "./shouldAbortMastraTurn";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
+import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import type { MastraAgentTurnStartOutcome } from "@/lib/mastraAgentTurn";
 import { parseMastraAgentTurnReplyTextPayload } from "@/../electron/shared/mastraAgentTurnReplyText";
 import {
@@ -331,6 +336,43 @@ function executionContext(): MastraTurnExecutionContext {
 }
 
 describe("Mastra renderer turn admission", () => {
+  it.each([
+    ["anthropic", true],
+    ["openai", true],
+    ["openrouter", true],
+    ["ollama", false],
+    ["openai-compatible", false],
+    ["sakana", false],
+    ["ai-novelist", false],
+  ] as const)("%s の Agent 受付と対象外の組合せ", (provider, base) => {
+    const input = {
+      ...eligibility,
+      provider,
+      apiVariant: provider === "ai-novelist" ? "v1" : null,
+      resolvedEndpointId: provider === "openai-compatible" ? "local" : null,
+      toolProtocol: "native",
+    };
+    const { shouldUse } = chatTurnMastraEngine;
+    expect(shouldUse(input)).toBe(true);
+    expect(shouldUse({ ...input, toolProtocol: "hermes" })).toBe(false);
+    expect(shouldUse({ ...input, toolProtocol: undefined })).toBe(base);
+    expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(base);
+  });
+
+  it.each([null, "legacy", "v2"])(
+    "AI のべりすとは native でも v1 以外（%s）を断る",
+    (apiVariant) => {
+      expect(
+        chatTurnMastraEngine.shouldUse({
+          ...eligibility,
+          provider: "ai-novelist",
+          toolProtocol: "native",
+          apiVariant,
+        }),
+      ).toBe(false);
+    },
+  );
+
   it.each([
     ["provider", { provider: "cli" }],
     ["persisted session", { chatSessionId: null }],
@@ -1360,6 +1402,111 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(chat().streamingDraft).toBeNull();
     });
 
+    it("終了確認中に表示中の回が始まれば、再確認して両方の保存を待って閉じる", async () => {
+      const close = vi.fn(async () => {});
+      const onFailure = vi.fn();
+      const controller = createCloseQuiescenceController({
+        hasImmediateVeto: () => false,
+        flush: () => flushQuiescenceProviderStage("scoped-mutations"),
+        close,
+        onFailure,
+      });
+      respond({ ...aborted, finalText: "途中 A" }, () => reply("途中 A"));
+      const finishA = holdReply();
+      const sendingA = chat().sendMessage("質問 A");
+      let sendingB: Promise<void> | undefined;
+      let finishB: (() => void) | undefined;
+      try {
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        const [, , { runtime, set }] = mastraMocks.registerQuestion.mock
+          .lastCall! as Parameters<
+          typeof import("./mastraAgentTurnResponder").registerMastraAgentTurnResponder
+        >;
+        const control = getActiveTurnStopper()!.scope!().controls![0];
+        const resolved = vi.fn(() => [control.stopCause, control.aborted]);
+        runtime.register(
+          {
+            sessionId: session.id,
+            projectId: session.projectId,
+            sceneId: session.nodeId,
+            toolCallId: "ask-a",
+            spec: {
+              questions: [
+                {
+                  question: "質問",
+                  kind: "text",
+                  options: [],
+                  allowFreeText: true,
+                },
+              ],
+            },
+            dismissNote: "",
+          },
+          resolved,
+          set,
+        );
+        await chat().selectSession(other.id);
+        controller.handleCloseRequest({ preventDefault: vi.fn() });
+        const first = useChatStopConfirmStore.getState().request;
+        expect(first?.kind).toBe("close");
+        useChatStore.setState({
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            ({ name }) => name === tool.name,
+          ),
+        });
+        respond({ ...aborted, finalText: "途中 B" }, () => reply("途中 B"));
+        finishB = holdReply();
+        sendingB = chat().sendMessage("質問 B");
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledTimes(2),
+        );
+        first?.answer(true);
+        await vi.waitFor(() =>
+          expect(useChatStopConfirmStore.getState().request?.kind).toBe(
+            "close",
+          ),
+        );
+        expect(mastraMocks.cancel).not.toHaveBeenCalled();
+        expect(close).not.toHaveBeenCalled();
+        expect(resolved).not.toHaveBeenCalled();
+        useChatStopConfirmStore.getState().request?.answer(true);
+        expect(resolved).toHaveReturnedWith(["window_close", true]);
+        expect(chat().pendingUserQuestionBySession.size).toBe(0);
+        await vi.waitFor(() =>
+          expect(mastraMocks.cancel).toHaveBeenCalledTimes(2),
+        );
+        expect(chat().streamingSessionIds).toEqual(
+          new Set([session.id, other.id]),
+        );
+        finishB();
+        await sendingB;
+        expect(close).not.toHaveBeenCalled();
+        finishA();
+        await sendingA;
+        await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+        expect(onFailure).not.toHaveBeenCalled();
+        expect(chat().streamingSessionIds.size).toBe(0);
+        expect(
+          savedAssistants().map(([id, , text, extra]) => [
+            id,
+            text,
+            JSON.parse(extra!.metadata!).stopped,
+          ]),
+        ).toEqual([
+          [other.id, "途中 B", true],
+          [session.id, "途中 A", true],
+        ]);
+      } finally {
+        controller.cancel();
+        finishA();
+        finishB?.();
+        await Promise.all([sendingA, sendingB]);
+        _resetQuiescenceLeasesForTests();
+      }
+    });
+
     it.each([session.id, other.id])(
       "同じ会話の再入を断り、並行する二つの回のうち表示中の %s だけを停止する",
       async (target) => {
@@ -1677,6 +1824,16 @@ describe("Mastra の道具だけの返答の保存", () => {
         expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
       },
     );
+
+    it("Agent オフでは native の追加提供元を送信前に断る", async () => {
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, provider: "sakana", model: "fugu" },
+      });
+      await useChatStore.getState().sendMessage("今回");
+      expect(mastraMocks.start).not.toHaveBeenCalled();
+      expect(chatApi.sendChatMessageStream).not.toHaveBeenCalled();
+      expect(useChatStore.getState().error).toBeTruthy();
+    });
 
     it("閉じた画面では従来の逐次送信だけを呼ぶ", async () => {
       mastraMocks.agentOffOpen = false;
@@ -2003,6 +2160,39 @@ describe("Mastra の道具だけの返答の保存", () => {
           ["assistant", "answer"],
         ]);
       }
+    },
+  );
+
+  it.each([
+    ["ai-novelist", "spiko_ultra", "v1", null],
+    ["openai-compatible", "local-model", "responses", "local"],
+  ] as const)(
+    "%s の解決済みの API 版と接続先で Agent を開始する",
+    async (provider, model, apiVariant, endpointId) => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider,
+          model,
+          openaiCompatibleEndpoints: [
+            {
+              id: "local",
+              label: "local",
+              baseUrl: "http://127.0.0.1:12345",
+              apiVariant: "responses",
+            },
+          ],
+        },
+      });
+      await send();
+      expect(mastraMocks.start.mock.calls[0]?.[0].route).toMatchObject({
+        provider,
+        model,
+        apiVariant,
+        endpointId,
+        resolvedToolProtocol: "native",
+      });
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
     },
   );
 

@@ -1,5 +1,8 @@
 import type { ChatState } from "./chatStoreTypes";
-import type { TurnCoordinator } from "@/features/chat/turn/turnCoordinator";
+import type {
+  TurnControl,
+  TurnCoordinator,
+} from "@/features/chat/turn/turnCoordinator";
 import {
   parseChangePayload,
   payloadStringArray,
@@ -14,6 +17,7 @@ import {
 } from "@/lib/chatNavigationGuard";
 import { registerSceneAuthorityCommitSink } from "@/application/tree/sceneAuthorityRegistry";
 import {
+  type ActiveTurnStopper,
   flushUnboundChatInputReturns,
   registerActiveTurnStopper,
 } from "@/lib/activeTurnStopRegistry";
@@ -21,8 +25,7 @@ import {
 type ChatNavigationState = Pick<
   ChatState,
   "agentMode" | "isStreaming" | "setActiveSceneId" | "stopGeneration"
-> &
-  Partial<
+> & { stopConfirmedTurns?: ActiveTurnStopper["stopAll"] } & Partial<
     Pick<
       ChatState,
       | "activeSessionId"
@@ -129,17 +132,27 @@ export function installChatNavigationBlockers(input: {
   registerActiveTurnStopper({
     isActive,
     scope: () => {
-      const { activeSessionId, turnStartGeneration, streamingSessionIds } =
-        input.getState();
-      const sessionId = activeSessionId ?? null;
+      const state = input.getState();
+      const sessionId = state.activeSessionId ?? null;
+      const ids = new Set(state.streamingSessionIds);
+      if (state.isStreaming) ids.add(sessionId);
+      const controls: TurnControl[] = [];
+      let hasOtherTurn = false;
+      for (const id of ids) {
+        const control = input.activeTurn?.(id);
+        if (control?.aborted) continue;
+        if (control) controls.push(control);
+        if (id !== sessionId) hasOtherTurn = true;
+      }
       return {
         sessionId,
-        generation: turnStartGeneration ?? 0,
-        hasOtherTurn: [...(streamingSessionIds ?? [])].some(
-          (id) => id !== sessionId,
-        ),
+        generation: state.turnStartGeneration ?? 0,
+        hasOtherTurn,
+        controls,
       };
     },
+    stopAll: (cause, controls) =>
+      input.getState().stopConfirmedTurns?.(cause, controls),
     cancelPendingRetry: () => {
       input.getState().cancelRateLimitRetry?.();
       flushUnboundChatInputReturns?.();

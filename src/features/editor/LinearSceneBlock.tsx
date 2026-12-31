@@ -31,6 +31,7 @@ import {
   notePlainPasteKeyDown,
 } from "@/features/editor/markdownPaste";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { fillPlacedBeatPreview } from "@/features/editor/placedBeatPreviewBackfill";
 import { getSceneVersion, loadSceneFull } from "@/features/tree/api";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
 import {
@@ -118,6 +119,10 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { buildEditorContentStyle } from "@/features/editor/editorLayout";
 import { useAttributionStore } from "@/features/attribution/attributionStore";
 import { getDocText } from "@/features/editor/RubyNode";
+import {
+  countSceneBodyCharsForDisplay,
+  getSceneBodyTextForDisplay,
+} from "@/features/editor/charCountForBody";
 import {
   countUnitLabelKey,
   countWords,
@@ -753,7 +758,7 @@ function MountedSceneBlock({
         statTimerRef.current = window.setTimeout(() => {
           statTimerRef.current = null;
           if (e.isDestroyed) return;
-          const count = getDocText(e.state.doc).length;
+          const count = countSceneBodyCharsForDisplay(e.state.doc);
           setCharCount(count);
           useTreeStore.getState().setCharCount(sceneId, count);
         }, 200);
@@ -856,7 +861,7 @@ function MountedSceneBlock({
           commit: (baseline) => {
             sceneVersionRef.current = baseline.version;
             sceneBodyBaselineRef.current = baseline;
-            const count = getDocText(editor.state.doc).length;
+            const count = countSceneBodyCharsForDisplay(editor.state.doc);
             setCharCount(count);
             useTreeStore.getState().setCharCount(sceneId, count);
           },
@@ -1041,7 +1046,7 @@ function MountedSceneBlock({
         } finally {
           finishExternalUpdate();
         }
-        const count = getDocText(currentEditor.state.doc).length;
+        const count = countSceneBodyCharsForDisplay(currentEditor.state.doc);
         setCharCount(count);
         useTreeStore.getState().setCharCount(sceneId, count);
       }
@@ -1150,7 +1155,7 @@ function MountedSceneBlock({
         } finally {
           finishExternalUpdate();
         }
-        const count = getDocText(editor.state.doc).length;
+        const count = countSceneBodyCharsForDisplay(editor.state.doc);
         setCharCount(count);
         useTreeStore.getState().setCharCount(sceneId, count);
       },
@@ -1356,6 +1361,7 @@ function MountedSceneBlock({
           emitUpdate: false,
           errorOnInvalidContent: true,
         });
+        fillPlacedBeatPreview(sceneId, parsed);
         debugLog.info(
           "LinearSceneBlock",
           `load ${sceneId.slice(0, 8)}`,
@@ -1383,11 +1389,10 @@ function MountedSceneBlock({
         finishExternalUpdate();
       }
 
-      const text = getDocText(editor!.state.doc);
-      const count = text.length;
+      const count = countSceneBodyCharsForDisplay(editor!.state.doc);
       setCharCount(count);
       setIsLoading(false);
-      wasEmptyRef.current = count === 0;
+      wasEmptyRef.current = getDocText(editor!.state.doc).length === 0;
       useTreeStore.getState().setCharCount(sceneId, count);
 
       // Load authorship spans. This sidecar is optional: failure must not leave
@@ -1518,7 +1523,7 @@ function MountedSceneBlock({
   const wordCount = useMemo(
     () =>
       primaryUnit === "word" && editor && charCount > 0
-        ? countWords(getDocText(editor.state.doc), lang)
+        ? countWords(getSceneBodyTextForDisplay(editor.state.doc), lang)
         : 0,
     [primaryUnit, lang, editor, charCount],
   );

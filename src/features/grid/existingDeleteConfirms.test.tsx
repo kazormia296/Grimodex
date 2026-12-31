@@ -43,6 +43,31 @@ afterEach(() => {
 });
 
 describe("existing sidebar confirm (DeleteConfirmDialog)", () => {
+  it("counts a scene with placed beats in the confirmation count", () => {
+    useTreeStore.setState({
+      charCounts: { "scene-1": 0 },
+      nodePreviews: { "scene-1": { placed: '["枠"]', unplaced: null } },
+    });
+    render(
+      <DeleteConfirmDialog
+        ids={["scene-1"]}
+        childMap={{}}
+        nodeMap={{
+          "scene-1": {
+            id: "scene-1",
+            nodeType: "scene",
+            synopsis: null,
+          } as never,
+        }}
+        reveal={null}
+        projectId="proj-existing"
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/1件のシーン/)).toBeInTheDocument();
+  });
+
   it("shows the count line and confirms through the token with the project", async () => {
     const onConfirm = vi.fn();
     render(

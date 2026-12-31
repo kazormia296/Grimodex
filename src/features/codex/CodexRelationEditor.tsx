@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { CodexRelationReviewProposal } from "./codexStructureExtractionStore";
+import { CodexRelationReading } from "./CodexRelationReading";
 import {
   registerRelationDraftFlusher,
   type RelationDraftFlush,
@@ -248,6 +249,11 @@ export function CodexRelationEditor({
           <p className="truncate font-medium">{proposal.objectLabel}</p>
         </div>
       </div>
+      <CodexRelationReading
+        from={proposal.subjectLabel}
+        to={proposal.objectLabel}
+        label={forwardLabel.value}
+      />
       <button
         type="button"
         className="self-start rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
