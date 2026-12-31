@@ -14,6 +14,7 @@ import { toast } from "sonner";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import { ReadingsBackfillSection } from "@/features/settings/categories/ReadingsBackfillSection";
 import { useCodexStore } from "./codexStore";
+import { inferReadings } from "./codexYomi";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   replaceSummary,
@@ -63,7 +64,7 @@ vi.mock("@/db/client", async () => {
         from: (table: unknown) => ({
           where: () =>
             table === codexEntries
-              ? Object.assign(exists ? [{ ...row }] : [], {
+              ? Object.assign(exists ? [readEntry()] : [], {
                   limit: () => [{ ...row }],
                 })
               : Object.assign([], { orderBy: async () => [] }),
@@ -88,8 +89,9 @@ vi.mock("@/features/ai-policy/policyGuard", async (original) => ({
 vi.mock("./codexYomi", () => ({
   YOMI_MAX_ENTRIES: 20,
   listYomiHiddenIds: async () => new Set(),
-  inferReadings: async () =>
-    new Map([[ENTRY_ID, [{ surface: "霧雨", yomi: "きりさめ" }]]]),
+  inferReadings: vi.fn(
+    async () => new Map([[ENTRY_ID, [{ surface: "霧雨", yomi: "きりさめ" }]]]),
+  ),
 }));
 vi.mock("./typeApi", async (original) => ({
   ...(await original<typeof import("./typeApi")>()),
@@ -166,6 +168,7 @@ function entryRow(name: string, version: number): CodexEntry {
 }
 
 let row: CodexEntry;
+let readEntry: () => CodexEntry;
 let exists: boolean;
 let previousProjectId: string | null;
 const listed = entryRow(OLD_NAME, 3);
@@ -179,6 +182,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(toast, "error").mockReturnValue(0);
   row = entryRow(NEW_NAME, 4);
+  readEntry = () => ({ ...row });
   exists = true;
   useGlobalHistoryStore.getState().clear();
   listEntriesMock.mockResolvedValue([listed]);
@@ -559,6 +563,38 @@ it.each([
     );
     expect(row.summary).toBe("外の要約");
   }
+});
+
+it("読みの一括補完後の確認に失敗しても、開いたままの詳細欄で補完した版から代表読みを保存する", async () => {
+  row = entryRow("霧雨", 1);
+  await selectCurrent();
+  const input = screen.getByTestId("codex-hero-reading-input");
+  let failures = 0;
+  readEntry = () => {
+    // 書込み後の API の読み直し 2 回と、一括補完の確認 1 回だけ失敗させる。
+    if (row.version === 2 && failures < 3) {
+      failures++;
+      throw new Error("read after write failed");
+    }
+    return { ...row };
+  };
+  render(<ReadingsBackfillSection />);
+  await userEvent.click(screen.getByTestId("readings-backfill-run"));
+  expect(failures).toBe(3);
+  expect(useCodexStore.getState().entries[0]).toEqual(row);
+  expect(useCodexStore.getState().selectedEntry).toEqual(row);
+  expect(input).toBeInTheDocument();
+
+  fireEvent.change(input, { target: { value: "きりあめ" } });
+  await act(async () => {
+    fireEvent.blur(input);
+  });
+  expect(inferReadings).toHaveBeenCalledOnce();
+  expect(writes()).toMatchObject([
+    { baseVersion: 1, readings: '{"霧雨":["きりさめ"]}' },
+    { baseVersion: 2, readings: '{"霧雨":["きりあめ"]}' },
+  ]);
+  expect(row).toMatchObject({ version: 3, readings: '{"霧雨":["きりあめ"]}' });
 });
 
 it("同じ項目の選び直しでは表示中の要約の版で削除を照合する", async () => {

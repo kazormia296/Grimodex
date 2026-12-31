@@ -14,6 +14,7 @@ import {
   type CodexEntry,
 } from "@/features/codex/api";
 import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
+import { CodexEntryWriteUnverifiedError } from "@/features/codex/entryExclusion";
 import { parseAliases } from "@/features/codex/codexMatcher";
 import {
   parseReadings,
@@ -56,7 +57,7 @@ interface EntrySave {
   failed: number;
   /** 書けたかどうかを確かめられなかった読みの数。件数には入れず、成功の文も出さない。 */
   unconfirmed: number;
-  /** 書けた行の版（書込みが版を返した時だけ）と、書けた後の行。 */
+  /** 詳細欄に知らせる版。読みの件数を確認できなくても、書込みが返した版は残す。 */
   version?: number;
   row?: CodexEntry;
 }
@@ -147,7 +148,20 @@ async function writeEstimatedReadings(
     );
   } catch (err) {
     debugLog.error("ReadingsBackfill", "save failed", errorDetail(err));
-    return confirmAfterFailedWrite(projectId, id, baseVersion, added);
+    const result = await confirmAfterFailedWrite(
+      projectId,
+      id,
+      baseVersion,
+      added,
+    );
+    if (
+      err instanceof CodexEntryWriteUnverifiedError &&
+      err.id === id &&
+      err.version === baseVersion + 1
+    ) {
+      return { ...result, version: err.version };
+    }
+    return result;
   }
   // 戻り値 undefined = 0 行マッチ (実行中に対象が削除された等) = 未永続化。
   // written には数えない。
@@ -349,7 +363,7 @@ export function ReadingsBackfillSection() {
             totals.failed += result.failed;
             totals.unconfirmed += result.unconfirmed;
             if (result.attempted) totals.attempted = true;
-            if (result.written > 0 && result.version !== undefined) {
+            if (result.version !== undefined) {
               totals.saved.push({
                 id,
                 version: result.version,
