@@ -10,17 +10,26 @@ export interface CodexMatchTarget {
   excludedAliases?: string[] | string | null;
 }
 
+/**
+ * 別名の列を、文字列の要素だけの配列にする。配列でない列・壊れた列は空。
+ * 文字列でない要素（数値・真偽値・null・オブジェクト）は照合に使わない。
+ * 数値の「1」を照合に使うと、本文の普通の数字に当たるため。
+ */
 export function parseAliases(
   raw: string[] | string | null | undefined,
 ): string[] {
   if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as string[]) : [];
-  } catch {
-    return [];
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
   }
+  return Array.isArray(parsed)
+    ? parsed.filter((value): value is string => typeof value === "string")
+    : [];
 }
 
 export interface CodexMatch {

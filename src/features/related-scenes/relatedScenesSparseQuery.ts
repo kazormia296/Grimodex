@@ -136,6 +136,9 @@ function mentionedCodexTerms(
   for (const [entryId] of ordered) {
     const target = byId.get(entryId);
     if (!target) continue;
+    // 文字列でない要素が混じる別名の列は、従来どおり従来の query に戻す（例外で戻る）。
+    assertStringAliasColumn(target.excludedAliases);
+    assertStringAliasColumn(target.aliases);
     const excluded = new Set(
       parseAliases(target.excludedAliases)
         .filter((alias) => typeof alias === "string")
@@ -150,6 +153,24 @@ function mentionedCodexTerms(
     out.push(...names);
   }
   return out;
+}
+
+function assertStringAliasColumn(raw: unknown): void {
+  if (raw == null) return;
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+  }
+  if (
+    Array.isArray(parsed) &&
+    !parsed.every((value) => typeof value === "string")
+  ) {
+    throw new Error("alias column has a non-string element");
+  }
 }
 
 interface PmJsonNode {
