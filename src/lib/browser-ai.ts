@@ -155,7 +155,7 @@ export interface BrowserAiRequest {
 export type BrowserAiCompletion = AgentLLMResponse;
 
 export interface BrowserAiStreamDone {
-  stopReason: AgentLLMResponse["stopReason"] | "stopped" | "missing_terminal";
+  stopReason: string;
   inputTokens?: number;
   outputTokens?: number;
   /** Internal transport evidence used when abort races provider completion. */
@@ -786,11 +786,11 @@ function isAiNovelistLegacy(request: {
 
 function parseAiNovelistLegacyResponse(
   result: Record<string, unknown>,
-): BrowserAiCompletion {
+): BrowserAiStreamDone & { blocks: ResponseBlock[] } {
   const data = result.data;
   let content = "";
   let usage: Record<string, unknown> = {};
-  let stopReason: AgentLLMResponse["stopReason"] = "end_turn";
+  let stopReason = "end_turn";
   if (Array.isArray(data)) {
     content = typeof data[0] === "string" ? data[0] : "";
   } else if (typeof data === "string") {
@@ -805,7 +805,8 @@ function parseAiNovelistLegacyResponse(
     content =
       choiceText ||
       (typeof object["0"] === "string" ? (object["0"] as string) : "");
-    stopReason = normalizeStopReason(first.finish_reason);
+    if (first.finish_reason != null)
+      stopReason = normalizeStreamStopReason(first.finish_reason);
     usage =
       object.usage && typeof object.usage === "object"
         ? (object.usage as Record<string, unknown>)
@@ -845,18 +846,25 @@ function requireBrowserAiRequest(request: BrowserAiRequest): void {
   }
 }
 
-function normalizeStopReason(value: unknown): AgentLLMResponse["stopReason"] {
-  if (value === "tool_use" || value === "tool_calls") return "tool_use";
-  if (value === "max_tokens" || value === "length") return "max_tokens";
-  return "end_turn";
+// 再生成の置き換えを判断するまで、未知の終了理由を end_turn に丸めない。
+function normalizeStreamStopReason(value: unknown): string {
+  if (value === "stop") return "end_turn";
+  if (value === "tool_calls") return "tool_use";
+  if (value === "length") return "max_tokens";
+  return typeof value === "string" ? value : "other";
 }
 
-export async function completeBrowserAiRequest(
+function normalizeStopReason(value: unknown): AgentLLMResponse["stopReason"] {
+  const reason = normalizeStreamStopReason(value);
+  return reason === "tool_use" || reason === "max_tokens" ? reason : "end_turn";
+}
+
+async function fetchBrowserAiCompletion(
   request: BrowserAiRequest,
-  signal?: AbortSignal,
-  onEffectiveRequest?: BrowserAiEffectiveRequestObserver,
-  receiptKind: BrowserAiEffectiveRequestKind = "single",
-): Promise<BrowserAiCompletion> {
+  signal: AbortSignal | undefined,
+  onEffectiveRequest: BrowserAiEffectiveRequestObserver | undefined,
+  receiptKind: BrowserAiEffectiveRequestKind,
+): Promise<Record<string, unknown>> {
   requireBrowserAiRequest(request);
   const headers = buildHeaders(request.provider, request.apiKey ?? "");
   const url = chatEndpoint(request.provider, request);
@@ -885,10 +893,27 @@ export async function completeBrowserAiRequest(
     throw createHttpFailure("AI request failed", resp, errMsg, url, "chat");
   }
 
-  const result = (await resp.json()) as Record<string, unknown>;
+  return (await resp.json()) as Record<string, unknown>;
+}
 
+export async function completeBrowserAiRequest(
+  request: BrowserAiRequest,
+  signal?: AbortSignal,
+  onEffectiveRequest?: BrowserAiEffectiveRequestObserver,
+  receiptKind: BrowserAiEffectiveRequestKind = "single",
+): Promise<BrowserAiCompletion> {
+  const result = await fetchBrowserAiCompletion(
+    request,
+    signal,
+    onEffectiveRequest,
+    receiptKind,
+  );
   if (isAiNovelistLegacy(request)) {
-    return parseAiNovelistLegacyResponse(result);
+    const response = parseAiNovelistLegacyResponse(result);
+    return {
+      ...response,
+      stopReason: normalizeStopReason(response.stopReason),
+    };
   }
 
   if (request.provider === "anthropic") {
@@ -984,11 +1009,13 @@ async function streamBrowserAiRequest(
 ): Promise<void> {
   requireBrowserAiRequest(request);
   if (isAiNovelistLegacy(request)) {
-    const response = await completeBrowserAiRequest(
-      request,
-      signal,
-      onEffectiveRequest,
-      "stream",
+    const response = parseAiNovelistLegacyResponse(
+      await fetchBrowserAiCompletion(
+        request,
+        signal,
+        onEffectiveRequest,
+        "stream",
+      ),
     );
     for (const block of response.blocks) {
       if (block.type === "text" || block.type === "thinking") {
@@ -1106,7 +1133,7 @@ async function streamBrowserAiRequest(
           outputTokens = usage.output_tokens;
         }
         if (delta.stop_reason != null && !providerTerminalObserved) {
-          stopReason = normalizeStopReason(delta.stop_reason);
+          stopReason = normalizeStreamStopReason(delta.stop_reason);
           observeProviderTerminal();
         } else {
           refreshProviderTerminal();
@@ -1143,7 +1170,7 @@ async function streamBrowserAiRequest(
         reason !== "" &&
         reason !== "null"
       ) {
-        stopReason = normalizeStopReason(reason);
+        stopReason = normalizeStreamStopReason(reason);
         observeProviderTerminal();
       }
     }

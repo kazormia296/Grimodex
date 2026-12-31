@@ -442,11 +442,14 @@ registerChatContextPreparation(chatContextPreparationComposition);
 /**
  * Helper: set up sendChatMessageStream mock to immediately call onTextDelta + onDone.
  */
-function mockStreamResponse(text: string, stopReason = "end_turn") {
+function mockStreamResponse(
+  text: string,
+  completion = { stopReason: "end_turn" },
+) {
   mockSendChatMessageStream.mockImplementation(
     async (_messages, _params, callbacks: StreamCallbacks) => {
       callbacks.onTextDelta(text);
-      callbacks.onDone({ stopReason });
+      callbacks.onDone(completion);
       return () => {};
     },
   );
@@ -6945,6 +6948,12 @@ describe("useChatStore", () => {
       ["再生成", "null", "", "missing_terminal"],
       ["再生成", "", "", "missing_terminal"],
       ["再生成", null, "data: [DONE]", "end_turn"],
+      [
+        "再生成",
+        null,
+        'data: {"choices":[{"finish_reason":"future_reason"}]}\n\ndata: [DONE]',
+        "future_reason",
+      ],
     ] as const)(
       "互換 SSE の%sで本文を保存し、正常終了したときだけ元の返答を置き換える（finish_reason=%j、末尾=%j、%s）",
       async (operation, reason, terminal, stopReason) => {
@@ -7032,15 +7041,122 @@ describe("useChatStore", () => {
       },
     );
 
-    it.each(["error", "length", "max_tokens", "stopped"])(
-      "再生成が %s で終わったときは元の返答と受信した本文を残す",
+    it.each([
+      ["codex", "app-server", "completed"],
+      ["opencode", "exec", "stop"],
+      ["claude", "exec", "stop_sequence"],
+      ["codex", "exec", "end_turn"],
+    ] as const)(
+      "%s (%s) の再生成が %s なら印を付けず、保存後に元の返答を置き換える",
+      async (kind, codexTransport, stopReason) => {
+        const previous = useAiSettingsStore.getState().settings;
+        onTestFinished(() =>
+          useAiSettingsStore.setState({ settings: previous }),
+        );
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            model: "test",
+            cli: { kind, binaryPath: kind, model: "test", codexTransport },
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        const finish = (callbacks: StreamCallbacks) => {
+          callbacks.onTextDelta("新しい返答");
+          callbacks.onDone({ stopReason });
+          return () => {};
+        };
+        if (codexTransport === "app-server") {
+          mockSendCodexAppTurn.mockImplementationOnce(async (_, callbacks) =>
+            finish(callbacks),
+          );
+        } else {
+          const send = vi
+            .spyOn(await import("./cliApi"), "sendCliChatStream")
+            .mockImplementationOnce(async (_, _context, callbacks) =>
+              finish(callbacks),
+            );
+          onTestFinished(() => {
+            send.mockRestore();
+          });
+        }
+
+        await useChatStore.getState().regenerate(msg2.id);
+
+        const { messages, error } = useChatStore.getState();
+        expect(error).toBeNull();
+        const reply = messages.at(-1);
+        expect(reply?.content).toBe("新しい返答");
+        const saved = mockAddMessage.mock.calls.findIndex(
+          ([, role]) => role === "assistant",
+        );
+        expect(mockAddMessage.mock.calls[saved]).toEqual([
+          session1.id,
+          "assistant",
+          "新しい返答",
+          expect.objectContaining({ id: reply?.id }),
+        ]);
+        const metadata = mockAddMessage.mock.calls[saved][3]?.metadata;
+        expect(reply?.metadata ?? undefined).toBe(metadata);
+        expect(JSON.parse(metadata ?? "{}")).toEqual(
+          codexTransport === "app-server"
+            ? {
+                runtime: "codex-app-server",
+                usage_source: "app-server",
+                stop_reason: stopReason,
+              }
+            : {},
+        );
+        expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(msg2.id);
+        expect(mockAddMessage.mock.invocationCallOrder[saved]).toBeLessThan(
+          vi.mocked(chatApi.deleteMessage).mock.invocationCallOrder[0],
+        );
+        expect(messages.some((message) => message.id === msg2.id)).toBe(false);
+      },
+    );
+
+    it.each([
+      "error",
+      "length",
+      "max_tokens",
+      "stopped",
+      "missing_terminal",
+      "tool_use",
+      "tool_calls",
+      "tool-calls",
+      "function_call",
+      "content_filter",
+      "content-filter",
+      "model_context_window_exceeded",
+      "schema_enforcement_failed",
+      "pause_turn",
+      "refusal",
+      "interrupted",
+      "cancelled",
+      "canceled",
+      "failed",
+      "other",
+      "future_reason",
+      "",
+      " ",
+      "null",
+      null,
+      undefined,
+    ])(
+      "再生成が %j で終わったときは元の返答と受信した本文を残す",
       async (stopReason) => {
         useChatStore.setState({
           sessions: [session1],
           activeSessionId: session1.id,
           messages: [msg1, msg2],
         });
-        mockStreamResponse("途中の返答", stopReason);
+        // 型契約に反して終了理由が欠けた通知でも、元の行を消さない。
+        mockStreamResponse("途中の返答", { stopReason: stopReason as string });
 
         await useChatStore.getState().regenerate(msg2.id);
 
@@ -7048,6 +7164,20 @@ describe("useChatStore", () => {
         expect(chatApi.deleteMessage).not.toHaveBeenCalled();
         expect(messages).toContainEqual(msg2);
         expect(messages.at(-1)?.content).toBe("途中の返答");
+        const metadata = mockAddMessage.mock.calls.find(
+          ([, role]) => role === "assistant",
+        )?.[3]?.metadata;
+        expect(messages.at(-1)?.metadata ?? undefined).toBe(metadata);
+        if (stopReason === "length" || stopReason === "max_tokens") {
+          expect(metadata).toBe(JSON.stringify({ output_truncated: true }));
+        } else if (
+          stopReason === "stopped" ||
+          stopReason === "missing_terminal"
+        ) {
+          expect(metadata).toBe(JSON.stringify({ [stopReason]: true }));
+        } else {
+          expect(metadata).toBeUndefined();
+        }
         expect(mockAddMessage).toHaveBeenCalledWith(
           session1.id,
           "assistant",

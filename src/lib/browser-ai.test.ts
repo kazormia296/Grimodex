@@ -330,6 +330,49 @@ describe("structured browser AI transport", () => {
     ]);
   });
 
+  it.each([
+    ["anthropic", "stop_sequence", "stop_sequence"],
+    ["anthropic", "max_tokens", "max_tokens"],
+    ["anthropic", "tool_use", "tool_use"],
+    ["anthropic", "refusal", "refusal"],
+    ["anthropic", "", ""],
+    ["openai", "length", "max_tokens"],
+    ["openai", "tool_calls", "tool_use"],
+    ["openai", "error", "error"],
+    ["ai-novelist", undefined, "end_turn"],
+    ["ai-novelist", "", ""],
+    ["ai-novelist", "future_reason", "future_reason"],
+  ] as const)(
+    "%s の終了理由 %j を正常終了に丸めず %j として渡す",
+    async (provider, reason, expected) => {
+      const event =
+        provider === "anthropic"
+          ? { type: "message_delta", delta: { stop_reason: reason } }
+          : { choices: [{ finish_reason: reason }] };
+      mockFetch.mockResolvedValueOnce(
+        provider === "ai-novelist"
+          ? jsonResponse({ data: event })
+          : new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]`),
+      );
+      const done = vi.fn();
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-reason",
+          provider,
+          model: "test",
+          apiVariant: provider === "ai-novelist" ? "legacy" : undefined,
+          apiKey: "test",
+          messages: [{ role: "user", content: "質問" }],
+        },
+        { text: vi.fn(), done },
+      );
+      expect(done).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ stopReason: expected }),
+      );
+    },
+  );
+
   it("keeps the first provider terminal when the stream errors afterward", async () => {
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     const encoder = new TextEncoder();

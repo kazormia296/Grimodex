@@ -57,6 +57,7 @@ import {
   normalTurnLoopOptions,
   type createSessionForCurrentRuntime,
   type fetchRequiredProjectContext,
+  isNormalStreamEnd,
   isTruncatedStopReason,
   agentContinuationReason,
   streamAssistantMetadata,
@@ -1702,7 +1703,6 @@ export function createChatTurnStoreActions(
                   : null,
               });
 
-              // Build metadata: thinking blocks + codex records + stop flags
               const outputTruncated = isTruncatedStopReason(info.stopReason);
               const chatMetadata = streamAssistantMetadata({
                 stopReason: info.stopReason,
@@ -1813,7 +1813,7 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        if (info.stopReason === "end_turn")
+                        if (isNormalStreamEnd(info.stopReason))
                           await commitAssistantReplacement();
                       },
                     }

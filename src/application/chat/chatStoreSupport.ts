@@ -227,6 +227,16 @@ export function agentContinuationReason(
     : null;
 }
 
+// 未知の終了理由では、受信した本文も再生成前の返答も残す。
+export function isNormalStreamEnd(reason: string): boolean {
+  return (
+    reason === "end_turn" ||
+    reason === "completed" ||
+    reason === "stop" ||
+    reason === "stop_sequence"
+  );
+}
+
 /**
  * stream の応答の行の metadata。thinking、codex app-server の記録、停止と
  * 出力の打ち切りの印をまとめる。何も無ければ undefined。
@@ -264,14 +274,12 @@ export function streamAssistantMetadata(input: {
       metadataObj.codex_warnings = codex.warnings;
     }
   }
-  if (input.stopReason === "stopped") {
-    metadataObj.stopped = true;
-  }
-  if (input.stopReason === "missing_terminal") {
-    metadataObj.missing_terminal = true;
-  }
-  if (isTruncatedStopReason(input.stopReason)) {
-    metadataObj.output_truncated = true;
+  if (!isNormalStreamEnd(input.stopReason)) {
+    if (input.stopReason === "stopped") metadataObj.stopped = true;
+    else if (input.stopReason === "missing_terminal")
+      metadataObj.missing_terminal = true;
+    else if (isTruncatedStopReason(input.stopReason))
+      metadataObj.output_truncated = true;
   }
   return Object.keys(metadataObj).length > 0
     ? JSON.stringify(metadataObj)
