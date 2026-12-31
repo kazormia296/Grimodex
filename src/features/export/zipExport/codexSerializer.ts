@@ -5,7 +5,7 @@ import {
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { ZipExportSettings } from "./types";
-import { resolveUniqueSlug, slugifyTitle } from "./slug";
+import { reservePaths, slugifyTitle } from "./slug";
 
 function parseJsonArray(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -52,11 +52,34 @@ export interface CodexFileEntry {
   content: string;
 }
 
+// Custom types can share the foreshadows directory, so plan both lists together.
+export function reserveCodexPaths(
+  paths: Set<string>,
+  entries: CodexEntry[],
+  foreshadows: { title: string }[],
+) {
+  const stems = reservePaths(
+    paths,
+    [
+      ...entries.map(
+        (e) =>
+          `codex/${slugifyTitle(e.type || "misc")}/${slugifyTitle(e.name)}`,
+      ),
+      ...foreshadows.map((f) => `codex/foreshadows/${slugifyTitle(f.title)}`),
+    ],
+    [".md"],
+  );
+  return {
+    codex: stems.slice(0, entries.length),
+    foreshadows: stems.slice(entries.length),
+  };
+}
+
 export function serializeCodexEntries(
   entries: CodexEntry[],
   settings: ZipExportSettings,
+  stems = reserveCodexPaths(new Set(), entries, []).codex,
 ): CodexFileEntry[] {
-  const usedByDir = new Map<string, Set<string>>();
   const files: CodexFileEntry[] = [];
   const markdownOptions = {
     rubyStyle: settings.rubyFormatForArchive,
@@ -65,18 +88,13 @@ export function serializeCodexEntries(
     strictLineBreaks: true,
   };
 
-  for (const entry of entries) {
-    const typeSlug = slugifyTitle(entry.type || "misc");
-    const used = usedByDir.get(typeSlug) ?? new Set<string>();
-    usedByDir.set(typeSlug, used);
-    const nameSlug = resolveUniqueSlug(entry.name, used);
-
+  for (const [i, entry] of entries.entries()) {
     const body = renderPmDocToArchiveMarkdown(entry.content, markdownOptions);
     const notes = renderCodexNotesMarkdown(entry.notes ?? "", markdownOptions);
     const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 
     files.push({
-      path: `codex/${typeSlug}/${nameSlug}.md`,
+      path: `${stems[i]}.md`,
       content: buildFrontmatter(entry) + body + notesSection,
     });
   }

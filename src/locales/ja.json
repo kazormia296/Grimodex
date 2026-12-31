@@ -6267,6 +6267,7 @@
       "reject": "不採用"
     },
     "correlation": {
+      "unreadableAliases": "次の項目の別名を読み取れないため、相関図を作れません：{{items}}。項目を開いて、別名を確かめてください。",
       "noTargetCharacters": "対象キャラクターがありません",
       "defaultBoardTitle": "人物相関図"
     },

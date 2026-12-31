@@ -1,5 +1,95 @@
-import { describe, it, expect } from "vitest";
-import { normalizeThread, normalizeLink, normalizeBranch } from "./api";
+import { describe, it, expect, vi } from "vitest";
+import { nativeSqlPolicyV3 } from "../../../electron/main/d2aSqlPolicyFixture";
+import { createProfileEgressGate } from "../../../electron/main/profileEgress";
+import {
+  dispatchInvoke,
+  toErrorString,
+  type CommandArgs,
+  type NapiBackendLike,
+} from "../../../electron/shared/ipcContract";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  listPlotThreadPlans,
+  normalizeThread,
+  normalizeLink,
+  normalizeBranch,
+} from "./api";
+import { usePlotThreadStore } from "./plotThreadStore";
+
+it("制限中は予定の一覧が空になり、予定のある筋の通常削除は拒まれる", async ({
+  onTestFinished,
+}) => {
+  const projectId = getCurrentProjectId();
+  const thread = normalizeThread({
+    id: "t",
+    projectId,
+    name: "Thread",
+    createdAt: "x",
+    updatedAt: "x",
+  });
+  // 通常削除での照合と予定の残存は Rust の profile_egress_thread_delete で検証する。
+  const message =
+    "PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread plans changed since snapshot";
+  const deleteSnapshot = vi.fn().mockRejectedValue(new Error(message));
+  const backend = {
+    initializeProfileEgress: async () =>
+      JSON.stringify({
+        profileId: "profile-1",
+        callerEpoch: 1,
+        restricted: true,
+        handlesInvalidated: true,
+        inFlightStopped: true,
+        sqlPolicy: nativeSqlPolicyV3(),
+      }),
+    registerProfileEgressCaller: vi.fn(),
+    invalidateProfileEgressCallers: vi.fn(),
+    plotThreadList: async () => JSON.stringify([thread]),
+    plotThreadPlanList: async () =>
+      JSON.stringify([{ id: "a", thread_id: thread.id, version: 0 }]),
+    plotThreadListLinks: async () => "[]",
+    dbExecute: async () => JSON.stringify({ rows: [] }),
+    plotThreadDeleteSnapshot: deleteSnapshot,
+  } as unknown as NapiBackendLike;
+  const gate = await createProfileEgressGate(backend);
+  expect(gate.restricted).toBe(true);
+  const callerIdentity = gate.issueCallerIdentity(1);
+  const refusals: string[] = [];
+  const invoke = async (command: string, args: CommandArgs) => {
+    const dispatched = { ...args, callerIdentity };
+    try {
+      gate.assertInvoke(command, dispatched);
+    } catch (error) {
+      const reason = toErrorString(error);
+      refusals.push(reason);
+      return { ok: false, error: reason };
+    }
+    return dispatchInvoke(command, dispatched, { backend, shell: {} });
+  };
+  vi.stubGlobal("window", { grimodex: { invoke, listen: () => () => {} } });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+    usePlotThreadStore.setState(usePlotThreadStore.getInitialState(), true);
+  });
+
+  await expect(listPlotThreadPlans(projectId)).resolves.toEqual([]);
+  expect(refusals).toEqual([
+    "D2A_EGRESS_DENIED: unclassified: route plot_thread_plan_list is unavailable in profile local-only mode",
+  ]);
+
+  const state = usePlotThreadStore.getState;
+  state().resetForProject(projectId);
+  await state().load(projectId);
+  expect(state().plans).toEqual([]);
+  await expect(state().deleteThread(thread.id)).rejects.toMatchObject({
+    command: "plot_thread_delete_snapshot",
+    outcome: "failed",
+    message,
+  });
+  expect(deleteSnapshot).toHaveBeenCalledWith(
+    expect.objectContaining({ projectId, thread, links: [], branches: [] }),
+  );
+  expect(state().threads).toEqual([thread]);
+});
 
 describe("plot-threads api normalization", () => {
   it("normalizes a snake_case DB thread row into camelCase", () => {
