@@ -1,4 +1,5 @@
-import type { Editor } from "@tiptap/core";
+import type { Editor, JSONContent } from "@tiptap/core";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { encodeDocumentKey } from "@/features/editor/document/documentKey";
@@ -6,7 +7,7 @@ import { useEditorStore } from "@/features/editor/editorStore";
 import { getEditorDocumentKey } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { useLinearEditorStore } from "@/features/editor/linearEditorStore";
 import { isEditorComposing } from "@/features/editor/pendingForeshadowRefresh";
-import { buildOffsetMap, strOffsetToPmPos } from "@/features/editor/offsetMap";
+import { buildOffsetMap, strRangeToPm } from "@/features/editor/offsetMap";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import {
   applyAutoResolvedTypos,
@@ -30,9 +31,9 @@ import { runLintNow } from "./useLinter";
 /** diagnostic の範囲を選択してスクロールする（現在シーンの doc 前提）。 */
 export function jumpToDiagnostic(editor: Editor, d: Diagnostic): void {
   const map = buildOffsetMap(editor.state.doc);
-  const from = strOffsetToPmPos(map, d.range.start);
-  const to = strOffsetToPmPos(map, d.range.end);
-  if (from == null || to == null) return;
+  const range = strRangeToPm(map, d.range);
+  if (!range) return;
+  const { from, to } = range;
   editor.chain().focus().setTextSelection({ from, to }).scrollIntoView().run();
 }
 
@@ -69,11 +70,67 @@ function ownsScene(editor: Editor, sceneId: string): boolean {
   );
 }
 
-function replacementFailed(): false {
-  toast.error(i18next.t("kouetsu.typo.replacementFailed"), {
-    description: i18next.t("kouetsu.typo.replacementFailedDesc"),
-  });
+function replacementFailed(
+  description = i18next.t("kouetsu.typo.replacementFailedDesc"),
+): false {
+  toast.error(i18next.t("kouetsu.typo.replacementFailed"), { description });
   return false;
+}
+
+/** 走査時の文字列と照合し、読みを残せる場合だけ置換内容を返す。 */
+function checkedReplacement(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+  expected: string,
+  replacement: string,
+): string | JSONContent[] | null {
+  const atoms: { node: ProseMirrorNode; text: string }[] = [];
+  const actual = doc.textBetween(from, to, "\n", (node) => {
+    const name = node.type.name;
+    if (name !== "ruby" && name !== "hardBreak") return "\ufffc";
+    const text = name === "ruby" ? node.attrs.base : "\n";
+    atoms.push({ node, text });
+    return text;
+  });
+  if (actual !== expected) return null;
+  if (!atoms.length) return replacement;
+  // ルビのない改行をまたぐ置換は従来どおり行わない。
+  if (
+    !atoms.some(({ node }) => node.type.name === "ruby") ||
+    !replacement ||
+    !doc.resolve(from).sameParent(doc.resolve(to))
+  )
+    return null;
+
+  // ルビ以外の印（太字・傍点・コメント・出典など）が範囲に 1 つでもあれば断る。
+  // 新しい文字の部品には印を付けないため、印ごと消えるのを防ぐ。
+  let marked = false;
+  doc.nodesBetween(from, to, (node) => {
+    if (node.isText && node.marks.length > 0) marked = true;
+    return !marked;
+  });
+  if (marked) return null;
+  // 親文字の文字は変えない。読みを残したまま語を変えると、読みの持ち主が変わるため。
+  const content: JSONContent[] = [];
+  let cursor = 0;
+  for (const { node, text } of atoms) {
+    const at = replacement.indexOf(text, cursor);
+    if (
+      at < 0 ||
+      (node.type.name === "ruby" && at !== replacement.lastIndexOf(text))
+    )
+      return null;
+    if (cursor < at)
+      content.push({ type: "text", text: replacement.slice(cursor, at) });
+    content.push(node.toJSON());
+    cursor = at + text.length;
+  }
+  if (cursor < replacement.length)
+    content.push({ type: "text", text: replacement.slice(cursor) });
+  // 改行をテキストノードに変えず、元の hardBreak のまま残す。
+  if (content.some(({ text }) => text && /[\r\n]/.test(text))) return null;
+  return content;
 }
 
 function applyFixes(
@@ -108,6 +165,7 @@ function applyFixes(
   const scannedDiagnostics =
     scanned?.sceneText === sceneText ? scanned.diagnostics : [];
   const fixes = [];
+  let partialRuby = false;
   for (const diag of diagnostics) {
     if (!diag.fix) continue;
     if (!liveDiagnostics.includes(diag) && !scannedDiagnostics.includes(diag))
@@ -118,24 +176,32 @@ function applyFixes(
     } = diag.fix;
     if (start < 0 || end < start || end > sceneText.length)
       return replacementFailed();
-    const from = strOffsetToPmPos(map, start);
-    const to = strOffsetToPmPos(map, end);
-    if (from == null || to == null || from > to || to > doc.content.size)
+    const range = strRangeToPm(map, diag.fix.range);
+    if (!range || range.from > range.to || range.to > doc.content.size)
       return replacementFailed();
-    if (
-      start !== end &&
-      doc.textBetween(from, to, "\n", "\ufffc") !== sceneText.slice(start, end)
-    )
-      return replacementFailed();
-    fixes.push({ from, to, replacement });
+    if (range.partialRuby || strRangeToPm(map, diag.range)?.partialRuby) {
+      partialRuby = true;
+      continue;
+    }
+    const { from, to } = range;
+    const content = checkedReplacement(
+      doc,
+      from,
+      to,
+      sceneText.slice(start, end),
+      replacement,
+    );
+    if (content === null) return replacementFailed();
+    fixes.push({ from, to, replacement, content });
   }
+  if (partialRuby) replacementFailed(i18next.t("lint.fix.partialRuby"));
   if (!fixes.length) return false;
   const beforeDisableCount = map.disables.length;
   const autoResolveIds: string[] = [];
   let chain = editor.chain().focus();
   fixes.sort((a, b) => b.from - a.from);
   let boundary = doc.content.size;
-  for (const { from, to, replacement } of fixes) {
+  for (const { from, to, replacement, content } of fixes) {
     // 一括修正で先に置換した文字を重ねて書き換えない。
     if (to > boundary) continue;
     boundary = from;
@@ -148,7 +214,7 @@ function applyFixes(
         replacement,
       ),
     );
-    chain = chain.insertContentAt({ from, to }, replacement);
+    chain = chain.insertContentAt({ from, to }, content);
   }
   if (!chain.run() || editor.state.doc === doc) return replacementFailed();
   project.invalidateScene(sceneId, project.owner);

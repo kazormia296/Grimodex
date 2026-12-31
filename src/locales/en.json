@@ -122,6 +122,7 @@
     "fix": {
       "disablesRemoved": "Applying the fix removed {{count}} Lint disable(s)",
       "disablesRemovedBulk": "Applying fixes in bulk removed {{count}} Lint disable(s)",
+      "partialRuby": "This can't be replaced automatically because it covers only part of the text that has ruby.",
       "sceneOpenRequired": "Open the scene before applying the fix"
     },
     "export": {
@@ -557,6 +558,7 @@
       "folderOrZip": "Folder / ZIP",
       "folderOrZipHint": "ZIP containing Markdown files",
       "headingRule": "Headings: # title / ## chapter / ### scene (two-level: # chapter / ## scene)",
+      "prefaceNotice": "Text before the first chapter is placed at the start of the first scene.",
       "pickFolder": "Select folder…",
       "pickFolderBrowser": "Select folder (browser)",
       "noFiles": "No Markdown files found",
@@ -1368,7 +1370,9 @@
       "exportFail": "Export failed",
       "rebuildMentionCache": "Rebuild Codex mention cache",
       "scanning": "Scanning…",
-      "running": "Running…"
+      "running": "Running…",
+      "exportUnreadableAliases_one": "{{count}} item has aliases that could not be read. Its aliases were exported as the stored text.",
+      "exportUnreadableAliases_other": "{{count}} items have aliases that could not be read. Their aliases were exported as the stored text."
     },
     "codex": {
       "titleFontSection": "Title appearance",
@@ -2107,6 +2111,7 @@
     "copyFailed": "Copy failed",
     "sendQueue": "Queued",
     "cancelQueuedMessage": "Cancel",
+    "missingTerminal": "This reply may have been cut off. The end of the response could not be confirmed.",
     "placeholderStreaming": "Generating…",
     "placeholderScene": "Ask about this scene...",
     "placeholderGlobal": "Ask about this project...",

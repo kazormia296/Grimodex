@@ -5,7 +5,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { ReplaceStep } from "@tiptap/pm/transform";
 
 import type { Diagnostic, Severity } from "@/features/lint/types";
-import { buildOffsetMap, strOffsetToPmPos } from "./offsetMap";
+import { buildOffsetMap, strRangeToPm } from "./offsetMap";
 import { useCursorSettingsStore } from "./cursorSettingsStore";
 
 export interface LintDecorationState {
@@ -57,10 +57,9 @@ export function buildLintDecorations(
   }
 
   for (const d of byRange.values()) {
-    const from = strOffsetToPmPos(map, d.range.start);
-    const to = strOffsetToPmPos(map, d.range.end);
-    if (from == null || to == null) continue;
-    if (to <= from) continue;
+    const range = strRangeToPm(map, d.range);
+    if (!range || range.to <= range.from) continue;
+    const { from, to } = range;
     decos.push(
       Decoration.inline(from, to, {
         class: `lint-deco lint-deco--${d.severity}`,

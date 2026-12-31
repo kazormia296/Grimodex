@@ -63,6 +63,8 @@ interface ParsedMetadata {
   stop_reason?: unknown;
   /** 利用者が生成を止めた応答（chatStoreSupport が保存する）。 */
   stopped?: unknown;
+  runtime_error?: unknown;
+  missing_terminal?: unknown;
   /** 再開の途中の印。再開中の行には停止の印を出さない。 */
   resuming?: unknown;
   /** 応答が出力の上限などで途中で切れた。 */
@@ -341,6 +343,16 @@ function ChatMessageImpl({
               </ReactMarkdown>
             </div>
             {citations.length > 0 && <CitationList citations={citations} />}
+            {parsedMeta.missing_terminal === true &&
+              parsedMeta.stopped !== true &&
+              !("runtime_error" in parsedMeta) &&
+              parsedMeta.stop_reason !== "error" &&
+              parsedMeta.stop_reason !== "stopped" &&
+              !stopReason && (
+                <p className="mt-2 select-none text-xs text-muted-foreground">
+                  {t("chat.missingTerminal")}
+                </p>
+              )}
             {parsedMeta.output_truncated && (
               <p
                 data-testid={`output-truncated-${msg.id}`}

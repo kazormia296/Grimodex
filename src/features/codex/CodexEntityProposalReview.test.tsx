@@ -692,6 +692,33 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
     expect(screen.getByTestId("codex-entity-name-input")).toHaveValue("リク");
   });
 
+  it("一括承認の再描画前と開き直し後も対象行の判断を止め、失敗後は戻す", async () => {
+    publish([reviewProposal(), bindProposal({ status: "deferred" })]);
+    const decide = vi.mocked(decideCodexStructureProposal).mockClear();
+    const reject = (id: string) =>
+      within(screen.getByTestId(`codex-entity-proposal-card-${id}`)).getByRole(
+        "button",
+        { name: "拒否" },
+      );
+    let fail!: () => void;
+    vi.mocked(bulkApproveSafeCodexStructureProposals).mockImplementationOnce(
+      () =>
+        new Promise((_, rejectBulk) => {
+          fail = () => rejectBulk(new Error("save failed"));
+          reject("proposal-1").click();
+        }),
+    );
+    const view = render(<CodexEntityProposalReview />);
+    fireEvent.click(screen.getByTestId("codex-bulk-approve-safe"));
+    view.unmount();
+    render(<CodexEntityProposalReview />);
+    expect.soft(reject("proposal-1")).toBeDisabled();
+    expect.soft(reject("bind-1")).toBeEnabled();
+    await act(async () => fail());
+    expect(decide).not.toHaveBeenCalled();
+    expect(reject("proposal-1")).toBeEnabled();
+  });
+
   it.each(["送信失敗", "中止"])(
     "個別承認の%sの後に全操作を戻し、保留を受け付ける",
     async (outcome) => {
@@ -720,7 +747,7 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
     },
   );
 
-  it("別行の判断と根拠への移動は許し、最後の判断が終わるまで一括を止める", async () => {
+  it("別行の判断と根拠への移動は許し、全対象が判断中の間だけ一括を止める", async () => {
     publish([reviewProposal(), bindProposal()]);
     const onEvidenceClick = vi.fn();
     const decide = vi.mocked(decideCodexStructureProposal).mockClear();
@@ -747,10 +774,11 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
     fireEvent.click(screen.getByTestId("codex-evidence-quote-anchor-1"));
     expect(onEvidenceClick).toHaveBeenCalledTimes(1);
     expect(decide).toHaveBeenCalledTimes(2);
+    expect(bulk).toBeDisabled();
     await act(async () => finishFirst());
     expect(first).toBeEnabled();
     expect(second).toBeDisabled();
-    expect(bulk).toBeDisabled();
+    expect(bulk).toBeEnabled();
     await act(async () => finishSecond());
     expect(second).toBeEnabled();
     expect(bulk).toBeEnabled();

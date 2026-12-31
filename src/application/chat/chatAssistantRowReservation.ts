@@ -1,4 +1,5 @@
 import type * as chatApi from "@/features/chat/chatApi";
+import { classifyStreamEnd } from "../../../electron/shared/chatStreamEnd";
 import { cliFailureText } from "@/features/chat/cliFailureText";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
@@ -13,10 +14,8 @@ import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 export { parseMetadataRecord } from "./chatMessageMetadata";
 
 /**
- * 会話履歴として送る列。この修正が残す行（出典用に作った assistant の行）のうち、
- * 本文が空のもの、失敗・停止の印（`runtime_error`／`stopped`）があって直前に user が
- * 無いもの（user の行は完了時にしか保存しないため、失敗した turn では assistant の行
- * だけが残る）を除く。system の行と要約のマーカー（metadata の `summary_id`）は通し、
+ * 本文のない assistant と、直前に user のない失敗・停止・置換しなかった再生成の
+ * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は通し、
  * 交互には数えない。印の無い既存の行は位置で落とさない。要約は live store から列を
  * 作り直すので、`maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
  */
@@ -39,12 +38,16 @@ export function sendableHistory<
       metadata.runtime_error === CLI_INPUT_RETURNED
     )
       continue;
-    const leftByFailedTurn =
-      ("runtime_error" in metadata || metadata.stopped === true) &&
-      previousRole !== "user";
+    const extraReply =
+      previousRole !== "user" &&
+      ("runtime_error" in metadata ||
+        metadata.stopped === true ||
+        metadata.missing_terminal === true ||
+        metadata.output_truncated === true ||
+        (typeof metadata.stop_reason === "string" &&
+          classifyStreamEnd(metadata.stop_reason) !== "normal"));
     const orphan =
-      message.role === "assistant" &&
-      (!message.content.trim() || leftByFailedTurn);
+      message.role === "assistant" && (!message.content.trim() || extraReply);
     if (!orphan) {
       sendable.push(message);
       previousRole = message.role;

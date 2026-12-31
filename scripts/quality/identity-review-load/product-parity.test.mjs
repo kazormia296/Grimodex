@@ -732,8 +732,8 @@ test("bApply：別名の重複の条件・追記の形・却下の保存は、�
   assert.ok(apply.includes('productCandidateKey(target.name??"")===key'));
   assert.ok(apply.includes("aliases.some((x)=>productCandidateKey(x)===key)"));
   // 追記：既存の別名の後ろに表記を足し、JSON で aliases に書く。parseAliases は製品の関数。
-  assert.ok(alias.includes("aliases:JSON.stringify([...aliases,c.surface])"));
-  assert.ok(apply.includes("aliases:JSON.stringify([...aliases,surface])"));
+  assert.ok(alias.includes("aliases:JSON.stringify([...values,c.surface])"));
+  assert.ok(apply.includes("aliases:JSON.stringify([...values,surface])"));
   assert.ok(alias.includes("constaliases=parseAliases(fresh.aliases);"));
   assert.ok(apply.includes("constaliases=parseAliases(target.aliases);"));
   // 却下：却下キー集合に candidateKey(surface) を足し、集合ごと保存する。
