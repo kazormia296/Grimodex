@@ -41,6 +41,7 @@ import {
   noteDeniedPoll,
   notifyEditorDocument,
   resetFeedReadState,
+  resolveDetailTargets,
   startUnseenWriteDelivery,
   targetsOpenDocumentsOnly,
   type ChangeEventRow,
@@ -373,7 +374,6 @@ async function fanOut(
   );
   const inlineAiPending = isInlineAiPending();
   const reloaded = new Set<string>();
-
   for (const ev of editorEvents) {
     if (!isAuthoritative()) return;
     const key = treeDocumentKey(ev.sceneId!);
@@ -426,7 +426,7 @@ async function fanOut(
     }
   }
 
-  for (const ev of events) {
+  for (const ev of resolveDetailTargets(events, projectId)) {
     if (!isAuthoritative()) return;
     const chronicleBulk = bulkTargets.get(ev);
     if (chronicleBulk) {

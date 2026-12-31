@@ -6,6 +6,7 @@ import { PersistenceEvidence } from "./PersistenceEvidence";
 export interface PhaseProposalCardProps {
   readonly proposal: CodexPhaseReviewProposal;
   readonly selected?: boolean;
+  readonly applying?: boolean;
   readonly onSelect?: () => void;
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
@@ -33,6 +34,7 @@ function bindingLabel(proposal: CodexPhaseReviewProposal): string {
 export function PhaseProposalCard({
   proposal,
   selected = false,
+  applying = false,
   onSelect,
   onDecide,
 }: PhaseProposalCardProps) {
@@ -111,7 +113,7 @@ export function PhaseProposalCard({
           <button
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-            disabled={proposal.status === "approved"}
+            disabled={applying || proposal.status === "approved"}
             onClick={() => onDecide?.("approved")}
             data-testid={`phase-approve-${proposal.proposalId}`}
           >
@@ -120,7 +122,7 @@ export function PhaseProposalCard({
           <button
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-            disabled={proposal.status === "rejected"}
+            disabled={applying || proposal.status === "rejected"}
             onClick={() => onDecide?.("rejected")}
           >
             拒否
@@ -129,7 +131,9 @@ export function PhaseProposalCard({
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
             disabled={
-              proposal.status === "deferred" || proposal.status === "held"
+              applying ||
+              proposal.status === "deferred" ||
+              proposal.status === "held"
             }
             onClick={() => onDecide?.("deferred")}
           >

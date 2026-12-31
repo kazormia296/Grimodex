@@ -79,6 +79,7 @@
         "project_snapshot_restore_context",
         "plot_thread_list",
         "plot_thread_list_links",
+        "plot_thread_plan_list",
         "foreshadow_list_with_labels",
         "foreshadow_list_open_for_context",
         "foreshadow_get_scene_info",
@@ -2467,7 +2468,10 @@
         "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
         "symbol": "create"
       },
-      "routes": [],
+      "routes": [
+        { "surface": "electron-ipc", "name": "plot_thread_plan_create", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_create", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
+      ],
       "writerIds": ["plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": ["projectId"],
@@ -2486,7 +2490,10 @@
         "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
         "symbol": "update"
       },
-      "routes": [],
+      "routes": [
+        { "surface": "electron-ipc", "name": "plot_thread_plan_update", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_update", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
+      ],
       "writerIds": ["plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": ["projectId"],
@@ -2505,7 +2512,10 @@
         "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
         "symbol": "delete"
       },
-      "routes": [],
+      "routes": [
+        { "surface": "electron-ipc", "name": "plot_thread_plan_delete", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_delete", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
+      ],
       "writerIds": ["plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": ["projectId"],
@@ -2763,7 +2773,9 @@
           "surface": "napi",
           "name": "plot_thread_restore_snapshot",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_restore_snapshot", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_restore_snapshot", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
       "writerIds": ["plot_threads.aggregate", "plot_threads.branch"],
       "scope": "project",
@@ -2796,7 +2808,9 @@
           "surface": "napi",
           "name": "plot_thread_delete_snapshot",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_delete_snapshot", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_delete_snapshot", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
       "writerIds": ["plot_threads.aggregate", "plot_threads.branch"],
       "scope": "project",
@@ -3610,6 +3624,28 @@
         "transactionId"
       ],
       "canonical": { "origin": "agent", "opType": "codex.mutate" }
+    },
+    {
+      "id": "codex.relation.category.set.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event"],
+      "authorityVariants": [
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],"allowedCallers":["human-ui","manual-wrapper","typed-domain-api"]}
+      ],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Relation categories notify readers but do not participate in relation snapshots, extraction revisions, context expansion or index inputs.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/codex_writes.rs",
+        "symbol": "relation_category_set"
+      },
+      "routes": [],
+      "writerIds": ["codex.relation"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
     },
     {
       "id": "codex.mutate.renderer",

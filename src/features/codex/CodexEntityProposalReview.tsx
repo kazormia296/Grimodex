@@ -55,6 +55,7 @@ export interface CodexEntityProposalReviewProps {
   readonly onEvidenceClick?: (evidence: CodexReviewEvidenceQuote) => void;
   /** When true, reads/writes the codexStructureExtractionStore. */
   readonly boundToStore?: boolean;
+  readonly applying?: boolean;
   /**
    * 今の Codex の Entry の読み出し（プロジェクト全体）。一括承認の再検査と、承認で固定する op の版に
    * 使う（run 時点の版でなく今の版）。既定は DB。画面の store は検索・種別で絞られるので使わない。
@@ -82,6 +83,7 @@ export function CodexEntityProposalReview({
   onSelectProposal,
   onEvidenceClick,
   boundToStore = true,
+  applying = false,
   readEntries = readCurrentCodexEntries,
 }: CodexEntityProposalReviewProps) {
   const { t } = useTranslation();
@@ -284,8 +286,9 @@ export function CodexEntityProposalReview({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={safeCount === 0 || bulkApproving}
+              disabled={applying || safeCount === 0 || bulkApproving}
               onClick={() => {
+                if (applying) return;
                 setBulkApproving(true);
                 void bulkApproveSafeCodexStructureProposals({ readEntries })
                   .then((result) => {
@@ -387,6 +390,7 @@ export function CodexEntityProposalReview({
               <CodexEntityProposalCard
                 key={proposal.proposalId}
                 proposal={proposal}
+                applying={applying}
                 selected={proposal.proposalId === selectedProposalId}
                 targetName={targetNameOf(proposal)}
                 sceneNote={sceneNotes.get(proposal.proposalId)}
