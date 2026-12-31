@@ -530,9 +530,23 @@ function renderList(node: PMNode, ctx: RenderCtx, task = false): string {
 }
 
 function renderTable(node: PMNode, ctx: RenderCtx): string {
-  if (ctx.settings.format !== "markdown") return "";
   const rows = node.content ?? [];
   if (rows.length === 0) return "";
+  if (ctx.settings.format !== "markdown") {
+    const html = ctx.settings.format === "html";
+    const lines = rows.map((row) => {
+      const cells = (row.content ?? []).map((cell) => {
+        const content = renderNode(cell, ctx).replace(/\n$/, "");
+        // セル内の改行やタブは行・列の区切りと混同しないようにする。
+        if (!html) return content.replace(/[\t\r\n]+/g, " ");
+        const tag = cell.type === "tableHeader" ? "th" : "td";
+        return `<${tag}>${content}</${tag}>`;
+      });
+      return html ? `<tr>${cells.join("")}</tr>` : cells.join("\t");
+    });
+    const body = lines.join("\n") + "\n";
+    return html ? `<table>\n${body}</table>\n` : body;
+  }
   const rendered = rows.map((row) => {
     const cells = (row.content ?? []).map((cell) =>
       (cell.content ?? [])
