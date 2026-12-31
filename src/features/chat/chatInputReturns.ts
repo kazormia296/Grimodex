@@ -49,7 +49,38 @@ export function stageReturnedDraft(
 const returns = new Map<string, InputReturn[]>();
 const listeners = new Map<string, Set<() => void>>();
 
+// 順番待ちは通常の返却稿と違い、閉じる前の保存にも含めない。
+const queued = new Map<string, InputReturn>();
+
+export function queuedInputReturn(key: string) {
+  const item = queued.get(key);
+  if (item && !isChatInputDraftPurged(item.target, item.purgeIndex))
+    return item.text;
+  queued.delete(key);
+}
+
+export function clearQueuedInput(key: string) {
+  queued.delete(key);
+}
+
+export function returnQueuedInput(
+  target: ChatInputDraftTarget,
+  purgeIndex: number,
+  text: string,
+) {
+  if (!text || isChatInputDraftPurged(target, purgeIndex)) return;
+  const key = chatInputDraftKey(target);
+  const previous = queuedInputReturn(key);
+  queued.set(key, {
+    target,
+    purgeIndex,
+    text: previous ? `${text}\n\n${previous}` : text,
+  });
+  listeners.get(key)?.forEach((receive) => receive());
+}
+
 export function resetChatInputReturnsForTests() {
+  queued.clear();
   returns.clear();
   listeners.clear();
 }

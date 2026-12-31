@@ -24,7 +24,10 @@ import { useChatStore } from "../chatStore";
 import { CHAT_COMMANDS } from "../extensions/chatCommands";
 import { getChatInputDraftPurges } from "../chatInputDraftPurge";
 import {
+  clearQueuedInput,
   draftScopeSlot,
+  queuedInputReturn,
+  textDraft,
   putChatInputReturn,
   receiveChatInputReturns,
   stageReturnedDraft,
@@ -79,6 +82,7 @@ interface DraftBinding {
    */
   protectStored: boolean;
   returned?: boolean;
+  queued?: { text: string; base: ProseMirrorNode };
   submission?: symbol;
 }
 
@@ -122,6 +126,8 @@ function isDraftDocEmpty(doc: ProseMirrorNode): boolean {
 /** 送った・空にした内容の保存を消し、bind を初期の状態に戻す。 */
 function resetBinding(binding: DraftBinding, keepStored = false): void {
   if (!keepStored) removeChatInputDraft(binding.key);
+  if (binding.queued) clearQueuedInput(binding.key);
+  binding.queued = undefined;
   binding.pending = false;
   binding.carry = null;
   binding.carriedFromSend = false;
@@ -189,6 +195,7 @@ export function useChatInputDraftPersistence(
   const activeSceneId = useChatStore((s) => s.activeSceneId);
   const scopeAnchorId = useChatStore((s) => s.scopeAnchorId);
   const loading = useChatStore((s) => s.isLoadingSessions);
+  const loadingMessages = useChatStore((s) => s.isLoadingMessages);
   const workspacePath = useSyncExternalStore(
     subscribeCurrentWorkspaceIdentity,
     () => getCurrentWorkspaceIdentity()?.path ?? null,
@@ -231,7 +238,7 @@ export function useChatInputDraftPersistence(
     (replaceKey?: string): void => {
       clearTimer();
       const binding = bindingRef.current;
-      const doc = latestDocRef.current;
+      const doc = binding?.queued?.base ?? latestDocRef.current;
       if (!binding || !doc) return;
       binding.pending = false;
       // 予約後に届いた稿も保護する。削除記録の照合は通常の保存と同じにする。
@@ -357,20 +364,22 @@ export function useChatInputDraftPersistence(
     (mode?: "pagehide") => {
       const binding = bindingRef.current;
       if (!binding || !isEditorViewReady(editor)) return;
+      const draft = binding.queued?.base ?? editor.state.doc;
       receiveChatInputReturns({
         key: binding.key,
         mode,
         busy: submittingRef.current || editor.view.composing,
         read: () =>
-          isDraftDocEmpty(editor.state.doc)
+          isDraftDocEmpty(draft)
             ? null
             : {
-                doc: editor.getJSON(),
-                text: editor.getText(),
+                doc: draft.toJSON(),
+                text: draft.textBetween(0, draft.content.size, "\n\n"),
                 commandId: pendingCommandRef.current,
                 submission: binding.submission,
               },
         write: ({ doc, commandId }) => {
+          binding.queued = undefined;
           editor.commands.setContent(doc);
           pendingCommandRef.current = restoredCommandId(commandId);
           latestDocRef.current = editor.state.doc;
@@ -378,13 +387,34 @@ export function useChatInputDraftPersistence(
           save();
         },
       });
+      if (
+        mode ||
+        submittingRef.current ||
+        editor.view.composing ||
+        !isCurrentTarget(binding.target)
+      )
+        return;
+      const queued = queuedInputReturn(binding.key);
+      if (!queued || binding.queued?.text === queued) return;
+      // 次の手入力まで、通常稿と保存しない返却分を分けておく。
+      const base = binding.queued?.base ?? editor.state.doc;
+      const rest = isDraftDocEmpty(base) ? [] : (base.toJSON().content ?? []);
+      editor.commands.setContent(
+        {
+          type: "doc",
+          content: [...(textDraft(queued).doc.content ?? []), ...rest],
+        },
+        { emitUpdate: false },
+      );
+      latestDocRef.current = editor.state.doc;
+      binding.queued = { text: queued, base };
     },
     [editor, pendingCommandRef, save, submittingRef],
   );
 
   const parkReturn = useCallback(() => {
     const binding = bindingRef.current;
-    const doc = latestDocRef.current;
+    const doc = binding?.queued?.base ?? latestDocRef.current;
     if (!binding?.returned || !doc || isDraftDocEmpty(doc)) return;
     if (binding.lastResult === "purged") return;
     const { target, purgeIndex } = binding;
@@ -414,6 +444,10 @@ export function useChatInputDraftPersistence(
       const binding = bindingRef.current;
       if (!binding) return;
       binding.submission = undefined;
+      if (binding.queued) {
+        clearQueuedInput(binding.key);
+        binding.queued = undefined;
+      }
       const empty = isDraftDocEmpty(updated.state.doc);
       if (empty) {
         binding.returned = false;
@@ -452,14 +486,14 @@ export function useChatInputDraftPersistence(
           binding !== bindingRef.current
         )
           return false;
-        const doc = editor.state.doc;
+        const doc = binding?.queued?.base ?? editor.state.doc;
         const empty = isDraftDocEmpty(doc);
         if (
           !binding ||
           !workspace ||
           !isCurrentWorkspaceIdentity(workspace) ||
           !isCurrentTarget(binding.target) ||
-          !latestDocRef.current?.eq(doc) ||
+          !latestDocRef.current?.eq(editor.state.doc) ||
           isChatInputDraftPurged(binding.target, binding.purgeIndex)
         )
           return empty;
@@ -502,6 +536,13 @@ export function useChatInputDraftPersistence(
     if (!isEditorViewReady(editor) || !target || !targetKey) return;
     const previous = bindingRef.current;
     if (previous?.key === targetKey) return;
+    if (previous?.queued) {
+      editor.commands.setContent(previous.queued.base.toJSON(), {
+        emitUpdate: false,
+      });
+      latestDocRef.current = editor.state.doc;
+      previous.queued = undefined;
+    }
     // 前の保存先へ flush する。保存の後に削除があったなら一度照合し、履歴の全消去で
     // 消えただけなら入力欄の内容を保存し直す（入れ替えで入力欄から消すため）。
     if (
@@ -624,9 +665,9 @@ export function useChatInputDraftPersistence(
   ]);
 
   useLayoutEffect(() => {
-    if (editor && targetKey)
+    if (editor && targetKey && !loadingMessages)
       return subscribeChatInputReturns(targetKey, receive);
-  }, [editor, targetKey, receive]);
+  }, [editor, targetKey, receive, loadingMessages]);
   useEffect(() => () => parkReturn(), [editor, parkReturn]);
 
   const captureForSend = useCallback((): ChatInputDraftSendCapture | null => {

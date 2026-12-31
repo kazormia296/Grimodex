@@ -211,6 +211,56 @@ it.each([
   expect(editor.getText()).toBe("質問B");
 });
 
+it("順番待ちは Enter とボタンの両方から受け、停止で書きかけの前に戻す", async () => {
+  render(<ChatPanel />);
+  const { editor } = screen.getByRole("textbox") as HTMLElement & {
+    editor: Editor;
+  };
+  const submitText = async (text: string, enter = false) => {
+    act(() => {
+      editor.commands.insertContent(text);
+    });
+    await act(async () => {
+      if (enter) editor.commands.keyboardShortcut("Enter");
+      else fireEvent.click(screen.getByTestId("chat-send"));
+    });
+    expect(editor.isEmpty).toBe(true);
+  };
+  const calls = vi.mocked(cliApi.sendCliChatStream).mock.calls;
+  try {
+    await submitText("最初");
+    await submitText("続き", true);
+    await submitText("最後");
+    expect(calls).toHaveLength(1);
+    expect(state().queuedMessages.map((m) => m.content)).toEqual([
+      "続き",
+      "最後",
+    ]);
+    await act(async () => {
+      calls[0][2].onTextDelta("返答");
+      calls[0][2].onDone({ stopReason: "end_turn" });
+    });
+    await expectSettled(() => expect(calls).toHaveLength(2));
+    expect(calls[1][0].prompt).toContain("続き");
+    expect(calls[1][0].prompt).not.toContain("最後");
+    act(() => {
+      editor.commands.insertContent("未送信");
+    });
+    await act(async () => {
+      calls[1][2].onTextDelta("途中");
+      fireEvent.click(screen.getByTestId("chat-stop"));
+    });
+    expect(editor.getText()).toBe("最後\n\n未送信");
+    expect(JSON.stringify(readChatInputDraft(key))).not.toContain("最後");
+    expect(calls).toHaveLength(2);
+  } finally {
+    if (state().isStreaming) await act(async () => state().stopGeneration());
+    act(() => {
+      editor.commands.clearContent();
+    });
+  }
+});
+
 const opencodeUnsupportedText =
   "この版では、OpenCode での送信に対応していません。";
 

@@ -26,6 +26,12 @@ import {
 import { resetChatInputDraftPurgesForTests } from "../chatInputDraftPurge";
 import { CHAT_INPUT_DRAFT_DEBOUNCE_MS } from "./useChatInputDraftPersistence";
 import { ChatInput } from "./ChatInput";
+import * as drafts from "../chatInputDraftStorage";
+import {
+  returnQueuedInput,
+  putChatInputReturn,
+  resetChatInputReturnsForTests,
+} from "../chatInputReturns";
 
 vi.mock("@/features/editor/useCodexHighlight", () => ({
   useCodexHighlight: vi.fn(),
@@ -90,10 +96,91 @@ describe("ChatInput の書きかけの保存", () => {
 
   afterEach(() => {
     cleanup();
+    resetChatInputReturnsForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.useRealTimers();
     setCurrentWorkspaceIdentity(null);
+  });
+
+  it("順番待ちを一件ずつ取り消せて、戻った文を会話切替や終了で保存しない", async () => {
+    const cancel = vi.fn();
+    const previous = useChatStore.getState().cancelQueuedMessage;
+    useChatStore.setState({
+      isStreaming: true,
+      queuedMessages: [{ id: "one", sessionId: "s1", content: "続き" }],
+      cancelQueuedMessage: cancel,
+    });
+    const save = vi.spyOn(drafts, "writeChatInputDraft");
+    try {
+      const onSend = vi.fn(async () => true);
+      const { editor, setDisabled } = renderInput(onSend);
+      setDisabled(true);
+      expect(editor().isEditable).toBe(true);
+      expect(screen.getByText("続き")).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: i18next.t("chat.cancelQueuedMessage"),
+        }),
+      );
+      expect(cancel).toHaveBeenCalledWith("one");
+      act(() => {
+        editor().commands.insertContent("追記");
+      });
+      await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+      expect(onSend).toHaveBeenCalledOnce();
+      expect(editor().isEmpty).toBe(true);
+      act(() => {
+        returnQueuedInput(TARGET, 0, "戻る文");
+      });
+      expect(editor().getText()).toBe("戻る文");
+      act(() => useChatStore.setState({ activeSessionId: "s2" }));
+      expect(editor().isEmpty).toBe(true);
+      act(() => useChatStore.setState({ activeSessionId: "s1" }));
+      expect(editor().getText()).toBe("戻る文");
+      act(() => {
+        vi.advanceTimersByTime(2000);
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      cleanup();
+      expect(save).not.toHaveBeenCalled();
+      expect(readChatInputDraft(KEY)).toBeNull();
+    } finally {
+      resetChatInputReturnsForTests();
+      useChatStore.setState({
+        queuedMessages: [],
+        cancelQueuedMessage: previous,
+      });
+    }
+  });
+
+  it("順番待ちに通常の返却稿が届いても、通常の稿だけを保存する", () => {
+    const { editor } = renderInput(async () => true);
+    act(() => {
+      returnQueuedInput(TARGET, 0, "未送信");
+      putChatInputReturn({ target: TARGET, purgeIndex: 0, text: "通常稿" });
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(editor().getText()).toContain("未送信");
+    expect(editor().getText()).toContain("通常稿");
+    expect(JSON.stringify(readChatInputDraft(KEY))).toContain("通常稿");
+    expect(JSON.stringify(readChatInputDraft(KEY))).not.toContain("未送信");
+  });
+
+  it("順番待ちが戻っても、保存できない書きかけの破棄は許可しない", async () => {
+    const { editor } = renderInput(async () => true);
+    vi.spyOn(drafts, "writeChatInputDraft").mockReturnValue("unavailable");
+    vi.spyOn(toast, "error").mockReturnValue(1);
+    act(() => {
+      editor().commands.insertContent("書きかけ");
+      returnQueuedInput(TARGET, 0, "未送信");
+    });
+    expect(editor().getText()).toBe("未送信\n\n書きかけ");
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect(editor().getText()).toBe("書きかけ");
+    act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    expect(editor().getText()).toBe("未送信\n\n書きかけ");
   });
 
   it("思考モードを保存し直しても入力中の文は残る", async () => {

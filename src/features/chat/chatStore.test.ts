@@ -9,6 +9,11 @@ import {
   vi,
 } from "vitest";
 import { loadToolCatalog } from "./agent/toolCatalog";
+import { chatInputDraftKey } from "./chatInputDraftStorage";
+import {
+  queuedInputReturn,
+  resetChatInputReturnsForTests,
+} from "./chatInputReturns";
 
 // 道具の一覧は送信の前に読み込まれる。この試験は読み込み後の状態で、送信と同じ道具を使う。
 beforeAll(async () => {
@@ -27,6 +32,7 @@ import {
 } from "./chatStore";
 import {
   getChatInputDraftPurges,
+  resetChatInputDraftPurgesForTests,
   hashChatInputDraftWorkspace,
 } from "./chatInputDraftPurge";
 import { useAiSettingsStore, DEFAULT_AI_SETTINGS } from "./store";
@@ -2080,6 +2086,45 @@ describe("useChatStore", () => {
         const beforeStop = cancellationCount;
         useChatStore.getState().stopGeneration();
         await vi.waitFor(() => expect(cancellationCount).toBe(beforeStop + 1));
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("順番待ちも送信する直前にその文で capture する", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      configurePlainCaptureTurn();
+      const captured: string[] = [];
+      installChatCaptureBridge(async (command, args) => {
+        if (command !== "capture_current_chat_input")
+          return { ok: true, value: [] };
+        captured.push((args?.submission as { content: string }).content);
+        return { ok: true, value: { status: "legacy-only" } };
+      });
+      const first = deferred<StreamCallbacks>();
+      mockStreamResponse("返事");
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_, __, callbacks) => {
+          first.resolve(callbacks);
+          return () => {};
+        },
+      );
+      const chat = useChatStore.getState;
+      try {
+        const sending = chat().sendMessage("最初");
+        const stream = await first.promise;
+        await chat().sendMessage("次");
+        expect(captured).toEqual(["最初"]);
+        stream.onTextDelta("返事");
+        stream.onDone({ stopReason: "end_turn" });
+        await sending;
+        await vi.waitFor(() => {
+          expect(captured).toEqual(["最初", "次"]);
+          expect(mockSendChatMessageStream).toHaveBeenCalledTimes(2);
+          expect(chat().isStreaming).toBe(false);
+        });
+      } finally {
+        if (chat().isStreaming) chat().stopGeneration();
         useAiSettingsStore.setState({ settings: previousSettings });
         vi.unstubAllGlobals();
       }
@@ -4266,6 +4311,177 @@ describe("useChatStore", () => {
   });
 
   // --- sendMessage tests ---
+
+  describe("送信の順番待ち", () => {
+    const chat = useChatStore.getState;
+    const streams: StreamCallbacks[] = [];
+    const returned = (sessionId = session1.id) =>
+      queuedInputReturn?.(
+        chatInputDraftKey({
+          workspacePath: "/workspace/chat-store-test",
+          projectId: "proj-1",
+          sessionId,
+          scopeSlot: "scene:scene-1::",
+        }),
+      );
+    const finish = (index: number) => {
+      streams[index].onTextDelta(`返事${index}`);
+      streams[index].onDone({ stopReason: "end_turn" });
+    };
+    let first: Promise<void>;
+    beforeEach(async () => {
+      resetChatInputReturnsForTests();
+      resetChatInputDraftPurgesForTests();
+      streams.length = 0;
+      useChatStore.setState({
+        sessions: [session1, session2],
+        activeSessionId: session1.id,
+        threadFocusOverride: null,
+      });
+      mockSendChatMessageStream.mockImplementation(async (_, __, callbacks) => {
+        streams.push(callbacks);
+        return () => {};
+      });
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      first = chat().sendMessage("最初");
+      await vi.waitFor(() => expect(streams).toHaveLength(1), {
+        timeout: 10000,
+      });
+    });
+    afterEach(async () => {
+      if (chat().isStreaming) chat().stopGeneration();
+      await first;
+      resetChatInputReturnsForTests();
+    });
+
+    it("取消分を除き、返答の後に一件ずつ送る", async () => {
+      for (const text of ["次", "取消", "最後"]) await chat().sendMessage(text);
+      expect(chat().queuedMessages?.map((m) => m.content)).toEqual([
+        "次",
+        "取消",
+        "最後",
+      ]);
+      chat().cancelQueuedMessage(chat().queuedMessages[1].id);
+      expect(streams).toHaveLength(1);
+      expect(mockAddMessage).not.toHaveBeenCalled();
+      finish(0);
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      expect(chat().messages.map((m) => m.content)).toContain("次");
+      expect(chat().queuedMessages.map((m) => m.content)).toEqual(["最後"]);
+      finish(1);
+      await vi.waitFor(() => expect(streams).toHaveLength(3));
+      finish(2);
+      await vi.waitFor(() => expect(chat().isStreaming).toBe(false));
+      expect(
+        chat()
+          .messages.filter((m) => m.role === "user")
+          .map((m) => m.content),
+      ).toEqual(["最初", "次", "最後"]);
+    });
+
+    it("表示先が変わったら元の会話だけに戻し、排他中の別会話には積まない", async () => {
+      await chat().sendMessage("元の続き");
+      await chat().selectSession(session2.id);
+      expect(chat().activeSessionId).toBe(session2.id);
+      const accepted = vi.fn();
+      await chat().sendMessage("別の会話", undefined, {
+        _onAccepted: accepted,
+      });
+      expect(accepted).not.toHaveBeenCalled();
+      finish(0);
+      await first;
+      expect(streams).toHaveLength(1);
+      expect(returned()).toBe("元の続き");
+      expect(returned(session2.id)).toBeUndefined();
+      expect(chat().queuedMessages).toEqual([]);
+    });
+
+    it.each(["停止", "失敗", "確認了承", "方針", "利用制限", "本文変更"])(
+      "%s で残りを保存も送信もせずに戻す",
+      async (reason) => {
+        const { useLicenseStore } = await import("@/features/license/store");
+        const previous = useLicenseStore.getState();
+        try {
+          await chat().sendMessage("次");
+          await chat().sendMessage("その次");
+          if (reason === "停止") chat().stopGeneration();
+          else if (reason === "失敗") streams[0].onError("network error");
+          else if (reason === "確認了承") {
+            const decision = confirmStopActiveTurn(
+              "switch",
+              "workspace_switch",
+            );
+            useChatStopConfirmStore.getState().request?.answer(true);
+            expect(canProceedAfterChatStop(await decision)).toBe(true);
+          } else {
+            if (reason === "方針") disableProjectChat();
+            if (reason === "利用制限")
+              useLicenseStore.setState({
+                licensingEnabled: true,
+                status: "revoked",
+              });
+            if (reason === "本文変更")
+              useChatStore.setState({ activeSceneId: "scene-2" });
+            finish(0);
+          }
+          await first;
+          await vi.waitFor(() => expect(returned()).toBe("次\n\nその次"));
+          expect(streams).toHaveLength(1);
+          expect(
+            mockAddMessage.mock.calls.some(([, , text]) => text.includes("次")),
+          ).toBe(false);
+        } finally {
+          useLicenseStore.setState(previous);
+        }
+      },
+    );
+
+    it("先頭の送信準備中に切り替えて戻っても、送信を再開しない", async () => {
+      const ready = deferred<boolean>();
+      const prepare = vi.fn(() => ready.promise);
+      await chat().sendMessage("先頭", undefined, { _prepareQueued: prepare });
+      await chat().sendMessage("後続");
+      finish(0);
+      await first;
+      expect(prepare).toHaveBeenCalledOnce();
+      await chat().selectSession(session2.id);
+      await chat().selectSession(session1.id);
+      ready.resolve(true);
+      await ready.promise;
+      expect(returned()).toBe("先頭\n\n後続");
+      expect(chat().isStreaming).toBe(false);
+      expect(streams).toHaveLength(1);
+    });
+
+    it("返事の途中に開いた終了確認を、次の送信の準備中に了承しても送らない", async () => {
+      const ready = deferred<boolean>();
+      await chat().sendMessage("準備中", undefined, {
+        _prepareQueued: () => ready.promise,
+      });
+      const decision = confirmStopActiveTurn("close", "window_close");
+      finish(0);
+      await first;
+      useChatStopConfirmStore.getState().request?.answer(true);
+      expect(canProceedAfterChatStop(await decision)).toBe(true);
+      ready.resolve(true);
+      await ready.promise;
+      expect(returned()).toBe("準備中");
+      expect(chat().isStreaming).toBe(false);
+    });
+
+    it("添付つきは受け取らない", async () => {
+      const accepted = vi.fn();
+      await chat().sendMessage("添付", undefined, {
+        mentionedSceneIds: ["scene-1"],
+        _onAccepted: accepted,
+      });
+      finish(0);
+      await first;
+      expect(accepted).not.toHaveBeenCalled();
+      expect(streams).toHaveLength(1);
+      expect(chat().queuedMessages ?? []).toEqual([]);
+    });
+  });
 
   describe("sendMessage", () => {
     it("keeps legacy authority while the first Mastra turn waits for scene writes", async () => {

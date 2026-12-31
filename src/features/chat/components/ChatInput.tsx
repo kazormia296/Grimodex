@@ -223,7 +223,19 @@ export function ChatInput({
 }: ChatInputProps) {
   const { t } = useTranslation();
   const reduced = useReducedMotion();
-  const isStreaming = disabled ?? false;
+  const hasQueuedSend = useChatStore((s) => s.hasQueuedSend);
+  const isStreaming = !!disabled || hasQueuedSend;
+  const canQueue = useChatStore(
+    (s) =>
+      s.isStreaming &&
+      !!s.activeSessionId &&
+      !s.isRateLimitRetryPending &&
+      !s.isLoadingSessions &&
+      !s.isLoadingMessages,
+  );
+  const inputBlocked = isStreaming && !canQueue;
+  const queued = useChatStore((s) => s.queuedMessages);
+  const cancelQueued = useChatStore((s) => s.cancelQueuedMessage);
 
   const stopGeneration = useChatStore((s) => s.stopGeneration);
   const retryWaiting = useChatStore((s) => s.isRateLimitRetryPending);
@@ -442,7 +454,14 @@ export function ChatInput({
       options?: Omit<ChatSendOptions, "commandInstruction">,
     ): Promise<void> => {
       const sessionId = useChatStore.getState().activeSessionId;
-      if (isStreaming || pendingSubmissions.current.has(sessionId)) return;
+      if (inputBlocked || pendingSubmissions.current.has(sessionId)) return;
+      const editor = draftDiscardRef.current?.editor;
+      if (
+        useChatStore.getState().isStreaming &&
+        (pendingCommandRef.current ||
+          (editor && readChatInputEditorState(editor).hasMentions))
+      )
+        return;
       pendingSubmissions.current.add(sessionId);
       submissionPendingRef.current = true;
       setSubmittedIds(new Set(pendingSubmissions.current));
@@ -493,8 +512,14 @@ export function ChatInput({
         setSubmittedIds(new Set(pendingSubmissions.current));
       }
     },
-    [buildPendingCommandInstruction, isStreaming, onSend],
+    [buildPendingCommandInstruction, inputBlocked, onSend],
   );
+
+  // キーマップは editor 作成時のままなので、送信先と入力可否は最新の回を使う。
+  const submitRef = useRef(submitDraft);
+  useLayoutEffect(() => {
+    submitRef.current = submitDraft;
+  }, [submitDraft]);
 
   const handleStop = () => {
     stopGeneration("author_stop", "author_button");
@@ -503,7 +528,7 @@ export function ChatInput({
   const editor = useEditor({
     extensions: getChatInputExtensions({
       placeholder,
-      onSubmit: submitDraft,
+      onSubmit: (markdown) => submitRef.current(markdown),
       onStop: handleStop,
       onEditLast: () => editLastFnRef.current(),
       setMentionPopup: (state) => {
@@ -716,8 +741,8 @@ export function ChatInput({
   // preflight 中の追加入力・二重送信で別 draft を巻き込まない。
   useEffect(() => {
     if (!isEditorViewReady(mountedEditor)) return;
-    mountedEditor.setEditable(!isStreaming && !isSubmitting);
-  }, [mountedEditor, isStreaming, isSubmitting]);
+    mountedEditor.setEditable(!inputBlocked && !isSubmitting);
+  }, [mountedEditor, inputBlocked, isSubmitting]);
 
   const modelLabel = (() => {
     if (!currentModel) {
@@ -921,7 +946,7 @@ export function ChatInput({
   const handleSendClick = async (options?: {
     overrideAgentMode?: boolean;
   }): Promise<void> => {
-    if (!editor || isStreaming || isSubmitting) return;
+    if (!editor || inputBlocked || isSubmitting) return;
     const text = editor.getText().trim();
     if (!text) return;
     const markdownStorage = editor.storage as unknown as Record<
@@ -1091,6 +1116,33 @@ export function ChatInput({
       data-testid="chat-input-region"
       className="border-t border-border px-3 pb-2 pt-3"
     >
+      {queued?.some((item) => item.sessionId === activeSessionId) && (
+        <div className="mb-2 text-xs" aria-live="polite">
+          <p className="font-medium">{t("chat.sendQueue")}</p>
+          <ol className="max-h-32 overflow-y-auto">
+            {queued.map(
+              (item) =>
+                item.sessionId === activeSessionId && (
+                  <li key={item.id} className="flex items-center gap-2">
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={item.content}
+                    >
+                      {item.content}
+                    </span>
+                    <button
+                      type="button"
+                      className="shrink-0 py-1 underline"
+                      onClick={() => cancelQueued(item.id)}
+                    >
+                      {t("chat.cancelQueuedMessage")}
+                    </button>
+                  </li>
+                ),
+            )}
+          </ol>
+        </div>
+      )}
       {/* @メンション補完ポップアップ */}
       {mentionPopup && (
         <MentionPopup
@@ -1328,7 +1380,7 @@ export function ChatInput({
                 <Square className="h-4 w-4" />
               </Button>
             )}
-            {!isStreaming && (
+            {(!isStreaming || (canQueue && hasText)) && (
               <Button
                 type="button"
                 data-testid="chat-send"

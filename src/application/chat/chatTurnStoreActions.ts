@@ -226,6 +226,8 @@ export function createChatTurnStoreActions(
       const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
+      const queueTurn = options?._queueTurn;
+      if (queueTurn?.current?.() === false) return;
       const sourceId = ports.get().activeSessionId;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion(sourceId);
       const turnCoordinator = turnRuntime.coordinator;
@@ -243,6 +245,7 @@ export function createChatTurnStoreActions(
           : preflightDecision;
       if (
         !turnLifecycle.isStopGenerationCurrent(sendStopGeneration, sourceId) ||
+        queueTurn?.current?.() === false ||
         !preflight
       )
         return;
@@ -304,6 +307,7 @@ export function createChatTurnStoreActions(
         shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
       const exclusive = !useAgentPath && !mastraChat;
       if (!turnLifecycle.claimForSend(sendControl, exclusive)) return;
+      queueTurn?.claim(sendControl);
       // 回の文脈と保存にはこの view、画面の操作と移動の検出には ports.get を使う。
       const view = createTurnView(ports, sendControl);
       const { get, set } = view;
@@ -374,7 +378,9 @@ export function createChatTurnStoreActions(
           ? mastraAuthorityLost()
           : sendControl.aborted ||
             !isCurrentTurn() ||
-            (!transportStarted && !canScheduleQuiescenceMutation()) ||
+            (!transportStarted &&
+              (!canScheduleQuiescenceMutation() ||
+                queueTurn?.current?.() === false)) ||
             !capturedBindingIsCurrent() ||
             !capturedChatAuthorityIsCurrent() ||
             isAiFeatureBlockedByPolicy("chat") ||
@@ -692,6 +698,23 @@ export function createChatTurnStoreActions(
         debugLog,
         errorDetail,
       });
+      const publishFailure = (error: string, cause: unknown) => {
+        const usage = contextWindowUsageFromError(cause);
+        set({
+          error,
+          ...(usage
+            ? {
+                contextTokenCount: usage.inputTokens,
+                contextWindowUsage: usage,
+                contextWindowSize: usage.contextWindow,
+                contextModel: turnRoute?.model ?? null,
+                contextProvider: turnRoute?.provider ?? null,
+                contextRouteAuthorityKey:
+                  resolvedChatTurnRouteAuthorityKey(turnRoute),
+              }
+            : {}),
+        });
+      };
       const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
       const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
       const titleEligibleAtTurnStart =
@@ -1299,6 +1322,10 @@ export function createChatTurnStoreActions(
                 titleLanguage: projectCtx?.language ?? "ja",
               }),
           });
+          if (queueTurn)
+            queueTurn.completed =
+              !sendConditionLost &&
+              agentLoopResult.stoppedReason === "completed";
         } catch (caught) {
           let e: unknown = caught;
           if (
@@ -1357,21 +1384,7 @@ export function createChatTurnStoreActions(
           } else {
             toast.error(fixed ?? aiFailureToastText("chat.agentFailed", msg));
           }
-          const failedContextWindowUsage = contextWindowUsageFromError(e);
-          set({
-            error: fixed ?? msg,
-            ...(failedContextWindowUsage
-              ? {
-                  contextTokenCount: failedContextWindowUsage.inputTokens,
-                  contextWindowUsage: failedContextWindowUsage,
-                  contextWindowSize: failedContextWindowUsage.contextWindow,
-                  contextModel: turnRoute?.model ?? null,
-                  contextProvider: turnRoute?.provider ?? null,
-                  contextRouteAuthorityKey:
-                    resolvedChatTurnRouteAuthorityKey(turnRoute),
-                }
-              : {}),
-          });
+          publishFailure(fixed ?? msg, e);
         } finally {
           mastraTurnAttempt?.release();
           // 準備中の停止や例外でも、この回の回答待ちを残さない。
@@ -1849,6 +1862,7 @@ export function createChatTurnStoreActions(
                       captureTurn.keepCurrent();
                       sendControl.preTransportAdmissionPending = false;
                       captureTurn.clearCancellationRetry();
+                      if (queueTurn) queueTurn.completed = true;
                     }
                   },
                   (error: unknown) => {
@@ -2177,21 +2191,7 @@ export function createChatTurnStoreActions(
           toast.error(fixed ?? aiFailureToastText("chat.sendFailed", msg));
         }
 
-        const failedContextWindowUsage = contextWindowUsageFromError(e);
-        set({
-          error: fixed ?? msg,
-          ...(failedContextWindowUsage
-            ? {
-                contextTokenCount: failedContextWindowUsage.inputTokens,
-                contextWindowUsage: failedContextWindowUsage,
-                contextWindowSize: failedContextWindowUsage.contextWindow,
-                contextModel: turnRoute?.model ?? null,
-                contextProvider: turnRoute?.provider ?? null,
-                contextRouteAuthorityKey:
-                  resolvedChatTurnRouteAuthorityKey(turnRoute),
-              }
-            : {}),
-        });
+        publishFailure(fixed ?? msg, e);
       } finally {
         const unresolvedCurrentCapture = captureTurn.resolveFinally(
           capturedWorkspaceIsCurrent(),
