@@ -3555,6 +3555,25 @@ fn only_the_approved_events_observations_count_for_a_scene() {
     assert_eq!(classify(&[json!("b"), json!("missing")]), None);
 }
 
+#[test]
+fn ambiguous_or_missing_source_leaves_the_whole_event_unclassified() {
+    // 一方の場面が回想と分かっても、もう一方の出典を特定できなければ採用しない。
+    let scenes = HashMap::from([("known".into(), Some("A".into())), ("ambiguous".into(), None)]);
+    for source in ["ambiguous", "missing"] {
+        let observations = ["known", source].map(|id| {
+            json!({
+                "localId": id, "evidence": [{"sourceRef": id}],
+                "assertion": {"narrativeFrame": "flashback"}
+            })
+        });
+        assert_eq!(
+            flashback_only_scenes(&scenes, &[json!("known"), json!(source)], &observations),
+            None,
+            "{source}"
+        );
+    }
+}
+
 /// Reproduce `compileCreateChronicleEventOperation` from Native-owned inputs.
 /// The current Revision supplies the reviewed IR payload, its validated
 /// Envelope supplies the exact evidenceRef -> documentRef pairing, and the

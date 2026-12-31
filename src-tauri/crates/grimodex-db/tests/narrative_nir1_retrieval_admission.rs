@@ -4139,25 +4139,30 @@ fn a_new_candidate_between_approvals_prevents_the_second_write() {
 /// is then recorded by `native_answer`.
 fn second_proposal_at_root_with_first_title(conn: &Connection) {
     let title = first_proposal_title(conn);
-    conn.execute(
-        "UPDATE narrative_proposals
-            SET status = 'unreviewed', current_revision_id = ?2,
-                payload_json = (SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?2)
-          WHERE id = ?1",
-        params![TWO_WINDOW_SECOND_PROPOSAL, TWO_WINDOW_SECOND_ROOT],
-    )
-    .expect("move the second proposal back to its AI root");
-    conn.execute(
-        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
-        params![TWO_WINDOW_SECOND_PROPOSAL],
-    )
-    .expect("remove the second proposal's approval");
+    return_to_ai_root(conn, TWO_WINDOW_SECOND_ROOT);
     reseal_event(
         conn,
         TWO_WINDOW_SECOND_ROOT,
         &|payload| payload["title"] = json!(title),
         &[("significance", "scene-level")],
     );
+}
+
+fn return_to_ai_root(conn: &Connection, root: &str) {
+    let proposal = proposal_id(conn, root);
+    conn.execute(
+        "UPDATE narrative_proposals
+            SET status = 'unreviewed', current_revision_id = ?2,
+                payload_json = (SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?2)
+          WHERE id = ?1",
+        params![proposal, root],
+    )
+    .expect("move the proposal back to its AI root");
+    conn.execute(
+        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
+        [proposal],
+    )
+    .expect("remove the proposal's approval");
 }
 
 /// A Human answer recorded by the production Native path, with the answer's fields as
@@ -4290,7 +4295,6 @@ fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
 }
 
 /// 2 観測をまとめた合成結果の片方を回想にし、取り込みが照合する受領書と計画も結び直す。
-/// 版の代表値はどちらの並びでも実在する story-world のままにする。
 fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
     let conn = Connection::open(&fixture.path)?;
     let run = fixture.manifest["runId"].as_str().expect("run");
@@ -4369,6 +4373,74 @@ fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn applied_scene_kinds(db: &Database, revision: &str) -> anyhow::Result<Vec<String>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT kind FROM scene_events WHERE event_id = (SELECT applied_entity_id
+               FROM narrative_proposal_applications WHERE revision_id = ?1) ORDER BY scene_id",
+        )?;
+        let kinds = stmt
+            .query_map([revision], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(kinds)
+    })
+}
+
+fn mixed_frame_proposal(index: usize) -> anyhow::Result<(Fixture, Database)> {
+    let fixture = Fixture::declared_scope("three", FIRE);
+    set_one_flashback(&fixture, index)?;
+    {
+        let conn = fixture.corruption_connection();
+        return_to_ai_root(&conn, fixture.root());
+        if index == 0 {
+            reseal_assertion_values(&conn, fixture.root(), &[("narrativeFrame", "flashback")]);
+        }
+        assert_sealed_chain_agrees(&conn, fixture.root());
+    }
+    let db = Database::new(&fixture.path)?;
+    db.migrate()?;
+    enable_manual_apply(&db);
+    Ok((fixture, db))
+}
+
+fn approve_and_read_scene_kinds(
+    fixture: &Fixture,
+    db: &Database,
+    revision: &str,
+) -> anyhow::Result<Vec<String>> {
+    native_human_decision(db, fixture, revision, "approved");
+    let run = fixture.manifest["runId"].as_str().expect("run");
+    let revisions = approved_current_revisions_of_run(db, run);
+    let prepare = chronicle_prepare_payload(db, fixture, "scene-frames", &revisions);
+    assert_eq!(prepare_and_apply(db, &prepare)["status"], "applied");
+    applied_scene_kinds(db, revision)
+}
+
+#[test]
+fn chronicle_approval_does_not_extend_the_first_flashback_to_other_scenes() -> anyhow::Result<()> {
+    // 先頭の観測が版の代表値になっても、二つ目の場面まで「触れる」にはしない。
+    let (fixture, db) = mixed_frame_proposal(0)?;
+    let child = create_native_child(&db, &fixture, fixture.root(), |payload| {
+        payload["title"] = json!("Edited signal fire");
+    });
+    assert_eq!(
+        approve_and_read_scene_kinds(&fixture, &db, &child)?,
+        ["touch", "unclassified"]
+    );
+    Ok(())
+}
+
+#[test]
+fn chronicle_approval_of_unedited_ai_revision_classifies_mixed_scenes() -> anyhow::Result<()> {
+    // AI の版をそのまま承認したときも、二つ目の観測の回想を拾う。
+    let (fixture, db) = mixed_frame_proposal(1)?;
+    assert_eq!(
+        approve_and_read_scene_kinds(&fixture, &db, fixture.root())?,
+        ["unclassified", "touch"]
+    );
+    Ok(())
+}
+
 #[test]
 fn chronicle_approval_classifies_each_scene_of_the_same_event() -> anyhow::Result<()> {
     for (shape, title, index, expected) in [
@@ -4387,18 +4459,10 @@ fn chronicle_approval_classifies_each_scene_of_the_same_event() -> anyhow::Resul
         let prepare = chronicle_prepare_payload(&db, &fixture, "scene-frames", &revisions);
         let applied = prepare_and_apply(&db, &prepare);
         assert_eq!(applied["status"], "applied");
-        let check_links = || {
-            db.with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT kind FROM scene_events WHERE event_id = (SELECT applied_entity_id
-                       FROM narrative_proposal_applications WHERE revision_id = ?1) ORDER BY scene_id",
-                )?;
-                let kinds = stmt
-                    .query_map([fixture.child()], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                assert_eq!(kinds, expected, "{shape}: flashback at {index}");
-                Ok(())
-            })
+        let check_links = || -> anyhow::Result<()> {
+            let kinds = applied_scene_kinds(&db, fixture.child())?;
+            assert_eq!(kinds, expected, "{shape}: flashback at {index}");
+            Ok(())
         };
         check_links()?;
         let id = applied["commitId"].as_str().expect("commit id");
