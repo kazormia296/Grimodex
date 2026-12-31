@@ -2107,6 +2107,7 @@
     "copyFailed": "Copy failed",
     "sendQueue": "Queued",
     "cancelQueuedMessage": "Cancel",
+    "missingTerminal": "This reply may have been cut off. The end of the response could not be confirmed.",
     "placeholderStreaming": "Generating…",
     "placeholderScene": "Ask about this scene...",
     "placeholderGlobal": "Ask about this project...",

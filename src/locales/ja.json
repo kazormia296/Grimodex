@@ -2094,6 +2094,7 @@
     "copyFailed": "コピーに失敗しました",
     "sendQueue": "順番待ち",
     "cancelQueuedMessage": "取り消す",
+    "missingTerminal": "この返事は、最後まで届いたことを確認できませんでした。途中で切れているかもしれません。",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",

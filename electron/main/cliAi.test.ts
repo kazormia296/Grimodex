@@ -18,8 +18,10 @@ import { PassThrough } from "node:stream";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import * as chatLaunchDirectory from "./chatLaunchDirectory.js";
+import { createCliLineAdapter } from "./cliAdapters.js";
 import {
   buildCliInvocation,
+  CliStreamEnd,
   createCliAiManager,
   createNodeCliProcessRunner,
   detectCliBinaryMain,
@@ -577,6 +579,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
     const cwd = path.join(baseDir, "cli-chat-cwd");
     mkdirSync(cwd, { mode: 0o700 });
     writeFileSync(path.join(cwd, "sample.txt"), "data");
+    runner.nextRunning.stdout.write('{"type":"turn.completed"}\n');
     runner.nextRunning.finish();
     await manager.handlers.send_cli_chat_stream(request);
     expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd]);
@@ -754,6 +757,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
           return runner.runResult;
         });
       }
+      runner.nextRunning.stdout.write('{"type":"turn.completed"}\n');
       runner.nextRunning.finish();
       const { send_cli_chat_stream, abort_cli_chat_stream } = manager.handlers;
       const send = send_cli_chat_stream(request);
@@ -2392,27 +2396,38 @@ describe("CliAiManager", () => {
     ]);
   });
 
-  it("claude の返答の後の is_error の result は成功の終端のまま", async () => {
-    const { manager, runner, events } = createHarness();
-    runner.nextRunning.stdout.write(
-      [
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}',
-        JSON.stringify({ type: "result", is_error: true, result: diagnostic }),
-        "",
-      ].join("\n"),
-    );
-    runner.nextRunning.finish(1);
-    await expect(
-      manager.handlers.send_cli_chat_stream({
-        streamId: "stream-test",
-        payload: { cli: "claude", prompt: "hello" },
-      }),
-    ).resolves.toBeNull();
-    expect(events).toMatchObject([
-      { channel: "cli:stream-chunk", payload: { delta: "answer" } },
-      { channel: "cli:stream-done", payload: { streamId: "stream-test" } },
-    ]);
-  });
+  it.each([undefined, "end_turn"])(
+    "claude の本文と is_error は %s でも error で確定する",
+    async (stop_reason) => {
+      const { manager, runner, events } = createHarness();
+      runner.nextRunning.stdout.write(
+        [
+          '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}',
+          JSON.stringify({
+            type: "result",
+            is_error: true,
+            stop_reason,
+            result: diagnostic,
+          }),
+          "",
+        ].join("\n"),
+      );
+      runner.nextRunning.finish(1);
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli: "claude", prompt: "hello" },
+        }),
+      ).resolves.toBeNull();
+      expect(events).toMatchObject([
+        { channel: "cli:stream-chunk", payload: { delta: "answer" } },
+        {
+          channel: "cli:stream-done",
+          payload: { streamId: "stream-test", stop_reason: "error" },
+        },
+      ]);
+    },
+  );
 
   it("claude の is_error の result の後に停止されても成功の終端のまま", async () => {
     const { manager, runner, events } = createHarness();
@@ -2694,6 +2709,38 @@ describe("CliAiManager", () => {
     });
   });
 
+  it.each([
+    [
+      "claude",
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "本文" }] },
+      },
+    ],
+    [
+      "codex",
+      { type: "item.completed", item: { type: "agent_message", text: "本文" } },
+    ],
+  ] as const)(
+    "%s の本文の後に終端行なしで exit 0 なら missing_terminal",
+    async (cli, chunk) => {
+      const { manager, runner, events } = createHarness();
+      runner.nextRunning.stdout.write(`${JSON.stringify(chunk)}\n`);
+      runner.nextRunning.finish(0);
+      await manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli, prompt: "hello" },
+      });
+      expect(events).toMatchObject([
+        { channel: "cli:stream-chunk", payload: { delta: "本文" } },
+        {
+          channel: "cli:stream-done",
+          payload: { stop_reason: "missing_terminal" },
+        },
+      ]);
+    },
+  );
+
   it("streamはchunkを配信し、adapter Doneを終端で一度だけemitする", async () => {
     const chatLaunchBaseDir = chatBase();
     const { manager, runner, events } = createHarness({ chatLaunchBaseDir });
@@ -2776,6 +2823,7 @@ describe("CliAiManager", () => {
       }),
     ).rejects.toThrow("CLI stream is already running");
     expect(events).toEqual([]);
+    runner.nextRunning.stdout.write('{"type":"turn.completed"}\n');
     runner.nextRunning.finish();
     await first;
     expect(events).toEqual([
@@ -2821,6 +2869,7 @@ describe("CliAiManager", () => {
     runner.nextRunning.stdout.write(
       '{"type":"assistant","message":{"content":[{"type":"text","text":"next"}]}}\n',
     );
+    runner.nextRunning.stdout.write('{"type":"result"}\n');
     runner.nextRunning.finish();
     await next;
     expect(events).toEqual([
@@ -2861,7 +2910,30 @@ describe("CliAiManager", () => {
     ]);
   });
 
-  it("provider terminalがabortより先なら後続semantic bytesを抑止して最初のterminalを維持する", async () => {
+  it("OpenCode の step_finish 後の error は追加の text があるときだけ欠落にする", () => {
+    const [terminal] = createCliLineAdapter("opencode").parseLine(
+      '{"type":"step_finish","part":{"reason":"stop"}}',
+    );
+    if (terminal?.type !== "done") throw new Error("expected step_finish");
+    for (const [late, expected] of [
+      ["", "stop"],
+      ['{"type":"text","part":{"text":""}}', "stop"],
+      ['{"type":"text","part":{"text":"追加"}}', "missing_terminal"],
+    ]) {
+      const end = new CliStreamEnd();
+      end.stopReason = terminal.stopReason;
+      if (late) end.observeLateLine("opencode", late);
+      expect(end.stopReason).toBe("stop");
+      end.observeLateLine("opencode", '{"type":"error"}');
+      expect(end.stopReason).toBe(expected);
+    }
+  });
+
+  it.each([
+    ["停止 → 追加本文 → error", 0, "end_turn"],
+    ["追加本文 → 停止 → error", 1, "end_turn"],
+    ["追加本文 → error → 停止", 2, "missing_terminal"],
+  ] as const)("Claude の正常終端後に %s", async (_, before, expected) => {
     const { manager, runner, events } = createHarness();
     const send = manager.handlers.send_cli_chat_stream({
       streamId: "stream-provider-first",
@@ -2872,15 +2944,16 @@ describe("CliAiManager", () => {
       '{"type":"result","usage":{"input_tokens":7,"output_tokens":3},"stop_reason":"end_turn"}\n',
     );
 
+    const lines = [
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"late evidence"}]}}\n',
+      '{"type":"result","usage":{"input_tokens":99,"output_tokens":99},"stop_reason":"error"}\n',
+    ];
+    const { stdout } = runner.nextRunning;
+    for (const line of lines.slice(0, before)) stdout.write(line);
     const abort = manager.handlers.abort_cli_chat_stream({
       streamId: "stream-provider-first",
     });
-    runner.nextRunning.stdout.write(
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"late evidence"}]}}\n',
-    );
-    runner.nextRunning.stdout.write(
-      '{"type":"result","usage":{"input_tokens":99,"output_tokens":99},"stop_reason":"error"}\n',
-    );
+    for (const line of lines.slice(before)) stdout.write(line);
     runner.nextRunning.finish(null, "SIGTERM");
 
     await expect(abort).resolves.toEqual({
@@ -2893,13 +2966,140 @@ describe("CliAiManager", () => {
         channel: "cli:stream-done",
         payload: {
           streamId: "stream-provider-first",
-          stop_reason: "end_turn",
+          stop_reason: expected,
           input_tokens: 7,
           output_tokens: 3,
         },
       },
     ]);
   });
+
+  it.each([
+    [true, false, "end_turn", ["本文"]],
+    [false, false, "stopped", ["本文", "追加"]],
+    [true, true, "end_turn", ["本文"]],
+    [false, true, "stopped", ["本文", "追加"]],
+  ] as const)(
+    "Codex の追加出力後に利用者が停止（正常終端済み: %s、通信エラー: %s）なら %s",
+    async (terminalFirst, transportError, reason, deltas) => {
+      const { manager, runner, events } = createHarness();
+      const streamId = "stream-codex-stop";
+      const send = manager.handlers.send_cli_chat_stream({
+        streamId,
+        payload: { cli: "codex", prompt: "hello" },
+      });
+      await waitFor10s(() => expect(runner.startCalls).toHaveLength(1));
+      const { stdout } = runner.nextRunning;
+      const terminal =
+        '{"type":"turn.completed","usage":{"output_tokens":3}}\n';
+      stdout.write(
+        '{"type":"item.updated","item":{"type":"agent_message","delta":"本文"}}\n',
+      );
+      if (terminalFirst) stdout.write(terminal);
+      stdout.write(
+        '{"type":"item.updated","item":{"type":"agent_message","delta":"追加"}}\n',
+      );
+
+      // 読み取り失敗を catch する前に、同じターンで停止を知らせる。
+      if (transportError) stdout.emit("error", new Error("connection reset"));
+      const abort = manager.handlers.abort_cli_chat_stream({ streamId });
+      if (!terminalFirst && !transportError) stdout.write(terminal);
+      runner.nextRunning.finish(null, "SIGTERM");
+
+      await expect(send).resolves.toBeNull();
+      await expect(abort).resolves.toEqual({
+        abortCommandAcknowledged: true,
+        transportTerminationObserved: true,
+      });
+      expect(events).toEqual([
+        ...deltas.map((delta) => ({
+          channel: "cli:stream-chunk",
+          payload: { streamId, delta, block_type: "text" },
+        })),
+        {
+          channel: "cli:stream-done",
+          payload: {
+            streamId,
+            stop_reason: reason,
+            input_tokens: null,
+            output_tokens: terminalFirst ? 3 : null,
+          },
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    ["claude", "", '{"type":"result","is_error":true}', 0, "end_turn"],
+    [
+      "claude",
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"late"}]}}',
+      "",
+      2,
+      "missing_terminal",
+    ],
+    [
+      "claude",
+      '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"test"}]}}',
+      '{"type":"result","is_error":true}',
+      0,
+      "missing_terminal",
+    ],
+    ["codex", "", '{"type":"error","message":"late"}', 1, "end_turn"],
+    [
+      "codex",
+      '{"type":"item.updated","item":{"type":"reasoning","text":"late"}}',
+      "",
+      1,
+      "end_turn",
+    ],
+    [
+      "codex",
+      '{"type":"item.completed","item":{"type":"agent_message","text":"late"}}',
+      '{"type":"error","message":"failed"}',
+      0,
+      "missing_terminal",
+    ],
+    [
+      "codex",
+      '{"type":"item.started","item":{"type":"mcp_tool_call"}}',
+      "",
+      1,
+      "missing_terminal",
+    ],
+  ] as const)(
+    "%s が正常終端後に失敗したら、追加の本文・道具 %j があるときだけ欠落にする",
+    async (cli, late, failure, exitCode, expected) => {
+      const { manager, runner, events } = createHarness();
+      const type = cli === "claude" ? "result" : "turn.completed";
+      runner.nextRunning.stdout.write(
+        [
+          JSON.stringify({ type, usage: { output_tokens: 3 } }),
+          late,
+          failure,
+          "",
+        ].join("\n"),
+      );
+      runner.nextRunning.finish(exitCode);
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli, prompt: "hello" },
+        }),
+      ).resolves.toBeNull();
+      expect(events).toEqual([
+        {
+          channel: "cli:stream-done",
+          payload: {
+            streamId: "stream-test",
+            stop_reason: expected,
+            input_tokens: null,
+            output_tokens: 3,
+          },
+        },
+      ]);
+    },
+  );
 
   it("provider terminal後のnon-zero exitは成功terminalを上書きしない", async () => {
     const { manager, runner, events } = createHarness();
@@ -3061,6 +3261,7 @@ describe("CliAiManager", () => {
     runner.nextRunning.stdout.write(
       '{"type":"assistant","message":{"content":[{"type":"text","text":"A"}]}}\n',
     );
+    runner.nextRunning.stdout.write('{"type":"result"}\n');
     runner.nextRunning.finish();
     await send;
 
