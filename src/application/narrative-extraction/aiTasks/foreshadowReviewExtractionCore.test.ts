@@ -442,6 +442,54 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(twentyOne.send).not.toHaveBeenCalled();
   });
 
+  it("公開を確認できない伏線は回収先も照合対象も残さず、全件除外は空の入力と同じになる", async () => {
+    const hidden = [true, undefined, null].map((excludedFromAi, i) => ({
+      ...foreshadow({ excludedFromAi, payoffSceneId: scene.sceneId }),
+      id: `秘密ID${i}`,
+      title: `秘密題${i}`,
+      intent: `秘密意図${i}`,
+      notes: `秘密メモ${i}`,
+      payoffFromPos: 76540 + i,
+    }));
+    const visible = foreshadow({ excludedFromAi: false });
+    for (const rows of [[visible], []]) {
+      const body = reply(
+        [...hidden, visible].map(({ id }) =>
+          candidate({ existingForeshadowId: id }),
+        ),
+      );
+      const baseline = replyWith(body);
+      const expected = await run(
+        input({ existingForeshadows: rows }),
+        baseline,
+      );
+      const actual = replyWith(body);
+      const result = await run(
+        input({ existingForeshadows: [...hidden, ...rows] }),
+        actual,
+      );
+      expect(result).toEqual(expected);
+      expect(result).toMatchObject({
+        ok: true,
+        sentForeshadowIds: rows.map(({ id }) => id),
+      });
+      if (!result.ok) throw new Error(result.reason);
+      expect(result.candidates.map((c) => c.existingForeshadowId)).toEqual(
+        rows.map(({ id }) => id),
+      );
+      expect(result.dropped.map((d) => d.reason)).toEqual(
+        Array(4 - rows.length).fill("unknown-existing-foreshadow"),
+      );
+      expect(instructionsSent(actual.send)).toEqual(
+        instructionsSent(baseline.send),
+      );
+      const [sent] = instructionsSent(actual.send);
+      expect(sent).toContain(scene.title);
+      expect(sent).toContain(scene.bodyText);
+      expect(sent).not.toMatch(/秘密|7654/u);
+    }
+  });
+
   it.each(["0 件", "全件除外"])(
     "伏線が %s でも場面の題と本文を送る",
     async (kind) => {
@@ -470,7 +518,6 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(d.send).toHaveBeenCalledOnce();
     expect(instructionsSent(d.send)[0]).toContain("- id: f1／題: Key");
   });
-
 
   it("stops with invalid-input for a mode the current mention cannot expose, and passes the modes it can", async () => {
     for (const mode of ["hidden", "suppress", "unknown-mode", ""]) {

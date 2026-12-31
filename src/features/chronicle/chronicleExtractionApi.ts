@@ -89,6 +89,7 @@ import {
   type ChronicleReviewEvidenceQuote,
   type ChronicleReviewProjectionIdentity,
   type ChronicleReviewProposal,
+  type ForeshadowReceiver,
   type ProbableDuplicateChoice,
   type StartChronicleExtractionRequest,
 } from "./chronicleExtractionStore";
@@ -141,7 +142,9 @@ interface SnapshotArtifactPayload {
 }
 
 const proposalSetIdByRunId = new Map<string, string>();
-type ReviewReceiver = (runId: string, review: ForeshadowReviewResult) => void;
+type ReviewReceiver =
+  | ForeshadowReceiver
+  | ((runId: string, review: ForeshadowReviewResult) => void);
 type ReviewReceivers = Map<ReviewReceiver, MutationAuthority>;
 const resumeInFlight = new Map<
   string,
@@ -737,7 +740,7 @@ async function projectChronicleCoordinatorResult(
 
 const pendingReviews = new Map<string, ReviewReceivers>();
 
-// 欄と帯が結果を受け取れるまでは、製品の抽出からは予約しない。
+// 同じ年表の見直しは、専用の提案セットを保存し終えるまで一つにまとめる。
 function scheduleForeshadowReview(
   request: ChronicleExtractionRequest,
   { runId, snapshot }: ChronicleExtractionResult,
@@ -769,12 +772,22 @@ function scheduleForeshadowReview(
       useChronicleExtractionStore
         .getState()
         .receiveForeshadowReview(identity, review);
-      // 一つの受取口が失敗・停滞しても、他の受取口と予約の解放を待たせない。
+      // 任意の購読先の失敗・停滞は、保存や予約の解放を待たせない。
       void Promise.allSettled(
         Array.from(receivers, async ([receive, owner]) => {
-          if (isCurrentMutationAuthority(owner)) await receive(runId, review);
+          if (
+            typeof receive === "function" &&
+            isCurrentMutationAuthority(owner)
+          )
+            await receive(runId, review);
         }),
       );
+      const receiver =
+        useChronicleExtractionStore.getState().foreshadowReceiver;
+      const owner = receivers.get(receiver);
+      if (owner && review.ok && isCurrentMutationAuthority(owner)) {
+        await receiver.save(identity, review, snapshot, owner);
+      }
     } catch {
       // 見直しや結果の受け取りに失敗しても、保存済みの年表は成功のままにする。
     } finally {

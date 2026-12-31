@@ -1,13 +1,13 @@
 import { useTranslation } from "react-i18next";
-import type { PlannedForeshadowProposal } from "@/features/foreshadow/extraction/proposalPlanner";
+import type { ForeshadowDisplayProposal } from "@/application/narrative-extraction/d4ForeshadowReview";
 
 export interface ForeshadowThreadProposalCardProps {
-  readonly proposal: PlannedForeshadowProposal;
+  readonly proposal: ForeshadowDisplayProposal;
   readonly documentLabel?: (documentRef: string) => string;
 }
 
 function bindingLabel(
-  binding: PlannedForeshadowProposal["threadProposal"]["payload"]["binding"],
+  binding: ForeshadowDisplayProposal["threadProposal"]["payload"]["binding"],
   t: (key: string, fallback: string) => string,
 ): string {
   switch (binding.kind) {
@@ -52,9 +52,11 @@ export function ForeshadowThreadProposalCard({
       )}
 
       <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
-        <span className="rounded bg-muted px-1.5 py-0.5">
-          {payload.core.bridgeKind}
-        </span>
+        {payload.core && (
+          <span className="rounded bg-muted px-1.5 py-0.5">
+            {payload.core.bridgeKind}
+          </span>
+        )}
         <span>
           {t("foreshadow.reviewExtract.setupCount", "Setup {{n}}", {
             n: proposal.setupProposals.length,
@@ -65,11 +67,12 @@ export function ForeshadowThreadProposalCard({
             n: proposal.payoffProposals.length,
           })}
         </span>
-        {proposal.qualityReport.payload.qualityIssue !== "none" && (
-          <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
-            {proposal.qualityReport.payload.qualityIssue}
-          </span>
-        )}
+        {proposal.qualityReport &&
+          proposal.qualityReport.payload.qualityIssue !== "none" && (
+            <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+              {proposal.qualityReport.payload.qualityIssue}
+            </span>
+          )}
       </div>
 
       {proposal.blocked && (

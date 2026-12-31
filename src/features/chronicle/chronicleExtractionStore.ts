@@ -1,5 +1,12 @@
 import type { ForeshadowReviewResult } from "@/application/narrative-extraction/aiTasks/foreshadowReviewExtractionCore";
-import type { MutationAuthority } from "@/features/concurrency/mutationAuthority";
+import {
+  isCurrentMutationAuthority,
+  runAuthoritativeMutation,
+  type MutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
+import type { D4ReviewView } from "@/application/narrative-extraction/d4ForeshadowReview";
+import type { AcceptedReview } from "@/application/narrative-extraction/d4ForeshadowPlan";
+import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import type {
   ChronicleExistingMatch,
   ExistingChronicleEventCatalogRecord,
@@ -403,10 +410,26 @@ const EMPTY_TASK_COUNTS: NarrativeExtractionTaskCounts = {
   cancelled: 0,
 };
 
+export interface ForeshadowReceiver {
+  save: (
+    identity: ChronicleReviewProjectionIdentity,
+    review: AcceptedReview,
+    snapshot: NarrativeCorpusSnapshot,
+    authority: MutationAuthority,
+  ) => Promise<void>;
+}
+
 interface ChronicleExtractionState {
   /** Active review projection for the current dialog scope (DB mirror). */
   projection: ChronicleExtractionReviewProjection | null;
-  foreshadowReview: ForeshadowReviewResult | null;
+  foreshadowReview: (ForeshadowReviewResult & { view?: D4ReviewView }) | null;
+  foreshadowReceiver: ForeshadowReceiver;
+  refreshForeshadowReview: (authority: MutationAuthority) => Promise<void>;
+  discardUnreadable: (
+    view: D4ReviewView,
+    proposalId: string,
+    authority: MutationAuthority,
+  ) => Promise<void>;
   receiveForeshadowReview: (
     identity: ChronicleReviewProjectionIdentity,
     review: ForeshadowReviewResult,
@@ -556,6 +579,90 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     applyMutationInFlight: false,
 
     foreshadowReview: null,
+    foreshadowReceiver: {
+      save: async (identity, review, snapshot, authority) => {
+        const path = identity.workspacePath;
+        const current = () =>
+          isCurrentMutationAuthority(authority) &&
+          sameProjectionIdentity(get().projection, identity) &&
+          get().foreshadowReview === review;
+        if (
+          !path ||
+          snapshot.origin.projectId !== identity.projectId ||
+          !current()
+        )
+          return;
+        const { saveForeshadowReview } =
+          await import("@/application/narrative-extraction/d4ForeshadowReview");
+        const result = await runAuthoritativeMutation(authority, () =>
+          saveForeshadowReview(snapshot, review, path, current),
+        );
+        if (result.status === "current" && result.value && current()) {
+          set({ foreshadowReview: { ...review, view: result.value } });
+        }
+      },
+    },
+    refreshForeshadowReview: async (authority) => {
+      const review = get().foreshadowReview;
+      const view = review?.view;
+      if (!review || !view?.runId || get().reviewMutationCount) return;
+      const current = () =>
+        isCurrentMutationAuthority(authority) &&
+        get().foreshadowReview === review;
+      const { readForeshadowReview } =
+        await import("@/application/narrative-extraction/d4ForeshadowReview");
+      if (!current()) return;
+      const updated = await readForeshadowReview(
+        authority.projectId,
+        view.runId,
+        view,
+      );
+      if (current() && !get().reviewMutationCount)
+        set({ foreshadowReview: { ...review, view: updated } });
+    },
+    discardUnreadable: async (view, proposalId, authority) => {
+      const review = get().foreshadowReview;
+      const { runId } = view;
+      if (
+        !runId ||
+        !review ||
+        review.view !== view ||
+        !view.unreadable.some((p) => p.proposalId === proposalId)
+      )
+        return;
+      const { projectId } = authority;
+      const current = () =>
+        isCurrentMutationAuthority(authority) &&
+        get().projection?.projectId === projectId &&
+        get().projection?.workspacePath === authority.workspacePath &&
+        get().projection?.openRevision === authority.workspaceOpenRevision &&
+        get().foreshadowReview === review;
+      const { narrativeExtractionDiscardUnreadableD4Proposal } =
+        await import("@/application/narrative-extraction/nativeApi");
+      const { readForeshadowReview } =
+        await import("@/application/narrative-extraction/d4ForeshadowReview");
+      if (
+        !current() ||
+        get().reviewMutationCount ||
+        !get().tryBeginReviewMutation()
+      )
+        return;
+      try {
+        const result = await runAuthoritativeMutation(authority, async () => {
+          await narrativeExtractionDiscardUnreadableD4Proposal(
+            projectId,
+            proposalId,
+          );
+          return current()
+            ? readForeshadowReview(projectId, runId, view)
+            : null;
+        });
+        if (result.status === "current" && result.value && current())
+          set({ foreshadowReview: { ...review, view: result.value } });
+      } finally {
+        get().endReviewMutation();
+      }
+    },
     receiveForeshadowReview: (identity, review) => {
       if (sameProjectionIdentity(get().projection, identity))
         set({ foreshadowReview: review });

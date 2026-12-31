@@ -1,8 +1,8 @@
 import { useTranslation } from "react-i18next";
-import type { PlannedForeshadowProposal } from "@/features/foreshadow/extraction/proposalPlanner";
+import type { ForeshadowDisplayProposal } from "@/application/narrative-extraction/d4ForeshadowReview";
 
 export interface SetupPayoffTimelineProps {
-  readonly proposals: readonly PlannedForeshadowProposal[];
+  readonly proposals: readonly ForeshadowDisplayProposal[];
   readonly documentLabel?: (documentRef: string) => string;
 }
 

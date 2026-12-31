@@ -74,12 +74,17 @@ export type ForeshadowReviewDropReason =
   | "no-evidence"
   | "invalid-quote"
   | "invalid-link";
+export interface ForeshadowReviewDrop {
+  readonly index: number;
+  readonly reason: ForeshadowReviewDropReason;
+  readonly sceneId?: string;
+}
 export type ForeshadowReviewParseResult =
   | {
       ok: true;
       outcome: "no-candidates" | "all-dropped" | "accepted";
       candidates: readonly ForeshadowReviewCandidate[];
-      dropped: readonly { index: number; reason: ForeshadowReviewDropReason }[];
+      dropped: readonly ForeshadowReviewDrop[];
     }
   | { ok: false; reason: "invalid-json" | "invalid-shape" };
 
@@ -257,6 +262,32 @@ function readCandidate(
   };
 }
 
+// 落とす前の引用からだけ場面を特定する。候補の番号や AI が書いた場面名は使わない。
+function singleScene(value: unknown, sources: Known["sources"]) {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.setups) ||
+    !Array.isArray(value.payoffs)
+  )
+    return;
+  let sceneId: string | undefined;
+  for (const signal of [...value.setups, ...value.payoffs]) {
+    if (
+      !isRecord(signal) ||
+      !Array.isArray(signal.citations) ||
+      !signal.citations.length
+    )
+      return;
+    for (const citation of signal.citations) {
+      if (!isRecord(citation) || typeof citation.sourceRef !== "string") return;
+      const id = sources.get(citation.sourceRef);
+      if (!id || (sceneId && id !== sceneId)) return;
+      sceneId = id;
+    }
+  }
+  return sceneId;
+}
+
 // 先頭の JSON の後ろに波括弧が続くなら、返事の中で本回答を一つに決められない。
 function hasBraceAfter(text: string, json: string) {
   return text.slice(text.indexOf(json) + json.length).includes("{");
@@ -286,11 +317,13 @@ export function parseForeshadowReviewResponse(
   if (!response.candidates.length && hasBraceAfter(text, json))
     return { ok: false, reason: "invalid-json" };
   const candidates: ForeshadowReviewCandidate[] = [];
-  const dropped: { index: number; reason: ForeshadowReviewDropReason }[] = [];
+  const dropped: ForeshadowReviewDrop[] = [];
   response.candidates.forEach((value: unknown, index) => {
     const result = readCandidate(value, known);
-    if (typeof result === "string") dropped.push({ index, reason: result });
-    else candidates.push(result);
+    if (typeof result === "string") {
+      const sceneId = singleScene(value, known.sources);
+      dropped.push({ index, reason: result, ...(sceneId && { sceneId }) });
+    } else candidates.push(result);
   });
   return {
     ok: true,

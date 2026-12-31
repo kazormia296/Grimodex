@@ -3,7 +3,7 @@ import type { readForeshadowReviewFields } from "@/../electron/shared/readDomain
 import {
   parseForeshadowReviewResponse,
   type ForeshadowReviewCandidate,
-  type ForeshadowReviewDropReason,
+  type ForeshadowReviewDrop,
 } from "@/features/foreshadow/extraction/foreshadowReviewInput";
 import type { Sha256Digest } from "@/features/narrative-extraction/source/types";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts";
@@ -76,10 +76,7 @@ export type ForeshadowReviewResult =
       readonly ok: true;
       readonly outcome: "no-candidates" | "all-dropped" | "accepted";
       readonly candidates: readonly ForeshadowReviewCandidate[];
-      readonly dropped: readonly {
-        readonly index: number;
-        readonly reason: ForeshadowReviewDropReason;
-      }[];
+      readonly dropped: readonly ForeshadowReviewDrop[];
       readonly sentEntries: readonly {
         readonly id: string;
         readonly name: string;

@@ -1,6 +1,7 @@
 import type { D4PlotPayloadResult } from "./d4PlotReviewPayload";
+import type { ForeshadowReviewDrop } from "@/features/foreshadow/extraction/foreshadowReviewInput";
 
-type DroppedItems = Extract<
+export type DroppedItems = Extract<
   D4PlotPayloadResult,
   { readonly ok: true }
 >["drops"];
@@ -15,6 +16,17 @@ export interface DroppedItemRow {
   readonly reasonKey: string;
   readonly beforeCount?: number;
   readonly afterCount?: number;
+}
+
+export function buildForeshadowDroppedItemRows(
+  drops: readonly ForeshadowReviewDrop[],
+  sceneNameOf: (sceneId: string) => string | null,
+): DroppedItemRow[] {
+  return drops.map(({ sceneId, reason }) => ({
+    sceneName: sceneId ? sceneNameOf(sceneId) : null,
+    sceneUnavailableKey: null,
+    reasonKey: `foreshadow.reviewExtract.dropped.${reason}`,
+  }));
 }
 
 const KEY_PREFIX = "plotThread.reviewExtract.dropped";

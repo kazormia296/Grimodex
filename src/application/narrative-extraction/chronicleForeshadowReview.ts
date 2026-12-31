@@ -23,6 +23,11 @@ import {
 import { blockNarrativeAiTask } from "./aiTasks/narrativeAiTaskGuard";
 import { capLimitsFor } from "./d4SendLimits";
 import type { ChronicleExtractionRequest } from "./extractionCoordinator";
+import type { ExistingForeshadowCatalogRecord } from "@/features/foreshadow/extraction/existingForeshadowMatcher";
+
+export type ChronicleForeshadowResult = ForeshadowReviewResult & {
+  readonly catalog?: readonly ExistingForeshadowCatalogRecord[];
+};
 
 async function readReviewPlan({
   projectId,
@@ -67,6 +72,7 @@ async function readReviewPlan({
 
   const exclusions = [...excludedAutoEntryIds];
   const excludedAutoIds = new Set(exclusions);
+  const setupScenes = new Map<string, string[]>();
   const excluded = new Map<string, boolean>();
   const archived = new Set<string>();
   for (const setup of wire.setups) {
@@ -92,6 +98,11 @@ async function readReviewPlan({
       continue;
     }
     if (orphan) continue;
+    if (node.nodeType === "scene" && sceneIds.includes(node.id)) {
+      const scenes = setupScenes.get(id) ?? [];
+      scenes.push(node.id);
+      setupScenes.set(id, scenes);
+    }
     const hidden =
       node.nodeType === "note" &&
       (isNoteHiddenFromAi(node) || excludedAutoIds.has(node.id));
@@ -119,13 +130,13 @@ async function readReviewPlan({
       exclusions.every((id, i) => chat.excludedAutoEntryIds[i] === id)
     );
   };
-  return { existingForeshadows, planDigest, chatIsCurrent };
+  return { existingForeshadows, setupScenes, planDigest, chatIsCurrent };
 }
 
 export async function reviewChronicleForeshadows(
   request: ChronicleExtractionRequest,
   snapshot: NarrativeCorpusSnapshot,
-): Promise<ForeshadowReviewResult> {
+): Promise<ChronicleForeshadowResult> {
   const { projectId, authority, sceneIds } = request;
   const current = () =>
     authority.projectId === projectId && isCurrentMutationAuthority(authority);
@@ -240,5 +251,29 @@ export async function reviewChronicleForeshadows(
     },
   );
   if (stopped) return { ok: false, reason: stopped };
-  return result;
+  if (!result.ok || !result.candidates.length) return result;
+  const refs = new Map(
+    snapshot.documents.map((doc) => [doc.origin.nodeId, doc.ref]),
+  );
+  const sent = new Set(result.sentForeshadowIds);
+  const catalog = plan.existingForeshadows
+    .filter(({ id }) => sent.has(id))
+    .map(
+      (
+        { id, title, payoffConfirmed, payoffSceneId },
+        i,
+      ): ExistingForeshadowCatalogRecord => ({
+        ref: `FS${i + 1}`,
+        title,
+        coreBridgeKind: "other",
+        setupDocumentRefs: (plan.setupScenes.get(id) ?? []).flatMap(
+          (scene) => refs.get(scene) ?? [],
+        ),
+        payoffDocumentRef: payoffSceneId
+          ? (refs.get(payoffSceneId) ?? null)
+          : null,
+        payoffConfirmed,
+      }),
+    );
+  return { ...result, catalog };
 }

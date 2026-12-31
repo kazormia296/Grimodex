@@ -149,7 +149,7 @@ const BODY = {
   blocked: false,
 };
 
-async function seedReadableD4Proposal() {
+async function seedWorkspace() {
   const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-d4-discard-"));
   roots.push(root);
   const appData = path.join(realpathSync(root), "app-data");
@@ -164,10 +164,15 @@ async function seedReadableD4Proposal() {
   );
   ok(await route("open_workspace", { path: seeded.path }));
   const scenes = ok<{
-    rows: Array<{ id: string; version: number; updatedAt: string }>;
+    rows: Array<{
+      id: string;
+      version: number;
+      updatedAt: string;
+      content: string;
+    }>;
   }>(
     await route("db_execute", {
-      sql: "SELECT id, version, updated_at AS updatedAt FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' AND archived_at IS NULL ORDER BY id LIMIT 1",
+      sql: "SELECT id, version, updated_at AS updatedAt, content FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' AND archived_at IS NULL ORDER BY length(content) DESC, id LIMIT 1",
       params: [seeded.projectId],
       method: "all",
     }),
@@ -179,12 +184,18 @@ async function seedReadableD4Proposal() {
   (globalThis as Record<string, unknown>).window = {
     grimodex: {
       invoke: (cmd: string, args?: Record<string, unknown>) => route(cmd, args),
+      listen: () => () => {},
     },
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
     dispatchEvent: () => true,
   };
   const api = await renderer("@/application/narrative-extraction/nativeApi");
+  return { route, api, seeded, scene, sceneId };
+}
+
+async function seedReadableD4Proposal() {
+  const { route, api, seeded, scene, sceneId } = await seedWorkspace();
   const binding = await api.captureNarrativeExtractionWorkspaceBinding(
     seeded.path,
   );
@@ -257,6 +268,125 @@ async function seedReadableD4Proposal() {
   );
   return { route, api, seeded, runId, proposalId };
 }
+
+it("伏線の見直しを専用 run に保存し、その bundle の提案だけを欄に出す", async () => {
+  const { api, seeded, scene, sceneId } = await seedWorkspace();
+  const { buildNarrativeCorpusSnapshot } = await renderer(
+    "@/features/narrative-extraction/source/buildSnapshot",
+  );
+  const { saveForeshadowReview } = await renderer(
+    "@/application/narrative-extraction/d4ForeshadowReview",
+  );
+  const { D4ReviewSection } = await renderer(
+    "@/features/foreshadow/extraction-ui/D4ReviewSection",
+  );
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { projectId } = seeded;
+  const { snapshot } = await buildNarrativeCorpusSnapshot({
+    snapshotId: "snapshot",
+    createdAt: new Date().toISOString(),
+    language: "ja",
+    origin: { kind: "grimodex-project", projectId },
+    omissions: [],
+    documents: [
+      {
+        sourceKey: `project:scene:${sceneId}`,
+        parentSourceKey: null,
+        title: "港の朝",
+        orderIndex: 0,
+        proseMirrorJson: scene.content,
+        origin: {
+          kind: "project-node",
+          projectId,
+          nodeId: sceneId,
+          sourceVersion: scene.version,
+          sourceUpdatedAt: scene.updatedAt,
+          sourceUri: null,
+        },
+      },
+    ],
+  });
+  const quote = snapshot.documents[0].canonical.text
+    .split("\n")
+    .find((s: string) => s.trim().length > 8);
+  expect(quote).toBeTruthy();
+  const candidate = {
+    title: "銀の鍵",
+    intent: "意図",
+    rationale: "理由",
+    centralConcern: "鍵の行方",
+    entryIds: [],
+    removedEntryIdCount: 0,
+    payoffs: [],
+    links: [],
+    setups: [
+      {
+        sceneId,
+        explanation: "仕込み",
+        citations: [{ sourceRef: "S0001", quote }],
+      },
+    ],
+  };
+  const view = await saveForeshadowReview(
+    snapshot,
+    {
+      ok: true,
+      outcome: "accepted",
+      candidates: [
+        candidate,
+        {
+          ...candidate,
+          title: "引用不一致",
+          setups: [
+            {
+              ...candidate.setups[0],
+              citations: [
+                { sourceRef: "S0001", quote: "absent-quote-for-test" },
+              ],
+            },
+          ],
+        },
+      ],
+      dropped: [],
+      sentForeshadowIds: [],
+      catalog: [],
+    },
+    seeded.path,
+    () => true,
+  );
+  const bundle = await api.narrativeExtractionGetRunReviewBundle({
+    projectId,
+    runId: view.runId,
+  });
+  expect(bundle.proposalSet.setKind).toBe("d4.foreshadow.review@1");
+  const { run } = await api.narrativeExtractionGetRun({
+    projectId,
+    runId: view.runId,
+  });
+  expect(run).toMatchObject({
+    surfacePathId: "d4.review",
+    status: "completed",
+  });
+  expect(bundle.proposals).toMatchObject([
+    {
+      kind: "foreshadow.thread.review",
+      payloadJson: { thread: { title: "銀の鍵" } },
+    },
+  ]);
+  const html = renderToStaticMarkup(
+    createElement(D4ReviewSection, { view, onDiscard: vi.fn() }),
+  );
+  for (const label of [
+    "伏線の提案",
+    "銀の鍵",
+    "港の朝",
+    "引用が本文と一致しません",
+  ])
+    expect(html).toContain(label);
+  expect(html).not.toContain("引用不一致");
+  expect(html).not.toContain("読めなかった提案");
+});
 
 describe("D4 discard crosses the real Main and Native boundary", () => {
   it("discards one unreadable proposal and removes it from the same review bundle", async () => {

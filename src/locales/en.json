@@ -3758,6 +3758,17 @@
       "authorStrength": "Author assessment"
     },
     "reviewExtract": {
+      "dropped": {
+        "invalid-candidate": "The AI's reply could not be read",
+        "unknown-existing-foreshadow": "The foreshadow it refers to was not found",
+        "candidate-without-setup-or-payoff": "It has neither a setup nor a payoff scene",
+        "placeholder-evidence": "The evidence is a placeholder, not text from the scene",
+        "unknown-source": "The scene it refers to could not be identified",
+        "mixed-scene": "The evidence spans more than one scene",
+        "no-evidence": "There is no supporting sentence",
+        "invalid-quote": "The quote does not match the scene text",
+        "invalid-link": "The link to the existing foreshadow is not valid"
+      },
       "open": "Foreshadow proposal review (preview)",
       "title": "Foreshadow proposal review",
       "empty": "No foreshadow proposals are awaiting review yet.",
@@ -7174,7 +7185,13 @@
     "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
     "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
+    "foreshadowProposals": "Foreshadow proposals",
+    "droppedItems": {
+      "count": "Items not imported: {{count}}",
+      "hint": "Running the review again may import them."
+    },
     "unreadableProposal": {
+      "count": "Unreadable proposals: {{count}}",
       "reasons": {
         "payload": "Its content cannot be read, so it cannot be opened.",
         "envelopeMissing": "Its metadata is missing, so it cannot be opened.",
