@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { reviewChronicleForeshadows } from "@/application/narrative-extraction/chronicleForeshadowReview";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import * as modelLimits from "@/features/chat/agent/modelLimits";
+import { toChatMessageResult } from "@/features/chat/chatMessageResult";
 import { FORESHADOW_REVIEW_RESPONSE_VERSION } from "@/prompts/reviewPromptVersions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { startChronicleExtraction } from "./chronicleExtractionApi";
@@ -165,6 +167,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   resetChronicleExtractionStoreForTests();
   setCurrentWorkspaceIdentity(null);
 });
@@ -277,6 +280,49 @@ it.each([
   expect(reviewChronicleForeshadows).toHaveResolvedWith({
     ok: false,
     reason: "invalid-input",
+  });
+});
+
+it.each(["over-estimate", "undecided-band"])(
+  "伏線の見直し：%s では AI への送信口を呼ばない",
+  async (reason) => {
+    if (reason === "over-estimate") {
+      extract.mockResolvedValueOnce({
+        ...result,
+        snapshot: {
+          ...result.snapshot,
+          documents: [
+            { ...document, canonical: { text: "あ".repeat(100_001) } },
+          ],
+        },
+      });
+    } else {
+      const caps = modelLimits.resolveModelCapabilities("");
+      vi.spyOn(modelLimits, "resolveModelCapabilities").mockReturnValueOnce({
+        ...caps,
+        maxOutputTokens: 32_000,
+      });
+    }
+    await startWithReview();
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      useChronicleExtractionStore.getState().foreshadowReview,
+    ).toMatchObject({ ok: false, reason });
+  },
+);
+
+it("伏線の見直し：出力上限で途切れた返答は truncated として表示に届く", async () => {
+  send.mockResolvedValueOnce(
+    toChatMessageResult({
+      stopReason: "max_tokens",
+      blocks: [{ type: "text", content: '{"candidates":[' }],
+    }),
+  );
+  await startWithReview();
+  expect(send).toHaveBeenCalledOnce();
+  expect(useChronicleExtractionStore.getState().foreshadowReview).toEqual({
+    ok: false,
+    reason: "truncated",
   });
 });
 
@@ -539,7 +585,13 @@ it("見直しの例外で確定を取り消さず同じ Run の予約を解放�
     runId: "run",
   });
   await flushReviewStart();
+  expect(useChronicleExtractionStore.getState().foreshadowReview).toEqual({
+    ok: false,
+    reason: "send-failed",
+  });
+  expect(receive).not.toHaveBeenCalled();
   await startChronicleExtraction(request, receive);
+  expect(useChronicleExtractionStore.getState().foreshadowReview).toBeNull();
   await vi.waitFor(() => expect(receive).toHaveBeenCalledOnce());
   expect(reviewChronicleForeshadows).toHaveBeenCalledTimes(2);
 });

@@ -3759,6 +3759,8 @@
     },
     "reviewExtract": {
       "incomplete": "The review could not be completed. Running the review again may import them.",
+      "overEstimate": "The review range is too large, so nothing was sent. Select fewer scenes and try again.",
+      "undecidedBand": "This model doesn't support the foreshadowing review, so nothing was sent. Choose a different model.",
       "dropped": {
         "same-scene-only": "This passage alone cannot point to both a setup and a payoff.",
         "duplicate-child": "Two marks quote the same passage, so it could not be imported.",

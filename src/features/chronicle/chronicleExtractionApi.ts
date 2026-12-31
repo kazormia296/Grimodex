@@ -80,6 +80,7 @@ import {
   emptyTaskCounts,
   isBulkApprovalTarget,
   isChronicleReapprovalTarget,
+  sameProjectionIdentity,
   selectChronicleProposalsForAtomicApply,
   useChronicleExtractionStore,
   type ChronicleExtractionCoverage,
@@ -761,13 +762,25 @@ function scheduleForeshadowReview(
     return;
   }
   pendingReviews.set(key, receivers);
+  const state = useChronicleExtractionStore.getState();
+  if (
+    state.foreshadowReview?.ok === false &&
+    sameProjectionIdentity(state.projection, identity)
+  ) {
+    useChronicleExtractionStore.setState({
+      foreshadowReview: null,
+      foreshadowReviewIdentity: null,
+    });
+  }
   // 抽出を待つ画面の後処理を先に済ませる。見直しは年表の投影を操作しない。
   setTimeout(async () => {
+    let reviewed = false;
     try {
       if (!isCurrentMutationAuthority(authority)) return;
       const { reviewChronicleForeshadows } =
         await import("@/application/narrative-extraction/chronicleForeshadowReview");
       const review = await reviewChronicleForeshadows(request, snapshot);
+      reviewed = true;
       if (!isCurrentMutationAuthority(authority)) return;
       useChronicleExtractionStore
         .getState()
@@ -789,7 +802,14 @@ function scheduleForeshadowReview(
         await receiver.save(identity, review, snapshot, owner);
       }
     } catch {
-      // 見直しや結果の受け取りに失敗しても、保存済みの年表は成功のままにする。
+      // 見直し自体の例外だけを表示に渡す。購読先や保存の失敗で結果を上書きしない。
+      if (!reviewed && isCurrentMutationAuthority(authority)) {
+        const store = useChronicleExtractionStore.getState();
+        store.receiveForeshadowReview(identity, {
+          ok: false,
+          reason: "send-failed",
+        });
+      }
     } finally {
       pendingReviews.delete(key);
     }

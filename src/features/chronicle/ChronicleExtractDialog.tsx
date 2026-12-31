@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -23,6 +24,11 @@ import {
 } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import {
+  isCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import type { D4GateReason } from "@/application/narrative-extraction/aiTasks/d4SendContract";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -117,6 +123,31 @@ async function readSameSceneApprovedUnapplied(
   }
 }
 
+function reviewNoticeKey(reason: D4GateReason, sameWorkspace: boolean) {
+  if (reason === "changed" && !sameWorkspace) return null;
+  switch (reason) {
+    case "over-estimate":
+      return "foreshadow.reviewExtract.overEstimate";
+    case "undecided-band":
+      return "foreshadow.reviewExtract.undecidedBand";
+    case "no-scenes":
+    case "no-workspace":
+    case "blocked":
+    case "send-refused": // 送信直前の拒否は呼び手が changed / blocked に戻す。
+    case "invalid-response":
+      return null;
+    case "changed":
+    case "recheck-failed":
+    case "invalid-input":
+    case "send-failed":
+    case "truncated":
+      return "foreshadow.reviewExtract.incomplete";
+    default:
+      reason satisfies never;
+      return null;
+  }
+}
+
 interface ChronicleStartNoticeState {
   readonly kinds: readonly ChronicleStartNoticeKind[];
 }
@@ -153,6 +184,17 @@ export function ChronicleExtractDialog({
   );
   const review = useChronicleExtractionStore((s) => s.foreshadowReview);
   const reviewView = review?.view;
+  const sameWorkspace = useSyncExternalStore(
+    subscribeCurrentWorkspaceIdentity,
+    () =>
+      scope !== null &&
+      isCurrentWorkspaceIdentity({
+        path: scope.workspacePath,
+        openRevision: scope.openRevision,
+      }),
+  );
+  const reviewNotice =
+    review?.ok === false && reviewNoticeKey(review.reason, sameWorkspace);
   const recovery = useChronicleExtractionStore((s) => s.recovery);
   const reviewMutationInFlight = useChronicleExtractionStore(
     (s) => s.reviewMutationCount > 0,
@@ -1138,9 +1180,9 @@ export function ChronicleExtractDialog({
           )}
         </div>
 
-        {open && scopedRunProjection && review?.ok === false && (
+        {open && scopedRunProjection && reviewNotice && (
           <p role="status" className="text-xs text-destructive">
-            {t("foreshadow.reviewExtract.incomplete")}
+            {t(reviewNotice)}
           </p>
         )}
         {open && scopedRunProjection && reviewView && (

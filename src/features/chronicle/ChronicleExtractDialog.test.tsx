@@ -176,6 +176,7 @@ import { changeUiLanguage } from "@/lib/i18n";
 import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
 import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
 import { chronicleCurrentSceneOptionValue } from "./chronicleExtractScene";
+import type { D4GateReason } from "@/application/narrative-extraction/aiTasks/d4SendContract";
 import { SceneBodyLengthError } from "@/application/narrative-extraction/sceneBodyLength";
 import { saveForeshadowReview } from "@/application/narrative-extraction/d4ForeshadowReview";
 import type { ChronicleScope } from "./chronicleScope";
@@ -733,34 +734,113 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     expect(batchButton()).toBeEnabled();
   });
 
-  it.each([
-    [
-      "ja",
-      "見直しを完了できませんでした。もう一度見直すと取り込める場合があります。",
-    ],
-    [
-      "en",
-      "The review could not be completed. Running the review again may import them.",
-    ],
-  ])(
-    "伏線の見直しが未完了の時だけ案内を表示する（%s）",
-    async (lng, message) => {
-      await changeUiLanguage(lng);
+  const notices = {
+    ja: {
+      incomplete:
+        "見直しを完了できませんでした。もう一度見直すと取り込める場合があります。",
+      range:
+        "見直す範囲が大きすぎるため、送りませんでした。場面を減らして、もう一度見直してください。",
+      model:
+        "このモデルは伏線の見直しに対応していないため、送りませんでした。別のモデルを選んでください。",
+    },
+    en: {
+      incomplete:
+        "The review could not be completed. Running the review again may import them.",
+      range:
+        "The review range is too large, so nothing was sent. Select fewer scenes and try again.",
+      model:
+        "This model doesn't support the foreshadowing review, so nothing was sent. Choose a different model.",
+    },
+  };
+  const expectedNotice = {
+    changed: "incomplete",
+    "recheck-failed": "incomplete",
+    "invalid-input": "incomplete",
+    "send-failed": "incomplete",
+    truncated: "incomplete",
+    "over-estimate": "range",
+    "undecided-band": "model",
+    "no-scenes": null,
+    "no-workspace": null,
+    blocked: null,
+    "send-refused": null,
+    "invalid-response": null,
+  } as const satisfies Record<D4GateReason, keyof typeof notices.ja | null>;
+
+  function receiveFailure(reason: D4GateReason) {
+    const store = useChronicleExtractionStore.getState();
+    act(() =>
+      store.receiveForeshadowReview(store.projection!, { ok: false, reason }),
+    );
+  }
+
+  it.each(Object.keys(expectedNotice) as D4GateReason[])(
+    "伏線の見直し：%s の案内だけを日英で表示する",
+    async (reason) => {
+      seedProjection();
+      renderBatch();
+      expect(screen.queryByRole("status")).toBeNull();
+      receiveFailure(reason);
+      const key = expectedNotice[reason];
       try {
-        seedProjection();
-        renderBatch();
-        expect(screen.queryByText(message)).toBeNull();
-        act(() =>
-          useChronicleExtractionStore.setState({
-            foreshadowReview: { ok: false, reason: "send-failed" },
-          }),
-        );
-        expect(screen.getByText(message)).toBeVisible();
+        for (const lng of ["ja", "en"] as const) {
+          await act(() => changeUiLanguage(lng));
+          if (key === null) {
+            expect(screen.queryByRole("status")).toBeNull();
+          } else {
+            const status = screen.getByRole("status");
+            expect(status).toBeVisible();
+            expect(status.textContent).toBe(notices[lng][key]);
+          }
+        }
       } finally {
-        await changeUiLanguage("ja");
+        await act(() => changeUiLanguage("ja"));
       }
     },
   );
+
+  it.each([
+    ["切替", { path: SCOPE_B.workspacePath, openRevision: 1 }],
+    ["開き直し", { path: SCOPE_A.workspacePath, openRevision: 2 }],
+    ["閉鎖", null],
+  ] as const)("伏線の見直し：作業場の%s後は changed を出さない", (_, next) => {
+    seedProjection();
+    renderBatch();
+    receiveFailure("changed");
+    expect(screen.getByText(notices.ja.incomplete)).toBeVisible();
+    act(() => setCurrentWorkspaceIdentity(next));
+    expect(screen.queryByRole("status")).toBeNull();
+    receiveFailure("changed");
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("伏線の見直し：未知の理由に既定の案内を出さない", () => {
+    seedProjection();
+    renderBatch();
+    receiveFailure("future-reason" as D4GateReason);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("伏線の見直し：次の解析開始時に前の案内を消す", async () => {
+    renderBatch();
+    await analyze();
+    for (const reason of [
+      "send-failed",
+      "over-estimate",
+      "undecided-band",
+    ] as const) {
+      receiveFailure(reason);
+      expect(screen.getByRole("status").textContent).toBe(
+        notices.ja[expectedNotice[reason]],
+      );
+      extractionMocks.startChronicleExtraction.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "解析" }));
+      await waitFor(() =>
+        expect(extractionMocks.startChronicleExtraction).toHaveBeenCalledOnce(),
+      );
+      expect(screen.queryByRole("status")).toBeNull();
+    }
+  });
 
   it("再表示で同じ見直しの bundle を読み直し、破棄後もその run の結果で更新する", async () => {
     seedProjection();
