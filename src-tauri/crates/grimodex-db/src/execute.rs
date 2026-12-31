@@ -997,6 +997,11 @@ where
         clock_accessor_cache.ensure_read_view(conn);
         let allowed_clock_accessors = clock_accessor_cache.names(conn);
         let renderer_authorizer = move |ctx: AuthContext<'_>| {
+            // SQLite の認可は列単位。予定と同じ列の JSON は式の評価前に NULL とし、
+            // 公開できる scope の本文だけを型付きの復元確認から返す。件数は読める。
+            let private_aux = matches!(ctx.action, AuthAction::Read { table_name, column_name }
+                if table_name.eq_ignore_ascii_case("project_snapshot_aux")
+                    && column_name.eq_ignore_ascii_case("payload_json"));
             let profile_reason = renderer_profile_egress_sql_rejection(&ctx);
             let clock_reason = || clock_surface_rejection(&ctx, allowed_clock_accessors.as_ref());
             if let Some(reason) = profile_reason
@@ -1018,6 +1023,8 @@ where
                     }
                 }
                 Authorization::Deny
+            } else if private_aux {
+                Authorization::Ignore
             } else {
                 Authorization::Allow
             }
