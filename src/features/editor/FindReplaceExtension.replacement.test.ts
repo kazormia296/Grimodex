@@ -1,8 +1,13 @@
 // @vitest-environment happy-dom
 import { Editor, type JSONContent } from "@tiptap/core";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
 import { getEditorExtensions } from "./extensions";
 import { getDocText } from "./RubyNode";
+import {
+  createTrashBinCapturePlugin,
+  META_ORIGIN,
+} from "./TrashBinCapturePlugin";
 
 const tokyo = {
   type: "ruby",
@@ -31,7 +36,65 @@ function searchRegex(query: string) {
   editor.commands.setFindQuery(query);
 }
 
-afterEach(() => editor?.destroy());
+afterEach(() => {
+  editor?.destroy();
+  vi.useRealTimers();
+});
+
+it.each([
+  ["replaceOne", "東京駅", "東京駅と東京北港駅", 0],
+  ["replaceAll", "東京駅", "東京駅と東京駅", 0],
+  ["replaceOne", "", "と東京北港駅", 1],
+  ["replaceAll", "", "と", 2],
+] as const)(
+  "%s で東京北港駅を「%s」に置換した時の本文・ゴミ箱と1回の取り消し",
+  (command, replacement, expected, count) => {
+    vi.useFakeTimers();
+    useTrashBinStore.getState().resetForProject("default-project");
+    open(text("東京北港駅と東京北港駅"));
+    editor.registerPlugin(createTrashBinCapturePlugin());
+    editor.commands.setMeta(META_ORIGIN, { kind: "scene", id: "s1" });
+    const before = editor.getJSON();
+    editor.commands.setFindQuery("東京北港駅");
+    editor.commands[command](replacement);
+    // 削除のバッファが確定し、まだ保存待ちの間に調べる。
+    vi.advanceTimersByTime(600);
+    expect(getDocText(editor.state.doc)).toBe(expected);
+    expect(useTrashBinStore.getState().pendingQueue).toHaveLength(count);
+
+    expect(editor.commands.undo()).toBe(true);
+    vi.advanceTimersByTime(600);
+    expect(editor.getJSON()).toEqual(before);
+    expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+  },
+);
+
+it("置換で変わらない先頭と末尾にそれぞれの出典を残す", () => {
+  const sourced = (value: string, source: "ai" | "unknown") => ({
+    ...text(value),
+    marks: [{ type: "authorship", attrs: { source } }],
+  });
+  open(sourced("東京北", "ai"), sourced("港駅", "unknown"));
+  editor.commands.setFindQuery("東京北港駅");
+  editor.commands.replaceOne("東京南駅");
+  expect(inlineJSON()).toMatchObject([
+    sourced("東京", "ai"),
+    text("南"),
+    sourced("駅", "unknown"),
+  ]);
+});
+
+it("同じ段落のルビと通常の文字を長く全部置換しても位置がずれない", () => {
+  open(tokyo, text("駅と東京駅前"));
+  editor.commands.setFindQuery("東京駅");
+  editor.commands.replaceAll("東京北港駅");
+  expect(inlineJSON()).toEqual([tokyo, text("北港駅と東京北港駅前")]);
+  editor.commands.setFindQuery("北港駅");
+  expect(editor.storage.findReplace.matches).toEqual([
+    { from: 2, to: 5 },
+    { from: 8, to: 11 },
+  ]);
+});
 
 it("正規表現の先頭1字置換で𠮷の片割れを残さない", () => {
   open(text("𠮷田"));

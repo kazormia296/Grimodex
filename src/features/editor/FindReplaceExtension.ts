@@ -9,6 +9,7 @@ import { Decoration, DecorationSet } from "prosemirror-view";
 import { phaseCopyPlugin } from "./phaseBodyCopy";
 import { flattenParagraph, flatRangeToPm } from "./reorder/paragraphFlat";
 import type { ParagraphFlat } from "./reorder/types";
+import { META_SKIP } from "./TrashBinCapturePlugin";
 
 export interface FindReplaceStorage {
   query: string;
@@ -181,6 +182,9 @@ function replaceMatch(
   const flat = flattenParagraph(matched, from);
   const { text, flatPmPos } = flat;
   if (!text || text === replacement) return;
+
+  // 共通部分を残すと削除だけの step になっても、空文字への置換以外はゴミ箱に入れない。
+  if (replacement) tr.setMeta(META_SKIP, true);
 
   // 共通の両端は元のノードに残す。親文字やサロゲート対は丸ごと比較する。
   const limit = Math.min(text.length, replacement.length);
