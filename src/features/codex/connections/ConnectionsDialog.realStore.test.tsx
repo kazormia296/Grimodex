@@ -35,6 +35,9 @@ const io = vi.hoisted(() => ({
 vi.mock("../codexRelationApi", () => ({
   listCodexRelations: (projectId: string) => io.listRelations(projectId),
 }));
+vi.mock("./readRelationRecordIds", () => ({
+  readRelationRecordIds: vi.fn(async () => []),
+}));
 vi.mock("../codexRelationEvents", () => ({
   subscribeCodexRelationsChanged: () => () => {},
 }));

@@ -53,7 +53,7 @@ vi.mock("./codexStructureExtractionApi", async (importOriginal) => {
   };
 });
 
-// この画面の run は試験内だけにある。送信失敗後の再読込も実 DB へ行かず、元の提案を残す。
+// 画面だけに載せた run は、送信失敗後の再読み込みでも見つからない。ブラウザ用 DB は起動しない。
 vi.mock(
   "@/application/narrative-extraction/runRepository",
   async (importOriginal) => ({
@@ -428,6 +428,34 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
 
   afterEach(() => {
     setCurrentWorkspaceIdentity(null);
+  });
+
+  it("表の名前の入力と端の入れ替えに合わせ、登録済みになっても読み方を表示する", async () => {
+    publishReview("run-reading", "swap");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    expect(screen.getByText("ヨルはミナの師匠")).toBeInTheDocument();
+    const label = screen.getByTestId("codex-relation-forward-label");
+    fireEvent.change(label, { target: { value: "父" } });
+    expect(screen.getByText("ヨルはミナの父")).toBeInTheDocument();
+    expect(appendRevisionMock).not.toHaveBeenCalled();
+    fireEvent.change(label, { target: { value: "師匠" } });
+    fireEvent.blur(label);
+    fireEvent.click(screen.getByTestId("codex-relation-swap-endpoints"));
+    expect(await screen.findByText("ミナはヨルの師匠")).toBeInTheDocument();
+    expect(screen.queryByText("ヨルはミナの師匠")).not.toBeInTheDocument();
+  });
+
+  it("英語でも矢印の先が元の項目から見た関係名になる", () => {
+    expect(
+      i18next.getFixedT("en")("codex.relation.reading", {
+        from: "Laika",
+        to: "Belka",
+        label: "father",
+      }),
+    ).toBe("Belka is Laika's father");
   });
 
   describe.each(SCENARIOS)(

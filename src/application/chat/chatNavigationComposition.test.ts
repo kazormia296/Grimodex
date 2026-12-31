@@ -56,6 +56,7 @@ describe("installChatNavigationBlockers", () => {
       sessionId: "b",
       generation: 7,
       hasOtherTurn: true,
+      controls: [],
     });
     expect(getActiveTurnStopper()?.isActive()).toBe(true);
   });

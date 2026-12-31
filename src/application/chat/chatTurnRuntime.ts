@@ -30,6 +30,10 @@ interface StreamFinalizers {
 
 export interface ChatTurnRuntime {
   coordinator: TurnCoordinator;
+  stopSessionTurn?: (
+    sessionId: string | null,
+    cause?: TurnControl["stopCause"],
+  ) => void;
   trackTurn: <T>(turn: Promise<T>) => Promise<T>;
   persistCompletedTurn: (input: CompletedTurnPersistenceInput) => Promise<void>;
   hasPendingCompletedTurnPersistence: (

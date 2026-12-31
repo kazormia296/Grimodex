@@ -9,6 +9,7 @@ import {
   AGENT_WIRE_ARG_KEYS,
   type AgentAdapterOwnedKey,
 } from "../main/mastra/agentWire.js";
+import { allowedAgentProviders } from "../main/mastra/agentModelPolicy.js";
 import { M4_READ_TOOL_NAMES } from "./agentReadToolDefinitions.js";
 import {
   createMastraUiToolDefinitions,
@@ -179,6 +180,28 @@ it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
       }),
     });
     expect(issueOf(request)).toBe("provider");
+  },
+);
+
+it.each(MASTRA_AGENT_TURN_PROVIDERS)(
+  "%s の通常 Agent の受付は Main の提供元方針に従う",
+  (provider) => {
+    for (const protocol of ["native", "hermes", undefined] as const) {
+      for (const apiVariant of [null, "legacy", "v1", "v2", "responses"]) {
+        const selection = {
+          provider,
+          apiVariant,
+          ...(protocol && { resolvedToolProtocol: protocol }),
+        };
+        const allowed = allowedAgentProviders(selection).includes(provider);
+        expect(
+          issueOf(start({ route: route(selection) })),
+          JSON.stringify(selection),
+        ).toBe(allowed ? null : "provider");
+      }
+    }
+    const invalid = route({ provider, resolvedToolProtocol: "auto" });
+    expect(issueOf(start({ route: invalid }))).not.toBeNull();
   },
 );
 

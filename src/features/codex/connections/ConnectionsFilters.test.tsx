@@ -38,6 +38,23 @@ describe("ConnectionsFilters", () => {
     expect(screen.getAllByText("codex.connections.filterAll")).toHaveLength(3);
   });
 
+  it("読み取りに成功した時は空の集合でも根拠の欄を出し、ほかの条件と併用できる", () => {
+    const value = { evidenceRelationIds: new Set<string>(), names: ["友人"] };
+    const onChange = vi.fn();
+    render(<ConnectionsFilters {...base} value={value} onChange={onChange} />);
+    expect(screen.getAllByRole("group")).toHaveLength(4);
+    expect(screen.getByText("codex.connections.filterEvidence")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "codex.connections.filterUnrecorded",
+      }),
+    );
+    expect(onChange).toHaveBeenCalledWith({
+      ...value,
+      evidence: ["unrecorded"],
+    });
+  });
+
   it("shows direction and kind choices using the screen copy keys", () => {
     render(<ConnectionsFilters {...base} />);
     for (const key of [
