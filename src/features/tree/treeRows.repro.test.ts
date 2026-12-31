@@ -5,7 +5,11 @@ import {
   createSceneContextSourceDeps,
 } from "@/features/chat/context/sources/sceneContextSource";
 import { createSceneTurnContextRequest } from "@/features/chat/context/turnContextRequest";
-import { useTreeStore, type TreeNodeData } from "./treeStore";
+import {
+  getAncestorFolders,
+  useTreeStore,
+  type TreeNodeData,
+} from "./treeStore";
 
 const scene: TreeNodeData = {
   id: "s",
@@ -143,4 +147,20 @@ describe("作品ツリーの読取り", () => {
       );
     },
   );
+});
+
+describe("親の輪の打ち切り", () => {
+  it("起点が輪の中にある時、祖先は輪の中の親だけを返す", () => {
+    const folder = (id: string, parentId: string): TreeNodeData => ({
+      ...scene,
+      id,
+      parentId,
+      nodeType: "folder",
+    });
+    const ancestors = getAncestorFolders(
+      [folder("a", "b"), folder("b", "a")],
+      "a",
+    );
+    expect(ancestors.map((n) => n.id)).toEqual(["b"]);
+  });
 });
