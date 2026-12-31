@@ -23,6 +23,7 @@ import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
 } from "./agentRunAdoptBatch.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import {
   releaseApprovalWaits,
@@ -189,10 +190,28 @@ interface RunBinding extends RunKey {
   chatSessionId: string;
 }
 
+export interface MastraRunOrigin {
+  request: string;
+  activeSceneId: string | null;
+  effectiveSceneId: string | null;
+  language: "ja" | "en";
+  limits: AgentRunStartW0["limits"];
+}
+
+type InitialCheckpoint =
+  | ReturnType<typeof buildInitialAgentRunCheckpoint>
+  | {
+      checkpoint: { format: "mastra-resume-1"; origin: MastraRunOrigin };
+      digest: string;
+    };
+
 interface StartInput extends RunBinding {
   route: "legacy" | "mastra";
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
+  mastraOrigin?: MastraRunOrigin;
+  /** 回の開始時の記憶設定。Native の経路識別とは別に Main 内だけで使う。 */
+  mastraMemoryEnabled?: boolean;
   userMessageId: string;
   userMessage?: string;
   w0?: AgentRunStartW0;
@@ -308,9 +327,19 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
+// 全文を残す引数の大きさの上限は Native が検査する。残さない引数には掛けない。
+function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
+  return run.route === "legacy" ||
+    (run.mastraMemoryEnabled && MASTRA_APPROVAL_TOOLS.has(name))
+    ? input
+    : null;
+}
+
 interface TrackedRun {
   binding: RunBinding;
+  route: StartInput["route"];
   mastraMemoryTurn: boolean;
+  mastraMemoryEnabled: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   checkpoint?: {
@@ -811,7 +840,7 @@ export function createAgentRunRecorder({
     scope: Workspace,
     input: StartInput,
     binding: RunBinding,
-    initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>,
+    initialCheckpoint: InitialCheckpoint,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
     if (input.mastraMemoryTurn && input.route !== "mastra")
@@ -871,7 +900,9 @@ export function createAgentRunRecorder({
     if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
     const run: TrackedRun = {
       binding,
+      route: input.route,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
+      mastraMemoryEnabled: input.mastraMemoryEnabled === true,
       persistenceKey: {
         projectId: binding.projectId,
         chatSessionId: binding.chatSessionId,
@@ -879,10 +910,11 @@ export function createAgentRunRecorder({
         assistantMessageId: payload.originAssistantMessageId,
       },
       state,
-      checkpoint: initialCheckpoint && {
-        value: initialCheckpoint.checkpoint,
-        step: 1,
-      },
+      // Mastra の段 0 以降の更新は記憶側の取引だけが行う。
+      checkpoint:
+        initialCheckpoint && "v" in initialCheckpoint.checkpoint
+          ? { value: initialCheckpoint.checkpoint, step: 1 }
+          : undefined,
       issuedProvenance: new Map(),
       dirty: false,
       pendingTransitions: 0,
@@ -1632,7 +1664,9 @@ export function createAgentRunRecorder({
           const { user, assistant } = checkpoint.value.origin;
           const run: TrackedRun = {
             binding,
+            route: "legacy",
             mastraMemoryTurn: false,
+            mastraMemoryEnabled: false,
             state: { runId, version: expectedVersion + 1, status },
             persistenceKey: {
               projectId,
@@ -1961,8 +1995,24 @@ export function createAgentRunRecorder({
       if (scope.quiescing) return refused;
       if (!isEnabled()) return { kind: "not_recording" };
       const { w0, userMessage } = input;
-      let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
-      if (w0 !== undefined) {
+      let initialCheckpoint: InitialCheckpoint;
+      if (input.mastraOrigin !== undefined) {
+        if (
+          input.route !== "mastra" ||
+          !input.mastraMemoryTurn ||
+          input.supersede !== undefined ||
+          w0 !== undefined
+        )
+          return refused;
+        const checkpoint = {
+          format: "mastra-resume-1" as const,
+          origin: structuredClone(input.mastraOrigin),
+        };
+        initialCheckpoint = {
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        };
+      } else if (w0 !== undefined) {
         if (
           input.route !== "legacy" ||
           input.mastraMemoryTurn ||
@@ -1984,6 +2034,7 @@ export function createAgentRunRecorder({
         chatSessionId,
         route: input.route,
         mastraMemoryTurn: input.mastraMemoryTurn ?? false,
+        mastraMemoryEnabled: input.mastraMemoryEnabled === true,
         userMessageId: input.userMessageId,
         assistantMessageId: input.assistantMessageId,
         providerId: input.providerId,
@@ -2087,7 +2138,12 @@ export function createAgentRunRecorder({
             let result: ResponseResult = "recorded";
             let binding: ExecutionBinding | undefined;
             try {
-              if (validToolUses.length === 0) {
+              if (
+                run.route === "mastra" &&
+                validToolUses.length !== toolUses.length
+              ) {
+                result = "marked_not_resumable";
+              } else if (validToolUses.length === 0) {
                 await prepare(scope, run);
                 await addAudit(scope, run, executionId);
               } else {
@@ -2095,7 +2151,7 @@ export function createAgentRunRecorder({
                   ({ id, name, input }): AgentRunLedgerEntry => ({
                     toolCallId: id,
                     name,
-                    canonicalArgs: input,
+                    canonicalArgs: ledgerArgs(run, name, input),
                     argsDigest:
                       toolInputDigest(name, input) ??
                       sha256Hex(canonicalJson(input)),

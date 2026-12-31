@@ -189,7 +189,8 @@ export function MatrixPanel() {
   }, [customSets, activeCustomSetId]);
 
   // Derive columns
-  const columns = useMemo(() => {
+  const { columns, hasInvalidTags } = useMemo(() => {
+    let hasInvalidTags = false;
     const targets = allEntries.map((e) => ({
       id: e.id,
       name: e.name,
@@ -198,12 +199,15 @@ export function MatrixPanel() {
       excludedAliases: e.excludedAliases ?? undefined,
       tagsCache: e.tagsCache,
     }));
-    return deriveColumns(
+    const columns = deriveColumns(
       targets,
       showMode,
       tagFilter[showMode] ?? [],
       groupCodexByType,
       {
+        onInvalidTags: () => {
+          hasInvalidTags = true;
+        },
         subplotTagName,
         customEntryIds: activeCustomEntryIds,
         pinnedColumnIds,
@@ -211,6 +215,7 @@ export function MatrixPanel() {
         collapsedTypeSections,
       },
     );
+    return { columns, hasInvalidTags };
   }, [
     allEntries,
     showMode,
@@ -222,6 +227,15 @@ export function MatrixPanel() {
     hiddenColumnIds,
     collapsedTypeSections,
   ]);
+
+  useEffect(() => {
+    if (hasInvalidTags) {
+      toast.error(t("codex.store.filterFailed"), {
+        description: t("codex.extraction.tags"),
+        id: "matrix-invalid-tags",
+      });
+    }
+  }, [hasInvalidTags, t]);
 
   // Stats
   const sceneCount = rows.filter((r) => !r.isFolder).length;

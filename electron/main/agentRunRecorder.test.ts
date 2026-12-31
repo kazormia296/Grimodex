@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
 } from "../shared/agentRunCheckpointWire.js";
 import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
 import {
+  AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES,
   AGENT_RUN_RESUME_ACK_DEADLINE_MS,
   AGENT_RUN_RESUME_ACK_REPLY_MS,
   deriveCheckpointByteCap,
@@ -2651,6 +2653,48 @@ describe("AgentRun recorder", () => {
     );
   });
 
+  it("Mastra の起点を段 0 として一度だけ渡し、legacy の応答 checkpoint では上書きしない", async () => {
+    const { recorder, backend } = fixture();
+    const origin = {
+      request: "request",
+      activeSceneId: null,
+      effectiveSceneId: "scene",
+      language: "en" as const,
+      limits: { tokenBudget: 500, maxToolCalls: 4, maxUserQuestions: 2 },
+    };
+    const input = {
+      ...turn,
+      route: "mastra" as const,
+      mastraMemoryTurn: true,
+      mastraOrigin: origin,
+    };
+    expect(await recorder.start(input)).toMatchObject({ kind: "recorded" });
+    const checkpoint = { format: "mastra-resume-1", origin };
+    expect(backend.agentRunStart).toHaveBeenCalledWith(
+      expect.objectContaining({
+        initialCheckpoint: {
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        },
+      }),
+    );
+    expect(
+      await recorder.start({
+        ...input,
+        mastraOrigin: { ...origin, request: "other" },
+      }),
+    ).toMatchObject({ kind: "unrecorded" });
+    expect(backend.agentRunStart).toHaveBeenCalledOnce();
+    await recorder.recordResponse({
+      ...turn,
+      executionId: "execution",
+      chatMessageId: turn.assistantMessageId,
+      model: turn.modelId,
+      toolUses: [],
+    });
+    expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+  });
+
   it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
     for (const input of [turn, { ...turn, route: "mastra" as const }]) {
       const { recorder } = fixture();
@@ -2958,6 +3002,7 @@ describe("AgentRun recorder", () => {
     Object.entries({
       route: "legacy",
       mastraMemoryTurn: true,
+      mastraMemoryEnabled: true,
       userMessageId: "other-user",
       assistantMessageId: "other-assistant",
       providerId: "other-provider",
@@ -2982,6 +3027,83 @@ describe("AgentRun recorder", () => {
     expect(await recorder.recordResponse(response)).toBe("recorded");
     expect(recorder.resolveRun(resolveInput)).toMatchObject(started);
   });
+
+  it.each([
+    { route: "mastra", mastraMemoryEnabled: true },
+    { route: "mastra", mastraMemoryEnabled: false },
+    { route: "legacy", mastraMemoryEnabled: false },
+  ] as const)(
+    "台帳は経路と記憶設定に応じて引数を残し、照合値は常に残す（%j）",
+    async ({ route, mastraMemoryEnabled }) => {
+      const { backend, recorder } = fixture();
+      await recorder.start({
+        ...turn,
+        route,
+        mastraMemoryTurn: route === "mastra",
+        mastraMemoryEnabled,
+      });
+      expect(AGENT_APPROVAL_PROTECTED_TOOL_NAMES).toHaveLength(14);
+      const toolUses = [
+        ...AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
+        "get_scene",
+      ].map((name) => ({
+        id: name,
+        name,
+        input: { marker: `private-${name}` },
+      }));
+      expect(await recorder.recordResponse({ ...response, toolUses })).toBe(
+        "recorded",
+      );
+      const approved = [
+        "delete_event",
+        "remove_event_relation",
+        "apply_ai_tree_plan",
+      ];
+      expect(backend.agentRunAppendToolCalls.mock.calls[0]![0]).toMatchObject({
+        entries: toolUses.map(({ id, name, input }) => ({
+          toolCallId: id,
+          name,
+          canonicalArgs:
+            route === "legacy" ||
+            (mastraMemoryEnabled && approved.includes(name))
+              ? input
+              : null,
+          argsDigest: sha256Hex(canonicalJson(input)),
+        })),
+      });
+    },
+  );
+
+  it.each([
+    { name: "get_scene", mastraMemoryEnabled: false },
+    { name: "get_scene", mastraMemoryEnabled: true },
+    { name: "delete_event", mastraMemoryEnabled: false },
+  ])(
+    "全文を残さない道具は、引数が台帳の上限を超えても書込みを断らない（%j）",
+    async ({ name, mastraMemoryEnabled }) => {
+      const { backend, recorder } = fixture();
+      await recorder.start({ ...turn, route: "mastra", mastraMemoryEnabled });
+      const input = {
+        text: "あ".repeat(AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES),
+      };
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          toolUses: [{ id: "call", name, input }],
+        }),
+      ).toBe("recorded");
+      expect(backend.agentRunAppendToolCalls.mock.calls[0]![0]).toMatchObject({
+        entries: [
+          {
+            canonicalArgs: null,
+            argsDigest: sha256Hex(canonicalJson(input)),
+            executionState: "pending",
+          },
+        ],
+      });
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { first: "作者の発言", retry: "別の発言" },
@@ -3348,6 +3470,22 @@ describe("AgentRun recorder", () => {
       runId,
     });
     expect(result).toBe("failed");
+  });
+
+  it("Mastra の読みの ID が空なら同じ応答の書込みを記録済みにしない", async () => {
+    const { backend, recorder } = fixture();
+    await recorder.start({ ...turn, route: "mastra" });
+    expect(
+      await recorder.recordResponse({
+        ...response,
+        toolUses: [
+          { id: "", name: "get_scene", input: {} },
+          { id: "write", name: "delete_event", input: { eventId: "id" } },
+        ],
+      }),
+    ).toBe("marked_not_resumable");
+    expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
   });
 
   it("adds only the audit execution ID when all tool call IDs are blank", async () => {

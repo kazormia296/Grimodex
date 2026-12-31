@@ -15,6 +15,7 @@ import type {
 } from "@/features/chat/modelRouting";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
 import {
+  captureSessionTitleRole,
   type getChatApiVariant,
   isTurnConversationCurrent,
   type isTurnSendConditionUnchanged,
@@ -115,7 +116,7 @@ import {
   computeChatHistoryRevision,
   createCompletedCodexBinding,
   createNormalTurnFinalize,
-  createViewSwitchCheck,
+  createMastraBackgroundCheck,
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -226,23 +227,24 @@ export function createChatTurnStoreActions(
       const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
+      const queueTurn = options?._queueTurn;
+      if (queueTurn?.current?.() === false) return;
+      const resolveTitleRoute = captureSessionTitleRole();
       const sourceId = ports.get().activeSessionId;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion(sourceId);
       const turnCoordinator = turnRuntime.coordinator;
       const ready = turnLifecycle.beforeSend(sendStopGeneration, sourceId);
       if (!(ready instanceof Promise ? await ready : ready)) return;
       if (ports.get().activeSessionId !== sourceId) return;
-      const preflightDecision = prepareChatTurn({
+      const decision = prepareChatTurn({
         content,
         commandInstruction,
         options,
       });
-      const preflight =
-        preflightDecision instanceof Promise
-          ? await preflightDecision
-          : preflightDecision;
+      const preflight = decision instanceof Promise ? await decision : decision;
       if (
         !turnLifecycle.isStopGenerationCurrent(sendStopGeneration, sourceId) ||
+        queueTurn?.current?.() === false ||
         !preflight
       )
         return;
@@ -276,6 +278,7 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
+      const titleRoute = resolveTitleRoute(turnRoute);
       // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
@@ -304,6 +307,7 @@ export function createChatTurnStoreActions(
         shouldUseMastraChatStream(agentModeForThisSend, sendControl.transport);
       const exclusive = !useAgentPath && !mastraChat;
       if (!turnLifecycle.claimForSend(sendControl, exclusive)) return;
+      queueTurn?.claim(sendControl);
       // 回の文脈と保存にはこの view、画面の操作と移動の検出には ports.get を使う。
       const view = createTurnView(ports, sendControl);
       const { get, set } = view;
@@ -313,14 +317,17 @@ export function createChatTurnStoreActions(
       const pathSend = begin?.();
       let turnSessionId = activeSessionId;
       let transportStarted = false;
+      const markTransportStarted = () => {
+        transportStarted = true;
+        sendControl.transportStarted = true;
+      };
       let observedResponseText = "";
       const captureTurn = turnLifecycle.createTurn(
         sendControl,
         turnRoute,
         view,
       );
-      const isCurrentTurn = (): boolean =>
-        turnCoordinator.isCurrent(sendControl);
+      const isCurrentTurn = () => turnCoordinator.isCurrent(sendControl);
       // 非同期処理後の切替を検出するため、作品 ID は全取得元で毎回照合する。
       const capturedProjectIsCurrent = (): boolean =>
         isCapturedProjectCurrent(turnProjectId, ports);
@@ -362,7 +369,7 @@ export function createChatTurnStoreActions(
       const mastraAuthorityLost = (): boolean =>
         turnRuntime.shouldAbortMastraTurn({
           explicitlyAborted: sendControl.aborted,
-          isCurrentTurn: isCurrentTurn(),
+          isCurrentTurn: isCurrentTurn() && queueTurn?.current?.() !== false,
           workspaceIsCurrent: capturedWorkspaceIsCurrent(),
           projectIsCurrent: capturedProjectIsCurrent(),
           chatPolicyAllows: !isAiFeatureBlockedByPolicy("chat"),
@@ -374,7 +381,9 @@ export function createChatTurnStoreActions(
           ? mastraAuthorityLost()
           : sendControl.aborted ||
             !isCurrentTurn() ||
-            (!transportStarted && !canScheduleQuiescenceMutation()) ||
+            (!transportStarted &&
+              (!canScheduleQuiescenceMutation() ||
+                queueTurn?.current?.() === false)) ||
             !capturedBindingIsCurrent() ||
             !capturedChatAuthorityIsCurrent() ||
             isAiFeatureBlockedByPolicy("chat") ||
@@ -620,7 +629,8 @@ export function createChatTurnStoreActions(
         },
       };
       const mastraAttempted = Boolean(mastraTurnAttempt);
-      const viewSwitchedSinceStart = createViewSwitchCheck(
+      const mastraInBackground = createMastraBackgroundCheck(
+        () => mastraTurnAdmitted,
         () => ports.get().messages,
         sessionIdForPersist,
       );
@@ -656,8 +666,8 @@ export function createChatTurnStoreActions(
         authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
-        mastraTurn: mastraAttempted,
-        viewSwitchedSinceStart,
+        mastraInBackground,
+        titleRoute,
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
@@ -692,6 +702,23 @@ export function createChatTurnStoreActions(
         debugLog,
         errorDetail,
       });
+      const publishFailure = (error: string, cause: unknown) => {
+        const usage = contextWindowUsageFromError(cause);
+        set({
+          error,
+          ...(usage
+            ? {
+                contextTokenCount: usage.inputTokens,
+                contextWindowUsage: usage,
+                contextWindowSize: usage.contextWindow,
+                contextModel: turnRoute?.model ?? null,
+                contextProvider: turnRoute?.provider ?? null,
+                contextRouteAuthorityKey:
+                  resolvedChatTurnRouteAuthorityKey(turnRoute),
+              }
+            : {}),
+        });
+      };
       const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
       const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
       const titleEligibleAtTurnStart =
@@ -1045,8 +1072,9 @@ export function createChatTurnStoreActions(
                   fallbackSystem: systemPromptForAgent,
                   dismissNote: agentControl.userDismissMessage,
                   onSendAccepted: () => {
-                    transportStarted = true;
-                    sendControl.transportStarted = true;
+                    if (queueTurn?.current?.() === false)
+                      return void turnCoordinator.abort(sendControl);
+                    markTransportStarted();
                     sentSystemPromptForAgent = systemPromptForAgent;
                     captureTurn.notifyAccepted(options?._onAccepted);
                   },
@@ -1113,10 +1141,7 @@ export function createChatTurnStoreActions(
                     captureTurn.notifyAccepted(options?._onAccepted),
                   transitionToAgentRunning: () =>
                     turnCoordinator.transition(sendControl, "agent-running"),
-                  markTransportStarted: () => {
-                    transportStarted = true;
-                    sendControl.transportStarted = true;
-                  },
+                  markTransportStarted,
                   startAgentRun: agentRun?.startFor(tokenBudget, maxToolCalls),
                   canScheduleQuiescenceMutation,
                   shouldAbortTurn,
@@ -1299,6 +1324,10 @@ export function createChatTurnStoreActions(
                 titleLanguage: projectCtx?.language ?? "ja",
               }),
           });
+          if (queueTurn)
+            queueTurn.completed =
+              !sendConditionLost &&
+              agentLoopResult.stoppedReason === "completed";
         } catch (caught) {
           let e: unknown = caught;
           if (
@@ -1357,21 +1386,7 @@ export function createChatTurnStoreActions(
           } else {
             toast.error(fixed ?? aiFailureToastText("chat.agentFailed", msg));
           }
-          const failedContextWindowUsage = contextWindowUsageFromError(e);
-          set({
-            error: fixed ?? msg,
-            ...(failedContextWindowUsage
-              ? {
-                  contextTokenCount: failedContextWindowUsage.inputTokens,
-                  contextWindowUsage: failedContextWindowUsage,
-                  contextWindowSize: failedContextWindowUsage.contextWindow,
-                  contextModel: turnRoute?.model ?? null,
-                  contextProvider: turnRoute?.provider ?? null,
-                  contextRouteAuthorityKey:
-                    resolvedChatTurnRouteAuthorityKey(turnRoute),
-                }
-              : {}),
-          });
+          publishFailure(fixed ?? msg, e);
         } finally {
           mastraTurnAttempt?.release();
           // 準備中の停止や例外でも、この回の回答待ちを残さない。
@@ -1814,12 +1829,11 @@ export function createChatTurnStoreActions(
                   turnProjectId,
                   sendTurnId,
                   titleEligibleAtTurnStart,
-                  mastraTurn: mastraAttempted,
-                  viewSwitchedSinceStart,
+                  mastraInBackground,
                   isFirstResponse,
                   lastMsg,
                   content,
-                  chatModel,
+                  titleRoute,
                   projectCtx,
                   isCodexAppServer,
                   turnWorkspaceIdentity,
@@ -1849,6 +1863,7 @@ export function createChatTurnStoreActions(
                       captureTurn.keepCurrent();
                       sendControl.preTransportAdmissionPending = false;
                       captureTurn.clearCancellationRetry();
+                      if (queueTurn) queueTurn.completed = true;
                     }
                   },
                   (error: unknown) => {
@@ -1942,8 +1957,7 @@ export function createChatTurnStoreActions(
             captureTurn.notifyAccepted(options?._onAccepted);
             assertTurnAuthority();
             turnCoordinator.transition(sendControl, "streaming");
-            transportStarted = true;
-            sendControl.transportStarted = true;
+            markTransportStarted();
           };
           if (mastraChat && !isCodexAppServer && !isCliExec) {
             mastraTurnAdmitted = true;
@@ -2177,21 +2191,7 @@ export function createChatTurnStoreActions(
           toast.error(fixed ?? aiFailureToastText("chat.sendFailed", msg));
         }
 
-        const failedContextWindowUsage = contextWindowUsageFromError(e);
-        set({
-          error: fixed ?? msg,
-          ...(failedContextWindowUsage
-            ? {
-                contextTokenCount: failedContextWindowUsage.inputTokens,
-                contextWindowUsage: failedContextWindowUsage,
-                contextWindowSize: failedContextWindowUsage.contextWindow,
-                contextModel: turnRoute?.model ?? null,
-                contextProvider: turnRoute?.provider ?? null,
-                contextRouteAuthorityKey:
-                  resolvedChatTurnRouteAuthorityKey(turnRoute),
-              }
-            : {}),
-        });
+        publishFailure(fixed ?? msg, e);
       } finally {
         const unresolvedCurrentCapture = captureTurn.resolveFinally(
           capturedWorkspaceIsCurrent(),

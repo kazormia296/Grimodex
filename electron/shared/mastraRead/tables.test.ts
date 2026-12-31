@@ -41,7 +41,7 @@ const PINNED = [
  * どの lane も core への許可を出していない表。これを含む文は拒否される（schema 全表ではなく
  * 閉じた allowlist であることを示す negative control）。
  */
-const NOT_YET = ["foreshadow_codex_links"];
+const NOT_YET = ["foreshadow_codex_links", "plot_thread_plans"];
 
 describe("the read allowlist of tables", () => {
   it("is the pinned list, sorted, in lower case, without a duplicate", () => {

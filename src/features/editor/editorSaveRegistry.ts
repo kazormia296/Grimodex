@@ -11,7 +11,31 @@ import {
   type DocumentKey,
   type EditorInstanceId,
 } from "./document/documentKey";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getCurrentProjectId,
+  getProjectRevision,
+} from "@/application/project/currentProjectAuthority";
+import { isTimelapseReplacementFenceActiveForDocument } from "@/features/timelapse/documentCoverage";
+import {
+  hasPendingOrFailedAutoSaveForDocument,
+  hasRetiringSave,
+} from "@/hooks/useAutoSave";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
+import {
+  getCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
+} from "@/runtime/workspaceIdentity";
+import {
+  currentDocumentMutationSettled,
+  hasPendingCoordinatedDocumentMutation,
+  isExclusiveDocumentLeaseActive,
+} from "./document/documentSaveCoordinator";
+import type {
+  DocumentSaveAggregate,
+  SaveAheadReporting,
+  SaveAheadResult,
+} from "./document/editorSaveResult";
+import { useEditorSessionStore } from "./editorSessionStore";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
 import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
@@ -25,9 +49,14 @@ import type { ForeshadowRow } from "@/features/foreshadow/types";
 export interface SaveDocumentOptions {
   prepare?: boolean;
 }
+export interface RegisteredSaveOptions
+  extends SaveDocumentOptions, SaveAheadReporting {
+  /** この集計の各面が、保存完了時に照合した束ねだけを共有する。 */
+  completedBindings?: Set<LoadedEditorBinding>;
+}
 type SaveHandler = (
   canSaveBeforeInlineAi?: () => boolean,
-  options?: SaveDocumentOptions,
+  options?: RegisteredSaveOptions,
 ) => Promise<void>;
 type DiscardHandler = () => void;
 type DocumentReference = string | DocumentKey;
@@ -65,6 +94,16 @@ interface HandlerBucket {
   documentKind: DocumentKey["kind"] | null;
   documentId: string;
   handlers: Map<string, SaveHandler>;
+  revision: number;
+}
+
+// 読込中は保存口を持たない。通常の保存・列挙に混ぜず、集計だけを止める。
+const loadingSurfaces = new Set<(key: DocumentKey) => boolean>();
+export function registerLoadingSurface(matches: (key: DocumentKey) => boolean) {
+  loadingSurfaces.add(matches);
+  return () => {
+    loadingSurfaces.delete(matches);
+  };
 }
 
 const LEGACY_INSTANCE = "__legacy__";
@@ -166,7 +205,9 @@ export function registerSaveHandler(
     documentKind,
     documentId,
     handlers: new Map<string, SaveHandler>(),
+    revision: 0,
   };
+  bucket.revision++;
   bucket.handlers.set(instanceId, fn);
   handlers.set(encoded, bucket);
 }
@@ -542,6 +583,137 @@ export async function saveDocument(
   }
 }
 
+/** 文書の前倒し保存。正常終了だけではなく、当回の各面の報告を照合する。 */
+export async function saveDocumentAcrossSurfaces(
+  key: DocumentKey,
+): Promise<DocumentSaveAggregate> {
+  const encoded = encodeDocumentKey(key);
+  const bucket = handlers.get(encoded);
+  const revision = bucket?.revision;
+  const surfaces = [...(bucket?.handlers ?? [])];
+  const dirty = () =>
+    useEditorSessionStore.getState().dirtyEditorInstances[encoded];
+  const initiallyDirty = dirty();
+  const checks: { index: number; check: (version?: number) => boolean }[] = [];
+  const completedBindings =
+    surfaces.length > 1 ? new Set<LoadedEditorBinding>() : undefined;
+  const project = getProjectRevision();
+  const workspace = getWorkspaceBindingRevision();
+
+  function blocked(): DocumentSaveAggregate | undefined {
+    if (
+      isExclusiveDocumentLeaseActive(key) ||
+      isTimelapseReplacementFenceActiveForDocument(getCurrentProjectId(), key)
+    ) {
+      return { kind: "unsettled", reason: "exclusive" };
+    }
+    if (hasRetainedRecoveryDraftForDocument(key) || hasRetiringSave(key)) {
+      return { kind: "unsettled", reason: "retired" };
+    }
+    for (const matches of loadingSurfaces) {
+      if (matches(key)) return { kind: "unsettled", reason: "missing-surface" };
+    }
+    const live = handlers.get(encoded);
+    if ((live?.handlers.size ?? 0) < surfaces.length) {
+      return { kind: "unsettled", reason: "retired" };
+    }
+    if (
+      live !== bucket ||
+      live?.revision !== revision ||
+      project !== getProjectRevision() ||
+      workspace !== getWorkspaceBindingRevision() ||
+      checks.some(({ check }) => !check())
+    ) {
+      return { kind: "unsettled", reason: "surface-changed" };
+    }
+    const instances = [
+      ...(dirty() ?? []),
+      ...(recoveryDraftProviders.get(encoded)?.providers.keys() ?? []),
+      ...(persistedBindingHandlers.get(encoded)?.keys() ?? []),
+    ];
+    if (instances.some((id) => !live?.handlers.has(id))) {
+      return { kind: "unsettled", reason: "missing-surface" };
+    }
+    if (
+      hasExternalEditConflictForStateKey(encoded) ||
+      (key.kind === "tree" && hasExternalEditConflictForStateKey(key.id))
+    ) {
+      return { kind: "unsettled", reason: "failed" };
+    }
+  }
+
+  let refused = blocked();
+  if (refused) return refused;
+  const canSave = () => {
+    refused ??= blocked();
+    return !refused;
+  };
+  const pending = hasPendingOrFailedAutoSaveForDocument(key);
+  const previous = currentDocumentMutationSettled(key);
+  const results = await Promise.allSettled(
+    surfaces.map(async ([, save], index) => {
+      if (!canSave()) return;
+      const reports: SaveAheadResult[] = [];
+      await save(canSave, {
+        prepare: true,
+        report: (result) => reports.push(result),
+        checkSurface: (check) => checks.push({ index, check }),
+        completedBindings,
+      });
+      return reports.length === 1 ? reports[0] : undefined;
+    }),
+  );
+  if (previous) await previous;
+  refused ??= blocked();
+  if (refused) return refused;
+
+  const versions: (number | undefined)[] = [];
+  let latestVersion: number | undefined;
+  for (const [index, result] of results.entries()) {
+    if (result.status === "rejected") {
+      return { kind: "unsettled", reason: "failed" };
+    }
+    const report = result.value;
+    if (!report) return { kind: "unsettled", reason: "missing-surface" };
+    if (report.kind === "unsettled") {
+      return {
+        kind: "unsettled",
+        reason: report.reason === "changed" ? "surface-changed" : "failed",
+      };
+    }
+    if (report.kind === "settled") {
+      if (!Number.isSafeInteger(report.version) || report.version < 0) {
+        return { kind: "unsettled", reason: "missing-surface" };
+      }
+      versions[index] = report.version;
+      latestVersion = Math.max(latestVersion ?? 0, report.version);
+    } else if (
+      report.kind !== "unneeded" ||
+      initiallyDirty?.has(surfaces[index][0])
+    ) {
+      return { kind: "unsettled", reason: "missing-surface" };
+    }
+  }
+  // 保存した面は自分が確定した版、不要だった面は相手が確定した最新版と照合する。
+  for (const { index, check } of checks) {
+    if (!check(versions[index] ?? latestVersion)) {
+      return { kind: "unsettled", reason: "surface-changed" };
+    }
+  }
+  if (
+    previous ||
+    (pending && latestVersion === undefined) ||
+    useEditorSessionStore.getState().isDocumentDirty(key) ||
+    hasPendingOrFailedAutoSaveForDocument(key) ||
+    hasPendingCoordinatedDocumentMutation(key)
+  ) {
+    return { kind: "unsettled", reason: "failed" };
+  }
+  return latestVersion === undefined
+    ? { kind: "unneeded" }
+    : { kind: "all-persisted" };
+}
+
 /** Save every mounted variant of one entity without crossing document kinds. */
 export async function saveDocumentsForEntity(
   kind: DocumentKey["kind"],
@@ -613,8 +785,10 @@ export function dirtyGatedSaveHandler(
   isDirty: () => boolean,
   save: () => Promise<void>,
 ): () => Promise<void> {
-  return async () => {
-    if (!isDirty()) return;
+  const handler: SaveHandler = async (_, options) => {
+    // 報告に対応しない面で、前倒しを無条件の直接保存に置き換えない。
+    if ((options?.prepare && options.report) || !isDirty()) return;
     await save();
   };
+  return handler;
 }

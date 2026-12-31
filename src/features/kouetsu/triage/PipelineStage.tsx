@@ -11,6 +11,7 @@ import {
 import { useKouetsuStore } from "../kouetsuStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
 import { STEP_TO_CAT, SEV_CHIP_CLASS, SEV_DOT_CLASS } from "./catalog";
+import { useLintCurrent } from "./DashboardStage";
 import type { UnifiedIssue } from "./issueModel";
 
 /**
@@ -23,6 +24,7 @@ import type { UnifiedIssue } from "./issueModel";
 export function PipelineStage({ open }: { open: UnifiedIssue[] }) {
   const { t } = useTranslation();
   const scope = useResolvedKouetsuScope();
+  const lintCurrent = useLintCurrent(scope);
   const runState = useFullCheckStore((s) => s.runState);
   const steps = useFullCheckStore((s) => s.steps);
   const done = useFullCheckStore((s) => s.done);
@@ -137,6 +139,7 @@ export function PipelineStage({ open }: { open: UnifiedIssue[] }) {
             id={id}
             issues={byCat.get(STEP_TO_CAT[id]) ?? []}
             open={openStep === id}
+            unrun={id === "lint" && !lintCurrent}
             onToggle={() => setOpenStep(openStep === id ? null : id)}
             onSelect={(issueId) => setSelectedIssueId(issueId)}
           />
@@ -160,12 +163,14 @@ function StepRow({
   id,
   issues,
   open,
+  unrun,
   onToggle,
   onSelect,
 }: {
   id: FullCheckStepId;
   issues: UnifiedIssue[];
   open: boolean;
+  unrun: boolean;
   onToggle: () => void;
   onSelect: (issueId: string) => void;
 }) {
@@ -274,7 +279,9 @@ function StepRow({
         <div className="pb-1 pl-7 pr-2">
           {issues.length === 0 ? (
             <div className="px-1 py-0.5 text-[10px] text-muted-foreground">
-              {t("kouetsu.triage.pipeline.noFindings")}
+              {unrun
+                ? t("kouetsu.triage.neverRun")
+                : t("kouetsu.triage.pipeline.noFindings")}
             </div>
           ) : (
             issues.map((issue) => (

@@ -1,15 +1,19 @@
 import type { Snippet } from "@/features/snippets/api";
 import { renderArchiveBodyFromDb } from "../exportEngine";
 import type { ZipExportSettings } from "./types";
-import { resolveUniqueSlug } from "./slug";
+import { reservePaths, slugifyTitle } from "./slug";
 
 export function serializeSnippets(
   snippets: Snippet[],
   settings: ZipExportSettings,
+  paths = new Set<string>(),
 ): { path: string; content: string }[] {
-  const used = new Set<string>();
-  return snippets.map((s) => {
-    const slug = resolveUniqueSlug(s.title || "snippet", used);
+  const stems = reservePaths(
+    paths,
+    snippets.map((s) => `snippets/${slugifyTitle(s.title || "snippet")}`),
+    [".md"],
+  );
+  return snippets.map((s, i) => {
     const body = renderArchiveBodyFromDb(s.content, {
       rubyStyle: settings.rubyFormatForArchive,
       emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
@@ -25,7 +29,7 @@ export function serializeSnippets(
       "",
     ].join("\n");
     return {
-      path: `snippets/${slug}.md`,
+      path: `${stems[i]}.md`,
       content: frontmatter + body,
     };
   });

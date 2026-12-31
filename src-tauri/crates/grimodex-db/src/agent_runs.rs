@@ -483,13 +483,20 @@ pub fn get_finalizing(db: &Database, run_id: &str, owner: &str) -> Result<Option
     })
 }
 
-pub fn list_owners_with_active_runs(db: &Database) -> Result<Vec<String>> {
+/// status='pending' は部分索引を使えるよう literal で書く。
+pub(crate) const OWNERS_TO_RECOVER_SQL: &str = "SELECT execution_owner FROM agent_runs
+      WHERE status IN ('running','waiting_user','waiting_approval','finalizing')
+     UNION
+     SELECT r.execution_owner
+       FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+      WHERE i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
+        AND r.status='interrupted'
+     ORDER BY execution_owner";
+
+/// 進行中の回を持つ owner と、中断した回に承認待ちが残る owner。
+pub fn list_owners_to_recover(db: &Database) -> Result<Vec<String>> {
     db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT execution_owner FROM agent_runs
-              WHERE status IN ('running','waiting_user','waiting_approval','finalizing')
-              ORDER BY execution_owner",
-        )?;
+        let mut stmt = conn.prepare(OWNERS_TO_RECOVER_SQL)?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
@@ -2607,6 +2614,46 @@ pub fn recover_finalizing(
     })
 }
 
+/// 引数の全文が台帳に無い承認は再開できないため、owner の中断した回に残るその承認待ちの行を閉じる。
+/// 中断の理由は問わない。決定済みの行と、台帳の項目を特定できない行は変えない。
+fn close_unresumable_approvals(tx: &Transaction<'_>, owner: &str) -> Result<()> {
+    let pending = {
+        let mut stmt = tx.prepare(
+            "SELECT i.interaction_id,i.tool_call_id,r.tool_call_ledger
+               FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+              WHERE i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
+                AND r.status='interrupted' AND r.execution_owner=?1",
+        )?;
+        let rows = stmt.query_map([owner], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (interaction_id, tool_call_id, ledger) in pending {
+        // 読めない台帳は引数が無いことの根拠にせず、行を残して回収を続ける。
+        let Ok(ledger) = serde_json::from_str::<Vec<LedgerEntry>>(&ledger) else {
+            continue;
+        };
+        let unresumable = latest_tool_call(&ledger, &tool_call_id, true)
+            .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))
+            .is_ok_and(|entry| entry.canonical_args.is_null());
+        if unresumable {
+            tx.execute(
+                "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL,
+                        version=version+1,status='cancelled'
+                  WHERE interaction_id=?1 AND status='pending'",
+                [interaction_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// この process で作った owner の回収。承認待ちの行は閉じない。
 /// Hold the owner's lock until the recovery transaction has committed or rolled back.
 pub fn recover_owner(
     db: &Database,
@@ -2614,6 +2661,44 @@ pub fn recover_owner(
     owner: &str,
     min_activity_age_secs: u32,
     finalizing_evidence: &[FinalizingEvidence<'_>],
+) -> Result<Vec<RecoveryResult>> {
+    recover_locked_owner(
+        db,
+        workspace,
+        owner,
+        min_activity_age_secs,
+        finalizing_evidence,
+        false,
+    )
+}
+
+/// この process で作っていない owner の回収。lock を取れた時だけ、回の回収に加えて、
+/// 中断した回に残る引数の全文が無い承認待ちの行を同じ取引で閉じる。
+/// どの owner がこの process のものかは、呼び出し側の Native が決める。
+pub fn recover_other_process_owner(
+    db: &Database,
+    workspace: &Path,
+    owner: &str,
+    min_activity_age_secs: u32,
+    finalizing_evidence: &[FinalizingEvidence<'_>],
+) -> Result<Vec<RecoveryResult>> {
+    recover_locked_owner(
+        db,
+        workspace,
+        owner,
+        min_activity_age_secs,
+        finalizing_evidence,
+        true,
+    )
+}
+
+fn recover_locked_owner(
+    db: &Database,
+    workspace: &Path,
+    owner: &str,
+    min_activity_age_secs: u32,
+    finalizing_evidence: &[FinalizingEvidence<'_>],
+    close_approvals: bool,
 ) -> Result<Vec<RecoveryResult>> {
     let Some(_lock) = acquire_owner_lock(workspace, owner, true)? else {
         return Ok(Vec::new());
@@ -2640,7 +2725,8 @@ pub fn recover_owner(
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        rows.into_iter()
+        let results = rows
+            .into_iter()
             .map(|(run, cancelled_target)| {
                 let evidence = if run.status == "finalizing" {
                     finalizing_evidence
@@ -2658,7 +2744,11 @@ pub fn recover_owner(
                     InterruptReason::AppShutdown,
                 )
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if close_approvals {
+            close_unresumable_approvals(tx, owner)?;
+        }
+        Ok(results)
     })
 }
 

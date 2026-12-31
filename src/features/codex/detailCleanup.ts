@@ -14,7 +14,10 @@ import { extractPlainText } from "./prosemirrorTextExtractor";
  * extractPlainText は invalid JSON に "" を返すので直接は使えない。
  * AI 文脈への注入（chat/校閲）と空判定の正本。
  */
-export function detailValueToPlainText(value: string | null): string {
+export function detailValueToPlainText(
+  value: string | null,
+  extractText = extractPlainText,
+): string {
   if (value == null) return "";
   const trimmed = value.trim();
   if (trimmed === "") return "";
@@ -25,7 +28,7 @@ export function detailValueToPlainText(value: string | null): string {
     return value;
   }
   if (typeof parsed !== "object" || parsed === null) return value;
-  return extractPlainText(trimmed);
+  return extractText(trimmed);
 }
 
 /** デティール値が「未入力」かを判定する */

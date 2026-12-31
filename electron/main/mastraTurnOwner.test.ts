@@ -105,6 +105,7 @@ import {
   agentAuthorityRequestId,
   agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
+  isAgentAuthorityGrantCurrent,
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
 import {
@@ -210,6 +211,38 @@ const PROJECT_ID = "project-1";
 const CHAT_POLICY_SQL = "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1";
 const FULL_AI_POLICY_JSON =
   '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
+
+// 真偽は semanticRecall の on・off。名前は、その設定だけを on にする。
+// "unset" は設定が読めない（空の応答）、"invalid" は壊れた JSON。
+function memorySettings(
+  enabled:
+    | boolean
+    | "off"
+    | "workingMemory"
+    | "observationalMemory"
+    | "semanticRecall"
+    | "unset"
+    | "invalid",
+) {
+  return {
+    authorMemorySettingsGet: async () => {
+      if (enabled === "unset") return "null";
+      if (enabled === "invalid") return "{not json";
+      const on =
+        enabled === true
+          ? "semanticRecall"
+          : enabled === false || enabled === "off"
+            ? undefined
+            : enabled;
+      return JSON.stringify({
+        semanticRecall: on === "semanticRecall",
+        workingMemory: on === "workingMemory",
+        observationalMemory: on === "observationalMemory",
+        memoryModel: "",
+      });
+    },
+  };
+}
 
 function memoryStepMocks(sdkMessageId: string) {
   const receipt = async ({ runId, stepNumber }: MemoryStepRead) =>
@@ -1196,11 +1229,11 @@ describe("Mastra の回の記録", () => {
         backend,
         identity as never,
         defer &&
-          ((publish) =>
+          ((publish, id) =>
             defer(() => {
               activate();
               publish();
-            })),
+            }, id)),
         { issuer: "mastra" },
       ),
     );
@@ -1892,8 +1925,116 @@ describe("Mastra の回の記録", () => {
     );
   });
 
+  it.each([
+    "off",
+    "workingMemory",
+    "observationalMemory",
+    "semanticRecall",
+  ] as const)(
+    "記憶設定から台帳に引数を残せる回を決める（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls[0]![0]).toMatchObject({
+        mastraMemoryTurn: true,
+        mastraMemoryEnabled: setting !== "off",
+      });
+    },
+  );
+
+  it.each([
+    "off",
+    "workingMemory",
+    "observationalMemory",
+    "semanticRecall",
+  ] as const)(
+    "memoryOwner が無い回は、どの記憶の設定でも承認の引数を台帳に残さない（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({
+          mastraMemoryTurn: true,
+          mastraMemoryEnabled: false,
+        });
+      }
+    },
+  );
+
+  it.each(["unset", "invalid"] as const)(
+    "記憶の設定が読めない（%s）回は、記憶なしとして開始に false を渡す",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun: () => recorded.runId },
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({ mastraMemoryEnabled: false });
+      }
+    },
+  );
+
+  it.each(["off", "semanticRecall"] as const)(
+    "memoryOwner がある回（memoryRunId あり）の開始にも、記憶の設定を渡す（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun: () => recorded.runId },
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({
+          mastraMemoryTurn: true,
+          mastraMemoryEnabled: setting !== "off",
+        });
+      }
+    },
+  );
+
+  it("記憶がすべて無効なら開始済みの回でも段を書かない", async () => {
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(false),
+      beforeModel: async (input) => {
+        expect(input.memory).toBeDefined();
+        expect(input.memory).not.toHaveProperty("durableRun");
+      },
+    });
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+  });
+
   it.each([true, false])(
-    "メモリと同じ記録器では登録後から回を照合し、段は渡さない（継続: %s）",
+    "メモリと同じ記録器で設定を読めなければ回を照合し、段は渡さない（継続: %s）",
     async (live) => {
       const { runRecording, recorder } = recording();
       let current: string | undefined;
@@ -1932,6 +2073,41 @@ describe("Mastra の回の記録", () => {
     },
   );
 
+  it.each([true, false])(
+    "記録器が開始した回でだけ起点を渡し、設定が全て off なら段も作らない（記憶: %s）",
+    async (enabled) => {
+      const { runRecording, recorder } = recording();
+      const request = startRequest(TURN_A);
+      const memoryRunRecorder = Object.assign(recorder, {
+        resolveMastraMemoryRun: vi.fn(() => recorded.runId),
+      });
+      const h = harness({
+        runRecording: { ...runRecording, memoryRunRecorder },
+        memoryRunRecorder: admittedMemoryRun,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        nativeMemoryMethods: memorySettings(enabled),
+        beforeModel: async ({ memory }) => {
+          expect(memory?.getSaveRun?.()?.runId).toBe(recorded.runId);
+          if (enabled) expect(memory?.durableRun?.runId).toBe(recorded.runId);
+          else expect(memory).not.toHaveProperty("durableRun");
+        },
+      });
+      completed(await h.owner.start(h.newContext().context, request));
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(memoryRunRecorder.resolveMastraMemoryRun).toHaveBeenCalled();
+      const [start] = recorder.start.mock.calls[0]!;
+      if (!enabled) expect(start).not.toHaveProperty("mastraOrigin");
+      else
+        expect(start.mastraOrigin).toEqual({
+          request: "Continue.",
+          activeSceneId: "scene-1",
+          effectiveSceneId: "scene-1",
+          language: "ja",
+          limits: { tokenBudget: 2000, maxToolCalls: 10, maxUserQuestions: 8 },
+        });
+    },
+  );
+
   it("初回の送信の設定から接続先を解決し、応答の記録後にだけ有効化する", async () => {
     const { runRecording, recorder } = recording();
     const settings = vi
@@ -1953,6 +2129,7 @@ describe("Mastra の回の記録", () => {
       expect(recorder.recordResponse).toHaveBeenCalledOnce(),
     );
     expect(h.issue).not.toHaveBeenCalled();
+    expect(h.read).not.toHaveBeenCalled();
     pending.resolve("recorded");
     completed(await result);
     expect(h.sends).toHaveLength(2);
@@ -1972,6 +2149,7 @@ describe("Mastra の回の記録", () => {
       model: first.args.model,
       toolUses: [
         { id: "call-0", name: writeName, input: { title: "fixture-0" } },
+        { id: "call-1", name: readName, input: { title: "fixture-1" } },
       ],
     });
     expect(recorder.recordResponse.mock.calls[1]![0].toolUses).toEqual([]);
@@ -2023,6 +2201,27 @@ describe("Mastra の回の記録", () => {
       expect(result.loopResult?.finalText).toBe("ok");
     },
   );
+
+  it("読みだけの応答を記録できなくても読みは許し、次の応答の書込みは断る", async () => {
+    const { runRecording, recorder } = recording();
+    recorder.recordResponse.mockResolvedValueOnce("marked_not_resumable");
+    const h = writes(runRecording, {
+      responses: [tools(readName), tools(writeName)],
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, h.request),
+    );
+    expect(recorder.recordResponse).toHaveBeenCalledOnce();
+    expect(recorder.recordResponse.mock.calls[0]![0].toolUses).toMatchObject([
+      { id: "call-0", name: readName },
+    ]);
+    expect(h.read).toHaveBeenCalledOnce();
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.write).not.toHaveBeenCalled();
+    expect(
+      result.loopResult?.toolCallRecords.map((r) => r.resultSummary),
+    ).toEqual(["read", registry.MASTRA_WRITE_REFUSED_SUMMARY]);
+  });
 
   it("応答の記録が失敗した後は発行済みの札も照会・消費しない", async () => {
     const { runRecording, recorder } = recording();
@@ -4852,6 +5051,133 @@ describe("M4 read bindings (T-b)", () => {
     expect(h.types()).toEqual([...audit, ...audit]);
   });
 
+  async function runWithCodexRead(verified: boolean) {
+    const request = startRequest(TURN_A, {
+      tools: [
+        "get_codex_entry",
+        "create_foreshadow",
+        "get_scene",
+        "delete_event",
+      ],
+    });
+    const { approval, begin } = approvalFixture();
+    const resolveRun = vi.spyOn(approval.recorder, "resolveRun");
+    const write = (id: string) => ({
+      type: "tool_use" as const,
+      id,
+      name: "create_foreshadow",
+      input: { title: id },
+    });
+    const writer = vi.fn(async () =>
+      JSON.stringify({ entityId: "clue", undoJournalId: "undo" }),
+    );
+    const issue = vi.fn<
+      NonNullable<MastraTurnOwnerOptions["issueWriteCapabilities"]>
+    >((sender, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        sender,
+        { ...args },
+        response,
+        backend,
+        identity as never,
+        defer,
+        { issuer: "mastra" },
+      ),
+    );
+    const execute = vi.fn(async () => ({
+      text: "read",
+      summary: "read",
+      tokensUsed: 1,
+      ...(verified && { exposure: [] }),
+    }));
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryMessageWrite: async ({ messages }: { messages: unknown[] }) =>
+          JSON.stringify({ messages }),
+        ...memoryStepMocks(request.chatMessageId),
+      } as unknown as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(true),
+      approval,
+      issueWriteCapabilities: issue,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      agentAuthorityRequestId,
+      nativeWriterMethods: { agentForeshadowCreate: writer },
+      responses: [
+        {
+          stopReason: "tool_use",
+          blocks: [
+            write("before"),
+            ...responseWith("tool_use", "", ["get_codex_entry"]).blocks,
+            write("after"),
+          ],
+        },
+        {
+          stopReason: "tool_use",
+          blocks: [
+            write("later"),
+            {
+              type: "tool_use",
+              id: "delete",
+              name: "delete_event",
+              input: { eventId: "event" },
+            },
+            ...responseWith("tool_use", "", ["get_scene"]).blocks,
+          ],
+        },
+        responseWith("end_turn", "done"),
+      ],
+      runTurn: async (input) => {
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        await createMastraAgentRuntime().runTurn({
+          ...input,
+          bindings: input.bindings?.map((binding) =>
+            binding.readOnly ? { ...binding, execute } : binding,
+          ),
+        });
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.loopResult?.finalText).toBe("done");
+    expect(execute).toHaveBeenCalledTimes(2);
+    return { issue, writer, resolveRun, begin, approval };
+  }
+
+  it("版を返せない読みの後は、同じ応答の後続の許可を発行せず、次の応答の承認対象も observe しない", async () => {
+    const { issue, writer, resolveRun, begin, approval } =
+      await runWithCodexRead(false);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(writer).toHaveBeenCalledOnce();
+    const reply = (await issue.mock.results[0]!.value) as AgentWireResponse;
+    const after = reply.agentAuthorityCapabilities!.after!;
+    expect(
+      isAgentAuthorityGrantCurrent(
+        after,
+        issue.mock.calls[0]![0],
+        PROJECT_ID,
+        "after",
+        "create_foreshadow",
+      ),
+    ).toBe(false);
+    expect(resolveRun).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(approval.recorder.openApproval).not.toHaveBeenCalled();
+  });
+
+  it("露出なしを確認できた時は後続の許可を発行し、次の応答の承認対象を observe する", async () => {
+    const { writer, resolveRun } = await runWithCodexRead(true);
+    expect(writer).toHaveBeenCalledTimes(3);
+    expect(resolveRun).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { durable: true, stopReason: "tool_use" },
     { durable: false, stopReason: "tool_use" },
@@ -4893,9 +5219,8 @@ describe("M4 read bindings (T-b)", () => {
       );
       const h = harness({
         memoryOwner,
-        ...(durable
-          ? { memoryRunRecorder: admittedMemoryRun }
-          : { runRecording: recording().runRecording }),
+        memoryRunRecorder: admittedMemoryRun,
+        nativeMemoryMethods: memorySettings(durable),
         responses: [responseWith("tool_use", "", ["get_scene"]), reply],
         runTurn: async (input) => {
           expect(Boolean(input.memory?.durableRun)).toBe(durable);
@@ -4927,6 +5252,18 @@ describe("M4 read bindings (T-b)", () => {
       expect(execute).toHaveBeenCalledOnce();
       for (const method of Object.values(steps))
         expect(method).toHaveBeenCalledTimes(durable ? 1 : 0);
+      if (durable) {
+        expect(steps.memoryStepOpen).toHaveBeenCalledWith(
+          expect.objectContaining({
+            counts: { tokensUsed: 0, limitNoticeSend: null },
+          }),
+        );
+        expect(steps.memoryStepFill).toHaveBeenCalledWith(
+          expect.objectContaining({
+            counts: { tokensUsed: 1, limitNoticeSend: 2 },
+          }),
+        );
+      }
       expect(memoryMessageWrite).toHaveBeenCalledOnce();
       const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
       const parts = messages.flatMap(({ role, content }) =>
@@ -4964,6 +5301,7 @@ describe("M4 read bindings (T-b)", () => {
         memoryMessageWrite,
       } as unknown as NativeMemoryBackend),
       memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(true),
       responses: [responseWith("tool_use", "", ["get_scene"]), reply],
       runTurn: async (input) => {
         const { createMastraAgentRuntime } =
@@ -5106,6 +5444,7 @@ describe("M4 read bindings (T-b)", () => {
       const h = harness({
         memoryOwner,
         memoryRunRecorder: admittedMemoryRun,
+        nativeMemoryMethods: memorySettings(true),
         responses: [responseWith("tool_use", "", ["get_scene"]), reply],
         runTurn: async (input) => {
           const { createMastraAgentRuntime } =
@@ -7008,12 +7347,12 @@ describe("workspace lifecycle with the optional M participant", () => {
           response,
           backend,
           identity as never,
-          (publish) => {
+          (publish, id) => {
             stage();
             defer!(() => {
               activate();
               publish();
-            });
+            }, id);
           },
         );
         if (phase === "issuer") await Promise.resolve().then(memory.revoke);
@@ -7225,11 +7564,13 @@ describe("workspace lifecycle with the optional M participant", () => {
     const h = harness({
       memoryOwner,
       memoryRunRecorder: { resolveMastraMemoryRun },
+      nativeMemoryMethods: memorySettings(true),
       runTurn: async (input) => {
         expect(input.memory?.durableRun).toEqual({
           runId: "trusted-run",
           turnId: TURN_A,
           assistantMessageId: request.chatMessageId,
+          getCounts: expect.any(Function),
         });
         currentRun = "later-run";
         await input.memory!.backend.memoryStepOpen({} as never);
@@ -11309,6 +11650,7 @@ describe("MP-5 main-owned question holds", () => {
               name: "MARK_NAME",
               summary: "MARK_SUMMARY",
               tags_cache: null,
+              version: 7,
             },
           ]);
         }
@@ -11327,12 +11669,42 @@ describe("MP-5 main-owned question holds", () => {
           ]);
         }
         return readAnswer([
-          { id: "entry-1", summary: "MARK_SUMMARY", context_mode: mode },
+          {
+            id: "entry-1",
+            summary: "MARK_SUMMARY",
+            context_mode: mode,
+            version: 7,
+          },
         ]);
       }
       return scene(sql, ...args);
     };
   }
+
+  it("段を記録する読みだけ、実際に適用した項目と phase の版を返す", async () => {
+    const turn = await bindReads(
+      ["list_codex_by_type"],
+      codexFixture("hidden", "mentioned", "Zz"),
+    );
+    const ctx = { signal: new AbortController().signal, toolCallId: "read" };
+    const list = turn.bindings[0]!.execute;
+    expect(await list({ type: "MARK_TYPE" }, ctx)).not.toHaveProperty(
+      "exposure",
+    );
+    const result = await list(
+      { type: "MARK_TYPE" },
+      { ...ctx, includeSourceBasis: true },
+    );
+    expect(result.exposure).toEqual([
+      {
+        entryId: "entry-1",
+        entryVersion: 7,
+        released: true,
+        appliedPhases: [{ phaseId: "phase", phaseVersion: 1 }],
+      },
+    ]);
+    expect(result.text).not.toContain("phaseVersion");
+  });
 
   it("場面を動かすと次の読みの公開判定が変わり、開始時の更新用の記録は残る", async () => {
     let read = codexFixture("hidden", "mentioned", "Zz");
@@ -13051,7 +13423,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
   });
 
   it.each([false, true])(
-    "既定の回は計画の更新を実行も記録もしない（回の記録: %s）",
+    "既定の回は計画の更新を実行せず、記録時は呼び出しを残す（回の記録: %s）",
     async (enabled) => {
       const sessionWorkMain = planNative("ready");
       const observed = newObserved();
@@ -13085,7 +13457,9 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       ]);
       expect(sessionWorkMain).not.toHaveBeenCalled();
       const uses = recorder.recordResponse.mock.calls.map(([r]) => r.toolUses);
-      expect(uses).toEqual(enabled ? [[], []] : []);
+      expect(uses).toMatchObject(
+        enabled ? [[{ id: "update", name: "update_session_plan" }], []] : [],
+      );
     },
   );
 

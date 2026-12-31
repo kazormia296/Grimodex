@@ -31,20 +31,16 @@ import {
   guardsPass,
   launchSingle,
   multiScope,
+  type KouetsuRunHooks,
   type KouetsuRunOutcome,
   type KouetsuRunScope,
 } from "./shared";
 
-export interface IntentDriftRunOptions {
+export interface IntentDriftRunOptions extends KouetsuRunHooks {
   /** 直列実行の各シーン完了ごとに (done, total) を通知する。 */
   onSceneProgress?: (done: number, total: number) => void;
   /** true を返すと残りシーンを起動しない（実行中の run は待つ）。 */
   isCancelled?: () => boolean;
-  /**
-   * 各シーンの run 起動直後に backend が採番した run_id を通知する。
-   * 全体チェックが in-flight の 1 シーンだけを中止対象に絞るために使う。
-   */
-  onRunStarted?: (runId: string) => void;
 }
 
 /** scope 内の対象シーン ID を列挙する（scene はそのシーンのみ）。 */
@@ -121,7 +117,7 @@ export async function runIntentDriftCheck(
   let cancelled = false;
 
   for (const { id, intent } of targets) {
-    if (opts?.isCancelled?.()) {
+    if (opts?.isCancelled?.() || opts?.canDispatch?.(projectId) === false) {
       cancelled = true;
       break;
     }
@@ -151,7 +147,7 @@ export async function runIntentDriftCheck(
         scene_text: payload.sceneText,
         system_prompt: systemPrompt,
       },
-      { onRunStarted: opts?.onRunStarted },
+      opts,
     );
     if ("blocked" in outcome && scope.type === "scene") return outcome;
     ran++;
