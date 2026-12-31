@@ -113,6 +113,40 @@ function duplicateSummary(value: string | null) {
     : JSON.stringify({ type: "doc", content });
 }
 
+/**
+ * 写しの別名・除外別名の列。数値・真偽値は画面に出ている文字として写す（元の行は変えない）。
+ * 文字以外が混じる列の読めない列（配列でない、壊れた JSON、オブジェクト・null の混在）は
+ * そのまま渡し、作成を native に断らせる。
+ */
+function duplicateAliasColumn(
+  raw: string | null | undefined,
+): string | undefined {
+  if (raw == null) return undefined;
+  let values: unknown;
+  try {
+    values = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (!Array.isArray(values)) return raw;
+  if (values.every((value) => typeof value === "string")) return raw;
+  if (
+    !values.every(
+      (value) =>
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean",
+    )
+  ) {
+    return raw;
+  }
+  return JSON.stringify(
+    values.map((value) =>
+      typeof value === "string" ? value : JSON.stringify(value),
+    ),
+  );
+}
+
 export async function buildDuplicateCodexEntry(projectId: string, id: string) {
   const copy = captureEntryCopy(id);
   const refuse = () => new DuplicateSourceUnsettledError(id, copy.reason());
@@ -156,8 +190,8 @@ export async function buildDuplicateCodexEntry(projectId: string, id: string) {
     type: entry.type,
     name: `${entry.name} (copy)`,
     summary: duplicateSummary(entry.summary),
-    aliases: entry.aliases ?? undefined,
-    excludedAliases: entry.excludedAliases ?? undefined,
+    aliases: duplicateAliasColumn(entry.aliases),
+    excludedAliases: duplicateAliasColumn(entry.excludedAliases),
     ...copiedContextSettings(entry, phases),
   };
 }
