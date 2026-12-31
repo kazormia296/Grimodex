@@ -25,6 +25,7 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { debugLog, errorDetail } from "@/lib/debugLog";
 
 // 未指定だけが返事の経路を継承する。明示した宛先が無効なら代替しない。
 function resolveSessionTitleRole(): ResolvedChatTurnRoute | null | undefined {
@@ -46,8 +47,13 @@ function resolveSessionTitleRole(): ResolvedChatTurnRoute | null | undefined {
     if (role.endpointId && role.endpointId !== route.resolvedEndpointId)
       return null;
     return route;
-  } catch {
+  } catch (error) {
     // 題名用の設定（出力上限など）が不正でも、返事の送信は止めない。
+    debugLog.warn(
+      "ChatStore",
+      "resolve session title role",
+      errorDetail(error),
+    );
     return null;
   }
 }

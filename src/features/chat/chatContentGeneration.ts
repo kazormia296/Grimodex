@@ -149,6 +149,13 @@ export async function generateSessionTitle(
           settings.ollamaEndpoint?.trim() === route.resolvedOllamaEndpoint
         );
       }
+      if (route.provider === "openrouter") {
+        // 固定する上流は、送る時の設定から付く。
+        return (
+          (settings.openrouterProviderPin ?? null) ===
+          (route.effectiveSettings.openrouterProviderPin ?? null)
+        );
+      }
       return true;
     };
     if (!allow()) return null;

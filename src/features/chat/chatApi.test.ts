@@ -1050,6 +1050,38 @@ describe("chatApi - session title usage scope", () => {
     },
   );
 
+  it.each([false, true])(
+    "題名は OpenRouter の元の上流の固定だけを使う（固定の変更: %s）",
+    async (changed) => {
+      const route = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "anthropic/claude-sonnet-4",
+          openrouterProviderPin: "anthropic",
+        },
+        taskEffort: "low",
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...route.effectiveSettings,
+          openrouterProviderPin: changed ? "amazon-bedrock" : "anthropic",
+        },
+      });
+      if (!changed) {
+        vi.mocked(invoke).mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "題" }],
+          stopReason: "end_turn",
+        });
+      }
+      await expect(
+        generateSessionTitle("質問", "返事", route, "ja", "A"),
+      ).resolves.toBe(changed ? null : "題");
+      expect(invoke).toHaveBeenCalledTimes(changed ? 0 : 1);
+    },
+  );
+
   it("OpenAI 互換では同名の推論モデルの引数を題名に付けない", async () => {
     const route = resolveChatTurnRoute({
       surface: "chat",
