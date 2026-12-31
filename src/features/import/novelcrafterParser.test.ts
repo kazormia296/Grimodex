@@ -484,6 +484,39 @@ by Author
       );
     });
 
+    it("フェンス内の章・場面見出しを本文に残し、閉じた後は再び分割する", () => {
+      const body = [
+        "  ~~~~md",
+        "### Not a scene",
+        "~~~",
+        "```",
+        "~~~~ text",
+        "## Not a chapter",
+        "  ~~~~~  ",
+        "END",
+      ].join("\n");
+      const novel = `## Act\n### First\n${body}\n### Second\nNext\n## Act 2`;
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "First", body },
+            { title: "Second", body: "Next" },
+          ],
+        },
+        { title: "Act 2", scenes: [] },
+      ]);
+      expect(parsed.skippedBodyLines).toBe(0);
+    });
+
+    it("章見出しから最初の場面までに読み飛ばす本文だけを数える", () => {
+      const novel =
+        "# Title\nby Author\n## Act\n\nIntro\n### Scene\nBody\n## Act 2\n  \nOutro";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.skippedBodyLines).toBe(2);
+    });
+
     it("returns empty array when novel.md is missing", () => {
       const { chapters } = parseNovelcrafterZip(makeZip({}));
       expect(chapters).toEqual([]);
