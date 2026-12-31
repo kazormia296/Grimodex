@@ -7,10 +7,19 @@ import {
 
 /** SQL の NULL は未設定。配列として読めない列は空配列と区別する。 */
 function aliasValues(raw: string | null | undefined): unknown[] | null {
-  if (raw == null) return [];
+  if (raw == null || raw.trim() === "") return [];
   try {
     const values: unknown = JSON.parse(raw);
-    return Array.isArray(values) ? values : null;
+    // 文字・数値・真偽値だけを、画面に文字で出せる別名として扱う。
+    // 配列・オブジェクト・null が混じる列は、読めない列と同じ扱いにする。
+    if (!Array.isArray(values)) return null;
+    const scalar = values.every(
+      (value) =>
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean",
+    );
+    return scalar ? values : null;
   } catch {
     return null;
   }

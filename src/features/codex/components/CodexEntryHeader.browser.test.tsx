@@ -235,7 +235,7 @@ describe("別名が列の全体として読めない時の注意（実ヘッダ�
     expect(screen.queryByTestId("aliases-unreadable-note")).toBeNull();
   });
 
-  it("読めない列が読める値に変わったら注意は消える", () => {
+  it("読めない列が読める値に変わったら注意は出なくなる", () => {
     const { rerender } = render(header(null));
     expect(screen.getByTestId("aliases-unreadable-note")).toBeTruthy();
     rerender(header([]));

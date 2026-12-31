@@ -550,7 +550,7 @@ describe("CodexDetailContent draft integrity", () => {
   it("別名の詳細編集: 再読込でも両欄を表示用に変換し、元の値を保つ", async () => {
     const latest = {
       ...INITIAL_ENTRY,
-      aliases: '["別名",1,null,{"toString":0}]',
+      aliases: '["別名",1,true]',
       excludedAliases: "{}",
     };
     mockGetCodexEntry.mockResolvedValue(latest);
@@ -566,10 +566,7 @@ describe("CodexDetailContent draft integrity", () => {
       "Remove 1",
     );
     expect(screen.getByTestId("aliases-remove-2")).toHaveAccessibleName(
-      "Remove null",
-    );
-    expect(screen.getByTestId("aliases-remove-3")).toHaveAccessibleName(
-      'Remove {"toString":0}',
+      "Remove true",
     );
     expect(screen.queryByTestId("excluded-aliases-remove-0")).toBeNull();
     expect(matchesDetail.current?.(latest)).toBe(true);

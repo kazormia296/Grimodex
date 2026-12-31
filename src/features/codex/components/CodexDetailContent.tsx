@@ -1615,7 +1615,8 @@ export function CodexDetailContent({
     );
     const readingsChanged =
       readingColumn && reconciled !== serializeReadings(readings);
-    const raw = JSON.stringify(newAliases);
+    // 作者が編集した列は、画面に出ている文字の列として保存する（数値・真偽値も文字に直す）。
+    const raw = JSON.stringify(displayAliases(newAliases));
     setRawAliases(raw);
     if (readingsChanged) setRawReadings(reconciled);
     await persistStructuralPatch({
@@ -1790,7 +1791,7 @@ export function CodexDetailContent({
   };
 
   const handleExcludedAliasesChange = async (newExcluded: unknown[]) => {
-    const raw = JSON.stringify(newExcluded);
+    const raw = JSON.stringify(displayAliases(newExcluded));
     setRawExcludedAliases(raw);
     await persistStructuralPatch({ excludedAliases: raw });
   };

@@ -1222,14 +1222,15 @@ describe("詳細の別名と読みの保存", () => {
     },
   );
 
-  it("配列を読めない欄は追加で原文を置き換えない", async () => {
+  it("配列を読めない欄は、追加すると原文を新しい一覧に置き換えて保存する", async () => {
     db.prepare(
       "UPDATE codex_entries SET aliases='[', excluded_aliases='{}' WHERE id=?",
     ).run(entry.id);
     await openTracking();
-    expect(screen.getByTestId("aliases-add-button")).toBeDisabled();
-    expect(screen.getByTestId("excluded-aliases-add-button")).toBeDisabled();
-    expect(log).toEqual([]);
+    expect(screen.getByTestId("aliases-add-button")).toBeEnabled();
+    expect(screen.getByTestId("excluded-aliases-add-button")).toBeEnabled();
+    await addAlias("追加");
+    await waitFor(() => expect(row()).toMatchObject({ aliases: '["追加"]' }));
   });
 
   it("有効な空配列なら改名時に表記のない読みを整理する", async () => {
@@ -1248,26 +1249,25 @@ describe("詳細の別名と読みの保存", () => {
     ["aliases", "aliases"],
     ["excludedAliases", "excluded-aliases"],
   ] as const)(
-    "%s の追加・削除で同じ表示の要素を取り違えず、元の型を保つ",
+    "%s の追加・削除で、表示の文字として保存する",
     async (column, field) => {
-      const rest = [null, false, { toString: 0 }, [1]];
-      const raw = JSON.stringify(["1", 1, ...rest]);
+      const raw = JSON.stringify(["1", 1, true]);
       db.prepare(
         "UPDATE codex_entries SET aliases=?, excluded_aliases=? WHERE id=?",
       ).run(raw, raw, entry.id);
       await openTracking();
       await click(screen.getByTestId(`${field}-add-button`));
       const input = screen.getByTestId(`${field}-input`);
-      fireEvent.change(input, { target: { value: "1" } });
+      fireEvent.change(input, { target: { value: "x" } });
       await act(async () => {
         fireEvent.keyDown(input, { key: "Enter" });
       });
       const saved = () => JSON.parse(String(row()[column]));
-      expect(saved()).toEqual(["1", 1, ...rest, "1"]);
+      expect(saved()).toEqual(["1", "1", "true", "x"]);
       await click(screen.getByTestId(`${field}-remove-0`));
-      expect(saved()).toEqual([1, ...rest, "1"]);
+      expect(saved()).toEqual(["1", "true", "x"]);
       await click(screen.getByTestId(`${field}-remove-0`));
-      expect(saved()).toEqual([...rest, "1"]);
+      expect(saved()).toEqual(["true", "x"]);
       const other = column === "aliases" ? "excludedAliases" : "aliases";
       expect(row()[other]).toBe(raw);
     },
