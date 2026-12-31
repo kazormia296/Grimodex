@@ -81,7 +81,11 @@ describe("saveDocumentAcrossSurfaces", () => {
 
   it("R2 結果を返さない通常保存の面で直接の書込みを起こさない", async () => {
     const write = vi.fn(async () => {});
-    registerSaveHandler(key, first, dirtyGatedSaveHandler(() => true, write));
+    registerSaveHandler(
+      key,
+      first,
+      dirtyGatedSaveHandler(() => true, write),
+    );
     await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
       kind: "unsettled",
       reason: "missing-surface",
