@@ -12,6 +12,7 @@ import {
   type CommandContext,
 } from "@/features/commands/commandContext";
 import {
+  DEFAULT_KEYBINDINGS,
   PANEL_COMMANDS,
   getMergedBindings,
   matchesBinding,
@@ -70,11 +71,24 @@ export function GlobalCommandHost({
         : matchesBinding(event, merged.toggleRightOverlay ?? "", mac)
           ? "toggleRightOverlay"
           : null;
+      const settingsMatch = matchesBinding(
+        event,
+        merged.openSettings ?? "",
+        mac,
+      );
       if (overlayCommandId !== null) {
-        if (!isAppCommandAvailable(overlayCommandId, ctx)) return;
-        event.preventDefault();
-        runAppCommand(overlayCommandId, ctx);
-        return;
+        const available = isAppCommandAvailable(overlayCommandId, ctx);
+        // 旧版で割り当てた「設定を開く」を、後から加わった既定キーで遮らない。
+        const deferToSettings =
+          settingsMatch &&
+          (!available ||
+            merged[overlayCommandId] === DEFAULT_KEYBINDINGS[overlayCommandId]);
+        if (!deferToSettings) {
+          if (!available) return;
+          event.preventDefault();
+          runAppCommand(overlayCommandId, ctx);
+          return;
+        }
       }
 
       if (!canScheduleQuiescenceMutation()) return;
@@ -103,7 +117,7 @@ export function GlobalCommandHost({
         return;
       }
 
-      if (matchesBinding(event, merged.openSettings ?? "", mac)) {
+      if (settingsMatch) {
         event.preventDefault();
         runAppCommand("openSettings", ctx);
         return;
