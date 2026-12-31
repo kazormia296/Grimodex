@@ -376,6 +376,22 @@ export function CodexDetailContent({
     };
   }, [entry.id, entry.projectId, readOnly]);
   const loadedVersionRef = useRef(entry.version);
+  // 一覧は詳細の通知より先に更新されるので、欄が実際に読んだ版の行を残す。
+  const loadedEntryRef = useRef(entry);
+  const acceptStoredVersion = useCallback(
+    (version: number) => {
+      loadedVersionRef.current = version;
+      const { selectedEntry, entries } = useCodexStore.getState();
+      const row =
+        selectedEntry?.id === entry.id
+          ? selectedEntry
+          : entries.find((item) => item.id === entry.id);
+      if (row?.version !== version) return;
+      loadedEntryRef.current = row;
+      return row;
+    },
+    [entry.id],
+  );
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
   const queuedWritesRef = useRef(0);
   const editGenerationRef = useRef(0);
@@ -476,6 +492,7 @@ export function CodexDetailContent({
 
   const replaceDraftFromEntry = useCallback(
     (latest: CodexEntry, preserveName = false) => {
+      loadedEntryRef.current = latest;
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       showStructural(latest, preserveName ? { name: true } : {});
@@ -512,7 +529,7 @@ export function CodexDetailContent({
         (outcome) => {
           queuedWritesRef.current -= 1;
           if (outcome.persisted) {
-            loadedVersionRef.current = outcome.version;
+            acceptStoredVersion(outcome.version);
             announcePersistedBinding(
               documentKey,
               editorInstanceIdRef.current,
@@ -557,7 +574,7 @@ export function CodexDetailContent({
       );
       return run;
     },
-    [documentKey, entry.id],
+    [acceptStoredVersion, documentKey, entry.id],
   );
 
   useEffect(() => {
@@ -586,14 +603,8 @@ export function CodexDetailContent({
         ) {
           return;
         }
-        loadedVersionRef.current = binding.loadedVersion;
-        if (bodylessFrom === undefined) return;
-        const { selectedEntry, entries } = useCodexStore.getState();
-        const latest =
-          selectedEntry?.id === entry.id
-            ? selectedEntry
-            : entries.find((row) => row.id === entry.id);
-        if (latest?.version !== binding.loadedVersion) return;
+        const latest = acceptStoredVersion(binding.loadedVersion);
+        if (bodylessFrom === undefined || !latest) return;
         // 保留の読み（まだ決着していない読みの保存）は、手元の土台から変えた分だけを、行の読みの上に
         // 載せ直す（読み直しと同じ統合）。これで、次の保存に一括で足された読みが残る。
         const heldReadings = pendingStructuralPatchRef.current.readings;
@@ -632,7 +643,7 @@ export function CodexDetailContent({
         .getState()
         .setDocumentDirty(documentKey, false, instanceId);
     };
-  }, [documentKey, entry.id, showStructural]);
+  }, [acceptStoredVersion, documentKey, entry.id, showStructural]);
 
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
@@ -723,6 +734,25 @@ export function CodexDetailContent({
           nameDraft.value !== savedNameRef.current &&
           (!isExplicitReload || nameDraft !== initialNameDraft);
         const readingDraft = readChangedReadingDraft();
+        const base = loadedEntryRef.current;
+        const { tagsCache, updatedAt, version } = latest;
+        if (!isExplicitReload && tagsCache !== base.tagsCache) {
+          // 同じ poll や再読までの間に、本体の書込みも入っていないかを確かめる。
+          if (
+            base.version === loadedVersionRef.current &&
+            version >= base.version &&
+            shallow({ ...base, tagsCache, updatedAt, version }, latest)
+          ) {
+            loadedEntryRef.current = latest;
+            loadedVersionRef.current = version;
+            useCodexStore.getState().setSelectedEntry(latest);
+            return;
+          }
+          if (preserveName || readingDraft) {
+            holdDraft();
+            return;
+          }
+        }
         const losesReading =
           readingDraft &&
           (!isExplicitReload || readingDraft !== initialReadingDraft) &&
@@ -978,11 +1008,22 @@ export function CodexDetailContent({
   }, [entry.contextMode, setContextMode]);
 
   useEffect(() => {
+    let cancelled = false;
     setTagsLoading(true);
     listEntryTags(entry.id)
-      .then(setSelectedTags)
-      .finally(() => setTagsLoading(false));
-  }, [entry.id]);
+      .then((tags) => {
+        if (!cancelled) setSelectedTags(tags);
+      })
+      .catch(() => {
+        if (!cancelled) toast.error(i18next.t("codex.store.loadFailed"));
+      })
+      .finally(() => {
+        if (!cancelled) setTagsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [entry.id, externalReloadNonce, hasSharedConflict]);
 
   useEffect(() => {
     if (!entry.sourceChatMessageId) {
@@ -1269,6 +1310,7 @@ export function CodexDetailContent({
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
     await held.confirmRead();
+    loadedEntryRef.current = latest;
     loadedVersionRef.current = latest.version;
     // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
     // 書かず、後で書く時に保存先と照合する。
@@ -2012,18 +2054,18 @@ export function CodexDetailContent({
         onOpenReadings={() => handleTabChange("tracking")}
         onTagsChange={(tags, meta) => {
           if (meta?.version !== undefined) {
-            // タグだけの確定は、名前の入力中や詳細の保存待ちでも版だけ引き継げる。
-            if (
-              previousEntryIdRef.current === entry.id &&
-              loadedVersionRef.current + 1 === meta.version
-            ) {
-              loadedVersionRef.current = meta.version;
-            }
             reflectCodexTagWrite(
               entry.id,
               meta.version,
               meta.saved ? tags : null,
             );
+            // タグだけの確定は、名前の入力中や詳細の保存待ちでも版だけ引き継げる。
+            if (
+              previousEntryIdRef.current === entry.id &&
+              loadedVersionRef.current + 1 === meta.version
+            ) {
+              acceptStoredVersion(meta.version);
+            }
             if (!meta.saved) return;
           }
           if (previousEntryIdRef.current === entry.id) {

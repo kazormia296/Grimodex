@@ -252,6 +252,11 @@ function changesDetailDefinition(row: ExternalRowTarget) {
   );
 }
 
+/** タグの関連も項目の版を進める。断片のタグは版を進めない。 */
+export function isCodexEntryTarget(entityType: string | null) {
+  return entityType === "codex_entry" || entityType === "codex_tags";
+}
+
 export function mayRewriteDocument(
   row: ExternalRowTarget,
   document: DocumentKey,
@@ -293,7 +298,7 @@ export function mayRewriteDocument(
           );
         return (
           dirty &&
-          row.entityType === "codex_entry" &&
+          isCodexEntryTarget(row.entityType) &&
           [...(detailTargets.get(document.id) ?? [])].some((field) => {
             if (field.entryId !== row.entityId) return false;
             if (!row.detailDefinitionId) return true;
@@ -302,7 +307,7 @@ export function mayRewriteDocument(
         );
       }
       return (
-        row.entityType === "codex_entry" &&
+        isCodexEntryTarget(row.entityType) &&
         (row.entityId === document.id ||
           (!!document.draftOnly &&
             !!row.entityId &&
