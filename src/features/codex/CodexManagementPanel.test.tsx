@@ -355,15 +355,31 @@ describe("CodexManagementPanel", () => {
       );
     });
 
-    it("補完が何も書かない時は一覧を読み直さず、開いた右クリックのメニューを保つ", async () => {
-      vi.mocked(ensureBuiltinTypes).mockResolvedValue(false as never);
+    it("補完が何も書かない時は一覧を読み直さず、開いた右クリックのメニューを保つ", async ({
+      onTestFinished,
+    }) => {
+      const previous = getLoadedProjectId();
+      let resolveSeed: (wrote: boolean) => void = () => {};
+      onTestFinished(() => {
+        publishCurrentProjectId(previous);
+        vi.mocked(ensureBuiltinTypes).mockResolvedValue(false);
+      });
+      vi.mocked(ensureBuiltinTypes).mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSeed = resolve;
+          }),
+      );
       mockListCodexEntries.mockResolvedValue(mockEntries);
       publishCurrentProjectId("A");
       render(<CodexManagementPanel />);
       fireEvent.contextMenu(await screen.findByTestId("codex-entry-codex-1"));
       await screen.findByTestId("entry-context-menu-rename");
       const readsBefore = mockListCodexEntries.mock.calls.length;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await act(async () => {
+        resolveSeed(false);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
       expect(
         screen.getByTestId("entry-context-menu-rename"),
       ).toBeInTheDocument();
@@ -374,12 +390,24 @@ describe("CodexManagementPanel", () => {
       onTestFinished,
     }) => {
       const previous = getLoadedProjectId();
+      let resolveSeed: (wrote: boolean) => void = () => {};
       onTestFinished(() => {
         publishCurrentProjectId(previous);
-        vi.mocked(ensureBuiltinTypes).mockResolvedValue(undefined as never);
+        vi.mocked(ensureBuiltinTypes).mockResolvedValue(false);
         vi.mocked(listCodexTypes).mockResolvedValue([]);
       });
-      vi.mocked(ensureBuiltinTypes).mockResolvedValue(true as never);
+      vi.mocked(ensureBuiltinTypes).mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSeed = resolve;
+          }),
+      );
+      publishCurrentProjectId("A");
+      render(<CodexManagementPanel />);
+      await waitFor(() =>
+        expect(vi.mocked(ensureBuiltinTypes)).toHaveBeenCalled(),
+      );
+      // 初回の読込みは空の種類で済ませ、補完が書いた後の読込みだけ新しい種類を返す。
       vi.mocked(listCodexTypes).mockImplementation(async (projectId) => [
         {
           id: `builtin-${projectId}`,
@@ -394,8 +422,9 @@ describe("CodexManagementPanel", () => {
           createdAt: "2024-01-01T00:00:00Z",
         },
       ]);
-      publishCurrentProjectId("A");
-      render(<CodexManagementPanel />);
+      await act(async () => {
+        resolveSeed(true);
+      });
       await screen.findByTestId("codex-filter-builtin-new");
     });
 
