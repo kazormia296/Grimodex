@@ -1687,8 +1687,6 @@ export function createChatTurnStoreActions(
                   : null,
               });
 
-              // Build metadata: thinking blocks + codex records + stop flags
-              const outputTruncated = isTruncatedStopReason(info.stopReason);
               const chatMetadata = streamAssistantMetadata({
                 stopReason: info.stopReason,
                 thinking: thinkingAccumulator,
@@ -1718,7 +1716,6 @@ export function createChatTurnStoreActions(
                 assistantMsg,
               });
 
-              // Persist to DB
               const lastMsg = get().messages.find(
                 (message) => message.id === assistantMsg.id,
               ) ?? {
@@ -1728,8 +1725,8 @@ export function createChatTurnStoreActions(
               const userMetadata = mentionedScenesMetadata(options);
               turnCoordinator.transition(sendControl, "persisting");
               const recoverableAssistant =
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated) &&
+                lastMsg.role === "assistant" &&
+                (lastMsg.content || isTruncatedStopReason(info.stopReason)) &&
                 sessionIdForPersist
                   ? {
                       ...lastMsg,
@@ -1741,6 +1738,13 @@ export function createChatTurnStoreActions(
                       ...(chatMetadata ? { metadata: chatMetadata } : {}),
                     }
                   : undefined;
+              // 途中回答も保存するが、置換の可否は再試行前にこの回の終了理由で固定する。
+              const replaceOnSave =
+                !sendControl.aborted &&
+                ["end_turn", "stop_sequence", "stop", "completed"].includes(
+                  info.stopReason,
+                ) &&
+                lastMsg.content.trim().length > 0;
               const persistToDb = createRetryableCompletedTurnPersistence({
                 persistUser: async () => {
                   if (!sessionIdForPersist || memorySaved) return;
@@ -1776,16 +1780,14 @@ export function createChatTurnStoreActions(
                       );
                   }
                 },
-                ...(sessionIdForPersist &&
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated)
+                ...(recoverableAssistant
                   ? {
                       persistAssistant: async () => {
                         if (!memorySaved)
                           await chatApi.addMessage(
-                            sessionIdForPersist,
+                            recoverableAssistant.sessionId,
                             "assistant",
-                            lastMsg.content,
+                            recoverableAssistant.content,
                             {
                               id: assistantMsg.id,
                               model: chatModel || undefined,
@@ -1799,7 +1801,7 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        await commitAssistantReplacement();
+                        if (replaceOnSave) await commitAssistantReplacement();
                       },
                     }
                   : {}),
@@ -1837,9 +1839,7 @@ export function createChatTurnStoreActions(
                   ? { mastra: true, terminalWord: "completed" as const }
                   : {}),
                 ...(userMetadata ? { userMetadata } : {}),
-                ...(recoverableAssistant
-                  ? { assistantMessage: recoverableAssistant }
-                  : {}),
+                assistantMessage: recoverableAssistant,
               })
                 .then(
                   async () => {

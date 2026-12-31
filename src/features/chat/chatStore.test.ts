@@ -6609,6 +6609,94 @@ describe("useChatStore", () => {
       }
     });
 
+    describe.each([false, true])(
+      "通常チャットの再生成（保存再試行=%s）",
+      (retry) => {
+        it.each([
+          ["stopped", "途中", '"stopped":true', false],
+          ["max_tokens", "", '"output_truncated":true', false],
+          ["length", "途中", '"output_truncated":true', false],
+          ["end_turn", " \n", undefined, false],
+          ["error", "途中", undefined, false],
+          ["end_turn", "新回答", undefined, true],
+          ["stop", "新回答", undefined, true],
+          ["stop_sequence", "新回答", undefined, true],
+          ["completed", "新回答", undefined, true],
+        ] as const)(
+          "終了理由 %s、本文 %j の保存と置換",
+          async (reason, text, flag, replace) => {
+            let saved = [msg1, msg2];
+            useChatStore.setState({
+              sessions: [{ ...session1, titleManual: 1 }],
+              activeSessionId: session1.id,
+              messages: saved,
+            });
+            mockListMessages.mockResolvedValue(saved);
+            if (retry)
+              mockAddMessage.mockRejectedValueOnce(new Error("保存失敗"));
+            mockAddMessage.mockImplementationOnce(
+              async (sessionId, role, content, extra) => {
+                if (role !== "assistant" || !extra?.id || extra.id === msg2.id)
+                  throw new Error("再生成では新しい回答だけを追加する");
+                const row = {
+                  ...makeMessage(role, content, extra.id),
+                  ...extra,
+                  sessionId,
+                };
+                saved = [...saved, row];
+                return row;
+              },
+            );
+            vi.mocked(chatApi.deleteMessage).mockImplementation(async (id) => {
+              saved = saved.filter((row) => row.id !== id);
+            });
+            onTestFinished(() => {
+              vi.mocked(chatApi.deleteMessage).mockReset();
+            });
+            const ready = deferred<StreamCallbacks>();
+            mockSendChatMessageStream.mockImplementationOnce(
+              async (_messages, _params, callbacks) => {
+                ready.resolve(callbacks);
+                return () => {};
+              },
+            );
+
+            const turn = useChatStore.getState().regenerate(msg2.id);
+            const callbacks = await ready.promise;
+            if (text) callbacks.onTextDelta(text);
+            if (reason === "stopped")
+              useChatStore
+                .getState()
+                .stopGeneration("author_stop", "author_button");
+            else callbacks.onDone({ stopReason: reason });
+            await turn;
+            if (retry) {
+              expect(saved).toEqual([msg1, msg2]);
+              expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+              await flushQuiescenceProviderStage("scoped-mutations");
+              expect(mockAddMessage.mock.calls[1]).toEqual(
+                mockAddMessage.mock.calls[0],
+              );
+            } else expect(useChatStore.getState().error).toBeNull();
+
+            expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+            expect(saved.at(-1)).toMatchObject({
+              role: "assistant",
+              content: text,
+            });
+            if (flag) expect(saved.at(-1)?.metadata).toContain(flag);
+            expect(saved.slice(0, -1)).toEqual(replace ? [msg1] : [msg1, msg2]);
+            expect(chatApi.deleteMessage).toHaveBeenCalledTimes(
+              replace ? 1 : 0,
+            );
+            expect(
+              useChatStore.getState().messages.map((row) => row.id),
+            ).toEqual(saved.map((row) => row.id));
+          },
+        );
+      },
+    );
+
     it("deletes a regenerated answer only after its replacement persists", async () => {
       useChatStore.setState({
         sessions: [session1],
