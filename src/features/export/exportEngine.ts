@@ -504,7 +504,9 @@ function renderList(node: PMNode, ctx: RenderCtx, task = false): string {
   // multi-paragraph items). TaskList doesn't carry it; default to tight.
   const tight = node.attrs?.tight !== false;
   const lines: string[] = [];
-  let index = 1;
+  const start = node.attrs?.start;
+  let index =
+    typeof start === "number" && Number.isSafeInteger(start) ? start : 1;
   for (const child of node.content ?? []) {
     let firstLine: string;
     let indent: string;
@@ -829,7 +831,8 @@ export function renderCodexNotesMarkdown(
         ),
     );
     if (empty) return "";
-    return renderNode(doc, archiveMarkdownContext(options)).trim() || raw;
+    const markdown = renderNode(doc, archiveMarkdownContext(options));
+    return markdown.replace(/\n$/, "") || raw;
   } catch {
     return raw;
   }

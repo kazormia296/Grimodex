@@ -504,6 +504,34 @@ describe("generateExport - folder headings (html)", () => {
   });
 });
 
+it("通常本文の番号付きリストで入れ子の開始番号と桁ごとの継続行の字下げを保つ", () => {
+  const item = (...content: object[]) => ({ type: "listItem", content });
+  const list = {
+    type: "orderedList",
+    attrs: { start: 9 },
+    content: [
+      item(para("親A"), {
+        type: "orderedList",
+        attrs: { start: 0 },
+        content: [item(para("子A"))],
+      }),
+      item(para("親B"), para("続き"), {
+        type: "orderedList",
+        content: [item(para("子B"))],
+      }),
+    ],
+  };
+  const result = generateExport({
+    nodes: [makeScene("s1", "シーン")],
+    contentMap: { s1: doc(list) },
+    checkedIds: new Set(["s1"]),
+    settings: settings({ format: "markdown", sceneTitle: "none" }),
+  });
+  expect(result).toBe(
+    "9. 親A\n\n   0. 子A\n10. 親B\n\n    続き\n\n    1. 子B\n",
+  );
+});
+
 // ────────────────────────────────────────────────────────────────────
 // codeBlock serialization (format-gated; HTML must escape, not fence)
 // ────────────────────────────────────────────────────────────────────
