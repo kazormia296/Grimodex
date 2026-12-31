@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _clearProvidersForTests,
@@ -61,6 +61,7 @@ describe("useCommandCenterSearch", () => {
   });
 
   afterEach(() => {
+    cleanup();
     _resetReindexProgressForTests();
     vi.useRealTimers();
     _clearProvidersForTests();
@@ -241,6 +242,78 @@ describe("useCommandCenterSearch", () => {
     expect(search).toHaveBeenCalledTimes(2);
   });
 
+  it("再索引終了時の再取得中も閲覧中の結果を残し、検索語の変更時だけ消す", async () => {
+    const progress = useReindexProgressStore.getState();
+    progress.begin("workspace", 1, "p1", "run");
+    const search = vi.fn(makeProvider("semantic").search);
+    registerProvider({ ...semanticSearchProvider, search });
+    renderHook(() => useCommandCenterSearch(usePanelStore));
+    act(() => usePanelStore.getState().setQuery("hello"));
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    const first = usePanelStore.getState().sections[0];
+    expect(first.items).toHaveLength(1);
+    act(() => progress.finish("run"));
+    expect(usePanelStore.getState().sections[0]).toBe(first);
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(search).toHaveBeenCalledTimes(2);
+    act(() => usePanelStore.getState().setQuery("next"));
+    expect(usePanelStore.getState().sections[0].items).toEqual([]);
+  });
+
+  it.each(["finish", "fail"] as const)(
+    "検索中に再索引が終了したら旧応答を破棄し、最新の結果だけを残す (%s)",
+    async (end) => {
+      const progress = useReindexProgressStore.getState();
+      progress.begin("workspace", 1, "p1", "run");
+      let resolveOld!: (section: CommandCenterSection) => void;
+      const search = vi
+        .fn(makeProvider("semantic").search)
+        .mockImplementationOnce(
+          () =>
+            new Promise<CommandCenterSection>((resolve) => {
+              resolveOld = resolve;
+            }),
+        );
+      registerProvider({ ...semanticSearchProvider, search });
+      renderHook(() => useCommandCenterSearch(usePanelStore));
+      act(() => usePanelStore.getState().setQuery("hello"));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledOnce();
+      act(() => progress[end]("run"));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(search.mock.calls[0][0].signal.aborted).toBe(true);
+      await act(async () => {
+        resolveOld({ id: "semantic", title: "old", order: 2, items: [] });
+      });
+      expect(usePanelStore.getState().sections[0].items[0].id).toBe(
+        "semantic:0",
+      );
+    },
+  );
+
+  it("再索引で検索中の文字検索はやり直さない", async () => {
+    const progress = useReindexProgressStore.getState();
+    progress.begin("workspace", 1, "p1", "run");
+    let resolveLexical!: (section: CommandCenterSection) => void;
+    const search = vi.fn(
+      () =>
+        new Promise<CommandCenterSection>((resolve) => {
+          resolveLexical = resolve;
+        }),
+    );
+    registerProvider(makeProvider("lexical", { search }));
+    renderHook(() => useCommandCenterSearch(usePanelStore));
+    act(() => usePanelStore.getState().setQuery("hello"));
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    act(() => progress.finish("run"));
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(search).toHaveBeenCalledOnce();
+    await act(async () => {
+      resolveLexical({ id: "lexical", title: "current", order: 1, items: [] });
+    });
+  });
+
   it("replaces partial semantic results on successful reindex without a query change", async () => {
     const progress = useReindexProgressStore.getState();
     progress.begin("workspace", 1, "p1", "run");
@@ -280,14 +353,21 @@ describe("useCommandCenterSearch", () => {
     act(() => progress.finish("run"));
     await flush();
     expect(results()).toEqual(["first", "last"]);
-    act(() => {
-      progress.finish("run");
-      progress.begin("workspace", 1, "p1", "failed");
-      progress.fail("failed");
-      progress.finish("failed");
-    });
+    act(() => progress.finish("run"));
     await flush();
     expect(search).toHaveBeenCalledTimes(2);
+    expect(lexical).toHaveBeenCalledTimes(1);
+
+    sceneIds.push("saved-before-failure");
+    act(() => {
+      progress.begin("workspace", 1, "p1", "failed");
+      progress.fail("failed");
+    });
+    await flush();
+    expect(results()).toEqual(["first", "last", "saved-before-failure"]);
+    act(() => progress.finish("failed"));
+    await flush();
+    expect(search).toHaveBeenCalledTimes(3);
     expect(lexical).toHaveBeenCalledTimes(1);
   });
 

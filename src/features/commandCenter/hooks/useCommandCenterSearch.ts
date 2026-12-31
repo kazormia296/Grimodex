@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useReindexProgressStore } from "@/features/semantic-search/reindexProgressStore";
+import { useReindexProgressListener } from "@/features/semantic-search/useReindexProgressListener";
 import type { SearchStore } from "../store/commandCenterStore";
 import { getProviders } from "../providers/registry";
 import { parseCommandInput } from "../lib/parseCommandInput";
@@ -31,8 +32,9 @@ interface ProviderRuntime {
   timer: ReturnType<typeof setTimeout> | null;
   controller: AbortController | null;
   generation: number;
-  /** 最後に fetch した query + provider extras */
+  /** 予約中・検索中も含む直近の query + provider extras */
   lastBaseKey: string | null;
+  lastIndexGeneration: number;
   /** その base key で fetch した最大 limit。新 limit がこれ以下なら skip。 */
   lastMaxLimit: number;
 }
@@ -60,6 +62,7 @@ function ensureRuntime(
       controller: null,
       generation: 0,
       lastBaseKey: null,
+      lastIndexGeneration: 0,
       lastMaxLimit: 0,
     };
     map.set(providerId, runtime);
@@ -87,8 +90,9 @@ export function useCommandCenterSearch(
   const limit = options.limit ?? DEFAULT_LIMIT;
   const runtimesRef = useRef<Map<string, ProviderRuntime>>(new Map());
 
+  useReindexProgressListener("panel-search");
   const query = store((s) => s.query);
-  // semantic の memo は、検索条件が同じでも一括再索引の成功時に更新する。
+  // semantic の memo は、検索条件が同じでも一括再索引の終了時に更新する。
   const descriptionMode = store((s) => s.descriptionMode);
   const indexGeneration = useReindexProgressStore((s) => s.indexGeneration);
 
@@ -184,26 +188,36 @@ function scheduleProvider(
   const controller = new AbortController();
   runtime.controller = controller;
 
-  // loading section を即座に upsert (検索中表示)
-  const loadingSection = {
-    id: provider.id,
-    title: provider.title,
-    order: provider.order,
-    items: [],
-    state: { kind: "loading" as const },
-  };
-  store.getState().upsertSection(loadingSection, provider.hideWhenEmpty);
+  // 索引の世代だけが変わったときは、次の結果が届くまで表示を残す。
+  const indexGeneration = args.extras.indexGeneration ?? 0;
+  const refreshing =
+    runtime.lastIndexGeneration !== indexGeneration &&
+    runtime.lastBaseKey ===
+      makeBaseKey(provider, {
+        ...args,
+        extras: {
+          ...args.extras,
+          indexGeneration: runtime.lastIndexGeneration,
+        },
+      });
+  runtime.lastBaseKey = baseKey;
+  runtime.lastIndexGeneration = indexGeneration;
+  runtime.lastMaxLimit = args.limit;
+  if (!refreshing) {
+    store.getState().upsertSection(
+      {
+        id: provider.id,
+        title: provider.title,
+        order: provider.order,
+        items: [],
+        state: { kind: "loading" },
+      },
+      provider.hideWhenEmpty,
+    );
+  }
 
   runtime.timer = setTimeout(() => {
-    void runProvider(
-      provider,
-      store,
-      runtime,
-      controller,
-      myGen,
-      baseKey,
-      args,
-    );
+    void runProvider(provider, store, runtime, controller, myGen, args);
   }, debounceFor(provider.id));
 }
 
@@ -213,7 +227,6 @@ async function runProvider(
   runtime: ProviderRuntime,
   controller: AbortController,
   myGen: number,
-  baseKey: string,
   args: ScheduleArgs,
 ): Promise<void> {
   try {
@@ -225,18 +238,11 @@ async function runProvider(
       descriptionMode: args.extras.descriptionMode,
     });
     if (runtime.generation !== myGen || controller.signal.aborted) return;
-    // 同じ base key への重ね打ちなら maxLimit は max を取る、
-    // 別 base key への移行ならその limit に置き換える。
-    if (runtime.lastBaseKey === baseKey) {
-      runtime.lastMaxLimit = Math.max(runtime.lastMaxLimit, args.limit);
-    } else {
-      runtime.lastBaseKey = baseKey;
-      runtime.lastMaxLimit = args.limit;
-    }
     const filtered = filterByExcludes(section, args.excludes);
     store.getState().upsertSection(filtered, provider.hideWhenEmpty);
   } catch (e) {
     if (runtime.generation !== myGen || controller.signal.aborted) return;
+    runtime.lastBaseKey = null;
     store.getState().upsertSection(
       {
         id: provider.id,
