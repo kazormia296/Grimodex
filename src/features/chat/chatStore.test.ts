@@ -10884,6 +10884,76 @@ describe("useChatStore", () => {
       }
     });
 
+    it("表示中の会話が送信中は、場面から別の範囲へ切り替えない", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: "scene-session",
+        sessions: [],
+        chatScope: "scene",
+        scopeAnchorId: null,
+        isStreaming: true,
+        streamingSessionIds: new Set(["scene-session"]),
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "scene",
+        scopeAnchorId: null,
+        activeSessionId: "scene-session",
+        streamingSessionIds: new Set(["scene-session"]),
+      });
+    });
+
+    it("会話の行がまだ無い最初の送信中は、範囲を切り替えず送信を保つ", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: null,
+        sessions: [],
+        chatScope: "scene",
+        scopeAnchorId: null,
+        isStreaming: true,
+        streamingSessionIds: new Set<string | null>([
+          null,
+        ]) as unknown as Set<string>,
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "scene",
+        scopeAnchorId: null,
+        activeSessionId: null,
+        isStreaming: true,
+      });
+    });
+
+    it("会話の行が無い送信中は、同じ種類の anchor の差し替えも切り替えない", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: null,
+        sessions: [],
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+        isStreaming: true,
+        streamingSessionIds: new Set<string | null>([
+          null,
+        ]) as unknown as Set<string>,
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+        activeSessionId: null,
+        isStreaming: true,
+      });
+    });
+
     it("Agent の送信を続けたまま別のスニペットに移る", async () => {
       const { getSnippet } = await import("@/features/snippets/api");
       vi.mocked(getSnippet).mockResolvedValueOnce({
