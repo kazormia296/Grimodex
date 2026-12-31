@@ -374,11 +374,11 @@ export function TimelinePanel({ isActive = true }: SlotPanelProps = {}) {
             // 選択を全クリア（残ったシーン選択が DLG クローズ後の Delete で
             // 誤って消えるのを防ぐ）。インスペクタ経路と同じく削除は undo 可。
             // 失敗した時だけ、外した選択を元に戻す（作者の新しい選択は上書きしない）。
-            const kept = useTimelineStore.getState().snapshotSelection();
-            clearSelection();
+            const token = useTimelineStore.getState().clearSelectionKeeping();
             afterThreadDelete(
               usePlotThreadStore.getState().deleteThread(id),
-              () => useTimelineStore.getState().restoreSelectionIfCleared(kept),
+              () =>
+                useTimelineStore.getState().restoreSelectionIfCleared(token),
             );
             setPendingThreadDelete(null);
           }}

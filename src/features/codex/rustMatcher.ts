@@ -7,6 +7,8 @@ import {
 import {
   createCodexMatcher,
   findMentionedEntries,
+  excludedAliasColumnUnreadable,
+  parseAliases,
   type CodexMatch,
   type CodexMatchTarget,
 } from "./codexMatcher";
@@ -64,16 +66,11 @@ function toRustEntries(entries: CodexMatchTarget[]) {
     id: e.id,
     name: e.name,
     entryType: e.type,
-    aliases: Array.isArray(e.aliases)
-      ? (e.aliases as string[])
-      : e.aliases
-        ? (JSON.parse(e.aliases as string) as string[])
-        : [],
-    excludedAliases: Array.isArray(e.excludedAliases)
-      ? (e.excludedAliases as string[])
-      : e.excludedAliases
-        ? (JSON.parse(e.excludedAliases as string) as string[])
-        : [],
+    // native は文字列の配列だけを受け取る。文字列でない要素は、JS の照合と同じく落とす。
+    aliases: excludedAliasColumnUnreadable(e.excludedAliases)
+      ? []
+      : parseAliases(e.aliases),
+    excludedAliases: parseAliases(e.excludedAliases),
   }));
 }
 

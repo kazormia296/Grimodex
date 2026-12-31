@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { createInstance } from "i18next";
+import ja from "@/locales/ja.json";
+import en from "@/locales/en.json";
 import {
   act,
   render,
@@ -34,9 +37,10 @@ vi.mock("react-markdown", () => ({
   ),
 }));
 vi.mock("remark-gfm", () => ({ default: () => ({}) }));
+const translate = vi.hoisted(() => vi.fn((key: string) => key));
 vi.mock("react-i18next", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react-i18next")>()),
-  useTranslation: () => ({ t: (k: string) => k }),
+  useTranslation: () => ({ t: translate }),
 }));
 vi.mock("@/lib/perfLog", () => ({ recordMark: vi.fn() }));
 
@@ -45,14 +49,21 @@ vi.mock("@/lib/perfLog", () => ({ recordMark: vi.fn() }));
 vi.mock("./ChatMessageActions", () => ({
   ChatMessageActions: ({
     onInsert,
+    onCopy,
     onRegenerate,
     onDelete,
   }: {
     onInsert?: () => void;
+    onCopy?: () => void;
     onRegenerate?: (messageId: string) => void;
     onDelete?: (messageId: string) => void;
   }) => (
     <>
+      {onCopy && (
+        <button type="button" data-testid="copy-btn" onClick={onCopy}>
+          copy message
+        </button>
+      )}
       {onDelete ? (
         <button
           type="button"
@@ -642,6 +653,63 @@ describe("ChatMessage regenerate action", () => {
       renderRetry();
       expect(screen.queryByTestId("agent-retry-m1")).toBeNull();
     });
+  });
+});
+
+describe("ChatMessage — 終端を確認できなかった返答", () => {
+  it.each([
+    [
+      "ja",
+      "この返事は、最後まで届いたことを確認できませんでした。途中で切れているかもしれません。",
+    ],
+    [
+      "en",
+      "This reply may have been cut off. The end of the response could not be confirmed.",
+    ],
+  ])(
+    "%s の注記を開き直しても本文の下に出し、コピーには含めない",
+    async (lng, notice) => {
+      const i18n = createInstance();
+      await i18n.init({
+        lng,
+        fallbackLng: false,
+        resources: { ja: { translation: ja }, en: { translation: en } },
+      });
+      const row = fakeMsg({
+        metadata: JSON.stringify({ missing_terminal: true }),
+      });
+      await translate.withImplementation(
+        (key) => i18n.t(key),
+        async () => {
+          const view = renderMsg(row);
+          expect(screen.getByText(notice)).toBeInTheDocument();
+          view.unmount();
+          renderMsg(JSON.parse(JSON.stringify(row)));
+          expect(screen.getByText(row.content)).toBeInTheDocument();
+          expect(screen.getByText(notice)).toHaveClass("select-none");
+          fireEvent.click(screen.getByTestId("copy-btn"));
+          expect(copyChatMessageWithAttribution).toHaveBeenLastCalledWith(
+            row.content,
+            row.id,
+            row.model,
+          );
+        },
+      );
+    },
+  );
+
+  it.each([
+    {},
+    { stopped: true },
+    { runtime_error: "error" },
+    { output_truncated: true },
+    { missing_terminal: true, stopped: true },
+    { missing_terminal: true, runtime_error: "error" },
+    { missing_terminal: true, stop_reason: "error" },
+    { missing_terminal: "true" },
+  ])("正常・停止・エラー・上限切れには注記を重ねない: %j", (metadata) => {
+    renderMsg({ metadata: JSON.stringify(metadata) });
+    expect(screen.queryByText("chat.missingTerminal")).toBeNull();
   });
 });
 

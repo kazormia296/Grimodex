@@ -122,6 +122,7 @@
     "fix": {
       "disablesRemoved": "Fix 適用により {{count}} 件の Lint 無効化が削除されました",
       "disablesRemovedBulk": "一括 Fix 適用により {{count}} 件の Lint 無効化が削除されました",
+      "partialRuby": "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。",
       "sceneOpenRequired": "Fix はシーンを開いてから適用できます"
     },
     "export": {
@@ -545,6 +546,7 @@
       "folderOrZip": "フォルダ / ZIP",
       "folderOrZipHint": "Markdownファイルを含むZIP",
       "headingRule": "見出し: # タイトル / ## 章 / ### シーン（2段のみの場合は # 章 / ## シーン）",
+      "prefaceNotice": "最初の章より前の文を、最初の場面の先頭に入れます。",
       "pickFolder": "フォルダを選択…",
       "pickFolderBrowser": "フォルダを選択（ブラウザ）",
       "noFiles": "Markdownファイルが見つかりません",
@@ -1355,7 +1357,8 @@
       "exportFail": "エクスポートに失敗しました",
       "rebuildMentionCache": "Codex 言及キャッシュを再構築",
       "scanning": "スキャン中…",
-      "running": "実行中…"
+      "running": "実行中…",
+      "exportUnreadableAliases": "別名を読み取れない項目が {{count}} 件あります。その別名は、保存されている文字列のまま書き出しました。"
     },
     "codex": {
       "titleFontSection": "タイトルの見た目",
@@ -2094,6 +2097,7 @@
     "copyFailed": "コピーに失敗しました",
     "sendQueue": "順番待ち",
     "cancelQueuedMessage": "取り消す",
+    "missingTerminal": "この返事は、最後まで届いたことを確認できませんでした。途中で切れているかもしれません。",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",

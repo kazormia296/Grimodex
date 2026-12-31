@@ -325,9 +325,8 @@ describe("timelineStore – 選択の控えと復元", () => {
       selectedPlotLinkId: "l1",
       selectedPlotThreadId: "t1",
     });
-    const kept = useTimelineStore.getState().snapshotSelection();
-    useTimelineStore.getState().clearSelection();
-    useTimelineStore.getState().restoreSelectionIfCleared(kept);
+    const token = useTimelineStore.getState().clearSelectionKeeping();
+    useTimelineStore.getState().restoreSelectionIfCleared(token);
     expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
     expect(useTimelineStore.getState().selectedPlotLinkId).toBe("l1");
   });
@@ -338,11 +337,24 @@ describe("timelineStore – 選択の控えと復元", () => {
       selectedPlotLinkId: null,
       selectedPlotThreadId: "t1",
     });
-    const kept = useTimelineStore.getState().snapshotSelection();
-    useTimelineStore.getState().clearSelection();
-    useTimelineStore.setState({ selectedNodeIds: ["scene-b"] });
-    useTimelineStore.getState().restoreSelectionIfCleared(kept);
+    const token = useTimelineStore.getState().clearSelectionKeeping();
+    useTimelineStore.getState().selectNode("scene-b");
+    useTimelineStore.getState().restoreSelectionIfCleared(token);
     expect(useTimelineStore.getState().selectedNodeIds).toEqual(["scene-b"]);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
+  });
+
+  it("選び直して Escape で外した後は、古い控えを戻さない（世代が変わっている）", () => {
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      selectedPlotLinkId: null,
+      selectedPlotThreadId: "t1",
+    });
+    const token = useTimelineStore.getState().clearSelectionKeeping();
+    useTimelineStore.getState().selectNode("scene-b");
+    useTimelineStore.getState().clearSelection(); // Escape 相当
+    useTimelineStore.getState().restoreSelectionIfCleared(token);
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual([]);
     expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
   });
 
@@ -356,9 +368,8 @@ describe("timelineStore – 選択の控えと復元", () => {
       "b",
       "c",
     ]);
-    const kept = useTimelineStore.getState().snapshotSelection();
-    useTimelineStore.getState().clearSelection();
-    useTimelineStore.getState().restoreSelectionIfCleared(kept);
+    const token = useTimelineStore.getState().clearSelectionKeeping();
+    useTimelineStore.getState().restoreSelectionIfCleared(token);
     useTimelineStore.getState().rangeSelectTo("d", order);
     // 起点は c のまま。a を起点にすると a〜d になってしまう。
     expect(useTimelineStore.getState().selectedNodeIds).toEqual(["c", "d"]);

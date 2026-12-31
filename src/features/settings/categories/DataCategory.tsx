@@ -2,12 +2,13 @@ import { Suspense, lazy, useState, useEffect } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@/lib/tauri";
+import { formatNameList } from "@/lib/nameList";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { SettingSection } from "../components/SettingSection";
 import { SettingRow } from "../components/SettingRow";
 import { SettingToggle } from "../components/SettingToggle";
 import { SettingSlider } from "../components/SettingSlider";
-import { exportCodexJson } from "../exportUtils";
+import { prepareCodexExport } from "../exportUtils";
 import { IntegrityCheckSection } from "@/features/workspace/IntegrityCheckDialog";
 import { SemanticIndexSection } from "./SemanticIndexSection";
 import { BackupRestoreSection } from "./BackupRestoreSection";
@@ -86,11 +87,28 @@ export function DataCategory() {
   }, []);
 
   async function handleExportCodex() {
+    if (isExportingCodex) return;
     setIsExportingCodex(true);
     try {
-      const json = await exportCodexJson();
-      await triggerDownload("codex.json", json);
+      const result = await prepareCodexExport();
+      if (!result.isCurrent()) {
+        toast.error(t("settings.data.exportFail"));
+        return;
+      }
+      await triggerDownload("codex.json", result.json);
       toast.success(t("settings.data.exportSuccess"));
+      if (result.unreadable.length > 0) {
+        toast.warning(
+          t("settings.data.exportUnreadableAliases", {
+            count: result.unreadable.length,
+          }),
+          {
+            description: formatNameList(
+              result.unreadable.map((item) => item.name),
+            ),
+          },
+        );
+      }
     } catch {
       toast.error(t("settings.data.exportFail"));
     } finally {

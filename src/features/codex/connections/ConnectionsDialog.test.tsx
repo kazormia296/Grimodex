@@ -1,11 +1,22 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { CodexEntry } from "../api";
 
 const holder = vi.hoisted(() => ({
   entries: [] as CodexEntry[],
+  get completionTargets() {
+    return this.entries;
+  },
+  completionTargetsProjectId: "p",
   types: [] as { slug: string; label: string }[],
   relations: [] as Record<string, unknown>[],
   listRelations:
@@ -63,14 +74,247 @@ beforeEach(() => {
   holder.relationChanged.mockReturnValue(() => {});
 });
 
+const names = "関係の名前";
+const kinds = "間に入る項目の種類";
+const zero = "絞り込みに合うつながりが見つかりません。";
+const disconnected = "この 2 つの項目は、つながっていません。";
+const choice = (group: string, name: string) =>
+  within(screen.getByRole("group", { name: group })).getByRole("button", {
+    name,
+  });
+const clearFilters = () =>
+  fireEvent.click(screen.getByRole("button", { name: "絞り込みを解除" }));
+const link = (
+  id: string,
+  label: string,
+  fromCodexId = "self",
+  toCodexId = "other",
+  category: string | null = null,
+) => ({
+  id,
+  label,
+  fromCodexId,
+  toCodexId,
+  category,
+  directionality: "directed",
+  relationType: "関係",
+});
+const friend = link("friend", " 友人 ", "self", "other", "知人");
+const reverse = link("reverse", "友人", "other", "self");
+const teacher = link("teacher", "師弟");
+const unrelated = link("else", "場所", "a", "b");
+const links = [friend, reverse, teacher, unrelated];
+const groupNames = () =>
+  screen
+    .getAllByRole("group")
+    .map((group) => group.querySelector("legend")?.textContent);
+async function pick(name: string) {
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: name } });
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(name) }));
+  await waitFor(() =>
+    expect(screen.queryByText("つながりを調べています…")).toBeNull(),
+  );
+}
+async function lookup(rows = links) {
+  holder.entries = [
+    self,
+    entry("other", "ミナ"),
+    entry("port", "港町", "p", "mentioned", "location"),
+    entry("guild", "商会", "p", "mentioned", "guild"),
+  ];
+  holder.listRelations.mockResolvedValue(rows);
+  const view = open();
+  await pick("ミナ");
+  return view;
+}
+async function refresh() {
+  act(() => holder.relationChanged.mock.calls.at(-1)![1]());
+  await waitFor(() =>
+    expect(screen.queryByText("つながりを調べています…")).toBeNull(),
+  );
+}
+const select = (group: string, name: string) =>
+  fireEvent.click(choice(group, name));
+
+describe("つながりの五つの絞り込み", () => {
+  it("欄を順に並べ、空白を除いた名前を重複なく出し空の名前と逆の名前は使わない", async () => {
+    const blank = { ...link("blank", "  "), inverseLabel: "教え子" };
+    await lookup([...links, blank]);
+    expect(groupNames()).toEqual([names, "向き", kinds, "根拠の記録", "分類"]);
+    const group = within(screen.getByRole("group", { name: names }));
+    expect(
+      group.getAllByRole("button").map((button) => button.textContent),
+    ).toEqual(["友人", "場所", "師弟"].sort());
+  });
+  it("名前は複数のどれかに合う関係を使い、向きも選ぶと両方で絞る", async () => {
+    await lookup();
+    select(names, "友人");
+    await screen.findByText("→（友人）→");
+    expect(screen.getByText("←（友人）←")).toBeTruthy();
+    expect(screen.queryByText("→（師弟）→")).toBeNull();
+    select("向き", "登録の向きどおり");
+    await screen.findByText("→（友人）→");
+    expect(screen.queryByText("→（師弟）→")).toBeNull();
+    expect(screen.queryByText("←（友人）←")).toBeNull();
+    select("向き", "登録の向きどおり");
+    select("向き", "逆向き");
+    await screen.findByText("←（友人）←");
+    expect(screen.queryByText("→（友人）→")).toBeNull();
+    select("向き", "逆向き");
+    select(names, "師弟");
+    await screen.findByText("→（師弟）→");
+    expect(screen.getByText("→（友人）→")).toBeTruthy();
+    select("向き", "登録の向きどおり");
+    await screen.findByText("→（友人）→");
+    expect(screen.queryByText("←（友人）←")).toBeNull();
+  });
+  it("種類で間の場所を選ぶと直接の関係も出し、作者の種別を通る経路は出さない", async () => {
+    await lookup([
+      friend,
+      ...["port", "guild"].flatMap((id) => [
+        link(id, "往路", "self", id),
+        link(`${id}-end`, "復路", id),
+      ]),
+    ]);
+    expect(screen.getByText("商会")).toBeTruthy();
+    expect(
+      within(screen.getByRole("group", { name: kinds })).getAllByRole("button"),
+    ).toHaveLength(4);
+    select(kinds, "場所");
+    await screen.findByText("港町");
+    expect(screen.queryByText("商会")).toBeNull();
+    expect(screen.getByText("直接つながっている")).toBeTruthy();
+  });
+  it("結果がゼロでも作品の名前を同じ順で並べ、解除で全件を表示する", async () => {
+    await lookup();
+    const options = () =>
+      within(screen.getByRole("group", { name: names }))
+        .getAllByRole("button")
+        .map((button) => button.textContent);
+    const before = options();
+    select(names, "場所");
+    await screen.findByText(zero);
+    expect(options()).toEqual(before);
+    clearFilters();
+    await screen.findByText("→（友人）→");
+    expect(screen.getByText("→（師弟）→")).toBeTruthy();
+  });
+  it("つながっていない相手にも作品の関係の欄を出す", async () => {
+    await lookup([unrelated]);
+    expect(screen.getByText(disconnected)).toBeTruthy();
+    expect(groupNames()).toEqual([names, "向き", kinds, "根拠の記録"]);
+  });
+  it("関係がない作品では向きと種類と根拠の欄を出す", async () => {
+    await lookup([]);
+    expect(screen.getByText(disconnected)).toBeTruthy();
+    expect(groupNames()).toEqual(["向き", kinds, "根拠の記録"]);
+  });
+  it("記録も分類もない時も名前と向きと種類を使える", async () => {
+    holder.readRecords.mockRejectedValue(new Error());
+    await lookup([reverse, teacher]);
+    expect(groupNames()).toEqual([names, "向き", kinds]);
+    select(names, "友人");
+    select(kinds, "場所");
+    select("向き", "登録の向きどおり");
+    await screen.findByText(zero);
+    expect(choice(kinds, "場所")).toHaveAttribute("aria-pressed", "true");
+  });
+  it("名前と分類の削除は一度に選択へ反映し、再登録しても自動で選ばない", async () => {
+    await lookup();
+    select(names, "友人");
+    select("分類", "知人");
+    await screen.findByText("→（友人）→");
+    const reads = holder.listRelations.mock.calls.length;
+    holder.listRelations.mockResolvedValue([teacher, unrelated]);
+    await refresh();
+    await screen.findByText("→（師弟）→");
+    expect(screen.queryByText("絞り込みを解除")).toBeNull();
+    const total = holder.listRelations.mock.calls.length;
+    expect(total - reads).toBeLessThanOrEqual(2);
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+    expect(holder.listRelations).toHaveBeenCalledTimes(total);
+    holder.listRelations.mockResolvedValue(links);
+    await refresh();
+    expect(choice(names, "友人")).toHaveAttribute("aria-pressed", "false");
+    expect(choice("分類", "知人")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("→（師弟）→")).toBeTruthy();
+  });
+  it.each([true, false])(
+    "記録が読めない間は解除の時だけ根拠の選択を外す（解除：%s）",
+    async (clear) => {
+      holder.readRecords.mockResolvedValue(["friend"]);
+      await lookup();
+      select("根拠の記録", "記録あり");
+      if (clear) select(names, "友人");
+      await screen.findByText("→（友人）→");
+      expect(screen.queryByText("←（友人）←")).toBeNull();
+      holder.readRecords.mockRejectedValue(new Error());
+      await refresh();
+      expect(screen.queryByRole("group", { name: "根拠の記録" })).toBeNull();
+      expect(screen.getByText("←（友人）←")).toBeTruthy();
+      if (!clear) expect(screen.queryByText("絞り込み中")).toBeNull();
+      if (clear) clearFilters();
+      else select(names, "友人");
+      await screen.findByText("←（友人）←");
+      holder.readRecords.mockResolvedValue(["friend"]);
+      await refresh();
+      expect(choice("根拠の記録", "記録あり")).toHaveAttribute(
+        "aria-pressed",
+        String(!clear),
+      );
+      expect(!!screen.queryByText("←（友人）←")).toBe(clear);
+    },
+  );
+  it("五つの欄を一度に解除する", async () => {
+    holder.readRecords.mockResolvedValue(["friend"]);
+    await lookup();
+    const options = [
+      [names, "友人"],
+      ["向き", "登録の向きどおり"],
+      [kinds, "物"],
+      ["根拠の記録", "記録あり"],
+      ["分類", "知人"],
+    ];
+    for (const [group, name] of options) select(group, name);
+    await screen.findByText("→（友人）→");
+    for (const [group, name] of options)
+      expect(choice(group, name)).toHaveAttribute("aria-pressed", "true");
+    clearFilters();
+    await screen.findByText("→（師弟）→");
+    for (const [group, name] of options)
+      expect(choice(group, name)).toHaveAttribute("aria-pressed", "false");
+  });
+  it("相手の選び直しでは条件を保ち、閉じて開き直すと外す", async () => {
+    const view = await lookup([
+      ...links,
+      link("port-friend", "友人", "self", "port"),
+      link("port-teacher", "師弟", "self", "port"),
+    ]);
+    select(names, "友人");
+    await screen.findByText("→（友人）→");
+    fireEvent.click(screen.getByRole("button", { name: "選び直す" }));
+    await pick("港町");
+    expect(screen.getByText("→（友人）→")).toBeTruthy();
+    expect(screen.queryByText("→（師弟）→")).toBeNull();
+    view.rerender(
+      <ConnectionsDialog entry={self} open={false} onOpenChange={() => {}} />,
+    );
+    view.rerender(
+      <ConnectionsDialog entry={self} open onOpenChange={() => {}} />,
+    );
+    await pick("ミナ");
+    expect(choice(names, "友人")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("→（師弟）→")).toBeTruthy();
+  });
+});
+
 describe("相手の項目を選ぶ小窓", () => {
-  it("部分一致した同じ作品の項目を 8 件まで出し、この項目と別の作品の項目は出さない", async () => {
+  it("部分一致した作品の項目を 8 件まで出し、この項目は出さない", async () => {
     holder.entries = [
       self,
       ...Array.from({ length: 10 }, (_, i) =>
         entry(`e${i}`, `候補${String(i).padStart(2, "0")}`),
       ),
-      entry("else", "候補別作品", "q"),
     ];
     const user = userEvent.setup();
     open();
@@ -84,7 +328,6 @@ describe("相手の項目を選ぶ小窓", () => {
         .filter((button) => button.textContent?.includes("候補")),
     ).toHaveLength(8);
     expect(screen.queryByText("主人公")).toBeNull();
-    expect(screen.queryByText("候補別作品")).toBeNull();
   });
   it("AI から除外の項目にも札を付けて選べる", async () => {
     const hidden = entry("hidden", "秘密", "p", "hidden");
@@ -178,9 +421,9 @@ describe("相手の項目を選ぶ小窓", () => {
     await user.click(screen.getByText("根拠を見る"));
     expect(screen.getByText(/^根拠の記録あり/)).toBeTruthy();
     expect(screen.getByText(/^根拠の記録なし/)).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "記録あり" }));
+    await user.click(choice("根拠の記録", "記録あり"));
     await screen.findByText("絞り込みに合うつながりが見つかりません。");
-    await user.click(screen.getByRole("button", { name: "記録なし" }));
+    await user.click(choice("根拠の記録", "記録なし"));
     await screen.findByText("仲介");
     await user.click(screen.getByRole("button", { name: "絞り込みを解除" }));
     await screen.findByText("仲介");
@@ -218,7 +461,7 @@ describe("相手の項目を選ぶ小窓", () => {
     await user.type(screen.getByRole("textbox"), "ミナ");
     await user.click(screen.getByRole("button", { name: /ミナ/ }));
     const group = await screen.findByRole("group", { name: "分類" });
-    expect(screen.getAllByRole("group")).toHaveLength(1);
+    expect(screen.getAllByRole("group")).toHaveLength(3);
     expect(within(group).getAllByRole("button")).toHaveLength(3);
     expect(
       within(group).getByRole("button", { name: "別の分類" }),
@@ -228,7 +471,9 @@ describe("相手の項目を選ぶ小窓", () => {
     expect(screen.queryByText("直接つながっている")).toBeNull();
     await user.click(screen.getByRole("button", { name: "絞り込みを解除" }));
     await screen.findByText("直接つながっている");
-    await user.click(screen.getByRole("button", { name: /分類 .*未分類/ }));
+    await user.click(
+      within(group).getByRole("button", { name: /分類 .*未分類/ }),
+    );
     await screen.findByText("直接つながっている");
     expect(screen.queryByText("仲介")).toBeNull();
     holder.listRelations.mockResolvedValue([
@@ -263,12 +508,10 @@ describe("相手の項目を選ぶ小窓", () => {
       open();
       await user.type(screen.getByRole("textbox"), "ミナ");
       await user.click(screen.getByRole("button", { name: /ミナ/ }));
-      await user.click(await screen.findByRole("button", { name }));
+      await screen.findByRole("group", { name: "分類" });
+      await user.click(choice("分類", name));
       await screen.findByText("直接つながっている");
-      expect(screen.getByRole("button", { name })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
+      expect(choice("分類", name)).toHaveAttribute("aria-pressed", "true");
       const refresh = async () => {
         await act(async () => holder.relationChanged.mock.calls.at(-1)![1]());
         await screen.findByText("直接つながっている");
@@ -276,13 +519,13 @@ describe("相手の項目を選ぶ小窓", () => {
       const reads = holder.listRelations.mock.calls.length;
       holder.listRelations.mockResolvedValue([other]);
       await refresh();
-      expect(screen.queryByRole("button", { name })).toBeNull();
+      const category = screen.queryByRole("group", { name: "分類" });
+      expect(
+        category && within(category).queryByRole("button", { name }),
+      ).toBeNull();
       holder.listRelations.mockResolvedValue([link, other]);
       await refresh();
-      expect(screen.getByRole("button", { name })).toHaveAttribute(
-        "aria-pressed",
-        "false",
-      );
+      expect(choice("分類", name)).toHaveAttribute("aria-pressed", "false");
       expect(screen.getByText(/（親子）/)).toBeTruthy();
       expect(screen.getByText(/（友人）/)).toBeTruthy();
       expect(

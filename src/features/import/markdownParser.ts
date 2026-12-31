@@ -15,6 +15,8 @@ import {
 
 export interface MarkdownParseResult {
   projectTitle: string;
+  /** 確認画面用の前書き（最大2行）。空配列なら知らせだけを表示する。 */
+  prefaceLines?: readonly string[];
   /** Flat chapters for single-file import (2-level). */
   chapters: ParsedChapter[];
   /** Recursive tree for multi-file import. */
@@ -111,6 +113,61 @@ function joinBodyLines(lines: string[]): string {
   return lines.slice(start, end).join("\n");
 }
 
+const visibleText = /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u;
+
+function prefacePreview(lines: readonly string[]): string[] | undefined {
+  if (!lines.some((line) => visibleText.test(line))) return;
+
+  const excerpt: string[] = [];
+  let inComment = false;
+  let inTag = false;
+  let lastCloseIndex = -1;
+  lines.forEach((l, i) => {
+    if (l.includes(">")) lastCloseIndex = i;
+  });
+  for (const [index, source] of lines.entries()) {
+    let line = source;
+    // 行をまたぐ開始タグは、コメントと同じく次の「>」まで除く。
+    if (inTag) {
+      // コメントが先に始まるなら、タグはそこで終わったものとして、コメントの処理に任せる。
+      const end = line.indexOf(">");
+      const comment = line.indexOf("<!--");
+      inTag = false;
+      if (comment === -1 || (end !== -1 && end < comment)) {
+        if (end === -1) continue;
+        line = line.slice(end + 1);
+      }
+    }
+    if (inComment) {
+      const end = line.indexOf("-->");
+      if (end === -1) continue;
+      line = line.slice(end + 3);
+      inComment = false;
+    }
+    const laterHasClose = index < lastCloseIndex;
+    const noComment = line.replace(/<!--.*?(-->|$)/gs, (_, end: string) => {
+      inComment = !end;
+      return "";
+    });
+    // 行をまたぐタグは、行頭（空白だけが前にある）の「<」＋英字か「/」だけ。
+    // 閉じ忘れは次の「>」まで（前書きに無ければ行末まで）除く。
+    const lead =
+      /^\s*<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/i.exec(
+        noComment,
+      )?.[0];
+    let rest = noComment;
+    if (lead !== undefined) {
+      if (!lead.endsWith(">") && laterHasClose && !inComment) inTag = true;
+      rest = noComment.slice(lead.length);
+    }
+    // 行の途中の「<」は、同じ行で閉じるタグだけ除く（「a<b」「1 < 2」は残す）。
+    const text = rest.replace(/<\/?[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi, "");
+    if (visibleText.test(text)) excerpt.push(text.trim());
+    if (excerpt.length === 2) break;
+  }
+  return excerpt;
+}
+
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
   const { lines, headings } = markdownContent(text, "single");
@@ -131,8 +188,13 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   let currentChapter: ParsedChapter | null = null;
   let currentScene: ParsedScene | null = null;
   let bodyLines: string[] = [];
+  let sawChapterHeading = false;
+  let prefaceLines: string[] | undefined;
 
   function startChapter(title = "Untitled"): ParsedChapter {
+    // 場面が章見出しに先行しても、最初の場面に持ち越す行だけを控える。
+    if (!chapters.length && headings.size)
+      prefaceLines = prefacePreview(bodyLines);
     const chapter = { id: crypto.randomUUID(), title, scenes: [] };
     chapters.push(chapter);
     return chapter;
@@ -178,6 +240,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
         level === chapterLevel ||
         (!title && !currentChapter && !titleSkipped)
       ) {
+        sawChapterHeading = true;
         flushScene();
         currentScene = null;
         const useDefaultTitle =
@@ -211,6 +274,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
 
   return {
     projectTitle,
+    prefaceLines: sawChapterHeading ? prefaceLines : undefined,
     chapters,
     tree: [],
   };

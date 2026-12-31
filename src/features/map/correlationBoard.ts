@@ -19,6 +19,7 @@ import type {
   NewMapFrame,
 } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
+import { formatNameList } from "@/lib/nameList";
 import { listCodexEntriesForContext } from "@/features/codex/api";
 import { buildCrossReferenceReportForProject } from "@/features/codex/crossReference";
 import { listCodexRelations } from "@/features/codex/codexRelationApi";
@@ -187,14 +188,10 @@ export async function generateCorrelationBoard(
     ...new Set(report.filter((e) => e.unavailable).map((e) => e.entryName)),
   ];
   if (unreadable.length > 0) {
-    const separator = i18next.language === "ja" ? "、" : ", ";
-    const shown = unreadable.slice(0, 5).join(separator);
-    const rest =
-      unreadable.length > 5
-        ? separator + i18next.t("common.more", { count: unreadable.length - 5 })
-        : "";
     throw new Error(
-      i18next.t("map.correlation.unreadableAliases", { items: shown + rest }),
+      i18next.t("map.correlation.unreadableAliases", {
+        items: formatNameList(unreadable),
+      }),
     );
   }
 
