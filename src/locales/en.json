@@ -6332,6 +6332,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "The thread couldn't be deleted. Reopen the project and try again.",
     "autoArrange": "Arrange by importance",
     "history": {
       "addThread": "Add thread",

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { toast } from "sonner";
 import { render, act, fireEvent } from "@testing-library/react";
 import { TimelinePanel } from "./TimelinePanel";
 import { useTimelineStore } from "./timelineStore";
@@ -8,6 +9,9 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+vi.mock("sonner", () => ({
+  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
 
 const mockDeleteNodes = vi.fn();
 const mockOpenPinned = vi.fn();
@@ -1316,5 +1320,111 @@ describe("TimelinePanel – Ctrl+矢印パン（ホイール/中ボタンのキ�
     panKey("ArrowRight");
     expect(viewport.scrollLeft).toBe(200);
     panel.removeChild(input);
+  });
+});
+
+describe("TimelinePanel – スレッド削除の失敗の知らせ", () => {
+  const DELETE_FAILED =
+    "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。";
+
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function pressDelete(): void {
+    act(() => {
+      getTestPanelFocus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
+      );
+    });
+  }
+  function getTestPanelFocus(): void {
+    document
+      .querySelector<HTMLElement>('[data-testid="timeline-panel"]')
+      ?.focus();
+  }
+
+  beforeEach(() => {
+    vi.mocked(toast.error).mockClear();
+  });
+
+  it("マーカーの無いスレッドの Delete が失敗したら、知らせを 1 回出し、選択を残す", async () => {
+    const threadSpy = vi
+      .spyOn(usePlotThreadStore.getState(), "deleteThread")
+      .mockRejectedValue(new Error("refused"));
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      showThreads: true,
+      selectedPlotThreadId: "t1",
+      selectedPlotLinkId: null,
+    });
+    render(<TimelinePanel />);
+    pressDelete();
+    await flush();
+    expect(threadSpy).toHaveBeenCalledWith("t1");
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(DELETE_FAILED);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
+    threadSpy.mockRestore();
+  });
+
+  it("マーカーの無いスレッドの Delete が成功したら、知らせを出さない", async () => {
+    const threadSpy = vi
+      .spyOn(usePlotThreadStore.getState(), "deleteThread")
+      .mockResolvedValue(undefined);
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      showThreads: true,
+      selectedPlotThreadId: "t1",
+      selectedPlotLinkId: null,
+    });
+    render(<TimelinePanel />);
+    pressDelete();
+    await flush();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
+    threadSpy.mockRestore();
+  });
+
+  it("マーカーのあるスレッドの確認から「削除する」が失敗したら、知らせを 1 回出し、選択を残す", async () => {
+    const threadSpy = vi
+      .spyOn(usePlotThreadStore.getState(), "deleteThread")
+      .mockRejectedValue(new Error("refused"));
+    usePlotThreadStore.setState({
+      links: [
+        {
+          id: "l1",
+          threadId: "t1",
+          nodeId: "scene-x",
+          phaseType: "introduce",
+          note: null,
+          sortOrder: null,
+          semanticKey: "",
+          version: 0,
+        },
+      ] as never,
+    });
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      showThreads: true,
+      selectedPlotThreadId: "t1",
+      selectedPlotLinkId: null,
+    });
+    const { getByText } = render(<TimelinePanel />);
+    pressDelete();
+    await flush();
+    fireEvent.click(getByText("削除する"));
+    await flush();
+    expect(threadSpy).toHaveBeenCalledWith("t1");
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(DELETE_FAILED);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
+    threadSpy.mockRestore();
+    usePlotThreadStore.setState({ links: [] });
   });
 });
