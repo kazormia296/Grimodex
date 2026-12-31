@@ -3,6 +3,11 @@ import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
 import { getCodexEntry } from "./api";
 import { copiedContextSettings } from "./copiedContextSettings";
 import { detailAliases } from "./components/detailAliases";
+import {
+  parseReadingColumn,
+  serializeReadings,
+  surfacesForEntry,
+} from "./reading";
 import { captureEntryCopy } from "./entryCopySources";
 import { isEntryContextModeUnsaved } from "./entryExclusion";
 import {
@@ -133,6 +138,30 @@ function duplicateAliasColumn(
   return JSON.stringify(labels);
 }
 
+/**
+ * 写しの読みの列。写しに実際にある別名の表記の読みだけを写す。名前は「… (copy)」に
+ * 変わるので、元の名前の読みは写さない。別名の列が読めない時は写しが作られないので、
+ * 読みの列はそのまま渡す。読みの列が読めない時も、そのまま渡す（native は読みの列の
+ * 形を確かめず、保存された文字列として扱う）。
+ */
+function duplicateReadingsColumn(
+  raw: string | null | undefined,
+  aliasRaw: string | null | undefined,
+): string | undefined {
+  if (raw == null) return undefined;
+  const column = parseReadingColumn(raw);
+  const { values, labels } = detailAliases(aliasRaw);
+  if (!column || values === null) return raw;
+  const copied: Record<string, string[]> = Object.create(null);
+  for (const surface of surfacesForEntry(null, labels)) {
+    if (Object.hasOwn(column.readings, surface)) {
+      copied[surface] = column.readings[surface];
+    }
+  }
+  const serialized = serializeReadings(copied);
+  return serialized === "{}" ? undefined : serialized;
+}
+
 export async function buildDuplicateCodexEntry(projectId: string, id: string) {
   const copy = captureEntryCopy(id);
   const refuse = () => new DuplicateSourceUnsettledError(id, copy.reason());
@@ -178,6 +207,7 @@ export async function buildDuplicateCodexEntry(projectId: string, id: string) {
     summary: duplicateSummary(entry.summary),
     aliases: duplicateAliasColumn(entry.aliases),
     excludedAliases: duplicateAliasColumn(entry.excludedAliases),
+    readings: duplicateReadingsColumn(entry.readings, entry.aliases),
     ...copiedContextSettings(entry, phases),
   };
 }
