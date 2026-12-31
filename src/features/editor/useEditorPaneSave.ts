@@ -659,6 +659,7 @@ export function useEditorPaneSave({
     (options) => {
       // 切替時は、直接保存で同じ本文・版・世代が確定した予約だけを先に消化する。
       if (
+        loadedDocumentKeyRef.current !== null &&
         !inputProjectionReadyRef.current &&
         !isDirtyRef.current &&
         status() === "unsaved"
