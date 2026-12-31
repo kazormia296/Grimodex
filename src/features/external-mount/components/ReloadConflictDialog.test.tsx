@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -41,6 +41,10 @@ describe("ReloadConflictDialog", () => {
       name: "externalMount.keepLocal",
     });
     const reload = screen.getByRole("button", { name: "externalMount.reload" });
+    expect(document.activeElement).toBe(
+      screen.getByText("externalMount.conflictTitle"),
+    );
+    await user.tab();
     expect(document.activeElement).toBe(keep);
     await user.tab();
     expect(document.activeElement).toBe(reload);
@@ -50,6 +54,38 @@ describe("ReloadConflictDialog", () => {
     expect(document.activeElement).toBe(keep);
     await user.keyboard("{Enter}");
     expect(resolveReloadConflict).toHaveBeenCalledWith("keep-local");
+  });
+
+  it("本文の入力中に開いても、Space・Enter・Escape・外側のクリックでは選ばれない", async () => {
+    resolveReloadConflict.mockClear();
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <>
+        <textarea aria-label="body" />
+        <ReloadConflictDialog />
+      </>,
+    );
+    const body = screen.getByRole("textbox", { name: "body" });
+    await user.click(body);
+    await user.type(body, "打っている文");
+    useExternalRootStore.setState({ conflicts: [conflict] });
+    rerender(
+      <>
+        <textarea aria-label="body" defaultValue="打っている文" />
+        <ReloadConflictDialog />
+      </>,
+    );
+    expect(document.activeElement).toBe(
+      screen.getByText("externalMount.conflictTitle"),
+    );
+    expect(body).toHaveValue("打っている文");
+    await user.keyboard(" {Enter}");
+    await user.keyboard("{Escape}");
+    fireEvent.pointerDown(document.body);
+    fireEvent.mouseDown(document.body);
+    expect(resolveReloadConflict).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(useExternalRootStore.getState().conflicts).toEqual([conflict]);
   });
 
   it("上に終了失敗の画面が出ても操作でき、閉じた後に競合へ答えられる", async () => {
