@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
 import { SESSION_PLAN_TOOL_NAMES } from "../../../../electron/shared/sessionPlanTools";
-import { AGENT_TOOL_MANIFEST, validateAgentToolManifest } from "./toolManifest";
+import {
+  AGENT_TOOL_MANIFEST,
+  MANIFEST_TOOL_NAMES,
+  validateAgentToolManifest,
+} from "./toolManifest";
+
+it("エージェントの名前と定義に関係の分類操作を含めない", () => {
+  expect(
+    JSON.stringify([MANIFEST_TOOL_NAMES, AGENT_TOOL_MANIFEST]),
+  ).not.toMatch(/relation[._-]categor/iu);
+});
 
 const golden = {
   read: [

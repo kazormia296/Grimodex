@@ -27,8 +27,10 @@ export function computeBreadcrumbPath(
   if (!node) return [];
 
   const path: BreadcrumbSegment[] = [];
+  const visited = new Set<string>();
   let current: TreeNodeData | undefined = node;
-  while (current) {
+  while (current && !visited.has(current.id)) {
+    visited.add(current.id);
     path.unshift({
       id: current.id,
       title: current.title,
