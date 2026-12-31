@@ -754,11 +754,9 @@ export function useChatInputDraftPersistence(
     const content = { doc: doc.toJSON(), commandId };
     const submission = Symbol();
     binding.submission = submission;
-    const returnInput = (
-      sessionId: string,
-      text: string,
-      queueHead?: QueueHead,
-    ) =>
+    // 429 の返却と再送を取り消した回も、後続の有無にかかわらず先頭稿を守る。
+    const queueHead = { doc: content.doc, overflow: false };
+    const returnInput = (sessionId: string, text: string) =>
       putChatInputReturn({
         target: { ...target, sessionId },
         purgeIndex,
@@ -793,17 +791,13 @@ export function useChatInputDraftPersistence(
           // 欄そのものが送った内容を持つので、保存値とは照合しない（保存は debounce で書かれる）。
           return true;
         }
-        const following = getQueuedInput(key);
-        if (following) {
-          const head = { doc: content.doc, overflow: false };
-          following.queueHead = head;
+        if (getQueuedInput(key)) {
           const returned = returnInput(
             sessionId,
             doc.textBetween(0, doc.content.size, "\n\n"),
-            head,
           );
           flushUnboundChatInputReturn(key);
-          if (returned && head.overflow) return "overflow";
+          if (returned && queueHead.overflow) return "overflow";
           return returned;
         }
         if (hasChatInputDraft(key)) return false;

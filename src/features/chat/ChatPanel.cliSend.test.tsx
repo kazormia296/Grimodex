@@ -219,7 +219,7 @@ it.each([
   expect(editor.getText()).toBe("質問B");
 });
 
-async function startQueue(cancelRetry = false) {
+async function sendFirst(cancelRetry = false) {
   render(<ChatPanel />);
   const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
   const { editor } = input;
@@ -241,12 +241,18 @@ async function startQueue(cancelRetry = false) {
     await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
     expect(state().isRateLimitRetryPending).toBe(false);
     expect(editor.getText()).toBe("続き");
-    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
   } else {
     await send("最初");
-    await send("続き");
   }
   return { input, editor, calls, send };
+}
+
+async function startQueue(cancelRetry = false) {
+  const first = await sendFirst(cancelRetry);
+  if (cancelRetry)
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+  else await first.send("続き");
+  return first;
 }
 
 it.each([
@@ -354,6 +360,44 @@ it.each(["表示中", "読込中", "欄を閉じた後"])(
   },
 );
 
+it.each(["後続あり", "後続なし", "再送を取り消した次の送信"])(
+  "429 の返却で書きかけと合わせて 64 KiB を超えた一件目を欄に戻し、終了を断る（%s）",
+  async (when) => {
+    const cancelled = when === "再送を取り消した次の送信";
+    const { input, editor, calls } =
+      when === "後続あり" ? await startQueue() : await sendFirst(cancelled);
+    const draft = "a".repeat(CHAT_INPUT_DRAFT_MAX_BYTES - 220);
+    act(() => {
+      editor.commands.setContent(textDraft(draft).doc);
+    });
+    fireEvent.blur(input);
+    await act(async () =>
+      calls.at(-1)![2].onError(cancelled ? "ENOENT" : "429"),
+    );
+    if (!cancelled) {
+      expect(state().isRateLimitRetryPending).toBe(true);
+      act(() => {
+        expect(state().cancelRateLimitRetry()).toBe(true);
+      });
+    }
+    const first = when === "後続あり" ? "最初\n\n続き" : "最初";
+    const canClose = async () =>
+      (await prepareDiscard(new AbortController().signal))();
+    expect.soft(editor.getText() === `${first}\n\n${draft}`).toBe(true);
+    expect.soft(await canClose()).toBe(false);
+    expect(readChatInputDraft(key)).toEqual(textDraft(draft));
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect(await canClose()).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    expect(editor.getText() === `${first}\n\n${draft}`).toBe(true);
+    act(() => {
+      editor.commands.setContent(textDraft(`${first}\n\n短縮`).doc);
+    });
+    expect(await canClose()).toBe(true);
+    expect(readChatInputDraft(key)).toEqual(textDraft(`${first}\n\n短縮`));
+  },
+);
+
 async function returnOverflow(cancelRetry = false) {
   const { input, editor, calls } = await startQueue(cancelRetry);
   const draft = "a".repeat(CHAT_INPUT_DRAFT_MAX_BYTES - 220);
@@ -400,6 +444,20 @@ it.each(["会話切替", "欄を閉じる"])(
     expect(readChatInputDraft(key)).toEqual(textDraft("最初\n\n続き\n\n短縮"));
   },
 );
+
+it("上限超過後の A/B 比較・コピーでは一件目を欄から一度だけ入れる", async () => {
+  await returnOverflow();
+  const draft = "最初\n\n続き\n\n短縮";
+  const prompt = await state().buildPromptForCopy(draft);
+  expect(prompt).toContain(draft);
+  expect(prompt.match(/最初/g)).toHaveLength(1);
+  const context = vi.mocked(state().refreshContextLayers).mock.lastCall?.[0];
+  expect(context?.conversationMessages?.map((row) => row.content)).toEqual([
+    ...history.map((row) => row.content),
+    draft,
+  ]);
+  expect(state().messages.map((row) => row.content)).toContain("最初");
+});
 
 it("上限超過後に欄から送り直すと一件目の行を残して要求には一度だけ入れる", async () => {
   const { editor, calls } = await returnOverflow();

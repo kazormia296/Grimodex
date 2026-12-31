@@ -126,6 +126,8 @@ export function subscribeChatInputReturns(key: string, receive: () => void) {
 export function putChatInputReturn(item: InputReturn): boolean {
   if (isChatInputDraftPurged(item.target, item.purgeIndex)) return false;
   const key = chatInputDraftKey(item.target);
+  const following = getQueuedInput(key);
+  if (following && item.queueHead) following.queueHead = item.queueHead;
   const items = returns.get(key) ?? [];
   items.push(item);
   returns.set(key, items);
@@ -223,18 +225,22 @@ export function receiveChatInputReturns(input: {
       field &&
       replaces.commandId === field.commandId &&
       JSON.stringify(replaces.doc) === JSON.stringify(field.doc);
-    const merged = prepend(
-      {
-        text: item.text,
-        doc: item.doc ?? textDraft(item.text).doc,
-        commandId: item.commandId ?? null,
-      },
-      included ? null : field,
-    );
+    const first = {
+      text: item.text,
+      doc: item.doc ?? textDraft(item.text).doc,
+      commandId: item.commandId ?? null,
+    };
+    const merged = prepend(first, included ? null : field);
     if ((field || mode || item.queueHead) && !fitsChatInputDraft(key, merged)) {
       // 一件目は保存できなくても欄には全文を出し、会話の行も残す。
       if (item.queueHead) item.queueHead.overflow = true;
-      if (!item.queueHead || mode || input.phone) {
+      // 後続がなく単独でも上限を超える返却稿は、書きかけを残し、終了を断ったまま空欄を待つ。
+      const waitForEmpty =
+        item.submission &&
+        field &&
+        !getQueuedInput(key) &&
+        !fitsChatInputDraft(key, first);
+      if (!item.queueHead || mode || input.phone || waitForEmpty) {
         remaining.push(item);
         continue;
       }
