@@ -159,12 +159,16 @@ import type {
 } from "../shared/mastraBackgroundConsent.js";
 import { getAuthorMemorySettings } from "./mastra/authorMemorySettings.js";
 import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_STATUSES } from "../shared/agentRunTypes.js";
 import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
 } from "../shared/agentRunResumeWire.js";
-import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
+import type {
+  MastraMemoryRunLookup,
+  MastraRunOrigin,
+} from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
@@ -412,7 +416,7 @@ export interface MastraTurnOwnerOptions {
     response: AgentWireResponse,
     backend: MastraTurnBackend,
     callerIdentity: unknown,
-    deferActivation?: (activate: () => void) => void,
+    deferActivation?: (activate: () => void, toolCallId: string) => void,
   ) => Promise<unknown>;
   readonly agentAuthorityRequestId?: (input: AgentToolRequestIdInput) => string;
   readonly bindWriteCapability?: (
@@ -557,6 +561,8 @@ interface Turn {
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
+  missingExposure?: boolean;
+  deferredWriteGrants?: Map<string, () => void>;
   approval?: ReturnType<typeof createMastraApproval>;
   readOnlyContinuation?: boolean;
   memorySaveFailed: boolean;
@@ -1446,6 +1452,7 @@ export function createMastraTurnOwner(
     userMessageId: string,
     settings: unknown,
     route: AgentRoute,
+    mastraOrigin?: MastraRunOrigin,
     mastraMemoryEnabled = false,
   ) {
     const binding = resolveAgentRunBinding(settings, route);
@@ -1494,6 +1501,7 @@ export function createMastraTurnOwner(
         userMessageId,
         route: "mastra",
         mastraMemoryTurn: true,
+        ...(mastraOrigin && { mastraOrigin }),
         mastraMemoryEnabled,
       });
     } catch {
@@ -1597,7 +1605,9 @@ export function createMastraTurnOwner(
         }
       }
       const guardGrants = !!(
-        turn.assertCurrentMemoryRun || turn.recordingStarted
+        turn.assertCurrentMemoryRun ||
+        turn.recordingStarted ||
+        turn.deferredWriteGrants
       );
       if (guardGrants) assertActionLive(turn);
       if (recording && turn.recordingStarted && !turn.recordingRefused) {
@@ -1621,7 +1631,7 @@ export function createMastraTurnOwner(
         }
         assertActionLive(turn);
       }
-      if (turn.recordingRefused) return response;
+      if (turn.recordingRefused || turn.missingExposure) return response;
       if (turn.approval) {
         await turn.approval
           .observe(
@@ -1634,7 +1644,8 @@ export function createMastraTurnOwner(
           .catch(() => undefined);
         assertActionLive(turn);
       }
-      // Policy checks can outlive the turn. Publish the whole batch only while live.
+      // 段を記録する回は、同じ応答の先行する読みで版が欠けることがある。
+      // 方針の検査は応答時に行い、発行は各道具の実行判定を通るまで待つ。
       const pendingGrants: Array<() => void> = [];
       const withCapabilities = options.issueWriteCapabilities
         ? await options.issueWriteCapabilities(
@@ -1644,7 +1655,14 @@ export function createMastraTurnOwner(
             backend,
             turn.identity,
             guardGrants
-              ? (activate) => pendingGrants.push(activate)
+              ? (activate, id) => {
+                  if (turn.deferredWriteGrants)
+                    turn.deferredWriteGrants.set(
+                      toolCallKey(args.auditContext.executionId, id),
+                      activate,
+                    );
+                  else pendingGrants.push(activate);
+                }
               : undefined,
           )
         : response;
@@ -2423,7 +2441,9 @@ export function createMastraTurnOwner(
         ? () => MASTRA_CHAT_STREAM_PREFIX + randomUUID()
         : randomUUID,
     });
-    const memoryRunRecorder = options.memoryOwner && options.memoryRunRecorder;
+    const memoryRunRecorder =
+      options.memoryOwner &&
+      (options.runRecording?.memoryRunRecorder ?? options.memoryRunRecorder);
     const memoryRunKey = {
       senderId: sender.id,
       operationId: request.turnId,
@@ -2441,7 +2461,7 @@ export function createMastraTurnOwner(
     const turn: Turn = {
       assertCurrentMemoryRun: memoryRunRecorder
         ? (waiting) => {
-            const expected = memoryRunId ?? turn.recordingStarted?.runId;
+            const expected = turn.recordingStarted?.runId ?? memoryRunId;
             if (
               turn.finished ||
               attached.get(turn.turnId) !== turn ||
@@ -2507,11 +2527,12 @@ export function createMastraTurnOwner(
       void forceAbort(turn, "sender-gone");
     });
     const progress = createMastraAgentTurnProgressSender(sender, turn.turnId);
-    let loopState = createAgentLoopRuleState({
+    const limits = {
       tokenBudget: request.loop.tokenBudget,
       maxToolCalls: request.loop.maxToolCalls,
       maxUserQuestions: request.loop.maxUserQuestions,
-    });
+    };
+    let loopState = createAgentLoopRuleState(limits);
     let limitReplyReceived = false;
     let finalText = "";
     let tokensIn: number | null = null;
@@ -2811,7 +2832,7 @@ export function createMastraTurnOwner(
       ) => {
         const key = toolCallKey(executionId, toolCallId);
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
-        if (turn.recordingRefused && !needsApproval)
+        if (turn.missingExposure || (turn.recordingRefused && !needsApproval))
           throw new Error(MASTRA_WRITE_REFUSED);
         const approval = turn.approval;
         const begin =
@@ -2835,6 +2856,14 @@ export function createMastraTurnOwner(
           ? exchange?.grant
           : writeCapabilities.get(key);
         writeCapabilities.delete(key);
+        if (!needsApproval && grant && turn.deferredWriteGrants) {
+          assertActionLive(turn);
+          const activate = turn.deferredWriteGrants.get(key);
+          if (!activate)
+            throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
+          turn.deferredWriteGrants.delete(key);
+          activate();
+        }
 
         const dispatchWrite = async (hold?: HoldWrite) => {
           if (needsApproval) {
@@ -3285,6 +3314,7 @@ export function createMastraTurnOwner(
               turn.recordingRefused = true;
               return;
             }
+            // memoryOwner が無い回は記憶を動かさないので、台帳に承認の引数を残さない（既定の false）。
             await (starting ??= startRecording(
               turn,
               memoryRunKey,
@@ -3648,6 +3678,12 @@ export function createMastraTurnOwner(
                 )
               : undefined;
             assertActionLive(turn);
+            const authorMessage = split.messages.at(-1)!.content;
+            // 起点の発言が Native の上限を超える回は、起点と、起点を要する段ごとの計数を控えない。
+            // 切り詰めず、生成と段の控えは続ける。
+            const originTooLarge =
+              Buffer.byteLength(authorMessage, "utf8") >
+              AGENT_RUN_USER_MESSAGE_MAX_BYTES;
             if (options.runRecording || !memoryRunId) {
               await assertTurnAuthority(turn, backend);
               assertScope();
@@ -3657,6 +3693,16 @@ export function createMastraTurnOwner(
                 request.userMessageId,
                 credentials.settings,
                 runtimeInput.route,
+                memoryEnabled && !originTooLarge
+                  ? {
+                      request: authorMessage,
+                      // M の読み手の activeSceneId は、この回に渡された実効場面。
+                      activeSceneId: turn.currentSceneId,
+                      effectiveSceneId: turn.currentSceneId,
+                      language: request.loop.language,
+                      limits,
+                    }
+                  : undefined,
                 memoryEnabled,
               );
               assertScope();
@@ -3668,6 +3714,8 @@ export function createMastraTurnOwner(
                 bindings: turnReadBindings?.bindings ?? [],
               });
             }
+            const runId = turn.recordingStarted?.runId ?? memoryRunId;
+            if (memoryEnabled && runId) turn.deferredWriteGrants = new Map();
             turn.memorySaved = false;
             let saveThrew = false;
             const generation = runTurn({
@@ -3675,6 +3723,11 @@ export function createMastraTurnOwner(
               memory: {
                 backend: scopedBackend,
                 isLimitResponse: () => loopState.limitMessageInserted,
+                onMissingExposure: () => {
+                  turn.missingExposure = true;
+                  turn.deferredWriteGrants?.clear();
+                  writeCapabilities.clear();
+                },
                 onSaveOutcome: ({ refusedNewMessages, failedMessages }) => {
                   saveThrew = failedMessages > 0;
                   if (refusedNewMessages > 0 || failedMessages > 0)
@@ -3690,18 +3743,25 @@ export function createMastraTurnOwner(
                 chatSessionId: turn.chatSessionId,
                 authorWorkingMemoryEnabled: settings.workingMemory,
                 ...(summary ? { summary } : {}),
-                getSaveRun: () => {
-                  const runId = memoryRunId ?? turn.recordingStarted?.runId;
-                  return runId === undefined
+                getSaveRun: () =>
+                  runId === undefined
                     ? undefined
-                    : { runId, turnId: turn.turnId };
-                },
-                ...(memoryEnabled && memoryRunId && !options.runRecording
+                    : { runId, turnId: turn.turnId },
+                ...(memoryEnabled && runId
                   ? {
                       durableRun: {
-                        runId: memoryRunId,
+                        runId,
                         turnId: turn.turnId,
                         assistantMessageId: turn.chatMessageId,
+                        // 上限の知らせを付ける次の送信では段を開かない。最後の結果と一緒に控える。
+                        ...(!originTooLarge && {
+                          getCounts: (nextSend: number | null) => ({
+                            tokensUsed: loopState.tokensUsed,
+                            limitNoticeSend: getAgentLimitReason(loopState)
+                              ? nextSend
+                              : null,
+                          }),
+                        }),
                       },
                     }
                   : {}),

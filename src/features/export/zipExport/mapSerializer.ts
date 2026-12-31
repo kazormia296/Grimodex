@@ -18,7 +18,7 @@ import type { Snippet } from "@/features/snippets/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { ColorByAxis } from "@/features/map/types";
 import { listPhasesByEntryIds } from "@/features/codex/phaseApi";
-import { resolveUniqueSlug } from "./slug";
+import { reservePaths, slugifyTitle } from "./slug";
 
 export interface MapBoardExportInput {
   board: MapBoard;
@@ -94,18 +94,18 @@ export async function serializeMapBoard(
   };
 }
 
-/**
- * Assign a unique directory slug to each board. The caller writes archive
- * entries under `maps/<slug>/board.*`; without a shared `used` Set, two
- * boards with identical titles would resolve to the same slug and the second
- * board would silently overwrite the first when the archive is keyed by path.
- */
+/** Keep each board's files together even when PNG generation is optional. */
 export function assignBoardSlugs<T extends { title: string | null }>(
   boards: readonly T[],
+  paths = new Set<string>(),
 ): { board: T; slug: string }[] {
-  const used = new Set<string>();
-  return boards.map((board) => ({
+  const dirs = reservePaths(
+    paths,
+    boards.map((board) => `maps/${slugifyTitle(board.title || "board")}`),
+    ["/board.json", "/board.svg", "/board.png"],
+  );
+  return boards.map((board, i) => ({
     board,
-    slug: resolveUniqueSlug(board.title || "board", used),
+    slug: dirs[i].slice("maps/".length),
   }));
 }

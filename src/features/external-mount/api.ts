@@ -33,8 +33,14 @@ export async function writeExternalFile(
   rootId: string,
   relPath: string,
   content: string,
+  expectedContent?: string,
 ): Promise<void> {
-  return invoke("external_mount_write_file", { rootId, relPath, content });
+  return invoke("external_mount_write_file", {
+    rootId,
+    relPath,
+    content,
+    ...(expectedContent !== undefined && { expectedContent }),
+  });
 }
 
 export async function getExternalFileMtime(

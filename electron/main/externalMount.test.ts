@@ -18,6 +18,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { dispatchInvoke } from "../shared/ipcContract.js";
 import {
   EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE,
   EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE,
@@ -360,6 +361,72 @@ describe("buildHandlers", () => {
       await handlers.external_mount_unregister({ rootId: "r" }),
     ).toBeNull();
   });
+
+  async function writeFixture(initial = "alpha") {
+    const { manager } = build();
+    const dir = withFiles("expected");
+    const file = path.join(dir, "a.md");
+    writeFileSync(file, initial);
+    await manager.register("r", dir, "R");
+    const deps = { shell: manager.buildHandlers(), backend: null };
+    const write = (args: Record<string, unknown>) =>
+      dispatchInvoke(
+        "external_mount_write_file",
+        { rootId: "r", relPath: "a.md", content: "local", ...args },
+        deps,
+      );
+    return { file, write, read: () => manager.readFile("r", "a.md") };
+  }
+
+  it.each(["alpha", ""])(
+    "読込み後の外部変更を上書きせず conflict を返す（元の本文: %j）",
+    async (initial) => {
+      const { file, write, read } = await writeFixture(initial);
+      const expectedContent = await read();
+      writeFileSync(file, "external\r\n");
+      const result = await write({ expectedContent });
+      expect(readFileSync(file, "utf8")).toBe("external\r\n");
+      expect(result).toEqual({
+        ok: false,
+        error: "EXTERNAL_MOUNT_WRITE_CONFLICT",
+        kind: "conflict",
+      });
+    },
+  );
+
+  it("expectedContent 省略時は従来どおり書き込む", async () => {
+    const { file, write } = await writeFixture();
+    await expect(write({})).resolves.toEqual({ ok: true, value: null });
+    expect(readFileSync(file, "utf8")).toBe("local");
+  });
+
+  it("同じ読込み結果を指定した並行書込みは一方だけ成功する", async () => {
+    const { file, write, read } = await writeFixture("alpha\r\n");
+    const expectedContent = await read();
+    const results = await Promise.all([
+      write({ expectedContent, content: "first" }),
+      write({ expectedContent, content: "second" }),
+    ]);
+    expect(results).toContainEqual({ ok: true, value: null });
+    expect(results).toContainEqual({
+      ok: false,
+      error: "EXTERNAL_MOUNT_WRITE_CONFLICT",
+      kind: "conflict",
+    });
+    expect(readFileSync(file, "utf8")).toBe(results[0].ok ? "first" : "second");
+  });
+
+  it.each([null, 42])(
+    "文字列でない expectedContent (%j) を拒否する",
+    async (expectedContent) => {
+      const { file, write } = await writeFixture();
+      await expect(write({ expectedContent })).resolves.toEqual({
+        ok: false,
+        error: expect.stringContaining("expectedContent"),
+      });
+      expect(readFileSync(file, "utf8")).toBe("alpha");
+    },
+  );
 
   it("引数型不正を拒否", async () => {
     const { manager } = build();

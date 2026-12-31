@@ -468,6 +468,21 @@ fn thread_plans_require_author_and_exact_snapshot() -> anyhow::Result<()> {
 }
 
 #[test]
+fn profile_egress_thread_delete_preserves_plans_hidden_from_the_renderer() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let saved = create(&db, "p", &plan("a"), &human()?)?;
+    // 制限中に予定の一覧が空になった画面からは、予定を含まない通常の削除が届く。
+    let snapshot = thread_delete(&db)?;
+    let err = super::super::delete_snapshot(&db, snapshot).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread plans changed since snapshot"
+    );
+    assert_eq!(list(&db, "p")?, vec![saved]);
+    Ok(())
+}
+
+#[test]
 fn thread_delete_rejects_a_missing_plan_snapshot() -> anyhow::Result<()> {
     let db = seeded()?;
     let snapshot = thread_delete(&db)?;

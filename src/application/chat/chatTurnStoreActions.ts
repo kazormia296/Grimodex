@@ -15,6 +15,7 @@ import type {
 } from "@/features/chat/modelRouting";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
 import {
+  captureSessionTitleRole,
   type getChatApiVariant,
   isTurnConversationCurrent,
   type isTurnSendConditionUnchanged,
@@ -115,7 +116,7 @@ import {
   computeChatHistoryRevision,
   createCompletedCodexBinding,
   createNormalTurnFinalize,
-  createViewSwitchCheck,
+  createMastraBackgroundCheck,
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -228,21 +229,19 @@ export function createChatTurnStoreActions(
       if (options?._retryTurn && !options._retryTurn.current()) return;
       const queueTurn = options?._queueTurn;
       if (queueTurn?.current?.() === false) return;
+      const resolveTitleRoute = captureSessionTitleRole();
       const sourceId = ports.get().activeSessionId;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion(sourceId);
       const turnCoordinator = turnRuntime.coordinator;
       const ready = turnLifecycle.beforeSend(sendStopGeneration, sourceId);
       if (!(ready instanceof Promise ? await ready : ready)) return;
       if (ports.get().activeSessionId !== sourceId) return;
-      const preflightDecision = prepareChatTurn({
+      const decision = prepareChatTurn({
         content,
         commandInstruction,
         options,
       });
-      const preflight =
-        preflightDecision instanceof Promise
-          ? await preflightDecision
-          : preflightDecision;
+      const preflight = decision instanceof Promise ? await decision : decision;
       if (
         !turnLifecycle.isStopGenerationCurrent(sendStopGeneration, sourceId) ||
         queueTurn?.current?.() === false ||
@@ -279,6 +278,7 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
+      const titleRoute = resolveTitleRoute(turnRoute);
       // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
@@ -629,7 +629,8 @@ export function createChatTurnStoreActions(
         },
       };
       const mastraAttempted = Boolean(mastraTurnAttempt);
-      const viewSwitchedSinceStart = createViewSwitchCheck(
+      const mastraInBackground = createMastraBackgroundCheck(
+        () => mastraTurnAdmitted,
         () => ports.get().messages,
         sessionIdForPersist,
       );
@@ -665,8 +666,8 @@ export function createChatTurnStoreActions(
         authorStop,
         runtime: turnRuntime,
         turnId: sendTurnId,
-        mastraTurn: mastraAttempted,
-        viewSwitchedSinceStart,
+        mastraInBackground,
+        titleRoute,
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
@@ -1828,12 +1829,11 @@ export function createChatTurnStoreActions(
                   turnProjectId,
                   sendTurnId,
                   titleEligibleAtTurnStart,
-                  mastraTurn: mastraAttempted,
-                  viewSwitchedSinceStart,
+                  mastraInBackground,
                   isFirstResponse,
                   lastMsg,
                   content,
-                  chatModel,
+                  titleRoute,
                   projectCtx,
                   isCodexAppServer,
                   turnWorkspaceIdentity,

@@ -5,6 +5,7 @@ import { useTimelineStore } from "@/features/timeline/timelineStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { activeCodexPaletteSlots } from "@/lib/resolveCodexColors";
 import { usePlotThreadStore } from "./plotThreadStore";
+import { afterThreadDelete } from "./threadDeleteFailure";
 import { PlotThreadCharacterArc } from "./PlotThreadCharacterArc";
 import { PlotBranchEditor } from "./PlotBranchEditor";
 import { PlotMarkerDeleteConfirmDialog } from "./PlotMarkerDeleteConfirmDialog";
@@ -190,9 +191,6 @@ export function PlotMarkerInspector({
   const setSelectedPlotLinkId = useTimelineStore(
     (s) => s.setSelectedPlotLinkId,
   );
-  const setSelectedPlotThreadId = useTimelineStore(
-    (s) => s.setSelectedPlotThreadId,
-  );
   const links = usePlotThreadStore((s) => s.links);
   const threads = usePlotThreadStore((s) => s.threads);
   const branches = usePlotThreadStore((s) => s.branches);
@@ -249,9 +247,14 @@ export function PlotMarkerInspector({
     : 0;
   const removeSelectedThread = () => {
     if (!thread) return;
-    void deleteThread(thread.id);
-    setSelectedPlotThreadId(null);
-    setSelectedPlotLinkId(null);
+    // 先に選択を外す（削除を待つ間にもう一度押せないようにする）。失敗した時だけ戻す。
+    // 場面の選択も含めて外す（他の削除の経路と同じ）。失敗した時だけ戻す。
+    const timeline = useTimelineStore.getState();
+    const kept = timeline.snapshotSelection();
+    timeline.clearSelection();
+    afterThreadDelete(deleteThread(thread.id), () =>
+      useTimelineStore.getState().restoreSelectionIfCleared(kept),
+    );
   };
   const onClickDeleteThread = () => {
     if (!thread) return;
