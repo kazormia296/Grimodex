@@ -18,12 +18,23 @@ export const usePendingEntityDecisions = create(
   () => new Map<string, EntityDecision>(),
 );
 
+// 一括の保存待ちやタブの開き直しをまたいでも、押した時の対象と個別判断中の行を区別する。
+export const useBulkEntityDecision = create<{
+  ids: ReadonlySet<string>;
+  pending: ReadonlySet<string>;
+} | null>(() => null);
+
 export function beginEntityDecision(
   proposalId: string,
   revisionId: string | null,
 ) {
   const pending = usePendingEntityDecisions.getState();
-  if (pending.has(proposalId)) return;
+  if (
+    pending.has(proposalId) ||
+    useBulkEntityDecision.getState()?.ids.has(proposalId)
+  ) {
+    return;
+  }
   const decision = { inputs: useEntityTextEdits.getState(), revisionId };
   usePendingEntityDecisions.setState(
     new Map(pending).set(proposalId, decision),

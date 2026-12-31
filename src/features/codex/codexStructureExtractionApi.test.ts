@@ -101,6 +101,7 @@ import {
 } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
 import { CODEX_BASE_DETAIL_SET_PROPOSAL_KIND } from "@/features/narrative-extraction/proposals/setCodexBaseDetailProposal";
 import { CODEX_PHASE_BIND_PROPOSAL_KIND } from "@/features/narrative-extraction/proposals/bindCodexPhaseProposal";
+import { beginEntityDecision, finishEntityDecision } from "./entityReviewEdits";
 import { buildCodexReviewRevisionEnvelope } from "./extraction/reviewRevisionEnvelope";
 import { buildCodexRelationSemanticKey } from "./extraction/relationVocabulary";
 import {
@@ -1764,6 +1765,26 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
       });
       expect(stored("b1")?.bulkApprovedExactBind).toBe(true);
       expect(stored("c1")?.bulkApprovedExactBind).toBe(false);
+    });
+
+    it("個別の判断中の行だけを一括の除外に数え、次の行は承認する", async () => {
+      publish([createRow("c1", "ミナ"), createRow("c2", "ヨル")]);
+      const pending = beginEntityDecision("c1", "rev-c1");
+      if (!pending) throw new Error("個別判断を開始できませんでした");
+      try {
+        const result = await bulkApproveSafeCodexStructureProposals();
+        expect(result).toMatchObject({
+          approved: 1,
+          excluded: [{ proposalId: "c1", reason: "no-longer-safe" }],
+          failed: [],
+        });
+        expect(reviseAndDecideAsHumanMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ proposalId: "c2" }),
+        );
+        expect(stored("c1")?.status).toBe("unreviewed");
+      } finally {
+        finishEntityDecision("c1", pending);
+      }
     });
 
     it("覚えた規則が変わった提案は、新規作成も結び付けも対象にしない", async () => {

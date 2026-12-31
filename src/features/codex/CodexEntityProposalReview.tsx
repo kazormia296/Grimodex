@@ -17,6 +17,7 @@ import {
   beginEntityDecision,
   finishEntityDecision,
   hasUnsavedEntityText,
+  useBulkEntityDecision,
   useEntityTextEdits,
   usePendingEntityDecisions,
   type EntityTextEdit,
@@ -121,6 +122,7 @@ useCodexStructureExtractionStore.subscribe(({ projection }, previous) => {
     projection?.folderId !== before?.folderId
   ) {
     reviewGeneration++;
+    useBulkEntityDecision.setState(null, true);
     usePendingEntityDecisions.setState(new Map(), true);
     useEntityTextEdits.setState(new Map(), true);
   }
@@ -311,7 +313,7 @@ export function CodexEntityProposalReview({
     [proposals],
   );
 
-  const [bulkApproving, setBulkApproving] = useState(false);
+  const bulk = useBulkEntityDecision();
   const pending = usePendingEntityDecisions();
   // disabled が描画される前に届いた操作も、詳細欄の入口で止める。
   const guardInput = (event: SyntheticEvent) => {
@@ -483,6 +485,9 @@ export function CodexEntityProposalReview({
       !isLearnedRuleChangeBlocked(proposal) &&
       isSafeForCodexEntityBulkApprove(proposal.safety),
   );
+  const canBulkApprove = safeProposals.some(
+    (proposal) => !pending.has(proposal.proposalId),
+  );
   const safeCount = safeProposals.length;
   const safeBindCount = safeProposals.filter(
     (proposal) => proposal.proposal.payload.binding.kind === "bind-existing",
@@ -615,26 +620,34 @@ export function CodexEntityProposalReview({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={
-                applying || safeCount === 0 || bulkApproving || pending.size > 0
-              }
-              onClick={async () => {
+              disabled={applying || !!bulk || !canBulkApprove}
+              onClick={() => {
                 if (
                   isApplying() ||
-                  usePendingEntityDecisions.getState().size > 0
-                )
-                  return;
-                setBulkApproving(true);
-                if (
-                  needsSave() &&
-                  (!(await saveBeforeApproval(captureApprovalScope())) ||
-                    usePendingEntityDecisions.getState().size > 0)
+                  useBulkEntityDecision.getState() ||
+                  pending !== usePendingEntityDecisions.getState()
                 ) {
-                  setBulkApproving(false);
                   return;
                 }
-                void bulkApproveSafeCodexStructureProposals({ readEntries })
+                const batch = {
+                  ids: new Set(safeProposals.map((item) => item.proposalId)),
+                  pending: new Set(pending.keys()),
+                };
+                useBulkEntityDecision.setState(batch, true);
+                const approve = async () => {
+                  if (
+                    needsSave() &&
+                    !(await saveBeforeApproval(captureApprovalScope()))
+                  ) {
+                    return;
+                  }
+                  return bulkApproveSafeCodexStructureProposals({
+                    readEntries,
+                  });
+                };
+                void approve()
                   .then((result) => {
+                    if (!result) return;
                     if (result.failed.length > 0) {
                       toast.error(
                         t("codex.structureReview.entityReview.approveFailed", {
@@ -702,7 +715,9 @@ export function CodexEntityProposalReview({
                     );
                   })
                   .finally(() => {
-                    setBulkApproving(false);
+                    if (useBulkEntityDecision.getState() === batch) {
+                      useBulkEntityDecision.setState(null, true);
+                    }
                   });
               }}
               data-testid="codex-bulk-approve-safe"
@@ -733,7 +748,11 @@ export function CodexEntityProposalReview({
               <CodexEntityProposalCard
                 key={proposal.proposalId}
                 proposal={proposal}
-                applying={applying || pending.has(proposal.proposalId)}
+                applying={
+                  applying ||
+                  pending.has(proposal.proposalId) ||
+                  bulk?.ids.has(proposal.proposalId)
+                }
                 selected={proposal.proposalId === selectedProposalId}
                 targetName={targetNameOf(proposal)}
                 sceneNote={sceneNotes.get(proposal.proposalId)}
