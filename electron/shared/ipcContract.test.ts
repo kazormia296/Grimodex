@@ -5414,9 +5414,22 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
           row: { id: "scene-1", project_id: "project-1" },
           mode: "insert",
         },
-        { table: "plot_thread_plans", row: { id: "p" }, mode: "replace" },
       ],
     };
+    const privatePlan = await dispatchInvoke(
+      "project_snapshot_apply_restore",
+      {
+        payload: {
+          ...applyPayload,
+          inserts: [
+            { table: "plot_thread_plans", row: { id: "p" }, mode: "replace" },
+          ],
+        },
+      },
+      { backend, shell: noShell },
+    );
+    expect(privatePlan.ok).toBe(false);
+    expect(projectSnapshotApplyRestore).not.toHaveBeenCalled();
     const applied = await dispatchInvoke(
       "project_snapshot_apply_restore",
       { payload: applyPayload },

@@ -6748,7 +6748,6 @@ const PROJECT_SNAPSHOT_RESTORE_TABLES = new Set([
   "scene_beat_pov_cache",
   "plot_threads",
   "plot_thread_scene_links",
-  "plot_thread_plans",
   "plot_thread_branches",
   "events",
   "scene_events",
@@ -6885,13 +6884,10 @@ function requireProjectSnapshotApplyPayload(args: CommandArgs): CommandArgs {
     const mode = requireString(insert, "mode", command);
     if (
       (mode !== "insert" && mode !== "replace") ||
-      (mode === "replace" &&
-        table !== "codex_types" &&
-        table !== "plot_thread_plans") ||
-      (table === "plot_thread_plans" && mode !== "replace")
+      (mode === "replace" && table !== "codex_types")
     ) {
       throw new Error(
-        `invalid args \`inserts[${index}].mode\` for command \`${command}\`: expected insert, or replace for codex_types or plot_thread_plans`,
+        `invalid args \`inserts[${index}].mode\` for command \`${command}\`: expected insert, or replace for codex_types`,
       );
     }
     requireSnapshotScalarRow(

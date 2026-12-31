@@ -160,7 +160,7 @@ describe("projectSnapshotApi", () => {
     );
   });
 
-  it("sends captured plans for replacement under their body threads", async () => {
+  it("never sends plan rows back even from an older restore context", async () => {
     await seedScene("{}");
     const snapshot = await createProjectSnapshot({ name: "plans" });
     const scopes = new Set(["body" as const]);
@@ -184,11 +184,10 @@ describe("projectSnapshotApi", () => {
       .spyOn(snapshotNative, "applyNativeProjectSnapshotRestore")
       .mockResolvedValue({ canonicalSequence: 1 });
     await restoreProjectSnapshot(snapshot.id, "plans", { scopes });
-    expect(apply.mock.calls[0][0].inserts).toContainEqual({
-      table: "plot_thread_plans",
-      mode: "replace",
-      row,
-    });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(JSON.stringify(apply.mock.calls[0][0].inserts)).not.toContain(
+      "plot_thread_plans",
+    );
   });
 
   it("previews losses through the read-only context and defaults missing notices to empty", async () => {

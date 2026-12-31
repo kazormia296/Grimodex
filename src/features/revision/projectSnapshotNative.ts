@@ -25,7 +25,6 @@ export const SNAPSHOT_RESTORE_TABLES = [
   "scene_beat_pov_cache",
   "plot_threads",
   "plot_thread_scene_links",
-  "plot_thread_plans",
   "plot_thread_branches",
   "events",
   "scene_events",

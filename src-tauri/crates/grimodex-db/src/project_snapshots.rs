@@ -2094,6 +2094,8 @@ fn ensure_restore_plan_is_snapshot_derived(
             "owned project snapshot contains duplicate canonical rows"
         );
     }
+    // 予定は確認画面に渡さず、照合後も Native の正本だけを復元に使う。
+    expected.retain(|(table, _), _| *table != SnapshotRestoreTable::PlotThreadPlans);
     let mut incoming = HashMap::<(SnapshotRestoreTable, String), Value>::new();
     for insert in inserts {
         let (key, value) = normalized_insert(conn, cache, insert)?;
@@ -2614,7 +2616,7 @@ pub fn project_snapshot_restore_context(
             conn,
             "SELECT scope, payload_json
                FROM project_snapshot_aux
-              WHERE snapshot_id = ?1
+              WHERE snapshot_id = ?1 AND scope <> 'plot_thread_plans'
               ORDER BY scope",
             &snapshot_param,
         )?
@@ -3387,15 +3389,13 @@ pub fn apply_project_snapshot_restore(
                 insert.table.as_str()
             );
         }
+        if insert.table == SnapshotRestoreTable::PlotThreadPlans {
+            anyhow::bail!("plot plans are restored by Native only");
+        }
         if insert.mode == SnapshotInsertMode::Replace
-            && !matches!(
-                insert.table,
-                SnapshotRestoreTable::CodexTypes | SnapshotRestoreTable::PlotThreadPlans
-            )
+            && insert.table != SnapshotRestoreTable::CodexTypes
         {
-            anyhow::bail!(
-                "project snapshot replace mode is only valid for codex_types or plot_thread_plans"
-            );
+            anyhow::bail!("project snapshot replace mode is only valid for codex_types");
         }
         validate_insert_project(&payload.project_id, insert.table, &insert.row)?;
     }
@@ -5685,8 +5685,11 @@ mod tests {
         let selected = scopes.iter().copied().collect::<HashSet<_>>();
         let inserts = db
             .with_conn(|conn| {
-                build_canonical_restore_plan(conn, "p1", snapshot_id, &selected)
-                    .map(|plan| plan.inserts)
+                build_canonical_restore_plan(conn, "p1", snapshot_id, &selected).map(|mut plan| {
+                    plan.inserts
+                        .retain(|i| i.table != SnapshotRestoreTable::PlotThreadPlans);
+                    plan.inserts
+                })
             })
             .expect("build canonical test restore plan");
         ApplyProjectSnapshotRestorePayload {
@@ -6776,6 +6779,95 @@ mod tests {
         create_project_snapshot(&db, later)
     }
 
+    fn private_plan_snapshot() -> anyhow::Result<Database> {
+        // 場面の宣言を消すイベントが混ざらないよう、筋と予定だけの作品にする。
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('p1');
+                 INSERT INTO plot_threads (id,project_id,name,sort_order) VALUES ('saved','p1','Saved','a');
+                 INSERT INTO plot_thread_plans (id,thread_id,note,phase_type,sort_order)
+                 VALUES ('private-id','saved','private-note','turn','private-order');",
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = empty_snapshot("private");
+        snapshot.tree_rows.clear();
+        create_project_snapshot(&db, snapshot)?;
+        Ok(db)
+    }
+
+    #[test]
+    fn plot_thread_plan_snapshot_aux_reads_do_not_publish_plans() -> anyhow::Result<()> {
+        use crate::execute::SqlOrigin;
+        let db = private_plan_snapshot()?;
+        let sql = "SELECT payload_json, json_extract(payload_json, '$.rows[0].note') AS note
+                   FROM main.project_snapshot_aux WHERE scope='plot_thread_plans'";
+        for rows in [
+            db.execute_renderer_profile_egress(sql, &[], "all")?,
+            db.execute_renderer(sql, &[], "all")?,
+            db.execute_untrusted(SqlOrigin::McpGeneric, sql, &[], "all")?,
+        ] {
+            assert!(!json!(rows).to_string().contains("private-"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_snapshot_preview_omits_plans() -> anyhow::Result<()> {
+        let db = private_plan_snapshot()?;
+        let context = project_snapshot_restore_context(
+            &db,
+            "p1".into(),
+            "private".into(),
+            vec![RestoreScope::Body],
+        )?;
+        assert!(context.aux_rows.iter().any(|r| r.scope == "plot_threads"));
+        assert!(!serde_json::to_string(&context)?.contains("private-"));
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_snapshot_native_restore_emits_only_project_marker() -> anyhow::Result<()> {
+        let db = private_plan_snapshot()?;
+        let unchanged =
+            canonical_restore_payload(&db, "unchanged", "private", vec![RestoreScope::Body]);
+        assert!(apply_project_snapshot_restore(&db, unchanged)?.no_op);
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM plot_thread_plans", [])?;
+            Ok(())
+        })?;
+        let request =
+            canonical_restore_payload(&db, "restore", "private", vec![RestoreScope::Body]);
+        assert!(!apply_project_snapshot_restore(&db, request)?.no_op);
+        assert_eq!(
+            db.execute(
+                "SELECT note, phase_type, sort_order FROM plot_thread_plans",
+                &[],
+                "all"
+            )?,
+            [raw(
+                json!({"note":"private-note", "phase_type":"turn", "sort_order":"private-order"})
+            )]
+        );
+        let events = db.execute("SELECT * FROM narrative_change_events", &[], "all")?;
+        assert_eq!(events.len(), 1);
+        let impact = events[0]["structural_impact_json"]
+            .as_str()
+            .expect("structural marker");
+        assert_eq!(
+            serde_json::from_str::<Value>(impact)?,
+            json!({"event":"project-restored","requiresFullRebuild":true})
+        );
+        let canonical = db.execute("SELECT payload FROM change_events", &[], "all")?;
+        assert_eq!(canonical.len(), 1);
+        let serialized = json!([events, canonical]).to_string();
+        for field in ["private-", "turn", "phase_type", "sort_order"] {
+            assert!(!serialized.contains(field));
+        }
+        Ok(())
+    }
+
     #[test]
     fn plot_thread_plan_restore_updates_parked_rows_and_keeps_later_additions() -> anyhow::Result<()>
     {
@@ -6804,22 +6896,21 @@ mod tests {
         let request =
             || canonical_restore_payload(&db, "restore", "with-plans", vec![RestoreScope::Body]);
         let payload = request();
-        assert_eq!(
-            payload
-                .inserts
-                .iter()
-                .filter(|i| i.table.as_str() == "plot_thread_plans")
-                .count(),
-            2
-        );
-        for table in ["plot_threads", "plot_thread_plans"] {
-            let mut missing = request();
-            missing.inserts.retain(|i| i.table.as_str() != table);
-            assert!(apply_project_snapshot_restore(&db, missing)
-                .unwrap_err()
-                .to_string()
-                .contains("omits owned snapshot rows"));
-        }
+        let mut missing = request();
+        missing
+            .inserts
+            .retain(|i| i.table.as_str() != "plot_threads");
+        assert!(apply_project_snapshot_restore(&db, missing)
+            .unwrap_err()
+            .to_string()
+            .contains("omits owned snapshot rows"));
+        let mut forged = request();
+        forged.inserts.push(SnapshotInsertPlan {
+            table: SnapshotRestoreTable::PlotThreadPlans,
+            mode: SnapshotInsertMode::Replace,
+            row: raw(json!({"id":"a", "note":"changed"})),
+        });
+        assert!(apply_project_snapshot_restore(&db, forged).is_err());
         assert!(!apply_project_snapshot_restore(&db, payload)?.no_op);
         assert_eq!(json!(db.execute(
             "SELECT id, note, phase_type, sort_order, after_node_id FROM plot_thread_plans ORDER BY id", &[], "all",
