@@ -183,10 +183,9 @@ beforeEach(() => {
     db.exec(`CREATE TABLE ${getTableName(table)} (${columns.join(",")})`);
   }
   for (const item of [entry, otherEntry]) {
-    db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(
-      item.id,
-      item.projectId,
-    );
+    db.prepare(
+      "INSERT INTO codex_entries (id, project_id, type) VALUES (?, ?, ?)",
+    ).run(item.id, item.projectId, item.type);
   }
   db.prepare(
     `INSERT INTO codex_detail_definitions

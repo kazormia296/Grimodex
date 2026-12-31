@@ -498,6 +498,18 @@ it("外の通知で編集中の値が変われば保存を止め、一度の保�
   await expectKeepSaved();
 });
 
+it("項目の種類だけが変わり定義と値が残っても帯を出す", async () => {
+  await mountDetails();
+  typeDetail(local);
+  db.exec("UPDATE codex_entries SET type = 'location', version = version + 1");
+  await notifyEntry();
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(savedDetail()?.value).toBe(doc(original));
+});
+
 it("外の通知で値は同じでも型が変われば元の入力と帯を残す", async () => {
   await mountDetails();
   typeDetail(local);
@@ -534,9 +546,7 @@ it("外の通知で値を読めなければ帯を出し、入力を残す", asyn
   expect(mutate).not.toHaveBeenCalled();
 });
 
-it("自動保存の応答待ちに隣の通知が来ても自分の書込みで帯を出さない", async () => {
-  seedField(neighborId, "服装", 1);
-  await mountDetails();
+async function startDelayedSave() {
   const gate = deferred();
   mutate.mockImplementationOnce(async (payload) => {
     const result = persistDetail(payload);
@@ -545,12 +555,32 @@ it("自動保存の応答待ちに隣の通知が来ても自分の書込みで�
   });
   typeDetail(local);
   await elapse();
-  expect(savedDetail()?.value).toBe(doc(local));
+  expect(savedDetail()).toMatchObject({ value: doc(local), version: 2 });
   typeDetail("追記");
+  return () => act(async () => gate.resolve());
+}
+
+it("自動保存の応答待ちに同じ欄が外で変われば帯を出し、追記で上書きしない", async () => {
+  await mountDetails();
+  const finish = await startDelayedSave();
+  externalDetailWrite(remote);
+  await notifyEntry();
+  await finish();
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe("追記");
+  expect(savedDetail()).toMatchObject({ value: doc(remote), version: 3 });
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("自動保存の応答待ちに隣の通知が来ても自分の書込みで帯を出さない", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  const finish = await startDelayedSave();
   externalDetailWrite(remote, neighborId);
   await notifyEntry();
   const duringSave = banner();
-  await act(async () => gate.resolve());
+  await finish();
   expect(duringSave).toBeNull();
   expect(banner()).toBeNull();
   await elapse();
@@ -602,7 +632,7 @@ it.each([original, remote])(
   },
 );
 
-it("比較中に欄を隠して再表示しても、同じ値なら帯を出さず最新の版で保存する", async () => {
+async function reopenHiddenField(latest: string) {
   const details = (mode: "visible" | "hidden") => (
     <Activity mode={mode}>
       <DetailsSection entry={entry} />
@@ -614,10 +644,22 @@ it("比較中に欄を隠して再表示しても、同じ値なら帯を出さ�
   typeDetail(local);
   const finish = await startDelayedComparison();
   await act(async () => view.rerender(details("hidden")));
-  externalDetailWrite(original);
+  externalDetailWrite(latest);
   await act(async () => view.rerender(details("visible")));
   await finish();
   await elapse();
+}
+
+it("比較中に欄を隠して再表示すると、値が違えば帯を出し保存しない", async () => {
+  await reopenHiddenField(remote);
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("比較中に欄を隠して再表示しても、同じ値なら帯を出さず最新の版で保存する", async () => {
+  await reopenHiddenField(original);
   expect(banner()).toBeNull();
   expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
   expect(savedDetail()?.value).toBe(doc(local));

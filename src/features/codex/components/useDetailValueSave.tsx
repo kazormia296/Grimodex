@@ -95,13 +95,18 @@ export function useDetailValueSave({
       (await listValuesByEntry(entryId)).find(
         (row) => row.value.definitionId === definitionId,
       )?.value ?? { value: "", version: null },
-    write: (value, version) =>
-      upsertValue(
+    write: async (value, version) => {
+      const row = await upsertValue(
         entryId,
         definitionId,
         value,
         version === null ? undefined : { baseVersion: version },
-      ),
+      );
+      // upsertValue は書込み後に再読する。自分が書いた版以外は再試行の土台にしない。
+      if (row?.version !== (version ?? 0) + 1)
+        return { supersededBy: row ?? null };
+      return row;
+    },
     isConflict: (error) => error instanceof DetailValueVersionConflictError,
     normalize: (stored) =>
       definition.fieldType === "text"
@@ -124,7 +129,7 @@ interface DetailRowSaveOptions {
     version: number | null,
     baseValue: string | null,
     opts?: { preexistingDraft?: boolean },
-  ) => Promise<DetailValueBase>;
+  ) => Promise<DetailValueBase | { supersededBy: DetailValueBase | null }>;
   isConflict: (error: unknown) => boolean;
   normalize: (value: string | null) => string | null;
   onSaved?: (row: DetailValueBase) => void;
@@ -235,6 +240,7 @@ export function useDetailRowSave({
           );
         },
       );
+      if ("supersededBy" in saved) return conflict(saved.supersededBy);
       const { interruptedComparison } = baseRef.current;
       baseRef.current = interruptedComparison
         ? { ...saved, interruptedComparison }
@@ -294,6 +300,7 @@ export function useDetailRowSave({
     const expected = request.definition;
     if (
       !entry ||
+      entry.type !== expected.typeSlug ||
       current?.fieldType !== expected.fieldType ||
       current.typeSlug !== expected.typeSlug ||
       current.projectId !== expected.projectId ||
