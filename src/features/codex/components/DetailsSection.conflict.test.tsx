@@ -285,6 +285,8 @@ afterEach(async () => {
   // 偽時計と一緒に描画の予約だけが消え、次の試験に開始待ちが残るのを防ぐ。
   _resetEditorAnalysisSchedulerForTests();
   vi.useRealTimers();
+  // 偽時計に替える前に張られた本物のタイマーも消す。
+  _resetEditorAnalysisSchedulerForTests();
 });
 
 function field(id = fieldId) {
