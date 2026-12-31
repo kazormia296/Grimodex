@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
+import jaLocale from "@/locales/ja.json";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -57,6 +58,7 @@ function scene(
 }
 
 const sceneId = "scene";
+const replacementFailedTitle = jaLocale.kouetsu.typo.replacementFailed;
 const partialRubyText =
   "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。";
 let editor: Editor;
@@ -187,7 +189,7 @@ it.each([
     expect(useLintProjectStore.getState().scenes[0].diagnostics).toEqual([
       diag,
     ]);
-    expect(toast.error).toHaveBeenCalledWith("置換できませんでした", {
+    expect(toast.error).toHaveBeenCalledWith(replacementFailedTitle, {
       description:
         "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。",
     });
@@ -218,7 +220,7 @@ it("段落末の親文字全体を別の語にする置換は読みを移さず�
   expect(await fix(diag)).toBe(false);
   expect(editor.getJSON()).toEqual(before);
   expect(toast.error).toHaveBeenCalledWith(
-    "置換できませんでした",
+    replacementFailedTitle,
     expect.anything(),
   );
   // 親文字の語を変える断りは、一部だけの文（問886）を出さない。
@@ -286,7 +288,9 @@ it.each(rubyMarks)(
     const after = editor.getJSON();
     expect(after.content?.[0]).toEqual(expected.content[0]);
     // 範囲の外の印は残す（属性の既定値は比べず、種類と文字で確かめる）。
-    const next = after.content?.[1]?.content?.[0];
+    const next = after.content?.[1]?.content?.[0] as
+      | { text?: string; marks?: { type: string }[] }
+      | undefined;
     expect(next?.text).toBe("次段誤記");
     expect(next?.marks?.map((m) => m.type)).toEqual([mark.type]);
   },
