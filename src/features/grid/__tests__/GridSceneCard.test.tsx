@@ -823,6 +823,24 @@ describe("GridSceneCard single delete keeps the selection unless the scene was d
     useGridStore.getState().clearSelection();
   });
 
+  it("requests confirmation for a scene with placed beats only", () => {
+    mockUseNodeBeatPreview.mockReturnValue({
+      placed: '["配置済み"]',
+      unplaced: null,
+    });
+    const onRequestDeleteConfirm = vi.fn();
+    render(
+      <GridSceneCard
+        scene={makeScene({ charCount: 0, synopsis: null })}
+        display={DEFAULT_DISPLAY}
+        onRequestDeleteConfirm={onRequestDeleteConfirm}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    expect(onRequestDeleteConfirm).toHaveBeenCalledWith(["scene-1"]);
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
   it("keeps the selection when the delete did not happen", async () => {
     mockDeleteNode.mockResolvedValue(false);
     render(

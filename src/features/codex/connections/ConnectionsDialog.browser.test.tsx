@@ -36,6 +36,9 @@ vi.mock("../codexStore", () => ({
 vi.mock("../codexRelationApi", () => ({
   listCodexRelations: (...args: unknown[]) => store.listRelations(...args),
 }));
+vi.mock("./readRelationRecordIds", () => ({
+  readRelationRecordIds: vi.fn(async () => ["link"]),
+}));
 vi.mock("../codexRelationEvents", () => ({
   subscribeCodexRelationsChanged: () => () => {},
 }));
@@ -159,7 +162,11 @@ describe("つながり小窓のブラウザ配置", () => {
       screen.getByRole("button", { name: new RegExp(unbrokenName) }),
     );
     await screen.findByText("直接つながっている");
-    const dialog = screen.getByRole("dialog").getBoundingClientRect();
+    fireEvent.click(screen.getByRole("button", { name: "根拠を見る" }));
+    expect(screen.getByText(/^根拠の記録あり/)).toBeTruthy();
+    const panel = screen.getByRole("dialog");
+    expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth);
+    const dialog = panel.getBoundingClientRect();
     const list = screen.getByText("直接つながっている").getBoundingClientRect();
     expect(list.left).toBeGreaterThanOrEqual(dialog.left);
     expect(list.right).toBeLessThanOrEqual(dialog.right);

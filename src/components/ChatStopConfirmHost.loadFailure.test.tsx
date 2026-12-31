@@ -14,7 +14,7 @@ describe("確認画面の読み込みに失敗したとき", () => {
     const stop = vi.fn();
     registerActiveTurnStopper({ isActive: () => true, stop });
     render(<ChatStopConfirmHost />);
-    let decision!: Promise<boolean> | true;
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
     act(() => {
       decision = confirmStopActiveTurn("close");
     });

@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "./deleteConfirmGate";
+import { hasSceneDeleteContent } from "./sceneDeleteConfirmation";
 import { revealNotice, type RevealCount } from "./deleteRevealText";
 
 interface DeleteConfirmDialogProps {
@@ -38,6 +39,7 @@ export function DeleteConfirmDialog({
 }: DeleteConfirmDialogProps) {
   const { t } = useTranslation();
   const charCounts = useTreeStore((s) => s.charCounts);
+  const nodePreviews = useTreeStore((s) => s.nodePreviews);
 
   const count = (() => {
     function collectAll(id: string): string[] {
@@ -46,7 +48,11 @@ export function DeleteConfirmDialog({
     return ids.flatMap(collectAll).filter((id) => {
       const node = nodeMap[id];
       if (!node || node.nodeType === "folder") return false;
-      return (charCounts[id] ?? 0) > 0 || !!node.synopsis;
+      return hasSceneDeleteContent(
+        charCounts[id] ?? node.charCount ?? 0,
+        node.synopsis,
+        nodePreviews[id]?.placed,
+      );
     }).length;
   })();
 

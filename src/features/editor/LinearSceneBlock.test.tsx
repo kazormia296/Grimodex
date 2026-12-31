@@ -66,6 +66,7 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 const mockSaveBeatsOnly = vi.hoisted(() => vi.fn());
+const mockSavePlacedBeatPreviewOnly = vi.hoisted(() => vi.fn());
 const keepBanner = vi.hoisted(() => ({
   onKeepMine: async () => {},
   version: vi.fn(),
@@ -74,6 +75,7 @@ vi.mock("@/features/tree/api", () => ({
   loadSceneFull: mockLoadSceneFull,
   getSceneVersion: keepBanner.version,
   saveSceneBeatsOnly: mockSaveBeatsOnly,
+  savePlacedBeatPreviewOnly: mockSavePlacedBeatPreviewOnly,
 }));
 // Grid の書込みの直前の読み（loadBeatOperationTarget）は、各試験の偽の DB の列を返す模型にする。
 const mockLoadBeatTarget = vi.hoisted(() => vi.fn());
@@ -445,6 +447,8 @@ beforeEach(() => {
   isFileBackedNodeMock.mockReturnValue(false);
   createdEditors.length = 0;
   useExternalWriteStore.getState().clear();
+  useTreeStore.setState({ nodePreviews: {} });
+  mockSavePlacedBeatPreviewOnly.mockClear();
   inlineAiSpies.generate.mockClear();
   inlineAiSpies.accept.mockClear();
   inlineAiSpies.reject.mockClear();
@@ -459,6 +463,33 @@ beforeEach(() => {
 });
 
 describe("LinearSceneBlock: 本文消失ガード", () => {
+  it("読み込んだ枠だけの本文から欠けた削除確認控えを store に補い、DB 保存しない", async () => {
+    mockLoadSceneFull.mockResolvedValue(
+      sceneFull(
+        JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "sceneBeat",
+              attrs: { id: "beat-1" },
+              content: [{ type: "text", text: "枠だけ" }],
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderBlock();
+
+    await waitFor(() => {
+      expect(useTreeStore.getState().nodePreviews["scene-0001"]?.placed).toBe(
+        '["枠だけ"]',
+      );
+    });
+    expect(mockPersist).not.toHaveBeenCalled();
+    expect(mockSavePlacedBeatPreviewOnly).not.toHaveBeenCalled();
+  });
+
   it("mention 入りシーンを失わずロードし、編集後の unmount flush は persistSceneBody に到達する", async () => {
     mockLoadSceneFull.mockResolvedValue(sceneFull(MENTION_CONTENT));
     const { unmount } = renderBlock();

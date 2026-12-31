@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { RelationPath } from "../../../../electron/shared/codexRelationPaths";
 import { ConnectionsResults } from "./ConnectionsResults";
@@ -155,11 +155,13 @@ describe("ConnectionsResults", () => {
     }
   });
 
-  it("renders no result when all paths are filtered out", () => {
+  it("shows filter-empty copy without saying the entries are disconnected", () => {
     const { container } = render(
       <ConnectionsResults result={{ kind: "filter_zero" }} {...base} />,
     );
-    expect(container.textContent).toBe("");
+    expect(container.textContent).toContain("codex.connections.filterZero");
+    expect(container.textContent).toContain("codex.connections.filterZeroHint");
+    expect(container.textContent).not.toContain("notConnected");
   });
 
   it("does not show not-connected copy on read failure", () => {
@@ -178,6 +180,26 @@ describe("ConnectionsResults", () => {
       " → (友人) →  ↔ (ally) ↔ 中間 ← (師弟) ← ",
     );
     expect(container.textContent).toContain("between:1");
+  });
+
+  it("並行する関係と逆向きの関係をそれぞれの番号で判定する", () => {
+    const { container } = render(
+      <ConnectionsResults
+        {...base}
+        result={{ kind: "list", paths: [path] }}
+        evidenceRelationIds={new Set(["r2", "r3"])}
+      />,
+    );
+    fireEvent.click(screen.getByText("codex.connections.showEvidence"));
+    expect(container.textContent).toContain(
+      "始点 → (友人) → 中間codex.connections.evidenceUnrecorded",
+    );
+    expect(container.textContent).toContain(
+      "始点 ↔ (ally) ↔ 中間codex.connections.evidenceRecorded",
+    );
+    expect(container.textContent).toContain(
+      "中間 ← (師弟) ← 終点codex.connections.evidenceRecorded",
+    );
   });
 
   it("marks excluded entries and explains the path cannot be sent", () => {
