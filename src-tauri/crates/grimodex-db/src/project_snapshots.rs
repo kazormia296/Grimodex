@@ -6792,6 +6792,49 @@ mod tests {
     }
 
     #[test]
+    fn missing_semantic_keys_of_branches_and_setups_follow_the_migration_columns(
+    ) -> anyhow::Result<()> {
+        let plan = |table: SnapshotRestoreTable, row: Value| SnapshotInsertPlan {
+            table,
+            row: row.as_object().expect("row").clone(),
+            mode: SnapshotInsertMode::Insert,
+        };
+        let branch = |id: &str, kind: &str| {
+            json!({"id": id, "from_thread_id": "t1", "to_thread_id": "t2",
+                   "at_node_id": "n", "kind": kind})
+        };
+        let setup = |id: &str, from: i64| {
+            json!({"id": id, "foreshadow_id": "f", "scene_id": "s",
+                   "from_pos": from, "to_pos": 9})
+        };
+        let mut inserts = vec![
+            plan(SnapshotRestoreTable::PlotThreadBranches, branch("z", "split")),
+            plan(SnapshotRestoreTable::PlotThreadBranches, branch("a", "split")),
+            plan(SnapshotRestoreTable::PlotThreadBranches, branch("b", "merge")),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("z", 3)),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("a", 3)),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("b", 4)),
+        ];
+        fill_legacy_semantic_keys(&mut inserts)?;
+        let keys = inserts
+            .iter()
+            .map(|insert| insert.row["semantic_key"].as_str().expect("key"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "t1|t2|n|split",
+                "t1|t2|n|split#dup:a",
+                "t1|t2|n|merge",
+                "f|s|3|9",
+                "f|s|3|9#dup:a",
+                "f|s|4|9",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn body_restore_preserves_event_date_origin_and_accepts_legacy_rows() -> anyhow::Result<()> {
         let db = fixture();
         db.execute(

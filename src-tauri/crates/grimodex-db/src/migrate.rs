@@ -18,6 +18,7 @@ mod identity_correction_v53;
 pub(crate) const LEGACY_DUPLICATE_TAG: &str = "#dup:";
 
 // 公開版の表と構造スナップショットは、同じ列順で自然キーを補う。
+// 同じ組の行は消さずに残し、2 件目からは接尾辞を付けてキーを一意に保つ。
 pub(crate) fn legacy_semantic_key_columns(table: &str) -> Option<&'static [&'static str]> {
     match table {
         "plot_thread_scene_links" => Some(&["thread_id", "node_id", "phase_type"]),
