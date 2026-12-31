@@ -196,7 +196,11 @@ it("同名の場面・マーク・伏線・設定・ノート・会話・マッ�
   const index = vi.spyOn(sceneIndex, "buildScenePathIndex");
   const files = await zipWithChats();
   const read = (path: string) => strFromU8(files[path]);
-  expect(index.mock.calls[0][1]).toEqual(new Set(Object.keys(files)));
+  expect(index.mock.calls[0][1]).toEqual(
+    new Set(
+      Object.keys(files).map((path) => path.normalize("NFC").toLowerCase()),
+    ),
+  );
   expect(Object.keys(files)).toHaveLength(3 * 7 + 3);
   expect(JSON.parse(read("manifest.json")).project.id).toBe("p");
   expect(read("codex/character/Key.md")).toContain('name: "Key"');

@@ -16,25 +16,33 @@ export function slugifyTitle(title: string): string {
   return slug;
 }
 
-/** Reserve one namespace at a time. Sidecars share the selected stem. */
+/** Names that differ only in case or Unicode form share a file on some disks. */
+function pathKey(path: string): string {
+  return path.normalize("NFC").toLowerCase();
+}
+
+/**
+ * Reserve one namespace at a time. Sidecars share the selected stem.
+ * `used` holds comparison keys, not the paths themselves.
+ */
 export function reservePaths(
   used: Set<string>,
   stems: string[],
   suffixes: string[],
 ): string[] {
   // A generated suffix must never take another item's original name.
-  const originals = new Set(stems);
+  const originals = new Set(stems.map(pathKey));
   const next = new Map<string, number>();
   return stems.map((stem) => {
     let candidate = stem;
-    let n = next.get(stem) ?? 2;
-    while (suffixes.some((suffix) => used.has(candidate + suffix))) {
+    let n = next.get(pathKey(stem)) ?? 2;
+    while (suffixes.some((suffix) => used.has(pathKey(candidate + suffix)))) {
       do {
         candidate = `${stem}-${n++}`;
-      } while (originals.has(candidate));
-      next.set(stem, n);
+      } while (originals.has(pathKey(candidate)));
+      next.set(pathKey(stem), n);
     }
-    for (const suffix of suffixes) used.add(candidate + suffix);
+    for (const suffix of suffixes) used.add(pathKey(candidate + suffix));
     return candidate;
   });
 }

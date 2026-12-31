@@ -23,7 +23,7 @@ describe("slug", () => {
   });
 
   it("付随ファイルだけの衝突でも同じ組の全パスをまとめて予約する", () => {
-    const used = new Set(["dir/Key.marks.json", "dir/Key-3.md"]);
+    const used = new Set(["dir/key.marks.json", "dir/key-3.md"]);
     const stems = reservePaths(
       used,
       ["dir/Key", "dir/Key-2"],
@@ -32,14 +32,32 @@ describe("slug", () => {
     expect(stems).toEqual(["dir/Key-4", "dir/Key-2"]);
     expect(used).toEqual(
       new Set([
-        "dir/Key.marks.json",
-        "dir/Key-3.md",
-        "dir/Key-2.md",
-        "dir/Key-2.marks.json",
-        "dir/Key-4.md",
-        "dir/Key-4.marks.json",
+        "dir/key.marks.json",
+        "dir/key-3.md",
+        "dir/key-2.md",
+        "dir/key-2.marks.json",
+        "dir/key-4.md",
+        "dir/key-4.marks.json",
       ]),
     );
+  });
+
+  it("大文字小文字や Unicode の合成形だけが違う名前にも連番を付ける", () => {
+    expect(resolveSlugs(["Key", "key", "KEY"])).toEqual([
+      "Key",
+      "key-2",
+      "KEY-3",
+    ]);
+    expect(resolveSlugs(["caf\u00e9", "cafe\u0301"])).toEqual([
+      "caf\u00e9",
+      "cafe\u0301-2",
+    ]);
+    expect(resolveSlugs(["Key", "Key", "Key-2", "key-3"])).toEqual([
+      "Key",
+      "Key-4",
+      "Key-2",
+      "key-3",
+    ]);
   });
 
   it("zero-pads indices", () => {
