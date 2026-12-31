@@ -42,7 +42,6 @@ export function AiProjectSettings() {
   const { project, isLoading, updateField, updateAiPolicy } =
     useProjectSettings();
   const runtimeCapabilities = useRuntimeCapabilities();
-  const autoAcceptBody = useSettingBoolean("ai.autoAcceptBodyProposals", false);
   const semanticRecall = useSettingBoolean("ai.semanticRecall", true);
   const hybridRecall = useSettingBoolean("ai.hybridRecall", true);
   const semanticReranker = useSettingBoolean("ai.semanticReranker", false);
@@ -204,24 +203,6 @@ export function AiProjectSettings() {
               handleToggleChange("knowledgeWrite", e.target.checked)
             }
             className="h-4 w-4 cursor-pointer rounded border-input"
-          />
-        </SettingRow>
-        <SettingRow
-          label={t(
-            "settings.project.aiAutoAcceptBody",
-            "本文提案の自動適用（ヘッドレス）",
-          )}
-          description={t(
-            "settings.project.aiAutoAcceptBodyDesc",
-            "MCP/エージェントの本文提案を人間の承認なしで自動適用する。対象は末尾への追記と、一意なアンカー位置を指定した本文途中への挿入。置換とアンカー無しの挿入は常に手動レビューに回る。本文書き込みポリシーが ON のときのみ有効。",
-          )}
-        >
-          <input
-            type="checkbox"
-            checked={autoAcceptBody.value}
-            disabled={!currentPolicy.toggles.bodyWrite}
-            onChange={(e) => autoAcceptBody.setValue(e.target.checked)}
-            className="h-4 w-4 cursor-pointer rounded border-input disabled:cursor-not-allowed disabled:opacity-50"
           />
         </SettingRow>
         <SettingRow
