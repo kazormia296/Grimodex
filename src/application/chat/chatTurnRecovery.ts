@@ -17,6 +17,7 @@ import {
   type AssistantRowReservation,
 } from "./chatAssistantRowReservation";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import type { SessionTitleRoute } from "@/features/chat/chatContentGeneration";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
 import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -169,7 +170,7 @@ export function createTurnRecovery(input: {
   transportStarted: () => boolean;
   isAgentPath: boolean;
   mastraInBackground?: () => boolean;
-  titleRoute?: ResolvedChatTurnRoute | null;
+  titleRoute?: SessionTitleRoute | null;
   transport: string | null;
   getSessionId: () => string | null;
   chatScope: ChatState["chatScope"];

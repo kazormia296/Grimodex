@@ -7,7 +7,7 @@ import {
   computeChatHistoryRevision,
 } from "@/features/chat/historyRevision";
 import type { codexAppApi } from "@/features/chat/lazyRuntimeApi";
-import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import type { SessionTitleRoute } from "@/features/chat/chatContentGeneration";
 import type { TurnTransport } from "@/features/chat/turn/turnCoordinator";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
@@ -99,7 +99,7 @@ interface NormalTurnFinalizeInput {
   isFirstResponse: boolean;
   lastMsg: ChatMessage;
   content: string;
-  titleRoute: ResolvedChatTurnRoute | null;
+  titleRoute: SessionTitleRoute | null;
   projectCtx: Awaited<ReturnType<typeof fetchRequiredProjectContext>>;
   isCodexAppServer: boolean;
   turnWorkspaceIdentity: ImeWorkspaceIdentity | null;

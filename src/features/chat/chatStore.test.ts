@@ -6937,6 +6937,89 @@ describe("useChatStore", () => {
       }
     });
 
+    it.each(["既定を変更", "題名ロールを変更", "題名ロールを後から追加"])(
+      "CLI の応答中に%sしても開始時の題名ロール以外には送らない",
+      async (change) => {
+        const cliApi = await import("./cliApi");
+        const { useSettingsStore } =
+          await import("@/features/settings/settingsStore");
+        const { cache } = useSettingsStore.getState();
+        const { settings } = useAiSettingsStore.getState();
+        const { activeWorkspacePath } = useWorkspaceStore.getState();
+        const setRole = (provider: string) =>
+          useSettingsStore.setState({
+            cache: {
+              ...cache,
+              "aiModel.role.cheap": "title-model",
+              "aiModel.roleProviders": JSON.stringify({ cheap: { provider } }),
+            },
+          });
+        if (change !== "題名ロールを後から追加") setRole("openai");
+        const send = vi
+          .spyOn(cliApi, "sendCliChatStream")
+          .mockImplementation(async (_, _context, stream) => {
+            stream.onTextDelta("返事");
+            if (change === "既定を変更") {
+              useAiSettingsStore.setState({ settings: DEFAULT_AI_SETTINGS });
+            } else setRole("anthropic");
+            stream.onDone({ stopReason: "end_turn" });
+            return () => {};
+          });
+        onTestFinished(() => {
+          send.mockRestore();
+          vi.unstubAllGlobals();
+          useSettingsStore.setState({ cache });
+          useAiSettingsStore.setState({ settings });
+          useWorkspaceStore.setState({ activeWorkspacePath });
+        });
+        useWorkspaceStore.setState({
+          activeWorkspacePath: "/workspace/chat-store-test",
+        });
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            cli: { kind: "claude", binaryPath: "claude", model: "sonnet" },
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          agentMode: false,
+          ragEnabled: false,
+        });
+        mockGenerateSessionTitle.mockImplementationOnce(generateSessionTitle);
+        const bridge = installChatCaptureBridge(async () => ({
+          ok: true,
+          value: {
+            blocks: [{ type: "text", content: "題" }],
+            stopReason: "end_turn",
+          },
+        }));
+        await useChatStore.getState().sendMessage("質問");
+        expect(send).toHaveBeenCalledOnce();
+        expect(mockGenerateSessionTitle).toHaveBeenCalledOnce();
+        await mockGenerateSessionTitle.mock.results[0]!.value;
+        const titles = bridge.mock.calls.filter(
+          ([cmd]) => cmd === "send_chat_message",
+        );
+        if (change === "既定を変更") {
+          expect(titles).toEqual([
+            [
+              "send_chat_message",
+              expect.objectContaining({
+                provider: "openai",
+                model: "title-model",
+              }),
+            ],
+          ]);
+        } else {
+          expect(titles).toEqual([]);
+          expect(mockUpdateSessionTitleIfAutomatic).not.toHaveBeenCalled();
+        }
+      },
+    );
+
     it("does not publish a generated title after a manual rename wins during Codex generation", async () => {
       useAiSettingsStore.setState({
         settings: {

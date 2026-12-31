@@ -1375,7 +1375,113 @@ describe("Mastra の道具だけの返答の保存", () => {
         },
       );
 
-      it("従来 Agent も題名用ロールではなく返事の接続先に送る", async () => {
+      function setTitleRole(endpointId?: string, model = "title-model") {
+        useSettingsStore.setState(({ cache }) => ({
+          cache: {
+            ...cache,
+            "aiModel.role.cheap": model,
+            "aiModel.roleProviders": JSON.stringify({
+              cheap: endpointId
+                ? { provider: initial.provider, endpointId }
+                : {},
+            }),
+          },
+        }));
+      }
+
+      it.each(["接続先も指定", "モデルだけ指定"])(
+        "別の HTTP で返事をしても、題名は指定したロールへ一度だけ送る（%s）",
+        async (selection) => {
+          const requests = observeTitle();
+          const explicit = selection === "接続先も指定";
+          setTitleRole(explicit ? endpoint.id : undefined);
+          useAiSettingsStore.setState({
+            settings: {
+              ...initial,
+              activeOpenaiCompatibleEndpointId: second.id,
+            },
+            chatProviderOverride: "openai",
+            chatModelOverride: "gpt-4o",
+          });
+          onTestFinished(() => {
+            useAiSettingsStore.setState({
+              chatProviderOverride: null,
+              chatModelOverride: null,
+            });
+          });
+          useChatStore.setState({ agentMode: false });
+          const reply = vi
+            .spyOn(chatApi, "sendChatMessageStream")
+            .mockImplementation(async (_, _thinking, stream) => {
+              stream.onTextDelta("返事");
+              stream.onDone({ stopReason: "end_turn" });
+              return () => {};
+            });
+          await chat().sendMessage("質問");
+          expect(reply.mock.calls[0]?.[8]).toBe("openai");
+          const target = explicit ? endpoint : second;
+          expect(await requests()).toEqual([
+            expect.objectContaining({
+              provider: initial.provider,
+              model: "title-model",
+              endpointId: target.id,
+              expectedOpenaiCompatibleBaseUrl: target.baseUrl,
+              apiVariant: explicit ? endpoint.apiVariant : null,
+              auditContext: expect.objectContaining({
+                pathId: "session_title",
+              }),
+            }),
+          ]);
+        },
+      );
+
+      it.each([
+        "接続先を変更",
+        "モデルを変更",
+        "ロールを解除",
+        "IPC 直前に変更",
+        "接続先が未登録",
+        "接続先を削除",
+        "同じ ID の URL を変更",
+        "API 版を変更",
+      ])("題名ロール：%s → どこにも送らず題名も書かない", async (change) => {
+        const requests = observeTitle(
+          change === "IPC 直前に変更"
+            ? () => setTitleRole(second.id)
+            : undefined,
+        );
+        const target = { ...endpoint };
+        const settings = {
+          ...initial,
+          activeOpenaiCompatibleEndpointId: second.id,
+          openaiCompatibleEndpoints: [target, second],
+        };
+        useAiSettingsStore.setState({ settings });
+        setTitleRole(change === "接続先が未登録" ? "missing" : target.id);
+        respond({ finalText: "返事", toolCallRecords: [] }, () => {
+          if (change === "接続先を変更") setTitleRole(second.id);
+          if (change === "モデルを変更") setTitleRole(target.id, "other");
+          if (change === "ロールを解除") setTitleRole(undefined, "");
+          if (change === "同じ ID の URL を変更")
+            target.baseUrl = second.baseUrl;
+          if (change === "接続先を削除" || change === "API 版を変更") {
+            useAiSettingsStore.setState({
+              settings: {
+                ...settings,
+                openaiCompatibleEndpoints:
+                  change === "接続先を削除"
+                    ? [second]
+                    : [{ ...target, apiVariant: null }, second],
+              },
+            });
+          }
+        });
+        await chat().sendMessage("質問");
+        expect(await requests()).toEqual([]);
+        expect(chatApi.updateSessionTitleIfAutomatic).not.toHaveBeenCalled();
+      });
+
+      it("従来 Agent も返事と別の題名用ロールに送る", async () => {
         const requests = observeTitle();
         useSettingsStore.setState(({ cache }) => ({
           cache: {
@@ -1400,9 +1506,9 @@ describe("Mastra の道具だけの返答の保存", () => {
         expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
         expect(await requests()).toEqual([
           expect.objectContaining({
-            provider: initial.provider,
-            model: initial.model,
-            endpointId: endpoint.id,
+            provider: "openai",
+            model: "other-model",
+            endpointId: null,
           }),
         ]);
       });

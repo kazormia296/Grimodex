@@ -102,11 +102,15 @@ function endpointUrl(settings: AiSettings, id: string | null) {
     ?.baseUrl?.trim();
 }
 
-/** HTTP の回は返事の経路で生成する。null は従来の仮題、undefined は題名を更新しない。 */
+export type SessionTitleRoute = ResolvedChatTurnRoute & {
+  readonly isTitleRoleCurrent?: () => boolean;
+};
+
+/** 送信開始時の題名ロール、未指定なら返事の経路を使う。null は仮題、undefined は更新なし。 */
 export async function generateSessionTitle(
   userMessage: string,
   assistantReply: string,
-  target: ResolvedChatTurnRoute | string | null,
+  target: SessionTitleRoute | string | null,
   lang = "ja",
   projectId?: string | null,
 ): Promise<string | null | undefined> {
@@ -124,8 +128,8 @@ export async function generateSessionTitle(
   }
   if (target === null) return undefined;
   const route = typeof target === "string" ? null : target;
-  // CLI は単発送信に対応しない。明示した HTTP ロールを使う既存の回も、既定の切替後は送らない。
-  const httpRoute = route?.provider === "cli" ? null : route;
+  // CLI 自体は単発送信に対応しない。応答後に追加された HTTP ロールも使わない。
+  if (route?.provider === "cli") return undefined;
   const baseUrl =
     route?.provider === "openai-compatible"
       ? endpointUrl(route.effectiveSettings, route.resolvedEndpointId)
@@ -133,8 +137,7 @@ export async function generateSessionTitle(
   const routeAvailable = () => {
     if (!route) return true;
     const settings = useAiSettingsStore.getState().settings;
-    if (!settings) return false;
-    if (route.provider === "cli") return settings.provider === "cli";
+    if (!settings || route.isTitleRoleCurrent?.() === false) return false;
     if (!route.provider?.trim() || !route.model.trim()) return false;
     if (route.provider === "openai-compatible") {
       return (
@@ -155,18 +158,16 @@ export async function generateSessionTitle(
   try {
     if (lang !== "en") await ensurePromptsForLanguage(lang);
     const { invokeSingleShotChat } = await loadSingleShotTransport();
-    const ov = httpRoute
+    const ov = route
       ? {
-          provider: httpRoute.provider,
-          model: httpRoute.model,
-          apiVariant: httpRoute.apiVariant,
-          endpointId: httpRoute.resolvedEndpointId,
-          expectedOllamaEndpoint: httpRoute.resolvedOllamaEndpoint,
+          provider: route.provider,
+          model: route.model,
+          apiVariant: route.apiVariant,
+          endpointId: route.resolvedEndpointId,
+          expectedOllamaEndpoint: route.resolvedOllamaEndpoint,
           ...(baseUrl && { expectedOpenaiCompatibleBaseUrl: baseUrl }),
         }
       : resolveRoleSendOverride("session_title");
-    if (route?.provider === "cli" && (!ov.provider || !ov.model?.trim()))
-      return undefined;
     const effectiveModel =
       ov.model ?? (typeof target === "string" ? target : target.model);
     const thinkingParams = buildThinkingParams(
@@ -205,7 +206,7 @@ export async function generateSessionTitle(
     void recordAiUsage({
       surface: "session_title",
       model: effectiveModel,
-      ...(httpRoute && { provider: httpRoute.provider }),
+      ...(route && { provider: route.provider }),
       projectId,
       tokensIn: response.inputTokens,
       tokensOut: response.outputTokens,

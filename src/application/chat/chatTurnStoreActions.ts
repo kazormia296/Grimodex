@@ -15,6 +15,7 @@ import type {
 } from "@/features/chat/modelRouting";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
 import {
+  captureSessionTitleRole,
   type getChatApiVariant,
   isTurnConversationCurrent,
   type isTurnSendConditionUnchanged,
@@ -226,21 +227,19 @@ export function createChatTurnStoreActions(
       const [content, commandInstruction, options, begin] = args;
       if (!content.trim() || englishPrompts.guard()) return;
       if (options?._retryTurn && !options._retryTurn.current()) return;
+      const titleRole = captureSessionTitleRole();
       const sourceId = ports.get().activeSessionId;
       const sendStopGeneration = turnLifecycle.stopGenerationVersion(sourceId);
       const turnCoordinator = turnRuntime.coordinator;
       const ready = turnLifecycle.beforeSend(sendStopGeneration, sourceId);
       if (!(ready instanceof Promise ? await ready : ready)) return;
       if (ports.get().activeSessionId !== sourceId) return;
-      const preflightDecision = prepareChatTurn({
+      const decision = prepareChatTurn({
         content,
         commandInstruction,
         options,
       });
-      const preflight =
-        preflightDecision instanceof Promise
-          ? await preflightDecision
-          : preflightDecision;
+      const preflight = decision instanceof Promise ? await decision : decision;
       if (
         !turnLifecycle.isStopGenerationCurrent(sendStopGeneration, sourceId) ||
         !preflight
@@ -276,6 +275,7 @@ export function createChatTurnStoreActions(
         chatModelEarly,
         xprov,
       } = preflight;
+      const titleRoute = titleRole === undefined ? turnRoute : titleRole;
       // 元の発言行は追加・削除・変更しない。新規採番する SDK では再利用できない。
       const reusesUserRow = Boolean(options?._sourceUserMessage);
       const rowApi = userRowApi(chatApi, userMsg, options?._sourceUserMessage);
@@ -658,7 +658,7 @@ export function createChatTurnStoreActions(
         runtime: turnRuntime,
         turnId: sendTurnId,
         mastraInBackground,
-        titleRoute: turnRoute,
+        titleRoute,
         workspaceIdentity: turnWorkspaceIdentity,
         projectId: turnProjectId,
         userMessage: userMsg,
@@ -1819,7 +1819,7 @@ export function createChatTurnStoreActions(
                   isFirstResponse,
                   lastMsg,
                   content,
-                  titleRoute: turnRoute,
+                  titleRoute,
                   projectCtx,
                   isCodexAppServer,
                   turnWorkspaceIdentity,
