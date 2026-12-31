@@ -134,8 +134,8 @@ describe("EditorStatsFooter", () => {
         isLoading={false}
       />,
     );
-    expect(screen.getByTestId("char-count")).toHaveTextContent("2 字");
-    expect(setCharCount).toHaveBeenCalledWith("scene-1", 2);
+    expect(screen.getByTestId("char-count")).toHaveTextContent("3 字");
+    expect(setCharCount).toHaveBeenCalledWith("scene-1", 3);
     editor.destroy();
   });
 

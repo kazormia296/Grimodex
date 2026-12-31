@@ -732,7 +732,7 @@ function MountedSceneBlock({
         // 全文 walk する (EditorPane.onUpdate と同じ制限 — 一度本文を観測
         // したらこの分岐は恒久 skip)。
         if (wasEmptyRef.current) {
-          const count = countSceneBodyCharsForDisplay(e.state.doc);
+          const count = getDocText(e.state.doc).length;
           if (count > 0) {
             wasEmptyRef.current = false;
             if (shouldAutoDraftTransition(count, true, nodeStatusRef.current)) {
@@ -1387,7 +1387,7 @@ function MountedSceneBlock({
       const count = countSceneBodyCharsForDisplay(editor!.state.doc);
       setCharCount(count);
       setIsLoading(false);
-      wasEmptyRef.current = count === 0;
+      wasEmptyRef.current = getDocText(editor!.state.doc).length === 0;
       useTreeStore.getState().setCharCount(sceneId, count);
 
       // Load authorship spans. This sidecar is optional: failure must not leave
