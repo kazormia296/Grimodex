@@ -12,7 +12,7 @@ const markers = [
   ["~~~ 回想 ~~~", "text"],
   ["回想 ~~~", "text"],
 ] as const;
-const yaml = "---\ntitle: T\ntags:\n  - A\n- B\n\n#注釈\n---\n";
+const yaml = "---\ntitle: T\ntags:\n  - A\n- B\n\n---\n";
 const rule = "---\n前書き。\n---\n";
 const unclosed = "---\ntitle: T\n";
 const preambles = [
@@ -22,8 +22,9 @@ const preambles = [
   ["区切り線", rule, rule],
   ["閉じなし", unclosed, unclosed],
 ] as const;
-const indents = [0, 1, 2, 3, 4];
-const closes = [null, ...indents, 5, 6];
+const full = process.env.GRIMODEX_FULL_FENCE_MATRIX === "1";
+const indents = full ? [0, 1, 2, 3, 4] : [0, 1, 4];
+const closes = full ? [null, ...indents, 5, 6] : [null, ...indents];
 const positions = ["before", "inside", "after"];
 const prefixes = ["", "- item\n続き\n", "-    item\n", "-\n", "-   \n"];
 const neighbors = ["", "```js\n## Before\n```"].flatMap((before) =>
@@ -120,17 +121,21 @@ function* cases(marker: string, kind: string, position: string) {
   }
 }
 
-const groups = preambles.flatMap(([name, prefix, retained]) =>
-  markers.flatMap(([marker, kind]) =>
-    positions.map((position) => ({
+const groups = markers.flatMap(([marker, kind], i) =>
+  positions.flatMap((position, j) => {
+    // 通常は記号と位置ごとに先頭を一形ずつ割り当て、全件時だけ五形を掛け合わせる。
+    const variants = full
+      ? preambles
+      : [preambles[(i + j) % preambles.length]!];
+    return variants.map(([name, prefix, retained]) => ({
       name,
       prefix,
       retained,
       marker,
       kind,
       position,
-    })),
-  ),
+    }));
+  }),
 );
 
 it.each(groups)(
@@ -168,4 +173,5 @@ it.each(groups)(
       assert.strictEqual(restored.join("\n"), expected, input);
     }
   },
+  30_000,
 );

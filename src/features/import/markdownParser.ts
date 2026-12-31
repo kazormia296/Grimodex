@@ -64,26 +64,31 @@ function fenceEnds(lines: string[]) {
   return open ? undefined : ends;
 }
 
-/** 区切り線の間に普通の文が一行でもあれば、前書き全体を残す。 */
+/** キーのない区切りや、# 行・普通の文を含む前書きは丸ごと残す。 */
 function frontmatterLength(lines: string[]): number {
   if (lines[0] !== "---") return 0;
+  let hasKey = false;
   let afterKey = false;
   for (let index = 1; index < lines.length; index++) {
     const line = lines[index]!;
-    if (line === "---") return index + 1;
-    if (!line.trim() || line.startsWith("#")) continue;
+    if (line === "---") return hasKey ? index + 1 : 0;
+    if (!line.trim()) {
+      afterKey = false;
+      continue;
+    }
     if (afterKey && /^[ \t]/.test(line)) continue;
     afterKey = /^[A-Za-z0-9_.-]+:(?:[ \t]|$)/.test(line);
-    if (!afterKey && !/^-[ \t]+\S/.test(line)) return 0;
+    if (afterKey) hasKey = true;
+    else if (!/^-[ \t]+\S/.test(line)) return 0;
   }
   return 0;
 }
 
-/** 囲みの曖昧さはファイル全体で調べ、見出しと本文からは先頭の YAML を除く。 */
+/** 囲みは YAML を含むファイル全体で調べ、単一ファイルだけ先頭の YAML を除く。 */
 function markdownContent(text: string, mode: MarkdownMode) {
   const lines = text.split(lineBreak);
   const ends = fenceEnds(lines);
-  const start = frontmatterLength(lines);
+  const start = mode === "single" ? frontmatterLength(lines) : 0;
   const headings = new Map<number, { level: number; title: string }>();
   for (let index = start; index < lines.length; index++) {
     const end = ends?.get(index);

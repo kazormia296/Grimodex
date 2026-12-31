@@ -20,6 +20,14 @@ function makeZip(files: Record<string, string>): Uint8Array {
   return zipSync(input);
 }
 
+function parseFolderAndZip(files: Record<string, string>) {
+  const entries = Object.entries(files).map(([relPath, content]) => ({
+    relPath,
+    content,
+  }));
+  return [parseMarkdownMulti(entries), parseMarkdownZip(makeZip(files))];
+}
+
 const continuedLists = [
   ["箇条書きの閉じ忘れ", "- item\n  ```sh\n  code"],
   ["箇条書きの4桁の閉じ", "- a\n  ```\n  code\n    ```"],
@@ -28,7 +36,73 @@ const continuedLists = [
 ] as const;
 const nextBlock = "```\nTwo\n```";
 const emptyAfterTitle = "# T\n#  \n## C\n### S\nB";
-const yaml = "---\ntitle: 題\ntags:\n  - A\n- B\n\n# 注釈\n---";
+const yaml = "---\ntitle: 題\ntags:\n  - A\n- B\n\n---";
+
+it.each(["", "title: 題\n"])(
+  "区切り線の間の # 第一章を単一・フォルダ・ZIP の題名に残す（%j）",
+  (key) => {
+    const content = `---\n${key}# 第一章\n---\n本文`;
+    const bodyMarkdown = `---\n${key}---\n本文`;
+    expect(parseMarkdownSingle(content).chapters).toMatchObject([
+      { title: "第一章", scenes: [{ bodyMarkdown }] },
+    ]);
+    for (const result of parseFolderAndZip({ "scene.md": content })) {
+      expect(result.projectTitle).toBe("第一章");
+      expect(result.tree).toMatchObject([{ title: "第一章", bodyMarkdown }]);
+    }
+  },
+);
+
+it("乱数で作った先頭部でも master が残した題名と本文を 3 経路で保つ", () => {
+  let seed = 12345;
+  for (let sample = 0; sample < 512; sample++) {
+    const mark = sample % 2 ? "#" : "##";
+    const parts = [
+      "title: 題",
+      "tags:\n  - A",
+      "- B",
+      "場所: 東京",
+      "#注釈",
+      "a:\n\n  字下げ。",
+      "前書き。",
+      `${mark} 第一章\n冒頭。`,
+      mark === "#" ? "# 次章\n続き。" : "##  \n続き。",
+    ];
+    const prefix = Array.from({ length: 1 + (sample % 8) }, () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return parts[seed % parts.length];
+    });
+    const content = ["---", ...prefix, "---", `${mark} 結び`, "終。"].join(
+      "\n",
+    );
+
+    // 見出しが一段だけなら、master の単一経路は最初の章から全行を保持する。
+    const [, ...masterChapters] = content.split(`\n${mark} `);
+    const { chapters } = parseMarkdownSingle(content);
+    expect(chapters, content).toHaveLength(masterChapters.length);
+    masterChapters.forEach((chapter, index) => {
+      const [title, ...lines] = chapter.split("\n");
+      const body = lines.join("\n");
+      const actual = chapters[index]!;
+      expect(actual.title, content).toBe(title!.trim() || "Untitled");
+      // 今回は最初の場面に前書きが加わる場合がある。
+      expect(actual.scenes, content).toHaveLength(1);
+      expect(actual.scenes[0]?.title, content).toBe(actual.title);
+      const imported = actual.scenes[0]?.bodyMarkdown;
+      const retained = index === 0 ? imported?.slice(-body.length) : imported;
+      expect(retained, content).toBe(body);
+    });
+
+    // master のフォルダ・ZIP は最初の H1 だけを題名に移す。
+    const first = /^# (.+)$/m.exec(content);
+    const title = first?.[1] ?? "scene";
+    const bodyMarkdown = content.replace(/^# .+\n/m, "");
+    for (const result of parseFolderAndZip({ "scene.md": content })) {
+      expect(result.projectTitle, content).toBe(title);
+      expect(result.tree, content).toMatchObject([{ title, bodyMarkdown }]);
+    }
+  }
+});
 
 describe("parseMarkdownSingle", () => {
   it.each(["\u3000", "\u00a0", "\u2028"])(
@@ -316,6 +390,20 @@ Content here.
     ]);
   });
 
+  it("4 本の囲みの中の 3 本では閉じず、内側の見出しも本文に残す", () => {
+    const body = "````\n```\n## 内側\n```\n## 外側の続き\n````";
+    const result = parseMarkdownSingle(`# 章\n## 前\n${body}\n## 後\n本文`);
+    expect(result.chapters).toMatchObject([
+      {
+        title: "章",
+        scenes: [
+          { title: "前", bodyMarkdown: body },
+          { title: "後", bodyMarkdown: "本文" },
+        ],
+      },
+    ]);
+  });
+
   it("長い囲みに同じ記号の言語指定があれば前後とも見出しで分ける", () => {
     const body = "Intro\n\n````md\n### Example\n~~~\n``` text\n## Code\n`````";
     const result = parseMarkdownSingle(
@@ -422,6 +510,7 @@ Content here.
 
   it.each([
     ["YAML のみ", yaml, "B"],
+    ["キー直後の字下げ文", "---\na:\n  続きの文。\n---", "B"],
     ["YAML に続く前書き", `${yaml}\n前書き。`, "前書き。\nB"],
     ["区切り線", "---\n前書き。\n---", "---\n前書き。\n---\nB"],
     ["閉じなし", "---\ntitle: 題", "---\ntitle: 題\nB"],
@@ -434,6 +523,27 @@ Content here.
     const result = parseMarkdownSingle(`${prefix}\n# C\n## S\nB`);
     expect(result.chapters).toMatchObject([
       { title: "C", scenes: [{ title: "S", bodyMarkdown: body }] },
+    ]);
+  });
+
+  it("閉じがないままファイル末尾に達しても区切りとキーを残す", () => {
+    const content = "---\ntitle: 題";
+    expect(parseMarkdownSingle(content).chapters).toMatchObject([
+      { scenes: [{ bodyMarkdown: content }] },
+    ]);
+  });
+
+  it.each([
+    "- A\n- B",
+    "",
+    "title: 題\n#注釈",
+    "title: 題\n\n  字下げの文。",
+    "title: 題\n場所: 東京",
+  ])("区切り線の間が %j なら前書き全体を残す", (lines) => {
+    const prefix = `---\n${lines}\n---`;
+    const result = parseMarkdownSingle(`${prefix}\n# C\n本文`);
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ bodyMarkdown: `${prefix}\n本文` }] },
     ]);
   });
 
@@ -806,18 +916,15 @@ describe("parseMarkdownMulti", () => {
     ]);
   });
 
-  it("フォルダと ZIP では各ファイルの YAML の注釈を題名にせず前書きを残す", () => {
+  it("フォルダと ZIP では各ファイルの YAML も前書きも本文に残す", () => {
     const files = {
       "a.md": `${yaml}\n前書き。\n# 題名\n本文`.replaceAll("\n", "\r\n"),
       "b.md": "---\n前書き。\n---\n# 次\n本文",
     };
-    const folder = parseMarkdownMulti(
-      Object.entries(files).map(([relPath, content]) => ({ relPath, content })),
-    );
-    for (const result of [folder, parseMarkdownZip(makeZip(files))]) {
+    for (const result of parseFolderAndZip(files)) {
       expect(result.projectTitle).toBe("題名");
       expect(result.tree).toMatchObject([
-        { title: "題名", bodyMarkdown: "前書き。\n本文" },
+        { title: "題名", bodyMarkdown: `${yaml}\n前書き。\n本文` },
         { title: "次", bodyMarkdown: "---\n前書き。\n---\n本文" },
       ]);
     }
