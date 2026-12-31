@@ -66,6 +66,7 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 const mockSaveBeatsOnly = vi.hoisted(() => vi.fn());
+const mockSavePlacedBeatPreviewOnly = vi.hoisted(() => vi.fn());
 const keepBanner = vi.hoisted(() => ({
   onKeepMine: async () => {},
   version: vi.fn(),
@@ -74,6 +75,7 @@ vi.mock("@/features/tree/api", () => ({
   loadSceneFull: mockLoadSceneFull,
   getSceneVersion: keepBanner.version,
   saveSceneBeatsOnly: mockSaveBeatsOnly,
+  savePlacedBeatPreviewOnly: mockSavePlacedBeatPreviewOnly,
 }));
 // Grid の書込みの直前の読み（loadBeatOperationTarget）は、各試験の偽の DB の列を返す模型にする。
 const mockLoadBeatTarget = vi.hoisted(() => vi.fn());
@@ -446,6 +448,7 @@ beforeEach(() => {
   createdEditors.length = 0;
   useExternalWriteStore.getState().clear();
   useTreeStore.setState({ nodePreviews: {} });
+  mockSavePlacedBeatPreviewOnly.mockClear();
   inlineAiSpies.generate.mockClear();
   inlineAiSpies.accept.mockClear();
   inlineAiSpies.reject.mockClear();
@@ -484,6 +487,7 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
       );
     });
     expect(mockPersist).not.toHaveBeenCalled();
+    expect(mockSavePlacedBeatPreviewOnly).not.toHaveBeenCalled();
   });
 
   it("mention 入りシーンを失わずロードし、編集後の unmount flush は persistSceneBody に到達する", async () => {

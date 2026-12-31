@@ -1,18 +1,48 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { fillPlacedBeatPreview } from "./placedBeatPreviewBackfill";
+import {
+  backfillPlacedBeatPreview,
+  fillPlacedBeatPreview,
+} from "./placedBeatPreviewBackfill";
 
 vi.mock("@/features/tree/api", () => ({
   savePlacedBeatPreviewOnly: vi.fn(),
 }));
 
-describe("fillPlacedBeatPreview", () => {
+import { savePlacedBeatPreviewOnly } from "@/features/tree/api";
+
+const binding = {
+  kind: "tree" as const,
+  id: "scene-1",
+  nodeType: "scene" as const,
+  storage: "database" as const,
+  loadedVersion: 7,
+};
+
+describe("placed beat preview backfill", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     useTreeStore.setState({ nodePreviews: {} });
   });
 
-  it("空の控えだけを本文 JSON から store に補い、保存しない", async () => {
-    const { savePlacedBeatPreviewOnly } = await import("@/features/tree/api");
+  it("場面の欠けた控えを DB に一度保存し、新しい版を返す", async () => {
+    vi.mocked(savePlacedBeatPreviewOnly).mockResolvedValue({
+      contentVersion: 8,
+      contentUpdatedAt: "2100-01-01T00:00:00.000Z",
+    });
+
+    await expect(
+      backfillPlacedBeatPreview(binding, "project-1", '["枠"]'),
+    ).resolves.toEqual({ ...binding, loadedVersion: 8 });
+    expect(savePlacedBeatPreviewOnly).toHaveBeenCalledOnce();
+    expect(savePlacedBeatPreviewOnly).toHaveBeenCalledWith("scene-1", {
+      placedBeatPreview: '["枠"]',
+      projectId: "project-1",
+      baseVersion: 7,
+    });
+  });
+
+  it("連続表示用の控えは空の store だけを補い、DB 保存しない", () => {
     const doc = {
       type: "doc",
       content: [{ type: "sceneBeat", content: [{ type: "text", text: "枠" }] }],
