@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { compareInstantValues } from "@/lib/time";
@@ -2963,6 +2964,14 @@ export async function resolveReloadConflict(
             );
             written = true;
           }
+        } catch (error) {
+          if (
+            error instanceof IpcInvokeError &&
+            error.code === "EXTERNAL_MOUNT_WRITE_CONFLICT"
+          ) {
+            toast.error(i18next.t("externalMount.toast.writeConflict"));
+          }
+          throw error;
         } finally {
           if (!written && pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);

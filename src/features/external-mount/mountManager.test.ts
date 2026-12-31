@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook } from "@testing-library/react";
+import { createElement } from "react";
+import { act, fireEvent, render, renderHook } from "@testing-library/react";
 import { toast } from "sonner";
+import i18next, { changeUiLanguage } from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
+import { ReloadConflictDialog } from "./components/ReloadConflictDialog";
 import type { TreeNodeLite } from "@/features/tree/api";
 
 const {
@@ -2428,6 +2432,85 @@ describe("reload conflict queue", () => {
           .toBe(true);
       },
     );
+
+    function failDirectWrite(
+      code: IpcInvokeError["code"] = "EXTERNAL_MOUNT_WRITE_CONFLICT",
+      message = "File changed",
+    ) {
+      const error = new IpcInvokeError("external_mount_write_file", {
+        code,
+        message,
+        retryable: false,
+        outcome: "failed",
+      });
+      mockWriteExternalFile.mockImplementationOnce(async () => {
+        expect(hasPendingWriteBack(key.id)).toBe(false);
+        throw error;
+      });
+      return error;
+    }
+
+    it.each([
+      [
+        "ja",
+        "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
+      ],
+      [
+        "en",
+        "The file changed outside the app, so nothing was written. Reload it and try again.",
+      ],
+    ])(
+      "直接の書込みの競合を一度だけ通知する（%s）",
+      async (language, message) => {
+        await changeUiLanguage(language);
+        try {
+          const error = failDirectWrite();
+          await expect(resolveReloadConflict("reload")).rejects.toBe(error);
+          expect(mockWriteExternalFile).toHaveBeenCalledExactlyOnceWith(
+            "root-1",
+            "chapter/01.md",
+            "external\n",
+            "external\n",
+          );
+          expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+        } finally {
+          await changeUiLanguage("ja");
+        }
+      },
+    );
+
+    it("再読込ボタンからの書込み競合を通知し、予約を戻して下書きと競合を残す", async ({
+      onTestFinished,
+    }) => {
+      const resolve = vi.spyOn(
+        await import("./mountManager"),
+        "resolveReloadConflict",
+      );
+      onTestFinished(() => resolve.mockRestore());
+      const error = failDirectWrite();
+      mockLoadSceneContent.mockResolvedValueOnce(pm("local\n"));
+      const view = render(createElement(ReloadConflictDialog));
+      onTestFinished(() => view.unmount());
+      fireEvent.click(
+        view.getByRole("button", { name: i18next.t("externalMount.reload") }),
+      );
+      // ボタン側が void で捨てる Promise を観測して、元の例外の伝播も確かめる。
+      await expect(resolve.mock.results[0].value).rejects.toBe(error);
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("externalMount.toast.writeConflict"),
+      );
+      expect(mockSaveSceneContent).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().conflicts).toEqual([
+        conflictFor("external\n"),
+      ]);
+      expectDrafts(true);
+    });
+
+    it("直接の書込みが ENOENT で失敗しても競合を通知しない", async () => {
+      const error = failDirectWrite("UNKNOWN", "ENOENT: no such file");
+      await expect(resolveReloadConflict("reload")).rejects.toBe(error);
+      expect(toast.error).not.toHaveBeenCalled();
+    });
 
     it("予約を戻す本文が読めなければ、予約を取り消さずに下書きと競合を残す", async () => {
       const error = new Error("load failed");

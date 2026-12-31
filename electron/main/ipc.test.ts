@@ -24,7 +24,17 @@ import {
 import * as mastraLoader from "./mastraAgentLoader.js";
 import * as mastraGate from "./mastraAgentTurnGate.js";
 import * as mastraEnv from "./mastraEnv.js";
-import { readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createExternalMountManager } from "./externalMount.js";
+import { createProfileDataGuard } from "./profileDataGuard.js";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
@@ -1900,6 +1910,49 @@ describe("legacy の台帳更新", () => {
       expect(f.evidence).not.toHaveBeenCalled();
     },
   );
+});
+
+it("Main の再読込書込みは外部変更を残して競合を返す", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gmx-mount-ipc-"));
+  const profile = join(dir, "profile");
+  const root = join(dir, "mount");
+  const mount = createExternalMountManager(() => {}, {
+    profileDataGuard: createProfileDataGuard(() => profile),
+  });
+  onTestFinished(async () => {
+    await mount.disposeAll();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20 });
+  });
+  mkdirSync(profile);
+  mkdirSync(root);
+  const target = { rootId: "r", relPath: "scene.md" };
+  const file = join(root, target.relPath);
+  writeFileSync(file, "initial");
+  registerIpcRouter(null, mount.handlers);
+  const invoke = invokeHandler();
+  const event = { sender: { id: 7, isDestroyed: () => false } };
+  await expect(
+    invoke(event, "external_mount_register", {
+      rootId: target.rootId,
+      path: root,
+      label: "R",
+    }),
+  ).resolves.toMatchObject({ ok: true });
+  const read = await invoke(event, "external_mount_read_file", target);
+  if (!read.ok) throw new Error(read.error);
+  writeFileSync(file, "external\r\n");
+  await expect(
+    invoke(event, "external_mount_write_file", {
+      ...target,
+      content: read.value,
+      expectedContent: read.value,
+    }),
+  ).resolves.toEqual({
+    ok: false,
+    error: "EXTERNAL_MOUNT_WRITE_CONFLICT",
+    kind: "conflict",
+  });
+  expect(readFileSync(file, "utf8")).toBe("external\r\n");
 });
 
 describe("Gate A2 IPC router", () => {
