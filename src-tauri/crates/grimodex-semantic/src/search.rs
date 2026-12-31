@@ -21,10 +21,10 @@
 
 #![allow(dead_code)]
 
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
-use crate::index::freshness::{saved_scene, IndexSpec, SceneKey};
+use crate::index::freshness::{checked_embedding, saved_scene, IndexSpec, SceneKey};
 use anyhow::{anyhow, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -70,13 +70,19 @@ struct CacheEntry {
     chunks: Arc<Vec<CachedChunk>>,
 }
 
+#[derive(PartialEq)]
+enum RepairStage {
+    Scheduled,
+    Started,
+}
+
 /// scene_id → キャッシュエントリ。
 ///
 /// `Mutex` は std (spawn_blocking 内で使うため、tokio mutex の block_on を避ける)。
 /// `Arc` を返すことで、cache hit 時にロックを早期 release してから scoring を行える。
 pub struct SearchCache {
     inner: Mutex<HashMap<String, CacheEntry>>,
-    attempted: Mutex<HashSet<(String, String, String)>>,
+    attempted: Mutex<HashMap<(String, String, String), RepairStage>>,
 }
 
 impl Default for SearchCache {
@@ -95,9 +101,24 @@ impl SearchCache {
 
     /// epoch をまたがず、失敗やキャッシュ追い出しでも再試行しない。
     pub(crate) fn request_repair(&self, project: &str, scene: &str, hash: &str) -> bool {
-        self.attempted
-            .lock()
-            .is_ok_and(|mut set| set.insert((project.into(), scene.into(), hash.into())))
+        self.attempted.lock().is_ok_and(|mut attempts| {
+            let Entry::Vacant(slot) = attempts.entry((project.into(), scene.into(), hash.into()))
+            else {
+                return false;
+            };
+            slot.insert(RepairStage::Scheduled);
+            true
+        })
+    }
+
+    /// 検索からの予約と保存・起動からの直接実行が重なっても、自動補修は一度だけ。
+    pub(crate) fn start_vector_repair(&self, project: &str, scene: &str, hash: &str) -> bool {
+        self.attempted.lock().is_ok_and(|mut attempts| {
+            attempts.insert(
+                (project.into(), scene.into(), hash.into()),
+                RepairStage::Started,
+            ) != Some(RepairStage::Started)
+        })
     }
 
     /// scene_id のキャッシュエントリを取り出す。識別子が一致しない stale エントリは
@@ -192,6 +213,17 @@ pub fn load_scene_chunks_from_db(
     embedding_dim: usize,
     chunker_version: &str,
 ) -> Result<Vec<CachedChunk>> {
+    // 再索引では一部に破損があっても正常な断片を再利用できる。
+    Ok(read_scene_chunks(db, scene_id, model_id, embedding_dim, chunker_version)?.0)
+}
+
+pub(crate) fn read_scene_chunks(
+    db: &Database,
+    scene_id: &str,
+    model_id: &str,
+    embedding_dim: usize,
+    chunker_version: &str,
+) -> Result<(Vec<CachedChunk>, bool)> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT sc.text, sc.char_start, sc.char_end, sc.dialogue_ratio,
@@ -211,44 +243,23 @@ pub fn load_scene_chunks_from_db(
             chunker_version
         ])?;
         let mut out = Vec::new();
+        let mut damaged = false;
         while let Some(row) = rows.next()? {
+            let Some(values) = checked_embedding(row.get_ref(4)?, embedding_dim) else {
+                damaged = true;
+                continue;
+            };
             // 個々の壊れた候補だけを落とし、SQL 自体の失敗は伝播する。
-            let (
-                Ok(text),
-                Ok(char_start),
-                Ok(char_end),
-                Ok(ratio),
-                Ok(embedding_bytes),
-                Ok(title),
-                Ok(content_hash),
-            ) = (
+            let (Ok(text), Ok(char_start), Ok(char_end), Ok(ratio), Ok(title), Ok(content_hash)) = (
                 row.get(0),
                 row.get(1),
                 row.get(2),
                 row.get::<_, f64>(3),
-                row.get::<_, Vec<u8>>(4),
                 row.get(5),
                 row.get(6),
-            )
-            else {
+            ) else {
                 continue;
             };
-            if embedding_bytes.len() != embedding_dim * 4 {
-                continue;
-            }
-            let mut embedding = Vec::with_capacity(embedding_dim);
-            for i in 0..embedding_dim {
-                let off = i * 4;
-                embedding.push(f32::from_le_bytes([
-                    embedding_bytes[off],
-                    embedding_bytes[off + 1],
-                    embedding_bytes[off + 2],
-                    embedding_bytes[off + 3],
-                ]));
-            }
-            if !embedding.iter().all(|v| v.is_finite()) {
-                continue;
-            }
             out.push(CachedChunk {
                 scene_id: scene_id.to_string(),
                 scene_title: title,
@@ -257,10 +268,10 @@ pub fn load_scene_chunks_from_db(
                 char_start,
                 char_end,
                 dialogue_ratio: ratio as f32,
-                embedding,
+                embedding: values.iter().copied().map(f32::from_le_bytes).collect(),
             });
         }
-        Ok(out)
+        Ok((out, damaged))
     })
 }
 
@@ -443,15 +454,10 @@ pub(crate) fn search_with_repairs(
         let arc = match cache.get(scene_id, model_id, embedding_dim, chunker_version)? {
             Some(a) => a,
             None => {
-                let chunks = load_scene_chunks_from_db(
-                    db,
-                    scene_id,
-                    model_id,
-                    embedding_dim,
-                    chunker_version,
-                )?;
-                // 空の読み出しには、後で本文と照合できる hash がない。
-                if chunks.is_empty() {
+                let (chunks, damaged) =
+                    read_scene_chunks(db, scene_id, model_id, embedding_dim, chunker_version)?;
+                // 空または一部破損なら、上位候補に残らなくても場面ごとに補修を判定する。
+                if chunks.is_empty() || damaged {
                     check(scene_id)?;
                     continue;
                 }

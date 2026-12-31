@@ -246,6 +246,13 @@ enum ReindexDomain {
 }
 
 #[cfg(feature = "semantic-embedding")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneIndexMode {
+    Automatic,
+    Manual,
+}
+
+#[cfg(feature = "semantic-embedding")]
 #[derive(Clone, Debug, Eq)]
 struct FlightKey {
     generation: u64,
@@ -321,16 +328,18 @@ struct ReindexFlight {
     ready: Condvar,
     model: ModelIdentity,
     leader_run_id: Option<String>,
+    on_open: bool,
 }
 
 #[cfg(feature = "semantic-embedding")]
 impl ReindexFlight {
-    fn new(model: ModelIdentity, leader_run_id: Option<String>) -> Self {
+    fn new(model: ModelIdentity, scene_run: Option<(&str, SceneIndexMode)>) -> Self {
         Self {
             result: Mutex::new(None),
             ready: Condvar::new(),
             model,
-            leader_run_id,
+            leader_run_id: scene_run.map(|(id, _)| id.to_owned()),
+            on_open: matches!(scene_run, Some((_, SceneIndexMode::Automatic))),
         }
     }
 }
@@ -594,7 +603,7 @@ impl SemanticRuntime {
         domain: ReindexDomain,
         project_id: &str,
         requested_spec: &'static EmbeddingModelSpec,
-        run_id: Option<&str>,
+        scene_run: Option<(&str, SceneIndexMode)>,
         mut resolve_current_spec: impl FnMut() -> Result<&'static EmbeddingModelSpec>,
         operation: impl FnOnce(&'static EmbeddingModelSpec) -> Result<ReindexOutcome>,
     ) -> Result<SingleflightCompletion> {
@@ -614,8 +623,7 @@ impl SemanticRuntime {
                 match flights.get(&key) {
                     Some(flight) => (Arc::clone(flight), flight.model == desired_model, false),
                     None => {
-                        let flight =
-                            Arc::new(ReindexFlight::new(desired_model, run_id.map(str::to_owned)));
+                        let flight = Arc::new(ReindexFlight::new(desired_model, scene_run));
                         flights.insert(key.clone(), Arc::clone(&flight));
                         (flight, true, true)
                     }
@@ -624,7 +632,10 @@ impl SemanticRuntime {
 
             if !leader {
                 let terminal = wait_for_reindex_flight(&flight)?;
-                if same_model {
+                // 起動時の絞り込んだ補完は、手動の全件検査を代行できない。
+                let needs_full_scan =
+                    flight.on_open && matches!(scene_run, Some((_, SceneIndexMode::Manual)));
+                if same_model && !needs_full_scan {
                     match terminal {
                         FlightTerminal::Completed(completed) => {
                             return completed
@@ -643,8 +654,8 @@ impl SemanticRuntime {
                     }
                 }
 
-                // A different model must run after the prior model, even when
-                // the prior operation failed. Re-resolve after waiting so an
+                // A different model or wider scan must run after the prior flight.
+                // Re-resolve after waiting so an
                 // obsolete queued request adopts the latest project spec.
                 self.remove_reindex_flight(&key, &flight)?;
                 desired_spec = resolve_current_spec()?;
@@ -1318,7 +1329,13 @@ impl SemanticRuntime {
         let outcome = self.embedder_admission.foreground(|| {
             let language = project_language_for_scene(request.db(), scene_id)?;
             let spec = spec_for_language(&language);
-            self.index_scene_admitted(request, &project_id, scene_id, &spec.full_model_id(), spec)
+            self.index_scene_admitted(
+                request,
+                &project_id,
+                scene_id,
+                SceneIndexMode::Automatic,
+                spec,
+            )
         })?;
         self.ensure_background_request_current(request)?;
         match outcome {
@@ -1336,14 +1353,14 @@ impl SemanticRuntime {
         request: &SemanticRequest,
         project_id: &str,
         scene_id: &str,
-        model_id: &str,
+        mode: SceneIndexMode,
         spec: &'static EmbeddingModelSpec,
     ) -> Result<Option<UpsertOutcome>> {
         index_scene(
             request,
             project_id,
             scene_id,
-            model_id,
+            mode,
             spec,
             || self.request_is_current(request),
             |text| {
@@ -1778,12 +1795,17 @@ impl SemanticRuntime {
         self.ensure_background_request_current(request)?;
         let language = project_language(request.db(), project_id)?;
         let requested_spec = spec_for_language(&language);
+        let mode = if on_open {
+            SceneIndexMode::Automatic
+        } else {
+            SceneIndexMode::Manual
+        };
         let completion = self.run_reindex_singleflight(
             request,
             ReindexDomain::Scene,
             project_id,
             requested_spec,
-            Some(&run_id),
+            Some((&run_id, mode)),
             || {
                 let current_language = project_language(request.db(), project_id)?;
                 Ok(spec_for_language(&current_language))
@@ -1798,13 +1820,12 @@ impl SemanticRuntime {
                             last_item_id: String::new(),
                         });
                     }
-                    let model_id = spec.full_model_id();
                     let ids = if on_open {
                         scene_inventory(
                             request.db(),
                             project_id,
                             IndexSpec {
-                                model: &model_id,
+                                model: &spec.full_model_id(),
                                 dim: spec.embedding_dim,
                                 chunker: spec.chunker_version,
                             },
@@ -1816,7 +1837,7 @@ impl SemanticRuntime {
                     };
                     self.reindex_items(request, project_id, spec, &ids, Some(&run_id), |id| {
                         let outcome =
-                            self.index_scene_admitted(request, project_id, id, &model_id, spec)?;
+                            self.index_scene_admitted(request, project_id, id, mode, spec)?;
                         match outcome {
                             Some(UpsertOutcome::Indexed(count)) => {
                                 request.epoch.caches.scene.invalidate(id)?;
@@ -2049,7 +2070,7 @@ fn index_scene(
     request: &SemanticRequest,
     project_id: &str,
     scene_id: &str,
-    model_id: &str,
+    mode: SceneIndexMode,
     spec: &'static EmbeddingModelSpec,
     mut should_continue: impl FnMut() -> bool,
     mut embed: impl FnMut(&str) -> Result<Vec<f32>>,
@@ -2058,7 +2079,7 @@ fn index_scene(
         return Ok(None);
     }
     let key = IndexSpec {
-        model: model_id,
+        model: &spec.full_model_id(),
         dim: spec.embedding_dim,
         chunker: spec.chunker_version,
     };
@@ -2073,16 +2094,22 @@ fn index_scene(
         return Ok(Some(UpsertOutcome::SkippedNotScene));
     };
     // 印だけの変更なら、同じ場面・同じ仕様の同一入力をもう一度推論する必要はない。
-    let mut vectors: HashMap<_, _> = crate::search::load_scene_chunks_from_db(
-        request.db(),
-        scene_id,
-        model_id,
-        spec.embedding_dim,
-        spec.chunker_version,
-    )?
-    .into_iter()
-    .map(|c| (c.chunk_text, c.embedding))
-    .collect();
+    let (stored, damaged) =
+        crate::search::read_scene_chunks(request.db(), scene_id, key.model, key.dim, key.chunker)?;
+    if damaged
+        && !request
+            .epoch
+            .caches
+            .scene
+            .start_vector_repair(project_id, scene_id, &scene.hash)
+        && mode == SceneIndexMode::Automatic
+    {
+        return Ok(Some(UpsertOutcome::Indexed(0)));
+    }
+    let mut vectors: HashMap<_, _> = stored
+        .into_iter()
+        .map(|c| (c.chunk_text, c.embedding))
+        .collect();
     let Some(payloads) = embed_chunks_cancellable(
         &chunks,
         spec.embedding_dim,
@@ -2655,6 +2682,221 @@ mod tests {
     }
 
     #[cfg(feature = "semantic-embedding")]
+    fn check_corrupt_scene_vector(embedding: &[u8]) -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        let model = spec.full_model_id();
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET embedding = ? WHERE scene_id = 'b'",
+                [embedding],
+            )?;
+            Ok(())
+        })?;
+        let search = || {
+            search_with_repairs(
+                request.db(),
+                &request.epoch.caches.scene,
+                &vec![0.0; spec.embedding_dim],
+                "p1",
+                None,
+                2,
+                false,
+                IndexSpec {
+                    model: &model,
+                    dim: spec.embedding_dim,
+                    chunker: spec.chunker_version,
+                },
+            )
+        };
+        let result = search()?;
+        assert_eq!(result.repair_scene_ids, ["b"]);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].scene_id, "a");
+        assert_eq!(
+            runtime
+                .semantic_index_status(&request, "p1")?
+                .stale_chunk_count,
+            1
+        );
+
+        let mut charged = Vec::new();
+        for id in result.repair_scene_ids {
+            let failed = index_scene(
+                &request,
+                "p1",
+                &id,
+                SceneIndexMode::Automatic,
+                spec,
+                || true,
+                |text| {
+                    charged.push((id.clone(), text.to_owned()));
+                    anyhow::bail!("embedding failed")
+                },
+            );
+            assert!(failed.is_err());
+        }
+        request.epoch.caches.scene.clear()?;
+        for _ in 0..2 {
+            assert!(search()?.repair_scene_ids.is_empty());
+        }
+        assert_eq!(charged, [("b".to_owned(), "A".to_owned())]);
+
+        // 手動一括と同じ項目別処理に固定ベクトルを渡す。正常な場面は推論しない。
+        let ids = list_scene_ids_in_project(request.db(), "p1")?;
+        let mut embedded = Vec::new();
+        let outcome = runtime.reindex_items(&request, "p1", spec, &ids, None, |id| {
+            let result = index_scene(
+                &request,
+                "p1",
+                id,
+                SceneIndexMode::Manual,
+                spec,
+                || true,
+                |text| {
+                    embedded.push((id.to_owned(), text.to_owned()));
+                    Ok(vec![1.0; spec.embedding_dim])
+                },
+            )?;
+            let Some(UpsertOutcome::Indexed(count)) = result else {
+                anyhow::bail!("scene was not indexed");
+            };
+            Ok(Some(count))
+        })?;
+        assert_eq!(outcome.chunks_indexed, 1);
+        assert_eq!(embedded, [("b".to_owned(), "A".to_owned())]);
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        assert_eq!(search()?.hits.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_failed_save_repair_does_not_send_again_or_schedule_on_search() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET embedding = x'ff' WHERE scene_id = 'b'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut charged = 0;
+        for _ in 0..2 {
+            let _ = index_scene(
+                &request,
+                "p1",
+                "b",
+                SceneIndexMode::Automatic,
+                spec,
+                || true,
+                |_| {
+                    charged += 1;
+                    anyhow::bail!("embedding failed")
+                },
+            );
+        }
+        assert_eq!(charged, 1);
+        let result = search_with_repairs(
+            request.db(),
+            &request.epoch.caches.scene,
+            &vec![1.0; spec.embedding_dim],
+            "p1",
+            Some("b"),
+            1,
+            false,
+            IndexSpec {
+                model: &spec.full_model_id(),
+                dim: spec.embedding_dim,
+                chunker: spec.chunker_version,
+            },
+        )?;
+        assert!(result.repair_scene_ids.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_short_vector_repairs_only_its_scene_once() -> Result<()> {
+        check_corrupt_scene_vector(&[0; 4])
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_nan_vector_repairs_only_its_scene_once() -> Result<()> {
+        let mut embedding = vec![0; spec_for_language("ja").embedding_dim * 4];
+        embedding[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        check_corrupt_scene_vector(&embedding)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_bulk_repairs_partial_vector_damage_without_reembedding() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        let key = IndexSpec {
+            model: &spec.full_model_id(),
+            dim: spec.embedding_dim,
+            chunker: spec.chunker_version,
+        };
+        let scene = saved_scene(request.db(), "p1", "b", false, key)?.unwrap();
+        let vector = |value: f32| crate::index::ChunkPayload {
+            text: "A".into(),
+            char_start: 0,
+            char_end: 1,
+            dialogue_ratio: 0.0,
+            embedding: value.to_le_bytes().repeat(spec.embedding_dim),
+        };
+        upsert_scoped_scene_chunks(
+            request.db(),
+            Some("p1"),
+            "b",
+            &scene.hash,
+            &[vector(-1.0), vector(f32::NAN)],
+            key,
+        )?;
+        // 正常な断片が順位外でも、読込時に見つけた破損は予約する。
+        let result = search_with_repairs(
+            request.db(),
+            &request.epoch.caches.scene,
+            &vec![1.0; spec.embedding_dim],
+            "p1",
+            None,
+            1,
+            false,
+            key,
+        )?;
+        assert_eq!(result.hits[0].scene_id, "a");
+        // 起動時の補完が結果を公開し、まだ登録を外していない間に手動の全件が来る。
+        let opening = ReindexFlight::new(
+            ModelIdentity::for_spec(spec),
+            Some(("open", SceneIndexMode::Automatic)),
+        );
+        *opening.result.lock().unwrap() = Some(FlightTerminal::Completed(Ok(ReindexOutcome {
+            cancelled: false,
+            chunks_indexed: 0,
+            total_items: 0,
+            last_item_id: String::new(),
+        })));
+        runtime.reindex_flights.lock().unwrap().insert(
+            FlightKey {
+                generation: request.epoch.generation,
+                domain: ReindexDomain::Scene,
+                project_id: "p1".into(),
+            },
+            Arc::new(opening),
+        );
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 1);
+        assert_eq!(result.repair_scene_ids, ["b"]);
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
     #[test]
     fn freshness_repeated_save_and_bulk_never_load_a_model_for_current_text() -> Result<()> {
         let runtime = runtime(Arc::new(RecordingEvents::default()));
@@ -2773,7 +3015,7 @@ mod tests {
                 &request,
                 "p1",
                 id,
-                &spec.full_model_id(),
+                SceneIndexMode::Automatic,
                 spec,
                 || true,
                 |text| {
@@ -3162,7 +3404,7 @@ mod tests {
                         ReindexDomain::Scene,
                         "p1",
                         &crate::spec::SPEC_JA,
-                        Some(&run_id),
+                        Some((&run_id, SceneIndexMode::Manual)),
                         || Ok(&crate::spec::SPEC_JA),
                         |_spec| {
                             starts.fetch_add(1, Ordering::SeqCst);
@@ -3677,7 +3919,7 @@ mod tests {
                         ReindexDomain::Scene,
                         "p1",
                         &crate::spec::SPEC_JA,
-                        Some("run"),
+                        Some(("run", SceneIndexMode::Manual)),
                         || Ok(&crate::spec::SPEC_JA),
                         |_spec| {
                             starts.fetch_add(1, Ordering::SeqCst);

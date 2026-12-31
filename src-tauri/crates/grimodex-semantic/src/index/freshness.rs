@@ -1,7 +1,7 @@
 use super::{compute_content_hash, IndexStatusReport};
 use anyhow::Result;
 use grimodex_db::Database;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, types::ValueRef, OptionalExtension};
 
 #[derive(Clone, Copy)]
 pub(crate) struct IndexSpec<'a> {
@@ -49,6 +49,15 @@ impl SceneKey {
     }
 }
 
+/// 検索・再利用・現行判定で同じ BLOB を受け付ける。照合だけならベクトルを複製しない。
+pub(crate) fn checked_embedding(value: ValueRef<'_>, dim: usize) -> Option<&[[u8; 4]]> {
+    let (values, rest) = value.as_blob().ok()?.as_chunks::<4>();
+    (rest.is_empty()
+        && values.len() == dim
+        && values.iter().all(|v| f32::from_le_bytes(*v).is_finite()))
+    .then_some(values)
+}
+
 pub(crate) struct SavedScene {
     pub title: String,
     pub content: String,
@@ -79,13 +88,22 @@ pub(crate) fn saved_scene(
             return Ok(None);
         };
         let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT scene_id, model_id, embedding_dim, chunker_version, content_hash
-             FROM scene_chunks WHERE scene_id = ? LIMIT 2",
+            "SELECT scene_id, model_id, embedding_dim, chunker_version, content_hash, embedding
+             FROM scene_chunks WHERE scene_id = ?",
         )?;
-        let mut keys = stmt.query([scene_id])?;
-        let key = keys.next()?.and_then(|row| SceneKey::from_row(row).ok());
-        let mixed = keys.next()?.is_some();
-        Ok(Some((title, content, key.filter(|_| !mixed))))
+        let mut rows = stmt.query([scene_id])?;
+        let mut key = None;
+        while let Some(row) = rows.next()? {
+            let candidate = SceneKey::from_row(row).ok();
+            if candidate.is_none()
+                || (key.is_some() && key != candidate)
+                || checked_embedding(row.get_ref(5)?, spec.dim).is_none()
+            {
+                return Ok(Some((title, content, None)));
+            }
+            key = candidate;
+        }
+        Ok(Some((title, content, key)))
     })?;
     Ok(row.map(|(title, content, key)| {
         let hash = compute_content_hash(&content);
@@ -152,14 +170,15 @@ pub(crate) fn scene_inventory(
             report.nonempty_scene_count += 1;
             None
         } else {
-            saved_scene(db, project_id, id, true, spec)?.map(|scene| {
+            saved_scene(db, project_id, id, true, spec)?.and_then(|scene| {
                 if scene.current.is_some()
                     || super::scene_chunks(&scene.content, chunker)
                         .is_ok_and(|chunks| !chunks.is_empty())
                 {
                     report.nonempty_scene_count += 1;
                 }
-                scene.hash
+                // 仕様が混在する場合は従来どおりグループ別に古い件数を数える。
+                (scene.current.is_some() || group.len() > 1).then_some(scene.hash)
             })
         };
         let mut stale = 0;
