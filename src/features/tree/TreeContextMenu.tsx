@@ -54,7 +54,7 @@ interface TreeContextMenuProps {
  */
 export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
   const { t } = useTranslation();
-  const { deleteNodes, setStatus, createNode } = useTreeStore();
+  const { setStatus, createNode } = useTreeStore();
   const selectedIds = useTreeStore((s) => s.selectedIds);
   const allNodes = useTreeStore((s) => s.nodes);
   const allLabels = useLabelStore((s) => s.labels);
@@ -103,11 +103,6 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
     for (const id of targetSceneIds) {
       await setStatus(id, status);
     }
-  }
-
-  async function handleDelete() {
-    // 対象を一括で、ゲートに 1 回だけ確かめる（件数 0 なら確認なし）。
-    await deleteNodes(targetIds).catch(() => {});
   }
 
   const isScene = node.nodeType === "scene";
@@ -402,7 +397,7 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
       <ContextMenuSeparator />
       <ContextMenuItem
         inset
-        onSelect={() => void handleDelete()}
+        onSelect={() => scenesContext?.initiateDelete(targetIds)}
         className="text-destructive focus:text-destructive"
       >
         {t("tree.delete")}
