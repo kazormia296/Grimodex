@@ -5,6 +5,7 @@ import {
   previewRelations,
 } from "./classifyRelations";
 import { editRelationCategory } from "./editRelationCategory";
+import { beginEntryExclusion } from "../entryExclusion";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 
 const m = vi.hoisted(() => {
@@ -402,6 +403,31 @@ it("確認時に別名や DB が読めない場合は送らない", async () => 
   expect(m.dispatch).not.toHaveBeenCalled();
 });
 
+it.each(["購読直後", "再取得直後"])("再確認の購読解除：%s", async (when) => {
+  const input = await request();
+  const stops = [vi.fn(), vi.fn(), vi.fn()];
+  m.entries.mockReturnValueOnce(stops[0]);
+  m.phases.mockReturnValueOnce(stops[1]);
+  m.relations.mockReturnValueOnce(stops[2]);
+  let finish: (() => void) | undefined;
+  try {
+    if (when === "購読直後") finish = beginEntryExclusion("private-left");
+    else
+      m.project.mockImplementationOnce(async () => {
+        finish = beginEntryExclusion("private-left");
+        return { language: "ja" };
+      });
+    expect(await classifyRelations(input)).toEqual({
+      kind: "confirmationFailed",
+    });
+    expect(m.snapshot).toHaveBeenCalledTimes(when === "購読直後" ? 1 : 2);
+    for (const stop of stops) expect(stop).toHaveBeenCalledTimes(1);
+    expect(m.dispatch).not.toHaveBeenCalled();
+  } finally {
+    finish?.();
+  }
+});
+
 it("監査開始より前の変更で処理を止める", async () => {
   const input = await request();
   m.snapshot.mockImplementationOnce(() => {
@@ -733,6 +759,28 @@ it.each([0, 500])("分類の書込みと通知：適用 %i 件", async (done) =>
   else expect(output).toEqual({ kind: "stopped" });
   expect(m.write).toHaveBeenCalledTimes(1);
   expect(notices()).toBe(done ? 0 : 1);
+});
+
+it("分類の書込み直前の使用設定：二つ目の塊", async () => {
+  m.s.rows = Array.from({ length: 501 }, (_, i) => m.row(String(i)));
+  m.write.mockImplementationOnce(
+    async (_project, _source, items: { id: string }[]) => {
+      m.snapshot.mockImplementationOnce(() => {
+        m.s.blocked = true;
+        return { entries: m.s.entries, phases: [] };
+      });
+      return { appliedIds: items.map((row) => row.id), skippedIds: [] };
+    },
+  );
+  expect(await send()).toMatchObject({
+    kind: "result",
+    done: 500,
+    skipped: 0,
+    pending: 1,
+  });
+  expect(m.s.blocked).toBe(true);
+  expect(m.write).toHaveBeenCalledTimes(1);
+  expect(notices()).toBe(0);
 });
 
 it("分類の書込み直前の使用設定", async () => {

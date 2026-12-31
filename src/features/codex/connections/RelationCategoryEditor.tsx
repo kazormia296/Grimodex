@@ -43,6 +43,7 @@ export function RelationCategoryEditor({
   const listId = useId();
   const [expected, setExpected] = useState<CategoryAtOpen | null>(null);
   const [draft, setDraft] = useState("");
+  const draftToResume = useRef<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [failed, setLocalFailure] = useState(false);
@@ -58,7 +59,8 @@ export function RelationCategoryEditor({
     setBusy(true);
     try {
       setSuggestions(await listCategoryNames(projectId));
-      setDraft(category ?? "");
+      setDraft(draftToResume.current ?? category ?? "");
+      draftToResume.current = null;
       setExpected({ category, source, name });
     } catch {
       setFailed(true);
@@ -73,8 +75,10 @@ export function RelationCategoryEditor({
     pending.current = true;
     setBusy(true);
     setFailed(false);
+    let applied = false;
     try {
       await editRelationCategory(projectId, id, value, expected);
+      applied = true;
       setExpected(null);
       onApplied?.(value);
     } catch {
@@ -83,15 +87,16 @@ export function RelationCategoryEditor({
       try {
         const rows = await onReload();
         const row = rows?.find((item) => item.id === id);
-        if (row)
-          setExpected(
-            (open) =>
-              open && {
-                ...open,
-                category: row.category,
-                source: row.categorySource,
-              },
-          );
+        if (
+          !applied &&
+          row &&
+          (row.category !== expected.category ||
+            row.categorySource !== expected.source)
+        ) {
+          if (draft !== (expected.category ?? ""))
+            draftToResume.current = draft;
+          setExpected(null);
+        }
       } catch {
         // 書込みの成否は保存時の応答で決める。
       }
@@ -139,6 +144,10 @@ export function RelationCategoryEditor({
                 disabled={busy}
                 aria-invalid={!!validation.error}
                 onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.repeat)
+                    event.preventDefault();
+                }}
               />
             </label>
             <datalist id={listId}>

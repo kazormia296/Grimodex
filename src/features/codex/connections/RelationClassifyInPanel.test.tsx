@@ -44,7 +44,10 @@ vi.mock("../tagApi", () => ({
   listEntryTags: async () => [],
   listCodexTags: async () => [],
 }));
-vi.mock("../phaseApi", () => ({ listPhasesByEntry: async () => [] }));
+vi.mock("../phaseApi", () => ({
+  listPhasesByEntry: async () => [],
+  listDetailOverridesByPhaseIds: async () => [],
+}));
 vi.mock("../relationApi", () => ({ listDismissedRelationIds: async () => [] }));
 vi.mock("../codexRelationApi", () => ({
   listCodexRelationsForEntry: async () => [],

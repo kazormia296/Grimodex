@@ -83,7 +83,7 @@ it("作者の変更が失敗したら通知して一覧を読み直す", async (
   await userEvent.click(
     await screen.findByRole("button", { name: "分類を変える" }),
   );
-  await screen.findByLabelText("分類");
+  const input = await screen.findByLabelText("分類");
   await userEvent.keyboard("Family");
   await userEvent.click(screen.getByRole("button", { name: "保存" }));
   await waitFor(() => expect(io.list).toHaveBeenCalledTimes(2));
@@ -91,7 +91,49 @@ it("作者の変更が失敗したら通知して一覧を読み直す", async (
     "分類できませんでした。",
   );
   expect(screen.getByText("家族", { selector: "bdi" })).toBeInTheDocument();
-  expect(screen.getByLabelText("分類")).toHaveValue("Family");
+  await waitFor(() => expect(input).toBeEnabled());
+  expect(screen.getByLabelText("分類")).toBe(input);
+  expect(input).toHaveValue("Family");
+});
+
+it.each(["保存", "未分類にする"])("分類の再確認：%s", async (action) => {
+  io.edit.mockRejectedValueOnce(new Error());
+  render(<CodexTypedRelationsSection entry={entry} />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "分類を変える" }),
+  );
+  await screen.findByLabelText("分類");
+  await userEvent.keyboard("Family");
+  io.list.mockResolvedValue([{ ...row, category: "親族" }]);
+  await userEvent.dblClick(screen.getByRole("button", { name: action }));
+  await screen.findByText("親族", { selector: "bdi" });
+  expect(io.edit).toHaveBeenCalledTimes(1);
+  expect(screen.queryByLabelText("分類")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("分類できませんでした。");
+  const edit = screen.getByRole("button", { name: "分類を変える" });
+  expect(edit).not.toHaveFocus();
+  await userEvent.click(edit);
+  expect(await screen.findByLabelText("分類")).toHaveValue("Family");
+  io.edit.mockClear();
+  await userEvent.click(screen.getByRole("button", { name: "保存" }));
+  expect(io.edit).toHaveBeenCalledExactlyOnceWith("project", "edge", "Family", {
+    category: "親族",
+    source: "human",
+  });
+});
+
+it("分類の再確認：入力なし", async () => {
+  io.edit.mockRejectedValueOnce(new Error());
+  render(<CodexTypedRelationsSection entry={entry} />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "分類を変える" }),
+  );
+  await screen.findByLabelText("分類");
+  io.list.mockResolvedValue([{ ...row, category: "親族" }]);
+  await userEvent.click(screen.getByRole("button", { name: "未分類にする" }));
+  await screen.findByText("親族", { selector: "bdi" });
+  await userEvent.click(screen.getByRole("button", { name: "分類を変える" }));
+  expect(await screen.findByLabelText("分類")).toHaveValue("親族");
 });
 
 it.each(["成功", "失敗"])(
@@ -122,9 +164,18 @@ it.each(["成功", "失敗"])(
       "Family",
       { category: "家族", source: "human" },
     );
-    await waitFor(() => expect(input).toBeEnabled());
-    expect(screen.getByLabelText("分類")).toBe(input);
-    expect(input).toHaveValue("Family");
+    if (mode === "成功") {
+      expect(screen.queryByLabelText("分類")).toBeNull();
+      await screen.findByText("親友");
+      await userEvent.click(
+        screen.getByRole("button", { name: "分類を変える" }),
+      );
+      expect(await screen.findByLabelText("分類")).toHaveValue("Family");
+    } else {
+      await waitFor(() => expect(input).toBeEnabled());
+      expect(screen.getByLabelText("分類")).toBe(input);
+      expect(input).toHaveValue("Family");
+    }
     expect(
       screen.getByText(mode === "成功" ? "親友" : "友好"),
     ).toBeInTheDocument();

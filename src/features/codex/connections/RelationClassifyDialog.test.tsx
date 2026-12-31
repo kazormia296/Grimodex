@@ -238,25 +238,62 @@ describe("関係分類の確認画面", () => {
     expect(checkbox("友好")).not.toBeChecked();
     fireEvent.click(button(send));
     expect(io.classify.mock.calls[1][0]).toMatchObject({
-      omitNames: new Set(["師弟"]),
-      omitCategories: new Set(["家族"]),
+      omitNames: new Set(["師弟", "兄弟"]),
+      omitCategories: new Set(["家族", "親族"]),
     });
   });
 
-  it.each(["失敗", "例外", "結果"])("次の一覧の初期選択：%s", async (mode) => {
-    if (mode === "失敗")
-      io.classify.mockResolvedValueOnce({ kind: "failed", tried: [] });
-    if (mode === "例外") io.classify.mockRejectedValueOnce(new Error());
-    await openDialog();
-    await screen.findByRole("button", { name: send });
-    fireEvent.click(checkbox("師弟"));
-    fireEvent.click(checkbox("家族"));
+  async function refreshPreview() {
     fireEvent.click(button(send));
     fireEvent.click(
       await within(screen.getByRole("dialog")).findByRole("button", {
         name: title,
       }),
     );
+    await screen.findByRole("button", { name: send });
+  }
+
+  it.each(["送信前の失敗", "送信後の失敗", "中止", "例外", "結果"])(
+    "次の一覧の初期選択：%s",
+    async (mode) => {
+      if (mode === "送信前の失敗")
+        io.classify.mockResolvedValueOnce({ kind: "failed", tried: [] });
+      if (mode === "送信後の失敗")
+        io.classify.mockResolvedValueOnce({ kind: "failed", tried: ["親子"] });
+      if (mode === "中止")
+        io.classify.mockResolvedValueOnce({ kind: "stopped" });
+      if (mode === "例外") io.classify.mockRejectedValueOnce(new Error());
+      await openDialog();
+      await screen.findByRole("button", { name: send });
+      fireEvent.click(checkbox("師弟"));
+      fireEvent.click(checkbox("家族"));
+      await refreshPreview();
+      for (const name of ["師弟", "家族"]) {
+        if (mode === "結果") expect(checkbox(name)).not.toBeChecked();
+        else expect(checkbox(name)).toBeChecked();
+      }
+    },
+  );
+
+  it("再確認の選択：三つの一覧での名前と分類", async () => {
+    io.classify.mockResolvedValue({ kind: "confirmationFailed" });
+    io.preview.mockResolvedValueOnce(preview).mockResolvedValueOnce({
+      ...preview,
+      relationNames: ["親子"],
+      existingCategories: [],
+    });
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    fireEvent.click(checkbox("師弟"));
+    fireEvent.click(checkbox("家族"));
+    await refreshPreview();
+    expect(screen.queryByText("師弟")).toBeNull();
+    expect(screen.queryByText("家族")).toBeNull();
+    await refreshPreview();
+    expect(checkbox("師弟")).toBeChecked();
+    expect(checkbox("家族")).toBeChecked();
+    fireEvent.click(button("閉じる"));
+    fireEvent.click(button(title));
     await screen.findByRole("button", { name: send });
     expect(checkbox("師弟")).not.toBeChecked();
     expect(checkbox("家族")).not.toBeChecked();
