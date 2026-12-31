@@ -34,6 +34,20 @@ export function streamBlocksChatSelection(state: ChatState): boolean {
   );
 }
 
+// 表示中の会話が送信中か（別の会話の送信は含めない）。
+function activeSessionStreaming(
+  state: Pick<
+    ChatState,
+    "activeSessionId" | "streamingSessionIds" | "pendingUserQuestionBySession"
+  >,
+): boolean {
+  return (
+    state.activeSessionId !== null &&
+    state.streamingSessionIds.has(state.activeSessionId) &&
+    !state.pendingUserQuestionBySession.has(state.activeSessionId)
+  );
+}
+
 export function isChatAuthorityMutationBlocked(input: {
   isStreaming: boolean;
   hasPendingCompletedTurnPersistence: boolean;
@@ -134,6 +148,14 @@ export function createChatScopeStoreActions(
     },
 
     setChatScope: (scope, anchorId) => {
+      const before = get();
+      const anchoredStreamSwitch =
+        (scope === "folder" || scope === "codex" || scope === "snippet") &&
+        Boolean(anchorId) &&
+        before.chatScope === scope &&
+        anchorId !== before.scopeAnchorId;
+      // 表示中の会話が送信中なら、同じ種類の anchor の差し替え以外は切り替えない。
+      if (activeSessionStreaming(before) && !anchoredStreamSwitch) return;
       if (blockDestructiveMutation()) return;
       const current = get();
       // scope === "folder" / "codex" / "snippet" のとき anchorId 必須。
