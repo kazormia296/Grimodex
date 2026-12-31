@@ -23,6 +23,7 @@ import {
 import { buildProposePlotThreadsPromptEn } from "./plotThread";
 import { buildPlotReviewExtractionPromptEn } from "./plotThread";
 import { buildCandidateJudgmentPromptEn } from "./codexJudgment";
+import { buildRelationClassifyPromptEn } from "./codexRelationClassify";
 import { buildYomiEstimationPromptEn } from "./codexYomi";
 import {
   buildSynopsisFromContentPromptEn,
@@ -70,6 +71,9 @@ export const EN_CATALOG_LAZY: Omit<
   },
   codexJudgment: {
     buildCandidateJudgmentPrompt: buildCandidateJudgmentPromptEn,
+  },
+  codexRelationClassify: {
+    buildRelationClassifyPrompt: buildRelationClassifyPromptEn,
   },
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptEn,

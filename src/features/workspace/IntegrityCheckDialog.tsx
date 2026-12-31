@@ -196,7 +196,11 @@ export function IntegrityCheckSection() {
                         {ref.entryType}
                       </td>
                       <td className="px-3 py-1.5">
-                        {ref.scenes.length === 0 ? (
+                        {ref.unavailable ? (
+                          <span className="text-destructive">
+                            {t("integrity.crossRefError")}
+                          </span>
+                        ) : ref.scenes.length === 0 ? (
                           <span className="text-muted-foreground">
                             {t("integrity.unused")}
                           </span>

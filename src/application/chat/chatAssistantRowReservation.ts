@@ -6,7 +6,7 @@ import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessa
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { ChatTurnPersistenceError } from "./chatTurnPersistence";
-import { parseMetadataRecord } from "./chatMessageMetadata";
+import { CLI_INPUT_RETURNED, parseMetadataRecord } from "./chatMessageMetadata";
 import { failureWord } from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 
@@ -33,6 +33,12 @@ export function sendableHistory<
       sendable.push(message);
       continue;
     }
+    // 欄へ返した文は、表示用の仮行ではなく次の送信からだけ渡す。
+    if (
+      message.role === "user" &&
+      metadata.runtime_error === CLI_INPUT_RETURNED
+    )
+      continue;
     const leftByFailedTurn =
       ("runtime_error" in metadata || metadata.stopped === true) &&
       previousRole !== "user";

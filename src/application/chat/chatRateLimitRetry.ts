@@ -78,7 +78,7 @@ export function createChatRateLimitRetry(
       if (returned || !sessionId) return false;
       returned = true;
       try {
-        return options?._onCliNoResponse?.(sessionId, { text }) ?? false;
+        return Boolean(options?._onCliNoResponse?.(sessionId, { text }));
       } catch {
         return false;
       }

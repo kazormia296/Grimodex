@@ -2314,6 +2314,37 @@ describe("AgentRun 再開・破棄の IPC", () => {
 
 describe("プロット線の取り消し・やり直しの系譜", () => {
   it.each([
+    "create",
+    "update",
+    "delete",
+    "delete_snapshot",
+    "restore_snapshot",
+  ])(
+    "plot_thread_plan_%s は作者の操作に限り、AI の道具には公開しない",
+    (op) => {
+      const cmd = `plot_thread_plan_${op}`;
+      expect(
+        Object.values(AGENT_TOOL_COMMANDS).map((tool) => tool.command),
+      ).not.toContain(cmd);
+      const bind = (origin: string) =>
+        bindRendererAuthorityForIpc(
+          cmd,
+          {
+            payload: { requestId: "r", origin, authorityRoute: "human-direct" },
+          },
+          7,
+        ).payload;
+      expect(bind("human")).toMatchObject({
+        authorityRoute: "human-direct",
+        caller: "human-ui",
+      });
+      expect(bind("ai-apply")).not.toMatchObject({
+        authorityRoute: "human-direct",
+      });
+    },
+  );
+
+  it.each([
     ["plot_thread_update", "patch", "undo"],
     ["plot_thread_link_update", "patch", "redo"],
     ["plot_thread_branch_update", "patch", "undo"],

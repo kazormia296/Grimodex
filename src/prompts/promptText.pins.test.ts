@@ -9,6 +9,7 @@ import * as jaBeatGenerate from "./ja/beatGenerate";
 import * as jaChatApi from "./ja/chatApi";
 import * as jaChatSystem from "./ja/chatSystem";
 import * as jaCodexJudgment from "./ja/cj";
+import * as jaCodexRelationClassify from "./ja/codexRelationClassify";
 import * as jaCodexYomi from "./ja/codexYomi";
 import * as jaForeshadow from "./ja/foreshadow";
 import * as jaInferMentionRoles from "./ja/inferMentionRoles";
@@ -22,6 +23,7 @@ import * as enBeatGenerate from "./en/beatGenerate";
 import * as enChatApi from "./en/chatApi";
 import * as enChatSystem from "./en/chatSystem";
 import * as enCodexJudgment from "./en/codexJudgment";
+import * as enCodexRelationClassify from "./en/codexRelationClassify";
 import * as enCodexYomi from "./en/codexYomi";
 import * as enForeshadow from "./en/foreshadow";
 import * as enInferMentionRoles from "./en/inferMentionRoles";
@@ -58,6 +60,7 @@ const MODULES: Record<string, Record<string, unknown>> = {
   "ja/chatApi": jaChatApi,
   "ja/chatSystem": jaChatSystem,
   "ja/codexJudgment": jaCodexJudgment,
+  "ja/codexRelationClassify": jaCodexRelationClassify,
   "ja/codexYomi": jaCodexYomi,
   "ja/foreshadow": jaForeshadow,
   "ja/inferMentionRoles": jaInferMentionRoles,
@@ -71,6 +74,7 @@ const MODULES: Record<string, Record<string, unknown>> = {
   "en/chatApi": enChatApi,
   "en/chatSystem": enChatSystem,
   "en/codexJudgment": enCodexJudgment,
+  "en/codexRelationClassify": enCodexRelationClassify,
   "en/codexYomi": enCodexYomi,
   "en/foreshadow": enForeshadow,
   "en/inferMentionRoles": enInferMentionRoles,
@@ -148,6 +152,7 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "ja/chatApi": "dd73f92bf41b8888",
   "ja/chatSystem": "4f53cda18c2baa0c",
   "ja/codexJudgment": "d4ed2526f3e6fb66",
+  "ja/codexRelationClassify": "9c8846ff971aebd3",
   "ja/codexYomi": "cfdd5d9eed76a55d",
   "ja/foreshadow": "80097bd8648fc2e2",
   "ja/inferMentionRoles": "c8309e3396bcc11c",
@@ -161,6 +166,7 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/chatApi": "c2874c45b768cd61",
   "en/chatSystem": "4f53cda18c2baa0c",
   "en/codexJudgment": "b87bc4d42cc9f928",
+  "en/codexRelationClassify": "fb0abdae7100227e",
   "en/codexYomi": "61a4f20ca08cf068",
   "en/foreshadow": "92c8659334a7fbd8",
   "en/inferMentionRoles": "cc043724d31bc0ae",
@@ -170,8 +176,8 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/summarization": "5b8980a1e9cef104",
 };
 const CATALOG_SHAPE_PINS: Record<string, string> = {
-  ja: "ea987dc91c946775",
-  en: "ea987dc91c946775",
+  ja: "55251e6c6159998f",
+  en: "55251e6c6159998f",
 };
 
 // 組み立てた出力（送信される指示文）の固定。入力は固定の値を使い、出力の digest を比べる。
@@ -317,6 +323,11 @@ it("日本語の遅延目録は全ビルダーで直接組み立てた指示文�
       candidates: [{ surface: "太郎", lemma: "太郎", count: 1, context: "朝" }],
       existingEntries: [],
     },
+  );
+  compare(
+    ja.codexRelationClassify.buildRelationClassifyPrompt,
+    jaCodexRelationClassify.buildRelationClassifyPromptJa,
+    { relationNames: ["親子"], existingCategories: ["家族"] },
   );
   compare(
     ja.codexYomi.buildYomiEstimationPrompt,
