@@ -339,7 +339,7 @@ pub struct UpdateCodexEntryParams {
     pub summary: Option<String>,
     /// New content as plain Markdown (optional; replaces existing content).
     pub content: Option<String>,
-    /// New tags list (optional; replaces existing tags).
+    /// New tags list (optional; replaces existing tags). Use [] to clear all tags; a non-empty list containing only blank names is rejected.
     pub tags: Option<Vec<String>>,
 }
 
