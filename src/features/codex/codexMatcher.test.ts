@@ -411,3 +411,18 @@ describe("createCodexMatcher exclusion with a mixed exclusion column", () => {
     expect(found.map((m) => text.slice(m.from, m.to))).toEqual(["別名"]);
   });
 });
+
+describe("createCodexMatcher with an unreadable exclusion column", () => {
+  it("除外の列が壊れていれば、別名を使わず名前だけで照合する", () => {
+    const target: CodexMatchTarget = {
+      id: "m",
+      name: "霞",
+      type: "character",
+      aliases: '["別名"]',
+      excludedAliases: "[",
+    };
+    const text = "霞と別名";
+    const found = createCodexMatcher([target])(text);
+    expect(found.map((m) => text.slice(m.from, m.to))).toEqual(["霞"]);
+  });
+});

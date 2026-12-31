@@ -23,6 +23,7 @@ import type { CodexCandidate } from "./candidateExtractor";
 import { activeCandidates, candidateKey } from "./codexCandidates";
 import { judgeCandidates, type CandidateJudgment } from "./candidateJudgment";
 import { detailAliases } from "./components/detailAliases";
+import { parseAliases } from "./codexMatcher";
 import { isRelationalTerm } from "./extraction/relationalTerms";
 import { rootCause } from "@/lib/debugLog";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
@@ -156,18 +157,20 @@ export function CodexCandidatesReport() {
           return;
         }
         // 読めない列には書かない（読めない列は、保存された内容を残す）。
-        // 読める列は、詳細の画面と同じく画面の文字として書き戻す（数値の別名 1 は "1" になる）。
-        const { values, labels: aliases } = detailAliases(fresh.aliases);
+        // 読める列は、元の要素をそのまま残し、新しい別名だけを末尾に足す（数値は数値のまま）。
+        // 重複の比較は、文字列の別名だけで行う。
+        const { values } = detailAliases(fresh.aliases);
         if (values === null) throw new Error("alias column is unreadable");
+        const stringAliases = parseAliases(fresh.aliases);
         const key = candidateKey(c.surface);
         const dup =
           candidateKey(fresh.name ?? "") === key ||
-          aliases.some((a) => candidateKey(a) === key);
+          stringAliases.some((a) => candidateKey(a) === key);
         if (!dup) {
           const outcome = await trackPendingEditorWrite(
             update(
               fresh.id,
-              { aliases: JSON.stringify([...aliases, c.surface]) },
+              { aliases: JSON.stringify([...values, c.surface]) },
               { baseVersion: fresh.version, baseRow: fresh },
             ),
           );
