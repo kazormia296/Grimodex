@@ -45,7 +45,10 @@ import { createLoadedEditorBinding } from "./document/types";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   hasRetainedRecoveryDraftForDocument,
+  registerSaveHandler,
+  unregisterSaveHandler,
   saveDocument,
+  saveDocumentAcrossSurfaces,
   saveScene,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -218,6 +221,7 @@ function mount() {
     write,
     hold,
     stage,
+    projection: options.inputProjectionKeyRef,
     close: view.unmount,
   };
 }
@@ -961,6 +965,119 @@ describe("帯の保持の途中に届く 2 件目（場面）", () => {
     await advance(delay * 2);
     expect(useExternalWriteStore.getState().conflicts).toEqual([]);
     expect(row).toEqual({ version: 2, text: "甲" });
+  });
+});
+
+describe("登録した面の前倒し保存", () => {
+  it("P1 prepare の枝から確定版を settled として報告し、全件成立になる", async () => {
+    const { edit, write } = mount();
+    const options = { prepare: true, report: vi.fn() };
+    edit();
+    await saveDocument(key, () => true, options);
+    expect(options.report).toHaveBeenCalledExactlyOnceWith({
+      kind: "settled",
+      version: 1,
+    });
+    edit("乙");
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "all-persisted",
+    });
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("P2 prepare なしでは従来どおり一度書いて void を返し、報告は次の prepare だけ", async () => {
+    const { edit, write } = mount();
+    const report = vi.fn();
+    edit();
+    await expect(saveDocument(key, () => true)).resolves.toBeUndefined();
+    expect(write).toHaveBeenCalledOnce();
+    const normal = { prepare: false, report };
+    await saveDocument(key, () => true, normal);
+    expect(report).not.toHaveBeenCalled();
+    const ahead = { prepare: true, report };
+    await saveDocument(key, () => true, ahead);
+    expect(report).toHaveBeenCalledExactlyOnceWith({ kind: "unneeded" });
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("P3 failed の時は例外になり、失敗を一度だけ報告する", async () => {
+    const { edit, write } = mount();
+    const options = { prepare: true, report: vi.fn() };
+    write.mockRejectedValueOnce(new Error("disk"));
+    edit();
+    await expect(saveDocument(key, () => true, options)).rejects.toThrow(
+      AlreadyNotifiedSaveError,
+    );
+    expect(options.report).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "failed",
+    });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "failed",
+    });
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "clean の面にも相手の保存版が反映された時だけ成立する（反映: %s）",
+    async (adopted) => {
+      const { gate, write } = mount();
+      const peer = createEditorInstanceId();
+      registerSaveHandler(key, peer, async (_, options) => {
+        if (adopted) {
+          gate.advancePeerSave({
+            ...gate.captureSave()!.binding,
+            loadedVersion: 1,
+          });
+        }
+        options?.report?.({ kind: "settled", version: 1 });
+      });
+      try {
+        await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual(
+          adopted
+            ? { kind: "all-persisted" }
+            : { kind: "unsettled", reason: "surface-changed" },
+        );
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        unregisterSaveHandler(key, peer);
+      }
+    },
+  );
+
+  it("別の面の完了までに投影が替われば、先に完了した面も成立と扱わない", async () => {
+    const { projection, write } = mount();
+    const peer = createEditorInstanceId();
+    registerSaveHandler(key, peer, async (_, options) => {
+      await Promise.resolve();
+      projection.current = "next";
+      options?.report?.({ kind: "unneeded" });
+    });
+    try {
+      await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+        kind: "unsettled",
+        reason: "surface-changed",
+      });
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      unregisterSaveHandler(key, peer);
+    }
+  });
+
+  it("前倒しで世代が確定しなければ、書込み後も成立と扱わない", async () => {
+    const { edit, hold, gate, write } = mount();
+    const first = hold();
+    edit();
+    const saving = saveDocumentAcrossSurfaces(key);
+    await advance();
+    gate.markEdited();
+    first.release();
+    await expect(saving).resolves.toEqual({
+      kind: "unsettled",
+      reason: "surface-changed",
+    });
+    expect(write).toHaveBeenCalledOnce();
   });
 });
 

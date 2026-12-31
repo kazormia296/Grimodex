@@ -1,11 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import * as autoSave from "@/hooks/useAutoSave";
+import { acquireExclusiveDocumentMutationLease } from "./document/documentSaveCoordinator";
 import {
   registerSaveHandler,
   unregisterSaveHandler,
   saveScene,
   saveDocument,
+  saveDocumentAcrossSurfaces,
   registeredSaveHandlerIds,
   dirtyGatedSaveHandler,
   announcePersistedBinding,
@@ -37,6 +40,189 @@ beforeEach(() => {
     unregisterSaveHandler(id);
   }
   _resetRetainedEditorRecoveryDraftsForTests();
+});
+
+describe("saveDocumentAcrossSurfaces", () => {
+  const key: DocumentKey = { kind: "tree", storage: "database", id: "scene" };
+  const other: DocumentKey = { ...key, storage: "file" };
+  const first = createEditorInstanceId();
+  const second = createEditorInstanceId();
+  const settled = { kind: "settled", version: 2 } as const;
+
+  it("R1 全対象面が保存された時は all-persisted", async () => {
+    const saved: string[] = [];
+    for (const id of [first, second]) {
+      registerSaveHandler(key, id, async (canSave, options) => {
+        if (options?.prepare && canSave?.()) {
+          saved.push(id);
+          options.report?.(settled);
+        }
+      });
+    }
+    const unrelated = vi.fn(async () => {});
+    registerSaveHandler(other, first, unrelated);
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "all-persisted",
+    });
+    expect(saved).toEqual([first, second]);
+    expect(unrelated).not.toHaveBeenCalled();
+  });
+
+  it("R2 面が結果を返さない時は missing-surface", async () => {
+    registerSaveHandler(key, first, async (_, options) => {
+      options?.report?.(settled);
+    });
+    registerSaveHandler(key, second, async () => {});
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "missing-surface",
+    });
+  });
+
+  it("R2 結果を返さない通常保存の面で直接の書込みを起こさない", async () => {
+    const write = vi.fn(async () => {});
+    registerSaveHandler(key, first, dirtyGatedSaveHandler(() => true, write));
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "missing-surface",
+    });
+    expect(write).not.toHaveBeenCalled();
+    await saveDocument(key);
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("R2 保存口が欠けた面を未開と扱わない", async () => {
+    registerRecoveryDraftProvider(key, first, () => null);
+    try {
+      await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+        kind: "unsettled",
+        reason: "missing-surface",
+      });
+    } finally {
+      unregisterRecoveryDraftProvider(key, first);
+    }
+  });
+
+  it("R3 成立を返した面でも途中で退役した時は retired", async () => {
+    registerSaveHandler(key, first, async (_, options) => {
+      options?.report?.(settled);
+      unregisterSaveHandler(key, first);
+    });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "retired",
+    });
+  });
+
+  it("R3 面が無くても退役稿があれば retired", async () => {
+    retainEditorRecoveryDraft(key, first, { plainText: "甲", prosemirror: {} });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "retired",
+    });
+    expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
+  });
+
+  it("R4 面の保存が失敗した時は全員の終了を待って failed", async () => {
+    registerSaveHandler(key, first, async () => {
+      throw new Error("disk");
+    });
+    let finish!: () => void;
+    registerSaveHandler(key, second, async (_, options) => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      options?.report?.(settled);
+    });
+    const done = vi.fn();
+    const saving = saveDocumentAcrossSurfaces(key).then(done);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(done).not.toHaveBeenCalled();
+    finish();
+    await saving;
+    expect(done).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "failed",
+    });
+  });
+
+  it("R5 同じ登録名の面が交替した時は surface-changed", async () => {
+    registerSaveHandler(key, first, async (_, options) => {
+      options?.report?.(settled);
+      registerSaveHandler(key, first, async () => {});
+    });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "surface-changed",
+    });
+  });
+
+  it("R5 同じ保存口を再登録しても開始時の面とは区別する", async () => {
+    const clean = vi.fn(async () => {});
+    registerSaveHandler(key, first, async (_, options) => {
+      options?.report?.(settled);
+      unregisterSaveHandler(key, second);
+      registerSaveHandler(key, second, clean);
+    });
+    registerSaveHandler(key, second, clean);
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "surface-changed",
+    });
+    expect(clean).not.toHaveBeenCalled();
+  });
+
+  it("R6 本人の排他がある時は保存せず exclusive", async () => {
+    const save = vi.fn(async () => {});
+    registerSaveHandler(key, first, save);
+    const lease = acquireExclusiveDocumentMutationLease(key);
+    try {
+      await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+        kind: "unsettled",
+        reason: "exclusive",
+      });
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      lease.release();
+    }
+  });
+
+  it("R7 対象面が無く、退役稿も保存の失敗も無い時は unneeded", async () => {
+    retainEditorRecoveryDraft(other, first, {
+      plainText: "乙",
+      prosemirror: {},
+    });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unneeded",
+    });
+  });
+
+  it("R7 全面が clean と報告した時だけ保存不要とする", async () => {
+    registerSaveHandler(key, first, async (_, options) => {
+      options?.report?.({ kind: "unneeded" });
+    });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unneeded",
+    });
+    registerSaveHandler(key, second, async (_, options) => {
+      options?.report?.({ kind: "unsettled", reason: "other-save" });
+    });
+    expect((await saveDocumentAcrossSurfaces(key)).kind).toBe("unsettled");
+  });
+
+  it("R8 対象面が無く、保存の失敗がある時は failed", async () => {
+    const pending = vi
+      .spyOn(autoSave, "hasPendingOrFailedAutoSaveForDocument")
+      .mockImplementation((target) => target === key);
+    try {
+      await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+        kind: "unsettled",
+        reason: "failed",
+      });
+    } finally {
+      pending.mockRestore();
+    }
+  });
 });
 
 describe("editorSaveRegistry", () => {

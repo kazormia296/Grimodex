@@ -108,6 +108,7 @@ import {
 import {
   shouldClearRetainedEditorRecoveryDraft,
   type EditorSaveAttemptResult,
+  type SaveAheadReporting,
   type SaveAheadResult,
 } from "@/features/editor/document/editorSaveResult";
 import type { RefObject } from "react";
@@ -749,12 +750,36 @@ export function useEditorPaneSave({
     const saveStateKey = externalDocumentStateKey(activeLoadedDocumentKey);
     const handler = async (
       canSave?: () => boolean,
-      options?: SaveDocumentOptions,
+      options?: SaveDocumentOptions & SaveAheadReporting,
     ) => {
       if (!canSave) return saveIfDirty();
       if (options?.prepare) {
-        // 提案の経路だけが、予約を前倒しで書く準備を使う。
-        if ((await prepareSave(canSave)) === "failed") {
+        // 先に終わった面も、ほかの面の保存中に交替・追加入力がないか照合する。
+        if (options.checkSurface) {
+          const editor = editorRef.current;
+          const projection = inputProjectionKeyRef.current;
+          const snapshot = mutationGate.captureSave();
+          options.checkSurface((savedVersion) => {
+            const latest = mutationGate.captureSave();
+            return (
+              !!editor &&
+              editor === editorRef.current &&
+              editorInstanceIdRef.current === editorInstanceId &&
+              !editor.isDestroyed &&
+              !isEditorComposing(editor) &&
+              loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
+              inputProjectionReadyRef.current &&
+              inputProjectionKeyRef.current === projection &&
+              !!latest &&
+              latest.editGeneration === snapshot?.editGeneration &&
+              encodeDocumentKey(documentKeyFromBinding(latest.binding)) ===
+                saveStateKey &&
+              (savedVersion === undefined ||
+                savedVersion === latest.binding.loadedVersion)
+            );
+          });
+        }
+        if ((await prepareSave(canSave, options.report)) === "failed") {
           throw new AlreadyNotifiedSaveError("AutoSave failed");
         }
         return;
