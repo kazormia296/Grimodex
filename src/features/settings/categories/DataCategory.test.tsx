@@ -12,6 +12,8 @@ import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
+import { toast } from "sonner";
+import { prepareCodexExport } from "../exportUtils";
 import { DataCategory } from "./DataCategory";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -71,6 +73,7 @@ vi.mock("../dataApi", () => ({
 }));
 vi.mock("../exportUtils", () => ({
   exportCodexJson: vi.fn(async () => "{}"),
+  prepareCodexExport: vi.fn(),
 }));
 vi.mock("../components/SettingSection", () => ({
   SettingSection: ({ children }: { children: ReactNode }) => (
@@ -108,6 +111,89 @@ vi.mock("@/features/profile-egress/ProfileActivationSettingsSection", () => {
 vi.mock("@/runtime/runtimeCapabilitiesContext", () => ({
   CapabilityGate: ({ children }: { children: ReactNode }) => children,
 }));
+
+describe("Codex JSON の出力", () => {
+  const result = {
+    json: '[{"id":"a"}]',
+    count: 1,
+    skipped: [{ id: "b", name: "別項目" }],
+    isCurrent: () => true,
+  };
+
+  let filename: string | undefined;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    filename = undefined;
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      filename = this.download;
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function startExport(data = result) {
+    vi.mocked(prepareCodexExport).mockResolvedValueOnce(data);
+    render(<DataCategory />);
+    await act(async () => fireEvent.click(screen.getByText("Codex JSON")));
+  }
+
+  it("全件が正常なら確認なしで保存する", async () => {
+    await startExport({ ...result, skipped: [] });
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
+    expect(filename).toBe("codex.json");
+    expect(toast.success).toHaveBeenCalledWith("settings.data.exportSuccess");
+  });
+
+  it("除外項目と別名欄を示し、確認した内容だけを再読込せず保存する", async () => {
+    await startExport();
+    const warning = screen.getByRole("alert");
+    expect(warning).toHaveTextContent("import.generic.skipped");
+    expect(warning).toHaveTextContent("別項目 (b)");
+    expect(warning).toHaveTextContent("codex.addAlias");
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /1\/2/ })),
+    );
+    expect(prepareCodexExport).toHaveBeenCalledOnce();
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
+    expect(filename).toBe("codex.partial.json");
+    expect(toast.success).toHaveBeenCalledWith(
+      "settings.data.exportSuccess (1/2)",
+    );
+  });
+
+  it("取り消した場合は保存しない", async () => {
+    await startExport();
+    fireEvent.click(screen.getByText("common.cancel"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
+
+  it("全件が壊れていれば空のファイルを保存させない", async () => {
+    await startExport({ ...result, count: 0, json: "[]" });
+    expect(screen.getByRole("alert")).toHaveTextContent("別項目");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "settings.data.exportFail",
+    );
+    expect(screen.queryByRole("button", { name: /0\/1/ })).toBeNull();
+    expect(toast.error).toHaveBeenCalledWith("settings.data.exportFail");
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+  });
+
+  it("確認中に作品が切り替わった場合は保存しない", async () => {
+    let current = true;
+    await startExport({ ...result, isCurrent: () => current });
+    current = false;
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /1\/2/ })),
+    );
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith("settings.data.exportFail");
+  });
+});
 
 describe("DataCategory profile activation item (DA-2 ST3)", () => {
   it("creates no element and requests no chunk while the constant is off", async () => {
