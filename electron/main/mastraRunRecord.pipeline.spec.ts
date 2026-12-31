@@ -34,6 +34,7 @@ import {
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
 import {
@@ -532,7 +533,7 @@ it.each([false, true])(
         endpoint_hash: binding.endpointHash,
       });
       expect(ledger(saved[0]!)).toMatchObject([
-        { toolCallId: write.id, name: write.name, canonicalArgs: write.input },
+        { toolCallId: write.id, name: write.name, canonicalArgs: null },
       ]);
       expect(f.record!.mock.calls[0]![0]).not.toHaveProperty("responseBlocks");
     }
@@ -593,6 +594,32 @@ function ledger(row: Record<string, unknown>) {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+it.each([false, true])(
+  "作品の記憶が有効な回だけ承認する3種の全文を台帳に残す（%s）",
+  async (enabled) => {
+    const calls = AGENT_APPROVAL_PROTECTED_TOOL_NAMES.map((name) => call(name));
+    const f = await fixture(true, [response(...calls)], false, undefined, []);
+    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+      key: "workingMemory",
+      value: enabled,
+    });
+    expect(await f.run()).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    const entries = ledger((await f.runs())[0]!);
+    expect(entries).toMatchObject(
+      calls.map(({ name, id, input }) => ({
+        name,
+        toolCallId: id,
+        argsDigest: expect.any(String),
+        canonicalArgs:
+          enabled && MASTRA_APPROVAL_TOOLS.has(name) ? input : null,
+      })),
+    );
+  },
+);
+
 it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の対象と入力を照合する", async () => {
   const calls = AGENT_APPROVAL_PROTECTED_TOOL_NAMES.map((name) => call(name));
   expect(calls).toHaveLength(14);
@@ -622,14 +649,15 @@ it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の
     return input.executionId;
   });
   expect(first).not.toBe(second);
-  const fullEntry = ({ id, name, input }: typeof repeated) => ({
+  const entry = ({ id, name }: typeof repeated) => ({
     toolCallId: id,
     name,
-    canonicalArgs: input,
+    canonicalArgs: null,
+    argsDigest: expect.any(String),
     executionId: first,
   });
   expect(entries).toMatchObject([
-    ...calls.map(fullEntry),
+    ...calls.map(entry),
     ...compact.map(({ id, name, input }) => ({
       toolCallId: id,
       name,
@@ -639,15 +667,13 @@ it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の
       capabilityState: "not_issued",
       executionState: "pending",
     })),
-    fullEntry(repeated),
-    { ...fullEntry(repeated), executionId: second },
+    entry(repeated),
+    { ...entry(repeated), executionId: second },
   ]);
   expect(entries.filter((e) => e.name === "apply_ai_tree_plan")).toHaveLength(
     1,
   );
-  expect(JSON.stringify(saved)).not.toMatch(
-    /input-get_scene|input-propose_scene_body|private-response-marker/,
-  );
+  expect(JSON.stringify(saved)).not.toMatch(/input-|private-response-marker/);
   expect(await f.business()).toEqual(before);
   await expect(
     f.native.agentRunAppendToolCalls({
@@ -708,6 +734,9 @@ it.each(["approved", "rejected", "timeout"])(
         value: { kind: "awaiting", card: { toolName: "delete_event" } },
       });
       expect(await exists()).toBe(true);
+      expect(ledger((await f.runs())[0]!)).toMatchObject([
+        { name: "delete_event", canonicalArgs: null },
+      ]);
       const pending = await f.rows("agent_run_interactions");
       expect(pending).toMatchObject([{ status: "pending" }]);
       const [first] = open.mock.calls[0]!;

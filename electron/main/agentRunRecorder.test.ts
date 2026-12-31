@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
@@ -2959,6 +2960,7 @@ describe("AgentRun recorder", () => {
     Object.entries({
       route: "legacy",
       mastraMemoryTurn: true,
+      mastraMemoryEnabled: true,
       userMessageId: "other-user",
       assistantMessageId: "other-assistant",
       providerId: "other-provider",
@@ -2983,6 +2985,52 @@ describe("AgentRun recorder", () => {
     expect(await recorder.recordResponse(response)).toBe("recorded");
     expect(recorder.resolveRun(resolveInput)).toMatchObject(started);
   });
+
+  it.each([
+    { route: "mastra", mastraMemoryEnabled: true },
+    { route: "mastra", mastraMemoryEnabled: false },
+    { route: "legacy", mastraMemoryEnabled: false },
+  ] as const)(
+    "台帳は経路と記憶設定に応じて引数を残し、照合値は常に残す（%j）",
+    async ({ route, mastraMemoryEnabled }) => {
+      const { backend, recorder } = fixture();
+      await recorder.start({
+        ...turn,
+        route,
+        mastraMemoryTurn: route === "mastra",
+        mastraMemoryEnabled,
+      });
+      expect(AGENT_APPROVAL_PROTECTED_TOOL_NAMES).toHaveLength(14);
+      const toolUses = [
+        ...AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
+        "get_scene",
+      ].map((name) => ({
+        id: name,
+        name,
+        input: { marker: `private-${name}` },
+      }));
+      expect(await recorder.recordResponse({ ...response, toolUses })).toBe(
+        "recorded",
+      );
+      const approved = [
+        "delete_event",
+        "remove_event_relation",
+        "apply_ai_tree_plan",
+      ];
+      expect(backend.agentRunAppendToolCalls.mock.calls[0]![0]).toMatchObject({
+        entries: toolUses.map(({ id, name, input }) => ({
+          toolCallId: id,
+          name,
+          canonicalArgs:
+            route === "legacy" ||
+            (mastraMemoryEnabled && approved.includes(name))
+              ? input
+              : null,
+          argsDigest: sha256Hex(canonicalJson(input)),
+        })),
+      });
+    },
+  );
 
   it("Mastra の読みは引数を省く前の UTF-8 バイト数で台帳の上限を判定する", async () => {
     const { backend, recorder } = fixture();

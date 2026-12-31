@@ -1445,6 +1445,7 @@ export function createMastraTurnOwner(
     userMessageId: string,
     settings: unknown,
     route: AgentRoute,
+    mastraMemoryEnabled = false,
   ) {
     const binding = resolveAgentRunBinding(settings, route);
     if (!lifecycle || turn.recordingRefused || !binding || binding.reason) {
@@ -1492,6 +1493,7 @@ export function createMastraTurnOwner(
         userMessageId,
         route: "mastra",
         mastraMemoryTurn: true,
+        mastraMemoryEnabled,
       });
     } catch {
       // Never forward Native error text or treat an unknown failure as a write failure.
@@ -3610,6 +3612,10 @@ export function createMastraTurnOwner(
               turn.projectId,
             );
             assertActionLive(turn);
+            const memoryEnabled =
+              settings.workingMemory ||
+              settings.observationalMemory ||
+              settings.semanticRecall;
             const summary = settings.observationalMemory
               ? await admittedMemorySummary(
                   turn,
@@ -3630,6 +3636,7 @@ export function createMastraTurnOwner(
                 request.userMessageId,
                 credentials.settings,
                 runtimeInput.route,
+                memoryEnabled,
               );
               assertScope();
             }
@@ -3668,7 +3675,7 @@ export function createMastraTurnOwner(
                     ? undefined
                     : { runId, turnId: turn.turnId };
                 },
-                ...(memoryRunId && !options.runRecording
+                ...(memoryEnabled && memoryRunId && !options.runRecording
                   ? {
                       durableRun: {
                         runId: memoryRunId,

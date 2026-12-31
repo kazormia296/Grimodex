@@ -26,7 +26,7 @@ import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
 } from "./agentRunAdoptBatch.js";
-import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import {
   releaseApprovalWaits,
@@ -188,6 +188,8 @@ interface StartInput extends RunBinding {
   route: "legacy" | "mastra";
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
+  /** 回の開始時の記憶設定。Native の経路識別とは別に Main 内だけで使う。 */
+  mastraMemoryEnabled?: boolean;
   userMessageId: string;
   userMessage?: string;
   w0?: AgentRunStartW0;
@@ -303,8 +305,11 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
-function ledgerArgs(route: StartInput["route"], name: string, input: unknown) {
-  if (route === "legacy" || AGENT_APPROVAL_PROTECTED_TOOLS.has(name))
+function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
+  if (
+    run.route === "legacy" ||
+    (run.mastraMemoryEnabled && MASTRA_APPROVAL_TOOLS.has(name))
+  )
     return input;
   // Native には全文を渡さないので、省略前に同じ引数上限を検査する。
   if (
@@ -319,6 +324,7 @@ interface TrackedRun {
   binding: RunBinding;
   route: StartInput["route"];
   mastraMemoryTurn: boolean;
+  mastraMemoryEnabled: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   checkpoint?: {
@@ -852,6 +858,7 @@ export function createAgentRunRecorder({
       binding,
       route: input.route,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
+      mastraMemoryEnabled: input.mastraMemoryEnabled === true,
       persistenceKey: {
         projectId: binding.projectId,
         chatSessionId: binding.chatSessionId,
@@ -1614,6 +1621,7 @@ export function createAgentRunRecorder({
             binding,
             route: "legacy",
             mastraMemoryTurn: false,
+            mastraMemoryEnabled: false,
             state: { runId, version: expectedVersion + 1, status },
             persistenceKey: {
               projectId,
@@ -1964,6 +1972,7 @@ export function createAgentRunRecorder({
         chatSessionId,
         route: input.route,
         mastraMemoryTurn: input.mastraMemoryTurn ?? false,
+        mastraMemoryEnabled: input.mastraMemoryEnabled === true,
         userMessageId: input.userMessageId,
         assistantMessageId: input.assistantMessageId,
         providerId: input.providerId,
@@ -2080,7 +2089,7 @@ export function createAgentRunRecorder({
                   ({ id, name, input }): AgentRunLedgerEntry => ({
                     toolCallId: id,
                     name,
-                    canonicalArgs: ledgerArgs(run.route, name, input),
+                    canonicalArgs: ledgerArgs(run, name, input),
                     argsDigest:
                       toolInputDigest(name, input) ??
                       sha256Hex(canonicalJson(input)),
