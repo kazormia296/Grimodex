@@ -38,6 +38,7 @@ vi.mock("sonner", () => ({
   toast: {
     error: vi.fn(),
     success: vi.fn(),
+    warning: vi.fn(),
   },
 }));
 vi.mock("react-i18next", () => ({
@@ -116,7 +117,7 @@ describe("Codex JSON の出力", () => {
   const result = {
     json: '[{"id":"a"}]',
     count: 1,
-    skipped: [{ id: "b", name: "別項目" }],
+    unreadable: [{ id: "b", name: "別項目" }],
     isCurrent: () => true,
   };
 
@@ -140,56 +141,25 @@ describe("Codex JSON の出力", () => {
     await act(async () => fireEvent.click(screen.getByText("Codex JSON")));
   }
 
-  it("全件が正常なら確認なしで保存する", async () => {
-    await startExport({ ...result, skipped: [] });
+  it("読めない別名の項目があっても、全件を確認なしで保存し、項目の名前を知らせる", async () => {
+    await startExport();
     expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
     expect(filename).toBe("codex.json");
     expect(toast.success).toHaveBeenCalledWith("settings.data.exportSuccess");
+    expect(toast.warning).toHaveBeenCalledWith(
+      "settings.data.exportUnreadableAliases",
+      expect.objectContaining({ description: "別項目" }),
+    );
   });
 
-  it("除外項目と別名欄を示し、確認した内容だけを再読込せず保存する", async () => {
-    await startExport();
-    const warning = screen.getByRole("alert");
-    expect(warning).toHaveTextContent("import.generic.skipped");
-    expect(warning).toHaveTextContent("別項目 (b)");
-    expect(warning).toHaveTextContent("codex.addAlias");
-    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
-    await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: /1\/2/ })),
-    );
-    expect(prepareCodexExport).toHaveBeenCalledOnce();
+  it("全件の別名が読めれば、知らせを出さない", async () => {
+    await startExport({ ...result, unreadable: [] });
     expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
-    expect(filename).toBe("codex.partial.json");
-    expect(toast.success).toHaveBeenCalledWith(
-      "settings.data.exportSuccess (1/2)",
-    );
+    expect(toast.warning).not.toHaveBeenCalled();
   });
 
-  it("取り消した場合は保存しない", async () => {
-    await startExport();
-    fireEvent.click(screen.getByText("common.cancel"));
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
-  });
-
-  it("全件が壊れていれば空のファイルを保存させない", async () => {
-    await startExport({ ...result, count: 0, json: "[]" });
-    expect(screen.getByRole("alert")).toHaveTextContent("別項目");
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "settings.data.exportFail",
-    );
-    expect(screen.queryByRole("button", { name: /0\/1/ })).toBeNull();
-    expect(toast.error).toHaveBeenCalledWith("settings.data.exportFail");
-    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
-  });
-
-  it("確認中に作品が切り替わった場合は保存しない", async () => {
-    let current = true;
-    await startExport({ ...result, isCurrent: () => current });
-    current = false;
-    await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: /1\/2/ })),
-    );
+  it("保存の前に作品が切り替わった場合は保存しない", async () => {
+    await startExport({ ...result, isCurrent: () => false });
     expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith("settings.data.exportFail");
   });

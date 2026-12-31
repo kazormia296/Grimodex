@@ -6,16 +6,20 @@ import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { getProjectRevision } from "@/application/project/currentProjectAuthority";
 import { getWorkspaceBindingRevision } from "@/runtime/workspaceIdentity";
 
-function readAliases(raw: string | null): string[] | null {
-  if (raw === null) return [];
+/**
+ * 文字列の配列として読める別名は配列で返す。読めない列（壊れた JSON、配列でない値、
+ * 文字列以外が混じる配列）は、保存されている文字列のまま返す（空の配列に置き換えない）。
+ */
+function readAliases(raw: string | null): string[] | string {
+  if (raw === null || raw.trim() === "") return [];
   try {
     const value: unknown = JSON.parse(raw);
     return Array.isArray(value) &&
       value.every((item) => typeof item === "string")
       ? value
-      : null;
+      : raw;
   } catch {
-    return null;
+    return raw;
   }
 }
 
@@ -35,13 +39,12 @@ export async function prepareCodexExport() {
 
   const typeMap = Object.fromEntries(types.map((t) => [t.slug, t.label]));
 
-  const skipped: { id: string; name: string }[] = [];
+  const unreadable: { id: string; name: string }[] = [];
   const data = [];
   for (const entry of entries) {
     const aliases = readAliases(entry.aliases);
-    if (aliases === null) {
-      skipped.push({ id: entry.id, name: entry.name });
-      continue;
+    if (typeof aliases === "string") {
+      unreadable.push({ id: entry.id, name: entry.name });
     }
     data.push({
       id: entry.id,
@@ -55,7 +58,7 @@ export async function prepareCodexExport() {
   return {
     json: JSON.stringify(data, null, 2),
     count: data.length,
-    skipped,
+    unreadable,
     isCurrent: () =>
       project === getProjectRevision() &&
       workspace === getWorkspaceBindingRevision(),

@@ -41,7 +41,7 @@ afterEach(() => {
 });
 
 describe("exportCodexJson", () => {
-  it("別名が文字列配列でない項目だけを報告し、正常な項目は元の形式で残す", async () => {
+  it("読めない別名の項目も書き出しから落とさず、保存の文字列のまま残し、報告する", async () => {
     for (const [id, aliases] of Object.entries({
       broken: "[",
       unset: null,
@@ -58,31 +58,25 @@ describe("exportCodexJson", () => {
       });
     }
 
-    const { json, skipped, count } = await prepareCodexExport();
-    expect(count).toBe(2);
-    expect(JSON.parse(json)).toEqual(
-      expect.arrayContaining([
-        {
-          id: "unset",
-          name: "項目-unset",
-          type: "伝承",
-          aliases: [],
-          summary: "",
-        },
-        {
-          id: "valid",
-          name: "項目-valid",
-          type: "伝承",
-          aliases: ["灯台守", "守り人"],
-          summary: "",
-        },
-      ]),
-    );
-    expect(JSON.parse(json)).toHaveLength(2);
-    expect(skipped).toHaveLength(5);
-    expect(skipped).toEqual(
+    const { json, unreadable, count } = await prepareCodexExport();
+    expect(count).toBe(7);
+    const rows = JSON.parse(json) as { id: string; aliases: unknown }[];
+    expect(rows).toHaveLength(7);
+    expect(
+      Object.fromEntries(rows.map((row) => [row.id, row.aliases])),
+    ).toEqual({
+      broken: "[",
+      unset: [],
+      mixed: '["別名",1]',
+      object: "{}",
+      jsonNull: "null",
+      empty: [],
+      valid: ["灯台守", "守り人"],
+    });
+    expect(unreadable).toHaveLength(4);
+    expect(unreadable).toEqual(
       expect.arrayContaining(
-        ["broken", "mixed", "object", "jsonNull", "empty"].map((id) => ({
+        ["broken", "mixed", "object", "jsonNull"].map((id) => ({
           id,
           name: `項目-${id}`,
         })),

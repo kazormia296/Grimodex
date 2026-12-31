@@ -1355,7 +1355,8 @@
       "exportFail": "エクスポートに失敗しました",
       "rebuildMentionCache": "Codex 言及キャッシュを再構築",
       "scanning": "スキャン中…",
-      "running": "実行中…"
+      "running": "実行中…",
+      "exportUnreadableAliases": "別名を読み取れない項目が {{count}} 件あります。その別名は、保存されている文字列のまま書き出しました。"
     },
     "codex": {
       "titleFontSection": "タイトルの見た目",

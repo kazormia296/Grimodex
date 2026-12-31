@@ -52,12 +52,6 @@ export function DataCategory() {
   const workspacePath = useWorkspaceStore((s) => s.activeWorkspacePath);
   const [stats, setStats] = useState<ProjectDataStats | null>(null);
   const [isExportingCodex, setIsExportingCodex] = useState(false);
-  const [pendingExport, setPendingExport] = useState<Awaited<
-    ReturnType<typeof prepareCodexExport>
-  > | null>(null);
-  const exportRatio = pendingExport
-    ? `(${pendingExport.count}/${pendingExport.count + pendingExport.skipped.length})`
-    : "";
   // FTS 再構築 / VACUUM / チャット履歴削除 の実行中フラグ。連打で重い操作を多重発火
   // させないため、ボタンを disabled にし、ハンドラ先頭でも早期 return する。
   const [isRebuildingFts, setIsRebuildingFts] = useState(false);
@@ -95,23 +89,23 @@ export function DataCategory() {
     if (isExportingCodex) return;
     setIsExportingCodex(true);
     try {
-      const result = pendingExport ?? (await prepareCodexExport());
-      setPendingExport(null);
+      const result = await prepareCodexExport();
       if (!result.isCurrent()) {
         toast.error(t("settings.data.exportFail"));
         return;
       }
-      if (!pendingExport && result.skipped.length > 0) {
-        setPendingExport(result);
-        if (!result.count) toast.error(t("settings.data.exportFail"));
-        return;
+      await triggerDownload("codex.json", result.json);
+      toast.success(t("settings.data.exportSuccess"));
+      if (result.unreadable.length > 0) {
+        toast.warning(
+          t("settings.data.exportUnreadableAliases", {
+            count: result.unreadable.length,
+          }),
+          {
+            description: result.unreadable.map((item) => item.name).join(", "),
+          },
+        );
       }
-      await triggerDownload(
-        pendingExport ? "codex.partial.json" : "codex.json",
-        result.json,
-      );
-      const success = t("settings.data.exportSuccess");
-      toast.success(pendingExport ? `${success} ${exportRatio}` : success);
     } catch {
       toast.error(t("settings.data.exportFail"));
     } finally {
@@ -288,52 +282,12 @@ export function DataCategory() {
               <button
                 type="button"
                 onClick={handleExportCodex}
-                disabled={isExportingCodex || !!pendingExport}
+                disabled={isExportingCodex}
                 className="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
               >
                 Codex JSON
               </button>
             </div>
-            {pendingExport && (
-              <div className="space-y-2 text-sm">
-                <div role="alert" className="text-destructive">
-                  <p>
-                    {pendingExport.count > 0
-                      ? t("import.errorTitle")
-                      : t("settings.data.exportFail")}
-                  </p>
-                  <p>
-                    {t("import.generic.skipped")}: {t("import.codexEntries")} (
-                    {pendingExport.skipped.length})
-                  </p>
-                  <ul className="max-h-40 overflow-y-auto break-all">
-                    {pendingExport.skipped.map(({ id, name }) => (
-                      <li key={id}>
-                        <bdi>{name}</bdi> ({id}) — {t("codex.addAlias")}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setPendingExport(null)}
-                    className="rounded-md border border-border px-3 py-1.5 hover:bg-accent"
-                  >
-                    {t("common.cancel")}
-                  </button>
-                  {pendingExport.count > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleExportCodex}
-                      className="rounded-md border border-border px-3 py-1.5 hover:bg-accent"
-                    >
-                      {t("settings.data.exportCodex")} {exportRatio}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
           </div>
         </SettingSection>
       </CapabilityGate>
