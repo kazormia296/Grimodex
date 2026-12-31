@@ -908,6 +908,52 @@
         "unmarked": 10,
         "aiByModel": {}
       }
+    },
+    {
+      "name": "html:scene-beat-excluded",
+      "value": "<div data-type=\"scene-beat\">plain<span data-authorship=\"human\">人</span><span data-authorship=\"ai\" model=\"m\">AI</span></div><p><span data-authorship=\"human\">本文</span></p>",
+      "expected": {
+        "human": 2,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:ai-span-survives-nested-div-close",
+      "value": "<span data-authorship=\"ai\"><div>x</div>y</span>",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 2
+        }
+      }
+    },
+    {
+      "name": "html:scene-beat-ignores-divider-close",
+      "value": "<div data-type=\"scene-beat\">a</divider>b</div><p>ok</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "html:scene-beat-ignores-div-attributes-close",
+      "value": "<div data-type=\"scene-beat\">a</div x>b</div><p>ok</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
     }
   ]
 }

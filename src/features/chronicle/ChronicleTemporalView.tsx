@@ -4,6 +4,10 @@ import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extr
 import type { EventRow } from "./api";
 import type { LayoutLane } from "./chronicleLayout";
 import {
+  ChronicleSceneOrder,
+  type ChronicleSceneOrderProps,
+} from "./ChronicleSceneOrder";
+import {
   CAUSAL_EDGE_DASHARRAY,
   TEMPORAL_EDGE_STYLE,
 } from "./chronicleEdgeStyle";
@@ -14,8 +18,10 @@ import {
   TEMPORAL_STAGE_WIDTH,
 } from "./chronicleTemporalViewLayout";
 
-interface ChronicleTemporalViewProps {
+interface ChronicleTemporalViewProps extends Partial<ChronicleSceneOrderProps> {
+  empty?: React.ReactNode;
   events: readonly EventRow[];
+  provisionalEventIds?: ReadonlySet<string>;
   layout: ChronicleTemporalLayoutResult;
   lanes: readonly LayoutLane[];
   selectedEventId: string | null;
@@ -24,7 +30,32 @@ interface ChronicleTemporalViewProps {
 }
 
 export function ChronicleTemporalView({
+  sceneOrder,
+  updateStoryTime,
+  empty,
+  ...graph
+}: ChronicleTemporalViewProps) {
+  const content =
+    graph.events.length === 0 && empty ? (
+      empty
+    ) : (
+      <ChronicleTemporalGraph {...graph} />
+    );
+  if (!sceneOrder?.visible.length) return content;
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1">
+      <ChronicleSceneOrder
+        sceneOrder={sceneOrder}
+        updateStoryTime={updateStoryTime}
+      />
+      {content}
+    </div>
+  );
+}
+
+function ChronicleTemporalGraph({
   events,
+  provisionalEventIds,
   layout,
   lanes,
   selectedEventId,
@@ -176,6 +207,14 @@ export function ChronicleTemporalView({
                         t("chronicle.untitledScene", "無題のシーン"),
                     })
                   : event.title || t("chronicle.untitled", "無題のイベント")}
+                {provisionalEventIds?.has(section.eventId) && (
+                  <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                    {t(
+                      "chronicle.dateOrigin.provisional",
+                      "アプリが仮に入れた日付",
+                    )}
+                  </span>
+                )}
               </button>
             ));
           })}

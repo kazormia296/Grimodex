@@ -258,7 +258,8 @@ export function ProvenanceAnalyticsSection({
 
   if (!report && !loading) return null;
 
-  const hasAi = report != null && report.kindDistribution.totalChars > 0;
+  const hasAi =
+    report != null && report.totalAiCharsBeforeSceneBeatExclusion > 0;
 
   return (
     <motion.section

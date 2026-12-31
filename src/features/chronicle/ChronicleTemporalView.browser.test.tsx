@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { act, fireEvent, render } from "@testing-library/react";
 import { useMemo, useState } from "react";
 import { ChronicleTemporalView } from "./ChronicleTemporalView";
@@ -256,6 +257,61 @@ function LargeViewHarness({
 }
 
 describe("ChronicleTemporalView browser behavior", () => {
+  it("場面の順の列で、日付のない場面を別の場面の下へドラッグできる", async () => {
+    const updateStoryTime = vi.fn(async () => {});
+    const scenes = [
+      { id: "first", title: "出発", storyTimeOrder: "a0" },
+      { id: "last", title: "到着", storyTimeOrder: "a1" },
+      { id: "unset", title: "寄り道", storyTimeOrder: null },
+    ];
+    const view = render(
+      <ChronicleTemporalView
+        events={[eventRow("a")]}
+        layout={{ sections: [], storageEventIds: ["a"], disagreements: [] }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={noop}
+        sceneOrder={{ visible: scenes, all: scenes }}
+        updateStoryTime={updateStoryTime}
+      />,
+    );
+    const first = view.getByText("出発");
+    const last = view.getByText("到着");
+    expect(first.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      last.getBoundingClientRect().top,
+    );
+    await act(() =>
+      userEvent.dragAndDrop(view.getByText("寄り道"), first, {
+        targetPosition: { x: 8, y: first.getBoundingClientRect().height - 3 },
+      }),
+    );
+    expect(updateStoryTime).toHaveBeenCalledWith("unset", "a0V");
+    expect(view.queryByTestId("temporal-node-unset")).toBeNull();
+  });
+
+  it("全て未設定でも境目に置いて作中順を付けられ、ロック中は動かせない", async () => {
+    const updateStoryTime = vi.fn(async () => {});
+    const scenes = [{ id: "only", title: "最初の場面", storyTimeOrder: null }];
+    const props = {
+      events: [],
+      layout: { sections: [], storageEventIds: [], disagreements: [] },
+      lanes: [],
+      selectedEventId: null,
+      onSelectEvent: noop,
+      sceneOrder: { visible: scenes, all: scenes },
+    };
+    const view = render(<ChronicleTemporalView {...props} />);
+    const scene = view.getByText("最初の場面");
+    expect(scene.draggable).toBe(false);
+    view.rerender(
+      <ChronicleTemporalView {...props} updateStoryTime={updateStoryTime} />,
+    );
+    await act(() =>
+      userEvent.dragAndDrop(scene, view.getByText("作中順未設定")),
+    );
+    expect(updateStoryTime).toHaveBeenCalledWith("only", "a0");
+  });
+
   it("round-trips the mode without changing selection or the stored date viewport", async () => {
     const previous = useChronicleStore.getState();
     useChronicleStore.setState({

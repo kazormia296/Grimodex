@@ -14,8 +14,9 @@ import {
   type ClosePhase,
 } from "./quiescenceDiagnostics";
 import {
+  cancelCloseConfirmation,
+  canProceedAfterChatStop,
   confirmStopActiveTurn,
-  useChatStopConfirmStore,
 } from "./chatStopConfirm";
 import {
   StrictQuiescenceError,
@@ -43,7 +44,7 @@ interface CloseQuiescenceOptions {
   capture?: (discard: boolean) => () => boolean;
   onSelectionEnd?: () => void;
   onFailure: (error: unknown, closePhase: ClosePhase) => void;
-  confirmClose?: () => true | Promise<boolean>;
+  confirmClose?: () => ReturnType<typeof confirmStopActiveTurn>;
 }
 
 export function createCloseQuiescenceController(
@@ -84,10 +85,7 @@ export function createCloseQuiescenceController(
     generation++;
     waiting?.abort();
     waiting = undefined;
-    if (electron && confirming) {
-      const question = useChatStopConfirmStore.getState().request;
-      if (question?.kind === "close") question.answer(false);
-    }
+    if (confirming) cancelCloseConfirmation();
     confirming = failed = false;
     releaseLease(approved && !discardPhase ? "renderer-teardown" : "resume");
     approved = nativeCloseRequested = false;
@@ -215,11 +213,12 @@ export function createCloseQuiescenceController(
     confirming = true;
     const asked = generation;
     void decision
-      .catch(() => false)
-      .then((ok) => {
+      .catch(() => false as const)
+      .then((result) => {
         if (asked !== generation) return;
         confirming = false;
-        if (ok && !options.hasImmediateVeto()) start();
+        if (canProceedAfterChatStop(result) && !options.hasImmediateVeto())
+          start();
         else if (ticket) cancel();
       });
   }

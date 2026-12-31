@@ -6535,6 +6535,60 @@ mod tests {
     }
 
     #[test]
+    fn codex_restore_preserves_relation_category_and_accepts_legacy_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name) VALUES ('c1','p1','Character'), ('c2','p1','Peer');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, category, category_source)
+                 VALUES ('r','p1','c1','c2','Friends','友人','ai');",
+            )?;
+            Ok(())
+        })?;
+        for id in ["classified", "legacy"] {
+            let mut snapshot = character_snapshot(id);
+            let mut peer = snapshot.codex_rows[0].clone();
+            peer.insert("entry_id".into(), json!("c2"));
+            peer.insert("name".into(), json!("Peer"));
+            snapshot.codex_rows.push(peer);
+            create_project_snapshot(&db, snapshot)?;
+        }
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE project_snapshot_aux SET payload_json =
+                     json_remove(payload_json, '$.rows[0].category', '$.rows[0].category_source')
+                 WHERE snapshot_id='legacy' AND scope='codex_relations'
+                   AND json_extract(payload_json, '$.rows[0].id')='r'",
+                    [],
+                )?,
+                1
+            );
+            conn.execute(
+                "UPDATE codex_relations SET category='仲間', category_source='human'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        for (id, name, source) in [
+            ("classified", json!("友人"), json!("ai")),
+            ("legacy", Value::Null, Value::Null),
+        ] {
+            let payload = canonical_restore_payload(&db, id, id, vec![RestoreScope::Codex]);
+            apply_project_snapshot_restore(&db, payload)?;
+            let rows = db.execute(
+                "SELECT category, category_source FROM codex_relations WHERE id='r'",
+                &[],
+                "get",
+            )?;
+            assert_eq!(rows[0]["category"], name, "{id}");
+            assert_eq!(rows[0]["category_source"], source, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn body_restore_preserves_event_date_origin_and_accepts_legacy_rows() -> anyhow::Result<()> {
         let db = fixture();
         db.execute(

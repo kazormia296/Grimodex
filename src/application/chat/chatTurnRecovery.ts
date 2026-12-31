@@ -162,12 +162,15 @@ export function createTurnRecovery(input: {
   >;
   get: ChatStoreActionPorts["get"];
   set: ChatStoreActionPorts["set"];
+  sessionStore?: ChatStoreActionPorts;
   isCapturedWorkspaceCurrent: () => boolean;
   isCapturedProjectCurrent: () => boolean;
   isCurrentTurn: () => boolean;
   isAborted: () => boolean;
   transportStarted: () => boolean;
   isAgentPath: boolean;
+  mastraTurn?: boolean;
+  viewSwitchedSinceStart?: () => boolean;
   transport: string | null;
   getSessionId: () => string | null;
   chatScope: ChatState["chatScope"];
@@ -243,7 +246,10 @@ export function createTurnRecovery(input: {
     canPersist: () => boolean;
     showReply: (message: ChatMessage) => void;
   }) => Promise<void>;
-  preserveFailedAnchoredTurn: (error: unknown) => Promise<boolean>;
+  preserveFailedAnchoredTurn: (
+    error: unknown,
+    current?: ReturnType<ChatStoreActionPorts["get"]>,
+  ) => Promise<boolean>;
   hasManualSessionTitleInStore: (sessionId: string) => boolean;
   hasManualSessionTitle: (
     sessionId: string,
@@ -404,10 +410,11 @@ export function createTurnRecovery(input: {
     });
   };
 
+  const sessionStore = input.sessionStore ?? input;
   const hasManualSessionTitleInStore = (sessionId: string): boolean => {
-    const session = get().sessions.find(
-      (candidate) => candidate.id === sessionId,
-    );
+    const session = sessionStore
+      .get()
+      .sessions.find((candidate) => candidate.id === sessionId);
     return Boolean(session && session.titleManual !== 0);
   };
   const hasManualSessionTitle = async (
@@ -427,8 +434,8 @@ export function createTurnRecovery(input: {
 
   const preserveFailedAnchoredTurn = async (
     error: unknown,
+    current = get(),
   ): Promise<boolean> => {
-    const current = get();
     const anchoredScope =
       input.chatScope === "folder" ||
       input.chatScope === "codex" ||
@@ -909,10 +916,16 @@ export function createTurnRecovery(input: {
       const currentSession = get().sessions.find(
         (session) => session.id === turn.sessionId,
       );
+      // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
+      const mastraInBackground =
+        input.mastraTurn === true &&
+        (input.viewSwitchedSinceStart?.() ?? false);
       if (
         turn.generateTitle === false ||
+        mastraInBackground ||
         !firstAgentResponse ||
-        currentSession?.titleManual !== 0
+        currentSession?.titleManual !== 0 ||
+        hasManualSessionTitleInStore(turn.sessionId)
       ) {
         return;
       }
@@ -938,9 +951,16 @@ export function createTurnRecovery(input: {
           ) {
             return;
           }
-          input.set((state) => ({
+          if (
+            !input.isCapturedWorkspaceCurrent() ||
+            !input.isCapturedProjectCurrent()
+          )
+            return;
+          sessionStore.set((state) => ({
             sessions: state.sessions.map((session) =>
-              session.id === turn.sessionId ? { ...session, title } : session,
+              session.id === turn.sessionId && session.projectId === projectId
+                ? { ...session, title }
+                : session,
             ),
           }));
         })

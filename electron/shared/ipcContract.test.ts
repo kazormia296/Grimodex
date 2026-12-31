@@ -2765,6 +2765,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       },
     };
 
+    it("dateOrigin は app-provisional のみ省略可能な画面用欄として受け入れる", async () => {
+      const method = vi.fn().mockResolvedValue(
+        JSON.stringify({
+          ...response,
+          events: [{ ...response.events[0], dateOrigin: "app-provisional" }],
+        }),
+      );
+      const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
+      expect(
+        await dispatchInvoke(command, request, { backend, shell: noShell }),
+      ).toMatchObject({
+        ok: true,
+        value: { events: [{ dateOrigin: "app-provisional" }] },
+      });
+      method.mockResolvedValue(
+        JSON.stringify({
+          ...response,
+          events: [{ ...response.events[0], dateOrigin: "human" }],
+        }),
+      );
+      const rejected = await dispatchInvoke(command, request, {
+        backend,
+        shell: noShell,
+      });
+      expect(rejected.ok).toBe(false);
+    });
+
     it("Main の識別だけを末尾に渡し、要求には入れない", async () => {
       const method = vi.fn().mockResolvedValue(JSON.stringify(response));
       const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
@@ -8105,6 +8132,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       ok: true,
       value: { newId: "restored-scene:t1", brokenLinks: [] },
     });
+  });
+
+  it("trash_bin_restore: 版の上限の知らせには整合する総数と復元数だけを添える", async () => {
+    const { backend } = fakeBackend();
+    const limit = { kind: "versions", reason: "limit", count: 1 };
+    const valid = { ...limit, versionCounts: { total: 3, restored: 2 } };
+    const trashBinRestore = async () =>
+      JSON.stringify({
+        skippedLinks: [
+          valid,
+          { ...limit, versionCounts: { total: 1, restored: 2 } },
+          { ...limit, versionCounts: { total: 3, restored: -1 } },
+        ],
+      });
+    const payload = {
+      requestId: "r",
+      sessionId: "s",
+      projectId: "p",
+      itemId: "t",
+    };
+    expect(
+      await dispatchInvoke(
+        "trash_bin_restore",
+        { payload },
+        { backend: { ...backend, trashBinRestore }, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: { skippedLinks: [valid, limit, limit] } });
   });
 
   it("trash_bin_restore: payload 欠落は invalid args で backend を呼ばない", async () => {

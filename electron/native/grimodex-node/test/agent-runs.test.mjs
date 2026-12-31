@@ -160,6 +160,43 @@ async function withOwnerProcess(
   assert.deepEqual(await exited, [0, null]);
 }
 
+test("sessionWorkMain excludes approval waits and closes only stale links", async (t) => {
+  const backend = await openWorkspace(t);
+  const call = async (op, args = {}) =>
+    JSON.parse(
+      await backend.sessionWorkMain({ projectId, chatSessionId, op, ...args }),
+    );
+  for (const op of ["proposal_candidate", "resolve_stale_approval_links"]) {
+    await assert.rejects(call(op, { planId: "foreign" }), /invalid-input/);
+    await assert.rejects(call(op, { projectId: "foreign" }), /not-found/);
+  }
+  assert.equal(await call("proposal_candidate"), null);
+  const taskId = "task";
+  await call("update_plan_agent", {
+    update: {
+      kind: "add_tasks",
+      planId: "plan",
+      tasks: [{ taskId, title: "T", expectsWrite: true }],
+    },
+  });
+  await call("set_task_status_agent", {
+    taskId,
+    expectedTaskVersion: 0,
+    status: "in_progress",
+  });
+  await call("record_task_link", {
+    taskId,
+    kind: "tool_call",
+    refId: interaction.interactionId,
+    effect: "mutate",
+    outcome: "pending_approval",
+  });
+  assert.deepEqual(await call("proposal_candidate"), { taskId: null });
+  assert.equal(await call("resolve_stale_approval_links"), 1);
+  assert.equal(await call("resolve_stale_approval_links"), 0);
+  assert.deepEqual(await call("proposal_candidate"), { taskId });
+});
+
 test("a queued AgentRun cannot attach its operation to a replacement workspace", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);
@@ -701,6 +738,46 @@ test("AgentRun binds pending approval to the latest ledger entry and returns its
   );
 });
 
+test("AgentRun の切り出した承認判断は平坦な入力を受け付け、未知の欄を拒む", async (t) => {
+  const backend = await openWorkspace(t);
+  await backend.agentRunStart({ ...startPayload, route: "mastra" });
+  const toolName = "codex_update";
+  await backend.agentRunAppendToolCalls({
+    runId,
+    entries: [
+      { ...ledgerEntry, name: toolName, capabilityState: "awaiting_approval" },
+    ],
+  });
+  const opened = JSON.parse(
+    await backend.agentRunOpenDetachedApproval({
+      ...interaction,
+      toolName,
+      request: "Update this Codex entry?",
+    }),
+  );
+  const payload = {
+    runId,
+    runVersion: opened.version,
+    interactionId: interaction.interactionId,
+    interactionVersion: opened.interactionVersion,
+    executionId: interaction.executionId,
+    toolCallId: interaction.toolCallId,
+    decision: "approved",
+  };
+  await assert.rejects(
+    backend.agentRunDecideDetachedApproval({ ...payload, owner: "caller" }),
+    /unknown field `owner`/,
+  );
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunDecideDetachedApproval(payload)),
+    runState(2, "running"),
+  );
+  assert.equal(
+    JSON.parse(await backend.agentRunGetPendingApproval({ runId })),
+    null,
+  );
+});
+
 test("AgentRun interrupts and claims with the Native owner", async (t) => {
   const backend = await openWorkspace(t);
   await backend.agentRunStart(startPayload);
@@ -994,7 +1071,7 @@ for (const discard of [false, true]) {
   }
 }
 
-test("N-API: 記憶の保存の鍵は対で受け、所有者は Native が決める", async (t) => {
+test("N-API: 鍵なしの新規保存は拒み、鍵は対で受け、所有者は Native が決める", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);
   const save = { operation: "save", messages: [assistant("ordinary")] };
@@ -1007,12 +1084,18 @@ test("N-API: 記憶の保存の鍵は対で受け、所有者は Native が決�
   ]) {
     await assert.rejects(backend.memoryMessageWrite({ ...save, ...key }));
   }
-  const saved = JSON.parse(await backend.memoryMessageWrite(save));
-  assert.equal(saved.messages[0].id, "ordinary");
-  assert.equal("refusedNewMessages" in saved, false);
+  assert.deepEqual(JSON.parse(await backend.memoryMessageWrite(save)), {
+    messages: [],
+    refusedNewMessages: 1,
+  });
   const locks = join(root, "workspace", ".grimodex", "agent-run-owners");
   assert.equal(existsSync(locks) && readdirSync(locks).length > 0, false);
   await backend.agentRunStart(memoryRun);
+  const saved = JSON.parse(
+    await backend.memoryMessageWrite({ ...save, ...memoryKey }),
+  );
+  assert.equal(saved.messages[0].id, "ordinary");
+  assert.equal("refusedNewMessages" in saved, false);
   const owners = readdirSync(locks);
   const content = {
     format: 2,

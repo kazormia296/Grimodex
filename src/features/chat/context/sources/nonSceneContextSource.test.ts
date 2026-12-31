@@ -144,6 +144,8 @@ function relation(
     version: 1,
     depthHint: null,
     sourceMapEdgeId: null,
+    category: null,
+    categorySource: null,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
   };

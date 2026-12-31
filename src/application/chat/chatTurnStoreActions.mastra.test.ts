@@ -13,6 +13,8 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ToolCallBlock } from "@/features/chat/components/ToolCallBlock";
+import { ChatMessage } from "@/features/chat/components/ChatMessage";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
   MASTRA_AGENT_TURN_PROGRESS_EVENT,
   type NapiBackendLike,
@@ -30,7 +32,7 @@ import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
 import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
-import { getChatSystemPrompts } from "@/prompts/index";
+import { getAgentControlPrompts, getChatSystemPrompts } from "@/prompts/index";
 import { useRelationPathAttachmentStore as attachments } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import * as planner from "@/features/chat/context/prepareTurn";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
@@ -49,6 +51,11 @@ import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefau
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { shouldAbortMastraTurn } from "./shouldAbortMastraTurn";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
+import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import type { MastraAgentTurnStartOutcome } from "@/lib/mastraAgentTurn";
 import { parseMastraAgentTurnReplyTextPayload } from "@/../electron/shared/mastraAgentTurnReplyText";
 import {
@@ -69,6 +76,7 @@ const mastraMocks = vi.hoisted(() => ({
   agentOffOpen: false,
   notify: vi.fn<typeof import("@/lib/agentRunNotifyApi").notifyAgentRun>(),
   cancel: vi.fn(),
+  visibility: vi.fn(),
   registerQuestion: vi.fn(),
   listenQuestion: vi.fn(),
   answerQuestion: vi.fn(),
@@ -103,6 +111,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock("@/lib/mastraAgentTurn", () => ({
   startMastraAgentTurn: mastraMocks.start,
   cancelMastraAgentTurn: mastraMocks.cancel,
+  updateMastraTurnVisibility: mastraMocks.visibility,
   listenMastraAgentTurnQuestion: mastraMocks.listenQuestion,
   answerMastraAgentTurnQuestion: mastraMocks.answerQuestion,
 }));
@@ -311,7 +320,8 @@ function executionContext(): MastraTurnExecutionContext {
     assertAuthority: vi.fn(),
     signal: new AbortController().signal,
     checkRunningAuthority: vi.fn(),
-    subscribeChat: vi.fn(),
+    subscribeChat: vi.fn(() => vi.fn()),
+    isSessionVisible: () => true,
     bindingIsCurrent: () => true,
     routeAuthorityKey: null,
     isCurrentTurn: () => true,
@@ -326,6 +336,43 @@ function executionContext(): MastraTurnExecutionContext {
 }
 
 describe("Mastra renderer turn admission", () => {
+  it.each([
+    ["anthropic", true],
+    ["openai", true],
+    ["openrouter", true],
+    ["ollama", false],
+    ["openai-compatible", false],
+    ["sakana", false],
+    ["ai-novelist", false],
+  ] as const)("%s の Agent 受付と対象外の組合せ", (provider, base) => {
+    const input = {
+      ...eligibility,
+      provider,
+      apiVariant: provider === "ai-novelist" ? "v1" : null,
+      resolvedEndpointId: provider === "openai-compatible" ? "local" : null,
+      toolProtocol: "native",
+    };
+    const { shouldUse } = chatTurnMastraEngine;
+    expect(shouldUse(input)).toBe(true);
+    expect(shouldUse({ ...input, toolProtocol: "hermes" })).toBe(false);
+    expect(shouldUse({ ...input, toolProtocol: undefined })).toBe(base);
+    expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(base);
+  });
+
+  it.each([null, "legacy", "v2"])(
+    "AI のべりすとは native でも v1 以外（%s）を断る",
+    (apiVariant) => {
+      expect(
+        chatTurnMastraEngine.shouldUse({
+          ...eligibility,
+          provider: "ai-novelist",
+          toolProtocol: "native",
+          apiVariant,
+        }),
+      ).toBe(false);
+    },
+  );
+
   it.each([
     ["provider", { provider: "cli" }],
     ["persisted session", { chatSessionId: null }],
@@ -530,6 +577,74 @@ describe("Mastra turn wiring", () => {
     );
   });
 
+  it("上限で待っている自動開始を止めると再送も未受理の回の取消しも行わない", async () => {
+    const controller = new AbortController();
+    mastraMocks.start.mockReset().mockImplementation(async (_, dispatch) => {
+      expect(dispatch()).toBe(true);
+      return { kind: "refused", reason: "capacity" };
+    });
+    mastraMocks.cancel.mockClear();
+    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+    const releaseMastraTurn = vi.fn();
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn,
+    })!;
+    await attempt.preflight;
+    const context = executionContext();
+    const running = attempt.run({
+      ...context,
+      signal: controller.signal,
+      automatic: true,
+    });
+    try {
+      await vi.waitFor(() => expect(mastraMocks.start).toHaveBeenCalledOnce());
+    } finally {
+      controller.abort();
+    }
+    await expect(running).resolves.toEqual({ kind: "cancelled" });
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    expect(mastraMocks.cancel).not.toHaveBeenCalled();
+    expect(context.onLegacyFallback).not.toHaveBeenCalled();
+    expect(releaseMastraTurn).toHaveBeenCalledOnce();
+    expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+  });
+
+  it.each(["capacity", "busy"])(
+    "%s の後の自動開始は宛先を変えずに待つ",
+    async (reason) => {
+      mastraMocks.start
+        .mockReset()
+        .mockResolvedValueOnce({ kind: "refused", reason })
+        .mockResolvedValueOnce({ kind: "completed", response: { blocks: [] } });
+      mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+      mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+      mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+      const attempt = createMastraTurnAttempt(admission, {
+        claimMastraTurn: () => true,
+        hasActiveMastraTurn: () => false,
+        releaseMastraTurn: vi.fn(),
+      })!;
+      await attempt.preflight;
+      const context = executionContext();
+      await expect(
+        attempt.run({ ...context, automatic: true }),
+      ).resolves.toMatchObject({ kind: "completed" });
+      expect(mastraMocks.start).toHaveBeenCalledTimes(2);
+      expect(mastraMocks.start.mock.calls[1]![0]).toEqual(
+        mastraMocks.start.mock.calls[0]![0],
+      );
+      expect(
+        mastraMocks.start.mock.calls.map(([request]) => request.sessionVisible),
+      ).toEqual([true, true]);
+      expect(context.onLegacyFallback).not.toHaveBeenCalled();
+      expect(context.assertAuthority).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it.each([
     ["length", true, false],
     ["max_tokens", true, true],
@@ -664,6 +779,7 @@ describe("Mastra の道具だけの返答の保存", () => {
     mastraMocks.listenProgress.mockResolvedValue(vi.fn());
     mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
     mastraMocks.cancel.mockResolvedValue({ kind: "ok", found: true });
+    mastraMocks.visibility.mockResolvedValue({ kind: "ok", found: true });
     respond();
     return registerChatContextPreparation(chatContextPreparationComposition);
   });
@@ -899,6 +1015,110 @@ describe("Mastra の道具だけの返答の保存", () => {
     },
   );
 
+  it("起点の会話を離れる時と戻る時だけ同じ回に通知し、停止も再送もしない", async () => {
+    respond({ finalText: "done" }, () => {
+      const isVisible = mastraMocks.registerQuestion.mock.lastCall![4];
+      expect(isVisible()).toBe(true);
+      useChatStore.setState({ activeSessionId: "other" });
+      expect(isVisible()).toBe(false);
+      useChatStore.setState({ activeSessionId: null });
+      useChatStore.setState({ activeSessionId: session.id });
+      expect(isVisible()).toBe(true);
+    });
+    await useChatStore.getState().sendMessage("test");
+    useChatStore.setState({ activeSessionId: "after" });
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    const { turnId } = mastraMocks.start.mock.calls[0]![0];
+    expect(mastraMocks.visibility.mock.calls).toEqual([
+      [turnId, false],
+      [turnId, true],
+    ]);
+    expect(mastraMocks.cancel).not.toHaveBeenCalled();
+    expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+  });
+
+  it("開始要求に直前の非表示を載せ、初回受理までに戻れば表示を通知する", async () => {
+    mastraMocks.listenProgress.mockImplementationOnce(async () => {
+      useChatStore.setState({ activeSessionId: "other" });
+      return vi.fn();
+    });
+    const respondNow = mastraMocks.start.getMockImplementation()!;
+    mastraMocks.start.mockImplementationOnce((request, dispatch) =>
+      respondNow(request, () => {
+        const dispatched = dispatch();
+        useChatStore.setState({ activeSessionId: session.id });
+        return dispatched;
+      }),
+    );
+    await useChatStore.getState().sendMessage("test");
+    const request = mastraMocks.start.mock.calls[0]![0];
+    expect(request.sessionVisible).toBe(false);
+    expect(mastraMocks.visibility.mock.calls).toEqual([[request.turnId, true]]);
+  });
+
+  it("初回の send-accepted より前に会話を離れたら受理時に非表示を通知する", async () => {
+    const respondNow = mastraMocks.start.getMockImplementation()!;
+    mastraMocks.start.mockImplementationOnce((request, dispatch) =>
+      respondNow(request, () => {
+        const dispatched = dispatch();
+        useChatStore.setState({ activeSessionId: "other" });
+        expect(mastraMocks.visibility).not.toHaveBeenCalled();
+        return dispatched;
+      }),
+    );
+    // 受理後の store 更新で購読が発火しなくても初回の同期が必要。
+    const context = executionContext();
+    context.tools = [{ name: "run_app_command" }];
+    context.isSessionVisible = () =>
+      useChatStore.getState().activeSessionId === session.id;
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await attempt.preflight;
+    await attempt.run(context);
+    expect(mastraMocks.visibility.mock.calls).toEqual([
+      [context.turnId, false],
+    ]);
+  });
+
+  it.each([false, true])(
+    "表示通知の失敗は最新の通知だけを戻し、次の切替で再び通知する（後続の通知: %s）",
+    async (hasNewerUpdate) => {
+      const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      mastraMocks.visibility.mockRejectedValueOnce(new Error("IPC failed"));
+      const respondNow = mastraMocks.start.getMockImplementation()!;
+      mastraMocks.start.mockImplementationOnce(async (request, dispatch) => {
+        const result = respondNow(request, dispatch);
+        useChatStore.setState({ activeSessionId: "other" });
+        if (hasNewerUpdate) {
+          useChatStore.setState({ activeSessionId: session.id });
+          useChatStore.setState({ activeSessionId: "other" });
+        }
+        await vi.waitFor(() =>
+          expect(warn).toHaveBeenCalledWith(
+            "ChatStore",
+            "update Mastra turn visibility",
+            expect.anything(),
+          ),
+        );
+        useChatStore.setState({ activeSessionId: session.id });
+        useChatStore.setState({ activeSessionId: "other" });
+        return result;
+      });
+      await useChatStore.getState().sendMessage("test");
+      expect(
+        mastraMocks.visibility.mock.calls.map(([, visible]) => visible),
+      ).toEqual(
+        hasNewerUpdate ? [false, true, false, true, false] : [false, false],
+      );
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(mastraMocks.cancel).not.toHaveBeenCalled();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    },
+  );
+
   it("別会話の表示に移っても開始した会話に利用者の発言と返答を保存する", async () => {
     respond({ finalText: "recovered" }, () => {
       expect(useChatStore.getState().isStreaming).toBe(true);
@@ -912,6 +1132,531 @@ describe("Mastra の道具だけの返答の保存", () => {
       [session.id, "assistant", "recovered"],
     ]);
     expect(useChatStore.getState().messages).toEqual([]);
+  });
+
+  describe("会話ごとの送信", () => {
+    const chat = useChatStore.getState;
+    const other = { ...session, id: "session-2" };
+    const prior = { ...admission.userMessage, sessionId: other.id };
+
+    function gate() {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    }
+
+    beforeEach(() => {
+      const rows: Awaited<ReturnType<typeof chatApi.listMessages>> = [prior];
+      useChatStore.setState({ sessions: [session, other] });
+      vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+        id === session.id ? session : other,
+      );
+      vi.spyOn(chatApi, "listMessages").mockImplementation(async (id) =>
+        rows.filter((row) => row.sessionId === id),
+      );
+      const save = vi.mocked(chatApi.addMessage).getMockImplementation()!;
+      vi.mocked(chatApi.addMessage).mockImplementation(async (...args) => {
+        const row = await save(...args);
+        rows.push(row);
+        return row;
+      });
+      mastraMocks.start.mockReset();
+      respond({ finalText: "返事の全文" });
+    });
+
+    function holdReply() {
+      const wait = gate();
+      const accept = mastraMocks.start.getMockImplementation()!;
+      mastraMocks.start.mockImplementationOnce(async (request, dispatch) => {
+        const outcome = accept(request, dispatch);
+        await wait.promise;
+        return outcome;
+      });
+      return wait.release;
+    }
+
+    function holdAssistantSave() {
+      const saving = gate();
+      const save = vi.mocked(chatApi.addMessage).getMockImplementation()!;
+      vi.mocked(chatApi.addMessage).mockImplementation(async (...args) => {
+        if (args[1] === "assistant") await saving.promise;
+        return save(...args);
+      });
+      return saving.release;
+    }
+
+    it("Mastra の読み込み中は B と A の両方を送り、除外は A だけに反映する", async () => {
+      mastraMocks.agentOffOpen = true;
+      onTestFinished(() => {
+        mastraMocks.agentOffOpen = false;
+      });
+      const refreshContextLayers = vi.fn(chat().refreshContextLayers);
+      useChatStore.setState({
+        agentMode: false,
+        excludedAutoEntryIds: ["always-1"],
+        refreshContextLayers,
+      });
+      respond({ finalText: "回答", toolCallRecords: [] });
+      const reading = gate();
+      vi.mocked(chatApi.getSessionForProject).mockReturnValueOnce(
+        reading.promise.then(() => session),
+      );
+      const sending = chat().sendMessage("質問 A");
+      try {
+        await vi.waitFor(() =>
+          expect(chatApi.getSessionForProject).toHaveBeenCalled(),
+        );
+        await chat().selectSession(other.id);
+        await chat().sendMessage("質問 B");
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+      } finally {
+        reading.release();
+        await sending;
+      }
+      expect(
+        mastraMocks.start.mock.calls.map(([request]) => [
+          request.chatSessionId,
+          request.messages.at(-1).content,
+        ]),
+      ).toEqual([
+        [other.id, "質問 B"],
+        [session.id, "質問 A"],
+      ]);
+      expect(
+        refreshContextLayers.mock.calls
+          .filter(([input]) => input?.purpose === "send")
+          .map(([input]) => [
+            input?.turnSessionId,
+            input?.preparationSeed?.excludedAutoEntryIds,
+          ]),
+      ).toEqual([
+        [other.id, []],
+        [session.id, ["always-1"]],
+      ]);
+    });
+
+    it("busy から従来経路に移った回の実行中は別の会話を開始せず、終了後は送信できる", async () => {
+      const writing = gate();
+      const run = vi.mocked(legacy.runAgentLoop).getMockImplementation()!;
+      vi.mocked(legacy.runAgentLoop).mockImplementationOnce(async (options) => {
+        await writing.promise;
+        return run(options);
+      });
+      mastraMocks.start.mockResolvedValueOnce({
+        kind: "refused",
+        reason: "busy",
+      });
+      const sending = chat().sendMessage("質問 A");
+      try {
+        await vi.waitFor(() =>
+          expect(legacy.runAgentLoop).toHaveBeenCalledOnce(),
+        );
+        await chat().selectSession(other.id);
+        useChatStore.setState({
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            ({ name }) => name === tool.name,
+          ),
+        });
+        await chat().sendMessage("質問 B");
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+        expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+        expect(chat().messages).toEqual([prior]);
+      } finally {
+        writing.release();
+        await sending;
+      }
+      await chat().sendMessage("質問 B");
+      expect(mastraMocks.start).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["busy", "対象外"])(
+      "Mastra 実行中は別の会話の %s から従来経路を開始しない",
+      async (reason) => {
+        const finish = holdReply();
+        const sending = chat().sendMessage("質問 A");
+        try {
+          await vi.waitFor(() =>
+            expect(mastraMocks.start).toHaveBeenCalledOnce(),
+          );
+          await chat().selectSession(other.id);
+          useChatStore.setState({
+            sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+              ({ name }) => name === tool.name,
+            ),
+          });
+          if (reason === "busy")
+            mastraMocks.start.mockResolvedValueOnce({
+              kind: "refused",
+              reason: "busy",
+            });
+          else
+            useAiSettingsStore.setState({
+              settings: {
+                ...DEFAULT_AI_SETTINGS,
+                provider: "openai-compatible",
+                model: session.model,
+              },
+            });
+          await chat().sendMessage("質問 B");
+          expect(mastraMocks.start).toHaveBeenCalledTimes(
+            reason === "busy" ? 2 : 1,
+          );
+          expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+          expect(chat().isStreaming).toBe(false);
+        } finally {
+          finish();
+          await sending;
+        }
+      },
+    );
+
+    it("手動で上限に達したら再送も旧経路への移行もせずに失敗する", async () => {
+      mastraMocks.start.mockResolvedValueOnce({
+        kind: "refused",
+        reason: "capacity",
+      });
+      await chat().sendMessage("質問");
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+      expect(chat().error).toBeTruthy();
+      expect(chat().isStreaming).toBe(false);
+      expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+    });
+
+    it("移動後の差分を混ぜず、起点の本文と道具の記録を一度だけ保存してから返す", async () => {
+      const finish = holdReply();
+      const commitSave = holdAssistantSave();
+      let returned = false;
+      const sending = chat()
+        .sendMessage("質問")
+        .then(() => {
+          returned = true;
+        });
+      try {
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        reply("返事");
+        expect(lastReply().content).toBe("返事");
+        await chat().selectSession(other.id);
+        expect(chat().activeSessionId).toBe(other.id);
+        expect(chat().isStreaming).toBe(false);
+        reply("の全文", 3);
+        expect(chat().messages).toEqual([prior]);
+        expect(chat().streamingDraft).toBeNull();
+        finish();
+        await vi.waitFor(() => expect(savedAssistants()).toHaveLength(1));
+        expect(returned).toBe(false);
+        commitSave();
+        await sending;
+        expect(chat().messages).toEqual([prior]);
+        expect(mastraMocks.cancel).not.toHaveBeenCalled();
+        expect(
+          vi
+            .mocked(chatApi.addMessage)
+            .mock.calls.map((args) => args.slice(0, 3)),
+        ).toEqual([
+          [session.id, "user", "質問"],
+          [session.id, "assistant", "返事の全文"],
+        ]);
+        await chat().selectSession(session.id);
+        expect(chat().messages.map((row) => row.content)).toEqual([
+          "質問",
+          "返事の全文",
+        ]);
+        expect(JSON.parse(lastReply().metadata!).tool_calls).toEqual([tool]);
+      } finally {
+        finish();
+        commitSave();
+        await sending;
+      }
+    });
+
+    it("Agent オフの差分を移動先に出さず、戻った会話の下書きに反映する", async () => {
+      mastraMocks.agentOffOpen = true;
+      useChatStore.setState({ agentMode: false });
+      respond({ finalText: "甲乙", toolCallRecords: [] });
+      const finish = holdReply();
+      const sending = chat().sendMessage("質問");
+      try {
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        reply("甲");
+        expect(chat().streamingDraft?.content).toBe("甲");
+        await chat().selectSession(other.id);
+        expect(chat().activeSessionId).toBe(other.id);
+        reply("乙", 3);
+        expect(chat().streamingDraft).toBeNull();
+        expect(chat().messages).toEqual([prior]);
+        await chat().selectSession(session.id);
+        expect(chat().streamingDraft?.content).toBe("甲乙");
+      } finally {
+        finish();
+        await sending;
+        mastraMocks.agentOffOpen = false;
+      }
+      expect(lastReply().content).toBe("甲乙");
+      expect(chat().streamingDraft).toBeNull();
+    });
+
+    it("終了確認中に表示中の回が始まれば、再確認して両方の保存を待って閉じる", async () => {
+      const close = vi.fn(async () => {});
+      const onFailure = vi.fn();
+      const controller = createCloseQuiescenceController({
+        hasImmediateVeto: () => false,
+        flush: () => flushQuiescenceProviderStage("scoped-mutations"),
+        close,
+        onFailure,
+      });
+      respond({ ...aborted, finalText: "途中 A" }, () => reply("途中 A"));
+      const finishA = holdReply();
+      const sendingA = chat().sendMessage("質問 A");
+      let sendingB: Promise<void> | undefined;
+      let finishB: (() => void) | undefined;
+      try {
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        const [, , { runtime, set }] = mastraMocks.registerQuestion.mock
+          .lastCall! as Parameters<
+          typeof import("./mastraAgentTurnResponder").registerMastraAgentTurnResponder
+        >;
+        const control = getActiveTurnStopper()!.scope!().controls![0];
+        const resolved = vi.fn(() => [control.stopCause, control.aborted]);
+        runtime.register(
+          {
+            sessionId: session.id,
+            projectId: session.projectId,
+            sceneId: session.nodeId,
+            toolCallId: "ask-a",
+            spec: {
+              questions: [
+                {
+                  question: "質問",
+                  kind: "text",
+                  options: [],
+                  allowFreeText: true,
+                },
+              ],
+            },
+            dismissNote: "",
+          },
+          resolved,
+          set,
+        );
+        await chat().selectSession(other.id);
+        controller.handleCloseRequest({ preventDefault: vi.fn() });
+        const first = useChatStopConfirmStore.getState().request;
+        expect(first?.kind).toBe("close");
+        useChatStore.setState({
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            ({ name }) => name === tool.name,
+          ),
+        });
+        respond({ ...aborted, finalText: "途中 B" }, () => reply("途中 B"));
+        finishB = holdReply();
+        sendingB = chat().sendMessage("質問 B");
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledTimes(2),
+        );
+        first?.answer(true);
+        await vi.waitFor(() =>
+          expect(useChatStopConfirmStore.getState().request?.kind).toBe(
+            "close",
+          ),
+        );
+        expect(mastraMocks.cancel).not.toHaveBeenCalled();
+        expect(close).not.toHaveBeenCalled();
+        expect(resolved).not.toHaveBeenCalled();
+        useChatStopConfirmStore.getState().request?.answer(true);
+        expect(resolved).toHaveReturnedWith(["window_close", true]);
+        expect(chat().pendingUserQuestionBySession.size).toBe(0);
+        await vi.waitFor(() =>
+          expect(mastraMocks.cancel).toHaveBeenCalledTimes(2),
+        );
+        expect(chat().streamingSessionIds).toEqual(
+          new Set([session.id, other.id]),
+        );
+        finishB();
+        await sendingB;
+        expect(close).not.toHaveBeenCalled();
+        finishA();
+        await sendingA;
+        await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+        expect(onFailure).not.toHaveBeenCalled();
+        expect(chat().streamingSessionIds.size).toBe(0);
+        expect(
+          savedAssistants().map(([id, , text, extra]) => [
+            id,
+            text,
+            JSON.parse(extra!.metadata!).stopped,
+          ]),
+        ).toEqual([
+          [other.id, "途中 B", true],
+          [session.id, "途中 A", true],
+        ]);
+      } finally {
+        controller.cancel();
+        finishA();
+        finishB?.();
+        await Promise.all([sendingA, sendingB]);
+        _resetQuiescenceLeasesForTests();
+      }
+    });
+
+    it.each([session.id, other.id])(
+      "同じ会話の再入を断り、並行する二つの回のうち表示中の %s だけを停止する",
+      async (target) => {
+        const finishA = holdReply();
+        const sendingA = chat().sendMessage("質問 A");
+        let sendingB: Promise<void> | undefined;
+        let finishB: (() => void) | undefined;
+        try {
+          await vi.waitFor(() =>
+            expect(mastraMocks.start).toHaveBeenCalledOnce(),
+          );
+          await chat().sendMessage("再入");
+          expect(mastraMocks.start).toHaveBeenCalledOnce();
+          await chat().selectSession(other.id);
+          expect(chat().activeSessionId).toBe(other.id);
+          // どちらの回も同じ Mastra 対象の道具だけを使う。
+          useChatStore.setState({
+            sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+              ({ name }) => name === tool.name,
+            ),
+          });
+          finishB = holdReply();
+          sendingB = chat().sendMessage("質問 B");
+          await vi.waitFor(() =>
+            expect(mastraMocks.start).toHaveBeenCalledTimes(2),
+          );
+          const requests = mastraMocks.start.mock.calls.map(
+            ([request]) => request,
+          );
+          expect(requests.map((request) => request.chatSessionId)).toEqual([
+            session.id,
+            other.id,
+          ]);
+          expect(chat().streamingSessionIds).toEqual(
+            new Set([session.id, other.id]),
+          );
+          if (target === session.id) await chat().selectSession(session.id);
+          expect(chat().isStreaming).toBe(true);
+          stopButton();
+          const index = target === session.id ? 0 : 1;
+          expect(mastraMocks.cancel).toHaveBeenCalledExactlyOnceWith({
+            turnId: requests[index].turnId,
+          });
+          (index === 0 ? finishA : finishB)();
+          await (index === 0 ? sendingA : sendingB);
+          expect(chat().isStreaming).toBe(false);
+          expect(chat().streamingSessionIds).toEqual(
+            new Set([requests[1 - index].chatSessionId]),
+          );
+        } finally {
+          finishA();
+          finishB?.();
+          await Promise.all([sendingA, sendingB]);
+        }
+        expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+        expect(chat().streamingSessionIds.size).toBe(0);
+        expect(mastraMocks.cancel).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("完了した応答の保存中に停止しても、保存と終端通知を重複させない", async () => {
+      mastraMocks.notifyEnabled = true;
+      mastraMocks.notify.mockResolvedValue("recorded");
+      const commitSave = holdAssistantSave();
+      const sending = chat().sendMessage("質問");
+      try {
+        await vi.waitFor(() => expect(savedAssistants()).toHaveLength(1));
+        stopButton();
+        expect(mastraMocks.notify).not.toHaveBeenCalled();
+      } finally {
+        commitSave();
+        await sending;
+        mastraMocks.notifyEnabled = false;
+      }
+      expect(savedAssistants()).toHaveLength(1);
+      expect(
+        mastraMocks.notify.mock.calls.map(([event]) => event.event),
+      ).toEqual(["finalizing", "finalized"]);
+    });
+
+    it("新規会話の確定前に別の会話に移っても、一覧から送信元に戻れる", async () => {
+      const creating = gate();
+      vi.spyOn(chatApi, "createSession").mockImplementation(async () => {
+        await creating.promise;
+        return session;
+      });
+      useChatStore.setState({ activeSessionId: null, sessions: [other] });
+      const finish = holdReply();
+      const sending = chat().sendMessage("最初");
+      try {
+        await vi.waitFor(() =>
+          expect(chatApi.createSession).toHaveBeenCalledOnce(),
+        );
+        await chat().selectSession(other.id);
+        creating.release();
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        expect(chat().activeSessionId).toBe(other.id);
+        expect(chat().messages).toEqual([prior]);
+        expect(chat().streamingSessionIds).toEqual(new Set([session.id]));
+        expect(chat().sessions.map(({ id }) => id)).toEqual([
+          session.id,
+          other.id,
+        ]);
+        await chat().selectSession(session.id);
+        expect(chat().isStreaming).toBe(true);
+        expect(chat().messages[0]?.content).toBe("最初");
+      } finally {
+        creating.release();
+        finish();
+        await sending;
+      }
+    });
+
+    it("新規会話の二重送信を断り、ID が決まると仮の枠を付け替える", async () => {
+      const creating = gate();
+      vi.spyOn(chatApi, "createSession").mockImplementation(async () => {
+        await creating.promise;
+        return session;
+      });
+      useChatStore.setState({ activeSessionId: null, sessions: [] });
+      const finish = holdReply();
+      const sending = chat().sendMessage("最初");
+      try {
+        await vi.waitFor(() =>
+          expect(chatApi.createSession).toHaveBeenCalledOnce(),
+        );
+        await chat().sendMessage("再入");
+        expect(chatApi.createSession).toHaveBeenCalledOnce();
+        expect(chat().streamingSessionIds).toEqual(new Set([null]));
+        creating.release();
+        await vi.waitFor(() =>
+          expect(mastraMocks.start).toHaveBeenCalledOnce(),
+        );
+        expect(chat().activeSessionId).toBe(session.id);
+        expect(chat().streamingSessionIds).toEqual(new Set([session.id]));
+        await chat().sendMessage("再入");
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+        stopButton();
+        expect(mastraMocks.cancel).toHaveBeenCalledExactlyOnceWith({
+          turnId: mastraMocks.start.mock.calls[0]![0].turnId,
+        });
+      } finally {
+        creating.release();
+        finish();
+        await sending;
+      }
+      expect(chat().streamingSessionIds.size).toBe(0);
+    });
   });
 
   describe("Agent オフの回", () => {
@@ -1061,7 +1806,7 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(useChatStore.getState().error).toBeTruthy();
     });
 
-    it.each(["busy", "gate-closed", "preflight", "setup"])(
+    it.each(["busy", "capacity", "gate-closed", "preflight", "setup"])(
       "開いた画面で %s は再送せずエラーにする",
       async (reason) => {
         if (reason === "preflight")
@@ -1079,6 +1824,16 @@ describe("Mastra の道具だけの返答の保存", () => {
         expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
       },
     );
+
+    it("Agent オフでは native の追加提供元を送信前に断る", async () => {
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, provider: "sakana", model: "fugu" },
+      });
+      await useChatStore.getState().sendMessage("今回");
+      expect(mastraMocks.start).not.toHaveBeenCalled();
+      expect(chatApi.sendChatMessageStream).not.toHaveBeenCalled();
+      expect(useChatStore.getState().error).toBeTruthy();
+    });
 
     it("閉じた画面では従来の逐次送信だけを呼ぶ", async () => {
       mastraMocks.agentOffOpen = false;
@@ -1277,6 +2032,110 @@ describe("Mastra の道具だけの返答の保存", () => {
     return useChatStore.getState().regenerate(original.id);
   }
 
+  it.each(["openrouter", "anthropic"] as const)(
+    "公開 RAG は開始時の Web 検索設定だけを %s に渡し、検証済みの引用を表示する",
+    async (provider) => {
+      const { cache } = useSettingsStore.getState();
+      mastraMocks.notifyEnabled = true;
+      mastraMocks.notify.mockResolvedValue("recorded");
+      onTestFinished(() => {
+        mastraMocks.notifyEnabled = false;
+        useSettingsStore.setState({ cache });
+      });
+      useSettingsStore.setState({
+        cache: {
+          ...cache,
+          "ai.webSearch.domainMode": "allow",
+          "ai.webSearch.domains": '["https://example.org/"]',
+          "ai.webSearch.maxContentTokens": "800",
+        },
+      });
+      mastraMocks.flushSceneWrites.mockImplementationOnce(async () => {
+        useSettingsStore.setState({ cache });
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider,
+          model: "claude-sonnet-4-6",
+        },
+      });
+      useChatStore.setState({
+        agentMode: false,
+        ragEnabled: true,
+        messages: [user, original],
+        refreshContextLayers:
+          useChatStore.getInitialState().refreshContextLayers,
+      });
+      const citation = { url: "https://example.org/source", title: "参考資料" };
+      respond({
+        finalText: "回答",
+        toolCallRecords: [],
+        citations: [citation, citation, { url: "file:///private" }],
+      });
+      await send();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+      const request = mastraMocks.start.mock.calls[0]?.[0];
+      expect(request).toMatchObject({
+        route: {
+          provider,
+          webSearch: {
+            enabled: true,
+            agentic: false,
+            maxResults: 5,
+            maxUses: 3,
+            allowedDomains: ["example.org"],
+            maxContentTokens: 800,
+          },
+        },
+        currentSceneId: null,
+        tools: [],
+        messages: [
+          {
+            role: "system",
+            content: getAgentControlPrompts("ja").webSearchInstruction,
+          },
+          { role: "user", content: "first" },
+        ],
+      });
+      expect(
+        parseMastraAgentTurnStartRequest({
+          ...request,
+          writerSessionId: "writer",
+        }),
+      ).toMatchObject({ ok: true });
+      const msg = lastReply();
+      expect(JSON.parse(msg.metadata!).citations).toEqual([citation]);
+      expect(savedAssistants()[0]?.[3]?.metadata).toBe(msg.metadata);
+      expect(mastraMocks.notify).not.toHaveBeenCalled();
+      expect(
+        renderToStaticMarkup(
+          createElement(ChatMessage, {
+            msg,
+            isStreaming: false,
+            onInsert: vi.fn(),
+          }),
+        ),
+      ).toContain(citation.title);
+    },
+  );
+
+  it.each([false, true])(
+    "非公開 Agent は Web 検索なし（RAG=%s）",
+    async (ragEnabled) => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+      });
+      useChatStore.setState({ ragEnabled });
+      await send();
+      expect(mastraMocks.start.mock.calls[0]?.[0].route.webSearch).toBeNull();
+    },
+  );
+
   it.each([true, false, undefined])(
     "完了時は本体が返答を保存した場合だけ画面の保存を省く（memorySaved=%s）",
     async (memorySaved) => {
@@ -1301,6 +2160,39 @@ describe("Mastra の道具だけの返答の保存", () => {
           ["assistant", "answer"],
         ]);
       }
+    },
+  );
+
+  it.each([
+    ["ai-novelist", "spiko_ultra", "v1", null],
+    ["openai-compatible", "local-model", "responses", "local"],
+  ] as const)(
+    "%s の解決済みの API 版と接続先で Agent を開始する",
+    async (provider, model, apiVariant, endpointId) => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider,
+          model,
+          openaiCompatibleEndpoints: [
+            {
+              id: "local",
+              label: "local",
+              baseUrl: "http://127.0.0.1:12345",
+              apiVariant: "responses",
+            },
+          ],
+        },
+      });
+      await send();
+      expect(mastraMocks.start.mock.calls[0]?.[0].route).toMatchObject({
+        provider,
+        model,
+        apiVariant,
+        endpointId,
+        resolvedToolProtocol: "native",
+      });
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
     },
   );
 
@@ -2323,7 +3215,7 @@ describe("Mastra の道具だけの返答の保存", () => {
       },
     );
 
-    it("場面の切替で止めた回は、完了しても途中の本文を列に残さず、保存もしない", async () => {
+    it("場面の切替後も元の会話にだけ最終結果を保存する", async () => {
       let shown: string | undefined;
       let afterSwitch: unknown;
       respond(aborted, () => {
@@ -2338,7 +3230,10 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(shown).toBe("A");
       expect(afterSwitch).toEqual([]);
       expect(useChatStore.getState().messages).toEqual([]);
-      expect(savedAssistants()).toEqual([]);
+      expect(mastraMocks.cancel).not.toHaveBeenCalled();
+      expect(savedAssistants()).toEqual([
+        [session.id, "assistant", aborted.finalText, expect.anything()],
+      ]);
     });
 
     it.each([

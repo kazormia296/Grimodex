@@ -6631,6 +6631,45 @@ fn graph_with_pin_overflow_is_unavailable_without_partial_graph() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn copy_supplied_scope_rows_do_not_hide_a_pin_overflow() -> Result<()> {
+    // The registered copy frees its Scope rows from the shared 2,048 remainder
+    // (DR-CQA-10・11 at 802), so the 64-pin shape above fits on the copy path.
+    // More pins than the freed remainder must still refuse the whole Graph.
+    let scenes = (0..200)
+        .map(|index| format!("copy-overflow-{index:03}"))
+        .collect::<Vec<_>>();
+    let fixture = Fixture::with_scenes(&scenes)?;
+    let candidate_rows = fixture.authority.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM narrative_dependency_edges
+              WHERE project_id=?1
+                AND source_object_identity IN ('codex:nir1-alice', 'codex:nir1-bob')",
+            [PROJECT],
+            |row| row.get::<_, i64>(0),
+        )?)
+    })?;
+    let seed = fixture.seed_a2_a3_usage()?;
+    let graph_rows = usize::try_from(candidate_rows)? + seed.a2_rows + seed.a3_rows;
+    const REMAINING_ROWS: usize = 24;
+    fixture.add_decoys(
+        MAX_GRAPH_QUERY_RECORDS - graph_rows - REMAINING_ROWS,
+        "codex:nir1-alice",
+    )?;
+    fixture.add_pins(
+        &scenes
+            .iter()
+            .map(|scene| (scene.as_str(), "nir1-bob"))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut reader = fixture.registered_reader()?;
+    assert_unavailable(
+        &query(&mut reader, "nir1-alice")?,
+        "query-budget-or-validation-failed",
+    );
+    Ok(())
+}
+
 struct JoinMeasurement {
     steps: u64,
     wall: Duration,

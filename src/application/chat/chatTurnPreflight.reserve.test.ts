@@ -179,6 +179,50 @@ const NATIVE_ROUTE = {
   toolProtocol: "native",
 } as unknown as ResolvedChatTurnRoute;
 
+describe("自動再送の宛先（chatTurnPreflight）", () => {
+  beforeEach(() =>
+    registerChatContextPreparation({
+      prepare: vi.fn(),
+      isAuthorityCurrent: () => true,
+    }),
+  );
+
+  it.each([
+    { activeSessionId: "session-2" },
+    { activeProjectId: "project-2" },
+    { activeSceneId: "scene-2" },
+    { chatScope: "project" },
+    { scopeAnchorId: "anchor-2" },
+  ])("準備待ちで宛先が変わったら送らない: %o", async (change) => {
+    setPublicWebSearch(false, NATIVE_ROUTE);
+    const { ports } = preflightPorts(NATIVE_ROUTE);
+    ports.runtime.hasPendingSessionMutations = () => true;
+    const claim = vi.spyOn(ports.runtime, "claimSendPreflight");
+    const decision = createChatTurnPreflight(ports)({
+      content: "再送",
+      options: {
+        _retryTurn: {
+          target: {
+            activeSessionId: "session-1",
+            activeProjectId: "project-1",
+            activeSceneId: "scene-1",
+            chatScope: "scene",
+            scopeAnchorId: null,
+          },
+          current: () => true,
+          saved: vi.fn(),
+          aborted: vi.fn(),
+        },
+      },
+    });
+    Object.assign(ports.get(), change);
+    expect(await decision).toBeNull();
+    expect(claim).toHaveBeenCalledWith(expect.any(String), "session-1");
+    expect(ports.runtime.releaseSendPreflight).toHaveBeenCalledOnce();
+    expect(ports.set).not.toHaveBeenCalled();
+  });
+});
+
 describe("図の履歴の控え（chatTurnPreflight）", () => {
   it.each([
     "対象",

@@ -201,6 +201,18 @@ describe("GridPanel delete confirm (selected scenes with content)", () => {
     });
   });
 
+  it("confirms deletion when the only scene content is a placed frame", async () => {
+    useTreeStore.setState({
+      charCounts: { [SCENE_1.id]: 0, [SCENE_2.id]: 0 },
+      nodePreviews: {
+        [SCENE_1.id]: { placed: '["Frame text"]', unplaced: null },
+      },
+    });
+    const overlay = await openOverlayForTwoScenes();
+    expect(overlay).toHaveAttribute("data-blocking-confirm", "data-delete");
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
+  });
+
   it("keeps the selection when the delete did not happen", async () => {
     deleteNodesSpy.mockResolvedValueOnce(false);
     const overlay = await openOverlayForTwoScenes();

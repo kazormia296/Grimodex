@@ -365,6 +365,7 @@ const ALLOWED_STOP_COMMANDS = new Set([
   "codex_app_interrupt_turn",
   // The cancel of a Mastra agent turn (DR-MP3-11): like `abort_chat_stream`, it
   // stops work and publishes nothing, so a restricted profile lets it through.
+  // The same route also allows session visibility updates without stopping the turn.
   "mastra_agent_turn_cancel",
 ]);
 

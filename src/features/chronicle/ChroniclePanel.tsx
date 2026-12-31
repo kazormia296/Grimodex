@@ -102,6 +102,7 @@ import { ChronicleAuthorOrders } from "./ChronicleAuthorOrders";
 import { useChronicleAuthorOrders } from "./useChronicleAuthorOrders";
 import { CHRONICLE_TEMPORAL_VIEW_ENABLED } from "./chronicleTemporalViewFlag";
 import {
+  buildChronicleSceneOrder,
   buildChronicleTemporalViewModel,
   findChronicleAuthorOrderConflicts,
   initialChronicleTemporalViewMode,
@@ -902,6 +903,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const renderEvents = useMemo(
     () => [...events, ...sceneEventRows],
     [events, sceneEventRows],
+  );
+  const provisionalEventIds = useMemo(
+    () =>
+      new Set(
+        temporal.inputs?.events
+          .filter((event) => event.dateOrigin === "app-provisional")
+          .map((event) => event.eventId) ?? [],
+      ),
+    [temporal.inputs],
   );
 
   // 整合チェックの scene 取り込み方針:
@@ -2458,11 +2468,19 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     temporalViewEnabled && activeTemporalViewMode === "beforeAfter"
       ? temporalLayout
       : null;
+  const sceneOrder = useMemo(
+    () =>
+      beforeAfterLayout && temporal.inputs
+        ? buildChronicleSceneOrder(temporal.inputs, nodes)
+        : undefined,
+    [beforeAfterLayout, temporal.inputs, nodes],
+  );
   // 出来事が無くても、登録した組や選べる場面があれば前後表示を出す。
   const beforeAfterHasContent =
     beforeAfterLayout !== null &&
     ((authorOrders.orders?.length ?? 0) > 0 ||
       authorOrders.loadFailed ||
+      (sceneOrder?.visible.length ?? 0) > 0 ||
       authorRevealScenes.length > 1);
   const emptyChronicle = (
     <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
@@ -2647,18 +2665,21 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           emptyChronicle
         ) : beforeAfterLayout ? (
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {n === 0 ? (
-              emptyChronicle
-            ) : (
-              <ChronicleTemporalView
-                events={renderEvents}
-                layout={beforeAfterLayout}
-                lanes={lanes}
-                selectedEventId={selectedEventId}
-                onSelectEvent={handleSelectEvent}
-                showEdges={showEdges}
-              />
-            )}
+            <ChronicleTemporalView
+              key={`temporal:${scopeKey}`}
+              events={renderEvents}
+              provisionalEventIds={provisionalEventIds}
+              layout={beforeAfterLayout}
+              lanes={lanes}
+              selectedEventId={selectedEventId}
+              onSelectEvent={handleSelectEvent}
+              showEdges={showEdges}
+              sceneOrder={sceneOrder}
+              updateStoryTime={
+                chronicleInteractive && !locked ? updateStoryTime : undefined
+              }
+              empty={emptyChronicle}
+            />
             <ChronicleAuthorOrders
               key={scopeKey}
               state={authorOrders}

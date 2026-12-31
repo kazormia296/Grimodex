@@ -42,6 +42,7 @@ import {
   type ChatTurnStoreActionCompositionPorts,
 } from "./chatTurnStoreActions";
 import type { ChatState } from "./chatStoreTypes";
+import type { ActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { createChatRateLimitRetry } from "./chatRateLimitRetry";
 import { afterEditDeletion } from "./chatPendingEditDeletion";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
@@ -72,15 +73,17 @@ import {
   isCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 
-export function createConfiguredChatTurnStoreActions(
-  ports: ChatTurnStoreActionCompositionPorts,
-): Pick<
+type ConfiguredChatTurnActions = Pick<
   ChatState,
   | "sendMessage"
   | "stopGeneration"
   | "cancelRateLimitRetry"
   | "isRateLimitRetryPending"
-> {
+> & { stopConfirmedTurns: NonNullable<ActiveTurnStopper["stopAll"]> };
+
+export function createConfiguredChatTurnStoreActions(
+  ports: ChatTurnStoreActionCompositionPorts,
+): ConfiguredChatTurnActions {
   const retry = createChatRateLimitRetry(ports);
   const actions = createChatTurnStoreActions({
     ...ports,
@@ -113,9 +116,20 @@ export function createConfiguredChatTurnStoreActions(
     toast,
     i18next,
   });
-  const compose = (send: ChatState["sendMessage"]) => ({
+  const compose = (
+    send: ChatState["sendMessage"],
+  ): ConfiguredChatTurnActions => ({
     isRateLimitRetryPending: false,
     cancelRateLimitRetry: () => retry.cancel(),
+    stopConfirmedTurns(cause, controls) {
+      retry.cancel(true);
+      const { coordinator, stopSessionTurn } = ports.turnRuntime;
+      for (const control of controls) {
+        if (coordinator.isCurrent(control) && !control.aborted) {
+          stopSessionTurn?.(control.sessionId, cause);
+        }
+      }
+    },
     stopGeneration: (
       ...[cause, origin]: Parameters<ChatState["stopGeneration"]>
     ) => {
@@ -130,7 +144,9 @@ export function createConfiguredChatTurnStoreActions(
       if (!options?._rateLimitRetry && content.trim()) retry.cancel();
       // 「編集して送る」の削除が終わるまで送らない。失敗したら受け付けない。
       return afterEditDeletion(ports.get, () =>
-        send(content, instruction, options),
+        options?._retryTurn && !options._retryTurn.current()
+          ? Promise.resolve()
+          : send(content, instruction, options),
       );
     },
   });
@@ -201,6 +217,8 @@ export function createConfiguredChatTurnStoreActions(
         ? messages.find(({ id }) => id === replacement)
         : null;
       const targetIsCurrent = () => {
+        if (sendOptions._retryTurn && !sendOptions._retryTurn.current())
+          return false;
         if (interruptedContinuation) return interruptedContinuation();
         if (!replacement) return true;
         const { messages } = ports.get();

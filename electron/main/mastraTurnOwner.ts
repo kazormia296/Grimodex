@@ -98,7 +98,7 @@ import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
   MAX_UI_OPERATIONS_PER_TURN,
-  UI_OPERATION_TOOL_NAMES,
+  isUiOperationTool,
   type MastraUiToolName,
 } from "../shared/mastraUiToolDefinitions.js";
 import type * as MastraTurnReadBindings from "./mastraTurnReadBindings.js";
@@ -134,6 +134,7 @@ import {
 } from "./agentWriteTicket.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
+  resolveStaleApprovalLinks,
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
   type SessionPlanLinkResult,
   type SessionPlanProposalPort,
@@ -175,6 +176,7 @@ import {
   mastraApprovalText,
   type MastraApprovalPorts,
 } from "./mastraApproval.js";
+import { isAgentAuthorityGrantCurrent } from "./ipc.js";
 import { raceDeadline } from "./workspaceSwitchOutcome.js";
 import {
   closeRegistered,
@@ -324,6 +326,7 @@ export class MastraAgentUiRefused extends MastraAgentLoopStopped {}
 export interface MastraTurnSender extends MastraAgentTurnSender {
   on(event: "destroyed", listener: () => void): unknown;
   on(event: "render-process-gone", listener: () => void): unknown;
+  on(event: "did-navigate", listener: () => void): unknown;
   on(
     event: "did-start-navigation",
     listener: (details?: {
@@ -526,6 +529,7 @@ type RegistryKey = Parameters<
 interface Turn {
   readonly turnId: string;
   readonly sender: MastraTurnSender;
+  readonly win: MastraTurnWindow;
   readonly senderId: number;
   readonly windowId: number;
   /**
@@ -537,6 +541,7 @@ interface Turn {
   readonly projectId: string;
   readonly projectLoaded: boolean;
   readonly chatSessionId: string;
+  sessionVisible: boolean;
   readonly writerSessionId: string;
   readonly currentSceneId: string | null;
   readonly chatMessageId: string;
@@ -551,6 +556,7 @@ interface Turn {
     MainAgentAuditSink
   >;
   readonly writes: AgentWriteCounter;
+  readonly writeWaiters: Set<() => void>;
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
@@ -790,7 +796,22 @@ export function createMastraTurnOwner(
   /** Turns with a Native read that has not settled (attached or not). */
   const readTurns = new Set<Turn>();
   const questionsByRequest = new Map<string, PendingQuestion>();
-  const questionByWindow = new Map<number, string>();
+  // 回の終了後も残るのは、委譲の完了を照合する情報だけ。
+  const delegatedWrites = new Map<
+    string,
+    Pick<
+      PendingQuestion,
+      "senderId" | "windowId" | "toolName" | "toolCallId"
+    > & { finish: () => void }
+  >();
+  type HoldWrite = (done: Promise<void>) => void;
+  type OpenInteraction = <T>(show: () => Promise<T>) => Promise<T>;
+  type Interaction = {
+    turn: Turn;
+    start: () => void;
+    reject: (error: Error) => void;
+  };
+  const interactions = new Map<number, Interaction[]>();
   /** closed-profile and closed-quit are one-way; a switch is a counter that resume lowers. */
   let closed: "profile" | "quit" | null = null;
   let switchDepth = 0;
@@ -873,7 +894,7 @@ export function createMastraTurnOwner(
     if (turn.forcedTerminal !== null) return turn.forcedTerminal;
     turn.forcedCause = cause;
     turn.approval?.close("interrupted");
-    closeTurnQuestions(turn, new MastraTurnAborted(cause));
+    closeTurnWaits(turn, new MastraTurnAborted(cause));
     turn.controller.abort();
     turn.rejectForced(new MastraTurnAborted(cause));
     const backgroundTerminals = [...turn.backgroundExecutions].map(
@@ -982,14 +1003,15 @@ export function createMastraTurnOwner(
   const removeQuestion = (pending: PendingQuestion): boolean => {
     if (questionsByRequest.get(pending.requestId) !== pending) return false;
     questionsByRequest.delete(pending.requestId);
-    if (questionByWindow.get(pending.windowId) === pending.requestId) {
-      questionByWindow.delete(pending.windowId);
-    }
     clearTimeout(pending.timer);
     return true;
   };
 
-  const closeTurnQuestions = (turn: Turn, error: Error): void => {
+  const closeTurnWaits = (turn: Turn, error: Error): void => {
+    for (const wake of turn.writeWaiters) wake();
+    for (const item of interactions.get(turn.windowId) ?? []) {
+      if (item.turn === turn) item.reject(error);
+    }
     for (const pending of questionsByRequest.values()) {
       if (pending.turn === turn && removeQuestion(pending)) {
         pending.reject(error);
@@ -1048,7 +1070,7 @@ export function createMastraTurnOwner(
 
   async function runProjectWrite<T>(
     turn: Turn,
-    write: () => Promise<T>,
+    write: (hold: HoldWrite) => Promise<T>,
   ): Promise<T> {
     const key = JSON.stringify([turn.identity.workspaceId, turn.projectId]);
     const previous = projectWriteTails.get(key);
@@ -1058,16 +1080,34 @@ export function createMastraTurnOwner(
       release = resolve;
     });
     projectWriteTails.set(key, tail);
-    try {
-      if (previous) {
-        await previous;
-        if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-        assertActionLive(turn);
-      }
-      return await write();
-    } finally {
+    // 待機中に停止した分の末尾も、先行の書込みが終わるまで渡さない。
+    let receipt = previous;
+    const finish = () => {
       if (projectWriteTails.get(key) === tail) projectWriteTails.delete(key);
       release();
+    };
+    try {
+      if (previous) {
+        if (!turn.finished && !turn.userStop && turn.forcedCause === null) {
+          let wake!: () => void;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+            turn.writeWaiters.add(wake);
+            void previous.then(wake);
+          });
+          turn.writeWaiters.delete(wake);
+        }
+        if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
+        assertActionLive(turn);
+        receipt = undefined;
+      }
+      return await write((done) => {
+        receipt = done;
+      });
+    } finally {
+      // 委譲後の停止・期限切れは呼び手だけに返す。後続は実行の終了を待つ。
+      if (receipt) void receipt.then(finish);
+      else finish();
     }
   }
 
@@ -1851,34 +1891,87 @@ export function createMastraTurnOwner(
       : result;
   }
 
+  function assertInteractionCurrent(turn: Turn): void {
+    assertActionLive(turn);
+    if (
+      turn.finished ||
+      turn.win.isDestroyed() ||
+      attached.get(turn.turnId) !== turn ||
+      bySession.get(turn.chatSessionId) !== turn
+    )
+      throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
+  }
+
+  // 承認と質問は同じ窓の先頭だけが開ける。待機中には期限も回答先も作らない。
+  async function withWindowInteraction<T>(
+    turn: Turn,
+    run: (open: OpenInteraction) => Promise<T>,
+  ): Promise<T> {
+    assertInteractionCurrent(turn);
+    const backend = options.backend;
+    if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: dbExecute");
+    const queue = interactions.get(turn.windowId) ?? [];
+    let item!: Interaction;
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        const start = async () => {
+          try {
+            await assertTurnAuthority(turn, backend);
+            assertInteractionCurrent(turn);
+            const open: OpenInteraction = (show) => {
+              assertInteractionCurrent(turn);
+              // 表示後は既存の回答経路に委ね、受理済みの回答を停止で上書きしない。
+              item.reject = () => {};
+              return show();
+            };
+            resolve(await run(open));
+          } catch (error) {
+            reject(error);
+          }
+        };
+        item = { turn, reject, start };
+        queue.push(item);
+        if (queue.length === 1) {
+          interactions.set(turn.windowId, queue);
+          item.start();
+        }
+      });
+    } finally {
+      const index = queue.indexOf(item);
+      queue.splice(index, 1);
+      if (index === 0 && turn.userStop)
+        closeTurnWaits(turn, new MastraAgentLoopStopped());
+      if (!queue.length) interactions.delete(turn.windowId);
+      else if (index === 0) queue[0]!.start();
+    }
+  }
+
   async function requestUiTool(
     turnId: string,
     toolCallId: string,
     toolName: MastraAgentTurnQuestionToolName,
     args: Readonly<Record<string, unknown>>,
-    authorization?: AgentWireCapabilityGrant,
-    beforeSend?: () => Promise<void>,
   ): Promise<MastraAgentTurnUiToolResult> {
     const turn = attached.get(turnId);
     if (!turn || turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-    if (questionByWindow.has(turn.windowId)) {
-      throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-    }
-    const backend = options.backend;
-    if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: dbExecute");
-    await assertTurnAuthority(turn, backend);
-    if (turn.finished || attached.get(turnId) !== turn) {
-      throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-    }
-    if (questionByWindow.has(turn.windowId)) {
-      throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-    }
+    const show = prepareQuestion(turn, toolCallId, toolName, args);
+    return withWindowInteraction(turn, (open) => open(show));
+  }
+
+  function prepareQuestion(
+    turn: Turn,
+    toolCallId: string,
+    toolName: MastraAgentTurnQuestionToolName,
+    args: Readonly<Record<string, unknown>>,
+    authorization?: AgentWireCapabilityGrant,
+    hold?: HoldWrite,
+  ) {
     const timeoutMs =
       toolName === "ask_user"
         ? MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS
         : MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS;
     const payload: MastraAgentTurnQuestionPayload = {
-      turnId,
+      turnId: turn.turnId,
       requestId: randomUUID(),
       toolCallId,
       toolName,
@@ -1895,22 +1988,63 @@ export function createMastraTurnOwner(
       }
       throw new Error("MASTRA_AGENT_TURN_QUESTION_INVALID");
     }
-    if (questionsByRequest.has(payload.requestId)) {
+    return () =>
+      deliverQuestion(
+        turn,
+        { ...parsed.value, deadlineAt: Date.now() + timeoutMs },
+        timeoutMs,
+        hold,
+      );
+  }
+
+  function trackDelegatedWrite({
+    turn: { sender, win },
+    requestId,
+    senderId,
+    windowId,
+    toolName,
+    toolCallId,
+  }: PendingQuestion) {
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        delegatedWrites.delete(requestId);
+        sender.removeListener("destroyed", finish);
+        sender.removeListener("render-process-gone", finish);
+        sender.removeListener("did-navigate", finish);
+        win.removeListener("closed", finish);
+        resolve();
+      };
+      delegatedWrites.set(requestId, {
+        senderId,
+        windowId,
+        toolName,
+        toolCallId,
+        finish,
+      });
+      sender.on("destroyed", finish);
+      sender.on("render-process-gone", finish);
+      // 移動開始だけでは元の画面が残る場合がある。
+      sender.on("did-navigate", finish);
+      win.on("closed", finish);
+    });
+  }
+
+  function deliverQuestion(
+    turn: Turn,
+    payload: MastraAgentTurnQuestionPayload,
+    timeoutMs: number,
+    hold?: HoldWrite,
+  ): Promise<MastraAgentTurnUiToolResult> {
+    // 同じ窓の別の質問を待つ間にも表示は変わる。
+    if (!turn.sessionVisible && isUiOperationTool(payload.toolName))
+      throw new Error(`Tool not available this turn: ${payload.toolName}`);
+    if (
+      questionsByRequest.has(payload.requestId) ||
+      delegatedWrites.has(payload.requestId)
+    ) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
-    turn.assertCurrentMemoryRun?.();
-    if (beforeSend) {
-      // D50: the plan link is written before the question is registered or sent.
-      // A refusal here throws, so the renderer never receives the proposal.
-      await beforeSend();
-      if (turn.finished || attached.get(turnId) !== turn) {
-        throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
-      }
-      if (questionByWindow.has(turn.windowId)) {
-        throw new Error("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
-      }
-    }
-
+    const { toolCallId, toolName, deadlineAt, authorization } = payload;
     let pending!: PendingQuestion;
     const result = new Promise<MastraAgentTurnUiToolResult>(
       (resolve, reject) => {
@@ -1922,7 +2056,7 @@ export function createMastraTurnOwner(
           requestId: payload.requestId,
           toolCallId,
           toolName,
-          deadlineAt: payload.deadlineAt,
+          deadlineAt,
           senderId: turn.senderId,
           windowId: turn.windowId,
           resolve,
@@ -1932,15 +2066,16 @@ export function createMastraTurnOwner(
       },
     );
     questionsByRequest.set(pending.requestId, pending);
-    questionByWindow.set(pending.windowId, pending.requestId);
+    if (hold) hold(trackDelegatedWrite(pending));
 
     let sent = false;
     try {
       if (authorization) turn.writeDispatched = true;
-      sent = sendQuestion(turn.senderId, parsed.value);
+      sent = sendQuestion(turn.senderId, payload);
     } catch {
       // A synchronous transport error closes the registered question below.
     }
+    if (!sent) delegatedWrites.get(pending.requestId)?.finish();
     if (!sent && removeQuestion(pending)) {
       pending.reject(new Error("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED"));
     }
@@ -1952,20 +2087,25 @@ export function createMastraTurnOwner(
     request: MastraAgentTurnAnswerRequest,
   ): Promise<MastraAgentTurnAnswerResult> {
     const pending = questionsByRequest.get(request.requestId);
+    const delegated = delegatedWrites.get(request.requestId);
+    const target = pending ?? delegated;
     if (
-      !pending ||
-      pending.senderId !== context.sender.id ||
-      pending.windowId !== context.win?.id
+      !target ||
+      target.senderId !== context.sender.id ||
+      target.windowId !== context.win?.id
     ) {
       return { status: "refused", reason: "no-pending" };
     }
     if (
       "result" in request &&
-      (request.result.toolCallId !== pending.toolCallId ||
-        request.result.name !== pending.toolName)
+      (request.result.toolCallId !== target.toolCallId ||
+        request.result.name !== target.toolName)
     ) {
       return { status: "refused", reason: "invalid" };
     }
+    // 実行終了の通知と回答の採用は別。遅れた回答は回に戻さない。
+    delegated?.finish();
+    if (!pending) return { status: "refused", reason: "no-pending" };
     if (Date.now() >= pending.deadlineAt) {
       expireQuestion(pending);
       return { status: "refused", reason: "no-pending" };
@@ -2098,14 +2238,9 @@ export function createMastraTurnOwner(
       throw new Error("MASTRA_AGENT_TURN_FAILED");
     if (switchDepth > 0 || options.memoryOwner?.accepting === false)
       return refusal("busy");
-    if (
-      attached.has(request.turnId) ||
-      active ||
-      senderCount(sender.id) >= perSenderMax ||
-      slots.size >= totalMax
-    ) {
-      return refusal("busy");
-    }
+    if (attached.has(request.turnId) || active) return refusal("busy");
+    if (senderCount(sender.id) >= perSenderMax || slots.size >= totalMax)
+      return refusal("capacity");
     return null;
   };
 
@@ -2323,11 +2458,13 @@ export function createMastraTurnOwner(
         : undefined,
       turnId: request.turnId,
       sender,
+      win,
       senderId: sender.id,
       windowId: win.id,
       projectId: request.projectId,
       projectLoaded: request.projectLoaded,
       chatSessionId: request.chatSessionId,
+      sessionVisible: request.sessionVisible === true,
       writerSessionId: request.writerSessionId,
       currentSceneId: request.currentSceneId,
       chatMessageId: request.chatMessageId,
@@ -2338,6 +2475,7 @@ export function createMastraTurnOwner(
       beginPromise: null,
       backgroundExecutions: new Map(),
       writes: createAgentWriteCounter({ now: Date.now }),
+      writeWaiters: new Set(),
       writeDispatched: false,
       returned: false,
       memorySaveFailed: false,
@@ -2609,7 +2747,7 @@ export function createMastraTurnOwner(
             args: unknown,
             { toolCallId }: { toolCallId: string },
           ) => {
-            if ((UI_OPERATION_TOOL_NAMES as readonly string[]).includes(name)) {
+            if (isUiOperationTool(name)) {
               uiOperationAttempts += 1;
               if (uiOperationAttempts > MAX_UI_OPERATIONS_PER_TURN) {
                 const message = `UI operation limit reached (${MAX_UI_OPERATIONS_PER_TURN} per response). Do not operate the UI further; tell the user what you did and that they can undo it from the tool result.`;
@@ -2671,20 +2809,28 @@ export function createMastraTurnOwner(
         args: unknown,
         toolCallId: string,
         executionId: string | undefined,
+        openDelegated?: OpenInteraction,
       ) => {
         const key = toolCallKey(executionId, toolCallId);
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
         if (turn.recordingRefused && !needsApproval)
           throw new Error(MASTRA_WRITE_REFUSED);
-        const exchange =
-          needsApproval && !turn.recordingRefused
-            ? await turn.approval
-                ?.begin(name, executionId, toolCallId)
-                .catch(() => undefined)
+        const approval = turn.approval;
+        const begin =
+          needsApproval && !turn.recordingRefused && approval
+            ? () => approval.begin(name, executionId, toolCallId)
             : undefined;
+        const exchange = begin
+          ? await (
+              openDelegated
+                ? begin()
+                : withWindowInteraction(turn, (open) => open(begin))
+            ).catch(() => undefined)
+          : undefined;
         if (exchange?.result.kind === "timeout") {
           turn.userStop = true;
           turn.cancelObserved = true;
+          closeTurnWaits(turn, new MastraAgentLoopStopped());
           throw new MastraAgentLoopStopped();
         }
         const grant = needsApproval
@@ -2692,7 +2838,7 @@ export function createMastraTurnOwner(
           : writeCapabilities.get(key);
         writeCapabilities.delete(key);
 
-        const dispatchWrite = async () => {
+        const dispatchWrite = async (hold?: HoldWrite) => {
           if (needsApproval) {
             assertLive(turn);
             if (!grant || !exchange?.stillApproved())
@@ -2726,6 +2872,33 @@ export function createMastraTurnOwner(
             args as Record<string, unknown>,
           );
           if (name === "apply_ai_tree_plan" || name === "propose_scene_body") {
+            if (!openDelegated)
+              throw new Error("MASTRA_AGENT_WRITE_BINDING_UNAVAILABLE");
+            const checkGrant = () => {
+              if (
+                (exchange && !exchange.stillApproved()) ||
+                !isAgentAuthorityGrantCurrent(
+                  grant,
+                  turn.senderId,
+                  turn.projectId,
+                  toolCallId,
+                  name,
+                )
+              )
+                throw new Error(
+                  exchange
+                    ? mastraApprovalText(request.loop.language, exchange.result)
+                    : "MASTRA_AGENT_WRITE_CAPABILITY_MISSING",
+                );
+            };
+            const show = prepareQuestion(
+              turn,
+              toolCallId,
+              name,
+              normalized,
+              grant,
+              hold,
+            );
             // D9a・D50・D51：結び付けは注入された時だけ行う（注入しない既定では行わない）。
             // D66: the link is written only while the plan tools are open.
             const linking =
@@ -2743,36 +2916,38 @@ export function createMastraTurnOwner(
             if (linking && !stagingId) {
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_MISSING");
             }
-            const linked: { value: SessionPlanLinkResult | null } = {
-              value: null,
-            };
-            const result = await requestUiTool(
-              turn.turnId,
-              toolCallId,
-              name,
-              normalized,
-              grant,
-              linking && stagingId
-                ? async () => {
-                    linked.value = await linking.link({
-                      backend,
-                      projectId: turn.projectId,
-                      chatSessionId: turn.chatSessionId,
-                      stagingId,
-                      assertLive: () => assertActionLive(turn),
-                    });
-                  }
-                : undefined,
-            ).catch(async (error: unknown) => {
-              // D51(c) と (g2)：拒否の回答（renderer の authority-revoked。回答の時点の
-              // chat 権限の確認が落ちた拒否を含む）だけが「実行しなかった」（failed）。
-              // 結果の回答は renderer が既に実行しているので pending のまま。利用者の
-              // 停止・期限切れ・配送の失敗なども pending のまま。
+            let linked: SessionPlanLinkResult | null = null;
+            let sent = false;
+            let result: MastraAgentTurnUiToolResult;
+            let finishLink: (() => void) | undefined;
+            try {
+              if (linking && stagingId) {
+                assertInteractionCurrent(turn);
+                checkGrant();
+                // 停止で窓の列を離れても、作品の列では紐付けの決着まで待つ。
+                finishLink = turn.writes.open().start();
+                linked = await linking.link({
+                  backend,
+                  projectId: turn.projectId,
+                  chatSessionId: turn.chatSessionId,
+                  stagingId,
+                  assertLive: () => assertActionLive(turn),
+                });
+              }
+              await assertTurnAuthority(turn, backend);
+              result = await openDelegated(() => {
+                checkGrant();
+                sent = true;
+                return show();
+              });
+            } catch (error) {
+              // 送信前の失効と明示的な拒否だけが未実行。送信後の停止・期限切れは結果不明。
               if (
                 linking &&
                 stagingId &&
-                linked.value &&
-                (error instanceof MastraAgentUiRefused ||
+                linked &&
+                (!sent ||
+                  error instanceof MastraAgentUiRefused ||
                   isMarked(refusedAnswerChecks, error))
               ) {
                 try {
@@ -2781,7 +2956,7 @@ export function createMastraTurnOwner(
                     projectId: turn.projectId,
                     chatSessionId: turn.chatSessionId,
                     stagingId,
-                    taskId: linked.value.taskId,
+                    taskId: linked.taskId,
                     outcome: "failed",
                   });
                 } catch (settleError) {
@@ -2791,10 +2966,15 @@ export function createMastraTurnOwner(
                 }
               }
               throw error;
-            });
+            } finally {
+              if (finishLink) {
+                finishLink();
+                releaseSlotIfIdle(turn);
+              }
+            }
             uiToolResults.set(key, result);
             if (result.error) throw new Error(result.error);
-            if (linking && stagingId && linked.value) {
+            if (linking && stagingId && linked) {
               // D51(a)：発行値と一致しない結果は壊れている。何も更新せず、link は pending のまま。
               const content = result.content as
                 | Record<string, unknown>
@@ -2831,16 +3011,22 @@ export function createMastraTurnOwner(
               });
             }
             assertLive(turn);
-            if (linking && stagingId && linked.value) {
+            if (linking && stagingId && linked) {
               // D51(a)・D14：生きている turn の中でだけ、proposed に更新する。
-              await linking.settle({
-                backend,
-                projectId: turn.projectId,
-                chatSessionId: turn.chatSessionId,
-                stagingId,
-                taskId: linked.value.taskId,
-                outcome: "proposed",
-              });
+              const finish = turn.writes.open().start();
+              try {
+                await linking.settle({
+                  backend,
+                  projectId: turn.projectId,
+                  chatSessionId: turn.chatSessionId,
+                  stagingId,
+                  taskId: linked.taskId,
+                  outcome: "proposed",
+                });
+              } finally {
+                finish();
+                releaseSlotIfIdle(turn);
+              }
             }
             const text = JSON.stringify(result.content);
             return {
@@ -2996,6 +3182,15 @@ export function createMastraTurnOwner(
           ) => {
             assertActionLive(turn);
             const executionId = turn.handle?.executionId;
+            // 委譲は窓の先頭で承認を取り、許可を得てから作品の書込み順を待つ。
+            if (
+              name === "apply_ai_tree_plan" ||
+              name === "propose_scene_body"
+            ) {
+              return withWindowInteraction(turn, (open) =>
+                executeWrite(name, args, toolCallId, executionId, open),
+              );
+            }
             return executeWrite(name, args, toolCallId, executionId);
           },
         };
@@ -3040,6 +3235,7 @@ export function createMastraTurnOwner(
         ...sessionPlanBindings,
       ];
       let starting: Promise<void> | undefined;
+      let approvalCleanup: Promise<void> | undefined;
       const limitReached = new Error("Agent limit response received");
       const runtimeInput: MastraAgentTurnInput = {
         agentOff: request.agentOff,
@@ -3103,12 +3299,33 @@ export function createMastraTurnOwner(
             if (turn.readOnlyContinuation)
               preparedSendProgress.restrictToReads();
           }
+          // 回の回収・登録後、最初の送信前だけ。記録できない回には書き込まない。
+          if (
+            planToolsOpen &&
+            sendIndex === 0 &&
+            !turn.recordingRefused &&
+            (turn.recordingStarted || memoryRunId)
+          ) {
+            if (!approvalCleanup) {
+              approvalCleanup = resolveStaleApprovalLinks({
+                backend,
+                projectId: turn.projectId,
+                chatSessionId: turn.chatSessionId,
+              });
+              // 切替時は、承認の操作と同じく Native の完了まで待つ。
+              trackRead(turn, approvalCleanup);
+            }
+            await approvalCleanup;
+            await assertTurnAuthority(turn, backend);
+          }
         },
         toolDefinitions,
         bindings: turnToolNames.map(
           (name) => bindings.find((binding) => binding.name === name)!,
         ),
-        isToolDeclared: (name) => declaredToolNames.has(name),
+        isToolDeclared: (name) =>
+          declaredToolNames.has(name) &&
+          (turn.sessionVisible || !isUiOperationTool(name)),
         isTurnStopped: () => {
           if (turn.finished) return true;
           try {
@@ -3219,7 +3436,12 @@ export function createMastraTurnOwner(
             };
           };
           try {
-            prepare(restrictedTools);
+            const tools = restrictedTools ?? auditRequest.tools;
+            prepare(
+              turn.sessionVisible === true
+                ? restrictedTools
+                : tools.filter(({ name }) => !isUiOperationTool(name)),
+            );
           } catch (error) {
             if (
               !(error instanceof ContextWindowExceededError) ||
@@ -3645,7 +3867,7 @@ export function createMastraTurnOwner(
     } finally {
       turn.approval?.close("finished");
       turn.writes.closeAll();
-      closeTurnQuestions(turn, new MastraAgentLoopStopped());
+      closeTurnWaits(turn, new MastraAgentLoopStopped());
       turn.finished = true;
       attached.delete(turn.turnId);
       if (bySession.get(turn.chatSessionId) === turn)
@@ -3673,11 +3895,15 @@ export function createMastraTurnOwner(
     ) {
       return { status: "ok", turnId: request.turnId, found: false };
     }
+    if (request.sessionVisible !== undefined) {
+      turn.sessionVisible = request.sessionVisible;
+      return { status: "ok", turnId: request.turnId, found: true };
+    }
     // 通常の会話だけは、実行中の逐次送信もここで止める。
     turn.userStop = true;
     turn.stopStream?.();
     turn.approval?.close("stopped");
-    closeTurnQuestions(turn, new MastraAgentLoopStopped());
+    closeTurnWaits(turn, new MastraAgentLoopStopped());
     return { status: "ok", turnId: request.turnId, found: true };
   }
 

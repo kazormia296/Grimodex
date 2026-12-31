@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { getSchema } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { SceneBeatNode } from "./SceneBeatNode";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import {
   deriveSceneAiRatio,
@@ -152,6 +155,42 @@ describe("deriveSceneBodySnapshot", () => {
     expect(snapshot.beatPovOverrides).toEqual(["char-1"]);
   });
 
+  it("keeps all authorship sources inside sceneBeat in saved spans", () => {
+    const beat = { type: { name: "sceneBeat" }, attrs: {}, isText: false };
+    const beatTexts = (["ai", "unknown", "human"] as const).map((source) => ({
+      type: { name: "text" },
+      isText: true,
+      text: source,
+      marks: [mark("authorship", { source })],
+    }));
+    const bodyText = {
+      type: { name: "text" },
+      isText: true,
+      text: "本文",
+      marks: [mark("authorship", { source: "ai" })],
+    };
+    const doc = {
+      descendants: (
+        callback: (node: unknown, pos: number, parent: unknown) => void,
+      ) => {
+        beatTexts.forEach((text, index) => callback(text, index + 1, beat));
+        callback(bodyText, 10, { type: { name: "paragraph" } });
+      },
+      toJSON: () => ({ type: "doc" }),
+      content: { size: 12 },
+    } as unknown as ProseMirrorNode;
+
+    const snapshot = deriveSceneBodySnapshot(doc, []);
+
+    expect(snapshot.charCount).toBe(2);
+    expect(snapshot.authorshipSpans).toEqual([
+      expect.objectContaining({ fromPos: 1, toPos: 3, source: "ai" }),
+      expect.objectContaining({ fromPos: 2, toPos: 9, source: "unknown" }),
+      expect.objectContaining({ fromPos: 3, toPos: 8, source: "human" }),
+      expect.objectContaining({ fromPos: 10, toPos: 12, source: "ai" }),
+    ]);
+  });
+
   it("skips sidecar extraction for file-backed scenes but keeps core metadata", () => {
     const text = {
       type: { name: "text" },
@@ -217,6 +256,7 @@ describe("deriveSceneAiRatio", () => {
     expect(
       deriveSceneAiRatio({
         charCount: 100,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
         authorshipSpans: [
           {
             fromPos: 1,
@@ -236,6 +276,7 @@ describe("deriveSceneAiRatio", () => {
     expect(
       deriveSceneAiRatio({
         charCount: 100,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
         authorshipSpans: [
           {
             fromPos: 1,
@@ -260,13 +301,56 @@ describe("deriveSceneAiRatio", () => {
     ).toBe(Math.round((200 / 230) * 100));
   });
 
+  it("matches the read-after-save ratio when AI spans are inside a scene beat", () => {
+    const schema = getSchema([StarterKit, SceneBeatNode]);
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create(null, schema.text("BODY")),
+      schema.nodes.sceneBeat.create(null, [schema.text("AI!")]),
+    ]);
+    const authorshipSpans: Array<{
+      fromPos: number;
+      toPos: number;
+      source: "human" | "ai";
+      model: string | null;
+      timestamp: null;
+      chatMsgId: null;
+      traceId: null;
+    }> = [];
+    doc.descendants((node, pos, parent) => {
+      if (node.isText && node.text) {
+        authorshipSpans.push({
+          fromPos: pos,
+          toPos: pos + node.nodeSize,
+          source: parent?.type.name === "sceneBeat" ? "ai" : "human",
+          model: null,
+          timestamp: null,
+          chatMsgId: null,
+          traceId: null,
+        });
+      }
+    });
+
+    expect(
+      deriveSceneAiRatio({
+        charCount: 4,
+        contentJson: JSON.stringify(doc.toJSON()),
+        authorshipSpans,
+      }),
+    ).toBe(0);
+  });
+
   it("omits an empty scene and does not count unknown text as AI", () => {
     expect(
-      deriveSceneAiRatio({ charCount: 0, authorshipSpans: [] }),
+      deriveSceneAiRatio({
+        charCount: 0,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
+        authorshipSpans: [],
+      }),
     ).toBeUndefined();
     expect(
       deriveSceneAiRatio({
         charCount: 100,
+        contentJson: JSON.stringify({ type: "doc", content: [] }),
         authorshipSpans: [
           {
             fromPos: 1,

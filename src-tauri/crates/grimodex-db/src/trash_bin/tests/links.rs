@@ -209,6 +209,7 @@ fn 両端の復元で関係を新しい番号に結び列と時刻を保つ() ->
         conn.execute_batch("INSERT INTO codex_entries(id,project_id,type) VALUES ('a','default-project','lore'), ('b','default-project','lore');
         INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,label,semantic_key,depth_hint) VALUES
         ('r','default-project','b','a',' 仲  間 ','old-key',3),('copy','default-project','b','a','仲 間','old-key',3);
+        UPDATE codex_relations SET category='友人', category_source='human';
         INSERT INTO codex_dismissed_relations VALUES ('a','b'),('b','a');
         INSERT INTO codex_tags(id,project_id,name) VALUES ('t','default-project','赤');
         INSERT INTO codex_entry_tags VALUES ('a','t');
@@ -270,14 +271,14 @@ fn 両端の復元で関係を新しい番号に結び列と時刻を保つ() ->
         "仲 間",
         None,
     );
-    assert_eq!(
-        db.execute(
-            "SELECT semantic_key FROM codex_relations WHERE depth_hint=3",
-            &[],
-            "get"
-        )?[0]["semantic_key"],
-        key
-    );
+    let restored = db.execute(
+        "SELECT semantic_key, category, category_source FROM codex_relations WHERE depth_hint=3",
+        &[],
+        "get",
+    )?;
+    assert_eq!(restored[0]["semantic_key"], key);
+    assert_eq!(restored[0]["category"], "友人");
+    assert_eq!(restored[0]["category_source"], "human");
     assert_eq!(count(&db, "SELECT count(*) FROM codex_relations")?, 1);
     assert_eq!(
         count(&db, "SELECT count(*) FROM codex_dismissed_relations")?,
@@ -1813,5 +1814,48 @@ fn 保留の再開前に掃除した壊れた行は種類不明として数え�
         serde_json::to_value(scene)?["skippedLinks"],
         json!([{"kind":"unknown","reason":"expired","count":1}])
     );
+    Ok(())
+}
+
+#[test]
+fn relation_category_is_preserved_for_pending_links_and_waiting_owners() -> anyhow::Result<()> {
+    for repeat in [false, true] {
+        let db = test_db();
+        scene_sql(
+            &db,
+            "INSERT INTO codex_entries(id,project_id,type) VALUES
+            ('a','default-project','lore'),('b','default-project','lore');
+            INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,label,semantic_key)
+                VALUES ('r','default-project','b','a','関係','key');",
+        )?;
+        crate::codex_writes::tests::set_category(&db, PROJECT, "r", "human", Some("友人"))?;
+        let delete = |item: &str, id: &str| -> anyhow::Result<()> {
+            let receipt = db.with_conn(|conn| {
+                super::super::links::capture(conn, PROJECT, "codex-entry", id, item)
+            })?;
+            db.execute("DELETE FROM codex_entries WHERE id=?1", &[json!(id)], "run")?;
+            record(&db, item, "codex-entry", id, &receipt)?;
+            Ok(())
+        };
+        delete("a", "a")?;
+        delete("b", "b")?;
+        let mut a = restore(&db, restore_request("a"))?;
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_pending_links")?, 1);
+        if repeat {
+            delete("again", &a.new_id)?;
+        }
+        let b = restore(&db, restore_request("b"))?;
+        if repeat {
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM codex_relations")?, 0);
+            a = restore(&db, restore_request("again"))?;
+        }
+        let rows=db.execute("SELECT category,category_source FROM codex_relations WHERE from_codex_id=?1 AND to_codex_id=?2",
+            &[json!(b.new_id),json!(a.new_id)],"all")?;
+        assert_eq!(
+            json!(rows),
+            json!([{"category":"友人","category_source":"human"}])
+        );
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_pending_links")?, 0);
+    }
     Ok(())
 }

@@ -3030,6 +3030,9 @@ pub(crate) fn collect_codex_entry_snapshot(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CodexDeleteCascadeSnapshot {
     relations: Vec<Value>,
+    /// 分類は取り消し用にだけ保存し、変更記録とやり直しの照合に使う relations と分ける。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relation_categories: Vec<Value>,
     phases: Vec<Value>,
     details: Vec<Value>,
     tags: Vec<Value>,
@@ -3070,14 +3073,15 @@ pub(crate) fn insert_restored_codex_relation(
     entry_id: &str,
     relation: &Value,
 ) -> anyhow::Result<bool> {
+    let (category, source) = crate::codex_writes::restored_relation_category(relation);
     let inserted = conn.execute(
         "INSERT INTO codex_relations
          (id, project_id, from_codex_id, to_codex_id, relation_type, label,
           directionality, inverse_label, semantic_key, depth_hint,
-          source_map_edge_id, version, created_at, updated_at)
+          source_map_edge_id, version, created_at, updated_at, category, category_source)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                coalesce(?13, datetime('now')), coalesce(?14, datetime('now'))
-          WHERE (?3 = ?15 OR ?4 = ?15)
+                coalesce(?13, datetime('now')), coalesce(?14, datetime('now')), ?15, ?16
+          WHERE (?3 = ?17 OR ?4 = ?17)
             AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?3 AND project_id = ?2)
             AND EXISTS(SELECT 1 FROM codex_entries WHERE id = ?4 AND project_id = ?2)
          ON CONFLICT DO NOTHING",
@@ -3105,6 +3109,8 @@ pub(crate) fn insert_restored_codex_relation(
             relation.get("version").and_then(Value::as_i64).unwrap_or(1),
             relation.get("createdAt").and_then(Value::as_str),
             relation.get("updatedAt").and_then(Value::as_str),
+            category,
+            source,
             entry_id,
         ],
     )?;
@@ -3239,12 +3245,27 @@ fn restore_deleted_codex_entry_from_snapshot(
         );
     }
     // 台帳には、この取引で書いた行だけを渡す。
+    let categories: std::collections::HashMap<_, _> = cascade
+        .relation_categories
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
     for relation in std::mem::take(&mut cascade.relations) {
         anyhow::ensure!(
             relation.get("projectId").and_then(Value::as_str) == Some(project_id),
             "Codex relation restore snapshot escaped its project"
         );
-        if insert_restored_codex_relation(conn, project_id, entry_id, &relation)? {
+        let classified = relation["id"]
+            .as_str()
+            .and_then(|id| categories.get(id))
+            .map(|row| {
+                let mut copy = relation.clone();
+                copy["category"] = row["category"].clone();
+                copy["categorySource"] = row["categorySource"].clone();
+                copy
+            });
+        let insert = classified.as_ref().unwrap_or(&relation);
+        if insert_restored_codex_relation(conn, project_id, entry_id, insert)? {
             cascade.relations.push(relation);
         }
     }
@@ -3471,6 +3492,16 @@ fn collect_codex_cascade_in_tx(
         rusqlite::params![project_id, entry_id],
         count_unreadable_in_trash,
     )?;
+    let relation_categories = collect_cascade_rows(
+        conn,
+        "SELECT id, category, category_source AS categorySource
+           FROM codex_relations
+          WHERE project_id = ?1 AND (from_codex_id = ?2 OR to_codex_id = ?2)
+            AND category IS NOT NULL
+          ORDER BY id",
+        rusqlite::params![project_id, entry_id],
+        count_unreadable_in_trash,
+    )?;
     let phases = collect_cascade_rows(
         conn,
         "SELECT phase.id, phase.entry_id AS entryId, phase.anchor_node_id AS anchorNodeId,
@@ -3532,6 +3563,7 @@ fn collect_codex_cascade_in_tx(
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(CodexDeleteCascadeSnapshot {
         relations,
+        relation_categories,
         phases,
         details,
         tags,
@@ -3689,6 +3721,40 @@ fn resolve_deleted_codex_entry_health_in_tx(
     Ok(())
 }
 
+fn refresh_delete_relation_categories(
+    conn: &rusqlite::Connection,
+    row: &grimodex_core::undo_journal::UndoJournalRow,
+    current: &CodexDeleteCascadeSnapshot,
+) -> anyhow::Result<()> {
+    let Some(raw) = row.before_json.as_deref() else {
+        return Ok(());
+    };
+    let mut before: Value = serde_json::from_str(raw)?;
+    let Some(cascade) = before.get_mut("cascade").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    // 相手の項目が削除中の関係は控えの値を保ち、現在ある関係だけを同期する。
+    let present: std::collections::HashSet<_> = current
+        .relations
+        .iter()
+        .filter_map(|relation| relation["id"].as_str())
+        .collect();
+    let mut categories = match cascade.remove("relationCategories") {
+        Some(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    };
+    categories.retain(|item| !item["id"].as_str().is_some_and(|id| present.contains(id)));
+    categories.extend_from_slice(&current.relation_categories);
+    if !categories.is_empty() {
+        cascade.insert("relationCategories".into(), Value::Array(categories));
+    }
+    conn.execute(
+        "UPDATE undo_journal SET before_json = ?1 WHERE id = ?2 AND project_id = ?3",
+        rusqlite::params![before.to_string(), row.id, row.project_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn delete_codex_entry_cascade(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -3735,6 +3801,9 @@ pub(crate) fn delete_codex_entry_cascade(
             Some(current),
             links_saved,
         )?;
+        if direction == "redo" {
+            refresh_delete_relation_categories(conn, row, current)?;
+        }
     }
     let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
     let relation_ids = collect_cascading_codex_relation_ids(conn, project_id, entry_id)?;
@@ -17947,6 +18016,253 @@ pub(crate) mod tests {
                 assert_eq!(j1_scope_event_count(&db, &project, &scene), 0);
             }
         }
+    }
+
+    fn categorized_relation_fixture() -> anyhow::Result<(Database, String)> {
+        let db = test_db();
+        let project = insert_project(&db);
+        tracked_codex_create(&db, &project, "a", "Alice", 5);
+        tracked_codex_create(&db, &project, "b", "Bob", 3);
+        crate::codex_writes::agent_codex_mutate_impl(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": project, "requestId": "add-link", "sessionId": "sess",
+                "eventUid": "add-link-event", "origin": "human", "surface": "manual",
+                "operation": "relation.create", "relationId": "link", "fromCodexId": "a",
+                "toCodexId": "b", "label": "Friends", "directionality": "symmetric"
+            }))?,
+        )?;
+        let snapshot = || {
+            db.with_conn(|conn| {
+                crate::canonical_feed_snapshots::canonical_codex_relation_snapshot(
+                    conn, &project, "link",
+                )
+            })
+        };
+        let before = snapshot()?;
+        crate::codex_writes::tests::set_category(&db, &project, "link", "ai", Some("友人"))?;
+        assert_eq!(snapshot()?, before);
+        Ok((db, project))
+    }
+
+    #[test]
+    fn relation_category_survives_entry_undo_and_feed_chains_through_relation_delete(
+    ) -> anyhow::Result<()> {
+        let (db, project) = categorized_relation_fixture()?;
+        agent_codex_update_impl(
+            &db,
+            serde_json::from_value(json!({
+                "projectId":project,"sessionId":"sess","entryId":"a","baseVersion":1,"name":"Ana"
+            }))?,
+        )?;
+        crate::domain_writes::apply_codex_rename(
+            &db,
+            serde_json::from_value(json!({
+                "projectId":project,"sessionId":"sess","entryId":"a","surface":"manual","requestId":"rename",
+                "eventSummary":"{}","eventUid":"rename-event","timestamp":1,"updatedAt":"2026-12-31T00:00:00Z",
+                "updates":[{"kind":"codex-relation-label","refId":"link","baseVersion":1,"value":"Anaの友人"}]
+            }))?,
+        )?;
+        assert_eq!(
+            db.execute(
+                "SELECT label FROM codex_relations WHERE id='link'",
+                &[],
+                "all"
+            )?[0]["label"],
+            "Anaの友人"
+        );
+        let deleted = j1_native_delete(&db, &project, "b", 1)?;
+        let journal = deleted["undoJournalId"].as_str().unwrap();
+        assert_eq!(table_count(&db, "codex_relations"), 0);
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+        db.with_conn(|conn| {
+            assert!(conn.prepare(
+                "SELECT 1 FROM codex_relations WHERE id='link' AND category='友人' AND category_source='ai'",
+            )?.exists([])?);
+            Ok(())
+        })?;
+        crate::codex_writes::agent_codex_mutate_impl(
+            &db,
+            serde_json::from_value(json!({
+                "projectId": project, "requestId": "delete-link", "sessionId": "sess",
+                "eventUid": "delete-link-event", "origin": "human", "surface": "manual",
+                "operation": "relation.delete", "relationId": "link"
+            }))?,
+        )?;
+        assert_eq!(table_count(&db, "codex_relations"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_or_invalid_relation_category_restores_as_unclassified() -> anyhow::Result<()> {
+        for expression in [
+            "json_remove(before_json, '$.cascade.relationCategories')",
+            "json_set(before_json, '$.cascade.relationCategories[0].category', '')",
+            "json_set(before_json, '$.cascade.relationCategories[0].categorySource', 'other')",
+        ] {
+            let (db, project) = categorized_relation_fixture()?;
+            let deleted = j1_native_delete(&db, &project, "a", 1)?;
+            let journal = deleted["undoJournalId"].as_str().unwrap();
+            db.with_conn(|conn| {
+                assert_eq!(conn.execute(
+                    &format!("UPDATE undo_journal SET before_json={expression} WHERE id=?1
+                              AND json_extract(before_json, '$.cascade.relationCategories[0].id')='link'"),
+                    [journal],
+                )?, 1);
+                Ok(())
+            })?;
+            agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+            db.with_conn(|conn| {
+                assert!(conn.prepare(
+                    "SELECT 1 FROM codex_relations WHERE id='link' AND category IS NULL AND category_source IS NULL",
+                )?.exists([])?);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_only_relation_category_allows_entry_delete_redo() -> anyhow::Result<()> {
+        let (db, project) = categorized_relation_fixture()?;
+        let deleted = j1_native_delete(&db, &project, "a", 1)?;
+        let journal = deleted["undoJournalId"].as_str().unwrap();
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))?;
+        crate::codex_writes::tests::set_category(&db, &project, "link", "human", Some("仲間"))?;
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo"))?;
+        assert_eq!(j1_entry_type(&db, "a"), None);
+        assert_eq!(table_count(&db, "codex_relations"), 0);
+        Ok(())
+    }
+
+    fn check_link_category(
+        db: &Database,
+        expected: Option<&str>,
+        source: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let rows = db.execute(
+            "SELECT category,category_source FROM codex_relations WHERE id='link'",
+            &[],
+            "all",
+        )?;
+        assert_eq!(
+            json!(rows),
+            json!([{"category":expected,"category_source":source}])
+        );
+        assert!(db.execute("SELECT id FROM codex_relations WHERE (category IS NULL) <> (category_source IS NULL) OR category=''",&[],"all")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn relation_category_is_current_in_both_delete_histories() -> anyhow::Result<()> {
+        use NarrativeChangeOrigin::{Human, Redo, Undo};
+        for (renderer, collect_links) in [(false, false), (true, false), (true, true)] {
+            for name in [Some("仲間"), None] {
+                let (db, project) = categorized_relation_fixture()?;
+                let delete = |version, origin, receipt: Option<&Value>| {
+                    let context = codex_history_renderer_context(&db, origin, receipt);
+                    renderer_codex_delete_wire_impl(
+                        &db,
+                        RendererDeleteWire {
+                            payload: AgentCodexDeletePayload {
+                                project_id: project.clone(),
+                                session_id: "sess".into(),
+                                surface: Some("manual".into()),
+                                entry_id: "a".into(),
+                                base_version: version,
+                            },
+                            collect_links,
+                        },
+                        context,
+                    )
+                };
+                let undo = |receipt: &Value| {
+                    if !renderer {
+                        return agent_undo_journal_impl(
+                            &db,
+                            undo_payload(
+                                &project,
+                                receipt["undoJournalId"].as_str().unwrap(),
+                                "undo",
+                            ),
+                        );
+                    }
+                    let mut context = codex_history_renderer_context(&db, Undo, Some(receipt));
+                    let mut payload = tracked_codex_create_payload(&project, "a", "Alice", 0);
+                    payload.request_id = Some(context.request_id.clone());
+                    payload.surface = Some("manual".into());
+                    payload.authorship_spans.clear();
+                    context.canonical_payload =
+                        Some(json!({"type":"character","name":"Alice","parentId":null}));
+                    renderer_codex_create_wire_impl(
+                        &db,
+                        RendererCodexCreateWire {
+                            payload,
+                            summary_form: None,
+                            require_scan_staging: false,
+                            link_receipt_id: collect_links.then(|| {
+                                receipt["linkSnapshot"]["receiptId"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_string()
+                            }),
+                        },
+                        context,
+                    )
+                };
+                let first = if renderer {
+                    delete(1, Human, None)?
+                } else {
+                    j1_native_delete(&db, &project, "a", 1)?
+                };
+                let restored = undo(&first)?;
+                check_link_category(&db, Some("友人"), Some("ai"))?;
+                crate::codex_writes::tests::set_category(&db, &project, "link", "human", name)?;
+                if renderer {
+                    let second = delete(restored["version"].as_i64().unwrap(), Redo, Some(&first))?;
+                    if collect_links {
+                        assert_ne!(
+                            first["linkSnapshot"]["receiptId"],
+                            second["linkSnapshot"]["receiptId"]
+                        );
+                    }
+                    let mut receipt = first.clone();
+                    receipt["linkSnapshot"] = second["linkSnapshot"].clone();
+                    undo(&receipt)?;
+                } else {
+                    agent_undo_journal_impl(
+                        &db,
+                        undo_payload(&project, first["undoJournalId"].as_str().unwrap(), "redo"),
+                    )?;
+                    undo(&first)?;
+                }
+                check_link_category(&db, name, name.map(|_| "human"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relation_category_is_preserved_for_an_absent_endpoint() -> anyhow::Result<()> {
+        let (db, project) = categorized_relation_fixture()?;
+        let a = j1_native_delete(&db, &project, "a", 1)?;
+        let b = j1_native_delete(&db, &project, "b", 1)?;
+        let replay = |receipt: &Value, direction: &str| {
+            agent_undo_journal_impl(
+                &db,
+                undo_payload(
+                    &project,
+                    receipt["undoJournalId"].as_str().unwrap(),
+                    direction,
+                ),
+            )
+        };
+        replay(&a, "undo")?;
+        assert_eq!(table_count(&db, "codex_relations"), 0);
+        replay(&a, "redo")?;
+        replay(&b, "undo")?;
+        replay(&a, "undo")?;
+        check_link_category(&db, Some("友人"), Some("ai"))
     }
 
     #[test]

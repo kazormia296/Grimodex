@@ -204,7 +204,7 @@ export function createChatContextStoreActions(
       const activeProjectId = seed
         ? seed.activeProjectId
         : state.activeProjectId;
-      const activeSessionId = state.activeSessionId;
+      const activeSessionId = opts?.turnSessionId ?? state.activeSessionId;
       const chatScope = seed?.chatScope ?? state.chatScope;
       const scopeAnchorId = seed ? seed.scopeAnchorId : state.scopeAnchorId;
       const threadFocus = seed
@@ -403,6 +403,7 @@ export function createChatContextStoreActions(
         if (
           purpose === "send" &&
           input.trackRecallPromote &&
+          localAuthorityIsCurrent() &&
           (opts?.isAuthorized?.() ?? true) &&
           prepared.recalledMessages.length > 0
         ) {

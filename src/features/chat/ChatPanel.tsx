@@ -1,11 +1,10 @@
-import { d2aFailureText } from "@/lib/d2aFailureText";
 import { AGENT_APPROVAL_ENABLED } from "@/application/chat/agentApprovalAvailability";
 import {
   getPendingAgentApproval,
   subscribePendingAgentApproval,
 } from "@/application/chat/agentApprovalRegistry";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
-import { takePageRevision } from "./page/pageRevision";
+import { preparePageRevision } from "./page/pageRevision";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
   Suspense,
@@ -61,9 +60,11 @@ import "./outputTruncationTranslations";
 import { computeSpotlightCandidates } from "./spotlightSuggestion";
 import { CodexPopover } from "@/features/editor/CodexPopover";
 import * as chatApi from "./chatApi";
-import { listen } from "@/lib/tauri";
-import { respondToCodexServerRequest } from "./codexAppApi";
-import type { CodexAppEventEnvelope } from "@/../electron/shared/codexAppProtocol";
+import {
+  codexApprovalKey,
+  useCodexApprovals,
+  type CodexApproval,
+} from "./useCodexApprovals";
 import { useAiSettingsStore } from "./store";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
@@ -151,42 +152,13 @@ export function selectSceneFromChat(sceneId: string): void {
   );
 }
 
-export type CodexApproval = {
-  envelope: CodexAppEventEnvelope;
-  request: Extract<
-    CodexAppEventEnvelope["event"],
-    { type: "approval-requested" }
-  >;
-};
-
-function codexApprovalKey(approval: CodexApproval): string {
-  const requestId = approval.request.requestId;
-  return JSON.stringify([
-    approval.envelope.projectId,
-    approval.envelope.sessionId,
-    approval.envelope.grimodexTurnId,
-    typeof requestId,
-    requestId,
-  ]);
-}
-
-export function enqueueCodexApproval(
-  current: CodexApproval[],
-  approval: CodexApproval,
-): CodexApproval[] {
-  const key = codexApprovalKey(approval);
-  return current.some((item) => codexApprovalKey(item) === key)
-    ? current
-    : [...current, approval];
-}
-
-export function removeCodexApproval(
-  current: CodexApproval[],
-  approval: CodexApproval,
-): CodexApproval[] {
-  const key = codexApprovalKey(approval);
-  return current.filter((item) => codexApprovalKey(item) !== key);
-}
+export {
+  declineCodexApprovals,
+  enqueueCodexApproval,
+  removeCodexApproval,
+  removeCodexApprovalsForTurn,
+  type CodexApproval,
+} from "./useCodexApprovals";
 
 export async function saveChatScopeBeforeSend(
   scope: ChatScope,
@@ -223,32 +195,6 @@ export async function saveChatScopeBeforeSend(
     default:
       scope satisfies never;
   }
-}
-
-export function removeCodexApprovalsForTurn(
-  current: CodexApproval[],
-  grimodexTurnId: string,
-): CodexApproval[] {
-  return current.filter(
-    (item) => item.envelope.grimodexTurnId !== grimodexTurnId,
-  );
-}
-
-export async function declineCodexApprovals(
-  approvals: readonly CodexApproval[],
-  respond: typeof respondToCodexServerRequest = respondToCodexServerRequest,
-): Promise<void> {
-  await Promise.allSettled(
-    approvals.map((approval) =>
-      respond({
-        projectId: approval.envelope.projectId,
-        sessionId: approval.envelope.sessionId,
-        grimodexTurnId: approval.envelope.grimodexTurnId,
-        requestId: approval.request.requestId,
-        decision: "decline",
-      }),
-    ),
-  );
 }
 
 interface ChatMessageViewportProps {
@@ -406,7 +352,9 @@ function ChatMessageViewport({
   const messages = useChatStore((state) => state.messages);
   const isLoadingMessages = useChatStore((state) => state.isLoadingMessages);
   const isStreaming = useChatStore(
-    (state) => state.isStreaming && !state.pendingUserQuestionBySession?.size,
+    (state) =>
+      state.isStreaming &&
+      !state.pendingUserQuestionBySession?.has(activeSessionId),
   );
   const pendingUserQuestion = useChatStore((state) =>
     state.pendingUserQuestionBySession?.get(activeSessionId),
@@ -631,10 +579,9 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const agentContinuation = useChatStore((s) => s.agentContinuation);
   const continueAgentRun = useChatStore((s) => s.continueAgentRun);
   const pendingQuestions = useChatStore((s) => s.pendingUserQuestionBySession);
-  const waitingForAnswer = !!pendingQuestions?.size;
+  const waitingForAnswer = pendingQuestions?.has(activeSessionId);
   const otherSessionWaiting =
-    waitingForAnswer &&
-    (pendingQuestions.size > 1 || !pendingQuestions.has(activeSessionId));
+    pendingQuestions?.size > (waitingForAnswer ? 1 : 0);
   const loadSessions = useChatStore((s) => s.loadSessions);
   const selectSession = useChatStore((s) => s.selectSession);
   const createNewSession = useChatStore((s) => s.createNewSession);
@@ -675,22 +622,14 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const ragEnabled = useChatStore((s) => s.ragEnabled);
   const setRagEnabled = useChatStore((s) => s.setRagEnabled);
   const [mapBoardTitle, setMapBoardTitle] = useState<string | null>(null);
-  const [codexApprovals, setCodexApprovals] = useState<CodexApproval[]>([]);
-  const codexApprovalsRef = useRef<CodexApproval[]>([]);
-  const codexApprovalEpochRef = useRef(0);
-  const sendPreparationRef = useRef(false);
+  const { codexApproval, handleCodexApprovalDecision } = useCodexApprovals(
+    activeProjectId,
+    activeSessionId,
+  );
+  const sendPreparationRef = useRef(new Set<string | null>());
   // DD-1c (DR-DD1C-7): the lazy local generation screen's receiver of
   // accepted sends. Only set while the constant is on.
   const nir1LocalAcceptedRef = useRef<Nir1LocalAcceptedHandler | null>(null);
-  const updateCodexApprovals = useCallback(
-    (update: (current: CodexApproval[]) => CodexApproval[]) => {
-      const next = update(codexApprovalsRef.current);
-      codexApprovalsRef.current = next;
-      setCodexApprovals(next);
-    },
-    [],
-  );
-  const codexApproval = codexApprovals[0] ?? null;
   const syncInsertedToEditorMetadata = useChatStore(
     (s) => s.syncInsertedToEditorMetadata,
   );
@@ -1015,16 +954,16 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         liveChatState.isStreaming ||
         liveChatState.isLoadingSessions ||
         liveChatState.isLoadingMessages ||
-        sendPreparationRef.current
+        sendPreparationRef.current.has(liveChatState.activeSessionId)
       ) {
         return false;
       }
-      sendPreparationRef.current = true;
+      sendPreparationRef.current.add(liveChatState.activeSessionId);
       const authority = captureChatComposerAuthority();
       // スラッシュコマンド由来の一回限りの指示 (/brainstorm の VS 等) は
       // sendMessage の commandInstruction (L6) へ。残りは送信オプションとして渡す。
       const { commandInstruction, ...rest } = options ?? {};
-      const pageRevision = takePageRevision(liveChatState.activeSessionId);
+      const revision = preparePageRevision(liveChatState.activeSessionId);
       // Flush the active scope document so prompt construction reads the
       // latest Scene, Codex, or Snippet content from persistence.
       try {
@@ -1061,7 +1000,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
             : null;
         const sendOptions: AgentRunSendOptions = {
           ...rest,
-          ...(pageRevision && { pageRevision }),
+          ...(revision && { pageRevision: revision.pageRevision }),
           _onAccepted: () => {
             settleAcceptance({ accepted: true });
             if (NIR1_LOCAL_GENERATION_UI_ENABLED && nir1LocalSend) {
@@ -1105,17 +1044,22 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
           }
           return false;
         }
-        void send.then(
-          () => resetInputDismissed(),
-          (cause: unknown) => {
+        revision?.onAccepted();
+        const resetOrigin = () => {
+          if (
+            useChatStore.getState().activeSessionId ===
+            sendTarget.activeSessionId
+          )
             resetInputDismissed();
-            toast.error(
-              t("chat.sendFailed", {
-                message: cause instanceof Error ? cause.message : String(cause),
-              }),
-            );
-          },
-        );
+        };
+        void send.then(resetOrigin, (cause: unknown) => {
+          resetOrigin();
+          toast.error(
+            t("chat.sendFailed", {
+              message: cause instanceof Error ? cause.message : String(cause),
+            }),
+          );
+        });
         return true;
       } catch (cause) {
         toast.error(
@@ -1125,7 +1069,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         );
         return false;
       } finally {
-        sendPreparationRef.current = false;
+        sendPreparationRef.current.delete(liveChatState.activeSessionId);
       }
     },
     [
@@ -1151,7 +1095,6 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   }, []);
 
   const handleNewSession = useCallback(() => {
-    if (isStreaming) return;
     const { nodeId, codexAnchorId, snippetAnchorId } = resolveScopeSessionKey(
       chatScope,
       chatSceneId,
@@ -1164,7 +1107,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       codexAnchorId,
       snippetAnchorId,
     );
-  }, [createNewSession, chatScope, scopeAnchorId, chatSceneId, isStreaming]);
+  }, [createNewSession, chatScope, scopeAnchorId, chatSceneId]);
 
   // Map overlay chip 表示用の board title 取得。includeMapBoard が ON のとき
   // のみ fetch する（OFF 時に余計な DB アクセスを発生させない）。
@@ -1190,113 +1133,24 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
     };
   }, [includeMapBoard, resolvedMapBoardId]);
 
-  // Approval requests are rendered outside the message virtualizer so a
-  // session switch cannot leave an old request attached to another chat.
-  useEffect(() => {
-    const epoch = codexApprovalEpochRef.current + 1;
-    codexApprovalEpochRef.current = epoch;
-    codexApprovalsRef.current = [];
-    setCodexApprovals([]);
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    const projectId = activeProjectId ?? getCurrentProjectId();
-    void listen<unknown>("codex-app:event", (raw) => {
-      if (
-        cancelled ||
-        typeof raw !== "object" ||
-        raw === null ||
-        Array.isArray(raw)
-      ) {
-        return;
-      }
-      const envelope = raw as CodexAppEventEnvelope;
-      if (
-        envelope.projectId !== projectId ||
-        envelope.sessionId !== activeSessionId ||
-        typeof envelope.event !== "object" ||
-        envelope.event === null
-      ) {
-        return;
-      }
-      if (envelope.event.type === "approval-requested") {
-        const approval = { envelope, request: envelope.event };
-        updateCodexApprovals((current) =>
-          enqueueCodexApproval(current, approval),
-        );
-        return;
-      }
-      if (
-        envelope.event.type === "turn-completed" ||
-        (envelope.event.type === "turn-error" &&
-          envelope.event.retryable !== true)
-      ) {
-        updateCodexApprovals((current) =>
-          removeCodexApprovalsForTurn(current, envelope.grimodexTurnId),
-        );
-      }
-    }).then((cleanup) => {
-      if (cancelled) cleanup();
-      else unlisten = cleanup;
-    });
-    return () => {
-      cancelled = true;
-      if (codexApprovalEpochRef.current === epoch) {
-        codexApprovalEpochRef.current += 1;
-      }
-      const pendingApprovals = codexApprovalsRef.current;
-      codexApprovalsRef.current = [];
-      void declineCodexApprovals(pendingApprovals);
-      unlisten?.();
-    };
-  }, [activeProjectId, activeSessionId, updateCodexApprovals]);
-
-  const handleCodexApprovalDecision = useCallback(
-    async (decision: "accept" | "decline") => {
-      if (!codexApproval) return;
-      const resolvedApproval = codexApproval;
-      const responseEpoch = codexApprovalEpochRef.current;
-      try {
-        await respondToCodexServerRequest({
-          projectId: codexApproval.envelope.projectId,
-          sessionId: codexApproval.envelope.sessionId,
-          grimodexTurnId: codexApproval.envelope.grimodexTurnId,
-          requestId: codexApproval.request.requestId,
-          decision,
-        });
-        if (codexApprovalEpochRef.current === responseEpoch) {
-          updateCodexApprovals((current) =>
-            removeCodexApproval(current, resolvedApproval),
-          );
-        }
-      } catch (cause) {
-        if (codexApprovalEpochRef.current !== responseEpoch) return;
-        toast.error(
-          d2aFailureText(
-            cause,
-            cause instanceof Error ? cause.message : String(cause),
-          ),
-        );
-        throw cause;
-      }
-    },
-    [codexApproval, updateCodexApprovals],
-  );
   const renderViewportMessage = useCallback(
     (message: ChatMessageType, viewportStreaming: boolean) => (
       <ChatMessage
         msg={message}
         isStreaming={
-          message.role === "assistant" && !otherSessionWaiting
-            ? isStreaming
-            : viewportStreaming
+          message.role === "assistant" ? isStreaming : viewportStreaming
         }
         onInsert={insertFromChat}
         onExtractCodexQuick={handleExtractCodexQuick}
         onExtractCodexDetailed={handleExtractCodexDetailed}
         onSaveSnippetQuick={handleSaveSnippetQuick}
         onSaveSnippetDetailed={handleSaveSnippetDetailed}
-        onEdit={isStreaming ? undefined : handleEditMessage}
-        onDelete={isStreaming ? undefined : handleDeleteMessage}
+        onEdit={
+          isStreaming || otherSessionWaiting ? undefined : handleEditMessage
+        }
+        onDelete={
+          isStreaming || otherSessionWaiting ? undefined : handleDeleteMessage
+        }
         onRegenerate={
           isLoadingSessions || isLoadingMessages ? undefined : handleRegenerate
         }
@@ -1356,7 +1210,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         onScopeChange={handleScopeChange}
         onSelectScene={handleSelectScene}
         onNewSession={handleNewSession}
-        sessionMutationsDisabled={isStreaming}
+        sessionMutationsDisabled={isLoadingSessions || isLoadingMessages}
         includeBodies={includeBodies}
         onToggleIncludeBodies={() => setIncludeBodies(!includeBodies)}
         includeMapBoard={includeMapBoard}
@@ -1412,9 +1266,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         chapterOutlines={chapterOutlines}
         summaryCount={summaryCount}
         maxSummaryGeneration={maxSummaryGeneration}
-        onCreateLinkedSession={
-          isStreaming ? undefined : () => void createLinkedSession()
-        }
+        onCreateLinkedSession={() => void createLinkedSession()}
         spotlightDisabled={
           isLoadingSessions || isLoadingMessages || isStreaming
         }
@@ -1574,7 +1426,10 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         onCloseSessions={() => setSessionsPanelOpen(false)}
         contextMenu={contextMenu}
         contextMutationsDisabled={
-          isLoadingSessions || isLoadingMessages || isStreaming
+          isLoadingSessions ||
+          isLoadingMessages ||
+          isStreaming ||
+          otherSessionWaiting
         }
         onCloseContextMenu={() => setContextMenu(null)}
         contextActions={{

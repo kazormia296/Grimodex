@@ -73,10 +73,11 @@ import {
   isQuiescenceLeaseActive,
 } from "@/application/lifecycle/quiescenceLease";
 import {
+  canProceedAfterChatStop,
   confirmStopActiveTurn,
   useChatStopConfirmStore,
 } from "@/application/lifecycle/chatStopConfirm";
-import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import {
   isChatSceneTransitionBlocked,
   tryAcquireChatAnchorDeletionLease,
@@ -502,14 +503,10 @@ function switchAfterConfirmingStop(): {
   switching: Promise<void>;
   isSwitched: () => boolean;
 } {
-  registerActiveTurnStopper({
-    isActive: () => useChatStore.getState().isStreaming,
-    stop: () => useChatStore.getState().stopGeneration(),
-  });
   let switched = false;
   const switching = (async () => {
     const decision = confirmStopActiveTurn("switch");
-    if (decision !== true && !(await decision)) return;
+    if (decision !== true && !canProceedAfterChatStop(await decision)) return;
     const lease = acquireQuiescenceLease("project-load", {
       transition: {
         kind: "project",
@@ -545,6 +542,7 @@ function resetStore() {
     messages: [],
     streamingDraft: null,
     isStreaming: false,
+    streamingSessionIds: new Set(),
     error: null,
     activeSceneId: "scene-1",
     activeProjectId: "proj-1",
@@ -1272,6 +1270,37 @@ describe("useChatStore", () => {
         useAiSettingsStore.setState({ settings: previousSettings });
         vi.unstubAllGlobals();
       }
+    });
+
+    it("retirePriorCapture 待ちの裏の回も、停止時に送信中の一覧から外す", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      const session = configurePlainCaptureTurn("https://api.example/v1");
+      const wait = deferred<void>();
+      const retire = vi.fn(async () => {
+        await wait.promise;
+        return { ok: true, value: { status: "legacy-only" } };
+      });
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }), retire);
+      const chat = useChatStore.getState;
+      const send = chat().sendMessage("質問");
+      try {
+        await vi.waitFor(() => expect(retire).toHaveBeenCalledOnce());
+        await chat().selectSession(null);
+        expect(chat().streamingSessionIds).toEqual(new Set([session.id]));
+        const decision = confirmStopActiveTurn("switch", "workspace_switch");
+        const request = useChatStopConfirmStore.getState().request;
+        expect(request?.kind).toBe("switch");
+        request?.answer(true);
+        expect(chat().streamingSessionIds.size).toBe(0);
+        expect(canProceedAfterChatStop(await decision)).toBe(true);
+      } finally {
+        wait.resolve();
+        await send;
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(chat().streamingSessionIds.size).toBe(0);
     });
 
     it("continues an unrestricted remote legacy send without retirement", async () => {
@@ -3275,6 +3304,7 @@ describe("useChatStore", () => {
         isStreaming: true,
         agentMode: true,
         stopGeneration: stop,
+        streamingSessionIds: new Set([session1.id]),
         ...createChatUserQuestionStoreActions({
           get: useChatStore.getState,
           runtime,
@@ -3335,8 +3365,15 @@ describe("useChatStore", () => {
         else if (change === "project") chat.setActiveProjectId("proj-2");
         else chat.resetForProject("proj-2");
 
-        expect(useChatStore.getState().isStreaming).toBe(true);
-        expect(useChatStore.getState().activeSessionId).toBeNull();
+        const changingProject =
+          change === "project" || change === "resetForProject";
+        expect(useChatStore.getState().isStreaming).toBe(changingProject);
+        expect(useChatStore.getState().activeSessionId).toBe(
+          changingProject ? session1.id : null,
+        );
+        expect(
+          useChatStore.getState().streamingSessionIds.has(session1.id),
+        ).toBe(true);
         expect(
           useChatStore.getState().pendingUserQuestionBySession.get(session1.id),
         ).toBe(pending);
@@ -3345,6 +3382,29 @@ describe("useChatStore", () => {
         expect(stop).not.toHaveBeenCalled();
       },
     );
+
+    it("同じ toolCallId でも別会話の質問への回答や古い回答を受け取らない", () => {
+      const { pending, resolve, runtime } = waitForQuestion();
+      const other = vi.fn();
+      const second = { ...pending, sessionId: session2.id };
+      runtime.register(second, other, useChatStore.setState);
+      const answer = {
+        answers: [{ questionIndex: 0, question: "Q", text: "B" }],
+      };
+      useChatStore.setState({ activeSessionId: session2.id });
+      const chat = useChatStore.getState();
+      chat.resolveUserQuestion(answer, pending);
+      expect(other).not.toHaveBeenCalled();
+      chat.resolveUserQuestion(answer, second);
+      expect(other).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ content: answer }),
+      );
+      useChatStore.setState({ activeSessionId: session1.id });
+      chat.resolveUserQuestion(answer, second);
+      expect(resolve).not.toHaveBeenCalled();
+      chat.dismissUserQuestion(pending);
+      expect(resolve).toHaveBeenCalledOnce();
+    });
 
     it("can dismiss a pending question without aborting the turn", () => {
       const { resolve, abortTurn } = waitForQuestion();
@@ -3372,11 +3432,23 @@ describe("useChatStore", () => {
       expect(resolve).toHaveBeenCalledOnce();
     });
 
-    it("履歴消去は回の終了を待つ前に、対象作品の質問をすべて閉じる", async () => {
+    it("別の会話も回答待ちなら履歴消去を拒み、どちらの質問も閉じない", async () => {
       const { runtime, resolve, turn } = waitForQuestion();
       const second = vi.fn();
-      const other = vi.fn();
       runtime.register(makePending(session2.id), second, useChatStore.setState);
+      await expect(
+        useChatStore.getState().clearProjectChatHistory("proj-1"),
+      ).rejects.toThrow();
+      expect(turn.aborted).toBe(false);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(second).not.toHaveBeenCalled();
+      expect(useChatStore.getState().pendingUserQuestionBySession.size).toBe(2);
+      expect(mockClearProjectChatHistory).not.toHaveBeenCalled();
+    });
+
+    it("履歴消去は回の終了を待つ前に、要求元の会話の質問を閉じる", async () => {
+      const { runtime, resolve, turn } = waitForQuestion();
+      const other = vi.fn();
       runtime.register(
         { ...makePending("other"), projectId: "proj-2" },
         other,
@@ -3387,16 +3459,12 @@ describe("useChatStore", () => {
         id: createQuiescenceProviderId("chat-question-clear-test"),
         stage: "scoped-mutations",
         flush: async () => {
-          drained(
-            turn.aborted,
-            resolve.mock.calls.length,
-            second.mock.calls.length,
-          );
+          drained(turn.aborted, resolve.mock.calls.length);
         },
       });
       try {
         await useChatStore.getState().clearProjectChatHistory("proj-1");
-        expect(drained).toHaveBeenCalledWith(true, 1, 1);
+        expect(drained).toHaveBeenCalledWith(true, 1);
         expect(other).not.toHaveBeenCalled();
         expect(
           useChatStore.getState().pendingUserQuestionBySession.has("other"),
@@ -3515,7 +3583,8 @@ describe("useChatStore", () => {
       ).toEqual([session2.id, session2.id]);
     });
 
-    it("does not let a later session creation overtake a Send start", async () => {
+    it("送信開始後に会話を作成しても、返答は送信元だけに保存する", async () => {
+      mockCreateSession.mockResolvedValueOnce(session2);
       useChatStore.setState({
         sessions: [session1],
         activeSessionId: session1.id,
@@ -3534,14 +3603,24 @@ describe("useChatStore", () => {
       const create = useChatStore
         .getState()
         .createNewSession("proj-1", "too late", "scene-1");
-      await vi.waitFor(() => expect(streamCallbacks).toBeDefined());
-      await create;
-
-      expect(mockCreateSession).not.toHaveBeenCalled();
-      expect(useChatStore.getState().activeSessionId).toBe(session1.id);
-      streamCallbacks?.onTextDelta("existing-session answer");
-      streamCallbacks?.onDone({ stopReason: "completed" });
-      await send;
+      try {
+        await vi.waitFor(() => expect(streamCallbacks).toBeDefined());
+        await create;
+        expect(mockCreateSession).toHaveBeenCalledOnce();
+        expect(useChatStore.getState().activeSessionId).toBe(session2.id);
+        expect(useChatStore.getState().isStreaming).toBe(false);
+        streamCallbacks?.onTextDelta("existing-session answer");
+      } finally {
+        streamCallbacks?.onDone({ stopReason: "completed" });
+        await send;
+      }
+      expect(useChatStore.getState().messages).toEqual([]);
+      expect(mockAddMessage.mock.calls.map((args) => args.slice(0, 3))).toEqual(
+        [
+          [session1.id, "user", "existing-session question"],
+          [session1.id, "assistant", "existing-session answer"],
+        ],
+      );
     });
 
     it("does not publish a created session after the workspace identity changes", async () => {
@@ -4411,7 +4490,15 @@ describe("useChatStore", () => {
             expect(chatApi.generateSessionTitle).not.toHaveBeenCalled();
             return;
           }
-          if (cause === "Stop") useChatStore.getState().stopGeneration();
+          if (cause === "Stop") {
+            useChatStore.getState().stopGeneration();
+            expect(cancel).not.toHaveBeenCalled();
+            useChatStore.getState().setActiveSceneId("scene-1");
+            mockListSessions.mockResolvedValueOnce([session1]);
+            await useChatStore.getState().loadSessions("scene-1");
+            await useChatStore.getState().selectSession(session1.id);
+            useChatStore.getState().stopGeneration();
+          }
           if (cause === "lease")
             lease = acquireQuiescenceLease("workspace-open");
           if (cause === "project")
@@ -4510,6 +4597,8 @@ describe("useChatStore", () => {
 
     it("keeps Scene creation closed for an accepted Agent turn", () => {
       useChatStore.setState({
+        activeSessionId: session1.id,
+        streamingSessionIds: new Set([session1.id]),
         isStreaming: true,
         agentMode: true,
       });
@@ -5558,13 +5647,22 @@ describe("useChatStore", () => {
         expect(useChatStore.getState().messages).toEqual([]);
       });
 
-      it("stores nothing when the active conversation changes", async () => {
+      it("別の会話に移っても送信元の会話に保存する", async () => {
         const { send, first } = await startPendingTurn();
-        useChatStore.setState({ activeSessionId: "session-other" });
+        useChatStore.setState({
+          activeSessionId: "session-other",
+          messages: [],
+        });
         first.resolve(textReply("返答"));
         await send;
 
-        expect(stored()).toEqual([]);
+        expect(
+          mockAddMessage.mock.calls.map((args) => args.slice(0, 3)),
+        ).toEqual([
+          [session1.id, "user", "設定を変える前の依頼"],
+          [session1.id, "assistant", "返答"],
+        ]);
+        expect(useChatStore.getState().messages).toEqual([]);
       });
     });
 
@@ -5648,6 +5746,96 @@ describe("useChatStore", () => {
         vi.unstubAllGlobals();
       }
     });
+
+    it.each(["了承", "断る", "保存失敗"])(
+      "裏の回だけの終了確認: %s",
+      async (choice) => {
+        const chat = useChatStore.getState;
+        useChatStore.setState({ sessions: [session2], activeSessionId: null });
+        const cleanup = vi.fn();
+        const started = deferred<void>();
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (_, __, callbacks) => {
+            callbacks.onTextDelta("途中の応答");
+            started.resolve();
+            return cleanup;
+          },
+        );
+        const close = vi.fn(async () => {});
+        const onFailure = vi.fn();
+        const controller = createCloseQuiescenceController({
+          hasImmediateVeto: () => false,
+          flush: () => flushStrictQuiescence(chatQuiescenceDependencies()),
+          close,
+          onFailure,
+        });
+        const send = chat()
+          .sendMessage("送信元の質問")
+          .catch((error: unknown) => error);
+        try {
+          await started.promise;
+          expect(chat().activeSessionId).toBe(session1.id);
+          await chat().selectSession(session2.id);
+          const shown = chat().messages;
+          expect(chat().streamingSessionIds).toEqual(new Set([session1.id]));
+          expect(chat().isStreaming).toBe(false);
+          controller.handleCloseRequest({ preventDefault: vi.fn() });
+          const request = useChatStopConfirmStore.getState().request;
+          expect(request?.kind).toBe("close");
+          if (choice === "保存失敗")
+            mockAddMessage.mockRejectedValueOnce(new Error("write failed"));
+          request?.answer(choice !== "断る");
+          if (choice === "断る") {
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(cleanup).not.toHaveBeenCalled();
+            expect(chat().streamingSessionIds).toEqual(new Set([session1.id]));
+            expect(mockAddMessage).not.toHaveBeenCalled();
+            expect(close).not.toHaveBeenCalled();
+            return;
+          }
+          expect(cleanup).toHaveBeenCalledOnce();
+          await send;
+          expect(chat().messages).toBe(shown);
+          expect(chat().streamingDraft).toBeNull();
+          expect(chat().isStreaming).toBe(false);
+          expect(chat().streamingSessionIds.size).toBe(0);
+          if (choice === "保存失敗") {
+            await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+            expect(close).not.toHaveBeenCalled();
+            expect(collectQuiescenceProviderRecovery()).toContainEqual(
+              expect.objectContaining({
+                sessionId: session1.id,
+                assistantMessage: expect.objectContaining({
+                  content: "途中の応答",
+                }),
+              }),
+            );
+          } else {
+            await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+            expect(onFailure).not.toHaveBeenCalled();
+            expect(mockAddMessage).toHaveBeenCalledTimes(2);
+            expect(mockAddMessage).toHaveBeenCalledWith(
+              session1.id,
+              "assistant",
+              "途中の応答",
+              expect.objectContaining({
+                metadata: JSON.stringify({ stopped: true }),
+              }),
+            );
+          }
+        } finally {
+          controller.cancel();
+          _resetQuiescenceLeasesForTests();
+          if (chat().streamingSessionIds.has(session1.id)) {
+            await chat().selectSession(session1.id);
+            chat().stopGeneration();
+          }
+          await send;
+          __discardPendingCompletedChatTurnsForTests();
+        }
+      },
+    );
 
     it("keeps a switch waiting for the chat turn stopped by its confirmation", async () => {
       Object.assign(globalThis, { [LIFECYCLE_TRACE_OPT_IN_KEY]: true });
@@ -7038,9 +7226,15 @@ describe("useChatStore", () => {
       });
 
       useChatStore.getState().stopGeneration();
+      expect(codexAppApi.abortCodexAppTurn).not.toHaveBeenCalled();
+      useChatStore.setState({
+        activeProjectId: session1.projectId,
+        activeSessionId: session1.id,
+      });
+      useChatStore.getState().stopGeneration();
 
       await vi.waitFor(() =>
-        expect(codexAppApi.abortCodexAppTurn).toHaveBeenCalledWith({
+        expect(codexAppApi.abortCodexAppTurn).toHaveBeenCalledExactlyOnceWith({
           projectId: "proj-1",
           sessionId: session1.id,
           grimodexTurnId: payload?.grimodexTurnId,
@@ -8922,7 +9116,7 @@ describe("useChatStore", () => {
         }
       });
 
-      it("settles the reserved row as stopped when the completion loses turn authority", async () => {
+      it("別の会話に移っても予約した行に返答と道具の記録を残す", async () => {
         const { rows, events } = setupAgentTurn();
         mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
         const sent: { id?: string } = {};
@@ -8940,8 +9134,11 @@ describe("useChatStore", () => {
         await useChatStore.getState().sendMessage("スニペットを作って");
 
         expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
-        // user の行は保存されず、予約した行は空・metadata なしのまま残らない。
-        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
         expect(rows.get(sent.id ?? "")).toEqual({
           role: "assistant",
           content: "late",
@@ -8951,14 +9148,14 @@ describe("useChatStore", () => {
           id: sent.id,
           replaceReservedAssistant: true,
         });
-        // tool の記録を残したまま stopped を重ねる。
+        expect(settled?.[0]).toBe(session1.id);
+        expect(settled?.[3]?.metadata).not.toContain('"stopped"');
         expect(JSON.parse(settled?.[3]?.metadata ?? "{}")).toMatchObject({
-          stopped: true,
           tool_calls: [expect.objectContaining({ name: "create_snippet" })],
         });
       });
 
-      it("settles the reserved row as stopped when the transport fails after the turn lost its session", async () => {
+      it("別の会話に移った後の通信失敗は予約した行に失敗として残す", async () => {
         const { events } = setupAgentTurn();
         mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
         const sent: { id?: string } = {};
@@ -8978,8 +9175,6 @@ describe("useChatStore", () => {
         await vi.waitFor(() => {
           expect(mockSendAgentMessage).toHaveBeenCalledTimes(2);
         });
-        // 停止ではなく別の session へ移った後に transport が失敗する（停止の確定の
-        // 経路に入らず、catch の「turn の権限を失った」枝で抜ける）。
         useChatStore.setState({ activeSessionId: "another-session" });
         rejectSecondCall(new Error("transport closed"));
         await sendPromise;
@@ -8992,7 +9187,9 @@ describe("useChatStore", () => {
           expect.objectContaining({
             id: sent.id,
             replaceReservedAssistant: true,
-            metadata: expect.stringContaining('"stopped":true'),
+            metadata: expect.stringContaining(
+              '"runtime_error":"transport closed"',
+            ),
           }),
         );
       });
@@ -10198,7 +10395,8 @@ describe("useChatStore", () => {
         sessions: [],
         messages: [],
         streamingDraft: null,
-        isStreaming: true,
+        isStreaming: false,
+        streamingSessionIds: new Set([folderSession.id]),
       });
 
       callbacks?.onTextDelta("FOLDER-LATE");
@@ -10283,17 +10481,18 @@ describe("useChatStore", () => {
         sessions: [],
         messages: [],
         streamingDraft: null,
-        isStreaming: true,
+        isStreaming: false,
+        streamingSessionIds: new Set([snippetSession.id]),
       });
 
-      // The active request still owns A; a second switch or cross-kind change
-      // must not reuse the exception after the live anchor has become B.
+      // 再移動しても、送信先は変わらない。
       useChatStore.getState().setChatScope("snippet", "snippet-c");
       useChatStore.getState().setChatScope("folder", "folder-b");
       expect(useChatStore.getState()).toMatchObject({
-        chatScope: "snippet",
-        scopeAnchorId: "snippet-b",
-        isStreaming: true,
+        chatScope: "folder",
+        scopeAnchorId: "folder-b",
+        isStreaming: false,
+        streamingSessionIds: new Set([snippetSession.id]),
       });
 
       callbacks?.onTextDelta("SNIPPET-LATE");
@@ -10314,8 +10513,8 @@ describe("useChatStore", () => {
       expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
       expect(mockUpdateSessionTitleIfAutomatic).not.toHaveBeenCalled();
       expect(useChatStore.getState()).toMatchObject({
-        chatScope: "snippet",
-        scopeAnchorId: "snippet-b",
+        chatScope: "folder",
+        scopeAnchorId: "folder-b",
         sessions: [],
         messages: [],
         streamingDraft: null,
@@ -10464,7 +10663,8 @@ describe("useChatStore", () => {
         expect(useChatStore.getState()).toMatchObject({
           chatScope: "folder",
           scopeAnchorId: "folder-b",
-          isStreaming: true,
+          isStreaming: false,
+          streamingSessionIds: new Set([folderSession.id]),
         });
         expect(isChatSceneTransitionBlocked()).toBe(false);
         useChatStore.getState().setActiveSceneId("scene-c");
@@ -10472,7 +10672,8 @@ describe("useChatStore", () => {
           activeSceneId: "scene-c",
           chatScope: "folder",
           scopeAnchorId: "folder-b",
-          isStreaming: true,
+          isStreaming: false,
+          streamingSessionIds: new Set([folderSession.id]),
         });
         callbacks?.onError("network connection failed");
         await send;
@@ -10671,15 +10872,17 @@ describe("useChatStore", () => {
           sessions: [],
           messages: [],
           streamingDraft: null,
-          isStreaming: true,
+          isStreaming: false,
+          streamingSessionIds: new Set([codexSession.id]),
         });
 
         useChatStore.getState().setChatScope("codex", "codex-c");
         useChatStore.getState().setChatScope("snippet", "snippet-b");
         expect(useChatStore.getState()).toMatchObject({
-          chatScope: "codex",
-          scopeAnchorId: "codex-b",
-          isStreaming: true,
+          chatScope: "snippet",
+          scopeAnchorId: "snippet-b",
+          isStreaming: false,
+          streamingSessionIds: new Set([codexSession.id]),
         });
 
         callbacks?.onTextDelta("CODEX-LATE");
@@ -10714,8 +10917,8 @@ describe("useChatStore", () => {
         });
         expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
         expect(useChatStore.getState()).toMatchObject({
-          chatScope: "codex",
-          scopeAnchorId: "codex-b",
+          chatScope: "snippet",
+          scopeAnchorId: "snippet-b",
           sessions: [],
           messages: [],
           streamingDraft: null,
@@ -10731,7 +10934,7 @@ describe("useChatStore", () => {
       }
     });
 
-    it("blocks a Codex-scope switch during Codex App Server streaming", async () => {
+    it("Codex App Server の送信を続けたまま別の Codex に移る", async () => {
       const restoreContext = registerChatTurnContextFixture();
       const previousSettings = useAiSettingsStore.getState().settings;
       useAiSettingsStore.setState({
@@ -10785,10 +10988,11 @@ describe("useChatStore", () => {
         );
         useChatStore.getState().setChatScope("codex", "codex-b");
         expect(useChatStore.getState()).toMatchObject({
-          isStreaming: true,
+          isStreaming: false,
+          streamingSessionIds: new Set([codexSession.id]),
           chatScope: "codex",
-          scopeAnchorId: "codex-a",
-          activeSessionId: codexSession.id,
+          scopeAnchorId: "codex-b",
+          activeSessionId: null,
         });
       } finally {
         callbacks?.onDone({ stopReason: "completed" });
@@ -10798,7 +11002,77 @@ describe("useChatStore", () => {
       }
     });
 
-    it("blocks a snippet switch during an Agent turn", async () => {
+    it("表示中の会話が送信中は、場面から別の範囲へ切り替えない", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: "scene-session",
+        sessions: [],
+        chatScope: "scene",
+        scopeAnchorId: null,
+        isStreaming: true,
+        streamingSessionIds: new Set(["scene-session"]),
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "scene",
+        scopeAnchorId: null,
+        activeSessionId: "scene-session",
+        streamingSessionIds: new Set(["scene-session"]),
+      });
+    });
+
+    it("会話の行がまだ無い最初の送信中は、範囲を切り替えず送信を保つ", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: null,
+        sessions: [],
+        chatScope: "scene",
+        scopeAnchorId: null,
+        isStreaming: true,
+        streamingSessionIds: new Set<string | null>([
+          null,
+        ]) as unknown as Set<string>,
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "scene",
+        scopeAnchorId: null,
+        activeSessionId: null,
+        isStreaming: true,
+      });
+    });
+
+    it("会話の行が無い送信中は、同じ種類の anchor の差し替えも切り替えない", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: null,
+        sessions: [],
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+        isStreaming: true,
+        streamingSessionIds: new Set<string | null>([
+          null,
+        ]) as unknown as Set<string>,
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+        activeSessionId: null,
+        isStreaming: true,
+      });
+    });
+
+    it("Agent の送信を続けたまま別のスニペットに移る", async () => {
       const { getSnippet } = await import("@/features/snippets/api");
       vi.mocked(getSnippet).mockResolvedValueOnce({
         id: "snippet-a",
@@ -10837,10 +11111,11 @@ describe("useChatStore", () => {
         await vi.waitFor(() => expect(mockSendAgentMessage).toHaveBeenCalled());
         useChatStore.getState().setChatScope("snippet", "snippet-b");
         expect(useChatStore.getState()).toMatchObject({
-          isStreaming: true,
+          isStreaming: false,
+          streamingSessionIds: new Set([snippetSession.id]),
           chatScope: "snippet",
-          scopeAnchorId: "snippet-a",
-          activeSessionId: snippetSession.id,
+          scopeAnchorId: "snippet-b",
+          activeSessionId: null,
         });
       } finally {
         agentResponse.resolve({
@@ -10895,7 +11170,7 @@ describe("useChatStore", () => {
       });
     });
 
-    it("stops an accepted Scene turn before switching its visible scope", () => {
+    it("場面の切替では、新しい場面の表示だけを初期化する", () => {
       useChatStore.setState({
         sessions: [session1],
         activeSessionId: session1.id,
@@ -14635,6 +14910,62 @@ describe("useChatStore", () => {
         totalTokens: 0,
         layers: [],
       });
+    });
+
+    it("会話ごとの送信: 従来経路の読み込み中は B を busy で断り、除外を反映した A だけを送信・保存する", async () => {
+      const { listCodexEntriesForContext } =
+        await import("@/features/codex/api");
+      vi.mocked(listCodexEntriesForContext).mockResolvedValue([
+        alwaysEntry,
+      ] as never);
+      mockBuildSystemPrompt.mockImplementation(({ codexEntries }) => ({
+        prompt: `entries: ${(codexEntries ?? []).map((entry) => entry.id).join()}`,
+        totalTokens: 10,
+        layers: [],
+      }));
+      mockStreamResponse("回答");
+      const chat = useChatStore.getState;
+      useChatStore.setState({
+        sessions: [session1, session2],
+        activeSessionId: session1.id,
+        inputPinnedEntryIds: [],
+        excludedAutoEntryIds: [alwaysEntry.id],
+      });
+      const reading = deferred<ChatSession>();
+      mockGetSessionForProject.mockReturnValueOnce(reading.promise);
+      const acceptedB = vi.fn();
+      const sending = chat().sendMessage("質問 A");
+      try {
+        await vi.waitFor(() =>
+          expect(mockGetSessionForProject).toHaveBeenCalled(),
+        );
+        await chat().selectSession(session2.id);
+        expect(chat().activeSessionId).toBe(session2.id);
+        expect(chat().excludedAutoEntryIds).toEqual([]);
+        await chat().sendMessage("質問 B", undefined, {
+          _onAccepted: acceptedB,
+        });
+        expect(acceptedB).not.toHaveBeenCalled();
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          i18next.t("chat.sendFailed", { message: i18next.t("chat.replying") }),
+        );
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(chat().streamingSessionIds).toEqual(new Set([session1.id]));
+      } finally {
+        reading.resolve(session1);
+        await sending;
+      }
+      expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+      const [messages] = mockSendChatMessageStream.mock.calls[0];
+      expect(messages.at(-1)?.content).toBe("質問 A");
+      expect(messages[0].content).not.toContain(alwaysEntry.id);
+      expect(mockAddMessage.mock.calls.map((args) => args.slice(0, 3))).toEqual(
+        [
+          [session1.id, "user", "質問 A"],
+          [session1.id, "assistant", "回答"],
+        ],
+      );
+      expect(chat().messages).toEqual([]);
     });
 
     it("scene スコープ: 除外した always は refresh 後も注入・ピル復活しない", async () => {

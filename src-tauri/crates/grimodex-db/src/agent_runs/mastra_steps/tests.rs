@@ -243,12 +243,14 @@ fn both_verbs_require_live_m_admission_and_writes_reject_foreign_message_ids() {
         ("s", "user", false),
         ("s", "assistant", true),
     ] {
-        use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
-        let saved = message_write(
+        use crate::mastra_memory::{
+            message_write_with_owner, MemoryMessageInput, MessageWriteCommand,
+        };
+        let saved = message_write_with_owner(
             &db,
             MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
+                run_id: Some(first.run_id.clone()),
+                turn_id: Some(first.turn_id.clone()),
                 messages: vec![MemoryMessageInput {
                     id: first.sdk_message_id.clone(),
                     thread_id: session.into(),
@@ -261,8 +263,12 @@ fn both_verbs_require_live_m_admission_and_writes_reject_foreign_message_ids() {
                     expected_seed_digest: None,
                 }],
             },
+            Some("owner"),
         );
         assert_eq!(saved.is_ok(), allowed);
+        if allowed {
+            assert_eq!(saved.unwrap()["messages"][0]["id"], first.sdk_message_id);
+        }
     }
     let mut other = first;
     other.run_id = "other-run".into();
@@ -379,7 +385,7 @@ fn persistence_and_each_terminal_path_are_atomic() {
 
 #[test]
 fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs() {
-    use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
+    use crate::mastra_memory::{message_write_with_owner, MemoryMessageInput, MessageWriteCommand};
     let db = fixture();
     let args = json!({
         "errorText":"author text",
@@ -394,11 +400,11 @@ fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs(
             {"type":"text","text":"done","errorText":"ordinary field"}
         ]
     });
-    message_write(
+    message_write_with_owner(
         &db,
         MessageWriteCommand::Save {
-            run_id: None,
-            turn_id: None,
+            run_id: Some("m".into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: "ordinary".into(),
                 thread_id: "s".into(),
@@ -411,6 +417,7 @@ fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs(
                 expected_seed_digest: None,
             }],
         },
+        Some("owner"),
     )
     .unwrap();
     let raw: String = scalar(

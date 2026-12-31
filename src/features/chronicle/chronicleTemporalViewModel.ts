@@ -1,5 +1,7 @@
 import { hasChronicleDate } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
 import type { EventRelationRow } from "@/../electron/shared/readDomain/features/chronicle/eventRows";
+import { computeTimelineSceneOrder } from "@/features/timeline/timelineSceneOrder";
+import type { TreeNodeData } from "@/features/tree/types";
 import type { ChronicleCalendar } from "./chronicleTime";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
 import type { AuthorOrderRow } from "@/lib/chronicleAuthorOrders";
@@ -40,6 +42,22 @@ export function resolveChronicleTemporalMode(
   return { scopeKey, mode: initialChronicleTemporalViewMode(inputs) };
 }
 
+/** 段組みとは別に、時間軸の有無を問わず現在の作品の場面を Timeline と同じ順で並べる。 */
+export function buildChronicleSceneOrder(
+  inputs: ChronicleTemporalInputsV1,
+  nodes: TreeNodeData[],
+) {
+  const live = new Set(inputs.scenes.map(({ sceneId }) => sceneId));
+  const { scenes: all } = computeTimelineSceneOrder(nodes, "story", "uniform");
+  const visible = all.filter(
+    (scene) =>
+      scene.projectId === inputs.projectId &&
+      !scene.archivedAt &&
+      live.has(scene.id),
+  );
+  return { visible, all };
+}
+
 function chronicleTemporalLayoutInput(
   inputs: ChronicleTemporalInputsV1,
   relations: readonly EventRelationRow[],
@@ -50,13 +68,8 @@ function chronicleTemporalLayoutInput(
     scene.queryIdentity
       ? [
           toChronicleLayoutScene({
-            sceneId: scene.sceneId,
+            ...scene,
             queryIdentity: scene.queryIdentity,
-            chronicleStartTime: scene.chronicleStartTime,
-            chronicleStartMinute: scene.chronicleStartMinute,
-            chronicleStartGranularity: scene.chronicleStartGranularity,
-            chroniclePrecision: scene.chroniclePrecision,
-            storyTimeOrder: scene.storyTimeOrder,
           }),
         ]
       : [],
@@ -65,9 +78,12 @@ function chronicleTemporalLayoutInput(
     id: event.eventId,
     timeAxis: { kind: "primary" } as const,
     start: {
-      startTime: event.startTime ?? 0,
+      startTime: event.startTime,
       startMinute: event.startMinute,
       startGranularity: event.startGranularity,
+      endTime: event.endTime,
+      endMinute: event.endMinute,
+      endGranularity: event.endGranularity,
     },
     certainty:
       event.precision === "exact"
@@ -76,11 +92,8 @@ function chronicleTemporalLayoutInput(
           ? ("おおよそ" as const)
           : ("不明" as const),
     linkedSceneIds: event.linkedSceneIds,
-    hasDate: hasChronicleDate({
-      startTime: event.startTime,
-      startMinute: event.startMinute,
-      startGranularity: event.startGranularity,
-    }),
+    sceneBindings: event.linkedSceneLinks,
+    hasDate: hasChronicleDate(event),
   }));
   return {
     timeAxisKey: { kind: "primary" },

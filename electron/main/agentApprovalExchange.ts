@@ -42,7 +42,7 @@ export const AGENT_APPROVAL_CAPABILITY_TTL_MS = 60 * 1000;
 
 export type AgentApprovalRunHandle = Pick<
   Extract<AgentRunResolution, { readonly kind: "recorded" }>,
-  "runId" | "chatSessionId" | "transact"
+  "runId" | "chatSessionId" | "transact" | "recordDetachedApprovalFailure"
 >;
 
 export interface AgentApprovalRequest {
@@ -54,7 +54,9 @@ export interface AgentApprovalRequest {
   readonly toolName: string;
   readonly model: string | null;
   readonly modelInput: Record<string, unknown>;
-  readonly observed: AgentApprovalObservation | null;
+  readonly observed: AgentApprovalTarget | null;
+  readonly detached?: true;
+  readonly onTreeCommitted?: (updates: unknown, versions: unknown) => void;
   readonly run: AgentApprovalRunHandle;
   readonly signal: AbortSignal;
 }
@@ -243,9 +245,12 @@ function canonicalVersions(
 }
 
 function sameObservation(
+  toolName: string,
   observed: AgentApprovalObservation | null,
   target: AgentApprovalTarget,
 ): boolean {
+  if (toolName === "apply_ai_tree_plan" && !target.treeStateHash) return false;
+  if (observed?.treeStateHash !== target.treeStateHash) return false;
   if (observed === null)
     return (
       target.basis === null &&
@@ -394,6 +399,14 @@ function hasExpectedTarget(
 
 function summaryBytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
+}
+
+function detachedKey({
+  detached,
+  executionId,
+  toolCallId,
+}: AgentApprovalRequest) {
+  return detached ? { detached: { executionId, toolCallId } } : {};
 }
 
 function requestKey(request: AgentApprovalRequest): string {
@@ -564,13 +577,16 @@ export function createAgentApprovalExchange<
           expectedVersion,
           interactionId,
           interactionVersion,
+          ...detachedKey(request),
         };
         return outcome === "rejected"
           ? dependencies.port.decideApproval({ ...input, decision: outcome })
           : dependencies.port.invalidateApproval({ ...input, outcome });
       });
     } catch {
-      return request.signal.aborted ? "aborted" : "port_failed";
+      if (request.signal.aborted) return "aborted";
+      if (request.detached) request.run.recordDetachedApprovalFailure?.();
+      return "port_failed";
     }
     try {
       await dependencies.port.updateToolCall(
@@ -629,7 +645,11 @@ export function createAgentApprovalExchange<
     let targetMatches = false;
     if (target !== null) {
       try {
-        targetMatches = sameObservation(originalTarget, target);
+        targetMatches = sameObservation(
+          request.toolName,
+          originalTarget,
+          target,
+        );
       } catch {
         targetMatches = false;
       }
@@ -668,13 +688,14 @@ export function createAgentApprovalExchange<
           expectedVersion,
           interactionId: live.info.interactionId,
           interactionVersion: live.interactionVersion,
+          ...detachedKey(request),
           decision: "approved",
         }),
       );
     } catch {
-      return request.signal.aborted
-        ? { kind: "aborted" }
-        : { kind: "refused", reason: "port_failed" };
+      if (request.signal.aborted) return { kind: "aborted" };
+      if (request.detached) request.run.recordDetachedApprovalFailure?.();
+      return { kind: "refused", reason: "port_failed" };
     }
 
     let prepared: PreparedAgentApprovalCapability<TGrant> | null;
@@ -763,7 +784,7 @@ export function createAgentApprovalExchange<
       captured.signal,
       dependencies.setTimer,
       (settlement) => {
-        // 時間切れも中断になり、同じ要求を再開できる。
+        // 時間切れは回答に数えない。
         release(settlement.kind === "answer");
         if (liveByInteraction.get(interactionId) === live)
           liveByInteraction.delete(interactionId);
@@ -794,14 +815,24 @@ export function createAgentApprovalExchange<
     const settlement = await live.promise;
     if (settlement.kind === "timeout") {
       try {
-        await live.run.transact((expectedVersion) =>
-          dependencies.port.interruptForApprovalTimeout({
-            runId: live.run.runId,
-            expectedVersion,
-          }),
-        );
+        await live.run.transact((expectedVersion) => {
+          const cas = { runId: live.run.runId, expectedVersion };
+          if (!captured.detached)
+            return dependencies.port.interruptForApprovalTimeout(cas);
+          return dependencies.port.invalidateApproval({
+            ...cas,
+            interactionId: live.info.interactionId,
+            interactionVersion: live.interactionVersion,
+            ...detachedKey(captured),
+            outcome: "expired",
+          });
+        });
       } catch {
-        // A timeout still ends the local wait; the owner records the failed interruption.
+        if (captured.detached) {
+          live.run.recordDetachedApprovalFailure?.();
+          return { kind: "refused", reason: "port_failed" };
+        }
+        // 通常の待ちは中断の記録に失敗しても時間切れとして返す。
       }
       return { kind: "timeout" };
     }
@@ -844,6 +875,11 @@ export function createAgentApprovalExchange<
     if (!AGENT_APPROVAL_PROTECTED_TOOLS.has(input.toolName))
       return { kind: "refused", reason: "not_protected" };
     if (input.signal.aborted) return { kind: "aborted" };
+    if (
+      input.detached &&
+      typeof input.run.recordDetachedApprovalFailure !== "function"
+    )
+      return { kind: "refused", reason: "port_failed" };
     const key = requestKey(input);
     if (activeRequests.has(key))
       return { kind: "refused", reason: "duplicate" };
@@ -851,7 +887,7 @@ export function createAgentApprovalExchange<
     let release: ((counted: boolean) => void) | null | undefined;
     try {
       let modelInput: Record<string, unknown>;
-      let observed: AgentApprovalObservation | null;
+      let observed: AgentApprovalRequest["observed"];
       try {
         modelInput = cloneFrozenJson(input.modelInput);
         if (!Object.hasOwn(input, "observed"))
@@ -900,7 +936,11 @@ export function createAgentApprovalExchange<
         return { kind: "refused", reason: "target_unreadable" };
       let observationMatches = false;
       try {
-        observationMatches = sameObservation(observed, target);
+        observationMatches = sameObservation(
+          captured.toolName,
+          observed,
+          target,
+        );
       } catch {
         observationMatches = false;
       }
@@ -982,6 +1022,7 @@ export function createAgentApprovalExchange<
             argsDigest: digest!,
             request: target!.summary,
             targetBasis: target!.basis,
+            ...(captured.detached && { detached: captured.detached }),
           }),
         );
       } catch {

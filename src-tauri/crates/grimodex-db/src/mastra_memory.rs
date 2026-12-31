@@ -1729,7 +1729,7 @@ fn write_message_with_completion(
                     &project_id,
                     &message.thread_id,
                 )?,
-                None => true,
+                None => false,
             };
             if message.previously_stored || !allowed {
                 *refused += 1;
@@ -3093,7 +3093,7 @@ pub fn observational_memory_write(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::path::Path;
@@ -3241,6 +3241,46 @@ mod tests {
             observation_cycles: Default::default(),
             expected_seed_digest: None,
         }
+    }
+
+    pub(crate) fn start_memory_run(db: &Database, project: &str, session: &str, run: &str) {
+        use crate::agent_runs::{start_run, RunRoute, RunStart};
+        start_run(
+            db,
+            &RunStart {
+                run_id: run,
+                project_id: project,
+                chat_session_id: session,
+                turn_id: "turn",
+                route: RunRoute::Mastra,
+                mastra_memory_turn: true,
+                origin_user_message_id: "fixture-user",
+                origin_assistant_message_id: None,
+                model_provider_id: "provider",
+                model_id: "model",
+                endpoint_hash: "hash",
+                execution_owner: "owner",
+            },
+        )
+        .unwrap();
+    }
+
+    fn recording_db() -> Database {
+        let db = db();
+        start_memory_run(&db, "p1", "s1", "s1");
+        db
+    }
+
+    fn save(db: &Database, run: &str, messages: Vec<MemoryMessageInput>) -> Result<Value> {
+        message_write_with_owner(
+            db,
+            MessageWriteCommand::Save {
+                run_id: Some(run.into()),
+                turn_id: Some("turn".into()),
+                messages,
+            },
+            Some("owner"),
+        )
     }
 
     mod redaction;
@@ -3538,39 +3578,15 @@ mod tests {
 
     #[test]
     fn message_save_skips_unsupported_and_injected_messages_and_preserves_identity() {
-        let db = db();
+        let db = recording_db();
         let mut signal = input("signal", "s1", "signal", "skip");
         let mut injected = input("injected", "s1", "user", "skip");
         injected.is_injected = true;
-        let result = message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![signal.clone(), injected],
-            },
-        )
-        .unwrap();
+        let result = save(&db, "s1", vec![signal.clone(), injected]).unwrap();
         assert_eq!(result["messages"].as_array().unwrap().len(), 0);
         signal = input("m1", "s1", "user", "first");
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![signal],
-            },
-        )
-        .unwrap();
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("m1", "s1", "user", "changed")],
-            },
-        )
-        .unwrap();
+        save(&db, "s1", vec![signal]).unwrap();
+        save(&db, "s1", vec![input("m1", "s1", "user", "changed")]).unwrap();
         let row: (String, String, String) = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
@@ -3581,15 +3597,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("s1".into(), "user".into(), CREATED.into()));
-        let error = message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("m1", "s2", "user", "collision")],
-            },
-        )
-        .unwrap_err();
+        let error = save(&db, "s1", vec![input("m1", "s2", "user", "collision")]).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<MemoryRefusal>(),
             Some(MemoryRefusal::ScopeMismatch)
@@ -3621,7 +3629,7 @@ mod tests {
 
     #[test]
     fn same_id_empty_observation_seed_keeps_null_metadata() -> Result<()> {
-        let db = db();
+        let db = recording_db();
         observational_memory_write(
             &db,
             ObservationalMemoryWriteCommand::Save {
@@ -3633,7 +3641,14 @@ mod tests {
             seed.content["parts"] = json!([{
                 "type": "data-om-observation-start", "data": {"recordId": "om1"}
             }]);
-            let saved = write_message(conn, seed.clone(), None, None, &mut 0)?.expect("seed");
+            let saved = write_message(
+                conn,
+                seed.clone(),
+                Some(("s1", "turn")),
+                Some("owner"),
+                &mut 0,
+            )?
+            .expect("seed");
             seed.expected_seed_digest =
                 Some(saved["observationSeedDigest"].as_str().unwrap().into());
             seed.content["parts"][0]["type"] = json!("data-om-observation-end");
@@ -3654,9 +3669,9 @@ mod tests {
     #[test]
     fn same_id_save_and_patch_do_not_finalize_user_or_system_rows() -> Result<()> {
         for role in ["user", "system"] {
-            db().with_conn(|conn| {
+            recording_db().with_conn(|conn| {
                 let first = input("m1", "s1", role, "first");
-                write_message(conn, first, None, None, &mut 0)?;
+                write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
                 let next = input("m1", "s1", role, "first continued");
                 write_message(conn, next.clone(), None, None, &mut 0)?.expect("saved");
                 assert_eq!(row_metadata(conn)?, Value::Null);
@@ -3670,14 +3685,14 @@ mod tests {
 
     #[test]
     fn same_id_save_merges_metadata_with_matching_body_or_matching_parts() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             let original = json!({
                 "tool_calls": [{"name": "lookup"}], "citations": ["source"], "revision": 1,
                 "stopped": true, "stop_reason": "approval_timeout"
             });
             first.content["metadata"] = original.clone();
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             assert_eq!(row_metadata(conn)?, original);
 
             let mut next = input("m1", "s1", "assistant", "answer");
@@ -3705,11 +3720,11 @@ mod tests {
 
     #[test]
     fn same_id_patch_merges_metadata_and_preserves_marks_until_body_grows() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] =
                 json!({"citations": ["source"], "stopped": true, "resuming": true});
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut content = input("m1", "s1", "assistant", "answer").content;
             content["metadata"] = json!({
                 "tool_calls": [{"name": "lookup"}], "stop_reason": "approval_timeout"
@@ -3738,12 +3753,12 @@ mod tests {
 
     #[test]
     fn same_id_finalized_alone_keeps_interruption_marks() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] = json!({
                 "stopped": true, "stop_reason": "approval_timeout", "resuming": true
             });
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut next = input("m1", "s1", "assistant", "answer");
             next.content["metadata"] = json!({"finalized": true});
             let expected = json!({
@@ -3760,12 +3775,12 @@ mod tests {
 
     #[test]
     fn same_id_save_clears_marks_only_with_explicit_completion_for_unchanged_body() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] = json!({
                 "stopped": true, "stop_reason": "approval_timeout", "resuming": true
             });
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let next = input("m1", "s1", "assistant", "answer");
             write_message(conn, next.clone(), None, None, &mut 0)?.expect("saved");
             assert_eq!(
@@ -3784,12 +3799,67 @@ mod tests {
         })
     }
 
+    fn completion_recording_db() -> Result<Database> {
+        use crate::agent_runs::{start_run, RunRoute, RunStart};
+
+        let db = db();
+        start_run(
+            &db,
+            &RunStart {
+                run_id: "s1",
+                project_id: "p1",
+                chat_session_id: "s1",
+                turn_id: "turn",
+                route: RunRoute::Mastra,
+                mastra_memory_turn: true,
+                origin_user_message_id: "origin-user",
+                origin_assistant_message_id: None,
+                model_provider_id: "provider",
+                model_id: "model",
+                endpoint_hash: "hash",
+                execution_owner: "owner",
+            },
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn same_id_completion_on_author_body_clears_marks() -> Result<()> {
+        completion_recording_db()?.with_conn(|conn| {
+            let mut first = input("m1", "s1", "assistant", "author edit");
+            let interrupted = json!({
+                "stopped": true, "stop_reason": "approval_timeout", "resuming": true
+            });
+            first.content["metadata"] = interrupted.clone();
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?
+                .expect("saved");
+            conn.execute(
+                "DELETE FROM mastra_message_parts WHERE message_id = 'm1'",
+                [],
+            )?;
+            assert_eq!(stored_parts_text(conn, "m1")?, None);
+            assert_eq!(row_metadata(conn)?, interrupted);
+
+            let next = input("m1", "s1", "assistant", "different reply");
+            write_message_with_completion(conn, next, None, None, &mut 0, true)?
+                .expect("completed");
+            let body: String = conn.query_row(
+                "SELECT content FROM chat_messages WHERE id = 'm1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(body, "author edit");
+            assert_eq!(row_metadata(conn)?, json!({"finalized": true}));
+            Ok(())
+        })
+    }
+
     #[test]
     fn same_id_replacement_keeps_marks_and_explicit_completion_keeps_other_reasons() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] = json!({"stop_reason": "other", "resuming": true});
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut next = input("m1", "s1", "assistant", "different reply");
             write_message(conn, next.clone(), None, None, &mut 0)?.expect("replacement");
             assert_eq!(row_metadata(conn)?["resuming"], true);
@@ -3805,10 +3875,10 @@ mod tests {
 
     #[test]
     fn same_id_save_and_patch_preserve_author_stop_marks() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut first = input("m1", "s1", "assistant", "answer");
             first.content["metadata"] = json!({"stopped": true, "stop_reason": "cancelled"});
-            write_message(conn, first, None, None, &mut 0)?;
+            write_message(conn, first, Some(("s1", "turn")), Some("owner"), &mut 0)?;
             let mut next = input("m1", "s1", "assistant", "answer");
             next.content["metadata"] = json!({
                 "stopped": false, "stop_reason": "approval_timeout", "resuming": true,
@@ -3831,9 +3901,15 @@ mod tests {
 
     #[test]
     fn same_id_save_and_patch_still_reject_non_object_metadata() -> Result<()> {
-        db().with_conn(|conn| {
+        recording_db().with_conn(|conn| {
             let mut message = input("m1", "s1", "assistant", "answer");
-            write_message(conn, message.clone(), None, None, &mut 0)?;
+            write_message(
+                conn,
+                message.clone(),
+                Some(("s1", "turn")),
+                Some("owner"),
+                &mut 0,
+            )?;
             message.content["metadata"] = json!([]);
             for error in [
                 write_message(conn, message.clone(), None, None, &mut 0).unwrap_err(),
@@ -3851,16 +3927,8 @@ mod tests {
 
     #[test]
     fn captured_message_save_updates_parts_without_changing_body() {
-        let db = db();
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("captured", "s1", "user", "original")],
-            },
-        )
-        .unwrap();
+        let db = recording_db();
+        save(&db, "s1", vec![input("captured", "s1", "user", "original")]).unwrap();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO nir1_generation_message_versions(id,project_id,session_id,message_id,origin,body_digest,created_at_ms) VALUES ('version-captured','p1','s1','captured','human','sha256:test',1)",
@@ -3869,13 +3937,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        message_write(
+        save(
             &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("captured", "s1", "user", "replacement")],
-            },
+            "s1",
+            vec![input("captured", "s1", "user", "replacement")],
         )
         .unwrap();
         let values: (String, String) = db.with_conn(|conn| Ok(conn.query_row(
@@ -3952,18 +4017,15 @@ mod tests {
 
     #[test]
     fn message_reads_tie_break_by_id_and_never_expose_local_sessions() {
-        let db = db();
+        let db = recording_db();
         db.with_conn(|conn| { conn.execute("INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES ('private','nir1-local-private','user','secret',?1)", [CREATED])?; Ok(()) }).unwrap();
-        message_write(
+        save(
             &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![
-                    input("z", "s1", "assistant", "z"),
-                    input("a", "s1", "assistant", "a"),
-                ],
-            },
+            "s1",
+            vec![
+                input("z", "s1", "assistant", "z"),
+                input("a", "s1", "assistant", "a"),
+            ],
         )
         .unwrap();
         let result = message_read(
@@ -3997,26 +4059,16 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
-        let collision = message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("private", "s1", "user", "overwrite")],
-            },
-        )
-        .unwrap_err();
+        let collision =
+            save(&db, "s1", vec![input("private", "s1", "user", "overwrite")]).unwrap_err();
         assert!(matches!(
             collision.downcast_ref::<MemoryRefusal>(),
             Some(MemoryRefusal::ScopeMismatch)
         ));
-        let error = message_write(
+        let error = save(
             &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![input("private", "nir1-local-private", "user", "no")],
-            },
+            "s1",
+            vec![input("private", "nir1-local-private", "user", "no")],
         )
         .unwrap_err();
         assert!(matches!(
@@ -4085,19 +4137,10 @@ mod tests {
 
     #[test]
     fn delete_messages_groups_ids_and_refuses_pending_generation_atomically() {
-        let db = db();
-        message_write(
-            &db,
-            MessageWriteCommand::Save {
-                run_id: None,
-                turn_id: None,
-                messages: vec![
-                    input("m1", "s1", "user", "one"),
-                    input("m2", "s2", "user", "two"),
-                ],
-            },
-        )
-        .unwrap();
+        let db = recording_db();
+        start_memory_run(&db, "p1", "s2", "s2");
+        save(&db, "s1", vec![input("m1", "s1", "user", "one")]).unwrap();
+        save(&db, "s2", vec![input("m2", "s2", "user", "two")]).unwrap();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO nir1_generation_attempts(id,project_id,session_id,binding_json,payload_digest,input_digest,created_at_ms,expires_at_ms) VALUES ('attempt-s2','p1','s2','{}','payload','input',1,2)",

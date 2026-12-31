@@ -25,6 +25,7 @@ function message(id: string, role: ChatMessage["role"]): ChatMessage {
 function setup(deleteMessages = vi.fn(async (_ids: string[]) => {})) {
   let state = {
     activeSessionId: "s1",
+    pendingUserQuestionBySession: new Map(),
     messages: [
       message("u1", "user"),
       message("a1", "assistant"),

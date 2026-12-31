@@ -798,6 +798,7 @@ export interface SkippedLink {
   kind: (typeof LINK_KINDS)[number];
   reason: (typeof LINK_REASONS)[number];
   count: number;
+  versionCounts?: { total: number; restored: number };
 }
 
 export interface LinkRestoreResult {
@@ -923,6 +924,15 @@ export interface IdentityCorrectionRuleReapplyResult {
   };
 }
 
+interface DetachedApprovalRef {
+  runId: string;
+  runVersion: number;
+  interactionId: string;
+  interactionVersion: number;
+  executionId: string;
+  toolCallId: string;
+}
+
 export interface NapiBackendLike {
   // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
   agentRunStart?(payload: unknown): Promise<string>;
@@ -944,6 +954,31 @@ export interface NapiBackendLike {
   agentRunOpenApproval?(payload: unknown): Promise<string>;
   agentRunDecideApproval?(payload: unknown): Promise<string>;
   agentRunInvalidateApproval?(payload: unknown): Promise<string>;
+  agentRunOpenDetachedApproval?(payload: {
+    runId: string;
+    expectedVersion: number;
+    interactionId: string;
+    executionId: string;
+    toolCallId: string;
+    toolName: string;
+    argsDigest: string;
+    request: string;
+    targetBasis?: ReadonlyArray<
+      { sourceKind: string; sourceId: string } & (
+        | { version: string }
+        | { contentHash: string }
+      )
+    > | null;
+  }): Promise<string>;
+  agentRunDecideDetachedApproval?(
+    payload: DetachedApprovalRef & { decision: "approved" | "rejected" },
+  ): Promise<string>;
+  agentRunInvalidateDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
+  agentRunExpireDetachedApproval?(
+    payload: DetachedApprovalRef,
+  ): Promise<string>;
   agentRunGetPendingApproval?(payload: unknown): Promise<string>;
   agentRunRecover?(payload: unknown): Promise<string>;
   agentRunRecoverFinalizing?(payload: unknown): Promise<string>;
@@ -8986,13 +9021,28 @@ function parseLinkResponse(json: string): unknown {
     );
   } else delete receipt.sceneLinkSnapshots;
   if (Array.isArray(receipt.skippedLinks)) {
-    receipt.skippedLinks = receipt.skippedLinks.filter(
+    const skipped = receipt.skippedLinks.filter(
       (row) =>
         LINK_KINDS.includes(row?.kind) &&
         LINK_REASONS.includes(row.reason) &&
         Number.isSafeInteger(row.count) &&
         row.count > 0,
     );
+    for (const row of skipped) {
+      if (row?.versionCounts === undefined) continue;
+      const { total, restored } = row.versionCounts ?? {};
+      if (
+        row.kind !== "versions" ||
+        row.reason !== "limit" ||
+        !Number.isSafeInteger(total) ||
+        !Number.isSafeInteger(restored) ||
+        restored < 0 ||
+        restored > total - row.count
+      ) {
+        delete row.versionCounts;
+      }
+    }
+    receipt.skippedLinks = skipped;
   } else delete receipt.skippedLinks;
   return receipt;
 }
@@ -9622,16 +9672,19 @@ const chronicleChecks = (() => {
     createdAt: text,
     ...revision,
   };
-  const event = record(eventFields);
-  const eventWithLinks = record({
-    ...eventFields,
-    linkedSceneLinks: list(
-      record({
-        sceneId: text,
-        kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
-      }),
-    ),
-  });
+  const linkedSceneLinks = list(
+    record({
+      sceneId: text,
+      kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
+    }),
+  );
+  const withLinks = { ...eventFields, linkedSceneLinks };
+  const withDateOrigin = (fields: Record<string, Check>) =>
+    record({ ...fields, dateOrigin: (v) => v === "app-provisional" });
+  const event = (v: unknown) =>
+    record(eventFields)(v) || withDateOrigin(eventFields)(v);
+  const eventWithLinks = (v: unknown) =>
+    record(withLinks)(v) || withDateOrigin(withLinks)(v);
   const valid = record({
     projectId: text,
     scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),

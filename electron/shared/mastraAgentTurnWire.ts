@@ -92,7 +92,8 @@ export function isMastraAgentTurnCommand(
  * - `restricted`: the profile is restricted (3c's owner; before that the
  *   profile gate refuses `start` as an `old-external-ai` denial).
  * - `unsupported`: Main cannot run this turn (3b: there is no owner yet).
- * - `busy`: the session already has a turn, or a limit of turns is reached.
+ * - `busy`: duplicate turn/session or workspace switch in progress.
+ * - `capacity` (start only): sender or global turn limit reached.
  * - `sender-refused`: the sender, its window or the caller identity is not
  *   one Main issued.
  * - `invalid`: the request is not the exact wire below.
@@ -105,8 +106,8 @@ export const MASTRA_AGENT_TURN_REFUSAL_REASONS = [
   "sender-refused",
   "invalid",
 ] as const;
-export type MastraAgentTurnRefusalReason =
-  (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
+type CommonRefusalReason = (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
+export type MastraAgentTurnRefusalReason = CommonRefusalReason | "capacity";
 
 export const MASTRA_AGENT_TURN_BASE_PROVIDERS = [
   "anthropic",
@@ -122,6 +123,22 @@ export const MASTRA_AGENT_TURN_PROVIDERS = [
 ] as const;
 export type MastraAgentTurnProvider =
   (typeof MASTRA_AGENT_TURN_PROVIDERS)[number];
+
+/** 通常の Agent だけが追加4件を使える。省略時は Native が Hermes を選ぶことがある。 */
+export function isMastraAgentTurnProvider(
+  provider: unknown,
+  resolvedToolProtocol: unknown,
+  apiVariant: unknown,
+  agentOff: boolean,
+): provider is MastraAgentTurnProvider {
+  const providers =
+    !agentOff &&
+    resolvedToolProtocol === "native" &&
+    (provider !== "ai-novelist" || apiVariant === "v1")
+      ? MASTRA_AGENT_TURN_PROVIDERS
+      : MASTRA_AGENT_TURN_BASE_PROVIDERS;
+  return providers.some((name) => name === provider);
+}
 
 /**
  * Bounds of a request, in UTF-16 code units (`string.length`) and counts.
@@ -329,6 +346,8 @@ export interface MastraAgentTurnStartRequest {
   readonly turnId: string;
   /** The chat session (`sessionIdForPersist ?? activeSessionId`); one turn per sender and session. */
   readonly chatSessionId: string;
+  /** 開始要求時の会話の表示状態。true のときだけ画面操作の道具を提示する。 */
+  readonly sessionVisible?: boolean;
   /** Renderer recorder session used as the native writerSessionId. */
   readonly writerSessionId: string;
   /**
@@ -488,6 +507,8 @@ const CONTROL_MESSAGE_KEYS = [
 
 export interface MastraAgentTurnCancelRequest {
   readonly turnId: string;
+  /** 省略時だけ停止。指定時は起点の会話の表示状態だけを更新する。 */
+  readonly sessionVisible?: boolean;
 }
 
 /** The answer of a start: a refusal, or (3c) the turn's own raw response. */
@@ -519,7 +540,7 @@ export type MastraAgentTurnCancelResult =
   | {
       readonly status: "refused";
       readonly command: "cancel";
-      readonly reason: MastraAgentTurnRefusalReason;
+      readonly reason: CommonRefusalReason;
     }
   | {
       readonly status: "ok";
@@ -580,9 +601,10 @@ export function mastraAgentTurnRefusalValue(
   command: MastraAgentTurnCommand,
   reason: MastraAgentTurnRefusalReason,
 ): MastraAgentTurnStartResult | MastraAgentTurnCancelResult {
-  return command === MASTRA_AGENT_TURN_START_COMMAND
-    ? { status: "refused", command: "start", reason }
-    : { status: "refused", command: "cancel", reason };
+  if (command === MASTRA_AGENT_TURN_START_COMMAND)
+    return { status: "refused", command: "start", reason };
+  if (reason === "capacity") throw new TypeError("Invalid cancel refusal");
+  return { status: "refused", command: "cancel", reason };
 }
 
 // ---------------------------------------------------------------------------
@@ -597,6 +619,7 @@ export type MastraAgentTurnWireIssue =
   | "forbidden-key"
   | "turn-id"
   | "chat-session-id"
+  | "session-visible"
   | "writer-session-id"
   | "project-id"
   | "project-loaded"
@@ -789,11 +812,14 @@ function parseRoute(
   if (entries === null) return fail("route");
   const issue = keyIssue(entries, ROUTE_REQUIRED_KEYS, ROUTE_OPTIONAL_KEYS);
   if (issue !== null) return fail(issue === "missing-key" ? "route" : issue);
-  const provider = entries.get("provider");
-  const providers = agentOff
-    ? MASTRA_AGENT_TURN_BASE_PROVIDERS
-    : MASTRA_AGENT_TURN_PROVIDERS;
-  if (!providers.some((name) => name === provider)) {
+  if (
+    !isMastraAgentTurnProvider(
+      entries.get("provider"),
+      entries.get("resolvedToolProtocol"),
+      entries.get("apiVariant"),
+      agentOff,
+    )
+  ) {
     return fail("provider");
   }
   const checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]> =
@@ -947,6 +973,15 @@ function parseMessages(
   return { ok: true, total };
 }
 
+function validSessionVisibility(
+  entries: ReadonlyMap<string, unknown>,
+): boolean {
+  return (
+    !entries.has("sessionVisible") ||
+    typeof entries.get("sessionVisible") === "boolean"
+  );
+}
+
 /**
  * Checks a start request: exact keys, a UUID turn ID, trimmed session IDs,
  * the scope fields (`projectId`, boolean `projectLoaded`, `currentSceneId`,
@@ -960,8 +995,9 @@ export function parseMastraAgentTurnStartRequest(
 ): MastraAgentTurnParse<MastraAgentTurnStartRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, START_KEYS, ["agentOff"]);
+  const issue = keyIssue(entries, START_KEYS, ["agentOff", "sessionVisible"]);
   if (issue !== null) return fail(issue);
+  if (!validSessionVisibility(entries)) return fail("session-visible");
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
   if (!isTrimmedId(entries.get("chatSessionId"))) {
     return fail("chat-session-id");
@@ -1090,9 +1126,10 @@ export function parseMastraAgentTurnCancelRequest(
 ): MastraAgentTurnParse<MastraAgentTurnCancelRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, ["turnId"], []);
+  const issue = keyIssue(entries, ["turnId"], ["sessionVisible"]);
   if (issue !== null) return fail(issue);
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
+  if (!validSessionVisibility(entries)) return fail("session-visible");
   return { ok: true, value: value as MastraAgentTurnCancelRequest };
 }
 
@@ -1694,9 +1731,7 @@ export function parseMastraAgentTurnAnswerResult(
 // The check of a result (the renderer's wrapper).
 // ---------------------------------------------------------------------------
 
-function isRefusalReason(
-  value: unknown,
-): value is MastraAgentTurnRefusalReason {
+function isRefusalReason(value: unknown): value is CommonRefusalReason {
   return (MASTRA_AGENT_TURN_REFUSAL_REASONS as readonly unknown[]).includes(
     value,
   );
@@ -1868,7 +1903,8 @@ export function parseMastraAgentTurnStartResult(
   if (entries.get("status") === "refused") {
     return sameKeys(entries, ["status", "command", "reason"]) &&
       entries.get("command") === "start" &&
-      isRefusalReason(entries.get("reason"))
+      (entries.get("reason") === "capacity" ||
+        isRefusalReason(entries.get("reason")))
       ? (value as MastraAgentTurnStartResult)
       : null;
   }

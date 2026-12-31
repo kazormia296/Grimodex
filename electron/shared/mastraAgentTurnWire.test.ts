@@ -9,12 +9,16 @@ import {
   AGENT_WIRE_ARG_KEYS,
   type AgentAdapterOwnedKey,
 } from "../main/mastra/agentWire.js";
+import { allowedAgentProviders } from "../main/mastra/agentModelPolicy.js";
 import { M4_READ_TOOL_NAMES } from "./agentReadToolDefinitions.js";
 import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
 } from "./mastraUiToolDefinitions.js";
-import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
+import {
+  createMastraWriteToolDefinitions,
+  MASTRA_AGENT_WRITE_TOOL_NAMES,
+} from "./mastraWriteToolDefinitions.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -182,6 +186,28 @@ it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
   },
 );
 
+it.each(MASTRA_AGENT_TURN_PROVIDERS)(
+  "%s の通常 Agent の受付は Main の提供元方針に従う",
+  (provider) => {
+    for (const protocol of ["native", "hermes", undefined] as const) {
+      for (const apiVariant of [null, "legacy", "v1", "v2", "responses"]) {
+        const selection = {
+          provider,
+          apiVariant,
+          ...(protocol && { resolvedToolProtocol: protocol }),
+        };
+        const allowed = allowedAgentProviders(selection).includes(provider);
+        expect(
+          issueOf(start({ route: route(selection) })),
+          JSON.stringify(selection),
+        ).toBe(allowed ? null : "provider");
+      }
+    }
+    const invalid = route({ provider, resolvedToolProtocol: "auto" });
+    expect(issueOf(start({ route: invalid }))).not.toBeNull();
+  },
+);
+
 function question(overrides: Record<string, unknown> = {}) {
   return {
     turnId: TURN_ID,
@@ -328,6 +354,15 @@ describe("parseMastraAgentTurnStartRequest", () => {
     const parsed = parseMastraAgentTurnStartRequest(request);
     expect(parsed.ok).toBe(true);
     if (parsed.ok) expect(parsed.value).toBe(request);
+  });
+
+  it("開始時の表示状態は省略または boolean だけを受ける", () => {
+    for (const sessionVisible of [false, true]) {
+      expect(issueOf(start({ sessionVisible }))).toBeNull();
+    }
+    for (const sessionVisible of [undefined, null, 1, "false"]) {
+      expect(issueOf(start({ sessionVisible }))).toBe("session-visible");
+    }
   });
 
   it("accepts null segments and tail, all supported providers and the optional route keys", () => {
@@ -1306,6 +1341,25 @@ describe("parseMastraAgentTurnStartRequest", () => {
 });
 
 describe("parseMastraAgentTurnCancelRequest", () => {
+  it("表示の通知には真偽値だけを受け付け、停止と混同しない", () => {
+    for (const sessionVisible of [false, true]) {
+      const value = { turnId: TURN_ID, sessionVisible };
+      expect(parseMastraAgentTurnCancelRequest(value)).toEqual({
+        ok: true,
+        value,
+      });
+      expect(parseMastraAgentTurnCancelRequest({ ...value, extra: 1 }).ok).toBe(
+        false,
+      );
+    }
+    for (const sessionVisible of [undefined, null, 1, "false"]) {
+      expect(
+        parseMastraAgentTurnCancelRequest({ turnId: TURN_ID, sessionVisible })
+          .ok,
+      ).toBe(false);
+    }
+  });
+
   it("accepts exactly a UUID turnId", () => {
     const request = { turnId: TURN_ID };
     const parsed = parseMastraAgentTurnCancelRequest(request);
@@ -1646,6 +1700,14 @@ describe("MP-5 UI question and answer wire", () => {
 });
 
 describe("the results", () => {
+  it("上限の拒否は開始応答だけで受け取る", () => {
+    const refused = { status: "refused", command: "start", reason: "capacity" };
+    expect(parseMastraAgentTurnStartResult(refused)).toBe(refused);
+    expect(
+      parseMastraAgentTurnCancelResult({ ...refused, command: "cancel" }),
+    ).toBeNull();
+  });
+
   it("accepts a refusal for each reason and the completed value", () => {
     for (const reason of MASTRA_AGENT_TURN_REFUSAL_REASONS) {
       const refused = { status: "refused", command: "start", reason };
@@ -2249,4 +2311,15 @@ describe("parseMastraAgentTurnProgressPayload", () => {
       ),
     ).toMatchObject({ ok: false, issue: "progress-event" });
   });
+});
+
+it("書込みと画面の道具に関係の分類操作を含めない", () => {
+  expect(
+    JSON.stringify([
+      MASTRA_AGENT_WRITE_TOOL_NAMES,
+      MASTRA_UI_TOOL_NAMES,
+      createMastraWriteToolDefinitions(),
+      createMastraUiToolDefinitions(),
+    ]),
+  ).not.toMatch(/relation[._-]categor/iu);
 });

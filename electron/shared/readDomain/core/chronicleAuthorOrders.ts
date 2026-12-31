@@ -8,7 +8,7 @@ import type {
 } from "../features/chronicle/eventRows.js";
 
 const MAX_PAIRS = 200;
-type Item = { kind: "scene" | "event"; title: string };
+type Item = { kind: "scene" | "event"; title: string; eventId?: string };
 type Pair = { before: Item; after: Item; relation: "before" | "conflict" };
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -71,6 +71,8 @@ export function projectAuthorOrders(
   hidden: ReadonlySet<string>,
   nodes: readonly CoreTreeNode[],
   readingOrder: ReadonlyMap<string, number>,
+  endpointFields?: (event: EventRow) => Record<string, unknown>,
+  onExposedEvent?: (event: EventRow) => void,
 ) {
   const rows = Array.isArray(list) ? list : list.orders;
   if (!Array.isArray(rows)) throw new Error("Invalid author order list");
@@ -96,7 +98,7 @@ export function projectAuthorOrders(
     )
       continue;
     visible.set(e.id, {
-      item: { kind: "event", title: e.title },
+      item: { kind: "event", title: e.title, eventId: e.id },
       version: e.version,
     });
   }
@@ -164,9 +166,30 @@ export function projectAuthorOrders(
       for (const item of next) reached.add(item);
     }
   }
+  const publish = (pairs: Pair[]) =>
+    pairs.map(({ before, after, relation }) => ({
+      before: publishItem(before),
+      after: publishItem(after),
+      relation,
+    }));
+  const publishItem = (item: Item) => {
+    if (item.eventId === undefined) return item;
+    const event = events.find(({ id }) => id === item.eventId);
+    if (event) onExposedEvent?.(event);
+    return {
+      kind: item.kind,
+      title: item.title,
+      ...(event ? endpointFields?.(event) : {}),
+    };
+  };
   const result = { registered, inferred, ...(omitted > 0 && { omitted }) };
   const more = { ...result, notice: "ほかにも登録があります" };
-  if (overflow) return more;
+  const publishResult = (value: typeof result | typeof more) => ({
+    ...value,
+    registered: publish(value.registered),
+    inferred: publish(value.inferred),
+  });
+  if (overflow) return publishResult(more);
   for (const next of edges.values()) next.clear();
   for (const { before, after, relation } of registered) {
     if (relation === "before") edges.get(before)?.add(after);
@@ -177,11 +200,12 @@ export function projectAuthorOrders(
     for (const via of reached) {
       for (const after of edges.get(via) ?? []) {
         if (after === before || reached.has(after)) continue;
-        if (registered.length + inferred.length === MAX_PAIRS) return more;
+        if (registered.length + inferred.length === MAX_PAIRS)
+          return publishResult(more);
         reached.add(after);
         inferred.push({ before, after, relation: "before" });
       }
     }
   }
-  return result;
+  return publishResult(result);
 }

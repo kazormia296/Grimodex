@@ -84,6 +84,7 @@ interface DraftBinding {
 
 /** 送信の直前の保存先と、そのときに既にあった session の id。 */
 export interface ChatInputDraftSendCapture {
+  submission: symbol;
   key: string;
   commandId: string | null;
   sessionIds: ReadonlySet<string>;
@@ -641,6 +642,7 @@ export function useChatInputDraftPersistence(
     const submission = Symbol();
     binding.submission = submission;
     const capture: ChatInputDraftSendCapture = {
+      submission,
       key: binding.key,
       commandId,
       sessionIds: new Set(
@@ -703,7 +705,7 @@ export function useChatInputDraftPersistence(
 
   const discardAfterSend = useCallback(
     (capture: ChatInputDraftSendCapture | null): boolean => {
-      sendCaptureRef.current = null;
+      if (sendCaptureRef.current === capture) sendCaptureRef.current = null;
       const binding = bindingRef.current;
       if (!capture) return true;
       const carried = binding?.carry === "untouched";
@@ -714,7 +716,9 @@ export function useChatInputDraftPersistence(
         removeChatInputDraft(capture.key);
       const ownsComposer =
         binding !== null &&
-        (binding.key === capture.key || binding.carriedFromSend);
+        (binding.key === capture.key ||
+          (binding.carriedFromSend &&
+            binding.submission === capture.submission));
       if (ownsComposer) {
         clearTimer();
         const keepStored =
