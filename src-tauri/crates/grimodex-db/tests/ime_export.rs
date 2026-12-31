@@ -1246,3 +1246,40 @@ fn broken_alias_column_keeps_only_the_entry_name() -> TestResult {
     assert_eq!(surfaces, vec!["OO"]);
     Ok(())
 }
+
+#[test]
+fn reading_pair_without_string_values_falls_back_to_derived_reading() -> TestResult {
+    let fixture = Fixture::new()?;
+    seed_project(
+        fixture.db(),
+        "p-nostr",
+        "No String Readings",
+        "ja",
+        Some("Fantasy"),
+        Some("読みの値が数だけの行"),
+    )?;
+    seed_entry(
+        fixture.db(),
+        "entry-nostr",
+        "p-nostr",
+        "character",
+        "かな",
+        Some("[]"),
+        Some("[]"),
+        Some(r#"{"かな":[2]}"#),
+        "always",
+    )?;
+    refresh_project_export(
+        fixture.db(),
+        &fixture.ime_root,
+        "p-nostr",
+        &options(ImeIntegrationMode::On),
+    )?;
+
+    let snapshot = read_snapshot(&fixture.ime_root, "p-nostr")?;
+    assert!(
+        snapshot.entries.iter().any(|entry| entry.surface == "かな"),
+        "a reading pair with no string values must not remove the derived row"
+    );
+    Ok(())
+}

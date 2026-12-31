@@ -959,13 +959,18 @@ fn parse_reading_map(raw: Option<&str>) -> HashMap<String, Vec<String>> {
                 let serde_json::Value::Array(values) = value else {
                     return None;
                 };
-                let readings = values
+                let had_values = !values.is_empty();
+                let readings: Vec<String> = values
                     .into_iter()
                     .filter_map(|reading| match reading {
                         serde_json::Value::String(text) => Some(text),
                         _ => None,
                     })
                     .collect();
+                // 値はあったが文字列が 1 つも無い組は、無かったものとして読みを導出させる。
+                if had_values && readings.is_empty() {
+                    return None;
+                }
                 Some((surface, readings))
             })
             .collect(),
