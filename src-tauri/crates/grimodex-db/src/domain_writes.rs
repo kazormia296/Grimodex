@@ -1872,13 +1872,10 @@ fn project_patch_field(key: &str) -> Option<(&'static str, &'static str)> {
 
 fn project_patch_sql_value(value: &Value, field: &str) -> anyhow::Result<rusqlite::types::Value> {
     match value {
+        Value::String(value) => Ok(rusqlite::types::Value::Text(value.clone())),
+        // 既存の作品名は空文字にも戻せるが、IPC・DB ともに null は許さない。
+        _ if field == "title" => anyhow::bail!("project patch field 'title' must be a string"),
         Value::Null => Ok(rusqlite::types::Value::Null),
-        Value::String(value) => {
-            if field == "title" {
-                require_non_empty(value, "patch.title")?;
-            }
-            Ok(rusqlite::types::Value::Text(value.clone()))
-        }
         _ => anyhow::bail!("project patch field '{field}' must be a string or null"),
     }
 }
