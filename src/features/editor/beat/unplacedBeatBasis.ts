@@ -18,6 +18,7 @@ export interface UnplacedBeatBasis {
 interface UnreadableBeats {
   raw: string;
   shown: string;
+  displayPending: boolean;
 }
 
 const bases = new Map<string, UnplacedBeatBasis | UnreadableBeats>();
@@ -66,10 +67,10 @@ export function recordUnreadableBeats(
   sceneId: string,
   raw: string,
   shown: string,
+  displayPending: boolean,
 ): void {
-  if (getUnreadableBeatBasis(sceneId)?.raw === raw) return;
-  confirmed.delete(sceneId);
-  bases.set(sceneId, { raw, shown });
+  if (getUnreadableBeatBasis(sceneId)?.raw !== raw) confirmed.delete(sceneId);
+  bases.set(sceneId, { raw, shown, displayPending });
 }
 
 export function beatsForBodySave(

@@ -49,6 +49,7 @@ export function useBeginUnplacedBeatLoad() {
     let retrying = false;
     // 列を読み直している間は解かない（W10r-1）。
     let rereading = false;
+    let onUnsaved: (() => void) | undefined;
     // 読込みの本体が終わったか（finish の後）。読み直しが先に終わっても、本体が終わるまでは解かない。
     let loadDone = false;
     // 場面を離れた（cancel）後は、遅れて届く settle で、次の読込みの解く先を上書きしない（W10r-1）。
@@ -66,7 +67,16 @@ export function useBeginUnplacedBeatLoad() {
     const release = () => {
       if (!retrying && !rereading) hold(false);
     };
+    // 本文の確定と列の読み直しのうち、後に終わった方で一度だけ判定する。
+    const checkUnsaved = () => {
+      if (cancelled || retrying || rereading || !onUnsaved) return;
+      if (hasUnsavedUnreadableBeats(sceneId)) onUnsaved();
+    };
     return {
+      onUnsaved(callback: () => void) {
+        onUnsaved = callback;
+        checkUnsaved();
+      },
       retry() {
         retrying = true;
         hold(true); // 前の保存が時間切れの後に終わった場合は、予約時に取り直す。
@@ -83,6 +93,7 @@ export function useBeginUnplacedBeatLoad() {
       // 読み直しが済んだ。読込みの本体がまだなら、解くのは finish に任せる。
       settle: () => {
         rereading = false;
+        checkUnsaved();
         if (cancelled || !loadDone) return;
         // 解くのは効果の中（commit の後）。同じ release のままだと React は state が変わらないと見て
         // 効果を再実行しないので、毎回新しい関数にする。finish と同じ経路で、読込みの後の書込みは
@@ -144,9 +155,13 @@ export function loadUnplacedBeatDoc(
   const current = useUnplacedBeatsStore.getState().getBeats(sceneId);
   const unreadable = getUnreadableBeatBasis(sceneId);
   let shown = unreadable?.shown ?? getUnplacedBeatBasis(sceneId)?.doc;
+  const sameRaw = unreadable?.raw === raw;
+  let displayPending = sameRaw && unreadable.displayPending;
   try {
-    // 同じ原文の再読込みでは、部分表示の後に編集した置き場も入れ直さない。
-    if (unreadable?.raw !== raw) beats = JSON.parse(raw);
+    // 古い表示を保った列だけは、追加分が取り消された後に同じ原文から表示し直す。
+    if (!sameRaw || (displayPending && shown === JSON.stringify(current))) {
+      beats = JSON.parse(raw);
+    }
   } catch {
     // 列全体が読めない場合は、置き場には触らない。
   }
@@ -170,6 +185,7 @@ export function loadUnplacedBeatDoc(
       readable || shown === undefined || shown === JSON.stringify(current)
         ? setLoadedBeats(sceneId, rows)
         : undefined;
+    displayPending = !loaded;
     if (loaded) {
       shown = beatDocOfList(loaded);
       if (readable) {
@@ -180,7 +196,7 @@ export function loadUnplacedBeatDoc(
   }
   if (!readable) {
     shown ??= JSON.stringify(current.filter((beat) => !keptIds.has(beat.id)));
-    recordUnreadableBeats(sceneId, raw, shown);
+    recordUnreadableBeats(sceneId, raw, shown, displayPending);
   }
   toast.error(i18next.t("narrativeMaintenance.inbox.unrecognized"), {
     description: i18next.t("externalWrite.merge.beats"),

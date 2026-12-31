@@ -660,14 +660,17 @@ function MountedSceneBlock({
   }, [cancel]);
 
   /** 保存の予約と未保存の印。本文の編集と未配置ビートの変更が同じものを立てる。 */
-  const markUnsaved = useCallback(() => {
-    schedule();
-    editGenerationRef.current += 1;
-    isDirtyRef.current = true;
-    useEditorSessionStore
-      .getState()
-      .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
-  }, [documentKey, schedule]);
+  const markUnsaved = useCallback(
+    (reason?: "keep") => {
+      schedule(reason);
+      editGenerationRef.current += 1;
+      isDirtyRef.current = true;
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
+    },
+    [documentKey, schedule],
+  );
 
   const editor = useEditor(
     {
@@ -1485,6 +1488,7 @@ function MountedSceneBlock({
         setLoadedProjectId(loadProjectId);
         setLoadedInputProjectionKey(inputTargetProjectionKey);
         publishLoadReady(true);
+        beatLoad?.onUnsaved(() => markUnsaved("keep"));
       }
     }
 
@@ -1501,6 +1505,7 @@ function MountedSceneBlock({
     sceneId,
     editor,
     cancel,
+    markUnsaved,
     isFileBacked,
     externalReloadNonce,
     saveFinishedNonce,

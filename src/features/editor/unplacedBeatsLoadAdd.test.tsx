@@ -19,6 +19,8 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -41,7 +43,10 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import * as treeApi from "@/features/tree/api";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
+import {
+  hasPendingOrFailedAutoSaveForDocument,
+  subscribeAutoSaveUnsavedState,
+} from "@/hooks/useAutoSave";
 import { debugLog } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -357,11 +362,101 @@ it("中央で読めない列に追加して失敗し、帯から読み直して�
   expect(useTabStore.getState().activeTabId).toBe(ID);
 });
 
+function ActivePane() {
+  const id = useTabStore((state) => state.activeTabId);
+  return pane("central", id === ID ? scene : other);
+}
+
+it.each(["別の場面", "別のタブ"])(
+  "中央の読み直し後は追加を取り消すまで%sへの切替を戻す",
+  async (target) => {
+    db.row.unplacedBeatsDoc = "[";
+    const tabs = useTabStore.getState();
+    onTestFinished(() => useTabStore.setState(useTabStore.getInitialState()));
+    if (target === "別のタブ") tabs.openPinned(other.id);
+    tabs.openPinned(ID);
+    const view = render(<ActivePane />);
+    await ready(view.container);
+    act(() => store().addBeat(ID, saved));
+    await expect(flush()).rejects.toThrow();
+    await reloadFromBanner(view.container);
+    vi.spyOn(treeApi, "loadSceneFull").mockResolvedValue({
+      ...db.row,
+      content: doc("other body"),
+      unplacedBeatsDoc: "[]",
+    });
+    const switchToOther = () =>
+      act(async () => {
+        if (target === "別のタブ") tabs.setActiveTab(other.id);
+        else tabs.openPinned(other.id);
+      });
+    const notice = vi.spyOn(toast, "error");
+    await switchToOther();
+    expect(useTabStore.getState().activeTabId).toBe(ID);
+    expect(notice).toHaveBeenCalled();
+    expect(current()).toEqual([saved]);
+    expect(dirty()).toBe(true);
+    expect(db.bodyWrites()).toEqual([]);
+    act(() => store().removeBeat(ID, saved.id));
+    await flush();
+    expect(dirty()).toBe(false);
+    expect(db.row.unplacedBeatsDoc).toBe("[");
+    await switchToOther();
+    await ready(view.container, "other body");
+  },
+);
+
 describe.each(modes)("%s: 読めない未配置列", (mode) => {
   const raw = JSON.stringify([saved]).slice(0, -1);
 
   beforeEach(() => {
     db.row.unplacedBeatsDoc = raw;
+  });
+
+  it("帯からの読み直し後は終了時の保存と未保存の通知に追加分が残る", async () => {
+    const report = vi.fn();
+    onTestFinished(subscribeAutoSaveUnsavedState(report));
+    const view = render(pane(mode));
+    await ready(view.container);
+    act(() => store().addBeat(ID, saved));
+    await expect(flush()).rejects.toThrow();
+    await reloadFromBanner(view.container);
+    expect.soft(report).toHaveBeenLastCalledWith(true);
+    const close = vi.fn(async () => {});
+    const onFailure = vi.fn();
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: flushStrictQuiescence,
+      close,
+      onFailure,
+    });
+    try {
+      await act(async () => {
+        for (const phase of ["request", "continue"] as const) {
+          controller.handleCloseRequest({
+            request: { requestId: 1, phase },
+            preventDefault: noop,
+          });
+        }
+        await vi.waitFor(() => expect(onFailure).toHaveBeenCalled());
+      });
+      expect(close).not.toHaveBeenCalled();
+      expect(onFailure.mock.calls[0][0].failures).toContainEqual(
+        expect.objectContaining({ stage: "autosave" }),
+      );
+    } finally {
+      act(() => controller.cancel());
+    }
+    expect(dirty()).toBe(true);
+    expect(current()).toEqual([saved]);
+    expect(db.bodyWrites()).toEqual([]);
+    act(() => store().removeBeat(ID, saved.id));
+    await flush();
+    expect(report).toHaveBeenLastCalledWith(false);
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+    await reloadFromBanner(view.container);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(false);
+    expect(dirty()).toBe(false);
   });
 
   it("中央と分割し、相手の本文を受けた側で交互に保存する", async () => {
@@ -901,6 +996,31 @@ describe.each(modes)("%s", (mode) => {
     await flush();
     expect(db.row.unplacedBeatsDoc).toBe(raw);
     expect(docText(db.row.content)).toBe("old bodyx");
+  });
+
+  it("部分表示で追加分を残した後、取消後の次の読込みで外の新しい行を出す", async () => {
+    const broken = { id: "bad", content: [{ type: "paragraph", content: 1 }] };
+    const extra = { ...saved, id: "extra" };
+    const next = { ...saved, id: "next" };
+    db.row.unplacedBeatsDoc = JSON.stringify([broken, saved]);
+    const view = render(pane(mode));
+    await ready(view.container);
+    act(() => store().addBeat(ID, extra));
+    const raw = JSON.stringify([broken, saved, next]);
+    db.row.unplacedBeatsDoc = raw;
+    await reloadFromBanner(view.container);
+    expect(current()).toEqual([saved, extra]);
+    act(() => store().removeBeat(ID, extra.id));
+    await flush();
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+    db.outsideWrite({ content: doc("next") });
+    reload();
+    await ready(view.container, "next");
+    expect(current()).toEqual([saved, next]);
+    expect(dirty()).toBe(false);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
   });
 
   it("正常な列の最後のビートを消したら空配列を保存する", async () => {
@@ -1796,6 +1916,37 @@ describe.each(["central", "linear"] as const)(
       db.afterSelect.mock.calls.filter(
         ([row]) => typeof row === "object" && row !== null && "content" in row,
       ).length;
+
+    it.each(["表示中", "離脱後"])(
+      "本文より遅い列の読み直しで初めて読めないと分かる（%s）",
+      async (when) => {
+        const view = render(pane(mode));
+        await ready(view.container);
+        const read = holdSelect();
+        db.outsideWrite({ content: doc("outside") });
+        reload();
+        await read.held();
+        const extra = { ...saved, id: "extra" };
+        act(() => store().addBeat(ID, extra));
+        db.outsideWrite({ unplacedBeatsDoc: "[" });
+        const reread = holdSelect();
+        await read.release();
+        await reread.held();
+        await ready(view.container, "outside");
+        expect(isUnplacedBeatLoading(ID)).toBe(true);
+        expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(false);
+        if (when === "離脱後") view.unmount();
+        await reread.release();
+        await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+        expect(current()).toEqual([saved, extra]);
+        expect.soft(dirty()).toBe(when === "表示中");
+        expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(
+          when === "表示中",
+        );
+        if (when === "表示中") await expect(flush()).rejects.toThrow();
+        expect(db.bodyWrites()).toEqual([]);
+      },
+    );
 
     it("読込みの間に Grid が足した行は、遅れた古い読込みで消えず、読み直した DB と揃う", async () => {
       const read = holdSelect();

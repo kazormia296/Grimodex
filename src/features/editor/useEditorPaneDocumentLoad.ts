@@ -149,6 +149,7 @@ interface EditorPaneDocumentLoadOptions {
   loadedTimelapseDescriptorRef: RefObject<LoadedTimelapseDescriptor | null>;
   deferredPeerPersistRef: RefObject<DeferredPeerPersist | null>;
   splitLineage: SplitLineage;
+  schedule: AutoSave["schedule"];
   flush: AutoSave["flush"];
   cancel: AutoSave["cancel"];
   beginApplyingExternalUpdate: () => () => void;
@@ -195,6 +196,7 @@ export function useEditorPaneDocumentLoad({
   loadedTimelapseDescriptorRef,
   deferredPeerPersistRef,
   splitLineage,
+  schedule,
   flush,
   cancel,
   beginApplyingExternalUpdate,
@@ -930,6 +932,12 @@ export function useEditorPaneDocumentLoad({
         if (!isLoadStale()) {
           onStagedProseLoaded?.();
           committed.current = true;
+          beatLoad?.onUnsaved(() => {
+            if (isLoadStale()) return;
+            if (!documentSession.isDirtyRef.current)
+              setIsDirtyRef.current(true);
+            schedule("keep");
+          });
         }
       } catch (err) {
         if (!isLoadStale()) {
@@ -1065,6 +1073,7 @@ export function useEditorPaneDocumentLoad({
     editor,
     activeTreeProjectId,
     activeWorkspacePath,
+    schedule,
     flush,
     cancel,
     isCodexMode,
