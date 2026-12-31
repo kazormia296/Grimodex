@@ -15243,9 +15243,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_chat_message",
         true,
       );
-      // URL は設定との照合専用。native へ送信先の指定としては渡さない。
-      const { expectedOpenaiCompatibleBaseUrl: _expected, ...request } = a;
-      return parseWire(await b.sendChatMessage(request, settings, apiKey));
+      // URL は設定との照合専用で、native へは渡さない。写すと列挙されない呼び出し元の情報が外れる。
+      delete a.expectedOpenaiCompatibleBaseUrl;
+      return parseWire(await b.sendChatMessage(a, settings, apiKey));
     },
   },
   send_chat_message_stream: {
