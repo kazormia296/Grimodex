@@ -193,6 +193,37 @@ describe("ProjectMenu (in the unified WorkspaceMenu)", () => {
     }
   });
 
+  it("作品の切替を再確認した世代で停止し、選択した作品を開く", async () => {
+    const loadProject = vi.fn().mockResolvedValue(undefined);
+    useProjectStore.setState({ loadProject });
+    let generation = 1;
+    const stop = vi.fn();
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+      stop,
+    });
+    try {
+      render(<WorkspaceMenu />);
+      fireEvent.click(screen.getByTestId("workspace-menu-trigger"));
+      fireEvent.click(screen.getByTestId("project-switch-proj-b"));
+      generation++;
+      useChatStopConfirmStore.getState().request?.answer(true);
+      await waitFor(() =>
+        expect(useChatStopConfirmStore.getState().request?.kind).toBe("switch"),
+      );
+      expect(stop).not.toHaveBeenCalled();
+      expect(loadProject).not.toHaveBeenCalled();
+      useChatStopConfirmStore.getState().request?.answer(true);
+      await waitFor(() =>
+        expect(loadProject).toHaveBeenCalledExactlyOnceWith("proj-b"),
+      );
+      expect(stop).toHaveBeenCalledExactlyOnceWith("project_switch");
+    } finally {
+      registerActiveTurnStopper({ isActive: () => false, stop: vi.fn() });
+    }
+  });
+
   it("切替確認の直後に別の回が始まったら読み込みを始めない", async () => {
     const loadProject = vi.fn().mockResolvedValue(undefined);
     useProjectStore.setState({ loadProject });

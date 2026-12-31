@@ -4,8 +4,10 @@ import { listCodexRelations } from "../codexRelationApi";
 import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
 import type { CodexEntry } from "../api";
 import { resolveConnectionsHiddenEntryIds } from "./connectionsChatBridge";
+import { readRelationRecordIds } from "./readRelationRecordIds";
 import {
   searchConnections,
+  type SearchConnectionsFilter,
   type SearchConnectionsResult,
 } from "./searchConnections";
 
@@ -13,6 +15,12 @@ export type ConnectionsDialogResult =
   | SearchConnectionsResult
   | { readonly kind: "searching" }
   | { readonly kind: "read_error" };
+
+export interface RelationDetails {
+  readonly label?: string | null;
+  readonly relationType: string;
+  readonly directionality: "directed" | "symmetric";
+}
 
 export function useConnectionsLookup({
   entry,
@@ -46,15 +54,12 @@ export function useConnectionsLookup({
     ReadonlySet<string>
   >(new Set());
   const [relationDetails, setRelationDetails] = useState<
-    ReadonlyMap<
-      string,
-      {
-        label?: string | null;
-        relationType: string;
-        directionality: "directed" | "symmetric";
-      }
-    >
+    ReadonlyMap<string, RelationDetails>
   >(new Map());
+  const [evidence, setEvidence] =
+    useState<SearchConnectionsFilter["evidence"]>();
+  const [evidenceRelationIds, setEvidenceRelationIds] =
+    useState<ReadonlySet<string>>();
   const requestRef = useRef(0);
   const trimmed = query.trim();
   const candidates = useMemo(
@@ -129,7 +134,12 @@ export function useConnectionsLookup({
       timer = setTimeout(() => {
         void (async () => {
           try {
-            const relations = await listCodexRelations(entry.projectId);
+            const [relations, recordIds] = await Promise.all([
+              listCodexRelations(entry.projectId),
+              // 読めなかった場合と、記録が 1 件もない場合を区別する。
+              readRelationRecordIds(entry.projectId).catch(() => undefined),
+            ]);
+            const recorded = recordIds && new Set(recordIds);
             if (
               relations.some(
                 (row) =>
@@ -148,6 +158,7 @@ export function useConnectionsLookup({
               projectId: entry.projectId,
               startId: entry.id,
               endId: otherId,
+              filter: recorded && { evidence, evidenceRelationIds: recorded },
             });
             const ids =
               found.kind === "list" ||
@@ -180,6 +191,7 @@ export function useConnectionsLookup({
               );
               setResultExcludedEntryIds(hidden);
               setResultUnverifiedEntryIds(unverified);
+              setEvidenceRelationIds(recorded);
               setResult(found);
             }
           } catch {
@@ -196,7 +208,7 @@ export function useConnectionsLookup({
       if (timer !== undefined) clearTimeout(timer);
       unsubscribe();
     };
-  }, [entries, entry.id, entry.projectId, otherId, open, requestRef]);
+  }, [entries, entry.id, entry.projectId, otherId, open, evidence, requestRef]);
 
   return {
     candidates,
@@ -206,5 +218,17 @@ export function useConnectionsLookup({
     candidateUnverifiedEntryIds,
     resultUnverifiedEntryIds,
     relationDetails,
+    evidenceFilter:
+      evidenceRelationIds &&
+      result &&
+      result.kind !== "searching" &&
+      result.kind !== "read_error"
+        ? {
+            result,
+            value: { evidence, evidenceRelationIds },
+            onChange: (value: SearchConnectionsFilter) =>
+              setEvidence(value.evidence),
+          }
+        : undefined,
   };
 }

@@ -85,6 +85,14 @@ type RunBackend = Required<
     | "agentRunUpdateToolCall"
   >
 >;
+type DetachedWrite = () => Promise<string> | undefined;
+type DetachedBackend = Pick<
+  NapiBackendLike,
+  | "agentRunOpenDetachedApproval"
+  | "agentRunDecideDetachedApproval"
+  | "agentRunInvalidateDetachedApproval"
+  | "agentRunExpireDetachedApproval"
+>;
 type InterruptedReadBackend = Pick<
   NapiBackendLike,
   | "agentRunGetRunView"
@@ -159,6 +167,7 @@ interface InterruptedRunScope {
 }
 
 type Backend = RunBackend &
+  DetachedBackend &
   InterruptedReadBackend &
   Pick<
     NapiBackendLike,
@@ -335,6 +344,8 @@ interface TrackedRun {
   };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
+  /** run の状態の再読は、承認の書込みの成否の根拠にならない。 */
+  detachedApprovalFailed?: true;
   pendingTransitions: number;
   interruptRequested?: boolean;
   resumeAck?: ResumeAck;
@@ -568,16 +579,21 @@ export function createAgentRunRecorder({
 
   async function native<T>(
     scope: Workspace,
-    method: keyof RunBackend | "agentRunWriteCheckpoint" | "agentRunClaim",
+    method:
+      | keyof RunBackend
+      | "agentRunWriteCheckpoint"
+      | "agentRunClaim"
+      | DetachedWrite,
     payload: unknown,
     id: string,
   ): Promise<T> {
     assertAvailable(scope);
     let result: T;
     try {
-      const call = backend[method];
-      if (!call) throw new Error("AGENT_RUN_RECORDER_FAILED");
-      result = JSON.parse(await call.call(backend, payload)) as T;
+      const pending =
+        typeof method === "function" ? method() : backend[method]?.(payload);
+      if (!pending) throw new Error("AGENT_RUN_RECORDER_FAILED");
+      result = JSON.parse(await pending) as T;
     } catch (error) {
       const message = error instanceof Error ? error.message : error;
       if (
@@ -790,6 +806,28 @@ export function createAgentRunRecorder({
     assertPortAdmission(scope, run);
     if (!run) throw new Error("AGENT_RUN_NOT_FOUND");
     return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
+  }
+
+  function writeDetachedApproval<T extends AgentRunState = AgentRunState>(
+    runId: string,
+    expectedVersion: number,
+    write: DetachedWrite,
+  ): Promise<T> {
+    return fromPort(runId, (scope, run) =>
+      mutate(run, async () => {
+        const state = await native<T>(scope, write, undefined, runId);
+        if (
+          state.status !== "running" ||
+          !isAgentRunReadVersion(state.version) ||
+          state.version !== expectedVersion + 1
+        )
+          throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+        return save(run, state);
+      }).catch((error: unknown) => {
+        run.detachedApprovalFailed = true;
+        throw error;
+      }),
+    );
   }
 
   async function startRun(
@@ -1933,6 +1971,7 @@ export function createAgentRunRecorder({
       const run = workspace.operations.get(operationKey(key))?.run;
       if (
         !run?.mastraMemoryTurn ||
+        run.detachedApprovalFailed ||
         run.dirty ||
         run.pendingTransitions > 0 ||
         (run.state.status !== "running" && run.state.status !== waiting) ||
@@ -2331,7 +2370,14 @@ export function createAgentRunRecorder({
 
     forgetAll,
 
-    openApproval(input) {
+    openApproval({ detached, ...input }) {
+      if (detached) {
+        return writeDetachedApproval<
+          AgentRunState & { interactionVersion: number }
+        >(input.runId, input.expectedVersion, () =>
+          backend.agentRunOpenDetachedApproval?.(input),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2345,7 +2391,17 @@ export function createAgentRunRecorder({
       );
     },
 
-    decideApproval({ expectedVersion, ...input }) {
+    decideApproval({ expectedVersion, detached, ...input }) {
+      if (detached) {
+        return writeDetachedApproval(input.runId, expectedVersion, () =>
+          backend.agentRunDecideDetachedApproval?.({
+            ...input,
+            runVersion: expectedVersion,
+            executionId: detached.executionId,
+            toolCallId: detached.toolCallId,
+          }),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2357,7 +2413,21 @@ export function createAgentRunRecorder({
       );
     },
 
-    invalidateApproval({ expectedVersion, outcome, ...input }) {
+    invalidateApproval({ expectedVersion, outcome, detached, ...input }) {
+      if (detached) {
+        const method =
+          outcome === "expired"
+            ? "agentRunExpireDetachedApproval"
+            : "agentRunInvalidateDetachedApproval";
+        return writeDetachedApproval(input.runId, expectedVersion, () =>
+          backend[method]?.({
+            ...input,
+            runVersion: expectedVersion,
+            executionId: detached.executionId,
+            toolCallId: detached.toolCallId,
+          }),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2471,6 +2541,11 @@ export function createAgentRunRecorder({
           scope.runs.get(run.state.runId) === run &&
           !run.interruptRequested &&
           matchesExecution(run),
+        recordDetachedApprovalFailure() {
+          run.detachedApprovalFailed = true;
+          if (activeStatuses.has(run.state.status)) run.dirty = true;
+          logger?.warn(`${run.state.runId} AGENT_RUN_RECORDER_FAILED`);
+        },
         async transact(op) {
           assertAdmission(scope, run);
           if (transactions.getStore()) {

@@ -53,6 +53,17 @@ vi.mock("./codexStructureExtractionApi", async (importOriginal) => {
   };
 });
 
+// 画面だけに載せた run は、送信失敗後の再読み込みでも見つからない。ブラウザ用 DB は起動しない。
+vi.mock(
+  "@/application/narrative-extraction/runRepository",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/narrative-extraction/runRepository")
+    >()),
+    getRun: vi.fn().mockRejectedValue(new Error("run not found")),
+  }),
+);
+
 const appendDecisionMock = vi.hoisted(() => vi.fn());
 const appendHumanDecisionMock = vi.hoisted(() => vi.fn());
 const appendRevisionMock = vi.hoisted(() => vi.fn());
@@ -419,6 +430,34 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     setCurrentWorkspaceIdentity(null);
   });
 
+  it("表の名前の入力と端の入れ替えに合わせ、登録済みになっても読み方を表示する", async () => {
+    publishReview("run-reading", "swap");
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+    expect(screen.getByText("ヨルはミナの師匠")).toBeInTheDocument();
+    const label = screen.getByTestId("codex-relation-forward-label");
+    fireEvent.change(label, { target: { value: "父" } });
+    expect(screen.getByText("ヨルはミナの父")).toBeInTheDocument();
+    expect(appendRevisionMock).not.toHaveBeenCalled();
+    fireEvent.change(label, { target: { value: "師匠" } });
+    fireEvent.blur(label);
+    fireEvent.click(screen.getByTestId("codex-relation-swap-endpoints"));
+    expect(await screen.findByText("ミナはヨルの師匠")).toBeInTheDocument();
+    expect(screen.queryByText("ヨルはミナの師匠")).not.toBeInTheDocument();
+  });
+
+  it("英語でも矢印の先が元の項目から見た関係名になる", () => {
+    expect(
+      i18next.getFixedT("en")("codex.relation.reading", {
+        from: "Laika",
+        to: "Belka",
+        label: "father",
+      }),
+    ).toBe("Belka is Laika's father");
+  });
+
   describe.each(SCENARIOS)(
     "$label で既存の関係に一致したあと",
     ({ scenario }) => {
@@ -478,7 +517,12 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     await waitFor(() =>
       expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1),
     );
+    const reject = within(
+      screen.getByTestId("codex-relation-proposal-card-rel-2"),
+    ).getByRole("button", { name: "拒否" });
+    expect(reject).toBeEnabled();
     fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    expect(reject).toBeDisabled();
     await act(async () => {
       send.reject(new Error("send failed"));
     });
@@ -493,6 +537,7 @@ describe("画面で、直しと入れ替えが既存の関係に一致したあ�
     expect(applyMock).not.toHaveBeenCalled();
     expect(screen.getByTestId("codex-structure-extract-dialog")).toBeTruthy();
     expect(relationOf("rel-2")?.status).not.toBe("approved");
+    expect(reject).toBeEnabled();
   });
 
   it("名前の直しが送信中のまま承認し、そのまま適用を押しても、承認が済むまで適用は待ち、承認を含めて適用する", async () => {
