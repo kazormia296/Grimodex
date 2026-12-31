@@ -461,6 +461,46 @@ describe("年表の読み取り結果の前後登録", () => {
     ).toEqual({ kind: "strip", toolCallIds: ["orders"] });
   });
 
+  it.each([
+    [{ sceneId: "s1" }, "current", "after", false],
+    [{}, "before", "current", true],
+  ] as const)(
+    "get_chronicle_state: 登録の端の位置と開示印は指定場面を優先する (%j)",
+    async (params, before, after, revealedToReader) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        activeSceneId: "s3",
+        events: [
+          event("early", { startTime: 10 }),
+          event("late", { startTime: 30, revealSceneId: "s2" }),
+        ],
+        sceneEvents: [
+          { sceneId: "s1", eventId: "early" },
+          { sceneId: "s3", eventId: "late" },
+        ],
+        listAuthorOrders: vi.fn(async () => [
+          order(item("early"), item("late")),
+        ]),
+      });
+
+      const { content } = await executors.get_chronicle_state(params);
+      expect(content).toMatchObject({
+        authorOrders: {
+          registered: [
+            {
+              before: { title: "title-early", position: before },
+              after: {
+                title: "title-late",
+                position: after,
+                revealScene: { id: "s2", revealedToReader },
+              },
+            },
+          ],
+        },
+      });
+    },
+  );
+
   it("端に一覧と同じ位置・開示印を付け、後の隠しを再送に反映する", async () => {
     enableOrders();
     const orderedEvents = [
