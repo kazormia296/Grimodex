@@ -380,8 +380,11 @@ mod tests {
             conn.execute_batch(
                 r#"INSERT INTO projects (id, title) VALUES ('p1', 'P1'), ('p2', 'P2');
                  INSERT INTO codex_entries (id, project_id) VALUES ('e1', 'p1'), ('e2', 'p2');
-                 INSERT INTO codex_entry_phases (id, entry_id, label)
-                 VALUES ('phase1', 'e1', 'Now');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
+                 VALUES ('s1', 'p1', 'scene', 'a1'), ('s2', 'p1', 'scene', 'a2'),
+                        ('s3', 'p1', 'scene', 'a3'), ('other', 'p2', 'scene', 'a1');
+                 INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label)
+                 VALUES ('phase1', 'e1', 's2', 'Now');
                  INSERT INTO codex_detail_definitions
                     (id, project_id, type_slug, name, field_type, version)
                  VALUES ('d1', 'p1', 'character', 'Age', 'text', 4),
@@ -399,7 +402,9 @@ mod tests {
                         ('b4', 'p1', 'd4', 'character.name', 'scalar-text', 'base-only', 'user', 1),
                         ('b5', 'p1', 'd5', 'character.role', 'enum', 'manual-only', 'user', 1);"#,
             )?;
-            Ok(())
+            crate::narrative_extraction::ensure_scope_registry_in_tx(
+                conn, "p1", "2026-01-01T00:00:00Z",
+            )
         })?;
         Ok(db)
     }
@@ -574,6 +579,121 @@ mod tests {
             resolve_phase_field_value(&db, "p1", "phase1", "d4", 4, "主人公"),
             Err(PhaseFieldReadError::NotManual)
         );
+        Ok(())
+    }
+
+    fn set_context(db: &crate::Database, base: &str, phase: &str) -> anyhow::Result<()> {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET context_mode = ?1 WHERE id = 'e1'",
+                [base],
+            )?;
+            conn.execute(
+                "UPDATE codex_entry_phases SET context_mode_override = ?1 WHERE id = 'phase1'",
+                [phase],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resolve_rejects_hidden_phase_before_returning_any_label() -> anyhow::Result<()> {
+        let db = fixture()?;
+        set_context(&db, "always", "hidden")?;
+        for definition in ["d5", "deleted"] {
+            let error = resolve_phase_field_value(&db, "p1", "phase1", definition, 4, "主人公")
+                .unwrap_err();
+            assert_eq!(error.to_string(), "phase field is not visible");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_hidden_or_suppressed_entry_despite_visible_override() -> anyhow::Result<()> {
+        let db = fixture()?;
+        for base in ["hidden", "suppress"] {
+            set_context(&db, base, "always")?;
+            let error =
+                resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公").unwrap_err();
+            assert_eq!(error.to_string(), "phase field is not visible");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_accepts_visible_modes_without_confirmation_or_context_flag() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_detail_semantic_bindings SET confirmed = 0 WHERE id = 'b5'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        for mode in ["always", "mentioned"] {
+            set_context(&db, mode, mode)?;
+            assert_eq!(
+                resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主要人物")?,
+                PhaseFieldOptionResolution::Resolved { option_ref: "O002".into() }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_inherits_prior_overrides_but_not_future_ones() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, context_mode_override)
+                 VALUES ('past', 'e1', 's1', 'hidden'), ('future', 'e1', 's3', 'hidden');",
+            )?;
+            Ok(())
+        })?;
+        let error = resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公").unwrap_err();
+        assert_eq!(error.to_string(), "phase field is not visible");
+        set_context(&db, "mentioned", "always")?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
+            PhaseFieldOptionResolution::Resolved { option_ref: "O001".into() }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_ambiguous_or_unanchored_phase_even_with_visible_base() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label)
+                 VALUES ('collision', 'e1', 's1', 'phase1'), ('unanchored', 'e1', NULL, 'Unknown'),
+                        ('draft', 'e1', 's2', 'Reserved');",
+            )?;
+            Ok(())
+        })?;
+        for phase in ["phase1", "unanchored", "draft"] {
+            let error = resolve_phase_field_value(&db, "p1", phase, "d5", 4, "主人公").unwrap_err();
+            assert_eq!(error.to_string(), "phase field is not visible");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_foreign_entry_or_phase_anchor() -> anyhow::Result<()> {
+        let db = fixture()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id)
+                 VALUES ('foreign', 'e2', 'other'), ('cross', 'e1', 'other');",
+            )?;
+            Ok(())
+        })?;
+        for phase in ["foreign", "cross"] {
+            assert_eq!(
+                resolve_phase_field_value(&db, "p1", phase, "d5", 4, "主人公"),
+                Err(PhaseFieldReadError::OtherProject)
+            );
+        }
         Ok(())
     }
 
