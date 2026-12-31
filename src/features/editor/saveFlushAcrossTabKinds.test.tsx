@@ -42,6 +42,7 @@ import {
   holdWriteResponse,
   installSceneStorage,
 } from "./sceneBodyDateSave.testSupport";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useTabStore } from "./tabStore";
 
@@ -322,3 +323,48 @@ it.each(["database", "file"] as const)(
     ]);
   },
 );
+
+// 同じ文書の保存が 2 本重なり、1 本目の応答を待つ間に読み直しが入る形。
+async function reloadWhileSaveWaits(
+  storage: Awaited<ReturnType<typeof tabs>>["storage"],
+  editor: Awaited<ReturnType<typeof tabs>>["editor"],
+) {
+  const { pending, release } = await holdWriteResponse(
+    storage,
+    "save_scene_body_bundle",
+    () => flushAllAutoSaves(),
+  );
+  append(editor, "2");
+  act(() => {
+    void flushAllAutoSaves();
+  });
+  act(() => {
+    useExternalWriteStore.getState().bumpReloadNonce({ kind: "scene", id });
+  });
+  await act(async () => {
+    release();
+    await pending;
+  });
+}
+
+it("偽の保存失敗の直後にもう一度切り替えると一度で通り、文は正しい版で保存される", async () => {
+  const { storage, editor, container, switchTab, expectNextBody } =
+    await tabs("file");
+  await reloadWhileSaveWaits(storage, editor);
+  switchTab();
+  await expectNextBody();
+  await waitFor(() => expect(hasAnyPendingOrFailedAutoSave()).toBe(false));
+  expect(editorIn(container) === editor).toBe(false);
+  expect(docText(storage.row.content)).toBe(latest + "2");
+  expect(storage.bodyWrites().at(-1)?.baseVersion).toBe(1);
+});
+
+it("偽の保存失敗の直後に、元のタブを閉じる操作で閉じられ、文は保存される", async () => {
+  const { storage, editor, tab } = await tabs("file");
+  await reloadWhileSaveWaits(storage, editor);
+  const close = tab(id).querySelector<HTMLElement>('button[title="閉じる"]')!;
+  fireEvent.click(close);
+  await waitFor(() => expect(useTabStore.getState().activeTabId).not.toBe(id));
+  await waitFor(() => expect(hasAnyPendingOrFailedAutoSave()).toBe(false));
+  expect(docText(storage.row.content)).toBe(latest + "2");
+});
