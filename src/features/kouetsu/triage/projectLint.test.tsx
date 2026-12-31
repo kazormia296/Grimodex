@@ -241,7 +241,7 @@ async function rescanClean(editor: Editor) {
   await act(() => scan().start("A"));
 }
 
-it("既定のサマリーは10件中1件を直すと未実行になり、再検査で0件なら緑に戻る", async () => {
+async function fixOneInSummary() {
   const { editor, sceneText } = await scanTenIssues();
   const ui = render(<IssuesInbox />);
   expect(ui.getByText("10")).toBeInTheDocument();
@@ -250,33 +250,85 @@ it("既定のサマリーは10件中1件を直すと未実行になり、再検�
   });
   expect(editor.getText()).toBe(sceneText.replace("…", "……"));
   expect(ui.getByText("Open 0")).toBeInTheDocument();
+  expectUnrunSummary(ui);
+  return { editor, ui };
+}
+
+function expectUnrunSummary(ui: ReturnType<typeof render>) {
   expect(ui.queryByText("Open の指摘はありません")).toBeNull();
   expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).toBeNull();
   expect(ui.getByText("未実行")).toBeInTheDocument();
+}
 
-  await rescanClean(editor);
-  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
-  expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).not.toBeNull();
-  expect(ui.queryByText("未実行")).toBeNull();
-});
-
-async function expectGreenSummary() {
-  const ui = render(<IssuesInbox />);
-  await act(async () => {});
+function expectGreenSummary(ui: ReturnType<typeof render>) {
   expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
   expect(ui.queryByText("未実行")).toBeNull();
   expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).not.toBeNull();
 }
 
+function startRescan() {
+  let pending!: Promise<void>;
+  act(() => {
+    pending = scan().start("A");
+  });
+  return pending;
+}
+
+it("既定のサマリーは10件中1件を直した後の再検査中も未実行を表示する", async () => {
+  const { ui } = await fixOneInSummary();
+  const pending = startRescan();
+  expectUnrunSummary(ui);
+  await act(() => pending);
+});
+
+it("10件中1件を直した後に再検査を中止しても未実行を表示する", async () => {
+  const { ui } = await fixOneInSummary();
+  const pending = startRescan();
+  act(() => scan().cancel());
+  await act(() => pending);
+  expectUnrunSummary(ui);
+});
+
+it.each(["失敗", "校正無効"])(
+  "10件中1件を直した後の再検査が%sでも未実行を表示する",
+  async (reason) => {
+    const { ui } = await fixOneInSummary();
+    if (reason === "校正無効") {
+      useLintConfigStore.setState({ userLayer: { enabled: false } });
+    } else {
+      vi.mocked(scanProject).mockResolvedValueOnce({
+        ...result,
+        finished: false,
+        fatalError: "error",
+      });
+    }
+    await act(() => scan().start("A"));
+    expectUnrunSummary(ui);
+  },
+);
+
+it("既定のサマリーは10件中1件を直すと未実行になり、再検査で0件なら緑に戻る", async () => {
+  const { editor, ui } = await fixOneInSummary();
+  await rescanClean(editor);
+  expectGreenSummary(ui);
+});
+
+async function renderGreenSummary() {
+  const ui = render(<IssuesInbox />);
+  await act(async () => {});
+  expectGreenSummary(ui);
+  return ui;
+}
+
 it("全章検査が未実行でも0件なら既定のサマリーに緑のチェックを表示する", async () => {
-  await expectGreenSummary();
+  await renderGreenSummary();
 });
 
 it("校正が無効でも0件なら既定のサマリーに緑のチェックを表示する", async () => {
   useLintConfigStore.setState({ userLayer: { enabled: false } });
   await scan().start("A");
   expect(scan().phase).toBe("error");
-  await expectGreenSummary();
+  await renderGreenSummary();
 });
 
 it.each([
@@ -293,17 +345,18 @@ it.each([
     const pending = scan().start("A");
     scan().invalidateScene(sceneId, scan().owner);
     await pending;
-    await expectGreenSummary();
+    await renderGreenSummary();
   },
 );
 
-it("無効化のない全章検査で0件なら既定のサマリーに緑のチェックを表示する", async () => {
-  vi.mocked(scanProject).mockResolvedValueOnce({
-    ...result,
-    scenes: [cleanScene],
-  });
+it("無効化のない再検査は検査中も0件で完了した時も既定のサマリーに緑を表示する", async () => {
+  vi.mocked(scanProject).mockResolvedValue({ ...result, scenes: [cleanScene] });
   await scan().start("A");
-  await expectGreenSummary();
+  const ui = await renderGreenSummary();
+  const pending = startRescan();
+  expectGreenSummary(ui);
+  await act(() => pending);
+  expectGreenSummary(ui);
 });
 
 it("全体チェック完了後に修正した校正の行は検出なしではなく未実行を表示する", async () => {
@@ -379,6 +432,16 @@ it("無効化した場面を含むフォルダだけを未実行に戻す", asyn
   );
   expect(tile.textContent).toContain("問題なし");
   expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
+
+  const pending = startRescan();
+  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
+  act(() =>
+    useKouetsuStore.getState().setScope({ type: "folder", anchorId: "f" }),
+  );
+  expect(ui.getByText("未実行")).toBeInTheDocument();
+  act(() => scan().cancel());
+  await act(() => pending);
+  expect(ui.getByText("未実行")).toBeInTheDocument();
 });
 
 it("修正直前に本文・場面・診断の所属を確かめ、一致時だけ置換する", async () => {

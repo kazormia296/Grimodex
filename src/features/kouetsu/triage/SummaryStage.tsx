@@ -1,12 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { CheckCircle2 } from "lucide-react";
-import {
-  completedProjectScan,
-  useLintProjectStore,
-} from "@/features/lint/lintProjectStore";
 import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
 import { SEV_DOT_CLASS, SEV_LABEL_KEY } from "./catalog";
-import { useLintCurrent } from "./DashboardStage";
+import { useLintStatus } from "./DashboardStage";
 import type { SevCounts } from "./issueModel";
 
 /**
@@ -22,13 +18,10 @@ export function SummaryStage({
   lastCheckLabel: string | null;
 }) {
   const { t } = useTranslation();
-  const lintCurrent = useLintCurrent(useResolvedKouetsuScope());
-  const scanCompleted = useLintProjectStore(
-    (s) => completedProjectScan(s) !== null,
-  );
+  const lintStatus = useLintStatus(useResolvedKouetsuScope());
   const openCount = counts.high + counts.mid + counts.low;
 
-  if (openCount === 0 && scanCompleted && !lintCurrent) {
+  if (openCount === 0 && lintStatus === "invalidated") {
     return (
       <div className="shrink-0 border-b border-border px-3 py-2.5 text-xs text-muted-foreground">
         {t("kouetsu.triage.neverRun")}

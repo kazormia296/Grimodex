@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
-  isProjectScanCurrent,
+  projectScanStatus,
   useLintProjectStore,
 } from "@/features/lint/lintProjectStore";
 import { getSceneIdsForScope } from "@/features/post-effect/consistencyPayloadBuilder";
@@ -37,6 +37,10 @@ type RunHistory = Pick<
 
 /** シーンはライブ校正、フォルダ・作品は範囲内の全章検査が有効なときだけ検査済み。 */
 export function useLintCurrent(scope: KouetsuScope): boolean {
+  return useLintStatus(scope) === "current";
+}
+
+export function useLintStatus(scope: KouetsuScope) {
   const nodes = useTreeStore((s) => s.nodes);
   const folderSceneIds = useMemo(
     () =>
@@ -45,8 +49,8 @@ export function useLintCurrent(scope: KouetsuScope): boolean {
         : null,
     [scope, nodes],
   );
-  return useLintProjectStore(
-    (s) => scope.type === "scene" || isProjectScanCurrent(s, folderSceneIds),
+  return useLintProjectStore((s) =>
+    scope.type === "scene" ? "current" : projectScanStatus(s, folderSceneIds),
   );
 }
 
