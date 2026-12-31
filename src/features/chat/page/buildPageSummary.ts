@@ -18,6 +18,11 @@ function decodeCss(text: string) {
   );
 }
 
+function decodeUrlText(value: string) {
+  // 照合用にだけ裸の % を保護する。%XX の列が不正な UTF-8 なら従来どおり見送る。
+  return decodeURIComponent(value.replace(/%(?![\da-f]{2})/gi, "%25"));
+}
+
 function decodeDataUri(uri: string) {
   const comma = uri.indexOf(",");
   if (comma < 0) throw new URIError();
@@ -28,11 +33,8 @@ function decodeDataUri(uri: string) {
   const charset = /;charset=([^;]+)/i.exec(header)?.[1];
   if (charset && !/^(utf-?8|us-ascii)$/i.test(charset)) throw new URIError();
   const raw = uri.slice(comma + 1);
-  // 生の SVG の寸法（100% など）は percent 符号化ではない。
-  const body = decodeURIComponent(
-    svg && !base64 ? raw.replace(/%(?![\da-f]{2})/gi, "%25") : raw,
-  );
-  if (!base64) return body;
+  if (!base64) return decodeUrlText(raw);
+  const body = decodeURIComponent(raw);
   return new TextDecoder("utf-8", { fatal: true }).decode(
     Uint8Array.from(atob(body), (char) => char.charCodeAt(0)),
   );
@@ -54,7 +56,7 @@ function decodedPageTexts(html: string, sourceUri?: string): string[] {
   const uris = new Set<string>();
   function collectUrl(url: string) {
     if (/^data:/i.test(url)) uris.add(url);
-    else if (url.includes("%")) texts.push(decodeURIComponent(url));
+    else if (url.includes("%")) texts.push(decodeUrlText(url));
   }
   function collectUrls(text: string, attribute?: string) {
     const decoded = decodeCss(decodeReferences(text, box)).trim();

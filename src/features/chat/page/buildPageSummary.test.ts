@@ -64,6 +64,35 @@ describe("buildPageSummary data URI exclusions", () => {
     expect(summarize(html)).toBeUndefined();
   });
 
+  it.each([
+    '<a href="/progress/100%">Visible</a>',
+    '<p data-link="https://example.org/100%done?q=%E6%B5%B7">Visible</p>',
+    '<img srcset="/small% 1x, /large%25 2x">',
+    '<p style="background:url(/100%ok)">Visible</p>',
+    '<img src="data:text/plain,100%完了">',
+  ])("preserves literal percent signs in %s", (html) => {
+    expect(summarize(html)).toContain(html);
+  });
+
+  it.each([
+    '<a href="/100%/%48idden">Visible</a>',
+    '<p data-url="mailto:%48idden@example.org?body=50%"></p>',
+    '<img src="data:text/plain,100%%48idden">',
+  ])(
+    "still checks encoded text alongside literal percent signs in %s",
+    (html) => {
+      expect(summarize(html, [])).toContain(html);
+      expect(summarize(html)).toBeUndefined();
+    },
+  );
+
+  it.each(["/100%/%FF", "/%E6%B5%", "data:text/plain;base64,YQ==%"])(
+    "still rejects undecodable bytes or base64 in %s",
+    (url) => {
+      expect(summarize(`<a href="${url}">Visible</a>`, [])).toBeUndefined();
+    },
+  );
+
   it("keeps the full page with literal percent signs in raw SVG data", () => {
     const html =
       '<img src="data:image/svg+xml,<svg><text>%48idden%foo</text></svg>">';

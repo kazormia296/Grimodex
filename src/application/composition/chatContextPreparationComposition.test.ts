@@ -1093,6 +1093,8 @@ describe("最初の送信に採択された Codex の露出", () => {
     });
     it.each([
       '<p>Data: 2026</p><p>"data:"</p>',
+      '<img src="data:text/plain,%zz">',
+      "<style>p{background:url(https://example.org/%zz)}</style>",
       '<img src="data:image/png;base64,/9j/">',
       '<style>p{background:url(data:image/webp;base64,/w==)}@font-face{src:url("data:font/woff2;base64,/w==")}</style>',
       '<audio src="data:audio/mpeg;base64,/w=="></audio><video src="data:video/mp4;base64,/w=="></video>',
@@ -1207,7 +1209,7 @@ describe("最初の送信に採択された Codex の露出", () => {
       { html: "<!-- note&#45;private -->" },
       { html: '<img src="data:image/svg+xml;base64,!!!">' },
       { html: '<img src="data:text/plain,%FF">' },
-      { html: '<img src="data:text/plain,%zz">' },
+      { html: '<img src="data:text/plain,%zz/closed%2Did">' },
       { html: '<img src="data:image/svg+xml,%FF">' },
       { html: `<style>@import "https://example.org/closed%2Did";</style>` },
       {
@@ -1232,7 +1234,7 @@ describe("最初の送信に採択された Codex の露出", () => {
         html: `<p style="background:url('https://example.org/x)closed%2Did')">島</p>`,
       },
       { html: '<a href="https://example.org/%FF">海</a>' },
-      { html: "<style>p{background:url(https://example.org/%zz)}</style>" },
+      { html: "<style>p{background:url(https://example.org/%zz/%FF)}</style>" },
       { title: "&#x110000;" },
       { summary: "秘密の船&#x9577;" },
       { html: '<img src="data:text/plain,x)closed%2Did">' },
@@ -1288,11 +1290,12 @@ describe("最初の送信に採択された Codex の露出", () => {
     it("旗が閉じていれば図の有無で送信内容が1バイトも変わらない", async () => {
       m.figures = false;
       const result = await prepare(send);
-      const withPage = await prepare({
-        ...pageSend,
-        messages: [...send.messages.slice(0, -1), pageRow(page)],
-      });
-      expect(withPage).toEqual(result);
+      const target = pageRow({ ...page, html: '<a href="/100%">海</a>' });
+      const messages = [...send.messages.slice(0, -1), target];
+      const withPage = { ...pageSend, messages };
+      expect(await prepare(withPage)).toEqual(result);
+      const revision = captureFigureHistory("session", messages, () => 0);
+      expect(await prepare(withPage, revision)).toEqual(result);
       expect(m.listAllNodes).not.toHaveBeenCalled();
       const { prompt, cacheSegments, volatileTail } = result;
       expect(
