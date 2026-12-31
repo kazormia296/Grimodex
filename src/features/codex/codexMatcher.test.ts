@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   createCodexMatcher,
   findMentionedEntries,
+  parseAliases,
   type CodexMatchTarget,
 } from "./codexMatcher";
 
@@ -333,5 +334,65 @@ describe("findMentionedEntries", () => {
       { id: "codex-1", name: "太郎", type: "character" },
     ];
     expect(findMentionedEntries("", entries)).toEqual([]);
+  });
+});
+
+describe("parseAliases", () => {
+  it("文字列の要素だけを返す（数値・真偽値・null・オブジェクトは落とす）", () => {
+    expect(parseAliases('["別名",1,true,null,{"a":1},"守り"]')).toEqual([
+      "別名",
+      "守り",
+    ]);
+    expect(parseAliases(["別名", 1 as unknown as string])).toEqual(["別名"]);
+  });
+
+  it("配列でない列・壊れた列・空は空の配列", () => {
+    expect(parseAliases('{"x":true}')).toEqual([]);
+    expect(parseAliases("[")).toEqual([]);
+    expect(parseAliases("")).toEqual([]);
+    expect(parseAliases(null)).toEqual([]);
+  });
+
+  it("文字だけの列は、そのまま同じ内容を返す", () => {
+    expect(parseAliases('["灯台守","守り人"]')).toEqual(["灯台守", "守り人"]);
+  });
+});
+
+describe("createCodexMatcher with non-string alias values", () => {
+  const mixed: CodexMatchTarget = {
+    id: "mixed",
+    name: "霞",
+    type: "character",
+    aliases: '["別名",1]',
+    excludedAliases: '["除外",2]',
+  };
+
+  it("例外にならず、文字の別名だけに当たる", () => {
+    const match = createCodexMatcher([mixed]);
+    const text = "別名がある。除外は別。";
+    const found = match(text);
+    expect(found.map((m) => text.slice(m.from, m.to))).toEqual(["別名"]);
+  });
+
+  it("数字「1」には当たらない", () => {
+    const match = createCodexMatcher([mixed]);
+    expect(match("1番目の章、2回目、霞は1人")).toHaveLength(1);
+    expect(match("1番目の章、2回目")).toEqual([]);
+  });
+
+  it("文字だけの列の結果は、これまでと同じ", () => {
+    const clean: CodexMatchTarget = {
+      id: "clean",
+      name: "霞",
+      type: "character",
+      aliases: '["別名","守り"]',
+      excludedAliases: '["除外"]',
+    };
+    const match = createCodexMatcher([clean]);
+    expect(
+      match("別名と守りと除外と霞").map((m) =>
+        "別名と守りと除外と霞".slice(m.from, m.to),
+      ),
+    ).toEqual(["別名", "守り", "霞"]);
   });
 });
