@@ -31,14 +31,10 @@ const lineBreak = /\r{0,2}\n/;
 type MarkdownMode = "single" | "multi";
 
 function matchHeading(line: string, mode: MarkdownMode) {
-  const match = /^(#{1,6})\s(.*)\s*$/.exec(line);
-  if (!match) return;
-  const level = match[1]!.length;
-  const text = match[2]!;
+  const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+  if (match) return { level: match[1]!.length, title: match[2]!.trim() };
   // Only folder/ZIP imports strip an H1 with just a separator space.
-  if (text || (mode === "multi" && level === 1)) {
-    return { level, title: text.trim() };
-  }
+  if (mode === "multi" && /^#\s+$/.test(line)) return { level: 1, title: "" };
 }
 
 // CommonMark tab stops are four columns apart, including after a list marker.
@@ -48,95 +44,60 @@ function columns(prefix: string): number {
   return col;
 }
 
-/** Remember the list text column even when the fence starts on a later line. */
-function fenceMarkers(lines: string[], mode: MarkdownMode) {
-  const markers = [];
+/** 一つでも対が曖昧なら、それまでに閉じた範囲も含めて全て破棄する。 */
+function fenceEnds(lines: string[]) {
+  const ends = new Map<number, number>();
+  let open: { index: number; run: string } | undefined;
   let contentIndent = 0;
-  for (const [i, line] of lines.entries()) {
-    if (line.startsWith("#") && matchHeading(line, mode)) {
-      markers.push({ i });
-      contentIndent = 0;
-      continue;
-    }
+  for (const [index, source] of lines.entries()) {
+    const line = source.trimEnd();
+    if (!line) continue;
     const prefix =
       /^([ \t]*)((?:[-+*]|\d{1,9}[.)])[ \t]{1,4})?(`{3,}|~{3,})?/.exec(line)!;
     const [, space, list, run] = prefix;
-    if (space!.length === line.length) continue;
     const indent = columns(space!);
-    if (indent < contentIndent) contentIndent = 0;
-    if (list) {
+    // リスト本文より浅い行（行頭の見出しを含む）は囲みを継続できない。
+    if (indent < contentIndent) {
+      if (open) return;
+      contentIndent = 0;
+    }
+    if (!open && list) {
       if (indent > 3) continue;
       contentIndent = columns(space! + list);
     }
-    if (run) {
-      markers.push({
-        i,
-        indent,
-        list,
-        contentIndent,
-        run,
-        rest: line.slice(prefix[0].length),
-      });
-    }
-  }
-  return markers;
-}
+    if (!run || indent > contentIndent + 3) continue;
 
-/** Index explicit closes backwards, stopping at independent openings. */
-function fenceEnds(lines: string[], mode: MarkdownMode) {
-  const ends = new Map<number, number>();
-  // Nearest closing line by marker, indentation and opening run length.
-  const backticks: number[][] = [];
-  const tildes: number[][] = [];
-  let nextOpening = Infinity;
-  let nextHeading = Infinity;
-  for (const marker of fenceMarkers(lines, mode).reverse()) {
-    if (marker.run === undefined) {
-      nextHeading = marker.i;
-      continue;
-    }
-    const { i, indent, list, contentIndent, run, rest } = marker;
+    const rest = line.slice(prefix[0].length);
     const tilde = run[0] === "~";
-    const closes = tilde ? tildes : backticks;
-    const bare = /^[ \t]*$/.test(rest);
-    // 小説では言語指定のない ~~~ は場面の区切り線。閉じには使うが開きにはしない。
-    if (indent <= contentIndent + 3 && (tilde ? !bare : !rest.includes("`"))) {
-      let end = Infinity;
-      for (let col = 0; col <= contentIndent + 3; col++) {
-        end = Math.min(end, closes[col]?.[run.length] ?? Infinity);
-      }
-      // A new language fence or a heading outside the list breaks the pair.
-      const boundary = contentIndent
-        ? Math.min(nextHeading, nextOpening)
-        : nextOpening;
-      if (end < boundary) ends.set(i, end);
-      else if (!tilde) ends.set(i, i); // Keep unfinished backtick preambles.
-      if (!bare) nextOpening = i;
-    }
-    if (!list && bare) {
-      const atIndent = (closes[indent] ??= []);
-      for (let size = 3; size <= run.length; size++) atIndent[size] = i;
+    if (tilde ? rest.endsWith("~~~") : rest.includes("`")) continue;
+    if (!open) {
+      // 裸の ~~~ は区切り線。言語付きの囲みを閉じるときだけ数える。
+      if (tilde && !rest) continue;
+      open = { index, run };
+    } else if (run[0] === open.run[0]) {
+      if (list || rest) return;
+      if (run.length < open.run.length) continue;
+      ends.set(open.index, index);
+      open = undefined;
     }
   }
-  return ends;
+  return open ? undefined : ends;
 }
 
 /** Keep source line indices so only structural headings are removed. */
 function markdownHeadings(lines: string[], mode: MarkdownMode) {
-  const ends = fenceEnds(lines, mode);
+  const ends = fenceEnds(lines);
   const headings = new Map<number, { level: number; title: string }>();
-  let firstFence = Infinity;
   for (let index = 0; index < lines.length; index++) {
-    const end = ends.get(index);
+    const end = ends?.get(index);
     if (end !== undefined) {
-      firstFence = Math.min(firstFence, index);
       index = end;
       continue;
     }
     const heading = matchHeading(lines[index]!, mode);
     if (heading) headings.set(index, heading);
   }
-  return { headings, firstFence };
+  return headings;
 }
 
 /** 字下げや行末の空白を残すため、本文の前後の空行だけを除く。 */
@@ -151,7 +112,7 @@ function joinBodyLines(lines: string[]): string {
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
   const lines = text.split(lineBreak);
-  const { headings, firstFence } = markdownHeadings(lines, "single");
+  const headings = markdownHeadings(lines, "single");
   const levels = new Set<number>();
   for (const { level } of headings.values()) levels.add(level);
   const minLevel = levels.size ? Math.min(...levels) : 1;
@@ -163,7 +124,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   const skipTitle = !twoLevelOnly;
 
   let projectTitle = "Imported Project";
-  let titleIndex = -1;
+  let titleSkipped = false;
 
   const chapters: ParsedChapter[] = [];
   let currentChapter: ParsedChapter | null = null;
@@ -190,33 +151,31 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
    * content. Synthesise a scene named after the chapter to hold it — this also
    * captures the entire chapter body when no H3 ever appears.
    *
-   * Carry text after the project title and fenced preambles into the first scene.
+   * Carry preamble and project title text into the first scene.
    */
-  function ensureScene(): boolean {
-    if (currentScene) return true;
-    if (!currentChapter) return false;
+  function ensureScene(): void {
+    if (currentScene || !currentChapter) return;
     currentScene = {
       id: crypto.randomUUID(),
       title: currentChapter.title,
       body: "",
     };
     currentChapter.scenes.push(currentScene);
-    return true;
   }
 
   for (const [index, line] of lines.entries()) {
     const heading = headings.get(index);
     if (heading) {
       const { level, title } = heading;
-      if (level === minLevel && skipTitle && titleIndex < 0) {
+      if (level === minLevel && skipTitle && !titleSkipped) {
         if (title) projectTitle = title;
-        titleIndex = index;
+        titleSkipped = true;
         continue;
       }
 
       if (
         level === chapterLevel ||
-        (!title && !currentChapter && titleIndex < 0)
+        (!title && !currentChapter && !titleSkipped)
       ) {
         flushScene();
         currentScene = null;
@@ -238,21 +197,11 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
       }
     }
 
-    // A blank after the chapter heading must not turn carried title text into
-    // a separate scene. Keep the existing placement of fenced preambles.
-    if (
-      !currentScene &&
-      (!bodyLines.length || (currentChapter && index < firstFence)) &&
-      line.trim() === ""
-    )
+    // A blank after the chapter heading must not turn preamble text into a scene.
+    if (!currentScene && (!bodyLines.length || currentChapter) && !line.trim())
       continue;
-    if (!currentChapter && index === firstFence) {
-      bodyLines = lines.slice(0, index);
-      if (titleIndex >= 0) bodyLines.splice(titleIndex, 1);
-    }
-    if (ensureScene() || titleIndex >= 0 || index >= firstFence) {
-      bodyLines.push(line);
-    }
+    ensureScene();
+    bodyLines.push(line);
   }
 
   if (!currentChapter && bodyLines.length) currentChapter = startChapter();
@@ -378,7 +327,7 @@ export function parseMarkdownMulti(
 
     const lines = file.content.split(lineBreak);
     let sceneTitle = titleFromFilename(filename);
-    const { headings } = markdownHeadings(lines, "multi");
+    const headings = markdownHeadings(lines, "multi");
     for (const [index, { level, title }] of headings) {
       if (level !== 1) continue;
       lines.splice(index, 1);

@@ -30,6 +30,53 @@ const nextBlock = "```\nTwo\n```";
 const emptyAfterTitle = "# T\n#  \n## C\n### S\nB";
 
 describe("parseMarkdownSingle", () => {
+  it.each(["\u3000", "\u00a0", "\u2028"])(
+    "囲みの末尾の %j は開閉の判定だけで取り除く",
+    (space) => {
+      const fence = "```" + space;
+      const body = `${fence}\n## Code\n${fence}\n~~~md\n## Text\n~~~${space}`;
+      expect(parseMarkdownSingle(`# C\n## S\n${body}`).chapters).toMatchObject([
+        { title: "C", scenes: [{ title: "S", bodyMarkdown: body }] },
+      ]);
+    },
+  );
+
+  it.each(["\u2028", "\u2029"])(
+    "題名の前の %j があっても章と本文を残す",
+    (space) => {
+      expect(parseMarkdownSingle(`# ${space}章\nBODY`).chapters).toMatchObject([
+        { title: "章", scenes: [{ title: "章", bodyMarkdown: "BODY" }] },
+      ]);
+    },
+  );
+
+  it("~~~ 回想 ~~~ と裸の ~~~ の間も場面を分ける", () => {
+    const result = parseMarkdownSingle("# C\n## S1\n~~~ 回想 ~~~\n## S2\n~~~");
+    expect(result.chapters).toMatchObject([
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: "~~~ 回想 ~~~" },
+          { title: "S2", bodyMarkdown: "~~~" },
+        ],
+      },
+    ]);
+  });
+
+  it("リストの囲みに字下げのない続き行があれば、前の囲みでも場面を分ける", () => {
+    const list = "- ```sh\ncode\n  ```";
+    const result = parseMarkdownSingle(
+      `# C\n## S1\n~~~md\n## S2\n~~~\n${list}`,
+    );
+    expect(result.chapters).toMatchObject([
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: "~~~md" },
+          { title: "S2", bodyMarkdown: `~~~\n${list}` },
+        ],
+      },
+    ]);
+  });
+
   it.each(continuedLists)(
     "リストの続きの%sでも次の場面を分ける",
     (_, first) => {
@@ -48,7 +95,7 @@ describe("parseMarkdownSingle", () => {
     },
   );
 
-  it("リストの続きで閉じ忘れても別種の囲みまでの章を残す", () => {
+  it("リストの続きで閉じ忘れたら別種の囲みの中でも章を分ける", () => {
     const first = continuedLists[0][1];
     const second = "~~~md\n# x\n~~~";
     const result = parseMarkdownSingle(
@@ -56,7 +103,8 @@ describe("parseMarkdownSingle", () => {
     );
     expect(result.chapters).toMatchObject([
       { title: "C", scenes: [{ title: "S1", bodyMarkdown: first }] },
-      { title: "D", scenes: [{ title: "S2", bodyMarkdown: second }] },
+      { title: "D", scenes: [{ title: "S2", bodyMarkdown: "~~~md" }] },
+      { title: "x", scenes: [{ title: "x", bodyMarkdown: "~~~" }] },
     ]);
   });
 
@@ -204,7 +252,7 @@ Content here.
     ]);
   });
 
-  it("長い囲みでも言語指定付きの新しい開きの前で見出しを拾い直す", () => {
+  it("長い囲みに同じ記号の言語指定があれば前後とも見出しで分ける", () => {
     const body =
       "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n~~~~ text\n## Code\n~~~~~";
     const result = parseMarkdownSingle(
@@ -215,12 +263,10 @@ Content here.
         title: "First",
         scenes: [
           { title: "First", bodyMarkdown: "Intro\n\n  ~~~~md" },
-          {
-            title: "Example",
-            bodyMarkdown: "~~~\n```\n~~~~ text\n## Code\n~~~~~",
-          },
+          { title: "Example", bodyMarkdown: "~~~\n```\n~~~~ text" },
         ],
       },
+      { title: "Code", scenes: [{ title: "Code", bodyMarkdown: "~~~~~" }] },
       { title: "Second", scenes: [{ bodyMarkdown: "End" }] },
     ]);
   });
@@ -300,14 +346,15 @@ Content here.
     ]);
   });
 
-  it("閉じたフェンスを含む前書きだけを最初の場面に残す", () => {
-    const intro = "Intro\n```\n# x\nCODE\n```\nEND";
-    const section = "# C\n## S1\nB";
-    expect(parseMarkdownSingle(`${intro}\n${section}`).chapters).toMatchObject([
+  it.each([
+    "Intro\n```\n# x\nCODE\n```\nEND",
+    "Intro",
+    "Intro\n~~~ 回想 ~~~",
+    "Intro\n~~~md\nCODE",
+  ])("囲みの判定によらず前書き %j を最初の場面に残す", (intro) => {
+    const result = parseMarkdownSingle(`${intro}\n# C\n\n## S1\nB`);
+    expect(result.chapters).toMatchObject([
       { title: "C", scenes: [{ title: "S1", bodyMarkdown: `${intro}\nB` }] },
-    ]);
-    expect(parseMarkdownSingle(`Intro\n${section}`).chapters).toMatchObject([
-      { title: "C", scenes: [{ title: "S1", bodyMarkdown: "B" }] },
     ]);
   });
 
@@ -380,14 +427,18 @@ Content here.
     ]);
   });
 
-  it("閉じ忘れに続く別種の囲みの後で場面を分ける", () => {
-    // 次の言語指定付きの開きで前の囲みを無効にし、末尾まで巻き込まない。
+  it("閉じ忘れに続く別種の囲みの中でも章を分ける", () => {
     const body = "```\nOne\n~~~md\n# Comment\n~~~";
     const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
     expect(result.chapters).toMatchObject([
       {
+        title: "C",
+        scenes: [{ title: "S1", bodyMarkdown: "```\nOne\n~~~md" }],
+      },
+      {
+        title: "Comment",
         scenes: [
-          { title: "S1", bodyMarkdown: body },
+          { title: "Comment", bodyMarkdown: "~~~" },
           { title: "S2", bodyMarkdown: "End" },
         ],
       },
@@ -395,7 +446,7 @@ Content here.
   });
 
   it.each(["```js", "~~~md", "``` js", "~~~ md"])(
-    "言語指定付きの %s より前の閉じ忘れで場面を吸収しない",
+    "囲みの途中に同じ記号の %s があれば全ての見出しで分ける",
     (open) => {
       const second = `${open}\n# x\n${open.slice(0, 3)}`;
       const first = `${open.slice(0, 3)}sh\nOne`;
@@ -404,10 +455,15 @@ Content here.
       );
       expect(result.chapters).toMatchObject([
         {
+          title: "C",
           scenes: [
             { title: "S1", bodyMarkdown: first },
-            { title: "S2", bodyMarkdown: second },
+            { title: "S2", bodyMarkdown: open },
           ],
+        },
+        {
+          title: "x",
+          scenes: [{ title: "x", bodyMarkdown: open.slice(0, 3) }],
         },
       ]);
     },
@@ -425,6 +481,7 @@ Content here.
       "### C",
       "#### S",
       "# D",
+      "# Inner",
       "# 章\u2028",
       "# 章\u2029",
       "## S1\u2028",
@@ -441,7 +498,8 @@ Content here.
         source: `# C\n## S1\n${first}\n## S2\n${nextBlock}`,
       })),
       {
-        source: `# C\n## S1\n${continuedLists[0][1]}\n# D\n## S2\n~~~md\n# x\n~~~`,
+        source: `# C\n## S1\n${continuedLists[0][1]}\n# D\n## S2\n~~~md\n# Inner\n~~~`,
+        synthetic: ["Inner"],
       },
       { source: "# 章\u2028\nBODY", synthetic: ["章"] },
       { source: "# 章\u2029\nBODY", synthetic: ["章"] },
@@ -459,8 +517,14 @@ Content here.
           "\r\r\n",
         ),
       },
-      { source: "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# x\n```\nEND" },
-      { source: "# C\n## S1\n````\nOne\n```md\n# x\n```\nEND" },
+      {
+        source: "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# Inner\n```\nEND",
+        synthetic: ["Inner"],
+      },
+      {
+        source: "# C\n## S1\n````\nOne\n```md\n# Inner\n```\nEND",
+        synthetic: ["Inner"],
+      },
       {
         source: "# C\n## S1\n\n　朝。\n\n## S2\n\n　夜。\n",
         blanks: [3, 5, 7, 9],
@@ -605,6 +669,20 @@ describe("parseMarkdownMulti", () => {
     expect(result.projectTitle).toBe("Title");
     expect(result.tree).toMatchObject([
       { title: "Title", bodyMarkdown: "```sh\nBody" },
+    ]);
+  });
+
+  it("末尾の閉じ忘れで先頭の対も無効になるのは、そのファイルだけ", () => {
+    const code = "```\n# Inside\n```";
+    const content = `${code}\n# Outside\nBody`;
+    const result = parseMarkdownMulti([
+      { relPath: "a.md", content: `${content}\n~~~md` },
+      { relPath: "b.md", content },
+    ]);
+    expect(result.projectTitle).toBe("Inside");
+    expect(result.tree).toMatchObject([
+      { title: "Inside", bodyMarkdown: "```\n```\n# Outside\nBody\n~~~md" },
+      { title: "Outside", bodyMarkdown: `${code}\nBody` },
     ]);
   });
 
