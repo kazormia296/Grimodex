@@ -782,7 +782,6 @@ export function createChatTurnStoreActions(
           if (await mastraTurnAttempt?.preflight) return;
           const projectCtx = await fetchRequiredProjectContext(turnProjectId);
           if (cancelBeforeTransport()) return;
-
           const projectCtxLang = projectCtx?.language ?? "ja";
           let agentMessages = publicWebSearchPath ? [] : prevMessages;
           if (sessionIdForPersist && !publicWebSearchPath) {
