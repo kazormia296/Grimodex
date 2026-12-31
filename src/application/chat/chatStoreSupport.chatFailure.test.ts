@@ -103,3 +103,45 @@ describe("chatFailure", () => {
     });
   });
 });
+
+describe("chatFailure: 上限超過は経路によらず同じ文を出す", () => {
+  const raw = [
+    new Error("AI_CONTEXT_WINDOW_EXCEEDED"),
+    new Error("context length exceeded for model"),
+  ];
+
+  it.each(raw.map((e) => [e.message, e] as const))(
+    "%s は、Mastra と直接の経路の両方で上限超過の文だけを返す",
+    (_message, error) => {
+      const text = i18next.t("chat.contextLimitExceeded");
+      expect(chatFailure(error, true)).toEqual({
+        msg: text,
+        fixed: text,
+        kind: null,
+      });
+      expect(chatFailure(error, false)).toEqual({
+        msg: text,
+        fixed: text,
+        kind: null,
+      });
+    },
+  );
+
+  it("生のエラー文は、返す文のどこにも入らない", () => {
+    const failure = chatFailure(new Error("context length exceeded"), false);
+    expect(failure.msg).not.toMatch(/exceeded/);
+    expect(failure.fixed).not.toMatch(/exceeded/);
+  });
+});
+
+describe("chatFailure: Ollama の診断は置き換えない", () => {
+  it.each([
+    "OLLAMA_CONTEXT_WINDOW_UNKNOWN",
+    "Ollama context allocation is unknown for this model",
+    "Ollama effective context window is 4,096 tokens",
+  ])("%s の文は、上限超過の文に置き換えない", (message) => {
+    const failure = chatFailure(new Error(message), true);
+    expect(failure.msg).not.toBe(i18next.t("chat.contextLimitExceeded"));
+    expect(failure.fixed).not.toBe(i18next.t("chat.contextLimitExceeded"));
+  });
+});

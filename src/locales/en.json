@@ -2219,6 +2219,7 @@
     "agentFailed": "Agent execution failed: {{message}}",
     "rateLimited": "Rate limited. Retrying in 10 seconds…",
     "sendFailed": "Send failed: {{message}}",
+    "contextLimitExceeded": "This is more than the AI can accept at once. Continue in a new conversation, or include less context.",
     "ollamaMetadataUnavailable": "Could not verify context and tool capabilities for Ollama model \"{{model}}\" via /api/show. Confirm that Ollama is running and reload the model before retrying.",
     "ollamaModelUnavailable": "Ollama model \"{{model}}\" is not installed on the configured endpoint. Select an installed model and retry.",
     "sendCancelledScopeChanged": "The destination changed, so sending was cancelled and the draft was kept.",
