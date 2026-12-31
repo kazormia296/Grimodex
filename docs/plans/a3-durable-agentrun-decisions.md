@@ -1158,6 +1158,11 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
 2. **記憶を使わない Mastra の回は、控えを残さない**（記憶の持ち主が無い回と、作品の記憶の設定が 3 つとも off の回）。上の 3 道具も台帳の引数は null で、段の控えも残さない（[DR-MP9-9](mastra-mp9-decisions.md#dr-mp9-9)）。
    - 承認待ちの行が持つ対象の ID は、押した承認が読んだ時の対象に効くことを照合する最小の値で、続きから再開するための控えではない。
    - 回が終端になると、`CLEAR_TERMINAL_INTERACTIONS_SQL` がその回の全ての行の `request`・`resolution`・`target_basis` を空にする。
+3. **同じ起動で閉じた作業場の、引数の全文が無い承認待ちは、次の起動まで残る**（統合の決定。コードは変えない）。
+   - 次の起動の回収が、その行を閉じて中身を空にする（`request`・`resolution` は空文字、`target_basis` は NULL）。
+   - この起動で作った owner の id の集合（`electron/native/grimodex-node/src/agent_runs.rs` の `PROCESS_OWNER_IDS`）に入った id は外さない。同じ起動の中で閉じた作業場の行は、開き直しても次の起動まで残る。
+   - 行が残っても、回は生きていると扱わない。回収で中断になり、開き直した作業場では `ownedByCaller` が false になる。試験は `electron/native/grimodex-node/test/agent-runs.test.mjs` の「an approval opened in this process survives workspace switches until the next process」（1620 行）と、`src-tauri/crates/grimodex-db/src/agent_runs_schema_tests/approval_recovery.rs` の `同じ起動で中断した回の承認待ちは次の起動まで残る`（359 行）。
+   - owner の取得が途中で失敗した id は、どの行にも書かれない。`WorkspaceOwner::acquire` は id を集合へ入れた後で `try_lock_owner(path, &id)?` を呼び、失敗はそこで返る（`electron/native/grimodex-node/src/agent_runs.rs` の 58〜63 行）。id を持つ `WorkspaceOwner` は lock の後にしか作られず（64 行）、行の owner はその `id` から書く。`try_lock_owner` は lock の file だけを開き、DB に触れない（`src-tauri/crates/grimodex-db/src/agent_runs.rs` の 2792 行）。失敗した id は集合に残るが、どの行にも無いので回収の対象に現れない。この点はコードの読みによる（専用の試験は無い）。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 

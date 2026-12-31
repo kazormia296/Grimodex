@@ -238,7 +238,7 @@ function memorySettings(
         semanticRecall: on === "semanticRecall",
         workingMemory: on === "workingMemory",
         observationalMemory: on === "observationalMemory",
-        memoryModel: "model",
+        memoryModel: "",
       });
     },
   };

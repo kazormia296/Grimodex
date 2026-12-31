@@ -722,6 +722,87 @@ it.each([
   );
 });
 
+// Native の起点の上限（256 KiB、UTF-8 の byte 数）の両側。超えた回は起点と段ごとの計数を控えない。
+it.each([
+  ["ASCII で上限ちょうど", "a".repeat(262_144), true, false],
+  ["ASCII で 1 byte 超え", "a".repeat(262_145), false, false],
+  ["多 byte の文字で上限ちょうど", "あ".repeat(87_381) + "a", true, false],
+  ["多 byte の文字が境目を跨ぐ", "a".repeat(262_143) + "あ", false, false],
+  ["上限超えで作者が停止", "a".repeat(262_145), false, true],
+])(
+  "起点の発言の大きさ（%s）にかかわらず、送信・段の控え・保存が動く",
+  async (_, content, recorded, stopped) => {
+    const f = await fixture();
+    watchProcessorFailureLogs(
+      stopped ? "MASTRA_AGENT_TURN_CANCELLED" : undefined,
+    );
+    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+      key: "workingMemory",
+      value: true,
+    });
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          { type: "tool_use", name: "list_chapters", id: "tool", input: {} },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+    if (stopped)
+      f.send.mockImplementationOnce(async () => {
+        f.owner.cancel(f.context, { turnId: f.request.turnId });
+        return reply;
+      });
+    const request = {
+      ...f.request,
+      tools: ["list_chapters"] as const,
+      messages: [f.request.messages[0]!, { role: "user" as const, content }],
+      loop: { ...f.request.loop, contextWindow: 1_000_000 },
+    };
+    const outcome = f.generate(request).catch((error: unknown) => error);
+    // 開始の待ち上限は 30 秒（既定は 1 秒）。
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalled(), {
+      timeout: 30_000,
+    });
+    await expect(f.start.mock.results[0]!.value).resolves.toEqual(
+      expect.anything(),
+    );
+    const result = await outcome;
+    expect(result).toMatchObject({
+      status: "completed",
+      memorySaved: !stopped,
+    });
+    expect(f.send).toHaveBeenCalledTimes(2);
+
+    const saved = await f.db
+      .prepare("SELECT run_id,checkpoint FROM agent_runs WHERE turn_id=?")
+      .get(request.turnId);
+    const checkpoint = JSON.parse(String(saved!.checkpoint));
+    if (recorded) {
+      expect(checkpoint.format).toBe("mastra-resume-1");
+      expect(checkpoint.origin.request).toBe(content);
+      expect(checkpoint.counts).toBeDefined();
+    } else {
+      expect(checkpoint).not.toHaveProperty("format");
+      expect(checkpoint).not.toHaveProperty("origin");
+      expect(checkpoint).not.toHaveProperty("counts");
+    }
+    const steps = await f.db
+      .prepare("SELECT step_number FROM mastra_message_parts WHERE run_id=?")
+      .all(String(saved!.run_id));
+    expect(steps.length).toBeGreaterThan(0);
+
+    await f.finish(
+      request,
+      f.context,
+      stopped ? "author_stop" : "completed",
+      result as Awaited<ReturnType<typeof f.generate>>,
+    );
+    if (!stopped) await verifyWrites({ ...f, request });
+  },
+  60_000,
+);
+
 it("開始の途中で止めた回の後も、同じ会話の次の回が始まって保存される", async () => {
   const f = await fixture();
   const stop = () => f.owner.cancel(f.context, { turnId: f.request.turnId });

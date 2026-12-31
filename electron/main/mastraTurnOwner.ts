@@ -159,6 +159,7 @@ import type {
 } from "../shared/mastraBackgroundConsent.js";
 import { getAuthorMemorySettings } from "./mastra/authorMemorySettings.js";
 import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_STATUSES } from "../shared/agentRunTypes.js";
 import {
   isAgentRunReadRecord,
@@ -3677,10 +3678,12 @@ export function createMastraTurnOwner(
                 )
               : undefined;
             assertActionLive(turn);
-            const useSteps =
-              settings.workingMemory ||
-              settings.observationalMemory ||
-              settings.semanticRecall;
+            const authorMessage = split.messages.at(-1)!.content;
+            // 起点の発言が Native の上限を超える回は、起点と、起点を要する段ごとの計数を控えない。
+            // 切り詰めず、生成と段の控えは続ける。
+            const originTooLarge =
+              Buffer.byteLength(authorMessage, "utf8") >
+              AGENT_RUN_USER_MESSAGE_MAX_BYTES;
             if (options.runRecording || !memoryRunId) {
               await assertTurnAuthority(turn, backend);
               assertScope();
@@ -3690,9 +3693,9 @@ export function createMastraTurnOwner(
                 request.userMessageId,
                 credentials.settings,
                 runtimeInput.route,
-                useSteps
+                memoryEnabled && !originTooLarge
                   ? {
-                      request: split.messages.at(-1)!.content,
+                      request: authorMessage,
                       // M の読み手の activeSceneId は、この回に渡された実効場面。
                       activeSceneId: turn.currentSceneId,
                       effectiveSceneId: turn.currentSceneId,
@@ -3712,7 +3715,7 @@ export function createMastraTurnOwner(
               });
             }
             const runId = turn.recordingStarted?.runId ?? memoryRunId;
-            if (useSteps && runId) turn.deferredWriteGrants = new Map();
+            if (memoryEnabled && runId) turn.deferredWriteGrants = new Map();
             turn.memorySaved = false;
             let saveThrew = false;
             const generation = runTurn({
@@ -3744,18 +3747,20 @@ export function createMastraTurnOwner(
                   runId === undefined
                     ? undefined
                     : { runId, turnId: turn.turnId },
-                ...(useSteps && runId
+                ...(memoryEnabled && runId
                   ? {
                       durableRun: {
                         runId,
                         turnId: turn.turnId,
                         assistantMessageId: turn.chatMessageId,
                         // 上限の知らせを付ける次の送信では段を開かない。最後の結果と一緒に控える。
-                        getCounts: (nextSend) => ({
-                          tokensUsed: loopState.tokensUsed,
-                          limitNoticeSend: getAgentLimitReason(loopState)
-                            ? nextSend
-                            : null,
+                        ...(!originTooLarge && {
+                          getCounts: (nextSend: number | null) => ({
+                            tokensUsed: loopState.tokensUsed,
+                            limitNoticeSend: getAgentLimitReason(loopState)
+                              ? nextSend
+                              : null,
+                          }),
                         }),
                       },
                     }
