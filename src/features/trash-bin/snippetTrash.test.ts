@@ -341,6 +341,27 @@ it("出典の場面を消してから断片を削除・復元しても、開い�
   }
 });
 
+it("ルビだけの JSON の断片は、ごみ箱に残り、本文がそのまま書き戻される", async () => {
+  const content = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+        ],
+      },
+    ],
+  });
+  await removeSnippet(content);
+
+  expect(enqueue).toHaveBeenCalledTimes(1);
+  const [data] = enqueue.mock.calls[0];
+  expect(data.previewMeta).toMatchObject({ bodyPreview: "漢字" });
+  expect((data.payload as SnippetPayload).body).toBe(content);
+  // エディタへ落とす経路は親文字を拾わない（残る制限。ごみ箱の保存は正しい）。
+});
+
 describe("戻した文字は、断片の source を保つ", () => {
   const forms = [
     ["平文の複数行", "一行目\n二行目"],
