@@ -22,7 +22,7 @@ import { announceOwnWrite } from "./announceOwnWrite";
 import type { CodexCandidate } from "./candidateExtractor";
 import { activeCandidates, candidateKey } from "./codexCandidates";
 import { judgeCandidates, type CandidateJudgment } from "./candidateJudgment";
-import { parseAliases } from "./codexMatcher";
+import { detailAliases } from "./components/detailAliases";
 import { isRelationalTerm } from "./extraction/relationalTerms";
 import { rootCause } from "@/lib/debugLog";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
@@ -155,7 +155,10 @@ export function CodexCandidatesReport() {
           await handleCreateEntry(c);
           return;
         }
-        const aliases = parseAliases(fresh.aliases);
+        // 読めない列には書かない（読めない列は、保存された内容を残す）。
+        // 読める列は、詳細の画面と同じく画面の文字として書き戻す（数値の別名 1 は "1" になる）。
+        const { values, labels: aliases } = detailAliases(fresh.aliases);
+        if (values === null) throw new Error("alias column is unreadable");
         const key = candidateKey(c.surface);
         const dup =
           candidateKey(fresh.name ?? "") === key ||

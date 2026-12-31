@@ -396,3 +396,18 @@ describe("createCodexMatcher with non-string alias values", () => {
     ).toEqual(["別名", "守り", "霞"]);
   });
 });
+
+describe("createCodexMatcher exclusion with a mixed exclusion column", () => {
+  it("文字の除外は、混じる列でも長い別名の一部を除く", () => {
+    const target: CodexMatchTarget = {
+      id: "m",
+      name: "別名",
+      type: "character",
+      aliases: '["別名簿"]',
+      excludedAliases: '["別名簿",2]',
+    };
+    const text = "別名簿を見る別名";
+    const found = createCodexMatcher([target])(text);
+    expect(found.map((m) => text.slice(m.from, m.to))).toEqual(["別名"]);
+  });
+});

@@ -270,3 +270,41 @@ describe("native matcher keys", () => {
     expect(attempts).toBe(2);
   });
 });
+
+describe("native matcher receives string-only alias lists", () => {
+  it("codex_rebuild_matcher には文字の別名と除外だけが渡る", async () => {
+    vi.resetModules();
+    const shell = await import("@/lib/shell");
+    vi.mocked(shell.isElectron).mockReturnValue(true);
+    const rebuilt: unknown[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "codex_rebuild_matcher") {
+        rebuilt.push(args!.entries);
+        return "k";
+      }
+      return [];
+    });
+    const { matchText } = await import("./rustMatcher");
+    await matchText("本文", [
+      {
+        id: "a",
+        name: "霞",
+        type: "character",
+        aliases: '["別名",1,null]',
+        excludedAliases: '["除外",2]',
+      },
+    ]);
+    expect(rebuilt).toEqual([
+      [
+        {
+          id: "a",
+          name: "霞",
+          entryType: "character",
+          aliases: ["別名"],
+          excludedAliases: ["除外"],
+        },
+      ],
+    ]);
+    vi.mocked(shell.isElectron).mockReturnValue(false);
+  });
+});

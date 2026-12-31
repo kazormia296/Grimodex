@@ -197,4 +197,24 @@ describe("候補の別名登録は、読み直した版で、実の SQLite に�
     await useGlobalHistoryStore.getState().undo();
     expect(aliasesInDb()).toEqual(["リン"]);
   });
+  it("数値の別名は消えず、画面の文字として書き戻す", async () => {
+    await useCodexStore.getState().loadEntries();
+    fx.externalWrite(ENTRY, { aliases: '["リン",1]' });
+
+    await clickRegisterAliasFor("ライカ嬢");
+
+    await waitFor(() =>
+      expect(aliasesInDb()).toEqual(["リン", "1", "ライカ嬢"]),
+    );
+  });
+
+  it("読めない別名の列は書き換えない", async () => {
+    await useCodexStore.getState().loadEntries();
+    fx.externalWrite(ENTRY, { aliases: "[" });
+
+    await clickRegisterAliasFor("ライカ嬢");
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fx.row(ENTRY)!.aliases).toBe("[");
+  });
 });
