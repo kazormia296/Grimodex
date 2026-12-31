@@ -1,6 +1,6 @@
 import { like, or, type AnyColumn, type SQL } from "drizzle-orm";
 
-import { prosemirrorToText } from "../lib/prosemirror.js";
+import { prosemirrorToSceneText } from "../lib/prosemirror.js";
 import {
   isStoredBodyHtml,
   storedBodyPreviewText,
@@ -81,12 +81,12 @@ export const EXCERPT_MAX_CHARS = 200;
 export function plainTextExcerpt(content: unknown, tokens: string[]): string {
   const raw = typeof content === "string" ? content : "";
   if (!raw) return "";
-  return cutExcerpt(prosemirrorToText(raw), tokens);
+  return cutExcerpt(prosemirrorToSceneText(raw), tokens);
 }
 
 /**
  * The same excerpt of a snippet body, which is stored as a doc JSON, a plain text or an
- * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
+ * HTML (`storedBodyPreviewText` keeps the snippet-specific reading of a doc JSON).
  */
 export function snippetBodyExcerpt(
   content: unknown,
