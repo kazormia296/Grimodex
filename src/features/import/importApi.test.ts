@@ -130,7 +130,7 @@ describe("importCodexEntries", () => {
     mockCreateCodexEntry.mockResolvedValue({} as never);
     mockUpdateCodexEntry.mockResolvedValue({} as never);
     mockDeleteCodexEntry.mockResolvedValue(undefined);
-    mockEnsureBuiltinTypes.mockResolvedValue(undefined);
+    mockEnsureBuiltinTypes.mockResolvedValue(false);
     mockListCodexTags.mockResolvedValue([]);
     mockCreateCodexTag.mockResolvedValue({
       id: "new-tag-id",
