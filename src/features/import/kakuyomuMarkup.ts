@@ -247,21 +247,26 @@ const KNOWN_SECTION_KEYS = new Set([
   "本文",
 ]);
 
-function hasKnownSectionAt(lines: string[], index: number): boolean {
+function skipBlankLines(lines: string[], index: number): number {
   while (lines[index]?.trim() === "") index++;
-  const key = SECTION_HEADER.exec(lines[index] ?? "")?.[1];
-  return !!key && (KNOWN_SECTION_KEYS.has(key) || COUNTED_BODY.test(key));
+  return index;
 }
 
-/** Split Kakuyomu 【section】 formatted text into key→value map. */
+interface KakuyomuSections {
+  sections: Map<string, string>;
+  bodyBoundary?: { heading: string; hasFollowingText: boolean };
+  lineCountMismatch?: { declared: number; actual: number };
+}
+
+/** Split Kakuyomu 【section】 formatted text and report episode body boundaries. */
 export function parseKakuyomuSections(
   text: string,
   source: "about" | "episode" = "episode",
-  onLineCountMismatch?: (declared: number, actual: number) => void,
-): Map<string, string> {
+): KakuyomuSections {
   const normalized = text.replace(/\r\n/g, "\n").replace(/^\uFEFF/, "");
   const lines = normalized.split("\n");
   const sections = new Map<string, string>();
+  const result: KakuyomuSections = { sections };
   let currentKey: string | null = null;
   let valueLines: string[] = [];
 
@@ -282,16 +287,27 @@ export function parseKakuyomuSections(
         const count = COUNTED_BODY.exec(currentKey);
         if (!count) break;
 
-        // 宣言行の直後に既知の節がなければ、【通知】なども含めて末尾まで残す。
+        // 本文より前に出た見出しは、宣言行の直後に再登場しても本文として残す。
         const declared = Number(count[1]);
-        if (hasKnownSectionAt(valueLines, declared)) {
-          valueLines.length = declared;
-        } else {
-          const actual = valueLines.length;
-          removeTrailingBlankLines(valueLines);
-          if (declared !== actual && declared !== valueLines.length) {
-            onLineCountMismatch?.(declared, actual);
-          }
+        const end = skipBlankLines(valueLines, declared);
+        const heading = SECTION_HEADER.exec(valueLines[end] ?? "")?.[1];
+        if (
+          heading &&
+          !sections.has(heading) &&
+          (KNOWN_SECTION_KEYS.has(heading) || COUNTED_BODY.test(heading))
+        ) {
+          result.bodyBoundary = {
+            heading,
+            hasFollowingText:
+              skipBlankLines(valueLines, end + 1) < valueLines.length,
+          };
+          valueLines.length = end;
+        }
+
+        const actual = valueLines.length;
+        removeTrailingBlankLines(valueLines);
+        if (declared !== actual && declared !== valueLines.length) {
+          result.lineCountMismatch = { declared, actual };
         }
         break;
       }
@@ -302,7 +318,7 @@ export function parseKakuyomuSections(
     }
   }
   flush();
-  return sections;
+  return result;
 }
 
 /** Extract body text from episode sections (matches 【本文（N行）】). */

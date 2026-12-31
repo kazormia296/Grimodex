@@ -68,7 +68,10 @@ export function parseKakuyomuZip(zipBytes: Uint8Array): KakuyomuParseResult {
     throw new Error("Missing about.txt in Kakuyomu backup ZIP");
   }
 
-  const aboutSections = parseKakuyomuSections(strFromU8(aboutBytes), "about");
+  const { sections: aboutSections } = parseKakuyomuSections(
+    strFromU8(aboutBytes),
+    "about",
+  );
   const metadata = parseAboutMetadata(aboutSections);
   const projectTitle =
     metadata.title ?? i18next.t("import.kakuyomu.defaultProjectTitle");
@@ -137,19 +140,25 @@ function collectEpisodes(
     const m = /^episode_(\d+)\.txt$/.exec(path);
     if (!m) continue;
     const num = Number(m[1]);
-    const sections = parseKakuyomuSections(
+    const { sections, lineCountMismatch, bodyBoundary } = parseKakuyomuSections(
       strFromU8(data),
-      "episode",
-      (declared, actual) => {
-        warnings.push(
-          i18next.t("import.kakuyomu.warnings.bodyLineCountMismatch", {
-            file: path,
-            declared,
-            actual,
-          }),
-        );
-      },
     );
+    if (lineCountMismatch) {
+      warnings.push(
+        i18next.t("import.kakuyomu.warnings.bodyLineCountMismatch", {
+          file: path,
+          ...lineCountMismatch,
+        }),
+      );
+    }
+    if (bodyBoundary?.hasFollowingText) {
+      warnings.push(
+        i18next.t("import.kakuyomu.warnings.bodyEndedAtHeading", {
+          file: path,
+          heading: bodyBoundary.heading,
+        }),
+      );
+    }
     const title =
       sections.get("タイトル")?.trim() ||
       i18next.t("import.kakuyomu.defaultEpisodeTitle", { num });

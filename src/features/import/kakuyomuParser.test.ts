@@ -119,8 +119,25 @@ describe("parseKakuyomuZip", () => {
     expect(result.tree).toMatchObject([{ children: [{ title: "話1", body }] }]);
   });
 
+  it("本文より前に出た【タイトル】以降も全行を残し、行数だけを警告する", () => {
+    const body = "冒頭\n【タイトル】\nEND-ONLY";
+    const result = parseKakuyomuZip(
+      makeKakuyomuZip({
+        "about.txt": FLAT_ABOUT,
+        "episode_0001.txt": `【タイトル】\n話1\n【本文（1行）】\n${body}`,
+      }),
+    );
+    expect(result.tree).toMatchObject([{ children: [{ title: "話1", body }] }]);
+    expect(result.warnings).toEqual([
+      "episode_0001.txt: 本文の行数が見出しの記載（1行）と異なります。ファイル内の3行を読み込みました。",
+    ]);
+  });
+
+  const headingWarning =
+    "episode_0001.txt: 【更新日時】から後ろは、本文に入れませんでした。続きの文が入っていないか、元のファイルで確かめてください。";
+
   it.each(["", "\n\u3000\n"])(
-    "宣言行の直後の空行%jを飛ばした先が既知の節なら本文を終える",
+    "宣言行の直後の空行%jを飛ばした先が既知の節なら本文を終え、見出し名を知らせる",
     (gap) => {
       const result = parseKakuyomuZip(
         makeKakuyomuZip({
@@ -129,9 +146,41 @@ describe("parseKakuyomuZip", () => {
         }),
       );
       expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
-      expect(result.warnings).toEqual([]);
+      expect(result.warnings).toEqual([headingWarning]);
     },
   );
+
+  it.each([1, 2, 3])(
+    "見出し直前の空行を除く1行にも含む3行にも合わない時だけ両方警告する（宣言%d行）",
+    (lines) => {
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（${lines}行）】\r\n本文\r\n\r\n\u3000\r\n【更新日時】\r\n2026-01-01`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
+      expect(result.warnings).toEqual(
+        lines === 2
+          ? [
+              "episode_0001.txt: 本文の行数が見出しの記載（2行）と異なります。ファイル内の3行を読み込みました。",
+              headingWarning,
+            ]
+          : [headingWarning],
+      );
+    },
+  );
+
+  it("本文を終えた見出しの後ろが空行だけなら警告しない", () => {
+    const result = parseKakuyomuZip(
+      makeKakuyomuZip({
+        "about.txt": FLAT_ABOUT,
+        "episode_0001.txt": "【本文（1行）】\n本文\n【更新日時】\n　\n",
+      }),
+    );
+    expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
+    expect(result.warnings).toEqual([]);
+  });
 
   it.each([3, 5, 4])(
     "末尾の空行を除く3行か含む5行に一致する時だけ警告しない（宣言%d行）",
