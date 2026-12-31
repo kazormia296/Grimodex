@@ -190,7 +190,9 @@ describe("generateCorrelationBoard", () => {
         includeParentFrames: false,
         engine: new SyncForceLayoutEngine(),
       }),
-    ).rejects.toThrow(i18next.t("map.correlation.unreadableAliases", { items: "c1" }));
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", { items: "c1" }),
+    );
     expect(mockInvoke).not.toHaveBeenCalledWith(
       "map_write_bundle",
       expect.anything(),
@@ -251,7 +253,9 @@ describe("generateCorrelationBoard", () => {
         includeParentFrames: false,
         engine: new SyncForceLayoutEngine(),
       }),
-    ).rejects.toThrow(i18next.t("map.correlation.unreadableAliases", { items: "c2" }));
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", { items: "c2" }),
+    );
     expect(captured.payload).toBeNull();
   });
 
