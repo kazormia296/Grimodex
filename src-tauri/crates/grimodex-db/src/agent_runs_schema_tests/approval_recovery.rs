@@ -52,8 +52,42 @@ fn waiting(db: &Database, run_id: &str, args: serde_json::Value, detached: bool)
     .expect("open approval");
 }
 
+/// 次の起動の回収（owner はこの process のものではない）。
 fn recover(db: &Database) -> Vec<RecoveryResult> {
+    agent_runs::recover_other_process_owner(db, &temp_workspace(), "dead", 0, &[]).expect("recover")
+}
+
+/// 同じ起動の中の回収。
+fn recover_same_process(db: &Database) -> Vec<RecoveryResult> {
     agent_runs::recover_owner(db, &temp_workspace(), "dead", 0, &[]).expect("recover")
+}
+
+fn runs(db: &Database) -> Vec<Vec<SqlValue>> {
+    rows(db, "SELECT * FROM agent_runs ORDER BY run_id")
+}
+
+fn interrupt(db: &Database, run_id: &str, reason: InterruptReason) {
+    let (status, version, _) = run_state(db, run_id);
+    let status = match status.as_str() {
+        "running" => ActiveStatus::Running,
+        "waiting_approval" => ActiveStatus::WaitingApproval,
+        "waiting_user" => ActiveStatus::WaitingUser,
+        other => panic!("中断できない状態: {other}"),
+    };
+    agent_runs::interrupt_run(db, run_id, "dead", status, version, reason).expect("interrupt");
+}
+
+fn assert_closed(db: &Database, id: &str) {
+    assert_eq!(
+        payload(db, id),
+        (
+            "cancelled".into(),
+            1,
+            String::new(),
+            Some(String::new()),
+            None
+        )
+    );
 }
 
 fn rows(db: &Database, sql: &str) -> Vec<Vec<SqlValue>> {
@@ -126,16 +160,7 @@ fn 全文の無い承認待ちは回収で閉じて空になる() {
         );
 
         assert_interrupted_by_shutdown(&db, "r");
-        assert_eq!(
-            payload(&db, "r"),
-            (
-                "cancelled".into(),
-                1,
-                String::new(),
-                Some(String::new()),
-                None
-            )
-        );
+        assert_closed(&db, "r");
         assert_eq!(
             agent_runs::get_pending_approval(&db, "r").expect("pending"),
             None
@@ -298,10 +323,192 @@ fn 承認待ちを閉じる回収は繰り返しても同じ結果になる() {
     seed(&db, &["r"]);
     waiting(&db, "r", json!(null), true);
     assert_eq!(recover(&db).len(), 1);
-    let runs = "SELECT * FROM agent_runs ORDER BY run_id";
-    let before = (rows(&db, runs), interactions(&db));
+    let before = (runs(&db), interactions(&db));
 
     assert!(recover(&db).is_empty());
 
-    assert_eq!((rows(&db, runs), interactions(&db)), before);
+    assert_eq!((runs(&db), interactions(&db)), before);
+}
+
+#[test]
+fn 中断済みの回の承認待ちは理由を問わず次の起動で閉じる() {
+    for reason in [
+        InterruptReason::AppShutdown,
+        InterruptReason::RendererLost,
+        InterruptReason::WorkspaceSwitched,
+        InterruptReason::ProfileSwitched,
+    ] {
+        for detached in [false, true] {
+            let db = current_schema_memory().expect("schema");
+            seed(&db, &["r"]);
+            waiting(&db, "r", json!(null), detached);
+            interrupt(&db, "r", reason);
+            let before = (runs(&db), interactions(&db));
+
+            assert!(recover_same_process(&db).is_empty());
+            assert_eq!((runs(&db), interactions(&db)), before);
+
+            assert!(recover(&db).is_empty());
+            assert_closed(&db, "r");
+            assert_eq!(runs(&db), before.0);
+        }
+    }
+}
+
+#[test]
+fn 同じ起動で中断した回の承認待ちは次の起動まで残る() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!(null), false);
+    let pending = interactions(&db);
+
+    assert_eq!(
+        recover_same_process(&db)[0].outcome,
+        RecoveryOutcome::Interrupted
+    );
+    assert_interrupted_by_shutdown(&db, "r");
+    assert_eq!(interactions(&db), pending);
+    assert!(recover_same_process(&db).is_empty());
+    assert_eq!(interactions(&db), pending);
+    let run = runs(&db);
+
+    assert!(recover(&db).is_empty());
+
+    assert_closed(&db, "r");
+    assert_eq!(runs(&db), run);
+}
+
+#[test]
+fn 期限に満たず進行中のまま残る回の承認待ちは閉じない() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!(null), true);
+    let before = (runs(&db), interactions(&db));
+
+    assert!(
+        agent_runs::recover_other_process_owner(&db, &temp_workspace(), "dead", 86_400, &[])
+            .expect("recover")
+            .is_empty()
+    );
+
+    assert_eq!((runs(&db), interactions(&db)), before);
+}
+
+#[test]
+fn owner_の_lock_を持つ側がある間は承認待ちを閉じない() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!(null), true);
+    interrupt(&db, "r", InterruptReason::AppShutdown);
+    let workspace = temp_workspace();
+    let lock = agent_runs::try_lock_owner(&workspace, "dead").expect("lock");
+    let before = (runs(&db), interactions(&db));
+    let recover_here = || {
+        agent_runs::recover_other_process_owner(&db, &workspace, "dead", 0, &[]).expect("recover")
+    };
+
+    assert!(recover_here().is_empty());
+    assert_eq!((runs(&db), interactions(&db)), before);
+
+    drop(lock);
+    assert!(recover_here().is_empty());
+    assert_closed(&db, "r");
+}
+
+#[test]
+fn 回収の対象は進行中の回と承認待ちが残る中断した回の_owner() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["live", "kept", "decided", "question", "none"]);
+    for (run_id, owner) in [
+        ("live", "owner-live"),
+        ("kept", "owner-kept"),
+        ("decided", "owner-decided"),
+        ("question", "owner-question"),
+        ("none", "owner-none"),
+    ] {
+        let run = RunStart {
+            route: RunRoute::Mastra,
+            ..start(run_id, run_id, owner)
+        };
+        agent_runs::start_run(&db, &run).expect("start");
+        agent_runs::append_tool_calls(&db, run_id, owner, vec![entry(EXECUTION_ID, json!(null))])
+            .expect("append");
+    }
+    let basis = [target_basis_entry(AnalysisReadBasisRevision::Version(
+        "1".into(),
+    ))];
+    for (run_id, owner) in [("kept", "owner-kept"), ("decided", "owner-decided")] {
+        open_detached_approval(
+            &db,
+            &OpenApproval {
+                owner,
+                ..open(run_id, run_id, EXECUTION_ID, 0, &basis)
+            },
+        )
+        .expect("open");
+    }
+    decide_detached_approval(
+        &db,
+        &DetachedApproval {
+            run_id: "decided",
+            owner: "owner-decided",
+            run_version: 1,
+            interaction_id: "decided",
+            interaction_version: 0,
+            execution_id: EXECUTION_ID,
+            tool_call_id: "tool",
+        },
+        ApprovalDecision::Approved,
+    )
+    .expect("decide");
+    agent_runs::open_user_question(
+        &db,
+        &OpenQuestion {
+            interaction_id: "question",
+            run_id: "question",
+            owner: "owner-question",
+            expected_version: 0,
+            execution_id: EXECUTION_ID,
+            tool_call_id: "tool",
+            args_digest: "digest",
+            request: "質問",
+        },
+    )
+    .expect("question");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_runs SET status='interrupted',interrupt_reason='app_shutdown'
+              WHERE run_id<>'live'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("interrupt");
+
+    assert_eq!(
+        agent_runs::list_owners_to_recover(&db).expect("list owners"),
+        ["owner-kept", "owner-live"]
+    );
+}
+
+#[test]
+fn 回収の対象の列挙は索引を使う() {
+    let db = current_schema_memory().expect("schema");
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            agent_runs::OWNERS_TO_RECOVER_SQL
+        ))?;
+        let plan = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        println!("{plan:#?}");
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("idx_agent_run_interactions_one_pending_root")),
+            "承認待ちの部分索引を使わない: {plan:?}"
+        );
+        Ok(())
+    })
+    .expect("explain");
 }
