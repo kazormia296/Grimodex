@@ -201,6 +201,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 
 vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(() => ""),
+  extractTextNodesOnly: vi.fn(() => ""),
 }));
 
 vi.mock("@/features/tree/treeStore", async (importOriginal) => {

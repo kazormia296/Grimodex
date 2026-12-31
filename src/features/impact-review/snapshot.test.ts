@@ -434,6 +434,69 @@ describe("buildCodexSnapshot", () => {
     },
   );
 
+  it("ルビを含む本文・詳細と段階の上書きを、保存済みの平文からの変更としない", async () => {
+    const content = JSON.stringify({
+      type: "paragraph",
+      content: [
+        { type: "text", text: "新" },
+        { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+        { type: "text", text: "駅" },
+      ],
+    });
+    mockInvoke.mockResolvedValueOnce({
+      rows: [
+        proxyRow({
+          kind: "entry",
+          projectId: "p",
+          entryType: "place",
+          entryName: "駅",
+          content,
+          contextMode: "mentioned",
+          sourceLineage: "l",
+          sourceSeq: "1",
+        }),
+        proxyRow({
+          kind: "detail",
+          detailId: "d",
+          detailName: "場所",
+          detailValue: content,
+        }),
+        proxyRow({
+          kind: "phase",
+          phaseId: "a",
+          phaseLabel: "後",
+          phaseContent: content,
+        }),
+        proxyRow({
+          kind: "phase-detail",
+          phaseId: "a",
+          phaseDetailId: "d",
+          phaseDetailName: "場所",
+          phaseDetailValue: content,
+        }),
+      ],
+    });
+    const { snapshot } = (await buildCodexSnapshot("e"))!;
+    const details = [{ definitionId: "d", name: "場所", value: "新 駅" }];
+    const previous: CodexSnapshot = {
+      name: "駅",
+      summary: "",
+      aliases: [],
+      contentPlain: "新 駅",
+      details,
+      phases: [
+        {
+          phaseId: "a",
+          label: "後",
+          summary: null,
+          contentPlain: "新 駅",
+          details,
+        },
+      ],
+    };
+    expect(computeCodexDiff(previous, snapshot)).toEqual([]);
+  });
+
   it("runs the atomic snapshot query against the browser mock connection", async () => {
     const browser = await createBrowserMock({
       allowProtectedWriterTestFixtures: true,

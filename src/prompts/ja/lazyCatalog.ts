@@ -18,6 +18,7 @@ import {
   buildSessionTitlePromptJa,
 } from "./chatApi";
 import { buildCandidateJudgmentPromptJa } from "./cj";
+import { buildRelationClassifyPromptJa } from "./codexRelationClassify";
 import { buildYomiEstimationPromptJa } from "./codexYomi";
 
 // 同期の入口で使う項目は index.ts に残し、非同期の入口からだけ読む。
@@ -46,6 +47,9 @@ export const JA_LAZY_CATALOG = {
   },
   codexJudgment: {
     buildCandidateJudgmentPrompt: buildCandidateJudgmentPromptJa,
+  },
+  codexRelationClassify: {
+    buildRelationClassifyPrompt: buildRelationClassifyPromptJa,
   },
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptJa,

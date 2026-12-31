@@ -10,12 +10,11 @@ import {
   FULL_CHECK_STEP_LABEL_KEY,
   FULL_CHECK_STEP_ORDER,
   useFullCheckStore,
-  trackFullCheckRun,
   resetFullCheckRuns,
   type FullCheckStepId,
   type FullCheckStepState,
 } from "./fullCheckStore";
-import { executeStep, type StepResult } from "./fullCheckSteps";
+import { bindFullCheckSteps, type StepResult } from "./fullCheckSteps";
 
 /**
  * fullCheck.ts — 全体チェックのオーケストレータ本体。
@@ -97,6 +96,8 @@ export async function runFullCheck(
     (id) => enabled[id] && !(id === "lint" && scope.type === "scene"),
   );
   if (steps.length === 0) return;
+  const run = bindFullCheckSteps();
+  if (!run) return;
 
   // per-step 進捗の初期化: 対象=pending / 非対象=skipped（OFF は unchecked、
   // enabled なのに除外される lint は sceneLint = scene スコープの live lint 済み）。
@@ -122,15 +123,13 @@ export async function runFullCheck(
 
   let findings = 0;
   let blocked = false;
-  // 全体チェック自身が起動した run だけを中止対象へ絞るためのフック。onRunStarted
-  // で run_id を追跡集合へ記録し、requestCancel はその集合のみを abort する。
-  const hooks = { onRunStarted: (runId: string) => trackFullCheckRun(runId) };
   // ループ全体を try/finally で包み、runner の payload build / flush / IPC が
   // reject しても running を恒久ロックしない（finally で必ず false へ復帰）。
   // throw した観点は failures に積んで続行する（continue-on-error）。
   try {
     for (const step of steps) {
-      if (useFullCheckStore.getState().cancelRequested) break;
+      if (!run.isCurrent() || useFullCheckStore.getState().cancelRequested)
+        break;
       // 現ステップの run のみを中止対象にする（ステップは直列 await なので、前
       // ステップの run は全て終端済み。集合をリセットしても取りこぼしはない）。
       resetFullCheckRuns();
@@ -140,13 +139,13 @@ export async function runFullCheck(
       }));
       let res: StepResult;
       try {
-        res = await executeStep(step, runScope, hooks);
+        res = await run.execute(step, runScope);
       } catch (e) {
         res = {
           error: d2aFailureText(e, e instanceof Error ? e.message : String(e)),
         };
       }
-      if (res.blocked) {
+      if (res.blocked || !run.isCurrent()) {
         blocked = true;
         break;
       }
@@ -172,9 +171,9 @@ export async function runFullCheck(
       useFullCheckStore.setState((s) => ({ done: s.done + 1 }));
     }
   } finally {
-    // runState は中止・完走とも "done"（パイプラインを閉じるまで維持）。
-    // blocked（ガード拒否）のみ即 "idle" へ戻す。lastFinishedAt / findingsTotal
-    // は完走時（cancel でも blocked でもない）だけ確定する。
+    // 切替とガード拒否では旧パイプラインを残さず、完走扱いにしない。
+    blocked ||= !run.isCurrent();
+    run.dispose();
     const completed = !blocked && !useFullCheckStore.getState().cancelRequested;
     useFullCheckStore.setState({
       running: false,
@@ -191,6 +190,6 @@ export async function runFullCheck(
 
   const { cancelRequested, failures } = useFullCheckStore.getState();
 
-  // blocked（ガード拒否）はガードが既に toast 済み。完了トーストは出さない。
+  // ガード拒否や切替後は完了トーストを出さない。
   if (!blocked) finishToast(cancelRequested, failures, findings);
 }
