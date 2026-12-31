@@ -260,6 +260,7 @@ describe("generateCorrelationBoard", () => {
   });
 
   it("abbreviates the unreadable item names after five", async () => {
+    const sep = i18next.language === "ja" ? "、" : ", ";
     const ids = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
     listCodexEntriesMock.mockResolvedValue(ids.map((id) => character(id)));
     buildReportMock.mockResolvedValue(
@@ -277,7 +278,14 @@ describe("generateCorrelationBoard", () => {
         includeParentFrames: false,
         engine: new SyncForceLayoutEngine(),
       }),
-    ).rejects.toThrow(i18next.t("common.more", { count: 2 }));
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", {
+        items:
+          ["c1", "c2", "c3", "c4", "c5"].join(sep) +
+          sep +
+          i18next.t("common.more", { count: 2 }),
+      }),
+    );
     expect(captured.payload).toBeNull();
   });
 
