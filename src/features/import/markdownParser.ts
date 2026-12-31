@@ -31,7 +31,7 @@ const lineBreak = /\r{0,2}\n/;
 type MarkdownMode = "single" | "multi";
 
 function matchHeading(line: string, mode: MarkdownMode) {
-  const match = /^(#{1,6})\s(.*)\r?$/.exec(line);
+  const match = /^(#{1,6})\s(.*)\s*$/.exec(line);
   if (!match) return;
   const level = match[1]!.length;
   const text = match[2]!;
@@ -48,47 +48,70 @@ function columns(prefix: string): number {
   return col;
 }
 
-/** Index explicit closes backwards, keeping the next independent block in view. */
+/** Remember the list text column even when the fence starts on a later line. */
+function fenceMarkers(lines: string[], mode: MarkdownMode) {
+  const markers = [];
+  let contentIndent = 0;
+  for (const [i, line] of lines.entries()) {
+    if (line.startsWith("#") && matchHeading(line, mode)) {
+      markers.push({ i });
+      contentIndent = 0;
+      continue;
+    }
+    const prefix =
+      /^([ \t]*)((?:[-+*]|\d{1,9}[.)])[ \t]{1,4})?(`{3,}|~{3,})?/.exec(line)!;
+    const [, space, list, run] = prefix;
+    if (space!.length === line.length) continue;
+    const indent = columns(space!);
+    if (indent < contentIndent) contentIndent = 0;
+    if (list) {
+      if (indent > 3) continue;
+      contentIndent = columns(space! + list);
+    }
+    if (run) {
+      markers.push({
+        i,
+        indent,
+        list,
+        contentIndent,
+        run,
+        rest: line.slice(prefix[0].length),
+      });
+    }
+  }
+  return markers;
+}
+
+/** Index explicit closes backwards, stopping at independent openings. */
 function fenceEnds(lines: string[], mode: MarkdownMode) {
   const ends = new Map<number, number>();
   // Nearest closing line by marker, indentation and opening run length.
   const backticks: number[][] = [];
   const tildes: number[][] = [];
-  let nextBlock = Infinity;
+  let nextOpening = Infinity;
   let nextHeading = Infinity;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    if (line.startsWith("#")) {
-      if (matchHeading(line, mode)) nextHeading = i;
+  for (const marker of fenceMarkers(lines, mode).reverse()) {
+    if (marker.run === undefined) {
+      nextHeading = marker.i;
       continue;
     }
-    const marker =
-      /^([ \t]*)((?:[-+*]|\d{1,9}[.)])[ \t]{1,4})?(`{3,}|~{3,})/.exec(line);
-    if (!marker) continue;
-    const indent = columns(marker[1]!);
-    const list = marker[2];
-    const run = marker[3]!;
-    const rest = line.slice(marker[0].length);
+    const { i, indent, list, contentIndent, run, rest } = marker;
     const tilde = run[0] === "~";
     const closes = tilde ? tildes : backticks;
     const bare = /^[ \t]*$/.test(rest);
-    // Bare tildes are manuscript separators, not opening fences.
-    if (indent <= 3 && (tilde ? !bare : !rest.includes("`"))) {
-      const contentIndent = list ? columns(marker[1]! + list) : 0;
+    // 小説では言語指定のない ~~~ は場面の区切り線。閉じには使うが開きにはしない。
+    if (indent <= contentIndent + 3 && (tilde ? !bare : !rest.includes("`"))) {
       let end = Infinity;
       for (let col = 0; col <= contentIndent + 3; col++) {
         end = Math.min(end, closes[col]?.[run.length] ?? Infinity);
       }
-      // A heading at column zero ends the list before any later closing marker.
-      if (list && nextHeading < end) end = Infinity;
-      if (end !== Infinity) {
-        nextBlock = i;
-        ends.set(i, end);
-      } else if (!tilde) {
-        // A later block is literal inside a top-level fence. For a lone
-        // unfinished fence, retain the importer's heading recovery instead.
-        ends.set(i, !list && nextBlock !== Infinity ? lines.length - 1 : i);
-      }
+      // A new language fence or a heading outside the list breaks the pair.
+      const boundary = contentIndent
+        ? Math.min(nextHeading, nextOpening)
+        : nextOpening;
+      if (end < boundary) ends.set(i, end);
+      else if (!tilde) ends.set(i, i); // Keep unfinished backtick preambles.
+      if (!bare) nextOpening = i;
     }
     if (!list && bare) {
       const atIndent = (closes[indent] ??= []);
@@ -191,7 +214,10 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
         continue;
       }
 
-      if (level === chapterLevel || (!title && !currentChapter)) {
+      if (
+        level === chapterLevel ||
+        (!title && !currentChapter && titleIndex < 0)
+      ) {
         flushScene();
         currentScene = null;
         const loneEmptyH1 = !title && level === 1 && headings.size === 1;

@@ -20,7 +20,76 @@ function makeZip(files: Record<string, string>): Uint8Array {
   return zipSync(input);
 }
 
+const continuedLists = [
+  ["箇条書きの閉じ忘れ", "- item\n  ```sh\n  code"],
+  ["箇条書きの4桁の閉じ", "- a\n  ```\n  code\n    ```"],
+  ["番号付きの4桁の開き", "1. a\n    ```sh\n    code\n   ```"],
+  ["タブで始まる開き", "- a\n\t```sh\n\tcode\n  ```"],
+] as const;
+const nextBlock = "```\nTwo\n```";
+const emptyAfterTitle = "# T\n#  \n## C\n### S\nB";
+
 describe("parseMarkdownSingle", () => {
+  it.each(continuedLists)(
+    "リストの続きの%sでも次の場面を分ける",
+    (_, first) => {
+      const result = parseMarkdownSingle(
+        `# C\n## S1\n${first}\n## S2\n${nextBlock}`,
+      );
+      expect(result.chapters).toMatchObject([
+        {
+          title: "C",
+          scenes: [
+            { title: "S1", bodyMarkdown: first },
+            { title: "S2", bodyMarkdown: nextBlock },
+          ],
+        },
+      ]);
+    },
+  );
+
+  it("リストの続きで閉じ忘れても別種の囲みまでの章を残す", () => {
+    const first = continuedLists[0][1];
+    const second = "~~~md\n# x\n~~~";
+    const result = parseMarkdownSingle(
+      `# C\n## S1\n${first}\n# D\n## S2\n${second}`,
+    );
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S1", bodyMarkdown: first }] },
+      { title: "D", scenes: [{ title: "S2", bodyMarkdown: second }] },
+    ]);
+  });
+
+  it.each(["\u2028", "\u2029"])(
+    "行末の %j があっても章と本文を残す",
+    (suffix) => {
+      expect(parseMarkdownSingle(`# 章${suffix}\nBODY`).chapters).toMatchObject(
+        [{ title: "章", scenes: [{ bodyMarkdown: "BODY" }] }],
+      );
+    },
+  );
+
+  it("行末の U+2028 があっても場面を分ける", () => {
+    expect(
+      parseMarkdownSingle("# C\n## S1\u2028\nOne\n## S2\nTwo").chapters,
+    ).toMatchObject([
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: "One" },
+          { title: "S2", bodyMarkdown: "Two" },
+        ],
+      },
+    ]);
+  });
+
+  it("作品名に続く同じ深さの空見出しから章を作らない", () => {
+    const result = parseMarkdownSingle(emptyAfterTitle);
+    expect(result.projectTitle).toBe("T");
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S" }] },
+    ]);
+  });
+
   it("parses canonical # title / ## chapter / ### scene", () => {
     const md = `# My Novel
 by Author
@@ -118,8 +187,9 @@ Content here.
   });
 
   it("フェンス内の見出しは階層の推定から除き、閉じた後の場面で分割する", () => {
+    // 「~~~~ text」は言語指定付きの新しい開きなので、ここでは深すぎる閉じを使う。
     const body =
-      "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n~~~~ text\n## Code\n~~~~~";
+      "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n    ~~~~\n## Code\n~~~~~";
     const parsed = parseMarkdownSingle(
       `# Chapter\n## First\n${body}\n## Second\nEnd`,
     );
@@ -131,6 +201,27 @@ Content here.
           { title: "Second", bodyMarkdown: "End" },
         ],
       },
+    ]);
+  });
+
+  it("長い囲みでも言語指定付きの新しい開きの前で見出しを拾い直す", () => {
+    const body =
+      "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n~~~~ text\n## Code\n~~~~~";
+    const result = parseMarkdownSingle(
+      `# Chapter\n## First\n${body}\n## Second\nEnd`,
+    );
+    expect(result.chapters).toMatchObject([
+      {
+        title: "First",
+        scenes: [
+          { title: "First", bodyMarkdown: "Intro\n\n  ~~~~md" },
+          {
+            title: "Example",
+            bodyMarkdown: "~~~\n```\n~~~~ text\n## Code\n~~~~~",
+          },
+        ],
+      },
+      { title: "Second", scenes: [{ bodyMarkdown: "End" }] },
     ]);
   });
 
@@ -191,6 +282,19 @@ Content here.
         scenes: [
           { title: "S1", bodyMarkdown: first },
           { title: "S2", bodyMarkdown: second },
+        ],
+      },
+    ]);
+  });
+
+  it("言語のないバッククォートだけなら出現順に開閉する", () => {
+    const body = "```\nOne\n## Example\n```";
+    const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nTwo`);
+    expect(result.chapters).toMatchObject([
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: body },
+          { title: "S2", bodyMarkdown: "Two" },
         ],
       },
     ]);
@@ -264,7 +368,7 @@ Content here.
     ]);
   });
 
-  it("~~~ だけの区切り線の間でも場面を分ける", () => {
+  it("小説では言語指定のない ~~~ は区切り線なので、間の見出しでも場面を分ける", () => {
     const result = parseMarkdownSingle("# C\n## S1\nOne\n~~~\n## S2\nTwo\n~~~");
     expect(result.chapters).toMatchObject([
       {
@@ -276,13 +380,38 @@ Content here.
     ]);
   });
 
-  it("通常の閉じ忘れに続く別種のフェンスも末尾まで本文に残す", () => {
-    const body = "```\nOne\n~~~md\n# Comment\n~~~\n## S2\nEnd";
-    const result = parseMarkdownSingle(`# C\n## S1\n${body}`);
+  it("閉じ忘れに続く別種の囲みの後で場面を分ける", () => {
+    // 次の言語指定付きの開きで前の囲みを無効にし、末尾まで巻き込まない。
+    const body = "```\nOne\n~~~md\n# Comment\n~~~";
+    const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
     expect(result.chapters).toMatchObject([
-      { scenes: [{ title: "S1", bodyMarkdown: body }] },
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: body },
+          { title: "S2", bodyMarkdown: "End" },
+        ],
+      },
     ]);
   });
+
+  it.each(["```js", "~~~md", "``` js", "~~~ md"])(
+    "言語指定付きの %s より前の閉じ忘れで場面を吸収しない",
+    (open) => {
+      const second = `${open}\n# x\n${open.slice(0, 3)}`;
+      const first = `${open.slice(0, 3)}sh\nOne`;
+      const result = parseMarkdownSingle(
+        `# C\n## S1\n${first}\n## S2\n${second}`,
+      );
+      expect(result.chapters).toMatchObject([
+        {
+          scenes: [
+            { title: "S1", bodyMarkdown: first },
+            { title: "S2", bodyMarkdown: second },
+          ],
+        },
+      ]);
+    },
+  );
 
   it("フェンス・リスト・空見出し・改行の全行が題名と本文に過不足なく残る", () => {
     // 除くのはこの一覧の見出し記号と区切り空白、各入力で指定した前後の空行だけ。
@@ -295,12 +424,29 @@ Content here.
       "## T",
       "### C",
       "#### S",
+      "# D",
+      "# 章\u2028",
+      "# 章\u2029",
+      "## S1\u2028",
+      "# T",
+      "## C",
+      "### S",
     ];
     const sources: {
       source: string;
       blanks?: number[];
       synthetic?: string[];
     }[] = [
+      ...continuedLists.map(([, first]) => ({
+        source: `# C\n## S1\n${first}\n## S2\n${nextBlock}`,
+      })),
+      {
+        source: `# C\n## S1\n${continuedLists[0][1]}\n# D\n## S2\n~~~md\n# x\n~~~`,
+      },
+      { source: "# 章\u2028\nBODY", synthetic: ["章"] },
+      { source: "# 章\u2029\nBODY", synthetic: ["章"] },
+      { source: "# C\n## S1\u2028\nOne\n## S2\nTwo" },
+      { source: emptyAfterTitle },
       { source: "Intro\n```\n# x\nCODE\n```\n# C\n## S1\nB" },
       { source: "##  \r\nBODY\r\n## S2\r\nEND", synthetic: ["", "S2"] },
       {
@@ -337,7 +483,10 @@ Content here.
       if (projectTitle !== "Imported Project") imported.push(projectTitle);
       const expected = source.split(/\r*\n/).flatMap((line, i) => {
         if (blanks.includes(i + 1)) return [];
-        return headings.includes(line) ? line.replace(/^#+ +/, "") : line;
+        if (source === emptyAfterTitle && line === "#  ") return line;
+        return headings.includes(line)
+          ? line.replace(/^#+ +/, "").trimEnd()
+          : line;
       });
       // 章直下の本文用に自動生成する場面名も数え、同じ行の余分な複製を検出する。
       expect(imported.sort(), source).toEqual(

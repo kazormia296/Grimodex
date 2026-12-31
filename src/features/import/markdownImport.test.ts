@@ -62,6 +62,22 @@ it("Markdown ZIP: 表に続くコードブロックの # 行も保存する", as
   });
 });
 
+it("作品名に続く空見出しから Untitled フォルダを書き込まない", async () => {
+  const { chapters } = parseMarkdownSingle("# T\n#  \n## C\n### S\nB");
+  vi.mocked(createNode).mockClear();
+  expect((await importTree(chaptersToImportedNodes(chapters))).errors).toEqual(
+    [],
+  );
+  expect(
+    vi
+      .mocked(createNode)
+      .mock.calls.map(([node]) => [node.nodeType, node.title]),
+  ).toEqual([
+    ["folder", "C"],
+    ["scene", "S"],
+  ]);
+});
+
 it.each([
   [
     "箇条書き",
