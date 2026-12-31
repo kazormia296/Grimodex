@@ -93,8 +93,9 @@ pub fn markdown_to_prosemirror(md: &str) -> String {
     let mut text = String::new();
     // 段落内の LF / CRLF は原文どおり残し、末尾も空行と同じように確定する。
     for line in md.split_inclusive('\n').chain([""]) {
-        // 全角空白だけの行も本文として残す。
-        if !line.trim_ascii().is_empty() {
+        // U+3000 を含む空白だけの行は本文として残す（それ以外の空白だけの行は区切り）。
+        let blank = line.trim().is_empty() && !line.contains('\u{3000}');
+        if !blank {
             text.push_str(line);
         } else if !text.is_empty() {
             let para = text.trim_end_matches(['\r', '\n']);
@@ -198,6 +199,28 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&pm).unwrap();
         assert_eq!(doc["content"][0]["content"][0]["text"], "甲\n　　\n乙");
         assert_eq!(doc["content"][1]["content"][0]["text"], "丙");
+    }
+
+    #[test]
+    fn blank_line_rule_keeps_only_lines_with_fullwidth_space() {
+        let texts = |md: &str| -> Vec<String> {
+            let doc: serde_json::Value = serde_json::from_str(&markdown_to_prosemirror(md)).unwrap();
+            doc["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["content"][0]["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // 全角空白だけの行は段落の文字として残る
+        assert_eq!(texts("甲\n　\n乙"), vec!["甲\n　\n乙"]);
+        // 半角と全角の混在も残る
+        assert_eq!(texts("甲\n 　 \n乙"), vec!["甲\n 　 \n乙"]);
+        // U+00A0 だけの行は区切り
+        assert_eq!(texts("甲\n\u{a0}\n乙"), vec!["甲", "乙"]);
+        // 空行・半角空白だけの行は区切り
+        assert_eq!(texts("甲\n\n乙"), vec!["甲", "乙"]);
+        assert_eq!(texts("甲\n \n乙"), vec!["甲", "乙"]);
     }
 
     #[test]
