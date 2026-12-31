@@ -1,6 +1,6 @@
 import { jsonSchema } from "ai";
 import { createTool } from "@mastra/core/tools";
-import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
+import type { createDurableMemorySteps } from "./durableMemorySteps.js";
 import type { MastraAgentToolBinding } from "../../shared/agentToolBinding.js";
 
 import {
@@ -46,16 +46,10 @@ export function createMastraAgentTools(input: {
   readonly signal: AbortSignal;
   readonly isToolDeclared?: (name: string) => boolean;
   readonly isTurnStopped?: () => boolean;
-  readonly onSourceBasis?: (
-    toolCallId: string,
-    toolName: string,
-    basis: readonly AnalysisReadBasisEntryV1[],
-  ) => void;
-  readonly fillToolStep?: (
-    toolCallId: string,
-    toolName: string,
-    result: string | { type: "error-text"; value: string },
-  ) => Promise<void>;
+  readonly steps?: Pick<
+    ReturnType<typeof createDurableMemorySteps>,
+    "fill" | "canExecute" | "stopped"
+  >;
   readonly onToolStart?: (event: {
     readonly toolCallId: string;
     readonly toolName: string;
@@ -95,11 +89,16 @@ export function createMastraAgentTools(input: {
               context.abortSignal?.aborted === true ||
               input.signal.aborted ||
               input.isTurnStopped?.() === true;
-            if (isStopped()) return TURN_STOPPED_RESULT;
+            const stopped = () => {
+              input.steps?.stopped();
+              return TURN_STOPPED_RESULT;
+            };
+            if (isStopped()) return stopped();
             input.onToolStart?.({ toolCallId, toolName: name });
             if (
               binding === undefined ||
-              input.isToolDeclared?.(name) === false
+              input.isToolDeclared?.(name) === false ||
+              input.steps?.canExecute(toolCallId, name) === false
             ) {
               const message = `Tool not available this turn: ${name}`;
               input.onToolResult?.({
@@ -113,8 +112,8 @@ export function createMastraAgentTools(input: {
                 input.tokenBudget,
                 input.countTokens,
               );
-              if (input.fillToolStep)
-                await input.fillToolStep(toolCallId, name, {
+              if (input.steps)
+                await input.steps.fill(toolCallId, name, {
                   type: "error-text",
                   value,
                 });
@@ -126,10 +125,10 @@ export function createMastraAgentTools(input: {
               result = await binding.execute(args, {
                 toolCallId,
                 signal: context.abortSignal ?? input.signal,
-                ...(input.onSourceBasis ? { includeSourceBasis: true } : {}),
+                ...(input.steps ? { includeSourceBasis: true } : {}),
               });
             } catch (error) {
-              if (isStopped()) return TURN_STOPPED_RESULT;
+              if (isStopped()) return stopped();
               let message: string;
               if (binding.readOnly !== true) {
                 message =
@@ -161,8 +160,8 @@ export function createMastraAgentTools(input: {
                       input.tokenBudget,
                       input.countTokens,
                     );
-              if (input.fillToolStep)
-                await input.fillToolStep(toolCallId, name, {
+              if (input.steps)
+                await input.steps.fill(toolCallId, name, {
                   type: "error-text",
                   value,
                 });
@@ -171,10 +170,8 @@ export function createMastraAgentTools(input: {
               throw new Error(value, { cause: error });
             }
 
-            if (isStopped()) return TURN_STOPPED_RESULT;
+            if (isStopped()) return stopped();
 
-            if (result.sourceBasis)
-              input.onSourceBasis?.(toolCallId, name, result.sourceBasis);
             const formatted = formatToolResult(
               { text: result.text, summary: result.summary },
               input.tokenBudget,
@@ -186,8 +183,13 @@ export function createMastraAgentTools(input: {
               tokens: result.tokensUsed,
               summary: result.summary,
             });
-            if (input.fillToolStep)
-              await input.fillToolStep(toolCallId, name, formatted.content);
+            if (input.steps)
+              await input.steps.fill(
+                toolCallId,
+                name,
+                formatted.content,
+                result,
+              );
             return formatted.content;
           },
         }),

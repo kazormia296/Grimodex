@@ -449,6 +449,7 @@ fn 保存の読み取りは不正な入力を拒む() {
 
 const EXECUTION_ID: &str = "execution";
 
+mod approval_recovery;
 mod commit_evidence;
 mod detached_approval;
 
@@ -4418,7 +4419,7 @@ fn typed_reads_project_run_metadata_and_filter_owner_and_finalizing_lists() {
     }
 
     assert_eq!(
-        agent_runs::list_owners_with_active_runs(&db).expect("list owners"),
+        agent_runs::list_owners_to_recover(&db).expect("list owners"),
         ["approval-only", "finalizing-only", "live", "question-only"]
     );
     assert_eq!(

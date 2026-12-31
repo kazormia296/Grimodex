@@ -277,6 +277,8 @@ async function fixture(
   const secrets = { resolveApiKeyForRequest: () => "fixture" };
   const issue = vi.fn(issueAgentAuthorityCapabilitiesForSender);
   const memoryTurns: boolean[] = [];
+  // 作品の記憶を有効にする試験は、段を記録する回になるので真にする。
+  const steps = { expected: false };
   // 単発の送信の 1 往復の差し込み（生成時の引数だけ。送信は backend へ通す）。
   const singleShotRoundTrip = vi.fn<SingleShotRoundTrip>(async (input) =>
     input.send(input.request, { signal: input.signal }),
@@ -316,7 +318,7 @@ async function fixture(
     loadRuntime: async () => ({
       createMastraAgentRuntime: () => ({
         async runTurn(input) {
-          expect(input.memory?.durableRun).toBeUndefined();
+          expect(!!input.memory?.durableRun).toBe(steps.expected);
           memoryTurns.push(!!input.memory);
           if (saves && input.memory) {
             expect(
@@ -464,6 +466,7 @@ async function fixture(
     send,
     issue,
     memoryTurns,
+    steps,
     start,
     record,
     rows,
@@ -603,6 +606,7 @@ it.each([false, true])(
       key: "workingMemory",
       value: enabled,
     });
+    f.steps.expected = enabled;
     expect(await f.run()).toMatchObject({
       ok: true,
       value: { status: "completed" },
@@ -1422,10 +1426,10 @@ it("読みの実行後も台帳は pending のままで、回を完了すると�
 });
 
 it.each(["件数", "合計", "引数"])(
-  "読みで台帳の上限（%s）を超えた応答はまとめて拒み、次の応答の書込みを実行しない",
+  "台帳の上限（%s）を超えた応答はまとめて拒み、次の応答の書込みを実行しない",
   async (limit) => {
     const read = call("get_scene");
-    const reads =
+    const calls =
       limit === "件数"
         ? Array.from({ length: AGENT_RUN_LEDGER_MAX_ENTRIES }, (_, i) =>
             call(read.name, `read-${i}`),
@@ -1433,19 +1437,30 @@ it.each(["件数", "合計", "引数"])(
         : limit === "合計"
           ? [call(read.name, "x".repeat(AGENT_RUN_LEDGER_MAX_BYTES))]
           : [
+              // 1 件の引数の上限は、全文を台帳に残す道具にだけ掛かる。
               {
-                ...read,
+                ...call("delete_event"),
                 input: {
                   marker: "x".repeat(AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES),
                 },
               },
             ];
     const list = { ...call("list_chapters"), input: {} };
+    const retains = limit === "引数";
     const f = await fixture(
       true,
-      [response(list, ...reads), response(write)],
+      [response(list, ...calls), response(write)],
       true,
+      undefined,
+      retains ? [] : undefined,
     );
+    if (retains) {
+      await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+        key: "workingMemory",
+        value: true,
+      });
+      f.steps.expected = true;
+    }
     const before = await f.rows("foreshadows");
     const writer = vi.spyOn(f.native, "agentForeshadowCreate");
     await f.run({ ...f.request, tools: [list.name, write.name] });
