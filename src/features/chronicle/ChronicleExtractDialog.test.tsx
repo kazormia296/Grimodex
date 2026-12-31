@@ -36,6 +36,7 @@ vi.mock("@/application/narrative-extraction/chronicleForeshadowReview", () => ({
 vi.mock("@/application/narrative-extraction/artifactRepository", () => ({
   loadInlineJsonArtifact: async () => null,
 }));
+vi.mock("@/application/narrative-extraction/d4ForeshadowReview", { spy: true });
 const discardUnreadable = vi.hoisted(() => vi.fn());
 const readBundle = vi.hoisted(() => vi.fn());
 vi.mock("@/application/narrative-extraction/nativeApi", () => ({
@@ -175,6 +176,7 @@ import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
 import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
 import { chronicleCurrentSceneOptionValue } from "./chronicleExtractScene";
 import { SceneBodyLengthError } from "@/application/narrative-extraction/sceneBodyLength";
+import { saveForeshadowReview } from "@/application/narrative-extraction/d4ForeshadowReview";
 import type { ChronicleScope } from "./chronicleScope";
 import {
   resetChronicleExtractionStoreForTests,
@@ -796,7 +798,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     }
   });
 
-  it("開始時の保存先には閉じた後でも結果が届き、同じ抽出を開き直すと帯が出る", async () => {
+  async function closeBeforeReview(closeDuring: "extraction" | "review") {
     const { startChronicleExtraction } =
       await import("./chronicleExtractionApi");
     extractionMocks.startChronicleExtraction.mockImplementationOnce(
@@ -807,7 +809,11 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       projectId: SCOPE_A.projectId,
       proposals: [],
     });
-    coordinator.mockResolvedValueOnce({
+    let finishExtraction!: () => void;
+    const extracting = new Promise<void>((resolve) => {
+      finishExtraction = resolve;
+    });
+    const result = {
       runId: "run-1",
       proposals: [],
       savedProposals: [],
@@ -818,7 +824,8 @@ describe("ChronicleExtractDialog run-path cutover", () => {
           { ref: "D000001", origin: { nodeId: "scene-a" }, title: "雨の駅" },
         ],
       },
-    });
+    };
+    coordinator.mockReturnValueOnce(extracting.then(() => result));
     let finish!: () => void;
     reviewForeshadows.mockReturnValueOnce(
       new Promise((resolve) => {
@@ -841,15 +848,66 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     );
     const { rerender } = render(dialog(true));
     await analyze();
+    await waitFor(() => expect(coordinator).toHaveBeenCalledOnce());
+    if (closeDuring === "extraction") rerender(dialog(false));
+    finishExtraction();
     await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
-    rerender(dialog(false));
+    if (closeDuring === "review") rerender(dialog(false));
+    else expect(useChronicleExtractionStore.getState().projection).toBeNull();
+    return { finish, reopen: () => rerender(dialog(true)) };
+  }
+
+  it("抽出待ちに閉じても見直しを一度だけ保存し、投影なしで結果を保持する", async () => {
+    const { finish } = await closeBeforeReview("extraction");
     finish();
     await waitFor(() =>
       expect(
         useChronicleExtractionStore.getState().foreshadowReview?.view?.dropped,
       ).toHaveLength(1),
     );
-    rerender(dialog(true));
+    expect(saveForeshadowReview).toHaveBeenCalledOnce();
+    expect(useChronicleExtractionStore.getState().projection).toBeNull();
+    const current = vi.mocked(saveForeshadowReview).mock.calls[0][3];
+    expect(current()).toBe(true);
+    publishScope({ ...SCOPE_A, openRevision: 2 });
+    expect(current()).toBe(false);
+  });
+
+  it("抽出待ちに閉じた後、同じ年表を復元すると見直しを表示する", async () => {
+    const { finish, reopen } = await closeBeforeReview("extraction");
+    finish();
+    await waitFor(() =>
+      expect(
+        useChronicleExtractionStore.getState().foreshadowReview?.view,
+      ).toBeTruthy(),
+    );
+    extractionMocks.restoreChronicleExtractionReview.mockImplementationOnce(
+      async () => seedProjection(),
+    );
+    reopen();
+    expect(await screen.findByText("取り込めなかった項目 1 件")).toBeVisible();
+    expect(screen.getByText(/雨の駅/u)).toBeVisible();
+  });
+
+  it("抽出待ちに閉じた後、作業場を開き直したら見直しを受信も保存もしない", async () => {
+    const { finish } = await closeBeforeReview("extraction");
+    publishScope({ ...SCOPE_A, openRevision: 2 });
+    finish();
+    await reviewForeshadows.mock.results[0].value;
+    await vi.dynamicImportSettled();
+    expect(saveForeshadowReview).not.toHaveBeenCalled();
+    expect(useChronicleExtractionStore.getState().foreshadowReview).toBeNull();
+  });
+
+  it("開始時の保存先には閉じた後でも結果が届き、同じ抽出を開き直すと帯が出る", async () => {
+    const { finish, reopen } = await closeBeforeReview("review");
+    finish();
+    await waitFor(() =>
+      expect(
+        useChronicleExtractionStore.getState().foreshadowReview?.view?.dropped,
+      ).toHaveLength(1),
+    );
+    reopen();
     expect(await screen.findByText("取り込めなかった項目 1 件")).toBeVisible();
     expect(screen.getByText(/雨の駅/u)).toBeVisible();
     expect(screen.queryByText("伏線の提案")).toBeNull();
