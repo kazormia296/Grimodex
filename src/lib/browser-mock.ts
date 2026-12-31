@@ -16,6 +16,7 @@ import type {
   ReapproveAppliedProposalSkipReasonCode,
   ReapproveAppliedProposalsResult,
 } from "@/application/narrative-extraction/nativeApi";
+import { assertMutationAuthorityContext } from "@/features/narrative-semantic-core/contracts/mutationAuthority";
 import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
 import { validateAiAuditInjectedInput } from "@/../electron/shared/aiAuditEvents";
@@ -3623,12 +3624,16 @@ export async function createBrowserMock(
     };
   }
 
-  function loadBrowserCanonicalWriteReplay(input: {
+  interface BrowserReplayRequest {
     domain: string;
     identity: BrowserCanonicalWriteIdentity;
     requestHash: string;
     conflictMarker: string;
-  }): Record<string, unknown> | null {
+  }
+
+  function loadBrowserWriteResponse(
+    input: BrowserReplayRequest,
+  ): Record<string, unknown> | null {
     const ledger = queryOne(
       `SELECT project_id, payload_hash, tombstone_json
          FROM idempotency_requests
@@ -3652,6 +3657,14 @@ export async function createBrowserMock(
     } catch {
       throw new Error(`${input.conflictMarker}: committed receipt is invalid`);
     }
+    return response;
+  }
+
+  function loadBrowserCanonicalWriteReplay(
+    input: BrowserReplayRequest,
+  ): Record<string, unknown> | null {
+    const response = loadBrowserWriteResponse(input);
+    if (!response) return null;
     const receipt = browserCanonicalReceiptFromResponse(response);
     const tracked = queryOne(
       `SELECT 1 AS tracked
@@ -8345,6 +8358,9 @@ export async function createBrowserMock(
     ) {
       return handleBrowserCodexCatalogMutation(p, operation, identity);
     }
+    if (operation === "relation.category.set") {
+      return handleBrowserRelationCategories(command, p, identity);
+    }
     if (
       operation === "relation.create" ||
       operation === "relation.delete" ||
@@ -8783,6 +8799,168 @@ export async function createBrowserMock(
         } catch {
           // Preserve the canonical Codex catalog mutation failure.
         }
+        throw error;
+      }
+    });
+  }
+
+  function handleBrowserRelationCategories(
+    command: string,
+    p: Record<string, unknown>,
+    identity: BrowserCanonicalWriteIdentity,
+  ) {
+    if (
+      command !== "codex_mutate" ||
+      p.authorityRoute !== "human-direct" ||
+      typeof p.caller !== "string" ||
+      !Array.isArray(p.controls) ||
+      identity.origin !== "human" ||
+      p.surface !== "manual" ||
+      identity.originalTransactionId !== null ||
+      identity.undoJournalId !== null
+    ) {
+      throw new Error("relation category requires a manual human write");
+    }
+    assertMutationAuthorityContext({
+      authorityRoute: p.authorityRoute,
+      origin: identity.origin,
+      caller: p.caller,
+      controls: p.controls,
+    });
+    const { source, items } = p;
+    if (
+      (source !== "ai" && source !== "human") ||
+      !Array.isArray(items) ||
+      items.length < 1 ||
+      items.length > 500
+    )
+      throw new Error("invalid relation categories");
+    const seen = new Set<string>();
+    const inputs = items.map((item: unknown) => {
+      if (!item || typeof item !== "object")
+        throw new Error("invalid category item");
+      const { id, baseVersion, category } = item as Record<string, unknown>;
+      if (
+        typeof id !== "string" ||
+        !id.trim() ||
+        seen.has(id) ||
+        typeof baseVersion !== "number" ||
+        !Number.isSafeInteger(baseVersion)
+      ) {
+        throw new Error("invalid relation identity");
+      }
+      seen.add(id);
+      if (source === "human" && category === null)
+        return { id, baseVersion, category, author: null };
+      if (typeof category !== "string") throw new Error("invalid category");
+      const name = category
+        .normalize("NFC")
+        .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      if (
+        !name ||
+        [...name].length > 40 ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(name)
+      )
+        throw new Error("invalid category");
+      return { id, baseVersion, category: name, author: source };
+    });
+
+    function plan() {
+      const appliedIds: string[] = [];
+      const skippedIds: string[] = [];
+      const changes: typeof inputs = [];
+      for (const item of inputs) {
+        const { id, baseVersion, category, author } = item;
+        const live = queryOne(
+          "SELECT project_id, version, category, category_source FROM codex_relations WHERE id = ?",
+          [id],
+        );
+        if (live && live.project_id !== identity.projectId)
+          throw new Error("relation belongs to another project");
+        if (
+          !live ||
+          live.version !== baseVersion ||
+          (source === "ai" && live.category !== null)
+        ) {
+          if (source === "human") throw new Error("relation version conflict");
+          skippedIds.push(id);
+        } else {
+          appliedIds.push(id);
+          if (live.category !== category || live.category_source !== author)
+            changes.push(item);
+        }
+      }
+      return { appliedIds, skippedIds, changes };
+    }
+
+    return withAppendLedgerLock(async () => {
+      const domain = "agent_codex_mutate";
+      const requestHash = await browserCanonicalWriteFingerprint(domain, p);
+      const replay = loadBrowserWriteResponse({
+        domain,
+        identity,
+        requestHash,
+        conflictMarker: "CODEX_MUTATION_REQUEST_CONFLICT",
+      });
+      if (replay) return replay;
+      const { projectId, sessionId } = identity;
+      const timestamp = Date.now();
+      const { changes } = plan();
+      const events: PreparedBrowserTrackedChangeEvent[] = [];
+      let tail = readTimelapseTail(projectId);
+      for (const { id } of changes) {
+        const event = await prepareBrowserTrackedChangeEvent(
+          {
+            eventUid: crypto.randomUUID(),
+            projectId,
+            sceneId: null,
+            domain: "codex",
+            opType: "relation.update",
+            entityType: "relation",
+            entityId: id,
+            payload: "{}",
+            sessionId,
+            timestamp,
+          },
+          tail,
+        );
+        events.push(event);
+        tail = { sequence: event.sequence, hash: event.hash };
+      }
+      db.run("BEGIN IMMEDIATE");
+      try {
+        // ハッシュ計算中に対象が変わった場合は、古い通知を使わない。
+        const current = plan();
+        if (
+          current.changes.length !== changes.length ||
+          changes.some((item, i) => item !== current.changes[i])
+        ) {
+          throw new Error("relation category changed during event preparation");
+        }
+        for (const { category, author, id, baseVersion } of changes) {
+          db.run(
+            "UPDATE codex_relations SET category=?,category_source=? WHERE id=? AND project_id=? AND version=? AND (?='human' OR category IS NULL)",
+            [category, author, id, projectId, baseVersion, source],
+          );
+        }
+        for (const event of events)
+          insertPreparedBrowserTrackedChangeEvent(event);
+        const response = {
+          appliedIds: current.appliedIds,
+          skippedIds: current.skippedIds,
+        };
+        insertBrowserCanonicalWriteReceipt({
+          domain,
+          identity,
+          requestHash,
+          response,
+          now: new Date(timestamp).toISOString(),
+        });
+        db.run("COMMIT");
+        options.onDatabaseDirty?.();
+        return response;
+      } catch (error) {
+        db.run("ROLLBACK");
         throw error;
       }
     });
