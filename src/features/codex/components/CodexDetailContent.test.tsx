@@ -15,6 +15,15 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { createRef } from "react";
+import { eq } from "drizzle-orm";
+import { db } from "@/db/client";
+import { codexEntries, projects, treeNodes } from "@/db/schema";
+import { generateCorrelationBoard } from "@/features/map/correlationBoard";
+import { SyncForceLayoutEngine } from "@/features/map/layouts/forceEngine";
+import { listUserEdges } from "@/features/map/mapApi";
+import { AliasesField } from "./AliasesField";
+import { ExcludedAliasesField } from "./ExcludedAliasesField";
 import type { CodexEntry } from "../api";
 import { announceOwnWrite } from "../announceOwnWrite";
 import {
@@ -134,6 +143,12 @@ vi.mock("./CodexEntryHeader", () => ({
       />
       <output data-testid="draft-type">{props.type}</output>
       <output data-testid="draft-aliases">{props.aliases.join(",")}</output>
+      <AliasesField
+        label="別名"
+        aliases={props.aliases}
+        onChange={props.onAliasesChange}
+        variant="hero"
+      />
       <button data-testid="commit-name" onClick={props.onNameCommit}>
         commit name
       </button>
@@ -237,9 +252,14 @@ vi.mock("./TrackingTab", () => ({
     onEstimateReadings: () => void;
     estimateBlockedHidden?: boolean;
     estimatingReadings?: boolean;
+    excludedAliases: string[];
     onExcludedAliasesChange: (value: string[]) => void;
   }) => (
     <>
+      <ExcludedAliasesField
+        excludedAliases={props.excludedAliases}
+        onChange={props.onExcludedAliasesChange}
+      />
       <button
         data-testid="change-excluded"
         onClick={() => props.onExcludedAliasesChange(["x"])}
@@ -361,6 +381,165 @@ describe("CodexDetailContent draft integrity", () => {
       expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
     },
   );
+
+  function openAliasDetail(entry: CodexEntry, initialTab = "tracking") {
+    useCodexStore.setState({ entries: [entry], selectedEntry: entry });
+    const matchesDetail = createRef<(row: CodexEntry) => boolean>();
+    const { unmount } = render(
+      <CodexDetailContent
+        entry={entry}
+        matchesDetail={matchesDetail}
+        initialTab={initialTab}
+        onDelete={vi.fn()}
+      />,
+    );
+    return { matchesDetail, unmount };
+  }
+
+  describe.each([
+    { raw: "[", shown: [] },
+    { raw: "{}", shown: [] },
+    { raw: '"x"', shown: [] },
+    { raw: '["別名",1]', shown: ["別名", "1"] },
+  ])("別名の詳細編集: $raw", ({ raw, shown }) => {
+    const both = { ...INITIAL_ENTRY, aliases: raw, excludedAliases: raw };
+
+    it("両欄を開いて閉じるだけでは書き込まない", async () => {
+      const { matchesDetail, unmount } = openAliasDetail(both);
+      expect(matchesDetail.current?.(both)).toBe(true);
+      for (const field of ["aliases", "excluded-aliases"]) {
+        expect(screen.getByTestId(`${field}-add-button`)).toBeVisible();
+        shown.forEach((alias, index) => {
+          expect(
+            screen.getByTestId(`${field}-remove-${index}`),
+          ).toHaveAccessibleName(`Remove ${alias}`);
+        });
+        expect(
+          screen.queryByTestId(`${field}-remove-${shown.length}`),
+        ).toBeNull();
+      }
+      unmount();
+      await awaitPendingEditorWrites();
+      expect(useCodexStore.getState().update).not.toHaveBeenCalled();
+      expect(useCodexStore.getState().updateText).not.toHaveBeenCalled();
+    });
+
+    it("概要だけの保存では両欄の元の文字列と一致する", async () => {
+      const { matchesDetail } = openAliasDetail(both, "details");
+      fireEvent.change(screen.getByTestId("draft-summary"), {
+        target: { value: "新しい概要" },
+      });
+      await act(async () => {
+        await flushAllAutoSaves();
+      });
+      const { update, updateText } = useCodexStore.getState();
+      expect(update).not.toHaveBeenCalled();
+      expect(updateText).toHaveBeenCalledExactlyOnceWith(
+        both.id,
+        { summary: summaryDraftFromPlain("新しい概要") },
+        expect.anything(),
+      );
+      const [, patch] = vi.mocked(updateText).mock.calls[0];
+      expect(matchesDetail.current?.({ ...both, ...patch })).toBe(true);
+    });
+
+    it.each([
+      { column: "aliases", field: "aliases" },
+      { column: "excludedAliases", field: "excluded-aliases" },
+    ] as const)(
+      "$column を追加・削除して保存し、相関図に共起が出る",
+      async ({ column, field }) => {
+        const projectId = crypto.randomUUID();
+        const entry = {
+          ...INITIAL_ENTRY,
+          id: crypto.randomUUID(),
+          projectId,
+          aliases: ' ["既存"] ',
+          excludedAliases: ' ["除外"] ',
+          [column]: raw,
+        };
+        await db.insert(projects).values({ id: projectId });
+        await db.insert(codexEntries).values([
+          entry,
+          {
+            id: crypto.randomUUID(),
+            projectId,
+            type: "character",
+            name: "Partner",
+          },
+        ]);
+        await db.insert(treeNodes).values({
+          id: crypto.randomUUID(),
+          projectId,
+          nodeType: "scene",
+          content: summaryDocFromPlain("Initial Partner"),
+        });
+        let version = entry.version;
+        const update = vi.fn(async (id: string, patch: Partial<CodexEntry>) => {
+          await db
+            .update(codexEntries)
+            .set(patch)
+            .where(eq(codexEntries.id, id));
+          return { persisted: true as const, version: ++version };
+        });
+        useCodexStore.setState({ update });
+        const { matchesDetail } = openAliasDetail(entry);
+        fireEvent.click(screen.getByTestId(`${field}-add-button`));
+        const input = screen.getByTestId(`${field}-input`);
+        fireEvent.change(input, { target: { value: "追加" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+        fireEvent.click(screen.getByTestId(`${field}-remove-${shown.length}`));
+        await act(async () => {
+          await awaitPendingEditorWrites();
+        });
+        const repaired = { [column]: JSON.stringify(shown) };
+        expect(update.mock.calls.map(([, patch]) => patch)).toEqual([
+          { [column]: JSON.stringify([...shown, "追加"]) },
+          repaired,
+        ]);
+        const [saved] = await db
+          .select()
+          .from(codexEntries)
+          .where(eq(codexEntries.id, entry.id));
+        expect(saved).toMatchObject({ ...entry, ...repaired });
+        expect(matchesDetail.current?.(saved)).toBe(true);
+        const { boardId } = await generateCorrelationBoard(projectId, {
+          minSharedScenes: 1,
+          includeParentFrames: false,
+          engine: new SyncForceLayoutEngine(),
+        });
+        expect(await listUserEdges(boardId)).toHaveLength(1);
+      },
+    );
+  });
+
+  it("別名の詳細編集: 再読込でも両欄を表示用に変換し、元の値を保つ", async () => {
+    const latest = {
+      ...INITIAL_ENTRY,
+      aliases: '["別名",1,null,{"toString":0}]',
+      excludedAliases: "{}",
+    };
+    mockGetCodexEntry.mockResolvedValue(latest);
+    const { matchesDetail } = openAliasDetail(INITIAL_ENTRY);
+    await act(async () => {
+      useExternalWriteStore.getState().bumpReloadNonce({
+        kind: "codex",
+        id: latest.id,
+        phaseId: null,
+      });
+    });
+    expect(screen.getByTestId("aliases-remove-1")).toHaveAccessibleName(
+      "Remove 1",
+    );
+    expect(screen.getByTestId("aliases-remove-2")).toHaveAccessibleName(
+      "Remove null",
+    );
+    expect(screen.getByTestId("aliases-remove-3")).toHaveAccessibleName(
+      'Remove {"toString":0}',
+    );
+    expect(screen.queryByTestId("excluded-aliases-remove-0")).toBeNull();
+    expect(matchesDetail.current?.(latest)).toBe(true);
+  });
 
   it("詳細タブの『タイムラインを開く』は timeline タブへの切り替えを通知する（DR-MP4-46、Q-G3）", () => {
     const onTabChange = vi.fn();

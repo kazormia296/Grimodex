@@ -134,6 +134,12 @@ import {
 /** 中央が閉じた後の読み直しで、古い行しか読めない時にやめる回数。 */
 const MAX_BODY_RELOADS = 3;
 
+function displayAliases(raw: CodexEntry["aliases"] | undefined): string[] {
+  return parseAliases(raw).map((value: unknown) =>
+    typeof value === "string" ? value : JSON.stringify(value),
+  );
+}
+
 function isBlankSummaryDoc(stored: CodexEntry["summary"]) {
   return Boolean(stored) && summaryDisplay(stored) === "";
 }
@@ -303,20 +309,16 @@ export function CodexDetailContent({
     draftContextModeRef.current = mode;
     setContextModeState(mode);
   }, []);
-  const [aliases, setAliases] = useState<string[]>(() => {
-    try {
-      return JSON.parse(entry.aliases ?? "[]") as string[];
-    } catch {
-      return [];
-    }
-  });
-  const [excludedAliases, setExcludedAliases] = useState<string[]>(() => {
-    try {
-      return JSON.parse(entry.excludedAliases ?? "[]") as string[];
-    } catch {
-      return [];
-    }
-  });
+  // 表示用の変換で元の列を置き換えず、編集した欄だけ JSON に書き直す。
+  const [rawAliases, setRawAliases] = useState(entry.aliases);
+  const [rawExcludedAliases, setRawExcludedAliases] = useState(
+    entry.excludedAliases,
+  );
+  const aliases = useMemo(() => displayAliases(rawAliases), [rawAliases]);
+  const excludedAliases = useMemo(
+    () => displayAliases(rawExcludedAliases),
+    [rawExcludedAliases],
+  );
   const [readings, setReadings] = useState<ReadingMap>(() =>
     parseReadings(entry.readings),
   );
@@ -438,21 +440,9 @@ export function CodexDetailContent({
           (latest.contextMode as CodexContextMode | null) ?? "mentioned",
         );
       }
-      if (!("aliases" in kept)) {
-        try {
-          setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
-        } catch {
-          setAliases([]);
-        }
-      }
+      if (!("aliases" in kept)) setRawAliases(latest.aliases);
       if (!("excludedAliases" in kept)) {
-        try {
-          setExcludedAliases(
-            JSON.parse(latest.excludedAliases ?? "[]") as string[],
-          );
-        } catch {
-          setExcludedAliases([]);
-        }
+        setRawExcludedAliases(latest.excludedAliases);
       }
       if (!("readings" in kept)) setReadings(parseReadings(latest.readings));
       if (!("childrenBudget" in kept)) {
@@ -1617,10 +1607,11 @@ export function CodexDetailContent({
     const reconciled = reconcileReadingKeys(readings, oldSurfaces, newSurfaces);
     const readingsChanged =
       serializeReadings(reconciled) !== serializeReadings(readings);
-    setAliases(newAliases);
+    const raw = JSON.stringify(newAliases);
+    setRawAliases(raw);
     if (readingsChanged) setReadings(reconciled);
     await persistStructuralPatch({
-      aliases: JSON.stringify(newAliases),
+      aliases: raw,
       ...(readingsChanged ? { readings: serializeReadings(reconciled) } : {}),
     });
   };
@@ -1682,7 +1673,7 @@ export function CodexDetailContent({
         isReplacedBy: (latest, displayedName) =>
           !surfacesForEntry(
             displayedName,
-            parseAliases(latest.aliases),
+            displayAliases(latest.aliases),
           ).includes(surface),
       };
     }
@@ -1754,7 +1745,7 @@ export function CodexDetailContent({
       // もはやエントリの表記でない読みを書くと孤児キー＋不要な履歴 push になる。
       // 現行表記の集合に含まれる surface だけ採用する。
       const currentSurfaces = new Set(
-        surfacesForEntry(storeEntry?.name, parseAliases(storeEntry?.aliases)),
+        surfacesForEntry(storeEntry?.name, displayAliases(storeEntry?.aliases)),
       );
       const next = { ...latest };
       let changed = false;
@@ -1784,10 +1775,9 @@ export function CodexDetailContent({
   };
 
   const handleExcludedAliasesChange = async (newExcluded: string[]) => {
-    setExcludedAliases(newExcluded);
-    await persistStructuralPatch({
-      excludedAliases: JSON.stringify(newExcluded),
-    });
+    const raw = JSON.stringify(newExcluded);
+    setRawExcludedAliases(raw);
+    await persistStructuralPatch({ excludedAliases: raw });
   };
 
   const handleSummaryReadState = (draft: SummaryDraft, readable: boolean) => {
@@ -1901,8 +1891,8 @@ export function CodexDetailContent({
     content: contentRef.current,
     notes,
     contextMode,
-    aliases: JSON.stringify(aliases),
-    excludedAliases: JSON.stringify(excludedAliases),
+    aliases: rawAliases,
+    excludedAliases: rawExcludedAliases,
     readings: serializeReadings(readings),
     childrenBudget,
     icon,
