@@ -152,7 +152,7 @@ const classification = {
     "{{count}} relationships that changed in the meantime were skipped.",
   ],
   partial: [
-    "{{done}} 件に付けた所で止まりました。残りの {{count}} 件には付いていません。",
+    "{{done}} 件に付けた所で止まりました。残りの {{count}} 件は未分類のままです。",
     "Stopped after adding groups to {{done}} relationships. {{count}} is still ungrouped.",
     "Stopped after adding groups to {{done}} relationships. {{count}} are still ungrouped.",
   ],
