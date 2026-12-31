@@ -164,9 +164,12 @@ async function openFixture({
   w0,
   binding,
   approvalRuns,
+  mastraMemoryEnabled,
 }: {
   approvalRuns?: Parameters<typeof createAgentRunRecorder>[0]["approvalRuns"];
   route?: TurnFixture["route"];
+  /** 回の開始時の記憶設定。記憶が無効な回は、承認の対象の引数を台帳に残さない。 */
+  mastraMemoryEnabled?: boolean;
   projectId?: string;
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
@@ -213,6 +216,7 @@ async function openFixture({
     chatSessionId: "chat",
     operationId: "turn",
     route,
+    mastraMemoryEnabled,
     userMessageId: "user-message",
     assistantMessageId: "assistant-message",
     providerId: "fixture-provider",
@@ -385,6 +389,7 @@ async function checkReopenedDeletion(
   { native, appData, workspacePath, turn, runId }: Fixture,
   eventId: string,
   committed: boolean,
+  memoryEnabled: boolean,
 ) {
   expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
     "closed",
@@ -426,7 +431,8 @@ async function checkReopenedDeletion(
   if (!call) throw new Error("missing tool call after reopening");
   expect(call).toMatchObject({
     name: "delete_event",
-    canonicalArgs: { eventId },
+    // 記憶が無効な回の台帳は引数を残さない。決着は引数ではなく requestId と受領の記録で決める。
+    canonicalArgs: memoryEnabled ? { eventId } : null,
     executionState: "pending",
     mainOwnedProvenanceId: expect.stringMatching(/\S/),
   });
@@ -1415,29 +1421,51 @@ describe("AgentRun recorder against the real Native addon", () => {
   it.each([
     {
       changeRelation: true,
+      memoryEnabled: true,
       outcome: "preserves the event when a child changes",
     },
-    { changeRelation: false, outcome: "deletes once and replays the receipt" },
+    {
+      changeRelation: false,
+      memoryEnabled: true,
+      outcome: "deletes once and replays the receipt",
+    },
     {
       interruptAt: "before",
+      memoryEnabled: true,
       outcome:
         "leaves the event intact when the workspace closes before dispatch",
     },
     {
       interruptAt: "rollback",
       changeRelation: true,
+      memoryEnabled: true,
       outcome: "keeps a rolled-back deletion unapplied after reopening",
     },
     {
       interruptAt: "after",
+      memoryEnabled: true,
       outcome:
         "retains proof of a committed deletion when the writer result is lost",
     },
+    {
+      interruptAt: "rollback",
+      changeRelation: true,
+      memoryEnabled: false,
+      outcome:
+        "with memory off, keeps a rolled-back deletion unapplied after reopening",
+    },
+    {
+      interruptAt: "after",
+      memoryEnabled: false,
+      outcome:
+        "with memory off, retains proof of a committed deletion when the writer result is lost",
+    },
   ])("approved delete_event $outcome", async (testCase) => {
-    const { changeRelation, interruptAt } = testCase;
+    const { changeRelation, interruptAt, memoryEnabled } = testCase;
     const fixture = await openFixture({
       route: interruptAt ? "mastra" : "legacy",
       toolInputDigest: agentToolInputDigest,
+      mastraMemoryEnabled: memoryEnabled,
     });
     const { native, recorder, turn, openResult, workspacePath } = fixture;
     const { projectId, senderId } = turn;
@@ -1647,7 +1675,12 @@ describe("AgentRun recorder against the real Native addon", () => {
             /version conflict: relations/,
           );
         }
-        await checkReopenedDeletion(fixture, eventId, interruptAt === "after");
+        await checkReopenedDeletion(
+          fixture,
+          eventId,
+          interruptAt === "after",
+          memoryEnabled,
+        );
         return;
       }
       const state = async () =>
