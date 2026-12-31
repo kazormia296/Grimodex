@@ -1,4 +1,12 @@
-import { lazy, Suspense, useMemo, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -13,6 +21,11 @@ import {
 } from "./extraction/blockedReasons";
 import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
+import {
+  registerRelationDraftFlusher,
+  trackDecisionForApply,
+  type RelationDraftFlush,
+} from "./relationEditQueue";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import { CodexEntityResolutionPicker } from "./CodexEntityResolutionPicker";
 import { isCodexIdentityCorrectionUiEnabled } from "./identityCorrection/codexIdentityCorrectionUiFlag";
@@ -74,6 +87,63 @@ const SURFACE_ALIAS_NOTE_KEYS: Partial<Record<SurfaceAliasDecline, string>> = {
 };
 const EMPTY_PROPOSALS: readonly CodexEntityReviewProposal[] = [];
 
+/** blur と適用で同じ入力を二度送らず、保存中に打ち直した分は残す。 */
+function useEntityTextDraft(
+  proposalId: string | undefined,
+  field: "canonicalName" | "summary",
+  onError: (error: unknown) => void,
+) {
+  const [draft, setDraft] = useState<{ value: string } | null>(null);
+  const submitted = useRef<typeof draft>(null);
+  const composing = useRef(false);
+
+  const flush = (): RelationDraftFlush => {
+    if (composing.current) return "composing";
+    if (!proposalId || !draft || submitted.current === draft) return "sent";
+    submitted.current = draft;
+    const save = reviseCodexStructureProposal({
+      proposalId,
+      patch: { [field]: draft.value },
+    }).then(
+      () => {
+        setDraft((current) => (current === draft ? null : current));
+        return true;
+      },
+      (error: unknown) => {
+        if (submitted.current === draft) submitted.current = null;
+        onError(error);
+        return false;
+      },
+    );
+    // 関係の承認は待たせず、まとめての適用だけが待つ列に載せる。
+    void trackDecisionForApply(save);
+    return "sent";
+  };
+
+  useLayoutEffect(() => {
+    if (proposalId && draft) return registerRelationDraftFlusher(flush);
+  });
+
+  return {
+    value: draft?.value,
+    clear: () => {
+      composing.current = false;
+      setDraft(null);
+    },
+    handlers: {
+      onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+        setDraft({ value: event.target.value }),
+      onBlur: flush,
+      onCompositionStart: () => {
+        composing.current = true;
+      },
+      onCompositionEnd: () => {
+        composing.current = false;
+      },
+    },
+  };
+}
+
 /**
  * Entity Proposal list + detail split (mirrors Chronicle Proposal Review).
  */
@@ -116,17 +186,34 @@ export function CodexEntityProposalReview({
     [proposals],
   );
 
-  const [draftName, setDraftName] = useState<string | null>(null);
-  const [draftSummary, setDraftSummary] = useState<string | null>(null);
   const [bulkApproving, setBulkApproving] = useState(false);
+  const applied = Boolean(selected?.application);
+  const editableId =
+    boundToStore && !applied ? selected?.proposalId : undefined;
+  const draftName = useEntityTextDraft(editableId, "canonicalName", (error) =>
+    toast.error(
+      saveFailureMessage(
+        error,
+        t("codex.structureReview.entityReview.saveNameFailed"),
+      ),
+    ),
+  );
+  const draftSummary = useEntityTextDraft(editableId, "summary", (error) =>
+    toast.error(
+      saveFailureMessage(
+        error,
+        t("codex.structureReview.entityReview.saveSummaryFailed"),
+      ),
+    ),
+  );
 
   const nameValue =
-    draftName ??
+    draftName.value ??
     selected?.proposal.payload.canonicalName ??
     selected?.displayTitle ??
     "";
   const summaryValue = (() => {
-    if (draftSummary !== null) return draftSummary;
+    if (draftSummary.value !== undefined) return draftSummary.value;
     if (!selected) return "";
     const binding = selected.proposal.payload.binding;
     if (binding.kind === "create-new") return binding.entry.summary ?? "";
@@ -140,8 +227,8 @@ export function CodexEntityProposalReview({
   })();
 
   const handleSelect = (proposalId: string) => {
-    setDraftName(null);
-    setDraftSummary(null);
+    draftName.clear();
+    draftSummary.clear();
     if (onSelectProposal) onSelectProposal(proposalId);
     else if (boundToStore) selectProposal(proposalId);
   };
@@ -166,7 +253,6 @@ export function CodexEntityProposalReview({
       !proposal.application,
   );
 
-  const applied = Boolean(selected?.application);
   const unresolvedBinding =
     !applied && selected?.proposal.payload.binding.kind === "unresolved"
       ? selected.proposal.payload.binding
@@ -498,25 +584,7 @@ export function CodexEntityProposalReview({
                 className="rounded border border-input bg-background px-2 py-1 text-sm disabled:opacity-60"
                 value={nameValue}
                 disabled={applied || applying}
-                onChange={(event) => setDraftName(event.target.value)}
-                onBlur={() => {
-                  if (!boundToStore || applied || draftName === null) return;
-                  void reviseCodexStructureProposal({
-                    proposalId: selected.proposalId,
-                    patch: { canonicalName: draftName },
-                  })
-                    .catch((error) => {
-                      toast.error(
-                        saveFailureMessage(
-                          error,
-                          t(
-                            "codex.structureReview.entityReview.saveNameFailed",
-                          ),
-                        ),
-                      );
-                    })
-                    .finally(() => setDraftName(null));
-                }}
+                {...draftName.handlers}
                 data-testid="codex-entity-name-input"
               />
             </label>
@@ -526,25 +594,7 @@ export function CodexEntityProposalReview({
                 className="min-h-[64px] rounded border border-input bg-background px-2 py-1 text-sm disabled:opacity-60"
                 value={summaryValue}
                 disabled={applied || applying}
-                onChange={(event) => setDraftSummary(event.target.value)}
-                onBlur={() => {
-                  if (!boundToStore || applied || draftSummary === null) return;
-                  void reviseCodexStructureProposal({
-                    proposalId: selected.proposalId,
-                    patch: { summary: draftSummary },
-                  })
-                    .catch((error) => {
-                      toast.error(
-                        saveFailureMessage(
-                          error,
-                          t(
-                            "codex.structureReview.entityReview.saveSummaryFailed",
-                          ),
-                        ),
-                      );
-                    })
-                    .finally(() => setDraftSummary(null));
-                }}
+                {...draftSummary.handlers}
                 data-testid="codex-entity-summary-input"
               />
             </label>
@@ -638,6 +688,7 @@ export function CodexEntityProposalReview({
                     <input
                       type="checkbox"
                       checked={surfaceAlias.on}
+                      disabled={applied || applying}
                       onChange={(event) => {
                         void reviseCodexStructureProposal({
                           proposalId: selected.proposalId,

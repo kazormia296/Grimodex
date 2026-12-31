@@ -20,6 +20,16 @@ const toastMocks = vi.hoisted(() => ({
 }));
 vi.mock("sonner", () => ({ toast: toastMocks }));
 
+const appendRevisionMock = vi.hoisted(() => vi.fn());
+const approveMock = vi.hoisted(() => vi.fn());
+vi.mock(
+  import("@/application/narrative-extraction/proposalRepository"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    appendRevision: appendRevisionMock,
+    reviseAndDecideAsHuman: approveMock,
+  }),
+);
 const commitMock = vi.hoisted(() => vi.fn());
 vi.mock(
   import("@/application/narrative-extraction/codexCommitCoordinator"),
@@ -259,6 +269,8 @@ describe("CodexStructureExtractDialog の適用", () => {
     // 画面の内容（publishApprovedProjection）を作った作業場を開いておく。
     setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
     resetCodexStructureExtractionStoreForTests();
+    appendRevisionMock.mockReset();
+    approveMock.mockReset().mockResolvedValue({ revisionId: "rev-approved" });
     commitMock.mockClear();
     reviseMock.mockReset().mockResolvedValue(undefined);
     applyMock.mockReset();
@@ -851,6 +863,101 @@ describe("CodexStructureExtractDialog の適用", () => {
     ).toBe("unreviewed");
     expect(screen.getByTestId("codex-relation-approve-rel-1")).toBeDefined();
   });
+
+  it("Entity の名前が変換中なら、未確定の文字を保存せず適用もしない", async () => {
+    publishApprovedProjection();
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    const field = screen.getByTestId("codex-entity-name-input");
+    field.focus();
+    fireEvent.compositionStart(field);
+    fireEvent.change(field, { target: { value: "ミナついか" } });
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+    expect(reviseMock).not.toHaveBeenCalled();
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(field).toHaveValue("ミナついか");
+  });
+
+  it("Entity の概要の保存に失敗したら、適用せず入力を残す", async () => {
+    publishApprovedProjection();
+    reviseMock.mockRejectedValueOnce(new Error("save failed"));
+    render(
+      <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
+    );
+    const field = screen.getByTestId("codex-entity-summary-input");
+    await userEvent.setup().type(field, "追記");
+    fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    await flushAll();
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
+    expect(applyMock).not.toHaveBeenCalled();
+    expect(field).toBeEnabled();
+    expect(field).toHaveValue("見習い追記");
+  });
+
+  it.each([
+    ["名前", "codex-entity-name-input", "name", "ミナ", true],
+    ["概要", "codex-entity-summary-input", "summary", "見習い", false],
+  ] as const)(
+    "Entity の%sを打ってすぐ適用しても、古い値を取り込まず再承認した入力を取り込む",
+    async (_, testId, key, original, keepFocus) => {
+      const user = userEvent.setup();
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      reviseMock.mockImplementation(api.reviseCodexStructureProposal);
+      applyMock.mockImplementation(api.applyCodexStructureExtractionReview);
+      const edit = deferred();
+      appendRevisionMock.mockImplementation(async () => {
+        await edit.promise;
+        return { revisionId: "rev-edited" };
+      });
+      publishApprovedProjection();
+      const onOpenChange = vi.fn();
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={onOpenChange}
+          folderId="f1"
+        />,
+      );
+      const field = screen.getByTestId(testId);
+      const apply = screen.getByTestId("codex-structure-apply");
+      await user.type(field, "追記");
+      expect(field).toHaveFocus();
+      expect(field).toHaveValue(`${original}追記`);
+      // フォーカスが残る押下と、クリックで blur から保存が始まった直後の押下。
+      if (keepFocus) fireEvent.click(apply);
+      else await user.click(apply);
+      await flushAll();
+      expect(commitMock).not.toHaveBeenCalled();
+      expect(reviseMock).toHaveBeenCalledTimes(1);
+      expect(appendRevisionMock).toHaveBeenCalledTimes(1);
+      expect(apply).toBeDisabled();
+
+      edit.resolve(true);
+      await flushAll();
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(field).toHaveValue(`${original}追記`);
+      const approve = screen.getByRole("button", { name: "承認" });
+      expect(approve).toBeEnabled();
+      await user.click(approve);
+      await waitFor(() => expect(apply).toBeEnabled());
+      const operation =
+        approveMock.mock.calls[0][0].payloadJson.compiledOperation;
+      expect(operation).toMatchObject({
+        kind: "codex.entry.create",
+        payload: { [key]: `${original}追記` },
+      });
+      await user.click(apply);
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(commitMock.mock.calls[0][0].operations).toEqual([
+        { proposalId: "c1", revisionId: "rev-approved", operation },
+      ]);
+    },
+  );
 
   it.each([
     ["entity", "codex-entity-proposal-card-c2", "codex-bulk-approve-safe"],

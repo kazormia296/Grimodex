@@ -169,6 +169,15 @@ describe("CodexEntityProposalReview: 別名にも足す", () => {
     vi.mocked(reviseCodexStructureProposal).mockResolvedValue(undefined);
   });
 
+  it("適用中だけ別名のチェックボックスを無効にする", () => {
+    publish([bindProposal({ proposalId: "p1", surface: "リクさん" })]);
+    const view = render(<CodexEntityProposalReview applying />);
+    expect(screen.getByTestId("codex-surface-alias-toggle")).toBeDisabled();
+
+    view.rerender(<CodexEntityProposalReview applying={false} />);
+    expect(screen.getByTestId("codex-surface-alias-toggle")).toBeEnabled();
+  });
+
   it("敬称形の表記は、未チェックの行を出し、押すと addSurfaceAlias:true で保存する", () => {
     publish([bindProposal({ proposalId: "p1", surface: "リクさん" })]);
     render(<CodexEntityProposalReview />);
