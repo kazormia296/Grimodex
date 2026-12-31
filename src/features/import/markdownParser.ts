@@ -160,12 +160,13 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   let currentChapter: ParsedChapter | null = null;
   let currentScene: ParsedScene | null = null;
   let bodyLines: string[] = [];
-  // 取り込みでは H1 を章とする二段構成でも、知らせは H2 を章見出しとする。
-  const noticeChapterLevel = Math.max(2, chapterLevel);
   let sawChapterHeading = false;
   let prefaceLines: string[] | undefined;
 
   function startChapter(title = "Untitled"): ParsedChapter {
+    // 場面が章見出しに先行しても、最初の場面に持ち越す行だけを控える。
+    if (!chapters.length && headings.size)
+      prefaceLines = prefacePreview(bodyLines);
     const chapter = { id: crypto.randomUUID(), title, scenes: [] };
     chapters.push(chapter);
     return chapter;
@@ -201,10 +202,6 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
     const heading = headings.get(index);
     if (heading) {
       const { level, title } = heading;
-      if (!sawChapterHeading && level === noticeChapterLevel) {
-        sawChapterHeading = true;
-        prefaceLines = prefacePreview(bodyLines);
-      }
       if (level === minLevel && skipTitle && !titleSkipped) {
         if (title) projectTitle = title;
         titleSkipped = true;
@@ -215,6 +212,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
         level === chapterLevel ||
         (!title && !currentChapter && !titleSkipped)
       ) {
+        sawChapterHeading = true;
         flushScene();
         currentScene = null;
         const useDefaultTitle =
@@ -248,7 +246,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
 
   return {
     projectTitle,
-    prefaceLines,
+    prefaceLines: sawChapterHeading ? prefaceLines : undefined,
     chapters,
     tree: [],
   };

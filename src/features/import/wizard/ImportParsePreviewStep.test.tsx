@@ -99,7 +99,7 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
   it("英語でもファイル名と安全な抜粋を一度だけ表示し、行ごとに80字で切る", async () => {
     await i18n.changeLanguage("en");
     try {
-      await preview("single", `${decorated}\n## 章\n本文`);
+      await preview("single", `${decorated}\n# 章\n本文`);
       const note = screen.getByRole("note");
       expect(note).toHaveTextContent(
         "Text before the first chapter is placed at the start of the first scene.",
@@ -115,8 +115,16 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
     }
   });
 
-  it("H1 と H2 だけでも H2 より前の文を知らせる", async () => {
-    await preview("single", "# 作品\n序文\n## 章\n本文");
+  it.each([
+    ["H1 の章だけ", "序文\n# 作品\n本文"],
+    ["H1 の章が続く", "序文\n# 第一章\n本文\n# 第二章\n本文2"],
+    ["H1 の章と H2 の場面", "序文\n# 章\n## 場面\n本文"],
+    [
+      "章見出しより前に場面が続く",
+      "# 作品\n序文\n### a\n本文a\n### b\n本文b\n## 章\n本文",
+    ],
+  ])("%s：最初の場面に入った序文だけを知らせる", async (_, text) => {
+    await preview("single", text);
     expect(screen.getByRole("note")).toHaveTextContent(notice);
     expect(screen.getByText("序文")).toBeInTheDocument();
   });
@@ -167,12 +175,17 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
     ["YAML のみ", `${yaml}${chapter}`],
     ["見出しなし", "本文だけ"],
     ["H1 だけ", "# 作品\n序文"],
-    ["H1 の前に文があっても H1 だけ", "序文\n# 作品\n本文"],
+    ["H1 と H2 だけ", "# 作品\n序文\n## 章\n本文"],
+    [
+      "H1 の章が続いてから場面",
+      "# 第一章\n本文A\n# 第二章\n本文B\n## 場面\n本文C",
+    ],
+    ["H1 の章の本文の後に場面", "# 第一章\n本文A\n## 場面\n本文B"],
     ["H1 と H4", "# 作品\n序文\n#### 小見出し\n本文"],
     ["H1 と H3", "# 作品\n序文\n### 場面\n本文"],
     ["最初の H2 より後の本文", "# 作品\n## 章\n本文\n## 次の章"],
     ["不可視文字のみ", `# 作品\n\u200d\u202e\u2069\n${chapter}`],
-    ["章の直下の本文", "## 章\n本文\n### 場面\n続き"],
+    ["章の直下の本文", "# 章\n本文\n## 場面\n続き"],
   ])("%s では知らせない", async (_, text) => {
     await preview("single", text);
     expect(screen.queryByRole("note")).toBeNull();

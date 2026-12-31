@@ -1,0 +1,90 @@
+import { expect, it } from "vitest";
+import {
+  parseMarkdownMulti,
+  parseMarkdownSingle,
+  type MarkdownParseResult,
+} from "./markdownParser";
+
+function samples() {
+  let seed = 20261224;
+  function pick<T>(values: T[]) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return values[Math.floor((seed / 2 ** 32) * values.length)]!;
+  }
+  return Array.from({ length: 512 }, (_, i) => {
+    const lines = Array.from({ length: 4 + (i % 12) }, (_, j) =>
+      pick([
+        ...[1, 2, 3, 4, 5, 6].map((n) => `${"#".repeat(n)} 見出し${j}`),
+        `本文${j}`,
+        `  字下げ${j}  `,
+        `<!-- 注${j} -->`,
+        `<b>序文${j}</b>`,
+        "\u200b",
+        "\t",
+        "",
+      ]),
+    );
+    if (i % 5 === 0) lines.unshift("```", "# 囲み", "```");
+    if (i % 3 === 0) lines.unshift("---", "title: 題", "---");
+    return lines.join(pick(["\n", "\r\n", "\r\r\n"]));
+  });
+}
+
+// 見出しの段を推測せず、取り込まれた章・場面の固有名から元の位置を引く。
+function startsWithPreface(text: string, { chapters }: MarkdownParseResult) {
+  const chapter = chapters.find(({ title }) => title !== "Untitled");
+  const scene = chapters[0]?.scenes[0];
+  if (!chapter || !scene) return false;
+  const firstLine = scene.bodyMarkdown
+    ?.split("\n")
+    .find((line) => /[^\s\u200b]/.test(line));
+  if (!firstLine) return false;
+  const lines = text.split(/\r*\n/);
+  const boundary = lines.findIndex(
+    (line) =>
+      line.endsWith(` ${chapter.title}`) || line.endsWith(` ${scene.title}`),
+  );
+  const start = lines.indexOf(firstLine);
+  return start >= 0 && start < boundary;
+}
+
+// ec059ed11 の markdownParser.ts で同じ入力を処理した結果を固定する。
+async function fingerprint(results: MarkdownParseResult[]) {
+  const json = JSON.stringify(results, (key, value) =>
+    key === "id" || key === "prefaceLines" ? undefined : value,
+  );
+  const hash = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(json),
+  );
+  return Array.from(new Uint8Array(hash), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+const inputs = samples();
+
+it("単一ファイルの取り込み結果を保ち、最初の場面に入った前書きだけを知らせる", async () => {
+  const results = inputs.map(parseMarkdownSingle);
+  expect(await fingerprint(results)).toBe(
+    "73cc364f8d47786bb111ad8088067dec1fb69a3f2ab76e3552d0ae9329bb93cb",
+  );
+  results.forEach((result, i) => {
+    const text = inputs[i]!;
+    expect(result.prefaceLines !== undefined, text).toBe(
+      startsWithPreface(text, result),
+    );
+  });
+});
+
+it("複数ファイルの取り込み結果を保ち、章見出しのないツリーでは知らせない", async () => {
+  const files = inputs.map((content, i) => [
+    { relPath: "part/10.md", content },
+    { relPath: "part/2.md", content: inputs[(i + 1) % inputs.length]! },
+  ]);
+  const results = files.map(parseMarkdownMulti);
+  expect(await fingerprint(results)).toBe(
+    "6b2eb9baa297389aab052b5df9dbdc6e6a5d7c86f385fd1c5f87195bdef1321e",
+  );
+  for (const result of results) expect(result.prefaceLines).toBeUndefined();
+});
