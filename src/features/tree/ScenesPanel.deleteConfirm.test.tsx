@@ -159,6 +159,28 @@ describe("sidebar scene deletion", () => {
     },
   );
 
+  it("confirms via the context menu a scene saved as empty whose live text is not empty", async () => {
+    useTreeStore.setState({ charCounts: { [scene.id]: 2 } });
+    render(<ScenesPanel />);
+    fireEvent.contextMenu(screen.getByText("行"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /削除/ }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(deleteNodes).not.toHaveBeenCalled();
+  });
+
+  it("deletes a context-menu target saved with text straight through the gate, without a confirmation", async () => {
+    const saved = { ...scene, charCount: 3 };
+    useTreeStore.setState({ nodes: [saved], charCounts: { [scene.id]: 3 } });
+    render(<ScenesPanel />);
+    fireEvent.contextMenu(screen.getByText("行"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /削除/ }));
+    await waitFor(() =>
+      expect(deleteNodes).toHaveBeenCalledExactlyOnceWith([scene.id]),
+    );
+    expect(loadSceneContents).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("sends an empty scene to the ordinary gate just once on repeated Delete", async () => {
     vi.mocked(loadSceneContents).mockResolvedValue(
       new Map([[scene.id, body()]]),

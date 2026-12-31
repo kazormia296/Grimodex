@@ -10,6 +10,7 @@ import { formatShortcut } from "@/lib/platform";
 import { useScenesPanelContext } from "./ScenesPanelContext";
 import { StatusDot } from "./StatusDot";
 import type { TreeNodeData, SceneStatus } from "./treeStore";
+import { getTreeIndex } from "./treeIndex";
 import { useAddToMapBoards } from "@/features/map/hooks/useAddToMapBoards";
 import {
   ContextMenuContent,
@@ -54,7 +55,7 @@ interface TreeContextMenuProps {
  */
 export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
   const { t } = useTranslation();
-  const { setStatus, createNode } = useTreeStore();
+  const { deleteNodes, setStatus, createNode } = useTreeStore();
   const selectedIds = useTreeStore((s) => s.selectedIds);
   const allNodes = useTreeStore((s) => s.nodes);
   const allLabels = useLabelStore((s) => s.labels);
@@ -103,6 +104,22 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
     for (const id of targetSceneIds) {
       await setStatus(id, status);
     }
+  }
+
+  // 保存の数 0 の場面を含む時だけ本文を読む確認を通す。それ以外は master と同じく削除ゲートへ直行する。
+  function handleDelete() {
+    const { nodeById, leafDescendantIds } = getTreeIndex(allNodes);
+    const hasEmptySaved = targetIds
+      .flatMap((id) => leafDescendantIds.get(id) ?? [id])
+      .some((id) => {
+        const n = nodeById.get(id);
+        return n?.nodeType === "scene" && !n.charCount;
+      });
+    if (hasEmptySaved) {
+      scenesContext?.initiateDelete(targetIds);
+      return;
+    }
+    void deleteNodes(targetIds).catch(() => {});
   }
 
   const isScene = node.nodeType === "scene";
@@ -397,7 +414,7 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
       <ContextMenuSeparator />
       <ContextMenuItem
         inset
-        onSelect={() => scenesContext?.initiateDelete(targetIds)}
+        onSelect={() => handleDelete()}
         className="text-destructive focus:text-destructive"
       >
         {t("tree.delete")}
