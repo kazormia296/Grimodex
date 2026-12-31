@@ -118,7 +118,10 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { buildEditorContentStyle } from "@/features/editor/editorLayout";
 import { useAttributionStore } from "@/features/attribution/attributionStore";
 import { getDocText } from "@/features/editor/RubyNode";
-import { countSceneBodyCharsForDisplay } from "@/features/editor/charCountForBody";
+import {
+  countSceneBodyCharsForDisplay,
+  getSceneBodyTextForDisplay,
+} from "@/features/editor/charCountForBody";
 import {
   countUnitLabelKey,
   countWords,
@@ -1518,7 +1521,7 @@ function MountedSceneBlock({
   const wordCount = useMemo(
     () =>
       primaryUnit === "word" && editor && charCount > 0
-        ? countWords(getDocText(editor.state.doc), lang)
+        ? countWords(getSceneBodyTextForDisplay(editor.state.doc), lang)
         : 0,
     [primaryUnit, lang, editor, charCount],
   );

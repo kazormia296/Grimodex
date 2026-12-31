@@ -139,6 +139,40 @@ describe("EditorStatsFooter", () => {
     editor.destroy();
   });
 
+  it("counts English words and detailed stats from text without sceneBeat", () => {
+    useProjectStore.setState({
+      currentProjectId: "p-en",
+      projects: [{ id: "p-en", language: "en" } as never],
+    });
+    const editor = new Editor({
+      extensions: [StarterKit, SceneBeatNode],
+      content: {
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "one two" }] },
+          {
+            type: "sceneBeat",
+            attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+            content: [{ type: "text", text: "frame instructions" }],
+          },
+          { type: "paragraph", content: [{ type: "text", text: "three" }] },
+        ],
+      },
+    });
+    render(
+      <EditorStatsFooter
+        editor={editor as never}
+        getSyncSceneId={() => "scene-1"}
+        syncToTree={false}
+        isLoading={false}
+      />,
+    );
+    expect(screen.getByTestId("char-count")).toHaveTextContent("3 語");
+    act(() => screen.getByTestId("char-count").click());
+    expect(screen.getByText("3")).toBeInTheDocument();
+    editor.destroy();
+  });
+
   it("syncs charCount to tree store for scenes (at fire time)", () => {
     const setCharCount = vi.fn();
     useTreeStore.setState({

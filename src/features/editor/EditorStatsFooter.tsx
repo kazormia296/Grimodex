@@ -14,8 +14,10 @@ import { useCharCountMilestone } from "@/features/editor/useCharCountMilestone";
 import { useCurrentProject } from "@/features/project/projectStore";
 import { useSettingNumber } from "@/features/settings/useSettingControl";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { getDocText } from "@/features/editor/RubyNode";
-import { countSceneBodyCharsForDisplay } from "@/features/editor/charCountForBody";
+import {
+  countSceneBodyCharsForDisplay,
+  getSceneBodyTextForDisplay,
+} from "@/features/editor/charCountForBody";
 import { markStart, markEnd } from "@/lib/perfLog";
 import { CSS_DURATIONS } from "@/lib/animation";
 import { cn } from "@/lib/utils";
@@ -89,7 +91,7 @@ export function EditorStatsFooter({
   langRef.current = lang;
 
   const recompute = useCallback((e: Editor) => {
-    const text = getDocText(e.state.doc);
+    const text = getSceneBodyTextForDisplay(e.state.doc);
     const count = countSceneBodyCharsForDisplay(e.state.doc);
     setCharCount(count);
     setWordCount(countWords(text, langRef.current));
@@ -206,7 +208,9 @@ export function EditorStatsFooter({
           className="absolute bottom-6 right-0 z-50 min-w-[220px] rounded-md border border-border bg-popover px-3 py-2 text-xs shadow-md"
         >
           {(() => {
-            const text = editor ? getDocText(editor.state.doc) : "";
+            const text = editor
+              ? getSceneBodyTextForDisplay(editor.state.doc)
+              : "";
             const wc = countWords(text, lang);
             // 原稿用紙換算・読了時間は一次メトリクスから算出する
             // (en=語数ベース / それ以外=文字数ベース)。

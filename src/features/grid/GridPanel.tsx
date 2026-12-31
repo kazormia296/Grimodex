@@ -188,10 +188,16 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const countRequest = useRevealCountRequest();
   const handleDeleteScenes = useCallback(
     (ids: string[]) => {
-      const charCounts = useTreeStore.getState().charCounts;
+      const { charCounts, nodePreviews } = useTreeStore.getState();
       const anyHasContent = ids.some((id) => {
         const n = nodeById.get(id);
-        return n && ((charCounts[id] ?? n.charCount ?? 0) > 0 || !!n.synopsis);
+        const placedPreview = nodePreviews[id]?.placed?.trim();
+        return (
+          n &&
+          ((charCounts[id] ?? n.charCount ?? 0) > 0 ||
+            (!!placedPreview && placedPreview !== "[]") ||
+            !!n.synopsis)
+        );
       });
       if (anyHasContent) {
         // 既存の確認を開く前に、開示場面の件数を数える。

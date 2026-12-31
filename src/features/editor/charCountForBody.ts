@@ -32,6 +32,25 @@ export function countSceneBodyCharsFromJson(json: string | PmJsonNode): number {
   return count;
 }
 
+export function getSceneBodyTextForDisplay(doc: PMNode): string {
+  let text = "";
+  let hasBlock = false;
+  doc.descendants((node) => {
+    if (node.isBlock) {
+      if (hasBlock) text += "\n";
+      hasBlock = true;
+    }
+    if (isSceneBeatNodeType(node.type.name)) return false;
+    if (node.type.name === "ruby") {
+      text += String(node.attrs.base ?? "");
+      return false;
+    }
+    if (node.isText) text += node.text ?? "";
+    return true;
+  });
+  return text;
+}
+
 export function countSceneBodyCharsForDisplay(doc: PMNode): number {
   let count = 0;
   let hasBlock = false;

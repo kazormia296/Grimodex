@@ -286,11 +286,17 @@ export function ScenesPanel() {
       }
 
       // Check all descendants (including folder contents) for content/synopsis
-      const liveCharCounts = useTreeStore.getState().charCounts;
+      const { charCounts: liveCharCounts, nodePreviews } =
+        useTreeStore.getState();
       const needsConfirm = ids.flatMap(collectAll).some((id) => {
         const node = nodeMap[id];
         if (!node || node.nodeType === "folder") return false;
-        return (liveCharCounts[id] ?? 0) > 0 || !!node.synopsis;
+        const placedPreview = nodePreviews[id]?.placed?.trim();
+        return (
+          (liveCharCounts[id] ?? 0) > 0 ||
+          (!!placedPreview && placedPreview !== "[]") ||
+          !!node.synopsis
+        );
       });
       if (needsConfirm) {
         // 既存の確認を開く前に、開示場面の件数を数える（件数の行を足すため）。

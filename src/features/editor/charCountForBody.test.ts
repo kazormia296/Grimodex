@@ -9,6 +9,7 @@ import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import {
   countSceneBodyChars,
   countSceneBodyCharsForDisplay,
+  getSceneBodyTextForDisplay,
 } from "./charCountForBody";
 
 function createEditor(content = "") {
@@ -25,6 +26,22 @@ function createEditor(content = "") {
 }
 
 describe("countSceneBodyCharsForDisplay", () => {
+  it("語数表示用本文は sceneBeat の文を除き、字数表示と同じ範囲になる", () => {
+    const editor = createEditor();
+    editor.commands.insertContent([
+      { type: "paragraph", content: [{ type: "text", text: "one two" }] },
+      {
+        type: "sceneBeat",
+        attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+        content: [{ type: "text", text: "frame instructions" }],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "three" }] },
+    ]);
+    const text = getSceneBodyTextForDisplay(editor.state.doc);
+    expect(text).toBe("one two\n\nthree");
+    expect(text.length).toBe(countSceneBodyCharsForDisplay(editor.state.doc));
+    editor.destroy();
+  });
   it("sceneBeat を除き、ルビの親文字と段落境界を数える", () => {
     const editor = createEditor();
     editor.commands.insertContent([
