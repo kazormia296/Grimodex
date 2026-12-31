@@ -105,7 +105,8 @@ export async function ensureBuiltinTypes(
   options: {
     origin?: Exclude<CanonicalWriteOrigin, "ai-apply">;
   } = {},
-): Promise<void> {
+): Promise<boolean> {
+  let wrote = false;
   const builtinTypes = builtinTypesForLang(lang);
   const existing = await db
     .select()
@@ -117,6 +118,7 @@ export async function ensureBuiltinTypes(
 
   for (const bt of builtinTypes) {
     if (!existingSlugs.has(bt.slug)) {
+      wrote = true;
       await invoke("codex_mutate", {
         payload: {
           operation: "type.create",
@@ -148,6 +150,7 @@ export async function ensureBuiltinTypes(
           if (relabel !== null) updates.label = relabel;
         }
         if (Object.keys(updates).length > 0) {
+          wrote = true;
           await invoke("codex_mutate", {
             payload: {
               operation: "type.update",
@@ -162,6 +165,7 @@ export async function ensureBuiltinTypes(
       }
     }
   }
+  return wrote;
 }
 
 export async function listCodexTypes(projectId: string): Promise<CodexType[]> {

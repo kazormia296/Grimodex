@@ -1543,7 +1543,7 @@ describe("useProjectStore", () => {
 
     it("holds the Project lifecycle barrier through initialization and switch", async () => {
       await useProjectStore.getState().initCurrentProject();
-      const initialize = deferred<void>();
+      const initialize = deferred<boolean>();
       mockedEnsureBuiltin.mockReturnValueOnce(initialize.promise);
 
       const creating = useProjectStore.getState().createNewProject({
@@ -1565,7 +1565,7 @@ describe("useProjectStore", () => {
       await Promise.resolve();
       expect(closeFlush).not.toHaveBeenCalled();
 
-      initialize.resolve();
+      initialize.resolve(false);
       await creating;
       await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
       expect(closeFlush).toHaveBeenCalledOnce();
@@ -1588,7 +1588,7 @@ describe("useProjectStore", () => {
         workspaceHydrated: true,
         error: null,
       });
-      const initialize = deferred<void>();
+      const initialize = deferred<boolean>();
       mockedEnsureBuiltin.mockReturnValueOnce(initialize.promise);
 
       const creating = useProjectStore.getState().createNewProject({

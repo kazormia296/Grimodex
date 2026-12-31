@@ -3,9 +3,16 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { centralSchema } from "@/features/editor/document/readStoredBody";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  waitFor,
+  fireEvent,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type React from "react";
+import { useProjectStore } from "@/features/project/projectStore";
 import { SnippetPanel } from "./SnippetPanel";
 import { useSnippetStore } from "./snippetStore";
 import type { Snippet } from "./api";
@@ -497,6 +504,46 @@ describe("SnippetPanel", () => {
     await waitFor(() => {
       expect(search).toHaveBeenCalled();
     });
+  });
+
+  it("作品の再公開で未確定の検索語を消し、再描画前の発火も無視する", ({
+    onTestFinished,
+  }) => {
+    const { projectPublication } = useProjectStore.getState();
+    onTestFinished(() => useProjectStore.setState({ projectPublication }));
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    render(<SnippetPanel />);
+    fireEvent.change(screen.getByTestId("snippet-search-input"), {
+      target: { value: "検索語" },
+    });
+    act(() => {
+      useProjectStore.setState({
+        projectPublication: {
+          ...projectPublication,
+          revision: projectPublication.revision + 1,
+        },
+      });
+      vi.advanceTimersByTime(300);
+    });
+    expect(useSnippetStore.getState().search).not.toHaveBeenCalled();
+    expect(screen.getByTestId("snippet-search-input")).toHaveValue("");
+  });
+
+  it("パネルを閉じると検索予約を取り消す", ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const panel = render(<SnippetPanel />);
+    fireEvent.change(screen.getByTestId("snippet-search-input"), {
+      target: { value: "検索語" },
+    });
+    panel.unmount();
+    vi.advanceTimersByTime(300);
+    expect(useSnippetStore.getState().search).not.toHaveBeenCalled();
   });
 
   it("snippet items are draggable", () => {

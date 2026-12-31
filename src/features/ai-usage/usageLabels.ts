@@ -26,6 +26,7 @@ const SURFACE_KEYS = {
   context_creator: true,
   codex_judgment: true,
   codex_yomi: true,
+  codex_relation_classify: true,
   plot_thread_extract: true,
   chronicle_extract: true,
   narrative_observation_extract: true,

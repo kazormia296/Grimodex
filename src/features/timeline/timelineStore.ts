@@ -31,6 +31,14 @@ export interface TimelineSettings {
   };
 }
 
+/** 削除などで選択を一時的に外す前の控え。失敗時に戻すために使う。 */
+export interface TimelineSelectionSnapshot {
+  selectedNodeIds: string[];
+  selectedPlotLinkId: string | null;
+  selectedPlotThreadId: string | null;
+  lastSingleSelectId: string | null;
+}
+
 export const INSPECTOR_WIDTH_MIN = 160;
 export const INSPECTOR_WIDTH_MAX = 480;
 export const INSPECTOR_WIDTH_DEFAULT = 224;
@@ -79,6 +87,8 @@ interface TimelineState {
   toggleSelect: (id: string) => void;
   rangeSelectTo: (id: string, orderedIds: string[]) => void;
   clearSelection: () => void;
+  snapshotSelection: () => TimelineSelectionSnapshot;
+  restoreSelectionIfCleared: (kept: TimelineSelectionSnapshot) => void;
   toggleInspector: () => void;
   toggleDisplay: (key: keyof TimelineState["display"]) => void;
   setPendingEditNodeId: (id: string | null) => void;
@@ -145,6 +155,31 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
       selectedPlotLinkId: null,
       selectedPlotThreadId: null,
     });
+  },
+  snapshotSelection: () => {
+    const s = get();
+    return {
+      selectedNodeIds: s.selectedNodeIds,
+      selectedPlotLinkId: s.selectedPlotLinkId,
+      selectedPlotThreadId: s.selectedPlotThreadId,
+      lastSingleSelectId,
+    };
+  },
+  // 作者が何も選んでいない時だけ戻す。別の選択をしていた時は上書きしない。
+  restoreSelectionIfCleared: (kept) => {
+    const s = get();
+    if (
+      s.selectedNodeIds.length === 0 &&
+      s.selectedPlotLinkId === null &&
+      s.selectedPlotThreadId === null
+    ) {
+      lastSingleSelectId = kept.lastSingleSelectId;
+      set({
+        selectedNodeIds: kept.selectedNodeIds,
+        selectedPlotLinkId: kept.selectedPlotLinkId,
+        selectedPlotThreadId: kept.selectedPlotThreadId,
+      });
+    }
   },
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
   toggleDisplay: (key) =>

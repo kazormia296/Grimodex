@@ -15,6 +15,7 @@ type ConnectionDirection = "forward" | "reverse" | "symmetric";
 
 export interface SearchConnectionsFilter {
   readonly names?: readonly string[];
+  readonly categories?: readonly (string | null)[];
   readonly directions?: readonly ConnectionDirection[];
   readonly kinds?: readonly ConnectionKind[];
   readonly evidenceRelationIds?: ReadonlySet<string>;
@@ -24,6 +25,7 @@ export interface SearchConnectionsFilter {
 export interface SearchConnectionsInput {
   readonly relations: readonly (RelationPathRow & {
     readonly label?: string | null;
+    readonly category?: string | null;
   })[];
   readonly entries: readonly {
     readonly id: string;
@@ -96,13 +98,20 @@ export function searchConnections({
   const names = filter.names ?? [];
   const directions = filter.directions ?? [];
   const evidence = filter.evidence ?? [];
-  const active = [names, directions, filter.kinds ?? [], evidence].some(
-    (values) => values.length > 0,
-  );
+  const categories = filter.categories ?? [];
+  const active = [
+    names,
+    directions,
+    filter.kinds ?? [],
+    evidence,
+    categories,
+  ].some((values) => values.length > 0);
   const forward = !directions.length || directions.includes("forward");
   const reverse = !directions.length || directions.includes("reverse");
   const reverseOnly = !forward && reverse;
   const filteredRelations = relations.flatMap((row) => {
+    if (categories.length && !categories.includes(row.category ?? null))
+      return [];
     if (
       names.length &&
       (!row.label?.trim() || !names.includes(row.label.trim()))
