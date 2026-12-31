@@ -12,6 +12,9 @@ import i18n from "@/lib/i18n";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
 import { star } from "@/features/chat/figure/chatFigure.fixture";
+import * as chatTypes from "@/features/chat/chatTypes";
+import * as chatFigure from "@/../electron/shared/chatFigure";
+import * as chatPage from "@/../electron/shared/chatPage";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { ConnectedMobileWorkspaceSurface } from "./MobileWorkspaceSurfaces";
@@ -83,10 +86,14 @@ describe("ConnectedMobileWorkspaceSurface AI readiness", () => {
 
   afterEach(async () => {
     cleanup();
+    vi.restoreAllMocks();
     await i18n.changeLanguage("ja");
   });
 
   it("同じ返事の図とページを文字で表示し、ページは題と説明だけにする", async () => {
+    const parse = vi.spyOn(chatTypes, "parseChatMessageMetadata");
+    const parseFigure = vi.spyOn(chatFigure, "parseStoredChatFigure");
+    const parsePage = vi.spyOn(chatPage, "parseStoredChatPage");
     const base = star(3);
     const figure = {
       ...base,
@@ -128,6 +135,48 @@ describe("ConnectedMobileWorkspaceSurface AI readiness", () => {
     expect(await screen.findByText("航路 島への道")).toBeInTheDocument();
     expect(await screen.findByText(figure.title)).toBeInTheDocument();
     expect(screen.queryByText(/海図/)).toBeNull();
+    const [reply] = useChatStore.getState().messages;
+    const next = { ...reply, id: "next", metadata: "{}" };
+    act(() => useChatStore.setState({ messages: [{ ...reply }, next] }));
+    act(() =>
+      useChatStore.setState({
+        messages: [reply, { ...next, content: "続き" }],
+      }),
+    );
+    expect(screen.getByText("続き")).toBeInTheDocument();
+    expect(parse.mock.calls).toEqual([[reply.metadata], [next.metadata]]);
+    expect(parseFigure).toHaveBeenCalledOnce();
+    expect(parsePage).toHaveBeenCalledOnce();
+
+    const changed = { ...reply, metadata: '{"tool_calls":[]}' };
+    act(() => useChatStore.setState({ messages: [changed, next] }));
+    expect(parse).toHaveBeenCalledTimes(3);
+    expect(parse).toHaveBeenLastCalledWith(changed.metadata);
+    expect(screen.queryByText(figure.title)).toBeNull();
+    expect(screen.queryByText(/航路/)).toBeNull();
+  });
+
+  it("返答が128件を超えたら古い解析結果から捨て、直近の分は再利用する", () => {
+    const parse = vi.spyOn(chatTypes, "parseChatMessageMetadata");
+    const messages = Array.from({ length: 129 }, (_, index) => ({
+      id: String(index),
+      sessionId: "chat-1",
+      role: "assistant" as const,
+      content: "",
+      createdAt: "",
+      metadata: JSON.stringify({ index }),
+    }));
+    useChatStore.setState({ messages });
+    render(
+      <ConnectedMobileWorkspaceSurface
+        surface="ai"
+        onOpenSettings={() => {}}
+      />,
+    );
+    expect(parse).toHaveBeenCalledTimes(messages.length);
+    parse.mockClear();
+    act(() => useChatStore.setState({ messages: [...messages] }));
+    expect(parse.mock.calls).toEqual([[messages[0].metadata]]);
   });
 
   it("keeps the draft editable but blocks submit until the provider is ready", () => {

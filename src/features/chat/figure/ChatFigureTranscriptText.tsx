@@ -1,15 +1,17 @@
+import { memo } from "react";
 import { parseChatMessageMetadata } from "../chatTypes";
 import { ChatFigureTextList } from "./ChatFigureTextList";
 import { parseStoredChatFigure } from "@/../electron/shared/chatFigure";
 
-interface ChatFigureTranscriptTextProps {
-  metadata?: string | null;
-}
+type ChatFigureTranscriptTextProps =
+  | { metadata?: string | null }
+  | { calls: unknown[] };
 
-export function ChatFigureTranscriptText({
-  metadata,
-}: ChatFigureTranscriptTextProps) {
-  const calls = parseChatMessageMetadata(metadata).tool_calls;
+function FigureTranscript(props: ChatFigureTranscriptTextProps) {
+  const calls =
+    "calls" in props
+      ? props.calls
+      : parseChatMessageMetadata(props.metadata).tool_calls;
   if (!Array.isArray(calls)) return null;
 
   return (
@@ -36,3 +38,5 @@ export function ChatFigureTranscriptText({
     </div>
   );
 }
+
+export const ChatFigureTranscriptText = memo(FigureTranscript);

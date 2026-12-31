@@ -4,6 +4,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -32,6 +33,7 @@ import {
   type ChatInputDraftContent,
 } from "@/features/chat/chatInputDraftStorage";
 import { useTranslation } from "react-i18next";
+import { createPhoneChatTranscript } from "./phoneChatTranscript";
 
 const ChatFigureTranscriptText = lazy(() =>
   import("@/features/chat/figure/ChatFigureTranscriptText").then((module) => ({
@@ -93,6 +95,8 @@ export function PhoneChatSurface({
   onOpenSettings,
 }: Props) {
   const { t } = useTranslation();
+  const transcript = useMemo(createPhoneChatTranscript, []);
+  const rows = useMemo(() => transcript(messages), [transcript, messages]);
   const [draft, updateDraft] = useState("");
   const current = useRef("");
   const submission = useRef<symbol | undefined>(undefined);
@@ -376,16 +380,16 @@ export function PhoneChatSurface({
             {t("mobileWorkspace.surfaces.ai.empty")}
           </p>
         )}
-        {messages.map((message) => (
+        {rows.map((message) => (
           <article
             key={message.id}
             data-message-role={message.role}
             className="rounded border p-3"
           >
             <p className="m-0 whitespace-pre-wrap">{message.text}</p>
-            {message.role === "assistant" && (
+            {message.figureCalls && (
               <Suspense fallback={null}>
-                <ChatFigureTranscriptText metadata={message.metadata} />
+                <ChatFigureTranscriptText calls={message.figureCalls} />
               </Suspense>
             )}
             {message.streaming && (

@@ -20,11 +20,14 @@ export function pageMessageText(
 ) {
   if (message.role !== "assistant") return content;
   const calls = parseChatMessageMetadata(message.metadata).tool_calls;
-  if (!Array.isArray(calls)) return content;
+  return [content, pageTextFromCalls(calls)].filter(Boolean).join("\n");
+}
+
+export function pageTextFromCalls(calls: unknown) {
+  if (!Array.isArray(calls)) return "";
   for (const call of calls) {
     const page = storedPageCall(call);
-    if (page)
-      return [content, page.title, page.summary].filter(Boolean).join("\n");
+    if (page) return `${page.title}\n${page.summary}`;
   }
-  return content;
+  return "";
 }
