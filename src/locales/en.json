@@ -2104,6 +2104,8 @@
     "reasoningEffortLocked": "This model has a fixed reasoning effort.",
     "promptCopied": "Full prompt copied to clipboard",
     "copyFailed": "Copy failed",
+    "sendQueue": "Queued",
+    "cancelQueuedMessage": "Cancel",
     "placeholderStreaming": "Generating…",
     "placeholderScene": "Ask about this scene...",
     "placeholderGlobal": "Ask about this project...",

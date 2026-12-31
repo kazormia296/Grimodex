@@ -23,6 +23,7 @@ import {
   createAssistantRowReservation,
   sendableHistory,
 } from "./chatAssistantRowReservation";
+import { CLI_INPUT_RETURNED } from "./chatMessageMetadata";
 import { createGuardedExecuteTool } from "./chatAgentToolHandlers";
 import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
 // 失敗の文の訳は、本番では初期の chatStoreSupport が登録する。試験でも先に登録する。
@@ -56,6 +57,14 @@ describe("sendableHistory", () => {
       m("a2", "assistant", "r2"),
     ];
     expect(sendableHistory(messages)).toEqual(messages);
+  });
+
+  it("入力欄に返した印のある user 行だけを除き、同文の印なしの行を残す", () => {
+    const returned = m("returned", "user", "最初", {
+      runtime_error: CLI_INPUT_RETURNED,
+    });
+    const sent = m("sent", "user", "最初");
+    expect(sendableHistory([returned, sent])).toEqual([sent]);
   });
 
   it("drops an empty assistant row left by a stopped or failed turn", () => {

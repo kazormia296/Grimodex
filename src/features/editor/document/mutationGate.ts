@@ -8,12 +8,12 @@ export interface SaveSnapshot {
 
 export interface EditorMutationGate {
   beginLoad(): void;
-  commitLoad(binding: LoadedEditorBinding): void;
+  commitLoad(binding: LoadedEditorBinding, editor?: object): void;
   failLoad(): void;
   runProgrammatic<T>(fn: () => T): T;
   isProgrammatic(): boolean;
   markEdited(): void;
-  captureSave(): SaveSnapshot | null;
+  captureSave(editor?: object | null): SaveSnapshot | null;
   mayClearDirty(snapshot: SaveSnapshot): boolean;
   /**
    * Advance a successfully persisted version without clearing edits that
@@ -69,22 +69,27 @@ export function createEditorMutationGate(
   source: SharedGateState | (() => SharedGateState) = createSharedGateState(),
 ): EditorMutationGate {
   let programmaticDepth = 0;
+  // 本文を読み込んだ editor は画面固有。保存や版の引継ぎでは変わらない。
+  let owner: object | undefined;
   const read = typeof source === "function" ? source : () => source;
 
   return {
     beginLoad() {
+      owner = undefined;
       const shared = read();
       shared.binding = null;
       shared.loadReady = false;
     },
 
-    commitLoad(nextBinding) {
+    commitLoad(nextBinding, editor = owner) {
+      owner = editor;
       const shared = read();
       shared.binding = nextBinding;
       shared.loadReady = true;
     },
 
     failLoad() {
+      owner = undefined;
       const shared = read();
       shared.binding = null;
       shared.loadReady = false;
@@ -109,7 +114,8 @@ export function createEditorMutationGate(
       shared.editGeneration++;
     },
 
-    captureSave() {
+    captureSave(editor) {
+      if (editor !== undefined && owner && editor !== owner) return null;
       const shared = read();
       if (!shared.loadReady || !shared.binding) return null;
       return { binding: shared.binding, editGeneration: shared.editGeneration };

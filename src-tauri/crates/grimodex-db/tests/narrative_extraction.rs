@@ -1788,6 +1788,22 @@ fn approved_event_date_origin(db: &Database, id: &str) -> Option<String> {
 }
 
 #[test]
+fn chronicle_approval_without_a_frame_leaves_the_link_unclassified() -> anyhow::Result<()> {
+    let db = migrated_db();
+    // Envelope V1 には語りの枠がない。
+    apply_current_chronicle_event(&db, "run-no-frame", "event-no-frame", "Event");
+    let kind: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT kind FROM scene_events WHERE scene_id = 'scene-1' AND event_id = 'event-no-frame'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(kind, "unclassified");
+    Ok(())
+}
+
+#[test]
 fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as_system() {
     let db = migrated_db();
     for id in ["archived", "child", "first", "last"] {
@@ -3768,6 +3784,10 @@ fn current_chronicle_native_compiler_rejects_renderer_field_tampering() {
     evidence_version["evidenceSceneLinks"][0]["expectedSceneVersion"] = json!(99);
     let mut anchors = payload.clone();
     anchors["evidenceSceneLinks"][0]["evidenceAnchorIds"] = json!(["anchor:forged"]);
+    let mut link_kind = payload.clone();
+    link_kind["evidenceSceneLinks"][0]["kind"] = json!("draw");
+    let mut frame = payload.clone();
+    frame["evidenceSceneLinks"][0]["narrativeFrame"] = json!("flashback");
     let mut fixed_detail = payload.clone();
     fixed_detail["detail"] = json!("renderer-forged-detail");
     let mut semantic_type = payload.clone();
@@ -3794,6 +3814,8 @@ fn current_chronicle_native_compiler_rejects_renderer_field_tampering() {
             "NEX_SCENE_VERSION_MISMATCH",
         ),
         ("evidence-anchors", anchors, "NEX_PROPOSAL_PAYLOAD_MISMATCH"),
+        ("link-kind", link_kind, "NEX_PROPOSAL_PAYLOAD_MISMATCH"),
+        ("narrative-frame", frame, "NEX_PROPOSAL_PAYLOAD_MISMATCH"),
         (
             "fixed-detail",
             fixed_detail,

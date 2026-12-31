@@ -212,6 +212,48 @@ test("plotThreadCreate → list → update roundtrip（生行 snake_case）", as
   assert.equal(noop.updated_at, cleared.updated_at);
 });
 
+test("作者の予定は位置を受け付けず、同じ版だけ更新・削除できる", async () => {
+  const [thread] = await listThreads();
+  const plan = {
+    id: "plan",
+    threadId: thread.id,
+    note: "",
+    phaseType: null,
+    sortOrder: "a0",
+  };
+  const create = mutationIdentity("plan-create");
+  await assert.rejects(
+    backend.plotThreadPlanCreate({
+      ...create,
+      plan: { ...plan, afterNodeId: "s" },
+    }),
+  );
+  await assert.rejects(
+    backend.plotThreadPlanCreate({ ...create, plan, caller: "mcp" }),
+  );
+  const row = JSON.parse(
+    await backend.plotThreadPlanCreate({ ...create, plan }),
+  );
+  assert.equal(row.after_node_id, null);
+  assert.deepEqual(JSON.parse(await backend.plotThreadPlanList(PROJECT)), [
+    row,
+  ]);
+  const edited = JSON.parse(
+    await backend.plotThreadPlanUpdate({
+      ...mutationIdentity("plan-update"),
+      plan: { ...plan, note: "memo", phaseType: "turn" },
+      baseVersion: row.version,
+    }),
+  );
+  assert.equal(edited.note, "memo");
+  const del = { ...mutationIdentity("plan-delete"), id: plan.id };
+  await assert.rejects(
+    backend.plotThreadPlanDelete({ ...del, baseVersion: row.version }),
+  );
+  await backend.plotThreadPlanDelete({ ...del, baseVersion: edited.version });
+  assert.deepEqual(JSON.parse(await backend.plotThreadPlanList(PROJECT)), []);
+});
+
 test("plotThreadLinkCreate は phase_type を検証し、正常リンクを作る", async () => {
   // 同 project にシーンを 1 つ用意する。
   await createScene("s1");
