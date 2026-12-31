@@ -2,6 +2,7 @@ import { Suspense, lazy, useState, useEffect } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@/lib/tauri";
+import { formatNameList } from "@/lib/nameList";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { SettingSection } from "../components/SettingSection";
 import { SettingRow } from "../components/SettingRow";
@@ -102,7 +103,9 @@ export function DataCategory() {
             count: result.unreadable.length,
           }),
           {
-            description: result.unreadable.map((item) => item.name).join(", "),
+            description: formatNameList(
+              result.unreadable.map((item) => item.name),
+            ),
           },
         );
       }
