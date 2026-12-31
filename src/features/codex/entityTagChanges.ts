@@ -31,6 +31,8 @@ export interface EntityTagChange {
 export interface AppliedEntityTagChange {
   /** 書いた後に DB から読んだ集合。読み直せなければ null（保存は済んでいる）。 */
   tags: CodexTag[] | null;
+  /** 関連を変えた書込み自身の版。読み直しで得た版は使わない。 */
+  version?: number;
   /** この操作で実際に足した・外した id（Undo はこれを逆にする）。 */
   added: string[];
   removed: string[];
@@ -59,25 +61,33 @@ async function applyNow(
   const added = (change.add ?? []).filter(
     (id) => !current.includes(id) && !remove.has(id),
   );
+  let version: number | undefined;
   if (added.length > 0 || removed.length > 0) {
     const next = [...current.filter((id) => !remove.has(id)), ...added];
-    const set = kind === "codex" ? setEntryTags : setSnippetEntryTags;
-    await set(entityId, next, { projectId });
+    if (kind === "codex") {
+      version = await setEntryTags(entityId, next, { projectId });
+      if (version === undefined) {
+        // 読んでから書くまでに他所が同じ変更を済ませていた。取り消しの対象にしない。
+        added.length = removed.length = 0;
+      }
+    } else {
+      await setSnippetEntryTags(entityId, next, { projectId });
+    }
   }
   const tags = await listEntityTags(kind, entityId).catch(() => null);
-  return { tags, added, removed };
+  return { tags, added, removed, version };
 }
 
-export function applyEntityTagChange(
+/** 項目の詳細とタグは同じ版を進めるため、版の反映まで同じ列で待つ。 */
+export function enqueueEntityWrite<T>(
   kind: TaggedEntityKind,
   entityId: string,
-  change: EntityTagChange,
-): Promise<AppliedEntityTagChange> {
+  write: () => Promise<T>,
+): Promise<T> {
   const key = `${kind}\u0000${entityId}`;
-  const projectId = getCurrentProjectId();
   const run = (chains.get(key) ?? Promise.resolve())
     .catch(() => undefined)
-    .then(() => applyNow(kind, entityId, change, projectId));
+    .then(write);
   chains.set(key, run);
   void run
     .finally(() => {
@@ -86,6 +96,23 @@ export function applyEntityTagChange(
     .catch(() => {
       // 失敗の扱いは呼び出し側が持つ。
     });
+  return run;
+}
+
+export function applyEntityTagChange(
+  kind: TaggedEntityKind,
+  entityId: string,
+  change: EntityTagChange,
+  onWritten?: (version: number, tags: CodexTag[] | null) => void,
+): Promise<AppliedEntityTagChange> {
+  const projectId = getCurrentProjectId();
+  const run = enqueueEntityWrite(kind, entityId, async () => {
+    const result = await applyNow(kind, entityId, change, projectId);
+    if (result.version !== undefined && projectId === getCurrentProjectId()) {
+      onWritten?.(result.version, result.tags);
+    }
+    return result;
+  });
   void trackPendingEditorWrite(
     run.then(
       () => undefined,

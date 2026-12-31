@@ -489,7 +489,7 @@ export declare class Backend {
    * boundary as renderer-authored SQL batches.
    */
   authorshipReplaceLane(payload: any): Promise<void>
-  entityTagsSet(payload: any): Promise<void>
+  entityTagsSet(payload: any): Promise<number | null>
   codexRenameUndo(payload: any): Promise<string>
   codexRenameApply(payload: any): Promise<string>
   scanStagingProjectCreate(payload: any): Promise<void>

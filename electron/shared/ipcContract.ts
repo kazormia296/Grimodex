@@ -1098,7 +1098,7 @@ export interface NapiBackendLike {
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
-  entityTagsSet?(payload: unknown): Promise<void>;
+  entityTagsSet?(payload: unknown): Promise<number | null>;
   codexRenameUndo?(payload: unknown): Promise<string>;
   codexRenameApply?(payload: unknown): Promise<string>;
   scanStagingProjectCreate?(payload: unknown): Promise<void>;
@@ -11797,12 +11797,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   entity_tags_set: {
     run: async (b, a) => {
-      await requireNapiMethod(
+      const version = await requireNapiMethod(
         b,
         b.entityTagsSet,
         "entityTagsSet",
       )(requireEntityTagsSetPayload(a));
-      return null;
+      if (version === null) return null;
+      if (!Number.isSafeInteger(version) || version <= 0) {
+        throw new Error("entity_tags_set: invalid written version");
+      }
+      return version;
     },
   },
   codex_rename_undo: {

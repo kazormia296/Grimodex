@@ -23,7 +23,7 @@ import {
   LineSquiggle,
   AlertTriangle,
 } from "lucide-react";
-import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { enqueueEntityWrite } from "../entityTagChanges";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { createRevision, pruneRevisions } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
@@ -32,7 +32,7 @@ import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCompositionActivity } from "@/hooks/useCompositionActivity";
-import { useCodexStore } from "../codexStore";
+import { reflectCodexTagWrite, useCodexStore } from "../codexStore";
 import {
   clearEntryContextModeUnsaved,
   markEntryContextModeUnsaved,
@@ -381,8 +381,6 @@ export function CodexDetailContent({
   const editGenerationRef = useRef(0);
   const reloadEditGenerationRef = useRef(0);
   const pendingStructuralPatchRef = useRef<Parameters<typeof update>[1]>({});
-  /** 最後に求めたタグの一覧。列で待った保存も、自分の古い値でなくこれを送る。 */
-  const latestTagsCacheRef = useRef<string | null>(null);
   const previousEntryIdRef = useRef(entry.id);
   const editorInstanceIdRef = useRef(createEditorInstanceId("codex-mini"));
   const documentKey = useMemo<DetailDraftSource>(
@@ -508,52 +506,51 @@ export function CodexDetailContent({
       queuedWritesRef.current += 1;
       const saveGeneration = editGenerationRef.current;
       let baseVersion = loadedVersionRef.current;
-      const run = writeTailRef.current
-        .catch(() => {})
-        .then(() => writer((baseVersion = loadedVersionRef.current)))
-        .then(
-          (outcome) => {
-            queuedWritesRef.current -= 1;
-            if (outcome.persisted) {
-              loadedVersionRef.current = outcome.version;
-              announcePersistedBinding(
-                documentKey,
-                editorInstanceIdRef.current,
-                {
-                  kind: "codex",
-                  id: entry.id,
-                  phaseId: null,
-                  loadedVersion: outcome.version,
-                },
-                undefined,
-                undefined,
-                writesBody ? undefined : baseVersion,
-                baseVersion,
-              );
-              if (
-                queuedWritesRef.current === 0 &&
-                editGenerationRef.current === saveGeneration &&
-                Object.keys(pendingStructuralPatchRef.current).length === 0 &&
-                // ほかの欄が保存待ちの間は残す。消すと、外の知らせが帯でなく
-                // 自動の読み直しになって、その欄の文が消える。
-                !hasUnsavedDraftRef.current()
-              ) {
-                useEditorSessionStore
-                  .getState()
-                  .setDocumentDirty(
-                    documentKey,
-                    false,
-                    editorInstanceIdRef.current,
-                  );
-              }
+      const run = enqueueEntityWrite("codex", entry.id, () =>
+        writer((baseVersion = loadedVersionRef.current)),
+      ).then(
+        (outcome) => {
+          queuedWritesRef.current -= 1;
+          if (outcome.persisted) {
+            loadedVersionRef.current = outcome.version;
+            announcePersistedBinding(
+              documentKey,
+              editorInstanceIdRef.current,
+              {
+                kind: "codex",
+                id: entry.id,
+                phaseId: null,
+                loadedVersion: outcome.version,
+              },
+              undefined,
+              undefined,
+              writesBody ? undefined : baseVersion,
+              baseVersion,
+            );
+            if (
+              queuedWritesRef.current === 0 &&
+              editGenerationRef.current === saveGeneration &&
+              Object.keys(pendingStructuralPatchRef.current).length === 0 &&
+              // ほかの欄が保存待ちの間は残す。消すと、外の知らせが帯でなく
+              // 自動の読み直しになって、その欄の文が消える。
+              !hasUnsavedDraftRef.current()
+            ) {
+              useEditorSessionStore
+                .getState()
+                .setDocumentDirty(
+                  documentKey,
+                  false,
+                  editorInstanceIdRef.current,
+                );
             }
-            return outcome;
-          },
-          (error: unknown) => {
-            queuedWritesRef.current -= 1;
-            throw error;
-          },
-        );
+          }
+          return outcome;
+        },
+        (error: unknown) => {
+          queuedWritesRef.current -= 1;
+          throw error;
+        },
+      );
       writeTailRef.current = run.then(
         () => {},
         () => {},
@@ -881,10 +878,7 @@ export function CodexDetailContent({
     });
     if (next === pendingStructuralPatchRef.current) return;
     pendingStructuralPatchRef.current = next;
-    if (
-      Object.keys(next).every((key) => key === "tagsCache") &&
-      !hasUnsavedDraftRef.current()
-    ) {
+    if (Object.keys(next).length === 0 && !hasUnsavedDraftRef.current()) {
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
@@ -898,14 +892,9 @@ export function CodexDetailContent({
         ...pendingStructuralPatchRef.current,
         ...patch,
       };
-      if (patch.tagsCache != null) latestTagsCacheRef.current = patch.tagsCache;
       // 読み直しの間の構造の確定は、打鍵と同じに数える（当てずに帯を出す）。読み直しの行は、
       // この保存より前に読まれているので、まだ決着していないこの保存の値を含まない。
-      // 一覧の控え（tagsCache）だけはタグの保存が書くので、数えない（下書きの扱いと同じ）。
-      if (
-        draftBase.reloading > 0 &&
-        Object.keys(patch).some((key) => key !== "tagsCache")
-      ) {
+      if (draftBase.reloading > 0) {
         reloadEditGenerationRef.current += 1;
       }
       markDirty();
@@ -916,10 +905,6 @@ export function CodexDetailContent({
       // 波及が詳細欄の未保存の本文を上書きする、という並びは成り立たない。
       const writesBody = patch.content !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
-        // 列で待つ間にタグが変わったら、古い集合ではなく最後の集合を送る。
-        if (patch.tagsCache !== undefined) {
-          patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
-        }
         const outcome = await update(entry.id, patch, { baseVersion });
         // AI への指定が保存されなかった項目は、写しの元にしない（画面は新しい指定、DB は前の値）。
         if (patch.contextMode !== undefined) {
@@ -1336,12 +1321,7 @@ export function CodexDetailContent({
       typedName !== undefined && typedName !== savedNameRef.current;
     showStructural(latest, typing ? { ...unsent, name: typedName } : unsent);
 
-    const pendingStructuralPatch = {
-      ...pendingStructuralPatchRef.current,
-    };
-    // タグは関連の保存が tags_cache まで書いている。保存待ちに残った一覧は送り直さない。
-    delete pendingStructuralPatch.tagsCache;
-    pendingStructuralPatchRef.current = { ...pendingStructuralPatch };
+    const pendingStructuralPatch = pendingStructuralPatchRef.current;
     if (Object.keys(pendingStructuralPatch).length > 0) {
       const outcome = await persistStructuralPatch(pendingStructuralPatch);
       if (!outcome.persisted) {
@@ -1470,11 +1450,7 @@ export function CodexDetailContent({
         status === "unsaved" ||
         (status === "saving" && !draftBase.same(field, value.current))
       );
-    }) ||
-    // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。
-    Object.keys(pendingStructuralPatchRef.current).some(
-      (key) => key !== "tagsCache",
-    );
+    }) || Object.keys(pendingStructuralPatchRef.current).length > 0;
 
   const handleTypeChange = async (newType: CodexEntryType) => {
     setType(newType);
@@ -2035,20 +2011,26 @@ export function CodexDetailContent({
         onAliasesChange={(a) => void handleAliasesChange(a)}
         onOpenReadings={() => handleTabChange("tracking")}
         onTagsChange={(tags, meta) => {
-          // アルファベット順に揃えてリストとの表示順を一致させる
-          const sorted = [...tags].sort((a, b) => a.name.localeCompare(b.name));
-          setSelectedTags(sorted);
-          // 保存前の先回りの一覧は手元の古い集合なので、書かない。
-          if (meta?.saved === false) return;
-          // 終了や切替の受付が止まった後は書かない。一覧の控えはタグの保存が書いていて、
-          // ここで書くと拒まれ、未保存の印が残って終了が止まる。
-          if (!canScheduleQuiescenceMutation()) return;
-          // tagsCache をストアに同期（{name,color}[] 形式）
-          void persistStructuralPatch({
-            tagsCache: JSON.stringify(
-              sorted.map((t) => ({ name: t.name, color: t.color })),
-            ),
-          });
+          if (meta?.version !== undefined) {
+            // タグだけの確定は、名前の入力中や詳細の保存待ちでも版だけ引き継げる。
+            if (
+              previousEntryIdRef.current === entry.id &&
+              loadedVersionRef.current + 1 === meta.version
+            ) {
+              loadedVersionRef.current = meta.version;
+            }
+            reflectCodexTagWrite(
+              entry.id,
+              meta.version,
+              meta.saved ? tags : null,
+            );
+            if (!meta.saved) return;
+          }
+          if (previousEntryIdRef.current === entry.id) {
+            setSelectedTags(
+              [...tags].sort((a, b) => a.name.localeCompare(b.name)),
+            );
+          }
         }}
         leadingAction={leadingAction}
         topActions={topActions}

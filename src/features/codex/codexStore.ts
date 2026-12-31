@@ -669,6 +669,26 @@ function reflectEntryUpdate(
     clearEntryUnverified(id);
 }
 
+/** 一覧の再保存はしない。画面の知らない途中の版を飛び越えない。 */
+export function reflectCodexTagWrite(
+  id: string,
+  version: number,
+  tags: readonly { name: string; color: string | null }[] | null,
+) {
+  recordWrite(id);
+  const cache =
+    tags && JSON.stringify(tags.map(({ name, color }) => ({ name, color })));
+  const apply = (row: CodexEntry) =>
+    row.id === id && row.version + 1 === version
+      ? { ...row, version, tagsCache: cache ?? row.tagsCache }
+      : row;
+  useCodexStore.setState((state) => ({
+    entries: state.entries.map(apply),
+    selectedEntry: state.selectedEntry && apply(state.selectedEntry),
+  }));
+  announceOwnWrite("codex", id, version);
+}
+
 function reflectUnverifiedWrite(
   { id, version }: CodexEntryWriteUnverifiedError,
   patch: StructuralPatch,

@@ -11646,7 +11646,7 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn entity_tags_set(&self, payload: serde_json::Value) -> Result<()> {
+    pub async fn entity_tags_set(&self, payload: serde_json::Value) -> Result<Option<i64>> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let payload: SetEntityTagsPayload = from_wire("payload", payload)?;

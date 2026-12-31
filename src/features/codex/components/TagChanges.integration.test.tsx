@@ -14,6 +14,8 @@ import {
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { toast } from "sonner";
+import type { Editor } from "@tiptap/core";
+import { flushAllAutoSaves } from "@/hooks/useAutoSave";
 import i18next from "i18next";
 import { changeEvents, codexEntries, codexTags, snippets } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -166,11 +168,13 @@ function updateCodexRow(payload: Record<string, SQLInputValue>) {
   const result = db
     .prepare(
       `UPDATE codex_entries
-      SET ${hasCache ? "tags_cache=?, " : ""}version=version+1, updated_at=?
+      SET ${hasCache ? "tags_cache=?, " : ""}name=COALESCE(?, name), content=COALESCE(?, content), version=version+1, updated_at=?
       WHERE id=? AND project_id=? AND version=?`,
     )
     .run(
       ...(hasCache ? [payload.tagsCache || null] : []),
+      payload.name ?? null,
+      payload.content ?? null,
       new Date().toISOString(),
       payload.entryId,
       payload.projectId,
@@ -265,13 +269,25 @@ beforeEach(() => {
           if (gate) await gate;
           expect(payload.projectId).toBe(projectId);
           expect(payload).not.toHaveProperty("baseVersion");
+          const ids = payload.tagIds as unknown as string[];
+          const changed =
+            payload.entityKind === "codex" &&
+            JSON.stringify([...ids].sort()) !==
+              JSON.stringify(tagState("codex").links);
           replaceTags(
             payload.entityKind as Kind,
             payload.entityId,
-            payload.tagIds as unknown as string[],
+            ids,
             payload.updatedAt,
           );
-          result = ok();
+          const row =
+            changed &&
+            db
+              .prepare(
+                "UPDATE codex_entries SET version=version+1 WHERE id=? RETURNING version",
+              )
+              .get(payload.entityId);
+          result = ok(row ? row.version : null);
         } else if (command === "codex_update") {
           codexUpdate.started += 1;
           const gate = codexUpdate.gate;
@@ -342,55 +358,134 @@ async function undoOnce() {
   });
 }
 
-/** 追加の保存と、それが積む履歴（Codex は 2 件）が落ち着くまで待つ。 */
+/** 関連と一覧は一度に保存し、履歴も 1 件だけ積む。 */
 async function addAndSettle(kind: Kind) {
   await addTag("A");
   await waitFor(() => expect(tagState(kind).links).toEqual(["A"]));
   await waitFor(() =>
-    expect(useGlobalHistoryStore.getState().past).toHaveLength(
-      kind === "codex" ? 2 : 1,
-    ),
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1),
   );
 }
 
 const codexUpdates = () =>
   calls.filter(({ command }) => command === "codex_update");
-const sentTags = () =>
-  codexUpdates().map(({ payload }) =>
-    JSON.parse(String(payload.tagsCache)).map(
-      ({ name }: { name: string }) => name,
-    ),
-  );
+function rename(name: string) {
+  const input = screen.getByTestId("codex-detail-name");
+  fireEvent.change(input, { target: { value: name } });
+  fireEvent.blur(input);
+}
+
+function savedName() {
+  return db.prepare("SELECT name FROM codex_entries WHERE id=?").get(entry.id)
+    ?.name;
+}
 const toasts = () =>
   toast
     .getHistory()
     .slice(toastStart)
     .map((item) => ("title" in item ? item.title : null));
 
-it("codex: 保存の列が詰まっていても、2 回目の書き込みは古い集合を送らない", async () => {
+it.each(["タグ", "名前"])(
+  "codex: %sを保存中にもう一方を変更しても両方残る",
+  async (first) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderTags("codex");
+    await selectTagEntry("codex", 1);
+    await screen.findByTestId("codex-detail-name");
+    if (first === "タグ") {
+      tagWriteGate = gate;
+      await addTag("A");
+      await waitFor(() => expect(tagWriteGate).toBeNull());
+      rename("Renamed");
+    } else {
+      codexUpdate.gate = gate;
+      rename("Renamed");
+      await waitFor(() => expect(codexUpdate.started).toBe(1));
+      await addTag("A");
+    }
+    await act(async () => release());
+    await waitFor(() =>
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(2),
+    );
+    expect(calls.map(({ command }) => command)).toEqual(
+      first === "タグ"
+        ? ["entity_tags_set", "codex_update"]
+        : ["codex_update", "entity_tags_set"],
+    );
+    expect(codexUpdates()[0].payload.baseVersion).toBe(
+      first === "タグ" ? 1 : 0,
+    );
+    expect(savedName()).toBe("Renamed");
+    expect(tagState("codex")).toEqual({
+      links: ["A"],
+      cache: ["A"],
+      version: 2,
+    });
+    expect(useCodexStore.getState().selectedEntry?.version).toBe(2);
+    await undoOnce();
+    await undoOnce();
+    expect(savedName()).toBe(entry.name);
+    expect(tagState("codex")).toEqual({ links: [], cache: [], version: 4 });
+    await act(async () => useGlobalHistoryStore.getState().redo());
+    await act(async () => useGlobalHistoryStore.getState().redo());
+    expect(savedName()).toBe("Renamed");
+    expect(tagState("codex")).toEqual({
+      links: ["A"],
+      cache: ["A"],
+      version: 6,
+    });
+    expect(toasts()).toEqual([]);
+  },
+);
+
+it("codex: タグを付けた直後に本文を保存できる", async () => {
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await addAndSettle("codex");
+  const body = await screen.findByTestId("codex-content-editor");
+  const editor = body.querySelector<HTMLElement & { editor: Editor }>(
+    ".ProseMirror",
+  )!.editor;
+  act(() => {
+    editor.commands.insertContentAt(1, "追記");
+  });
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(codexUpdates().map(({ payload }) => payload.baseVersion)).toEqual([1]);
+  expect(
+    db.prepare("SELECT content FROM codex_entries WHERE id=?").get(entry.id)
+      ?.content,
+  ).toContain("追記");
+  expect(tagState("codex")).toEqual({ links: ["A"], cache: ["A"], version: 2 });
+  expect(toasts()).toEqual([]);
+});
+
+it("codex: 保存待ちの間にタグを続けて操作しても古い一覧を書き戻さない", async () => {
   let release!: () => void;
-  codexUpdate.gate = new Promise<void>((resolve) => {
+  tagWriteGate = new Promise<void>((resolve) => {
     release = resolve;
   });
   renderTags("codex");
   await selectTagEntry("codex", 1);
   await addTag("C");
-  await waitFor(() => expect(codexUpdate.started).toBe(1));
-  fireEvent.click(screen.getByRole("button", { name: "A" }));
-  fireEvent.click(screen.getByRole("button", { name: "B" }));
-  await waitFor(() => expect(tagState("codex").links).toEqual(["A", "B", "C"]));
-  // 途中の書き込みの集合（C を含む）が、後の書き込みに残らないことも見る。
-  fireEvent.click(screen.getByRole("button", { name: "C" }));
-  await waitFor(() => expect(tagState("codex").links).toEqual(["A", "B"]));
+  await waitFor(() => expect(tagWriteGate).toBeNull());
+  for (const name of ["A", "B", "C"])
+    fireEvent.click(screen.getByRole("button", { name }));
   await act(async () => release());
-  await waitFor(() => expect(codexUpdates()).toHaveLength(4));
-  expect(sentTags().slice(1)).toEqual([
-    ["A", "B"],
-    ["A", "B"],
-    ["A", "B"],
-  ]);
-  expect(codexUpdates().every(({ ok }) => ok)).toBe(true);
-  expect(tagState("codex").cache).toEqual(["A", "B"]);
+  await waitFor(() =>
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(4),
+  );
+  expect(codexUpdates()).toEqual([]);
+  expect(tagState("codex")).toEqual({
+    links: ["A", "B"],
+    cache: ["A", "B"],
+    version: 4,
+  });
+  expect(useCodexStore.getState().selectedEntry?.version).toBe(4);
   expect(toasts()).toEqual([]);
 });
 
@@ -400,12 +495,15 @@ it("codex: 「自分の変更を残す」は、保存待ちに残った古いタ
   await act(async () => {
     await startExternalWriteFeed(projectId);
   });
-  // 欄の知らない版を作り、タグの 2 回目の書き込みを失敗させて保存待ちに残す。
+  // 欄の知らない版を作る。タグの保存を理由にその版を読み飛ばさない。
   expect(
     updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
   ).toBe(true);
-  await addTag("A");
-  await waitFor(() => expect(toasts()).toHaveLength(1));
+  await addAndSettle("codex");
+  expect(useCodexStore.getState().selectedEntry?.version).toBe(0);
+  rename("Stale");
+  await waitFor(() => expect(codexUpdates()[0]?.ok).toBe(false));
+  expect(savedName()).toBe(entry.name);
   // その後、外（MCP 相当）が B を足す。
   await act(async () => {
     replaceTags("codex", entry.id, ["A", "B"]);
@@ -431,7 +529,7 @@ it("codex: 「自分の変更を残す」は、保存待ちに残った古いタ
       name: i18next.t("externalWrite.keepMine"),
     }),
   );
-  // 何も打っていないので、「保持」は何も書かない。帯が閉じるまで待つ。
+  // 明示した保持は名前だけを書き、古い一覧を送らない。
   await waitFor(
     () =>
       expect(
@@ -442,7 +540,12 @@ it("codex: 「自分の変更を残す」は、保存待ちに残った古いタ
     { timeout: 3000 },
   );
   await awaitPendingEditorWrites();
-  expect(codexUpdates().slice(before)).toEqual([]);
+  expect(
+    codexUpdates()
+      .slice(before)
+      .map(({ payload }) => payload.name),
+  ).toEqual(["Stale"]);
+  expect(codexUpdates().at(-1)?.payload).not.toHaveProperty("tagsCache");
   expect(tagState("codex").cache).toEqual(["A", "B"]);
 });
 
@@ -559,23 +662,18 @@ it.each(["snippet", "codex"] as const)(
   },
 );
 
-it("codex: Ctrl+Z を 1 回だけ押した中間の状態から別のタグを足しても、タグは失われない", async () => {
+it("codex: 取り消し・やり直し各 1 回で関連と一覧が揃い、次の名前はその版で保存する", async () => {
   renderTags("codex");
   await selectTagEntry("codex", 1);
   await addAndSettle("codex");
   await undoOnce();
-  // 1 回目は一覧用の tags_cache だけが戻る（残る制限）。関連は A のまま。
-  expect(tagState("codex")).toMatchObject({ links: ["A"], cache: [] });
-  // 最初の追加で開いた一覧は開いたままなので、そのまま選ぶ。
-  fireEvent.click(screen.getByRole("button", { name: "B" }));
-  // この欄の 2 回目の書き込みは、取り消しで進んだ版を知らず失敗する（既存の挙動、
-  // この直しの外）。関連と一覧用の tags_cache は、1 回目の書き込みで揃う。
-  await waitFor(() =>
-    expect(tagState("codex")).toMatchObject({
-      links: ["A", "B"],
-      cache: ["A", "B"],
-    }),
-  );
+  expect(tagState("codex")).toEqual({ links: [], cache: [], version: 2 });
+  await act(async () => useGlobalHistoryStore.getState().redo());
+  expect(tagState("codex")).toEqual({ links: ["A"], cache: ["A"], version: 3 });
+  rename("After redo");
+  await waitFor(() => expect(savedName()).toBe("After redo"));
+  expect(codexUpdates().map(({ payload }) => payload.baseVersion)).toEqual([3]);
+  expect(toasts()).toEqual([]);
 });
 
 it("codex: 外部（MCP 相当）の更新の後の追加は、外部の分を残す", async () => {
@@ -617,12 +715,8 @@ it("codex: 外部（MCP 相当）の更新の後の追加は、外部の分を�
     }),
   );
   await screen.findByRole("button", { name: removeButton("B") });
-  // 2 回目の書き込みは、当てはめた後の集合だけを送る。
-  expect(
-    calls
-      .filter(({ command }) => command === "codex_update")
-      .map(({ payload }) => JSON.parse(String(payload.tagsCache)).length),
-  ).toEqual([3]);
+  expect(codexUpdates()).toEqual([]);
+  expect(tagState("codex").version).toBe(2);
 });
 
 it.each(["snippet", "codex"] as const)(
@@ -681,39 +775,56 @@ it("断片の折りたたみ表示（TagsChip）は、断片のタグとして�
   ).toEqual([["snippet", snippet.id]]);
 });
 
-it("codex: タグの保存中に閉じても、未保存の印が残らず終了が通る", async () => {
-  let release!: () => void;
-  tagWriteGate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  renderTags("codex");
-  await selectTagEntry("codex", 1);
-  await addTag("A");
-  await waitFor(() => expect(tagWriteGate).toBeNull());
-  const lease = acquireQuiescenceLease("window-close");
-  try {
-    const closing = flushStrictQuiescence();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await act(async () => release());
-    await expect(closing).resolves.toBeUndefined();
-    expect(hasUnresolvedEditorChanges()).toBe(false);
-    expect(tagState("codex").links).toEqual(["A"]);
-    expect(toasts()).toEqual([]);
-  } finally {
-    lease.release();
-  }
-});
+it.each([false, true])(
+  "codex: タグの保存中に閉じても、未保存の印が残らず終了が通る（名前の保存待ち: %s）",
+  async (queued) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderTags("codex");
+    await selectTagEntry("codex", 1);
+    if (queued) {
+      codexUpdate.gate = gate;
+      await screen.findByTestId("codex-detail-name");
+      rename("Before close");
+      await waitFor(() => expect(codexUpdate.started).toBe(1));
+    } else {
+      tagWriteGate = gate;
+    }
+    await addTag("A");
+    if (!queued) await waitFor(() => expect(tagWriteGate).toBeNull());
+    const lease = acquireQuiescenceLease("window-close");
+    try {
+      const closing = flushStrictQuiescence();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await act(async () => release());
+      await expect(closing).resolves.toBeUndefined();
+      expect(hasUnresolvedEditorChanges()).toBe(false);
+      expect(tagState("codex")).toEqual({
+        links: ["A"],
+        cache: ["A"],
+        version: queued ? 2 : 1,
+      });
+      expect(codexUpdates()).toHaveLength(queued ? 1 : 0);
+      expect(savedName()).toBe(queued ? "Before close" : entry.name);
+      expect(toasts()).toEqual([]);
+    } finally {
+      lease.release();
+    }
+  },
+);
 
-it("codex: 一覧の控えだけが拒まれた後の読み直し失敗は、下書きの帯を出さない", async () => {
+it("codex: 未読の外部変更後にタグを足して読み直しに失敗しても、下書きの帯を出さない", async () => {
   renderTags("codex");
   await selectTagEntry("codex", 1);
   await screen.findByRole("button", { name: /タグ追加|タグを追加|Add Tag/i });
-  // 知らせの届かない所で版が進み、控えの書き込みは版の違いで拒まれる。
+  // 外部の書込みで版が進んだ後も、控えを二重に送らない。
   expect(
     updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
   ).toBe(true);
-  await addTag("A");
-  await waitFor(() => expect(toasts().length).toBeGreaterThan(0));
+  await addAndSettle("codex");
+  expect(codexUpdates()).toEqual([]);
   expect(tagState("codex").links).toEqual(["A"]);
   const before = toasts().length;
   failEntryReads = true;

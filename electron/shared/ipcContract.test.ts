@@ -4738,7 +4738,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
 
   it("renderer aggregate writes は typed payload を native へ明示写像する", async () => {
     const authorshipReplaceLane = vi.fn().mockResolvedValue(undefined);
-    const entityTagsSet = vi.fn().mockResolvedValue(undefined);
+    const entityTagsSet = vi.fn().mockResolvedValue(7);
     const codexRenameUndoResult = {
       versions: [
         {
@@ -4925,9 +4925,23 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
                       maintenanceTransactionId: "scan-publish-transaction-1",
                     },
                   }
-                : null,
+                : command === "entity_tags_set"
+                  ? 7
+                  : null,
       });
       expect(method).toHaveBeenCalledExactlyOnceWith(args.payload);
+      if (command === "entity_tags_set") {
+        entityTagsSet.mockResolvedValueOnce(null);
+        await expect(
+          dispatchInvoke(command, args, { backend, shell: noShell }),
+        ).resolves.toEqual({ ok: true, value: null });
+        for (const invalid of [0, -1, 1.5, 2 ** 53, "7", undefined]) {
+          entityTagsSet.mockResolvedValueOnce(invalid);
+          await expect(
+            dispatchInvoke(command, args, { backend, shell: noShell }),
+          ).resolves.toMatchObject({ ok: false });
+        }
+      }
     }
   });
 
