@@ -1,5 +1,7 @@
 use super::*;
-use crate::{agent_writes, profile_egress_policy, test_support, PROTECTED_WRITER_SQL_ERROR};
+use crate::{
+    agent_writes, plot_threads, profile_egress_policy, test_support, PROTECTED_WRITER_SQL_ERROR,
+};
 use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
 use serde_json::json;
 
@@ -181,7 +183,7 @@ fn thread_delete(db: &Database) -> anyhow::Result<super::super::PlotThreadDelete
         "requestId":"request", "eventUid":"event", "sessionId":"session", "origin":"human",
         "projectId":"p", "thread":{
             "id":"t", "projectId":"p", "name":"Thread", "sortOrder":"a0",
-            "createdAt":row["created_at"], "updatedAt":row["updated_at"]
+            "createdAt":row["created_at"], "updatedAt":row["updated_at"], "version":row["version"]
         }
     }))?)
 }
@@ -225,6 +227,130 @@ fn thread_undo_restores_plans_and_only_surviving_positions() -> anyhow::Result<(
     Ok(())
 }
 
+fn delete_and_undo(
+    db: &Database,
+    deletion: PlotThreadDeleteSnapshotPayload,
+) -> anyhow::Result<Value> {
+    let mut author = human()?;
+    author.request_id.clone_from(&deletion.request_id);
+    author.event_uid.clone_from(&deletion.event_uid);
+    let snapshot = deletion.with_plan_snapshot(db, &author)?;
+    let receipt = plot_threads::delete_snapshot(db, snapshot.clone())?;
+    assert_eq!(receipt["deleted"], true);
+    assert!(list(db, "p")?.is_empty());
+    author.request_id = format!("undo-{}", snapshot.request_id);
+    author.event_uid = format!("undo-{}", snapshot.event_uid);
+    snapshot.undo_thread_delete(db, &author)?;
+    Ok(receipt)
+}
+
+#[test]
+fn thread_undo_restores_plan_again_after_redo() -> anyhow::Result<()> {
+    let db = seeded()?;
+    create(&db, "p", &plan("a"), &human()?)?;
+    let mut expected = list(&db, "p")?;
+    let receipt = delete_and_undo(&db, thread_delete(&db)?)?;
+    expected[0]["version"] = json!(1);
+    assert_eq!(list(&db, "p")?, expected);
+
+    let mut redo = thread_delete(&db)?;
+    redo.request_id = "redo-request".into();
+    redo.event_uid = "redo-event".into();
+    redo.origin = NarrativeChangeOrigin::Redo;
+    redo.original_transaction_id =
+        serde_json::from_value(receipt["maintenanceTransactionId"].clone())?;
+    delete_and_undo(&db, redo)?;
+    expected[0]["version"] = json!(2);
+    assert_eq!(list(&db, "p")?, expected);
+    Ok(())
+}
+
+#[test]
+fn thread_undo_restores_marker_branch_and_plan_together() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let mut deletion = thread_delete(&db)?;
+    deletion.links = serde_json::from_value(json!([{
+        "id":"marker", "threadId":"t", "nodeId":"s", "phaseType":"turn",
+        "createdAt":"2026-01-01", "updatedAt":"2026-01-01"
+    }]))?;
+    deletion.branches = serde_json::from_value(json!([{
+        "id":"branch", "projectId":"p", "fromThreadId":"t", "toThreadId":"target",
+        "atNodeId":"s", "kind":"branch", "createdAt":"2026-01-01", "updatedAt":"2026-01-01"
+    }]))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO plot_threads(id,project_id,name,sort_order) VALUES ('target','p','Target','a1')",
+            [],
+        )?;
+        plot_threads::insert_or_validate_link(conn, &deletion.links[0])?;
+        plot_threads::insert_or_validate_branch(conn, &deletion.branches[0])
+    })?;
+    create(&db, "p", &plan("a"), &human()?)?;
+    delete_and_undo(&db, deletion)?;
+    let rows = db.execute(
+        "SELECT m.id AS marker, b.id AS branch, p.id AS plan
+         FROM plot_thread_scene_links m
+         JOIN plot_thread_branches b ON b.from_thread_id=m.thread_id AND b.at_node_id=m.node_id
+         JOIN plot_thread_plans p ON p.thread_id=m.thread_id
+         WHERE m.thread_id='t' AND m.node_id='s' AND b.to_thread_id='target'
+           AND m.version=1 AND b.version=1 AND p.version=1",
+        &[],
+        "all",
+    )?;
+    assert_eq!(
+        json!(rows),
+        json!([{"marker":"marker", "branch":"branch", "plan":"a"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_undo_clears_foreign_scene_and_folder_positions() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.execute(
+        "INSERT INTO plot_thread_plans(id,thread_id,after_node_id,sort_order)
+         VALUES ('a','t','f','a0'), ('b','t','folder','a1')",
+        &[],
+        "run",
+    )?;
+    let mut expected = list(&db, "p")?;
+    assert_eq!(expected[0]["after_node_id"], "f");
+    assert_eq!(expected[1]["after_node_id"], "folder");
+    delete_and_undo(&db, thread_delete(&db)?)?;
+    for row in &mut expected {
+        row["after_node_id"] = Value::Null;
+        row["version"] = json!(1);
+    }
+    assert_eq!(list(&db, "p")?, expected);
+    Ok(())
+}
+
+#[test]
+fn thread_undo_keeps_plan_details_out_of_ledger_and_change_feed() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let mut input = plan("a");
+    input.note = "作者だけの予定本文".into();
+    input.phase_type = Some("climax".into());
+    input.sort_order = "private-plan-order".into();
+    create(&db, "p", &input, &human()?)?;
+    delete_and_undo(&db, thread_delete(&db)?)?;
+    assert_eq!(list(&db, "p")?[0]["note"], input.note);
+    for query in [
+        "SELECT * FROM idempotency_requests",
+        "SELECT * FROM change_events WHERE domain='plot'",
+        "SELECT * FROM narrative_change_transactions",
+        "SELECT * FROM narrative_change_events",
+    ] {
+        let rows = db.execute(query, &[], "all")?;
+        assert_eq!(rows.len(), 2, "{query}");
+        let body = serde_json::to_string(&rows)?;
+        for detail in [input.note.as_str(), "climax", input.sort_order.as_str()] {
+            assert!(!body.contains(detail), "{query}: {detail}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn plot_thread_plan_history_requires_the_same_author_deletion() -> anyhow::Result<()> {
     let db = seeded()?;
@@ -256,6 +382,80 @@ fn plot_thread_plan_history_requires_the_same_author_deletion() -> anyhow::Resul
     let result = apply(saved, true, &undo)?;
     assert_eq!(result["plans"][0]["version"], 1);
     assert_eq!(result["plans"], json!(list(&db, "p")?));
+    Ok(())
+}
+
+#[test]
+fn thread_undo_keeps_plan_details_out_of_ledger_and_change_feed() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let original = "作者だけの予定本文";
+    let missing = "存在しない筋の予定本文";
+    let conflict = "同じ要求で変えた予定本文";
+    let updated = "更新後の予定本文";
+    let phase = "climax";
+    let order = "private-plan-order";
+    let check = |stage: &str, request_count: usize, feed_count: usize| -> anyhow::Result<()> {
+        let check_table = |query: &str, expected: usize| -> anyhow::Result<_> {
+            let rows = db.execute(query, &[], "all")?;
+            let body = serde_json::to_string(&rows)?;
+            for detail in [original, missing, conflict, updated, phase, order] {
+                assert!(!body.contains(detail), "{stage}: {query}: {detail}");
+            }
+            assert_eq!(rows.len(), expected, "{stage}: {query}");
+            Ok(rows)
+        };
+        let requests = check_table("SELECT * FROM idempotency_requests", request_count)?;
+        assert!(requests.iter().any(|row| {
+            row["domain"] == "plot_thread_plan_create" && row["tombstone_json"] == r#"{"id":"a"}"#
+        }));
+        let changes = check_table("SELECT * FROM change_events", feed_count)?;
+        assert!(changes.iter().all(|row| row["domain"] == "plot"));
+        check_table("SELECT * FROM narrative_change_transactions", feed_count)?;
+        check_table("SELECT * FROM narrative_change_events", feed_count)?;
+        Ok(())
+    };
+
+    let mut author = human()?;
+    let mut input = plan("a");
+    input.note = original.into();
+    input.phase_type = Some(phase.into());
+    input.sort_order = order.into();
+    create(&db, "p", &input, &author)?;
+    // 予定の作成要求も台帳に 1 行残るが、変更フィードは筋の削除と取り消しだけで増える。
+    check("create", 1, 0)?;
+
+    let mut other = human()?;
+    other.request_id = "missing-request".into();
+    other.event_uid = "missing-event".into();
+    input.thread_id = "missing".into();
+    input.note = missing.into();
+    let err = create(&db, "p", &input, &other).unwrap_err();
+    assert!(err.to_string().contains("plot thread not found in project"));
+    check("missing thread", 1, 0)?;
+
+    input.thread_id = "t".into();
+    input.note = conflict.into();
+    let err = create(&db, "p", &input, &author).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("PLOT_THREAD_PLAN_CREATE_IDEMPOTENCY_CONFLICT"));
+    check("request conflict", 1, 0)?;
+
+    input.note = updated.into();
+    update(&db, "p", &input, 0, &author)?;
+    check("update", 1, 0)?;
+
+    let snapshot = thread_delete(&db)?.with_plan_snapshot(&db, &author)?;
+    let receipt = super::super::delete_snapshot(&db, snapshot.clone())?;
+    assert_eq!(receipt["deleted"], true);
+    assert!(list(&db, "p")?.is_empty());
+    check("delete", 2, 1)?;
+
+    author.request_id = "undo-request".into();
+    author.event_uid = "undo-event".into();
+    snapshot.undo_thread_delete(&db, &author)?;
+    assert_eq!(list(&db, "p")?[0]["note"], updated);
+    check("undo", 3, 2)?;
     Ok(())
 }
 

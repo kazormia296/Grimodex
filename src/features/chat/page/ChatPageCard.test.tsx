@@ -12,7 +12,7 @@ import type { ChatMessage } from "../chatTypes";
 import { star } from "../figure/chatFigure.fixture";
 import ChatPageCard from "./ChatPageCard";
 import { pageMessageText } from "./pageMessageText";
-import { takePageRevision } from "./pageRevision";
+import { preparePageRevision, usePageRevision } from "./pageRevision";
 
 const m = vi.hoisted(() => ({
   pages: false,
@@ -91,6 +91,7 @@ function mount() {
 }
 afterEach(() => {
   m.pages = false;
+  usePageRevision.setState(null, true);
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -210,14 +211,27 @@ it("同じ返答の中でも最後のページだけを直せる", () => {
     </>,
   );
   fireEvent.click(screen.getByText("chatPage.revise"));
-  expect(takePageRevision("chat")?.(row)).toBe(1);
+  expect(preparePageRevision("chat")?.pageRevision(row)).toBe(1);
 });
 it("旗が開いていれば選んだ返答だけを一度直す", () => {
   m.pages = true;
   mount();
   fireEvent.click(screen.getByText("chatPage.revise"));
-  const selected = takePageRevision("chat");
-  expect(selected?.(message)).toBe(0);
-  expect(selected?.({ ...message, sessionId: "other" })).toBeUndefined();
-  expect(takePageRevision("chat")).toBeUndefined();
+  const selected = preparePageRevision("chat");
+  expect(selected?.pageRevision(message)).toBe(0);
+  expect(
+    selected?.pageRevision({ ...message, sessionId: "other" }),
+  ).toBeUndefined();
+  selected?.onAccepted();
+  expect(preparePageRevision("chat")).toBeUndefined();
+});
+it("受付を待つ間に選び直したページは消さない", () => {
+  m.pages = true;
+  mount();
+  const revise = screen.getByText("chatPage.revise");
+  fireEvent.click(revise);
+  const pending = preparePageRevision("chat");
+  fireEvent.click(revise);
+  pending?.onAccepted();
+  expect(preparePageRevision("chat")?.pageRevision(message)).toBe(0);
 });

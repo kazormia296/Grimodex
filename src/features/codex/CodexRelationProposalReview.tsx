@@ -13,6 +13,7 @@ import {
   type CodexRelationEditPatch,
 } from "./CodexRelationEditor";
 import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
+import { CodexRelationReading } from "./CodexRelationReading";
 import { decideCodexStructureProposal } from "./codexStructureExtractionApi";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
@@ -280,6 +281,7 @@ export function CodexRelationProposalReview({
                 proposal={proposal}
                 selected={proposal.proposalId === selectedProposalId}
                 onSelect={() => handleSelect(proposal.proposalId)}
+                applying={applying}
                 approving={approvingIds.has(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
@@ -315,18 +317,24 @@ export function CodexRelationProposalReview({
         ) : (
           <>
             {boundToStore &&
-              !selected.application &&
-              selected.applicability !== "already-satisfied" && (
-                <CodexRelationEditor
-                  key={selected.proposalId}
-                  proposal={selected}
-                  onChange={(patch) =>
-                    sendRelationPatch(selected.proposalId, patch)
-                  }
-                  onSwapEndpoints={() => void sendSwap(selected.proposalId)}
-                  disabled={applying}
-                />
-              )}
+            !selected.application &&
+            selected.applicability !== "already-satisfied" ? (
+              <CodexRelationEditor
+                key={selected.proposalId}
+                proposal={selected}
+                onChange={(patch) =>
+                  sendRelationPatch(selected.proposalId, patch)
+                }
+                onSwapEndpoints={() => void sendSwap(selected.proposalId)}
+                disabled={applying}
+              />
+            ) : (
+              <CodexRelationReading
+                from={selected.subjectLabel}
+                to={selected.objectLabel}
+                label={selected.proposal.payload.relation.forwardLabel}
+              />
+            )}
             {selected.application && (
               <p
                 className="text-[10px] text-muted-foreground"

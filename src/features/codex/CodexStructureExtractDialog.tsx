@@ -706,6 +706,7 @@ export function CodexStructureExtractDialog({
               {visibleReviewTab === "entity" ? (
                 <CodexEntityProposalReview
                   boundToStore
+                  applying={applying}
                   onEvidenceClick={handleEvidenceClick}
                 />
               ) : visibleReviewTab === "relation" ? (
@@ -715,7 +716,7 @@ export function CodexStructureExtractDialog({
                   applying={applying}
                 />
               ) : (
-                <CodexStatePhaseReview boundToStore />
+                <CodexStatePhaseReview boundToStore applying={applying} />
               )}
             </>
           )}

@@ -88,6 +88,12 @@ export declare class Backend {
   agentRunReadInteractions(payload: { projectId: string; chatSessionId: string; runId: string }): Promise<string>
   /** Returns JSON null or the session's unfinished run status with `ownedByCaller`. */
   agentRunGetUnfinishedForSession(payload: any): Promise<string>
+  plotThreadPlanList(projectId: string): Promise<string>
+  plotThreadPlanCreate(payload: any): Promise<string>
+  plotThreadPlanUpdate(payload: any): Promise<string>
+  plotThreadPlanDelete(payload: any): Promise<string>
+  plotThreadPlanDeleteSnapshot(payload: any): Promise<string>
+  plotThreadPlanRestoreSnapshot(payload: any): Promise<string>
   /** workerExit resolves only on actual worker exit, not on cancellation or rejection. */
   preparePostEffectRun(args: { project_id: string; effect_type: string; scope_type: 'scene' | 'folder' | 'project'; scope_target_id?: string | null; model: string; model_override?: string | null; provider_override?: string | null; api_variant_override?: string | null; endpoint_id_override?: string | null; prompt_version: string; input_hash: string; system_prompt: string } & ({ scene_text: string; codex_payload_json: string; persona?: string | null; live?: boolean; scenes?: never } | { scenes: Array<{ scene_id: string; scene_text: string; codex_payload_json: string }>; source_guard?: { kind: 'sqlite_write_clock_v1'; expected_lineage: string; expected_seq: string } | null }), expectedWorkspacePath: string, callerIdentity: { profileId: string; callerId: string; sessionId: string; callerEpoch: number; senderId: number; workspaceId: string | null }, settings: { provider: string; model: string; ollamaEndpoint: string; [setting: string]: unknown }, workerExit: Promise<'exited'>): Promise<{ runId: string; fromCache: true } | { runId: string; fromCache: false; owner: string; route: PostEffectDispatchRoute; scenes: PostEffectScenePlan[] }>
   /** Consume requires a distinct receipt of actual transport completion/close. */
@@ -1046,12 +1052,6 @@ export declare class Backend {
    * 返り値: 行オブジェクト配列の JSON 文字列。
    */
   plotThreadList(projectId: string): Promise<string>
-  plotThreadPlanList(projectId: string): Promise<string>
-  plotThreadPlanCreate(payload: any): Promise<string>
-  plotThreadPlanUpdate(payload: any): Promise<string>
-  plotThreadPlanDelete(payload: any): Promise<string>
-  plotThreadPlanDeleteSnapshot(payload: any): Promise<string>
-  plotThreadPlanRestoreSnapshot(payload: any): Promise<string>
   /**
    * スレッド↔シーンのリンク作成 (XPROJ ガード + phase_type 検証を含む)。
    * `payload` は camelCase の PlotThreadLinkCreatePayload。
