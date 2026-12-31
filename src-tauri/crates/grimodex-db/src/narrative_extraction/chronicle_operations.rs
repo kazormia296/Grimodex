@@ -5,7 +5,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::chronicle_approval_date::{resolve_approval_date, EventDate};
-use crate::agent_writes::{apply_event_create_in_tx, EventCreateTxInput, EventCreateTxResult};
+use crate::agent_writes::{
+    apply_event_create_in_tx, EventCreateTxInput, EventCreateTxResult, InitialSceneLinkKind,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,6 +185,7 @@ pub(crate) struct ChronicleEventCreateContext<'a> {
     pub session_id: &'a str,
     pub surface: Option<&'a str>,
     pub payload: &'a ChronicleEventCreatePayload,
+    pub is_flashback: bool,
     pub ordinal: &'a str,
     pub now: &'a str,
     pub timestamp: i64,
@@ -265,6 +268,11 @@ pub(crate) fn apply_chronicle_event_create(
             reveal_scene_id: reveal_scene_id.as_deref(),
             participants: &ctx.payload.participants,
             scene_ids: &scene_ids,
+            scene_link_kind: if ctx.is_flashback {
+                InitialSceneLinkKind::Touch
+            } else {
+                InitialSceneLinkKind::Unclassified
+            },
             request_hash: None,
             now: ctx.now,
             timestamp: ctx.timestamp,

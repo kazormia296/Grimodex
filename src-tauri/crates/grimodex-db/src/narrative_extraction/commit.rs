@@ -269,7 +269,7 @@ pub fn narrative_extraction_prepare_commit_with_control(
             )?;
             let authority_digest =
                 digest_authority_rows(conn, &payload.proposal_set_id, &applications)?;
-            let source_contract = {
+            let (source_contract, _) = {
                 // The foreground command owns this borrowed validation
                 // capability for the duration of the same write transaction.
                 // It is intentionally not a maintenance re-admission.
@@ -485,7 +485,7 @@ fn build_source_contract(
     run_id: &str,
     applications: &[(String, String)],
     owner: &mut dyn GraphWorkControl,
-) -> anyhow::Result<SealedSourceContract> {
+) -> anyhow::Result<(SealedSourceContract, BTreeSet<String>)> {
     if !owner.allows_full_eligibility() {
         return Err(validation_terminated(
             ValidationTerminationReason::ContextUnavailable,
@@ -494,6 +494,7 @@ fn build_source_contract(
     }
     let mut validation = validation_context(conn, owner);
     let mut revision_rows = Vec::with_capacity(applications.len());
+    let mut flashback_revisions = BTreeSet::new();
     let mut source_rows = Vec::new();
     let mut read_rows = Vec::new();
 
@@ -596,6 +597,14 @@ fn build_source_contract(
         }
 
         if envelope_schema_version(&envelope) == Some(2) {
+            // 枠は検証済みの版からだけ取り、操作や保存する計画には足さない。
+            if envelope
+                .pointer("/assertion/payload/narrativeFrame")
+                .and_then(Value::as_str)
+                == Some("flashback")
+            {
+                flashback_revisions.insert(revision_id.clone());
+            }
             for row in super::v2_apply_sources::load_v2_apply_sources_with_validation_context(
                 &mut validation,
                 project_id,
@@ -682,11 +691,12 @@ fn build_source_contract(
         &mut read_rows,
         &["proposalId", "revisionId", "inputRef", "kind"],
     );
-    Ok(SealedSourceContract {
+    let contract = SealedSourceContract {
         revision_envelope_digest: digest_contract_value(&Value::Array(revision_rows)),
         aggregate_source_basis_digest: digest_contract_value(&Value::Array(source_rows)),
         aggregate_read_set_digest: digest_contract_value(&Value::Array(read_rows)),
-    })
+    };
+    Ok((contract, flashback_revisions))
 }
 
 fn is_d4_foreshadow_revision(
@@ -1165,7 +1175,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 existing.prepared_policy_version == Some(current_policy_version),
                 "NEX_PREPARED_POLICY_CHANGED: prepared policy version no longer matches"
             );
-            let current_source_contract = {
+            let (current_source_contract, flashback_revisions) = {
                 // Apply revalidates the sealed contract on the same
                 // transaction and borrowed owner as its DML.  A separate
                 // connection or nested maintenance admission is forbidden.
@@ -1274,6 +1284,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                                 session_id: &payload.session_id,
                                 surface: payload.surface.as_deref(),
                                 payload: &event_payload,
+                                is_flashback: flashback_revisions.contains(&op.revision_id),
                                 ordinal,
                                 now: &now,
                                 timestamp,

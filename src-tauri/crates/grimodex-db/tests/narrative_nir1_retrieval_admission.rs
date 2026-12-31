@@ -4289,6 +4289,54 @@ fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
     );
 }
 
+#[test]
+fn chronicle_approval_only_marks_flashback_scene_links_as_touch() {
+    let root = TWO_WINDOW_UNREVIEWED_REVISION;
+    for (frame, expected) in [
+        ("dream", "unclassified"),
+        ("story-world", "unclassified"),
+        ("reported", "unclassified"),
+        ("hypothetical", "unclassified"),
+        ("unknown", "unclassified"),
+        ("flashback", "touch"),
+    ] {
+        let (fixture, db) = bulk_two_window(|conn| {
+            reseal_assertion_values(conn, root, &[("narrativeFrame", frame)]);
+            assert_sealed_chain_agrees(conn, root);
+        });
+        // 回想など一括承認の対象外の案も、作者が個別に確認して取り込める。
+        let child = create_native_child(&db, &fixture, root, |payload| {
+            payload["disclosure"]["secret"] = json!(false);
+        });
+        native_human_decision(&db, &fixture, &child, "approved");
+        let revisions = approved_current_revisions_of_run(&db, TWO_WINDOW_RUN);
+        let prepare = chronicle_prepare_payload(&db, &fixture, "scene-link-kind", &revisions);
+        let applied = prepare_and_apply(&db, &prepare);
+        assert_eq!(applied["status"], "applied");
+        let check_links = || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT kind FROM scene_events WHERE scene_id = ?1")?;
+                for (scene, kind) in [("s1", expected), ("s2", "unclassified")] {
+                    let kinds = stmt
+                        .query_map([fixture.scene(scene)], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    assert_eq!(kinds, [kind], "{frame}: {scene}");
+                }
+                Ok(())
+            })
+            .expect("approved scene links");
+        };
+        check_links();
+        if frame == "flashback" {
+            let id = applied["commitId"].as_str().expect("commit id");
+            let replay = |action| undo_replay(id, fixture.project(), &prepare.session_id, action);
+            narrative_extraction_undo_commit(&db, replay("undo")).expect("undo");
+            narrative_extraction_redo_commit(&db, replay("redo")).expect("redo");
+            check_links();
+        }
+    }
+}
+
 /// 見せる理由（R1〜R4、未知の値は R0）が付く提案は、一覧に入れても書かれず、理由が返る。
 /// 読み出しの判定と、書く直前の判定は同じ。
 #[test]
