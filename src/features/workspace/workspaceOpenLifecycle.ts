@@ -32,6 +32,7 @@ import { setImeExportRefreshPaused } from "@/features/ime/scheduler";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { type QuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
+import { useTabStore } from "@/features/editor/tabStore";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
 import {
   acquireWorkspaceProjectLoadLease,
@@ -126,6 +127,7 @@ export function createWorkspaceOpenHandler(
     let targetSettings: GlobalSettings | null = null;
     let projectLoadLease: WorkspaceProjectLoadLease | null = null;
     let quiescenceLease: QuiescenceLease | null = null;
+    let resumeTabAutoSave: (() => void) | undefined;
     let nativeOpenRequested = false;
     let panelCloseBlocked = false;
     let blocked: Error | undefined;
@@ -206,6 +208,8 @@ export function createWorkspaceOpenHandler(
           transition: quiescenceLease?.transition,
         }),
       );
+      // 同じ作品 ID のコピーでも、旧配置の予約を DB 交換後に発火させない。
+      resumeTabAutoSave = await useTabStore.getState().suspendTabAutoSave();
       // Existing Project lifecycles and every old-scope persistence surface
       // have now settled. Keep the old identity published until this point so
       // an interrupted create/update can complete or roll back against the
@@ -623,6 +627,13 @@ export function createWorkspaceOpenHandler(
         } catch {
           // Observability must never change the open's result.
         }
+      }
+      if (
+        !swapDone &&
+        !nativeOpenRequested &&
+        isSameLifecycleBinding(previous, get())
+      ) {
+        resumeTabAutoSave?.();
       }
       stopWatchingProject();
       projectLoadLease?.release();

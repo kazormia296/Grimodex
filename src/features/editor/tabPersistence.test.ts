@@ -613,6 +613,67 @@ describe("tabPersistence", () => {
       vi.useRealTimers();
     });
 
+    it("切替時は発行済みの保存を待ち、最後の変更だけを追加で書く", async () => {
+      vi.useFakeTimers();
+      let finish!: () => void;
+      const writing = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      mockSetProjectSetting.mockReturnValueOnce(writing);
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("first");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(1);
+
+      tabs.openPinned("second");
+      tabs.openPinned("last");
+      const flushed = vi.fn();
+      const flushing = tabs.flushPendingTabState().then(flushed);
+      try {
+        await vi.advanceTimersByTimeAsync(501);
+        expect(flushed).not.toHaveBeenCalled();
+        expect(mockSetProjectSetting).toHaveBeenCalledTimes(1);
+      } finally {
+        finish();
+      }
+      await flushing;
+      await tabs.flushPendingTabState();
+      tabs.resetForProject();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(2);
+      const saved = JSON.parse(mockSetProjectSetting.mock.calls[1][2]);
+      expect(saved.activeTabId).toBe("last");
+    });
+
+    it("切替前の書込み中に配置が変わっても最後の変更まで待つ", async () => {
+      vi.useFakeTimers();
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("first");
+      mockSetProjectSetting.mockImplementationOnce(async () => {
+        tabs.openPinned("last");
+      });
+      await tabs.suspendTabAutoSave();
+      tabs.resetForProject();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(2);
+      const saved = JSON.parse(mockSetProjectSetting.mock.calls[1][2]);
+      expect(saved.activeTabId).toBe("last");
+    });
+
+    it("切替前に保存できなければ購読と変更を残す", async () => {
+      vi.useFakeTimers();
+      const tabs = useTabStore.getState();
+      tabs.initAutoSave(PROJECT_ID);
+      tabs.openPinned("scene-1");
+      mockSetProjectSetting.mockRejectedValueOnce(new Error("DB error"));
+      await expect(tabs.suspendTabAutoSave()).rejects.toThrow("DB error");
+      expect(useTabStore.getState().disposeAutoSave).toBeDefined();
+      await tabs.flushPendingTabState();
+      expect(mockSetProjectSetting).toHaveBeenCalledTimes(2);
+    });
+
     it("disposeAutoSave stops future saves", async () => {
       vi.useFakeTimers();
       mockSetProjectSetting.mockResolvedValue(undefined);

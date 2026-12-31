@@ -4,6 +4,7 @@ import {
   getSetting,
   setProjectSetting,
 } from "@/features/settings/api";
+import { switchRefusedError } from "@/application/lifecycle/quiescenceCoordinator";
 import { markStart, markEnd } from "@/lib/perfLog";
 import { debugLog } from "@/lib/debugLog";
 import { guardInlineAiPending } from "./inlineAi/pendingGuard";
@@ -22,7 +23,6 @@ import {
 } from "@/lib/externalEditConflictRegistry";
 
 const SAVE_DEBOUNCE_MS = 500;
-let tabStateAuthorityEpoch = 0;
 
 export type TabContentType = "scene" | "codex" | "snippet" | "chronicle_event";
 
@@ -249,6 +249,11 @@ interface TabState {
   /** Save current tab state to workspace settings. */
   saveTabState: (projectId: string) => Promise<void>;
 
+  /** Wait for issued writes and persist only a changed layout before reset. */
+  flushPendingTabState: () => Promise<void>;
+  /** Stop persistence before a Workspace swap. Resume only on a proven refusal. */
+  suspendTabAutoSave: () => Promise<() => void>;
+
   /** Start auto-saving tab state on changes (debounced). */
   initAutoSave: (projectId: string) => void;
 
@@ -257,44 +262,6 @@ interface TabState {
 
   /** Clear all editor session state when switching projects. */
   resetForProject: () => void;
-}
-
-async function saveTabStateForAuthority(
-  projectId: string,
-  expectedAuthorityEpoch: number,
-): Promise<void> {
-  try {
-    const state = useTabStore.getState();
-    if (
-      !state.tabStateHydrated ||
-      state.tabStateProjectId !== projectId ||
-      expectedAuthorityEpoch !== tabStateAuthorityEpoch
-    ) {
-      return;
-    }
-    const serialized = serializeTabPersistence({
-      tabs: state.tabs,
-      activeTabId: state.activeTabId,
-      secondaryTabs: state.secondaryTabs,
-      secondaryActiveTabId: state.secondaryActiveTabId,
-      secondaryGroupOpen: state.secondaryGroupOpen,
-      activeGroupIndex: state.activeGroupIndex,
-      splitDirection: state.splitDirection,
-      isLinearMode: state.isLinearMode,
-    });
-    // Serialization is synchronous, but keep the authority check next to the
-    // persistence boundary so a stale timer can never target the newly bound DB.
-    if (
-      !useTabStore.getState().tabStateHydrated ||
-      useTabStore.getState().tabStateProjectId !== projectId ||
-      expectedAuthorityEpoch !== tabStateAuthorityEpoch
-    ) {
-      return;
-    }
-    await setProjectSetting(projectId, TAB_STATE_KEY, serialized);
-  } catch {
-    // Ignore save errors
-  }
 }
 
 export function activeDocumentHasExternalConflict(
@@ -350,6 +317,47 @@ function activeTabChanged(
 }
 
 const createTabStore: StateCreator<TabState> = (set, get) => {
+  let tabStateAuthorityEpoch = 0;
+  let suspended = false;
+  let flushAutoSave: (() => Promise<void>) | undefined;
+  let writeTail = Promise.resolve();
+
+  // 互換移行・明示保存・タイマーを直列にし、切替前の最後の配置を必ず最後に書く。
+  function queueWrite(write: () => Promise<void>) {
+    const next = writeTail.then(write);
+    writeTail = next.catch(() => {});
+    return next;
+  }
+
+  async function saveTabStateForAuthority(
+    projectId: string,
+    epoch: number,
+    snapshot?: TabPersistenceSnapshot,
+  ) {
+    const current = () =>
+      !suspended &&
+      epoch === tabStateAuthorityEpoch &&
+      get().tabStateHydrated &&
+      get().tabStateProjectId === projectId;
+    if (!current()) return;
+    const state = get();
+    const serialized = serializeTabPersistence(
+      snapshot ?? {
+        tabs: state.tabs,
+        activeTabId: state.activeTabId,
+        secondaryTabs: state.secondaryTabs,
+        secondaryActiveTabId: state.secondaryActiveTabId,
+        secondaryGroupOpen: state.secondaryGroupOpen,
+        activeGroupIndex: state.activeGroupIndex,
+        splitDirection: state.splitDirection,
+        isLinearMode: state.isLinearMode,
+      },
+    );
+    if (current()) {
+      await setProjectSetting(projectId, TAB_STATE_KEY, serialized);
+    }
+  }
+
   function applyOpen(next: Partial<TabReducerState>) {
     const current = get();
     const result = { ...current, ...next };
@@ -382,6 +390,7 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       // can be debounced into the newly bound Workspace DB.
       get().disposeAutoSave?.();
       tabStateAuthorityEpoch += 1;
+      suspended = false;
       useEditorSessionStore.getState().resetForProject();
       set({
         tabs: [],
@@ -807,6 +816,7 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
     // ---- Persistence ----
 
     async loadTabState(projectId, validNodeIds, beforeApply) {
+      if (suspended) return false;
       const authorityEpoch = ++tabStateAuthorityEpoch;
       try {
         const projectJson = await getProjectSetting(projectId, TAB_STATE_KEY);
@@ -840,16 +850,9 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
           // Keep the global value for downgrade/other-workspace compatibility,
           // but make the filtered project snapshot canonical from now on.
           try {
-            if (
-              authorityEpoch === tabStateAuthorityEpoch &&
-              get().tabStateProjectId === projectId
-            ) {
-              await setProjectSetting(
-                projectId,
-                TAB_STATE_KEY,
-                serializeTabPersistence(snapshot),
-              );
-            }
+            await queueWrite(() =>
+              saveTabStateForAuthority(projectId, authorityEpoch, snapshot),
+            );
           } catch {
             // A failed compatibility migration must not discard a valid
             // in-memory restore. The next activation can retry it.
@@ -868,8 +871,30 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       }
     },
 
-    async saveTabState(projectId) {
-      await saveTabStateForAuthority(projectId, tabStateAuthorityEpoch);
+    saveTabState(projectId) {
+      const epoch = tabStateAuthorityEpoch;
+      return queueWrite(() => saveTabStateForAuthority(projectId, epoch)).catch(
+        () => {},
+      );
+    },
+
+    flushPendingTabState() {
+      return flushAutoSave?.() ?? writeTail;
+    },
+
+    async suspendTabAutoSave() {
+      await get().flushPendingTabState();
+      const { disposeAutoSave, tabStateProjectId } = get();
+      const epoch = ++tabStateAuthorityEpoch;
+      suspended = true;
+      disposeAutoSave?.();
+      return () => {
+        if (epoch !== tabStateAuthorityEpoch || !suspended) return;
+        suspended = false;
+        if (disposeAutoSave && tabStateProjectId) {
+          get().initAutoSave(tabStateProjectId);
+        }
+      };
     },
 
     initAutoSave(projectId) {
@@ -877,10 +902,39 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       // converge here. Exactly one subscriber owns persistence at a time.
       get().disposeAutoSave?.();
       const authorityEpoch = tabStateAuthorityEpoch;
-      if (!get().tabStateHydrated || get().tabStateProjectId !== projectId) {
+      if (
+        suspended ||
+        !get().tabStateHydrated ||
+        get().tabStateProjectId !== projectId
+      ) {
         return;
       }
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let pending = false;
+      const cancelTimer = () => {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+      };
+      const savePending = async () => {
+        if (!pending) return;
+        cancelTimer();
+        pending = false;
+        try {
+          await saveTabStateForAuthority(projectId, authorityEpoch);
+        } catch (error) {
+          pending = true;
+          throw error;
+        }
+      };
+      flushAutoSave = () => {
+        cancelTimer();
+        return queueWrite(async () => {
+          await savePending();
+          // 保存中の変更をもう一度だけ拾い、なお変わり続けるなら切替を止める。
+          if (pending) await savePending();
+          if (pending) throw switchRefusedError();
+        });
+      };
 
       const unsubscribe = useTabStore.subscribe((state, prev) => {
         if (
@@ -888,10 +942,8 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
           state.tabStateProjectId !== projectId ||
           authorityEpoch !== tabStateAuthorityEpoch
         ) {
-          if (timer !== null) {
-            clearTimeout(timer);
-            timer = null;
-          }
+          cancelTimer();
+          pending = false;
           return;
         }
         // Only save when tab-related state changes
@@ -908,20 +960,19 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
           return;
         }
 
-        if (timer !== null) clearTimeout(timer);
+        pending = true;
+        cancelTimer();
         timer = setTimeout(() => {
-          timer = null;
-          void saveTabStateForAuthority(projectId, authorityEpoch);
+          void queueWrite(savePending).catch(() => {});
         }, SAVE_DEBOUNCE_MS);
       });
 
       const disposeAutoSave = () => {
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
+        cancelTimer();
+        pending = false;
         unsubscribe();
         if (get().disposeAutoSave === disposeAutoSave) {
+          flushAutoSave = undefined;
           set({ disposeAutoSave: undefined });
         }
       };
