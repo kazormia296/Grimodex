@@ -1456,7 +1456,7 @@ function MountedSceneBlock({
 
       if (!cancelled) {
         resetEditorHistory(editor!.view);
-        // 再表示の前の未保存のビートは共有の置き場に残っている。
+        // 再表示の前の未保存のビートは、共有の置き場が持っている。
         const unreadable = getUnreadableBeatBasis(sceneId);
         if (unreadable && sceneBodyBaselineRef.current) {
           sceneBodyBaselineRef.current.shownDoc = editor!.state.doc;
