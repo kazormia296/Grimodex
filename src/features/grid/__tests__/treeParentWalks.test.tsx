@@ -83,10 +83,39 @@ it("revealInTree は循環しても近い親から展開し、指定した項目
   });
   useTreeStore.getState().revealInTree("target");
   expect(useTreeStore.getState()).toMatchObject({
-    expandedIds: ["other", "note", "a", "b"],
+    expandedIds: ["other", "a", "b"],
     pendingRevealId: "target",
     selectedIds: ["target"],
   });
+});
+
+it("revealInTree は循環の中の項目から始めても、起点自身を展開しない", () => {
+  useTreeStore.setState({ nodes: Object.values(cycle()), expandedIds: [] });
+  useTreeStore.getState().revealInTree("a");
+  expect(useTreeStore.getState()).toMatchObject({
+    expandedIds: ["b"],
+    pendingRevealId: "a",
+    selectedIds: ["a"],
+  });
+});
+
+it("revealInTree は循環しない親の鎖を近い順に展開する", () => {
+  useTreeStore.setState({
+    nodes: [
+      folder("target", "p2"),
+      folder("p2", "p1"),
+      folder("p1", "top"),
+      folder("top", null),
+    ],
+    expandedIds: ["other"],
+  });
+  useTreeStore.getState().revealInTree("target");
+  expect(useTreeStore.getState().expandedIds).toEqual([
+    "other",
+    "p2",
+    "p1",
+    "top",
+  ]);
 });
 
 it("GridColumn は列の外で循環する親からは移動量を引き継がない", () => {
