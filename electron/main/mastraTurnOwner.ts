@@ -166,10 +166,7 @@ import {
 import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
-import {
-  AGENT_APPROVAL_PROTECTED_TOOLS,
-  MASTRA_APPROVAL_TOOLS,
-} from "./agentApprovalProtectedTools.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import {
   createMastraApproval,
   mastraApprovalText,
@@ -1610,8 +1607,7 @@ export function createMastraTurnOwner(
             chatMessageId: turn.chatMessageId,
             model: args.model ?? turn.recordingStarted.modelId,
             toolUses: response.blocks.flatMap((block) =>
-              block.type === "tool_use" &&
-              AGENT_APPROVAL_PROTECTED_TOOLS.has(block.name)
+              block.type === "tool_use"
                 ? [{ id: block.id, name: block.name, input: block.input }]
                 : [],
             ),

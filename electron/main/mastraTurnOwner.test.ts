@@ -1881,6 +1881,7 @@ describe("Mastra の回の記録", () => {
       expect(recorder.recordResponse).toHaveBeenCalledOnce(),
     );
     expect(h.issue).not.toHaveBeenCalled();
+    expect(h.read).not.toHaveBeenCalled();
     pending.resolve("recorded");
     completed(await result);
     expect(h.sends).toHaveLength(2);
@@ -1900,6 +1901,7 @@ describe("Mastra の回の記録", () => {
       model: first.args.model,
       toolUses: [
         { id: "call-0", name: writeName, input: { title: "fixture-0" } },
+        { id: "call-1", name: readName, input: { title: "fixture-1" } },
       ],
     });
     expect(recorder.recordResponse.mock.calls[1]![0].toolUses).toEqual([]);
@@ -1951,6 +1953,27 @@ describe("Mastra の回の記録", () => {
       expect(result.loopResult?.finalText).toBe("ok");
     },
   );
+
+  it("読みだけの応答を記録できなくても読みは許し、次の応答の書込みは断る", async () => {
+    const { runRecording, recorder } = recording();
+    recorder.recordResponse.mockResolvedValueOnce("marked_not_resumable");
+    const h = writes(runRecording, {
+      responses: [tools(readName), tools(writeName)],
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, h.request),
+    );
+    expect(recorder.recordResponse).toHaveBeenCalledOnce();
+    expect(recorder.recordResponse.mock.calls[0]![0].toolUses).toMatchObject([
+      { id: "call-0", name: readName },
+    ]);
+    expect(h.read).toHaveBeenCalledOnce();
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.write).not.toHaveBeenCalled();
+    expect(
+      result.loopResult?.toolCallRecords.map((r) => r.resultSummary),
+    ).toEqual(["read", registry.MASTRA_WRITE_REFUSED_SUMMARY]);
+  });
 
   it("応答の記録が失敗した後は発行済みの札も照会・消費しない", async () => {
     const { runRecording, recorder } = recording();
@@ -12989,7 +13012,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
   });
 
   it.each([false, true])(
-    "既定の回は計画の更新を実行も記録もしない（回の記録: %s）",
+    "既定の回は計画の更新を実行せず、記録時は呼び出しを残す（回の記録: %s）",
     async (enabled) => {
       const sessionWorkMain = planNative("ready");
       const observed = newObserved();
@@ -13023,7 +13046,9 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       ]);
       expect(sessionWorkMain).not.toHaveBeenCalled();
       const uses = recorder.recordResponse.mock.calls.map(([r]) => r.toolUses);
-      expect(uses).toEqual(enabled ? [[], []] : []);
+      expect(uses).toMatchObject(
+        enabled ? [[{ id: "update", name: "update_session_plan" }], []] : [],
+      );
     },
   );
 
