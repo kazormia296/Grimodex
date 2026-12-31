@@ -152,7 +152,7 @@ pub fn upsert_scene_chunks(
 ///
 /// - `indexed_chunk_count`: project 内 scene_chunks の総件数 (model/version 不問)。
 /// - `stale_chunk_count`: そのうち現行 `model_id` / `embedding_dim` / `chunker_version`
-///   と不一致のもの (再インデックス対象)。
+///   または保存済み本文の hash と不一致のもの (再インデックス対象)。
 /// - `indexed_scene_count`: 何件の scene が一つでも chunk を持っているか。
 /// - `nonempty_scene_count`: 本文が現行チャンカで 1 つ以上 chunk を生む (= index に
 ///   載りうる) scene 数。空 scene は chunk を 1 件も生まないため
@@ -173,7 +173,7 @@ pub struct IndexStatusReport {
     pub current_chunker_version: String,
 }
 
-/// 指定 project の scene_chunks の状態を 1 回の `with_conn` で集計する。
+/// 先にチャンクを集計し、本文は場面ごとに読み出して DB ロックの外で照合する。
 pub fn collect_index_status(
     db: &Database,
     project_id: &str,
@@ -181,58 +181,57 @@ pub fn collect_index_status(
     current_embedding_dim: usize,
     current_chunker_version: &str,
 ) -> Result<IndexStatusReport> {
-    db.with_conn(|conn| {
-        // 全 chunks (project 配下、model/version 問わず)
-        let indexed_chunk_count: i64 = conn.query_row(
-            "SELECT COUNT(*)
+    let groups = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT sc.scene_id, sc.content_hash, COUNT(*),
+                    SUM(sc.model_id != ?2 OR sc.embedding_dim != ?3 OR sc.chunker_version != ?4)
              FROM scene_chunks sc
              JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?",
-            params![project_id],
-            |row| row.get(0),
+             WHERE tn.project_id = ?1
+             GROUP BY sc.scene_id, sc.content_hash
+             ORDER BY sc.scene_id, sc.content_hash",
         )?;
-
-        // stale chunks (現行と一致しないもの)
-        let stale_chunk_count: i64 = conn.query_row(
-            "SELECT COUNT(*)
-             FROM scene_chunks sc
-             JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?
-               AND (sc.model_id != ?
-                    OR sc.embedding_dim != ?
-                    OR sc.chunker_version != ?)",
+        let rows = stmt.query_map(
             params![
                 project_id,
                 current_model_id,
                 current_embedding_dim as i64,
-                current_chunker_version,
+                current_chunker_version
             ],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? as usize,
+                    row.get::<_, i64>(3)? as usize,
+                ))
+            },
         )?;
-
-        // chunk を持つ scene の distinct 件数
-        let indexed_scene_count: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT sc.scene_id)
-             FROM scene_chunks sc
-             JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-
-        Ok(IndexStatusReport {
-            indexed_chunk_count: indexed_chunk_count as usize,
-            stale_chunk_count: stale_chunk_count as usize,
-            indexed_scene_count: indexed_scene_count as usize,
-            // SQL だけでは空/非空を判別できない。command 側が
-            // `count_indexable_scenes` を通して埋める (0 のまま漏れても
-            // `indexed < nonempty` が偽になり「再インデックスしない」側に倒れる安全既定)。
-            nonempty_scene_count: 0,
-            current_model_id: current_model_id.to_string(),
-            current_embedding_dim,
-            current_chunker_version: current_chunker_version.to_string(),
-        })
-    })
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut report = IndexStatusReport {
+        indexed_chunk_count: 0,
+        stale_chunk_count: 0,
+        indexed_scene_count: 0,
+        // 未索引の本文は command 側が count_indexable_scenes で判別する。
+        nonempty_scene_count: 0,
+        current_model_id: current_model_id.to_string(),
+        current_embedding_dim,
+        current_chunker_version: current_chunker_version.to_string(),
+    };
+    for scene in groups.chunk_by(|a, b| a.0 == b.0) {
+        report.indexed_scene_count += 1;
+        let current = read_scene_for_index(db, &scene[0].0)?.map(|(_, hash)| hash);
+        for (_, hash, total, incompatible) in scene {
+            report.indexed_chunk_count += total;
+            report.stale_chunk_count += if current.as_ref() == Some(hash) {
+                *incompatible
+            } else {
+                *total
+            };
+        }
+    }
+    Ok(report)
 }
 
 /// 指定 project 配下の scene (node_type='scene') の id 一覧。
@@ -876,6 +875,20 @@ mod tests {
         assert_eq!(s.indexed_chunk_count, 5);
         assert_eq!(s.stale_chunk_count, 2);
         assert_eq!(s.indexed_scene_count, 2);
+
+        // モデルと本文の両方が古いチャンクも 1 件として数える。
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = '{}' WHERE project_id = 'p1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let edited = collect_index_status(&db, "p1", CURR_MODEL, CURR_DIM, CURR_VER).unwrap();
+        assert_eq!(edited.indexed_chunk_count, 5);
+        assert_eq!(edited.stale_chunk_count, 5);
+        assert_eq!(edited.indexed_scene_count, 2);
     }
 
     // ── nonempty_scene_count / count_indexable_scenes ────────────────────

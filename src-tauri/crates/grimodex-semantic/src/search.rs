@@ -415,6 +415,10 @@ pub fn run_search(
                     embedding_dim,
                     chunker_version,
                 )?;
+                // 空の読み出しには、後で本文と照合できる hash がない。
+                if chunks.is_empty() {
+                    continue;
+                }
                 let arc = Arc::new(chunks);
                 cache.put(
                     scene_id.clone(),
@@ -456,9 +460,12 @@ pub fn run_search(
             )?),
         };
         let Some((title, hash)) = scene else {
+            cache.invalidate(&chunk.scene_id)?;
             return Ok(None);
         };
         if *hash != chunk.content_hash {
+            // 索引の確定・無効化より後に旧チャンクが put された場合も読み直す。
+            cache.invalidate(&chunk.scene_id)?;
             return Ok(None);
         }
         Ok(Some(SearchHit {
@@ -835,6 +842,125 @@ mod tests {
         assert_eq!(hits[0].scene_title, "Renamed");
         cache.clear()?;
         assert!(search(Some("s1"))?.is_empty());
+        Ok(())
+    }
+
+    fn search_first_axis(
+        db: &Database,
+        cache: &SearchCache,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        run_search(
+            db,
+            cache,
+            &unit_vec(4, 0),
+            "p1",
+            scope,
+            limit,
+            false,
+            MODEL_ID,
+            4,
+            CHUNKER_VERSION,
+        )
+    }
+
+    #[test]
+    fn reindex_reopen_repairs_all_chunks_after_a_missed_save() -> Result<()> {
+        let db = mem_db();
+        let status = || crate::index::collect_index_status(&db, "p1", MODEL_ID, 4, CHUNKER_VERSION);
+        let doc = |body: &str| {
+            serde_json::json!({"type":"doc", "content":[{"type":"paragraph",
+                "content":[{"type":"text", "text":body}]}]})
+            .to_string()
+        };
+        let index = |body: &str| {
+            upsert_scene_chunks(
+                &db,
+                "s1",
+                &compute_content_hash(&doc(body)),
+                &vec![payload_from_vec(body, 0.0, &unit_vec(4, 0)); 2],
+                MODEL_ID,
+                4,
+                CHUNKER_VERSION,
+            )
+        };
+        seed_scene(&db, "s1", "Scene", &doc("before"));
+        index("before")?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ? WHERE id = 's1'",
+                [doc("after")],
+            )?;
+            Ok(())
+        })?;
+
+        let cache = SearchCache::new();
+        let search = || search_first_axis(&db, &cache, None, 2);
+        assert!(search()?.is_empty());
+        let report = status()?;
+        assert_eq!(report.indexed_scene_count, 1);
+        assert_eq!(report.stale_chunk_count, 2);
+        index("after")?;
+        cache.invalidate("s1")?;
+        assert_eq!(status()?.stale_chunk_count, 0);
+        let hits = search()?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.chunk_text == "after"));
+        Ok(())
+    }
+
+    #[test]
+    fn reindex_late_cache_put_skips_empty_scoped_reads() -> Result<()> {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_scene(&db, "s1", "Scene", "new");
+        let hits = search_first_axis(&db, &cache, Some("s1"), 1)?;
+        assert!(hits.is_empty());
+        assert!(cache.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reindex_late_cache_put_cannot_hide_a_replaced_scene() -> Result<()> {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_two_scenes_with_known_vectors(&db);
+        let old = load_scene_chunks_from_db(&db, "s1", MODEL_ID, 4, CHUNKER_VERSION)?;
+        let query = unit_vec(4, 0);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = 'after' WHERE id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        upsert_scene_chunks(
+            &db,
+            "s1",
+            &compute_content_hash("after"),
+            &[payload_from_vec("after", 0.0, &query)],
+            MODEL_ID,
+            4,
+            CHUNKER_VERSION,
+        )?;
+        cache.invalidate("s1")?;
+        cache.put(
+            "s1".into(),
+            MODEL_ID.into(),
+            4,
+            CHUNKER_VERSION.into(),
+            Arc::new(old),
+        )?;
+        let search = || search_first_axis(&db, &cache, None, 1);
+        assert_eq!(search()?[0].scene_id, "s2");
+        assert!(cache.get("s1", MODEL_ID, 4, CHUNKER_VERSION)?.is_none());
+        assert_eq!(search()?[0].chunk_text, "after");
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM tree_nodes WHERE id = 's1'", [])?;
+            Ok(())
+        })?;
+        assert_eq!(search()?[0].scene_id, "s2");
         Ok(())
     }
 

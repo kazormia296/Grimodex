@@ -375,6 +375,7 @@ pub fn run_chat_search(
 
     current_top_hits(scored, limit, |score, chunk| {
         let Some(current) = read_chat_message_for_index(db, &chunk.message_id)? else {
+            cache.invalidate(&chunk.message_id)?;
             return Ok(None);
         };
         if current.project_id != project_id
@@ -382,6 +383,7 @@ pub fn run_chat_search(
             || current.role != chunk.role
             || current.text != chunk.text
         {
+            cache.invalidate(&chunk.message_id)?;
             return Ok(None);
         }
         Ok(Some(ChatSearchHit {
@@ -520,6 +522,53 @@ mod tests {
         assert_eq!(search()?[0].text, "Current");
         cache.clear()?;
         assert_eq!(search()?[0].text, "Current");
+        Ok(())
+    }
+
+    #[test]
+    fn reindex_late_cache_put_drops_old_chat_identity_and_reads_live_signals() -> Result<()> {
+        let db = mem_db();
+        let cache = ChatSearchCache::new();
+        seed_message(&db, "p1", "s1", "m1", "user", "First", None);
+        seed_message(&db, "p1", "s2", "m2", "assistant", "Next", None);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        index_message(&db, "m2", 2, &[0.0, 1.0], MODEL_ID, VER);
+        let search = || run_chat_search(&db, &cache, &[1.0, 0.0], "p1", 1, MODEL_ID, 2, VER);
+        assert_eq!(search()?[0].message_id, "m1");
+        for (session, role) in [("s2", "user"), ("s2", "assistant")] {
+            let old = cache.get("m1", MODEL_ID, 2, VER)?.unwrap();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE chat_messages SET session_id = ?, role = ? WHERE id = 'm1'",
+                    params![session, role],
+                )?;
+                Ok(())
+            })?;
+            index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+            cache.invalidate("m1")?;
+            cache.put("m1".into(), MODEL_ID.into(), 2, VER.into(), old)?;
+            assert_eq!(search()?[0].message_id, "m2");
+            assert!(cache.get("m1", MODEL_ID, 2, VER)?.is_none());
+            let hit = &search()?[0];
+            assert_eq!(hit.message_id, "m1");
+            assert_eq!(hit.session_id, session);
+            assert_eq!(hit.role, role);
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_messages SET metadata = ? WHERE id = 'm1'",
+                [r#"{"insertedToEditor":true,"extractedCodex":["a","b"]}"#],
+            )?;
+            Ok(())
+        })?;
+        let hit = &search()?[0];
+        assert!(hit.inserted_to_editor);
+        assert_eq!(hit.extracted_count, 2);
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM chat_messages WHERE id = 'm1'", [])?;
+            Ok(())
+        })?;
+        assert_eq!(search()?[0].message_id, "m2");
         Ok(())
     }
 

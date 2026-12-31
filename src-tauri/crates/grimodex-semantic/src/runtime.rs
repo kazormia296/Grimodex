@@ -1581,6 +1581,10 @@ impl SemanticRuntime {
             ) else {
                 break;
             };
+            // 部分的に確定した後の失敗も、invoke を待たない別窓に終了を知らせる。
+            if processed > 0 && result.is_err() {
+                report(processed, chunks_indexed, true);
+            }
             let Some(count) = result? else {
                 break;
             };
@@ -2652,6 +2656,38 @@ mod tests {
         assert_eq!(values[1].1["sceneId"], "a");
         assert_eq!(values[1].1["sceneIndex"], 1);
         assert_eq!(values[1].1["totalScenes"], 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_reports_terminal_progress_to_other_windows_after_partial_failure() -> Result<()> {
+        let events = Arc::new(RecordingEvents::default());
+        let runtime = runtime(Arc::clone(&events));
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let ids = ["a".to_owned(), "b".to_owned()];
+        let result = runtime.reindex_items(
+            &request,
+            "p1",
+            spec_for_language("ja"),
+            &ids,
+            Some("run"),
+            |id| {
+                if id == "b" {
+                    anyhow::bail!("index error");
+                }
+                Ok(Some(2))
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "index error");
+        let values = events.values.lock().unwrap();
+        assert_eq!(values.len(), 2);
+        let (name, payload) = &values[1];
+        assert_eq!(name, REINDEX_PROGRESS_EVENT);
+        assert_eq!(payload["done"], true);
+        assert_eq!(payload["sceneIndex"], 1);
+        assert_eq!(payload["runId"], "run");
+        assert_eq!(payload["projectId"], "p1");
         Ok(())
     }
 
