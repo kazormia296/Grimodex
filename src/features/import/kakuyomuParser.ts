@@ -151,7 +151,7 @@ function collectEpisodes(
         }),
       );
     }
-    if (bodyBoundary?.hasFollowingText) {
+    if (bodyBoundary) {
       warnings.push(
         i18next.t("import.kakuyomu.warnings.bodyEndedAtHeading", {
           file: path,

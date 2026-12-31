@@ -254,7 +254,7 @@ function skipBlankLines(lines: string[], index: number): number {
 
 interface KakuyomuSections {
   sections: Map<string, string>;
-  bodyBoundary?: { heading: string; hasFollowingText: boolean };
+  bodyBoundary?: { heading: string };
   lineCountMismatch?: { declared: number; actual: number };
 }
 
@@ -287,20 +287,17 @@ export function parseKakuyomuSections(
         const count = COUNTED_BODY.exec(currentKey);
         if (!count) break;
 
-        // 本文より前に出た見出しは、宣言行の直後に再登場しても本文として残す。
+        // 本文の開始見出しを含め、一度出た見出しは再登場しても本文として残す。
         const declared = Number(count[1]);
         const end = skipBlankLines(valueLines, declared);
         const heading = SECTION_HEADER.exec(valueLines[end] ?? "")?.[1];
         if (
           heading &&
+          heading !== currentKey &&
           !sections.has(heading) &&
           (KNOWN_SECTION_KEYS.has(heading) || COUNTED_BODY.test(heading))
         ) {
-          result.bodyBoundary = {
-            heading,
-            hasFollowingText:
-              skipBlankLines(valueLines, end + 1) < valueLines.length,
-          };
+          result.bodyBoundary = { heading };
           valueLines.length = end;
         }
 

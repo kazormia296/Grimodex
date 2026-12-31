@@ -113,20 +113,13 @@ describe("kakuyomuBodyToProseMirror", () => {
 });
 
 describe("parseKakuyomuSections", () => {
-  it.each([
-    { tail: "\n　\n続き", hasFollowingText: true },
-    { tail: "\n　\n", hasFollowingText: false },
-    { tail: "", hasFollowingText: false },
-  ])(
-    "本文を終えた見出しと後続行の有無を返す（末尾: $tail）",
-    ({ tail, hasFollowingText }) => {
+  it.each(["\n　\n続き", "\n　\n", ""])(
+    "後続行の有無にかかわらず本文を終えた見出しを返す（末尾: %j）",
+    (tail) => {
       const result = parseKakuyomuSections(
         `【タイトル】\n話1\n【本文（1行）】\n本文\n\n【文字数】${tail}`,
       );
-      expect(result.bodyBoundary).toEqual({
-        heading: "文字数",
-        hasFollowingText,
-      });
+      expect(result.bodyBoundary).toEqual({ heading: "文字数" });
     },
   );
 
