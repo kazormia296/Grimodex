@@ -2929,7 +2929,11 @@ describe("CliAiManager", () => {
     }
   });
 
-  it.each([false, true])("終端を維持（停止前の出力: %s）", async (before) => {
+  it.each([
+    ["停止 → 追加本文 → error", 0, "end_turn"],
+    ["追加本文 → 停止 → error", 1, "end_turn"],
+    ["追加本文 → error → 停止", 2, "missing_terminal"],
+  ] as const)("Claude の正常終端後に %s", async (_, before, expected) => {
     const { manager, runner, events } = createHarness();
     const send = manager.handlers.send_cli_chat_stream({
       streamId: "stream-provider-first",
@@ -2940,16 +2944,16 @@ describe("CliAiManager", () => {
       '{"type":"result","usage":{"input_tokens":7,"output_tokens":3},"stop_reason":"end_turn"}\n',
     );
 
-    const late =
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"late evidence"}]}}\n';
-    if (before) runner.nextRunning.stdout.write(late);
+    const lines = [
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"late evidence"}]}}\n',
+      '{"type":"result","usage":{"input_tokens":99,"output_tokens":99},"stop_reason":"error"}\n',
+    ];
+    const { stdout } = runner.nextRunning;
+    for (const line of lines.slice(0, before)) stdout.write(line);
     const abort = manager.handlers.abort_cli_chat_stream({
       streamId: "stream-provider-first",
     });
-    if (!before) runner.nextRunning.stdout.write(late);
-    runner.nextRunning.stdout.write(
-      '{"type":"result","usage":{"input_tokens":99,"output_tokens":99},"stop_reason":"error"}\n',
-    );
+    for (const line of lines.slice(before)) stdout.write(line);
     runner.nextRunning.finish(null, "SIGTERM");
 
     await expect(abort).resolves.toEqual({
@@ -2962,7 +2966,7 @@ describe("CliAiManager", () => {
         channel: "cli:stream-done",
         payload: {
           streamId: "stream-provider-first",
-          stop_reason: "end_turn",
+          stop_reason: expected,
           input_tokens: 7,
           output_tokens: 3,
         },

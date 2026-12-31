@@ -703,16 +703,35 @@ describe("structured browser AI transport", () => {
     expect(done).toEqual(["stopped"]);
   });
 
+  const openAiStop =
+    'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n';
+  const withLateText =
+    openAiStop + 'data: {"choices":[{"delta":{"content":"late"}}]}\n\n';
   it.each([
     {
       provider: "openai" as const,
-      sse: 'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n',
-      late: "",
+      sse: openAiStop,
+      order: "停止",
+      expected: "end_turn",
     },
     {
       provider: "openai" as const,
-      sse: 'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n',
-      late: 'data: {"choices":[{"delta":{"content":"late"}}]}\n\n',
+      sse: withLateText,
+      order: "追加本文 → 停止 → 切断",
+      expected: "end_turn",
+    },
+    {
+      provider: "openai" as const,
+      sse: withLateText + 'data: {"type":"error"}\n\n',
+      order: "追加本文 → error → 停止",
+      expected: "missing_terminal",
+    },
+    {
+      provider: "openai" as const,
+      sse: withLateText,
+      order: "追加本文 → 読取り失敗と停止が同時",
+      expected: "end_turn",
+      readError: true,
     },
     {
       provider: "anthropic" as const,
@@ -721,12 +740,14 @@ describe("structured browser AI transport", () => {
         'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
         "",
       ].join("\n\n"),
-      late: "",
+      order: "停止",
+      expected: "end_turn",
     },
   ])(
-    "$provider の正常終端後に利用者が停止したら成功を保つ（追加出力: $late）",
-    async ({ provider, sse, late }) => {
+    "$provider の正常終端後に $order なら $expected",
+    async ({ provider, sse, readError, expected }) => {
       let signal: AbortSignal | undefined;
+      let reader!: ReadableStreamDefaultController<Uint8Array>;
       const encoder = new TextEncoder();
       mockFetch.mockImplementationOnce((_url: string, init: RequestInit) =>
         Promise.resolve(
@@ -734,7 +755,8 @@ describe("structured browser AI transport", () => {
             new ReadableStream<Uint8Array>({
               start(controller) {
                 signal = init.signal ?? undefined;
-                controller.enqueue(encoder.encode(sse + late));
+                reader = controller;
+                controller.enqueue(encoder.encode(sse));
                 signal?.addEventListener(
                   "abort",
                   () =>
@@ -769,6 +791,9 @@ describe("structured browser AI transport", () => {
       );
       await vi.waitFor(() => expect(text).toEqual(["final"]));
 
+      expect(done).toEqual([]);
+      // read の拒否を catch する前に、同じターンで停止を知らせる。
+      if (readError) reader.error(new Error("connection reset"));
       await expect(
         transport.abort?.(`stream-${provider}-terminal`),
       ).resolves.toEqual({
@@ -778,7 +803,7 @@ describe("structured browser AI transport", () => {
       await running;
       expect(signal?.aborted).toBe(true);
       expect(text).toEqual(["final"]);
-      expect(done).toEqual(["end_turn"]);
+      expect(done).toEqual([expected]);
     },
   );
 

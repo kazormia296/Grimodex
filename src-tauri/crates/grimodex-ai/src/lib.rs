@@ -10650,6 +10650,18 @@ mod tests {
     }
 
     #[test]
+    fn stream_error_before_abort_after_late_output_stays_missing_terminal() -> anyhow::Result<()> {
+        let mut terminal = ProviderTerminal::Pending;
+        let mut reason = "end_turn".to_string();
+        terminal.observe();
+        terminal.observe_output();
+        terminal.on_failure(&mut reason);
+        resolve_provider_stream_item::<(), &str>(None, true, terminal, &mut reason)?;
+        assert_eq!(reason, "missing_terminal");
+        Ok(())
+    }
+
+    #[test]
     fn stream_abort_with_transport_error_after_late_output_keeps_terminal() -> anyhow::Result<()> {
         let mut reason = "end_turn".to_string();
         let item = resolve_provider_stream_item(
@@ -10822,6 +10834,7 @@ mod tests {
         Eof,
         Disconnect,
         HoldOpen,
+        SendAgain,
         AbortOnChunk,
     }
 
@@ -10853,17 +10866,26 @@ mod tests {
         let mut params = anthropic_audit_test_params(&settings, "test-model");
         params.provider = provider;
         params.api_variant = api_variant.map(str::to_string);
+        let send_again = matches!(mode, StreamMode::SendAgain);
         let server = async {
             let (mut socket, _) = listener.accept().await?;
             read_test_http_request(&mut socket).await?;
             // 1 バイト不足させ、HTTP の正常な EOF と切断・読取り待ちを区別する。
-            let incomplete = matches!(mode, StreamMode::Disconnect | StreamMode::HoldOpen);
+            let incomplete =
+                send_again || matches!(mode, StreamMode::Disconnect | StreamMode::HoldOpen);
             let length = body.len() + usize::from(incomplete);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
             );
             socket.write_all(response.as_bytes()).await?;
-            if matches!(mode, StreamMode::HoldOpen) {
+            if send_again {
+                // 最初の応答を閉じずに、同じ宛先への次の送信を受け付ける。
+                let (mut next, _) = listener.accept().await?;
+                read_test_http_request(&mut next).await?;
+                next.write_all(response.as_bytes()).await?;
+                assert_eq!(next.read(&mut [0]).await?, 0);
+            }
+            if send_again || matches!(mode, StreamMode::HoldOpen) {
                 // サーバーは閉じず、クライアントが読取りを終えて切断するまで待つ。
                 assert_eq!(socket.read(&mut [0]).await?, 0);
             } else {
@@ -10876,10 +10898,14 @@ mod tests {
             items: Mutex::default(),
             abort_on_chunk: matches!(mode, StreamMode::AbortOnChunk).then(|| Arc::clone(&flag)),
         };
-        let send = ANTHROPIC_STREAM_PORT.scope(
-            address.port(),
-            send_chat_stream(&params, &[], flag, &events, "chat"),
-        );
+        let send = ANTHROPIC_STREAM_PORT.scope(address.port(), async {
+            send_chat_stream(&params, &[], flag, &events, "chat").await?;
+            if send_again {
+                assert_eq!(events.items.lock().unwrap().len(), 1);
+                send_chat_stream(&params, &[], Arc::default(), &events, "chat").await?;
+            }
+            Ok(())
+        });
         let (sent, served) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
                 .await?;
@@ -10887,14 +10913,16 @@ mod tests {
         Ok((sent, events.items.into_inner().unwrap()))
     }
 
+    const FINAL_MARKERS: [(AiProvider, Option<&str>, &str); 4] = [
+        (AiProvider::OpenaiCompatible, None, "[DONE]"),
+        (AiProvider::OpenaiCompatible, Some("responses"), "[DONE]"),
+        (AiProvider::Anthropic, None, r#"{"type":"message_stop"}"#),
+        (AiProvider::Anthropic, None, "[DONE]"),
+    ];
+
     #[tokio::test]
     async fn stream_done_does_not_wait_for_eof() -> anyhow::Result<()> {
-        for (provider, variant, marker) in [
-            (AiProvider::OpenaiCompatible, None, "[DONE]"),
-            (AiProvider::OpenaiCompatible, Some("responses"), "[DONE]"),
-            (AiProvider::Anthropic, None, r#"{"type":"message_stop"}"#),
-            (AiProvider::Anthropic, None, "[DONE]"),
-        ] {
+        for (provider, variant, marker) in FINAL_MARKERS {
             let body = format!("data: {marker}\n\n");
             let (sent, events) =
                 http_stream(&provider, variant, &body, StreamMode::HoldOpen).await?;
@@ -10902,6 +10930,22 @@ mod tests {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].0, "chat:stream-done");
             assert_eq!(events[0].1["stop_reason"], "end_turn");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_done_allows_next_send_while_server_holds_response() -> anyhow::Result<()> {
+        for (provider, variant, marker) in FINAL_MARKERS {
+            let body = format!("data: {marker}\n\n");
+            let (sent, events) =
+                http_stream(&provider, variant, &body, StreamMode::SendAgain).await?;
+            sent?;
+            assert_eq!(events.len(), 2);
+            for (channel, payload) in events {
+                assert_eq!(channel, "chat:stream-done");
+                assert_eq!(payload["stop_reason"], "end_turn");
+            }
         }
         Ok(())
     }
