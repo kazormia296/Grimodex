@@ -8,6 +8,7 @@ import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspac
 import * as openTrace from "@/features/workspace/workspaceOpenTraceIntegration";
 import { useTabStore } from "@/features/editor/tabStore";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { useProjectStore } from "@/features/project/projectStore";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -141,6 +142,7 @@ const ready = {
   bindingToken: "ready-token",
   activation: "ready",
 } as const;
+const readyB = { ...ready, revision: 6, bindingToken: "new-token" };
 const binding = {
   authorityId: "workspace-a",
   generation: 8,
@@ -160,6 +162,7 @@ function refusal(bindingToken: string | null = ready.bindingToken) {
 describe("restoreBackupWithWorkspaceAuthority", () => {
   let mainBinding: typeof binding | null;
   let mainProject: string | null;
+  const captureBinding = vi.fn(async () => mainBinding);
 
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -169,15 +172,17 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mainBinding = binding;
+    captureBinding.mockReset();
     mainProject = null;
     // 読取りを実際の IPC キューに通し、静止中の読取りが遮断されたままだと検出する。
     vi.stubGlobal("grimodex", {
       listen: () => () => {},
       async invoke(cmd: string, args: Record<string, unknown> = {}) {
         if (cmd === "narrative_extraction_capture_workspace_binding") {
-          if (!mainBinding || args.expectedWorkspacePath !== identity.path)
+          const value = await captureBinding();
+          if (!value || args.expectedWorkspacePath !== identity.path)
             throw new Error("workspace unavailable");
-          return { ok: true, value: mainBinding };
+          return { ok: true, value };
         }
         if (cmd === "db_execute") {
           if (String(args.sql).includes('from "projects"')) {
@@ -195,7 +200,7 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
             value: {
               status: "ready",
               workspace: { name: "B", isExisting: true, workspaceId: "b" },
-              lifecycle: { ...ready, revision: 6, bindingToken: "new-token" },
+              lifecycle: readyB,
             },
           };
         }
@@ -246,6 +251,8 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     }
 
     beforeEach(async () => {
+      // 前の Open と同じ作品を開いても、ストアから作品の交替が通知されるようにする。
+      useProjectStore.setState({ currentProjectId: "project-a" });
       mainProject = "project-a";
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       vi.spyOn(settings, "getProjectSetting").mockResolvedValue("{}");
@@ -474,6 +481,69 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
       },
     );
 
+    async function refuseAfterNewerReady(
+      snapshot: WorkspaceRestoreOutcome["lifecycle"] = ready,
+      during?: () => void,
+    ) {
+      restoreMock.mockImplementationOnce(async () => {
+        during?.();
+        applyWorkspaceLifecycleProjectionForTest(get, set, {
+          ...snapshot,
+          revision: snapshot.revision + 1,
+        });
+        await vi.advanceTimersByTimeAsync(501);
+        expect(settings.setProjectSetting).not.toHaveBeenCalled();
+        return notAdmittedOutcome(snapshot);
+      });
+      await expect(
+        restoreBackupWithWorkspaceAuthority("backup.db"),
+      ).rejects.toThrow("NEX_WORKSPACE_RESTORE_NOT_ADMITTED");
+    }
+
+    it("同じ束縛の新しい Ready が不受理に先着しても停止中の配置を保存する", async () => {
+      await refuseAfterNewerReady(ready, () => tabs.openPinned("during"));
+      await expectSingleTabSave("during");
+    });
+
+    it("照合の読取中に作品が替わったら旧配置を書かず、再度の不受理後も新しい作品だけに保存する", async () => {
+      const reading = deferred<void>();
+      const response = deferred<typeof binding>();
+      const error = new Error("restore handoff is uncertain");
+      restoreMock.mockImplementationOnce(async () => {
+        tabs.openPinned("during");
+        captureBinding.mockImplementationOnce(() => {
+          reading.resolve();
+          return response.promise;
+        });
+        throw error;
+      });
+      const restoring = restoreBackupWithWorkspaceAuthority("backup.db");
+      await reading.promise;
+      expect(captureBinding).toHaveBeenCalledTimes(2);
+      publishCurrentProjectId("project-b");
+      response.resolve(binding);
+      await expect(restoring).rejects.toBe(error);
+      expect(getCurrentWorkspaceIdentity()).toBeNull();
+      tabs.openPinned("stale");
+      await vi.advanceTimersByTimeAsync(501);
+      expect(settings.setProjectSetting).not.toHaveBeenCalled();
+
+      await openWorkspaceB("project-b");
+      applyWorkspaceLifecycleProjectionForTest(get, set, readyB);
+      await refuseAfterNewerReady(readyB, () => tabs.openPinned("new"));
+      await expectSingleTabSave("new", "project-b");
+    });
+
+    it("新しい Ready が先着した不受理では identity を再公開しても記録は再開しない", async () => {
+      await refuseAfterNewerReady();
+      expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+        restoreBinding: false,
+      });
+      expect(getCurrentWorkspaceIdentity()).toEqual(identity);
+      await vi.advanceTimersByTimeAsync(501);
+      expect(settings.setProjectSetting).not.toHaveBeenCalled();
+    });
+
     it("不受理の結果が別の束縛なら画面がまだ旧 Ready でも書かない", async () => {
       restoreMock.mockImplementationOnce(async () => {
         tabs.openPinned("during");
@@ -522,6 +592,22 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
       },
     );
 
+    async function openWorkspaceB(project: string) {
+      mainProject = project;
+      vi.spyOn(openTrace, "startRuntimeCompositionTrace").mockResolvedValue();
+      vi.spyOn(hydration, "hydrateWorkspaceStores").mockResolvedValue();
+      vi.spyOn(projectCommands, "hydrateWorkspaceProject").mockImplementation(
+        async (projectId) => {
+          tabs.resetForProject();
+          await tabs.loadTabState(projectId);
+        },
+      );
+      const opened = await get().openWorkspace("/workspace/b");
+      expect(opened, get().error ?? project).toBe("opened");
+      await vi.advanceTimersByTimeAsync(501);
+      expect(settings.setProjectSetting).not.toHaveBeenCalled();
+    }
+
     it.each(["束縛交替後の別窓による中止", "復元成功"])(
       "%s：旧予約を書かず、通常の Open で開いた新しい作品の配置だけを保存する",
       async (scenario) => {
@@ -546,21 +632,10 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
         await vi.advanceTimersByTimeAsync(501);
         expect(settings.setProjectSetting).not.toHaveBeenCalled();
 
-        mainProject = scenario === "復元成功" ? "project-a" : "project-b";
-        vi.spyOn(openTrace, "startRuntimeCompositionTrace").mockResolvedValue();
-        vi.spyOn(hydration, "hydrateWorkspaceStores").mockResolvedValue();
-        vi.spyOn(projectCommands, "hydrateWorkspaceProject").mockImplementation(
-          async (projectId) => {
-            tabs.resetForProject();
-            await tabs.loadTabState(projectId);
-          },
-        );
-        const opened = await get().openWorkspace("/workspace/b");
-        expect(opened, get().error ?? scenario).toBe("opened");
-        await vi.advanceTimersByTimeAsync(501);
-        expect(settings.setProjectSetting).not.toHaveBeenCalled();
+        const project = scenario === "復元成功" ? "project-a" : "project-b";
+        await openWorkspaceB(project);
         tabs.openPinned("new");
-        await expectSingleTabSave("new", mainProject);
+        await expectSingleTabSave("new", project);
       },
     );
   });

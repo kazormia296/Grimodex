@@ -92,7 +92,7 @@ async function readRestoreBinding(
   }
 }
 
-function hasExactReadyProof(
+function hasMatchingReadyProof(
   outcome: WorkspaceRestoreOutcome,
   previous: ReturnType<typeof useWorkspaceStore.getState>,
 ): boolean {
@@ -109,15 +109,12 @@ function hasExactReadyProof(
     return false;
   }
   const observedRevision = previous.workspaceLifecycleRevision ?? 0;
+  if (observedRevision > outcome.lifecycle.revision) return false;
+  // 不受理では同じ Ready の先着を許し、再公開時に recoverTabs が作品と世代も照合する。
+  if (outcome.status === "not-admitted") return true;
   const currentRevision =
     useWorkspaceStore.getState().workspaceLifecycleRevision ?? observedRevision;
-  // A lifecycle observation newer than this operation's proof invalidates the
-  // old binding even when the opaque token happens to be retained by a
-  // background projection. The exact revision is the operation boundary.
-  return (
-    observedRevision <= outcome.lifecycle.revision &&
-    currentRevision <= outcome.lifecycle.revision
-  );
+  return currentRevision <= outcome.lifecycle.revision;
 }
 
 /**
@@ -235,7 +232,7 @@ export async function restoreBackupWithWorkspaceAuthority(
         rendererTerminal = true;
       } else if (
         outcome.status === "unchanged" &&
-        hasExactReadyProof(outcome, previousLifecycle)
+        hasMatchingReadyProof(outcome, previousLifecycle)
       ) {
         // Only this operation-scoped proof can resume the full lifecycle
         // after admission; a string error marker is never sufficient.
@@ -257,8 +254,9 @@ export async function restoreBackupWithWorkspaceAuthority(
         );
       } else if (outcome.status === "not-admitted") {
         // 不受理でも別の切替が進行中なら、その持ち主の Ready まで公開しない。
-        if (hasExactReadyProof(outcome, previousLifecycle)) recoverTabs(true);
-        else if (outcome.lifecycle.status === "transition") recoverTabs(false);
+        if (outcome.lifecycle.status === "transition") recoverTabs(false);
+        else if (hasMatchingReadyProof(outcome, previousLifecycle))
+          recoverTabs(true);
         throw new Error(
           `${RESTORE_NOT_ADMITTED}: ${outcome.reasonCode ?? "lifecycle-not-admitted"}`,
         );
