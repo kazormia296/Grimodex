@@ -42,8 +42,8 @@ import { CodexIntegrityReport } from "./CodexIntegrityReport";
 import { CodexCandidatesReport } from "./CodexCandidatesReport";
 import { sortEntries, CODEX_SORT_OPTIONS } from "./codexSort";
 import type { CodexEntry, CodexEntryType, CodexMatchRow } from "./api";
+import { ensureBuiltinTypes, listCodexTypes } from "./typeApi";
 import type { CodexType } from "./typeApi";
-import { listCodexTypes, ensureBuiltinTypes } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { CodexDetailContent } from "./components/CodexDetailContent";
@@ -558,6 +558,7 @@ export function CodexManagementPanel({
   }));
 
   const listed = useCodexStore((s) => s.entries);
+  const codexTypes = useCodexStore((s) => s.types);
   const [renameTarget, setRenameTarget] = useState<RenameTarget | null>(null);
   const failedRename = useRef<RenameTarget | null>(null);
   const renamingEntry = renameTarget?.entry;
@@ -613,7 +614,6 @@ export function CodexManagementPanel({
   const [fitsWide, setFitsWide] = useState(false);
   const fitsWideRef = useRef(false);
   const [showDetail, setShowDetail] = useState(false);
-  const [codexTypes, setCodexTypes] = useState<CodexType[]>([]);
   // Keep the detail tab shared while the selected Codex entry changes.
   const [activeDetailTab, setActiveDetailTab] = useState("details");
   // S1: tag filter
@@ -699,11 +699,22 @@ export function CodexManagementPanel({
     clearPendingEntry();
   }, [pendingEntryId, entries, handleSelectEntry, clearPendingEntry]);
 
+  // 組み込みタイプの補完（言語の付け替えを含む）。一覧はストアの値を使う。
   useEffect(() => {
-    ensureBuiltinTypes(getCurrentProjectId(), getCurrentProjectLanguage())
-      .then(() => listCodexTypes(getCurrentProjectId()))
-      .then(setCodexTypes)
-      .catch(() => setCodexTypes([]));
+    // 補完が実際に書いた時だけ、種類の一覧を読み直す（一覧の読込みは外さない）。
+    const projectId = getCurrentProjectId();
+    let active = true;
+    void ensureBuiltinTypes(projectId, getCurrentProjectLanguage())
+      .then(async (wrote) => {
+        if (!wrote || !active || getCurrentProjectId() !== projectId) return;
+        const types = await listCodexTypes(projectId);
+        if (!active || getCurrentProjectId() !== projectId) return;
+        useCodexStore.setState({ types });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   // S1: collect all unique tag names from entries

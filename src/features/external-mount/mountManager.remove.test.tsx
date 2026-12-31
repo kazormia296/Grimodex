@@ -811,6 +811,7 @@ it("対象の自動保存から生じた書き出しを監視中に終える", a
     root.id,
     file.relPath,
     "編集中\n",
+    file.content,
   );
   expect(mountApi.writeExternalFile).toHaveBeenCalledBefore(
     vi.mocked(mountApi.unregisterMount),

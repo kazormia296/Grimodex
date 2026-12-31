@@ -5517,6 +5517,7 @@
       "mounted": "Mounted {{label}}",
       "removed": "External mount removed",
       "unsavedScenes": "Some scenes could not finish saving to their files, so the folder was not disconnected. If a file conflict is waiting, resolve it, then try again.",
+      "writeConflict": "The file changed outside the app, so nothing was written. Reload it and try again.",
       "fileDeletedExternally": "File was deleted externally",
       "renamed": "Renamed to {{title}}",
       "reconcileFailed": "Failed to sync \"{{label}}\"",
@@ -6331,6 +6332,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "The thread couldn't be deleted. Reopen the project and try again.",
     "autoArrange": "Arrange by importance",
     "history": {
       "addThread": "Add thread",

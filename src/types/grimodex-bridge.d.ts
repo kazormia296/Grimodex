@@ -33,6 +33,7 @@ export type GrimodexInvokeEnvelope<T = unknown> =
   | {
       ok: false;
       error: string;
+      kind?: "conflict";
       /** Typed wire for new callers; `error` remains for compatibility. */
       errorInfo?: GrimodexIpcErrorInfo;
       /**

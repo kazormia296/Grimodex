@@ -15,6 +15,25 @@ export type SaveAheadResult =
       reason: "not-issued" | "other-save" | "failed" | "changed";
     };
 
+/** 前倒しの当該面だけが使う報告口。全員の決着時にも同じ面か照合する。 */
+export interface SaveAheadReporting {
+  report?: (result: SaveAheadResult) => void;
+  checkSurface?: (check: (savedVersion?: number) => boolean) => void;
+}
+
+export type DocumentSaveAggregate =
+  | { kind: "all-persisted" }
+  | { kind: "unneeded" }
+  | {
+      kind: "unsettled";
+      reason:
+        | "missing-surface"
+        | "retired"
+        | "failed"
+        | "surface-changed"
+        | "exclusive";
+    };
+
 /**
  * Recovery drafts are safe to discard only after the write committed for the
  * generation that initiated it. A later edit keeps the draft recoverable even
