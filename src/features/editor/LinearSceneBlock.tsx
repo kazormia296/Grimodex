@@ -31,6 +31,7 @@ import {
   notePlainPasteKeyDown,
 } from "@/features/editor/markdownPaste";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { fillPlacedBeatPreview } from "@/features/editor/placedBeatPreviewBackfill";
 import { getSceneVersion, loadSceneFull } from "@/features/tree/api";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
 import {
@@ -1360,6 +1361,7 @@ function MountedSceneBlock({
           emitUpdate: false,
           errorOnInvalidContent: true,
         });
+        fillPlacedBeatPreview(sceneId, parsed);
         debugLog.info(
           "LinearSceneBlock",
           `load ${sceneId.slice(0, 8)}`,

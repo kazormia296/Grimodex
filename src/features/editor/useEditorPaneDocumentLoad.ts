@@ -9,7 +9,6 @@ import type { Editor as TiptapEditor } from "@tiptap/core";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
-import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
   isUnplacedBeatReadStale,
   rereadUnplacedBeatList,
@@ -58,7 +57,6 @@ import { getLogicalScrollOffset } from "@/features/editor/editorLayout";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
-  announcePersistedBinding,
   clearRetainedEditorRecoveryDraft,
   retainedDraftFor,
   draftScope,
@@ -84,7 +82,7 @@ import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { markStart, markEnd } from "@/lib/perfLog";
 import i18next from "i18next";
 import type { GroupIndex, TabContentType } from "@/features/editor/tabStore";
-import { backfillPlacedBeatPreview } from "@/features/editor/placedBeatPreviewBackfill";
+import { fillPlacedBeatPreview } from "@/features/editor/placedBeatPreviewBackfill";
 import {
   getFocusedEditor,
   useFocusedContentEditorStore,
@@ -627,33 +625,8 @@ export function useEditorPaneDocumentLoad({
                 clearUnplacedBeatBasis(nodeId);
               }
             }
-            const curPreview = useTreeStore.getState().nodePreviews[nodeId];
-            if (!prepared && curPreview?.placed == null) {
-              const preview = extractPlacedBeatPreview(editor!.getJSON());
-              if (preview !== "[]") {
-                loadedBinding = await backfillPlacedBeatPreview(
-                  loaded.binding,
-                  loaded.projectId ?? "",
-                  preview,
-                );
-                if (isLoadStale()) return;
-                // この書込みは本文もビートも変えず、版だけを進める。土台の版も進める。
-                const baseline = sceneBodyBaselineRef.current;
-                if (baseline?.version === loaded.binding.loadedVersion) {
-                  sceneBodyBaselineRef.current = {
-                    ...baseline,
-                    version: loadedBinding.loadedVersion,
-                  };
-                }
-                announcePersistedBinding(
-                  documentKeyFromBinding(loadedBinding),
-                  editorInstanceIdRef.current,
-                  loadedBinding,
-                );
-                useTreeStore
-                  .getState()
-                  .setNodePreview(nodeId, { placed: preview });
-              }
+            if (!prepared) {
+              fillPlacedBeatPreview(nodeId, editor!.getJSON());
             }
           }
           if (!isEntryMode) {

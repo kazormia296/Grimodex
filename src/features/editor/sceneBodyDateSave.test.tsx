@@ -574,7 +574,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   });
 });
 
-it("saves after a date change when loading the scene backfilled the beat preview", async () => {
+it("saves after a date change without persisting the loaded beat preview", async () => {
   const storage = scene();
   storage.row.content = JSON.stringify({
     type: "doc",
@@ -593,13 +593,14 @@ it("saves after a date change when loading the scene backfilled the beat preview
   );
   await waitFor(() => {
     expect(editorIn(view.container).isEditable).toBe(true);
-    // 読込みが版を 1 進めた。
-    expect(storage.row.version).toBe(1);
+    // 控えの補完はメモリ上だけで、DB の版も本文も変えない。
+    expect(storage.row.version).toBe(0);
+    expect(storage.bodyWrites()).toEqual([]);
   });
   const editor = editorIn(view.container);
   otherWindowDate(storage);
   append(editor, " + mine");
   await flush();
-  expect(storage.row.version).toBe(3);
+  expect(storage.row.version).toBe(2);
   expect(docText(storage.row.content)).toContain("old body + mine");
 });
