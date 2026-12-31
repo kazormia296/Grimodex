@@ -257,6 +257,25 @@ describe("plotThreadStore", () => {
     useGlobalHistoryStore.getState().clear();
   });
 
+  it("削除の途中で同じスレッドをもう一度消しても、ネイティブの削除は一度だけ", async () => {
+    usePlotThreadStore.setState({ threads: [row("t1", "a0")] });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mock(deletePlotThreadSnapshot).mockImplementation(async (payload) => {
+      await gate;
+      return { id: payload.requestId ?? "delete", deleted: true };
+    });
+
+    const first = usePlotThreadStore.getState().deleteThread("t1");
+    const second = usePlotThreadStore.getState().deleteThread("t1");
+    release();
+    await Promise.all([first, second]);
+
+    expect(deletePlotThreadSnapshot).toHaveBeenCalledTimes(1);
+  });
+
   it("結果不明の予定の再試行だけが同じ作成 ID を使う", async () => {
     const state = usePlotThreadStore.getState;
     usePlotThreadStore.setState({ threads: [row("t1", "a0")] });

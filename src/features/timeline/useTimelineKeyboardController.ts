@@ -220,10 +220,9 @@ export function useTimelineKeyboardController({
               });
             } else {
               // 失敗した時だけ、外した選択を元に戻す（作者の新しい選択は上書きしない）。
-              const kept = useTimelineStore.getState().snapshotSelection();
-              clearSelection();
+              const token = useTimelineStore.getState().clearSelectionKeeping();
               afterThreadDelete(plotThreads.deleteThread(threadId), () =>
-                useTimelineStore.getState().restoreSelectionIfCleared(kept),
+                useTimelineStore.getState().restoreSelectionIfCleared(token),
               );
             }
             break;
