@@ -5073,7 +5073,9 @@ fn resolve_provider_stream_item<T, E: std::fmt::Display>(
     match item {
         Some(Ok(value)) => Ok(Some(value)),
         Some(Err(_)) if terminal != ProviderTerminal::Pending => {
-            terminal.on_failure(stop_reason);
+            if !local_abort_observed {
+                terminal.on_failure(stop_reason);
+            }
             Ok(None)
         }
         Some(Err(error)) => Err(anyhow::anyhow!("stream error: {error}")),
@@ -10622,6 +10624,20 @@ mod tests {
             &mut reason,
         );
         assert!(failed.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_abort_with_transport_error_after_late_output_keeps_terminal() -> anyhow::Result<()> {
+        let mut reason = "end_turn".to_string();
+        let item = resolve_provider_stream_item(
+            Some(Err::<(), _>("reset")),
+            true,
+            ProviderTerminal::LateOutput,
+            &mut reason,
+        )?;
+        assert!(item.is_none());
+        assert_eq!(reason, "end_turn");
         Ok(())
     }
 

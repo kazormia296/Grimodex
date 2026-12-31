@@ -968,7 +968,7 @@ export async function completeBrowserAiRequest(
 
 async function readSse(
   response: Response,
-  onData: (data: string) => void,
+  onData: (data: string) => boolean,
 ): Promise<void> {
   if (!response.body) {
     throw new Error("AI streaming response did not include a body");
@@ -978,13 +978,13 @@ async function readSse(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  const consumeEvent = (event: string): void => {
+  const consumeEvent = (event: string): boolean => {
     const data = event
       .split("\n")
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trimStart())
       .join("\n");
-    if (data) onData(data);
+    return !!data && onData(data);
   };
 
   while (true) {
@@ -995,7 +995,7 @@ async function readSse(
     buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     let boundary = buffer.indexOf("\n\n");
     while (boundary >= 0) {
-      consumeEvent(buffer.slice(0, boundary));
+      if (consumeEvent(buffer.slice(0, boundary))) return reader.cancel();
       buffer = buffer.slice(boundary + 2);
       boundary = buffer.indexOf("\n\n");
     }
@@ -1124,9 +1124,8 @@ async function streamBrowserAiRequest(
   };
 
   const onData = (data: string): void => {
-    if (finished) return;
     if (data === "[DONE]") {
-      stopReason ??= "end_turn";
+      finish(stopReason ?? "end_turn");
       return;
     }
 
@@ -1189,7 +1188,7 @@ async function streamBrowserAiRequest(
           onFailure();
         }
       } else if (eventType === "message_stop") {
-        stopReason ??= "end_turn";
+        finish(stopReason ?? "end_turn");
       }
       return;
     }
@@ -1220,19 +1219,22 @@ async function streamBrowserAiRequest(
     }
   };
 
-  // 終端後の本文は流さないが、切断と後続の error を判定してから一度だけ確定する。
+  // 終了理由の後も使用量や失敗を読むが、[DONE]・message_stop から先は EOF を待たない。
   try {
-    await readSse(response, onData);
+    await readSse(response, (data) => {
+      onData(data);
+      return finished;
+    });
   } catch (error) {
+    if (finished) return;
     if (!stopReason) throw error;
     if (signal.aborted) {
-      if (!finished)
-        sink.done({
-          stopReason,
-          inputTokens,
-          outputTokens,
-          providerTerminalObservedBeforeAbort: true,
-        });
+      sink.done({
+        stopReason,
+        inputTokens,
+        outputTokens,
+        providerTerminalObservedBeforeAbort: true,
+      });
       return;
     }
     onFailure();

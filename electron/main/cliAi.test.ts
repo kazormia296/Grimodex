@@ -18,8 +18,10 @@ import { PassThrough } from "node:stream";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import * as chatLaunchDirectory from "./chatLaunchDirectory.js";
+import { createCliLineAdapter } from "./cliAdapters.js";
 import {
   buildCliInvocation,
+  CliStreamEnd,
   createCliAiManager,
   createNodeCliProcessRunner,
   detectCliBinaryMain,
@@ -2908,7 +2910,26 @@ describe("CliAiManager", () => {
     ]);
   });
 
-  it("provider terminalがabortより先なら後続semantic bytesを抑止して最初のterminalを維持する", async () => {
+  it("OpenCode の step_finish 後の error は追加の text があるときだけ欠落にする", () => {
+    const [terminal] = createCliLineAdapter("opencode").parseLine(
+      '{"type":"step_finish","part":{"reason":"stop"}}',
+    );
+    if (terminal?.type !== "done") throw new Error("expected step_finish");
+    for (const [late, expected] of [
+      ["", "stop"],
+      ['{"type":"text","part":{"text":""}}', "stop"],
+      ['{"type":"text","part":{"text":"追加"}}', "missing_terminal"],
+    ]) {
+      const end = new CliStreamEnd();
+      end.stopReason = terminal.stopReason;
+      if (late) end.observeLateLine("opencode", late);
+      expect(end.stopReason).toBe("stop");
+      end.observeLateLine("opencode", '{"type":"error"}');
+      expect(end.stopReason).toBe(expected);
+    }
+  });
+
+  it.each([false, true])("終端を維持（停止前の出力: %s）", async (before) => {
     const { manager, runner, events } = createHarness();
     const send = manager.handlers.send_cli_chat_stream({
       streamId: "stream-provider-first",
@@ -2919,12 +2940,13 @@ describe("CliAiManager", () => {
       '{"type":"result","usage":{"input_tokens":7,"output_tokens":3},"stop_reason":"end_turn"}\n',
     );
 
+    const late =
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"late evidence"}]}}\n';
+    if (before) runner.nextRunning.stdout.write(late);
     const abort = manager.handlers.abort_cli_chat_stream({
       streamId: "stream-provider-first",
     });
-    runner.nextRunning.stdout.write(
-      '{"type":"assistant","message":{"content":[{"type":"text","text":"late evidence"}]}}\n',
-    );
+    if (!before) runner.nextRunning.stdout.write(late);
     runner.nextRunning.stdout.write(
       '{"type":"result","usage":{"input_tokens":99,"output_tokens":99},"stop_reason":"error"}\n',
     );

@@ -496,6 +496,46 @@ describe("structured browser AI transport", () => {
   );
 
   it.each([
+    ["openai", "[DONE]"],
+    ["anthropic", '{"type":"message_stop"}'],
+  ] as const)(
+    "%s は接続が閉じなくても %s で done を出し、次の read をせずに読み取りを終了する",
+    async (provider, terminal) => {
+      const order: string[] = [];
+      const body = new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(`data: ${terminal}\n\n`),
+            );
+          },
+          pull(controller) {
+            order.push("read after terminal");
+            controller.close();
+          },
+          cancel() {
+            order.push("cancel");
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      mockFetch.mockResolvedValueOnce(new Response(body));
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-open-connection",
+          provider,
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text: vi.fn(), done: ({ stopReason }) => order.push(stopReason) },
+      );
+      expect(order).toEqual(["end_turn", "cancel"]);
+    },
+  );
+
+  it.each([
     ["openai", "[DONE]", "", "end_turn"],
     [
       "openai",
@@ -507,12 +547,24 @@ describe("structured browser AI transport", () => {
       "openai",
       "[DONE]",
       '{"choices":[{"delta":{"function_call":{"name":"test"}}}]}',
+      "end_turn",
+    ],
+    [
+      "openai",
+      '{"choices":[{"finish_reason":"stop"}]}',
+      '{"choices":[{"delta":{"function_call":{"name":"test"}}}]}',
       "missing_terminal",
     ],
     ["anthropic", '{"type":"message_stop"}', "", "end_turn"],
     [
       "anthropic",
       '{"type":"message_stop"}',
+      '{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}',
+      "end_turn",
+    ],
+    [
+      "anthropic",
+      '{"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
       '{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}',
       "missing_terminal",
     ],
@@ -523,7 +575,7 @@ describe("structured browser AI transport", () => {
       "missing_terminal",
     ],
   ] as const)(
-    "%s の終端 %s 後の error は追加の本文・道具 %j があるときだけ欠落にする",
+    "%s の %s 後の追加出力 %j と error は [DONE]・message_stop で done を出す前だけ欠落にする",
     async (provider, terminal, late, expected) => {
       const frames = [terminal, late, '{"type":"error"}', "[DONE]"]
         .filter(Boolean)
@@ -655,6 +707,12 @@ describe("structured browser AI transport", () => {
     {
       provider: "openai" as const,
       sse: 'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n',
+      late: "",
+    },
+    {
+      provider: "openai" as const,
+      sse: 'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n',
+      late: 'data: {"choices":[{"delta":{"content":"late"}}]}\n\n',
     },
     {
       provider: "anthropic" as const,
@@ -663,10 +721,11 @@ describe("structured browser AI transport", () => {
         'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
         "",
       ].join("\n\n"),
+      late: "",
     },
   ])(
-    "preserves $provider provider success when its terminal marker precedes abort",
-    async ({ provider, sse }) => {
+    "$provider の正常終端後に利用者が停止したら成功を保つ（追加出力: $late）",
+    async ({ provider, sse, late }) => {
       let signal: AbortSignal | undefined;
       const encoder = new TextEncoder();
       mockFetch.mockImplementationOnce((_url: string, init: RequestInit) =>
@@ -675,7 +734,7 @@ describe("structured browser AI transport", () => {
             new ReadableStream<Uint8Array>({
               start(controller) {
                 signal = init.signal ?? undefined;
-                controller.enqueue(encoder.encode(sse));
+                controller.enqueue(encoder.encode(sse + late));
                 signal?.addEventListener(
                   "abort",
                   () =>
@@ -718,6 +777,7 @@ describe("structured browser AI transport", () => {
       });
       await running;
       expect(signal?.aborted).toBe(true);
+      expect(text).toEqual(["final"]);
       expect(done).toEqual(["end_turn"]);
     },
   );
