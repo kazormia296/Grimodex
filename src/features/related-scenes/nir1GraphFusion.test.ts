@@ -184,23 +184,27 @@ describe("fuseNir1RelatedScenesGraph", () => {
     const graphOnlyList = ["x", "y", "z", "extra"].map((id, i) =>
       listRow(id, i + 1),
     );
-    const fusion = fuseNir1RelatedScenesGraph({
-      ...input(rawResult(eight), undefined),
-      graph: { ...payload({ graphOnly: graphOnly() }), graphOnlyList },
-    });
+    const fusion = fuseNir1RelatedScenesGraph(
+      input(
+        rawResult(eight),
+        payload({ graphOnly: graphOnly(), graphOnlyList }),
+      ),
+    );
     expect(ids(fusion.rows)).toEqual(eight);
     expect(ids(fusion.graphOnlyList)).toEqual(["x", "y", "z"]);
   });
 
   it("excludes the query, displayed scenes and duplicates from the list", () => {
     const run = (names: string[]) =>
-      fuseNir1RelatedScenesGraph({
-        ...input(fused(["a"]), undefined),
-        graph: {
-          ...payload({ graphOnly: graphOnly() }),
-          graphOnlyList: names.map((id, i) => listRow(id, i + 1)),
-        },
-      });
+      fuseNir1RelatedScenesGraph(
+        input(
+          fused(["a"]),
+          payload({
+            graphOnly: graphOnly(),
+            graphOnlyList: names.map((id, i) => listRow(id, i + 1)),
+          }),
+        ),
+      );
     expect(ids(run(["g", "a", "x"]).graphOnlyList)).toEqual(["x"]);
     expect(ids(run(["x", "x", "current"]).graphOnlyList)).toEqual(["x"]);
     expect(

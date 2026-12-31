@@ -2,7 +2,6 @@ import rankingPolicy from "../../../policies/narrative/nir1-related-scenes-ranki
 import type {
   RelatedScenesGraphListRow,
   RelatedScenesGraphOnlyRow,
-  RelatedScenesGraphWaitResponse,
   RelatedScenesGraphPathAttachment,
 } from "@/../electron/shared/relatedScenesSearchWire";
 import type { RelatedScene } from "./selectRelatedScenes";
@@ -11,6 +10,7 @@ import type {
   Nir1RelatedScenesResult,
 } from "./nir1RelatedScenesResult";
 import type { Nir1GraphJoinOutcome } from "./nir1RelatedScenesGraphJoin";
+import type { Nir1RelatedScenesGraphPayload } from "./nir1RelatedScenesFetchTypes";
 
 /** One displayed R or R+IR row, with the path Native attached to it. */
 export interface Nir1GraphBaseRow {
@@ -54,10 +54,7 @@ export interface Nir1GraphFusionInput {
   readonly queryBinding: string | null;
   readonly querySceneId: string | null;
   readonly graphOutcome?: Nir1GraphJoinOutcome;
-  readonly graph?: Omit<
-    Extract<RelatedScenesGraphWaitResponse, { status: "available" }>,
-    "status"
-  >;
+  readonly graph?: Nir1RelatedScenesGraphPayload;
 }
 
 function baseRows(result: Nir1RelatedScenesResult): Nir1GraphBaseRow[] {

@@ -894,21 +894,22 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
       expect(response.session?.retain()).not.toBeNull();
     });
 
-    it.each([false, true])(
-      "releases a raw result without a Graph-only row after settle (list: %s)",
-      async (withList) => {
+    it.each([
+      { graphOnlyList: undefined },
+      { graphOnlyList: [] },
+      { graphOnlyList: [graphListRow] },
+    ])(
+      "keeps a raw Operation after settle only for a nonempty list ($graphOnlyList)",
+      async ({ graphOnlyList }) => {
         h.begin.mockResolvedValue(pendingBegin());
         emptyIr();
-        const row = graphListRow;
-        h.graphContinue.mockResolvedValue(
-          graphWire(withList ? { graphOnlyList: [row] } : {}),
-        );
+        h.graphContinue.mockResolvedValue(graphWire({ graphOnlyList }));
         const settle = deferred<{ status: "settled" }>();
         h.graphSettle.mockReturnValue(settle.promise);
         const response = await fetchHybrid(seeded());
         expect(response.result.kind).toBe("raw");
-        if (withList)
-          expect(response.graph).toHaveProperty("graphOnlyList", [row]);
+        expect(response.graph?.graphOnly).toBeNull();
+        expect(response.graph?.graphOnlyList).toEqual(graphOnlyList);
         await drain();
         expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith(
           "ticket-a",
@@ -917,6 +918,14 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
         expect(h.release).not.toHaveBeenCalled();
         settle.resolve({ status: "settled" });
         await drain();
+        if (graphOnlyList?.length) {
+          expect(h.release).not.toHaveBeenCalled();
+          const withdrawn = vi.fn();
+          response.session?.subscribeInvalidation(withdrawn);
+          h.invalidate!("query-a");
+          expect(withdrawn).toHaveBeenCalledExactlyOnceWith("invalidated");
+          expect(response.session?.isActive()).toBe(false);
+        }
         expect(h.release).toHaveBeenCalledExactlyOnceWith("ticket-a");
         expect(h.graphSettle.mock.invocationCallOrder[0]).toBeLessThan(
           h.release.mock.invocationCallOrder[0],
