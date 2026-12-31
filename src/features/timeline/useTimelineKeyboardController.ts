@@ -4,6 +4,11 @@ import type { TreeNodeData } from "@/features/tree/treeStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import {
+  afterThreadDelete,
+  restoreTimelineSelectionIfCleared,
+  snapshotTimelineSelection,
+} from "@/features/plot-threads/threadDeleteFailure";
 import { useTimelineStore } from "./timelineStore";
 import { computeFitZoom, STEP_BASE, ZOOM_STEP } from "./timelineZoom";
 import { PAD_LEFT, PAD_RIGHT, SUBWAY_LABEL_GUTTER } from "./TimelineViewport";
@@ -218,8 +223,12 @@ export function useTimelineKeyboardController({
                 edgeCount,
               });
             } else {
+              // 失敗した時だけ、外した選択を元に戻す（作者の新しい選択は上書きしない）。
+              const kept = snapshotTimelineSelection();
               clearSelection();
-              void plotThreads.deleteThread(threadId);
+              afterThreadDelete(plotThreads.deleteThread(threadId), () =>
+                restoreTimelineSelectionIfCleared(kept),
+              );
             }
             break;
           }

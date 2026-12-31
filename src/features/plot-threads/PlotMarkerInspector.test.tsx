@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, it, expect, beforeEach, vi } from "vitest";
+import { toast } from "sonner";
 import { render, fireEvent, waitFor, within } from "@testing-library/react";
 import { PlotMarkerInspector } from "./PlotMarkerInspector";
 import { usePlotThreadStore } from "./plotThreadStore";
@@ -15,6 +16,9 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn(), isTauri: () => false }));
+vi.mock("sonner", () => ({
+  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
 
 const thread: PlotThreadRow = {
   id: "t1",
@@ -217,7 +221,7 @@ describe("PlotMarkerInspector", () => {
     expect(getByText("スレッドかマーカーを選択してください")).toBeTruthy();
   });
 
-  it("レーン見出し選択（マーカー無し）でスレッドの改名・削除ができる", () => {
+  it("レーン見出し選択（マーカー無し）でスレッドの改名・削除ができる", async () => {
     const renameThread = vi.fn();
     const deleteThread = vi.fn();
     usePlotThreadStore.setState({ renameThread, deleteThread });
@@ -238,7 +242,30 @@ describe("PlotMarkerInspector", () => {
     expect(deleteThread).not.toHaveBeenCalled();
     fireEvent.click(getByText("削除する"));
     expect(deleteThread).toHaveBeenCalledWith("t1");
-    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
+    // 選択は削除が済んでから外す（非同期）。
+    await waitFor(() =>
+      expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull(),
+    );
+  });
+
+  it("スレッド削除が失敗したら、知らせを 1 回出し、選択を残す", async () => {
+    vi.mocked(toast.error).mockClear();
+    const deleteThread = vi.fn().mockRejectedValue(new Error("refused"));
+    usePlotThreadStore.setState({ renameThread: vi.fn(), deleteThread });
+    useTimelineStore.setState({
+      selectedPlotLinkId: null,
+      selectedPlotThreadId: "t1",
+    });
+    const { getByText } = render(
+      <PlotMarkerInspector width={224} onClose={vi.fn()} />,
+    );
+    fireEvent.click(getByText("スレッドを削除"));
+    fireEvent.click(getByText("削除する"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith(
+      "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。",
+    );
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
   });
 
   it("strict quiescence は未blurのマーカーメモを保存する", async () => {
