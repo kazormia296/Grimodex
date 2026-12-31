@@ -13,6 +13,7 @@
  */
 
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import type { Utf16Range } from "@/features/lint/types";
 import {
   InlineDisableAccumulator,
   sanitiseRules,
@@ -49,6 +50,8 @@ export interface PosInterval {
   strOffsetStart: number;
   /** UTF-16 code units covered by this interval. */
   length: number;
+  /** 親文字の長さにかかわらず、ルビは PM 上で幅 1 の atom。 */
+  ruby?: true;
   blockId: number;
   blockKind: LintBlockKind;
 }
@@ -238,6 +241,7 @@ function collectLeafBlock(
         pmPosStart: blockPos + 1 + posWithinParent,
         strOffsetStart: blockStart + inBlockOffset,
         length: utf16Length(base),
+        ruby: true,
         blockId,
         blockKind,
       });
@@ -302,13 +306,6 @@ function utf16Length(s: string): number {
 }
 
 /**
- * Convert a scene-wide UTF-16 offset into a ProseMirror position.
- *
- * Returns `null` if the offset lies in a block separator (between blocks)
- * or outside the scene range — callers should clamp to the nearest block
- * boundary if that happens.
- */
-/**
  * Inverse of `strOffsetToPmPos`: ProseMirror position → scene-wide UTF-16
  * offset. Returns `null` if `pmPos` is not inside any mapped interval (i.e.
  * on a node boundary or in a skipped block).
@@ -326,21 +323,17 @@ export function pmPosToStrOffset(
     const it = map.intervals[mid];
     if (pmPos < it.pmPosStart) {
       hi = mid - 1;
-    } else if (pmPos > it.pmPosStart + it.length) {
+    } else if (pmPos > it.pmPosStart + (it.ruby ? 1 : it.length)) {
       lo = mid + 1;
     } else {
       const local = pmPos - it.pmPosStart;
-      return it.strOffsetStart + local;
+      return it.strOffsetStart + (it.ruby && local ? it.length : local);
     }
   }
   return null;
 }
 
-export function strOffsetToPmPos(
-  map: SceneOffsetMap,
-  offset: number,
-): number | null {
-  if (map.intervals.length === 0) return null;
+function resolveOffset(map: SceneOffsetMap, offset: number) {
   // Binary search for the interval whose [strOffsetStart, +length) contains `offset`.
   let lo = 0;
   let hi = map.intervals.length - 1;
@@ -353,16 +346,36 @@ export function strOffsetToPmPos(
       lo = mid + 1;
     } else {
       const local = offset - it.strOffsetStart;
-      return it.pmPosStart + local;
+      return {
+        pos: it.pmPosStart + (it.ruby ? 0 : local),
+        insideRuby: !!it.ruby && local > 0,
+      };
     }
   }
-  // Not found — offset is either past end or in a separator. If it sits
-  // exactly at the end of some interval, clamp to that interval's end.
-  for (let i = map.intervals.length - 1; i >= 0; i--) {
-    const it = map.intervals[i];
-    if (offset === it.strOffsetStart + it.length) {
-      return it.pmPosStart + it.length;
-    }
-  }
-  return null;
+  // 段落末は直前の区間の終端。末尾がルビでも次の段落に入らない。
+  const prev = map.intervals[hi];
+  if (!prev || offset !== prev.strOffsetStart + prev.length) return null;
+  return {
+    pos: prev.pmPosStart + (prev.ruby ? 1 : prev.length),
+    insideRuby: false,
+  };
+}
+
+export function strOffsetToPmPos(
+  map: SceneOffsetMap,
+  offset: number,
+): number | null {
+  return resolveOffset(map, offset)?.pos ?? null;
+}
+
+/** 親文字の一部は表示用に atom 全体を指すが、自動置換には使えない。 */
+export function strRangeToPm(map: SceneOffsetMap, range: Utf16Range) {
+  const start = resolveOffset(map, range.start);
+  const end = resolveOffset(map, range.end);
+  if (!start || !end) return null;
+  return {
+    from: start.pos,
+    to: end.pos + (end.insideRuby ? 1 : 0),
+    partialRuby: start.insideRuby || end.insideRuby,
+  };
 }

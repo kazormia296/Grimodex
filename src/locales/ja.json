@@ -122,6 +122,7 @@
     "fix": {
       "disablesRemoved": "Fix 適用により {{count}} 件の Lint 無効化が削除されました",
       "disablesRemovedBulk": "一括 Fix 適用により {{count}} 件の Lint 無効化が削除されました",
+      "partialRuby": "ルビの親文字の一部が対象のため、自動で置換できません。",
       "sceneOpenRequired": "Fix はシーンを開いてから適用できます"
     },
     "export": {
