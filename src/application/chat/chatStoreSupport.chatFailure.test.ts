@@ -104,44 +104,76 @@ describe("chatFailure", () => {
   });
 });
 
-describe("chatFailure: 上限超過は経路によらず同じ文を出す", () => {
-  const raw = [
-    new Error("AI_CONTEXT_WINDOW_EXCEEDED"),
-    new Error("context length exceeded for model"),
-  ];
+describe("chatFailure: 上限超過の文を当てる文と当てない文", () => {
+  const text = () => i18next.t("chat.contextLimitExceeded");
 
-  it.each(raw.map((e) => [e.message, e] as const))(
-    "%s は、Mastra と直接の経路の両方で上限超過の文だけを返す",
-    (_message, error) => {
-      const text = i18next.t("chat.contextLimitExceeded");
-      expect(chatFailure(error, true)).toEqual({
-        msg: text,
-        fixed: text,
-        kind: null,
-      });
-      expect(chatFailure(error, false)).toEqual({
-        msg: text,
-        fixed: text,
-        kind: null,
-      });
-    },
-  );
+  // 当てる: 入力の全体が上限を超えたと明言する文（repo の試験・自前の文で確かめたもの）。
+  it.each([
+    "AI_CONTEXT_WINDOW_EXCEEDED",
+    "AI context window exceeded by 1,429 tokens",
+    "context_length_exceeded",
+  ])("%s は、Mastra と直接の経路の両方で上限超過の文", (message) => {
+    expect(chatFailure(new Error(message), true)).toEqual({
+      msg: text(),
+      fixed: text(),
+      kind: null,
+    });
+    expect(chatFailure(new Error(message), false)).toEqual({
+      msg: text(),
+      fixed: text(),
+      kind: null,
+    });
+  });
 
-  it("生のエラー文は、返す文のどこにも入らない", () => {
-    const failure = chatFailure(new Error("context length exceeded"), false);
-    expect(failure.msg).not.toMatch(/exceeded/);
-    expect(failure.fixed).not.toMatch(/exceeded/);
+  // 当てない: 単独の長さの語、出力の上限、道具の引数や名前の長さ。生の文のまま。
+  it.each([
+    "too long",
+    "token limit reached",
+    "content too large",
+    "max_tokens is too large",
+    "string too long",
+    "tool name is too long",
+  ])("%s は、生の文のまま（上限超過の文に替えない）", (message) => {
+    const failure = chatFailure(new Error(message), false);
+    expect(failure.msg).toBe(message);
+    expect(failure.fixed).toBeNull();
+  });
+
+  it("本物の 429（1 分あたりの token の上限）は、上限超過の文に替えず rate_limit のまま", () => {
+    const failure = chatFailure(
+      new Error("429 Too Many Requests: input tokens per minute limit reached"),
+      false,
+    );
+    expect(failure.kind).toBe("rate_limit");
+    expect(failure.msg).not.toBe(text());
+  });
+
+  it("401 は auth のまま", () => {
+    const failure = chatFailure(new Error("401 unauthorized"), false);
+    expect(failure.kind).toBe("auth");
+    expect(failure.msg).not.toBe(text());
   });
 });
 
-describe("chatFailure: Ollama の診断は置き換えない", () => {
+describe("chatFailure: Ollama の診断は、完全一致の文のまま出す", () => {
   it.each([
-    "OLLAMA_CONTEXT_WINDOW_UNKNOWN",
-    "Ollama context allocation is unknown for this model",
+    "Ollama context allocation is unknown for llama3. Check num_ctx.",
     "Ollama effective context window is 4,096 tokens",
-  ])("%s の文は、上限超過の文に置き換えない", (message) => {
-    const failure = chatFailure(new Error(message), true);
-    expect(failure.msg).not.toBe(i18next.t("chat.contextLimitExceeded"));
-    expect(failure.fixed).not.toBe(i18next.t("chat.contextLimitExceeded"));
+    "Ollama model maximum context window is 131,072 tokens",
+  ])("%s は、生の文のまま（kind は context_length）", (message) => {
+    expect(chatFailure(new Error(message), true)).toEqual({
+      msg: message,
+      fixed: null,
+      kind: "context_length",
+    });
+  });
+});
+
+describe("chatFailure: 上限超過の文に生の文が含まれない", () => {
+  it("返す文は、生のエラー文を含まない", () => {
+    const raw = "AI_CONTEXT_WINDOW_EXCEEDED";
+    const failure = chatFailure(new Error(raw), false);
+    expect(failure.msg).not.toContain(raw);
+    expect(failure.fixed).not.toContain(raw);
   });
 });
