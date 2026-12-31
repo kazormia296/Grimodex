@@ -10,6 +10,7 @@ import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { AppToaster } from "@/components/AppToaster";
+import { prepareDiscard } from "@/lib/closePreparation";
 import i18next from "@/lib/i18n";
 import "@/features/chat/cliFailureTranslations";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
@@ -22,7 +23,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { ChatPanel } from "./ChatPanel";
 import * as chatApi from "./chatApi";
 import { useChatStore } from "./chatStore";
-import { resetChatInputReturnsForTests } from "./chatInputReturns";
+import { resetChatInputReturnsForTests, textDraft } from "./chatInputReturns";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "./store";
 import { cliApi, codexAppApi } from "./lazyRuntimeApi";
 import { createTurnCoordinator } from "./turn/turnCoordinator";
@@ -233,6 +234,7 @@ async function startQueue() {
 it.each([
   { draft: "", expected: "最初\n\n続き" },
   { draft: "書きかけ", expected: "最初\n\n続き\n\n書きかけ" },
+  { draft: "最初", expected: "最初\n\n続き\n\n最初" },
 ])(
   "一件目の CLI が無応答なら、順番待ちの文と送信順に戻す（入力: $draft）",
   async ({ draft, expected }) => {
@@ -244,7 +246,7 @@ it.each([
       });
       fireEvent.blur(input);
     }
-    const stored = draft ? { doc: editor.getJSON(), commandId: null } : null;
+    const stored = textDraft(draft ? `最初\n\n${draft}` : "最初");
     await act(async () => calls[0][2].onError("ENOENT"));
     await expectSettled(() => expect(state().error).toBe("ENOENT"));
     expect(editor.getText()).toBe(expected);
@@ -253,8 +255,58 @@ it.each([
     expect(calls).toHaveLength(1);
     fireEvent.blur(input);
     expect(readChatInputDraft(key)).toEqual(stored);
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
   },
 );
+
+it.each([
+  { closeAt: "通知前", draft: "書きかけ" },
+  { closeAt: "通知後", draft: "書きかけ" },
+  { closeAt: "通知後", draft: "" },
+])(
+  "一件目の CLI が無応答で$closeAtに閉じても、再起動後は一件目だけを一度戻し、自動送信しない（入力: $draft）",
+  async ({ closeAt, draft }) => {
+    const { editor, calls } = await startQueue();
+    if (draft) {
+      act(() => {
+        editor.commands.insertContent(draft);
+      });
+    }
+    if (closeAt === "通知前") cleanup();
+    await act(async () => calls[0][2].onError("ENOENT"));
+    await expectSettled(() => expect(state().error).toBe("ENOENT"));
+    if (closeAt === "通知後") {
+      expect(editor.getText()).toBe(
+        draft ? "最初\n\n続き\n\n書きかけ" : "最初\n\n続き",
+      );
+      act(() => {
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      cleanup();
+    }
+    // 端末の下書きだけを残し、メモリ上の返却稿と順番待ちを捨てる。
+    resetChatInputReturnsForTests();
+    render(<ChatPanel />);
+    const input = screen.getByRole("textbox") as HTMLElement & {
+      editor: Editor;
+    };
+    expect(input.editor.getText()).toBe(draft ? "最初\n\n書きかけ" : "最初");
+    expect(state().queuedMessages).toEqual([]);
+    expect(calls).toHaveLength(1);
+  },
+);
+
+it("一件目の CLI が無応答で下書きに残せなければ、破棄終了を許可しない", async () => {
+  const { editor, calls } = await startQueue();
+  vi.spyOn(
+    await import("./chatInputDraftStorage"),
+    "writeChatInputDraft",
+  ).mockReturnValue("unavailable");
+  await act(async () => calls[0][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText()).toBe("最初\n\n続き");
+  expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+});
 
 it("一件目の CLI が無応答なら、開き直した入力欄にも送信順に戻す", async () => {
   const { calls } = await startQueue();
@@ -268,6 +320,29 @@ it("一件目の CLI が無応答なら、開き直した入力欄にも送信�
   expect(editor.getText()).toBe("最初\n\n続き");
 });
 
+it("一件目の CLI が無応答で開き直した入力欄が変換中なら、確定後に書きかけの前に戻す", async () => {
+  const { calls } = await startQueue();
+  cleanup();
+  render(<ChatPanel />);
+  const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
+  const { editor } = input;
+  act(() => {
+    editor.commands.insertContent("書きかけ");
+  });
+  const composing = vi
+    .spyOn(editor.view, "composing", "get")
+    .mockReturnValue(true);
+  await act(async () => calls[0][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText()).toBe("書きかけ");
+  composing.mockRestore();
+  await act(async () => fireEvent.compositionEnd(input));
+  expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけ");
+  fireEvent.blur(input);
+  expect(readChatInputDraft(key)).toEqual(textDraft("最初\n\n書きかけ"));
+  expect(calls).toHaveLength(1);
+});
+
 it("一件目の CLI が無応答なら、メンションとコマンドを保って書きかけの前に戻す", async () => {
   const { editor, input, draft } = await submit();
   act(() => {
@@ -278,7 +353,13 @@ it("一件目の CLI が無応答なら、メンションとコマンドを保�
   act(() => {
     editor.commands.insertContent("書きかけ");
   });
-  const stored = { doc: editor.getJSON(), commandId: null };
+  const stored = {
+    doc: {
+      type: "doc",
+      content: [...draft.doc.content!, ...editor.getJSON().content!],
+    },
+    commandId: draft.commandId,
+  };
   await act(async () => {
     vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
   });
@@ -296,7 +377,10 @@ it("一件目の CLI が無応答なら、メンションとコマンドを保�
     editor.commands.insertContent("の文");
   });
   fireEvent.blur(input);
-  expect(readChatInputDraft(key)?.commandId).toBe(draft.commandId);
+  expect(readChatInputDraft(key)).toEqual({
+    doc: editor.getJSON(),
+    commandId: draft.commandId,
+  });
 });
 
 it.each([

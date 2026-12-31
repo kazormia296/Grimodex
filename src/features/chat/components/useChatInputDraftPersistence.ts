@@ -30,7 +30,6 @@ import {
   queuedInputReturn,
   putChatInputReturn,
   receiveChatInputReturns,
-  returnQueuedInput,
   stageReturnedDraft,
   subscribeChatInputReturns,
 } from "../chatInputReturns";
@@ -65,10 +64,12 @@ export function getHistoryCutDraftWriter(editor: Editor) {
 /** 入力が止まってから保存するまでの待ち（ms）。 */
 export const CHAT_INPUT_DRAFT_DEBOUNCE_MS = 1000;
 
-// 一件目には Markdown に変換できないメンションがある。会話を替えても後続と一緒に戻す。
-interface QueueHead extends ChatInputDraftContent {
+// 一件目は通常の下書きに含む。会話を替えても、その直後に順番待ちを差し込めるようにする。
+interface QueueHead {
+  doc: ChatInputDraftContent["doc"];
   following: string;
   purgeIndex: number;
+  bound: boolean;
 }
 const queueHeads = new Map<string, QueueHead>();
 
@@ -100,7 +101,6 @@ interface DraftBinding {
     text: string;
     base: ProseMirrorNode;
     commandId: string | null;
-    head?: QueueHead;
   };
   submission?: symbol;
 }
@@ -390,6 +390,8 @@ export function useChatInputDraftPersistence(
     (mode?: "pagehide") => {
       const binding = bindingRef.current;
       if (!binding || !isEditorViewReady(editor)) return;
+      let head = queueHeads.get(binding.key);
+      if (head) head.bound = true;
       const draft = binding.queued?.base ?? editor.state.doc;
       receiveChatInputReturns({
         key: binding.key,
@@ -421,7 +423,6 @@ export function useChatInputDraftPersistence(
       )
         return;
       const queued = queuedInputReturn(binding.key);
-      let head = queueHeads.get(binding.key);
       if (
         head &&
         (head.following !== queued ||
@@ -430,11 +431,7 @@ export function useChatInputDraftPersistence(
         queueHeads.delete(binding.key);
         head = undefined;
       }
-      if (
-        !queued ||
-        (binding.queued?.text === queued && binding.queued.head === head)
-      )
-        return;
+      if (!queued || binding.queued?.text === queued) return;
       // 次の手入力まで、通常稿と保存しない返却分を分けておく。
       const base = binding.queued?.base ?? editor.state.doc;
       const commandId = draftCommand(binding, pendingCommandRef.current);
@@ -443,16 +440,21 @@ export function useChatInputDraftPersistence(
         .chain()
         .setContent(queued, { emitUpdate: false })
         .command(({ tr }) => {
-          if (head) tr.insert(0, editor.schema.nodeFromJSON(head.doc).content);
-          if (!isDraftDocEmpty(base))
-            tr.insert(tr.doc.content.size, base.content);
+          let rest = base.content;
+          if (head) {
+            const first = editor.schema.nodeFromJSON(head.doc).content;
+            if (rest.cut(0, first.size).eq(first)) {
+              tr.insert(0, first);
+              rest = rest.cut(first.size);
+            }
+          }
+          if (!isDraftDocEmpty(base)) tr.insert(tr.doc.content.size, rest);
           tr.setSelection(Selection.atEnd(tr.doc));
           return true;
         })
         .run();
       latestDocRef.current = editor.state.doc;
-      pendingCommandRef.current = commandId ?? head?.commandId ?? null;
-      binding.queued = { text: queued, base, commandId, head };
+      binding.queued = { text: queued, base, commandId };
     },
     [editor, pendingCommandRef, save, submittingRef],
   );
@@ -770,11 +772,29 @@ export function useChatInputDraftPersistence(
         }
         const following = queuedInputReturn(key);
         if (following) {
-          // 入力欄が作り直されていても、現在の購読先に先頭を含めて通知する。
-          queueHeads.set(key, { ...content, following, purgeIndex });
-          clearQueuedInput(key);
-          returnQueuedInput(destination, purgeIndex, following);
-          return true;
+          const head = {
+            doc: content.doc,
+            following,
+            purgeIndex,
+            bound: false,
+          };
+          queueHeads.set(key, head);
+          const returned = capture.returnInput(
+            sessionId,
+            doc.textBetween(0, doc.content.size, "\n\n"),
+          );
+          // 作り直した欄が変換中でも、購読先があれば確定後の取り込みに任せる。
+          if (!head.bound) {
+            receiveChatInputReturns({
+              key,
+              mode: "unbound",
+              read: () => {
+                const stored = readChatInputDraft(key);
+                return stored && { ...stored, text: "" };
+              },
+            });
+          }
+          return returned;
         }
         if (hasChatInputDraft(key)) return false;
         if (!visible || current?.key !== key) {
