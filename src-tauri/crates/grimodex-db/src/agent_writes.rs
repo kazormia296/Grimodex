@@ -2684,6 +2684,14 @@ fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("{field} must be a JSON array of strings"))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Codex entry '{entry_id}' version conflict: expected {expected} but database has {actual}")]
+pub struct CodexUpdateVersionConflict {
+    entry_id: String,
+    expected: i64,
+    actual: i64,
+}
+
 fn patch_codex_entry(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
@@ -2750,12 +2758,11 @@ fn patch_codex_entry(
     )?;
     let before_snapshot: Value = serde_json::from_str(&before_json)?;
     if db_version != input.base_version {
-        anyhow::bail!(
-            "Codex entry '{}' version conflict: expected {} but database has {}",
-            input.entry_id,
-            input.base_version,
-            db_version
-        );
+        anyhow::bail!(CodexUpdateVersionConflict {
+            entry_id: input.entry_id.to_owned(),
+            expected: input.base_version,
+            actual: db_version,
+        });
     }
     if let Some(next_type) = input.type_slug {
         let current_type = before_snapshot["type"].as_str().unwrap_or_default();

@@ -6308,6 +6308,7 @@
       "reject": "Reject"
     },
     "correlation": {
+      "unreadableAliases": "The relationship map can't be created because the aliases of these items could not be read: {{items}}. Open each item and check its aliases.",
       "noTargetCharacters": "No target characters",
       "defaultBoardTitle": "Character Correlation Diagram"
     },

@@ -1,9 +1,15 @@
 import { invoke } from "@/lib/tauri";
-import {
-  getCurrentWorkspaceIdentity,
-  isCurrentWorkspaceIdentity,
-  type WorkspaceIdentity,
-} from "@/runtime/workspaceIdentity";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import { invokeSemanticInference } from "./indexCommands";
+import { scheduleCommittedSceneIndex } from "./sceneIndexAfterSave";
+export {
+  chatIndexMessage,
+  codexIndexEntry,
+  eventsIndexEntry,
+  semanticIndexScene,
+  semanticReindexAll,
+  type SemanticIndexAuthority,
+} from "./indexCommands";
 
 /**
  * 本文セマンティック検索の Rust ↔ JS ブリッジ。
@@ -11,7 +17,16 @@ import {
  * 型は Rust 側の `SearchHit` / `IndexStatusReport` (serde camelCase) と一致させること。
  */
 
+export interface SceneIndexKey {
+  sceneId: string;
+  modelId: string;
+  embeddingDim: number;
+  chunkerVersion: string;
+  contentHash: string;
+}
+
 export interface SemanticSearchHit {
+  indexKey?: SceneIndexKey;
   sceneId: string;
   sceneTitle: string;
   chunkText: string;
@@ -37,46 +52,6 @@ export interface SemanticIndexStatus {
   currentChunkerVersion: string;
 }
 
-export interface SemanticIndexAuthority {
-  expectedWorkspacePath: string;
-  projectId: string;
-}
-
-interface SemanticInferenceAuthority {
-  readonly expectedWorkspacePath: string;
-  readonly workspaceIdentity: WorkspaceIdentity;
-}
-
-function captureSemanticInferenceAuthority(): SemanticInferenceAuthority {
-  const workspaceIdentity = getCurrentWorkspaceIdentity();
-  if (!workspaceIdentity) {
-    throw new Error(
-      "SEMANTIC_WORKSPACE_UNAVAILABLE: no renderer workspace identity",
-    );
-  }
-  return {
-    expectedWorkspacePath: workspaceIdentity.path,
-    workspaceIdentity,
-  };
-}
-
-async function invokeSemanticInference<T>(
-  command: string,
-  args: Record<string, unknown>,
-): Promise<T> {
-  const authority = captureSemanticInferenceAuthority();
-  const result = await invoke<T>(command, {
-    expectedWorkspacePath: authority.expectedWorkspacePath,
-    ...args,
-  });
-  if (!isCurrentWorkspaceIdentity(authority.workspaceIdentity)) {
-    throw new Error(
-      "SEMANTIC_WORKSPACE_CHANGED: renderer workspace changed during inference",
-    );
-  }
-  return result;
-}
-
 /**
  * 実行中の再構築可能な semantic index 処理を協調停止する。
  * 戻り値は切り替え後の runtime epoch。文書の正本データは変更しない。
@@ -85,49 +60,52 @@ export function semanticCancelBackground(): Promise<number> {
   return invoke<number>("semantic_cancel_background", {});
 }
 
-/** シーン 1 件をインデックス再構築。戻り値は投入チャンク数 (0 = race/非 scene)。 */
-export function semanticIndexScene(
-  sceneId: string,
-  authority: SemanticIndexAuthority,
-): Promise<number> {
-  return invoke<number>("semantic_index_scene", { sceneId, ...authority });
-}
-
 /**
  * 本文セマンティック検索。
  * - `query` は「検索クエリ: 」prefix を Rust 側で自動付与するので生文字列を渡す。
  * - `sceneScope` 未指定時は project 全体を対象。
  * - `descriptionMode` true で会話文比率 >0.6 のチャンクのスコアを 0.85 倍に減点。
  */
-export function semanticSearch(args: {
+export async function semanticSearch(args: {
   projectId: string;
   query: string;
   limit: number;
   sceneScope?: string | null;
   descriptionMode?: boolean;
 }): Promise<SemanticSearchHit[]> {
-  return invokeSemanticInference<SemanticSearchHit[]>("semantic_search", {
+  const result = await invokeSemanticInference<
+    | SemanticSearchHit[]
+    | { hits: SemanticSearchHit[]; repairSceneIds: string[] }
+  >("semantic_search", {
     projectId: args.projectId,
     query: args.query,
     limit: args.limit,
     sceneScope: args.sceneScope ?? null,
     descriptionMode: args.descriptionMode ?? false,
   });
+  if (Array.isArray(result)) return result;
+  scheduleRepairs(args.projectId, result.repairSceneIds);
+  return result.hits;
 }
 
-/**
- * project 内全 scene の再インデックス。戻り値は投入チャンク総数。
- * `runId` は progress event と呼び出し側を結びつける optional token。
- * 省略時は従来と同じ payload を送り、旧 Tauri backend との互換性を保つ。
- */
-export function semanticReindexAll(
+export function scheduleRepairs(projectId: string, ids: readonly string[]) {
+  if (ids.length && getLoadedProjectId() === projectId) {
+    for (const id of ids) scheduleCommittedSceneIndex(id);
+  }
+}
+
+export async function verifySemanticRecall(
   projectId: string,
-  runId?: string,
-): Promise<number> {
-  return invokeSemanticInference<number>("semantic_reindex_all", {
-    projectId,
-    ...(runId ? { runId } : {}),
-  });
+  scenes: SceneIndexKey[],
+  messages: { messageId: string; sessionId: string; contentHash: string }[],
+) {
+  const result = await invokeSemanticInference<{
+    sceneIds: string[];
+    messageIds: string[];
+    repairSceneIds: string[];
+  }>("semantic_search", { projectId, verify: { scenes, messages } });
+  scheduleRepairs(projectId, result.repairSceneIds);
+  return result;
 }
 
 /**
@@ -165,14 +143,6 @@ export function codexSemanticSearch(args: {
     query: args.query,
     limit: args.limit,
   });
-}
-
-/** Codex エントリ 1 件を index 再構築。戻り値は投入ベクトル数 (0 = race/欠落)。 */
-export function codexIndexEntry(
-  entryId: string,
-  authority: SemanticIndexAuthority,
-): Promise<number> {
-  return invoke<number>("codex_index_entry", { entryId, ...authority });
 }
 
 /**
@@ -219,14 +189,6 @@ export function eventsSemanticSearch(args: {
   });
 }
 
-/** Chronicle event 1 件を index 再構築。戻り値は投入ベクトル数 (0 = race/欠落)。 */
-export function eventsIndexEntry(
-  eventId: string,
-  authority: SemanticIndexAuthority,
-): Promise<number> {
-  return invoke<number>("events_index_entry", { eventId, ...authority });
-}
-
 /**
  * Phase 3: project 内の event index 充足状況。Embedder ロード不要の軽量クエリ。
  * indexedEventCount < totalEventCount なら未 index の既存出来事がある
@@ -256,6 +218,7 @@ export function eventsReindexAll(projectId: string): Promise<number> {
  * (serde camelCase) と一致させること。
  */
 export interface ChatMessageSearchHit {
+  contentHash?: string;
   messageId: string;
   sessionId: string;
   role: string;
@@ -280,14 +243,6 @@ export function chatMessageSearch(args: {
   );
 }
 
-/** チャットメッセージ 1 件を index 再構築。戻り値は投入ベクトル数 (0 = race/対象外)。 */
-export function chatIndexMessage(
-  messageId: string,
-  authority: SemanticIndexAuthority,
-): Promise<number> {
-  return invoke<number>("chat_index_message", { messageId, ...authority });
-}
-
 /**
  * project 内の chat episodic index 充足状況。Embedder ロード不要の軽量クエリ。
  * indexedMessageCount < totalMessageCount なら未 index の既存メッセージがある
@@ -310,8 +265,12 @@ export function chatReindexAll(projectId: string): Promise<number> {
 /** 指定 project の scene_chunks 状態を取得。Embedder ロード不要、軽量。 */
 export function semanticIndexStatus(
   projectId: string,
+  onOpen = false,
 ): Promise<SemanticIndexStatus> {
-  return invoke<SemanticIndexStatus>("semantic_index_status", { projectId });
+  return invoke<SemanticIndexStatus>("semantic_index_status", {
+    projectId,
+    ...(onOpen ? { onOpen } : {}),
+  });
 }
 
 /**

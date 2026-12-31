@@ -1,5 +1,11 @@
 // @vitest-environment happy-dom
-import { cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { useCommandCenterSearch } from "@/features/commandCenter/hooks/useCommandCenterSearch";
+import {
+  registerProvider,
+  unregisterProvider,
+} from "@/features/commandCenter/providers/registry";
+import { usePanelStore } from "@/features/commandCenter/store/commandCenterStore";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { runtime, listenMock } = vi.hoisted(() => ({
@@ -11,6 +17,7 @@ const { runtime, listenMock } = vi.hoisted(() => ({
     workspaceHydrated: true,
     projectId: "p1" as string | null,
     handler: null as ((payload: unknown) => void) | null,
+    workspaceChanged: null as (() => void) | null,
   },
   listenMock: vi.fn(
     async (_event: string, handler: (payload: unknown) => void) => {
@@ -24,16 +31,25 @@ vi.mock("@/lib/tauri", () => ({ listen: listenMock }));
 vi.mock("@/features/layout/multiwindow/panelWindow", () => ({
   isPanelWindow: () => runtime.panelWindow,
 }));
-vi.mock("@/features/workspace/store", () => ({
-  useWorkspaceStore: {
-    getState: () => ({
-      activeWorkspacePath: runtime.workspacePath,
-      workspaceOpenRevision: runtime.workspaceOpenRevision,
-      workspaceSwitchInProgress: runtime.workspaceSwitchInProgress,
-      workspaceHydrated: runtime.workspaceHydrated,
-    }),
-  },
-}));
+vi.mock("@/features/workspace/store", () => {
+  const getState = () => ({
+    activeWorkspacePath: runtime.workspacePath,
+    workspaceOpenRevision: runtime.workspaceOpenRevision,
+    workspaceSwitchInProgress: runtime.workspaceSwitchInProgress,
+    workspaceHydrated: runtime.workspaceHydrated,
+  });
+  return {
+    useWorkspaceStore: {
+      getState,
+      subscribe: (listener: (state: ReturnType<typeof getState>) => void) => {
+        runtime.workspaceChanged = () => listener(getState());
+        return () => {
+          runtime.workspaceChanged = null;
+        };
+      },
+    },
+  };
+});
 vi.mock("@/features/project/projectStore", () => ({
   useProjectStore: {
     getState: () => ({ currentProjectId: runtime.projectId }),
@@ -75,6 +91,94 @@ describe("useReindexProgressListener", () => {
     runtime.panelWindow = true;
     renderHook(() => useReindexProgressListener());
     expect(listenMock).not.toHaveBeenCalled();
+  });
+
+  it("別窓は現在の作品の終了通知だけで再検索し、進捗表示を引き取らない", async () => {
+    vi.useFakeTimers();
+    runtime.panelWindow = true;
+    const search = vi.fn(async () => ({
+      id: "semantic",
+      title: "semantic",
+      order: 2,
+      items: [],
+    }));
+    registerProvider({
+      id: "semantic",
+      title: "semantic",
+      order: 2,
+      hideWhenEmpty: true,
+      cacheKeyExtras: (extras) => String(extras.indexGeneration),
+      search,
+    });
+    try {
+      const panel = renderHook(() => useCommandCenterSearch(usePanelStore));
+      act(() => usePanelStore.getState().setQuery("hello"));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledOnce();
+      act(() => {
+        runtime.handler?.(payload());
+        runtime.handler?.(payload({ projectId: "p2", done: true }));
+        runtime.handler?.(payload({ runId: undefined, done: true }));
+        runtime.workspaceSwitchInProgress = true;
+        runtime.handler?.(payload({ done: true, sceneIndex: 3 }));
+      });
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledOnce();
+      expect(listenMock).toHaveBeenCalledWith(
+        "semantic:reindex_progress",
+        expect.any(Function),
+      );
+      act(() => {
+        runtime.workspaceSwitchInProgress = false;
+        runtime.workspaceChanged?.();
+      });
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledTimes(2);
+      act(() => runtime.handler?.(payload({ done: true, sceneIndex: 3 })));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledTimes(2);
+      act(() =>
+        runtime.handler?.(payload({ runId: "interrupted", done: true })),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledTimes(3);
+      expect(useReindexProgressStore.getState()).toMatchObject({
+        active: false,
+        running: false,
+        current: null,
+      });
+      runtime.workspaceSwitchInProgress = true;
+      runtime.handler?.(payload({ runId: "old-revision", done: true }));
+      runtime.workspaceOpenRevision++;
+      runtime.workspaceSwitchInProgress = false;
+      runtime.workspaceChanged?.();
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(search).toHaveBeenCalledTimes(3);
+      panel.unmount();
+      expect(runtime.workspaceChanged).toBeNull();
+      const generation = useReindexProgressStore.getState().indexGeneration;
+      runtime.handler?.(payload({ runId: "late", done: true }));
+      expect(useReindexProgressStore.getState().indexGeneration).toBe(
+        generation,
+      );
+    } finally {
+      unregisterProvider("semantic");
+      usePanelStore.getState().reset();
+      vi.useRealTimers();
+    }
+  });
+
+  it("メイン窓で中断の通知を成功として表示せず、呼出しの失敗で一度だけ更新する", () => {
+    const progress = useReindexProgressStore.getState();
+    progress.begin("/workspace/a", 1, "p1", "run-1");
+    renderHook(() => useReindexProgressListener());
+    runtime.handler?.(payload({ done: true }));
+    expect(useReindexProgressStore.getState().finished).toBe(false);
+    progress.fail("run-1");
+    progress.finish("run-1");
+    expect(useReindexProgressStore.getState().indexGeneration).toBe(
+      progress.indexGeneration + 1,
+    );
   });
 
   it("accepts progress for the active workspace/project/run", () => {

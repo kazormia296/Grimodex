@@ -27,6 +27,9 @@ use sha2::{Digest, Sha256};
 
 use grimodex_db::Database;
 
+pub(crate) mod freshness;
+use freshness::{scene_inventory, IndexSpec};
+
 /// upsert の結果。チャンク数を返すか、破棄理由を返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpsertOutcome {
@@ -72,6 +75,33 @@ pub fn upsert_scene_chunks(
     embedding_dim: usize,
     chunker_version: &str,
 ) -> Result<UpsertOutcome> {
+    upsert_scoped_scene_chunks(
+        db,
+        None,
+        scene_id,
+        expected_hash,
+        payloads,
+        IndexSpec {
+            model: model_id,
+            dim: embedding_dim,
+            chunker: chunker_version,
+        },
+    )
+}
+
+pub(crate) fn upsert_scoped_scene_chunks(
+    db: &Database,
+    project_id: Option<&str>,
+    scene_id: &str,
+    expected_hash: &str,
+    payloads: &[ChunkPayload],
+    spec: IndexSpec<'_>,
+) -> Result<UpsertOutcome> {
+    let IndexSpec {
+        model: model_id,
+        dim: embedding_dim,
+        chunker: chunker_version,
+    } = spec;
     // 長さガード: TX 開始前に弾く。Embedder の出力サイズ揺れを silently 投入しない。
     for (i, p) in payloads.iter().enumerate() {
         ensure!(
@@ -89,8 +119,8 @@ pub fn upsert_scene_chunks(
         // TX 内で scene 存在 + node_type 検証 + content 再読み込み
         let current_content: Option<String> = tx
             .query_row(
-                "SELECT content FROM tree_nodes WHERE id = ? AND node_type = 'scene'",
-                params![scene_id],
+                "SELECT content FROM tree_nodes WHERE id = ?1 AND node_type = 'scene' AND (?2 IS NULL OR project_id = ?2)",
+                params![scene_id, project_id],
                 |row| row.get::<_, String>(0),
             )
             .ok();
@@ -152,14 +182,13 @@ pub fn upsert_scene_chunks(
 ///
 /// - `indexed_chunk_count`: project 内 scene_chunks の総件数 (model/version 不問)。
 /// - `stale_chunk_count`: そのうち現行 `model_id` / `embedding_dim` / `chunker_version`
-///   と不一致のもの (再インデックス対象)。
+///   または保存済み本文の hash と不一致のもの (再インデックス対象)。
 /// - `indexed_scene_count`: 何件の scene が一つでも chunk を持っているか。
 /// - `nonempty_scene_count`: 本文が現行チャンカで 1 つ以上 chunk を生む (= index に
 ///   載りうる) scene 数。空 scene は chunk を 1 件も生まないため
 ///   `indexed_scene_count` に永遠に載らない一方、total scene 数には含まれる。充足
 ///   判定の分母をこの値にすることで「空 scene があるだけで恒真 → open ごとに無駄な
-///   再インデックス」を防ぐ。SQL だけでは決まらない (チャンカ通しが要る) ため
-///   `collect_index_status` では 0 のまま返し、`semantic_index_status` command が埋める。
+///   再インデックス」を防ぐ。起動時のみ未索引分は文字数で見積もる。
 /// - `current_*`: 呼び出し側 (commands/semantic.rs) が握る現行の識別子をそのまま返す。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -173,7 +202,7 @@ pub struct IndexStatusReport {
     pub current_chunker_version: String,
 }
 
-/// 指定 project の scene_chunks の状態を 1 回の `with_conn` で集計する。
+/// 先にチャンクを集計し、本文は場面ごとに読み出して DB ロックの外で照合する。
 pub fn collect_index_status(
     db: &Database,
     project_id: &str,
@@ -181,58 +210,12 @@ pub fn collect_index_status(
     current_embedding_dim: usize,
     current_chunker_version: &str,
 ) -> Result<IndexStatusReport> {
-    db.with_conn(|conn| {
-        // 全 chunks (project 配下、model/version 問わず)
-        let indexed_chunk_count: i64 = conn.query_row(
-            "SELECT COUNT(*)
-             FROM scene_chunks sc
-             JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-
-        // stale chunks (現行と一致しないもの)
-        let stale_chunk_count: i64 = conn.query_row(
-            "SELECT COUNT(*)
-             FROM scene_chunks sc
-             JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?
-               AND (sc.model_id != ?
-                    OR sc.embedding_dim != ?
-                    OR sc.chunker_version != ?)",
-            params![
-                project_id,
-                current_model_id,
-                current_embedding_dim as i64,
-                current_chunker_version,
-            ],
-            |row| row.get(0),
-        )?;
-
-        // chunk を持つ scene の distinct 件数
-        let indexed_scene_count: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT sc.scene_id)
-             FROM scene_chunks sc
-             JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?",
-            params![project_id],
-            |row| row.get(0),
-        )?;
-
-        Ok(IndexStatusReport {
-            indexed_chunk_count: indexed_chunk_count as usize,
-            stale_chunk_count: stale_chunk_count as usize,
-            indexed_scene_count: indexed_scene_count as usize,
-            // SQL だけでは空/非空を判別できない。command 側が
-            // `count_indexable_scenes` を通して埋める (0 のまま漏れても
-            // `indexed < nonempty` が偽になり「再インデックスしない」側に倒れる安全既定)。
-            nonempty_scene_count: 0,
-            current_model_id: current_model_id.to_string(),
-            current_embedding_dim,
-            current_chunker_version: current_chunker_version.to_string(),
-        })
-    })
+    let spec = IndexSpec {
+        model: current_model_id,
+        dim: current_embedding_dim,
+        chunker: current_chunker_version,
+    };
+    Ok(scene_inventory(db, project_id, spec, false)?.0)
 }
 
 /// 指定 project 配下の scene (node_type='scene') の id 一覧。
@@ -254,9 +237,7 @@ pub fn list_scene_ids_in_project(db: &Database, project_id: &str) -> Result<Vec<
 }
 
 /// まだ chunk を 1 件も持たない scene の content 一覧。`nonempty_scene_count` の
-/// 算出で「既に chunk を持つ scene は定義上 non-empty なので数え直さず、未 chunk
-/// 集合だけをチャンカに通して本当に空か判定する」ための読み出し。空 scene が大量に
-/// あっても content 読み出しは未 chunk 分だけで済む。Embedder は不要。
+/// 明示的な集計で未索引の場面をチャンカに通すために読み出す。起動時は呼ばない。
 pub fn list_unindexed_scene_contents(db: &Database, project_id: &str) -> Result<Vec<String>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -267,12 +248,12 @@ pub fn list_unindexed_scene_contents(db: &Database, project_id: &str) -> Result<
                    SELECT 1 FROM scene_chunks sc WHERE sc.scene_id = tn.id
                )",
         )?;
-        let rows = stmt.query_map(params![project_id], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        let rows = stmt.query_map([project_id], |row| Ok(row.get::<_, String>(0).ok()))?;
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect())
     })
 }
 
@@ -285,24 +266,23 @@ pub fn count_indexable_scenes(
     contents: &[String],
     spec: &crate::spec::EmbeddingModelSpec,
 ) -> usize {
-    use crate::chunker::{chunk_scene, CHUNKER_VERSION};
-    use crate::chunker_en::chunk_scene_en;
-    let config = spec.chunker_config();
     contents
         .iter()
-        .filter(|content| {
-            let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
-                return false;
-            };
-            // 言語別チャンカー: ja=chunk_scene、en=chunk_scene_en (embed_scene_payloads と同一分岐)。
-            let chunks = if spec.chunker_version == CHUNKER_VERSION {
-                chunk_scene(&doc, &config)
-            } else {
-                chunk_scene_en(&doc, &config)
-            };
-            chunks.map(|c| !c.is_empty()).unwrap_or(false)
-        })
+        .filter(|content| scene_chunks(content, spec).is_ok_and(|chunks| !chunks.is_empty()))
         .count()
+}
+
+pub(crate) fn scene_chunks(
+    content: &str,
+    spec: &crate::spec::EmbeddingModelSpec,
+) -> Result<Vec<crate::chunker::SceneChunk>> {
+    let doc = serde_json::from_str(content)?;
+    let config = spec.chunker_config();
+    if spec.chunker_version == crate::chunker::CHUNKER_VERSION {
+        crate::chunker::chunk_scene(&doc, &config)
+    } else {
+        crate::chunker_en::chunk_scene_en(&doc, &config)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -380,22 +360,11 @@ pub fn embed_scene_payloads_cancellable_with(
     mut should_continue: impl FnMut() -> bool,
     mut embed_document: impl FnMut(&mut crate::embedding::Embedder, &str) -> Result<Vec<f32>>,
 ) -> Result<Option<Vec<ChunkPayload>>> {
-    use crate::chunker::{chunk_scene, CHUNKER_VERSION};
-    use crate::chunker_en::chunk_scene_en;
-    use anyhow::anyhow;
-
     if !should_continue() {
         return Ok(None);
     }
-    let doc: serde_json::Value = serde_json::from_str(content)
-        .map_err(|e| anyhow!("scene_id={scene_id} content JSON parse error: {e}"))?;
-    // 言語別チャンカー: ja=ruri 既定の chunk_scene、en=chunk_scene_en。
-    let config = spec.chunker_config();
-    let chunks = if spec.chunker_version == CHUNKER_VERSION {
-        chunk_scene(&doc, &config)?
-    } else {
-        chunk_scene_en(&doc, &config)?
-    };
+    let chunks = scene_chunks(content, spec)
+        .map_err(|e| anyhow::anyhow!("scene_id={scene_id} content JSON parse error: {e}"))?;
     if !should_continue() {
         return Ok(None);
     }
@@ -409,7 +378,7 @@ pub fn embed_scene_payloads_cancellable_with(
 }
 
 #[cfg(feature = "semantic-embedding")]
-fn embed_chunks_cancellable(
+pub(crate) fn embed_chunks_cancellable(
     chunks: &[crate::chunker::SceneChunk],
     embedding_dim: usize,
     mut embed_document: impl FnMut(&str) -> Result<Vec<f32>>,
@@ -876,6 +845,20 @@ mod tests {
         assert_eq!(s.indexed_chunk_count, 5);
         assert_eq!(s.stale_chunk_count, 2);
         assert_eq!(s.indexed_scene_count, 2);
+
+        // モデルと本文の両方が古いチャンクも 1 件として数える。
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = '{}' WHERE project_id = 'p1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let edited = collect_index_status(&db, "p1", CURR_MODEL, CURR_DIM, CURR_VER).unwrap();
+        assert_eq!(edited.indexed_chunk_count, 5);
+        assert_eq!(edited.stale_chunk_count, 5);
+        assert_eq!(edited.indexed_scene_count, 2);
     }
 
     // ── nonempty_scene_count / count_indexable_scenes ────────────────────

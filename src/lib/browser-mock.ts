@@ -12473,7 +12473,7 @@ export async function createBrowserMock(
 
   async function handleEntityTagsSet(
     args: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const command = "entity_tags_set";
     const payload = browserCommandPayload(command, args);
     const identity = browserCanonicalWriteIdentity(payload, command);
@@ -12525,7 +12525,7 @@ export async function createBrowserMock(
     );
     const conflictMarker = "ENTITY_TAGS_REQUEST_CONFLICT";
 
-    await withAppendLedgerLock(async () => {
+    return withAppendLedgerLock(async () => {
       if (
         loadBrowserTrackedWriteReplay({
           domain: command,
@@ -12535,7 +12535,7 @@ export async function createBrowserMock(
           conflictMarker,
         })
       ) {
-        return;
+        return null;
       }
       const occurredAt = updatedAt ?? new Date().toISOString();
       const parsedTimestamp = Date.parse(occurredAt);
@@ -12565,7 +12565,7 @@ export async function createBrowserMock(
           })
         ) {
           db.run("COMMIT");
-          return;
+          return null;
         }
         const owned = queryOne(
           `SELECT project_id FROM ${entityTable} WHERE id = ? AND project_id = ?`,
@@ -12612,10 +12612,15 @@ export async function createBrowserMock(
           );
         }
         if (entityKind === "codex") {
+          const previous = new Set(beforeTagIds);
+          const changed =
+            ["human", "undo", "redo"].includes(identity.origin) &&
+            (previous.size !== tagIds.length ||
+              tagIds.some((id) => !previous.has(id)));
           db.run(
-            `UPDATE codex_entries SET tags_cache = ?, updated_at = ?
+            `UPDATE codex_entries SET tags_cache = ?, updated_at = ?, version = version + ?
               WHERE id = ? AND project_id = ?`,
-            [tagsCache, updatedAt, entityId, projectId],
+            [tagsCache, updatedAt, Number(changed), entityId, projectId],
           );
         } else {
           db.run(
@@ -12685,6 +12690,9 @@ export async function createBrowserMock(
         });
         db.run("COMMIT");
         options.onDatabaseDirty?.();
+        return afterState.version !== beforeState.version
+          ? afterState.version
+          : null;
       } catch (error) {
         try {
           db.run("ROLLBACK");
@@ -29431,8 +29439,7 @@ export async function createBrowserMock(
         handleAuthorshipReplaceLane(args);
         return undefined as T;
       case "entity_tags_set":
-        await handleEntityTagsSet(args);
-        return undefined as T;
+        return (await handleEntityTagsSet(args)) as T;
       case "snippet_create":
         return (await handleSnippetWrite(args, "create")) as T;
       case "snippet_update":

@@ -75,7 +75,9 @@ it("タグを作って付けた操作を取り消しても、別の項目に後�
   const [tag] = firstTags;
 
   // 別ウィンドウで同じタグを付ける。その操作は元の窓の履歴に入らない。
-  await applyEntityTagChange("codex", "second", { add: [tag.id] });
+  expect(
+    await applyEntityTagChange("codex", "second", { add: [tag.id] }),
+  ).toMatchObject({ version: 1 });
   expect(await listEntryTags("second")).toEqual([tag]);
 
   await act(async () => history().undo());

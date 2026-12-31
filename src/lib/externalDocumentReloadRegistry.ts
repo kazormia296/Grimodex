@@ -1,4 +1,8 @@
-type ExternalDocumentReloadListener = (stateKey: string, nonce: number) => void;
+type ExternalDocumentReloadListener = (
+  stateKey: string,
+  nonce: number,
+  source?: "user",
+) => void;
 
 const reloadNonceByStateKey = new Map<string, number>();
 const listeners = new Set<ExternalDocumentReloadListener>();
@@ -7,10 +11,13 @@ const listeners = new Set<ExternalDocumentReloadListener>();
  * Publish an exact-document canonical reload without coupling the writer's
  * feature to the concurrency Zustand store.
  */
-export function publishExternalDocumentReload(stateKey: string): number {
+export function publishExternalDocumentReload(
+  stateKey: string,
+  source?: "user",
+): number {
   const nonce = (reloadNonceByStateKey.get(stateKey) ?? 0) + 1;
   reloadNonceByStateKey.set(stateKey, nonce);
-  for (const listener of listeners) listener(stateKey, nonce);
+  for (const listener of listeners) listener(stateKey, nonce, source);
   return nonce;
 }
 

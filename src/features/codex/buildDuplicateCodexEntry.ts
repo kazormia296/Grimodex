@@ -2,6 +2,7 @@ import type { JSONContent } from "@tiptap/core";
 import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
 import { getCodexEntry } from "./api";
 import { copiedContextSettings } from "./copiedContextSettings";
+import { detailAliases } from "./components/detailAliases";
 import { captureEntryCopy } from "./entryCopySources";
 import { isEntryContextModeUnsaved } from "./entryExclusion";
 import {
@@ -113,6 +114,25 @@ function duplicateSummary(value: string | null) {
     : JSON.stringify({ type: "doc", content });
 }
 
+/**
+ * 写しの別名・除外別名の列。別名の読み方は詳細の画面と同じ detailAliases に従う。
+ * 読めない列（配列でない、壊れた JSON、オブジェクト・null の混在）は、そのまま渡して
+ * 作成を native に断らせる。文字だけの列は、そのまま渡す。数値・真偽値が混じる列は、
+ * 画面に出ている文字として写す（元の項目は変えない）。
+ */
+function duplicateAliasColumn(
+  raw: string | null | undefined,
+): string | undefined {
+  if (raw == null) return undefined;
+  // 文字列でない値は、詳細の画面の読み方の対象外なので、そのまま渡す（従来どおり）。
+  if (typeof raw !== "string") return raw;
+  const { values, labels } = detailAliases(raw);
+  if (values === null || values.every((value) => typeof value === "string")) {
+    return raw;
+  }
+  return JSON.stringify(labels);
+}
+
 export async function buildDuplicateCodexEntry(projectId: string, id: string) {
   const copy = captureEntryCopy(id);
   const refuse = () => new DuplicateSourceUnsettledError(id, copy.reason());
@@ -156,8 +176,8 @@ export async function buildDuplicateCodexEntry(projectId: string, id: string) {
     type: entry.type,
     name: `${entry.name} (copy)`,
     summary: duplicateSummary(entry.summary),
-    aliases: entry.aliases ?? undefined,
-    excludedAliases: entry.excludedAliases ?? undefined,
+    aliases: duplicateAliasColumn(entry.aliases),
+    excludedAliases: duplicateAliasColumn(entry.excludedAliases),
     ...copiedContextSettings(entry, phases),
   };
 }

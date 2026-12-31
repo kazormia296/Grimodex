@@ -636,6 +636,10 @@ export async function resumeAgentRun(
                 purpose: "send",
                 privacy: "private",
                 projectId,
+                workspaceIdentity: {
+                  workspaceKey: selection.workspace.path,
+                  workspaceOpenRevision: selection.workspace.openRevision,
+                },
                 sessionId: chatSessionId,
                 activeSceneId: turn.activeSceneId ?? "",
                 activeProjectId: projectId,

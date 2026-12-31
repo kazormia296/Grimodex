@@ -65,7 +65,7 @@ export function ExternalEditConflictBanner({
       // Reload completion is owned by the document surface. It clears dirty
       // and the conflict only after persisted content was actually applied;
       // doing so here would turn a failed/asynchronous reload into data loss.
-      bumpReloadNonce(document);
+      bumpReloadNonce(document, "user");
     } catch (error) {
       notifyResolveFailure(error);
     } finally {

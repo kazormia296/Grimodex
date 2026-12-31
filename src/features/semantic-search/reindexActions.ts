@@ -1,6 +1,6 @@
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
-import { semanticReindexAll } from "./api";
+import { scheduleSceneIndex } from "./scheduler";
 import {
   createReindexRunId,
   useReindexProgressStore,
@@ -35,7 +35,10 @@ export async function runSemanticReindex(): Promise<void> {
     return;
   }
   try {
-    const chunks = await semanticReindexAll(scope.projectId, runId);
+    const chunks = await scheduleSceneIndex({
+      projectId: scope.projectId,
+      runId,
+    });
     if (!isSemanticScopeCurrent(scope)) return;
     toast.success(
       i18next.t("settings.project.semanticReindexDone", {

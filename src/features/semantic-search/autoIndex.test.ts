@@ -43,6 +43,9 @@ vi.mock("./api", () => ({
   chatReindexAll: mockChatReindexAll,
   downloadSemanticModel: mockDownloadSemanticModel,
   semanticIndexStatus: mockSemanticIndexStatus,
+  semanticCancelBackground: vi.fn(async () => 1),
+}));
+vi.mock("./indexCommands", () => ({
   semanticReindexAll: mockSemanticReindexAll,
 }));
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
@@ -67,6 +70,7 @@ vi.mock("@/features/layout/multiwindow/panelWindow", () => ({
 }));
 vi.mock("@/lib/perfLog", () => ({
   hasRuntimePerformanceCapability: () => runtime.performanceCapability,
+  recordCounter: vi.fn(),
 }));
 
 import {
@@ -82,6 +86,10 @@ import {
   _resetAutoIndexForTests,
 } from "./autoIndex";
 import { useReindexProgressStore } from "./reindexProgressStore";
+import { cancelSemanticBackgroundForLifecycle } from "./semanticLifecycle";
+import { scheduleSceneIndex, _pendingCount } from "./scheduler";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -243,6 +251,18 @@ describe("ensureCodexIndexed", () => {
 });
 
 describe("ensureChatIndexed", () => {
+  it("予約を取り消して同じ作品に戻ると変更済みの chat を補完する", async () => {
+    mockChatIndexStatus
+      .mockResolvedValueOnce({ indexedMessageCount: 1, totalMessageCount: 1 })
+      .mockResolvedValueOnce({ indexedMessageCount: 0, totalMessageCount: 1 });
+    activateSemanticIndexScope(runtime.workspacePath, "p1");
+    await ensureChatIndexed("p1");
+    await cancelSemanticBackgroundForLifecycle();
+    await ensureChatIndexed("p1");
+    expect(mockChatIndexStatus).toHaveBeenCalledTimes(2);
+    expect(mockChatReindexAll.mock.calls).toEqual([["p1"]]);
+  });
+
   it("reindexes when indexed < total", async () => {
     mockChatIndexStatus.mockResolvedValue({
       indexedMessageCount: 1,
@@ -330,7 +350,9 @@ describe("ensureSceneIndexed", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
+    expect(mockSemanticIndexStatus).toHaveBeenCalledWith("p1", true);
     expect(useReindexProgressStore.getState().running).toBe(false);
   });
 
@@ -346,7 +368,41 @@ describe("ensureSceneIndexed", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
+  });
+
+  it("自動保存の予約を取り消して同じ作品に戻ったら、本文が古い場面を補完する", async () => {
+    const full = { indexedSceneCount: 1, nonemptySceneCount: 1 };
+    mockSemanticIndexStatus
+      .mockResolvedValueOnce(sceneStatus(full))
+      .mockResolvedValueOnce(sceneStatus({ ...full, staleChunkCount: 1 }));
+    activateSemanticIndexScope(runtime.workspacePath, "p1");
+    await ensureSceneIndexed("p1");
+    expect(mockSemanticReindexAll).not.toHaveBeenCalled();
+    publishCurrentProjectId("p1");
+    setCurrentWorkspaceIdentity({
+      path: runtime.workspacePath,
+      openRevision: 1,
+    });
+    try {
+      scheduleSceneIndex("scene");
+      expect(_pendingCount()).toBe(1);
+      const lease = acquireQuiescenceLease("window-close");
+      await cancelSemanticBackgroundForLifecycle();
+      expect(_pendingCount()).toBe(0);
+      lease.release();
+      await ensureSceneIndexed("p1");
+      expect(mockSemanticIndexStatus).toHaveBeenCalledTimes(2);
+      expect(mockSemanticReindexAll).toHaveBeenCalledWith(
+        "p1",
+        expect.any(String),
+        true,
+      );
+    } finally {
+      publishCurrentProjectId(null);
+      setCurrentWorkspaceIdentity(null);
+    }
   });
 
   it("skips when scenes fully indexed and fresh", async () => {
@@ -573,6 +629,7 @@ describe("ensureSemanticIndexesOnOpen", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
   });
 
@@ -603,6 +660,7 @@ describe("ensureSemanticIndexesOnOpen", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
   });
 

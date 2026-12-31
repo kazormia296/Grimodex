@@ -9,21 +9,39 @@ import type {
   RelatedScenesReleaseResponse,
 } from "@/../electron/shared/relatedScenesSearchWire";
 import { invoke, listen } from "@/lib/tauri";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import { scheduleRepairs } from "@/features/semantic-search/api";
 
-export function beginRelatedScenes(
+export async function beginRelatedScenes(
   request: RelatedScenesBeginRequest,
 ): Promise<RelatedScenesBeginResponse> {
-  return invoke("related_scenes_begin", {
-    expectedWorkspacePath: request.expectedWorkspacePath,
-    projectId: request.projectId,
-    currentSceneId: request.currentSceneId,
-    query: request.query,
-    // Absent unless the caller passes a seed: the non-Graph request is
-    // byte-identical to the one before CP-3a.
-    ...(request.graphSeedEntityId !== undefined
-      ? { graphSeedEntityId: request.graphSeedEntityId }
-      : {}),
-  });
+  const identity = getCurrentWorkspaceIdentity();
+  const result = await invoke<RelatedScenesBeginResponse>(
+    "related_scenes_begin",
+    {
+      expectedWorkspacePath: request.expectedWorkspacePath,
+      projectId: request.projectId,
+      currentSceneId: request.currentSceneId,
+      query: request.query,
+      // Absent unless the caller passes a seed: the non-Graph request is
+      // byte-identical to the one before CP-3a.
+      ...(request.graphSeedEntityId !== undefined
+        ? { graphSeedEntityId: request.graphSeedEntityId }
+        : {}),
+    },
+  );
+  if (
+    result.repairSceneIds?.length &&
+    identity &&
+    identity.path === request.expectedWorkspacePath &&
+    isCurrentWorkspaceIdentity(identity)
+  ) {
+    scheduleRepairs(request.projectId, result.repairSceneIds);
+  }
+  return result;
 }
 
 export function continueRelatedScenes(

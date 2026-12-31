@@ -87,6 +87,10 @@ vi.mock("drizzle-orm", () => ({
   max: vi.fn(),
 }));
 
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleSceneIndex: vi.fn(),
+}));
+import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import { useForeshadowStore } from "./foreshadowStore";
 import { createBodyTestEditor } from "./foreshadowBody.testSupport";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
@@ -127,6 +131,7 @@ describe("ForeshadowStore.update", () => {
     mockListForeshadowsWithLabels.mockClear();
     mockUnsetPayoffMarks.mockClear();
     mockSaveSceneContent.mockClear();
+    vi.mocked(scheduleSceneIndex).mockClear();
     publishCurrentProjectId("p-1");
     mockUpdateForeshadow.mockImplementation(async (_id, patch) =>
       attachNativeMutationMetadata(
@@ -196,6 +201,14 @@ describe("ForeshadowStore.update", () => {
         undoJournalId: "foreshadow-test-journal-1",
       },
     );
+  });
+
+  it("伏線の印だけを消しても、保存後に同じ場面を一度予約する", async () => {
+    await useForeshadowStore
+      .getState()
+      .update("f-1", { payoffSceneId: null }, "p-1");
+    expect(vi.mocked(scheduleSceneIndex).mock.calls).toEqual([["scene-1"]]);
+    expect(mockSaveSceneContent).toHaveBeenCalledBefore(scheduleSceneIndex);
   });
 
   it("payoffSceneId=null のとき mark sweep と saveSceneContent を呼ぶ", async () => {

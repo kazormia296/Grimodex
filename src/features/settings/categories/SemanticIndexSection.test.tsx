@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 
 /**
  * B5 回帰ガード（AI タブ → Data タブへ移設）: 意味検索インデックスの全件再構築ボタン。
@@ -29,7 +33,13 @@ const toastMock = vi.hoisted(() => {
   return Object.assign(fn, { success: vi.fn(), error: vi.fn() });
 });
 
-vi.mock("@/features/semantic-search/api", () => apiMock);
+vi.mock("@/features/semantic-search/api", () => ({
+  semanticDebugDump: apiMock.semanticDebugDump,
+  semanticIndexStatus: apiMock.semanticIndexStatus,
+}));
+vi.mock("@/features/semantic-search/indexCommands", () => ({
+  semanticReindexAll: apiMock.semanticReindexAll,
+}));
 vi.mock("sonner", () => ({ toast: toastMock }));
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "proj-test",
@@ -59,6 +69,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   apiMock.semanticReindexAll.mockResolvedValue(42);
   _resetReindexProgressForTests();
+  const previous = getCurrentWorkspaceIdentity();
+  setCurrentWorkspaceIdentity({ path: "/workspace/test", openRevision: 1 });
+  return () => setCurrentWorkspaceIdentity(previous);
 });
 
 describe("SemanticIndexSection (Data タブ)", () => {
