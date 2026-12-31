@@ -309,13 +309,14 @@ it("Stop before a memory read between sends remains a cancellation", async () =>
 });
 
 // 記憶が全部 off の回は、記憶の窓があっても信頼された Run を渡さない。送信の間の停止は、記憶の読みが無くても効く。
-it("with memory off no durable run is passed, and a stop between sends is still a cancellation", async () => {
+it("with memory off no durable run is passed, and a stop after the send is still a cancellation", async () => {
   const seen: unknown[] = [];
   const h = fixture([], "", {
     ...memoryRun(),
     loadRuntime: async () => ({
       createMastraAgentRuntime: () => ({
         async runTurn(input) {
+          expect(input.memory).toBeDefined();
           seen.push(input.memory?.durableRun);
           const { model } = createAgentLanguageModel({
             ...input,
