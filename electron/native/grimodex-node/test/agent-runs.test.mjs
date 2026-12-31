@@ -160,6 +160,43 @@ async function withOwnerProcess(
   assert.deepEqual(await exited, [0, null]);
 }
 
+test("sessionWorkMain excludes approval waits and closes only stale links", async (t) => {
+  const backend = await openWorkspace(t);
+  const call = async (op, args = {}) =>
+    JSON.parse(
+      await backend.sessionWorkMain({ projectId, chatSessionId, op, ...args }),
+    );
+  for (const op of ["proposal_candidate", "resolve_stale_approval_links"]) {
+    await assert.rejects(call(op, { planId: "foreign" }), /invalid-input/);
+    await assert.rejects(call(op, { projectId: "foreign" }), /not-found/);
+  }
+  assert.equal(await call("proposal_candidate"), null);
+  const taskId = "task";
+  await call("update_plan_agent", {
+    update: {
+      kind: "add_tasks",
+      planId: "plan",
+      tasks: [{ taskId, title: "T", expectsWrite: true }],
+    },
+  });
+  await call("set_task_status_agent", {
+    taskId,
+    expectedTaskVersion: 0,
+    status: "in_progress",
+  });
+  await call("record_task_link", {
+    taskId,
+    kind: "tool_call",
+    refId: interaction.interactionId,
+    effect: "mutate",
+    outcome: "pending_approval",
+  });
+  assert.deepEqual(await call("proposal_candidate"), { taskId: null });
+  assert.equal(await call("resolve_stale_approval_links"), 1);
+  assert.equal(await call("resolve_stale_approval_links"), 0);
+  assert.deepEqual(await call("proposal_candidate"), { taskId });
+});
+
 test("a queued AgentRun cannot attach its operation to a replacement workspace", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);
