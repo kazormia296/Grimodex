@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
@@ -50,6 +51,10 @@ import {
   useCodexStructureExtractionStore,
 } from "./codexStructureExtractionStore";
 import { useCodexStore } from "./codexStore";
+import {
+  baseReview,
+  phaseReview,
+} from "./extraction-ui/statePhaseReviewFixtures";
 import { useWorkspaceStore } from "@/features/workspace/store";
 
 function publishApprovedProjection() {
@@ -811,6 +816,73 @@ describe("CodexStructureExtractDialog の適用", () => {
     ).toBe("unreviewed");
     expect(screen.getByTestId("codex-relation-approve-rel-1")).toBeDefined();
   });
+
+  it.each([
+    ["entity", "codex-entity-proposal-card-c2", "codex-bulk-approve-safe"],
+    ["relation", "codex-relation-proposal-card-rel-1", null],
+    [
+      "states",
+      "base-detail-proposal-card-base-1",
+      "codex-state-phase-bulk-approve-safe",
+    ],
+    [
+      "states",
+      "phase-proposal-card-phase-1",
+      "codex-state-phase-bulk-approve-safe",
+    ],
+  ] as const)(
+    "適用中だけ %s タブの判断と一括承認を止める（%s）",
+    async (tab, cardId, bulkId) => {
+      publishApprovedRelationProjection();
+      const { projection, setProjection } =
+        useCodexStructureExtractionStore.getState();
+      if (!projection) throw new Error("projection を準備できていません");
+      setProjection({
+        ...projection,
+        proposals: projection.proposals.map((item) =>
+          tab === "entity" && item.proposalId === "c2"
+            ? { ...item, status: "unreviewed" }
+            : item,
+        ),
+        relationProposals:
+          tab === "entity"
+            ? []
+            : projection.relationProposals.map((item) => ({
+                ...item,
+                status: "unreviewed",
+              })),
+        baseDetailProposals: [baseReview()],
+        phaseProposals: [phaseReview()],
+      });
+      const edit = deferred();
+      trackRelationEdit(edit.promise);
+      render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId="f1"
+        />,
+      );
+      const apply = screen.getByTestId("codex-structure-apply");
+      fireEvent.click(apply);
+      expect(apply).toBeDisabled();
+      fireEvent.click(screen.getByTestId(`codex-structure-tab-${tab}`));
+      const card = within(screen.getByTestId(cardId));
+      const buttons = ["承認", "拒否", "保留"].map((name) =>
+        card.getByRole("button", { name }),
+      );
+      if (bulkId) buttons.push(screen.getByTestId(bulkId));
+      else
+        expect(
+          screen.getByTestId("codex-relation-bulk-approve-disabled"),
+        ).toHaveTextContent("一括承認なし");
+      for (const button of buttons) expect.soft(button).toBeDisabled();
+
+      edit.resolve(false);
+      await waitFor(() => expect(apply).toBeEnabled());
+      for (const button of buttons) expect(button).toBeEnabled();
+    },
+  );
 
   it("まとめての適用の待ち中は、関係の名前欄を触れなくする", async () => {
     publishApprovedRelationProjection();

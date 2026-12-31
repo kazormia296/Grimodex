@@ -4,7 +4,7 @@ import {
   subscribePendingAgentApproval,
 } from "@/application/chat/agentApprovalRegistry";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
-import { preparePageRevision } from "./page/pageRevision";
+import { preparePageRevision, usePageRevision } from "./page/pageRevision";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
   Suspense,
@@ -12,6 +12,7 @@ import {
   useState,
   useRef,
   useEffect,
+  useLayoutEffect,
   useSyncExternalStore,
   useCallback,
   useMemo,
@@ -598,6 +599,10 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const egressNonSceneClosed = egressClosure === "nonScene";
   const egressSendClosed =
     egressNonSceneClosed || egressClosure === "newConversation";
+  const egressSendClosedRef = useRef(egressSendClosed);
+  useLayoutEffect(() => {
+    egressSendClosedRef.current = egressSendClosed;
+  }, [egressSendClosed]);
   const scopeAnchorId = useChatStore((s) => s.scopeAnchorId);
   const currentScopeAnchor =
     scopeAnchor &&
@@ -940,7 +945,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         overrideAgentMode?: boolean;
         mentionedSceneIds?: string[];
         commandInstruction?: string;
-        _onCliNoResponse?: (sessionId: string) => boolean;
+        _onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
       },
     ): Promise<boolean> => {
       // PUB-G 前の必須 4（DR-DA2B-R24、R26）：Enter（keymap の onSubmit）は送信ボタンの
@@ -951,15 +956,38 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       const liveChatState = useChatStore.getState();
       if (
         !trimmed ||
-        liveChatState.isStreaming ||
         liveChatState.isLoadingSessions ||
         liveChatState.isLoadingMessages ||
         sendPreparationRef.current.has(liveChatState.activeSessionId)
       ) {
         return false;
       }
-      sendPreparationRef.current.add(liveChatState.activeSessionId);
       const authority = captureChatComposerAuthority();
+      if (liveChatState.isStreaming) {
+        if (usePageRevision.getState()) return false;
+        const { chatScope, activeSceneId, scopeAnchorId } = liveChatState;
+        let queued = false;
+        await sendMessage(trimmed, options?.commandInstruction, {
+          ...options,
+          _onQueued: () => {
+            queued = true;
+          },
+          _prepareQueued: async () => {
+            if (!(await awaitChatComposerAuthority(authority))) return false;
+            await saveChatScopeBeforeSend(
+              chatScope,
+              activeSceneId,
+              scopeAnchorId,
+            );
+            return (
+              (await awaitChatComposerAuthority(authority)) &&
+              !(PROFILE_ACTIVATION_UI_ENABLED && egressSendClosedRef.current)
+            );
+          },
+        });
+        return queued;
+      }
+      sendPreparationRef.current.add(liveChatState.activeSessionId);
       // スラッシュコマンド由来の一回限りの指示 (/brainstorm の VS 等) は
       // sendMessage の commandInstruction (L6) へ。残りは送信オプションとして渡す。
       const { commandInstruction, ...rest } = options ?? {};

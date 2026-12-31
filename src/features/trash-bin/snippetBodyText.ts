@@ -5,7 +5,7 @@
  * - ProseMirror の doc の JSON は、空白を畳んだ 1 行
  * - 平文と保存済み HTML は `readStoredBody` で読み、行を "\n" で区切る
  */
-import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
 import {
   centralSchema,
   isStoredHtml,
@@ -23,7 +23,7 @@ import { registerSnippetBodyReader } from "./snippetBodyReader";
 export function snippetBodyText(raw: string | null | undefined): string {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string" && content.type === "doc") {
-    return extractPlainText(raw!);
+    return extractTextNodesOnly(raw!);
   }
   try {
     return storedBodyText(raw);
@@ -55,7 +55,7 @@ export function installSnippetBodyReader(): void {
       try {
         const content = tiptapContentFromDb(raw);
         return typeof content !== "string" && content.type === "doc"
-          ? extractPlainText(raw!)
+          ? extractTextNodesOnly(raw!)
           : storedBodyText(raw, names);
       } catch {
         return "";

@@ -89,22 +89,23 @@ pub fn markdown_to_prosemirror(md: &str) -> String {
     // extraction, search tokenization, or export. name/summary/aliases are
     // already stripped by their sanitizers; this closes the content path.
     let md = strip_control_chars(md);
-    let md = md.as_str();
-    if md.trim().is_empty() {
-        return r#"{"type":"doc","content":[]}"#.to_string();
-    }
-
-    let paragraphs: Vec<serde_json::Value> = md
-        .split("\n\n")
-        .map(|para| para.trim())
-        .filter(|para| !para.is_empty())
-        .map(|para| {
-            serde_json::json!({
+    let mut paragraphs = Vec::new();
+    let mut text = String::new();
+    // 段落内の LF / CRLF は原文どおり残し、末尾も空行と同じように確定する。
+    for line in md.split_inclusive('\n').chain([""]) {
+        // U+3000 を含む空白だけの行は本文として残す（それ以外の空白だけの行は区切り）。
+        let blank = line.trim().is_empty() && !line.contains('\u{3000}');
+        if !blank {
+            text.push_str(line);
+        } else if !text.is_empty() {
+            let para = text.trim_end_matches(['\r', '\n']);
+            paragraphs.push(serde_json::json!({
                 "type": "paragraph",
                 "content": [{"type": "text", "text": para}]
-            })
-        })
-        .collect();
+            }));
+            text.clear();
+        }
+    }
 
     serde_json::json!({
         "type": "doc",
@@ -181,6 +182,45 @@ mod tests {
         assert!(pm.contains("Hello world"));
         assert!(pm.contains("\"type\":\"doc\""));
         assert!(pm.contains("\"type\":\"paragraph\""));
+    }
+
+    #[test]
+    fn markdown_uses_blank_lines_without_trimming_text() {
+        let pm = markdown_to_prosemirror("\r\n　甲\0  \r\n \t\r\n　乙\r\n続き\r\n");
+        let doc: serde_json::Value = serde_json::from_str(&pm).unwrap();
+        assert_eq!(doc["content"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["content"][0]["content"][0]["text"], "　甲  ");
+        assert_eq!(doc["content"][1]["content"][0]["text"], "　乙\r\n続き");
+    }
+
+    #[test]
+    fn markdown_keeps_fullwidth_space_lines_but_splits_on_spaces_and_tabs() {
+        let pm = markdown_to_prosemirror("甲\n　　\n乙\n \t\n丙");
+        let doc: serde_json::Value = serde_json::from_str(&pm).unwrap();
+        assert_eq!(doc["content"][0]["content"][0]["text"], "甲\n　　\n乙");
+        assert_eq!(doc["content"][1]["content"][0]["text"], "丙");
+    }
+
+    #[test]
+    fn blank_line_rule_keeps_only_lines_with_fullwidth_space() {
+        let texts = |md: &str| -> Vec<String> {
+            let doc: serde_json::Value = serde_json::from_str(&markdown_to_prosemirror(md)).unwrap();
+            doc["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["content"][0]["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // 全角空白だけの行は段落の文字として残る
+        assert_eq!(texts("甲\n　\n乙"), vec!["甲\n　\n乙"]);
+        // 半角と全角の混在も残る
+        assert_eq!(texts("甲\n 　 \n乙"), vec!["甲\n 　 \n乙"]);
+        // U+00A0 だけの行は区切り
+        assert_eq!(texts("甲\n\u{a0}\n乙"), vec!["甲", "乙"]);
+        // 空行・半角空白だけの行は区切り
+        assert_eq!(texts("甲\n\n乙"), vec!["甲", "乙"]);
+        assert_eq!(texts("甲\n \n乙"), vec!["甲", "乙"]);
     }
 
     #[test]
