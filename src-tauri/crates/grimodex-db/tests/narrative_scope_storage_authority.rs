@@ -561,7 +561,7 @@ const MANIFEST: &[ManifestRow] = &[
         "src-tauri/crates/grimodex-db/src/scene_body.rs",
         "write_scene_body_bundle",
         "UPDATE tree_nodes",
-        1,
+        2,
         TreeNoScope,
     ),
     (
