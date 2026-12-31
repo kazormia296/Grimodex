@@ -781,9 +781,14 @@ describe("chat and Agent audit contracts", () => {
     );
   });
 
-  it.each(["chat", "cli"])(
-    "%s は終端なしでも受信した本文で完了し、監査にも終了理由を残す",
-    async (channel) => {
+  it.each([
+    ["chat", "missing_terminal"],
+    ["cli", "missing_terminal"],
+    ["chat", "error"],
+    ["cli", "error"],
+  ])(
+    "%s は %s でも受信した本文だけを渡し、監査にも終了理由を残す",
+    async (channel, stopReason) => {
       const callbacks = {
         onTextDelta: vi.fn(),
         onThinkingDelta: vi.fn(),
@@ -811,14 +816,18 @@ describe("chat and Agent audit contracts", () => {
       });
       listeners.get(`${channel}:stream-done`)?.({
         streamId,
-        stop_reason: "missing_terminal",
+        stop_reason: stopReason,
       });
-      const info = { stopReason: "missing_terminal" };
+      const info = { stopReason };
       expect(await stream.result).toMatchObject({
         status: "completed",
         text: "本文",
         info,
       });
+      expect(callbacks.onTextDelta).toHaveBeenCalledExactlyOnceWith("本文");
+      expect(callbacks.onDone).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining(info),
+      );
       expect(callbacks.onError).not.toHaveBeenCalled();
       expect(completeMock).toHaveBeenCalledExactlyOnceWith(
         expect.anything(),

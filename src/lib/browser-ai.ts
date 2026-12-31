@@ -9,6 +9,7 @@ import type {
   ToolProtocolMode,
 } from "@/features/chat/types";
 import { BROWSER_DIRECT_AI_PROVIDERS } from "@/features/chat/browserProviderPolicy";
+import { hasStreamStopReason } from "../../electron/shared/chatStreamEnd";
 import {
   AINOVERIST_BASE_URL,
   AINOVERIST_MODEL_CAPS,
@@ -1102,6 +1103,13 @@ async function streamBrowserAiRequest(
       return;
     }
 
+    if (event.type === "error" || event.error != null) {
+      if (!providerTerminalObserved) {
+        stopReason = "error";
+        finish();
+      }
+      return;
+    }
     if (request.provider === "anthropic") {
       const eventType = event.type;
       if (eventType === "message_start") {
@@ -1132,7 +1140,10 @@ async function streamBrowserAiRequest(
         if (typeof usage.output_tokens === "number") {
           outputTokens = usage.output_tokens;
         }
-        if (delta.stop_reason != null && !providerTerminalObserved) {
+        if (
+          hasStreamStopReason(delta.stop_reason) &&
+          !providerTerminalObserved
+        ) {
           stopReason = normalizeStreamStopReason(delta.stop_reason);
           observeProviderTerminal();
         } else {
@@ -1164,12 +1175,7 @@ async function streamBrowserAiRequest(
         sink.text(thinking, "thinking");
       }
       const reason = choice.finish_reason;
-      if (
-        !providerTerminalObserved &&
-        typeof reason === "string" &&
-        reason !== "" &&
-        reason !== "null"
-      ) {
+      if (!providerTerminalObserved && hasStreamStopReason(reason)) {
         stopReason = normalizeStreamStopReason(reason);
         observeProviderTerminal();
       }

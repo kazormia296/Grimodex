@@ -1,4 +1,8 @@
 import * as chatApi from "@/features/chat/chatApi";
+import {
+  classifyStreamEnd,
+  hasStreamStopReason,
+} from "../../../electron/shared/chatStreamEnd";
 import { cliFailureText } from "@/features/chat/cliFailureText";
 // 失敗の文の識別子と訳は、初期の経路で登録する（遅延側から読むと chunk が割れて、動的 import の一覧が増えるため）。
 import "@/features/chat/cliFailureTranslations";
@@ -227,15 +231,7 @@ export function agentContinuationReason(
     : null;
 }
 
-// 未知の終了理由では、受信した本文も再生成前の返答も残す。
-export function isNormalStreamEnd(reason: string): boolean {
-  return (
-    reason === "end_turn" ||
-    reason === "completed" ||
-    reason === "stop" ||
-    reason === "stop_sequence"
-  );
-}
+export { classifyStreamEnd };
 
 /**
  * stream の応答の行の metadata。thinking、codex app-server の記録、停止と
@@ -243,6 +239,7 @@ export function isNormalStreamEnd(reason: string): boolean {
  */
 export function streamAssistantMetadata(input: {
   stopReason: string;
+  regenerating?: boolean;
   thinking: string;
   codex: {
     threadId: string | undefined;
@@ -274,12 +271,15 @@ export function streamAssistantMetadata(input: {
       metadataObj.codex_warnings = codex.warnings;
     }
   }
-  if (!isNormalStreamEnd(input.stopReason)) {
-    if (input.stopReason === "stopped") metadataObj.stopped = true;
-    else if (input.stopReason === "missing_terminal")
+  const reason = input.stopReason;
+  if (classifyStreamEnd(reason) !== "normal") {
+    if (reason === "stopped") metadataObj.stopped = true;
+    else if (reason === "error") metadataObj.runtime_error = reason;
+    else if (reason === "missing_terminal" || !hasStreamStopReason(reason))
       metadataObj.missing_terminal = true;
-    else if (isTruncatedStopReason(input.stopReason))
-      metadataObj.output_truncated = true;
+    else if (isTruncatedStopReason(reason)) metadataObj.output_truncated = true;
+    // 元の返答と並ぶ行を通常の続きと区別する。提供元の任意の文字列は保存しない。
+    else if (input.regenerating && !codex) metadataObj.stop_reason = "other";
   }
   return Object.keys(metadataObj).length > 0
     ? JSON.stringify(metadataObj)

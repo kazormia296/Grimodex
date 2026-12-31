@@ -104,7 +104,10 @@ describe("CLI NDJSON adapters", () => {
     [true, "completed", "error"],
     [true, "stop", "error"],
     [true, "max_tokens", "max_tokens"],
-    [true, null, "missing_terminal"],
+    [true, "length", "length"],
+    [true, "eos", "error"],
+    [true, "missing_terminal", "error"],
+    [true, null, "error"],
   ] as const)(
     "Claude result は is_error=%s、stop_reason=%s のとき %s を返す",
     (isError, reason, expected) => {
@@ -153,6 +156,63 @@ describe("CLI NDJSON adapters", () => {
         type: "done",
         inputTokens: 10,
         outputTokens: 20,
+        stopReason: "end_turn",
+      },
+    ]);
+  });
+
+  it.each(["turn.completed", "thread.completed"])(
+    "Codex %s は usage がなくても完了する",
+    (type) => {
+      expect(
+        createCliLineAdapter("codex").parseLine(JSON.stringify({ type })),
+      ).toEqual([
+        {
+          type: "done",
+          inputTokens: null,
+          outputTokens: null,
+          stopReason: "end_turn",
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    { part: { reason: "stop" }, error: { message: "failed" } },
+    { part: { reason: "stop", error: { message: "failed" } } },
+  ])(
+    "OpenCode の step_finish では同じ行の error が stop に優先する: %j",
+    (fields) => {
+      const events = createCliLineAdapter("opencode").parseLine(
+        JSON.stringify({ type: "step_finish", ...fields }),
+      );
+      expect(events.at(-1)).toMatchObject({
+        type: "done",
+        stopReason: "error",
+      });
+    },
+  );
+
+  it("OpenCode の error は同じ行の stop に優先する", () => {
+    const events = createCliLineAdapter("opencode").parseLine(
+      JSON.stringify({
+        type: "error",
+        error: { message: "failed" },
+        reason: "stop",
+      }),
+    );
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "error" });
+  });
+
+  it("OpenCode は理由が空でも step_finish を終端とする", () => {
+    const events = createCliLineAdapter("opencode").parseLine(
+      JSON.stringify({ type: "step_finish", part: { reason: "" } }),
+    );
+    expect(events).toEqual([
+      {
+        type: "done",
+        inputTokens: null,
+        outputTokens: null,
         stopReason: "end_turn",
       },
     ]);

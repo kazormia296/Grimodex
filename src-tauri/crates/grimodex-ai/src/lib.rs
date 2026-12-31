@@ -5067,15 +5067,26 @@ pub(crate) fn reject_provider_stream_failure_before_terminal(
     }
 }
 
+fn stream_error_event(event: &serde_json::Value) -> bool {
+    event["type"] == "error" || !event["error"].is_null()
+}
+
 fn observe_anthropic_terminal_marker(
     event: &serde_json::Value,
     stop_reason: &mut String,
 ) -> anyhow::Result<bool> {
+    if stream_error_event(event) {
+        *stop_reason = "error".to_string();
+        return Ok(true);
+    }
     match event["type"].as_str() {
         Some("message_delta") => {
             let Some(reason) = event["delta"]["stop_reason"].as_str() else {
                 return Ok(false);
             };
+            if reason.trim().is_empty() || reason == "null" {
+                return Ok(false);
+            }
             anyhow::ensure!(
                 reason != "schema_enforcement_failed",
                 "Anthropic schema enforcement failed"
@@ -5089,10 +5100,14 @@ fn observe_anthropic_terminal_marker(
 }
 
 fn observe_openai_terminal_marker(event: &serde_json::Value, stop_reason: &mut String) -> bool {
+    if stream_error_event(event) {
+        *stop_reason = "error".to_string();
+        return true;
+    }
     let Some(reason) = event["choices"][0]["finish_reason"].as_str() else {
         return false;
     };
-    if reason.is_empty() || reason == "null" {
+    if reason.trim().is_empty() || reason == "null" {
         return false;
     }
     *stop_reason = if reason == "stop" {
@@ -5254,8 +5269,8 @@ pub async fn send_chat_stream(
                     buf.drain(..pos + sep_len);
 
                     for line in chunk_str.lines() {
-                        if let Some(rest) = line.strip_prefix("data: ") {
-                            let data = rest.trim_end_matches('\r');
+                        if let Some(rest) = line.strip_prefix("data:") {
+                            let data = rest.trim();
                             if data == "[DONE]" {
                                 provider_terminal_observed = true;
                                 break;
@@ -5267,6 +5282,9 @@ pub async fn send_chat_stream(
                                 && observe_anthropic_terminal_marker(&json, &mut stop_reason)?
                             {
                                 provider_terminal_observed = true;
+                                if stop_reason == "error" {
+                                    break 'anthropic_stream;
+                                }
                             }
 
                             match json["type"].as_str() {
@@ -5457,9 +5475,9 @@ pub async fn send_chat_stream(
                     buf.drain(..pos + sep_len);
 
                     for line in chunk_str.lines() {
-                        if let Some(rest) = line.strip_prefix("data: ") {
-                            let data = rest.trim_end_matches('\r');
-                            if data.trim() == "[DONE]" {
+                        if let Some(rest) = line.strip_prefix("data:") {
+                            let data = rest.trim();
+                            if data == "[DONE]" {
                                 provider_terminal_observed = true;
                                 break;
                             }
@@ -5493,6 +5511,9 @@ pub async fn send_chat_stream(
                                 && observe_openai_terminal_marker(&json, &mut stop_reason)
                             {
                                 provider_terminal_observed = true;
+                                if stop_reason == "error" {
+                                    break 'openai_stream;
+                                }
                             }
 
                             let delta = &json["choices"][0]["delta"];
@@ -10553,6 +10574,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_stream_initial_error_is_not_a_success() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            None,
+            "",
+            &[("data: {\"error\":{}}\n\ndata: [DONE]", "error")],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn openai_stream_error_wins_over_stop_and_done() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            None,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"本文\"}}]}\n\n",
+            &[
+                ("data: {\"error\":{}}\n\ndata: [DONE]", "error"),
+                (
+                    r#"data: {"error":{"code":400},"choices":[{"finish_reason":"stop"}]}"#,
+                    "error",
+                ),
+            ],
+        )
+        .await
+    }
+
+    #[test]
+    fn anthropic_stream_error_is_a_terminal_even_with_a_success_reason() -> anyhow::Result<()> {
+        let mut reason = "end_turn".to_string();
+        let error = serde_json::json!({
+            "type": "error", "error": {}, "delta": {"stop_reason": "end_turn"}
+        });
+        assert!(observe_anthropic_terminal_marker(&error, &mut reason)?);
+        assert_eq!(reason, "error");
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_stream_empty_reason_needs_a_terminal() -> anyhow::Result<()> {
+        let mut reason = "end_turn".to_string();
+        let empty = serde_json::json!({"type": "message_delta", "delta": {"stop_reason": ""}});
+        assert!(!observe_anthropic_terminal_marker(&empty, &mut reason)?);
+        let stop = serde_json::json!({"type": "message_stop"});
+        assert!(observe_anthropic_terminal_marker(&stop, &mut reason)?);
+        assert_eq!(reason, "end_turn");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn openai_stream_empty_finish_reason_is_not_terminal() -> anyhow::Result<()> {
         assert_openai_stream_endings(
             None,
@@ -10648,12 +10717,17 @@ mod tests {
                     .await?;
             served?;
             sent?;
-            let events = events.0.into_inner().unwrap();
-            assert_eq!(events.len(), 2);
-            assert_eq!(events[0].0, "chat:stream-chunk");
-            assert_eq!(events[0].1["delta"], "本文");
-            assert_eq!(events[1].0, "chat:stream-done");
-            assert_eq!(events[1].1["stop_reason"], expected, "{terminal:?}");
+            let mut events = events.0.into_inner().unwrap();
+            let (channel, done) = events.pop().unwrap();
+            assert_eq!(channel, "chat:stream-done");
+            assert_eq!(done["stop_reason"], expected, "{terminal:?}");
+            if body.is_empty() {
+                assert!(events.is_empty());
+            } else {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].0, "chat:stream-chunk");
+                assert_eq!(events[0].1["delta"], "本文");
+            }
         }
         Ok(())
     }

@@ -2299,7 +2299,8 @@ export function createCliAiManager(
       const adapter = createCliLineAdapter(kind);
       let inputTokens: number | null = null;
       let outputTokens: number | null = null;
-      let stopReason = "end_turn";
+      // exit 0 だけでは、返答の終端行まで読めたとは限らない。
+      let stopReason = "missing_terminal";
       let emittedBytes = 0;
       let terminalIsError = false;
       const emitProviderDone = (): void => {

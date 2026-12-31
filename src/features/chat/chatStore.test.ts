@@ -6944,6 +6944,77 @@ describe("useChatStore", () => {
       }
     });
 
+    it.each(["eos", "tool_use", "missing_terminal"])(
+      "%s の本文だけを題名生成と次の送信に使う",
+      async (stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [],
+        });
+        mockGenerateSessionTitle.mockResolvedValueOnce("題名");
+        mockUpdateSessionTitleIfAutomatic.mockResolvedValueOnce(true);
+        mockStreamResponse("受信した本文", { stopReason });
+        await useChatStore.getState().sendMessage("質問");
+        expect(mockGenerateSessionTitle.mock.calls[0]?.slice(0, 2)).toEqual([
+          "質問",
+          "受信した本文",
+        ]);
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().sessions[0]?.title).toBe("題名"),
+        );
+        const copy = await useChatStore
+          .getState()
+          .buildPromptForCopy("次の質問");
+        expect(copy.split("\n\n---\n\n").slice(-3)).toEqual([
+          "[user]\n質問",
+          "[assistant]\n受信した本文",
+          "[user]\n次の質問",
+        ]);
+        mockStreamResponse("次の返答");
+        await useChatStore.getState().sendMessage("次の質問");
+        expect(
+          mockSendChatMessageStream.mock.calls
+            .at(-1)?.[0]
+            .filter((m) => m.role === "assistant"),
+        ).toEqual([{ role: "assistant", content: "受信した本文" }]);
+      },
+    );
+
+    it.each([
+      "eos",
+      "tool_use",
+      "error",
+      "missing_terminal",
+      "length",
+      "max_tokens",
+      "stopped",
+    ])(
+      "再生成が %s のときは両方を残し、次の送信には元の返答だけを使う",
+      async (stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        mockStreamResponse("別の返答", { stopReason });
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(useChatStore.getState().messages.map((m) => m.content)).toEqual([
+          msg1.content,
+          msg2.content,
+          "別の返答",
+        ]);
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        mockStreamResponse("次の返答");
+        await useChatStore.getState().sendMessage("次の質問");
+        expect(
+          mockSendChatMessageStream.mock.calls
+            .at(-1)?.[0]
+            .filter((m) => m.role === "assistant"),
+        ).toEqual([{ role: "assistant", content: msg2.content }]);
+      },
+    );
+
     it.each([
       ["通常送信", null, "", "missing_terminal"],
       ["再生成", null, "", "missing_terminal"],
@@ -7036,7 +7107,9 @@ describe("useChatStore", () => {
         const metadata =
           stopReason === "missing_terminal"
             ? JSON.stringify({ missing_terminal: true })
-            : undefined;
+            : stopReason === "future_reason"
+              ? JSON.stringify({ stop_reason: "other" })
+              : undefined;
         expect(saved?.[3]?.metadata).toBe(metadata);
         expect(messages.at(-1)?.metadata ?? undefined).toBe(metadata);
         expect(messages.at(-1)?.content).toBe("受信した本文");
@@ -7130,7 +7203,9 @@ describe("useChatStore", () => {
                 usage_source: "app-server",
                 stop_reason: stopReason,
               }
-            : {},
+            : isError
+              ? { runtime_error: "error" }
+              : {},
         );
         if (isError) {
           expect(chatApi.deleteMessage).not.toHaveBeenCalled();
@@ -7200,8 +7275,12 @@ describe("useChatStore", () => {
           stopReason === "missing_terminal"
         ) {
           expect(metadata).toBe(JSON.stringify({ [stopReason]: true }));
+        } else if (stopReason === "error") {
+          expect(metadata).toBe(JSON.stringify({ runtime_error: "error" }));
+        } else if (!stopReason?.trim() || stopReason === "null") {
+          expect(metadata).toBe(JSON.stringify({ missing_terminal: true }));
         } else {
-          expect(metadata).toBeUndefined();
+          expect(metadata).toBe(JSON.stringify({ stop_reason: "other" }));
         }
         expect(mockAddMessage).toHaveBeenCalledWith(
           session1.id,

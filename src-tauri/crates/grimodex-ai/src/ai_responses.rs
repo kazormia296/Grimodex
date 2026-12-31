@@ -589,16 +589,25 @@ pub fn interpret_stream_event(json: &Value) -> StreamAction<'_> {
                 StreamAction::ThinkingDelta(d)
             }
         }
-        Some("response.completed") | Some("response.incomplete") => {
+        Some("response.completed" | "response.incomplete" | "response.failed") => {
             let resp = &json["response"];
             let usage = &resp["usage"];
-            let status = resp["status"].as_str().unwrap_or("completed");
-            // incomplete は理由(max_output_tokens / content_filter 等)に依らず
-            // 打ち切りなので length 扱い(非ストリーム parse_output と揃える)。
-            let stop_reason = if status == "incomplete" {
+            let status = resp["status"].as_str().unwrap_or_default();
+            if json["type"] == "response.failed"
+                || matches!(status, "failed" | "cancelled" | "canceled" | "error")
+                || !resp["error"].is_null()
+            {
+                let msg = resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Responses stream failed");
+                return StreamAction::Failed(omit_error_ciphertext(msg));
+            }
+            let stop_reason = if json["type"] == "response.incomplete" || status == "incomplete" {
                 "length"
-            } else {
+            } else if status == "completed" || status.trim().is_empty() {
                 "end_turn"
+            } else {
+                status
             }
             .to_string();
             StreamAction::Completed {
@@ -607,12 +616,6 @@ pub fn interpret_stream_event(json: &Value) -> StreamAction<'_> {
                 cache_read_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
                 stop_reason,
             }
-        }
-        Some("response.failed") => {
-            let msg = json["response"]["error"]["message"]
-                .as_str()
-                .unwrap_or("Responses stream failed");
-            StreamAction::Failed(omit_error_ciphertext(msg))
         }
         Some("error") => {
             let msg = json["message"].as_str().unwrap_or("Responses stream error");
@@ -1838,6 +1841,43 @@ mod tests {
             StreamAction::Completed { stop_reason, .. } => assert_eq!(stop_reason, "length"),
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn interpret_stream_event_completed_with_failure_status() {
+        for status in ["failed", "cancelled", "canceled", "error"] {
+            let event = json!({
+                "type": "response.completed",
+                "response": {"status": status, "stop_reason": "end_turn"}
+            });
+            assert!(matches!(
+                interpret_stream_event(&event),
+                StreamAction::Failed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn interpret_stream_event_incomplete_with_or_without_status() {
+        for event in [
+            json!({"type": "response.incomplete", "response": {}}),
+            json!({"type": "response.incomplete", "response": {"status": "completed"}}),
+            json!({"type": "response.completed", "response": {"status": "incomplete"}}),
+        ] {
+            assert!(matches!(
+                interpret_stream_event(&event),
+                StreamAction::Completed { stop_reason, .. } if stop_reason == "length"
+            ));
+        }
+    }
+
+    #[test]
+    fn interpret_stream_event_completed_preserves_unknown_status() {
+        let event = json!({"type": "response.completed", "response": {"status": "eos"}});
+        assert!(matches!(
+            interpret_stream_event(&event),
+            StreamAction::Completed { stop_reason, .. } if stop_reason == "eos"
+        ));
     }
 
     #[test]

@@ -335,7 +335,7 @@ describe("structured browser AI transport", () => {
     ["anthropic", "max_tokens", "max_tokens"],
     ["anthropic", "tool_use", "tool_use"],
     ["anthropic", "refusal", "refusal"],
-    ["anthropic", "", ""],
+    ["anthropic", "", "end_turn"],
     ["openai", "length", "max_tokens"],
     ["openai", "tool_calls", "tool_use"],
     ["openai", "error", "error"],
@@ -369,6 +369,50 @@ describe("structured browser AI transport", () => {
       );
       expect(done).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ stopReason: expected }),
+      );
+    },
+  );
+
+  it.each([
+    ["openai", "", { error: { message: "failed" } }],
+    ["openai", "本文", { error: {}, choices: [{ finish_reason: "stop" }] }],
+    [
+      "anthropic",
+      "本文",
+      { type: "error", error: {}, stop_reason: "end_turn" },
+    ],
+  ] as const)(
+    "%s の本文 %j に続く error は [DONE] でも成功に戻さない",
+    async (provider, content, error) => {
+      const chunk =
+        provider === "anthropic"
+          ? {
+              type: "content_block_delta",
+              delta: { type: "text_delta", text: content },
+            }
+          : { choices: [{ delta: { content } }] };
+      const frames = [...(content ? [chunk] : []), error].map(
+        (event) => `data: ${JSON.stringify(event)}\n\n`,
+      );
+      mockFetch.mockResolvedValueOnce(
+        new Response(`${frames.join("")}data: [DONE]`),
+      );
+      const text = vi.fn();
+      const done = vi.fn();
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-error",
+          provider,
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text, done },
+      );
+      expect(text.mock.calls.map(([delta]) => delta).join("")).toBe(content);
+      expect(done).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ stopReason: "error" }),
       );
     },
   );

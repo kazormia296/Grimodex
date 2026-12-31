@@ -577,6 +577,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
     const cwd = path.join(baseDir, "cli-chat-cwd");
     mkdirSync(cwd, { mode: 0o700 });
     writeFileSync(path.join(cwd, "sample.txt"), "data");
+    runner.nextRunning.stdout.write('{"type":"turn.completed"}\n');
     runner.nextRunning.finish();
     await manager.handlers.send_cli_chat_stream(request);
     expect(runner.startCalls.map((spec) => spec.cwd)).toEqual([cwd]);
@@ -754,6 +755,7 @@ describe("Codex exec の版ごとの起動の指定", () => {
           return runner.runResult;
         });
       }
+      runner.nextRunning.stdout.write('{"type":"turn.completed"}\n');
       runner.nextRunning.finish();
       const { send_cli_chat_stream, abort_cli_chat_stream } = manager.handlers;
       const send = send_cli_chat_stream(request);
@@ -2392,30 +2394,38 @@ describe("CliAiManager", () => {
     ]);
   });
 
-  it("claude の返答の後の is_error の result は成功の終端のまま", async () => {
-    const { manager, runner, events } = createHarness();
-    runner.nextRunning.stdout.write(
-      [
-        '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}',
-        JSON.stringify({ type: "result", is_error: true, result: diagnostic }),
-        "",
-      ].join("\n"),
-    );
-    runner.nextRunning.finish(1);
-    await expect(
-      manager.handlers.send_cli_chat_stream({
-        streamId: "stream-test",
-        payload: { cli: "claude", prompt: "hello" },
-      }),
-    ).resolves.toBeNull();
-    expect(events).toMatchObject([
-      { channel: "cli:stream-chunk", payload: { delta: "answer" } },
-      {
-        channel: "cli:stream-done",
-        payload: { streamId: "stream-test", stop_reason: "missing_terminal" },
-      },
-    ]);
-  });
+  it.each([undefined, "end_turn"])(
+    "claude の本文と is_error は %s でも error で確定する",
+    async (stop_reason) => {
+      const { manager, runner, events } = createHarness();
+      runner.nextRunning.stdout.write(
+        [
+          '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}',
+          JSON.stringify({
+            type: "result",
+            is_error: true,
+            stop_reason,
+            result: diagnostic,
+          }),
+          "",
+        ].join("\n"),
+      );
+      runner.nextRunning.finish(1);
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli: "claude", prompt: "hello" },
+        }),
+      ).resolves.toBeNull();
+      expect(events).toMatchObject([
+        { channel: "cli:stream-chunk", payload: { delta: "answer" } },
+        {
+          channel: "cli:stream-done",
+          payload: { streamId: "stream-test", stop_reason: "error" },
+        },
+      ]);
+    },
+  );
 
   it("claude の is_error の result の後に停止されても成功の終端のまま", async () => {
     const { manager, runner, events } = createHarness();
@@ -2697,6 +2707,38 @@ describe("CliAiManager", () => {
     });
   });
 
+  it.each([
+    [
+      "claude",
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "本文" }] },
+      },
+    ],
+    [
+      "codex",
+      { type: "item.completed", item: { type: "agent_message", text: "本文" } },
+    ],
+  ] as const)(
+    "%s の本文の後に終端行なしで exit 0 なら missing_terminal",
+    async (cli, chunk) => {
+      const { manager, runner, events } = createHarness();
+      runner.nextRunning.stdout.write(`${JSON.stringify(chunk)}\n`);
+      runner.nextRunning.finish(0);
+      await manager.handlers.send_cli_chat_stream({
+        streamId: "stream-test",
+        payload: { cli, prompt: "hello" },
+      });
+      expect(events).toMatchObject([
+        { channel: "cli:stream-chunk", payload: { delta: "本文" } },
+        {
+          channel: "cli:stream-done",
+          payload: { stop_reason: "missing_terminal" },
+        },
+      ]);
+    },
+  );
+
   it("streamはchunkを配信し、adapter Doneを終端で一度だけemitする", async () => {
     const chatLaunchBaseDir = chatBase();
     const { manager, runner, events } = createHarness({ chatLaunchBaseDir });
@@ -2779,6 +2821,7 @@ describe("CliAiManager", () => {
       }),
     ).rejects.toThrow("CLI stream is already running");
     expect(events).toEqual([]);
+    runner.nextRunning.stdout.write('{"type":"turn.completed"}\n');
     runner.nextRunning.finish();
     await first;
     expect(events).toEqual([
@@ -2824,6 +2867,7 @@ describe("CliAiManager", () => {
     runner.nextRunning.stdout.write(
       '{"type":"assistant","message":{"content":[{"type":"text","text":"next"}]}}\n',
     );
+    runner.nextRunning.stdout.write('{"type":"result"}\n');
     runner.nextRunning.finish();
     await next;
     expect(events).toEqual([
@@ -3064,6 +3108,7 @@ describe("CliAiManager", () => {
     runner.nextRunning.stdout.write(
       '{"type":"assistant","message":{"content":[{"type":"text","text":"A"}]}}\n',
     );
+    runner.nextRunning.stdout.write('{"type":"result"}\n');
     runner.nextRunning.finish();
     await send;
 

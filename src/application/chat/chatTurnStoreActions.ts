@@ -57,7 +57,7 @@ import {
   normalTurnLoopOptions,
   type createSessionForCurrentRuntime,
   type fetchRequiredProjectContext,
-  isNormalStreamEnd,
+  classifyStreamEnd,
   isTruncatedStopReason,
   agentContinuationReason,
   streamAssistantMetadata,
@@ -1706,6 +1706,7 @@ export function createChatTurnStoreActions(
               const outputTruncated = isTruncatedStopReason(info.stopReason);
               const chatMetadata = streamAssistantMetadata({
                 stopReason: info.stopReason,
+                regenerating: !!preflight.replacementAssistantMessageId,
                 thinking: thinkingAccumulator,
                 codex:
                   sendControl.transport === "codex-app-server"
@@ -1718,7 +1719,6 @@ export function createChatTurnStoreActions(
                     : null,
               });
 
-              // draft を一度だけ確定 messages へ移し、以後は通常 message として扱う。
               finalizeStreamingDraft(chatMetadata);
 
               const completedCodexBinding = createCompletedCodexBinding({
@@ -1813,7 +1813,7 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        if (isNormalStreamEnd(info.stopReason))
+                        if (classifyStreamEnd(info.stopReason) === "normal")
                           await commitAssistantReplacement();
                       },
                     }
