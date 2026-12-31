@@ -1,7 +1,16 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useState } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { StrictMode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+// 試験ごとに module を読み直すので、負荷の高い時の既定の 5 秒では足りない。
+vi.setConfig({ testTimeout: 30_000 });
 
 afterEach(() => {
   cleanup();
@@ -71,5 +80,59 @@ describe("Sidebar", () => {
     rerender(<Sidebar isActive />);
     expect(screen.getByTestId("scenes-filter-input")).toBe(filter);
     expect(filter).toHaveValue("絞り込み");
+  });
+
+  it("隠れている間は読まず、表示した時に読む", async () => {
+    const { Sidebar } = await import("./Sidebar");
+    const scenes = await import("./ScenesPanel");
+    const load = vi.fn(() => scenes);
+    vi.doMock("./ScenesPanel", load);
+    const { rerender } = render(<Sidebar isActive={false} />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(load).not.toHaveBeenCalled();
+    rerender(<Sidebar isActive />);
+    await screen.findByTestId("scenes-filter-input");
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("先読みの後は、最初の描画から一覧を出す", async () => {
+    const { Sidebar } = await import("./Sidebar");
+    const { PANEL_COMPONENT_MAP } =
+      await import("@/features/layout/panelComponents");
+    const { isPanelLoaded, preloadPanel } =
+      await import("@/features/layout/panelPreload");
+    expect(PANEL_COMPONENT_MAP.scenes).toBe(Sidebar);
+    expect(isPanelLoaded("scenes")).toBe(false);
+    await preloadPanel("scenes");
+    expect(isPanelLoaded("scenes")).toBe(true);
+    const { container } = render(<Sidebar />);
+    expect(screen.getByTestId("scenes-filter-input")).toBeInTheDocument();
+    expect(container.querySelector("[data-panel-loading-skeleton]")).toBeNull();
+  });
+
+  it("読込中に閉じて開き直しても、読込みは 1 回で一覧が出る", async () => {
+    const { Sidebar } = await import("./Sidebar");
+    const scenes = await import("./ScenesPanel");
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const load = vi.fn(async () => {
+      await pending;
+      return scenes;
+    });
+    vi.doMock("./ScenesPanel", load);
+    const first = render(<Sidebar />);
+    first.unmount();
+    render(
+      <StrictMode>
+        <Sidebar />
+      </StrictMode>,
+    );
+    release();
+    await screen.findByTestId("scenes-filter-input");
+    expect(load).toHaveBeenCalledTimes(1);
   });
 });
