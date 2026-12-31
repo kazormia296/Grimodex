@@ -32,8 +32,9 @@ import { CodexStructureCarryoverNote } from "./CodexStructureCarryoverNote";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import {
+  blocksEntityApply,
   hasUnsavedEntityText,
-  usePendingEntityDecisions,
+  useEntityDecisions,
 } from "./entityReviewEdits";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
 import { flushRelationDrafts, settleRelationEdits } from "./relationEditQueue";
@@ -203,9 +204,7 @@ export function CodexStructureExtractDialog({
   const [folderId, setFolderId] = useState(initialFolderId ?? "");
   const [analyzing, setAnalyzing] = useState(false);
   const [applying, setApplying] = useState(false);
-  const decidingEntity = usePendingEntityDecisions(
-    (pending) => pending.size > 0,
-  );
+  const decidingEntity = useEntityDecisions(blocksEntityApply);
   // タブを離れた後も、先に押した承認から適用中かどうかを確かめられるようにする。
   const applyingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -409,7 +408,7 @@ export function CodexStructureExtractDialog({
   };
 
   const handleApply = async () => {
-    if (usePendingEntityDecisions.getState().size > 0) return;
+    if (blocksEntityApply(useEntityDecisions.getState())) return;
     const projectId = getCurrentProjectId();
     if (!projectId || !projection || approvedCount === 0) return;
     const generation = generationRef.current;
