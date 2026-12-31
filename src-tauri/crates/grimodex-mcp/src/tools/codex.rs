@@ -339,7 +339,7 @@ pub struct UpdateCodexEntryParams {
     pub summary: Option<String>,
     /// New content as plain Markdown (optional; replaces existing content).
     pub content: Option<String>,
-    /// New tags list (optional; replaces existing tags).
+    /// New tags list (optional; replaces existing tags). Use [] to clear all tags; a non-empty list containing only blank names is rejected.
     pub tags: Option<Vec<String>>,
 }
 
@@ -358,6 +358,14 @@ pub async fn update_codex_entry(
     if !policy.knowledge_write {
         return Err(ErrorData::invalid_params(
             "knowledgeWrite policy is off for this project",
+            None,
+        ));
+    }
+
+    let tags = params.tags.as_deref();
+    if tags.is_some_and(|tags| !tags.is_empty() && tags.iter().all(|tag| tag.trim().is_empty())) {
+        return Err(ErrorData::invalid_params(
+            "tags must contain a non-blank name or be [] to clear all tags",
             None,
         ));
     }
@@ -478,7 +486,7 @@ pub async fn update_codex_entry(
             authorship_span_lanes: Some(lanes),
         },
         Some(request_id),
-        params.tags.as_deref(),
+        tags,
     )
     .map_err(internal_err)?;
 
