@@ -646,7 +646,10 @@ function reflectEntryUpdate(
   start: number,
   entry: CodexEntry,
   scope: "update" | "metadata" | "text",
+  owner: MutationAuthority,
 ) {
+  // 書き始めた時の作品が今開いている作品でなければ、一覧・選択・件数の確かめに触れない。
+  if (!isCurrentMutationAuthority(owner)) return;
   const changed = start !== entryCount(id);
   recordWrite(id);
   if (changed) {
@@ -691,7 +694,9 @@ export function reflectCodexTagWrite(
 function reflectUnverifiedWrite(
   { id, version }: CodexEntryWriteUnverifiedError,
   patch: StructuralPatch,
+  owner: MutationAuthority,
 ) {
+  if (!isCurrentMutationAuthority(owner)) return;
   recordWrite(id);
   markEntryUnverified(id);
   const fields = Object.fromEntries(
@@ -1080,12 +1085,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         // DB の保存は成功のまま。画面の状態・履歴だけを、今開いている作品に限る。
         if (!isCurrentMutationAuthority(owner))
           return persistedVersion(writtenVersionOf(updated));
-        reflectEntryUpdate(id, start, updated, "update");
+        reflectEntryUpdate(id, start, updated, "update", owner);
         if (options?.baseVersion === undefined)
           announceStructuralWrite(updated, data);
       } catch (e) {
         if (e instanceof CodexEntryWriteUnverifiedError) {
-          reflectUnverifiedWrite(e, data);
+          reflectUnverifiedWrite(e, data, owner);
           return persistedVersion(e.version);
         }
         if (e instanceof CodexVersionConflictError) {
@@ -1137,6 +1142,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         entityId: id,
         async undo() {
           const start = entryCount(id);
+          const owner = captureMutationAuthority(
+            getCurrentProjectId(),
+            getCurrentProjectId,
+          );
           const finish = excludesEntry(
             (undoPatch as StructuralPatch).contextMode,
           )
@@ -1155,12 +1164,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             if (restored) {
               versions.undone(restored);
               undoWrite.committed();
-              reflectEntryUpdate(id, start, restored, "update");
+              reflectEntryUpdate(id, start, restored, "update", owner);
               announceStructuralWrite(restored, redoPatch);
             }
           } catch (e) {
             if (e instanceof CodexEntryWriteUnverifiedError) {
-              reflectUnverifiedWrite(e, undoPatch as StructuralPatch);
+              reflectUnverifiedWrite(e, undoPatch as StructuralPatch, owner);
             }
             throw e;
           } finally {
@@ -1169,6 +1178,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         },
         async redo() {
           const start = entryCount(id);
+          const owner = captureMutationAuthority(
+            getCurrentProjectId(),
+            getCurrentProjectId,
+          );
           const finish = excludesEntry(redoPatch.contextMode)
             ? beginEntryExclusion(id)
             : undefined;
@@ -1185,12 +1198,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             if (reapplied) {
               versions.redone(reapplied);
               redoWrite.committed();
-              reflectEntryUpdate(id, start, reapplied, "update");
+              reflectEntryUpdate(id, start, reapplied, "update", owner);
               announceStructuralWrite(reapplied, redoPatch);
             }
           } catch (e) {
             if (e instanceof CodexEntryWriteUnverifiedError) {
-              reflectUnverifiedWrite(e, redoPatch);
+              reflectUnverifiedWrite(e, redoPatch, owner);
             }
             throw e;
           } finally {
@@ -1279,7 +1292,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       replayPatch?: TextPatch,
     ) => {
       if (!isCurrentMutationAuthority(authority)) return;
-      reflectEntryUpdate(id, start, entry, "metadata");
+      reflectEntryUpdate(id, start, entry, "metadata", authority);
       if (replayPatch) announceStructuralWrite(entry, replayPatch);
     };
     // Persistence is scoped to the project/workspace captured before the
@@ -1358,6 +1371,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     if (!expectedEntryId || !surface || !reading) return false;
 
     const projectId = getCurrentProjectId();
+    const owner = captureMutationAuthority(projectId, getCurrentProjectId);
     const start = entryCount(expectedEntryId);
     try {
       // renderer cache は別窓/MCP更新を即時反映しないため、クリック時に DB を再読込する。
@@ -1396,12 +1410,15 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       if (!updated) return false;
 
       const syncReadingWrite = (start: number, entry: CodexEntry) => {
-        reflectEntryUpdate(expectedEntryId, start, entry, "metadata");
+        reflectEntryUpdate(expectedEntryId, start, entry, "metadata", owner);
         announceStructuralWrite(entry);
       };
       syncReadingWrite(start, updated);
 
-      if (!useGlobalHistoryStore.getState().isReplaying) {
+      if (
+        !useGlobalHistoryStore.getState().isReplaying &&
+        isCurrentMutationAuthority(owner)
+      ) {
         const beforeReadings = before.readings;
         const receipt = updated.__writeReceipt;
         const undoWrite = codexHistoryWriteLease("undo", receipt);
@@ -1475,6 +1492,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       snapshot.entries.find((e) => e.id === id) ??
       (snapshot.selectedEntry?.id === id ? snapshot.selectedEntry : undefined);
     let updated: CodexEntry | undefined;
+    const owner = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
     try {
       // OCC: 読み込み時点の version を base_version として渡す。別窓 / 別プロセスが
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
@@ -1497,7 +1518,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         debugLog.warn("CodexStore", `updateText target missing: ${id}`);
         return SAVE_NOT_PERSISTED;
       }
-      reflectEntryUpdate(id, start, updated, "text");
+      reflectEntryUpdate(id, start, updated, "text", owner);
     } catch (e) {
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
