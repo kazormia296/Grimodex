@@ -193,6 +193,43 @@ describe("sidebar scene deletion", () => {
     expect(deleteNodes).not.toHaveBeenCalled();
   });
 
+  it("counts a mixed selection by the scenes whose deletion would remove a body: text 1, ruby-only 1, empty 1 shows 2", async () => {
+    const text = {
+      ...scene,
+      id: "t1",
+      title: "文",
+      charCount: 3,
+    } as TreeNodeData;
+    const rubyOnly = {
+      ...scene,
+      id: "r1",
+      title: "ルビ",
+      charCount: 0,
+    } as TreeNodeData;
+    const empty = {
+      ...scene,
+      id: "e1",
+      title: "空",
+      charCount: 0,
+    } as TreeNodeData;
+    vi.mocked(loadSceneContents).mockResolvedValue(
+      new Map([
+        [rubyOnly.id, ruby],
+        [empty.id, body()],
+      ]),
+    );
+    useTreeStore.setState({
+      nodes: [text, rubyOnly, empty],
+      selectedIds: [text.id, rubyOnly.id, empty.id],
+      charCounts: { [text.id]: 3, [rubyOnly.id]: 0, [empty.id]: 0 },
+    });
+    render(<ScenesPanel />);
+    fireEvent.contextMenu(screen.getByText("行"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /削除/ }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("2件のシーン");
+    expect(deleteNodes).not.toHaveBeenCalled();
+  });
+
   it("sends an empty scene to the ordinary gate just once on repeated Delete", async () => {
     vi.mocked(loadSceneContents).mockResolvedValue(
       new Map([[scene.id, body()]]),
