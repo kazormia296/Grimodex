@@ -340,13 +340,6 @@ it("with memory off no durable run is passed, and a stop after the send is still
       }),
     }),
   });
-  h.backend.authorMemorySettingsGet = async () =>
-    JSON.stringify({
-      semanticRecall: true,
-      workingMemory: false,
-      observationalMemory: false,
-      memoryModel: "",
-    });
   await expect(h.start()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
   expect(seen).toEqual([undefined]);
   expect(h.sends()).toBe(1);
