@@ -46,7 +46,10 @@ export function chatFailure(error: unknown, mastra = false) {
   if (kind === "context") return { msg, fixed: null, kind };
   const fixed = cliFailureText(msg);
   // Ollama の割当の診断（不明・小さすぎる）は、原因と対処の文をそのまま出すため、上限超過の文に置き換えない。
-  const ollamaDiagnostic = /ollama/i.test(msg);
+  const ollamaDiagnostic =
+    /OLLAMA_CONTEXT_WINDOW_(?:UNKNOWN|TOO_SMALL)|OllamaContextWindow(?:Unknown|TooSmall)|Ollama context allocation is unknown|Ollama (?:effective|model maximum) context window is/.test(
+      msg,
+    );
   if (!fixed && kind === "context_length" && !ollamaDiagnostic) {
     // 上限超過は経路（Mastra・直接・ローカル）によらず同じ文を出し、生のエラー文は画面にも保存にも入れない。
     const text = i18next.t("chat.contextLimitExceeded");
