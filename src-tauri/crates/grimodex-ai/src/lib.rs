@@ -5057,6 +5057,15 @@ impl ProviderTerminal {
         }
     }
 
+    // 同じ受信データの本文を emit している間にも停止され得る。確定済みの理由は保つ。
+    fn check_abort(self, flag: &std::sync::atomic::AtomicBool, stop_reason: &mut String) -> bool {
+        let aborted = flag.load(Ordering::Acquire);
+        if aborted {
+            self.on_abort(stop_reason);
+        }
+        aborted
+    }
+
     fn on_buffer_overflow(self, aborted: bool, stop_reason: &mut String) -> anyhow::Result<()> {
         if aborted {
             self.on_abort(stop_reason);
@@ -5090,11 +5099,11 @@ fn resolve_provider_stream_item<T, E: std::fmt::Display>(
     stop_reason: &mut String,
 ) -> anyhow::Result<Option<T>> {
     match item {
-        Some(Ok(value)) => Ok(Some(value)),
         _ if local_abort_observed => {
             terminal.on_abort(stop_reason);
             Ok(None)
         }
+        Some(Ok(value)) => Ok(Some(value)),
         Some(Err(_)) if terminal != ProviderTerminal::Pending => {
             terminal.on_failure(stop_reason);
             Ok(None)
@@ -5297,8 +5306,8 @@ pub async fn send_chat_stream(
             'anthropic_stream: loop {
                 let next_chunk = tokio::select! {
                     biased;
-                    chunk = stream.next() => chunk,
                     _ = wait_for_stream_abort(abort_flag.as_ref()) => None,
+                    chunk = stream.next() => chunk,
                 };
                 let Some(bytes) = resolve_provider_stream_item(
                     next_chunk,
@@ -5327,7 +5336,9 @@ pub async fn send_chat_stream(
                     for line in chunk_str.lines() {
                         if let Some(rest) = line.strip_prefix("data:") {
                             let data = rest.trim();
-                            if data == "[DONE]" {
+                            if terminal.check_abort(&abort_flag, &mut stop_reason)
+                                || data == "[DONE]"
+                            {
                                 break 'anthropic_stream;
                             }
                             let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -5345,8 +5356,7 @@ pub async fn send_chat_stream(
                                     json["delta"]["stop_reason"].as_str(),
                                     Some("error" | "schema_enforcement_failed")
                                 );
-                            if failed && abort_flag.load(Ordering::Acquire) {
-                                terminal.on_abort(&mut stop_reason);
+                            if terminal.check_abort(&abort_flag, &mut stop_reason) {
                                 break 'anthropic_stream;
                             }
                             if terminal != ProviderTerminal::Pending {
@@ -5519,8 +5529,8 @@ pub async fn send_chat_stream(
             'openai_stream: loop {
                 let next_chunk = tokio::select! {
                     biased;
-                    chunk = stream.next() => chunk,
                     _ = wait_for_stream_abort(abort_flag.as_ref()) => None,
+                    chunk = stream.next() => chunk,
                 };
                 let aborted = abort_flag.load(Ordering::Acquire);
                 let eof = next_chunk.is_none() && !aborted;
@@ -5546,7 +5556,9 @@ pub async fn send_chat_stream(
                     for line in chunk_str.lines() {
                         if let Some(rest) = line.strip_prefix("data:") {
                             let data = rest.trim();
-                            if data == "[DONE]" {
+                            if terminal.check_abort(&abort_flag, &mut stop_reason)
+                                || data == "[DONE]"
+                            {
                                 break 'openai_stream;
                             }
                             let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -5634,8 +5646,7 @@ pub async fn send_chat_stream(
                             // 同じフレームの最後の本文を渡してから終了理由を確定する。
                             let finish_error = choice["finish_reason"] == "error";
                             let failed = finish_error || stream_error_event(&json);
-                            if failed && abort_flag.load(Ordering::Acquire) {
-                                terminal.on_abort(&mut stop_reason);
+                            if terminal.check_abort(&abort_flag, &mut stop_reason) {
                                 break 'openai_stream;
                             }
                             if terminal != ProviderTerminal::Pending {
@@ -10835,7 +10846,8 @@ mod tests {
         Disconnect,
         HoldOpen,
         SendAgain,
-        AbortOnChunk,
+        AbortOnFirstEvent,
+        AbortBetweenChunks,
     }
 
     async fn http_stream(
@@ -10846,13 +10858,14 @@ mod tests {
     ) -> anyhow::Result<(anyhow::Result<()>, StreamEvents)> {
         struct Events {
             items: Mutex<StreamEvents>,
-            abort_on_chunk: Option<Arc<std::sync::atomic::AtomicBool>>,
+            abort_on_first: Option<Arc<std::sync::atomic::AtomicBool>>,
         }
         impl emit::StreamEmitter for Events {
             fn emit(&self, channel: &str, payload: serde_json::Value) {
-                self.items.lock().unwrap().push((channel.into(), payload));
-                if channel == "chat:stream-chunk" {
-                    if let Some(flag) = &self.abort_on_chunk {
+                let mut items = self.items.lock().unwrap();
+                items.push((channel.into(), payload));
+                if items.len() == 1 {
+                    if let Some(flag) = &self.abort_on_first {
                         flag.store(true, Ordering::Release);
                     }
                 }
@@ -10874,9 +10887,18 @@ mod tests {
             let incomplete =
                 send_again || matches!(mode, StreamMode::Disconnect | StreamMode::HoldOpen);
             let length = body.len() + usize::from(incomplete);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-            );
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n";
+            let response = if matches!(mode, StreamMode::AbortBetweenChunks) {
+                // 最初の emit で停止。次の HTTP chunk も既に読み取れる状態にする。
+                let (first, rest) = body.split_at(body.find("\n\n").unwrap() + 2);
+                format!(
+                    "{headers}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{rest}\r\n0\r\n\r\n",
+                    first.len(), rest.len()
+                )
+            } else {
+                format!("{headers}Content-Length: {length}\r\n\r\n{body}")
+            };
             socket.write_all(response.as_bytes()).await?;
             if send_again {
                 // 最初の応答を閉じずに、同じ宛先への次の送信を受け付ける。
@@ -10896,7 +10918,11 @@ mod tests {
         let flag = Arc::default();
         let events = Events {
             items: Mutex::default(),
-            abort_on_chunk: matches!(mode, StreamMode::AbortOnChunk).then(|| Arc::clone(&flag)),
+            abort_on_first: matches!(
+                mode,
+                StreamMode::AbortOnFirstEvent | StreamMode::AbortBetweenChunks
+            )
+            .then(|| Arc::clone(&flag)),
         };
         let send = ANTHROPIC_STREAM_PORT.scope(address.port(), async {
             send_chat_stream(&params, &[], flag, &events, "chat").await?;
@@ -10913,8 +10939,13 @@ mod tests {
         Ok((sent, events.items.into_inner().unwrap()))
     }
 
-    const FINAL_MARKERS: [(AiProvider, Option<&str>, &str); 4] = [
+    const FINAL_MARKERS: [(AiProvider, Option<&str>, &str); 5] = [
         (AiProvider::OpenaiCompatible, None, "[DONE]"),
+        (
+            AiProvider::OpenaiCompatible,
+            Some("responses"),
+            r#"{"type":"response.completed"}"#,
+        ),
         (AiProvider::OpenaiCompatible, Some("responses"), "[DONE]"),
         (AiProvider::Anthropic, None, r#"{"type":"message_stop"}"#),
         (AiProvider::Anthropic, None, "[DONE]"),
@@ -11005,40 +11036,145 @@ mod tests {
         Ok(())
     }
 
+    const STREAM_TERMINALS: [(AiProvider, Option<&str>, &str, &str); 3] = [
+        (
+            AiProvider::OpenaiCompatible,
+            None,
+            r#"{"choices":[{"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"content":"x"}}]}"#,
+        ),
+        (
+            AiProvider::Anthropic,
+            None,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}"#,
+        ),
+        (
+            AiProvider::OpenaiCompatible,
+            Some("responses"),
+            r#"{"type":"response.completed"}"#,
+            r#"{"type":"response.output_text.delta","delta":"x"}"#,
+        ),
+    ];
+
+    async fn assert_stream_stopped(
+        provider: &AiProvider,
+        variant: Option<&str>,
+        body: &str,
+        mode: StreamMode,
+    ) -> anyhow::Result<()> {
+        let (sent, mut events) = http_stream(provider, variant, body, mode).await?;
+        sent?;
+        let (channel, done) = events.pop().unwrap();
+        assert_eq!(channel, "chat:stream-done");
+        assert_eq!(events.len(), 1, "{body}");
+        assert_eq!(events[0].0, "chat:stream-chunk");
+        assert_eq!(events[0].1["delta"], "x");
+        assert_eq!(done["stop_reason"], "stopped", "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_abort_before_normal_terminal_chunk_is_stopped() -> anyhow::Result<()> {
+        for (provider, variant, stop, text) in STREAM_TERMINALS {
+            let body = format!("data: {text}\n\ndata: {stop}\n\n");
+            assert_stream_stopped(&provider, variant, &body, StreamMode::AbortBetweenChunks)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_normal_terminal_before_abort_keeps_end_turn() -> anyhow::Result<()> {
+        for (provider, variant, stop, text) in STREAM_TERMINALS {
+            // Responses は完了時の done、他の経路は終了理由の後の本文で停止する。
+            let body = format!("data: {stop}\n\ndata: {text}\n\ndata: [DONE]\n\n");
+            let (sent, mut events) =
+                http_stream(&provider, variant, &body, StreamMode::AbortOnFirstEvent).await?;
+            sent?;
+            let (channel, done) = events.pop().unwrap();
+            assert_eq!(channel, "chat:stream-done");
+            assert_eq!(done["stop_reason"], "end_turn");
+            if variant == Some("responses") {
+                assert!(events.is_empty());
+            } else {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].1["delta"], "x");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_abort_in_normal_terminal_chunk_is_stopped() -> anyhow::Result<()> {
+        for (provider, variant, stop, text) in STREAM_TERMINALS {
+            let body = format!("data: {text}\n\ndata: {stop}\n\n");
+            assert_stream_stopped(&provider, variant, &body, StreamMode::AbortOnFirstEvent).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn openai_stream_abort_on_final_delta_precedes_finish_reason() -> anyhow::Result<()> {
+        let body =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_stream_stopped(
+            &AiProvider::OpenaiCompatible,
+            None,
+            body,
+            StreamMode::AbortOnFirstEvent,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn stream_abort_before_final_marker_is_stopped() -> anyhow::Result<()> {
+        for (provider, variant, _, text) in STREAM_TERMINALS {
+            for (p, v, marker) in FINAL_MARKERS {
+                if p == provider && v == variant {
+                    let body = format!("data: {text}\n\ndata: {marker}\n\n");
+                    assert_stream_stopped(&provider, variant, &body, StreamMode::AbortOnFirstEvent)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stream_abort_on_text_wins_over_error_frame() -> anyhow::Result<()> {
-        for (provider, variant, stop, text) in [
-            (
-                AiProvider::OpenaiCompatible,
-                None,
-                r#"{"choices":[{"finish_reason":"stop"}]}"#,
-                r#"{"choices":[{"delta":{"content":"x"}}]}"#,
-            ),
-            (
-                AiProvider::Anthropic,
-                None,
-                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
-                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}"#,
-            ),
-            (
-                AiProvider::OpenaiCompatible,
-                Some("responses"),
-                r#"{"type":"response.completed"}"#,
-                r#"{"type":"response.output_text.delta","delta":"x"}"#,
-            ),
-        ] {
+        for (provider, variant, stop, text) in STREAM_TERMINALS {
             for (first, expected) in [(stop, "end_turn"), ("{}", "stopped")] {
                 let body =
                     format!("data: {first}\n\ndata: {text}\n\ndata: {{\"type\":\"error\"}}\n\n");
                 let (sent, events) =
-                    http_stream(&provider, variant, &body, StreamMode::AbortOnChunk).await?;
+                    http_stream(&provider, variant, &body, StreamMode::AbortOnFirstEvent).await?;
                 sent?;
-                assert_eq!(events.len(), 2);
-                assert_eq!(events[0].1["delta"], "x");
-                assert_eq!(events[1].0, "chat:stream-done");
-                assert_eq!(events[1].1["stop_reason"], expected, "{first} → {text}");
+                let (done, chunks) = events.split_last().unwrap();
+                if variant == Some("responses") && first == stop {
+                    assert!(chunks.is_empty());
+                } else {
+                    assert_eq!(chunks.len(), 1);
+                    assert_eq!(chunks[0].1["delta"], "x");
+                }
+                assert_eq!(done.0, "chat:stream-done");
+                assert_eq!(done.1["stop_reason"], expected, "{first} → {text}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_abort_precedes_ready_bytes_before_terminal() -> anyhow::Result<()> {
+        let mut reason = "end_turn".to_string();
+        let item = resolve_provider_stream_item(
+            Some(Ok::<_, &str>("data: [DONE]\n\n")),
+            true,
+            ProviderTerminal::Pending,
+            &mut reason,
+        )?;
+        assert!(item.is_none());
+        assert_eq!(reason, "stopped");
         Ok(())
     }
 
@@ -11109,6 +11245,111 @@ mod tests {
         assert_eq!(events[0].1["delta"], "本文");
         assert_eq!(events[1].0, "chat:stream-done");
         assert_eq!(events[1].1["stop_reason"], "missing_terminal");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_stream_keeps_first_terminal_text_reason_and_usage() -> anyhow::Result<()> {
+        for (event, reason) in [
+            ("response.completed", "end_turn"),
+            ("response.incomplete", "length"),
+        ] {
+            let terminal = serde_json::json!({
+                "type": event,
+                "response": {
+                    "output": [{"type":"message","content":[{"type":"output_text","text":"本文"}]}],
+                    "usage": {"input_tokens":5,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}
+                }
+            });
+            let body = format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"本\"}}\n\ndata: {terminal}\n\n\
+                 data: {{\"type\":\"response.output_text.delta\",\"delta\":\"追加\"}}\n\n\
+                 data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{{\"output_tokens\":9}}}}}}\n\n\
+                 data: {{\"type\":\"error\"}}\n\n"
+            );
+            let (sent, events) = http_stream(
+                &AiProvider::OpenaiCompatible,
+                Some("responses"),
+                &body,
+                StreamMode::Eof,
+            )
+            .await?;
+            sent?;
+            let (done, chunks) = events.split_last().unwrap();
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].1["delta"], "本");
+            assert_eq!(chunks[1].1["delta"], "文");
+            assert_eq!(done.0, "chat:stream-done");
+            assert_eq!(done.1["stop_reason"], reason);
+            assert_eq!(done.1["input_tokens"], 5);
+            assert_eq!(done.1["output_tokens"], 3);
+            assert_eq!(done.1["cache_read_tokens"], 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_stream_does_not_splice_a_different_final_text() -> anyhow::Result<()> {
+        assert_openai_stream_endings(
+            Some("responses"),
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"本文\"}\n\n",
+            &[(
+                r#"data: {"type":"response.completed","response":{"output_text":"別の返答"}}"#,
+                "end_turn",
+            )],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn responses_stream_abort_on_text_precedes_completion() -> anyhow::Result<()> {
+        for body in [
+            concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"xy\"}}\n\n",
+            ),
+            "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"x\"}}\n\n",
+        ] {
+            assert_stream_stopped(
+                &AiProvider::OpenaiCompatible,
+                Some("responses"),
+                body,
+                StreamMode::AbortOnFirstEvent,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_stream_failed_keeps_text_and_usage_without_eof() -> anyhow::Result<()> {
+        let failure = serde_json::json!({
+            "type": "response.failed",
+            "response": {
+                "output_text": "本文",
+                "error": {"message":"failed"},
+                "usage": {"input_tokens":5,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}
+            }
+        });
+        let body = format!("data: {failure}\n\ndata: {{\"type\":\"response.completed\"}}\n\n");
+        let (sent, events) = http_stream(
+            &AiProvider::OpenaiCompatible,
+            Some("responses"),
+            &body,
+            StreamMode::HoldOpen,
+        )
+        .await?;
+        let error = sent.unwrap_err();
+        assert_eq!(error.to_string(), "failed");
+        let failure = error
+            .downcast_ref::<ai_responses::ResponsesStreamFailure>()
+            .unwrap();
+        assert_eq!(failure.input_tokens, Some(5));
+        assert_eq!(failure.output_tokens, Some(3));
+        assert_eq!(failure.cache_read_tokens, Some(2));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "chat:stream-chunk");
+        assert_eq!(events[0].1["delta"], "本文");
         Ok(())
     }
 
@@ -11186,7 +11427,7 @@ mod tests {
         sent?;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "chat:stream-done");
-        assert_eq!(events[0].1["stop_reason"], "missing_terminal");
+        assert_eq!(events[0].1["stop_reason"], "end_turn");
         Ok(())
     }
 
@@ -11226,7 +11467,12 @@ mod tests {
                 sent?;
                 let (channel, done) = events.last().unwrap();
                 assert_eq!(channel, "chat:stream-done");
-                assert_eq!(done["stop_reason"], expected, "{stop} → {late}");
+                if variant == Some("responses") {
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(done["stop_reason"], "end_turn", "{stop} → {late}");
+                } else {
+                    assert_eq!(done["stop_reason"], expected, "{stop} → {late}");
+                }
             }
         }
         Ok(())
