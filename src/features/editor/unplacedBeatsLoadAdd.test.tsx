@@ -27,6 +27,15 @@ import {
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import * as mountApi from "@/features/external-mount/api";
+import {
+  forgetDiskContents,
+  rememberDiskContent,
+} from "@/features/external-mount/diskContentBaseline";
+import {
+  _resetWriteBackTimers,
+  flushAllWriteBacksStrict,
+} from "@/features/external-mount/writeBack";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import * as treeApi from "@/features/tree/api";
@@ -74,6 +83,10 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import * as registry from "./inlineAi/editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { LinearSceneBlock } from "./LinearSceneBlock";
+import {
+  buildLinearPinnedIndexes,
+  extractLinearVirtualIndexes,
+} from "./linearVirtualization";
 import { SceneBeatNode } from "./SceneBeatNode";
 import {
   append,
@@ -148,12 +161,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-type Mode = "central" | "linear";
-function pane(mode: Mode, node = scene) {
+const modes = ["central", "linear"] as const;
+type Mode = (typeof modes)[number];
+function pane(mode: Mode, node = scene, groupIndex: 0 | 1 = 0) {
   return mode === "central" ? (
     <EditorPane
       nodeId={node.id}
-      groupIndex={0}
+      groupIndex={groupIndex}
       contentType="scene"
       onFocus={noop}
     />
@@ -306,7 +320,238 @@ function placedEditor() {
   return editor;
 }
 
-describe.each(["central", "linear"] as const)("%s", (mode) => {
+describe.each(modes)("%s: 読めない未配置列", (mode) => {
+  const raw = JSON.stringify([saved]).slice(0, -1);
+
+  beforeEach(() => {
+    db.row.unplacedBeatsDoc = raw;
+  });
+
+  it("中央と分割し、相手の本文を受けた側で交互に保存する", async () => {
+    const left = render(pane("central"));
+    await ready(left.container);
+    const right = render(pane(mode, scene, 1));
+    await ready(right.container);
+    for (const [writer, reader, text] of [
+      [left, right, "a"],
+      [right, left, "b"],
+      [left, right, "c"],
+    ] as const) {
+      const expected = docText(db.row.content) + text;
+      append(editorIn(writer.container), text);
+      await flush();
+      expect(docText(db.row.content)).toBe(expected);
+      expect(db.row.unplacedBeatsDoc).toBe(raw);
+      await ready(reader.container, expected);
+    }
+    expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([0, 1, 2]);
+  });
+
+  it("競合の帯で編集中の内容を保持し、相手の版に対して保存する", async () => {
+    const view = render(pane(mode));
+    await ready(view.container);
+    append(editorIn(view.container), "x");
+    db.outsideWrite({ content: doc("outside") });
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: ID,
+        domain: "editor",
+        opType: "scene.update",
+        entityId: ID,
+      });
+    });
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("external-edit-keep")).toBeNull(),
+    );
+    await flush();
+    expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([1]);
+    expect(docText(db.row.content)).toBe("old bodyx");
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+  });
+
+  it("外部フォルダの場面は本文を保存し、ファイルにも書き戻す", async () => {
+    const sourceUri = "external-root://root/s.md";
+    const node = { ...scene, sourceUri };
+    useTreeStore.setState({ nodes: [node] });
+    db = installSceneStorage(node, raw);
+    rememberDiskContent(ID, sourceUri, "old body");
+    onTestFinished(() => {
+      _resetWriteBackTimers();
+      forgetDiskContents();
+    });
+    vi.spyOn(mountApi, "readExternalFile").mockResolvedValue("old body");
+    const write = vi.spyOn(mountApi, "writeExternalFile").mockResolvedValue();
+    const sync = vi.spyOn(treeApi, "updateNode").mockResolvedValue(undefined);
+    const view = render(pane(mode, node));
+    await ready(view.container);
+    append(editorIn(view.container), "x");
+    await flush();
+    await flushAllWriteBacksStrict();
+    expect(write).toHaveBeenCalledWith(
+      "root",
+      "s.md",
+      expect.stringContaining("old bodyx"),
+    );
+    expect(sync).toHaveBeenCalledWith(ID, { sourceMtime: expect.any(String) });
+    expect(docText(db.row.content)).toBe("old bodyx");
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+  });
+
+  it("メモは本文だけを保存する", async () => {
+    const node = { ...scene, nodeType: "note" as const };
+    useTreeStore.setState({ nodes: [node] });
+    db = installSceneStorage(node, raw);
+    const view = render(pane(mode, node));
+    await ready(view.container);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(docText(db.row.content)).toBe("old bodyx");
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+  });
+
+  it("別の中央画面で配置済みプレビューを埋めた後の版で保存する", async () => {
+    const body = JSON.parse(doc("old body"));
+    body.content.unshift({
+      type: "sceneBeat",
+      attrs: { id: "placed" },
+      content: [{ type: "text", text: "beat" }],
+    });
+    db.row.content = JSON.stringify(body);
+    useTreeStore.setState({
+      nodePreviews: { [ID]: { placed: '["beat"]', unplaced: null } },
+    });
+    const view = render(pane(mode));
+    await ready(view.container, "beatold body");
+    act(() => useTreeStore.setState({ nodePreviews: {} }));
+    const peer = render(pane("central", scene, 1));
+    await ready(peer.container, "beatold body");
+    expect(db.writeCommands()).toEqual(["tree_node_patch"]);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([1]);
+    expect(docText(db.row.content)).toBe("beatold bodyx");
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+  });
+
+  it("分割・再表示後も、追加を取り消すまで未保存のまま残す", async () => {
+    header();
+    const view = render(pane(mode));
+    await ready(view.container);
+    act(() => store().addBeat(ID, saved));
+    await expect(flush()).rejects.toThrow();
+    expect(dirty()).toBe(true);
+    if (mode === "central") {
+      const peer = render(pane("central", scene, 1));
+      await ready(peer.container);
+    } else {
+      view.rerender(
+        <LinearSceneBlock
+          sceneId={ID}
+          isMounted={false}
+          isActive={false}
+          placeholderHeight={100}
+          onHeightChange={noop}
+          onFocus={noop}
+        />,
+      );
+      view.rerender(pane(mode));
+      await ready(view.container);
+    }
+    expect(dirty()).toBe(true);
+    await expect(flush()).rejects.toThrow();
+    expect(dirty()).toBe(true);
+    expect(current()).toEqual([saved]);
+    expect(screen.getByTestId("beat-item-menu-saved")).toBeInTheDocument();
+    expect(db.bodyWrites()).toEqual([]);
+    act(() => store().removeBeat(ID, saved.id));
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(docText(db.row.content)).toBe("old bodyx");
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+    expect(dirty()).toBe(false);
+  });
+});
+
+it("閉じたリニアの本文にも変更があれば、追加の取消後に保存する", async () => {
+  db.row.unplacedBeatsDoc = "[";
+  const view = render(pane("linear"));
+  await ready(view.container);
+  append(editorIn(view.container), "x");
+  act(() => store().addBeat(ID, saved));
+  await expect(flush()).rejects.toThrow();
+  view.unmount();
+  await expect(flush()).rejects.toThrow();
+  expect(db.bodyWrites()).toEqual([]);
+  act(() => store().removeBeat(ID, saved.id));
+  await flush();
+  expect(docText(db.row.content)).toBe("old bodyx");
+  expect(db.row.unplacedBeatsDoc).toBe("[");
+  expect(collectEditorRecoveryDrafts()).toEqual([]);
+});
+
+it("リニアの表示範囲外でも未保存の場面を残し、戻って取り消せる", async () => {
+  db.row.unplacedBeatsDoc = "[";
+  const view = render(pane("linear"));
+  await ready(view.container);
+  act(() => store().addBeat(ID, saved));
+  await expect(flush()).rejects.toThrow();
+  const ids = [ID, ...Array.from({ length: 20 }, (_, i) => `s${i}`)];
+  for (const index of [20, 0]) {
+    const pinned = buildLinearPinnedIndexes(
+      ids,
+      ids[index],
+      useEditorSessionStore.getState().dirtyDocumentIds,
+      new Set(),
+    );
+    const rows = extractLinearVirtualIndexes(
+      { startIndex: index, endIndex: index, overscan: 3, count: ids.length },
+      pinned,
+    );
+    expect(rows).toContain(0);
+    view.rerender(
+      <LinearSceneBlock
+        sceneId={ID}
+        scene={scene}
+        isMounted={rows.includes(0)}
+        isActive={index === 0}
+        placeholderHeight={100}
+        onHeightChange={noop}
+        onFocus={noop}
+      />,
+    );
+  }
+  await expect(flush()).rejects.toThrow();
+  expect(dirty()).toBe(true);
+  expect(current()).toEqual([saved]);
+  act(() => store().removeBeat(ID, saved.id));
+  append(editorIn(view.container), "x");
+  await flush();
+  expect(docText(db.row.content)).toBe("old bodyx");
+  expect(db.row.unplacedBeatsDoc).toBe("[");
+  expect(dirty()).toBe(false);
+});
+
+it("単独サロゲートを含むビートを保存し、全消去して開き直す", async () => {
+  db.row.unplacedBeatsDoc = "[]";
+  const view = render(pane("central"));
+  await ready(view.container);
+  const beat = { ...saved, content: [{ type: "text", text: "\ud842" }] };
+  act(() => store().addBeat(ID, beat));
+  await flush();
+  expect(db.row.unplacedBeatsDoc).toBe(JSON.stringify([beat]));
+  act(() => store().removeBeat(ID, beat.id));
+  await flush();
+  expect(db.row.unplacedBeatsDoc).toBe("[]");
+  view.unmount();
+  store().clearScene(ID);
+  const reopened = render(pane("linear"));
+  await ready(reopened.container);
+  expect(store().sceneBeats[ID]).toEqual([]);
+});
+
+describe.each(modes)("%s", (mode) => {
   describe.each(["初回", "読み直し"])("%s", (when) => {
     it("追加・生成・ドロップ・複製だけを無言で止め、解除後の追加を保存する", async () => {
       const info = vi.spyOn(toast, "info");

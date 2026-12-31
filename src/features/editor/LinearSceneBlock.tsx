@@ -85,7 +85,11 @@ import {
   startUnplacedBeatRead,
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
-import { beatsForBodySave, retainedBeatsOf } from "./beat/unplacedBeatBasis";
+import {
+  beatsForBodySave,
+  getUnreadableBeatBasis,
+  retainedBeatsOf,
+} from "./beat/unplacedBeatBasis";
 import {
   useAutoSave,
   type AutoSave,
@@ -287,6 +291,8 @@ function MountedSceneBlock({
   const editorInstanceIdRef = useRef(createEditorInstanceId("linear"));
   const [documentSaveSession] = useState(createDocumentSaveSession);
   const isDirtyRef = useRef(false);
+  // この場面の購読（mount）ごとの印。画面を外れると後始末で替わる。
+  const mountTokenRef = useRef<object | null>(null);
   // 外部 write feed (別プロセスの MCP 等) が「dirty でない scene の外部更新」
   // を検知すると nonce を進める。dep に入れて DB から再ロードする
   // (EditorPane の externalReloadNonce と同じ契約)。conflict バナーの
@@ -480,7 +486,6 @@ function MountedSceneBlock({
       const unplacedBeatsDoc = beatsForBodySave(
         sceneId,
         JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
-        sceneVersionRef.current,
         baselineAtStart,
       );
       const persisted = await persistSceneBody(sceneId, docAtStart, {
@@ -516,6 +521,7 @@ function MountedSceneBlock({
             version: persisted.contentVersion,
             contentJson: persisted.contentJson,
             unplacedBeatsDoc,
+            shownDoc: docAtStart,
           };
         }
         announcePersistedBinding(
@@ -558,6 +564,24 @@ function MountedSceneBlock({
       context?: AutoSaveSaveOptions,
       direct?: AutoSave["captureReservation"],
     ) => {
+      // 閉じた画面の失敗分がビートだけで、その編集も取り消されたら古い本文を再送しない。
+      const baseline = sceneBodyBaselineRef.current;
+      const retired = !mountTokenRef.current && getUnreadableBeatBasis(sceneId);
+      if (
+        retired &&
+        baseline?.shownDoc &&
+        baseline.shownDoc === editorRef.current?.state.doc &&
+        baseline.version === sceneVersionRef.current &&
+        baseline.unplacedBeatsDoc === retired.raw &&
+        retired.shown ===
+          JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId))
+      ) {
+        clearRetainedEditorRecoveryDraft(
+          documentKey,
+          editorInstanceIdRef.current,
+        );
+        return;
+      }
       const canSave = context?.canSaveBeforeInlineAi;
       const saveLatest = (saveContext?: DocumentSaveContext) => {
         if (canSave && !canSave()) throw new SaveDeferredError();
@@ -576,7 +600,7 @@ function MountedSceneBlock({
         );
       }
     },
-    [coreSave, documentKey, documentSaveSession],
+    [coreSave, documentKey, documentSaveSession, sceneId],
   );
 
   const autoSave = useAutoSave(saveFn, editorSettings.autoSaveDelay, {
@@ -617,8 +641,6 @@ function MountedSceneBlock({
     else resume();
   }, [hasExternalConflict, pause, resume]);
 
-  // この場面の購読（mount）ごとの印。画面を外れると後始末で替わる。
-  const mountTokenRef = useRef<object | null>(null);
   const handleKeepExternalEdit = useCallback(async () => {
     const token = mountTokenRef.current;
     const held = holdConflict(documentKey);
@@ -1430,10 +1452,22 @@ function MountedSceneBlock({
 
       if (!cancelled) {
         resetEditorHistory(editor!.view);
-        isDirtyRef.current = false;
+        // 再表示の前の未保存のビートは共有の置き場に残っている。
+        const unreadable = getUnreadableBeatBasis(sceneId);
+        if (unreadable && sceneBodyBaselineRef.current) {
+          sceneBodyBaselineRef.current.shownDoc = editor!.state.doc;
+        }
+        isDirtyRef.current =
+          !!unreadable &&
+          unreadable.shown !==
+            JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId));
         useEditorSessionStore
           .getState()
-          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+          .setDocumentDirty(
+            documentKey,
+            isDirtyRef.current,
+            editorInstanceIdRef.current,
+          );
         useExternalWriteStore.getState().shiftConflict(documentKey);
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are

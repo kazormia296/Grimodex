@@ -189,7 +189,6 @@ export async function saveEditorDocument(
         binding.id,
         stagedProse?.unplacedBeatsDoc ??
           services.readUnplacedBeatsDoc(binding.id),
-        binding.loadedVersion,
         sceneBodyBaseline,
       );
       const watch =

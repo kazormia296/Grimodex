@@ -57,11 +57,17 @@ export function getUnplacedBeatBasis(
   return basis && "doc" in basis ? basis : undefined;
 }
 
+export function getUnreadableBeatBasis(sceneId: string) {
+  const basis = bases.get(sceneId);
+  return basis && "raw" in basis ? basis : undefined;
+}
+
 export function recordUnreadableBeats(
   sceneId: string,
   raw: string,
   shown: UnplacedBeat[],
 ): void {
+  if (getUnreadableBeatBasis(sceneId)?.raw === raw) return;
   confirmed.delete(sceneId);
   bases.set(sceneId, { raw, shown: JSON.stringify(shown) });
 }
@@ -69,16 +75,14 @@ export function recordUnreadableBeats(
 export function beatsForBodySave(
   sceneId: string,
   current: string,
-  version: number,
   baseline: SceneBodyBaseline | null | undefined,
 ): string {
   const basis = bases.get(sceneId);
   if (basis && "raw" in basis) {
-    // 読めなかった列は、置き場に編集がなく、本文の版と原文も揃っている時だけ保持する。
+    // 分割先やメモには本文の土台が無いことがある。版は本文保存時の baseVersion で照合する。
     if (
       current === basis.shown &&
-      baseline?.version === version &&
-      baseline.unplacedBeatsDoc === basis.raw
+      (!baseline || baseline.unplacedBeatsDoc === basis.raw)
     ) {
       return basis.raw;
     }

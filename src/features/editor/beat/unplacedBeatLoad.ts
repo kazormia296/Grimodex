@@ -11,6 +11,7 @@ import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import {
   beatDocOf,
   beatDocOfList,
+  getUnreadableBeatBasis,
   recordUnreadableBeats,
   recordUnplacedBeatBasis,
 } from "./unplacedBeatBasis";
@@ -110,10 +111,8 @@ export function keepBeatsThroughLoad(beats: readonly { id: string }[]) {
 export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
   // 配列でない列は読込みを見送る（置き場も保存も触らない）。
   if (!Array.isArray(beats)) return;
-  // 壊れた行（null などの要素）は飛ばして開く。
-  const rows = beats.filter(
-    (beat) => beat != null && typeof beat === "object" && !Array.isArray(beat),
-  );
+  // beatDocOf・loadBeatOperationTarget と同じく、配列の行は残して Grid の書込み時に拒む。
+  const rows = beats.filter((beat) => beat != null && typeof beat === "object");
   const store = useUnplacedBeatsStore.getState();
   const kept = store
     .getBeats(sceneId)
@@ -133,7 +132,8 @@ export function loadUnplacedBeatDoc(
   let readable = false;
   let beats: unknown;
   try {
-    beats = JSON.parse(raw);
+    // 同じ原文の再読込みでは、部分表示の後に編集した置き場も入れ直さない。
+    if (getUnreadableBeatBasis(sceneId)?.raw !== raw) beats = JSON.parse(raw);
   } catch {
     // 列全体が読めない場合は、置き場には触らない。
   }
