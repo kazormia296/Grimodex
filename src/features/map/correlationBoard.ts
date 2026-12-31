@@ -183,8 +183,12 @@ export async function generateCorrelationBoard(
   // 2. cross-reference(本文全文 × rust matcher)。重いが一度きり。
   onProgress?.({ phase: "cross-reference" });
   const report = await buildCrossReferenceReportForProject(projectId);
-  if (report.some((e) => e.unavailable)) {
-    throw new Error(i18next.t("map.correlationDialog.generateFailed"));
+  const unreadable = [...new Set(report.filter((e) => e.unavailable).map((e) => e.entryName))];
+  if (unreadable.length > 0) {
+    const separator = i18next.language === "ja" ? "、" : ", ";
+    const shown = unreadable.slice(0, 5).join(separator);
+    const rest = unreadable.length > 5 ? separator + i18next.t("common.more", { count: unreadable.length - 5 }) : "";
+    throw new Error(i18next.t("map.correlation.unreadableAliases", { items: shown + rest }));
   }
 
   // 3. 共起ペア列挙。
