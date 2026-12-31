@@ -649,6 +649,19 @@ describe("再開の判定", () => {
     expect(judgeResume(before, current)).toEqual(expected);
   });
 
+  it("同じ版の hidden 段階でも再開を拒む", () => {
+    const current = now({
+      entries: [hidden],
+      phases: [
+        phase({
+          version: releasedTool.appliedPhases[0]!.phaseVersion,
+          contextModeOverride: "hidden",
+        }),
+      ],
+    });
+    expect(judgeResume(exposure([releasedTool]), current)).toEqual(blocked);
+  });
+
   it("P2 の本文と P1 の要約を露出していれば、記録の2件目にある P1 の hidden 化も検出する", () => {
     const p2Only = [{ phaseId: "p2", phaseVersion: bodyPhase.version }];
     const both = [
