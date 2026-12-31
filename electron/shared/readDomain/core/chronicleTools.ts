@@ -357,7 +357,7 @@ export async function getEventDetail(
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
   const view = readChronicleSceneView(ctx);
-  const { positionOf } = chronicleToolScene(
+  const { currentScene, positionOf } = chronicleToolScene(
     view,
     { events, sceneEvents: allSceneEvents, calendar },
     lang,
@@ -387,12 +387,6 @@ export async function getEventDetail(
     const excluded = await ctx.chronicle.listHiddenNoteIds(projectId);
     sceneLinks = sceneLinks.filter((s) => !excluded.has(s.sceneId));
   }
-  const { currentScene } = chronicleToolScene(
-    view,
-    { events, sceneEvents: allSceneEvents, calendar },
-    lang,
-  );
-
   const content = {
     id: ev.id,
     title: ev.title,

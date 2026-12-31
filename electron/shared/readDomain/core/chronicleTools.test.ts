@@ -292,7 +292,11 @@ describe("年表の読み取り結果の前後登録", () => {
         revealSceneId: "s2",
       }),
       event("current", { startTime: 200, startGranularity: "day" }),
-      event("after", { startTime: 300, startGranularity: "day" }),
+      event("after", {
+        startTime: 300,
+        startGranularity: "day",
+        revealSceneId: "s2",
+      }),
     ];
     const listAuthorOrders = vi.fn(async () => [
       order(item("before"), item("current")),
@@ -321,6 +325,7 @@ describe("年表の読み取り結果の前後登録", () => {
         { sceneId: "s3", eventId: "participant-end" },
       ],
       participants: [
+        { eventId: "after", codexEntryId: "guest", role: null },
         { eventId: "participant-end", codexEntryId: "guest", role: null },
       ],
       names: { person: "Person", guest: "Guest" },
@@ -329,16 +334,27 @@ describe("年表の読み取り結果の前後登録", () => {
     const output = async (
       tool: (typeof tools)[number][0],
       params: Record<string, unknown>,
-    ) =>
-      (await c.executors[tool](params, undefined, true)).content as {
-        authorOrders: { registered: { before: object; after: object }[] };
+    ) => {
+      const result = await c.executors[tool](params, undefined, true);
+      return {
+        content: result.content as {
+          authorOrders: { registered: { before: object; after: object }[] };
+        },
+        exposure: result.exposure,
       };
-    const listed = await output("list_events", {});
-    const detail = await output("get_event_detail", { eventId: "before" });
-    const timeline = await output("get_character_timeline", {
+    };
+    const listedOutput = await output("list_events", {});
+    const detailOutput = await output("get_event_detail", {
+      eventId: "before",
+    });
+    const timelineOutput = await output("get_character_timeline", {
       codexId: "person",
     });
-    const state = await output("get_chronicle_state", { sceneId: "s1" });
+    const stateOutput = await output("get_chronicle_state", { sceneId: "s1" });
+    const listed = listedOutput.content;
+    const detail = detailOutput.content;
+    const timeline = timelineOutput.content;
+    const state = stateOutput.content;
     const endpoint = (value: typeof listed, id: string) =>
       value.authorOrders.registered
         .flatMap(({ before, after }) => [before, after])
@@ -353,7 +369,18 @@ describe("年表の読み取り結果の前後登録", () => {
       revealScene: { id: "s2", revealedToReader: false },
     });
     expect(endpoint(detail, "current")).toMatchObject({ position: "current" });
-    expect(endpoint(detail, "after")).toMatchObject({ position: "after" });
+    expect(endpoint(detail, "after")).toMatchObject({
+      position: "after",
+      revealScene: { id: "s2", revealedToReader: false },
+    });
+    for (const result of [
+      listedOutput,
+      detailOutput,
+      timelineOutput,
+      stateOutput,
+    ]) {
+      expect(result.exposure?.map(({ entryId }) => entryId)).toContain("guest");
+    }
 
     const participantOnly = makeCtx({
       events: [event("visible"), event("participant-end")],
@@ -3070,7 +3097,6 @@ describe("get_chronicle_state", () => {
       title: "scene-s2",
       revealedToReader: false,
     });
-
     const active = await makeCtx(world).executors.get_chronicle_state({});
     expect(
       (active.content as { recentEvents: Array<Record<string, unknown>> })
