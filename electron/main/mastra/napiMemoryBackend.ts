@@ -1,4 +1,5 @@
 // Main 専用。renderer の command の契約（electron/shared/ipcContract.ts）には載せない（rendererIsolation の静的試験）。
+import type { CheckpointExposureItem } from "../../shared/agentRunCheckpointWire.js";
 import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
 import type { AgentWireBlock } from "./agentWire.js";
 
@@ -26,7 +27,13 @@ export interface MemoryStepInput extends MemoryStepRead {
   readonly calls: readonly MemoryStepCall[];
 }
 
+export interface MemoryStepCounts {
+  readonly tokensUsed: number;
+  readonly limitNoticeSend: number | null;
+}
+
 export interface MemoryStepOpen extends MemoryStepRead {
+  readonly counts?: MemoryStepCounts;
   readonly sdkMessageId: string;
   readonly calls: readonly Pick<
     MemoryStepCall,
@@ -41,7 +48,10 @@ export interface MemoryStepOpen extends MemoryStepRead {
 }
 
 export type MemoryStepFill = MemoryStepRead &
-  Pick<MemoryStepCall, "toolCallId" | "result" | "sourceBasis">;
+  Pick<MemoryStepCall, "toolCallId" | "result" | "sourceBasis"> & {
+    readonly counts?: MemoryStepCounts;
+    readonly exposure?: readonly CheckpointExposureItem[];
+  };
 
 /** Main-only typed Mastra memory commands exposed by the Native backend. */
 export interface NapiMemoryBackendLike {

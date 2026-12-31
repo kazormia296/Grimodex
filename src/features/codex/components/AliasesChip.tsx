@@ -5,10 +5,11 @@ import { AliasesField } from "./AliasesField";
 
 interface AliasesChipProps {
   aliases: string[];
-  onChange: (aliases: string[]) => void;
+  values?: unknown[] | null;
+  onChange: (aliases: unknown[]) => void;
 }
 
-export function AliasesChip({ aliases, onChange }: AliasesChipProps) {
+export function AliasesChip({ aliases, values, onChange }: AliasesChipProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -45,6 +46,7 @@ export function AliasesChip({ aliases, onChange }: AliasesChipProps) {
           <AliasesField
             label={t("codex.aliasesLabel")}
             aliases={aliases}
+            values={values}
             onChange={onChange}
             variant="hero"
           />

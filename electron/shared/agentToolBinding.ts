@@ -1,3 +1,4 @@
+import type { CheckpointExposureItem } from "./agentRunCheckpointWire.js";
 import type { AnalysisReadBasisEntryV1 } from "./agentRunTypes.js";
 
 /**
@@ -23,5 +24,6 @@ export interface MastraAgentToolBinding {
     tokensUsed: number;
     summary: string;
     sourceBasis?: readonly AnalysisReadBasisEntryV1[];
+    exposure?: readonly CheckpointExposureItem[];
   }>;
 }

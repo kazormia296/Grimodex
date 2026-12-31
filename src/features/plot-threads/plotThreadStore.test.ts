@@ -278,6 +278,71 @@ describe("plotThreadStore", () => {
     expect(persisted.size).toBe(2);
   });
 
+  describe("予定の作成要求 ID の解放", () => {
+    const state = usePlotThreadStore.getState;
+    const createPlan = vi.mocked(createPlotThreadPlan);
+    const add = () =>
+      state().addPlan("t1", {
+        note: "first",
+        phaseType: null,
+        sortOrder: "a0",
+      });
+
+    beforeEach(() => {
+      usePlotThreadStore.setState({ threads: [row("t1", "a0")] });
+      createPlan.mockImplementation(async (_, plan) => ({
+        ...plan,
+        afterNodeId: null,
+        version: 0,
+        createdAt: "x",
+        updatedAt: "x",
+      }));
+    });
+
+    function expectNewRequestId() {
+      const ids = createPlan.mock.calls.map(([, , requestId]) => requestId);
+      expect(ids).toEqual([expect.any(String), expect.any(String)]);
+      expect(ids[1]).not.toBe(ids[0]);
+    }
+
+    it("確定失敗の後は同じ予定でも新しい要求 ID で作成する", async () => {
+      const error = new IpcInvokeError("plot_thread_plan_create", {
+        code: "UNKNOWN",
+        message: "plot thread not found in project",
+        retryable: false,
+        outcome: "failed",
+      });
+      createPlan.mockRejectedValueOnce(error);
+      await expect(add()).rejects.toBe(error);
+      await add();
+      expectNewRequestId();
+    });
+
+    it("作品を切り替えて戻ると結果不明の要求 ID を再利用しない", async () => {
+      const error = unknownCreateError("plot_thread_plan_create");
+      createPlan.mockRejectedValueOnce(error);
+      await expect(add()).rejects.toBe(error);
+      currentProject.value = "p2";
+      state().resetForProject("p2");
+      currentProject.value = "p1";
+      state().resetForProject("p1");
+      usePlotThreadStore.setState({ threads: [row("t1", "a0")] });
+      await add();
+      expectNewRequestId();
+    });
+
+    it("追加を取り消してやり直すと同じ予定を別の要求 ID で作り直す", async () => {
+      const history = useGlobalHistoryStore.getState;
+      await add();
+      const [first] = state().plans;
+      await history().undo();
+      expect(state().plans).toEqual([]);
+      await history().redo();
+      expect(state().plans).toEqual([first]);
+      expectNewRequestId();
+    });
+  });
+
   it("同じ予定の応答が重なっても追加の履歴は一段にする", async () => {
     const state = usePlotThreadStore.getState;
     usePlotThreadStore.setState({ threads: [row("t1", "a0")] });

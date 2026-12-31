@@ -51,7 +51,10 @@ import type {
   AgentWireArgs,
   AgentWireToolDefinition,
 } from "./agentWire.js";
-import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
+import type {
+  MemoryStepCounts,
+  ScopedMemoryBackend,
+} from "./napiMemoryBackend.js";
 import type { restoreDurableMastraHistory } from "./durableMemoryHistory.js";
 import { createDurableMemorySteps } from "./durableMemorySteps.js";
 import {
@@ -160,7 +163,9 @@ export interface MastraAgentTurnInput {
       readonly runId: string;
       readonly turnId: string;
       readonly assistantMessageId: string;
+      readonly getCounts?: (nextSend: number | null) => MemoryStepCounts;
     };
+    readonly onMissingExposure?: () => void;
     readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
     readonly summary?: {
@@ -637,6 +642,8 @@ function createRuntime(
           memory.durableRun.assistantMessageId,
           input.signal,
           providerIdsBySdkId,
+          memory.durableRun.getCounts,
+          memory.onMissingExposure,
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
@@ -723,8 +730,7 @@ function createRuntime(
               isTurnStopped: input.isTurnStopped,
               onToolStart: input.onToolStart,
               onToolResult: input.onToolResult,
-              onSourceBasis: steps?.recordSource,
-              fillToolStep: steps?.fill,
+              steps,
             })
           : undefined;
       const { model } = createAgentLanguageModel({
