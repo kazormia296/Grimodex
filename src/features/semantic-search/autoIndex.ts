@@ -19,8 +19,8 @@ import {
   eventsIndexStatus,
   eventsReindexAll,
   semanticIndexStatus,
-  semanticReindexAll,
 } from "./api";
+import { scheduleSceneIndex } from "./scheduler";
 import {
   createReindexRunId,
   useReindexProgressStore,
@@ -307,7 +307,7 @@ export async function ensureSceneIndexed(
 
   let runId: string | null = null;
   try {
-    const status = await semanticIndexStatus(projectId);
+    const status = await semanticIndexStatus(projectId, true);
     if (stopStaleAttempt(scope, sceneAttempted)) return;
     const incomplete =
       status.indexedSceneCount < status.nonemptySceneCount ||
@@ -336,7 +336,7 @@ export async function ensureSceneIndexed(
       "semantic-search",
       `scene auto back-index: ${status.indexedSceneCount}/${status.nonemptySceneCount} indexable, stale=${status.staleChunkCount} → reindexing`,
     );
-    const n = await semanticReindexAll(projectId, runId);
+    const n = await scheduleSceneIndex({ projectId, runId, onOpen: true });
     if (stopStaleAttempt(scope, sceneAttempted)) return;
     debugLog.info("semantic-search", `scene auto back-index done: ${n} chunks`);
   } catch (e) {
@@ -382,9 +382,11 @@ export async function ensureSemanticIndexesOnOpen(
   await ensureSceneIndexed(projectId, scope.workspaceKey);
 }
 
-/** 保存後の予約が取り消された場合、同じ作品に戻っても本文の hash を再確認する。 */
+/** 保存後の予約を取り消した場合、同じ作品に戻っても補完を再開する。 */
 export function resetSceneIndexGuardForLifecycle(): void {
-  if (activeScopeGuardKey) sceneAttempted.delete(activeScopeGuardKey);
+  if (!activeScopeGuardKey) return;
+  sceneAttempted.delete(activeScopeGuardKey);
+  chatAttempted.delete(activeScopeGuardKey);
 }
 
 /** Reset this workspace/project's once-per-session guards after language change. */

@@ -21,11 +21,12 @@
 
 #![allow(dead_code)]
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use crate::index::freshness::{saved_scene, IndexSpec, SceneKey};
 use anyhow::{anyhow, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use grimodex_db::Database;
@@ -47,6 +48,7 @@ pub struct CachedChunk {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
+    pub index_key: SceneKey,
     pub scene_id: String,
     pub scene_title: String,
     pub chunk_text: String,
@@ -74,12 +76,14 @@ struct CacheEntry {
 /// `Arc` を返すことで、cache hit 時にロックを早期 release してから scoring を行える。
 pub struct SearchCache {
     inner: Mutex<HashMap<String, CacheEntry>>,
+    attempted: Mutex<HashSet<(String, String, String)>>,
 }
 
 impl Default for SearchCache {
     fn default() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            attempted: Mutex::default(),
         }
     }
 }
@@ -87,6 +91,13 @@ impl Default for SearchCache {
 impl SearchCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// epoch をまたがず、失敗やキャッシュ追い出しでも再試行しない。
+    pub(crate) fn request_repair(&self, project: &str, scene: &str, hash: &str) -> bool {
+        self.attempted
+            .lock()
+            .is_ok_and(|mut set| set.insert((project.into(), scene.into(), hash.into())))
     }
 
     /// scene_id のキャッシュエントリを取り出す。識別子が一致しない stale エントリは
@@ -193,32 +204,37 @@ pub fn load_scene_chunks_from_db(
                AND sc.chunker_version = ?
              ORDER BY sc.chunk_index",
         )?;
-        let rows = stmt.query_map(
-            params![scene_id, model_id, embedding_dim as i64, chunker_version],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, f64>(3)? as f32,
-                    row.get::<_, Vec<u8>>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            },
-        )?;
+        let mut rows = stmt.query(params![
+            scene_id,
+            model_id,
+            embedding_dim as i64,
+            chunker_version
+        ])?;
         let mut out = Vec::new();
-        for r in rows {
-            let (text, char_start, char_end, dialogue_ratio, embedding_bytes, title, content_hash) =
-                r?;
-            let expected_bytes = embedding_dim * 4;
-            if embedding_bytes.len() != expected_bytes {
-                return Err(anyhow!(
-                    "scene_id={scene_id} embedding bytes {} != dim {} * 4 = {}",
-                    embedding_bytes.len(),
-                    embedding_dim,
-                    expected_bytes
-                ));
+        while let Some(row) = rows.next()? {
+            // 個々の壊れた候補だけを落とし、SQL 自体の失敗は伝播する。
+            let (
+                Ok(text),
+                Ok(char_start),
+                Ok(char_end),
+                Ok(ratio),
+                Ok(embedding_bytes),
+                Ok(title),
+                Ok(content_hash),
+            ) = (
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                row.get::<_, f64>(3),
+                row.get::<_, Vec<u8>>(4),
+                row.get(5),
+                row.get(6),
+            )
+            else {
+                continue;
+            };
+            if embedding_bytes.len() != embedding_dim * 4 {
+                continue;
             }
             let mut embedding = Vec::with_capacity(embedding_dim);
             for i in 0..embedding_dim {
@@ -230,6 +246,9 @@ pub fn load_scene_chunks_from_db(
                     embedding_bytes[off + 3],
                 ]));
             }
+            if !embedding.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             out.push(CachedChunk {
                 scene_id: scene_id.to_string(),
                 scene_title: title,
@@ -237,7 +256,7 @@ pub fn load_scene_chunks_from_db(
                 chunk_text: text,
                 char_start,
                 char_end,
-                dialogue_ratio,
+                dialogue_ratio: ratio as f32,
                 embedding,
             });
         }
@@ -245,31 +264,15 @@ pub fn load_scene_chunks_from_db(
     })
 }
 
-/// 指定 project_id 配下で、現行 model/dim/chunker_version に一致する chunks を持つ
-/// scene_id 一覧を返す。保管中の場面は含めない（索引と cache に残る chunk は読まれない）。
-/// `run_search` がスコープ未指定時に走査対象を決めるのに使う。
-pub fn list_indexed_scene_ids(
-    db: &Database,
-    project_id: &str,
-    model_id: &str,
-    embedding_dim: usize,
-    chunker_version: &str,
-) -> Result<Vec<String>> {
+/// 仕様が違う行も補修の対象。ベクトルそのものは現行仕様のものだけを読む。
+fn list_search_scene_ids(db: &Database, project_id: &str) -> Result<Vec<String>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT sc.scene_id
-             FROM scene_chunks sc
-             JOIN tree_nodes tn ON sc.scene_id = tn.id
-             WHERE tn.project_id = ?
-               AND tn.archived_at IS NULL
-               AND sc.model_id = ?
-               AND sc.embedding_dim = ?
-               AND sc.chunker_version = ?",
+            "SELECT tn.id FROM tree_nodes tn
+             WHERE tn.project_id = ? AND tn.node_type = 'scene' AND tn.archived_at IS NULL
+             AND (tn.char_count > 0 OR EXISTS (SELECT 1 FROM scene_chunks sc WHERE sc.scene_id = tn.id))",
         )?;
-        let rows = stmt.query_map(
-            params![project_id, model_id, embedding_dim as i64, chunker_version],
-            |row| row.get::<_, String>(0),
-        )?;
+        let rows = stmt.query_map([project_id], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -278,25 +281,11 @@ pub fn list_indexed_scene_ids(
     })
 }
 
-fn current_scene_title_and_hash(
-    db: &Database,
-    scene_id: &str,
-    project_id: &str,
-    include_archived: bool,
-) -> Result<Option<(String, String)>> {
-    let row = db.with_conn(|conn| {
-        let mut stmt = conn.prepare_cached(
-            "SELECT title, content FROM tree_nodes
-             WHERE id = ? AND project_id = ? AND node_type = 'scene'
-               AND (archived_at IS NULL OR ?)",
-        )?;
-        Ok(stmt
-            .query_row(params![scene_id, project_id, include_archived], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .optional()?)
-    })?;
-    Ok(row.map(|(title, content)| (title, crate::index::compute_content_hash(&content))))
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneSearchResult {
+    pub hits: Vec<SearchHit>,
+    pub repair_scene_ids: Vec<String>,
 }
 
 /// Verify that an explicitly scoped scene belongs to the requested project.
@@ -378,6 +367,39 @@ pub fn run_search(
     embedding_dim: usize,
     chunker_version: &str,
 ) -> Result<Vec<SearchHit>> {
+    Ok(search_with_repairs(
+        db,
+        cache,
+        query_embedding,
+        project_id,
+        scene_scope,
+        limit,
+        description_mode,
+        IndexSpec {
+            model: model_id,
+            dim: embedding_dim,
+            chunker: chunker_version,
+        },
+    )?
+    .hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_with_repairs(
+    db: &Database,
+    cache: &SearchCache,
+    query_embedding: &[f32],
+    project_id: &str,
+    scene_scope: Option<&str>,
+    limit: usize,
+    description_mode: bool,
+    spec: IndexSpec<'_>,
+) -> Result<SceneSearchResult> {
+    let IndexSpec {
+        model: model_id,
+        dim: embedding_dim,
+        chunker: chunker_version,
+    } = spec;
     if query_embedding.len() != embedding_dim {
         return Err(anyhow!(
             "query_embedding dim {} != configured embedding_dim {}",
@@ -386,8 +408,21 @@ pub fn run_search(
         ));
     }
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok(SceneSearchResult::default());
     }
+    let mut repair_scene_ids = Vec::new();
+    let mut check = |id: &str| -> Result<_> {
+        let Some(scene) = saved_scene(db, project_id, id, scene_scope.is_some(), spec)? else {
+            return Ok(None);
+        };
+        if let Some(key) = scene.current {
+            return Ok(Some((scene.title, key)));
+        }
+        if cache.request_repair(project_id, id, &scene.hash) {
+            repair_scene_ids.push(id.to_owned());
+        }
+        Ok(None)
+    };
 
     // 1) 検索対象 scene_id リスト
     let scene_ids: Vec<String> = match scene_scope {
@@ -399,7 +434,7 @@ pub fn run_search(
             }
             vec![scene_id.to_string()]
         }
-        None => list_indexed_scene_ids(db, project_id, model_id, embedding_dim, chunker_version)?,
+        None => list_search_scene_ids(db, project_id)?,
     };
 
     // 2) cache から取得 or DB load + cache put
@@ -417,6 +452,7 @@ pub fn run_search(
                 )?;
                 // 空の読み出しには、後で本文と照合できる hash がない。
                 if chunks.is_empty() {
+                    check(scene_id)?;
                     continue;
                 }
                 let arc = Arc::new(chunks);
@@ -449,26 +485,22 @@ pub fn run_search(
 
     // 複数のチャンクが上位に入っても、本文の読み直しと hash 計算は場面ごとに一度。
     let mut scenes = HashMap::new();
-    current_top_hits(scored, limit, |score, chunk| {
+    let hits = current_top_hits(scored, limit, |score, chunk| {
         let scene = match scenes.entry(chunk.scene_id.as_str()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(current_scene_title_and_hash(
-                db,
-                &chunk.scene_id,
-                project_id,
-                scene_scope.is_some(),
-            )?),
+            Entry::Vacant(entry) => entry.insert(check(&chunk.scene_id)?),
         };
-        let Some((title, hash)) = scene else {
+        let Some((title, key)) = scene else {
             cache.invalidate(&chunk.scene_id)?;
             return Ok(None);
         };
-        if *hash != chunk.content_hash {
+        if key.content_hash != chunk.content_hash {
             // 索引の確定・無効化より後に旧チャンクが put された場合も読み直す。
             cache.invalidate(&chunk.scene_id)?;
             return Ok(None);
         }
         Ok(Some(SearchHit {
+            index_key: key.clone(),
             scene_id: chunk.scene_id.clone(),
             scene_title: title.clone(),
             chunk_text: chunk.chunk_text.clone(),
@@ -477,6 +509,10 @@ pub fn run_search(
             score,
             dialogue_ratio: chunk.dialogue_ratio,
         }))
+    })?;
+    Ok(SceneSearchResult {
+        hits,
+        repair_scene_ids,
     })
 }
 
@@ -863,6 +899,86 @@ mod tests {
             4,
             CHUNKER_VERSION,
         )
+    }
+
+    #[test]
+    fn freshness_unreadable_scene_does_not_hide_the_next_hit() -> Result<()> {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_two_scenes_with_known_vectors(&db);
+        db.with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content = x'ff' WHERE id = 's1'", [])?;
+            Ok(())
+        })?;
+        assert_eq!(search_first_axis(&db, &cache, None, 1)?[0].scene_id, "s2");
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_unreadable_chunk_does_not_hide_the_next_hit() -> Result<()> {
+        let db = mem_db();
+        seed_two_scenes_with_known_vectors(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET embedding = x'ff' WHERE scene_id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let hits = search_first_axis(&db, &SearchCache::new(), None, 1)?;
+        assert_eq!(hits[0].scene_id, "s2");
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_project_search_repairs_an_incompatible_model_only_once() -> Result<()> {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_two_scenes_with_known_vectors(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET model_id = 'other' WHERE scene_id='s1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let search = || {
+            search_with_repairs(
+                &db,
+                &cache,
+                &unit_vec(4, 0),
+                "p1",
+                None,
+                2,
+                false,
+                IndexSpec {
+                    model: MODEL_ID,
+                    dim: 4,
+                    chunker: CHUNKER_VERSION,
+                },
+            )
+        };
+        assert_eq!(search()?.repair_scene_ids, ["s1"]);
+        assert!(search()?.repair_scene_ids.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_scoped_cache_cannot_bypass_a_replaced_spec() -> Result<()> {
+        let db = mem_db();
+        let cache = SearchCache::new();
+        seed_two_scenes_with_known_vectors(&db);
+        let search = || search_first_axis(&db, &cache, Some("s1"), 1);
+        assert_eq!(search()?.len(), 1);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET model_id = 'other' WHERE scene_id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert!(search()?.is_empty());
+        Ok(())
     }
 
     #[test]

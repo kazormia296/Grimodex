@@ -1663,11 +1663,17 @@ export interface NapiBackendLike {
     expectedWorkspacePath: string,
     projectId: string,
   ): Promise<string>;
-  semanticIndexStatus?(projectId: string): Promise<string>;
+  semanticVerifyRecall?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    keys: unknown,
+  ): Promise<string>;
+  semanticIndexStatus?(projectId: string, onOpen?: boolean): Promise<string>;
   semanticReindexAll?(
     expectedWorkspacePath: string,
     projectId: string,
     runId?: string | null,
+    onOpen?: boolean,
   ): Promise<string>;
   semanticChunkContext?(
     sceneId: string,
@@ -2132,6 +2138,36 @@ function requireRecord(
     );
   }
   return value as CommandArgs;
+}
+
+function requireRecallKeys(args: CommandArgs) {
+  const cmd = "semantic_search";
+  requireExactKeys(args, ["expectedWorkspacePath", "projectId", "verify"], cmd);
+  const keys = requireRecord(args, "verify", cmd);
+  requireExactKeys(keys, ["scenes", "messages"], cmd);
+  const scenes = requireArray(keys, "scenes", cmd);
+  const messages = requireArray(keys, "messages", cmd);
+  if (scenes.length + messages.length > 16)
+    throw new Error("Too many recall candidates");
+  for (const items of [scenes, messages]) {
+    for (const item of items) {
+      const key = requireRecord({ item }, "item", cmd);
+      const fields =
+        items === scenes
+          ? ["sceneId", "modelId", "chunkerVersion", "contentHash"]
+          : ["messageId", "sessionId", "contentHash"];
+      requireExactKeys(
+        key,
+        items === scenes ? [...fields, "embeddingDim"] : fields,
+        cmd,
+      );
+      for (const field of fields) requireNonEmptyString(key, field, cmd);
+      if (!/^[0-9a-f]{64}$/.test(String(key.contentHash)))
+        throw new Error("Invalid recall hash");
+      if (items === scenes) requireUnsignedInteger(key, "embeddingDim", cmd);
+    }
+  }
+  return keys;
 }
 
 function requireChronicleTaskResumeCandidatesPayload(
@@ -12684,8 +12720,25 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   semantic_search: {
-    run: async (b, a) =>
-      parseWire(
+    run: async (b, a) => {
+      if ("verify" in a) {
+        return parseWire(
+          await requireNapiMethod(
+            b,
+            b.semanticVerifyRecall,
+            "semanticVerifyRecall",
+          )(
+            requireNonEmptyString(
+              a,
+              "expectedWorkspacePath",
+              "semantic_search",
+            ),
+            requireNonEmptyString(a, "projectId", "semantic_search"),
+            requireRecallKeys(a),
+          ),
+        );
+      }
+      return parseWire(
         await requireNapiMethod(b, b.semanticSearch, "semanticSearch")(
           requireNonEmptyString(a, "expectedWorkspacePath", "semantic_search"),
           requireString(a, "projectId", "semantic_search"),
@@ -12694,7 +12747,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           optionalString(a, "sceneScope", "semantic_search"),
           optionalBoolean(a, "descriptionMode", "semantic_search"),
         ),
-      ),
+      );
+    },
   },
   related_scenes_begin: {
     run: async (b, a) =>
@@ -13228,7 +13282,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.semanticIndexStatus,
           "semanticIndexStatus",
-        )(requireString(a, "projectId", "semantic_index_status")),
+        )(
+          requireString(a, "projectId", "semantic_index_status"),
+          ...(optionalBoolean(a, "onOpen", "semantic_index_status")
+            ? ([true] as const)
+            : []),
+        ),
       ),
   },
   semantic_reindex_all: {
@@ -13242,6 +13301,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           ),
           requireString(a, "projectId", "semantic_reindex_all"),
           optionalOpaqueRunId(a, "runId", "semantic_reindex_all"),
+          ...(optionalBoolean(a, "onOpen", "semantic_reindex_all")
+            ? ([true] as const)
+            : []),
         ),
       ),
   },

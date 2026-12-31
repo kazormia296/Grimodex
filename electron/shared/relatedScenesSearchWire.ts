@@ -153,6 +153,7 @@ export interface RelatedRuleScene {
 export interface RelatedScenesBeginResponse {
   readonly status: "raw-ready";
   readonly denseHits: readonly RelatedScenesRawHit[];
+  readonly repairSceneIds?: readonly string[];
   readonly ruleScenes: readonly RelatedRuleScene[];
   readonly snapshot: RelatedScenesSnapshot;
   /** Relative Native durations only. Never subtract from a renderer clock. */

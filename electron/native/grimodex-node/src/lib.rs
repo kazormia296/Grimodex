@@ -14940,7 +14940,7 @@ impl Backend {
             Arc::clone(&self.state),
             expected_workspace_path,
             move |runtime, request| {
-                runtime.semantic_search(
+                runtime.semantic_search_with_repairs(
                     request,
                     &project_id,
                     &query,
@@ -15298,9 +15298,30 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn semantic_index_status(&self, project_id: String) -> Result<String> {
+    pub async fn semantic_verify_recall(
+        &self,
+        expected_workspace_path: String,
+        project_id: String,
+        keys: serde_json::Value,
+    ) -> Result<String> {
+        let keys = serde_json::from_value(keys)
+            .map_err(|_| Error::from_reason("Invalid semantic recall keys"))?;
+        run_scoped_semantic_wire(
+            Arc::clone(&self.state),
+            expected_workspace_path,
+            move |runtime, request| runtime.verify_recall(request, &project_id, keys),
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn semantic_index_status(
+        &self,
+        project_id: String,
+        on_open: Option<bool>,
+    ) -> Result<String> {
         run_semantic_wire(Arc::clone(&self.state), move |runtime, request| {
-            runtime.semantic_index_status(request, &project_id)
+            runtime.scene_status(request, &project_id, on_open.unwrap_or(false))
         })
         .await
     }
@@ -15311,12 +15332,18 @@ impl Backend {
         expected_workspace_path: String,
         project_id: String,
         run_id: Option<String>,
+        on_open: Option<bool>,
     ) -> Result<String> {
         run_scoped_semantic_wire(
             Arc::clone(&self.state),
             expected_workspace_path,
             move |runtime, request| {
-                runtime.semantic_reindex_all(request, &project_id, run_id.as_deref())
+                runtime.reindex_scenes(
+                    request,
+                    &project_id,
+                    run_id.as_deref(),
+                    on_open.unwrap_or(false),
+                )
             },
         )
         .await

@@ -21,18 +21,16 @@ use crate::codex_index::{collect_codex_index_status, CodexIndexStatus};
 use crate::codex_search::CodexSearchCache;
 use crate::events_index::{collect_events_index_status, EventsIndexStatus};
 use crate::events_search::EventsSearchCache;
-use crate::index::{
-    collect_index_status, count_indexable_scenes, list_unindexed_scene_contents, project_language,
-    IndexStatusReport,
-};
+use crate::index::freshness::{saved_scene, scene_inventory, IndexSpec, SceneKey};
+use crate::index::{project_language, IndexStatusReport};
 use crate::preview::{slice_context_verified, PreviewContext};
 use crate::search::SearchCache;
 use crate::spec::spec_for_language;
 
 #[cfg(feature = "semantic-embedding")]
 use crate::chat_index::{
-    list_message_ids_in_project, project_language_for_chat_message, read_chat_message_for_index,
-    upsert_chat_chunk, ChatUpsertOutcome,
+    chat_inventory, project_language_for_chat_message, read_chat_message_for_index,
+    upsert_scoped_chat_chunk, ChatUpsertOutcome,
 };
 #[cfg(feature = "semantic-embedding")]
 use crate::chat_search::{run_chat_search, ChatSearchHit};
@@ -56,11 +54,11 @@ use crate::events_index::{
 use crate::events_search::{run_events_search, EventSearchHit};
 #[cfg(feature = "semantic-embedding")]
 use crate::index::{
-    embed_scene_payloads_cancellable_with, list_scene_ids_in_project, project_language_for_scene,
-    read_scene_for_index, upsert_scene_chunks, UpsertOutcome,
+    embed_chunks_cancellable, list_scene_ids_in_project, project_language_for_scene, scene_chunks,
+    upsert_scoped_scene_chunks, UpsertOutcome,
 };
 #[cfg(feature = "semantic-embedding")]
-use crate::search::{run_search, SearchHit};
+use crate::search::{search_with_repairs, SceneSearchResult};
 #[cfg(feature = "semantic-embedding")]
 use crate::spec::EmbeddingModelSpec;
 #[cfg(feature = "semantic-embedding")]
@@ -149,6 +147,29 @@ pub struct ModelDownloadProgress {
     pub total: u64,
     pub done: bool,
     pub error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecallKeys {
+    pub scenes: Vec<SceneKey>,
+    pub messages: Vec<MessageKey>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MessageKey {
+    pub message_id: String,
+    pub session_id: String,
+    pub content_hash: String,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedRecall {
+    pub scene_ids: Vec<String>,
+    pub message_ids: Vec<String>,
+    pub repair_scene_ids: Vec<String>,
 }
 
 pub struct SemanticCaches {
@@ -742,19 +763,28 @@ impl SemanticRuntime {
         request: &SemanticRequest,
         project_id: &str,
     ) -> Result<IndexStatusReport> {
+        self.scene_status(request, project_id, false)
+    }
+
+    pub fn scene_status(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        on_open: bool,
+    ) -> Result<IndexStatusReport> {
         let db = request.db();
         let language = project_language(db, project_id)?;
         let spec = spec_for_language(&language);
-        let mut report = collect_index_status(
+        let (report, _) = scene_inventory(
             db,
             project_id,
-            &spec.full_model_id(),
-            spec.embedding_dim,
-            spec.chunker_version,
+            IndexSpec {
+                model: &spec.full_model_id(),
+                dim: spec.embedding_dim,
+                chunker: spec.chunker_version,
+            },
+            on_open,
         )?;
-        let contents = list_unindexed_scene_contents(db, project_id)?;
-        report.nonempty_scene_count =
-            report.indexed_scene_count + count_indexable_scenes(&contents, spec);
         Ok(report)
     }
 
@@ -804,6 +834,56 @@ impl SemanticRuntime {
             spec.embedding_dim,
             spec.chunker_version,
         )
+    }
+
+    pub fn verify_recall(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        keys: RecallKeys,
+    ) -> Result<VerifiedRecall> {
+        anyhow::ensure!(
+            keys.scenes.len() + keys.messages.len() <= 16,
+            "too many recall candidates"
+        );
+        let db = request.db();
+        let spec = spec_for_language(&project_language(db, project_id)?);
+        let key = IndexSpec {
+            model: &spec.full_model_id(),
+            dim: spec.embedding_dim,
+            chunker: spec.chunker_version,
+        };
+        let mut result = VerifiedRecall::default();
+        for expected in keys.scenes {
+            let id = &expected.scene_id;
+            let Some(scene) = saved_scene(db, project_id, id, false, key)? else {
+                continue;
+            };
+            if scene.current.as_ref() == Some(&expected) {
+                result.scene_ids.push(id.clone());
+            } else if scene.current.is_none()
+                && request
+                    .epoch
+                    .caches
+                    .scene
+                    .request_repair(project_id, id, &scene.hash)
+            {
+                result.repair_scene_ids.push(id.clone());
+            }
+        }
+        for expected in keys.messages {
+            if let Some(message) =
+                crate::chat_index::read_chat_message_for_index(db, &expected.message_id)?
+            {
+                if message.project_id == project_id
+                    && message.session_id == expected.session_id
+                    && message.hash == expected.content_hash
+                {
+                    result.message_ids.push(expected.message_id);
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn semantic_chunk_context(
@@ -866,7 +946,7 @@ impl SemanticRuntime {
         let language = project_language(request.db(), project_id)?;
         let spec = spec_for_language(&language);
         let current_model_id = spec.full_model_id();
-        request.db().with_conn(|connection| {
+        let mut report = request.db().with_conn(|connection| {
             let total_chunks = connection.query_row(
                 "SELECT COUNT(*) FROM scene_chunks sc \
                  JOIN tree_nodes tn ON tn.id = sc.scene_id \
@@ -902,9 +982,7 @@ impl SemanticRuntime {
                     chunker_version: chunker_version.clone(),
                     content_hash: row.get(10)?,
                     embedding_norm: l2_norm_of_f32_le(&blob),
-                    is_stale: model_id != current_model_id
-                        || embedding_dim != spec.embedding_dim as i64
-                        || chunker_version != spec.chunker_version,
+                    is_stale: false,
                 })
             })?;
             let chunks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -918,7 +996,29 @@ impl SemanticRuntime {
                 returned_chunks: chunks.len(),
                 chunks,
             })
-        })
+        })?;
+        let spec = IndexSpec {
+            model: &report.current_model_id,
+            dim: spec.embedding_dim,
+            chunker: spec.chunker_version,
+        };
+        for group in report.chunks.chunk_by_mut(|a, b| a.scene_id == b.scene_id) {
+            let scene = saved_scene(request.db(), project_id, &group[0].scene_id, true, spec)?;
+            for chunk in group {
+                chunk.is_stale = !scene.as_ref().is_some_and(|s| {
+                    SceneKey {
+                        scene_id: chunk.scene_id.clone(),
+                        model_id: chunk.model_id.clone(),
+                        embedding_dim: chunk.embedding_dim as usize,
+                        chunker_version: chunk.chunker_version.clone(),
+                        content_hash: chunk.content_hash.clone(),
+                    }
+                    .matches(&chunk.scene_id, spec, Some(&s.hash))
+                        == Some(true)
+                });
+            }
+        }
+        Ok(report)
     }
 }
 
@@ -1215,19 +1315,10 @@ impl SemanticRuntime {
                     "SEMANTIC_INDEX_AUTHORITY_MISMATCH: scene {scene_id} does not belong to project {expected_project_id}"
                 )
             })?;
-        let language = project_language_for_scene(request.db(), scene_id)?;
-        let spec = spec_for_language(&language);
-        let model_id = spec.full_model_id();
-        let outcome = self.with_embedder(spec, |embedder| {
-            index_scene(
-                request,
-                embedder,
-                &project_id,
-                scene_id,
-                &model_id,
-                spec,
-                || self.request_is_current(request),
-            )
+        let outcome = self.embedder_admission.foreground(|| {
+            let language = project_language_for_scene(request.db(), scene_id)?;
+            let spec = spec_for_language(&language);
+            self.index_scene_admitted(request, &project_id, scene_id, &spec.full_model_id(), spec)
         })?;
         self.ensure_background_request_current(request)?;
         match outcome {
@@ -1240,7 +1331,44 @@ impl SemanticRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn index_scene_admitted(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        scene_id: &str,
+        model_id: &str,
+        spec: &'static EmbeddingModelSpec,
+    ) -> Result<Option<UpsertOutcome>> {
+        index_scene(
+            request,
+            project_id,
+            scene_id,
+            model_id,
+            spec,
+            || self.request_is_current(request),
+            |text| {
+                self.with_admitted_embedder(spec, |embedder| {
+                    audited_embedding(
+                        request,
+                        project_id,
+                        AuditedEmbeddingInput {
+                            path_id: "semantic_embedding_index",
+                            inference_kind: "embedding.document",
+                            spec,
+                            model_artifact_identity: embedder.model_artifact_identity().clone(),
+                            tokenizer_identity: embedder.tokenizer_identity().clone(),
+                            raw_text: text,
+                            model_prefix: spec.document_prefix,
+                            metadata: json!({ "domain": "scene", "sceneId": scene_id }),
+                        },
+                        || embedder.embed_document(text),
+                    )
+                })
+            },
+        )
+    }
+
+    /// 旧シェルの検索結果は配列のまま維持する。
     pub fn semantic_search(
         &self,
         request: &SemanticRequest,
@@ -1249,7 +1377,28 @@ impl SemanticRuntime {
         limit: usize,
         scene_scope: Option<&str>,
         description_mode: Option<bool>,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<crate::search::SearchHit>> {
+        Ok(self
+            .semantic_search_with_repairs(
+                request,
+                project_id,
+                query,
+                limit,
+                scene_scope,
+                description_mode,
+            )?
+            .hits)
+    }
+
+    pub fn semantic_search_with_repairs(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+        scene_scope: Option<&str>,
+        description_mode: Option<bool>,
+    ) -> Result<SceneSearchResult> {
         let language = project_language(request.db(), project_id)?;
         let spec = spec_for_language(&language);
         let model_id = spec.full_model_id();
@@ -1278,7 +1427,7 @@ impl SemanticRuntime {
             )?;
             Ok((embedding, embedder.embedding_dim()))
         })?;
-        run_search(
+        search_with_repairs(
             request.db(),
             &request.epoch.caches.scene,
             &query_embedding,
@@ -1286,9 +1435,11 @@ impl SemanticRuntime {
             scene_scope,
             limit,
             description_mode.unwrap_or(false),
-            &model_id,
-            embedding_dim,
-            spec.chunker_version,
+            IndexSpec {
+                model: &model_id,
+                dim: embedding_dim,
+                chunker: spec.chunker_version,
+            },
         )
     }
 
@@ -1609,6 +1760,16 @@ impl SemanticRuntime {
         project_id: &str,
         run_id: Option<&str>,
     ) -> Result<usize> {
+        self.reindex_scenes(request, project_id, run_id, false)
+    }
+
+    pub fn reindex_scenes(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        run_id: Option<&str>,
+        on_open: bool,
+    ) -> Result<usize> {
         let run_id = match run_id {
             Some(value) if (1..=256).contains(&value.chars().count()) => value.to_string(),
             Some(_) => anyhow::bail!("run_id must contain 1..=256 characters"),
@@ -1638,13 +1799,24 @@ impl SemanticRuntime {
                         });
                     }
                     let model_id = spec.full_model_id();
-                    let ids = list_scene_ids_in_project(request.db(), project_id)?;
+                    let ids = if on_open {
+                        scene_inventory(
+                            request.db(),
+                            project_id,
+                            IndexSpec {
+                                model: &model_id,
+                                dim: spec.embedding_dim,
+                                chunker: spec.chunker_version,
+                            },
+                            true,
+                        )?
+                        .1
+                    } else {
+                        list_scene_ids_in_project(request.db(), project_id)?
+                    };
                     self.reindex_items(request, project_id, spec, &ids, Some(&run_id), |id| {
-                        let outcome = self.with_admitted_embedder(spec, |embedder| {
-                            index_scene(request, embedder, project_id, id, &model_id, spec, || {
-                                self.request_is_current(request)
-                            })
-                        })?;
+                        let outcome =
+                            self.index_scene_admitted(request, project_id, id, &model_id, spec)?;
                         match outcome {
                             Some(UpsertOutcome::Indexed(count)) => {
                                 request.epoch.caches.scene.invalidate(id)?;
@@ -1776,7 +1948,14 @@ impl SemanticRuntime {
                         });
                     }
                     let model_id = spec.full_model_id();
-                    let ids = list_message_ids_in_project(request.db(), project_id)?;
+                    let ids = chat_inventory(
+                        request.db(),
+                        project_id,
+                        &model_id,
+                        spec.embedding_dim,
+                        spec.chunker_version,
+                    )?
+                    .1;
                     self.reindex_items(request, project_id, spec, &ids, None, |id| {
                         let outcome = self.with_admitted_embedder(spec, |embedder| {
                             index_chat(request, embedder, project_id, id, &model_id, spec)
@@ -1868,44 +2047,54 @@ fn project_id_for_chat(db: &Database, message_id: &str) -> Result<Option<String>
 #[cfg(feature = "semantic-embedding")]
 fn index_scene(
     request: &SemanticRequest,
-    embedder: &mut Embedder,
     project_id: &str,
     scene_id: &str,
     model_id: &str,
     spec: &'static EmbeddingModelSpec,
     mut should_continue: impl FnMut() -> bool,
+    mut embed: impl FnMut(&str) -> Result<Vec<f32>>,
 ) -> Result<Option<UpsertOutcome>> {
     if !should_continue() {
         return Ok(None);
     }
-    let Some((content, initial_hash)) = read_scene_for_index(request.db(), scene_id)? else {
+    let key = IndexSpec {
+        model: model_id,
+        dim: spec.embedding_dim,
+        chunker: spec.chunker_version,
+    };
+    let Some(scene) = saved_scene(request.db(), project_id, scene_id, true, key)? else {
         return Ok(Some(UpsertOutcome::SkippedNotScene));
     };
-    let Some(payloads) = embed_scene_payloads_cancellable_with(
-        embedder,
+    if scene.current.is_some() {
+        return Ok(Some(UpsertOutcome::Indexed(0)));
+    }
+    let Ok(chunks) = scene_chunks(&scene.content, spec) else {
+        // 壊れた本文を空の場面として上書きしない。推論・監査・DB の失敗は伝播する。
+        return Ok(Some(UpsertOutcome::SkippedNotScene));
+    };
+    // 印だけの変更なら、同じ場面・同じ仕様の同一入力をもう一度推論する必要はない。
+    let mut vectors: HashMap<_, _> = crate::search::load_scene_chunks_from_db(
+        request.db(),
         scene_id,
-        &content,
-        spec,
-        &mut should_continue,
-        |embedder, text| {
-            let model_artifact_identity = embedder.model_artifact_identity().clone();
-            let tokenizer_identity = embedder.tokenizer_identity().clone();
-            audited_embedding(
-                request,
-                project_id,
-                AuditedEmbeddingInput {
-                    path_id: "semantic_embedding_index",
-                    inference_kind: "embedding.document",
-                    spec,
-                    model_artifact_identity,
-                    tokenizer_identity,
-                    raw_text: text,
-                    model_prefix: spec.document_prefix,
-                    metadata: json!({ "domain": "scene", "sceneId": scene_id }),
-                },
-                || embedder.embed_document(text),
-            )
+        model_id,
+        spec.embedding_dim,
+        spec.chunker_version,
+    )?
+    .into_iter()
+    .map(|c| (c.chunk_text, c.embedding))
+    .collect();
+    let Some(payloads) = embed_chunks_cancellable(
+        &chunks,
+        spec.embedding_dim,
+        |text| {
+            if let Some(vector) = vectors.get(text) {
+                return Ok(vector.clone());
+            }
+            let vector = embed(text)?;
+            vectors.insert(text.to_owned(), vector.clone());
+            Ok(vector)
         },
+        &mut should_continue,
     )?
     else {
         return Ok(None);
@@ -1913,14 +2102,13 @@ fn index_scene(
     if !should_continue() {
         return Ok(None);
     }
-    upsert_scene_chunks(
+    upsert_scoped_scene_chunks(
         request.db(),
+        Some(project_id),
         scene_id,
-        &initial_hash,
+        &scene.hash,
         &payloads,
-        model_id,
-        embedder.embedding_dim(),
-        spec.chunker_version,
+        key,
     )
     .map(Some)
 }
@@ -2018,9 +2206,42 @@ fn index_chat(
     model_id: &str,
     spec: &'static EmbeddingModelSpec,
 ) -> Result<ChatUpsertOutcome> {
-    let Some(input) = read_chat_message_for_index(request.db(), message_id)? else {
+    let Some(input) = read_chat_message_for_index(request.db(), message_id)?
+        .filter(|input| input.project_id == project_id)
+    else {
         return Ok(ChatUpsertOutcome::SkippedMissing);
     };
+    let key = IndexSpec {
+        model: model_id,
+        dim: spec.embedding_dim,
+        chunker: spec.chunker_version,
+    };
+    let write = |embedding: &[u8]| {
+        upsert_scoped_chat_chunk(
+            request.db(),
+            message_id,
+            &input.hash,
+            embedding,
+            &input.text,
+            key,
+            Some((project_id, &input.session_id)),
+        )
+    };
+    let existing = request.db().with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT embedding, content_hash, session_id FROM chat_message_chunks
+             WHERE project_id=? AND message_id=? AND model_id=? AND embedding_dim=? AND chunker_version=? AND text=?
+               AND typeof(embedding) = 'blob' AND length(embedding) = embedding_dim * 4",
+            params![project_id, message_id, model_id, spec.embedding_dim as i64, spec.chunker_version, input.text],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        ).optional()?)
+    })?;
+    if let Some((embedding, hash, session)) = existing {
+        if hash == input.hash && session == input.session_id {
+            return Ok(ChatUpsertOutcome::Indexed(0));
+        }
+        return write(&embedding);
+    }
     let model_artifact_identity = embedder.model_artifact_identity().clone();
     let tokenizer_identity = embedder.tokenizer_identity().clone();
     let vector = audited_embedding(
@@ -2039,16 +2260,7 @@ fn index_chat(
         || embedder.embed_document(&input.text),
     )?;
     let embedding = embedding_to_le_bytes(&vector, embedder.embedding_dim())?;
-    upsert_chat_chunk(
-        request.db(),
-        message_id,
-        &input.hash,
-        &embedding,
-        &input.text,
-        model_id,
-        embedder.embedding_dim(),
-        spec.chunker_version,
-    )
+    write(&embedding)
 }
 
 #[cfg(feature = "semantic-embedding")]
@@ -2407,6 +2619,240 @@ mod tests {
                 .total_message_count,
             0
         );
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    fn indexed_scene_pair(runtime: &SemanticRuntime) -> Result<SemanticRequest> {
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let spec = spec_for_language("ja");
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}"#;
+        for id in ["a", "b"] {
+            request.db().with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tree_nodes (id, project_id, node_type, sort_order, content)
+                              VALUES (?1, 'p1', 'scene', ?1, ?2)",
+                    params![id, doc],
+                )?;
+                Ok(())
+            })?;
+            crate::index::upsert_scene_chunks(
+                request.db(),
+                id,
+                &crate::index::compute_content_hash(doc),
+                &[crate::index::ChunkPayload {
+                    text: "A".into(),
+                    char_start: 0,
+                    char_end: 1,
+                    dialogue_ratio: 0.0,
+                    embedding: vec![0; spec.embedding_dim * 4],
+                }],
+                &spec.full_model_id(),
+                spec.embedding_dim,
+                spec.chunker_version,
+            )?;
+        }
+        Ok(request)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_repeated_save_and_bulk_never_load_a_model_for_current_text() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        assert_eq!(runtime.semantic_index_scene(&request, "p1", "a")?, 0);
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_open_rechecks_later_writes_but_not_by_timestamp_alone() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute("UPDATE scene_chunks SET updated_at = 1", [])?;
+            conn.execute("UPDATE tree_nodes SET content = '{}' WHERE id = 'a'", [])?;
+            Ok(())
+        })?;
+        assert_eq!(
+            runtime
+                .scene_status(&request, "p1", true)?
+                .stale_chunk_count,
+            1
+        );
+        runtime.reindex_scenes(&request, "p1", None, true)?;
+        let status = runtime.semantic_index_status(&request, "p1")?;
+        assert_eq!(
+            (status.indexed_chunk_count, status.stale_chunk_count),
+            (1, 0)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_explicit_status_does_not_count_an_emptied_scene_as_nonempty() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content = '{}' WHERE id = 'a'", [])?;
+            Ok(())
+        })?;
+        let status = runtime.semantic_index_status(&request, "p1")?;
+        assert_eq!(status.stale_chunk_count, 1);
+        assert_eq!(status.nonempty_scene_count, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_corrupt_json_does_not_block_clearing_a_later_scene() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = CASE id WHEN 'a' THEN '{' ELSE '{}' END",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        let dump = runtime.semantic_debug_dump(&request, "p1", None, None)?;
+        assert_eq!(dump.total_chunks, 1);
+        assert_eq!(dump.chunks[0].scene_id, "a");
+        assert!(dump.chunks[0].is_stale);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_mark_only_save_retains_search_without_embedding_the_same_prose() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content = json_set(content, '$.content[0].content[0].marks', json('[{\"type\":\"foreshadowPayoff\"}]')) WHERE id='a'", [])?;
+            Ok(())
+        })?;
+        let spec = spec_for_language("ja");
+        let search = || {
+            crate::search::run_search(
+                request.db(),
+                &request.epoch.caches.scene,
+                &vec![0.0; spec.embedding_dim],
+                "p1",
+                Some("a"),
+                1,
+                false,
+                &spec.full_model_id(),
+                spec.embedding_dim,
+                spec.chunker_version,
+            )
+        };
+        assert!(search()?.is_empty());
+        runtime.semantic_index_scene(&request, "p1", "a")?;
+        assert_eq!(search()?[0].chunk_text, "A");
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_only_changed_scene_reaches_the_metered_boundary_once() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = replace(content, 'A', 'Changed') WHERE id = 'b'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut charged = Vec::new();
+        for id in ["a", "b", "b"] {
+            index_scene(
+                &request,
+                "p1",
+                id,
+                &spec.full_model_id(),
+                spec,
+                || true,
+                |text| {
+                    charged.push((id, text.to_owned()));
+                    Ok(vec![0.0; spec.embedding_dim])
+                },
+            )?;
+        }
+        assert_eq!(charged, [("b", "Changed".to_owned())]);
+        assert_eq!(
+            runtime
+                .semantic_index_status(&request, "p1")?
+                .stale_chunk_count,
+            0
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_rechecks_saved_body_and_project_at_recall_and_repairs_once_per_hash() -> Result<()>
+    {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        let search = || {
+            search_with_repairs(
+                request.db(),
+                &request.epoch.caches.scene,
+                &vec![0.0; spec.embedding_dim],
+                "p1",
+                Some("b"),
+                1,
+                false,
+                IndexSpec {
+                    model: &spec.full_model_id(),
+                    dim: spec.embedding_dim,
+                    chunker: spec.chunker_version,
+                },
+            )
+        };
+        let hit = search()?.hits.remove(0);
+        let verify = |project| {
+            runtime.verify_recall(
+                &request,
+                project,
+                RecallKeys {
+                    scenes: vec![hit.index_key.clone()],
+                    messages: vec![],
+                },
+            )
+        };
+        assert_eq!(verify("p1")?.scene_ids, ["b"]);
+        let foreign = verify("p2")?;
+        assert!(foreign.scene_ids.is_empty() && foreign.repair_scene_ids.is_empty());
+        for (value, requests) in [("B", 1), ("C", 1), ("B", 0)] {
+            request.db().with_conn(|conn| {
+                conn.execute("UPDATE tree_nodes SET content = ? WHERE id = 'b'", [value])?;
+                Ok(())
+            })?;
+            let current = verify("p1")?;
+            assert!(current.scene_ids.is_empty());
+            assert_eq!(current.repair_scene_ids.len(), requests);
+            assert!(search()?.repair_scene_ids.is_empty());
+            assert!(search()?.hits.is_empty());
+        }
+        assert_eq!(
+            runtime
+                .scene_status(&request, "p1", true)?
+                .stale_chunk_count,
+            0
+        );
+        assert_eq!(
+            runtime
+                .semantic_index_status(&request, "p1")?
+                .stale_chunk_count,
+            1
+        );
+        Ok(())
     }
 
     #[cfg(feature = "semantic-embedding")]

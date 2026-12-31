@@ -43,8 +43,10 @@ vi.mock("./api", () => ({
   chatReindexAll: mockChatReindexAll,
   downloadSemanticModel: mockDownloadSemanticModel,
   semanticIndexStatus: mockSemanticIndexStatus,
-  semanticReindexAll: mockSemanticReindexAll,
   semanticCancelBackground: vi.fn(async () => 1),
+}));
+vi.mock("./indexCommands", () => ({
+  semanticReindexAll: mockSemanticReindexAll,
 }));
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
 vi.mock("@/features/workspace/store", () => ({
@@ -249,6 +251,18 @@ describe("ensureCodexIndexed", () => {
 });
 
 describe("ensureChatIndexed", () => {
+  it("予約を取り消して同じ作品に戻ると変更済みの chat を補完する", async () => {
+    mockChatIndexStatus
+      .mockResolvedValueOnce({ indexedMessageCount: 1, totalMessageCount: 1 })
+      .mockResolvedValueOnce({ indexedMessageCount: 0, totalMessageCount: 1 });
+    activateSemanticIndexScope(runtime.workspacePath, "p1");
+    await ensureChatIndexed("p1");
+    await cancelSemanticBackgroundForLifecycle();
+    await ensureChatIndexed("p1");
+    expect(mockChatIndexStatus).toHaveBeenCalledTimes(2);
+    expect(mockChatReindexAll.mock.calls).toEqual([["p1"]]);
+  });
+
   it("reindexes when indexed < total", async () => {
     mockChatIndexStatus.mockResolvedValue({
       indexedMessageCount: 1,
@@ -336,7 +350,9 @@ describe("ensureSceneIndexed", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
+    expect(mockSemanticIndexStatus).toHaveBeenCalledWith("p1", true);
     expect(useReindexProgressStore.getState().running).toBe(false);
   });
 
@@ -352,6 +368,7 @@ describe("ensureSceneIndexed", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
   });
 
@@ -380,6 +397,7 @@ describe("ensureSceneIndexed", () => {
       expect(mockSemanticReindexAll).toHaveBeenCalledWith(
         "p1",
         expect.any(String),
+        true,
       );
     } finally {
       publishCurrentProjectId(null);
@@ -611,6 +629,7 @@ describe("ensureSemanticIndexesOnOpen", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
   });
 
@@ -641,6 +660,7 @@ describe("ensureSemanticIndexesOnOpen", () => {
     expect(mockSemanticReindexAll).toHaveBeenCalledWith(
       "p1",
       expect.any(String),
+      true,
     );
   });
 

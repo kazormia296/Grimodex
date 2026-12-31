@@ -1023,8 +1023,9 @@ export declare class Backend {
   chatMessageSearch(expectedWorkspacePath: string, projectId: string, query: string, limit: number): Promise<string>
   chatIndexStatus(projectId: string): Promise<string>
   chatReindexAll(expectedWorkspacePath: string, projectId: string): Promise<string>
-  semanticIndexStatus(projectId: string): Promise<string>
-  semanticReindexAll(expectedWorkspacePath: string, projectId: string, runId?: string | undefined | null): Promise<string>
+  semanticVerifyRecall(expectedWorkspacePath: string, projectId: string, keys: any): Promise<string>
+  semanticIndexStatus(projectId: string, onOpen?: boolean | undefined | null): Promise<string>
+  semanticReindexAll(expectedWorkspacePath: string, projectId: string, runId?: string | undefined | null, onOpen?: boolean | undefined | null): Promise<string>
   semanticChunkContext(sceneId: string, charStart: number, charEnd: number, padding: number): Promise<string>
   semanticDebugDump(projectId: string, sceneId?: string | undefined | null, limit?: number | undefined | null): Promise<string>
   /**
