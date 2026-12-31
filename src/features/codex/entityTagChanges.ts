@@ -39,6 +39,11 @@ export interface AppliedEntityTagChange {
 }
 
 const chains = new Map<string, Promise<unknown>>();
+const pendingCodexTags = new Map<string, Promise<unknown>>();
+
+export function isEditingCodexTags(entryId: string) {
+  return pendingCodexTags.has(entryId);
+}
 
 export function listEntityTags(
   kind: TaggedEntityKind,
@@ -113,11 +118,11 @@ export function applyEntityTagChange(
     }
     return result;
   });
-  void trackPendingEditorWrite(
-    run.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
+  if (kind === "codex") pendingCodexTags.set(entityId, run);
+  const settled = () => {
+    if (pendingCodexTags.get(entityId) === run)
+      pendingCodexTags.delete(entityId);
+  };
+  void trackPendingEditorWrite(run.then(settled, settled));
   return run;
 }

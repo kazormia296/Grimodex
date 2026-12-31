@@ -454,9 +454,13 @@ function codexUpdateCanonicalPayload(
   return Object.keys(diffs).length > 0 ? { fields, diffs } : { fields };
 }
 
-interface CodexEntryUpdateOptions {
-  summaryForm?: "stored";
+export interface CodexSaveBase {
   baseVersion?: number;
+  retryAfterTagChange?: () => Promise<number | undefined>;
+}
+
+interface CodexEntryUpdateOptions extends CodexSaveBase {
+  summaryForm?: "stored";
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
   /** Only the scan import passes this (see `runScanStagingMutation`). */
@@ -699,8 +703,24 @@ function runCodexEntryWrite(
   data: CodexEntryUpdateData,
   opts?: CodexEntryUpdateOptions,
 ): Promise<CodexEntryWriteResult | CodexEntryUnverifiedMarker | undefined> {
-  const commit = (coverage: TimelapseCoverageProof | undefined) =>
-    commitCodexEntryUpdate(projectId, id, data, opts, coverage);
+  const commit = async (coverage: TimelapseCoverageProof | undefined) => {
+    try {
+      return await commitCodexEntryUpdate(projectId, id, data, opts, coverage);
+    } catch (error) {
+      // 同じ保存の capture を閉じる前に、版の拒否だけ一度送り直す。
+      if (!(error instanceof CodexVersionConflictError && error.nativeMismatch))
+        throw error;
+      const baseVersion = await opts?.retryAfterTagChange?.();
+      if (baseVersion === undefined) throw error;
+      return commitCodexEntryUpdate(
+        projectId,
+        id,
+        data,
+        { ...opts, baseVersion },
+        coverage,
+      );
+    }
+  };
   const project = (committed: CodexUpdateCommit | null) =>
     projectCodexEntryUpdate(projectId, id, data, opts, committed);
 

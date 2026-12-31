@@ -17,6 +17,7 @@ import type {
   CodexEntryWriteResult,
   CodexEntryType,
   CodexMatchRow,
+  CodexSaveBase,
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
@@ -262,10 +263,9 @@ interface CodexState {
   update: (
     id: string,
     data: StructuralPatch,
-    options?: {
+    options?: CodexSaveBase & {
       /** 一覧が更新されても、操作の起点の行で照合し履歴を作る。 */
       seen?: CodexEntry;
-      baseVersion?: number;
       /**
        * baseVersion の版の行（保存の直前に読み直した行）。取り消しの値は、一覧の行ではなく
        * この行から作る。省くと一覧の行から作る。
@@ -301,9 +301,8 @@ interface CodexState {
   updateText: (
     id: string,
     data: TextPatch,
-    options?: {
+    options?: CodexSaveBase & {
       summaryForm?: "stored";
-      baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -1066,6 +1065,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       try {
         updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
           baseVersion,
+          retryAfterTagChange: options?.retryAfterTagChange,
         });
         if (!updated) {
           toast.error(i18next.t("codex.store.updateFailed"));
@@ -1472,6 +1472,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
       updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
         baseVersion: options?.baseVersion ?? before?.version ?? 0,
+        retryAfterTagChange: options?.retryAfterTagChange,
         ...(options && Object.hasOwn(options, "summaryForm")
           ? { summaryForm: options.summaryForm }
           : {}),

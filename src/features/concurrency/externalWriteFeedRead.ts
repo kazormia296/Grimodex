@@ -8,6 +8,7 @@ import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors"
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  canComparePendingEdits,
   registerExternalWriteTarget,
   useExternalWriteStore,
 } from "./externalWriteStore";
@@ -333,7 +334,21 @@ export function notifyEditorDocument(
     state.isDocumentDirty?.(documentKey) ??
     state.dirtyDocumentIds.has(documentKey.id);
   const extStore = useExternalWriteStore.getState();
-  if (dirty || hold) {
+  const compareDraft =
+    dirty &&
+    !hold &&
+    documentKey.kind === "codex" &&
+    !documentKey.draftOnly &&
+    documentKey.phaseId === null &&
+    event.domain === "codex" &&
+    isCodexEntryTarget(event.entityType) &&
+    event.entityId === documentKey.id &&
+    !isUnaddressedWrite(event) &&
+    !extStore.conflicts.some(({ sceneId }) => sceneId === documentKey.id) &&
+    canComparePendingEdits(
+      state.dirtyEditorInstances?.[encodeDocumentKey(documentKey)],
+    );
+  if ((dirty && !compareDraft) || hold) {
     if (
       documentKey.kind === "codex" &&
       documentKey.draftOnly &&

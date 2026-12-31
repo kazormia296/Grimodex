@@ -10,6 +10,7 @@ import {
   processExternalEventsForTest,
   stopExternalWriteFeed,
 } from "./externalWriteFeed";
+import { registerDetailTarget } from "./externalWriteFeedRead";
 import {
   registerExternalWriteTarget,
   useExternalWriteStore,
@@ -166,6 +167,32 @@ it.each(["detail.definition.update", "detail.definition.delete"])(
     expectDelivery([], [dirty]);
   },
 );
+
+it("codex_tags は同じ項目の detail-value と detail-override の下書きに届く", async () => {
+  const compare = vi.fn();
+  for (const [entryId, id] of [
+    [entry.id, "detail-value:c:d"],
+    [entry.id, "detail-override:p:d"],
+    ["cc", "detail-value:cc:d"],
+    ["cc", "detail-override:q:d"],
+  ]) {
+    close.push(
+      registerDetailTarget({
+        key: detailDraftKey({ ...entry, id }),
+        entryId,
+        definitionId: "d",
+        dirty: () => true,
+        compare: () => compare(id),
+      }),
+    );
+  }
+  await deliver("codex", "codex.tags.set", "codex_tags", entry.id);
+  expect(compare.mock.calls).toEqual([
+    ["detail-value:c:d"],
+    ["detail-override:p:d"],
+  ]);
+  expectDelivery([entry], []);
+});
 
 it("項目の更新はその本文と詳細値の下書きだけに届く", async () => {
   const other = detailDraftKey({ ...entry, id: "detail-value:cc:d" });

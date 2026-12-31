@@ -85,7 +85,12 @@ let calls: {
 const ok = (value: unknown = null) => ({ ok: true, value });
 const conflict = { ok: false, error: "version conflict" };
 /** 1 件目の `codex_update` を止める。`started` は届いた数。 */
-let codexUpdate: { gate: Promise<void> | null; started: number };
+let codexUpdate: {
+  gate: Promise<void> | null;
+  started: number;
+  afterCommit?: Promise<void>;
+  nativeMismatch?: boolean;
+};
 let failTagWrites: boolean;
 let failEntryReads: boolean;
 /** 次の `entity_tags_set` を止める。 */
@@ -297,6 +302,14 @@ beforeEach(() => {
           codexUpdate.gate = null;
           if (gate) await gate;
           result = updateCodexRow(payload);
+          if (result.ok && codexUpdate.afterCommit)
+            await codexUpdate.afterCommit;
+          if (!result.ok && codexUpdate.nativeMismatch) {
+            result = {
+              ok: false,
+              error: `Codex entry '${payload.entryId}' version conflict: expected ${payload.baseVersion} but database has ${tagState("codex").version}`,
+            };
+          }
         } else {
           return ok();
         }
@@ -688,11 +701,11 @@ async function openForExternalTags() {
   return input;
 }
 
-async function sendExternalTags(renameTo?: string) {
+async function sendExternalTags(renameTo?: string, source = "別窓") {
   await act(async () => {
     const change = {
       projectId,
-      sessionId: "other-window",
+      sessionId: source === "MCP" ? "mcp" : "other-window",
       sceneId: null,
       domain: "codex",
       entityId: entry.id,
@@ -708,9 +721,13 @@ async function sendExternalTags(renameTo?: string) {
       id: 1,
       sequence: 1,
       eventUid: "other-tags",
-      opType: "codex.tags.set",
-      entityType: "codex_tags",
-      payload: JSON.stringify({ requestId: "tags", tagCount: 1 }),
+      opType: source === "MCP" ? "entry.update" : "codex.tags.set",
+      entityType: source === "MCP" ? "codex_entry" : "codex_tags",
+      payload: JSON.stringify(
+        source === "MCP"
+          ? { fields: ["tags"] }
+          : { requestId: "tags", tagCount: 1 },
+      ),
     });
     if (renameTo) {
       expect(
@@ -789,10 +806,167 @@ it("codex: 自分の保存の後の別窓のタグ変更も、次の名前の下
   expect(toasts()).toEqual([]);
 });
 
+async function draftSummary() {
+  await openForExternalTags();
+  const field = await screen.findByTestId("codex-detail-summary");
+  replaceSummary(field, "手元の概要");
+  return field;
+}
+
+function expectSavedSummary(version = 2) {
+  expect(
+    db.prepare("SELECT summary FROM codex_entries WHERE id=?").get(entry.id)
+      ?.summary,
+  ).toContain("手元の概要");
+  expect(tagState("codex")).toEqual({ links: ["A"], cache: ["A"], version });
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  expect(toasts()).toEqual([]);
+}
+
+it.each(["別窓", "MCP"])(
+  "codex: 概要の保存待ちに%sのタグ変更が届いても帯を出さず自動保存する",
+  async (source) => {
+    const field = await draftSummary();
+    const conflicts: string[] = [];
+    const unsubscribe = useExternalWriteStore.subscribe((state) => {
+      for (const conflict of state.conflicts) conflicts.push(conflict.opType);
+    });
+    try {
+      await sendExternalTags(undefined, source);
+      expect(conflicts).toEqual([]);
+      expect(screen.getByTestId("codex-detail-summary")).toBe(field);
+      expect(summaryText(field)).toBe("手元の概要");
+      expect(
+        useEditorSessionStore.getState().dirtyDocumentIds.has(entry.id),
+      ).toBe(true);
+      expect(codexUpdates()).toEqual([]);
+      await screen.findByRole("button", { name: removeButton("A") });
+      await waitFor(() => expect(codexUpdates()).toHaveLength(1), {
+        timeout: 3000,
+      });
+      expect(codexUpdates()[0]).toMatchObject({
+        ok: true,
+        payload: { baseVersion: 1 },
+      });
+      expect(conflicts).toEqual([]);
+      expectSavedSummary();
+    } finally {
+      unsubscribe();
+    }
+  },
+);
+
+it.each(["終了", "別の項目"])(
+  "codex: タグ変更後の概要の保存待ちを%sの前に保存する",
+  async (action) => {
+    await draftSummary();
+    await sendExternalTags();
+    if (action === "終了") {
+      const lease = acquireQuiescenceLease("window-close");
+      try {
+        await act(async () => flushStrictQuiescence());
+        expect(hasUnresolvedEditorChanges()).toBe(false);
+      } finally {
+        lease.release();
+      }
+    } else {
+      await selectTagEntry("codex", 2);
+      await waitFor(() =>
+        expect(useCodexStore.getState().selectedEntry?.id).toBe("entry-2"),
+      );
+      await waitFor(() => expect(codexUpdates()).toHaveLength(1));
+    }
+    expectSavedSummary();
+  },
+);
+
+function blockWrite(when: "gate" | "afterCommit") {
+  let release!: () => void;
+  codexUpdate[when] = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return () => act(async () => release());
+}
+
+it("codex: 送信が通った後で、その結果を土台に別窓のタグ変更を比べる", async () => {
+  const field = await draftSummary();
+  const release = blockWrite("afterCommit");
+  const save = flushAllAutoSaves().catch((error: unknown) => error);
+  await waitFor(() => expect(tagState("codex").version).toBe(1));
+  replaceSummary(field, "手元の概要の続き");
+  await sendExternalTags();
+  const during = useExternalWriteStore.getState().conflicts;
+  const adopted = screen.queryByRole("button", { name: removeButton("A") });
+  await release();
+  await act(async () => {
+    expect(await save).toBeUndefined();
+  });
+  expect(during).toEqual([]);
+  expect(adopted).toBeNull();
+  await screen.findByRole("button", { name: removeButton("A") });
+  expect(codexUpdates().map(({ payload }) => payload.baseVersion)).toEqual([
+    0, 2,
+  ]);
+  expect(codexUpdates()[1].payload.summary).toContain("手元の概要の続き");
+  expectSavedSummary(3);
+});
+
+it.each([false, true])(
+  "codex: 送信中の別窓のタグ変更で版が合わなければ一度だけ送り直す（再度の拒否: %s）",
+  async (twice) => {
+    const field = await draftSummary();
+    codexUpdate.nativeMismatch = true;
+    const release = blockWrite("gate");
+    const save = flushAllAutoSaves().catch((error: unknown) => error);
+    await waitFor(() => expect(codexUpdate.started).toBe(1));
+    await sendExternalTags();
+    const during = useExternalWriteStore.getState().conflicts;
+    const second = twice && blockWrite("gate");
+    await release();
+    if (second) {
+      await waitFor(() => expect(codexUpdate.started).toBe(2));
+      replaceTags("codex", entry.id, ["B"]);
+      expect(
+        updateCodexRow({ entryId: entry.id, projectId, baseVersion: 1 }).ok,
+      ).toBe(true);
+      await second();
+    }
+    const failure = await save;
+    expect(during).toEqual([]);
+    expect(codexUpdates().map(({ payload }) => payload.baseVersion)).toEqual([
+      0, 1,
+    ]);
+    expect(codexUpdates()[1].payload.summary).toBe(
+      codexUpdates()[0].payload.summary,
+    );
+    if (twice) {
+      expect(failure).toBeInstanceOf(Error);
+      expect(summaryText(field)).toBe("手元の概要");
+      expect(tagState("codex")).toEqual({
+        links: ["B"],
+        cache: ["B"],
+        version: 2,
+      });
+      fireEvent.click(await screen.findByTestId("external-edit-reload"));
+      await waitFor(() =>
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+      );
+    } else {
+      expect(failure).toBeUndefined();
+      expectSavedSummary();
+    }
+  },
+);
+
 it("codex: 別窓のタグ変更で編集中の概要には帯を出し、保持した下書きを保存できる", async () => {
   await openForExternalTags();
   const summary = await screen.findByTestId("codex-detail-summary");
   replaceSummary(summary, "手元の概要");
+  // 別窓が同じ版でタグと概要の両方を変更した場合は、保持の選択が必要。
+  db.prepare("UPDATE codex_entries SET summary=? WHERE id=?").run(
+    "外の概要",
+    entry.id,
+  );
   await sendExternalTags();
   expect(screen.getByTestId("external-edit-conflict")).toBeInTheDocument();
   expect(summaryText(summary)).toBe("手元の概要");
@@ -812,6 +986,60 @@ it("codex: 別窓のタグ変更で編集中の概要には帯を出し、保持
   ).toContain("手元の概要");
   expect(tagState("codex")).toEqual({ links: ["A"], cache: ["A"], version: 2 });
   expect(toasts()).toEqual([]);
+});
+
+it("codex: 送信中にタグと名前が変われば概要を送り直さない", async () => {
+  const field = await draftSummary();
+  codexUpdate.nativeMismatch = true;
+  const release = blockWrite("gate");
+  const save = flushAllAutoSaves().catch((error: unknown) => error);
+  await waitFor(() => expect(codexUpdate.started).toBe(1));
+  await sendExternalTags("Outside");
+  await release();
+  expect(await save).toBeInstanceOf(Error);
+  expect(codexUpdates()).toMatchObject([
+    { ok: false, payload: { baseVersion: 0 } },
+  ]);
+  expect(savedName()).toBe("Outside");
+  expect(summaryText(field)).toBe("手元の概要");
+  fireEvent.click(await screen.findByTestId("external-edit-reload"));
+  await waitFor(() =>
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+  );
+});
+
+it("codex: 名前の送信中のタグ変更も同じ版照合で一度だけ送り直す", async () => {
+  await openForExternalTags();
+  codexUpdate.nativeMismatch = true;
+  const release = blockWrite("gate");
+  rename("Renamed");
+  await waitFor(() => expect(codexUpdate.started).toBe(1));
+  await sendExternalTags();
+  await release();
+  await waitFor(() => expect(savedName()).toBe("Renamed"));
+  expect(codexUpdates().map(({ payload }) => payload.baseVersion)).toEqual([
+    0, 1,
+  ]);
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  expect(tagState("codex")).toEqual({ links: ["A"], cache: ["A"], version: 2 });
+  expect(toasts()).toEqual([]);
+});
+
+it("codex: タグ自体を編集中なら別窓のタグ変更も衝突にする", async () => {
+  await openForExternalTags();
+  let release!: () => void;
+  tagWriteGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await addTag("B");
+  await waitFor(() => expect(tagWriteGate).toBeNull());
+  await sendExternalTags();
+  const banner = screen.queryByTestId("external-edit-conflict");
+  await act(async () => {
+    release();
+    await awaitPendingEditorWrites();
+  });
+  expect(banner).not.toBeNull();
 });
 
 it("codex: 別窓のタグと名前が一緒に変わったら入力中の名前は競合のまま残す", async () => {

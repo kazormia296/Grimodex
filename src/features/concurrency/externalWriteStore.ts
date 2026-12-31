@@ -35,6 +35,7 @@ export interface ExternalEditConflict {
 interface WriteTarget {
   key: DocumentKey;
   isDirty?: () => boolean;
+  compareInstance?: string;
 }
 
 // タブ以外の詳細欄・連続表示も、実際に再読を受け取る間だけ登録する。
@@ -43,18 +44,37 @@ const targets = new Set<WriteTarget>();
 export function registerExternalWriteTarget(
   key: DocumentKey,
   isDirty?: () => boolean,
+  compareInstance?: string,
 ) {
-  const target = { key, isDirty };
+  const target = { key, isDirty, compareInstance };
   targets.add(target);
   return () => {
     targets.delete(target);
   };
 }
 
-export function useExternalReloadNonce(key: DocumentKey | null) {
+/** 保存待ちの全員が自分の土台と照合できる時だけ、帯を出す前に読み直す。 */
+export function canComparePendingEdits(
+  instances: ReadonlySet<string> | undefined,
+) {
+  if (!instances?.size) return false;
+  const pending = new Set(instances);
+  for (const { compareInstance } of targets) {
+    if (compareInstance) pending.delete(compareInstance);
+  }
+  return pending.size === 0;
+}
+
+export function useExternalReloadNonce(
+  key: DocumentKey | null,
+  compareInstance?: string,
+) {
   useLayoutEffect(
-    () => (key ? registerExternalWriteTarget(key) : undefined),
-    [key],
+    () =>
+      key
+        ? registerExternalWriteTarget(key, undefined, compareInstance)
+        : undefined,
+    [key, compareInstance],
   );
   const encoded = key && encodeDocumentKey(key);
   return useExternalWriteStore((s) =>
