@@ -728,12 +728,15 @@ fn existing_primary_payoff_count(conn: &Connection, foreshadow_id: &str) -> anyh
     if child_primary > 0 {
         return Ok(child_primary);
     }
-    let parent_scene: Option<String> = conn.query_row(
-        "SELECT payoff_scene_id FROM foreshadows WHERE id = ?1",
+    // 親に作者の回収の場面がある、または確認済みの印がある時は、主が 1 つあると数える。
+    // 場面を消して印だけが残った形でも、作者の印を黙って替えないため。
+    let author_payoff: bool = conn.query_row(
+        "SELECT payoff_scene_id IS NOT NULL OR payoff_confirmed <> 0
+           FROM foreshadows WHERE id = ?1",
         params![foreshadow_id],
         |row| row.get(0),
     )?;
-    Ok(i64::from(parent_scene.is_some()))
+    Ok(i64::from(author_payoff))
 }
 
 pub(crate) fn apply_patch(
@@ -917,6 +920,22 @@ mod append_payoff_scene_tests {
         )?)
     }
 
+    fn version_and_intent(conn: &Connection) -> anyhow::Result<(i64, Option<String>)> {
+        Ok(conn.query_row(
+            "SELECT version, intent FROM foreshadows WHERE id = 'f'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    fn payoff_row_count(conn: &Connection) -> anyhow::Result<i64> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     fn child_primary_count(conn: &Connection) -> anyhow::Result<i64> {
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f' AND is_primary = 1",
@@ -963,9 +982,15 @@ mod append_payoff_scene_tests {
         db.with_conn(|conn| {
             seed(conn)?;
             add_child_primary(conn, "scene-a")?;
-            set_parent(conn, None)?;
+            // 画面で外した形：場面・範囲・確認済みを全部空にする。
+            conn.execute(
+                "UPDATE foreshadows SET payoff_scene_id = NULL, payoff_from_pos = NULL,
+                    payoff_to_pos = NULL, payoff_confirmed = 0 WHERE id = 'f'",
+                [],
+            )?;
+            let before = parent(conn)?;
             append(conn, vec![payoff("p-new", "scene-a", false)])?;
-            assert_eq!(parent(conn)?.0, None);
+            assert_eq!(parent(conn)?, before);
             Ok(())
         })
     }
@@ -990,10 +1015,17 @@ mod append_payoff_scene_tests {
             seed(conn)?;
             set_parent(conn, Some("scene-b"))?;
             let before = parent(conn)?;
-            let refused = append(conn, vec![payoff("p-new", "scene-a", true)]);
-            assert!(refused.is_err());
+            let (version_before, intent_before) = version_and_intent(conn)?;
+            let total_before = payoff_row_count(conn)?;
+            let err = append(conn, vec![payoff("p-new", "scene-a", true)])
+                .expect_err("a second primary must be refused");
+            assert!(err
+                .to_string()
+                .contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
             assert_eq!(parent(conn)?, before);
             assert_eq!(child_primary_count(conn)?, 0);
+            assert_eq!(payoff_row_count(conn)?, total_before);
+            assert_eq!(version_and_intent(conn)?, (version_before, intent_before));
             Ok(())
         })
     }
@@ -1005,8 +1037,53 @@ mod append_payoff_scene_tests {
             seed(conn)?;
             add_child_primary(conn, "scene-a")?;
             set_parent(conn, Some("scene-a"))?;
-            let refused = append(conn, vec![payoff("p-new", "scene-b", true)]);
-            assert!(refused.is_err());
+            let before = parent(conn)?;
+            let total_before = payoff_row_count(conn)?;
+            let err = append(conn, vec![payoff("p-new", "scene-b", true)])
+                .expect_err("a second primary must be refused");
+            assert!(err
+                .to_string()
+                .contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
+            assert_eq!(child_primary_count(conn)?, 1);
+            assert_eq!(parent(conn)?, before);
+            assert_eq!(payoff_row_count(conn)?, total_before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_is_refused_when_only_the_confirmed_mark_remains() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            // 場面を削除した後の形：場面は空、確認済みの印だけが 1 のまま。
+            conn.execute(
+                "UPDATE foreshadows SET payoff_scene_id = NULL, payoff_from_pos = 1,
+                    payoff_to_pos = 2, payoff_confirmed = 1 WHERE id = 'f'",
+                [],
+            )?;
+            let before = parent(conn)?;
+            let (version_before, intent_before) = version_and_intent(conn)?;
+            let total_before = payoff_row_count(conn)?;
+            let err = append(conn, vec![payoff("p-new", "scene-a", true)])
+                .expect_err("a confirmed mark on the parent must block a primary append");
+            assert!(err
+                .to_string()
+                .contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
+            assert_eq!(parent(conn)?, before);
+            assert_eq!(payoff_row_count(conn)?, total_before);
+            assert_eq!(version_and_intent(conn)?, (version_before, intent_before));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_works_when_the_parent_has_no_scene_and_no_mark() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            append(conn, vec![payoff("p-new", "scene-a", true)])?;
+            assert_eq!(parent(conn)?.0.as_deref(), Some("scene-a"));
             assert_eq!(child_primary_count(conn)?, 1);
             Ok(())
         })
