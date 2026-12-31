@@ -1,11 +1,5 @@
 // @vitest-environment happy-dom
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +9,7 @@ vi.setConfig({ testTimeout: 30_000 });
 afterEach(() => {
   cleanup();
   vi.doUnmock("./ScenesPanel");
+  vi.doUnmock("./scenesPanelLoader");
   vi.resetModules();
 });
 
@@ -83,18 +78,18 @@ describe("Sidebar", () => {
   });
 
   it("隠れている間は読まず、表示した時に読む", async () => {
-    const { Sidebar } = await import("./Sidebar");
     const scenes = await import("./ScenesPanel");
-    const load = vi.fn(() => scenes);
-    vi.doMock("./ScenesPanel", load);
+    const load = vi.fn(async () => scenes);
+    vi.doMock("./scenesPanelLoader", () => ({
+      loadedScenesPanel: () => null,
+      loadScenesPanel: load,
+    }));
+    const { Sidebar } = await import("./Sidebar");
     const { rerender } = render(<Sidebar isActive={false} />);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
     expect(load).not.toHaveBeenCalled();
     rerender(<Sidebar isActive />);
-    await screen.findByTestId("scenes-filter-input");
     expect(load).toHaveBeenCalledTimes(1);
+    await screen.findByTestId("scenes-filter-input");
   });
 
   it("先読みの後は、最初の描画から一覧を出す", async () => {
