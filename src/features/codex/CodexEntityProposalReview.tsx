@@ -1,6 +1,7 @@
 import {
   lazy,
   Suspense,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -23,6 +24,7 @@ import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import {
   registerRelationDraftFlusher,
+  settleRelationEdits,
   trackDecisionForApply,
   type RelationDraftFlush,
 } from "./relationEditQueue";
@@ -95,28 +97,38 @@ function useEntityTextDraft(
 ) {
   const [draft, setDraft] = useState<{ value: string } | null>(null);
   const submitted = useRef<typeof draft>(null);
-  const composing = useRef(false);
+  const composition = useRef<{
+    base: typeof draft;
+    commitAfterEnd: boolean;
+  } | null>(null);
 
-  const flush = (): RelationDraftFlush => {
-    if (composing.current) return "composing";
-    if (!proposalId || !draft || submitted.current === draft) return "sent";
-    submitted.current = draft;
+  const submit = (edit: typeof draft) => {
+    if (!proposalId || !edit || submitted.current === edit) return;
+    submitted.current = edit;
     const save = reviseCodexStructureProposal({
       proposalId,
-      patch: { [field]: draft.value },
+      patch: { [field]: edit.value },
     }).then(
       () => {
-        setDraft((current) => (current === draft ? null : current));
+        setDraft((current) => (current === edit ? null : current));
         return true;
       },
       (error: unknown) => {
-        if (submitted.current === draft) submitted.current = null;
+        if (submitted.current === edit) submitted.current = null;
         onError(error);
         return false;
       },
     );
-    // 関係の承認は待たせず、まとめての適用だけが待つ列に載せる。
+    // 関係の承認は待たせず、Entity の承認とまとめての適用が待つ列に載せる。
     void trackDecisionForApply(save);
+  };
+
+  const flush = (): RelationDraftFlush => {
+    if (composition.current) {
+      composition.current.commitAfterEnd = true;
+      return "composing";
+    }
+    submit(draft);
     return "sent";
   };
 
@@ -124,10 +136,19 @@ function useEntityTextDraft(
     if (proposalId && draft) return registerRelationDraftFlusher(flush);
   });
 
+  // 欄が外れると確定イベントが届かない。未確定の文字は送らない。
+  const leave = () => {
+    submit(composition.current ? composition.current.base : draft);
+    composition.current = null;
+  };
+  const onClose = useEffectEvent(leave);
+  useLayoutEffect(() => () => onClose(), []);
+
   return {
     value: draft?.value,
+    flush,
     clear: () => {
-      composing.current = false;
+      leave();
       setDraft(null);
     },
     handlers: {
@@ -135,10 +156,12 @@ function useEntityTextDraft(
         setDraft({ value: event.target.value }),
       onBlur: flush,
       onCompositionStart: () => {
-        composing.current = true;
+        composition.current = { base: draft, commitAfterEnd: false };
       },
       onCompositionEnd: () => {
-        composing.current = false;
+        const pending = composition.current?.commitAfterEnd;
+        composition.current = null;
+        if (pending) submit(draft);
       },
     },
   };
@@ -231,6 +254,26 @@ export function CodexEntityProposalReview({
     draftSummary.clear();
     if (onSelectProposal) onSelectProposal(proposalId);
     else if (boundToStore) selectProposal(proposalId);
+  };
+
+  const hasDraft =
+    draftName.value !== undefined || draftSummary.value !== undefined;
+  const saveBeforeApproval = async () => {
+    const name = draftName.flush();
+    const summary = draftSummary.flush();
+    // 変換中は保存だけ予約し、承認は確定後に押し直す。
+    if (name === "composing" || summary === "composing") return false;
+    const workspace = getCurrentWorkspaceIdentity();
+    const result = await settleRelationEdits({ includeDecisions: true });
+    if (
+      !isSameWorkspaceIdentity(workspace) ||
+      useCodexStructureExtractionStore.getState().projection?.runId !==
+        storeProjection?.runId
+    ) {
+      return false;
+    }
+    if (result === "timeout") toast.error(t("codex.structureReview.errorSave"));
+    return result === "saved";
   };
 
   const safeProposals = proposals.filter(
@@ -373,9 +416,13 @@ export function CodexEntityProposalReview({
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
               disabled={applying || safeCount === 0 || bulkApproving}
-              onClick={() => {
+              onClick={async () => {
                 if (applying) return;
                 setBulkApproving(true);
+                if (hasDraft && !(await saveBeforeApproval())) {
+                  setBulkApproving(false);
+                  return;
+                }
                 void bulkApproveSafeCodexStructureProposals({ readEntries })
                   .then((result) => {
                     if (result.failed.length > 0) {
@@ -486,6 +533,14 @@ export function CodexEntityProposalReview({
                   void (async () => {
                     // 押した時の作業場。今の Codex を読む間に替わっていたら承認しない（知らせもしない）。
                     const pressedWorkspace = getCurrentWorkspaceIdentity();
+                    if (
+                      status === "approved" &&
+                      proposal.proposalId === editableId &&
+                      hasDraft &&
+                      !(await saveBeforeApproval())
+                    ) {
+                      return;
+                    }
                     // 既存 Entry への結び付けの承認は、今の Codex の版で op を固定する。
                     // 読めなければ run 時点の版のまま承認し、古ければ Apply の前に外れる。
                     let entries: readonly CurrentCodexEntryRecord[] | undefined;

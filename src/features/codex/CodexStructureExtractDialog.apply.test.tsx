@@ -864,6 +864,141 @@ describe("CodexStructureExtractDialog の適用", () => {
     expect(screen.getByTestId("codex-relation-approve-rel-1")).toBeDefined();
   });
 
+  describe("Entity の変換中の blur", () => {
+    function openReview() {
+      publishApprovedProjection();
+      useCodexStructureExtractionStore
+        .getState()
+        .updateProposalStatus("c1", "unreviewed");
+      return render(
+        <CodexStructureExtractDialog
+          open
+          onOpenChange={vi.fn()}
+          folderId="f1"
+        />,
+      );
+    }
+
+    it.each([
+      ["名前", "codex-entity-name-input", "canonicalName", "美奈"],
+      ["概要", "codex-entity-summary-input", "summary", "騎士見習い"],
+    ])("%sは変換が終わった時に一度だけ送る", async (_, id, key, value) => {
+      openReview();
+      const input = screen.getByTestId(id);
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+      expect(reviseMock).not.toHaveBeenCalled();
+
+      fireEvent.compositionEnd(input);
+      expect(reviseMock).toHaveBeenCalledTimes(1);
+      expect(reviseMock).toHaveBeenCalledWith({
+        proposalId: "c1",
+        patch: { [key]: value },
+      });
+      fireEvent.blur(input);
+      await flushAll();
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: `${value}追記` } });
+      fireEvent.compositionEnd(input);
+      expect(reviseMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("確定直後に承認を押すと、予約した保存が済んだ名前で承認する", async () => {
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      reviseMock.mockImplementation(api.reviseCodexStructureProposal);
+      const edit = deferred();
+      appendRevisionMock.mockImplementation(async () => {
+        await edit.promise;
+        return { revisionId: "rev-edited" };
+      });
+      openReview();
+      const input = screen.getByTestId("codex-entity-name-input");
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "みな" } });
+      fireEvent.blur(input);
+      fireEvent.change(input, { target: { value: "美奈" } });
+      fireEvent.compositionEnd(input);
+      expect(reviseMock).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "承認" }));
+      await flushAll();
+      expect(approveMock).not.toHaveBeenCalled();
+      expect(appendRevisionMock).toHaveBeenCalledTimes(1);
+
+      edit.resolve(true);
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(approveMock.mock.calls[0][0]).toMatchObject({
+        expectedCurrentRevisionId: "rev-edited",
+        payloadJson: { compiledOperation: { payload: { name: "美奈" } } },
+      });
+    });
+
+    it.each(["承認", "一括承認"])(
+      "確定前の%sでは古い値を通さず、確定時に保存だけを送る",
+      async (action) => {
+        openReview();
+        const input = screen.getByTestId("codex-entity-summary-input");
+        fireEvent.compositionStart(input);
+        fireEvent.change(input, { target: { value: "騎士" } });
+        fireEvent.blur(input);
+        const approve =
+          action === "承認"
+            ? screen.getByRole("button", { name: "承認" })
+            : screen.getByTestId("codex-bulk-approve-safe");
+        expect(approve).toBeEnabled();
+        fireEvent.click(approve);
+        await flushAll();
+        expect(reviseMock).not.toHaveBeenCalled();
+        expect(approveMock).not.toHaveBeenCalled();
+        fireEvent.compositionEnd(input);
+        await flushAll();
+        expect(reviseMock).toHaveBeenCalledTimes(1);
+        expect(approveMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("予約した保存が失敗したら承認せず、次の blur で送り直す", async () => {
+      reviseMock.mockRejectedValueOnce(new Error("save failed"));
+      openReview();
+      const input = screen.getByTestId("codex-entity-summary-input");
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "騎士" } });
+      fireEvent.blur(input);
+      fireEvent.compositionEnd(input);
+      fireEvent.click(screen.getByRole("button", { name: "承認" }));
+      await flushAll();
+      expect(approveMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+      expect(input).toHaveValue("騎士");
+      fireEvent.blur(input);
+      await flushAll();
+      expect(reviseMock).toHaveBeenCalledTimes(2);
+      expect(reviseMock).toHaveBeenLastCalledWith({
+        proposalId: "c1",
+        patch: { summary: "騎士" },
+      });
+    });
+
+    it("確定前に閉じたら、変換直前の打ちかけだけを送る", async () => {
+      const view = openReview();
+      const input = screen.getByTestId("codex-entity-name-input");
+      fireEvent.change(input, { target: { value: "美奈" } });
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "美奈こ" } });
+      fireEvent.blur(input);
+      view.unmount();
+      await flushAll();
+      expect(reviseMock).toHaveBeenCalledTimes(1);
+      expect(reviseMock).toHaveBeenCalledWith({
+        proposalId: "c1",
+        patch: { canonicalName: "美奈" },
+      });
+    });
+  });
+
   it("Entity の名前が変換中なら、未確定の文字を保存せず適用もしない", async () => {
     publishApprovedProjection();
     render(
