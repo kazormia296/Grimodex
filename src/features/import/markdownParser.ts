@@ -122,6 +122,15 @@ function markdownHeadings(lines: string[]) {
   return { headings, firstFence };
 }
 
+/** 字下げや行末の空白を残すため、本文の前後の空行だけを除く。 */
+function joinBodyLines(lines: string[]): string {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start] === "") start++;
+  while (end > start && lines[end - 1] === "") end--;
+  return lines.slice(start, end).join("\n");
+}
+
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
   const lines = text.split(lineBreak);
@@ -154,7 +163,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
     if (!currentScene && bodyLines.length) ensureScene();
     if (!currentScene) return;
     currentScene.body = "";
-    currentScene.bodyMarkdown = bodyLines.join("\n").replace(/^\n+|\n+$/g, "");
+    currentScene.bodyMarkdown = joinBodyLines(bodyLines);
     bodyLines = [];
   }
 
@@ -360,7 +369,7 @@ export function parseMarkdownMulti(
       id: crypto.randomUUID(),
       title: sceneTitle,
       body: "",
-      bodyMarkdown: lines.join("\n").trim(),
+      bodyMarkdown: joinBodyLines(lines),
     };
 
     const sceneKey = `__scene__:${filename}`;
