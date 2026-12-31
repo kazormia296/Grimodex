@@ -232,8 +232,11 @@
 - **tool 呼出しの台帳**：書き手は main だけ（第 2 版のレビューの N1・F1）。
   - main は、model の応答から tool の呼出しを受け取った時点で、tool_use を台帳に書く。
     - capability の発行の時点には結ばない。Gate A（A2）で発行が「承認が確定した後」に動いても、台帳の時点は動かない（Mastra の担当の指摘、2026-11-27）。
-    - Mastra の経路では、owner が tool の呼出しを受け取る所（binding の execute の入口）から、port の台帳の操作を呼ぶ。
+    - Mastra では応答を受けた時（応答の全体が戻った後、承認・権限の発行・実行の前）に台帳を書く（K21）。
   - 書くもの：`tool_call_id`、名前、引数の正規形と digest、`executionId`、`chatMessageId`、`mainOwnedProvenanceId`、model。
+    - Mastra で引数の正規形を全文残すのは、作者の承認が要る 3 種（`delete_event`・`remove_event_relation`・`apply_ai_tree_plan`）だけ。ほかは名前・番号・照合用の値だけを残す。
+    - 記憶を使わないとした作品の回は、台帳にも照合用の値だけを残す。従来の経路の動きは変えない。
+    - 2026-12-31 追記：作者の承認が実際に要る道具を `MASTRA_APPROVAL_TOOLS` が定めているため、引数の全文を残す対象もこの定義に合わせた。
   - 状態は 2 つを別に持つ：
     - capability の状態：`not_issued`／`awaiting_approval`／`issued`／`consumed`。
     - 実行の状態：`pending`／`committed`／`failed`。
