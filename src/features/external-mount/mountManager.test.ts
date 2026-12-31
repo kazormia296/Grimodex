@@ -2169,7 +2169,12 @@ describe("reload conflict queue", () => {
     await resolveReloadConflict("keep-local");
     await flushAllWriteBacksStrict();
     expect(mockWriteExternalFile.mock.calls).toEqual([
-      ["root-1", "chapter/01.md", pmJsonToMarkdown(pm("local\n"))],
+      [
+        "root-1",
+        "chapter/01.md",
+        pmJsonToMarkdown(pm("local\n")),
+        "external\n",
+      ],
     ]);
     expect(useExternalRootStore.getState().conflicts).toEqual([]);
   });
@@ -2483,6 +2488,7 @@ describe("reload conflict queue", () => {
         "root-1",
         "chapter/01.md",
         "external\n",
+        "external\n",
       );
       expect(mockSaveSceneContent).toHaveBeenCalledWith(
         "scene-1",
@@ -2531,6 +2537,7 @@ describe("reload conflict queue", () => {
         "root-1",
         "chapter/01.md",
         "external\n",
+        "external\n",
       );
       expect(mockSaveSceneContent).toHaveBeenCalledWith(
         "scene-1",
@@ -2561,6 +2568,7 @@ describe("reload conflict queue", () => {
       "root-1",
       relPath,
       "local\n",
+      "old\n",
     );
     expect(useExternalRootStore.getState().conflicts).toEqual([]);
   });
@@ -2644,6 +2652,7 @@ describe("reload conflict queue", () => {
     expect(mockWriteExternalFile).toHaveBeenCalledWith(
       "root-1",
       "chapter/01.md",
+      "external winner\n",
       "external winner\n",
     );
     expect(mockSaveSceneContent).toHaveBeenCalledWith(
@@ -2792,6 +2801,7 @@ describe("reload conflict queue", () => {
     expect(mockWriteExternalFile).toHaveBeenCalledWith(
       "root-1",
       "chapter/01.md",
+      "external winner\n",
       "external winner\n",
     );
     expect(useExternalRootStore.getState().conflicts).toEqual([]);
@@ -3114,7 +3124,12 @@ describe("再走査の本文の取り込み", () => {
       body("local"),
     );
     await flushAllWriteBacksStrict();
-    expect(mockWriteExternalFile).toHaveBeenCalledWith(rootId, path, "local\n");
+    expect(mockWriteExternalFile).toHaveBeenCalledWith(
+      rootId,
+      path,
+      "local\n",
+      "old\n",
+    );
     expect(useExternalRootStore.getState().conflicts).toEqual([]);
   });
 

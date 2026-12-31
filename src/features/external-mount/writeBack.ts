@@ -124,7 +124,7 @@ async function flushWriteBack(
   }
   useExternalRootStore.getState().mutePath(rootId, relPath);
   rememberDiskContent(sceneId, sourceUri, markdown, true);
-  await mountApi.writeExternalFile(rootId, relPath, markdown);
+  await mountApi.writeExternalFile(rootId, relPath, markdown, incomingContent);
   rememberDiskContent(sceneId, sourceUri, markdown);
   // persistSceneBody commits this exact snapshot to the DB before scheduling
   // OUT. Rewriting it after the slower disk await lets an old disk write land

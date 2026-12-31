@@ -2955,7 +2955,12 @@ export async function resolveReloadConflict(
           latest = await mountApi.readExternalFile(rootId, relPath);
           if (latest === incomingContent) {
             useExternalRootStore.getState().mutePath(rootId, relPath);
-            await mountApi.writeExternalFile(rootId, relPath, incomingContent);
+            await mountApi.writeExternalFile(
+              rootId,
+              relPath,
+              incomingContent,
+              latest,
+            );
             written = true;
           }
         } finally {

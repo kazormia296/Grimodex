@@ -120,8 +120,15 @@ describe("writeBack mute", () => {
       disk = text;
     });
     for (const text of ["first", "second"]) {
+      const expectedContent = disk;
       save(text);
       await flushAllWriteBacksStrict();
+      expect(mockWriteExternalFile).toHaveBeenLastCalledWith(
+        "root-1",
+        "chapter/01.md",
+        text,
+        expectedContent,
+      );
       expect(disk).toBe(text);
     }
     expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
@@ -154,6 +161,7 @@ describe("writeBack mute", () => {
         "root-1",
         "chapter/01.md",
         "local",
+        "old",
       );
       expect(hasPendingWriteBack(sceneId)).toBe(false);
     },
@@ -200,6 +208,7 @@ describe("writeBack mute", () => {
       "root-1",
       "chapter/01.md",
       "loop guard",
+      "",
     );
     expect(
       useExternalRootStore.getState().isMuted("root-1", "chapter/01.md"),
@@ -289,6 +298,7 @@ describe("writeBack mute", () => {
     expect(mockWriteExternalFile).toHaveBeenLastCalledWith(
       "root-1",
       "chapter/late.md",
+      "",
       "",
     );
   });
@@ -425,6 +435,7 @@ describe("writeBack mute", () => {
     expect(mockWriteExternalFile).toHaveBeenCalledWith(
       "root-1",
       "chapter/target.md",
+      "",
       "",
     );
     expect(hasPendingWriteBack("scene-target")).toBe(false);
