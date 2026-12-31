@@ -1062,6 +1062,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       }
       let updated: CodexEntryWriteResult | undefined;
 
+      // 応答は、書いた時の作品にだけ反映する。切り替え後に届いた応答で、別の作品の一覧・選択・履歴を汚さない。
+      const owner = captureMutationAuthority(
+        getCurrentProjectId(),
+        getCurrentProjectId,
+      );
       try {
         updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
           baseVersion,
@@ -1072,6 +1077,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           debugLog.warn("CodexStore", `update target missing: ${id}`);
           return SAVE_NOT_PERSISTED;
         }
+        // DB の保存は成功のまま。画面の状態・履歴だけを、今開いている作品に限る。
+        if (!isCurrentMutationAuthority(owner))
+          return persistedVersion(writtenVersionOf(updated));
         reflectEntryUpdate(id, start, updated, "update");
         if (options?.baseVersion === undefined)
           announceStructuralWrite(updated, data);

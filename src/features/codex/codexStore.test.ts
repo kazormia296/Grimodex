@@ -648,6 +648,52 @@ describe("codexStore", () => {
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
     });
 
+    it("作品を切り替えた後に届いた保存の応答を、今の作品の一覧・選択に入れない", async () => {
+      const before = { ...mockEntry, projectId: "project-a", version: 3 };
+      const otherProjectEntry = {
+        ...mockEntry2,
+        projectId: "project-b",
+        summary: "切替え先の項目",
+      };
+      let resolveWrite:
+        | ((entry: CodexEntryWriteResult | undefined) => void)
+        | undefined;
+      mockUpdateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult | undefined>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+
+      const save = useCodexStore
+        .getState()
+        .update(before.id, { summary: "保存する要約" });
+      await vi.waitFor(() =>
+        expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
+      );
+
+      useProjectStore.setState({ currentProjectId: "project-b" });
+      useCodexStore.setState({
+        entries: [otherProjectEntry],
+        selectedEntry: null,
+        completionTargets: [completionTarget(otherProjectEntry)],
+      });
+      resolveWrite?.({ ...before, summary: "保存する要約", version: 4 });
+
+      await expect(save).resolves.toEqual({ persisted: true, version: 4 });
+      expect(useCodexStore.getState().entries).toEqual([otherProjectEntry]);
+      expect(useCodexStore.getState().selectedEntry).toBeNull();
+      expect(useCodexStore.getState().completionTargets).toEqual([
+        completionTarget(otherProjectEntry),
+      ]);
+    });
+
     it("calls updateCodexEntry with the given data", async () => {
       useCodexStore.setState({ entries: [mockEntry] });
       const updated = { ...mockEntry, name: "アリス改" };
