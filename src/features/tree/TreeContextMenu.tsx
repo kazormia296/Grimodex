@@ -106,14 +106,18 @@ export function TreeContextMenu({ node, onStartRename }: TreeContextMenuProps) {
     }
   }
 
-  // 保存の数 0 の場面を含む時だけ本文を読む確認を通す。それ以外は master と同じく削除ゲートへ直行する。
+  // 保存の数 0 か、編集中の数 0 の場面を含む時だけ本文を読む確認を通す（Delete キーと同じ条件）。
+  // それ以外は master と同じく削除ゲートへ直行する。
   function handleDelete() {
     const { nodeById, leafDescendantIds } = getTreeIndex(allNodes);
+    const { charCounts } = useTreeStore.getState();
     const hasEmptySaved = targetIds
       .flatMap((id) => leafDescendantIds.get(id) ?? [id])
       .some((id) => {
         const n = nodeById.get(id);
-        return n?.nodeType === "scene" && !n.charCount;
+        return (
+          n?.nodeType === "scene" && (!n.charCount || charCounts[id] === 0)
+        );
       });
     if (hasEmptySaved) {
       scenesContext?.initiateDelete(targetIds);

@@ -181,6 +181,18 @@ describe("sidebar scene deletion", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("confirms via the context menu a scene saved with text that is now empty in the editor", async () => {
+    useTreeStore.setState({
+      nodes: [{ ...scene, charCount: 3 }],
+      charCounts: { [scene.id]: 0 },
+    });
+    render(<ScenesPanel />);
+    fireEvent.contextMenu(screen.getByText("行"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /削除/ }));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(deleteNodes).not.toHaveBeenCalled();
+  });
+
   it("sends an empty scene to the ordinary gate just once on repeated Delete", async () => {
     vi.mocked(loadSceneContents).mockResolvedValue(
       new Map([[scene.id, body()]]),
