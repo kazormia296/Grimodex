@@ -231,7 +231,13 @@ export function createChatSendQueue({
           }
           const owner = turnRuntime.coordinator.current(sessionId);
           const current = owner && turns.get(owner);
-          if (!owner || owner.aborted || !current) {
+          // 準備中に列へ入れるのは入力欄からの明示的な操作だけ。受理通知からの再入は除く。
+          if (
+            !owner ||
+            owner.aborted ||
+            !current ||
+            (!owner.transportStarted && !options?._onQueued)
+          ) {
             if (!options?._onQueued) return run(content, instruction, options);
             return;
           }
