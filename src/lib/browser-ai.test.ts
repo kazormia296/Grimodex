@@ -330,53 +330,276 @@ describe("structured browser AI transport", () => {
     ]);
   });
 
-  it("keeps the first provider terminal when the stream errors afterward", async () => {
-    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const encoder = new TextEncoder();
-    mockFetch.mockResolvedValueOnce(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(streamController) {
-            controller = streamController;
-            streamController.enqueue(
-              encoder.encode(
-                [
-                  'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}',
-                  'data: {"choices":[{"delta":{"content":"must-not-escape"},"finish_reason":"length"}]}',
-                  "data: {malformed-json",
-                  "",
-                ].join("\n\n"),
-              ),
+  it.each([
+    ["anthropic", "stop_sequence", "stop_sequence"],
+    ["anthropic", "max_tokens", "max_tokens"],
+    ["anthropic", "tool_use", "tool_use"],
+    ["anthropic", "refusal", "refusal"],
+    ["anthropic", "", "end_turn"],
+    ["openai", "length", "max_tokens"],
+    ["openai", "tool_calls", "tool_use"],
+    ["openai", "error", "error"],
+    ["ai-novelist", undefined, "end_turn"],
+    ["ai-novelist", "", ""],
+    ["ai-novelist", "future_reason", "future_reason"],
+  ] as const)(
+    "%s の終了理由 %j を正常終了に丸めず %j として渡す",
+    async (provider, reason, expected) => {
+      const event =
+        provider === "anthropic"
+          ? { type: "message_delta", delta: { stop_reason: reason } }
+          : { choices: [{ finish_reason: reason }] };
+      mockFetch.mockResolvedValueOnce(
+        provider === "ai-novelist"
+          ? jsonResponse({ data: event })
+          : new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]`),
+      );
+      const done = vi.fn();
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-reason",
+          provider,
+          model: "test",
+          apiVariant: provider === "ai-novelist" ? "legacy" : undefined,
+          apiKey: "test",
+          messages: [{ role: "user", content: "質問" }],
+        },
+        { text: vi.fn(), done },
+      );
+      expect(done).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ stopReason: expected }),
+      );
+    },
+  );
+
+  it.each([
+    ["openai", "", { error: { message: "failed" } }],
+    ["openai", "本文", { error: {}, choices: [{ finish_reason: "stop" }] }],
+    [
+      "anthropic",
+      "本文",
+      { type: "error", error: {}, stop_reason: "end_turn" },
+    ],
+  ] as const)(
+    "%s の本文 %j に続く error は [DONE] でも成功に戻さない",
+    async (provider, content, error) => {
+      const chunk =
+        provider === "anthropic"
+          ? {
+              type: "content_block_delta",
+              delta: { type: "text_delta", text: content },
+            }
+          : { choices: [{ delta: { content } }] };
+      const frames = [...(content ? [chunk] : []), error].map(
+        (event) => `data: ${JSON.stringify(event)}\n\n`,
+      );
+      mockFetch.mockResolvedValueOnce(
+        new Response(`${frames.join("")}data: [DONE]`),
+      );
+      const text = vi.fn();
+      const done = vi.fn();
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-error",
+          provider,
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text, done },
+      );
+      expect(text.mock.calls.map(([delta]) => delta).join("")).toBe(content);
+      expect(done).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ stopReason: "error" }),
+      );
+    },
+  );
+
+  it.each([
+    ["追加なし", "", "end_turn"],
+    [
+      "本文",
+      'data: {"choices":[{"delta":{"content":"must-not-escape"},"finish_reason":"length"}]}',
+      "missing_terminal",
+    ],
+    [
+      "道具",
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}',
+      "missing_terminal",
+    ],
+    [
+      "error と同じフレームの本文",
+      'data: {"choices":[{"delta":{"content":"late"},"finish_reason":"error"}]}',
+      "missing_terminal",
+    ],
+    [
+      "error と同じフレームの道具",
+      'data: {"error":{},"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}',
+      "missing_terminal",
+    ],
+    [
+      "配列の本文",
+      'data: {"choices":[{"delta":{"content":[{"type":"text","text":"late"}]}}]}',
+      "missing_terminal",
+    ],
+    [
+      "空の本文と推論",
+      'data: {"choices":[{"delta":{"content":"","reasoning":"think","tool_calls":[]}}]}',
+      "end_turn",
+    ],
+  ])(
+    "正常終端後に本文・道具が届いた場合だけ切断を欠落扱いにする（%s）",
+    async (_label, late, expected) => {
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const sse = [
+        'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}',
+        late,
+        'data: {"usage":{"completion_tokens":3}}',
+        "data: {malformed-json",
+        "",
+      ].join("\n\n");
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(streamController) {
+              controller = streamController;
+              controller.enqueue(new TextEncoder().encode(sse));
+            },
+          }),
+        ),
+      );
+      const text: string[] = [];
+      const done = vi.fn();
+      const running = createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-terminal-then-error",
+          provider: "openai",
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text: (delta) => text.push(delta), done },
+      );
+      await vi.waitFor(() => expect(text).toEqual(["final"]));
+      controller.error(new Error("Authorization: Bearer must-not-surface"));
+      await expect(running).resolves.toBeUndefined();
+      expect(text).toEqual(["final"]);
+      expect(done).toHaveBeenCalledExactlyOnceWith({
+        stopReason: expected,
+        inputTokens: undefined,
+        outputTokens: 3,
+      });
+    },
+  );
+
+  it.each([
+    ["openai", "[DONE]"],
+    ["anthropic", '{"type":"message_stop"}'],
+  ] as const)(
+    "%s は接続が閉じなくても %s で done を出し、次の read をせずに読み取りを終了する",
+    async (provider, terminal) => {
+      const order: string[] = [];
+      const body = new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(`data: ${terminal}\n\n`),
             );
           },
-        }),
-        { status: 200, headers: { "content-type": "text/event-stream" } },
-      ),
-    );
-    const transport = createBrowserAiTransport();
-    const text: string[] = [];
-    const done: string[] = [];
-    const running = transport.stream?.(
-      {
-        operation: "chat",
-        streamId: "stream-terminal-then-error",
-        provider: "openai",
-        model: "gpt-4o-mini",
-        apiKey: "sk-test",
-        messages: [{ role: "user", content: "continue" }],
-      },
-      {
-        text: (delta) => text.push(delta),
-        done: (payload) => done.push(payload.stopReason),
-      },
-    );
-    await vi.waitFor(() => expect(text).toEqual(["final"]));
+          pull(controller) {
+            order.push("read after terminal");
+            controller.close();
+          },
+          cancel() {
+            order.push("cancel");
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      mockFetch.mockResolvedValueOnce(new Response(body));
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-open-connection",
+          provider,
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text: vi.fn(), done: ({ stopReason }) => order.push(stopReason) },
+      );
+      expect(order).toEqual(["end_turn", "cancel"]);
+    },
+  );
 
-    controller?.error(new Error("Authorization: Bearer must-not-surface"));
-    await expect(running).resolves.toBeUndefined();
-    expect(text).toEqual(["final"]);
-    expect(done).toEqual(["end_turn"]);
-  });
+  it.each([
+    ["openai", "[DONE]", "", "end_turn"],
+    [
+      "openai",
+      '{"choices":[{"finish_reason":"stop"}]}',
+      '{"choices":[{"delta":{"content":"late"}}]}',
+      "missing_terminal",
+    ],
+    [
+      "openai",
+      "[DONE]",
+      '{"choices":[{"delta":{"function_call":{"name":"test"}}}]}',
+      "end_turn",
+    ],
+    [
+      "openai",
+      '{"choices":[{"finish_reason":"stop"}]}',
+      '{"choices":[{"delta":{"function_call":{"name":"test"}}}]}',
+      "missing_terminal",
+    ],
+    ["anthropic", '{"type":"message_stop"}', "", "end_turn"],
+    [
+      "anthropic",
+      '{"type":"message_stop"}',
+      '{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}',
+      "end_turn",
+    ],
+    [
+      "anthropic",
+      '{"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
+      '{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}',
+      "missing_terminal",
+    ],
+    [
+      "anthropic",
+      '{"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
+      '{"type":"content_block_start","content_block":{"type":"tool_use"}}',
+      "missing_terminal",
+    ],
+  ] as const)(
+    "%s の %s 後の追加出力 %j と error は [DONE]・message_stop で done を出す前だけ欠落にする",
+    async (provider, terminal, late, expected) => {
+      const frames = [terminal, late, '{"type":"error"}', "[DONE]"]
+        .filter(Boolean)
+        .map((data) => `data: ${data}\n\n`);
+      mockFetch.mockResolvedValueOnce(new Response(frames.join("")));
+      const text = vi.fn();
+      const done = vi.fn();
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "late-error",
+          provider,
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text, done },
+      );
+      expect(text).not.toHaveBeenCalled();
+      expect(done).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ stopReason: expected }),
+      );
+    },
+  );
 
   it("keeps same-operation streams isolated by streamId and aborts only the target", async () => {
     let firstSignal: AbortSignal | undefined;
@@ -480,10 +703,35 @@ describe("structured browser AI transport", () => {
     expect(done).toEqual(["stopped"]);
   });
 
+  const openAiStop =
+    'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n';
+  const withLateText =
+    openAiStop + 'data: {"choices":[{"delta":{"content":"late"}}]}\n\n';
   it.each([
     {
       provider: "openai" as const,
-      sse: 'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\n',
+      sse: openAiStop,
+      order: "停止",
+      expected: "end_turn",
+    },
+    {
+      provider: "openai" as const,
+      sse: withLateText,
+      order: "追加本文 → 停止 → 切断",
+      expected: "end_turn",
+    },
+    {
+      provider: "openai" as const,
+      sse: withLateText + 'data: {"type":"error"}\n\n',
+      order: "追加本文 → error → 停止",
+      expected: "missing_terminal",
+    },
+    {
+      provider: "openai" as const,
+      sse: withLateText,
+      order: "追加本文 → 読取り失敗と停止が同時",
+      expected: "end_turn",
+      readError: true,
     },
     {
       provider: "anthropic" as const,
@@ -492,11 +740,14 @@ describe("structured browser AI transport", () => {
         'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
         "",
       ].join("\n\n"),
+      order: "停止",
+      expected: "end_turn",
     },
   ])(
-    "preserves $provider provider success when its terminal marker precedes abort",
-    async ({ provider, sse }) => {
+    "$provider の正常終端後に $order なら $expected",
+    async ({ provider, sse, readError, expected }) => {
       let signal: AbortSignal | undefined;
+      let reader!: ReadableStreamDefaultController<Uint8Array>;
       const encoder = new TextEncoder();
       mockFetch.mockImplementationOnce((_url: string, init: RequestInit) =>
         Promise.resolve(
@@ -504,6 +755,7 @@ describe("structured browser AI transport", () => {
             new ReadableStream<Uint8Array>({
               start(controller) {
                 signal = init.signal ?? undefined;
+                reader = controller;
                 controller.enqueue(encoder.encode(sse));
                 signal?.addEventListener(
                   "abort",
@@ -539,6 +791,9 @@ describe("structured browser AI transport", () => {
       );
       await vi.waitFor(() => expect(text).toEqual(["final"]));
 
+      expect(done).toEqual([]);
+      // read の拒否を catch する前に、同じターンで停止を知らせる。
+      if (readError) reader.error(new Error("connection reset"));
       await expect(
         transport.abort?.(`stream-${provider}-terminal`),
       ).resolves.toEqual({
@@ -547,7 +802,8 @@ describe("structured browser AI transport", () => {
       });
       await running;
       expect(signal?.aborted).toBe(true);
-      expect(done).toEqual(["end_turn"]);
+      expect(text).toEqual(["final"]);
+      expect(done).toEqual([expected]);
     },
   );
 

@@ -95,7 +95,7 @@ vi.mock("@/features/ai-audit/api", () => ({
 
 import { sendAgentMessage, sendChatMessageStream } from "./chatApi";
 import { startChatMessageStream } from "./chatStreamTransport";
-import { sendCliChatStream } from "./cliApi";
+import { sendCliChatStream, startCliChatStream } from "./cliApi";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useAiSettingsStore } from "./store";
 import { debugLog } from "@/lib/debugLog";
@@ -780,6 +780,64 @@ describe("chat and Agent audit contracts", () => {
       }),
     );
   });
+
+  it.each([
+    ["chat", "missing_terminal"],
+    ["cli", "missing_terminal"],
+    ["chat", "error"],
+    ["cli", "error"],
+  ])(
+    "%s は %s でも受信した本文だけを渡し、監査にも終了理由を残す",
+    async (channel, stopReason) => {
+      const callbacks = {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      };
+      const stream =
+        channel === "cli"
+          ? await startCliChatStream(
+              { cli: "claude", prompt: "質問" },
+              { projectId: "project-1", pathId: "cli_chat_stream" },
+              callbacks,
+            )
+          : await startChatMessageStream(
+              [{ role: "user", content: "質問" }],
+              undefined,
+              callbacks,
+              { projectId: "project-1", pathId: "chat_stream_non_agent" },
+            );
+      const streamId = stream.executionId;
+      listeners.get(`${channel}:stream-chunk`)?.({
+        streamId,
+        block_type: "text",
+        delta: "本文",
+      });
+      listeners.get(`${channel}:stream-done`)?.({
+        streamId,
+        stop_reason: stopReason,
+      });
+      const info = { stopReason };
+      expect(await stream.result).toMatchObject({
+        status: "completed",
+        text: "本文",
+        info,
+      });
+      expect(callbacks.onTextDelta).toHaveBeenCalledExactlyOnceWith("本文");
+      expect(callbacks.onDone).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining(info),
+      );
+      expect(callbacks.onError).not.toHaveBeenCalled();
+      expect(completeMock).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.objectContaining({
+          response: { text: "本文", thinking: "", ...info },
+          usage: expect.objectContaining(info),
+        }),
+      );
+    },
+  );
 
   it("detaches projections without stopping or dropping pending audited history", async () => {
     const old = {
