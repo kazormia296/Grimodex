@@ -31,6 +31,8 @@ function samples() {
 }
 
 // 見出しの段を推測せず、取り込まれた章・場面の固有名から元の位置を引く。
+// 判定：最初の章または場面の見出しより前にあって、どの見出しにも属さない文が、最初の場面に入った時だけ true。
+// 場面見出しの下に置かれた文は、その場面に入るのが書いたとおりなので対象外（false）。
 function startsWithPreface(text: string, { chapters }: MarkdownParseResult) {
   const chapter = chapters.find(({ title }) => title !== "Untitled");
   const scene = chapters[0]?.scenes[0];
@@ -87,4 +89,23 @@ it("複数ファイルの取り込み結果を保ち、章見出しのないツ�
     "6b2eb9baa297389aab052b5df9dbdc6e6a5d7c86f385fd1c5f87195bdef1321e",
   );
   for (const result of results) expect(result.prefaceLines).toBeUndefined();
+});
+
+it("知らせの抜粋は、行をまたぐ開始タグを次の「>」まで除く", () => {
+  expect(
+    parseMarkdownSingle('<div\n  class="x">序文</div>\n# 章\n本文')
+      .prefaceLines,
+  ).toEqual(["序文"]);
+});
+
+it("知らせの抜粋は、閉じない開始タグを前書きに「>」が無ければ行末まで除く", () => {
+  expect(parseMarkdownSingle("<div\n本文\n# 章\n本文2").prefaceLines).toEqual([
+    "本文",
+  ]);
+});
+
+it("知らせの抜粋は、「<」の直後が英字でも「/」でもない文字は残す", () => {
+  expect(parseMarkdownSingle("1 < 2\n# 章\n本文").prefaceLines).toEqual([
+    "1 < 2",
+  ]);
 });

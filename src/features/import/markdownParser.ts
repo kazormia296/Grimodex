@@ -120,20 +120,41 @@ function prefacePreview(lines: readonly string[]): string[] | undefined {
 
   const excerpt: string[] = [];
   let inComment = false;
-  for (let line of lines) {
+  let inTag = false;
+  let lastCloseIndex = -1;
+  lines.forEach((l, i) => {
+    if (l.includes(">")) lastCloseIndex = i;
+  });
+  for (const [index, source] of lines.entries()) {
+    let line = source;
+    // 行をまたぐ開始タグは、コメントと同じく次の「>」まで除く。
+    if (inTag) {
+      const end = line.indexOf(">");
+      if (end === -1) continue;
+      line = line.slice(end + 1);
+      inTag = false;
+    }
     if (inComment) {
       const end = line.indexOf("-->");
       if (end === -1) continue;
       line = line.slice(end + 3);
       inComment = false;
     }
+    // 「<」の直後が英字か「/」のときだけ、タグと見る（1 < 2 は残す）。
+    // 属性値内の > では閉じず、閉じ忘れは次の「>」まで（前書きに無ければ行末まで）除く。
+    const laterHasClose = index < lastCloseIndex;
     const text = line
       .replace(/<!--.*?(-->|$)/gs, (_, end: string) => {
         inComment = !end;
         return "";
       })
-      // 属性値内の > では閉じず、閉じ忘れは行末まで除く。
-      .replace(/<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/gi, "");
+      .replace(
+        /<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/gi,
+        (tag: string) => {
+          if (!tag.endsWith(">") && laterHasClose) inTag = true;
+          return "";
+        },
+      );
     if (visibleText.test(text)) excerpt.push(text);
     if (excerpt.length === 2) break;
   }
