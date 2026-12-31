@@ -34,6 +34,7 @@ import {
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import {
@@ -881,6 +882,116 @@ it.each([
     await deliver(tagRow(1, op), externalRow(2, "codex.renamePropagate", id));
     expectSharedConflict();
     expect(entryNonce()).toBeUndefined();
+  },
+);
+
+it("codex: 同じ poll で改名の波及が先、項目のタグが後でも概要と共有の帯を残す", async () => {
+  await draftSummary();
+  await deliver(externalRow(1, "codex.renamePropagate", "entry-2"), tagRow(2));
+  expectSharedConflict();
+  expect(entryNonce()).toBeUndefined();
+});
+
+async function holdCleanDetail() {
+  const name = await openForExternalTags();
+  act(() => useInlineAiStore.setState({ status: "diffShown" }));
+  try {
+    await deliver(tagRow(1));
+  } finally {
+    act(() => useInlineAiStore.getState().reset());
+  }
+  expect(useEditorSessionStore.getState().isDocumentDirty(entryKey)).toBe(
+    false,
+  );
+  expect(entryNonce()).toBeUndefined();
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  expect(
+    useExternalWriteStore.getState().conflicts.map((c) => c.documentKey),
+  ).toEqual([entryKey]);
+  return name;
+}
+
+function deliverSummary() {
+  expect(
+    updateCodexRow({
+      entryId: entry.id,
+      projectId,
+      baseVersion: 1,
+      summary: "外の概要",
+    }).ok,
+  ).toBe(true);
+  return deliver({
+    ...externalRow(2, "entry.update"),
+    payload: '{"fields":["summary"]}',
+  });
+}
+
+it("codex: インライン AI の保留後、未編集の詳細は次の項目の行で読み直して共有の帯を外す", async () => {
+  await holdCleanDetail();
+  await deliverSummary();
+  expect(entryNonce()).toBe(1);
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "外の概要",
+  );
+  expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  expect(codexUpdates()).toEqual([]);
+});
+
+it("codex: インライン AI の保留後、読み直し中に打った概要と共有の帯を残す", async () => {
+  await holdCleanDetail();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const read = api.getCodexEntry;
+  const pending = vi
+    .spyOn(api, "getCodexEntry")
+    .mockImplementationOnce(async (...args) => {
+      const row = await read(...args);
+      await gate;
+      return row;
+    });
+  try {
+    await deliverSummary();
+    expect(pending).toHaveBeenCalledOnce();
+    replaceSummary(screen.getByTestId("codex-detail-summary"), "手元の概要");
+  } finally {
+    await act(async () => release());
+    pending.mockRestore();
+  }
+  expectSharedConflict();
+});
+
+it.each(["なし", "概要", "名前", "変換中"])(
+  "codex: 共有の帯があっても未編集ならタグを読み直し、入力があれば中断する（%s）",
+  async (edit) => {
+    const name = await holdCleanDetail();
+    const summary = screen.getByTestId("codex-detail-summary");
+    if (edit === "概要") replaceSummary(summary, "手元の概要");
+    if (edit === "名前")
+      fireEvent.change(name, { target: { value: "手元の名前" } });
+    if (edit === "変換中") fireEvent.compositionStart(summary);
+    // feed 側の抑止を通さず、詳細欄の読み始めの判定を確かめる。
+    const read = vi.spyOn(api, "getCodexEntry");
+    try {
+      await act(async () =>
+        useExternalWriteStore.getState().bumpReloadNonce(entryKey),
+      );
+      expect(read).toHaveBeenCalledTimes(edit === "なし" ? 1 : 0);
+    } finally {
+      read.mockRestore();
+    }
+    if (edit === "なし") {
+      await screen.findByRole("button", { name: removeButton("A") });
+      expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    } else {
+      expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+      if (edit === "概要") expectSharedConflict();
+      if (edit === "名前") expect(name.value).toBe("手元の名前");
+      if (edit === "変換中") fireEvent.compositionEnd(summary);
+    }
   },
 );
 

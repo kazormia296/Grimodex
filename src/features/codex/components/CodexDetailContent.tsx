@@ -762,11 +762,11 @@ export function CodexDetailContent({
       !shared ||
       useExternalWriteStore.getState().userReloadNonce[documentStateKey] ===
         externalReloadNonce;
-    // 自動照合の開始待ち・読取り中に届いた共有の帯を、照合の結果で外さない。
-    const interrupted = () =>
-      cancelled ||
-      (!isExplicitReload &&
-        hasExternalEditConflictForStateKey(documentStateKey));
+    // 未編集なら保留中の行も読み直す。待つ間に届いた別の帯は外さない。
+    const held =
+      !isExplicitReload && hasExternalEditConflictForStateKey(documentStateKey)
+        ? holdConflict(documentKey)
+        : null;
     // 自動の照合は保存予約を止めない。読み直しを選んだ時だけ下書きを保留する。
     const comparingDraft =
       !isExplicitReload &&
@@ -787,6 +787,20 @@ export function CodexDetailContent({
         composition.isComposing
       );
     };
+    const hasLocalInput = () =>
+      hasUnsavedDraftRef.current() ||
+      editedDuringReload() ||
+      (nameDraftRef.current &&
+        nameDraftRef.current.value !== savedNameRef.current) ||
+      readChangedReadingDraft();
+    const interrupted = () =>
+      cancelled ||
+      (!isExplicitReload &&
+        hasExternalEditConflictForStateKey(documentStateKey) &&
+        (queuedWritesRef.current > 0 ||
+          isEditingCodexTags(entry.id) ||
+          useEditorSessionStore.getState().isDocumentDirty(documentKey) ||
+          hasLocalInput()));
     // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
     // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
     // 外の値を上書きする）。
@@ -800,11 +814,16 @@ export function CodexDetailContent({
       });
     };
     if (isExplicitReload && hasUnsavedDraftRef.current()) holdDraft();
+    // 閉じた欄や次の通知で失効した読みの応答を、後続の保存や再読に待たせない。
+    let stopWaiting: (() => void) | undefined;
+    const obsolete = new Promise<void>((resolve) => {
+      stopWaiting = resolve;
+    });
     const reload = async () => {
       try {
         if (isExplicitReload) await writeTailRef.current;
         if (interrupted()) return;
-        const latest = await readEntryForDraft();
+        const latest = await Promise.race([readEntryForDraft(), obsolete]);
         if (interrupted()) return;
         if (!latest) {
           throw new Error(`Codex entry '${entry.id}' no longer exists`);
@@ -817,7 +836,8 @@ export function CodexDetailContent({
         const readingDraft = readChangedReadingDraft();
         if (!isExplicitReload) {
           const tagsChanged =
-            latest.tagsCache !== loadedEntryRef.current.tagsCache;
+            (latest.tagsCache ?? null) !==
+            (loadedEntryRef.current.tagsCache ?? null);
           const result = compareTagChange(latest, editingTags);
           if (result === "stale") return;
           setTagReloadNonce(externalReloadNonce);
@@ -826,6 +846,7 @@ export function CodexDetailContent({
             (comparingDraft || tagsChanged || hasUnsavedDraftRef.current())
           ) {
             useCodexStore.getState().setSelectedEntry(latest);
+            held?.release();
             return;
           }
           if (
@@ -868,21 +889,16 @@ export function CodexDetailContent({
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
         const { shiftConflict } = useExternalWriteStore.getState();
         if (shared && isExplicitReload) shiftConflict(documentKey);
+        held?.release();
         shiftConflict(draft.draftKey!);
       } catch (error) {
         if (interrupted()) return;
         toast.error(i18next.t("autoSave.failed", { reason: rootCause(error) }));
         // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
-        if (
-          hasUnsavedDraftRef.current() ||
-          editedDuringReload() ||
-          (nameDraftRef.current &&
-            nameDraftRef.current.value !== savedNameRef.current) ||
-          readChangedReadingDraft()
-        )
-          holdDraft();
+        if (hasLocalInput()) holdDraft();
         else useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
       } finally {
+        stopWaiting = undefined;
         draftBase.reloading -= 1;
         if (!cancelled) setIsReloading(false);
       }
@@ -894,6 +910,11 @@ export function CodexDetailContent({
 
     return () => {
       cancelled = true;
+      // 照合中に閉じた下書きは、復元した下書きと同じく、送る前に保存先を確かめる。
+      if (stopWaiting && comparingDraft && draftBase.retired) {
+        for (const field of draftBase.edited) draftBase.restored.add(field);
+      }
+      stopWaiting?.();
     };
   }, [
     documentKey,
