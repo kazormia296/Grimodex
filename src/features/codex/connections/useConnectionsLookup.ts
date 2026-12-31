@@ -56,10 +56,13 @@ export function useConnectionsLookup({
   const [relationDetails, setRelationDetails] = useState<
     ReadonlyMap<string, RelationDetails>
   >(new Map());
-  const [evidence, setEvidence] =
-    useState<SearchConnectionsFilter["evidence"]>();
-  const [evidenceRelationIds, setEvidenceRelationIds] =
-    useState<ReadonlySet<string>>();
+  const [selection, setSelection] = useState<
+    Pick<SearchConnectionsFilter, "categories" | "evidence">
+  >({});
+  const [filters, setFilters] = useState<{
+    categories: string[];
+    value: SearchConnectionsFilter;
+  }>();
   const requestRef = useRef(0);
   const trimmed = query.trim();
   const candidates = useMemo(
@@ -152,13 +155,26 @@ export function useConnectionsLookup({
               ...row,
               directionality: row.directionality as "directed" | "symmetric",
             }));
+            const categories = new Set<string>();
+            for (const { category } of validRelations) {
+              if (category != null) categories.add(category);
+            }
+            const filter: SearchConnectionsFilter = {
+              evidenceRelationIds: recorded,
+              evidence: recorded && selection.evidence,
+              categories: categories.size
+                ? selection.categories?.filter(
+                    (name) => name === null || categories.has(name),
+                  )
+                : undefined,
+            };
             const found = searchConnections({
               relations: validRelations,
               entries,
               projectId: entry.projectId,
               startId: entry.id,
               endId: otherId,
-              filter: recorded && { evidence, evidenceRelationIds: recorded },
+              filter,
             });
             const ids =
               found.kind === "list" ||
@@ -191,7 +207,11 @@ export function useConnectionsLookup({
               );
               setResultExcludedEntryIds(hidden);
               setResultUnverifiedEntryIds(unverified);
-              setEvidenceRelationIds(recorded);
+              setFilters(
+                recorded || categories.size
+                  ? { categories: [...categories].sort(), value: filter }
+                  : undefined,
+              );
               setResult(found);
             }
           } catch {
@@ -208,7 +228,15 @@ export function useConnectionsLookup({
       if (timer !== undefined) clearTimeout(timer);
       unsubscribe();
     };
-  }, [entries, entry.id, entry.projectId, otherId, open, evidence, requestRef]);
+  }, [
+    entries,
+    entry.id,
+    entry.projectId,
+    otherId,
+    open,
+    selection,
+    requestRef,
+  ]);
 
   return {
     candidates,
@@ -218,16 +246,16 @@ export function useConnectionsLookup({
     candidateUnverifiedEntryIds,
     resultUnverifiedEntryIds,
     relationDetails,
-    evidenceFilter:
-      evidenceRelationIds &&
+    filter:
+      filters &&
       result &&
       result.kind !== "searching" &&
       result.kind !== "read_error"
         ? {
             result,
-            value: { evidence, evidenceRelationIds },
-            onChange: (value: SearchConnectionsFilter) =>
-              setEvidence(value.evidence),
+            ...filters,
+            onChange: ({ evidence, categories }: SearchConnectionsFilter) =>
+              setSelection({ evidence, categories }),
           }
         : undefined,
   };
