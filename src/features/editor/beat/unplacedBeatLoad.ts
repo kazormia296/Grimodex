@@ -12,6 +12,7 @@ import {
   beatDocOf,
   beatDocOfList,
   getUnreadableBeatBasis,
+  getUnplacedBeatBasis,
   recordUnreadableBeats,
   recordUnplacedBeatBasis,
 } from "./unplacedBeatBasis";
@@ -123,6 +124,15 @@ export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
   return rows;
 }
 
+export function hasUnsavedUnreadableBeats(sceneId: string): boolean {
+  const basis = getUnreadableBeatBasis(sceneId);
+  return (
+    !!basis &&
+    basis.shown !==
+      JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId))
+  );
+}
+
 /** 本文とは別に列を読む。配列内の壊れた行だけなら、残りの行は従来どおり使える。 */
 export function loadUnplacedBeatDoc(
   sceneId: string,
@@ -131,9 +141,12 @@ export function loadUnplacedBeatDoc(
 ): boolean {
   let readable = false;
   let beats: unknown;
+  const current = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  const unreadable = getUnreadableBeatBasis(sceneId);
+  let shown = unreadable?.shown ?? getUnplacedBeatBasis(sceneId)?.doc;
   try {
     // 同じ原文の再読込みでは、部分表示の後に編集した置き場も入れ直さない。
-    if (getUnreadableBeatBasis(sceneId)?.raw !== raw) beats = JSON.parse(raw);
+    if (unreadable?.raw !== raw) beats = JSON.parse(raw);
   } catch {
     // 列全体が読めない場合は、置き場には触らない。
   }
@@ -152,18 +165,22 @@ export function loadUnplacedBeatDoc(
         }
       });
     }
-    const loaded = setLoadedBeats(sceneId, rows);
-    if (readable && loaded) {
-      recordUnplacedBeatBasis(sceneId, version, beatDocOfList(loaded));
-      if (loaded.length === beats.length) return true;
+    // 部分表示で未保存の行を消さない。表示を入れ替えたら、残した追加分を除く行だけ控える。
+    const loaded =
+      readable || shown === undefined || shown === JSON.stringify(current)
+        ? setLoadedBeats(sceneId, rows)
+        : undefined;
+    if (loaded) {
+      shown = beatDocOfList(loaded);
+      if (readable) {
+        recordUnplacedBeatBasis(sceneId, version, shown);
+        if (loaded.length === beats.length) return true;
+      }
     }
   }
   if (!readable) {
-    recordUnreadableBeats(
-      sceneId,
-      raw,
-      useUnplacedBeatsStore.getState().getBeats(sceneId),
-    );
+    shown ??= JSON.stringify(current.filter((beat) => !keptIds.has(beat.id)));
+    recordUnreadableBeats(sceneId, raw, shown);
   }
   toast.error(i18next.t("narrativeMaintenance.inbox.unrecognized"), {
     description: i18next.t("externalWrite.merge.beats"),

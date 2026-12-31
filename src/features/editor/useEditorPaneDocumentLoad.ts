@@ -12,6 +12,7 @@ import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForesh
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
   isUnplacedBeatReadStale,
+  hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
   startUnplacedBeatRead,
@@ -813,7 +814,10 @@ export function useEditorPaneDocumentLoad({
           // 表示用の count 系は EditorStatsFooter が isLoading の false 遷移で
           // 再計算・tree 同期する。ここでは auto-draft 判定用の空判定だけ行う。
           const count = getDocText(editor!.state.doc).length;
-          setIsDirtyRef.current(!!loadedBinding.restoredFrom);
+          setIsDirtyRef.current(
+            !!loadedBinding.restoredFrom ||
+              (!!beatLoad && hasUnsavedUnreadableBeats(nodeId)),
+          );
           if (loadedBinding.restoredFrom) {
             useEditorSessionStore
               .getState()
@@ -918,7 +922,7 @@ export function useEditorPaneDocumentLoad({
             .getState()
             .setDocumentDirty(
               reloadedDocumentKey,
-              false,
+              documentSession.isDirtyRef.current,
               editorInstanceIdRef.current,
             );
           useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
@@ -1085,6 +1089,7 @@ export function useEditorPaneDocumentLoad({
     sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
+    documentSession.isDirtyRef,
     setLoadedPhaseId,
     splitLineage,
     deferredPeerPersistRef,

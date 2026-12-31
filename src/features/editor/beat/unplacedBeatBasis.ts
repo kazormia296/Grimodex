@@ -65,11 +65,11 @@ export function getUnreadableBeatBasis(sceneId: string) {
 export function recordUnreadableBeats(
   sceneId: string,
   raw: string,
-  shown: UnplacedBeat[],
+  shown: string,
 ): void {
   if (getUnreadableBeatBasis(sceneId)?.raw === raw) return;
   confirmed.delete(sceneId);
-  bases.set(sceneId, { raw, shown: JSON.stringify(shown) });
+  bases.set(sceneId, { raw, shown });
 }
 
 export function beatsForBodySave(

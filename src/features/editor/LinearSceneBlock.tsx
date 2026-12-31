@@ -80,6 +80,7 @@ import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   isUnplacedBeatReadStale,
+  hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
   startUnplacedBeatRead,
@@ -1457,10 +1458,7 @@ function MountedSceneBlock({
         if (unreadable && sceneBodyBaselineRef.current) {
           sceneBodyBaselineRef.current.shownDoc = editor!.state.doc;
         }
-        isDirtyRef.current =
-          !!unreadable &&
-          unreadable.shown !==
-            JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId));
+        isDirtyRef.current = hasUnsavedUnreadableBeats(sceneId);
         useEditorSessionStore
           .getState()
           .setDocumentDirty(

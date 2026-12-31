@@ -83,6 +83,9 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import * as registry from "./inlineAi/editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { LinearSceneBlock } from "./LinearSceneBlock";
+import { handOffSceneVersion } from "./sceneVersionHandoff";
+import { TabBar } from "./TabBar";
+import { useTabStore } from "./tabStore";
 import {
   buildLinearPinnedIndexes,
   extractLinearVirtualIndexes,
@@ -320,6 +323,40 @@ function placedEditor() {
   return editor;
 }
 
+async function reloadFromBanner(root: HTMLElement) {
+  db.outsideWrite({ content: doc("outside") });
+  act(() => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: key,
+      sceneId: ID,
+      domain: "editor",
+      opType: "scene.update",
+      entityId: ID,
+    });
+  });
+  fireEvent.click(screen.getByTestId("external-edit-reload"));
+  await ready(root, "outside");
+  expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+}
+
+it("中央で読めない列に追加して失敗し、帯から読み直しても閉じる時に確認する", async () => {
+  db.row.unplacedBeatsDoc = "[";
+  useTabStore.getState().openPinned(ID);
+  onTestFinished(() => useTabStore.setState(useTabStore.getInitialState()));
+  const view = render(pane("central"));
+  await ready(view.container);
+  act(() => store().addBeat(ID, saved));
+  await expect(flush()).rejects.toThrow();
+  expect(dirty()).toBe(true);
+  await reloadFromBanner(view.container);
+  expect(current()).toEqual([saved]);
+  expect.soft(dirty()).toBe(true);
+  const bar = render(<TabBar />);
+  fireEvent.click(bar.getByTitle(i18next.t("common.close")));
+  expect(screen.getByText(i18next.t("editor.tab.unsavedOne"))).toBeVisible();
+  expect(useTabStore.getState().activeTabId).toBe(ID);
+});
+
 describe.each(modes)("%s: 読めない未配置列", (mode) => {
   const raw = JSON.stringify([saved]).slice(0, -1);
 
@@ -371,7 +408,44 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
     expect(db.row.unplacedBeatsDoc).toBe(raw);
   });
 
-  it("外部フォルダの場面は本文を保存し、ファイルにも書き戻す", async () => {
+  it("同じ原文で届いた本文を受けて、続けてその版で保存する", async () => {
+    const view = render(pane(mode));
+    await ready(view.container);
+    const contentJson = doc("peer");
+    db.outsideWrite({ content: contentJson });
+    act(() =>
+      handOffSceneVersion(ID, {
+        from: 0,
+        to: 1,
+        contentJson,
+        unplacedBeatsDoc: raw,
+      }),
+    );
+    expect(editorIn(view.container).state.doc.textContent).toBe("peer");
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(docText(db.row.content)).toBe("peerx");
+    expect(db.row.unplacedBeatsDoc).toBe(raw);
+  });
+
+  it("外で原文が変わったら日付の版を引き継がず、新しい列を残す", async () => {
+    const view = render(pane(mode));
+    await ready(view.container);
+    // 同じ版のまま、置き場の表示とは一致する別の列になった。
+    db.row.unplacedBeatsDoc = "[]";
+    await act(() =>
+      useTreeStore
+        .getState()
+        .updateChronicleDate(ID, { chronicleStartTime: 1 }),
+    );
+    append(editorIn(view.container), "x");
+    await expect(flush()).rejects.toThrow("scene content conflict");
+    expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([0]);
+    expect(db.row.unplacedBeatsDoc).toBe("[]");
+    expect(docText(db.row.content)).toBe("old body");
+  });
+
+  function externalScene() {
     const sourceUri = "external-root://root/s.md";
     const node = { ...scene, sourceUri };
     useTreeStore.setState({ nodes: [node] });
@@ -381,23 +455,94 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
       _resetWriteBackTimers();
       forgetDiskContents();
     });
-    vi.spyOn(mountApi, "readExternalFile").mockResolvedValue("old body");
-    const write = vi.spyOn(mountApi, "writeExternalFile").mockResolvedValue();
-    const sync = vi.spyOn(treeApi, "updateNode").mockResolvedValue(undefined);
-    const view = render(pane(mode, node));
-    await ready(view.container);
-    append(editorIn(view.container), "x");
-    await flush();
-    await flushAllWriteBacksStrict();
-    expect(write).toHaveBeenCalledWith(
-      "root",
-      "s.md",
-      expect.stringContaining("old bodyx"),
-    );
-    expect(sync).toHaveBeenCalledWith(ID, { sourceMtime: expect.any(String) });
-    expect(docText(db.row.content)).toBe("old bodyx");
-    expect(db.row.unplacedBeatsDoc).toBe(raw);
-  });
+    let disk = "old body";
+    vi.spyOn(mountApi, "readExternalFile").mockImplementation(async () => disk);
+    const write = vi
+      .spyOn(mountApi, "writeExternalFile")
+      .mockImplementation(async (_root, _path, text) => {
+        disk = text;
+      });
+    // 書き戻し後の時刻同期だけ代役にし、日付・物語内順は本物の引き継ぎを通す。
+    const update = treeApi.updateNode;
+    const sync = vi
+      .spyOn(treeApi, "updateNode")
+      .mockImplementation((id, patch, options) =>
+        patch.sourceMtime === undefined
+          ? update(id, patch, options)
+          : Promise.resolve(undefined),
+      );
+    return { node, write, sync };
+  }
+
+  it.each(["変更なし", "日付", "物語内順"])(
+    "外部フォルダの場面は本文を保存し、ファイルにも書き戻す（%s）",
+    async (change) => {
+      const { node, write, sync } = externalScene();
+      const view = render(pane(mode, node));
+      await ready(view.container);
+      if (change === "日付") {
+        await act(() =>
+          useTreeStore
+            .getState()
+            .updateChronicleDate(ID, { chronicleStartTime: 1 }),
+        );
+      } else if (change === "物語内順") {
+        await act(() =>
+          useTreeStore.getState().updateStoryTime(ID, "a1", "label"),
+        );
+      }
+      append(editorIn(view.container), "x");
+      await flush();
+      await flushAllWriteBacksStrict();
+      expect(write).toHaveBeenCalledWith(
+        "root",
+        "s.md",
+        expect.stringContaining("old bodyx"),
+      );
+      expect(sync).toHaveBeenCalledWith(ID, {
+        sourceMtime: expect.any(String),
+      });
+      expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([
+        change === "変更なし" ? 0 : 1,
+      ]);
+      expect(db.bodyWrites()[0]?.unplacedBeatsDoc).toBe(raw);
+      expect(docText(db.row.content)).toBe("old bodyx");
+      expect(db.row.unplacedBeatsDoc).toBe(raw);
+    },
+  );
+
+  it.each(["database", "file"])(
+    "分割で中央の本文を受け、日付を変えてから保存する（%s）",
+    async (storage) => {
+      const external = storage === "file" ? externalScene() : null;
+      const node = external?.node ?? scene;
+      const left = render(pane("central", node));
+      await ready(left.container);
+      const right = render(pane(mode, node, 1));
+      await ready(right.container);
+      append(editorIn(left.container), "a");
+      await flush();
+      await ready(right.container, "old bodya");
+      await act(() =>
+        useTreeStore
+          .getState()
+          .updateChronicleDate(ID, { chronicleStartTime: 1 }),
+      );
+      append(editorIn(right.container), "b");
+      await flush();
+      expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([0, 2]);
+      expect(docText(db.row.content)).toBe("old bodyab");
+      expect(db.row.unplacedBeatsDoc).toBe(raw);
+      if (external) {
+        await flushAllWriteBacksStrict();
+        expect(external.write).toHaveBeenCalledWith(
+          "root",
+          "s.md",
+          expect.stringContaining("old bodyab"),
+        );
+      }
+    },
+  );
 
   it("メモは本文だけを保存する", async () => {
     const node = { ...scene, nodeType: "note" as const };
@@ -674,6 +819,27 @@ describe.each(modes)("%s", (mode) => {
     }
     expect(docText(db.row.content)).toBe("old bodyab");
     expect(db.bodyWrites()).toHaveLength(2);
+  });
+
+  it("正常な列が外で壊れた後に読み直しても未保存の追加を保存済みにしない", async () => {
+    const view = render(pane(mode));
+    await ready(view.container);
+    const extra = { ...saved, id: "extra" };
+    act(() => store().addBeat(ID, extra));
+    db.row.unplacedBeatsDoc = "[";
+    await reloadFromBanner(view.container);
+    expect(current()).toEqual([saved, extra]);
+    expect.soft(dirty()).toBe(true);
+    append(editorIn(view.container), "x");
+    await expect(flush()).rejects.toThrow();
+    expect(dirty()).toBe(true);
+    expect(current()).toEqual([saved, extra]);
+    expect(db.bodyWrites()).toEqual([]);
+    expect(db.row.unplacedBeatsDoc).toBe("[");
+    act(() => store().removeBeat(ID, extra.id));
+    await flush();
+    expect(docText(db.row.content)).toBe("outsidex");
+    expect(db.row.unplacedBeatsDoc).toBe("[");
   });
 
   it("読めない列を開いた後のビート編集は保存済みにしない", async () => {
