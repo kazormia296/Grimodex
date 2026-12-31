@@ -7,7 +7,6 @@ import type {
 interface ConnectionsFiltersProps {
   readonly labels?: readonly string[];
   readonly categories?: readonly string[];
-  readonly fields?: readonly FilterField[];
   readonly result: SearchConnectionsResult;
   readonly value: SearchConnectionsFilter;
   readonly onChange: (value: SearchConnectionsFilter) => void;
@@ -30,7 +29,6 @@ const kinds: NonNullable<SearchConnectionsFilter["kinds"]>[number][] = [
 export function ConnectionsFilters({
   labels = [],
   categories = [],
-  fields = ["names", "directions", "kinds", "evidence", "categories"],
   result,
   value,
   onChange,
@@ -52,7 +50,7 @@ export function ConnectionsFilters({
     (value.names?.length ?? 0) +
     (value.directions?.length ?? 0) +
     (value.kinds?.length ?? 0) +
-    (value.evidence?.length ?? 0) +
+    (value.evidenceRelationIds ? (value.evidence?.length ?? 0) : 0) +
     (value.categories?.length ?? 0);
   const toggle = <T extends string | null>(
     key: FilterField,
@@ -81,24 +79,32 @@ export function ConnectionsFilters({
           {t("codex.connections.filterAll")}
         </span>
       )}
-      {items.map((item) => (
-        <button
-          key={JSON.stringify(item)}
-          type="button"
-          aria-pressed={current?.includes(item) ?? false}
-          className="min-w-0 rounded border border-border px-2 py-1 text-xs [overflow-wrap:anywhere] aria-pressed:bg-accent"
-          onClick={() => toggle(key, current, item)}
-        >
-          {label(item)}
-        </button>
-      ))}
+      <div
+        className={
+          key === "names"
+            ? "flex max-h-40 w-full min-w-0 flex-wrap gap-1.5 overflow-y-auto"
+            : "contents"
+        }
+      >
+        {items.map((item) => (
+          <button
+            key={JSON.stringify(item)}
+            type="button"
+            aria-pressed={current?.includes(item) ?? false}
+            className="min-w-0 rounded border border-border px-2 py-1 text-xs [overflow-wrap:anywhere] aria-pressed:bg-accent"
+            onClick={() => toggle(key, current, item)}
+          >
+            {label(item)}
+          </button>
+        ))}
+      </div>
     </fieldset>
   );
 
   return (
     <section
       aria-label={t("codex.connections.filterActive")}
-      className="space-y-2"
+      className="min-w-0 space-y-2"
     >
       {selectedCount > 0 && (
         <div className="flex items-center gap-2 text-sm">
@@ -112,7 +118,7 @@ export function ConnectionsFilters({
           </button>
         </div>
       )}
-      {fields.includes("names") &&
+      {labels.length > 0 &&
         field(
           "codex.connections.filterName",
           labels,
@@ -120,28 +126,25 @@ export function ConnectionsFilters({
           "names",
           (item) => item,
         )}
-      {fields.includes("directions") &&
-        field(
-          "codex.connections.filterDirection",
-          directions,
-          value.directions,
-          "directions",
-          (item) =>
-            t(
-              `codex.connections.${{ forward: "dirForward", reverse: "dirReverse", symmetric: "dirNone" }[item]}`,
-            ),
-        )}
-      {fields.includes("kinds") &&
-        field(
-          "codex.connections.filterKind",
-          kinds,
-          value.kinds,
-          "kinds",
-          (item) =>
-            t(`codex.connections.kind${item[0].toUpperCase()}${item.slice(1)}`),
-        )}
-      {fields.includes("evidence") &&
-        value.evidenceRelationIds &&
+      {field(
+        "codex.connections.filterDirection",
+        directions,
+        value.directions,
+        "directions",
+        (item) =>
+          t(
+            `codex.connections.${{ forward: "dirForward", reverse: "dirReverse", symmetric: "dirNone" }[item]}`,
+          ),
+      )}
+      {field(
+        "codex.connections.filterKind",
+        kinds,
+        value.kinds,
+        "kinds",
+        (item) =>
+          t(`codex.connections.kind${item[0].toUpperCase()}${item.slice(1)}`),
+      )}
+      {value.evidenceRelationIds &&
         field(
           "codex.connections.filterEvidence",
           ["recorded", "unrecorded"],
@@ -152,8 +155,7 @@ export function ConnectionsFilters({
               ? t("codex.connections.filterRecorded")
               : t("codex.connections.filterUnrecorded"),
         )}
-      {fields.includes("categories") &&
-        categories.length > 0 &&
+      {categories.length > 0 &&
         field(
           "codex.connections.classify.category",
           [...categories, null],

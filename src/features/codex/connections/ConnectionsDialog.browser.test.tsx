@@ -1,15 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { page, userEvent } from "vitest/browser";
 import type { CodexEntry } from "../api";
 const store = vi.hoisted(() => ({
   entries: [] as CodexEntry[],
+  get completionTargets() {
+    return this.entries;
+  },
+  completionTargetsProjectId: "p",
   types: [] as never[],
   listRelations: vi.fn(),
   resolveHidden: vi.fn(),
@@ -87,7 +93,141 @@ function expectWholeWords(root: HTMLElement) {
   expect(checked).toBeGreaterThan(0);
 }
 
+const choice = (group: string, name: string) =>
+  within(screen.getByRole("group", { name: group })).getByRole("button", {
+    name,
+  });
+const names = "関係の名前";
+const kinds = "間に入る項目の種類";
+const link = {
+  id: "link",
+  fromCodexId: "self",
+  toCodexId: "other",
+  directionality: "directed",
+  relationType: "友人",
+  label: "友人",
+};
+async function showFilters(rows: (typeof link)[]) {
+  await page.viewport(720, 640);
+  store.entries = [
+    self,
+    { ...self, id: "other", name: "ミナ" },
+    { ...self, id: "mid", name: "港町", type: "location" },
+  ];
+  store.listRelations.mockResolvedValue(rows);
+  render(<ConnectionsDialog entry={self} open onOpenChange={() => {}} />);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "ミナ" } });
+  fireEvent.click(screen.getByRole("button", { name: /ミナ/ }));
+  await screen.findByText("直接つながっている");
+}
+
 describe("つながり小窓のブラウザ配置", () => {
+  it("幅 720 px で長い関係名と多数の名前を収め、キーで最後の名前へ移り結果まで送れる", async () => {
+    const rows = Array.from({ length: 40 }, (_, i) => ({
+      ...link,
+      id: `extra-${i}`,
+      fromCodexId: "else",
+      label: `項目の関係名${String(i).padStart(2, "0")}`,
+    }));
+    await showFilters([{ ...link, label: unbrokenName }, ...rows]);
+    const dialog = screen.getByRole("dialog");
+    const group = screen.getByRole("group", { name: names });
+    const buttons = within(group).getAllByRole("button");
+    expect(buttons).toHaveLength(41);
+    const box = buttons[0].parentElement!;
+    expect(box.contains(within(group).getByText("全部"))).toBe(false);
+    expect(box.clientHeight).toBeLessThanOrEqual(180);
+    expect(box.scrollHeight).toBeGreaterThan(box.clientHeight);
+    expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
+    expect(dialog.scrollWidth).toBeLessThanOrEqual(dialog.clientWidth);
+    expect(dialog.getBoundingClientRect().left).toBeGreaterThanOrEqual(0);
+    expect(dialog.getBoundingClientRect().right).toBeLessThanOrEqual(720);
+    const last = buttons.at(-1)!;
+    for (
+      let i = 0;
+      i < buttons.length + 4 && document.activeElement !== last;
+      i++
+    )
+      await userEvent.keyboard("{Tab}");
+    expect(document.activeElement).toBe(last);
+    expect(box.scrollTop).toBeGreaterThan(0);
+    const bounds = box.getBoundingClientRect();
+    expect(last.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      bounds.top - 1,
+    );
+    expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      bounds.bottom + 1,
+    );
+    expect(dialog.scrollHeight).toBeGreaterThan(dialog.clientHeight);
+    dialog.scrollTop = dialog.scrollHeight;
+    const result = screen
+      .getByText("直接つながっている")
+      .getBoundingClientRect();
+    expect(result.top).toBeGreaterThanOrEqual(
+      dialog.getBoundingClientRect().top,
+    );
+    expect(result.bottom).toBeLessThanOrEqual(
+      dialog.getBoundingClientRect().bottom,
+    );
+  });
+
+  it.each([
+    [
+      [names, "友人"],
+      ["向き", "逆向き"],
+    ],
+    [
+      ["向き", "逆向き"],
+      [kinds, "物"],
+    ],
+    [
+      [kinds, "物"],
+      [names, "師弟"],
+    ],
+  ])("検索中も連続選択の焦点と条件を保つ（%s、%s）", async (first, second) => {
+    const rows = [
+      link,
+      {
+        ...link,
+        id: "a",
+        label: "師弟",
+        fromCodexId: "mid",
+        toCodexId: "self",
+      },
+      {
+        ...link,
+        id: "b",
+        label: "師弟",
+        fromCodexId: "other",
+        toCodexId: "mid",
+      },
+    ];
+    await showFilters(rows);
+    const one = choice(first[0], first[1]);
+    const two = choice(second[0], second[1]);
+    let finish!: () => void;
+    store.listRelations.mockReturnValue(
+      new Promise((resolve) => {
+        finish = () => resolve(rows);
+      }),
+    );
+    try {
+      for (const button of [one, two]) {
+        await act(() => userEvent.click(button));
+        expect(screen.getByText("つながりを調べています…")).toBeTruthy();
+        expect(document.activeElement).toBe(button);
+        expect(button).toHaveAttribute("aria-pressed", "true");
+      }
+      expect(one).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      finish();
+    }
+    await screen.findByText("絞り込みに合うつながりが見つかりません。");
+    expect(document.activeElement).toBe(two);
+    expect(one).toHaveAttribute("aria-pressed", "true");
+    expect(two).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("幅 720 px と 1200 px で長い名前と除外札が小窓に収まる", async () => {
     const hidden = {
       ...self,
@@ -172,7 +312,7 @@ describe("つながり小窓のブラウザ配置", () => {
     expect(list.right).toBeLessThanOrEqual(dialog.right);
     view.unmount();
   });
-  it("分類と根拠だけを表示し、両方を選んでから一度に解除できる", async () => {
+  it("名前のない関係で四つの欄を表示し、分類と根拠を一度に解除できる", async () => {
     await page.viewport(720, 800);
     store.entries = [self, { ...self, id: "other", name: "ミナ" }];
     const link = {
@@ -194,13 +334,13 @@ describe("つながり小窓のブラウザ配置", () => {
     await userEvent.click(screen.getByRole("button", { name: /ミナ/ }));
     await screen.findByRole("group", { name: "分類" });
     expect(screen.getByRole("group", { name: "根拠の記録" })).toBeTruthy();
-    expect(screen.getAllByRole("group")).toHaveLength(2);
+    expect(screen.getAllByRole("group")).toHaveLength(4);
     const dialog = screen.getByRole("dialog");
     expect(dialog.scrollWidth).toBeLessThanOrEqual(dialog.clientWidth);
-    await userEvent.click(screen.getByRole("button", { name: link.category }));
+    await userEvent.click(choice("分類", link.category));
     await screen.findByText(/（友人）/);
     expect(screen.queryByText(/（先生）/)).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "記録なし" }));
+    await userEvent.click(choice("根拠の記録", "記録なし"));
     await screen.findByText("絞り込みに合うつながりが見つかりません。");
     await userEvent.click(
       screen.getByRole("button", { name: "絞り込みを解除" }),
@@ -234,8 +374,11 @@ describe("つながり小窓のブラウザ配置", () => {
       target: { value: "ミナ" },
     });
     await userEvent.click(screen.getByRole("button", { name: /ミナ/ }));
-    const one = await screen.findByRole("button", { name: first });
-    const two = screen.getByRole("button", { name: second });
+    await screen.findByRole("group", { name: "分類" });
+    const buttonFor = (name: string) =>
+      choice(name === "家族" ? "分類" : "根拠の記録", name);
+    const one = buttonFor(first);
+    const two = buttonFor(second);
     let finish!: () => void;
     store.listRelations.mockReturnValue(
       new Promise((resolve) => {
