@@ -172,6 +172,44 @@ describe("つながり小窓のブラウザ配置", () => {
     expect(list.right).toBeLessThanOrEqual(dialog.right);
     view.unmount();
   });
+  it("分類と根拠だけを表示し、両方を選んでから一度に解除できる", async () => {
+    await page.viewport(720, 800);
+    store.entries = [self, { ...self, id: "other", name: "ミナ" }];
+    const link = {
+      id: "link",
+      fromCodexId: "self",
+      toCodexId: "other",
+      directionality: "directed",
+      relationType: "友人",
+      category: "A".repeat(40),
+    };
+    store.listRelations.mockResolvedValue([
+      link,
+      { ...link, id: "plain", category: null, relationType: "先生" },
+    ]);
+    render(<ConnectionsDialog entry={self} open onOpenChange={() => {}} />);
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "ミナ" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: /ミナ/ }));
+    await screen.findByRole("group", { name: "分類" });
+    expect(screen.getByRole("group", { name: "根拠の記録" })).toBeTruthy();
+    expect(screen.getAllByRole("group")).toHaveLength(2);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.scrollWidth).toBeLessThanOrEqual(dialog.clientWidth);
+    await userEvent.click(screen.getByRole("button", { name: link.category }));
+    await screen.findByText(/（友人）/);
+    expect(screen.queryByText(/（先生）/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "記録なし" }));
+    await screen.findByText("絞り込みに合うつながりが見つかりません。");
+    await userEvent.click(
+      screen.getByRole("button", { name: "絞り込みを解除" }),
+    );
+    await screen.findByText(/（先生）/);
+    expect(screen.getByText(/（友人）/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "絞り込みを解除" })).toBeNull();
+  });
+
   it("英語の名前を単語の途中で折らない", async () => {
     await page.viewport(720, 800);
     const me = { ...self, name: "Minato Haibara" } as CodexEntry;

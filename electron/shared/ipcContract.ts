@@ -125,6 +125,7 @@ export type Envelope<T = unknown> =
   | {
       ok: false;
       error: string;
+      kind?: "conflict";
       /** Typed wire for new callers; `error` remains for legacy substring checks. */
       errorInfo?: IpcErrorInfo;
       /**
@@ -1684,6 +1685,12 @@ export interface NapiBackendLike {
   plotThreadUpdate(id: string, patch: unknown): Promise<string>;
   plotThreadDelete(payload: unknown): Promise<string>;
   plotThreadList(projectId: string): Promise<string>;
+  plotThreadPlanList?(projectId: string): Promise<string>;
+  plotThreadPlanCreate?(payload: unknown): Promise<string>;
+  plotThreadPlanUpdate?(payload: unknown): Promise<string>;
+  plotThreadPlanDelete?(payload: unknown): Promise<string>;
+  plotThreadPlanDeleteSnapshot?(payload: unknown): Promise<string>;
+  plotThreadPlanRestoreSnapshot?(payload: unknown): Promise<string>;
   plotThreadLinkCreate(payload: unknown): Promise<string>;
   plotThreadBranchCreate?(payload: unknown): Promise<string>;
   plotThreadBranchUpdate?(id: string, patch: unknown): Promise<string>;
@@ -2038,6 +2045,27 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
     );
   }
   return value;
+}
+
+export class ExternalMountWriteConflict extends Error {
+  readonly kind = "conflict";
+}
+
+export function requireExternalMountWriteArgs(args: CommandArgs): {
+  rootId: string;
+  relPath: string;
+  content: string;
+  expectedContent?: string;
+} {
+  const cmd = "external_mount_write_file";
+  return {
+    rootId: requireString(args, "rootId", cmd),
+    relPath: requireString(args, "relPath", cmd),
+    content: requireString(args, "content", cmd),
+    ...(args.expectedContent !== undefined && {
+      expectedContent: requireString(args, "expectedContent", cmd),
+    }),
+  };
 }
 
 function requireD4DiscardProposalArgs(args: CommandArgs): CommandArgs {
@@ -3071,6 +3099,81 @@ function requireRepairNarrativeDependencyDeclarationsPayload(
   if (apply) {
     requireNonEmptyString(payload, "planDigest", command);
     requireNonEmptyString(payload, "leaseOwner", command);
+  }
+  return payload;
+}
+
+function requirePlanFields(
+  plan: CommandArgs,
+  command: string,
+  history = false,
+): void {
+  rejectUnknownKeys(
+    plan,
+    [
+      "id",
+      "threadId",
+      "note",
+      "phaseType",
+      "sortOrder",
+      ...(history ? ["afterNodeId", "version", "createdAt", "updatedAt"] : []),
+    ],
+    "plan.",
+    command,
+  );
+  for (const key of ["id", "threadId", "sortOrder"])
+    requireNonEmptyString(plan, key, command);
+  requireString(plan, "note", command);
+  if (
+    plan.phaseType != null &&
+    !["introduce", "develop", "turn", "climax", "resolve"].includes(
+      requireString(plan, "phaseType", command),
+    )
+  ) {
+    throw new Error(`invalid plot phase for ${command}`);
+  }
+  if (history) {
+    requireNonNegativeSafeInteger(plan, "version", command);
+    requireNonEmptyString(plan, "createdAt", command);
+    requireNonEmptyString(plan, "updatedAt", command);
+    nullableString(plan, "afterNodeId", command);
+  }
+}
+
+function requirePlanPayload(
+  args: CommandArgs,
+  op: "create" | "update" | "delete" | "delete_snapshot" | "restore_snapshot",
+): CommandArgs {
+  const command = `plot_thread_plan_${op}`;
+  const payload = requireRecord(args, "payload", command);
+  requireCanonicalAuthorityContext(payload, command);
+  if (payload.authorityRoute !== "human-direct")
+    throw new Error(`only human-direct writes are allowed for ${command}`);
+  requirePlotMutationIdentity(payload, command);
+  if (op === "delete_snapshot" || op === "restore_snapshot") {
+    const deletion = requirePlotThreadDeleteSnapshotPayload({
+      payload: payload.deletion,
+    });
+    const thread = requireRecord(deletion, "thread", command);
+    if (
+      deletion.projectId !== payload.projectId ||
+      (deletion.origin !== "human" && deletion.origin !== "redo")
+    ) {
+      throw new Error(`invalid thread deletion for ${command}`);
+    }
+    const plans = requireArray(payload, "plans", command);
+    if (!plans.length) throw new Error(`missing plans for ${command}`);
+    for (const value of plans) {
+      const plan = requirePlotSnapshotRecord(value, "plan", command);
+      requirePlanFields(plan, command, true);
+      if (plan.threadId !== thread.id)
+        throw new Error(`invalid plan thread for ${command}`);
+    }
+  } else {
+    if (op !== "create")
+      requireNonNegativeSafeInteger(payload, "baseVersion", command);
+    if (op === "delete") requireNonEmptyString(payload, "id", command);
+    else requirePlanFields(requireRecord(payload, "plan", command), command);
   }
   return payload;
 }
@@ -13312,6 +13415,66 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  plot_thread_plan_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanList,
+          "plotThreadPlanList",
+        )(requireNonEmptyString(a, "projectId", "plot_thread_plan_list")),
+      ),
+  },
+  plot_thread_plan_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanCreate,
+          "plotThreadPlanCreate",
+        )(requirePlanPayload(a, "create")),
+      ),
+  },
+  plot_thread_plan_update: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanUpdate,
+          "plotThreadPlanUpdate",
+        )(requirePlanPayload(a, "update")),
+      ),
+  },
+  plot_thread_plan_delete: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDelete,
+          "plotThreadPlanDelete",
+        )(requirePlanPayload(a, "delete")),
+      ),
+  },
+  plot_thread_plan_delete_snapshot: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDeleteSnapshot,
+          "plotThreadPlanDeleteSnapshot",
+        )(requirePlanPayload(a, "delete_snapshot")),
+      ),
+  },
+  plot_thread_plan_restore_snapshot: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanRestoreSnapshot,
+          "plotThreadPlanRestoreSnapshot",
+        )(requirePlanPayload(a, "restore_snapshot")),
+      ),
+  },
   plot_thread_link_create: {
     run: async (b, a) =>
       parseWire(
@@ -15102,6 +15265,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_chat_message",
         true,
       );
+      // URL は設定との照合専用で、native へは渡さない。写すと列挙されない呼び出し元の情報が外れる。
+      delete a.expectedOpenaiCompatibleBaseUrl;
       return parseWire(await b.sendChatMessage(a, settings, apiKey));
     },
   },
@@ -15382,6 +15547,21 @@ function assertExplicitOpenaiCompatibleEndpointConfigured(
   cmd: string,
 ): void {
   const requestedEndpointId = args.endpointId;
+  const expectedUrl =
+    cmd === "send_chat_message"
+      ? optionalString(args, "expectedOpenaiCompatibleBaseUrl", cmd)
+      : undefined;
+  if (
+    expectedUrl !== undefined &&
+    (!expectedUrl.trim() ||
+      args.provider !== "openai-compatible" ||
+      typeof requestedEndpointId !== "string" ||
+      !requestedEndpointId.trim())
+  ) {
+    throw new Error(
+      `invalid args \`expectedOpenaiCompatibleBaseUrl\` for command \`${cmd}\``,
+    );
+  }
   if (
     typeof requestedEndpointId !== "string" ||
     requestedEndpointId.trim().length === 0
@@ -15401,30 +15581,34 @@ function assertExplicitOpenaiCompatibleEndpointConfigured(
   if (requestedProvider !== "openai-compatible") return;
 
   const configuredEndpoints = settingsRecord.openaiCompatibleEndpoints;
-  const endpointIsConfigured =
-    Array.isArray(configuredEndpoints) && configuredEndpoints.length > 0
-      ? configuredEndpoints.some(
-          (candidate) =>
-            typeof candidate === "object" &&
-            candidate !== null &&
-            !Array.isArray(candidate) &&
-            (candidate as Record<string, unknown>).id === requestedEndpointId,
-        )
-      : (() => {
-          const legacy = settingsRecord.openaiCompatible;
-          const legacyBaseUrl =
-            typeof legacy === "object" &&
-            legacy !== null &&
-            !Array.isArray(legacy)
-              ? (legacy as Record<string, unknown>).baseUrl
-              : undefined;
-          return (
-            typeof legacyBaseUrl === "string" &&
-            legacyBaseUrl.trim().length > 0 &&
-            requestedEndpointId === "default"
-          );
-        })();
-  if (!endpointIsConfigured) {
+  let endpoint: Record<string, unknown> | undefined;
+  if (Array.isArray(configuredEndpoints) && configuredEndpoints.length > 0) {
+    endpoint = configuredEndpoints.find(
+      (candidate) =>
+        typeof candidate === "object" &&
+        candidate !== null &&
+        !Array.isArray(candidate) &&
+        candidate.id === requestedEndpointId,
+    );
+  } else if (requestedEndpointId === "default") {
+    const legacy = settingsRecord.openaiCompatible;
+    if (
+      typeof legacy === "object" &&
+      legacy !== null &&
+      !Array.isArray(legacy) &&
+      "baseUrl" in legacy &&
+      typeof legacy.baseUrl === "string" &&
+      legacy.baseUrl.trim()
+    ) {
+      endpoint = legacy;
+    }
+  }
+  if (
+    !endpoint ||
+    (expectedUrl !== undefined &&
+      (typeof endpoint.baseUrl !== "string" ||
+        endpoint.baseUrl.trim() !== expectedUrl))
+  ) {
     throw new Error(
       `invalid args \`endpointId\` for command \`${cmd}\`: OpenAI-compatible endpoint is not configured`,
     );
@@ -15685,6 +15869,9 @@ export async function dispatchInvoke(
     }
     return failureEnvelope(unimplementedError(cmd));
   } catch (e) {
+    if (e instanceof ExternalMountWriteConflict) {
+      return { ...failureEnvelope(e.message), kind: e.kind };
+    }
     if (e instanceof WireErrorValue) {
       return failureEnvelope(e.message, e.value);
     }

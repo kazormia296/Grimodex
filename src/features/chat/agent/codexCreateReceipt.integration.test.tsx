@@ -154,7 +154,7 @@ beforeEach(() => {
     { id, type: "DB-T", name: "DB-N", aliases: null, excludedAliases: null },
   ]);
   vi.spyOn(typeApi, "listCodexTypes").mockResolvedValue([]);
-  vi.spyOn(typeApi, "ensureBuiltinTypes").mockResolvedValue(undefined);
+  vi.spyOn(typeApi, "ensureBuiltinTypes").mockResolvedValue(false);
   vi.spyOn(versions, "getCodexEntryVersion").mockResolvedValue(2);
 });
 afterEach(() => {

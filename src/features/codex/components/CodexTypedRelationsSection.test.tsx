@@ -74,6 +74,24 @@ beforeEach(() => {
 });
 
 describe("CodexTypedRelationsSection", () => {
+  it("旗が閉じていれば分類の値と編集欄は出さない", async () => {
+    listForEntryMock.mockResolvedValue([
+      {
+        id: "edge",
+        projectId: "p1",
+        fromCodexId: self.id,
+        toCodexId: target.id,
+        label: "姉妹",
+        category: "家族",
+        categorySource: "ai",
+      },
+    ]);
+    render(<CodexTypedRelationsSection entry={self} />);
+    expect(await screen.findByText("姉妹")).toBeInTheDocument();
+    expect(screen.queryByText("家族")).toBeNull();
+    expect(screen.queryByText("codex.connections.classify.edit")).toBeNull();
+  });
+
   it("shows the add form even when there are no relations", async () => {
     render(<CodexTypedRelationsSection entry={self} />);
     expect(

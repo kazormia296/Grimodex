@@ -529,6 +529,8 @@
       "success": "インポート完了: フォルダ {{folders}} / シーン {{scenes}}（{{imported}} ノード）",
       "warnings": {
         "emptyBody": "{{file}}: 本文が空です",
+        "bodyLineCountMismatch": "{{file}}: 本文の行数が見出しの記載（{{declared}}行）と異なります。ファイル内の{{actual}}行を読み込みました。",
+        "bodyEndedAtHeading": "{{file}}: 【{{heading}}】から後ろは、本文に入れませんでした。続きの文が入っていないか、元のファイルで確かめてください。",
         "missingEpisodeFile": "目次 episode {{num}} に対応する {{file}} がありません",
         "titleMismatch": "episode {{num}}: 目次タイトル「{{tocTitle}}」とファイルタイトル「{{fileTitle}}」が異なります（ファイル側を採用）",
         "episodeNotInToc": "{{file}} が目次に見つかりません — ツリー末尾に追加します"
@@ -1522,6 +1524,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "固有名詞候補の判定",
         "codex_yomi": "読み推定",
+        "codex_relation_classify": "関係の名前を分類する",
         "plot_thread_extract": "プロットスレッド抽出",
         "chronicle_extract": "作中年表 出来事抽出",
         "narrative_observation_extract": "Narrative Observation 抽出",
@@ -2089,6 +2092,8 @@
     "reasoningEffortLocked": "このモデルは effort を変更できません",
     "promptCopied": "プロンプト全文をコピーしました",
     "copyFailed": "コピーに失敗しました",
+    "sendQueue": "順番待ち",
+    "cancelQueuedMessage": "取り消す",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",
@@ -2596,6 +2601,7 @@
     "lore": "設定・世界観",
     "aliasPlaceholder": "別名...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "保存されている別名を読み取れません。ここで別名を編集すると、元の内容は新しい一覧に置き換わります。",
     "addAlias": "別名",
     "kicker": "Codex",
     "untitled": "名称未設定",
@@ -4003,7 +4009,8 @@
       "moved": "移動"
     },
     "errors": {
-      "deleteFailed": "ノード削除に失敗しました"
+      "deleteFailed": "ノード削除に失敗しました",
+      "revealCycle": "フォルダの親子関係が壊れているため、この場面をツリーに表示できません。"
     },
     "applyScopeDefaultToChapter": "この章の未設定の場面に既定を当てる"
   },
@@ -5472,6 +5479,7 @@
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
       "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
+      "writeConflict": "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -6285,6 +6293,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。",
     "autoArrange": "重要度順に整列",
     "history": {
       "addThread": "スレッド追加",

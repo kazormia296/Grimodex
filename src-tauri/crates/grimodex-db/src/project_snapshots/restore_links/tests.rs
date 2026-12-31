@@ -337,6 +337,15 @@ fn normalized(source: &str) -> String {
 }
 
 fn references_plot_thread_plans(source: &str, is_plot_threads: bool) -> bool {
+    for method in [
+        "apply_plan_history",
+        "with_plan_snapshot",
+        "undo_thread_delete",
+    ] {
+        if source.contains(&format!(".{method}")) || source.contains(&format!("::{method}")) {
+            return true;
+        }
+    }
     if !source.contains("plans") {
         return false;
     }
@@ -367,6 +376,20 @@ fn references_plot_thread_plans(source: &str, is_plot_threads: bool) -> bool {
 fn plot_thread_plan_writes_reject_references_and_imports() {
     // Split the examples so this file remains subject to the same scan.
     let module = "plans";
+    for method in [
+        "apply_plan_history",
+        "with_plan_snapshot",
+        "undo_thread_delete",
+    ] {
+        assert!(references_plot_thread_plans(
+            &format!("snapshot.{method}()"),
+            false
+        ));
+        assert!(references_plot_thread_plans(
+            &format!("Payload::{method}"),
+            false
+        ));
+    }
     for source in [
         // A path can name the module without calling a function.
         format!("use crate::plot_threads :: {module};"),
@@ -415,10 +438,23 @@ fn plot_thread_plan_writes_have_no_callers_outside_the_plans_module() -> anyhow:
     let root = tauri.parent().expect("repository root");
     let plot_threads = db.join("src/plot_threads.rs");
     let plans = db.join("src/plot_threads");
-    let allowed = [plans.join("plans.rs"), plans.join("plans/tests.rs")];
+    let allowed = [
+        plans.join("plans.rs"),
+        plans.join("plans/tests.rs"),
+        root.join("electron/native/grimodex-node/src/plot_thread_plans.rs"),
+    ];
+    for path in [
+        "src-tauri/crates/grimodex-mcp/src/plot_thread_plans.rs",
+        "src-tauri/crates/grimodex-db/src/agent_writes.rs",
+        "electron/native/grimodex-node/src/lib.rs",
+        "electron/native/grimodex-node/src/other/plot_thread_plans.rs",
+    ] {
+        assert!(!allowed.contains(&root.join(path)), "{path}");
+    }
     let mut dirs = vec![
         tauri.to_path_buf(),
         root.join("electron/native/grimodex-node/src"),
+        root.join("electron/main/mastra"),
     ];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir)? {
@@ -430,6 +466,17 @@ fn plot_thread_plan_writes_have_no_callers_outside_the_plans_module() -> anyhow:
                     dirs.push(path);
                 }
                 continue;
+            }
+            if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "ts")
+                && path.starts_with(root.join("electron/main/mastra"))
+            {
+                let source = std::fs::read_to_string(&path)?;
+                assert!(
+                    !source.contains("plot_thread_plan") && !source.contains("plotThreadPlan"),
+                    "{} references author plans",
+                    path.strip_prefix(root)?.display()
+                );
             }
             if !kind.is_file()
                 || path.extension().is_none_or(|ext| ext != "rs")

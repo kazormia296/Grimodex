@@ -48,6 +48,8 @@ pub(super) fn table_owner(table: &str) -> Option<RestoreScope> {
             Some(RestoreScope::Codex)
         }
         "snippets" => Some(RestoreScope::Snippet),
+        // Body に収録するが表全体は消さず、取得後の行も含めて退避する。
+        "plot_thread_plans" => None,
         other => AUX_SPECS
             .iter()
             .find(|spec| spec.table == other)
