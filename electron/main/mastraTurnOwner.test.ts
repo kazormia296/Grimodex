@@ -1955,7 +1955,7 @@ describe("Mastra の回の記録", () => {
     "observationalMemory",
     "semanticRecall",
   ] as const)(
-    "窓が無い回は、どの記憶の設定でも承認の引数を台帳に残さない（%s）",
+    "memoryOwner が無い回は、どの記憶の設定でも承認の引数を台帳に残さない（%s）",
     async (setting) => {
       const { runRecording, recorder } = recording();
       const h = harness({
@@ -1981,6 +1981,8 @@ describe("Mastra の回の記録", () => {
       const { runRecording, recorder } = recording();
       const h = harness({
         runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun: () => recorded.runId },
         nativeMemoryMethods: memorySettings(setting),
       });
       completed(
@@ -1994,7 +1996,7 @@ describe("Mastra の回の記録", () => {
   );
 
   it.each(["off", "semanticRecall"] as const)(
-    "窓がある回（memoryRunId あり）の開始にも、記憶の設定を渡す（%s）",
+    "memoryOwner がある回（memoryRunId あり）の開始にも、記憶の設定を渡す（%s）",
     async (setting) => {
       const { runRecording, recorder } = recording();
       const h = harness({

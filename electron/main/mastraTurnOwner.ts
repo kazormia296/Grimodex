@@ -3313,7 +3313,7 @@ export function createMastraTurnOwner(
               turn.recordingRefused = true;
               return;
             }
-            // 記憶の窓が無い回は記憶を動かさないので、台帳に承認の引数を残さない（既定の false）。
+            // memoryOwner が無い回は記憶を動かさないので、台帳に承認の引数を残さない（既定の false）。
             await (starting ??= startRecording(
               turn,
               memoryRunKey,
