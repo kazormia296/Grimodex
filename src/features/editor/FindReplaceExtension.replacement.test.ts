@@ -27,6 +27,14 @@ function open(...content: JSONContent[]) {
   });
 }
 
+function openWithTrash(...content: JSONContent[]) {
+  vi.useFakeTimers();
+  useTrashBinStore.getState().resetForProject("default-project");
+  open(...content);
+  editor.registerPlugin(createTrashBinCapturePlugin());
+  editor.commands.setMeta(META_ORIGIN, { kind: "scene", id: "s1" });
+}
+
 function inlineJSON() {
   return editor.getJSON().content?.[0].content;
 }
@@ -49,11 +57,7 @@ it.each([
 ] as const)(
   "%s で東京北港駅を「%s」に置換した時の本文・ゴミ箱と1回の取り消し",
   (command, replacement, expected, count) => {
-    vi.useFakeTimers();
-    useTrashBinStore.getState().resetForProject("default-project");
-    open(text("東京北港駅と東京北港駅"));
-    editor.registerPlugin(createTrashBinCapturePlugin());
-    editor.commands.setMeta(META_ORIGIN, { kind: "scene", id: "s1" });
+    openWithTrash(text("東京北港駅と東京北港駅"));
     const before = editor.getJSON();
     editor.commands.setFindQuery("東京北港駅");
     editor.commands[command](replacement);
@@ -68,6 +72,88 @@ it.each([
     expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
   },
 );
+
+it.each(["選択削除", "切り取り", "replaceOne", "replaceAll"] as const)(
+  "%s で消した東京駅は読みを含めず出典ごとゴミ箱に入り、1回の取り消しで戻る",
+  (command) => {
+    const attrs = {
+      source: "ai",
+      model: "test/model",
+      chatMessageId: "m1",
+      traceId: "t1",
+      timestamp: "2026-01-01T00:00:00Z",
+    };
+    openWithTrash(
+      text("旧"),
+      { ...tokyo, marks: [{ type: "authorship", attrs }] },
+      text("駅前"),
+    );
+    const before = editor.getJSON();
+    const range = { from: 2, to: 4 };
+    if (command === "選択削除") {
+      editor.commands.setTextSelection(range);
+      editor.commands.deleteSelection();
+    } else if (command === "切り取り") {
+      editor.commands.setTextSelection(range);
+      editor.view.dom.dispatchEvent(
+        new ClipboardEvent("cut", {
+          clipboardData: new DataTransfer(),
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    } else {
+      editor.commands.setFindQuery("東京駅");
+      editor.commands[command]("");
+    }
+    vi.advanceTimersByTime(600);
+    expect(getDocText(editor.state.doc)).toBe("旧前");
+    const { pendingQueue } = useTrashBinStore.getState();
+    expect(pendingQueue).toHaveLength(1);
+    expect(pendingQueue[0].data).toMatchObject({
+      previewText: "東京駅",
+      payload: {
+        text: "東京駅",
+        spans: [
+          { text: "東京", ...attrs },
+          { text: "駅", source: "human" },
+        ],
+      },
+    });
+
+    expect(editor.commands.undo()).toBe(true);
+    vi.advanceTimersByTime(600);
+    expect(editor.getJSON()).toEqual(before);
+    expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+  },
+);
+
+it.each([
+  ["東京", "とうきょう", ["東京"]],
+  ["𠮷", "よし", []],
+] as const)(
+  "ルビだけを空に置換した時は親文字「%s」の字数で残す",
+  (base, annotation, expected) => {
+    openWithTrash({ type: "ruby", attrs: { base, annotation } });
+    editor.commands.setFindQuery(base);
+    editor.commands.replaceOne("");
+    vi.advanceTimersByTime(600);
+    expect(getDocText(editor.state.doc)).toBe("");
+    const { pendingQueue } = useTrashBinStore.getState();
+    expect(pendingQueue.map((p) => p.data.previewText)).toEqual(expected);
+  },
+);
+
+it("ルビの読みだけの変更は削除として扱わない", () => {
+  openWithTrash(tokyo);
+  editor.commands.setNodeSelection(1);
+  editor.commands.setRuby("東京", "とうけい");
+  vi.advanceTimersByTime(600);
+  expect(inlineJSON()).toEqual([
+    { type: "ruby", attrs: { base: "東京", annotation: "とうけい" } },
+  ]);
+  expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+});
 
 it("置換で変わらない先頭と末尾にそれぞれの出典を残す", () => {
   const sourced = (value: string, source: "ai" | "unknown") => ({
