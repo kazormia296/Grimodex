@@ -1222,6 +1222,19 @@ describe("詳細の別名と読みの保存", () => {
     },
   );
 
+  it("読めない別名の列に別名を足しても、読みの列は動かさない", async () => {
+    const readings = JSON.stringify({ 旧別名: ["ふるいよみ"] });
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[', readings=? WHERE id=?",
+    ).run(readings, entry.id);
+    await openTracking();
+    await addAlias("新しい別名");
+    await waitFor(() =>
+      expect(row()).toMatchObject({ aliases: '["新しい別名"]' }),
+    );
+    expect(row().readings).toBe(readings);
+  });
+
   it("配列を読めない欄は、追加すると原文を新しい一覧に置き換えて保存する", async () => {
     db.prepare(
       "UPDATE codex_entries SET aliases='[', excluded_aliases='{}' WHERE id=?",
