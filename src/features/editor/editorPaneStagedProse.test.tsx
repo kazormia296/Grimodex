@@ -2323,6 +2323,74 @@ describe("作者の本文提案の反映", () => {
     expect(block().attrs.modified).toBe(true);
   });
 
+  it("読めない列で提案を採用してから追加したビートは、分割で開いた後も未保存のまま残る", async () => {
+    storedBeats = "[";
+    await start();
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(savedBeats).toBe(storedBeats);
+    expect.soft(getUnplacedBeatBasis(SCENE)).toBeUndefined();
+    const extra = {
+      id: "extra",
+      beatType: "free" as const,
+      pov: null,
+      collapsed: false,
+      content: [],
+    };
+    act(() => useUnplacedBeatsStore.getState().addBeat(SCENE, extra));
+    const checkUnsaved = async () => {
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow();
+      });
+      expect(
+        useEditorSessionStore
+          .getState()
+          .isDocumentDirty(treeDocumentKey(SCENE)),
+      ).toBe(true);
+      expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual([extra]);
+      expect(ordinaryPayloads).toHaveLength(0);
+    };
+    await checkUnsaved();
+    const peer = render(
+      <EditorPane
+        nodeId={SCENE}
+        contentType="scene"
+        groupIndex={1}
+        onFocus={() => {}}
+      />,
+    );
+    await waitFor(() => {
+      const editor = peer.container.querySelector(".tiptap.ProseMirror");
+      expect(editor?.textContent).toContain(PROPOSAL);
+      expect(editor?.getAttribute("contenteditable")).toBe("true");
+    });
+    await checkUnsaved();
+  });
+
+  it("一部だけ変換できる列で提案を採用し、次の本文保存でも原文を残す", async () => {
+    const visible = { id: "visible", beatType: "free", content: [] };
+    storedBeats = JSON.stringify(
+      [{ id: "bad", content: [{ type: "paragraph", content: 1 }] }, visible],
+      null,
+      2,
+    );
+    await start();
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(savedBeats).toBe(storedBeats);
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual([visible]);
+    act(() => {
+      useEditorStore.getState().editor!.commands.insertContent("手入力");
+    });
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain("手入力");
+    expect(ordinaryPayloads[0]?.baseVersion).toBe(1);
+    expect(savedBeats).toBe(storedBeats);
+    expect(getUnplacedBeatBasis(SCENE)).toBeUndefined();
+  });
+
   // 反映の保存が書いた列と保存の結果の版を、Grid の書込みの基点にする（W10a-1 の R6）。
   it("反映の保存が成功したら、書いた列と保存の結果の版を基点にする", async () => {
     await start();

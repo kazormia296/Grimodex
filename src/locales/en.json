@@ -1537,6 +1537,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "Proper-noun candidate judgment",
         "codex_yomi": "Reading estimation",
+        "codex_relation_classify": "Group relationship names",
         "plot_thread_extract": "Plot thread extraction",
         "chronicle_extract": "Chronicle event extraction",
         "narrative_observation_extract": "Narrative observation extract",
@@ -2104,6 +2105,8 @@
     "reasoningEffortLocked": "This model has a fixed reasoning effort.",
     "promptCopied": "Full prompt copied to clipboard",
     "copyFailed": "Copy failed",
+    "sendQueue": "Queued",
+    "cancelQueuedMessage": "Cancel",
     "placeholderStreaming": "Generating…",
     "placeholderScene": "Ask about this scene...",
     "placeholderGlobal": "Ask about this project...",
@@ -5514,6 +5517,7 @@
       "mounted": "Mounted {{label}}",
       "removed": "External mount removed",
       "unsavedScenes": "Some scenes could not finish saving to their files, so the folder was not disconnected. If a file conflict is waiting, resolve it, then try again.",
+      "writeConflict": "The file changed outside the app, so nothing was written. Reload it and try again.",
       "fileDeletedExternally": "File was deleted externally",
       "renamed": "Renamed to {{title}}",
       "reconcileFailed": "Failed to sync \"{{label}}\"",
@@ -6328,6 +6332,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "The thread couldn't be deleted. Reopen the project and try again.",
     "autoArrange": "Arrange by importance",
     "history": {
       "addThread": "Add thread",

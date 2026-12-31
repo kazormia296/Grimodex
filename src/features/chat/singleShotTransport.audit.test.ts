@@ -145,6 +145,7 @@ const SINGLE_SHOT_PATHS = [
   "AI audit path: beat_role",
   "AI audit path: codex_judgment",
   "AI audit path: codex_yomi",
+  "AI audit path: codex_relation_classify",
   "AI audit path: map_branch",
   "AI audit path: tree_scaffold",
   "AI audit path: ab_chat",

@@ -72,6 +72,7 @@ const REQUIRED_AUDITED_PATH_IDS = [
   "beat_role",
   "codex_judgment",
   "codex_yomi",
+  "codex_relation_classify",
   "map_branch",
   "tree_scaffold",
   "ai_connection_test",

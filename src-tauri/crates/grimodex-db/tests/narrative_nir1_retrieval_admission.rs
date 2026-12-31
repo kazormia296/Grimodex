@@ -2906,10 +2906,8 @@ fn rewrite_run_artifact(conn: &Connection, run: &str, kind: &str, edit: impl FnO
 /// Envelope digests and the Plan manifest are re-sealed. `narrativeFrame` /
 /// `attribution` (and a value the product never writes, such as an empty
 /// significance, used by negatives) live in the Envelope only: the Envelope is the
-/// only place the judgement reads them. The upstream model-output records
-/// (hypotheses, stage synthesis) are bound to the stage receipts and the model
-/// response digests, so they keep what the model recorded; no writer or judgement
-/// under test reads them.
+/// only place the bulk-approval judgement reads them. For scene links, use
+/// `set_observation_frame` separately to bind the synthesis output to its receipt.
 fn reseal_assertion_values(conn: &Connection, revision: &str, edits: &[(&str, &str)]) {
     reseal_event(conn, revision, &|_| {}, edits);
 }
@@ -4139,25 +4137,30 @@ fn a_new_candidate_between_approvals_prevents_the_second_write() {
 /// is then recorded by `native_answer`.
 fn second_proposal_at_root_with_first_title(conn: &Connection) {
     let title = first_proposal_title(conn);
-    conn.execute(
-        "UPDATE narrative_proposals
-            SET status = 'unreviewed', current_revision_id = ?2,
-                payload_json = (SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?2)
-          WHERE id = ?1",
-        params![TWO_WINDOW_SECOND_PROPOSAL, TWO_WINDOW_SECOND_ROOT],
-    )
-    .expect("move the second proposal back to its AI root");
-    conn.execute(
-        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
-        params![TWO_WINDOW_SECOND_PROPOSAL],
-    )
-    .expect("remove the second proposal's approval");
+    return_to_ai_root(conn, TWO_WINDOW_SECOND_ROOT);
     reseal_event(
         conn,
         TWO_WINDOW_SECOND_ROOT,
         &|payload| payload["title"] = json!(title),
         &[("significance", "scene-level")],
     );
+}
+
+fn return_to_ai_root(conn: &Connection, root: &str) {
+    let proposal = proposal_id(conn, root);
+    conn.execute(
+        "UPDATE narrative_proposals
+            SET status = 'unreviewed', current_revision_id = ?2,
+                payload_json = (SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?2)
+          WHERE id = ?1",
+        params![proposal, root],
+    )
+    .expect("move the proposal back to its AI root");
+    conn.execute(
+        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
+        [proposal],
+    )
+    .expect("remove the proposal's approval");
 }
 
 /// A Human answer recorded by the production Native path, with the answer's fields as
@@ -4287,6 +4290,311 @@ fn an_earlier_different_answer_keeps_the_proposal_out_of_the_bulk_approval() {
         TWO_WINDOW_FIRST_PROPOSAL,
         &["candidate-events"],
     );
+}
+
+fn set_one_flashback(fixture: &Fixture, index: usize) -> anyhow::Result<()> {
+    let conn = Connection::open(&fixture.path)?;
+    let run = fixture.manifest["runId"].as_str().expect("run");
+    set_observation_frame(&conn, run, fixture.root(), index, "flashback")
+}
+
+/// 指定した版の観測の枠を変え、取り込みが照合する受領書と計画も結び直す。
+fn set_observation_frame(
+    conn: &Connection,
+    run: &str,
+    revision: &str,
+    index: usize,
+    frame: &str,
+) -> anyhow::Result<()> {
+    let envelope = envelope_of(conn, revision);
+    let cluster = envelope["effectiveMaterialBasis"]["dependencySet"]
+        .as_array()
+        .expect("dependencies")
+        .iter()
+        .find_map(|d| d["inputRef"].as_str()?.strip_prefix("cluster:"))
+        .expect("synthesis cluster");
+    let mut terminal = Value::Null;
+    rewrite_run_artifact(
+        conn,
+        run,
+        "chronicle.stage-synthesis-outputs@1",
+        |payload| {
+            let output = payload["outputs"]
+                .as_array_mut()
+                .expect("outputs")
+                .iter_mut()
+                .find(|o| o["clusterRef"] == cluster)
+                .expect("synthesis output");
+            let observation = &mut output["rawObservations"]["observations"][index];
+            assert_eq!(
+                observation["localId"],
+                envelope["assertion"]["payload"]["observationRefs"][index]
+            );
+            observation["assertion"]["narrativeFrame"] = json!(frame);
+            output["output"]["rawObservationsDigest"] =
+                json!(canonical_json_digest(&output["rawObservations"]).unwrap());
+            let mut parsed = output["output"].clone();
+            parsed.as_object_mut().unwrap().remove("parsedOutputDigest");
+            parsed["domain"] = json!("chronicle.parsed-output/1");
+            output["output"]["parsedOutputDigest"] = json!(canonical_json_digest(&parsed).unwrap());
+            terminal = output.clone();
+        },
+    );
+    let execution = terminal["terminalStageExecutionId"]
+        .as_str()
+        .expect("terminal");
+    let raw: String = conn.query_row(
+        "SELECT receipt_json FROM narrative_extraction_stage_receipts
+          WHERE run_id = ?1 AND stage_execution_id = ?2",
+        params![run, execution],
+        |row| row.get(0),
+    )?;
+    let mut receipt: Value = serde_json::from_str(&raw)?;
+    for key in ["rawObservationsDigest", "parsedOutputDigest"] {
+        receipt[key] = terminal["output"][key].clone();
+    }
+    let mut basis = receipt.clone();
+    for key in [
+        "kind",
+        "version",
+        "modelExecutionBinding",
+        "stageExecutionReceiptDigest",
+    ] {
+        basis.as_object_mut().unwrap().remove(key);
+    }
+    basis["domain"] = json!("chronicle-stage-terminal-receipt/1");
+    let digest = canonical_json_digest(&basis)?;
+    receipt["stageExecutionReceiptDigest"] = json!(digest);
+    conn.execute(
+        "UPDATE narrative_extraction_stage_receipts SET receipt_json = ?3, receipt_digest = ?4
+          WHERE run_id = ?1 AND stage_execution_id = ?2",
+        params![run, execution, canonical_json_string(&receipt)?, digest],
+    )?;
+    let set = set_of_revision(conn, revision);
+    let summary: String = conn.query_row(
+        "SELECT summary_json FROM narrative_proposal_sets WHERE id = ?1",
+        [&set],
+        |row| row.get(0),
+    )?;
+    let mut summary: Value = serde_json::from_str(&summary)?;
+    let reference = summary["chronicleStageReceiptRefs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["stageExecutionId"] == execution)
+        .expect("receipt ref");
+    reference["stageExecutionReceiptDigest"] = json!(digest);
+    conn.execute(
+        "UPDATE narrative_proposal_sets SET summary_json = ?2 WHERE id = ?1",
+        params![set, canonical_json_string(&summary)?],
+    )?;
+    rebind_plan_manifest(conn, &set);
+    Ok(())
+}
+
+fn applied_scene_kinds(db: &Database, revision: &str) -> anyhow::Result<Vec<String>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT kind FROM scene_events WHERE event_id = (SELECT applied_entity_id
+               FROM narrative_proposal_applications WHERE revision_id = ?1) ORDER BY scene_id",
+        )?;
+        let kinds = stmt
+            .query_map([revision], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(kinds)
+    })
+}
+
+fn mixed_frame_proposal(index: usize) -> anyhow::Result<(Fixture, Database)> {
+    let fixture = Fixture::declared_scope("three", FIRE);
+    set_one_flashback(&fixture, index)?;
+    {
+        let conn = fixture.corruption_connection();
+        return_to_ai_root(&conn, fixture.root());
+        if index == 0 {
+            reseal_assertion_values(&conn, fixture.root(), &[("narrativeFrame", "flashback")]);
+        }
+        assert_sealed_chain_agrees(&conn, fixture.root());
+    }
+    let db = Database::new(&fixture.path)?;
+    db.migrate()?;
+    enable_manual_apply(&db);
+    Ok((fixture, db))
+}
+
+fn approve_and_read_scene_kinds(
+    fixture: &Fixture,
+    db: &Database,
+    revision: &str,
+) -> anyhow::Result<Vec<String>> {
+    native_human_decision(db, fixture, revision, "approved");
+    let run = fixture.manifest["runId"].as_str().expect("run");
+    let revisions = approved_current_revisions_of_run(db, run);
+    let prepare = chronicle_prepare_payload(db, fixture, "scene-frames", &revisions);
+    assert_eq!(prepare_and_apply(db, &prepare)["status"], "applied");
+    applied_scene_kinds(db, revision)
+}
+
+#[test]
+fn chronicle_approval_does_not_extend_the_first_flashback_to_other_scenes() -> anyhow::Result<()> {
+    // 先頭の観測が版の代表値になっても、二つ目の場面まで「触れる」にはしない。
+    let (fixture, db) = mixed_frame_proposal(0)?;
+    let child = create_native_child(&db, &fixture, fixture.root(), |payload| {
+        payload["title"] = json!("Edited signal fire");
+    });
+    assert_eq!(
+        approve_and_read_scene_kinds(&fixture, &db, &child)?,
+        ["touch", "unclassified"]
+    );
+    Ok(())
+}
+
+#[test]
+fn chronicle_approval_of_unedited_ai_revision_classifies_mixed_scenes() -> anyhow::Result<()> {
+    // AI の版をそのまま承認したときも、二つ目の観測の回想を拾う。
+    let (fixture, db) = mixed_frame_proposal(1)?;
+    assert_eq!(
+        approve_and_read_scene_kinds(&fixture, &db, fixture.root())?,
+        ["unclassified", "touch"]
+    );
+    Ok(())
+}
+
+#[test]
+fn chronicle_approval_classifies_each_scene_of_the_same_event() -> anyhow::Result<()> {
+    for (shape, title, index, expected) in [
+        ("three", FIRE, 0, vec!["touch", "unclassified"]),
+        ("three", FIRE, 1, vec!["unclassified", "touch"]),
+        ("long", SEAL, 0, vec!["unclassified"]),
+        ("long", SEAL, 1, vec!["unclassified"]),
+    ] {
+        let fixture = Fixture::declared_scope(shape, title);
+        set_one_flashback(&fixture, index)?;
+        let db = Database::new(&fixture.path)?;
+        db.migrate()?;
+        enable_manual_apply(&db);
+        let run = fixture.manifest["runId"].as_str().expect("run");
+        let revisions = approved_current_revisions_of_run(&db, run);
+        let prepare = chronicle_prepare_payload(&db, &fixture, "scene-frames", &revisions);
+        let applied = prepare_and_apply(&db, &prepare);
+        assert_eq!(applied["status"], "applied");
+        let check_links = || -> anyhow::Result<()> {
+            let kinds = applied_scene_kinds(&db, fixture.child())?;
+            assert_eq!(kinds, expected, "{shape}: flashback at {index}");
+            Ok(())
+        };
+        check_links()?;
+        let id = applied["commitId"].as_str().expect("commit id");
+        let replay = |action| undo_replay(id, fixture.project(), &prepare.session_id, action);
+        narrative_extraction_undo_commit(&db, replay("undo"))?;
+        narrative_extraction_redo_commit(&db, replay("redo"))?;
+        check_links()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn single_observation_frame_mismatch_applies_as_unclassified() -> anyhow::Result<()> {
+    // 封筒と受領書に結び付いた観測のどちらかだけが回想でも、承認は止めない。
+    let root = TWO_WINDOW_UNREVIEWED_REVISION;
+    for (envelope, observation) in [("flashback", "story-world"), ("story-world", "flashback")] {
+        let (fixture, db) = bulk_two_window(|conn| {
+            reseal_assertion_values(conn, root, &[("narrativeFrame", envelope)]);
+            set_observation_frame(conn, TWO_WINDOW_RUN, root, 0, observation)
+                .expect("seal mismatched observation");
+            assert_sealed_chain_agrees(conn, root);
+        });
+        assert_eq!(
+            approve_and_read_scene_kinds(&fixture, &db, root)?,
+            ["unclassified"],
+            "envelope: {envelope}, observation: {observation}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_observation_frame_mismatch_applies_as_unclassified() -> anyhow::Result<()> {
+    // 観測が二つとも回想でも、封筒の枠がどの観測とも一致しなければ、帰属を決めず未分類にする。承認は止めない。
+    let fixture = Fixture::declared_scope("three", FIRE);
+    set_one_flashback(&fixture, 0)?;
+    set_one_flashback(&fixture, 1)?;
+    {
+        let conn = fixture.corruption_connection();
+        return_to_ai_root(&conn, fixture.root());
+        reseal_assertion_values(&conn, fixture.root(), &[("narrativeFrame", "story-world")]);
+        assert_sealed_chain_agrees(&conn, fixture.root());
+    }
+    let db = Database::new(&fixture.path)?;
+    db.migrate()?;
+    enable_manual_apply(&db);
+    let kinds = approve_and_read_scene_kinds(&fixture, &db, fixture.root())?;
+    assert!(
+        !kinds.is_empty() && kinds.iter().all(|k| k.as_str() == "unclassified"),
+        "{kinds:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn envelope_frame_held_by_one_observation_keeps_the_mixed_scenes() -> anyhow::Result<()> {
+    // 封筒の枠が観測の一つと一致するなら、今までどおり観測ごとに結ぶ。未確認の版のままでも同じ。
+    let (fixture, db) = mixed_frame_proposal(0)?;
+    assert_eq!(
+        approve_and_read_scene_kinds(&fixture, &db, fixture.root())?,
+        ["touch", "unclassified"]
+    );
+    Ok(())
+}
+
+#[test]
+fn chronicle_approval_only_marks_flashback_scene_links_as_touch() {
+    let root = TWO_WINDOW_UNREVIEWED_REVISION;
+    for (frame, expected) in [
+        ("dream", "unclassified"),
+        ("story-world", "unclassified"),
+        ("reported", "unclassified"),
+        ("hypothetical", "unclassified"),
+        ("unknown", "unclassified"),
+        ("flashback", "touch"),
+    ] {
+        let (fixture, db) = bulk_two_window(|conn| {
+            reseal_assertion_values(conn, root, &[("narrativeFrame", frame)]);
+            set_observation_frame(conn, TWO_WINDOW_RUN, root, 0, frame)
+                .expect("seal matching observation");
+            assert_sealed_chain_agrees(conn, root);
+        });
+        // 回想など一括承認の対象外の案も、作者が個別に確認して取り込める。
+        let child = create_native_child(&db, &fixture, root, |payload| {
+            payload["disclosure"]["secret"] = json!(false);
+        });
+        native_human_decision(&db, &fixture, &child, "approved");
+        let revisions = approved_current_revisions_of_run(&db, TWO_WINDOW_RUN);
+        let prepare = chronicle_prepare_payload(&db, &fixture, "scene-link-kind", &revisions);
+        let applied = prepare_and_apply(&db, &prepare);
+        assert_eq!(applied["status"], "applied");
+        let check_links = || {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT kind FROM scene_events WHERE scene_id = ?1")?;
+                for (scene, kind) in [("s1", expected), ("s2", "unclassified")] {
+                    let kinds = stmt
+                        .query_map([fixture.scene(scene)], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    assert_eq!(kinds, [kind], "{frame}: {scene}");
+                }
+                Ok(())
+            })
+            .expect("approved scene links");
+        };
+        check_links();
+        if frame == "flashback" {
+            let id = applied["commitId"].as_str().expect("commit id");
+            let replay = |action| undo_replay(id, fixture.project(), &prepare.session_id, action);
+            narrative_extraction_undo_commit(&db, replay("undo")).expect("undo");
+            narrative_extraction_redo_commit(&db, replay("redo")).expect("redo");
+            check_links();
+        }
+    }
 }
 
 /// 見せる理由（R1〜R4、未知の値は R0）が付く提案は、一覧に入れても書かれず、理由が返る。

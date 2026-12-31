@@ -1,4 +1,6 @@
+import i18next from "@/lib/i18n";
 import type { RetainedBeats } from "../editorSaveRegistry";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { toInlineBeats } from "./inlineBeatContent";
 
@@ -12,7 +14,14 @@ export interface UnplacedBeatBasis {
   doc: string;
 }
 
-const bases = new Map<string, UnplacedBeatBasis>();
+// 読めなかった原文は Grid や下書きの基点にしない。残った置き場は、以後の編集の判定だけに使う。
+interface UnreadableBeats {
+  raw: string;
+  shown: string;
+  displayPending: boolean;
+}
+
+const bases = new Map<string, UnplacedBeatBasis | UnreadableBeats>();
 // Grid の草稿（同じ番号）が、この窓で最後に確定した行。追加・編集・削除の before に使う。
 const confirmed = new Map<string, Map<string, UnplacedBeat>>();
 
@@ -45,7 +54,48 @@ export function beatDocFromJson(json: string): string | null {
 export function getUnplacedBeatBasis(
   sceneId: string,
 ): UnplacedBeatBasis | undefined {
-  return bases.get(sceneId);
+  const basis = bases.get(sceneId);
+  return basis && "doc" in basis ? basis : undefined;
+}
+
+export function getUnreadableBeatBasis(sceneId: string) {
+  const basis = bases.get(sceneId);
+  return basis && "raw" in basis ? basis : undefined;
+}
+
+export function recordUnreadableBeats(
+  sceneId: string,
+  raw: string,
+  shown: string,
+  displayPending: boolean,
+): void {
+  if (getUnreadableBeatBasis(sceneId)?.raw !== raw) confirmed.delete(sceneId);
+  bases.set(sceneId, { raw, shown, displayPending });
+}
+
+export function beatsForBodySave(
+  sceneId: string,
+  current: string,
+  baseline: SceneBodyBaseline | null | undefined,
+): string {
+  const basis = bases.get(sceneId);
+  if (basis && "raw" in basis) {
+    // 分割先やメモには本文の土台が無いことがある。版は本文保存時の baseVersion で照合する。
+    if (
+      current === basis.shown &&
+      (!baseline || baseline.unplacedBeatsDoc === basis.raw)
+    ) {
+      return basis.raw;
+    }
+  } else if (
+    !baseline ||
+    basis?.version === baseline.version ||
+    beatDocFromJson(baseline.unplacedBeatsDoc) !== null
+  ) {
+    return current;
+  }
+  // 置き場を手放して読込み時の状態を確認できない場合も、既定の [] は送らない。
+  throw new Error(i18next.t("externalWrite.merge.beats"));
 }
 
 /**

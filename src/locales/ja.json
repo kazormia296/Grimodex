@@ -1524,6 +1524,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "固有名詞候補の判定",
         "codex_yomi": "読み推定",
+        "codex_relation_classify": "関係の名前を分類する",
         "plot_thread_extract": "プロットスレッド抽出",
         "chronicle_extract": "作中年表 出来事抽出",
         "narrative_observation_extract": "Narrative Observation 抽出",
@@ -2091,6 +2092,8 @@
     "reasoningEffortLocked": "このモデルは effort を変更できません",
     "promptCopied": "プロンプト全文をコピーしました",
     "copyFailed": "コピーに失敗しました",
+    "sendQueue": "順番待ち",
+    "cancelQueuedMessage": "取り消す",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",
@@ -5475,6 +5478,7 @@
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
       "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
+      "writeConflict": "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -6287,6 +6291,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。",
     "autoArrange": "重要度順に整列",
     "history": {
       "addThread": "スレッド追加",

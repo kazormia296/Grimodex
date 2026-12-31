@@ -274,6 +274,58 @@ describe("editorAnalysisScheduler", () => {
     expect(runs).toEqual(["save-start", "save-end", "lint"]);
   });
 
+  it.each(["描画の再開", "開始待ちの取消し"])(
+    "描画待ちの間は保存の期限だけで起き、%sの後に背景処理を続ける",
+    async (release) => {
+      const runs: string[] = [];
+      const frames: FrameRequestCallback[] = [];
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
+        frames.push(callback),
+      );
+      vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+        frames[id - 1] = () => {};
+      });
+      const startedAt = Date.now();
+      const schedule = (
+        kind: "save" | "codex-match" | "lint",
+        delayMs: number,
+      ) =>
+        scheduleEditorAnalysisTask({
+          key: `${kind}:held-frame`,
+          kind,
+          delayMs,
+          run: () => {
+            runs.push(kind);
+          },
+        });
+      schedule("codex-match", 0);
+      schedule("lint", 150);
+      schedule("save", 2000);
+
+      await vi.advanceTimersToNextTimerAsync();
+      expect(frames).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersToNextTimerAsync();
+      expect(Date.now() - startedAt).toBe(2000);
+      expect(runs).toEqual(["save"]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      if (release === "描画の再開") frames[0](0);
+      else cancelEditorAnalysisTask("codex-match:held-frame");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(frames).toHaveLength(2);
+      frames[1](0);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(runs).toEqual(
+        release === "描画の再開"
+          ? ["save", "codex-match", "lint"]
+          : ["save", "lint"],
+      );
+      expect(_pendingEditorAnalysisTaskCount()).toBe(0);
+    },
+  );
+
   it("moves ready background work behind a future durable save", async () => {
     const runs: string[] = [];
 

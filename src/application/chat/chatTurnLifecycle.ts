@@ -14,6 +14,7 @@ import type {
   ChatStoreSet,
 } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
+import { CLI_INPUT_RETURNED, parseMetadataRecord } from "./chatMessageMetadata";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
@@ -698,7 +699,29 @@ export function createChatTurnLifecycle(
           });
         }
         try {
-          return notify(control.sessionId);
+          const result = notify(control.sessionId);
+          if (result !== "overflow") return result;
+          // 超過時は仮行を残す。会話の再読込が投影する行にも同じ印を付ける。
+          if (control.rows && control.userMessageId) {
+            const user = control.rows.user;
+            const marked = {
+              ...user,
+              metadata: JSON.stringify({
+                ...parseMetadataRecord(user.metadata),
+                runtime_error: CLI_INPUT_RETURNED,
+              }),
+            };
+            control.rows.user = marked;
+            set((state) => ({
+              messages: state.messages.map((row) =>
+                row.sessionId === control.sessionId &&
+                row.id === control.userMessageId
+                  ? marked
+                  : row,
+              ),
+            }));
+          }
+          return false;
         } catch {
           return false;
         }
