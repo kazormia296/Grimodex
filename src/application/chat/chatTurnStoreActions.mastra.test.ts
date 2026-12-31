@@ -335,6 +335,43 @@ function executionContext(): MastraTurnExecutionContext {
 
 describe("Mastra renderer turn admission", () => {
   it.each([
+    ["anthropic", true],
+    ["openai", true],
+    ["openrouter", true],
+    ["ollama", false],
+    ["openai-compatible", false],
+    ["sakana", false],
+    ["ai-novelist", false],
+  ] as const)("%s の Agent 受付と対象外の組合せ", (provider, base) => {
+    const input = {
+      ...eligibility,
+      provider,
+      apiVariant: provider === "ai-novelist" ? "v1" : null,
+      resolvedEndpointId: provider === "openai-compatible" ? "local" : null,
+      toolProtocol: "native",
+    };
+    const { shouldUse } = chatTurnMastraEngine;
+    expect(shouldUse(input)).toBe(true);
+    expect(shouldUse({ ...input, toolProtocol: "hermes" })).toBe(false);
+    expect(shouldUse({ ...input, toolProtocol: undefined })).toBe(base);
+    expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(base);
+  });
+
+  it.each([null, "legacy", "v2"])(
+    "AI のべりすとは native でも v1 以外（%s）を断る",
+    (apiVariant) => {
+      expect(
+        chatTurnMastraEngine.shouldUse({
+          ...eligibility,
+          provider: "ai-novelist",
+          toolProtocol: "native",
+          apiVariant,
+        }),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
     ["provider", { provider: "cli" }],
     ["persisted session", { chatSessionId: null }],
     [
@@ -1786,6 +1823,16 @@ describe("Mastra の道具だけの返答の保存", () => {
       },
     );
 
+    it("Agent オフでは native の追加提供元を送信前に断る", async () => {
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, provider: "sakana", model: "fugu" },
+      });
+      await useChatStore.getState().sendMessage("今回");
+      expect(mastraMocks.start).not.toHaveBeenCalled();
+      expect(chatApi.sendChatMessageStream).not.toHaveBeenCalled();
+      expect(useChatStore.getState().error).toBeTruthy();
+    });
+
     it("閉じた画面では従来の逐次送信だけを呼ぶ", async () => {
       mastraMocks.agentOffOpen = false;
       await useChatStore.getState().sendMessage("今回");
@@ -2007,6 +2054,39 @@ describe("Mastra の道具だけの返答の保存", () => {
           ["assistant", "answer"],
         ]);
       }
+    },
+  );
+
+  it.each([
+    ["ai-novelist", "spiko_ultra", "v1", null],
+    ["openai-compatible", "local-model", "responses", "local"],
+  ] as const)(
+    "%s の解決済みの API 版と接続先で Agent を開始する",
+    async (provider, model, apiVariant, endpointId) => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider,
+          model,
+          openaiCompatibleEndpoints: [
+            {
+              id: "local",
+              label: "local",
+              baseUrl: "http://127.0.0.1:12345",
+              apiVariant: "responses",
+            },
+          ],
+        },
+      });
+      await send();
+      expect(mastraMocks.start.mock.calls[0]?.[0].route).toMatchObject({
+        provider,
+        model,
+        apiVariant,
+        endpointId,
+        resolvedToolProtocol: "native",
+      });
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
     },
   );
 
