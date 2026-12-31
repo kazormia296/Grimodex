@@ -23,6 +23,8 @@ vi.mock("sonner", () => ({
 import * as runners from "@/features/kouetsu/runners";
 import { toast } from "sonner";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   runFullCheck,
   useFullCheckStore,
@@ -83,7 +85,16 @@ beforeEach(() => {
   runMeta.mockResolvedValue(okOutcome);
   runTimeline.mockResolvedValue(okOutcome);
   runIntent.mockResolvedValue(okOutcome);
-  useTreeStore.setState({ activeSceneId: "scene-1" });
+  setCurrentWorkspaceIdentity({ path: "original", openRevision: 1 });
+  useProjectStore.setState({
+    currentProjectId: "A",
+    projectPublication: { projectId: "A", revision: 1 },
+  });
+  useTreeStore.setState({
+    projectId: "A",
+    hydratedWorkspaceOpenRevision: 1,
+    activeSceneId: "scene-1",
+  });
 });
 
 describe("runFullCheck", () => {
@@ -137,6 +148,53 @@ describe("runFullCheck", () => {
     expect(toast.warning).toHaveBeenCalledTimes(1);
     expect(toast.success).not.toHaveBeenCalled();
   });
+
+  it.each(["作品の再公開", "作業場の開き直し"])(
+    "%s 後は同じ作品 ID でも旧完了を待たずに中止し、次の実行に干渉しない",
+    async (change) => {
+      let finish!: () => void;
+      runTypo.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(okOutcome);
+          }),
+      );
+      const first = runFullCheck(
+        { type: "project" },
+        enabled({ typo: true, review: true }),
+      );
+      const canDispatch = runTypo.mock.calls[0][1]?.canDispatch;
+      expect(canDispatch?.("A")).toBe(true);
+      expect(canDispatch?.("B")).toBe(false);
+      if (change === "作品の再公開") {
+        useProjectStore.setState({
+          projectPublication: { projectId: "A", revision: 2 },
+        });
+      } else {
+        setCurrentWorkspaceIdentity({ path: "original", openRevision: 2 });
+        useTreeStore.setState({ hydratedWorkspaceOpenRevision: 2 });
+      }
+      await vi.waitFor(() =>
+        expect(useFullCheckStore.getState().running).toBe(false),
+      );
+      await first;
+      expect(useFullCheckStore.getState()).toMatchObject({
+        runState: "idle",
+        cancelRequested: true,
+        lastFinishedAt: null,
+        pipelineVisible: false,
+        failures: [],
+      });
+      expect(toast.success).not.toHaveBeenCalled();
+      await runFullCheck({ type: "project" }, enabled({ meta: true }));
+      expect(canDispatch?.("A")).toBe(false);
+      finish();
+      await Promise.resolve();
+      expect(runMeta).toHaveBeenCalledTimes(1);
+      expect(runReview).not.toHaveBeenCalled();
+      expect(toast.success).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("requestCancel 後は残り観点を実行しない", async () => {
     runTypo.mockImplementation(async () => {

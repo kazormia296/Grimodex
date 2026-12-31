@@ -189,8 +189,19 @@ fn mutate_commit(
                     // journal の写しにすると、台帳の head と食い違って Undo が拒否される。
                     // Undo の直前の live の写しを、事象の before に使う。
                     let mut phase_before_undo = std::collections::BTreeMap::<String, Value>::new();
+                    let mut relation_categories = std::collections::BTreeMap::new();
                     for entity in &entities {
-                        if entity_kind(entity)? == "codex_phase" {
+                        if entity_kind(entity)? == "codex_relation" {
+                            let id = entity_id(entity)?;
+                            let pair = conn.query_row(
+                                "SELECT category, category_source FROM codex_relations WHERE project_id = ?1 AND id = ?2",
+                                rusqlite::params![payload.project_id, id],
+                                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+                            )?;
+                            if let (Some(category), Some(source)) = pair {
+                                relation_categories.insert(id, json!({"category": category, "categorySource": source}));
+                            }
+                        } else if entity_kind(entity)? == "codex_phase" {
                             let id = entity_id(entity)?;
                             phase_before_undo
                                 .insert(id.to_string(), collect_phase_snapshot(conn, id)?);
@@ -254,7 +265,14 @@ fn mutate_commit(
                             .get("opKind")
                             .and_then(Value::as_str)
                             .unwrap_or("create");
-                        if kind == "codex_entry" && op_kind == "patch" {
+                        if kind == "codex_relation" {
+                            // 分類は変更記録の写しとは別に保存する。
+                            if let Some(category) = relation_categories.remove(id) {
+                                row["relationCategory"] = category;
+                            } else if let Some(obj) = row.as_object_mut() {
+                                obj.remove("relationCategory");
+                            }
+                        } else if kind == "codex_entry" && op_kind == "patch" {
                             let live =
                                 live_codex_entry_record(conn, id, journal_recorded(entity))?;
                             let live_version = live
@@ -572,6 +590,7 @@ fn mutate_commit(
                                 conn,
                                 &payload.project_id,
                                 &snapshot,
+                                &entity["relationCategory"],
                                 &now,
                             )?,
                             "codex_detail_value" => {

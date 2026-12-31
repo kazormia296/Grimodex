@@ -541,6 +541,8 @@
       "success": "Import complete: {{folders}} folders / {{scenes}} scenes ({{imported}} nodes)",
       "warnings": {
         "emptyBody": "{{file}}: empty body",
+        "bodyLineCountMismatch": "{{file}}: The body line count differs from the heading. Declared: {{declared}}. Read: {{actual}}.",
+        "bodyEndedAtHeading": "{{file}}: Everything from the heading 【{{heading}}】 onward was not added to the body. Check the original file in case it contains more of your text.",
         "missingEpisodeFile": "No {{file}} found for episode {{num}} in the table of contents",
         "titleMismatch": "episode {{num}}: TOC title \"{{tocTitle}}\" differs from file title \"{{fileTitle}}\" (using the file title)",
         "episodeNotInToc": "{{file}} was not found in the table of contents — appending it to the end of the tree"
@@ -1535,6 +1537,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "Proper-noun candidate judgment",
         "codex_yomi": "Reading estimation",
+        "codex_relation_classify": "Group relationship names",
         "plot_thread_extract": "Plot thread extraction",
         "chronicle_extract": "Chronicle event extraction",
         "narrative_observation_extract": "Narrative observation extract",
@@ -2102,6 +2105,8 @@
     "reasoningEffortLocked": "This model has a fixed reasoning effort.",
     "promptCopied": "Full prompt copied to clipboard",
     "copyFailed": "Copy failed",
+    "sendQueue": "Queued",
+    "cancelQueuedMessage": "Cancel",
     "placeholderStreaming": "Generating…",
     "placeholderScene": "Ask about this scene...",
     "placeholderGlobal": "Ask about this project...",
@@ -2798,6 +2803,7 @@
       "backfillTitle": "Bulk reading estimation",
       "backfillDesc": "AI estimates readings for kanji-bearing surfaces that have none. Used for IME dictionary injection, ruby, and kana sorting. Entries hidden from AI are excluded.",
       "backfillRun": "Estimate all missing readings",
+      "backfillReload": "Reload required. Reload list",
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
       "backfillDone": "Registered {{count}} readings",
@@ -4036,6 +4042,7 @@
       "moved": "Move"
     },
     "errors": {
+      "revealCycle": "This scene can't be shown in the tree because its folder structure is damaged.",
       "deleteFailed": "Failed to delete node"
     },
     "applyScopeDefaultToChapter": "Apply the default to unset scenes in this chapter"

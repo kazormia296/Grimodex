@@ -906,6 +906,27 @@ fn scene_record(before: &str) -> anyhow::Result<Database> {
 }
 
 #[test]
+fn plot_thread_plan_survives_scene_trash_and_restore_unplaced() -> anyhow::Result<()> {
+    let db = scene_record(
+        "INSERT INTO plot_threads(id,project_id,name,sort_order) VALUES ('t','default-project','T','a');
+         INSERT INTO plot_thread_plans(id,thread_id,after_node_id,note,sort_order)
+         VALUES ('p','t','s','memo','a');",
+    )?;
+    let plans = || {
+        db.execute(
+            "SELECT id,thread_id,after_node_id,note FROM plot_thread_plans",
+            &[],
+            "all",
+        )
+    };
+    let expected = json!([{"id":"p","thread_id":"t","after_node_id":null,"note":"memo"}]);
+    assert_eq!(json!(plans()?), expected);
+    restore(&db, restore_request("item"))?;
+    assert_eq!(json!(plans()?), expected);
+    Ok(())
+}
+
+#[test]
 fn 場面のラベルとピンの全列を控えて新しい番号に一度だけ結ぶ() -> anyhow::Result<()> {
     let db = scene_record("")?;
     db.with_conn(|conn| {
@@ -1814,5 +1835,48 @@ fn 保留の再開前に掃除した壊れた行は種類不明として数え�
         serde_json::to_value(scene)?["skippedLinks"],
         json!([{"kind":"unknown","reason":"expired","count":1}])
     );
+    Ok(())
+}
+
+#[test]
+fn relation_category_is_preserved_for_pending_links_and_waiting_owners() -> anyhow::Result<()> {
+    for repeat in [false, true] {
+        let db = test_db();
+        scene_sql(
+            &db,
+            "INSERT INTO codex_entries(id,project_id,type) VALUES
+            ('a','default-project','lore'),('b','default-project','lore');
+            INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,label,semantic_key)
+                VALUES ('r','default-project','b','a','関係','key');",
+        )?;
+        crate::codex_writes::tests::set_category(&db, PROJECT, "r", "human", Some("友人"))?;
+        let delete = |item: &str, id: &str| -> anyhow::Result<()> {
+            let receipt = db.with_conn(|conn| {
+                super::super::links::capture(conn, PROJECT, "codex-entry", id, item)
+            })?;
+            db.execute("DELETE FROM codex_entries WHERE id=?1", &[json!(id)], "run")?;
+            record(&db, item, "codex-entry", id, &receipt)?;
+            Ok(())
+        };
+        delete("a", "a")?;
+        delete("b", "b")?;
+        let mut a = restore(&db, restore_request("a"))?;
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_pending_links")?, 1);
+        if repeat {
+            delete("again", &a.new_id)?;
+        }
+        let b = restore(&db, restore_request("b"))?;
+        if repeat {
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM codex_relations")?, 0);
+            a = restore(&db, restore_request("again"))?;
+        }
+        let rows=db.execute("SELECT category,category_source FROM codex_relations WHERE from_codex_id=?1 AND to_codex_id=?2",
+            &[json!(b.new_id),json!(a.new_id)],"all")?;
+        assert_eq!(
+            json!(rows),
+            json!([{"category":"友人","category_source":"human"}])
+        );
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM trash_pending_links")?, 0);
+    }
     Ok(())
 }

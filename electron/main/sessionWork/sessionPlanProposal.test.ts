@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   linkSessionPlanProposal,
+  resolveStaleApprovalLinks,
   SESSION_PLAN_LINK_UNSETTLED_MESSAGE,
   SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
   SESSION_PLAN_PROPOSAL_LINK_REFUSAL,
@@ -8,22 +9,7 @@ import {
   settleSessionPlanProposal,
 } from "./sessionPlanProposal.js";
 
-function planJson(statuses: readonly string[]): string {
-  return JSON.stringify({
-    planId: "plan",
-    version: 1,
-    tasks: statuses.map((status, index) => ({
-      taskId: `task-${index}`,
-      version: 1,
-      title: `T${index}`,
-      criterion: null,
-      expectsWrite: false,
-      status,
-      statusReason: null,
-      doneBy: null,
-    })),
-  });
-}
+const candidate = JSON.stringify({ taskId: "task-1" });
 
 /** 応答を順に返す。値が Error なら、その例外を投げる。 */
 function backendWith(...responses: readonly (string | Error)[]) {
@@ -54,6 +40,31 @@ function linkInput(
   };
 }
 
+describe("main の計画操作", () => {
+  it.each([null, 1, "", "a\0b", "a".repeat(257)])(
+    "不正な会話・作品 ID は Native に渡さない: %s",
+    async (id) => {
+      const backend = backendWith();
+      for (const key of ["projectId", "chatSessionId"]) {
+        const input = { ...linkInput(backend), [key]: id };
+        await expect(linkSessionPlanProposal(input)).rejects.toThrow();
+        await expect(resolveStaleApprovalLinks(input)).rejects.toThrow();
+      }
+      expect(backend.sessionWorkMain).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["-1", "1.5", "null", "false", "bad reply", new Error("raw detail")])(
+    "片付けの不正な結果や失敗を固定の例外にする: %s",
+    async (reply) => {
+      const backend = backendWith(reply);
+      await expect(
+        resolveStaleApprovalLinks(linkInput(backend)),
+      ).rejects.toThrow("MASTRA_AGENT_TURN_FAILED");
+    },
+  );
+});
+
 describe("linkSessionPlanProposal (D9a, D10, D50)", () => {
   it("returns null and writes nothing when the chat has no active plan", async () => {
     const backend = backendWith("null");
@@ -64,15 +75,12 @@ describe("linkSessionPlanProposal (D9a, D10, D50)", () => {
     expect(backend.sessionWorkMain).toHaveBeenCalledWith({
       projectId: "p1",
       chatSessionId: "chat-1",
-      op: "read_plan",
+      op: "proposal_candidate",
     });
   });
 
-  it("links the one in-progress task as a pending tool-call stage link", async () => {
-    const backend = backendWith(
-      planJson(["done", "in_progress", "ready"]),
-      '"recorded"',
-    );
+  it("links only the non-waiting candidate selected by Native", async () => {
+    const backend = backendWith(candidate, '"recorded"');
     await expect(linkSessionPlanProposal(linkInput(backend))).resolves.toEqual({
       taskId: "task-1",
     });
@@ -88,26 +96,20 @@ describe("linkSessionPlanProposal (D9a, D10, D50)", () => {
     });
   });
 
-  it.each([
-    ["no task is in progress", ["ready", "done"]],
-    ["two tasks are in progress", ["in_progress", "in_progress"]],
-  ])(
-    "refuses with the fixed text and writes nothing when %s (U1)",
-    async (_label, statuses) => {
-      const backend = backendWith(planJson(statuses));
-      const error = await linkSessionPlanProposal(linkInput(backend)).catch(
-        (caught: unknown) => caught,
-      );
-      expect(error).toBeInstanceOf(SessionPlanProposalRefused);
-      expect((error as Error).message).toBe(
-        SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
-      );
-      expect(backend.sessionWorkMain).toHaveBeenCalledTimes(1);
-    },
-  );
+  it("refuses without writing when there is no unique candidate (U1)", async () => {
+    const backend = backendWith('{"taskId":null}');
+    const error = await linkSessionPlanProposal(linkInput(backend)).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(SessionPlanProposalRefused);
+    expect((error as Error).message).toBe(
+      SESSION_PLAN_PROPOSAL_IN_PROGRESS_REFUSAL,
+    );
+    expect(backend.sessionWorkMain).toHaveBeenCalledTimes(1);
+  });
 
   it("refuses when the link is not recorded", async () => {
-    const backend = backendWith(planJson(["in_progress"]), '"skipped"');
+    const backend = backendWith(candidate, '"skipped"');
     await expect(linkSessionPlanProposal(linkInput(backend))).rejects.toThrow(
       SESSION_PLAN_PROPOSAL_LINK_REFUSAL,
     );
@@ -115,7 +117,7 @@ describe("linkSessionPlanProposal (D9a, D10, D50)", () => {
 
   it("maps a native error to the fixed text and never passes its message on", async () => {
     const backend = backendWith(
-      planJson(["in_progress"]),
+      candidate,
       new Error("database: raw row detail"),
     );
     const error = await linkSessionPlanProposal(linkInput(backend)).catch(
@@ -125,16 +127,19 @@ describe("linkSessionPlanProposal (D9a, D10, D50)", () => {
     expect((error as Error).message).not.toContain("raw row");
   });
 
-  it("refuses when the read result is not a valid plan", async () => {
-    const backend = backendWith('{"planId": 1}');
-    await expect(linkSessionPlanProposal(linkInput(backend))).rejects.toThrow(
-      SESSION_PLAN_PROPOSAL_LINK_REFUSAL,
-    );
-  });
+  it.each(["{}", "[]", "bad reply", '{"taskId":1}', '{"taskId":""}'])(
+    "refuses malformed candidates: %s",
+    async (reply) => {
+      const backend = backendWith(reply);
+      await expect(linkSessionPlanProposal(linkInput(backend))).rejects.toThrow(
+        SESSION_PLAN_PROPOSAL_LINK_REFUSAL,
+      );
+    },
+  );
 
   it("lets a stop from the liveness check through unchanged", async () => {
     const stopped = new Error("MASTRA_TURN_STOPPED");
-    const backend = backendWith(planJson(["in_progress"]));
+    const backend = backendWith(candidate);
     await expect(
       linkSessionPlanProposal(
         linkInput(backend, () => {

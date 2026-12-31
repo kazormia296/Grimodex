@@ -571,6 +571,32 @@ describe("collectNonSceneContext", () => {
     );
   });
 
+  it("起点の親文字を本文に含めても、ルビから新たな関連項目を選ばない", async () => {
+    const selected = codexEntry("ruby-focus", {
+      content: JSON.stringify({
+        type: "paragraph",
+        content: [
+          { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+        ],
+      }),
+    });
+    const related = codexEntry("ruby-related", { name: "東京" });
+    const { promptInput } = await collectNonSceneContext(
+      request({ scope: { kind: "codex", entryId: selected.id } }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "Project", language: "ja" }),
+        listCodexEntries: async () => [selected, related],
+        findMentionedEntries: async (text, targets) =>
+          targets.filter((target) => text.includes(target.name)),
+      }),
+    );
+    expect(promptInput.relationCodexEntries ?? []).toEqual([]);
+    expect(promptInput.focusSubject).toMatchObject({
+      kind: "codex",
+      entry: { fullContent: "東京" },
+    });
+  });
+
   it("honors active-tab visibility, manual-pin authority, and focus de-duplication", async () => {
     const excluded = codexEntry("excluded-active-tab", {
       content: doc("EXCLUDED_ACTIVE_TAB_BODY"),

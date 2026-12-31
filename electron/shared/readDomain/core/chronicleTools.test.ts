@@ -234,8 +234,8 @@ describe("年表の読み取り結果の前後登録", () => {
     before:
       before === "s1"
         ? { kind: "scene", title: "scene-s1" }
-        : { kind: "event", title: `title-${before}` },
-    after: { kind: "event", title: `title-${after}` },
+        : { kind: "event", title: `title-${before}`, position: "unknown" },
+    after: { kind: "event", title: `title-${after}`, position: "unknown" },
     relation: "before",
   });
   const events = [
@@ -281,6 +281,292 @@ describe("年表の読み取り結果の前後登録", () => {
     );
     return { executors, listAuthorOrders };
   }
+
+  it("全4道具で端の位置・開示印を一覧と揃え、参加者端も記録して再送時に除く", async () => {
+    enableOrders();
+    const orderedEvents = [
+      event("before", {
+        primaryCodexId: "person",
+        startTime: 100,
+        startGranularity: "day",
+        revealSceneId: "s2",
+      }),
+      event("current", { startTime: 200, startGranularity: "day" }),
+      event("after", {
+        startTime: 300,
+        startGranularity: "day",
+        revealSceneId: "s2",
+      }),
+    ];
+    const listAuthorOrders = vi.fn(async () => [
+      order(item("before"), item("current")),
+      order(item("current"), item("after")),
+      order(item("current"), item("participant-end")),
+    ]);
+    const c = makeCtx({
+      events: [
+        ...orderedEvents,
+        event("participant-end", { startTime: 400, startGranularity: "day" }),
+      ],
+      activeSceneId: "s1",
+      nodes: [
+        scene("s1", "a0", {
+          chronicleStartTime: 200,
+          chronicleStartMinute: null,
+          chronicleStartGranularity: "day",
+          chroniclePrecision: "exact",
+        }),
+        ...NODES.slice(1),
+      ],
+      sceneEvents: [
+        { sceneId: "s2", eventId: "before" },
+        { sceneId: "s1", eventId: "current" },
+        { sceneId: "s3", eventId: "after" },
+        { sceneId: "s3", eventId: "participant-end" },
+      ],
+      participants: [
+        { eventId: "after", codexEntryId: "guest", role: null },
+        { eventId: "participant-end", codexEntryId: "guest", role: null },
+      ],
+      names: { person: "Person", guest: "Guest" },
+      listAuthorOrders,
+    });
+    const output = async (
+      tool: (typeof tools)[number][0],
+      params: Record<string, unknown>,
+    ) => {
+      const result = await c.executors[tool](params, undefined, true);
+      return {
+        content: result.content as {
+          authorOrders: { registered: { before: object; after: object }[] };
+        },
+        exposure: result.exposure,
+      };
+    };
+    const listedOutput = await output("list_events", {});
+    const detailOutput = await output("get_event_detail", {
+      eventId: "before",
+    });
+    const timelineOutput = await output("get_character_timeline", {
+      codexId: "person",
+    });
+    const stateOutput = await output("get_chronicle_state", { sceneId: "s1" });
+    const listed = listedOutput.content;
+    const detail = detailOutput.content;
+    const timeline = timelineOutput.content;
+    const state = stateOutput.content;
+    const endpoint = (value: typeof listed, id: string) =>
+      value.authorOrders.registered
+        .flatMap(({ before, after }) => [before, after])
+        .find((item) => (item as { title?: string }).title === `title-${id}`);
+    for (const value of [detail, timeline, state]) {
+      expect(endpoint(value, "before")).toEqual(endpoint(listed, "before"));
+      expect(endpoint(value, "current")).toEqual(endpoint(listed, "current"));
+      expect(endpoint(value, "after")).toEqual(endpoint(listed, "after"));
+    }
+    expect(endpoint(detail, "before")).toMatchObject({
+      position: "before",
+      revealScene: { id: "s2", revealedToReader: false },
+    });
+    expect(endpoint(detail, "current")).toMatchObject({ position: "current" });
+    expect(endpoint(detail, "after")).toMatchObject({
+      position: "after",
+      revealScene: { id: "s2", revealedToReader: false },
+    });
+    for (const result of [
+      listedOutput,
+      detailOutput,
+      timelineOutput,
+      stateOutput,
+    ]) {
+      expect(result.exposure?.map(({ entryId }) => entryId)).toContain("guest");
+    }
+
+    const participantOnly = makeCtx({
+      events: [event("visible"), event("participant-end")],
+      participants: [
+        { eventId: "participant-end", codexEntryId: "guest", role: null },
+      ],
+      listAuthorOrders: vi.fn(async () => [
+        order(item("visible"), item("participant-end")),
+      ]),
+    });
+    participantOnly.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_p, ids) => ({
+        hidden: new Set(ids.filter((id) => id === "guest")),
+        evidence: {
+          rows: ids.map((id) => ({ id, version: 1 })),
+          texts: new Map(
+            ids
+              .filter((id) => id !== "guest")
+              .map((id) => [id, { released: false }]),
+          ),
+          phases: [],
+        },
+      }),
+    );
+    const recorded = await participantOnly.executors.list_events(
+      {},
+      undefined,
+      true,
+    );
+    expect(recorded.content).toMatchObject({
+      authorOrders: { registered: [], inferred: [] },
+    });
+    expect(recorded.exposure?.map(({ entryId }) => entryId)).not.toContain(
+      "guest",
+    );
+
+    const visible = makeCtx({
+      events: [event("visible"), event("participant-end")],
+      participants: [
+        { eventId: "participant-end", codexEntryId: "guest", role: null },
+      ],
+      listAuthorOrders: vi.fn(async () => [
+        order(item("visible"), item("participant-end")),
+      ]),
+    });
+    const first = await visible.executors.list_events({}, undefined, true);
+    expect(first.exposure?.map(({ entryId }) => entryId)).toContain("guest");
+    expect(
+      judgeResume(
+        {
+          anchorSceneId: "s3",
+          complete: true,
+          items: first.exposure!.map((item) => ({
+            ...item,
+            source: "tool",
+            toolCallId: "orders",
+          })),
+        },
+        {
+          entries: [
+            {
+              id: "guest",
+              version: 3,
+              contextMode: "always",
+              summary: null,
+              content: "",
+            },
+          ],
+          phases: [],
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([["s3", 0]]),
+            liveSceneCount: 1,
+          },
+          resolutionMode: { kind: "resolved", mode: "reading" },
+        },
+      ),
+    ).toEqual({ kind: "strip", toolCallIds: ["orders"] });
+  });
+
+  it.each([
+    [{ sceneId: "s1" }, "current", "after", false],
+    [{}, "before", "current", true],
+  ] as const)(
+    "get_chronicle_state: 登録の端の位置と開示印は指定場面を優先する (%j)",
+    async (params, before, after, revealedToReader) => {
+      enableOrders();
+      const { executors } = makeCtx({
+        activeSceneId: "s3",
+        events: [
+          event("early", { startTime: 10 }),
+          event("late", { startTime: 30, revealSceneId: "s2" }),
+        ],
+        sceneEvents: [
+          { sceneId: "s1", eventId: "early" },
+          { sceneId: "s3", eventId: "late" },
+        ],
+        listAuthorOrders: vi.fn(async () => [
+          order(item("early"), item("late")),
+        ]),
+      });
+
+      const { content } = await executors.get_chronicle_state(params);
+      expect(content).toMatchObject({
+        authorOrders: {
+          registered: [
+            {
+              before: { title: "title-early", position: before },
+              after: {
+                title: "title-late",
+                position: after,
+                revealScene: { id: "s2", revealedToReader },
+              },
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  it("端に一覧と同じ位置・開示印を付け、後の隠しを再送に反映する", async () => {
+    enableOrders();
+    const orderedEvents = [
+      event("left", { primaryCodexId: "person", revealSceneId: "s1" }),
+      event("right", { locationCodexId: "place" }),
+    ];
+    const listAuthorOrders = vi.fn(async () => [
+      order(item("left"), item("right")),
+    ]);
+    const c = makeCtx({
+      events: orderedEvents,
+      sceneEvents: orderedEvents.map(({ id }) => ({
+        sceneId: "s1",
+        eventId: id,
+      })),
+      names: { person: "Person", place: "Place" },
+      listAuthorOrders,
+    });
+    let hideEndpoints = false;
+    const hiddenIds = (ids: readonly string[]) =>
+      new Set(
+        hideEndpoints
+          ? ids.filter((id) => id === "person" || id === "place")
+          : [],
+      );
+    c.chronicle.listHiddenCodexIds.mockImplementation(async (_projectId, ids) =>
+      hiddenIds(ids),
+    );
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_projectId, ids) => ({
+        hidden: hiddenIds(ids),
+        evidence: {
+          rows: ids.map((id) => ({ id, version: 1 })),
+          texts: new Map(ids.map((id) => [id, { released: false }])),
+          phases: [],
+        },
+      }),
+    );
+    const first = await c.executors.list_events({}, undefined, true);
+    const pair = (
+      first.content as {
+        authorOrders: { registered: Array<{ before: object; after: object }> };
+      }
+    ).authorOrders.registered[0]!;
+    expect(pair.before).toMatchObject({
+      kind: "event",
+      title: "title-left",
+      position: "unknown",
+      revealScene: { id: "s1", title: "scene-s1", revealedToReader: true },
+    });
+    expect(pair.after).toMatchObject({
+      kind: "event",
+      title: "title-right",
+      position: "unknown",
+    });
+    expect(new Set(first.exposure?.map(({ entryId }) => entryId))).toEqual(
+      new Set(["person", "place"]),
+    );
+
+    hideEndpoints = true;
+    const resent = await c.executors.list_events({});
+    expect(resent.content).toHaveProperty("authorOrders", {
+      registered: [],
+      inferred: [],
+    });
+  });
 
   it.each(tools)(
     "%s: 門が閉じている時は登録を読まず欄も出さない",
@@ -453,7 +739,7 @@ describe("年表の読み取り結果の前後登録", () => {
       });
       const registered = [
         {
-          before: { kind: "event", title: "title-a" },
+          before: { kind: "event", title: "title-a", position: "unknown" },
           after: { kind: "scene", title: "scene-s1" },
           relation: "before",
         },
@@ -2138,6 +2424,35 @@ describe("list_events", () => {
     ]);
   });
 
+  it("keeps disclosure marks consistent for kind-filtered rows and their detail endpoint", async () => {
+    const c = makeCtx({
+      events: [
+        event("birth", { kind: "birth", revealSceneId: "s3" }),
+        event("filtered-generic", { kind: "generic", revealSceneId: "s2" }),
+      ],
+      sceneEvents: [],
+      activeSceneId: "s1",
+    });
+    const listed = await c.executors.list_events({ kind: "generic" });
+    const { events: rows } = listed.content as {
+      events: Array<Record<string, unknown>>;
+    };
+    const row = rows[0];
+    const detail = await c.executors.get_event_detail({
+      eventId: "filtered-generic",
+    });
+    expect(row).toMatchObject({
+      id: "filtered-generic",
+      revealScene: {
+        id: "s2",
+        title: "scene-s2",
+        revealedToReader: false,
+      },
+    });
+    expect(detail.content).toMatchObject({ revealScene: row?.revealScene });
+    expect(row?.revealScene).not.toMatchObject({ id: "s3" });
+  });
+
   it("reads the events and position context before checking Codex visibility", async () => {
     const c = makeCtx(world);
     await c.executors.list_events({});
@@ -2400,7 +2715,7 @@ describe("get_event_detail", () => {
     ]);
   });
 
-  it("reads the five detail sources before Codex visibility and scene titles", async () => {
+  it("loads scene links before Codex visibility, then reads the tree and view", async () => {
     const c = makeCtx(detailWorld());
     await c.executors.get_event_detail({ eventId: "e1" });
     expect(c.log).toEqual([
@@ -2408,9 +2723,9 @@ describe("get_event_detail", () => {
       "getEvents",
       "getCodexNames",
       "listParticipants",
-      "getSceneEvents",
       "listRelations",
       "getCalendar",
+      "getSceneEvents",
       "listHiddenCodexIds",
       "getTreeState", // the nodes, for the scene titles
       "getReadingOrder",
@@ -2527,6 +2842,7 @@ describe("get_character_timeline", () => {
         codexId,
       ]);
       expect(c.chronicle.listHiddenCodexIds.mock.calls[0]).toHaveLength(2);
+      expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
     }
   });
 
@@ -2627,7 +2943,7 @@ describe("get_character_timeline", () => {
     expect(events.map((e) => e.ordinal)).toEqual(["Zz", "a0", "a10", "a2"]);
   });
 
-  it("loads the four sources together, then checks only the requested Codex id", async () => {
+  it("checks only the requested Codex id before loading scene links", async () => {
     const c = makeCtx(timelineWorld);
     await c.executors.get_character_timeline({ codexId: "c1" });
     expect(c.log).toEqual([
@@ -2827,7 +3143,7 @@ describe("get_chronicle_state", () => {
     }
   });
 
-  it("marks get_chronicle_state relative to the requested scene or the active scene", async () => {
+  it("marks endpoints relative to the requested scene, not the active scene", async () => {
     const world = {
       events: [
         event("e1", {
@@ -2843,15 +3159,16 @@ describe("get_chronicle_state", () => {
     const requested = await makeCtx(world).executors.get_chronicle_state({
       sceneId: "s1",
     });
-    expect(
-      (requested.content as { recentEvents: Array<Record<string, unknown>> })
-        .recentEvents[0]?.revealScene,
-    ).toEqual({
-      id: "s2",
-      title: "scene-s2",
-      revealedToReader: false,
+    const content = requested.content as {
+      recentEvents: Array<Record<string, unknown>>;
+    };
+    expect(content.recentEvents[0]).toMatchObject({
+      revealScene: {
+        id: "s2",
+        title: "scene-s2",
+        revealedToReader: false,
+      },
     });
-
     const active = await makeCtx(world).executors.get_chronicle_state({});
     expect(
       (active.content as { recentEvents: Array<Record<string, unknown>> })

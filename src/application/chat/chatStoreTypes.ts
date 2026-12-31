@@ -42,6 +42,9 @@ export interface PendingUserQuestion {
   dismissNote: string;
 }
 
+/** true は返却済み、false は未返却。overflow は返却済みだが表示行も残す。 */
+export type CliInputRecoveryResult = boolean | "overflow";
+
 export type ChatPromptPreviewResult =
   | {
       status: "ready";
@@ -105,6 +108,9 @@ export interface ChatState {
 
   // Messages & streaming
   messages: ChatMessage[];
+  queuedMessages: readonly { id: string; sessionId: string; content: string }[];
+  cancelQueuedMessage: (id: string) => void;
+  hasQueuedSend: boolean;
   /**
    * 生成中 assistant の本文だけを確定済み messages から分離する。
    * delta publish で messages の配列参照と過去 message の identity を維持する。
@@ -358,12 +364,15 @@ export interface ChatState {
         saved(): void;
         aborted(): void;
       };
+      _queueTurn?: import("./chatSendQueue").QueueTurn;
+      _onQueued?: () => void;
+      _prepareQueued?: () => Promise<boolean>;
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
       _onCliNoResponse?: (
         sessionId: string,
         returnAs?: { text: string },
-      ) => boolean;
+      ) => CliInputRecoveryResult;
     },
   ) => Promise<void>;
   buildPromptForCopy: (

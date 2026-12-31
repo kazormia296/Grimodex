@@ -221,8 +221,10 @@ mod models;
 mod nir_feed_canonical;
 mod phase_fields;
 pub use phase_fields::{
-    decode_phase_field_value, read_phase_field_definition, PhaseFieldDefinition,
-    PhaseFieldOption, PhaseFieldReadError, PhaseFieldStoredValue,
+    decode_phase_field_value, read_phase_field_definition, resolve_phase_field_option,
+    resolve_phase_field_value, PhaseFieldDefinition, PhaseFieldOption,
+    PhaseFieldOptionResolution, PhaseFieldOptionUnresolvedReason, PhaseFieldReadError,
+    PhaseFieldStoredValue,
 };
 mod phase_operations;
 mod phase_review;

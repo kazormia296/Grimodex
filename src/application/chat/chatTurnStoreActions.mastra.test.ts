@@ -13,6 +13,8 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ToolCallBlock } from "@/features/chat/components/ToolCallBlock";
+import { ChatMessage } from "@/features/chat/components/ChatMessage";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
   MASTRA_AGENT_TURN_PROGRESS_EVENT,
   type NapiBackendLike,
@@ -30,7 +32,7 @@ import * as chatApi from "@/features/chat/chatApi";
 import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
 import { relationPathBlock } from "@/features/chat/relationPath/insertRelationPathBlock";
-import { getChatSystemPrompts } from "@/prompts/index";
+import { getAgentControlPrompts, getChatSystemPrompts } from "@/prompts/index";
 import { useRelationPathAttachmentStore as attachments } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import * as planner from "@/features/chat/context/prepareTurn";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
@@ -1054,6 +1056,57 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(mastraMocks.visibility.mock.calls).toEqual([[request.turnId, true]]);
   });
 
+  it("順番待ちの dispatch 後、send-accepted 前に会話を離れたらその回を取り消す", async () => {
+    const chat = useChatStore.getState;
+    const { resetChatInputReturnsForTests, queuedInputReturn } =
+      await import("@/features/chat/chatInputReturns");
+    const { chatInputDraftKey } =
+      await import("@/features/chat/chatInputDraftStorage");
+    respond({ finalText: "返事", toolCallRecords: [] }, () => {
+      if (mastraMocks.start.mock.calls.length === 1)
+        void chat().sendMessage("次");
+    });
+    const respondNow = mastraMocks.start.getMockImplementation()!;
+    let cancelledBeforeAcceptance = false;
+    mastraMocks.start
+      .mockImplementationOnce(respondNow)
+      .mockImplementationOnce((request, dispatch) =>
+        respondNow(request, () => {
+          const dispatched = dispatch();
+          useChatStore.setState({ activeSessionId: "other" });
+          cancelledBeforeAcceptance =
+            mastraMocks.cancel.mock.calls.length === 1;
+          return dispatched;
+        }),
+      );
+    try {
+      await chat().sendMessage("最初");
+      await vi.waitFor(() => {
+        expect(mastraMocks.start).toHaveBeenCalledTimes(2);
+        expect(chat().streamingSessionIds.has(session.id)).toBe(false);
+      });
+      expect(cancelledBeforeAcceptance).toBe(true);
+      expect(mastraMocks.cancel).toHaveBeenCalledWith({
+        turnId: mastraMocks.start.mock.calls[1][0].turnId,
+      });
+      expect(
+        queuedInputReturn(
+          chatInputDraftKey({
+            workspacePath: "/workspace",
+            projectId: session.projectId,
+            sessionId: session.id,
+            scopeSlot: `scene:${session.nodeId}::`,
+          }),
+        ),
+      ).toBe("次");
+      expect(
+        vi.mocked(chatApi.addMessage).mock.calls.map((call) => call[2]),
+      ).not.toContain("次");
+    } finally {
+      resetChatInputReturnsForTests();
+    }
+  });
+
   it("初回の send-accepted より前に会話を離れたら受理時に非表示を通知する", async () => {
     const respondNow = mastraMocks.start.getMockImplementation()!;
     mastraMocks.start.mockImplementationOnce((request, dispatch) =>
@@ -2029,6 +2082,110 @@ describe("Mastra の道具だけの返答の保存", () => {
     useChatStore.setState({ messages: [user, original] });
     return useChatStore.getState().regenerate(original.id);
   }
+
+  it.each(["openrouter", "anthropic"] as const)(
+    "公開 RAG は開始時の Web 検索設定だけを %s に渡し、検証済みの引用を表示する",
+    async (provider) => {
+      const { cache } = useSettingsStore.getState();
+      mastraMocks.notifyEnabled = true;
+      mastraMocks.notify.mockResolvedValue("recorded");
+      onTestFinished(() => {
+        mastraMocks.notifyEnabled = false;
+        useSettingsStore.setState({ cache });
+      });
+      useSettingsStore.setState({
+        cache: {
+          ...cache,
+          "ai.webSearch.domainMode": "allow",
+          "ai.webSearch.domains": '["https://example.org/"]',
+          "ai.webSearch.maxContentTokens": "800",
+        },
+      });
+      mastraMocks.flushSceneWrites.mockImplementationOnce(async () => {
+        useSettingsStore.setState({ cache });
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider,
+          model: "claude-sonnet-4-6",
+        },
+      });
+      useChatStore.setState({
+        agentMode: false,
+        ragEnabled: true,
+        messages: [user, original],
+        refreshContextLayers:
+          useChatStore.getInitialState().refreshContextLayers,
+      });
+      const citation = { url: "https://example.org/source", title: "参考資料" };
+      respond({
+        finalText: "回答",
+        toolCallRecords: [],
+        citations: [citation, citation, { url: "file:///private" }],
+      });
+      await send();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+      const request = mastraMocks.start.mock.calls[0]?.[0];
+      expect(request).toMatchObject({
+        route: {
+          provider,
+          webSearch: {
+            enabled: true,
+            agentic: false,
+            maxResults: 5,
+            maxUses: 3,
+            allowedDomains: ["example.org"],
+            maxContentTokens: 800,
+          },
+        },
+        currentSceneId: null,
+        tools: [],
+        messages: [
+          {
+            role: "system",
+            content: getAgentControlPrompts("ja").webSearchInstruction,
+          },
+          { role: "user", content: "first" },
+        ],
+      });
+      expect(
+        parseMastraAgentTurnStartRequest({
+          ...request,
+          writerSessionId: "writer",
+        }),
+      ).toMatchObject({ ok: true });
+      const msg = lastReply();
+      expect(JSON.parse(msg.metadata!).citations).toEqual([citation]);
+      expect(savedAssistants()[0]?.[3]?.metadata).toBe(msg.metadata);
+      expect(mastraMocks.notify).not.toHaveBeenCalled();
+      expect(
+        renderToStaticMarkup(
+          createElement(ChatMessage, {
+            msg,
+            isStreaming: false,
+            onInsert: vi.fn(),
+          }),
+        ),
+      ).toContain(citation.title);
+    },
+  );
+
+  it.each([false, true])(
+    "非公開 Agent は Web 検索なし（RAG=%s）",
+    async (ragEnabled) => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+      });
+      useChatStore.setState({ ragEnabled });
+      await send();
+      expect(mastraMocks.start.mock.calls[0]?.[0].route.webSearch).toBeNull();
+    },
+  );
 
   it.each([true, false, undefined])(
     "完了時は本体が返答を保存した場合だけ画面の保存を省く（memorySaved=%s）",
