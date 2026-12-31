@@ -6808,9 +6808,18 @@ mod tests {
                    "from_pos": from, "to_pos": 9})
         };
         let mut inserts = vec![
-            plan(SnapshotRestoreTable::PlotThreadBranches, branch("z", "split")),
-            plan(SnapshotRestoreTable::PlotThreadBranches, branch("a", "split")),
-            plan(SnapshotRestoreTable::PlotThreadBranches, branch("b", "merge")),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("z", "split"),
+            ),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("a", "split"),
+            ),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("b", "merge"),
+            ),
             plan(SnapshotRestoreTable::ForeshadowSetups, setup("z", 3)),
             plan(SnapshotRestoreTable::ForeshadowSetups, setup("a", 3)),
             plan(SnapshotRestoreTable::ForeshadowSetups, setup("b", 4)),
