@@ -1344,7 +1344,9 @@ describe("TimelinePanel – スレッド削除の失敗の知らせ", () => {
     });
   }
   function getTestPanelFocus(): void {
-    document.querySelector<HTMLElement>('[data-testid="timeline-panel"]')?.focus();
+    document
+      .querySelector<HTMLElement>('[data-testid="timeline-panel"]')
+      ?.focus();
   }
 
   beforeEach(() => {

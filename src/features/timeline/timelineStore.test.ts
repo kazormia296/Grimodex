@@ -351,7 +351,11 @@ describe("timelineStore – 選択の控えと復元", () => {
     const store = useTimelineStore.getState();
     store.selectNode("c");
     store.rangeSelectTo("a", order);
-    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["a", "b", "c"]);
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
     const kept = useTimelineStore.getState().snapshotSelection();
     useTimelineStore.getState().clearSelection();
     useTimelineStore.getState().restoreSelectionIfCleared(kept);
