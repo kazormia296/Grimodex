@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { slugifyTitle, resolveUniqueSlug, padIndex } from "./slug";
+import { slugifyTitle, resolveSlugs, reservePaths, padIndex } from "./slug";
 
 describe("slug", () => {
   it("preserves Japanese characters", () => {
@@ -15,10 +15,31 @@ describe("slug", () => {
   });
 
   it("resolves duplicate slugs with numeric suffix", () => {
-    const used = new Set<string>();
-    expect(resolveUniqueSlug("Scene", used)).toBe("Scene");
-    expect(resolveUniqueSlug("Scene", used)).toBe("Scene-2");
-    expect(resolveUniqueSlug("Scene", used)).toBe("Scene-3");
+    expect(resolveSlugs(["Scene", "Scene", "Scene"])).toEqual([
+      "Scene",
+      "Scene-2",
+      "Scene-3",
+    ]);
+  });
+
+  it("付随ファイルだけの衝突でも同じ組の全パスをまとめて予約する", () => {
+    const used = new Set(["dir/Key.marks.json", "dir/Key-3.md"]);
+    const stems = reservePaths(
+      used,
+      ["dir/Key", "dir/Key-2"],
+      [".md", ".marks.json"],
+    );
+    expect(stems).toEqual(["dir/Key-4", "dir/Key-2"]);
+    expect(used).toEqual(
+      new Set([
+        "dir/Key.marks.json",
+        "dir/Key-3.md",
+        "dir/Key-2.md",
+        "dir/Key-2.marks.json",
+        "dir/Key-4.md",
+        "dir/Key-4.marks.json",
+      ]),
+    );
   });
 
   it("zero-pads indices", () => {

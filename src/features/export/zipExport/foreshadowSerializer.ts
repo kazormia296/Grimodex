@@ -4,7 +4,6 @@ import type {
 } from "@/features/foreshadow/types";
 import type { CodexEntry } from "@/features/codex/api";
 import type { ScenePathInfo } from "./types";
-import { resolveUniqueSlug } from "./slug";
 
 export interface ForeshadowExportInput {
   foreshadow: ForeshadowRow;
@@ -88,12 +87,11 @@ export function serializeForeshadows(
   setupsByForeshadow: Map<string, ForeshadowSetupRow[]>,
   codexLinks: Map<string, string[]>,
   scenePathById: Map<string, ScenePathInfo>,
-  used = new Set<string>(),
+  stems: string[],
 ): { path: string; content: string }[] {
-  return foreshadows.map((f) => {
-    const slug = resolveUniqueSlug(f.title, used);
+  return foreshadows.map((f, i) => {
     return {
-      path: `codex/foreshadows/${slug}.md`,
+      path: `${stems[i]}.md`,
       content: serializeForeshadow({
         foreshadow: f,
         setups: setupsByForeshadow.get(f.id) ?? [],
