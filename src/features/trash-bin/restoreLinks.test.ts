@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import "@/application/composition/runtimeStoreComposition";
 import { useProjectStore } from "@/features/project/projectStore";
+import { useMapStore } from "@/features/map/mapStore";
 import { useLabelStore } from "@/features/labels/labelStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -163,6 +164,34 @@ describe("ゴミ箱の復元結果", () => {
       "Not restored because the saved data could not be read: Reveal scenes: 1, Author disclosure scenes: 2.",
       LINE_BREAKS,
     );
+  });
+
+  it("復元と取り消しでマップを再読込し、版の総数と復元数を一度知らせる", async () => {
+    const reload = vi.spyOn(useMapStore.getState(), "bumpBoardDataVersion");
+    const skipped = {
+      kind: "versions",
+      reason: "limit",
+      count: 1,
+      versionCounts: { total: 3, restored: 2 },
+    } as const;
+    vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+      newId: "scene",
+      brokenLinks: [],
+      skippedLinks: [skipped],
+    });
+    await restore();
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      "版の履歴は 3 件のうち 2 件を戻しました",
+      LINE_BREAKS,
+    );
+    expect(reload).toHaveBeenCalledOnce();
+    await i18next.changeLanguage("en");
+    await afterLinkRestore("p", { skippedLinks: [skipped] });
+    expect(toast.warning).toHaveBeenLastCalledWith(
+      "Restored 2 of 3 versions.",
+      LINE_BREAKS,
+    );
+    expect(reload).toHaveBeenCalledTimes(2);
   });
 
   it("以前の記録について一度だけ知らせる", async () => {
