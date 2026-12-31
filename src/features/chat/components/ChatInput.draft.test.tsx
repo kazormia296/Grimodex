@@ -17,6 +17,7 @@ import i18next from "@/lib/i18n";
 import { useChatStore } from "../chatStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { prepareDiscard } from "@/lib/closePreparation";
+import type { CliInputRecoveryResult } from "@/application/chat/chatStoreTypes";
 import { toast } from "sonner";
 import {
   chatInputDraftKey,
@@ -455,7 +456,7 @@ describe("ChatInput の書きかけの保存", () => {
   });
 
   it("CLI の通知が送信受付の処理より先で、保存値が欄の文と違うときの戻し", async () => {
-    const results: boolean[] = [];
+    const results: CliInputRecoveryResult[] = [];
     const { editor } = renderInput(async (_, options) => {
       if (
         options &&

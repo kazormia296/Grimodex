@@ -42,6 +42,9 @@ export interface PendingUserQuestion {
   dismissNote: string;
 }
 
+/** true は返却済み、false は未返却。overflow は返却済みだが表示行も残す。 */
+export type CliInputRecoveryResult = boolean | "overflow";
+
 export type ChatPromptPreviewResult =
   | {
       status: "ready";
@@ -369,7 +372,7 @@ export interface ChatState {
       _onCliNoResponse?: (
         sessionId: string,
         returnAs?: { text: string },
-      ) => boolean;
+      ) => CliInputRecoveryResult;
     },
   ) => Promise<void>;
   buildPromptForCopy: (

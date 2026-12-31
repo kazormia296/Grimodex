@@ -32,6 +32,7 @@ import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvail
 import {
   captureAgentRunEntryAuthority,
   checkAgentRunEntry,
+  type AgentRunSendOptions,
 } from "@/application/chat/agentRunInterruptionEntry";
 import {
   admitConversationEdit,
@@ -106,10 +107,7 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
-  _onCliNoResponse?: (
-    sessionId: string,
-    returnAs?: { text: string },
-  ) => boolean;
+  _onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
   overrideAgentMode?: boolean;
   /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
   mentionedSceneIds?: string[];
@@ -479,10 +477,9 @@ export function ChatInput({
             if (returnAs)
               return draftCapture.returnInput(sessionId, returnAs.text);
             failed = true;
-            return (
-              draftCapture.onCliNoResponse(sessionId) ||
-              (cancelled && draftCapture.returnInput(sessionId, markdown))
-            );
+            const result = draftCapture.onCliNoResponse(sessionId);
+            if (result !== false || !cancelled) return result;
+            return draftCapture.returnInput(sessionId, markdown);
           },
         });
         if (!accepted || failed) return;

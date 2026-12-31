@@ -219,7 +219,7 @@ it.each([
   expect(editor.getText()).toBe("質問B");
 });
 
-async function startQueue() {
+async function startQueue(cancelRetry = false) {
   render(<ChatPanel />);
   const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
   const { editor } = input;
@@ -231,8 +231,21 @@ async function startQueue() {
     await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
     expect(editor.isEmpty).toBe(true);
   };
-  await send("最初");
-  await send("続き");
+  if (cancelRetry) {
+    await send("続き");
+    await act(async () => calls[0][2].onError("429"));
+    expect(state().isRateLimitRetryPending).toBe(true);
+    act(() => {
+      editor.commands.insertContent("最初");
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(state().isRateLimitRetryPending).toBe(false);
+    expect(editor.getText()).toBe("続き");
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+  } else {
+    await send("最初");
+    await send("続き");
+  }
   return { input, editor, calls, send };
 }
 
@@ -340,6 +353,134 @@ it.each(["表示中", "読込中", "欄を閉じた後"])(
     expect(calls).toHaveLength(1);
   },
 );
+
+async function returnOverflow(cancelRetry = false) {
+  const { input, editor, calls } = await startQueue(cancelRetry);
+  const draft = "a".repeat(CHAT_INPUT_DRAFT_MAX_BYTES - 220);
+  act(() => {
+    editor.commands.setContent(textDraft(draft).doc);
+  });
+  fireEvent.blur(input);
+  await act(async () => calls.at(-1)![2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText() === `最初\n\n続き\n\n${draft}`).toBe(true);
+  expect.soft(state().messages.map((row) => row.content)).toContain("最初");
+  return { editor, calls, draft };
+}
+
+it.each(["会話切替", "欄を閉じる"])(
+  "上限超過のまま編集しても一件目と保存済みの稿を守る（%s）",
+  async (action) => {
+    const { editor, draft } = await returnOverflow();
+    act(() => {
+      editor.commands.insertContent("字");
+    });
+    if (action === "会話切替")
+      act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    else cleanup();
+    flushUnboundChatInputReturns?.();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    expect(readChatInputDraft(key)).toEqual(textDraft(draft));
+    if (action === "会話切替")
+      act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    else render(<ChatPanel />);
+    const field = (
+      screen.getByRole("textbox") as HTMLElement & { editor: Editor }
+    ).editor;
+    expect(field.getText() === `最初\n\n続き\n\n${draft}字`).toBe(true);
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    expect(field.getText() === `最初\n\n続き\n\n${draft}字`).toBe(true);
+    act(() => {
+      field.commands.setContent(textDraft("最初\n\n続き\n\n短縮").doc);
+    });
+    cleanup();
+    expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+    expect(readChatInputDraft(key)).toEqual(textDraft("最初\n\n続き\n\n短縮"));
+  },
+);
+
+it("上限超過後に欄から送り直すと一件目の行を残して要求には一度だけ入れる", async () => {
+  const { editor, calls } = await returnOverflow();
+  act(() => {
+    editor.commands.setContent(textDraft("最初\n\n続き\n\n短縮").doc);
+  });
+  await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+  const prompt = calls[1][0].prompt;
+  await act(async () => calls[1][2].onError("ENOENT"));
+  expect(prompt).toContain("最初\n\n続き\n\n短縮");
+  expect(prompt.match(/最初/g)).toHaveLength(1);
+  expect(state().messages.map((row) => row.content)).toContain("最初");
+});
+
+it("上限超過で 429 の再送待ちを取り消した一件目を二度返さない", async () => {
+  const { editor, calls } = await returnOverflow(true);
+  act(() => {
+    editor.commands.setContent(textDraft("最初\n\n続き\n\n短縮").doc);
+  });
+  await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+  const afterSend = editor.getText();
+  await act(async () => calls[2][2].onError("ENOENT"));
+  expect(afterSend).toBe("");
+});
+
+it.each(["通知前", "通知前の打ち直し", "通知後"])(
+  "一件目の保存不能時に会話を往復しても編集した文を重ねない（%s）",
+  async (when) => {
+    const { editor, calls } = await startQueue();
+    vi.useFakeTimers();
+    act(() => {
+      editor.commands.insertContent("書きかけ");
+      vi.advanceTimersByTime(1000);
+    });
+    expect(readChatInputDraft(key)).toEqual(textDraft("書きかけ"));
+    const edit = () =>
+      act(() => {
+        editor.commands.insertContent("に追記");
+      });
+    if (when === "通知前の打ち直し") {
+      act(() => {
+        editor.commands.clearContent();
+        editor.commands.insertContent("書きかけ");
+      });
+    }
+    if (when !== "通知後") edit();
+    vi.spyOn(
+      await import("./chatInputDraftStorage"),
+      "writeChatInputDraft",
+    ).mockReturnValue("unavailable");
+    await act(async () => calls[0][2].onError("ENOENT"));
+    expect(state().error).toBe("ENOENT");
+    if (when === "通知後") edit();
+    expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけに追記");
+    for (let i = 0; i < 2; i++) {
+      act(() => useChatStore.setState({ activeSessionId: "s2" }));
+      expect(editor.isEmpty).toBe(true);
+      act(() => useChatStore.setState({ activeSessionId: "s1" }));
+      expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけに追記");
+    }
+  },
+);
+
+it("一件目を退避した後に別窓で保存された稿は重複扱いせず残す", async () => {
+  const { input, editor, calls } = await startQueue();
+  act(() => {
+    editor.commands.insertContent("書きかけ");
+  });
+  fireEvent.blur(input);
+  const save = vi
+    .spyOn(await import("./chatInputDraftStorage"), "writeChatInputDraft")
+    .mockReturnValue("unavailable");
+  await act(async () => calls[0][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  act(() => useChatStore.setState({ activeSessionId: "s2" }));
+  save.mockRestore();
+  const other = textDraft("別窓の稿");
+  expect(writeChatInputDraft(key, target, 0, other)).toBe("saved");
+  act(() => useChatStore.setState({ activeSessionId: "s1" }));
+  expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけ\n\n別窓の稿");
+});
 
 it("一件目の保存失敗中に会話を往復しても書きかけが重ならず、編集後に保存できる", async () => {
   const { input, editor, calls } = await startQueue();

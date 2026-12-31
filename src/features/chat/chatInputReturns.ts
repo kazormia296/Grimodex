@@ -15,8 +15,6 @@ import {
 export interface QueueHead {
   doc: ChatInputDraftContent["doc"];
   overflow: boolean;
-  /** 保存に失敗した合成稿に既に含まれる、合成前の書きかけ。 */
-  replaces?: ChatInputDraftContent;
 }
 
 interface InputReturn extends Partial<ChatInputDraftContent> {
@@ -25,6 +23,8 @@ interface InputReturn extends Partial<ChatInputDraftContent> {
   text: string;
   submission?: symbol;
   queueHead?: QueueHead;
+  /** 退避稿が置き換える、この欄で最後に保存または復元した版。 */
+  replaces?: ChatInputDraftContent;
   staged?: { isStored(): boolean; rollback(): void };
 }
 
@@ -180,7 +180,7 @@ export function receiveChatInputReturns(input: {
   phone?: { ownsDraft: boolean };
   mode?: "pagehide" | "unbound";
   read: () => Field | null;
-  write?: (field: Field) => void;
+  write?: (field: Field, head?: QueueHead) => void;
 }) {
   const { key, mode } = input;
   const items = returns.get(key);
@@ -206,6 +206,7 @@ export function receiveChatInputReturns(input: {
     }
   }
   const remaining: InputReturn[] = [];
+  let receivedHead: QueueHead | undefined;
   let changed = false;
   for (const item of available) {
     if (!input.phone && item.staged?.isStored()) {
@@ -216,7 +217,7 @@ export function receiveChatInputReturns(input: {
       changed = true;
       continue;
     }
-    const replaces = item.queueHead?.replaces;
+    const { replaces } = item;
     const included =
       replaces &&
       field &&
@@ -239,6 +240,7 @@ export function receiveChatInputReturns(input: {
       }
     }
     if (!mode && input.phone) item.staged?.rollback();
+    if (item.queueHead) receivedHead = item.queueHead;
     field = merged;
     changed = true;
   }
@@ -258,7 +260,7 @@ export function receiveChatInputReturns(input: {
   if (mode === "pagehide") return;
   if (remaining.length) returns.set(key, remaining);
   else returns.delete(key);
-  if (changed && field) input.write?.(field);
+  if (changed && field) input.write?.(field, receivedHead);
 }
 
 export function flushUnboundChatInputReturn(key: string) {

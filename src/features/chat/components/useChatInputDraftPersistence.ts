@@ -15,6 +15,7 @@ import i18next from "@/lib/i18n";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { registerDiscardPreparation } from "@/lib/closePreparation";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import type { CliInputRecoveryResult } from "@/application/chat/chatStoreTypes";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
   getCurrentWorkspaceIdentity,
@@ -44,6 +45,7 @@ import {
   removeChatInputDraft,
   stageChatInputDraft,
   writeChatInputDraft,
+  type ChatInputDraftContent,
   type ChatInputDraftTarget,
   type ChatInputDraftWriteResult,
 } from "../chatInputDraftStorage";
@@ -96,6 +98,10 @@ interface DraftBinding {
    */
   protectStored: boolean;
   returned?: boolean;
+  /** 空欄を経て打ち直すこともあるので、削除の予約中は最後の保存版を覚えておく。 */
+  stored?: ChatInputDraftContent;
+  /** 編集で後続が本文に入った後も、先頭を含む稿が保存できるまで守る。 */
+  unsavedHead?: QueueHead;
   queued?: {
     text: string;
     base: ProseMirrorNode;
@@ -114,7 +120,7 @@ export interface ChatInputDraftSendCapture {
   key: string;
   commandId: string | null;
   sessionIds: ReadonlySet<string>;
-  onCliNoResponse: (sessionId: string) => boolean;
+  onCliNoResponse: (sessionId: string) => CliInputRecoveryResult;
   returnInput: (sessionId: string, text: string) => boolean;
 }
 
@@ -155,6 +161,8 @@ function resetBinding(binding: DraftBinding, keepStored = false): void {
   binding.carriedFromSend = false;
   binding.protectStored = false;
   binding.lastResult = "removed";
+  binding.stored = undefined;
+  binding.unsavedHead = undefined;
   binding.returned = false;
 }
 
@@ -287,6 +295,7 @@ export function useChatInputDraftPersistence(
         Date.now(),
         binding.protectStored ||
           !!binding.carry ||
+          !!binding.unsavedHead ||
           !!getQueuedInput(binding.key)?.queueHead,
         binding.carry ? { replaceKey } : undefined,
       );
@@ -300,6 +309,10 @@ export function useChatInputDraftPersistence(
           content !== null &&
           binding.target.sessionId === null &&
           !isChatInputDraftPurged(binding.target, binding.purgeIndex);
+      }
+      if (result === "saved" || result === "removed" || result === "purged") {
+        binding.stored = result === "saved" && content ? content : undefined;
+        binding.unsavedHead = undefined;
       }
       binding.lastResult = result;
     },
@@ -344,10 +357,8 @@ export function useChatInputDraftPersistence(
       const selection = editor.state.selection;
       const previousBinding = { ...binding };
       const commandId = pendingCommandRef.current;
-      const staged = stageChatInputDraft(binding, {
-        doc: doc.toJSON(),
-        commandId,
-      });
+      const content = { doc: doc.toJSON(), commandId };
+      const staged = stageChatInputDraft(binding, content);
       if (typeof staged === "string") return staged;
       let applied: ProseMirrorNode | undefined;
       return {
@@ -360,6 +371,8 @@ export function useChatInputDraftPersistence(
           binding.carry = null;
           binding.protectStored = false;
           binding.lastResult = "saved";
+          binding.stored = content;
+          binding.unsavedHead = undefined;
           editor.commands.focus("end");
         },
         rollback: () => {
@@ -408,23 +421,14 @@ export function useChatInputDraftPersistence(
                 commandId: draftCommand(binding, pendingCommandRef.current),
                 submission: binding.submission,
               },
-        write: ({ doc, commandId }) => {
-          const previousCommand = draftCommand(
-            binding,
-            pendingCommandRef.current,
-          );
+        write: ({ doc, commandId }, receivedHead) => {
           binding.queued = undefined;
           editor.commands.setContent(doc);
           pendingCommandRef.current = restoredCommandId(commandId);
           latestDocRef.current = editor.state.doc;
           binding.returned = true;
+          if (receivedHead) binding.unsavedHead = receivedHead;
           save();
-          if (head) {
-            head.replaces =
-              binding.lastResult === "saved"
-                ? undefined
-                : { doc: draft.toJSON(), commandId: previousCommand };
-          }
         },
       });
       if (mode || busy || !isCurrentTarget(binding.target)) return;
@@ -467,11 +471,14 @@ export function useChatInputDraftPersistence(
       doc: doc.toJSON(),
       commandId: draftCommand(binding, pendingCommandRef.current),
     };
+    const queueHead =
+      binding.unsavedHead ?? getQueuedInput(binding.key)?.queueHead;
     putChatInputReturn({
       target,
       purgeIndex,
       ...content,
-      queueHead: getQueuedInput(binding.key)?.queueHead,
+      queueHead,
+      replaces: queueHead ? binding.stored : undefined,
       text: doc.textBetween(0, doc.content.size, "\n\n"),
       staged:
         binding.lastResult === "saved"
@@ -494,11 +501,13 @@ export function useChatInputDraftPersistence(
       if (!binding) return;
       binding.submission = undefined;
       if (binding.queued) {
+        binding.unsavedHead ??= getQueuedInput(binding.key)?.queueHead;
         clearQueuedInput(binding.key);
         binding.queued = undefined;
       }
       const empty = isDraftDocEmpty(updated.state.doc);
       if (empty) {
+        binding.unsavedHead = undefined;
         binding.returned = false;
         binding.protectStored = false;
         // 受付時に送った稿だけを処理済み。欄を空にするための削除は予約しない。
@@ -706,6 +715,10 @@ export function useChatInputDraftPersistence(
     editor.commands.setContent(draft.doc, { emitUpdate: false });
     pendingCommandRef.current = restoredCommandId(draft.commandId);
     latestDocRef.current = editor.state.doc;
+    next.stored = {
+      doc: editor.state.doc.toJSON(),
+      commandId: pendingCommandRef.current,
+    };
     next.lastResult = "restored";
   }, [
     editor,
@@ -790,7 +803,8 @@ export function useChatInputDraftPersistence(
             head,
           );
           flushUnboundChatInputReturn(key);
-          return returned && !head.overflow;
+          if (returned && head.overflow) return "overflow";
+          return returned;
         }
         if (hasChatInputDraft(key)) return false;
         if (!visible || current?.key !== key) {
