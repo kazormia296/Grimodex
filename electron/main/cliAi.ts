@@ -15,6 +15,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import crossSpawn from "cross-spawn";
 
+import { classifyStreamEnd } from "../shared/chatStreamEnd.js";
 import type {
   CommandArgs,
   ShellCommandHandlers,
@@ -1381,6 +1382,81 @@ async function collectStderrTail(
   });
 }
 
+export class CliStreamEnd {
+  // exit 0 だけでは、返答の終端行まで読めたとは限らない。
+  stopReason = "missing_terminal";
+  private lateOutput = false;
+
+  observeLateLine(kind: CliKind, line: string): void {
+    if (classifyStreamEnd(this.stopReason) !== "normal") return;
+    const event = lateCliEvent(kind, line);
+    if (event === "output") this.lateOutput = true;
+    if (event === "failure") this.onFailure();
+  }
+
+  onFailure(): void {
+    if (this.lateOutput) this.stopReason = "missing_terminal";
+  }
+}
+
+// 終端後は本文に変換しない。特に Codex の error 行は診断であり追加の本文ではない。
+function lateCliEvent(
+  kind: CliKind,
+  line: string,
+): "output" | "failure" | undefined {
+  try {
+    const event = requireRecord(JSON.parse(line), "event");
+    if (event.type === "error" || event.type === "turn.failed") {
+      return "failure";
+    }
+    if (kind === "claude") {
+      if (
+        event.type === "result" &&
+        (event.is_error === true || event.stop_reason === "error")
+      ) {
+        return "failure";
+      }
+      if (event.type !== "assistant") return;
+      const { content } = requireRecord(event.message, "message");
+      if (
+        Array.isArray(content) &&
+        content.some(
+          (block) =>
+            block?.type === "tool_use" ||
+            (block?.type === "text" &&
+              typeof block.text === "string" &&
+              block.text),
+        )
+      ) {
+        return "output";
+      }
+    } else if (kind === "opencode" && event.type === "text") {
+      const { text } = requireRecord(event.part, "part");
+      if (typeof text === "string" && text) return "output";
+    } else if (
+      kind === "codex" &&
+      typeof event.type === "string" &&
+      event.type.startsWith("item.")
+    ) {
+      const item = requireRecord(event.item, "item");
+      const type = item.item_type ?? item.type;
+      if (type === "agent_message" || type === "assistant_message") {
+        if (typeof item.text === "string" && item.text) return "output";
+        if (typeof item.delta === "string" && item.delta) return "output";
+      } else if (
+        type === "mcp_tool_call" ||
+        type === "function_call" ||
+        type === "tool_call" ||
+        type === "command_execution"
+      ) {
+        return "output";
+      }
+    }
+  } catch {
+    // JSON でない診断や壊れた行は従来どおり無視する。
+  }
+}
+
 async function consumeLines(
   stream: Readable,
   onLine: (line: string) => void,
@@ -2299,13 +2375,13 @@ export function createCliAiManager(
       const adapter = createCliLineAdapter(kind);
       let inputTokens: number | null = null;
       let outputTokens: number | null = null;
-      let stopReason = "end_turn";
+      const end = new CliStreamEnd();
       let emittedBytes = 0;
       let terminalIsError = false;
       const emitProviderDone = (): void => {
         broadcast("cli:stream-done", {
           streamId,
-          stop_reason: stopReason,
+          stop_reason: end.stopReason,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
         });
@@ -2315,18 +2391,17 @@ export function createCliAiManager(
         running.stdout,
         (line) => {
           if (run?.timedOut) return;
-          // A provider terminal is authoritative. Do not reinterpret trailing
-          // process diagnostics or buffered semantic events as model output.
-          // When abort won before any provider terminal, correlated late output
-          // remains observable until transport quiescence instead.
-          if (run?.providerTerminalObserved) return;
+          if (run?.providerTerminalObserved) {
+            if (!run.aborted) end.observeLateLine(kind, line);
+            return;
+          }
           for (const event of adapter.parseLine(line)) {
             if (run?.providerTerminalObserved) break;
             if (event.type === "done") {
               if (event.inputTokens !== null) inputTokens = event.inputTokens;
               if (event.outputTokens !== null)
                 outputTokens = event.outputTokens;
-              if (event.stopReason) stopReason = event.stopReason;
+              if (event.stopReason) end.stopReason = event.stopReason;
               // The first provider terminal wins only when observed before a
               // local abort. A terminal received after abort does not replace
               // the locally observed stopped outcome.
@@ -2402,6 +2477,8 @@ export function createCliAiManager(
           );
         }
         if (run.providerTerminalObserved) {
+          if (!run.aborted && (run.timedOut || result.exitCode !== 0))
+            end.onFailure();
           emitProviderDone();
           return null;
         }
@@ -2412,7 +2489,7 @@ export function createCliAiManager(
           emitStopped(streamId);
           return null;
         }
-        if (result.exitCode !== 0 && stopReason !== "error") {
+        if (result.exitCode !== 0 && end.stopReason !== "error") {
           throw new Error(
             runErrorMessage(
               spec.executable,
@@ -2430,6 +2507,7 @@ export function createCliAiManager(
           !managedStartupFailure &&
           !terminalErrorFailure
         ) {
+          if (!run.aborted) end.onFailure();
           requestStop(run, false);
           await waitForStopped(run);
           emitProviderDone();

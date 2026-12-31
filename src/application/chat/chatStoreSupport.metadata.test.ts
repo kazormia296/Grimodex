@@ -2,8 +2,56 @@ import { describe, expect, it } from "vitest";
 import type { CodexAppItem } from "@/features/chat/codexAppApi";
 import {
   agentContinuationReason,
+  classifyStreamEnd,
   streamAssistantMetadata,
 } from "./chatStoreSupport";
+
+describe("classifyStreamEnd", () => {
+  it.each(["end_turn", "completed", "stop", "stop_sequence"])(
+    "正常: %s",
+    (reason) => {
+      expect(classifyStreamEnd(reason)).toBe("normal");
+    },
+  );
+
+  it.each([
+    "stopped",
+    "error",
+    "missing_terminal",
+    "length",
+    "max_tokens",
+    "interrupted",
+    "cancelled",
+    "canceled",
+    "failed",
+    "incomplete",
+    "content_filter",
+    "content-filter",
+    "model_context_window_exceeded",
+    "schema_enforcement_failed",
+    "pause_turn",
+    "refusal",
+    "",
+    " ",
+    "null",
+    null,
+    undefined,
+  ])("異常（終端合図なし）: %j", (reason) => {
+    expect(classifyStreamEnd(reason)).toBe("abnormal");
+  });
+
+  it.each([
+    "tool_use",
+    "tool_calls",
+    "tool-calls",
+    "function_call",
+    "other",
+    "future_reason",
+    "eos",
+  ])("未知: %s", (reason) => {
+    expect(classifyStreamEnd(reason)).toBe("unknown");
+  });
+});
 
 describe("streamAssistantMetadata", () => {
   it("returns undefined when there is nothing to record", () => {

@@ -57,6 +57,7 @@ import {
   normalTurnLoopOptions,
   type createSessionForCurrentRuntime,
   type fetchRequiredProjectContext,
+  classifyStreamEnd,
   isTruncatedStopReason,
   agentContinuationReason,
   streamAssistantMetadata,
@@ -1702,10 +1703,10 @@ export function createChatTurnStoreActions(
                   : null,
               });
 
-              // Build metadata: thinking blocks + codex records + stop flags
               const outputTruncated = isTruncatedStopReason(info.stopReason);
               const chatMetadata = streamAssistantMetadata({
                 stopReason: info.stopReason,
+                regenerating: !!preflight.replacementAssistantMessageId,
                 thinking: thinkingAccumulator,
                 codex:
                   sendControl.transport === "codex-app-server"
@@ -1718,7 +1719,6 @@ export function createChatTurnStoreActions(
                     : null,
               });
 
-              // draft を一度だけ確定 messages へ移し、以後は通常 message として扱う。
               finalizeStreamingDraft(chatMetadata);
 
               const completedCodexBinding = createCompletedCodexBinding({
@@ -1733,7 +1733,6 @@ export function createChatTurnStoreActions(
                 assistantMsg,
               });
 
-              // Persist to DB
               const lastMsg = get().messages.find(
                 (message) => message.id === assistantMsg.id,
               ) ?? {
@@ -1814,7 +1813,8 @@ export function createChatTurnStoreActions(
                               recordTimelapse: false,
                             },
                           );
-                        await commitAssistantReplacement();
+                        if (classifyStreamEnd(info.stopReason) === "normal")
+                          await commitAssistantReplacement();
                       },
                     }
                   : {}),

@@ -1,3 +1,7 @@
+import {
+  classifyStreamEnd,
+  hasStreamStopReason,
+} from "../../shared/chatStreamEnd.js";
 import type {
   CodexAppEvent,
   CodexAppEventEnvelope,
@@ -206,14 +210,17 @@ export function mapCodexNotification(
     });
   }
   if (method === "turn/completed") {
-    const status = recordValue(params, "status") ?? turn;
-    const turnStatus = stringValue(
-      turn?.status,
-      status?.status,
+    const status = recordValue(params, "status");
+    const reasons = [
       record.stopReason,
       record.stop_reason,
-    );
-    if (turnStatus === "failed") {
+      status?.reason,
+      turn?.reason,
+      status?.status,
+      turn?.status,
+      record.status,
+    ].filter(hasStreamStopReason);
+    if (reasons.includes("failed")) {
       const failure =
         recordValue(turn, "error") ??
         recordValue(status, "error") ??
@@ -227,14 +234,12 @@ export function mapCodexNotification(
         retryable: false,
       });
     }
+    // 同じ通知の正常値で中断や未知の終了理由を隠さない。
     const stopReason =
-      stringValue(
-        record.stopReason,
-        record.stop_reason,
-        status?.reason,
-        status?.status,
-        turn?.status,
-      ) ?? "completed";
+      reasons.find((reason) => classifyStreamEnd(reason) === "abnormal") ??
+      reasons.find((reason) => classifyStreamEnd(reason) === "unknown") ??
+      reasons[0] ??
+      "completed";
     const usage = recordValue(params, "usage");
     return eventEnvelope(withTurn, {
       type: "turn-completed",

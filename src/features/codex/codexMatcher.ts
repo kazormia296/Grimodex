@@ -10,17 +10,41 @@ export interface CodexMatchTarget {
   excludedAliases?: string[] | string | null;
 }
 
+/**
+ * 別名の列を、文字列の要素だけの配列にする。配列でない列・壊れた列は空。
+ * 文字列でない要素（数値・真偽値・null・オブジェクト）は照合に使わない。
+ * 数値の「1」を照合に使うと、本文の普通の数字に当たるため。
+ */
+/**
+ * 除外の列が、JSON として読めない（壊れている・配列でない）か。
+ * 読めない除外の列の項目は、別名を照合に使わず、名前だけで照合する（作者が外した別名を通さない）。
+ */
+export function excludedAliasColumnUnreadable(
+  raw: string[] | string | null | undefined,
+): boolean {
+  if (typeof raw !== "string" || raw.trim() === "") return false;
+  try {
+    return !Array.isArray(JSON.parse(raw));
+  } catch {
+    return true;
+  }
+}
+
 export function parseAliases(
   raw: string[] | string | null | undefined,
 ): string[] {
   if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as string[]) : [];
-  } catch {
-    return [];
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
   }
+  return Array.isArray(parsed)
+    ? parsed.filter((value): value is string => typeof value === "string")
+    : [];
 }
 
 export interface CodexMatch {
@@ -67,7 +91,12 @@ export function createCodexMatcher(
   // Collect all (pattern, entry) pairs
   const patterns: PatternEntry[] = [];
   for (const entry of entries) {
-    const names = [entry.name, ...parseAliases(entry.aliases)].filter(Boolean);
+    const names = [
+      entry.name,
+      ...(excludedAliasColumnUnreadable(entry.excludedAliases)
+        ? []
+        : parseAliases(entry.aliases)),
+    ].filter(Boolean);
     for (const name of names) {
       patterns.push({
         pattern: name,
