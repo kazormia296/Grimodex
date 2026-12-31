@@ -187,7 +187,7 @@ function shouldUse(input: EligibilityInput): boolean {
     input.pendingStart ||
     input.hasAttachments ||
     input.toolProtocol === "hermes" ||
-    input.publicWebSearch
+    (input.publicWebSearch && input.tools.length > 0)
   ) {
     return false;
   }
@@ -553,7 +553,10 @@ export function createMastraTurnAttempt(
             effort: route.thinking.effort ?? null,
             reasoningEnabled: route.thinking.reasoningEnabled ?? null,
             reasoningEffort: route.thinking.reasoningEffort ?? null,
-            webSearch: null,
+            webSearch:
+              input.publicWebSearch && route.webSearch
+                ? { ...route.webSearch }
+                : null,
             requestMaxOutputTokens,
             resolvedToolProtocol: route.toolProtocol,
           },
