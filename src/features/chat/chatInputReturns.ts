@@ -12,11 +12,19 @@ import {
   type ChatInputDraftTarget,
 } from "./chatInputDraftStorage";
 
+export interface QueueHead {
+  doc: ChatInputDraftContent["doc"];
+  overflow: boolean;
+  /** 保存に失敗した合成稿に既に含まれる、合成前の書きかけ。 */
+  replaces?: ChatInputDraftContent;
+}
+
 interface InputReturn extends Partial<ChatInputDraftContent> {
   target: ChatInputDraftTarget;
   purgeIndex: number;
   text: string;
   submission?: symbol;
+  queueHead?: QueueHead;
   staged?: { isStored(): boolean; rollback(): void };
 }
 
@@ -52,11 +60,15 @@ const listeners = new Map<string, Set<() => void>>();
 // 順番待ちは通常の返却稿と違い、閉じる前の保存にも含めない。
 const queued = new Map<string, InputReturn>();
 
-export function queuedInputReturn(key: string) {
+export function getQueuedInput(key: string) {
   const item = queued.get(key);
   if (item && !isChatInputDraftPurged(item.target, item.purgeIndex))
-    return item.text;
+    return item;
   queued.delete(key);
+}
+
+export function queuedInputReturn(key: string) {
+  return getQueuedInput(key)?.text;
 }
 
 export function clearQueuedInput(key: string) {
@@ -77,6 +89,21 @@ export function returnQueuedInput(
     text: previous ? `${text}\n\n${previous}` : text,
   });
   listeners.get(key)?.forEach((receive) => receive());
+}
+
+export function hasPendingQueueHead() {
+  for (const items of returns.values()) {
+    if (
+      items.some(
+        (item) =>
+          item.queueHead &&
+          !isChatInputDraftPurged(item.target, item.purgeIndex) &&
+          !item.staged?.isStored(),
+      )
+    )
+      return true;
+  }
+  return false;
 }
 
 export function resetChatInputReturnsForTests() {
@@ -157,7 +184,10 @@ export function receiveChatInputReturns(input: {
 }) {
   const { key, mode } = input;
   const items = returns.get(key);
-  if (!items || (input.busy && !mode)) return;
+  if (!items) return;
+  // 読込・変換中の一件目も、会話の行を残す判断に必要な容量だけは先に調べる。
+  const waiting = input.busy && !mode;
+  if (waiting && (input.phone || !items.some((item) => item.queueHead))) return;
   const available = items.filter(
     (item) => !isChatInputDraftPurged(item.target, item.purgeIndex),
   );
@@ -186,22 +216,33 @@ export function receiveChatInputReturns(input: {
       changed = true;
       continue;
     }
+    const replaces = item.queueHead?.replaces;
+    const included =
+      replaces &&
+      field &&
+      replaces.commandId === field.commandId &&
+      JSON.stringify(replaces.doc) === JSON.stringify(field.doc);
     const merged = prepend(
       {
         text: item.text,
         doc: item.doc ?? textDraft(item.text).doc,
         commandId: item.commandId ?? null,
       },
-      field,
+      included ? null : field,
     );
-    if ((field || mode) && !fitsChatInputDraft(key, merged)) {
-      remaining.push(item);
-      continue;
+    if ((field || mode || item.queueHead) && !fitsChatInputDraft(key, merged)) {
+      // 一件目は保存できなくても欄には全文を出し、会話の行も残す。
+      if (item.queueHead) item.queueHead.overflow = true;
+      if (!item.queueHead || mode || input.phone) {
+        remaining.push(item);
+        continue;
+      }
     }
     if (!mode && input.phone) item.staged?.rollback();
     field = merged;
     changed = true;
   }
+  if (waiting) return;
   if (mode && changed && field) {
     const { target, purgeIndex } = available[0];
     if (input.phone && mode === "pagehide") {
@@ -220,16 +261,18 @@ export function receiveChatInputReturns(input: {
   if (changed && field) input.write?.(field);
 }
 
+export function flushUnboundChatInputReturn(key: string) {
+  if (listeners.has(key)) return;
+  receiveChatInputReturns({
+    key,
+    mode: "unbound",
+    read: () => {
+      const stored = readChatInputDraft(key);
+      return stored && { ...stored, text: "" };
+    },
+  });
+}
+
 registerChatInputReturnFlush(() => {
-  for (const key of returns.keys()) {
-    if (listeners.has(key)) continue;
-    receiveChatInputReturns({
-      key,
-      mode: "unbound",
-      read: () => {
-        const stored = readChatInputDraft(key);
-        return stored && { ...stored, text: "" };
-      },
-    });
-  }
+  for (const key of returns.keys()) flushUnboundChatInputReturn(key);
 });

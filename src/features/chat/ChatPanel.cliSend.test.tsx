@@ -10,6 +10,7 @@ import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { AppToaster } from "@/components/AppToaster";
+import { flushUnboundChatInputReturns } from "@/lib/activeTurnStopRegistry";
 import { prepareDiscard } from "@/lib/closePreparation";
 import i18next from "@/lib/i18n";
 import "@/features/chat/cliFailureTranslations";
@@ -32,7 +33,9 @@ import {
   resetChatInputDraftPurgesForTests,
 } from "./chatInputDraftPurge";
 import {
+  CHAT_INPUT_DRAFT_MAX_BYTES,
   chatInputDraftKey,
+  fitsChatInputDraft,
   readChatInputDraft,
   writeChatInputDraft,
 } from "./chatInputDraftStorage";
@@ -117,6 +120,8 @@ beforeEach(() => {
     agentMode: false,
     ragEnabled: false,
     error: null,
+    isLoadingSessions: false,
+    isLoadingMessages: false,
     isStreaming: false,
     streamingDraft: null,
     refreshContextLayers: vi.fn(async () => null),
@@ -258,6 +263,129 @@ it.each([
     expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
   },
 );
+
+it.each(["isLoadingSessions", "isLoadingMessages"] as const)(
+  "一件目の CLI が無応答で %s の間は待ち、読込後に一度だけ戻して追記も保存する",
+  async (loading) => {
+    const { input, editor, calls } = await startQueue();
+    act(() => {
+      editor.commands.insertContent("書きかけ");
+    });
+    fireEvent.blur(input);
+    act(() => useChatStore.setState({ [loading]: true }));
+    await act(async () => calls[0][2].onError("ENOENT"));
+    await expectSettled(() => expect(state().error).toBe("ENOENT"));
+    flushUnboundChatInputReturns?.();
+    expect(editor.getText()).toBe("書きかけ");
+    expect(readChatInputDraft(key)).toEqual(textDraft("書きかけ"));
+    act(() => useChatStore.setState({ [loading]: false }));
+    expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけ");
+    expect(readChatInputDraft(key)).toEqual(textDraft("最初\n\n書きかけ"));
+    act(() => {
+      editor.commands.insertContent("に追記");
+    });
+    fireEvent.blur(input);
+    expect(readChatInputDraft(key)).toEqual(
+      textDraft("最初\n\n続き\n\n書きかけに追記"),
+    );
+    expect(calls).toHaveLength(1);
+  },
+);
+
+it.each(["表示中", "読込中", "欄を閉じた後"])(
+  "一件目と書きかけが 64 KiB を超えたら行と全文を残し、保存できるまで終了を断る（%s）",
+  async (when) => {
+    const { input, editor, calls } = await startQueue();
+    const draft = "a".repeat(CHAT_INPUT_DRAFT_MAX_BYTES - 220);
+    expect(fitsChatInputDraft(key, textDraft(draft))).toBe(true);
+    expect(fitsChatInputDraft(key, textDraft(`最初\n\n${draft}`))).toBe(false);
+    act(() => {
+      editor.commands.setContent(textDraft(draft).doc);
+    });
+    fireEvent.blur(input);
+    if (when === "読込中")
+      act(() => useChatStore.setState({ isLoadingMessages: true }));
+    if (when === "欄を閉じた後") cleanup();
+    await act(async () => calls[0][2].onError("ENOENT"));
+    await expectSettled(() => expect(state().error).toBe("ENOENT"));
+    expect(state().messages.map((row) => row.content)).toContain("最初");
+    const canClose = async () =>
+      (await prepareDiscard(new AbortController().signal))();
+    if (when === "読込中") {
+      expect(editor.getText() === draft).toBe(true);
+      act(() => useChatStore.setState({ isLoadingMessages: false }));
+    }
+    if (when === "欄を閉じた後") {
+      expect(await canClose()).toBe(false);
+      render(<ChatPanel />);
+    }
+    const field = (
+      screen.getByRole("textbox") as HTMLElement & { editor: Editor }
+    ).editor;
+    expect(field.getText() === `最初\n\n続き\n\n${draft}`).toBe(true);
+    expect(await canClose()).toBe(false);
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("closeSaveFailure.chatDraftNotSaved"),
+    );
+    expect(readChatInputDraft(key)).toEqual(textDraft(draft));
+    act(() => useChatStore.setState({ activeSessionId: "s2" }));
+    expect(await canClose()).toBe(false);
+    act(() => useChatStore.setState({ activeSessionId: "s1" }));
+    expect(field.getText() === `最初\n\n続き\n\n${draft}`).toBe(true);
+    act(() => {
+      field.commands.setContent(textDraft("最初\n\n続き\n\n短縮").doc);
+    });
+    expect(await canClose()).toBe(true);
+    expect(readChatInputDraft(key)).toEqual(textDraft("最初\n\n続き\n\n短縮"));
+    expect(calls).toHaveLength(1);
+  },
+);
+
+it("一件目の保存失敗中に会話を往復しても書きかけが重ならず、編集後に保存できる", async () => {
+  const { input, editor, calls } = await startQueue();
+  act(() => {
+    editor.commands.insertContent("書きかけ");
+  });
+  fireEvent.blur(input);
+  const save = vi
+    .spyOn(await import("./chatInputDraftStorage"), "writeChatInputDraft")
+    .mockReturnValue("unavailable");
+  await act(async () => calls[0][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけ");
+  expect((await prepareDiscard(new AbortController().signal))()).toBe(false);
+  act(() => useChatStore.setState({ activeSessionId: "s2" }));
+  expect(editor.isEmpty).toBe(true);
+  act(() => useChatStore.setState({ activeSessionId: "s1" }));
+  expect(editor.getText()).toBe("最初\n\n続き\n\n書きかけ");
+  save.mockRestore();
+  act(() => {
+    editor.commands.insertContent("に追記");
+  });
+  fireEvent.blur(input);
+  expect(readChatInputDraft(key)).toEqual(
+    textDraft("最初\n\n続き\n\n書きかけに追記"),
+  );
+  expect((await prepareDiscard(new AbortController().signal))()).toBe(true);
+});
+
+it("一件目の CLI が無応答でも、後続二件はどちらも下書きに保存しない", async () => {
+  const { input, editor, calls, send } = await startQueue();
+  await send("最後");
+  act(() => {
+    editor.commands.insertContent("書きかけ");
+  });
+  await act(async () => calls[0][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText()).toBe("最初\n\n続き\n\n最後\n\n書きかけ");
+  fireEvent.blur(input);
+  act(() => {
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  cleanup();
+  expect(readChatInputDraft(key)).toEqual(textDraft("最初\n\n書きかけ"));
+  expect(calls).toHaveLength(1);
+});
 
 it.each([
   { closeAt: "通知前", draft: "書きかけ" },
