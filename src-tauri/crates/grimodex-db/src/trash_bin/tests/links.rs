@@ -906,6 +906,27 @@ fn scene_record(before: &str) -> anyhow::Result<Database> {
 }
 
 #[test]
+fn plot_thread_plan_survives_scene_trash_and_restore_unplaced() -> anyhow::Result<()> {
+    let db = scene_record(
+        "INSERT INTO plot_threads(id,project_id,name,sort_order) VALUES ('t','default-project','T','a');
+         INSERT INTO plot_thread_plans(id,thread_id,after_node_id,note,sort_order)
+         VALUES ('p','t','s','memo','a');",
+    )?;
+    let plans = || {
+        db.execute(
+            "SELECT id,thread_id,after_node_id,note FROM plot_thread_plans",
+            &[],
+            "all",
+        )
+    };
+    let expected = json!([{"id":"p","thread_id":"t","after_node_id":null,"note":"memo"}]);
+    assert_eq!(json!(plans()?), expected);
+    restore(&db, restore_request("item"))?;
+    assert_eq!(json!(plans()?), expected);
+    Ok(())
+}
+
+#[test]
 fn 場面のラベルとピンの全列を控えて新しい番号に一度だけ結ぶ() -> anyhow::Result<()> {
     let db = scene_record("")?;
     db.with_conn(|conn| {

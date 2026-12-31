@@ -16,6 +16,10 @@ vi.mock("@/lib/nativeMutationMetadata", () => ({
 }));
 vi.mock("./api", () => ({
   listPlotThreads: vi.fn(async () => []),
+  listPlotThreadPlans: vi.fn(async () => []),
+  createPlotThreadPlan: vi.fn(),
+  updatePlotThreadPlan: vi.fn(),
+  deletePlotThreadPlan: vi.fn(),
   listPlotThreadLinks: vi.fn(async () => []),
   listPlotThreadBranches: vi.fn(async () => []),
   createPlotThread: vi.fn(),
@@ -42,6 +46,10 @@ vi.mock("./api", () => ({
 
 import {
   listPlotThreads,
+  listPlotThreadPlans,
+  createPlotThreadPlan,
+  updatePlotThreadPlan,
+  deletePlotThreadPlan,
   listPlotThreadLinks,
   listPlotThreadBranches,
   createPlotThread,
@@ -247,6 +255,90 @@ describe("plotThreadStore", () => {
     (listPlotThreadBranches as ReturnType<typeof vi.fn>).mockResolvedValue([]);
     _resetQuiescenceLeasesForTests();
     useGlobalHistoryStore.getState().clear();
+  });
+
+  it("予定を作る・直す・消す操作は一つずつ取り消し、最新の版でやり直す", async () => {
+    const state = usePlotThreadStore.getState;
+    const history = useGlobalHistoryStore.getState;
+    usePlotThreadStore.setState({ threads: [row("t1", "a0")] });
+    mock(createPlotThreadPlan).mockImplementation(async (_, plan) => ({
+      ...plan,
+      version: 0,
+      afterNodeId: null,
+    }));
+    mock(updatePlotThreadPlan).mockImplementation(async (_, plan, version) => ({
+      ...plan,
+      version: version + 1,
+    }));
+    await state().addPlan("t1", {
+      note: "first",
+      phaseType: null,
+      sortOrder: "a0",
+    });
+    const [first] = state().plans;
+    await state().updatePlan(first.id, {
+      note: "new",
+      phaseType: "turn",
+      sortOrder: "a1",
+    });
+    expect(state().plans[0]).toMatchObject({ version: 1, note: "new" });
+    await state().deletePlan(first.id);
+    expect(state().plans).toEqual([]);
+    expect(deletePlotThreadPlan).toHaveBeenCalledWith("p1", first.id, 1);
+    await history().undo();
+    expect(state().plans[0]).toMatchObject({
+      id: first.id,
+      note: "new",
+      version: 0,
+    });
+    await history().undo();
+    expect(state().plans[0]).toMatchObject({ ...first, version: 1 });
+    await history().undo();
+    expect(state().plans).toEqual([]);
+    await history().redo();
+    expect(state().plans).toEqual([first]);
+    await history().redo();
+    expect(state().plans[0]).toMatchObject({
+      note: "new",
+      phaseType: "turn",
+      sortOrder: "a1",
+    });
+    await history().redo();
+    expect(state().plans).toEqual([]);
+  });
+
+  it("読み込んだ予定を筋の削除と共に取り消し、作品切替で消す", async () => {
+    const state = usePlotThreadStore.getState;
+    const plan = {
+      id: "a",
+      threadId: "t1",
+      version: 2,
+      note: "memo",
+      phaseType: null,
+      afterNodeId: null,
+      sortOrder: "a0",
+      createdAt: "x",
+      updatedAt: "y",
+    };
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans).mockResolvedValueOnce([plan]);
+    await state().load("p1");
+    expect(state().plans).toEqual([plan]);
+    await state().deleteThread("t1");
+    expect(state().plans).toEqual([]);
+    expect(deletePlotThreadSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ plans: [plan] }),
+    );
+    mock(restorePlotThreadSnapshot).mockResolvedValueOnce({
+      thread: row("t1", "a0"),
+      links: [],
+      branches: [],
+      plans: [{ ...plan, version: 3 }],
+    });
+    await useGlobalHistoryStore.getState().undo();
+    expect(state().plans).toEqual([{ ...plan, version: 3 }]);
+    state().resetForProject("p2");
+    expect(state().plans).toEqual([]);
   });
 
   it("loads threads and links for the current project", async () => {

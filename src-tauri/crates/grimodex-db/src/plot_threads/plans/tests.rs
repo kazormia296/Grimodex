@@ -218,6 +218,40 @@ fn thread_undo_restores_plans_and_only_surviving_positions() -> anyhow::Result<(
 }
 
 #[test]
+fn plot_thread_plan_history_requires_the_same_author_deletion() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let author = human()?;
+    let row = create(&db, "p", &plan("a"), &author)?;
+    assert_eq!(row, list(&db, "p")?[0]);
+    let deletion = thread_delete(&db)?;
+    let saved = json!([{
+        "id":"a", "threadId":"t", "note":"", "phaseType":null, "afterNodeId":null,
+        "sortOrder":"a0", "version":0, "createdAt":row["created_at"], "updatedAt":row["updated_at"]
+    }]);
+    let apply = |plans: Value, undo, ctx: &RendererCanonicalWriteContext| {
+        deletion
+            .clone()
+            .apply_plan_history(&db, "p", plans, undo, ctx)
+    };
+    let agent = agent_writes::tests::renderer_agent_context("request", "event");
+    assert!(apply(saved.clone(), false, &agent).is_err());
+    let mut changed = saved.clone();
+    changed[0]["note"] = json!("changed");
+    assert!(apply(changed.clone(), false, &author).is_err());
+    apply(saved.clone(), false, &author)?;
+    assert!(list(&db, "p")?.is_empty());
+    let mut undo = human()?;
+    undo.request_id = "undo".into();
+    undo.event_uid = "undo-event".into();
+    assert!(apply(changed, true, &undo).is_err());
+    assert!(apply(saved.clone(), true, &agent).is_err());
+    let result = apply(saved, true, &undo)?;
+    assert_eq!(result["plans"][0]["version"], 1);
+    assert_eq!(result["plans"], json!(list(&db, "p")?));
+    Ok(())
+}
+
+#[test]
 fn thread_plans_require_author_and_exact_snapshot() -> anyhow::Result<()> {
     let db = seeded()?;
     let author = human()?;

@@ -1046,6 +1046,12 @@ export declare class Backend {
    * 返り値: 行オブジェクト配列の JSON 文字列。
    */
   plotThreadList(projectId: string): Promise<string>
+  plotThreadPlanList(projectId: string): Promise<string>
+  plotThreadPlanCreate(payload: any): Promise<string>
+  plotThreadPlanUpdate(payload: any): Promise<string>
+  plotThreadPlanDelete(payload: any): Promise<string>
+  plotThreadPlanDeleteSnapshot(payload: any): Promise<string>
+  plotThreadPlanRestoreSnapshot(payload: any): Promise<string>
   /**
    * スレッド↔シーンのリンク作成 (XPROJ ガード + phase_type 検証を含む)。
    * `payload` は camelCase の PlotThreadLinkCreatePayload。

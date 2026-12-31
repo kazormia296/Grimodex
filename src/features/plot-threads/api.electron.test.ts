@@ -25,6 +25,10 @@ vi.mock("@/features/timelapse/recorder", () => ({
 import { IpcInvokeError } from "@/lib/tauri";
 import {
   createPlotThread,
+  listPlotThreadPlans,
+  createPlotThreadPlan,
+  updatePlotThreadPlan,
+  deletePlotThreadPlan,
   createPlotThreadLink,
   createPlotThreadBranch,
   updatePlotThread,
@@ -53,6 +57,52 @@ afterEach(() => {
 });
 
 describe("plot-threads api は Electron でネイティブ backend (napi) へ invoke する", () => {
+  it("予定は作者用の IPC だけで読み書きし、位置は送らない", async () => {
+    const plan = {
+      id: "a",
+      threadId: "t",
+      note: "memo",
+      phaseType: null,
+      sortOrder: "a0",
+    };
+    const raw = {
+      id: "a",
+      thread_id: "t",
+      note: "memo",
+      phase_type: null,
+      sort_order: "a0",
+      after_node_id: null,
+      version: 0,
+      created_at: "x",
+      updated_at: "x",
+    };
+    invoke
+      .mockResolvedValueOnce([raw])
+      .mockResolvedValueOnce(raw)
+      .mockResolvedValueOnce({ ...raw, version: 1 });
+    const [row] = await listPlotThreadPlans("p1");
+    expect(row).toMatchObject({ ...plan, afterNodeId: null, version: 0 });
+    await expect(createPlotThreadPlan("p1", row)).resolves.toEqual(row);
+    await expect(updatePlotThreadPlan("p1", row, 0)).resolves.toMatchObject({
+      version: 1,
+    });
+    await deletePlotThreadPlan("p1", row.id, 1);
+    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "plot_thread_plan_list",
+      "plot_thread_plan_create",
+      "plot_thread_plan_update",
+      "plot_thread_plan_delete",
+    ]);
+    for (const [, { payload }] of invoke.mock.calls.slice(1)) {
+      expect(payload).toMatchObject({ projectId: "p1", origin: "human" });
+      if (payload.plan) expect(payload.plan).toEqual(plan);
+    }
+    expect(invoke.mock.calls[3][1].payload).toMatchObject({
+      id: "a",
+      baseVersion: 1,
+    });
+  });
+
   it("createPlotThread は plot_thread_create を invoke（Drizzle 分岐に落ちない）", async () => {
     invoke.mockResolvedValue({
       id: "pt1",
@@ -568,6 +618,67 @@ describe("plot-threads api は Electron でネイティブ backend (napi) へ in
     });
     expect(deleted.deleted).toBe(true);
     expect(deletedThread.deleted).toBe(true);
+
+    const plans = [
+      {
+        id: "p",
+        threadId: thread.id,
+        note: "memo",
+        phaseType: null,
+        afterNodeId: null,
+        sortOrder: "a0",
+        version: 1,
+        createdAt: "x",
+        updatedAt: "x",
+      },
+    ];
+    invoke.mockResolvedValueOnce({ deleted: true }).mockResolvedValueOnce({
+      thread,
+      plans: [
+        {
+          id: "p",
+          thread_id: thread.id,
+          note: "memo",
+          phase_type: null,
+          after_node_id: null,
+          sort_order: "a0",
+          version: 2,
+          created_at: "x",
+          updated_at: "x",
+        },
+      ],
+    });
+    const withPlans = await deletePlotThreadSnapshot({
+      projectId: "p1",
+      thread,
+      plans,
+      links: [],
+      branches: [],
+      requestId: "del",
+    });
+    const undo = await restorePlotThreadSnapshot({
+      projectId: "p1",
+      thread,
+      requestId: "undo",
+      planDeletion: withPlans.planDeletion,
+    });
+    expect(undo.plans).toEqual([{ ...plans[0], version: 2 }]);
+    for (const [index, op] of [
+      [4, "delete"],
+      [5, "restore"],
+    ] as const) {
+      expect(invoke).toHaveBeenNthCalledWith(
+        index,
+        `plot_thread_plan_${op}_snapshot`,
+        {
+          payload: expect.objectContaining({
+            origin: "human",
+            plans,
+            deletion: expect.objectContaining({ requestId: "del", thread }),
+          }),
+        },
+      );
+    }
   });
 
   it("snapshot unknown outcome exposes the exact reusable requestId", async () => {

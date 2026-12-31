@@ -114,6 +114,7 @@ pub enum SnapshotRestoreTable {
     SceneBeatPovCache,
     PlotThreads,
     PlotThreadSceneLinks,
+    PlotThreadPlans,
     PlotThreadBranches,
     Events,
     SceneEvents,
@@ -165,6 +166,7 @@ impl SnapshotRestoreTable {
             Self::SceneBeatPovCache => "scene_beat_pov_cache",
             Self::PlotThreads => "plot_threads",
             Self::PlotThreadSceneLinks => "plot_thread_scene_links",
+            Self::PlotThreadPlans => "plot_thread_plans",
             Self::PlotThreadBranches => "plot_thread_branches",
             Self::Events => "events",
             Self::SceneEvents => "scene_events",
@@ -216,6 +218,7 @@ impl SnapshotRestoreTable {
             | Self::SceneBeatPovCache
             | Self::PlotThreads
             | Self::PlotThreadSceneLinks
+            | Self::PlotThreadPlans
             | Self::PlotThreadBranches
             | Self::Events
             | Self::SceneEvents
@@ -358,6 +361,7 @@ const AUX_SPECS: &[AuxSpec] = &[
     AuxSpec { scope: "scene_beat_pov_cache", owner: RestoreScope::Body, table: "scene_beat_pov_cache", predicate: "scene_id IN (SELECT id FROM tree_nodes WHERE project_id = ?)", binds: 1 },
     AuxSpec { scope: "plot_threads", owner: RestoreScope::Body, table: "plot_threads", predicate: "project_id = ?", binds: 1 },
     AuxSpec { scope: "plot_thread_scene_links", owner: RestoreScope::Body, table: "plot_thread_scene_links", predicate: "thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?)", binds: 1 },
+    AuxSpec { scope: "plot_thread_plans", owner: RestoreScope::Body, table: "plot_thread_plans", predicate: "thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?)", binds: 1 },
     AuxSpec { scope: "plot_thread_branches", owner: RestoreScope::Body, table: "plot_thread_branches", predicate: "project_id = ?", binds: 1 },
     AuxSpec { scope: "events", owner: RestoreScope::Body, table: "events", predicate: "project_id = ?", binds: 1 },
     AuxSpec { scope: "event_relations", owner: RestoreScope::Body, table: "event_relations", predicate: "project_id = ?", binds: 1 },
@@ -660,6 +664,7 @@ fn snapshot_feed_object_keys(
             }),
             false,
         ),
+        SnapshotRestoreTable::PlotThreadPlans => Ok(Vec::new()),
         SnapshotRestoreTable::PlotThreadSceneLinks => one(
             snapshot_component(
                 "plot_thread_marker",
@@ -829,6 +834,7 @@ fn snapshot_table_has_canonical_narrative_root(table: SnapshotRestoreTable) -> b
             | SnapshotRestoreTable::SceneCodexPins
             | SnapshotRestoreTable::SceneCodexMentions
             | SnapshotRestoreTable::SceneBeatPovCache
+            | SnapshotRestoreTable::PlotThreadPlans
             | SnapshotRestoreTable::CodexQuickPins
             | SnapshotRestoreTable::CodexDismissedRelations
             | SnapshotRestoreTable::EditorStickies
@@ -1666,6 +1672,14 @@ pub(crate) fn build_canonical_restore_plan(
                 SnapshotInsertMode::Insert,
             )?;
         }
+
+        push_aux_scope(
+            conn,
+            &mut inserts,
+            &mut aux_rows,
+            "plot_thread_plans",
+            SnapshotInsertMode::Replace,
+        )?;
 
         let event_rows = take_aux_rows(&mut aux_rows, "events")
             .into_iter()
@@ -3198,6 +3212,83 @@ fn prepare_restore_versions<'a>(
     Ok(versions)
 }
 
+// 予定の replace は SQLite の OR REPLACE ではない。他作品の同じ ID は更新せず拒否する。
+fn restore_plot_plan(
+    conn: &Connection,
+    cache: &mut RestoreTableCache,
+    shape: &restore_links::RestoreShape<'_>,
+    row: &mut RawRow,
+) -> anyhow::Result<()> {
+    let table = SnapshotRestoreTable::PlotThreadPlans;
+    let id = required_snapshot_row_id(row, "id", table)?.to_owned();
+    if let Some(scene) = nullable_row_id(row, "after_node_id", table.as_str())? {
+        if !conn
+            .prepare_cached(
+                "SELECT 1 FROM tree_nodes WHERE id=?1 AND project_id=?2 AND node_type='scene'",
+            )?
+            .exists(params![scene, shape.project_id])?
+        {
+            row.insert("after_node_id".into(), Value::Null);
+        }
+    }
+    let window = crate::change_events::ParkWindow::for_snapshot(shape.snapshot_id);
+    let mut current = query_rows(
+        conn,
+        "SELECT * FROM plot_thread_plans WHERE id=?",
+        &[SqlValue::Text(id.clone())],
+    )?;
+    let captured = restore_row_version(row)?;
+    let Some(mut parked) = current.pop() else {
+        row.insert(
+            "version".into(),
+            Value::from(next_restore_version(captured)?),
+        );
+        return insert_record_cached(conn, cache, table.as_str(), row, false);
+    };
+    for field in ["thread_id", "after_node_id"] {
+        if let Some(value) = nullable_row_id(&parked, field, table.as_str())? {
+            let original = value
+                .strip_prefix(&window.prefix)
+                .ok_or_else(|| anyhow::anyhow!("plot plan was not parked for this project"))?;
+            parked.insert(field.into(), Value::from(original));
+        }
+    }
+    // 直前の復元で進んだ版だけなら、同じ内容を戻しても再度進めない。
+    let version = restore_row_version(&parked)?;
+    row.insert("version".into(), Value::from(version));
+    if parked != *row || captured > version {
+        row.insert(
+            "version".into(),
+            Value::from(next_restore_version(version.max(captured))?),
+        );
+    }
+    let field = |key: &str| {
+        sql_value(
+            row.get(key)
+                .ok_or_else(|| anyhow::anyhow!("missing plot plan {key}"))?,
+            key,
+        )
+    };
+    let updated = conn
+        .prepare_cached(
+            "UPDATE plot_thread_plans SET thread_id=?2, note=?3, phase_type=?4, after_node_id=?5,
+         sort_order=?6, version=?7, created_at=?8, updated_at=?9 WHERE id=?1",
+        )?
+        .execute(params![
+            id,
+            field("thread_id")?,
+            field("note")?,
+            field("phase_type")?,
+            field("after_node_id")?,
+            field("sort_order")?,
+            field("version")?,
+            field("created_at")?,
+            field("updated_at")?
+        ])?;
+    anyhow::ensure!(updated == 1, "missing parked plot plan");
+    Ok(())
+}
+
 fn delete_for_project(
     transaction: &Transaction<'_>,
     table: &str,
@@ -3297,9 +3388,14 @@ pub fn apply_project_snapshot_restore(
             );
         }
         if insert.mode == SnapshotInsertMode::Replace
-            && insert.table != SnapshotRestoreTable::CodexTypes
+            && !matches!(
+                insert.table,
+                SnapshotRestoreTable::CodexTypes | SnapshotRestoreTable::PlotThreadPlans
+            )
         {
-            anyhow::bail!("project snapshot replace mode is only valid for codex_types");
+            anyhow::bail!(
+                "project snapshot replace mode is only valid for codex_types or plot_thread_plans"
+            );
         }
         validate_insert_project(&payload.project_id, insert.table, &insert.row)?;
     }
@@ -3598,13 +3694,17 @@ pub fn apply_project_snapshot_restore(
                     Value::from(uuid::Uuid::new_v4().to_string()),
                 );
             }
-            insert_record_cached(
-                &transaction,
-                &mut table_cache,
-                insert.table.as_str(),
-                &row,
-                insert.mode == SnapshotInsertMode::Replace,
-            )?;
+            if insert.table == SnapshotRestoreTable::PlotThreadPlans {
+                restore_plot_plan(&transaction, &mut table_cache, &link_shape, &mut row)?;
+            } else {
+                insert_record_cached(
+                    &transaction,
+                    &mut table_cache,
+                    insert.table.as_str(),
+                    &row,
+                    insert.mode == SnapshotInsertMode::Replace,
+                )?;
+            }
             applied_inserts.push(SnapshotInsertPlan {
                 table: insert.table,
                 row,
@@ -6676,6 +6776,90 @@ mod tests {
         create_project_snapshot(&db, later)
     }
 
+    #[test]
+    fn plot_thread_plan_restore_updates_parked_rows_and_keeps_later_additions() -> anyhow::Result<()>
+    {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('saved', 'p1', 'Saved', 'a'), ('foreign', 'p2', 'Other', 'b');
+                 INSERT INTO plot_thread_plans (id, thread_id, note, phase_type, sort_order, after_node_id)
+                 VALUES ('a','saved','original','turn','a0','t1'), ('b','saved','deleted',NULL,'a1',NULL),
+                        ('other','foreign','other',NULL,'a0',NULL);",
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("with-plans"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE plot_thread_plans SET note='edited', phase_type=NULL, sort_order='z', version=4 WHERE id='a';
+                 DELETE FROM plot_thread_plans WHERE id='b';
+                 INSERT INTO plot_thread_plans (id,thread_id,note,sort_order) VALUES ('c','saved','later','a2');
+                 CREATE TRIGGER keep_parked BEFORE INSERT ON plot_thread_plans WHEN NEW.id='a'
+                 BEGIN SELECT RAISE(ABORT, 'replaced physical row'); END;",
+            )?;
+            Ok(())
+        })?;
+        let request =
+            || canonical_restore_payload(&db, "restore", "with-plans", vec![RestoreScope::Body]);
+        let payload = request();
+        assert_eq!(
+            payload
+                .inserts
+                .iter()
+                .filter(|i| i.table.as_str() == "plot_thread_plans")
+                .count(),
+            2
+        );
+        for table in ["plot_threads", "plot_thread_plans"] {
+            let mut missing = request();
+            missing.inserts.retain(|i| i.table.as_str() != table);
+            assert!(apply_project_snapshot_restore(&db, missing)
+                .unwrap_err()
+                .to_string()
+                .contains("omits owned snapshot rows"));
+        }
+        assert!(!apply_project_snapshot_restore(&db, payload)?.no_op);
+        assert_eq!(json!(db.execute(
+            "SELECT id, note, phase_type, sort_order, after_node_id FROM plot_thread_plans ORDER BY id", &[], "all",
+        )?), json!([
+            {"id":"a","note":"original","phase_type":"turn","sort_order":"a0","after_node_id":"t1"},
+            {"id":"b","note":"deleted","phase_type":null,"sort_order":"a1","after_node_id":null},
+            {"id":"c","note":"later","phase_type":null,"sort_order":"a2","after_node_id":null},
+            {"id":"other","note":"other","phase_type":null,"sort_order":"a0","after_node_id":null}
+        ]));
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_restore_refuses_an_id_now_owned_by_another_project() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('saved','p1','Saved','a'), ('foreign','p2','Other','b');
+                 INSERT INTO plot_thread_plans (id,thread_id,sort_order) VALUES ('a','saved','a0');",
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("collision"))?;
+        db.with_conn(|conn| {
+            conn.execute("UPDATE plot_thread_plans SET thread_id='foreign'", [])?;
+            Ok(())
+        })?;
+        let request = canonical_restore_payload(&db, "restore", "collision", vec![RestoreScope::Body]);
+        assert!(apply_project_snapshot_restore(&db, request)
+            .unwrap_err()
+            .to_string()
+            .contains("not parked for this project"));
+        assert_eq!(
+            db.execute("SELECT thread_id FROM plot_thread_plans", &[], "all")?,
+            [raw(json!({"thread_id":"foreign"}))]
+        );
+        Ok(())
+    }
+
     fn restore_with_plot_thread_plan(
         scope: RestoreScope,
         plan: Option<(&str, &str)>,
@@ -6693,7 +6877,8 @@ mod tests {
         create_project_snapshot(&db, empty_snapshot("before-plan"))?;
         db.with_conn(|conn| {
             conn.execute_batch(
-                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                "DELETE FROM project_snapshot_aux WHERE snapshot_id='before-plan' AND scope='plot_thread_plans';
+                 INSERT INTO plot_threads (id, project_id, name, sort_order)
                  VALUES ('later', 'p1', 'Later', 'b');
                  INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
                  VALUES ('later-scene', 'p1', 'scene', 'b');

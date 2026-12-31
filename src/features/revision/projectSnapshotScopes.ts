@@ -108,6 +108,7 @@ export const AUX_SCOPES = [
   // must be re-inserted on body restore or they are lost permanently).
   "plot_threads",
   "plot_thread_scene_links",
+  "plot_thread_plans",
   "plot_thread_branches",
   // owned by `body` (作中年表 / Chronicle). events FK projects; scene_events FK
   // tree_nodes ON DELETE CASCADE (so a body wipe cascade-deletes scene links)
@@ -164,6 +165,7 @@ export const AUX_SCOPE_OWNER: Record<AuxScope, RestoreScope> = {
   scene_beat_pov_cache: "body",
   plot_threads: "body",
   plot_thread_scene_links: "body",
+  plot_thread_plans: "body",
   plot_thread_branches: "body",
   events: "body",
   event_relations: "body",
@@ -215,6 +217,7 @@ export const AUX_TABLE: Record<AuxScope, string> = {
   scene_beat_pov_cache: "scene_beat_pov_cache",
   plot_threads: "plot_threads",
   plot_thread_scene_links: "plot_thread_scene_links",
+  plot_thread_plans: "plot_thread_plans",
   plot_thread_branches: "plot_thread_branches",
   events: "events",
   event_relations: "event_relations",
@@ -386,6 +389,10 @@ export const AUX_PROJECT_FILTER: Record<
   // link's thread is in-project (XPROJ guard), so this equals the cascade
   // wipe set (plot_threads CASCADE + tree_nodes CASCADE).
   plot_thread_scene_links: {
+    where: "thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?)",
+    binds: 1,
+  },
+  plot_thread_plans: {
     where: "thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?)",
     binds: 1,
   },

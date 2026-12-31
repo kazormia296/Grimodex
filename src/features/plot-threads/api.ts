@@ -1,11 +1,20 @@
 import { db } from "@/db/client";
-import { invoke, IpcInvokeError, isTauri } from "@/lib/tauri";
+import {
+  invoke,
+  IpcInvokeError,
+  isTauri,
+  isD2aEgressDenied,
+} from "@/lib/tauri";
 import {
   plotThreads,
   plotThreadSceneLinks,
   plotThreadBranches,
 } from "@/db/schema";
-import type { PlotPhaseType, PlotBranchKind } from "@/db/schema";
+import type {
+  PlotPhaseType,
+  PlotBranchKind,
+  PlotThreadPlan,
+} from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { attachCreateResultMetadata } from "@/lib/createResultMetadata";
 import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
@@ -153,6 +162,88 @@ export function normalizeLink(raw: unknown): PlotThreadLinkRow {
     ),
     raw,
   );
+}
+
+export type PlotPlanInput = Pick<
+  PlotThreadPlan,
+  "id" | "threadId" | "note" | "phaseType" | "sortOrder"
+>;
+
+function normalizePlan(raw: unknown): PlotThreadPlan {
+  const r = raw as Record<string, unknown>;
+  return {
+    id: s(r.id),
+    threadId: s(r.thread_id),
+    note: s(r.note),
+    phaseType: nullable(r.phase_type) as PlotPhaseType | null,
+    afterNodeId: nullable(r.after_node_id),
+    sortOrder: s(r.sort_order),
+    version: Number(r.version),
+    createdAt: s(r.created_at),
+    updatedAt: s(r.updated_at),
+  };
+}
+
+export async function listPlotThreadPlans(
+  projectId: string,
+): Promise<PlotThreadPlan[]> {
+  if (!electronBackend()) return [];
+  try {
+    return (
+      await invoke<unknown[]>("plot_thread_plan_list", { projectId })
+    ).map(normalizePlan);
+  } catch (error) {
+    // 制限中も既存の筋・印の読込みは止めない。予定を汎用 SQL から読み直さない。
+    if (isD2aEgressDenied(error)) return [];
+    throw error;
+  }
+}
+
+function planFields({
+  id,
+  threadId,
+  note,
+  phaseType,
+  sortOrder,
+}: PlotPlanInput): PlotPlanInput {
+  return { id, threadId, note, phaseType, sortOrder };
+}
+
+export async function createPlotThreadPlan(
+  projectId: string,
+  plan: PlotPlanInput,
+): Promise<PlotThreadPlan> {
+  return normalizePlan(
+    await invoke("plot_thread_plan_create", {
+      payload: { ...plotMutationIdentity(projectId), plan: planFields(plan) },
+    }),
+  );
+}
+
+export async function updatePlotThreadPlan(
+  projectId: string,
+  plan: PlotPlanInput,
+  baseVersion: number,
+): Promise<PlotThreadPlan> {
+  return normalizePlan(
+    await invoke("plot_thread_plan_update", {
+      payload: {
+        ...plotMutationIdentity(projectId),
+        plan: planFields(plan),
+        baseVersion,
+      },
+    }),
+  );
+}
+
+export async function deletePlotThreadPlan(
+  projectId: string,
+  id: string,
+  baseVersion: number,
+): Promise<void> {
+  await invoke("plot_thread_plan_delete", {
+    payload: { ...plotMutationIdentity(projectId), id, baseVersion },
+  });
 }
 
 // ───────── threads ─────────
@@ -412,8 +503,14 @@ export function normalizeBranch(raw: unknown): PlotThreadBranchRow {
   );
 }
 
+interface PlanDeletion {
+  deletion: Record<string, unknown>;
+  plans: PlotThreadPlan[];
+}
+
 export interface PlotThreadRestoreSnapshot extends PlotMutationLineage {
   projectId: string;
+  planDeletion?: PlanDeletion;
   thread?: PlotThreadRow | null;
   links?: PlotThreadLinkRow[];
   branches?: PlotThreadBranchRow[];
@@ -421,6 +518,7 @@ export interface PlotThreadRestoreSnapshot extends PlotMutationLineage {
 
 export interface PlotThreadRestoreSnapshotResult {
   id: string;
+  plans?: PlotThreadPlan[];
   thread: PlotThreadRow | null;
   links: PlotThreadLinkRow[];
   branches: PlotThreadBranchRow[];
@@ -437,6 +535,7 @@ export interface PlotThreadDeleteMarkerSnapshot extends PlotMutationLineage {
 
 export interface PlotThreadDeleteThreadSnapshot extends PlotMutationLineage {
   projectId: string;
+  plans?: PlotThreadPlan[];
   thread: PlotThreadRow;
   links: PlotThreadLinkRow[];
   branches: PlotThreadBranchRow[];
@@ -449,6 +548,7 @@ export type PlotThreadDeleteSnapshot =
 
 export interface PlotThreadDeleteSnapshotResult {
   id: string;
+  planDeletion?: PlanDeletion;
   deleted: boolean;
   maintenanceTransactionId?: string;
 }
@@ -507,25 +607,35 @@ export async function restorePlotThreadSnapshot(
 ): Promise<PlotThreadRestoreSnapshotResult> {
   const requestId = data.requestId ?? crypto.randomUUID();
   try {
-    const raw = await invoke("plot_thread_restore_snapshot", {
-      payload: {
-        ...plotMutationIdentity(data.projectId, {
-          ...data,
-          requestId,
-          origin: data.origin ?? "restore",
-        }),
-        requestId,
-        thread: data.thread ?? null,
-        links: data.links ?? [],
-        branches: data.branches ?? [],
-      },
-    });
+    const raw = data.planDeletion
+      ? await invoke("plot_thread_plan_restore_snapshot", {
+          payload: {
+            ...plotMutationIdentity(data.projectId, { requestId }),
+            ...data.planDeletion,
+          },
+        })
+      : await invoke("plot_thread_restore_snapshot", {
+          payload: {
+            ...plotMutationIdentity(data.projectId, {
+              ...data,
+              requestId,
+              origin: data.origin ?? "restore",
+            }),
+            requestId,
+            thread: data.thread ?? null,
+            links: data.links ?? [],
+            branches: data.branches ?? [],
+          },
+        });
     const row = (raw ?? {}) as Record<string, unknown>;
     return attachNativeMutationMetadata(
       attachCreateResultMetadata(
         {
           id: s(row.id, requestId),
           thread: row.thread == null ? null : normalizeThread(row.thread),
+          ...(Array.isArray(row.plans) && {
+            plans: row.plans.map(normalizePlan),
+          }),
           links: Array.isArray(row.links) ? row.links.map(normalizeLink) : [],
           branches: Array.isArray(row.branches)
             ? row.branches.map(normalizeBranch)
@@ -565,15 +675,25 @@ export async function deletePlotThreadSnapshot(
             link: data.link,
             branches: data.branches,
           };
-    const raw = await invoke("plot_thread_delete_snapshot", {
-      payload,
-    });
+    const planDeletion =
+      "plans" in data && data.plans?.length
+        ? { deletion: payload, plans: data.plans }
+        : undefined;
+    const raw = planDeletion
+      ? await invoke("plot_thread_plan_delete_snapshot", {
+          payload: {
+            ...plotMutationIdentity(data.projectId, { requestId }),
+            ...planDeletion,
+          },
+        })
+      : await invoke("plot_thread_delete_snapshot", { payload });
     const row = (raw ?? {}) as Record<string, unknown>;
     return attachNativeMutationMetadata(
       attachCreateResultMetadata(
         {
           id: s(row.id, requestId),
           deleted: row.deleted === true || row.deleted === 1,
+          ...(planDeletion && { planDeletion }),
         },
         raw,
       ),

@@ -31,12 +31,22 @@ impl PlanInput {
     }
 }
 
+fn written_row(conn: &Connection, id: &str) -> anyhow::Result<Value> {
+    let rows = Database::execute_with_conn(
+        conn,
+        "SELECT * FROM plot_thread_plans WHERE id = ?",
+        &[Value::from(id)],
+        "get",
+    )?;
+    Ok(super::one(rows))
+}
+
 pub fn create(
     db: &Database,
     project_id: &str,
     plan: &PlanInput,
     context: &RendererCanonicalWriteContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Value> {
     validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
     plan.validate()?;
     db.with_conn(|conn| {
@@ -53,7 +63,7 @@ pub fn create(
             ],
         )?;
         anyhow::ensure!(inserted == 1, "plot thread not found in project");
-        Ok(())
+        written_row(conn, &plan.id)
     })
 }
 
@@ -63,7 +73,7 @@ pub fn update(
     plan: &PlanInput,
     base_version: i64,
     context: &RendererCanonicalWriteContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Value> {
     validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
     plan.validate()?;
     db.with_conn(|conn| {
@@ -83,7 +93,7 @@ pub fn update(
             ],
         )?;
         anyhow::ensure!(updated == 1, "plot plan not found or version conflict");
-        Ok(())
+        written_row(conn, &plan.id)
     })
 }
 
@@ -126,7 +136,8 @@ pub fn validate_after_node(
     require_project_scene(conn, node_id, &project_id, "after_node_id")
 }
 
-#[derive(Clone, PartialEq, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct SnapshotRow {
     id: String,
     note: String,
@@ -139,6 +150,53 @@ pub(super) struct SnapshotRow {
 }
 
 impl PlotThreadDeleteSnapshotPayload {
+    /// 作者の履歴だけが持つ写し。削除時は現在行、取消し時は元の削除の台帳と照合する。
+    pub fn apply_plan_history(
+        mut self,
+        db: &Database,
+        project_id: &str,
+        plans: Value,
+        undo: bool,
+        context: &RendererCanonicalWriteContext,
+    ) -> anyhow::Result<Value> {
+        validate_renderer_authority_context_for_routes(context, &["human-direct"])?;
+        anyhow::ensure!(
+            self.project_id == project_id
+                && matches!(
+                    self.origin,
+                    NarrativeChangeOrigin::Human | NarrativeChangeOrigin::Redo
+                )
+                && (undo
+                    || (self.request_id == context.request_id
+                        && self.event_uid == context.event_uid)),
+            "plot plan history requires the author's delete request"
+        );
+        let thread = self
+            .thread
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected thread deletion"))?;
+        anyhow::ensure!(
+            plans.as_array().is_some_and(
+                |rows| !rows.is_empty() && rows.iter().all(|row| row["threadId"] == thread.id)
+            ),
+            "expected plans of the deleted thread"
+        );
+        thread.plans = serde_json::from_value(plans)?;
+        thread.plans.sort_by(|a, b| a.id.cmp(&b.id));
+        if !undo {
+            return super::delete_snapshot(db, self);
+        }
+        let id = thread.id.clone();
+        let mut result = self.undo_thread_delete(db, context)?;
+        result["plans"] = Value::Array(
+            list(db, project_id)?
+                .into_iter()
+                .filter(|row| row["thread_id"] == id)
+                .collect(),
+        );
+        Ok(result)
+    }
+
     /// 印・分岐と一緒に削除前の写しを保持する。再試行時は取り直さない。
     pub fn with_plan_snapshot(
         mut self,

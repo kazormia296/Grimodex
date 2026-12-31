@@ -617,6 +617,9 @@ async function restoreStructural(
     for (const row of auxByScope.get("plot_thread_scene_links") ?? []) {
       pushStmt(buildInsert("plot_thread_scene_links", row));
     }
+    for (const row of auxByScope.get("plot_thread_plans") ?? []) {
+      pushStmt(buildInsert("plot_thread_plans", row, "replace"));
+    }
     for (const row of auxByScope.get("plot_thread_branches") ?? []) {
       pushStmt(buildInsert("plot_thread_branches", row));
     }

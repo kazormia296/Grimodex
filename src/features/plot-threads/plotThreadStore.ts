@@ -9,10 +9,16 @@ import {
 import {
   PLOT_PHASE_TYPES,
   type PlotPhaseType,
+  type PlotThreadPlan,
   type PlotBranchKind,
 } from "@/db/schema";
 import {
   listPlotThreads,
+  listPlotThreadPlans,
+  createPlotThreadPlan,
+  updatePlotThreadPlan,
+  deletePlotThreadPlan,
+  type PlotPlanInput,
   listPlotThreadLinks,
   listPlotThreadBranches,
   createPlotThread,
@@ -154,10 +160,16 @@ export interface PlotMarkerMovePlan {
   branchDeletes?: string[];
 }
 
+type PlanFields = Pick<PlotPlanInput, "note" | "phaseType" | "sortOrder">;
+
 interface PlotThreadState {
   /** Project whose rows are currently allowed to be displayed or mutated. */
   activeProjectId: string | null;
   threads: PlotThreadRow[];
+  plans: PlotThreadPlan[];
+  addPlan: (threadId: string, fields: PlanFields) => Promise<void>;
+  updatePlan: (id: string, patch: Partial<PlanFields>) => Promise<void>;
+  deletePlan: (id: string) => Promise<void>;
   links: PlotThreadLinkRow[];
   branches: PlotThreadBranchRow[];
   loading: boolean;
@@ -518,9 +530,59 @@ function captureBoundPlotAuthority(
   return captureMutationAuthority(projectId, getCurrentProjectId);
 }
 
+async function changePlan(
+  get: () => PlotThreadState,
+  set: (state: Pick<PlotThreadState, "plans">) => void,
+  id: string,
+  before: PlotThreadPlan | undefined,
+  after: PlotPlanInput | undefined,
+) {
+  const authority = captureBoundPlotAuthority(get());
+  if (!authority || (!before && !after)) return;
+  const { projectId } = authority;
+  const apply = async (from?: PlotPlanInput, to?: PlotPlanInput) => {
+    const outcome = await runAuthoritativeMutation(authority, async () => {
+      if (!from && to) return createPlotThreadPlan(projectId, to);
+      const live = requiredCurrentPlotRow(get().plans, id, "plot plan");
+      if (to) return updatePlotThreadPlan(projectId, to, live.version);
+      await deletePlotThreadPlan(projectId, id, live.version);
+      return null;
+    });
+    if (outcome.status !== "current") return false;
+    const plans = get().plans.filter((p) => p.id !== id);
+    if (outcome.value) plans.push(outcome.value);
+    plans.sort(
+      (a, b) =>
+        cmpKeys(a.threadId, b.threadId) ||
+        cmpKeys(a.sortOrder, b.sortOrder) ||
+        cmpKeys(a.id, b.id),
+    );
+    set({ plans });
+    return true;
+  };
+  if (!(await apply(before, after))) return;
+  recordPlotHistory(
+    {
+      label: i18next.t(
+        !before ? "common.add" : after ? "common.edit" : "common.delete",
+      ),
+      entityId: id,
+      undo: async () => {
+        await apply(after, before);
+      },
+      redo: async () => {
+        await apply(before, after);
+      },
+    },
+    undefined,
+    authority,
+  );
+}
+
 export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
   activeProjectId: null,
   threads: [],
+  plans: [],
   links: [],
   branches: [],
   loading: false,
@@ -531,6 +593,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
     set({
       activeProjectId: projectId,
       threads: [],
+      plans: [],
       links: [],
       branches: [],
       loading: false,
@@ -543,8 +606,9 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
     const generation = ++plotLoadGeneration;
     set({ loading: true });
     try {
-      const [threads, links, branches] = await Promise.all([
+      const [threads, plans, links, branches] = await Promise.all([
         listPlotThreads(projectId),
+        listPlotThreadPlans(projectId),
         listPlotThreadLinks(projectId),
         listPlotThreadBranches(projectId),
       ]);
@@ -556,7 +620,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
       ) {
         return;
       }
-      set({ threads, links, branches, loading: false });
+      set({ threads, plans, links, branches, loading: false });
     } catch (error) {
       if (
         generation === plotLoadGeneration &&
@@ -568,6 +632,24 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
       throw error;
     }
   },
+
+  addPlan: async (threadId, fields) => {
+    if (!get().threads.some((t) => t.id === threadId)) return;
+    const id = crypto.randomUUID();
+    await changePlan(get, set, id, undefined, { ...fields, id, threadId });
+  },
+  updatePlan: async (id, patch) => {
+    const before = get().plans.find((p) => p.id === id);
+    if (before) await changePlan(get, set, id, before, { ...before, ...patch });
+  },
+  deletePlan: (id) =>
+    changePlan(
+      get,
+      set,
+      id,
+      get().plans.find((p) => p.id === id),
+      undefined,
+    ),
 
   addThread: async (projectId, name, color = null) => {
     const authority = captureBoundPlotAuthority(get(), projectId);
@@ -992,25 +1074,30 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
     const removedBranches = get().branches.filter(
       (b) => b.fromThreadId === id || b.toThreadId === id,
     );
+    const threadPlans = () => get().plans.filter((p) => p.threadId === id);
     let replaySnapshot = {
       projectId: authority.projectId,
       thread,
       links: removedLinks,
       branches: removedBranches,
     };
-    const applyDelete = () =>
+    let planDeletion: PlotThreadDeleteSnapshotResult["planDeletion"];
+    const applyDelete = (result: PlotThreadDeleteSnapshotResult) => {
+      planDeletion = result.planDeletion;
       set({
         threads: get().threads.filter((t) => t.id !== id),
+        plans: get().plans.filter((p) => p.threadId !== id),
         links: get().links.filter((l) => l.threadId !== id), // CASCADE をローカルにも反映
         branches: get().branches.filter(
           (b) => b.fromThreadId !== id && b.toThreadId !== id,
         ),
       });
+    };
     const outcome = await runAuthoritativeMutation(authority, () =>
       runRetainedPlotDelete(
         pendingPlotDeleteSnapshots,
         `thread:${authority.projectId}:${id}`,
-        replaySnapshot,
+        { ...replaySnapshot, plans: threadPlans() },
       ),
     );
     if (outcome.status !== "current") return;
@@ -1018,7 +1105,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
       outcome.value,
       "plot thread delete",
     );
-    applyDelete();
+    applyDelete(outcome.value);
     const undoRestoreRequests =
       createPendingCreateRequestRegistry<PlotRestoreSnapshotPayload>();
     const redoDeleteRequests =
@@ -1037,6 +1124,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
                 origin: "undo",
                 originalTransactionId,
                 thread: snapshot.thread,
+                planDeletion,
                 links: snapshot.links,
                 branches: snapshot.branches,
               }),
@@ -1070,6 +1158,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
               };
               set({
                 threads: [...get().threads, restoredThread],
+                plans: [...get().plans, ...(restored.plans ?? [])],
                 links: [...get().links, ...links],
                 branches: [...get().branches, ...branches],
               });
@@ -1098,6 +1187,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
             () =>
               runRetainedPlotDelete(redoDeleteRequests, "delete", {
                 ...snapshot,
+                plans: threadPlans(),
                 origin: "redo",
                 originalTransactionId,
               }),

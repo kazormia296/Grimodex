@@ -160,6 +160,37 @@ describe("projectSnapshotApi", () => {
     );
   });
 
+  it("sends captured plans for replacement under their body threads", async () => {
+    await seedScene("{}");
+    const snapshot = await createProjectSnapshot({ name: "plans" });
+    const scopes = new Set(["body" as const]);
+    const context =
+      await snapshotNative.loadNativeProjectSnapshotRestoreContext(
+        PROJECT_ID,
+        snapshot.id,
+        scopes,
+      );
+    const row = { id: "p", thread_id: "t", note: "memo", sort_order: "a0" };
+    context.liveTables.push("plot_thread_plans");
+    context.auxRows.push({
+      scope: "plot_thread_plans",
+      payloadJson: JSON.stringify({ rows: [row] }),
+    });
+    vi.spyOn(
+      snapshotNative,
+      "loadNativeProjectSnapshotRestoreContext",
+    ).mockResolvedValue(context);
+    const apply = vi
+      .spyOn(snapshotNative, "applyNativeProjectSnapshotRestore")
+      .mockResolvedValue({ canonicalSequence: 1 });
+    await restoreProjectSnapshot(snapshot.id, "plans", { scopes });
+    expect(apply.mock.calls[0][0].inserts).toContainEqual({
+      table: "plot_thread_plans",
+      mode: "replace",
+      row,
+    });
+  });
+
   it("previews losses through the read-only context and defaults missing notices to empty", async () => {
     await seedScene('{"type":"doc","content":[]}');
     const snapshot = await createProjectSnapshot({ name: "preview-only" });
