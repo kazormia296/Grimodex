@@ -7,6 +7,7 @@ pub enum PhaseFieldStoredValue {
     Document(String),
     LegacyText(String),
     Dropdown { label: String, option_ref: String },
+    Ambiguous { label: String, option_refs: Vec<String> },
     Unresolved(String),
 }
 
@@ -14,6 +15,44 @@ pub enum PhaseFieldStoredValue {
 pub struct PhaseFieldOption {
     pub label: String,
     pub option_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhaseFieldOptionResolution {
+    Resolved { option_ref: String },
+    Unresolved { label: String, reason: PhaseFieldOptionUnresolvedReason },
+    Ambiguous { label: String, option_refs: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhaseFieldOptionUnresolvedReason {
+    DefinitionUnavailable,
+    OptionRemoved,
+}
+
+/// Resolve a stored dropdown label against the current definition options.
+pub fn resolve_phase_field_option(
+    label: &str,
+    options: &[PhaseFieldOption],
+) -> PhaseFieldOptionResolution {
+    let matching_refs: Vec<_> = options
+        .iter()
+        .filter(|option| option.label == label)
+        .map(|option| option.option_ref.clone())
+        .collect();
+    match matching_refs.as_slice() {
+        [option_ref] => PhaseFieldOptionResolution::Resolved {
+            option_ref: option_ref.clone(),
+        },
+        [] => PhaseFieldOptionResolution::Unresolved {
+            label: label.to_owned(),
+            reason: PhaseFieldOptionUnresolvedReason::OptionRemoved,
+        },
+        _ => PhaseFieldOptionResolution::Ambiguous {
+            label: label.to_owned(),
+            option_refs: matching_refs,
+        },
+    }
 }
 
 /// Decode a stored text or dropdown value without changing its persisted form.
@@ -24,14 +63,20 @@ pub fn decode_phase_field_value(
 ) -> PhaseFieldStoredValue {
     match definition.field_type.as_str() {
         "text" => decode_text_value(stored_value),
-        "dropdown" => options
-            .iter()
-            .find(|option| option.label == stored_value)
-            .map(|option| PhaseFieldStoredValue::Dropdown {
-                label: stored_value.to_owned(),
-                option_ref: option.option_ref.clone(),
-            })
-            .unwrap_or_else(|| PhaseFieldStoredValue::Unresolved(stored_value.to_owned())),
+        "dropdown" => match resolve_phase_field_option(stored_value, options) {
+            PhaseFieldOptionResolution::Resolved { option_ref } => {
+                PhaseFieldStoredValue::Dropdown {
+                    label: stored_value.to_owned(),
+                    option_ref,
+                }
+            }
+            PhaseFieldOptionResolution::Ambiguous { label, option_refs } => {
+                PhaseFieldStoredValue::Ambiguous { label, option_refs }
+            }
+            PhaseFieldOptionResolution::Unresolved { label, .. } => {
+                PhaseFieldStoredValue::Unresolved(label)
+            }
+        },
         _ => PhaseFieldStoredValue::Unresolved(stored_value.to_owned()),
     }
 }
@@ -123,6 +168,7 @@ fn decode_document_node(node: &serde_json::Value) -> Option<(String, bool)> {
 pub struct PhaseFieldDefinition {
     pub name: String,
     pub field_type: String,
+    pub field_config: Option<String>,
     pub definition_version: i64,
     pub facet_key: String,
     pub projection_kind: String,
@@ -149,6 +195,64 @@ pub enum PhaseFieldReadError {
 
 /// Read one manually-scoped phase detail field and its target facet in a single
 /// read transaction. `definition_version` is the version observed by the caller.
+pub fn resolve_phase_field_value(
+    db: &crate::Database,
+    project_id: &str,
+    phase_id: &str,
+    definition_id: &str,
+    definition_version: i64,
+    label: &str,
+) -> Result<PhaseFieldOptionResolution, PhaseFieldReadError> {
+    let definition = match read_phase_field_definition(
+        db, project_id, phase_id, definition_id, definition_version,
+    ) {
+        Ok(definition) => definition,
+        Err(PhaseFieldReadError::Deleted) => {
+            return Ok(PhaseFieldOptionResolution::Unresolved {
+                label: label.to_owned(),
+                reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    if definition.field_type != "dropdown" {
+        return Ok(PhaseFieldOptionResolution::Unresolved {
+            label: label.to_owned(),
+            reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+        });
+    }
+    let Some(options) = definition
+        .field_config
+        .as_deref()
+        .and_then(|config| serde_json::from_str::<serde_json::Value>(config).ok())
+        .and_then(|config| config.get("options")?.as_array().cloned())
+        .filter(|options| {
+            !options.is_empty()
+                && options.iter().all(|option| {
+                    option
+                        .as_str()
+                        .is_some_and(|label| !label.is_empty() && label.trim() == label)
+                })
+        })
+    else {
+        return Ok(PhaseFieldOptionResolution::Unresolved {
+            label: label.to_owned(),
+            reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+        });
+    };
+    let options: Vec<_> = options
+        .iter()
+        .enumerate()
+        .filter_map(|(index, option)| {
+            option.as_str().map(|label| PhaseFieldOption {
+                label: label.to_owned(),
+                option_ref: format!("O{:03}", index + 1),
+            })
+        })
+        .collect();
+    Ok(resolve_phase_field_option(label, &options))
+}
+
 pub fn read_phase_field_definition(
     db: &crate::Database,
     project_id: &str,
@@ -192,9 +296,9 @@ fn read_phase_field_definition_in_tx(
         .map_err(|error| PhaseFieldReadError::Database(error.to_string()))?;
     let entry_type = entry_type.ok_or(PhaseFieldReadError::NotFound)?;
 
-    let definition: Option<(String, String, String, String, i64)> = conn
+    let definition: Option<(String, String, String, String, Option<String>, i64)> = conn
         .query_row(
-            "SELECT project_id, type_slug, name, field_type, version
+            "SELECT project_id, type_slug, name, field_type, field_config, version
              FROM codex_detail_definitions WHERE id = ?1",
             [definition_id],
             |row| {
@@ -204,12 +308,13 @@ fn read_phase_field_definition_in_tx(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| PhaseFieldReadError::Database(error.to_string()))?;
-    let (definition_project, definition_type, name, field_type, version) =
+    let (definition_project, definition_type, name, field_type, field_config, version) =
         definition.ok_or(PhaseFieldReadError::Deleted)?;
     if definition_project != project_id {
         return Err(PhaseFieldReadError::OtherProject);
@@ -239,6 +344,7 @@ fn read_phase_field_definition_in_tx(
     Ok(PhaseFieldDefinition {
         name,
         field_type,
+        field_config,
         definition_version: version,
         facet_key,
         projection_kind,
@@ -255,7 +361,7 @@ mod tests {
         let db = current_schema_memory()?;
         db.with_conn(|conn| {
             conn.execute_batch(
-                "INSERT INTO projects (id, title) VALUES ('p1', 'P1'), ('p2', 'P2');
+                r#"INSERT INTO projects (id, title) VALUES ('p1', 'P1'), ('p2', 'P2');
                  INSERT INTO codex_entries (id, project_id) VALUES ('e1', 'p1'), ('e2', 'p2');
                  INSERT INTO codex_entry_phases (id, entry_id, label)
                  VALUES ('phase1', 'e1', 'Now');
@@ -265,11 +371,16 @@ mod tests {
                         ('d2', 'p2', 'character', 'Other', 'text', 4),
                         ('d3', 'p1', 'lore', 'Wrong kind', 'text', 4),
                         ('d4', 'p1', 'character', 'Not manual', 'text', 4);
+                 INSERT INTO codex_detail_definitions
+                    (id, project_id, type_slug, name, field_type, field_config, version)
+                 VALUES ('d5', 'p1', 'character', 'Role', 'dropdown',
+                         '{"options":["主人公","主要人物"]}', 4);
                  INSERT INTO codex_detail_semantic_bindings
                     (id, project_id, definition_id, facet_key, projection_kind,
                      temporal_policy, source, confirmed)
                  VALUES ('b1', 'p1', 'd1', 'character.age', 'scalar-text', 'manual-only', 'user', 1),
-                        ('b4', 'p1', 'd4', 'character.name', 'scalar-text', 'base-only', 'user', 1);",
+                        ('b4', 'p1', 'd4', 'character.name', 'scalar-text', 'base-only', 'user', 1),
+                        ('b5', 'p1', 'd5', 'character.role', 'enum', 'manual-only', 'user', 1);"#,
             )?;
             Ok(())
         })?;
@@ -289,6 +400,7 @@ mod tests {
         let definition = PhaseFieldDefinition {
             name: "役割".into(),
             field_type: "dropdown".into(),
+            field_config: None,
             definition_version: 4,
             facet_key: "character.role".into(),
             projection_kind: "scalar-text".into(),
@@ -345,11 +457,54 @@ mod tests {
     }
 
     #[test]
+    fn resolves_phase_dropdown_labels_without_guessing() {
+        let options = [
+            PhaseFieldOption { label: "主人公".into(), option_ref: "O001".into() },
+            PhaseFieldOption { label: "主人公".into(), option_ref: "O002".into() },
+        ];
+        assert_eq!(
+            decode_phase_field_value(
+                &PhaseFieldDefinition {
+                    name: "役割".into(), field_type: "dropdown".into(), field_config: None,
+                    definition_version: 4, facet_key: "character.role".into(),
+                    projection_kind: "enum".into(), temporal_policy: "manual-only".into(),
+                },
+                "主人公",
+                &options,
+            ),
+            PhaseFieldStoredValue::Ambiguous {
+                label: "主人公".into(), option_refs: vec!["O001".into(), "O002".into()],
+            }
+        );
+        assert_eq!(
+            resolve_phase_field_option("主人公", &options),
+            PhaseFieldOptionResolution::Ambiguous {
+                label: "主人公".into(),
+                option_refs: vec!["O001".into(), "O002".into()],
+            }
+        );
+        assert_eq!(
+            resolve_phase_field_option("消えた", &options),
+            PhaseFieldOptionResolution::Unresolved {
+                label: "消えた".into(),
+                reason: PhaseFieldOptionUnresolvedReason::OptionRemoved,
+            }
+        );
+        assert_eq!(
+            resolve_phase_field_option("主人公", &[PhaseFieldOption {
+                label: "主人公".into(), option_ref: "O001".into(),
+            }]),
+            PhaseFieldOptionResolution::Resolved { option_ref: "O001".into() }
+        );
+    }
+
+    #[test]
     fn reads_definition_and_target_attribute_and_temporal_policy() -> anyhow::Result<()> {
         let db = fixture()?;
         let result = read(&db, "d1", 4).unwrap();
         assert_eq!(result.name, "Age");
         assert_eq!(result.field_type, "text");
+        assert_eq!(result.field_config, None);
         assert_eq!(result.definition_version, 4);
         assert_eq!(result.facet_key, "character.age");
         assert_eq!(result.temporal_policy, "manual-only");
@@ -370,6 +525,38 @@ mod tests {
     fn definition_in_another_project_is_distinct() -> anyhow::Result<()> {
         let db = fixture()?;
         assert_eq!(read(&db, "d2", 4), Err(PhaseFieldReadError::OtherProject));
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_current_dropdown_definition_and_enforces_its_scope() -> anyhow::Result<()> {
+        let db = fixture()?;
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "主人公")?,
+            PhaseFieldOptionResolution::Resolved { option_ref: "O001".into() }
+        );
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d5", 4, "削除済み")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: "削除済み".into(),
+                reason: PhaseFieldOptionUnresolvedReason::OptionRemoved,
+            }
+        );
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "deleted", 4, "主人公")?,
+            PhaseFieldOptionResolution::Unresolved {
+                label: "主人公".into(),
+                reason: PhaseFieldOptionUnresolvedReason::DefinitionUnavailable,
+            }
+        );
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d2", 4, "主人公"),
+            Err(PhaseFieldReadError::OtherProject)
+        );
+        assert_eq!(
+            resolve_phase_field_value(&db, "p1", "phase1", "d4", 4, "主人公"),
+            Err(PhaseFieldReadError::NotManual)
+        );
         Ok(())
     }
 
