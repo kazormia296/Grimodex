@@ -36,7 +36,7 @@ import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import {
   registerRelationDraftFlusher,
-  settleRelationEdits,
+  relationEditWaitPolicy,
   trackDecisionForApply,
   type RelationDraftFlush,
 } from "./relationEditQueue";
@@ -133,6 +133,34 @@ function updateTextEdit(key: string, edit: EntityTextEdit | null) {
   useEntityTextEdits.setState(edits, true);
 }
 
+// タブを離れても同じ入力の保存を待ち、別の抽出や打ち直し後の入力とは混ぜない。
+const textSaves = new WeakMap<EntityTextEdit, Promise<boolean>>();
+
+async function settleEntityTextSaves(proposalId?: string) {
+  const edits = useEntityTextEdits.getState();
+  const inputs = proposalId
+    ? [
+        edits.get(`canonicalName:${proposalId}`),
+        edits.get(`summary:${proposalId}`),
+      ]
+    : [...edits.values()];
+  const saves = inputs.map((input) => input && textSaves.get(input));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(
+      () => resolve("timeout"),
+      relationEditWaitPolicy.limitMs,
+    );
+  });
+  try {
+    const result = await Promise.race([Promise.all(saves), limit]);
+    if (result === "timeout") return result;
+    return result.includes(false) ? "failed" : "saved";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** blur と適用で同じ入力を二度送らず、保存中に打ち直した分は残す。 */
 function useEntityTextDraft(
   proposalId: string | undefined,
@@ -179,8 +207,8 @@ function useEntityTextDraft(
         return false;
       },
     );
-    // 関係の承認は待たせず、Entity の承認とまとめての適用が待つ列に載せる。
-    void trackDecisionForApply(save);
+    // 承認は入力ごとに待つ。まとめての適用には引き続き全件を登録する。
+    textSaves.set(saving, trackDecisionForApply(save));
   };
 
   const flush = (retry = false): RelationDraftFlush => {
@@ -376,9 +404,11 @@ export function CodexEntityProposalReview({
       const name = draftName.flush();
       const summary = draftSummary.flush();
       // 変換中は保存だけ予約し、承認は確定後に押し直す。
-      if (name === "composing" || summary === "composing") return false;
+      if (name === "composing" || summary === "composing") {
+        return scope.failed();
+      }
     }
-    const result = await settleRelationEdits({ includeDecisions: true });
+    const result = await settleEntityTextSaves(proposalId);
     if (result === "failed") return false; // 保存側で通知済み。
     if (!scope.isCurrent() || result === "timeout" || needsSave(proposalId)) {
       return scope.failed();

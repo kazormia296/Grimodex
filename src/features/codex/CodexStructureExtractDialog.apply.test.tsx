@@ -8,7 +8,16 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import * as runRepository from "@/application/narrative-extraction/runRepository";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
 import {
   bindExistingCodexEntityProposal,
@@ -1370,6 +1379,144 @@ describe("CodexStructureExtractDialog の適用", () => {
         await flushAll();
       },
     );
+
+    it("別の Entity の保存が失敗しても、この行の保存後に一度だけ承認する", async () => {
+      const other = deferred();
+      reviseMock.mockImplementationOnce(async () => {
+        await other.promise;
+        throw new Error("別の行の保存失敗");
+      });
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      reviseMock.mockImplementationOnce(api.reviseCodexStructureProposal);
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-edited" });
+      openReview();
+      fireEvent.click(card("c2").getByText("ヨル"));
+      fireEvent.change(summary(), { target: { value: "師匠" } });
+      fireEvent.blur(summary());
+      fireEvent.click(card("c1").getByText("ミナ"));
+      fireEvent.change(summary(), { target: { value: "騎士" } });
+      fireEvent.click(approve("承認"));
+      other.resolve(false);
+      await flushAll();
+      expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+        "別の行の保存失敗",
+      );
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(approveMock.mock.calls[0][0]).toMatchObject({
+        proposalId: "c1",
+        expectedCurrentRevisionId: "rev-edited",
+        payloadJson: { compiledOperation: { payload: { summary: "騎士" } } },
+      });
+      fireEvent.click(card("c2").getByText("ヨル"));
+      expect(summary()).toHaveValue("師匠");
+    });
+
+    it.each(["失敗", "送信中"])(
+      "関係の保留が%sでも Entity を一度だけ承認し、両方の処理が終わる",
+      async (outcome) => {
+        const relation = deferred();
+        otherDecisionMock.mockImplementationOnce(async () => {
+          if (!(await relation.promise)) throw new Error("save failed");
+        });
+        publishApprovedRelationProjection();
+        render(
+          <CodexStructureExtractDialog
+            open
+            onOpenChange={vi.fn()}
+            folderId="f1"
+          />,
+        );
+        fireEvent.click(screen.getByTestId("codex-structure-tab-relation"));
+        fireEvent.click(screen.getByRole("button", { name: "保留" }));
+        await flushAll();
+        expect(otherDecisionMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            proposalId: "rel-1",
+            decision: "deferred",
+          }),
+        );
+        fireEvent.click(screen.getByTestId("codex-structure-tab-entity"));
+        act(() =>
+          useCodexStructureExtractionStore
+            .getState()
+            .updateProposalStatus("c1", "unreviewed"),
+        );
+        const edit = deferred();
+        reviseMock.mockReturnValueOnce(edit.promise);
+        fireEvent.change(summary(), { target: { value: "騎士" } });
+        fireEvent.blur(summary());
+        fireEvent.click(approve("承認"));
+        if (outcome === "失敗") {
+          // 画面だけの run なので、失敗後の再読込でブラウザ用 DB は起動しない。
+          const getRun = vi
+            .spyOn(runRepository, "getRun")
+            .mockRejectedValueOnce(new Error("run not found"));
+          onTestFinished(() => getRun.mockRestore());
+          relation.resolve(false);
+        }
+        await flushAll();
+        expect(approveMock).not.toHaveBeenCalled();
+        expectRowBusy();
+        edit.resolve(true);
+        await flushAll();
+        expect
+          .soft(approveMock)
+          .toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ proposalId: "c1" }),
+          );
+        expect.soft(decision("拒否")).toBeEnabled();
+        if (outcome === "送信中") {
+          relation.resolve(true);
+          await flushAll();
+          expect(
+            useCodexStructureExtractionStore.getState().projection
+              ?.relationProposals[0].status,
+          ).toBe("deferred");
+          expect(toastMocks.error).not.toHaveBeenCalled();
+        } else {
+          expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+            "関係の保存に失敗しました",
+          );
+        }
+        expect(approveMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("自分の保存が失敗したら一度だけ知らせ、入力を残して再保存後に承認できる", async () => {
+      reviseMock.mockRejectedValueOnce(null);
+      openReview();
+      fireEvent.change(summary(), { target: { value: "騎士" } });
+      fireEvent.click(approve("承認"));
+      expectRowBusy();
+      await flushAll();
+      expect(approveMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+        "Summary の保存に失敗しました",
+      );
+      expect(summary()).toHaveValue("騎士");
+      expectEntityInputsEnabled();
+      expect(approve("承認")).toBeEnabled();
+      fireEvent.blur(summary());
+      fireEvent.click(approve("承認"));
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+    });
+
+    it("変換中の個別承認は送らず、承認できなかったことを知らせる", async () => {
+      openReview();
+      fireEvent.compositionStart(summary());
+      fireEvent.change(summary(), { target: { value: "きし" } });
+      fireEvent.click(approve("承認"));
+      await flushAll();
+      expect(approveMock).not.toHaveBeenCalled();
+      expect(toastMocks.error).toHaveBeenCalledExactlyOnceWith(
+        "承認の保存に失敗しました",
+      );
+      expect(approve("承認")).toBeEnabled();
+    });
 
     it("保存失敗で操作を戻し、再保存後に一括承認を受け付ける", async () => {
       reviseMock.mockRejectedValueOnce(new Error("save failed"));
