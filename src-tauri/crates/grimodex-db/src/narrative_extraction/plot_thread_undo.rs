@@ -30,6 +30,10 @@ pub(crate) fn ensure_no_external_plot_thread_dependencies(
         anyhow::bail!("NEX_UNDO_EXTERNAL_DEPENDENCY: plot thread '{thread_id}' still has branches");
     }
 
+    anyhow::ensure!(
+        !crate::plot_threads::thread_has_plans(conn, thread_id)?,
+        "NEX_UNDO_EXTERNAL_DEPENDENCY"
+    );
     Ok(())
 }
 
@@ -304,4 +308,68 @@ pub(crate) fn reapply_plot_branch_create_snapshot(
         ],
     )?;
     Ok(replay_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{plot_threads, test_support, Database};
+    use serde_json::json;
+
+    fn seeded() -> anyhow::Result<Database> {
+        let db = test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p');
+                 INSERT INTO plot_threads(id, project_id, name, sort_order, version)
+                 VALUES ('planned', 'p', 'A', 'a0', 0), ('empty', 'p', 'B', 'a1', 0);
+                 INSERT INTO plot_thread_plans(id, thread_id, sort_order)
+                 VALUES ('plan', 'planned', 'a0');",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn assert_only_planned_thread_remains(conn: &Connection) -> anyhow::Result<()> {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM plot_threads", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM plot_threads t JOIN plot_thread_plans p ON t.id = p.thread_id
+             WHERE t.id = 'planned' AND t.version = 0 AND p.id = 'plan'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_delete_without_snapshot_rejects_only_thread_with_plan() -> anyhow::Result<()> {
+        let db = seeded()?;
+        let delete = |id: &str| {
+            let mut payload = serde_json::to_value(plot_threads::RendererWriteContext::default())?;
+            payload["id"] = json!(id);
+            payload["projectId"] = json!("p");
+            payload["baseVersion"] = json!(0);
+            plot_threads::delete(&db, serde_json::from_value(payload)?)
+        };
+        assert_eq!(delete("empty")?["deleted"], true);
+        let err = delete("planned").expect_err("a plan requires a snapshot");
+        assert!(err
+            .to_string()
+            .contains("PLOT_THREAD_DELETE_PRECONDITION_FAILED"));
+        db.with_conn(assert_only_planned_thread_remains)
+    }
+
+    #[test]
+    fn undo_created_thread_rejects_only_thread_with_plan() -> anyhow::Result<()> {
+        seeded()?.with_conn(|conn| {
+            undo_created_plot_thread(conn, "empty", 0)?;
+            let err = undo_created_plot_thread(conn, "planned", 0)
+                .expect_err("an author's plan is an external dependency");
+            assert!(err.to_string().contains("NEX_UNDO_EXTERNAL_DEPENDENCY"));
+            assert_only_planned_thread_remains(conn)
+        })
+    }
 }

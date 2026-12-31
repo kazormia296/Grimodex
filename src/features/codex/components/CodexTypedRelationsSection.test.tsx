@@ -7,11 +7,15 @@ import {
   fireEvent,
   waitFor,
 } from "@testing-library/react";
+import i18next from "@/lib/i18n";
 import type { CodexEntry } from "../api";
 import type { CodexRelationRow } from "../codexRelationApi";
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (k: string) => k }),
+  useTranslation: () => ({
+    t: (key: string, values?: Record<string, string>) =>
+      values ? i18next.t(key, values) : key,
+  }),
 }));
 
 vi.mock("sonner", () => ({
@@ -194,6 +198,30 @@ describe("CodexTypedRelationsSection", () => {
     expect(
       screen.getByTestId("codex-typed-relation-prepare-rel-1"),
     ).toBeInTheDocument();
+  });
+
+  it("対象と関係名が揃うと、向きに合わせて読み方を表示する", async () => {
+    const laika = entry("e1", "ライカ");
+    entriesHolder.entries = [laika, entry("e2", "ベルカ")];
+    render(<CodexTypedRelationsSection entry={laika} />);
+    await screen.findByText("codex.relation.addTitle");
+    const label = screen.getByTestId("codex-typed-relation-label");
+    fireEvent.change(label, { target: { value: " 父 " } });
+    expect(screen.queryByText(/はライカの/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("codex-typed-relation-target"), {
+      target: { value: "e2" },
+    });
+    expect(screen.getByText("ベルカはライカの父")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("codex.relation.directionIncoming"));
+    expect(screen.getByText("ライカはベルカの父")).toBeInTheDocument();
+    expect(screen.queryByText("ベルカはライカの父")).not.toBeInTheDocument();
+    fireEvent.change(label, { target: { value: "館を管理している" } });
+    expect(
+      screen.getByText("ライカはベルカの館を管理している"),
+    ).toBeInTheDocument();
+    fireEvent.change(label, { target: { value: " " } });
+    expect(screen.queryByText(/はベルカの/)).not.toBeInTheDocument();
+    expect(createMock).not.toHaveBeenCalled();
   });
 
   it("requires a label before creating", async () => {

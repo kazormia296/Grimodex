@@ -8,6 +8,12 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  captureProseOwner,
+  getProseAdmission,
+  PROSE_ADMISSION_ENABLED,
+  type ProseCreation,
+} from "./proseAdmission";
 import type { PendingProseProposal } from "./proseStagingStore";
 
 export type ProseStagingMode = "append" | "insert" | "replace";
@@ -97,7 +103,7 @@ export async function agentProposeSceneBody(
   const projectId = getCurrentProjectId();
   const mode = input.mode ?? "append";
 
-  return invoke<ProseStageResult>("agent_propose_scene_body", {
+  const args = {
     payload: {
       ...(input.requestId ? { requestId: input.requestId } : {}),
       projectId,
@@ -118,7 +124,41 @@ export async function agentProposeSceneBody(
       replaceFrom: input.replaceFrom ?? null,
       replaceTo: input.replaceTo ?? null,
     },
-  });
+  };
+  const send = () => invoke<ProseStageResult>("agent_propose_scene_body", args);
+  if (!PROSE_ADMISSION_ENABLED) return send();
+
+  let admission: ReturnType<typeof getProseAdmission> | undefined;
+  let creation: ProseCreation | undefined;
+  try {
+    const owner = captureProseOwner();
+    if (owner && owner.projectId === projectId) {
+      admission = getProseAdmission();
+      const { sceneId, sessionId } = args.payload;
+      creation = admission.beginCreation(owner, sceneId, sessionId);
+    }
+  } catch {
+    // 受付の状態にかかわらず、作成は同じ引数で送る。
+  }
+  if (!admission || !creation) return send();
+
+  let result: ProseStageResult;
+  try {
+    result = await send();
+  } catch (error) {
+    try {
+      admission.failCreation(creation);
+    } catch {
+      // 呼び手には送信時の例外を渡す。
+    }
+    throw error;
+  }
+  try {
+    admission.completeCreation(creation, result);
+  } catch {
+    // 受付の決着と作成の返事は独立に扱う。
+  }
+  return result;
 }
 
 export async function agentAcceptProseStage(

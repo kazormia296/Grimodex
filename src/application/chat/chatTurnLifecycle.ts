@@ -519,11 +519,11 @@ export function createChatTurnLifecycle(
     };
   };
 
-  const stopGeneration = (
+  const stopSessionTurn = (
+    stoppedSessionId: string | null,
     cause: ChatStopCause = "author_stop",
     origin?: "author_button",
   ): void => {
-    const stoppedSessionId = get().activeSessionId;
     stopVersions.set(
       stoppedSessionId,
       stopGenerationVersion(stoppedSessionId) + 1,
@@ -552,7 +552,10 @@ export function createChatTurnLifecycle(
           : "author_stop";
       }
       turnCoordinator.abort(stoppedControl);
-      if (!stoppedControl.transportStarted) {
+      if (
+        !stoppedControl.transportStarted &&
+        get().activeSessionId === stoppedSessionId
+      ) {
         const preserveCapturedHuman =
           pendingCaptureOnlyControls.has(stoppedControl);
         set((state) => ({
@@ -628,11 +631,15 @@ export function createChatTurnLifecycle(
       turnRuntime.runStreamCleanup(stoppedControl);
     }
     get()._cancelPendingUserQuestion(stoppedSessionId);
-    set({
-      isStreaming: agentTransportWillFinalize,
-      agentProgress: null,
-    });
+    if (get().activeSessionId === stoppedSessionId) {
+      set({ isStreaming: agentTransportWillFinalize, agentProgress: null });
+    } else if (!agentTransportWillFinalize) {
+      const streamingSessionIds = new Set(get().streamingSessionIds);
+      streamingSessionIds.delete(stoppedSessionId);
+      set({ streamingSessionIds });
+    }
   };
+  turnRuntime.stopSessionTurn = stopSessionTurn;
 
   // この回の利用者の行と返答の行を一覧から外す。入力欄への戻しの可否は見ない。
   const dropTurnRows = (
@@ -735,7 +742,8 @@ export function createChatTurnLifecycle(
     };
 
   return {
-    stopGeneration,
+    stopGeneration: (cause?: ChatStopCause, origin?: "author_button") =>
+      stopSessionTurn(get().activeSessionId, cause, origin),
     stopGenerationVersion,
     isStopGenerationCurrent: (version: number, sessionId: string | null) =>
       version === stopGenerationVersion(sessionId),

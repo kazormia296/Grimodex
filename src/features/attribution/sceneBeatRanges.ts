@@ -5,6 +5,10 @@ export interface SceneBeatJsonNode {
   content?: SceneBeatJsonNode[];
 }
 
+export function isSceneBeatNodeType(type: string | undefined): boolean {
+  return type === "sceneBeat";
+}
+
 export function pmJsonNodeSize(node: SceneBeatJsonNode): number {
   if (node.type === "text") return node.text?.length ?? 0;
   if (

@@ -1,4 +1,6 @@
 import { savePlacedBeatPreviewOnly } from "@/features/tree/api";
+import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
+import { useTreeStore } from "@/features/tree/treeStore";
 import type { LoadedEditorBinding } from "./document/types";
 
 interface PlacedBeatPreviewBackfillServices {
@@ -31,4 +33,12 @@ export async function backfillPlacedBeatPreview(
     baseVersion: binding.loadedVersion,
   });
   return { ...binding, loadedVersion: persisted.contentVersion };
+}
+
+export function fillPlacedBeatPreview(sceneId: string, docJson: unknown): void {
+  if (useTreeStore.getState().nodePreviews[sceneId]?.placed != null) return;
+  const preview = extractPlacedBeatPreview(docJson);
+  if (preview !== "[]") {
+    useTreeStore.getState().setNodePreview(sceneId, { placed: preview });
+  }
 }
