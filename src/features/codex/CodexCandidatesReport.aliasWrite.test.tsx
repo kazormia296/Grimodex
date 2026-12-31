@@ -214,7 +214,9 @@ describe("候補の別名登録は、読み直した版で、実の SQLite に�
 
     await clickRegisterAliasFor("ライカ嬢");
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await waitFor(() => expect(toastError).toHaveBeenCalledOnce());
+    expect(fx.log).toEqual([]);
     expect(fx.row(ENTRY)!.aliases).toBe("[");
+    expect(fx.row(ENTRY)!.version).toBe(2);
   });
 });
