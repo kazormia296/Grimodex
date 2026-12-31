@@ -321,6 +321,7 @@ export function useDetailRowSave({
     const close = registerDetailTarget({
       key: draftKey,
       entryId,
+      definitionId: definition.id,
       dirty: () => status() !== "clean",
       compare: () => void compareOnNotification(),
     });
@@ -335,7 +336,7 @@ export function useDetailRowSave({
       }
       close();
     };
-  }, [draftKey, entryId, status]);
+  }, [draftKey, entryId, definition.id, status]);
 
   const seenReload = useRef(reloadNonce);
   const reloadClean = useEffectEvent(async (current: () => boolean) => {
