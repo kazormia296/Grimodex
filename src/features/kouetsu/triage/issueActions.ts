@@ -6,6 +6,7 @@ import { useLayoutStore } from "@/features/layout/layoutStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useEditorStore } from "@/features/editor/editorStore";
+import { resolveInsertEditor } from "@/features/editor/insertTarget";
 import { useAnnotationStore } from "@/features/post-effect/annotationStore";
 import { useLintProjectStore } from "@/features/lint/lintProjectStore";
 import { applyLintFix, jumpToDiagnostic } from "@/features/lint/lintActions";
@@ -165,9 +166,9 @@ export async function restoreIssue(issue: UnifiedIssue): Promise<boolean> {
  * true = 行がリストから消える見込み。
  */
 export async function fixIssue(issue: UnifiedIssue): Promise<boolean> {
-  const editor = useEditorStore.getState().editor;
-  if (!editor) return false;
   if (issue.source.kind === "annotation") {
+    const editor = useEditorStore.getState().editor;
+    if (!editor) return false;
     const result = await applyTypoFixAndResolve(editor, issue.source.ann);
     if (!result.applied) {
       toast.error(i18next.t("kouetsu.typo.replacementFailed"), {
@@ -178,7 +179,10 @@ export async function fixIssue(issue: UnifiedIssue): Promise<boolean> {
   }
   if (issue.source.kind === "lint") {
     const { sceneId, diag } = issue.source;
-    if (sceneId !== useTreeStore.getState().activeSceneId) return false;
+    const editor =
+      sceneId === useTreeStore.getState().activeSceneId
+        ? resolveInsertEditor(useEditorStore.getState(), undefined, false)
+        : null;
     return applyLintFix(editor, sceneId, diag);
   }
   return false;

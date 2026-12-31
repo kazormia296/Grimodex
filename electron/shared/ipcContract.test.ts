@@ -14102,6 +14102,45 @@ describe("AI チャットコマンド", () => {
     expect(calls.some((call) => call.method === "sendChatMessage")).toBe(false);
   });
 
+  it.each([
+    ["変更なし", "https://example.org/a", true],
+    ["同じ ID の別の URL", "https://example.org/b", false],
+    ["不正な照合値", 123, false],
+  ] as const)(
+    "send_chat_message は題名の接続先をキー解決前に照合する（%s）",
+    async (_, expectedOpenaiCompatibleBaseUrl, allowed) => {
+      const settings = {
+        provider: "openai",
+        openaiCompatibleEndpoints: [
+          { id: "saved", label: "A", baseUrl: "https://example.org/a" },
+        ],
+      };
+      const { backend, calls } = fakeBackend({
+        getAiSettings: vi.fn().mockResolvedValue(JSON.stringify(settings)),
+      });
+      const secrets = fakeSecrets("sk-compat");
+      const result = await dispatchInvoke(
+        "send_chat_message",
+        {
+          messages: [{ role: "user", content: "title" }],
+          provider: "openai-compatible",
+          model: "local-model",
+          endpointId: "saved",
+          expectedOpenaiCompatibleBaseUrl,
+          auditContext: nativeAiAuditContext,
+        },
+        { backend, shell: noShell, secrets },
+      );
+      expect(result.ok).toBe(allowed);
+      expect(secrets.resolveApiKeyForRequest).toHaveBeenCalledTimes(
+        Number(allowed),
+      );
+      expect(calls.filter((c) => c.method === "sendChatMessage")).toHaveLength(
+        Number(allowed),
+      );
+    },
+  );
+
   it("send_chat_message keeps a known explicit endpoint and preserves no-override compatibility", async () => {
     const settings = {
       provider: "openai-compatible",

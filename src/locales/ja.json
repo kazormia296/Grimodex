@@ -2601,6 +2601,7 @@
     "lore": "設定・世界観",
     "aliasPlaceholder": "別名...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "保存されている別名を読み取れません。ここで別名を編集すると、元の内容は新しい一覧に置き換わります。",
     "addAlias": "別名",
     "kicker": "Codex",
     "untitled": "名称未設定",
@@ -5478,6 +5479,7 @@
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
       "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
+      "writeConflict": "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -6265,6 +6267,7 @@
       "reject": "不採用"
     },
     "correlation": {
+      "unreadableAliases": "次の項目の別名を読み取れないため、相関図を作れません：{{items}}。項目を開いて、別名を確かめてください。",
       "noTargetCharacters": "対象キャラクターがありません",
       "defaultBoardTitle": "人物相関図"
     },
@@ -6290,6 +6293,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。",
     "autoArrange": "重要度順に整列",
     "history": {
       "addThread": "スレッド追加",

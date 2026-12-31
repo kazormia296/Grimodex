@@ -40,6 +40,7 @@ import {
 import { parseAliases } from "../codexMatcher";
 import {
   deriveReading,
+  parseReadingColumn,
   parseReadings,
   serializeReadings,
   reconcileReadingKeys,
@@ -47,6 +48,11 @@ import {
   needsAiReading,
   type ReadingMap,
 } from "../reading";
+import {
+  detailAliases,
+  displayAliases,
+  renamedReadings,
+} from "./detailAliases";
 import { mergeReadings } from "./mergeReadings";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
@@ -255,7 +261,6 @@ export function CodexDetailContent({
   const updateText = useCodexStore((s) => s.updateText);
   const { shouldAutoRevision, recordAutoRevision } = useRevisionStore();
   const projectLanguage = useSettingsStore((s) => s.projectLanguage);
-  const showReadings = isJapaneseProjectLanguage(projectLanguage);
 
   const [internalActiveTab, setInternalActiveTab] = useState(initialTab);
   const activeTab = controlledActiveTab ?? internalActiveTab;
@@ -308,23 +313,27 @@ export function CodexDetailContent({
     draftContextModeRef.current = mode;
     setContextModeState(mode);
   }, []);
-  const [aliases, setAliases] = useState<string[]>(() => {
-    try {
-      return JSON.parse(entry.aliases ?? "[]") as string[];
-    } catch {
-      return [];
-    }
-  });
-  const [excludedAliases, setExcludedAliases] = useState<string[]>(() => {
-    try {
-      return JSON.parse(entry.excludedAliases ?? "[]") as string[];
-    } catch {
-      return [];
-    }
-  });
-  const [readings, setReadings] = useState<ReadingMap>(() =>
-    parseReadings(entry.readings),
+  // 表示用の変換で元の列を置き換えず、編集した欄だけ JSON に書き直す。
+  const [rawAliases, setRawAliases] = useState(entry.aliases);
+  const [rawExcludedAliases, setRawExcludedAliases] = useState(
+    entry.excludedAliases,
   );
+  const { labels: aliases, values: aliasValues } = useMemo(
+    () => detailAliases(rawAliases),
+    [rawAliases],
+  );
+  const excluded = useMemo(
+    () => detailAliases(rawExcludedAliases),
+    [rawExcludedAliases],
+  );
+  const [rawReadings, setRawReadings] = useState(entry.readings);
+  const readingColumn = useMemo(
+    () => parseReadingColumn(rawReadings),
+    [rawReadings],
+  );
+  const readings = readingColumn?.readings ?? {};
+  const showReadings =
+    isJapaneseProjectLanguage(projectLanguage) && readingColumn !== null;
   const [estimatingReadings, setEstimatingReadings] = useState(false);
   const [childrenBudget, setChildrenBudget] = useState<ChildrenBudgetPreset>(
     (entry.childrenBudget as ChildrenBudgetPreset) ?? "compact",
@@ -462,23 +471,11 @@ export function CodexDetailContent({
           (latest.contextMode as CodexContextMode | null) ?? "mentioned",
         );
       }
-      if (!("aliases" in kept)) {
-        try {
-          setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
-        } catch {
-          setAliases([]);
-        }
-      }
+      if (!("aliases" in kept)) setRawAliases(latest.aliases);
       if (!("excludedAliases" in kept)) {
-        try {
-          setExcludedAliases(
-            JSON.parse(latest.excludedAliases ?? "[]") as string[],
-          );
-        } catch {
-          setExcludedAliases([]);
-        }
+        setRawExcludedAliases(latest.excludedAliases);
       }
-      if (!("readings" in kept)) setReadings(parseReadings(latest.readings));
+      if (!("readings" in kept)) setRawReadings(latest.readings);
       if (!("childrenBudget" in kept)) {
         setChildrenBudget(
           (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
@@ -686,11 +683,12 @@ export function CodexDetailContent({
             parseReadings(heldReadings),
             parseReadings(latest.readings),
           );
+          const raw = serializeReadings(merged);
           pendingStructuralPatchRef.current = {
             ...pendingStructuralPatchRef.current,
-            readings: serializeReadings(merged),
+            readings: raw,
           };
-          setReadings(merged);
+          setRawReadings(raw);
         }
         // Tracking groups are keyed by surface. Keep a reading input mounted
         // while its user finishes typing, even if replay removed its surface.
@@ -1468,7 +1466,7 @@ export function CodexDetailContent({
       );
       unsent.readings = serializeReadings(merged);
       pendingStructuralPatchRef.current = unsent;
-      setReadings(merged);
+      setRawReadings(unsent.readings);
     }
     const typedName = nameDraftRef.current?.value;
     const typing =
@@ -1666,22 +1664,17 @@ export function CodexDetailContent({
       // 読みは表記をキーにするマップなので、改名で name キーを追随させる
       // (docs/Grimodex_IME連携設計書.md §3.1)。name 更新と同一パッチにして
       // undo が name/readings を lockstep で巻き戻すようにする。
-      const oldSurfaces = surfacesForEntry(oldName, aliases);
-      const newSurfaces = surfacesForEntry(trimmed, aliases);
-      const reconciled = reconcileReadingKeys(
-        readings,
-        oldSurfaces,
-        newSurfaces,
+      const renamed = renamedReadings(
+        readingColumn,
+        oldName,
+        trimmed,
+        aliasValues === null ? null : aliases,
       );
-      const readingsChanged =
-        serializeReadings(reconciled) !== serializeReadings(readings);
       let named: VersionedSaveOutcome;
       try {
         named = await persistStructuralPatch({
           name: trimmed,
-          ...(readingsChanged
-            ? { readings: serializeReadings(reconciled) }
-            : {}),
+          ...(renamed !== undefined ? { readings: renamed } : {}),
         });
       } catch (e) {
         console.error("[codexRename] name save failed", e);
@@ -1692,7 +1685,7 @@ export function CodexDetailContent({
       // 残す：別の保存は自分の欄だけを送るので、名前が黙って通るのは Keep Mine の再送
       // （作者が選ぶ）だけで、外すと画面の新名が保存される道を失う。
       if (!named.persisted) return;
-      if (readingsChanged) setReadings(reconciled);
+      if (renamed !== undefined) setRawReadings(renamed);
       // 波及の前に、詳細欄と自項目の中央の未保存を保存し切る。DB が今の画面の本文に
       // 追いついていないと、旧名の出現を取りこぼし、適用が打った文を置き換えて消す。
       try {
@@ -1735,7 +1728,7 @@ export function CodexDetailContent({
     await persistStructuralPatch({ contextMode: mode });
   };
 
-  const handleAliasesChange = async (newAliases: string[]) => {
+  const handleAliasesChange = async (newAliases: unknown[]) => {
     // 別名の追加/削除/変更に readings のキーを追随させる (孤児剪定・単一リネーム移送)。
     // name 成分は readings のキーである **確定済み** name を使う (ローカルの未コミット
     // rename を混ぜると旧 name の読みが孤児剪定で消える。改名は handleNameBlur が担当)。
@@ -1743,21 +1736,33 @@ export function CodexDetailContent({
       useCodexStore.getState().entries.find((e) => e.id === entry.id)?.name ??
       entry.name;
     const oldSurfaces = surfacesForEntry(committedName, aliases);
-    const newSurfaces = surfacesForEntry(committedName, newAliases);
-    const reconciled = reconcileReadingKeys(readings, oldSurfaces, newSurfaces);
+    const newSurfaces = surfacesForEntry(
+      committedName,
+      displayAliases(newAliases),
+    );
+    const reconciled = serializeReadings(
+      reconcileReadingKeys(readings, oldSurfaces, newSurfaces),
+    );
+    // 別名の列が読めない時は、古い表記を判定できないので読みを動かさない。
     const readingsChanged =
-      serializeReadings(reconciled) !== serializeReadings(readings);
-    setAliases(newAliases);
-    if (readingsChanged) setReadings(reconciled);
+      aliasValues !== null &&
+      readingColumn &&
+      reconciled !== serializeReadings(readings);
+    // 作者が編集した列は、画面に出ている文字の列として保存する（数値・真偽値も文字に直す）。
+    const raw = JSON.stringify(displayAliases(newAliases));
+    setRawAliases(raw);
+    if (readingsChanged) setRawReadings(reconciled);
     await persistStructuralPatch({
-      aliases: JSON.stringify(newAliases),
-      ...(readingsChanged ? { readings: serializeReadings(reconciled) } : {}),
+      aliases: raw,
+      ...(readingsChanged ? { readings: reconciled } : {}),
     });
   };
 
   const handleReadingsChange = async (next: ReadingMap) => {
-    setReadings(next);
-    await persistStructuralPatch({ readings: serializeReadings(next) });
+    if (!readingColumn) return;
+    const raw = serializeReadings(next);
+    setRawReadings(raw);
+    await persistStructuralPatch({ readings: raw });
   };
 
   const handlePrimaryReadingCommit = async (rawReading: string) => {
@@ -1812,7 +1817,7 @@ export function CodexDetailContent({
         isReplacedBy: (latest, displayedName) =>
           !surfacesForEntry(
             displayedName,
-            parseAliases(latest.aliases),
+            detailAliases(latest.aliases).labels,
           ).includes(surface),
       };
     }
@@ -1879,12 +1884,16 @@ export function CodexDetailContent({
       const storeEntry = useCodexStore
         .getState()
         .entries.find((e) => e.id === entry.id);
-      const latest = parseReadings(storeEntry?.readings);
+      const latest = parseReadingColumn(storeEntry?.readings)?.readings;
+      if (!latest) return;
       // AI 応答が遅れて到達する間に改名/別名削除/undo で表記が消えている場合、
       // もはやエントリの表記でない読みを書くと孤児キー＋不要な履歴 push になる。
       // 現行表記の集合に含まれる surface だけ採用する。
       const currentSurfaces = new Set(
-        surfacesForEntry(storeEntry?.name, parseAliases(storeEntry?.aliases)),
+        surfacesForEntry(
+          storeEntry?.name,
+          detailAliases(storeEntry?.aliases).labels,
+        ),
       );
       const next = { ...latest };
       let changed = false;
@@ -1896,8 +1905,9 @@ export function CodexDetailContent({
         }
       }
       if (!changed) return;
-      setReadings(next);
-      await persistStructuralPatch({ readings: serializeReadings(next) });
+      const raw = serializeReadings(next);
+      setRawReadings(raw);
+      await persistStructuralPatch({ readings: raw });
     },
     [
       entry.id,
@@ -1913,11 +1923,10 @@ export function CodexDetailContent({
     void estimateReadingsFor(surfacesForEntry(name, aliases), readings);
   };
 
-  const handleExcludedAliasesChange = async (newExcluded: string[]) => {
-    setExcludedAliases(newExcluded);
-    await persistStructuralPatch({
-      excludedAliases: JSON.stringify(newExcluded),
-    });
+  const handleExcludedAliasesChange = async (newExcluded: unknown[]) => {
+    const raw = JSON.stringify(displayAliases(newExcluded));
+    setRawExcludedAliases(raw);
+    await persistStructuralPatch({ excludedAliases: raw });
   };
 
   const handleSummaryReadState = (draft: SummaryDraft, readable: boolean) => {
@@ -2031,9 +2040,9 @@ export function CodexDetailContent({
     content: contentRef.current,
     notes,
     contextMode,
-    aliases: JSON.stringify(aliases),
-    excludedAliases: JSON.stringify(excludedAliases),
-    readings: serializeReadings(readings),
+    aliases: rawAliases,
+    excludedAliases: rawExcludedAliases,
+    readings: rawReadings ?? "{}",
     childrenBudget,
     icon,
   };
@@ -2145,6 +2154,7 @@ export function CodexDetailContent({
         type={type}
         icon={icon}
         aliases={aliases}
+        aliasValues={aliasValues}
         readings={readings}
         showReading={showReadings}
         selectedTags={selectedTags}
@@ -2250,7 +2260,8 @@ export function CodexDetailContent({
         {activeTab === "tracking" && (
           <TrackingTab
             contextMode={contextMode}
-            excludedAliases={excludedAliases}
+            excludedAliases={excluded.labels}
+            excludedAliasValues={excluded.values}
             surfaces={surfacesForEntry(
               name,
               heldReadingSurface ? [...aliases, heldReadingSurface] : aliases,

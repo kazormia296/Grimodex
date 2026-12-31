@@ -10,9 +10,21 @@ import { Editor, type JSONContent } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { RubyNode } from "@/features/editor/RubyNode";
-import type { Snippet } from "@/features/snippets/api";
+import { loadEditorDocument } from "@/features/editor/document/loadEditorDocument";
+import { saveEditorDocument } from "@/features/editor/document/saveEditorDocument";
+import {
+  getSnippet,
+  updateSnippet,
+  type Snippet,
+} from "@/features/snippets/api";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
+import * as treeApi from "@/features/tree/api";
+import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { restoreStructuralTrashItem } from "./api";
 import { insertTrashItemIntoEditor } from "./editorInsert";
+import { dispatchDrop } from "./pickupHandlers";
 import { installSnippetBodyReader } from "./snippetBodyText";
 import { useTrashBinStore } from "./trashBinStore";
 import type { SnippetPayload, TrashItemData } from "./types";
@@ -25,7 +37,9 @@ vi.mock("@/features/snippets/api", () => ({
     undoJournalId: "journal-1",
   })),
   getSnippet: vi.fn(),
+  updateSnippet: vi.fn(),
 }));
+vi.mock("./api", () => ({ restoreStructuralTrashItem: vi.fn() }));
 vi.mock("@/features/snippets/search", () => ({ searchSnippets: vi.fn() }));
 vi.mock("@/features/agent-writes/undoJournal", () => ({
   applyUndoJournal: vi.fn(),
@@ -37,6 +51,7 @@ vi.mock(
     createOwnerStickyMemory: () => ({
       capture: vi.fn(),
       captured: vi.fn(() => []),
+      changedSinceCapture: vi.fn(async () => false),
       restore: vi.fn(),
     }),
   }),
@@ -57,6 +72,7 @@ beforeEach(() => {
   useTrashBinStore.setState({ enqueuePending: enqueue as never });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   useTrashBinStore.setState({ enqueuePending: originalEnqueue });
 });
 
@@ -231,6 +247,119 @@ describe("断片の削除はごみ箱に入り、戻すと本文の文字が入�
     await removeSnippet(content);
     expect(enqueue).not.toHaveBeenCalled();
   });
+});
+
+it("出典の場面を消してから断片を削除・復元しても、開いて本文を編集できる", async () => {
+  const projectId = "default-project";
+  const scene = makeNodeData({ id: "source", projectId });
+  const snippet: Snippet = {
+    id: "original",
+    projectId,
+    title: "題名",
+    content: "本文",
+    sceneId: scene.id,
+    sourceChatMessageId: null,
+    tagsCache: null,
+    usageCount: 0,
+    version: 0,
+    createdAt: scene.createdAt,
+    updatedAt: scene.updatedAt,
+  };
+  useSnippetStore.setState({ entries: [snippet] });
+  useTreeStore.setState({ projectId, nodes: [scene], scenes: [scene] });
+  vi.spyOn(treeApi, "loadTreeNodeRestoreSnapshot").mockResolvedValueOnce({
+    content: "{}",
+    sourceUri: null,
+    sourceMtime: null,
+    restoreState: { unplacedBeatsDoc: "[]" },
+  });
+  vi.spyOn(treeApi, "deleteNode").mockResolvedValueOnce({
+    changeEventUid: "delete",
+    maintenanceTransactionId: "transaction",
+    deletedIds: [scene.id],
+  });
+  await useTreeStore.getState().deleteNode(scene.id, {
+    confirmed: CONFIRMED_IN_EXISTING_DIALOG,
+  });
+  expect(useTreeStore.getState().nodes).toEqual([]);
+  enqueue.mockClear();
+  await useSnippetStore.getState().remove(snippet.id);
+  expect(enqueue).toHaveBeenCalledTimes(1);
+  const item = trashItem(enqueue.mock.calls[0][0]);
+  expect(item.payload).toMatchObject({ sceneId: scene.id, body: "本文" });
+
+  // Native は出典が無ければ紐づけだけを外し、新しい ID で断片を戻す。
+  const restored = {
+    ...snippet,
+    id: "restored-snippet:t1",
+    content: (item.payload as SnippetPayload).body,
+    sceneId: null,
+  };
+  vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+    newId: restored.id,
+    brokenLinks: ["scene"],
+  });
+  const result = await dispatchDrop(
+    item,
+    {
+      id: "snippets",
+      kind: "snippets-panel",
+      rect: () => null,
+      accepts: () => true,
+      onDrop: async () => {},
+    },
+    { x: 0, y: 0 },
+  );
+  if (!result.ok) throw new Error(result.reason);
+  vi.mocked(getSnippet).mockImplementationOnce(async (project, id) =>
+    project === projectId && id === restored.id ? restored : undefined,
+  );
+  const { binding, content } = await loadEditorDocument({
+    kind: "snippet",
+    id: result.newId,
+  });
+  const editor = new Editor({ extensions: [StarterKit], content });
+  try {
+    expect(editor.getText()).toBe("本文");
+    editor.commands.insertContentAt(3, "を編集");
+    vi.mocked(updateSnippet).mockImplementationOnce(async (_, id, data) => ({
+      ...restored,
+      id,
+      ...data,
+      version: 1,
+      __writeReceipt: { changeEventUid: "edit", maintenanceTransactionId: "m" },
+    }));
+    await saveEditorDocument(binding, editor.state.doc);
+    expect(updateSnippet).toHaveBeenCalledWith(
+      projectId,
+      restored.id,
+      { content: "<p>本文を編集</p>" },
+      { baseVersion: 0 },
+    );
+  } finally {
+    editor.destroy();
+  }
+});
+
+it("ルビだけの JSON の断片は、ごみ箱に残り、本文がそのまま書き戻される", async () => {
+  const content = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+        ],
+      },
+    ],
+  });
+  await removeSnippet(content);
+
+  expect(enqueue).toHaveBeenCalledTimes(1);
+  const [data] = enqueue.mock.calls[0];
+  expect(data.previewMeta).toMatchObject({ bodyPreview: "漢字" });
+  expect((data.payload as SnippetPayload).body).toBe(content);
+  // エディタへ落とす経路は親文字を拾わない（残る制限。ごみ箱の保存は正しい）。
 });
 
 describe("戻した文字は、断片の source を保つ", () => {

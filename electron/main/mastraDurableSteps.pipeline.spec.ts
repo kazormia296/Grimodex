@@ -221,7 +221,7 @@ describe("unfinished tool response", () => {
     state: "call",
     toolCallId: "call-" + id,
     toolName: "get_scene",
-    args: { id, chapter: "A" },
+    args: savedArgs({ id, chapter: "A" }),
     result: null,
   }));
   const partial = [
@@ -307,7 +307,29 @@ function digest(value: unknown) {
   );
 }
 
-it("reproduces the continuous tool-only request from durable batches after process exit, and scrubs terminal and backup bodies", async () => {
+// ここの fixture は文字列の平坦な引数だけを使う。段に全文がないことを独立に検査する。
+function savedArgs(input: Record<string, string>) {
+  const json = JSON.stringify(input, Object.keys(input).sort());
+  return { digest: createHash("sha256").update(json).digest("hex") };
+}
+
+// 再生用の引数は固定の試験入力から渡し、段の照合値が違えば再生しない。
+function verifiedSteps(
+  steps: readonly SavedMastraStep[],
+  inputs: Record<string, string>[],
+) {
+  let index = 0;
+  return steps.map((step) => ({
+    ...step,
+    calls: step.calls.map((call) => {
+      const args = inputs[index++]!;
+      expect(call.args).toEqual(savedArgs(args));
+      return { ...call, args };
+    }),
+  }));
+}
+
+it("reproduces the continuous tool-only request with verified fixture arguments after process exit, and scrubs terminal and backup bodies", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-durable-steps-"));
   try {
     const continuous = await runTurn(root, "continuous");
@@ -349,14 +371,23 @@ it("reproduces the continuous tool-only request from durable batches after proce
     const wireResults = reference.request.messages.filter(
       (message) => message.role === "tool_result",
     );
+    const file = path.join(workspacePath, "grimodex.db");
+    const recovered = await inspectDatabase(file, identity.runId);
+    expect(recovered.steps).toEqual(observed);
+    const replaySteps = verifiedSteps(
+      recovered.steps,
+      ordered.map((id) => ({ id, chapter: "A" })),
+    );
     // Compare both the order of calls and JSON argument keys with the uninterrupted request.
     expect(
       JSON.stringify(
-        calls.map((c) => ({
-          id: c.toolCallId,
-          name: c.toolName,
-          input: c.args,
-        })),
+        replaySteps
+          .flatMap((step) => step.calls)
+          .map((c) => ({
+            id: c.toolCallId,
+            name: c.toolName,
+            input: c.args,
+          })),
       ),
     ).toBe(JSON.stringify(wireCalls));
     expect(calls.map((c) => [c.toolCallId, c.result])).toEqual(
@@ -366,12 +397,8 @@ it("reproduces the continuous tool-only request from durable batches after proce
       ordered.map((id) => "body for " + id),
     );
 
-    const file = path.join(workspacePath, "grimodex.db");
-    const recovered = await inspectDatabase(file, identity.runId);
-    expect(recovered.steps).toEqual(observed);
-    // Rehydrate the fresh SDK solely from the observed database rows and fixed fixture configuration.
     const input = {
-      steps: recovered.steps,
+      steps: replaySteps,
       scope: identity,
       lastCompletedStep: Number(recovered.run?.lastCompletedStep),
     };
@@ -495,7 +522,10 @@ it("uses current Native scene revisions to remove changed and deleted results fr
       };
       const input = {
         scope,
-        steps: recovered.steps,
+        steps: verifiedSteps(
+          recovered.steps,
+          ["alpha", "beta", "gamma"].map((id) => ({ id, chapter: "A" })),
+        ),
         lastCompletedStep: Number(recovered.run?.lastCompletedStep),
         evaluate,
       };
@@ -601,7 +631,7 @@ it.each([
           state: "result",
           toolCallId: snippetCallId,
           toolName: snippetTool.name,
-          args,
+          args: savedArgs(args),
           result: { type: "error-text", value: expectedError },
         },
       ]);
@@ -618,7 +648,7 @@ it.each([
         },
       ]);
       const replay = await replayToolOnlyHistory({
-        steps: recovered.steps,
+        steps: verifiedSteps(recovered.steps, [args]),
         scope: cut.scope,
         lastCompletedStep: Number(recovered.run?.lastCompletedStep),
         definition: snippetTool,
@@ -684,7 +714,7 @@ it.each([
                 state: "call",
                 toolCallId: snippetCallId,
                 toolName: snippetTool.name,
-                args: { title: snippetTitle },
+                args: savedArgs({ title: snippetTitle }),
                 result: null,
               },
             ],

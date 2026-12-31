@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { loadUnplacedBeatDoc } from "./beat/unplacedBeatLoad";
 import {
   handOffSceneVersion,
+  hasWrittenBeats,
   onSceneVersionHandoff,
 } from "./sceneVersionHandoff";
 
@@ -25,6 +27,24 @@ const listBeat = {
 
 describe("handOffSceneVersion", () => {
   afterEach(() => useUnplacedBeatsStore.getState().resetForProject());
+
+  it("読めない原文が同じなら未保存の追加があっても版だけ渡し、本文は渡さない", () => {
+    loadUnplacedBeatDoc("s1", 1, "[");
+    expect(hasWrittenBeats("s1", "[")).toBe(true);
+    expect(hasWrittenBeats("s1", "[]")).toBe(false);
+    useUnplacedBeatsStore.getState().addBeat("s1", beat);
+    expect(hasWrittenBeats("s1", "[")).toBe(false);
+    const receiver = vi.fn();
+    const off = onSceneVersionHandoff("s1", receiver);
+    try {
+      handOffSceneVersion("s1", { from: 1, to: 2, unplacedBeatsDoc: "[ " });
+      expect(receiver).not.toHaveBeenCalled();
+      handOffSceneVersion("s1", { from: 1, to: 2, unplacedBeatsDoc: "[" });
+      expect(receiver).toHaveBeenCalledOnce();
+    } finally {
+      off();
+    }
+  });
 
   it.each([
     ["置き場が書いた内容と同じ", [beat], JSON.stringify([beat]), 1],

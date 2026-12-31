@@ -1163,7 +1163,10 @@ it("keeps the admission to its listed production callers", () => {
   expect(files).toContain(control);
   expect(importsAdmission(control)).toBe(true);
   expect(production.filter(importsAdmission)).toEqual([
+    "src/features/agent-writes/autoAcceptFeed.ts",
     "src/features/agent-writes/prose.ts",
+    "src/features/chat/agent/toolExecutors.ts",
+    "src/features/concurrency/externalWriteFeed.ts",
   ]);
 });
 

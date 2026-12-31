@@ -143,6 +143,24 @@ function hasRubyBase(content: string): boolean {
   return typeof doc !== "string" && visit(doc);
 }
 
+/** 設定・断片の退避時だけ、doc の text とルビの親文字を出現順に拾う。 */
+function captureBodyText(
+  raw: string,
+  fallback: (raw: string) => string,
+): string {
+  const doc = tiptapContentFromDb(raw);
+  if (typeof doc === "string" || doc.type !== "doc") return fallback(raw);
+
+  const parts: string[] = [];
+  function visit(node: JSONContent) {
+    const text = node.type === "ruby" ? node.attrs?.base : node.text;
+    if (typeof text === "string") parts.push(text);
+    if (Array.isArray(node.content)) node.content.forEach(visit);
+  }
+  visit(doc);
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
 function hasLinks(snapshot?: LinkSnapshot): boolean {
   return !!snapshot && (snapshot.count > 0 || snapshot.unreadable > 0);
 }
@@ -324,7 +342,7 @@ export interface CaptureCodexOpts {
 export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const { projectId, entry, categoryLabel, iconName, tempId } = opts;
   const summary = summaryPlain(entry.summary ?? "");
-  const bodyText = extractPlainText(entry.content ?? "");
+  const bodyText = captureBodyText(entry.content ?? "", extractPlainText);
   // base の付箋は記録の直下に、段階の付箋はその段階の欄の中に残す。
   const kept = stickyField(codexStickiesOf(opts.stickies, null));
   const phaseData = phaseFields(opts.phases, opts.stickies);
@@ -407,7 +425,7 @@ export interface CaptureSnippetOpts extends DeletedSnippetFields {
 
 export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
-  const bodyText = readSnippetBody(snippet.content);
+  const bodyText = captureBodyText(snippet.content, readSnippetBody);
   const kept = stickyField(opts.stickies);
   if (
     allBlank(bodyText, snippet.sceneId) &&

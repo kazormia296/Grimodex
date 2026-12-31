@@ -190,7 +190,9 @@ describe("generateCorrelationBoard", () => {
         includeParentFrames: false,
         engine: new SyncForceLayoutEngine(),
       }),
-    ).rejects.toThrow(i18next.t("map.correlationDialog.generateFailed"));
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", { items: "c1" }),
+    );
     expect(mockInvoke).not.toHaveBeenCalledWith(
       "map_write_bundle",
       expect.anything(),
@@ -251,7 +253,39 @@ describe("generateCorrelationBoard", () => {
         includeParentFrames: false,
         engine: new SyncForceLayoutEngine(),
       }),
-    ).rejects.toThrow(i18next.t("map.correlationDialog.generateFailed"));
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", { items: "c2" }),
+    );
+    expect(captured.payload).toBeNull();
+  });
+
+  it("abbreviates the unreadable item names after five", async () => {
+    const sep = i18next.language === "ja" ? "、" : ", ";
+    const ids = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+    listCodexEntriesMock.mockResolvedValue(ids.map((id) => character(id)));
+    buildReportMock.mockResolvedValue(
+      ids.map((id, i) =>
+        i === 0
+          ? refEntry(id, ["s1"])
+          : { ...refEntry(id, []), unavailable: true },
+      ),
+    );
+
+    await expect(
+      generateCorrelationBoard("p1", {
+        characterIds: null,
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      }),
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", {
+        items:
+          ["c1", "c2", "c3", "c4", "c5"].join(sep) +
+          sep +
+          i18next.t("common.more", { count: 2 }),
+      }),
+    );
     expect(captured.payload).toBeNull();
   });
 

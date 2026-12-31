@@ -102,6 +102,7 @@ const CHAT_AGENT_IR_TIMEOUT_MS = 20_000;
 export type IpcInvokeErrorCode =
   | "AI_SETTINGS_CONFLICT"
   | "AI_KEY_DESTINATION_CHANGED"
+  | "EXTERNAL_MOUNT_WRITE_CONFLICT"
   | "WORKSPACE_SWITCHING"
   | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
@@ -208,8 +209,18 @@ export function isIpcLifecycleCancellation(error: unknown): boolean {
   return false;
 }
 
-function classifyLegacyIpcError(message: string): IpcInvokeFailureInfo {
+function classifyLegacyIpcError(
+  message: string,
+  command?: string,
+  kind?: "conflict",
+): IpcInvokeFailureInfo {
   const base = { message, outcome: "failed" as const };
+  if (
+    command === "external_mount_write_file" &&
+    (kind === "conflict" || message === "EXTERNAL_MOUNT_WRITE_CONFLICT")
+  ) {
+    return { ...base, code: "EXTERNAL_MOUNT_WRITE_CONFLICT", retryable: false };
+  }
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
   }
@@ -788,7 +799,7 @@ async function invokeCommand<T = unknown>(
                   outcome: envelope.errorInfo.outcome,
                   details: envelope.errorInfo.details,
                 }
-              : classifyLegacyIpcError(envelope.error);
+              : classifyLegacyIpcError(envelope.error, cmd, envelope.kind);
             throw new IpcInvokeError(cmd, info);
           }
           lateBeginCleanup?.observeResult(envelope.value);

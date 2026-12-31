@@ -1,4 +1,9 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { changeUiLanguage } from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 const {
   mockReadExternalFile,
@@ -120,8 +125,15 @@ describe("writeBack mute", () => {
       disk = text;
     });
     for (const text of ["first", "second"]) {
+      const expectedContent = disk;
       save(text);
       await flushAllWriteBacksStrict();
+      expect(mockWriteExternalFile).toHaveBeenLastCalledWith(
+        "root-1",
+        "chapter/01.md",
+        text,
+        expectedContent,
+      );
       expect(disk).toBe(text);
     }
     expect(mockReadExternalFile).toHaveBeenCalledTimes(2);
@@ -134,6 +146,64 @@ describe("writeBack mute", () => {
     await flushAllWriteBacksStrict();
     expect(mockWriteExternalFile).toHaveBeenCalledOnce();
     expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  });
+
+  describe("書き戻しの失敗通知", () => {
+    afterEach(async () => {
+      vi.mocked(toast.error).mockClear();
+      await changeUiLanguage("ja");
+    });
+
+    async function failWrite(code: IpcInvokeError["code"], message: string) {
+      mockWriteExternalFile.mockRejectedValueOnce(
+        new IpcInvokeError("external_mount_write_file", {
+          code,
+          message,
+          retryable: false,
+          outcome: "failed",
+        }),
+      );
+      rememberDiskContent(sceneId, uri, "");
+      save("local");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+      expect(hasPendingWriteBack(sceneId)).toBe(true);
+    }
+
+    it.each([
+      [
+        "ja",
+        "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
+      ],
+      [
+        "en",
+        "The file changed outside the app, so nothing was written. Reload it and try again.",
+      ],
+    ])("競合時に読み直しを案内する（%s）", async (language, message) => {
+      await changeUiLanguage(language);
+      await failWrite("EXTERNAL_MOUNT_WRITE_CONFLICT", "File changed");
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
+    });
+
+    it("競合後の読み直し中に届いた新しい競合を置き換えない", async () => {
+      const newer = conflict("newer");
+      mockReadExternalFile
+        .mockResolvedValueOnce("")
+        .mockResolvedValue("external");
+      mockGetExternalFileMtime.mockImplementationOnce(async () => {
+        useExternalRootStore.getState().enqueueConflict(newer);
+        return mtime;
+      });
+      await failWrite("EXTERNAL_MOUNT_WRITE_CONFLICT", "File changed");
+      expect(useExternalRootStore.getState().conflicts).toEqual([newer]);
+    });
+
+    it("ファイルが無いときは競合を通知しない", async () => {
+      await failWrite("UNKNOWN", "ENOENT: no such file");
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(mockReadExternalFile).toHaveBeenCalledOnce();
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
   });
 
   it.each(["読込み", "書込み"])(
@@ -154,6 +224,7 @@ describe("writeBack mute", () => {
         "root-1",
         "chapter/01.md",
         "local",
+        "old",
       );
       expect(hasPendingWriteBack(sceneId)).toBe(false);
     },
@@ -200,6 +271,7 @@ describe("writeBack mute", () => {
       "root-1",
       "chapter/01.md",
       "loop guard",
+      "",
     );
     expect(
       useExternalRootStore.getState().isMuted("root-1", "chapter/01.md"),
@@ -289,6 +361,7 @@ describe("writeBack mute", () => {
     expect(mockWriteExternalFile).toHaveBeenLastCalledWith(
       "root-1",
       "chapter/late.md",
+      "",
       "",
     );
   });
@@ -425,6 +498,7 @@ describe("writeBack mute", () => {
     expect(mockWriteExternalFile).toHaveBeenCalledWith(
       "root-1",
       "chapter/target.md",
+      "",
       "",
     );
     expect(hasPendingWriteBack("scene-target")).toBe(false);
