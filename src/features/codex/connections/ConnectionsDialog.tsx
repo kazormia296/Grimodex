@@ -198,9 +198,7 @@ export function ConnectionsDialog({
             {t("chat.relationPath.timing")}
           </DialogDescription>
         </DialogHeader>
-        {other && filter && (
-          <ConnectionsFilters {...filter} fields={["evidence", "categories"]} />
-        )}
+        {other && filter && <ConnectionsFilters {...filter} />}
         {!searching && results}
       </DialogContent>
     </Dialog>

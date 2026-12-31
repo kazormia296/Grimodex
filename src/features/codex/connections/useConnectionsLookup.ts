@@ -127,9 +127,10 @@ export function useConnectionsLookup({
     ReadonlyMap<string, RelationDetails>
   >(new Map());
   const [selection, setSelection] = useState<
-    Pick<SearchConnectionsFilter, "categories" | "evidence">
+    Omit<SearchConnectionsFilter, "evidenceRelationIds">
   >({});
   const [filters, setFilters] = useState<{
+    labels: string[];
     categories: string[];
     recorded?: ReadonlySet<string>;
     result: SearchConnectionsResult;
@@ -190,6 +191,10 @@ export function useConnectionsLookup({
     if (selected !== other) setOther(selected);
   }, [entries, confirmed, open, other, onOpenChange, setOther]);
 
+  useEffect(() => {
+    if (!open) setSelection({});
+  }, [open]);
+
   const otherId = other?.id;
   useEffect(() => {
     if (!otherId || !open) {
@@ -223,11 +228,16 @@ export function useConnectionsLookup({
               ...row,
               directionality: row.directionality as "directed" | "symmetric",
             }));
+            const labels = new Set<string>();
             const categories = new Set<string>();
-            for (const { category } of validRelations) {
+            for (const { label, category } of validRelations) {
+              const name = label?.trim();
+              if (name) labels.add(name);
               if (category != null) categories.add(category);
             }
             const filter: SearchConnectionsFilter = {
+              ...selection,
+              names: selection.names?.filter((name) => labels.has(name)),
               evidenceRelationIds: recorded,
               evidence: recorded && selection.evidence,
               categories: categories.size
@@ -274,19 +284,21 @@ export function useConnectionsLookup({
               setResultExcludedEntryIds(hidden);
               setResultUnverifiedEntryIds(unverified);
               if (
+                filter.names?.length !== selection.names?.length ||
                 (filter.categories?.length ?? 0) !==
-                (selection.categories?.length ?? 0)
+                  (selection.categories?.length ?? 0)
               )
-                setSelection({ ...selection, categories: filter.categories });
-              setFilters(
-                recorded || categories.size
-                  ? {
-                      categories: [...categories].sort(),
-                      recorded,
-                      result: found,
-                    }
-                  : undefined,
-              );
+                setSelection({
+                  ...selection,
+                  names: filter.names,
+                  categories: filter.categories,
+                });
+              setFilters({
+                labels: [...labels].sort(),
+                categories: [...categories].sort(),
+                recorded,
+                result: found,
+              });
               setResult(found);
             }
           } catch {
@@ -328,17 +340,18 @@ export function useConnectionsLookup({
     relationDetails,
     filter: filters && {
       result: filters.result,
+      labels: filters.labels,
       categories: filters.categories,
-      value: {
-        categories: selection.categories,
-        evidence: filters.recorded && selection.evidence,
-        evidenceRelationIds: filters.recorded,
-      },
-      onChange: ({ evidence, categories }: SearchConnectionsFilter) =>
-        setSelection({
-          evidence: filters.recorded ? evidence : selection.evidence,
-          categories,
-        }),
+      // 記録を読めなくても選択は保持し、解除の時だけ全欄を空にする。
+      value: { ...selection, evidenceRelationIds: filters.recorded },
+      onChange: ({
+        names,
+        directions,
+        kinds,
+        evidence,
+        categories,
+      }: SearchConnectionsFilter) =>
+        setSelection({ names, directions, kinds, evidence, categories }),
     },
   };
 }

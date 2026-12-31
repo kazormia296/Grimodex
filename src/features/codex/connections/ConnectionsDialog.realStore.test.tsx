@@ -369,6 +369,23 @@ describe("作品全体の項目でつながりを調べる", () => {
     await screen.findByText("間に 1 項目");
     expect(screen.getByText("港町")).toBeTruthy();
   });
+  it("一覧の検索対象外の場所も間の項目の種類で絞れる", async () => {
+    viaPlace();
+    await searchList();
+    open();
+    await pick();
+    await screen.findByText("間に 1 項目");
+    const group = within(
+      screen.getByRole("group", { name: "間に入る項目の種類" }),
+    );
+    const location = group.getByRole("button", { name: "場所" });
+    fireEvent.click(location);
+    expect(location).toHaveAttribute("aria-pressed", "true");
+    await screen.findByText("港町");
+    fireEvent.click(location);
+    fireEvent.click(group.getByRole("button", { name: "人物" }));
+    await screen.findByText("絞り込みに合うつながりが見つかりません。");
+  });
   it("先に確定した一覧を次の読込中も使い、遅れた小窓の行は使わない", async () => {
     pendingStore();
     const local = holdRead();

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ConnectionsFilters } from "./ConnectionsFilters";
 
@@ -14,13 +14,16 @@ const base = {
   onChange: vi.fn(),
 };
 
+const group = (name: string) =>
+  within(screen.getByRole("group", { name: `codex.connections.${name}` }));
+
 describe("ConnectionsFilters", () => {
   it("selects and deselects a value on repeated presses", () => {
     const onChange = vi.fn();
     const { rerender } = render(
       <ConnectionsFilters {...base} onChange={onChange} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "友人" }));
+    fireEvent.click(group("filterName").getByRole("button", { name: "友人" }));
     expect(onChange).toHaveBeenLastCalledWith({ names: ["友人"] });
     rerender(
       <ConnectionsFilters
@@ -29,8 +32,16 @@ describe("ConnectionsFilters", () => {
         onChange={onChange}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "友人" }));
+    fireEvent.click(group("filterName").getByRole("button", { name: "友人" }));
     expect(onChange).toHaveBeenLastCalledWith({ names: [] });
+  });
+
+  it("名前がない時は名前の欄だけを省く", () => {
+    render(<ConnectionsFilters {...base} labels={[]} />);
+    expect(
+      screen.queryByRole("group", { name: "codex.connections.filterName" }),
+    ).toBeNull();
+    expect(screen.getAllByRole("group")).toHaveLength(2);
   });
 
   it("shows All beside fields with no selections", () => {
@@ -45,7 +56,7 @@ describe("ConnectionsFilters", () => {
     expect(screen.getAllByRole("group")).toHaveLength(4);
     expect(screen.getByText("codex.connections.filterEvidence")).toBeTruthy();
     fireEvent.click(
-      screen.getByRole("button", {
+      group("filterEvidence").getByRole("button", {
         name: "codex.connections.filterUnrecorded",
       }),
     );
@@ -67,7 +78,9 @@ describe("ConnectionsFilters", () => {
       "kindLore",
     ])
       expect(
-        screen.getByRole("button", { name: `codex.connections.${key}` }),
+        group(
+          key.startsWith("dir") ? "filterDirection" : "filterKind",
+        ).getByRole("button", { name: `codex.connections.${key}` }),
       ).toBeInTheDocument();
   });
 
