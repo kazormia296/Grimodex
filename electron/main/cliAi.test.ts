@@ -2948,6 +2948,78 @@ describe("CliAiManager", () => {
     ]);
   });
 
+  it.each([
+    ["claude", "", '{"type":"result","is_error":true}', 0, "end_turn"],
+    [
+      "claude",
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"late"}]}}',
+      "",
+      2,
+      "missing_terminal",
+    ],
+    [
+      "claude",
+      '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"test"}]}}',
+      '{"type":"result","is_error":true}',
+      0,
+      "missing_terminal",
+    ],
+    ["codex", "", '{"type":"error","message":"late"}', 1, "end_turn"],
+    [
+      "codex",
+      '{"type":"item.updated","item":{"type":"reasoning","text":"late"}}',
+      "",
+      1,
+      "end_turn",
+    ],
+    [
+      "codex",
+      '{"type":"item.completed","item":{"type":"agent_message","text":"late"}}',
+      '{"type":"error","message":"failed"}',
+      0,
+      "missing_terminal",
+    ],
+    [
+      "codex",
+      '{"type":"item.started","item":{"type":"mcp_tool_call"}}',
+      "",
+      1,
+      "missing_terminal",
+    ],
+  ] as const)(
+    "%s が正常終端後に失敗したら、追加の本文・道具 %j があるときだけ欠落にする",
+    async (cli, late, failure, exitCode, expected) => {
+      const { manager, runner, events } = createHarness();
+      const type = cli === "claude" ? "result" : "turn.completed";
+      runner.nextRunning.stdout.write(
+        [
+          JSON.stringify({ type, usage: { output_tokens: 3 } }),
+          late,
+          failure,
+          "",
+        ].join("\n"),
+      );
+      runner.nextRunning.finish(exitCode);
+      await expect(
+        manager.handlers.send_cli_chat_stream({
+          streamId: "stream-test",
+          payload: { cli, prompt: "hello" },
+        }),
+      ).resolves.toBeNull();
+      expect(events).toEqual([
+        {
+          channel: "cli:stream-done",
+          payload: {
+            streamId: "stream-test",
+            stop_reason: expected,
+            input_tokens: null,
+            output_tokens: 3,
+          },
+        },
+      ]);
+    },
+  );
+
   it("provider terminal後のnon-zero exitは成功terminalを上書きしない", async () => {
     const { manager, runner, events } = createHarness();
     const send = manager.handlers.send_cli_chat_stream({

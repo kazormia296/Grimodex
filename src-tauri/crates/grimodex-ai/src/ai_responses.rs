@@ -30,7 +30,7 @@
 
 use crate::{
     AgentMessage, AgentToolDef, AiProvider, AiSettings, ChatParams, ChatResponse, Citation,
-    ProviderEndpoints, ResponseBlock, HERMES_READ_ONLY_TOOL_NAMES,
+    ProviderEndpoints, ProviderTerminal, ResponseBlock, HERMES_READ_ONLY_TOOL_NAMES,
 };
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
@@ -625,6 +625,31 @@ pub fn interpret_stream_event(json: &Value) -> StreamAction<'_> {
     }
 }
 
+fn is_stream_tool_call(event: &Value) -> bool {
+    match event["type"].as_str() {
+        Some(
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done",
+        ) => true,
+        // function_call や web_search_call は呼び出し。*_call_output は結果なので含めない。
+        Some("response.output_item.added" | "response.output_item.done") => event["item"]["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_call")),
+        _ => false,
+    }
+}
+
+fn handle_stream_failure(
+    terminal: ProviderTerminal,
+    stop_reason: &mut String,
+    message: String,
+) -> anyhow::Result<()> {
+    if terminal == ProviderTerminal::Pending {
+        anyhow::bail!(message);
+    }
+    terminal.on_failure(stop_reason);
+    Ok(())
+}
+
 /// stream-chunk emit のペイロード。毎 delta に `json!` で Value ツリーを組み立てず、
 /// 借用 &str のまま直列化する (preserve_order 下の `json!` と wire 形は同一)。
 #[derive(Clone, serde::Serialize)]
@@ -893,7 +918,7 @@ pub async fn send_stream(
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     let mut stop_reason = "end_turn".to_string();
-    let mut provider_terminal_observed = false;
+    let mut terminal = ProviderTerminal::Pending;
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
     let mut cache_read_tokens: Option<u64> = None;
@@ -914,7 +939,8 @@ pub async fn send_stream(
         if buf.len() > crate::MAX_SSE_BUFFER_BYTES
             && crate::find_sse_frame_separator(&buf).is_none()
         {
-            if provider_terminal_observed {
+            if terminal != ProviderTerminal::Pending {
+                terminal.on_failure(&mut stop_reason);
                 break 'responses_stream;
             }
             return Err(anyhow::anyhow!(
@@ -936,7 +962,7 @@ pub async fn send_stream(
                 };
                 let data = rest.trim_end_matches('\r');
                 if data == "[DONE]" {
-                    provider_terminal_observed = true;
+                    terminal.observe();
                     break;
                 }
                 let Ok(json) = serde_json::from_str::<Value>(data) else {
@@ -944,6 +970,7 @@ pub async fn send_stream(
                 };
                 match interpret_stream_event(&json) {
                     StreamAction::TextDelta(d) => {
+                        terminal.observe_output();
                         emitter.emit(
                             &chunk_event,
                             serde_json::to_value(StreamChunkPayload {
@@ -969,8 +996,10 @@ pub async fn send_stream(
                         cache_read_tokens: cr,
                         stop_reason: sr,
                     } => {
-                        let first_provider_terminal = !provider_terminal_observed;
-                        provider_terminal_observed = true;
+                        if terminal == ProviderTerminal::Pending {
+                            terminal.observe();
+                            stop_reason = sr;
+                        }
                         if it.is_some() {
                             input_tokens = it;
                         }
@@ -980,29 +1009,22 @@ pub async fn send_stream(
                         if cr.is_some() {
                             cache_read_tokens = cr;
                         }
-                        if first_provider_terminal {
-                            stop_reason = sr;
-                        }
                     }
                     StreamAction::Failed(msg) => {
-                        crate::reject_provider_stream_failure_before_terminal(
-                            provider_terminal_observed,
-                            msg,
-                        )?;
+                        handle_stream_failure(terminal, &mut stop_reason, msg)?;
                         break 'responses_stream;
                     }
-                    StreamAction::Ignore => {}
+                    StreamAction::Ignore => {
+                        if terminal == ProviderTerminal::Seen && is_stream_tool_call(&json) {
+                            terminal.observe_output();
+                        }
+                    }
                 }
             }
         }
 
-        if crate::resolve_provider_stream_item(
-            next_chunk,
-            aborted,
-            provider_terminal_observed,
-            &mut stop_reason,
-        )?
-        .is_none()
+        if crate::resolve_provider_stream_item(next_chunk, aborted, terminal, &mut stop_reason)?
+            .is_none()
         {
             break;
         }
@@ -1909,19 +1931,18 @@ mod tests {
                 "usage": { "input_tokens": 5, "output_tokens": 3 }
             }
         });
-        let (mut stop_reason, provider_terminal_observed) = match interpret_stream_event(&completed)
-        {
+        let mut stop_reason = match interpret_stream_event(&completed) {
             StreamAction::Completed {
                 stop_reason: completed_reason,
                 ..
-            } => (completed_reason, true),
+            } => completed_reason,
             other => panic!("expected Completed, got {other:?}"),
         };
 
         let aborted = crate::resolve_provider_stream_item::<Vec<u8>, std::io::Error>(
             None,
             true,
-            provider_terminal_observed,
+            ProviderTerminal::Seen,
             &mut stop_reason,
         )?;
         assert!(aborted.is_none());
@@ -1932,7 +1953,7 @@ mod tests {
                 "connection reset after response.completed",
             ))),
             false,
-            provider_terminal_observed,
+            ProviderTerminal::Seen,
             &mut stop_reason,
         )?;
         assert!(transport_error.is_none());
@@ -1944,9 +1965,13 @@ mod tests {
         let StreamAction::Failed(message) = interpret_stream_event(&late_failed) else {
             panic!("expected Failed");
         };
-        crate::reject_provider_stream_failure_before_terminal(provider_terminal_observed, message)?;
-        assert!(crate::reject_provider_stream_failure_before_terminal(
-            false,
+        handle_stream_failure(ProviderTerminal::Seen, &mut stop_reason, message.clone())?;
+        assert_eq!(stop_reason, "end_turn");
+        handle_stream_failure(ProviderTerminal::LateOutput, &mut stop_reason, message)?;
+        assert_eq!(stop_reason, "missing_terminal");
+        assert!(handle_stream_failure(
+            ProviderTerminal::Pending,
+            &mut stop_reason,
             "failure before terminal".to_string(),
         )
         .is_err());

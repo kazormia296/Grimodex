@@ -9,7 +9,10 @@ import type {
   ToolProtocolMode,
 } from "@/features/chat/types";
 import { BROWSER_DIRECT_AI_PROVIDERS } from "@/features/chat/browserProviderPolicy";
-import { hasStreamStopReason } from "../../electron/shared/chatStreamEnd";
+import {
+  classifyStreamEnd,
+  hasStreamStopReason,
+} from "../../electron/shared/chatStreamEnd";
 import {
   AINOVERIST_BASE_URL,
   AINOVERIST_MODEL_CAPS,
@@ -1001,11 +1004,44 @@ async function readSse(
   if (buffer.trim()) consumeEvent(buffer);
 }
 
+function hasStreamText(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0;
+}
+
+function hasAnthropicOutput(event: Record<string, unknown>): boolean {
+  if (event.type === "content_block_start") {
+    const block = event.content_block as Record<string, unknown> | undefined;
+    return (
+      block?.type === "tool_use" ||
+      block?.type === "server_tool_use" ||
+      (block?.type === "text" && hasStreamText(block.text))
+    );
+  }
+  if (event.type !== "content_block_delta") return false;
+  const delta = event.delta as Record<string, unknown> | undefined;
+  return (
+    (delta?.type === "text_delta" && hasStreamText(delta.text)) ||
+    (delta?.type === "input_json_delta" && hasStreamText(delta.partial_json))
+  );
+}
+
+function hasOpenAiOutput(delta: Record<string, unknown>): boolean {
+  const { content, tool_calls, function_call } = delta;
+  return (
+    hasStreamText(content) ||
+    (Array.isArray(content) &&
+      content.some(
+        (part) => part?.type === "text" && hasStreamText(part.text),
+      )) ||
+    (Array.isArray(tool_calls) && tool_calls.length > 0) ||
+    (function_call != null && typeof function_call === "object")
+  );
+}
+
 async function streamBrowserAiRequest(
   request: BrowserAiRequest,
   sink: BrowserAiStreamSink,
   signal: AbortSignal,
-  onProviderTerminal?: (payload: BrowserAiStreamDone) => void,
   onEffectiveRequest?: BrowserAiEffectiveRequestObserver,
 ): Promise<void> {
   requireBrowserAiRequest(request);
@@ -1070,29 +1106,27 @@ async function streamBrowserAiRequest(
 
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
-  let stopReason: BrowserAiStreamDone["stopReason"] = "end_turn";
+  let stopReason: string | undefined;
+  let lateOutput = false;
   let finished = false;
-  let providerTerminalObserved = false;
-  const observeProviderTerminal = (): void => {
-    providerTerminalObserved = true;
-    onProviderTerminal?.({ stopReason, inputTokens, outputTokens });
-  };
-  const refreshProviderTerminal = (): void => {
-    if (providerTerminalObserved) {
-      onProviderTerminal?.({ stopReason, inputTokens, outputTokens });
-    }
-  };
-  const finish = (): void => {
+  const finish = (reason: string): void => {
     if (finished) return;
     finished = true;
-    if (!providerTerminalObserved) observeProviderTerminal();
-    sink.done({ stopReason, inputTokens, outputTokens });
+    sink.done({ stopReason: reason, inputTokens, outputTokens });
+  };
+  const onFailure = (): void => {
+    if (!stopReason) {
+      stopReason = "error";
+      finish(stopReason);
+    } else if (lateOutput && classifyStreamEnd(stopReason) === "normal") {
+      stopReason = "missing_terminal";
+    }
   };
 
-  await readSse(response, (data) => {
+  const onData = (data: string): void => {
     if (finished) return;
     if (data === "[DONE]") {
-      finish();
+      stopReason ??= "end_turn";
       return;
     }
 
@@ -1103,11 +1137,18 @@ async function streamBrowserAiRequest(
       return;
     }
 
+    const choice = (
+      event.choices as Record<string, unknown>[] | undefined
+    )?.[0];
+    const delta = (choice?.delta as Record<string, unknown> | undefined) ?? {};
+    if (stopReason) {
+      lateOutput ||=
+        request.provider === "anthropic"
+          ? hasAnthropicOutput(event)
+          : hasOpenAiOutput(delta);
+    }
     if (event.type === "error" || event.error != null) {
-      if (!providerTerminalObserved) {
-        stopReason = "error";
-        finish();
-      }
+      onFailure();
       return;
     }
     if (request.provider === "anthropic") {
@@ -1120,8 +1161,7 @@ async function streamBrowserAiRequest(
         if (typeof usage.input_tokens === "number") {
           inputTokens = usage.input_tokens;
         }
-      } else if (eventType === "content_block_delta") {
-        if (providerTerminalObserved) return;
+      } else if (eventType === "content_block_delta" && !stopReason) {
         const delta =
           (event.delta as Record<string, unknown> | undefined) ?? {};
         if (delta.type === "text_delta" && typeof delta.text === "string") {
@@ -1140,44 +1180,35 @@ async function streamBrowserAiRequest(
         if (typeof usage.output_tokens === "number") {
           outputTokens = usage.output_tokens;
         }
-        if (
-          hasStreamStopReason(delta.stop_reason) &&
-          !providerTerminalObserved
-        ) {
+        if (!stopReason && hasStreamStopReason(delta.stop_reason)) {
           stopReason = normalizeStreamStopReason(delta.stop_reason);
-          observeProviderTerminal();
-        } else {
-          refreshProviderTerminal();
+        } else if (
+          delta.stop_reason === "error" ||
+          delta.stop_reason === "schema_enforcement_failed"
+        ) {
+          onFailure();
         }
       } else if (eventType === "message_stop") {
-        finish();
+        stopReason ??= "end_turn";
       }
       return;
     }
 
-    const choices = (event.choices as Array<Record<string, unknown>>) ?? [];
-    const choice = choices[0];
     if (choice) {
-      const delta = (choice.delta as Record<string, unknown> | undefined) ?? {};
-      if (
-        !providerTerminalObserved &&
-        typeof delta.content === "string" &&
-        delta.content
-      ) {
-        sink.text(delta.content, "text");
-      }
-      const thinking = delta.reasoning_content ?? delta.reasoning;
-      if (
-        !providerTerminalObserved &&
-        typeof thinking === "string" &&
-        thinking
-      ) {
-        sink.text(thinking, "thinking");
-      }
       const reason = choice.finish_reason;
-      if (!providerTerminalObserved && hasStreamStopReason(reason)) {
-        stopReason = normalizeStreamStopReason(reason);
-        observeProviderTerminal();
+      if (stopReason) {
+        if (reason === "error") onFailure();
+      } else {
+        if (typeof delta.content === "string" && delta.content) {
+          sink.text(delta.content, "text");
+        }
+        const thinking = delta.reasoning_content ?? delta.reasoning;
+        if (typeof thinking === "string" && thinking) {
+          sink.text(thinking, "thinking");
+        }
+        if (hasStreamStopReason(reason)) {
+          stopReason = normalizeStreamStopReason(reason);
+        }
       }
     }
     const usage = (event.usage as Record<string, unknown> | undefined) ?? {};
@@ -1187,10 +1218,26 @@ async function streamBrowserAiRequest(
     if (typeof usage.completion_tokens === "number") {
       outputTokens = usage.completion_tokens;
     }
-    refreshProviderTerminal();
-  });
-  if (providerTerminalObserved) finish();
-  else sink.done({ stopReason: "missing_terminal", inputTokens, outputTokens });
+  };
+
+  // 終端後の本文は流さないが、切断と後続の error を判定してから一度だけ確定する。
+  try {
+    await readSse(response, onData);
+  } catch (error) {
+    if (!stopReason) throw error;
+    if (signal.aborted) {
+      if (!finished)
+        sink.done({
+          stopReason,
+          inputTokens,
+          outputTokens,
+          providerTerminalObservedBeforeAbort: true,
+        });
+      return;
+    }
+    onFailure();
+  }
+  finish(stopReason ?? "missing_terminal");
 }
 
 export function createBrowserAiTransport(
@@ -1283,9 +1330,6 @@ export function createBrowserAiTransport(
       };
       activeStreams.set(streamId, active);
       let terminalObserved = false;
-      const providerTerminal: { value: BrowserAiStreamDone | null } = {
-        value: null,
-      };
       const terminalAwareSink: BrowserAiStreamSink = {
         text: (delta, blockType) => sink.text(delta, blockType),
         done: (payload) => {
@@ -1299,26 +1343,9 @@ export function createBrowserAiTransport(
           request,
           terminalAwareSink,
           controller.signal,
-          (payload) => {
-            providerTerminal.value = payload;
-          },
           options.onEffectiveRequest,
         );
       } catch (error) {
-        const terminal = providerTerminal.value;
-        if (terminal) {
-          if (!terminalObserved) {
-            terminalAwareSink.done(
-              controller.signal.aborted
-                ? {
-                    ...terminal,
-                    providerTerminalObservedBeforeAbort: true,
-                  }
-                : terminal,
-            );
-          }
-          return;
-        }
         if (controller.signal.aborted) {
           if (!terminalObserved) {
             terminalAwareSink.done({ stopReason: "stopped" });

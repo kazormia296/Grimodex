@@ -7024,6 +7024,12 @@ describe("useChatStore", () => {
       [
         "再生成",
         null,
+        'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"choices":[{"delta":{"content":"追加"}}]}\n\ndata: {"error":{}}',
+        "missing_terminal",
+      ],
+      [
+        "再生成",
+        null,
         'data: {"choices":[{"finish_reason":"future_reason"}]}\n\ndata: [DONE]',
         "future_reason",
       ],

@@ -417,53 +417,137 @@ describe("structured browser AI transport", () => {
     },
   );
 
-  it("keeps the first provider terminal when the stream errors afterward", async () => {
-    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const encoder = new TextEncoder();
-    mockFetch.mockResolvedValueOnce(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(streamController) {
-            controller = streamController;
-            streamController.enqueue(
-              encoder.encode(
-                [
-                  'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}',
-                  'data: {"choices":[{"delta":{"content":"must-not-escape"},"finish_reason":"length"}]}',
-                  "data: {malformed-json",
-                  "",
-                ].join("\n\n"),
-              ),
-            );
-          },
-        }),
-        { status: 200, headers: { "content-type": "text/event-stream" } },
-      ),
-    );
-    const transport = createBrowserAiTransport();
-    const text: string[] = [];
-    const done: string[] = [];
-    const running = transport.stream?.(
-      {
-        operation: "chat",
-        streamId: "stream-terminal-then-error",
-        provider: "openai",
-        model: "gpt-4o-mini",
-        apiKey: "sk-test",
-        messages: [{ role: "user", content: "continue" }],
-      },
-      {
-        text: (delta) => text.push(delta),
-        done: (payload) => done.push(payload.stopReason),
-      },
-    );
-    await vi.waitFor(() => expect(text).toEqual(["final"]));
+  it.each([
+    ["追加なし", "", "end_turn"],
+    [
+      "本文",
+      'data: {"choices":[{"delta":{"content":"must-not-escape"},"finish_reason":"length"}]}',
+      "missing_terminal",
+    ],
+    [
+      "道具",
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}',
+      "missing_terminal",
+    ],
+    [
+      "error と同じフレームの本文",
+      'data: {"choices":[{"delta":{"content":"late"},"finish_reason":"error"}]}',
+      "missing_terminal",
+    ],
+    [
+      "error と同じフレームの道具",
+      'data: {"error":{},"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}',
+      "missing_terminal",
+    ],
+    [
+      "配列の本文",
+      'data: {"choices":[{"delta":{"content":[{"type":"text","text":"late"}]}}]}',
+      "missing_terminal",
+    ],
+    [
+      "空の本文と推論",
+      'data: {"choices":[{"delta":{"content":"","reasoning":"think","tool_calls":[]}}]}',
+      "end_turn",
+    ],
+  ])(
+    "正常終端後に本文・道具が届いた場合だけ切断を欠落扱いにする（%s）",
+    async (_label, late, expected) => {
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const sse = [
+        'data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}',
+        late,
+        'data: {"usage":{"completion_tokens":3}}',
+        "data: {malformed-json",
+        "",
+      ].join("\n\n");
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(streamController) {
+              controller = streamController;
+              controller.enqueue(new TextEncoder().encode(sse));
+            },
+          }),
+        ),
+      );
+      const text: string[] = [];
+      const done = vi.fn();
+      const running = createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "stream-terminal-then-error",
+          provider: "openai",
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text: (delta) => text.push(delta), done },
+      );
+      await vi.waitFor(() => expect(text).toEqual(["final"]));
+      controller.error(new Error("Authorization: Bearer must-not-surface"));
+      await expect(running).resolves.toBeUndefined();
+      expect(text).toEqual(["final"]);
+      expect(done).toHaveBeenCalledExactlyOnceWith({
+        stopReason: expected,
+        inputTokens: undefined,
+        outputTokens: 3,
+      });
+    },
+  );
 
-    controller?.error(new Error("Authorization: Bearer must-not-surface"));
-    await expect(running).resolves.toBeUndefined();
-    expect(text).toEqual(["final"]);
-    expect(done).toEqual(["end_turn"]);
-  });
+  it.each([
+    ["openai", "[DONE]", "", "end_turn"],
+    [
+      "openai",
+      '{"choices":[{"finish_reason":"stop"}]}',
+      '{"choices":[{"delta":{"content":"late"}}]}',
+      "missing_terminal",
+    ],
+    [
+      "openai",
+      "[DONE]",
+      '{"choices":[{"delta":{"function_call":{"name":"test"}}}]}',
+      "missing_terminal",
+    ],
+    ["anthropic", '{"type":"message_stop"}', "", "end_turn"],
+    [
+      "anthropic",
+      '{"type":"message_stop"}',
+      '{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}',
+      "missing_terminal",
+    ],
+    [
+      "anthropic",
+      '{"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
+      '{"type":"content_block_start","content_block":{"type":"tool_use"}}',
+      "missing_terminal",
+    ],
+  ] as const)(
+    "%s の終端 %s 後の error は追加の本文・道具 %j があるときだけ欠落にする",
+    async (provider, terminal, late, expected) => {
+      const frames = [terminal, late, '{"type":"error"}', "[DONE]"]
+        .filter(Boolean)
+        .map((data) => `data: ${data}\n\n`);
+      mockFetch.mockResolvedValueOnce(new Response(frames.join("")));
+      const text = vi.fn();
+      const done = vi.fn();
+      await createBrowserAiTransport().stream?.(
+        {
+          operation: "chat",
+          streamId: "late-error",
+          provider,
+          model: "test",
+          apiKey: "test",
+          messages: [],
+        },
+        { text, done },
+      );
+      expect(text).not.toHaveBeenCalled();
+      expect(done).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ stopReason: expected }),
+      );
+    },
+  );
 
   it("keeps same-operation streams isolated by streamId and aborts only the target", async () => {
     let firstSignal: AbortSignal | undefined;
