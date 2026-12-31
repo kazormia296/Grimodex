@@ -39,6 +39,7 @@
 
 - `{ "v": 1, "tool", "count", "targets": [{ "kind", "id" }], "omitted"? }`。key の順は固定。
 - 入れるのは、台帳の引数と `target_basis` に既にある値（種別と id）だけ。永続の保存範囲を増やさない。
+- 例外は記憶を使わない Mastra の回。台帳に引数を残さないので、承認待ちの行の対象の種別と id は台帳に無い値になる。これは、押した承認が読んだ時の対象に効くことを照合する最小の値で、続きから再開するための控えではない。回が終端になると `CLEAR_TERMINAL_INTERACTIONS_SQL` が同じ行の `request`・`resolution`・`target_basis` を空にする（[DR-A3-35](a3-durable-agentrun-decisions.md#dr-a3-35-台帳に全文を残す道具と記憶を使わない回2026-12-31統合の決定)）。
 - `count` は対象の全件数。`targets` は 50 件まで（超えた分は `omitted`）。64 KiB を超えるときは `targets` を削る。
 - この件数と容量は保存する summary の上限。削除時の子の照合と表示には DR-A2-16・17 の全件確認が必要で、省略した集合から承認を開かない。
 - 新規作成は対象が無いので `count: 0`。モデル由来の値は入れない。

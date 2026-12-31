@@ -1,10 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
-import {
-  AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES,
-  AGENT_RUN_RESUME_ACK_DEADLINE_MS,
-} from "../shared/agentRunLimits.js";
+import { AGENT_RUN_RESUME_ACK_DEADLINE_MS } from "../shared/agentRunLimits.js";
 import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
@@ -193,10 +190,26 @@ interface RunBinding extends RunKey {
   chatSessionId: string;
 }
 
+export interface MastraRunOrigin {
+  request: string;
+  activeSceneId: string | null;
+  effectiveSceneId: string | null;
+  language: "ja" | "en";
+  limits: AgentRunStartW0["limits"];
+}
+
+type InitialCheckpoint =
+  | ReturnType<typeof buildInitialAgentRunCheckpoint>
+  | {
+      checkpoint: { format: "mastra-resume-1"; origin: MastraRunOrigin };
+      digest: string;
+    };
+
 interface StartInput extends RunBinding {
   route: "legacy" | "mastra";
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
+  mastraOrigin?: MastraRunOrigin;
   /** 回の開始時の記憶設定。Native の経路識別とは別に Main 内だけで使う。 */
   mastraMemoryEnabled?: boolean;
   userMessageId: string;
@@ -314,19 +327,12 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
+// 全文を残す引数の大きさの上限は Native が検査する。残さない引数には掛けない。
 function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
-  if (
-    run.route === "legacy" ||
+  return run.route === "legacy" ||
     (run.mastraMemoryEnabled && MASTRA_APPROVAL_TOOLS.has(name))
-  )
-    return input;
-  // Native には全文を渡さないので、省略前に同じ引数上限を検査する。
-  if (
-    Buffer.byteLength(JSON.stringify(input)) >
-    AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES
-  )
-    throw new Error("AGENT_RUN_LEDGER_TOO_LARGE");
-  return null;
+    ? input
+    : null;
 }
 
 interface TrackedRun {
@@ -834,7 +840,7 @@ export function createAgentRunRecorder({
     scope: Workspace,
     input: StartInput,
     binding: RunBinding,
-    initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>,
+    initialCheckpoint: InitialCheckpoint,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
     if (input.mastraMemoryTurn && input.route !== "mastra")
@@ -904,10 +910,11 @@ export function createAgentRunRecorder({
         assistantMessageId: payload.originAssistantMessageId,
       },
       state,
-      checkpoint: initialCheckpoint && {
-        value: initialCheckpoint.checkpoint,
-        step: 1,
-      },
+      // Mastra の段 0 以降の更新は記憶側の取引だけが行う。
+      checkpoint:
+        initialCheckpoint && "v" in initialCheckpoint.checkpoint
+          ? { value: initialCheckpoint.checkpoint, step: 1 }
+          : undefined,
       issuedProvenance: new Map(),
       dirty: false,
       pendingTransitions: 0,
@@ -1988,8 +1995,24 @@ export function createAgentRunRecorder({
       if (scope.quiescing) return refused;
       if (!isEnabled()) return { kind: "not_recording" };
       const { w0, userMessage } = input;
-      let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
-      if (w0 !== undefined) {
+      let initialCheckpoint: InitialCheckpoint;
+      if (input.mastraOrigin !== undefined) {
+        if (
+          input.route !== "mastra" ||
+          !input.mastraMemoryTurn ||
+          input.supersede !== undefined ||
+          w0 !== undefined
+        )
+          return refused;
+        const checkpoint = {
+          format: "mastra-resume-1" as const,
+          origin: structuredClone(input.mastraOrigin),
+        };
+        initialCheckpoint = {
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        };
+      } else if (w0 !== undefined) {
         if (
           input.route !== "legacy" ||
           input.mastraMemoryTurn ||

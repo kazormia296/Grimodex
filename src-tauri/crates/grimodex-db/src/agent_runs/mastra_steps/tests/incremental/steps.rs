@@ -545,6 +545,31 @@ fn 返事が終われば消える完了失敗停止回収破棄置き換え() {
     for path in ["complete", "fail", "stop", "recover", "discard", "replace"] {
         let db = started();
         both(&db);
+        runs::append_tool_calls(
+            &db,
+            "m",
+            "owner",
+            vec![runs::LedgerEntry {
+                tool_call_id: "next".into(),
+                name: "delete_event".into(),
+                canonical_args: json!({"eventId":"private-args"}),
+                args_digest: "digest".into(),
+                execution_id: "execution".into(),
+                chat_message_id: "sdk-assistant".into(),
+                main_owned_provenance_id: "provenance".into(),
+                model: "model".into(),
+                capability_state: runs::CapabilityState::NotIssued,
+                execution_state: runs::ExecutionState::Pending,
+            }],
+        )
+        .unwrap();
+        let ledger = || {
+            scalar::<String>(
+                &db,
+                "SELECT tool_call_ledger FROM agent_runs WHERE run_id='m'",
+            )
+        };
+        assert!(ledger().contains("private-args"));
         save_owned(&db, "copy", "user").unwrap();
         match path {
             "discard" | "replace" => {
@@ -557,6 +582,7 @@ fn 返事が終われば消える完了失敗停止回収破棄置き換え() {
                     runs::InterruptReason::AppShutdown,
                 )
                 .unwrap();
+                assert!(ledger().contains("private-args"));
                 if path == "discard" {
                     runs::discard_run(&db, "m", "owner", 1).unwrap();
                 } else {
@@ -622,6 +648,7 @@ fn 返事が終われば消える完了失敗停止回収破棄置き換え() {
             }
         }
         assert!(scalar::<bool>(&db,"SELECT checkpoint IS NULL AND checkpoint_digest IS NULL FROM agent_runs WHERE run_id='m'"));
+        assert_eq!(ledger(), "[]", "{path}");
         for n in 1..=2 {
             let raw = body(&db, n);
             assert!(MARKERS.iter().all(|s| !raw.contains(s)), "{path}");
@@ -630,7 +657,8 @@ fn 返事が終われば消える完了失敗停止回収破棄置き換え() {
             let first = &row["parts"][0]["toolInvocation"];
             assert_eq!(first["toolName"], "read_scene");
             assert_eq!(first["sourceBasis"], filling(n)["sourceBasis"]);
-            assert_eq!(first["exposure"], json!([item()]));
+            assert_eq!(first["exposure"], json!([item()]), "{path}: step {n}");
+            assert_eq!(first["args"], digest_value(&opening(n)["calls"][0]["args"]));
             assert_eq!(first["result"], digest_value(&json!("private-result")));
             assert_eq!(
                 row["parts"][1]["toolInvocation"]["state"],

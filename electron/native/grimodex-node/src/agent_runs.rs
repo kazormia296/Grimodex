@@ -1,5 +1,6 @@
 //! Main-only AgentRun operations and the Native workspace owner lock.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,10 @@ use crate::{
     Backend,
 };
 
+/// この process で作った owner の id。Backend が 1 つであることは Native では保証しないため、
+/// process 全体で 1 つだけ持つ。DB と log には書かない。
+static PROCESS_OWNER_IDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 pub(crate) struct WorkspaceOwner {
     path: PathBuf,
     id: String,
@@ -51,6 +56,10 @@ impl WorkspaceOwner {
             return Ok(Arc::clone(owner));
         }
         let id = uuid::Uuid::new_v4().to_string();
+        PROCESS_OWNER_IDS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+            .insert(id.clone());
         let lock = db_runs::try_lock_owner(path, &id)?;
         let owner = Arc::new(Self {
             path: path.to_path_buf(),
@@ -1333,9 +1342,19 @@ impl Backend {
                 .map(EvidencePayload::as_evidence)
                 .collect();
             let mut recovered = Vec::new();
-            for old_owner in db_runs::list_owners_with_active_runs(db)? {
+            for old_owner in db_runs::list_owners_to_recover(db)? {
                 if old_owner != owner.id {
-                    let result = db_runs::recover_owner(
+                    // この process の owner の承認待ちは、次の起動まで残す。
+                    let recover = if PROCESS_OWNER_IDS
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+                        .contains(&old_owner)
+                    {
+                        db_runs::recover_owner
+                    } else {
+                        db_runs::recover_other_process_owner
+                    };
+                    let result = recover(
                         db,
                         &owner.path,
                         &old_owner,

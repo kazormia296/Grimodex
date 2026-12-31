@@ -174,6 +174,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
 
     const { recorder } = openLifecycle(built.recording);
     expect(built.recording.approvalRecorder).toBe(recorder);
+    expect(built.recording.memoryRunRecorder).toBe(recorder);
     await expect(recorder.start(turn)).resolves.toMatchObject({
       kind: "recorded",
     });
