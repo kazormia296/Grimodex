@@ -1188,6 +1188,142 @@ it.each([
   60_000,
 );
 
+/** 記憶ありで、構成案を順に返す回の下ごしらえ。 */
+async function treePlanFixture(
+  calls: readonly { id: string; synopsis: string }[],
+) {
+  const f = await fixture();
+  await f.native.authorMemorySettingSet!(f.workspace, f.projectId, {
+    key: "workingMemory",
+    value: true,
+  });
+  const name = "apply_ai_tree_plan";
+  for (const { id, synopsis } of calls)
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [{ type: "tool_use", id, name, input: treePlan(synopsis) }],
+        stopReason: "tool_use",
+      }),
+    );
+  const request = {
+    ...f.request,
+    tools: [name] as const,
+    loop: {
+      ...f.request.loop,
+      language: "ja" as const,
+      contextWindow: 1_000_000,
+    },
+  };
+  return { f, name, request };
+}
+
+it("大きさで断った ID を次の応答が承認の引数に使い、作者が拒んでも印を付けない", async () => {
+  const synopsis = "あ".repeat(90_000);
+  const { f, name, request } = await treePlanFixture([
+    { id: "reused", synopsis },
+    { id: "reused", synopsis: "短い概要" },
+  ]);
+  const turn = f.generate(request);
+  onTestFinished(async () => {
+    f.owner.forceStopForProfileEgress();
+    await turn.catch(() => undefined);
+  });
+  await Promise.race([
+    vi.waitFor(() => expect(f.approvalNotice).toHaveBeenCalledOnce(), {
+      timeout: 30_000,
+    }),
+    turn.then(() => {
+      throw new Error("承認待ちなし");
+    }),
+  ]);
+  const { interactionId } = f.approvalNotice.mock.calls[0]![2] as {
+    interactionId: string;
+  };
+  expect(
+    await f.approval.answer({
+      senderId: f.context.sender.id,
+      projectId: f.projectId,
+      interactionId,
+      decision: "rejected",
+    }),
+  ).toBe("accepted");
+  const result = await turn;
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+
+  const marker = {
+    reason: "request_too_large",
+    digest: agentToolInputDigest(name, treePlan(synopsis)),
+  };
+  const inputs = [marker, treePlan("短い概要")];
+  const tooLarge = AGENT_APPROVAL_FIXED_TEXT_LOCALES.ja.tooLarge;
+  const rejected = AGENT_RUN_FIXED_TEXT_LOCALES.ja.rejected;
+  const uses = ({ messages }: AgentWireArgs) =>
+    messages.flatMap((m) => (m.role === "assistant" ? (m.toolUses ?? []) : []));
+  const results = ({ messages }: AgentWireArgs) =>
+    messages.filter(({ role }) => role === "tool_result");
+  if (result.status !== "completed") throw new Error("回が未完了");
+  expect(result.loopResult?.toolCallRecords.map((r) => r.params)).toEqual(
+    inputs,
+  );
+  expect(f.send).toHaveBeenCalledTimes(3);
+  expect(uses(f.send.mock.calls[2]![0]).map((u) => u.input)).toEqual(inputs);
+  expect(results(f.send.mock.calls[2]![0])).toMatchObject([
+    { content: `Error: ${tooLarge}` },
+    { content: `Error: ${rejected}` },
+  ]);
+  const saved = await f.db
+    .prepare(
+      `SELECT p.parts_json FROM chat_messages m
+       JOIN mastra_message_parts p ON p.message_id=m.id
+       WHERE m.session_id=? AND m.role='assistant'`,
+    )
+    .all(request.chatSessionId);
+  const { parts } = JSON.parse(String(saved[0]!.parts_json));
+  expect(
+    parts.flatMap((p: { toolInvocation?: { args: unknown } }) =>
+      p.toolInvocation ? [p.toolInvocation.args] : [],
+    ),
+  ).toEqual(inputs);
+  await f.finish(request, f.context, "completed", result);
+
+  const next = {
+    ...request,
+    turnId: randomUUID(),
+    chatMessageId: randomUUID(),
+    userMessageId: randomUUID(),
+  };
+  const recalled = await f.generate(next);
+  expect(recalled).toMatchObject({ status: "completed" });
+  expect(uses(f.send.mock.calls[3]![0]).map((u) => u.input)).toEqual(inputs);
+  await f.finish(next, f.context, "completed", recalled);
+}, 60_000);
+
+it("大きさで断った承認の呼び出しも、監査の応答には引数の全文が残る", async () => {
+  const synopsis = "あ".repeat(90_000);
+  const { f, request } = await treePlanFixture([{ id: "large", synopsis }]);
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed" });
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as {
+    events: {
+      eventType: string;
+      payload: { response?: { blocks?: unknown[] } };
+    }[];
+  };
+  const [first] = events.filter((e) => e.eventType === "response.completed");
+  expect(first?.payload.response?.blocks).toMatchObject([
+    { type: "tool_use", id: "large", input: treePlan(synopsis) },
+  ]);
+  await f.finish(request, f.context, "completed", result);
+}, 60_000);
+
 // 起点を控えない回でも、承認の道具は答えの通りに一度だけ決着し、同じ回の続きが動く。
 it.each([
   ["at the origin limit", 262_144, "approved", true],

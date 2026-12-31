@@ -2,17 +2,18 @@ import { createHash } from "node:crypto";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import { AGENT_APPROVAL_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
+import {
+  isMastraRefusedApprovalArgs,
+  MASTRA_APPROVAL_TOOLS,
+} from "../shared/mastraRefusedApprovalArgs.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
 
 /** Main-owned list; renderer tool classifications never authorize this set. */
 export const AGENT_APPROVAL_PROTECTED_TOOLS: ReadonlySet<string> =
   new Set<string>(AGENT_APPROVAL_PROTECTED_TOOL_NAMES);
 
-export const MASTRA_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
-  "delete_event",
-  "remove_event_relation",
-  "apply_ai_tree_plan",
-]);
+export { MASTRA_APPROVAL_TOOLS };
+export type { MastraRefusedApprovalArgs } from "../shared/mastraRefusedApprovalArgs.js";
 
 export function mastraApprovalArgsTooLarge(
   name: string,
@@ -38,23 +39,10 @@ export function mastraApprovalArgsTooLarge(
   );
 }
 
-export type MastraRefusedApprovalArgs = {
-  reason: "request_too_large";
-  digest: string;
-};
-
 /** Native は失敗の文も JSON の照合値で保存する。印だけでは固定文に戻さない。 */
 export function recalledMastraApprovalError(call: Record<string, unknown>) {
   const { toolName, state, args, errorText } = call;
-  if (
-    state !== "output-error" ||
-    typeof toolName !== "string" ||
-    !MASTRA_APPROVAL_TOOLS.has(toolName) ||
-    !hasFields(args, ["reason", "digest"]) ||
-    args.reason !== "request_too_large" ||
-    typeof args.digest !== "string" ||
-    !/^[a-f0-9]{64}$/.test(args.digest)
-  )
+  if (state !== "output-error" || !isMastraRefusedApprovalArgs(toolName, args))
     return;
   return Object.values(AGENT_APPROVAL_FIXED_TEXT_LOCALES).find(
     ({ tooLarge }) =>

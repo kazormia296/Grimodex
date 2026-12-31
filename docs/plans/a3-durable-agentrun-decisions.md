@@ -1164,6 +1164,11 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
    - 行が残っても、回は生きていると扱わない。回収で中断になり、開き直した作業場では `ownedByCaller` が false になる。試験は `electron/native/grimodex-node/test/agent-runs.test.mjs` の「an approval opened in this process survives workspace switches until the next process」（1620 行）と、`src-tauri/crates/grimodex-db/src/agent_runs_schema_tests/approval_recovery.rs` の `同じ起動で中断した回の承認待ちは次の起動まで残る`（359 行）。
    - owner の取得が途中で失敗した id は、どの行にも書かれない。`WorkspaceOwner::acquire` は id を集合へ入れた後で `try_lock_owner(path, &id)?` を呼び、失敗はそこで返る（`electron/native/grimodex-node/src/agent_runs.rs` の 58〜63 行）。id を持つ `WorkspaceOwner` は lock の後にしか作られず（64 行）、行の owner はその `id` から書く。`try_lock_owner` は lock の file だけを開き、DB に触れない（`src-tauri/crates/grimodex-db/src/agent_runs.rs` の 2792 行）。失敗した id は集合に残るが、どの行にも無いので回収の対象に現れない。この点はコードの読みによる（専用の試験は無い）。
 
+**大きさで断った承認の呼び出しの印**。記憶を使う Mastra の回で、引数が 1 件の上限を超えて実行前に断った承認の呼び出しは、会話の道具の記録と記憶の部品の引数を `{"reason":"request_too_large","digest":"…"}` にする。`digest` は元の引数の照合値（正規形の SHA-256、小文字 hex 64 桁）。印として扱うのは、承認の 3 道具・失敗の状態・この鍵の形（キーはこの 2 つだけ）・照合値の形がそろう時だけ。監査の記録は応答の全文を残す。
+
+- 想起：保存した結果の照合値が、断りの固定文（日英）の照合値と一致する時に、固定文へ戻す。
+- 画面と会話の書き出し（ZIP の `chats/`）：引数を出さず、引数の無い呼び出しと同じ形にする。失敗の状態は、結果の文が断りの固定文であることで見る。
+
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
 ### DR-A3-33／34 の境界と終了
