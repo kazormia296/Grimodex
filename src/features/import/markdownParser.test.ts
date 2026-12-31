@@ -73,6 +73,42 @@ Content here.
     expect(result.chapters[0]?.scenes[0]?.bodyMarkdown).toBe("Content here.");
   });
 
+  it.each([
+    ["作品名の直後", "PRE"],
+    ["同じ深さの見出しが続く場合", "PRE\n## T2"],
+  ])("%s: 最初の章より前の本文を残す", (_, before) => {
+    const body = "B\n```sh\n# x\n```";
+    const result = parseMarkdownSingle(
+      `## T\n${before}\n### C\n#### S\n${body}`,
+    );
+    expect(result.projectTitle).toBe("T");
+    expect(result.chapters).toMatchObject([
+      {
+        title: "C",
+        scenes: [{ title: "S", bodyMarkdown: `${before}\n${body}` }],
+      },
+    ]);
+  });
+
+  it("単一ファイルの場面内の「# 」を本文に残す", () => {
+    const result = parseMarkdownSingle("# C\n## S1\nA\n# \nB");
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S1", bodyMarkdown: "A\n# \nB" }] },
+    ]);
+  });
+
+  it("単一ファイルの先頭の「# 」で章の深さを変えない", () => {
+    const result = parseMarkdownSingle("# \n## A\nx\n## B\ny");
+    expect(result.chapters.map((chapter) => chapter.title)).toEqual(["A", "B"]);
+  });
+
+  it("空白2個の作品名から空の章を作らない", () => {
+    const result = parseMarkdownSingle("#  \n## A\n### B\nx");
+    expect(result.chapters).toMatchObject([
+      { title: "A", scenes: [{ title: "B", bodyMarkdown: "x" }] },
+    ]);
+  });
+
   it("単一 Markdown: 正規の章・場面見出しがあってもコード内の # 行で分割しない", () => {
     const body = "Intro\n\n```\n# KEEP-COMMENT\ncode\n```";
     const parsed = parseMarkdownSingle(`# Chapter\n## First\n${body}`);
@@ -108,7 +144,8 @@ Content here.
     ["* ~~~md", "  ~~~~"],
     ["+ ```", "```"],
   ])("リストの %s を「%s」で閉じた後の場面を分ける", (open, close) => {
-    const body = `${open}\n  code\n# Comment\n${close}`;
+    // master と CommonMark ともに行頭の # はリストを終える見出しで、字下げした # は本文。
+    const body = `${open}\n   code\n   # Comment\n${close}`;
     const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
     expect(result.chapters).toMatchObject([
       {
@@ -121,12 +158,30 @@ Content here.
     ]);
   });
 
+  it("リストの途中でも行頭の # Comment で章を分ける", () => {
+    const result = parseMarkdownSingle(
+      "# C\n## S1\n- ```\n  code\n# Comment\n  ```\n## S2\nEnd",
+    );
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S1", bodyMarkdown: "- ```\n  code" }] },
+      {
+        title: "Comment",
+        scenes: [
+          { title: "Comment", bodyMarkdown: "  ```" },
+          { title: "S2", bodyMarkdown: "End" },
+        ],
+      },
+    ]);
+  });
+
   it.each([
     ["タブ", "- ```\n  One\n\t```", "```md\nTwo\n```"],
     ["深い閉じ", "- ```\n  One\n    ```", "```md\nTwo\n```"],
     ["行頭の閉じ", "- ```\n  One\n```", "```md\nTwo\n```"],
     ["閉じ忘れ", "- ```\n  One", "```md\nTwo\n```"],
     ["閉じ忘れと言語指定なし", "- ```\n  One", "```\nTwo\n```"],
+    ["次の場面も閉じ忘れ", "- ```\n  One", "```\nTwo"],
+    ["次の場面で字下げ", "- ```\n  One", "  ```\n  Two\n  ```"],
   ])("リストの%s: 次のコードのある場面を分ける", (_, first, second) => {
     const result = parseMarkdownSingle(
       `# C\n## S1\n${first}\n## S2\n${second}`,
@@ -229,21 +284,49 @@ Content here.
     ]);
   });
 
-  it("フェンス・リスト・空見出し・改行の組み合わせで題名と本文に全行が残る", () => {
-    // 空行と空見出しを除き、列挙した構造見出しだけ # と区切り空白を外す。
-    const headings = ["# C", "## S1", "## S2", "#  ", "##  "];
-    const sources = [
-      "Intro\n```\n# x\nCODE\n```\n# C\n## S1\nB",
-      "##  \r\nBODY\r\n## S2\r\nEND",
-      "#  \nBODY\n# C\n## S1\n~~~\n## S2\n~~~\nEND",
-      "# C\n## S1\n- ```\n  CODE\n\t```\n## S2\nEND".replaceAll("\n", "\r\r\n"),
-      "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# x\n```\nEND",
-      "# C\n## S1\n````\nOne\n```md\n# x\n```\nEND",
-      // 除外: 1 行目の「# 」、2・6 行目の「## 」、3・5・7・9 行目の空行。
-      "# C\n## S1\n\n　朝。\n\n## S2\n\n　夜。\n",
+  it("フェンス・リスト・空見出し・改行の全行が題名と本文に過不足なく残る", () => {
+    // 除くのはこの一覧の見出し記号と区切り空白、各入力で指定した前後の空行だけ。
+    const headings = [
+      "# C",
+      "## S1",
+      "## S2",
+      "#  ",
+      "##  ",
+      "## T",
+      "### C",
+      "#### S",
     ];
-    for (const source of sources) {
-      const { chapters } = parseMarkdownSingle(source);
+    const sources: {
+      source: string;
+      blanks?: number[];
+      synthetic?: string[];
+    }[] = [
+      { source: "Intro\n```\n# x\nCODE\n```\n# C\n## S1\nB" },
+      { source: "##  \r\nBODY\r\n## S2\r\nEND", synthetic: ["", "S2"] },
+      {
+        source: "#  \nBODY\n# C\n## S1\n~~~\n## S2\n~~~\nEND",
+        synthetic: [""],
+      },
+      {
+        source: "# C\n## S1\n- ```\n  CODE\n\t```\n## S2\nEND".replaceAll(
+          "\n",
+          "\r\r\n",
+        ),
+      },
+      { source: "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# x\n```\nEND" },
+      { source: "# C\n## S1\n````\nOne\n```md\n# x\n```\nEND" },
+      {
+        source: "# C\n## S1\n\n　朝。\n\n## S2\n\n　夜。\n",
+        blanks: [3, 5, 7, 9],
+      },
+      {
+        source:
+          "# C\r\n## S1\r\n- ~~~md\r\n  # x  \r\n  ~~~\r\n## S2\r\n　夜。  \r\n\r\n　終。",
+      },
+      { source: "## T\nPRE\n## T2\n### C\n#### S\nB\n```sh\n# x\n```" },
+    ];
+    for (const { source, blanks = [], synthetic = [] } of sources) {
+      const { projectTitle, chapters } = parseMarkdownSingle(source);
       const imported = chapters.flatMap((chapter) => [
         chapter.title,
         ...chapter.scenes.flatMap((scene) => [
@@ -251,14 +334,15 @@ Content here.
           ...(scene.bodyMarkdown ?? "").split("\n"),
         ]),
       ]);
-      for (const line of source.split(/\r*\n/)) {
-        const value = headings.includes(line)
-          ? line.replace(/^#+ +/, "")
-          : line;
-        if (!value.trim()) continue;
-        expect(imported, source).toContain(value);
-        imported.splice(imported.indexOf(value), 1);
-      }
+      if (projectTitle !== "Imported Project") imported.push(projectTitle);
+      const expected = source.split(/\r*\n/).flatMap((line, i) => {
+        if (blanks.includes(i + 1)) return [];
+        return headings.includes(line) ? line.replace(/^#+ +/, "") : line;
+      });
+      // 章直下の本文用に自動生成する場面名も数え、同じ行の余分な複製を検出する。
+      expect(imported.sort(), source).toEqual(
+        [...expected, ...synthetic].sort(),
+      );
     }
   });
 
