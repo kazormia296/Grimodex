@@ -176,6 +176,12 @@ Content here.
     ]);
   });
 
+  it("本文の前後の空行だけを除き、全角字下げと段落間の空行を残す", () => {
+    const body = "　第一段落。\n\n　第二段落。";
+    const result = parseMarkdownSingle(`# C\n## S1\n\n\n${body}\n\n`);
+    expect(result.chapters[0]?.scenes[0]?.bodyMarkdown).toBe(body);
+  });
+
   it("場面にある空白だけの行と題名のない ## 行は従来どおり残す", () => {
     const body = "   \nBody\n## \nLine";
     const result = parseMarkdownSingle(`# C\n## S1\n${body}`);
@@ -233,6 +239,8 @@ Content here.
       "# C\n## S1\n- ```\n  CODE\n\t```\n## S2\nEND".replaceAll("\n", "\r\r\n"),
       "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# x\n```\nEND",
       "# C\n## S1\n````\nOne\n```md\n# x\n```\nEND",
+      // 除外: 1 行目の「# 」、2・6 行目の「## 」、3・5・7・9 行目の空行。
+      "# C\n## S1\n\n　朝。\n\n## S2\n\n　夜。\n",
     ];
     for (const source of sources) {
       const { chapters } = parseMarkdownSingle(source);
@@ -381,6 +389,16 @@ describe("parseMarkdownMulti", () => {
       { title: "First", bodyMarkdown: "```sh\n# Comment\n```" },
       { title: "Title", bodyMarkdown: `${code}\nBody\n# Later` },
     ]);
+  });
+
+  it("フォルダと ZIP で H1 を除いた本文の全角字下げと行末の半角空白を残す", () => {
+    const body = "　第一段落。  \n\n　第二段落。  ";
+    const content = `# 場面\n\n${body}\n\n`;
+    const expected = [{ title: "場面", bodyMarkdown: body }];
+    const folder = parseMarkdownMulti([{ relPath: "scene.md", content }]);
+    const zip = parseMarkdownZip(makeZip({ "scene.md": content }));
+    expect(folder.tree).toMatchObject(expected);
+    expect(zip.tree).toMatchObject(expected);
   });
 
   it("parses markdown zip", () => {
