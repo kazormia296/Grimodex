@@ -30,6 +30,7 @@ type ChatNavigationState = Pick<
       ChatState,
       | "activeSessionId"
       | "streamingSessionIds"
+      | "hasQueuedSend"
       | "turnStartGeneration"
       | "cancelRateLimitRetry"
       | "pendingUserQuestionBySession"
@@ -130,7 +131,8 @@ export function installChatNavigationBlockers(input: {
   });
   // 終了や切替の前の確認（chatStopConfirm）が使う。
   registerActiveTurnStopper({
-    isActive,
+    // 前の回の解放後、次の送信が枠を取るまでの確認でも列を停止する。
+    isActive: () => isActive() || !!input.getState().hasQueuedSend,
     scope: () => {
       const state = input.getState();
       const sessionId = state.activeSessionId ?? null;

@@ -35,10 +35,12 @@ export function kakuyomuBodyToProseMirror(text: string): string {
 
 function trimTrailingWhitespaceLines(text: string): string {
   const lines = text.split("\n");
-  while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
-    lines.pop();
-  }
+  removeTrailingBlankLines(lines);
   return lines.join("\n");
+}
+
+function removeTrailingBlankLines(lines: string[]): void {
+  while (lines.at(-1)?.trim() === "") lines.pop();
 }
 
 function splitParagraphBlocks(text: string): InlineNode[][] {
@@ -225,11 +227,46 @@ function trimSuffixFromLastText(nodes: InlineNode[], suffix: string): void {
   }
 }
 
-/** Split Kakuyomu 【section】 formatted text into key→value map. */
-export function parseKakuyomuSections(text: string): Map<string, string> {
+const SECTION_HEADER = /^【([^】]+)】$/;
+const COUNTED_BODY = /^本文（(\d+)行）$/;
+const KNOWN_SECTION_KEYS = new Set([
+  "タイトル",
+  "作者名",
+  "連載状態",
+  "ジャンル",
+  "キャッチコピー",
+  "紹介文（1行）",
+  "セルフレイティング",
+  "タグ",
+  "イメージカラー",
+  "作成日時",
+  "更新日時",
+  "公開日時",
+  "文字数",
+  "目次",
+  "本文",
+]);
+
+function skipBlankLines(lines: string[], index: number): number {
+  while (lines[index]?.trim() === "") index++;
+  return index;
+}
+
+interface KakuyomuSections {
+  sections: Map<string, string>;
+  bodyBoundary?: { heading: string };
+  lineCountMismatch?: { declared: number; actual: number };
+}
+
+/** Split Kakuyomu 【section】 formatted text and report episode body boundaries. */
+export function parseKakuyomuSections(
+  text: string,
+  source: "about" | "episode" = "episode",
+): KakuyomuSections {
   const normalized = text.replace(/\r\n/g, "\n").replace(/^\uFEFF/, "");
   const lines = normalized.split("\n");
   const sections = new Map<string, string>();
+  const result: KakuyomuSections = { sections };
   let currentKey: string | null = null;
   let valueLines: string[] = [];
 
@@ -239,11 +276,38 @@ export function parseKakuyomuSections(text: string): Map<string, string> {
     valueLines = [];
   }
 
-  for (const line of lines) {
-    const m = /^【([^】]+)】$/.exec(line);
+  for (const [index, line] of lines.entries()) {
+    const m = SECTION_HEADER.exec(line);
     if (m) {
       flush();
       currentKey = m[1]!;
+      if (source === "episode" && currentKey.startsWith("本文")) {
+        valueLines = lines.slice(index + 1);
+        if (valueLines.at(-1) === "") valueLines.pop();
+        const count = COUNTED_BODY.exec(currentKey);
+        if (!count) break;
+
+        // 本文の開始見出しを含め、一度出た見出しは再登場しても本文として残す。
+        const declared = Number(count[1]);
+        const end = skipBlankLines(valueLines, declared);
+        const heading = SECTION_HEADER.exec(valueLines[end] ?? "")?.[1];
+        if (
+          heading &&
+          heading !== currentKey &&
+          !sections.has(heading) &&
+          (KNOWN_SECTION_KEYS.has(heading) || COUNTED_BODY.test(heading))
+        ) {
+          result.bodyBoundary = { heading };
+          valueLines.length = end;
+        }
+
+        const actual = valueLines.length;
+        removeTrailingBlankLines(valueLines);
+        if (declared !== actual && declared !== valueLines.length) {
+          result.lineCountMismatch = { declared, actual };
+        }
+        break;
+      }
       continue;
     }
     if (currentKey !== null) {
@@ -251,7 +315,7 @@ export function parseKakuyomuSections(text: string): Map<string, string> {
     }
   }
   flush();
-  return sections;
+  return result;
 }
 
 /** Extract body text from episode sections (matches 【本文（N行）】). */

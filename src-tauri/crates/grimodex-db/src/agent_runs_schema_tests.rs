@@ -3224,6 +3224,37 @@ fn 初期チェックポイントの書き込みに失敗すると開始も取�
 }
 
 #[test]
+fn mastraの読みと承認対象の台帳は回の完了時に空になる() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    let run = RunStart {
+        route: RunRoute::Mastra,
+        ..start("r", "s", "owner")
+    };
+    agent_runs::start_run(&db, &run).expect("start");
+    let read = LedgerEntry {
+        name: "get_scene".into(),
+        canonical_args: json!(null),
+        ..ledger_entry("read")
+    };
+    let write = LedgerEntry {
+        name: "delete_event".into(),
+        canonical_args: json!({"eventId":"event"}),
+        ..ledger_entry("write")
+    };
+    agent_runs::append_tool_calls(&db, "r", "owner", vec![read, write]).expect("append");
+    let (entries, ids) = ledger_and_audit_ids(&db, "r");
+    assert_eq!(ids, [EXECUTION_ID]);
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].canonical_args.is_null());
+    assert!(matches!(entries[0].execution_state, ExecutionState::Pending));
+    assert_eq!(entries[1].canonical_args, json!({"eventId":"event"}));
+    agent_runs::finish_run_without_messages(&db, "r", "owner", 0, TerminalOutcome::Completed)
+        .expect("finish");
+    assert!(ledger_and_audit_ids(&db, "r").0.is_empty());
+}
+
+#[test]
 fn ledger_and_checkpoint_do_not_change_state_version() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["s"]);

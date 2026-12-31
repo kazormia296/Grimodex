@@ -183,6 +183,9 @@ export async function generateCorrelationBoard(
   // 2. cross-reference(本文全文 × rust matcher)。重いが一度きり。
   onProgress?.({ phase: "cross-reference" });
   const report = await buildCrossReferenceReportForProject(projectId);
+  if (report.some((e) => e.unavailable)) {
+    throw new Error(i18next.t("map.correlationDialog.generateFailed"));
+  }
 
   // 3. 共起ペア列挙。
   const sceneSets = transposeToSceneSets(report);
