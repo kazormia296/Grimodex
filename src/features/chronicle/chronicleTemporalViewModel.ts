@@ -68,13 +68,8 @@ function chronicleTemporalLayoutInput(
     scene.queryIdentity
       ? [
           toChronicleLayoutScene({
-            sceneId: scene.sceneId,
+            ...scene,
             queryIdentity: scene.queryIdentity,
-            chronicleStartTime: scene.chronicleStartTime,
-            chronicleStartMinute: scene.chronicleStartMinute,
-            chronicleStartGranularity: scene.chronicleStartGranularity,
-            chroniclePrecision: scene.chroniclePrecision,
-            storyTimeOrder: scene.storyTimeOrder,
           }),
         ]
       : [],
@@ -83,9 +78,12 @@ function chronicleTemporalLayoutInput(
     id: event.eventId,
     timeAxis: { kind: "primary" } as const,
     start: {
-      startTime: event.startTime ?? 0,
+      startTime: event.startTime,
       startMinute: event.startMinute,
       startGranularity: event.startGranularity,
+      endTime: event.endTime,
+      endMinute: event.endMinute,
+      endGranularity: event.endGranularity,
     },
     certainty:
       event.precision === "exact"
@@ -94,11 +92,8 @@ function chronicleTemporalLayoutInput(
           ? ("おおよそ" as const)
           : ("不明" as const),
     linkedSceneIds: event.linkedSceneIds,
-    hasDate: hasChronicleDate({
-      startTime: event.startTime,
-      startMinute: event.startMinute,
-      startGranularity: event.startGranularity,
-    }),
+    linkedSceneLinks: event.linkedSceneLinks,
+    hasDate: hasChronicleDate(event),
   }));
   return {
     timeAxisKey: { kind: "primary" },

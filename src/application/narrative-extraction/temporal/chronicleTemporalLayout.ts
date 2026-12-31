@@ -1,9 +1,18 @@
-import type { ChronicleDateInput } from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
+import type {
+  ChronicleDateInput,
+  ChronicleSpan,
+} from "@/../electron/shared/readDomain/features/chronicle/chronicleSpan";
 import type { Binding } from "@/features/editor/sceneMeta/sceneScopeTypes";
 import type { TemporalTimelineRef } from "@/features/narrative-extraction/temporal/timeline";
 import { temporalTimelineKey } from "@/features/narrative-extraction/temporal/timeline";
+import type { SceneEventLink } from "@/lib/chronicleTemporalInputs";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 import { authorTimeAxis } from "./authorTimeAxis";
+import {
+  drawTimeEvidence,
+  type DrawTimeConflict,
+  type LayoutDate,
+} from "./drawTimeEvidence";
 import { compareStartDates } from "./eventTimeAxisOrder";
 import { sceneTimeAxisOrder } from "./sceneTimeAxisOrder";
 import type { StoryOrderDomainRow } from "./storyOrderAdapter";
@@ -11,7 +20,8 @@ import type { StoryOrderDomainRow } from "./storyOrderAdapter";
 export interface ChronicleLayoutEvent {
   readonly id: string;
   readonly timeAxis: TemporalTimelineRef;
-  readonly start: ChronicleDateInput;
+  readonly start: LayoutDate;
+  readonly linkedSceneLinks?: readonly SceneEventLink[];
   readonly certainty: "確定" | "おおよそ" | "不明";
   readonly linkedSceneIds: readonly string[];
   readonly hasDate: boolean;
@@ -20,7 +30,7 @@ export interface ChronicleLayoutEvent {
 export interface ChronicleLayoutScene {
   readonly id: string;
   readonly timeAxis: Binding["queryIdentity"];
-  readonly date: ChronicleDateInput | null;
+  readonly date: LayoutDate | null;
   readonly certainty: ChronicleLayoutEvent["certainty"];
   readonly sceneTimeAxisOrder: Pick<
     StoryOrderDomainRow,
@@ -49,7 +59,12 @@ export interface ChronicleTemporalLayoutInput {
   readonly calendar: Parameters<typeof compareStartDates>[2];
 }
 
-export type ChronicleLayoutReasonKind = "日付" | "登録" | "因果" | "場面の順";
+export type ChronicleLayoutReasonKind =
+  | "日付"
+  | "登録"
+  | "因果"
+  | "場面の順"
+  | "間に起きる";
 export interface ChronicleLayoutReason {
   readonly kind: ChronicleLayoutReasonKind;
   readonly id: string;
@@ -64,12 +79,14 @@ export interface ChronicleTemporalLayoutSection {
   readonly latestStage: number | null;
   readonly state: "決定" | "未定";
   readonly reasons: readonly ChronicleLayoutReason[];
+  readonly borrowedSpan?: ChronicleSpan;
 }
 
 export interface ChronicleTemporalLayoutResult {
   readonly sections: readonly ChronicleTemporalLayoutSection[];
   readonly storageEventIds: readonly string[];
   readonly disagreements: readonly string[];
+  readonly drawConflicts?: readonly DrawTimeConflict[];
 }
 
 type Node = {
@@ -125,19 +142,22 @@ export function buildChronicleTemporalLayout(
       return axis !== null && temporalTimelineKey(axis) === selected;
     }),
   );
-  const scenes = sorted(
+  const axisScenes = sorted(
     input.scenes.filter((scene) => {
       const axis = authorTimeAxis(
         { sceneId: scene.id, queryIdentity: scene.timeAxis },
         identities,
       );
-      return (
-        axis !== null &&
-        temporalTimelineKey(axis) === selected &&
-        scene.date !== null
-      );
+      return axis !== null && temporalTimelineKey(axis) === selected;
     }),
   );
+  const draw = drawTimeEvidence({
+    events,
+    scenes: axisScenes,
+    calendar: input.calendar,
+  });
+  // 借りた場面は前後のグラフ（登録・場面の順を含む）には加えない。
+  const scenes = axisScenes.filter((scene) => scene.date !== null);
   const nodes: Node[] = [
     ...events.map((event) => ({
       id: `event:${event.id}`,
@@ -146,13 +166,15 @@ export function buildChronicleTemporalLayout(
       date: event.hasDate ? event.start : null,
       certainty: event.certainty,
     })),
-    ...scenes.map((scene) => ({
-      id: `scene:${scene.id}`,
-      kind: "scene" as const,
-      sourceId: scene.id,
-      date: scene.date,
-      certainty: scene.certainty,
-    })),
+    ...axisScenes
+      .filter((scene) => scene.date || draw.borrowed.has(`scene:${scene.id}`))
+      .map((scene) => ({
+        id: `scene:${scene.id}`,
+        kind: "scene" as const,
+        sourceId: scene.id,
+        date: scene.date,
+        certainty: scene.certainty,
+      })),
   ];
   const byEvent = new Map(
     events.map((event) => [event.id, `event:${event.id}`]),
@@ -286,11 +308,16 @@ export function buildChronicleTemporalLayout(
     const before = incoming.get(id)!;
     const after = outgoing.get(id)!;
     const constrained = before.length > 0 || after.length > 0;
-    if (!constrained && kind === "event" && (!date || certainty === "不明")) {
+    const during = draw.during.get(id) ?? [];
+    const borrowed = draw.borrowed.get(id);
+    const positioned =
+      borrowed || (date && (certainty !== "不明" || during.length > 0));
+    if (!constrained && kind === "event" && !positioned) {
       storageEventIds.push(sourceId);
       continue;
     }
     const reasons = [
+      ...during,
       ...before.map(({ reason }) => reason),
       ...after.map(({ reason }) => reason),
     ].sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
@@ -314,26 +341,40 @@ export function buildChronicleTemporalLayout(
         latestStage = Math.max(latestStage, 0);
         if (earliestStage > latestStage)
           [earliestStage, latestStage] = [latestStage, earliestStage];
+        displayStages.set(id, earliestStage);
       }
     }
-    const stage =
-      before.length === 0 && after.length > 0
-        ? displayStages.get(id)!
-        : earliestStage;
     sections.push({
       id: sourceId,
       kind,
-      stage,
+      stage: displayStages.get(id)!,
       earliestStage,
       latestStage,
       state: constrained ? "決定" : "未定",
       reasons,
+      ...(borrowed && { borrowedSpan: borrowed.span }),
     });
+  }
+  // 貸し手の見込みの段も揃ってから、前後の線がない借り手だけを寄せる。
+  for (const [index, section] of sections.entries()) {
+    if (!section.borrowedSpan || section.state === "決定") continue;
+    const { sources } = draw.borrowed.get(`${section.kind}:${section.id}`)!;
+    const stages = sources.map((source) => displayStages.get(source)!);
+    const latestStage = Math.max(...stages);
+    const earliestStage =
+      section.kind === "scene" ? Math.min(...stages) : latestStage;
+    sections[index] = {
+      ...section,
+      stage: earliestStage,
+      earliestStage,
+      latestStage,
+    };
   }
   return {
     sections,
     storageEventIds: storageEventIds.sort(),
     disagreements: disagreements.sort(),
+    ...(draw.during.size > 0 && { drawConflicts: draw.conflicts }),
   };
 }
 
