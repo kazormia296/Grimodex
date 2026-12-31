@@ -84,9 +84,7 @@ it.each([
     render(<D4ReviewSection view={view} onDiscard={onDiscard} />);
     for (const text of [unreadable, dropped, hint, mixed])
       expect(screen.getByText(text)).toBeVisible();
-    expect(
-      screen.getByText(quote, { exact: false }).closest("li"),
-    ).toHaveTextContent("駅");
+    expect(screen.getByText(`駅 ${quote}`)).toBeVisible();
     expect(screen.getByText(mixed).closest("li")?.textContent).toBe(mixed);
     expect(screen.getByText(/港/u)).toBeVisible();
     const button = screen.getByRole("button", { name: discard });
@@ -95,5 +93,62 @@ it.each([
     fireEvent.click(button);
     expect(confirm).toHaveBeenCalledTimes(2);
     expect(onDiscard).toHaveBeenCalledWith("p");
+  },
+);
+
+it.each([
+  [
+    "invalid-candidate",
+    "AI の返事の形が読めませんでした",
+    "The AI's reply could not be read",
+  ],
+  [
+    "unknown-existing-foreshadow",
+    "結び付け先の伏線が見つかりません",
+    "The foreshadow it refers to was not found",
+  ],
+  [
+    "candidate-without-setup-or-payoff",
+    "仕込みの場面も回収の場面もありません",
+    "It has neither a setup nor a payoff scene",
+  ],
+  [
+    "placeholder-evidence",
+    "根拠が本文の文ではなく、仮の言葉になっています",
+    "The evidence is a placeholder, not text from the scene",
+  ],
+  [
+    "unknown-source",
+    "どの場面のことか分かりません",
+    "The scene it refers to could not be identified",
+  ],
+  [
+    "no-evidence",
+    "根拠になる文がありません",
+    "There is no supporting sentence",
+  ],
+  [
+    "invalid-link",
+    "既存の伏線への結び付け方が正しくありません",
+    "The link to the existing foreshadow is not valid",
+  ],
+] as const)(
+  "取り込めなかった伏線の理由 %s を日英で表示する",
+  async (reason, ja, en) => {
+    const dropped = buildForeshadowDroppedItemRows(
+      [{ index: 0, reason }],
+      () => null,
+    );
+    for (const [lng, text] of [
+      ["ja", ja],
+      ["en", en],
+    ]) {
+      await changeUiLanguage(lng);
+      const { unmount } = render(
+        <D4ReviewSection view={{ ...empty, dropped }} onDiscard={vi.fn()} />,
+      );
+      expect(screen.getByRole("listitem").textContent).toBe(text);
+      unmount();
+    }
   },
 );
