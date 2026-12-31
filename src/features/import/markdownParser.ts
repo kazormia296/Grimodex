@@ -15,6 +15,8 @@ import {
 
 export interface MarkdownParseResult {
   projectTitle: string;
+  /** 確認画面用。最初の場面へ持ち越す章見出し前の本文（先頭2行）。 */
+  prefaceLines?: readonly string[];
   /** Flat chapters for single-file import (2-level). */
   chapters: ParsedChapter[];
   /** Recursive tree for multi-file import. */
@@ -131,8 +133,13 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   let currentChapter: ParsedChapter | null = null;
   let currentScene: ParsedScene | null = null;
   let bodyLines: string[] = [];
+  let prefaceLines: string[] | undefined;
 
   function startChapter(title = "Untitled"): ParsedChapter {
+    // 見出しのないファイルでは本文全体が最初の場面で、前書きではない。
+    if (!chapters.length && headings.size && bodyLines.length) {
+      prefaceLines = bodyLines.slice(0, 2);
+    }
     const chapter = { id: crypto.randomUUID(), title, scenes: [] };
     chapters.push(chapter);
     return chapter;
@@ -211,6 +218,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
 
   return {
     projectTitle,
+    prefaceLines,
     chapters,
     tree: [],
   };

@@ -557,6 +557,7 @@
       "folderOrZip": "Folder / ZIP",
       "folderOrZipHint": "ZIP containing Markdown files",
       "headingRule": "Headings: # title / ## chapter / ### scene (two-level: # chapter / ## scene)",
+      "prefaceNotice": "Text before the first chapter is placed at the start of the first scene.",
       "pickFolder": "Select folder…",
       "pickFolderBrowser": "Select folder (browser)",
       "noFiles": "No Markdown files found",
