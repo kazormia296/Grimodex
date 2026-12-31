@@ -283,7 +283,7 @@ describe("fuseNir1RelatedScenesGraph", () => {
     expect(fusion.dropped).toEqual({ attachments: 1 });
   });
 
-  it("prefers the single Graph-only row over a duplicate base row", () => {
+  it("a Graph-only scene that is already displayed drops only that single row", () => {
     const fusion = fuseNir1RelatedScenesGraph(
       input(
         fused(["b", "a"]),
@@ -293,10 +293,10 @@ describe("fuseNir1RelatedScenesGraph", () => {
         }),
       ),
     );
-    expect(ids(fusion.rows)).toEqual(["a", "b"]);
-    expect(fusion.rows[1].kind).toBe("graph-only");
+    expect(ids(fusion.rows)).toEqual(["b", "a"]);
+    expect(fusion.rows.every((row) => row.kind === "base")).toBe(true);
     expect(fusion.rows.map((row) => row.rank)).toEqual([1, 2]);
-    expect(fusion.rows[0].kind === "base" && fusion.rows[0].path?.sceneId).toBe(
+    expect(fusion.rows[1].kind === "base" && fusion.rows[1].path?.sceneId).toBe(
       "a",
     );
     expect(fusion.dropped).toEqual({ attachments: 0 });

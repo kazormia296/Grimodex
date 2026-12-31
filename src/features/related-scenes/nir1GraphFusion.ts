@@ -169,19 +169,18 @@ export function fuseNir1RelatedScenesGraph(
       return dropAll;
     attached.set(attachment.sceneId, attachment);
   }
+  // A Graph-only scene already displayed keeps its base row; the single slot is dropped (as on master).
   const graphOnly =
     graph.graphOnly &&
     slotOpen(input.result) &&
+    !seen.has(graph.graphOnly.sceneId) &&
     graphOnlyWellFormed(graph.graphOnly, input.querySceneId)
       ? graph.graphOnly
       : null;
-  const fused: Nir1GraphDisplayRow[] = rows
-    .filter((row) => row.sceneId !== graphOnly?.sceneId)
-    .map((row, at) => ({
-      ...row,
-      ...(row.rank !== undefined && { rank: at + 1 }),
-      path: attached.get(row.sceneId) ?? null,
-    }));
+  const fused: Nir1GraphDisplayRow[] = rows.map((row) => ({
+    ...row,
+    path: attached.get(row.sceneId) ?? null,
+  }));
   if (graphOnly) {
     seen.add(graphOnly.sceneId);
     fused.push({
