@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import {
-  captureChatSwitchGuard,
+  captureChatStopScope,
   getActiveTurnStopper,
   type ChatStopCause,
 } from "@/lib/activeTurnStopRegistry";
@@ -16,39 +16,73 @@ export const useChatStopConfirmStore = create<{
   request: ChatStopConfirmRequest | null;
 }>(() => ({ request: null }));
 
-let pending: Promise<boolean> | null = null;
+type Decision = false | (() => boolean);
 
-/**
- * 終了や切替の前に呼ぶ。生成中の応答が無ければ、同期で true を返す。あれば確認を出し、
- * 了承されたら停止してから true、断られたら false を返す。静止の lease を取る前に呼ぶ。
- */
+export function canProceedAfterChatStop(decision: true | Decision): boolean {
+  return decision === true || (decision !== false && decision());
+}
+
+let pending: {
+  kind: ChatStopConfirmKind;
+  decision: Promise<Decision>;
+  decline: () => void;
+} | null = null;
+
+/** 再確認の描画待ちにも、元の終了要求と一緒に取り消す。 */
+export function cancelCloseConfirmation(): void {
+  if (pending?.kind === "close") pending.decline();
+}
+
+/** 応答が無ければ同期で通す。了承時は、呼び手が静止直前に照合する判定を返す。 */
 export function confirmStopActiveTurn(
   kind: ChatStopConfirmKind,
   cause?: ChatStopCause,
-): true | Promise<boolean> {
-  const canSwitch = captureChatSwitchGuard();
-  if (!canSwitch()) return Promise.resolve(false);
-  // 確認が出ている間は、応答が自然に終わっていても、その確認の扱いに従う。
-  if (!pending && !getActiveTurnStopper()?.isActive()) return true;
-  const current = useChatStopConfirmStore.getState().request;
+): true | Promise<Decision> {
   if (pending) {
-    // 出ている文面と違う操作には、答えを流用しない。
-    return current?.kind === kind ? pending : Promise.resolve(false);
+    return pending.kind === kind ? pending.decision : Promise.resolve(false);
   }
-  pending = new Promise<boolean>((resolve) => {
-    useChatStopConfirmStore.setState({
-      request: {
-        kind,
-        answer: (ok) => {
-          useChatStopConfirmStore.setState({ request: null });
-          pending = null;
-          if (!ok || !canSwitch()) return resolve(false);
-          const stopper = getActiveTurnStopper();
-          if (stopper?.isActive()) stopper.stop(cause);
-          resolve(canSwitch());
-        },
-      },
-    });
+  if (!getActiveTurnStopper()?.isActive()) return true;
+
+  let resolve!: (result: Decision) => void;
+  const decision = new Promise<Decision>((done) => {
+    resolve = done;
   });
-  return pending;
+  function finish(result: Decision) {
+    if (pending?.decision !== decision) return;
+    pending = null;
+    if (useChatStopConfirmStore.getState().request) {
+      useChatStopConfirmStore.setState({ request: null });
+    }
+    resolve(result);
+  }
+  function ask() {
+    if (pending?.decision !== decision) return;
+    const { initial, isCurrent, canSwitch } = captureChatStopScope();
+    const request: ChatStopConfirmRequest = {
+      kind,
+      answer(ok) {
+        if (useChatStopConfirmStore.getState().request !== request) return;
+        if (!ok) return finish(false);
+        useChatStopConfirmStore.setState({ request: null });
+        if (pending?.decision !== decision) return;
+        if (!isCurrent()) {
+          if (typeof requestAnimationFrame === "function")
+            requestAnimationFrame(ask);
+          else setTimeout(ask, 0);
+          return;
+        }
+        const stopper = getActiveTurnStopper();
+        if (stopper?.isActive()) {
+          if (stopper.stopAll) stopper.stopAll(cause, initial?.controls ?? []);
+          else stopper.stop(cause);
+        }
+        const stopped = () => canSwitch(true);
+        finish(stopped() ? stopped : false);
+      },
+    };
+    useChatStopConfirmStore.setState({ request });
+  }
+  pending = { kind, decision, decline: () => finish(false) };
+  ask();
+  return decision;
 }
