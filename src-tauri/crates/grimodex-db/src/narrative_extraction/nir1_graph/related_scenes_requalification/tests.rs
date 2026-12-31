@@ -484,6 +484,38 @@ fn graph_list_is_separate_ranked_and_never_judges_a_fourth_candidate() {
     assert_eq!(run(&projection), with_four);
 }
 
+#[test]
+fn graph_list_uses_one_disclosure_for_the_same_title_and_path_as_the_original_row() {
+    let world = World::new().unwrap();
+    let mut projection = world.projection();
+    projection.graph.scenes.truncate(1);
+    let budget = ample();
+    let original = qualified(
+        Call::new(&world, &projection, &[])
+            .with_budget(budget.clone())
+            .run(),
+    );
+    let GraphOnlySceneDisclosure::Eligible(scene) = &original.graph_only else {
+        panic!("expected the original row");
+    };
+    // Give the list exactly the SQL budget used by one disclosure.
+    let listed = qualified(
+        Call::new(&world, &projection, &[])
+            .with_slot(AppendSlot {
+                raw_count: 8,
+                ..OPEN
+            })
+            .with_budget(GraphOnlyBudget::new(budget.vm_steps_used(), None))
+            .run(),
+    );
+    assert_eq!(list_ids(&listed), [scene.scene_id()]);
+    assert_eq!(listed.graph_only_list[0].title, scene.title());
+    assert_eq!(
+        listed.graph_only_list[0].path,
+        original.graph_only_row.unwrap().path
+    );
+}
+
 // Give only g2 a different relation, so hiding its target cannot stale
 // the paths used by the other three scenes.
 fn separate_g2_path(world: &mut World) -> Nir1GraphProjection {
@@ -524,13 +556,21 @@ fn separate_g2_path(world: &mut World) -> Nir1GraphProjection {
 
 #[test]
 fn graph_list_drops_only_the_hidden_unrevealed_late_or_deleted_row_at_each_position() {
-    for change in [
-        "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'eve';",
-        "INSERT INTO foreshadows (id, project_id, title, secret, abandoned, payoff_confirmed, created_at, updated_at)
-           VALUES ('secret', 'default-project', 'F', 1, 0, 0, 0, 0);
-         INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES ('secret', 'eve');",
-        "UPDATE tree_nodes SET sort_order='a3' WHERE id='g2';",
-        "DELETE FROM tree_nodes WHERE id = 'g2';",
+    const CONTROL: &str = "UPDATE codex_entries SET context_mode = context_mode WHERE id = 'eve';";
+    for (change, rejection) in [
+        (CONTROL, None),
+        (
+            "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'eve';",
+            Some("source-revision-changed"),
+        ),
+        (
+            "INSERT INTO foreshadows (id, project_id, title, secret, abandoned, payoff_confirmed, created_at, updated_at)
+               VALUES ('secret', 'default-project', 'F', 1, 0, 0, 0, 0);
+             INSERT INTO foreshadow_codex_links (foreshadow_id, codex_entry_id) VALUES ('secret', 'eve');",
+            Some("a3-reveal-unavailable"),
+        ),
+        ("UPDATE tree_nodes SET sort_order='a3' WHERE id='g2';", None),
+        ("DELETE FROM tree_nodes WHERE id = 'g2';", None),
     ] {
         let mut world = World::new().unwrap();
         let mut projection = separate_g2_path(&mut world);
@@ -543,13 +583,33 @@ fn graph_list_drops_only_the_hidden_unrevealed_late_or_deleted_row_at_each_posit
         for (at, edge) in current.graph.edges.into_iter().enumerate() {
             projection.graph.edges[at] = edge;
         }
+        // Hidden and unrevealed revisions fail disclosure before edge tokens are compared.
+        if let Some(expected) = rejection {
+            let revision = &projection.graph.edges[2].binding.revision_id;
+            let read = world.db().with_read_transaction(|conn| {
+                evaluate_nir1_entity_relation_disclosure_for_graph(conn, PROJECT, revision, QUERY, None)
+            }).unwrap();
+            let Nir1EntityRelationDisclosureRead::Unavailable { reason } = read else {
+                panic!("expected disclosure to reject {change}");
+            };
+            assert_eq!(reason, expected);
+        }
         for pos in 1..=3 {
             projection.graph.scenes.swap(1, pos);
             let result = qualified(Call::new(&world, &projection, &[]).run());
             assert_eq!(graph_only_scene(&result), Some("g1"));
-            let expected = if pos == 3 { ["g4", "g3"] } else { ["g3", "g4"] };
+            let mut expected = vec!["g2", "g3", "g4"];
+            expected.swap(0, pos - 1);
+            if change != CONTROL {
+                expected.remove(pos - 1);
+            }
             assert_eq!(list_ids(&result), expected, "{change} at {pos}");
             projection.graph.scenes.swap(1, pos);
+        }
+        if change == CONTROL {
+            Arc::make_mut(&mut projection.graph.edges[2].binding).freshness_token.clear();
+            let result = qualified(Call::new(&world, &projection, &[]).run());
+            assert_eq!(list_ids(&result), ["g3", "g4"], "only the edge token differs");
         }
     }
 }

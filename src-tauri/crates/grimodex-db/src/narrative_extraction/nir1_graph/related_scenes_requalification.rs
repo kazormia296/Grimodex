@@ -1186,8 +1186,8 @@ fn fill_graph_only<'a>(
         .filter(|a| !input.displayed_scene_ids.contains(&a.scene_id) && seen.insert(&a.scene_id))
         .take(3)
     {
-        // This slot belongs to the separate list, independent of R+IR. Reuse
-        // the entire disclosure rule on this association alone on both sides.
+        // The list has its own slot. Judge this association once; the path
+        // below uses the same snapshot's cached revisions.
         let single = GraphOnlyScanInput {
             slot: AppendSlot {
                 ir_uses_common_slot: false,
@@ -1204,19 +1204,12 @@ fn fill_graph_only<'a>(
         let Some(path) = graph_only_path(projection, evaluator, association) else {
             continue;
         };
-        let row = GraphListRow {
-            title: scene.title().to_owned(),
-            path,
-        };
-        drop(scene);
-        let GraphOnlySceneDisclosure::Eligible(verified) =
-            evaluate_graph_only_scene(conn, &single, &mut revalidator, check)?
-        else {
-            continue;
-        };
         check()?;
-        if verified.scene_id() == row.path.scene_id && verified.title() == row.title {
-            result.graph_only_list.push(row);
+        if scene.scene_id() == path.scene_id {
+            result.graph_only_list.push(GraphListRow {
+                title: scene.title().to_owned(),
+                path,
+            });
         }
     }
     Ok(())
