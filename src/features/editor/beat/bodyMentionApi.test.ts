@@ -118,6 +118,22 @@ describe("upsertSceneBodyMentions", () => {
     expect(mockDb.delete).toHaveBeenCalledTimes(2);
   });
 
+  it("本文の言及索引はルビを含めず従来の text 間の空白で照合する", async () => {
+    mockDeleteChain();
+    mockFindMentioned.mockResolvedValue([]);
+    const entries = [{ id: "e1", name: "東京", type: "place" }];
+    const body = JSON.stringify({
+      type: "paragraph",
+      content: [
+        { type: "text", text: "新" },
+        { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+        { type: "text", text: "駅" },
+      ],
+    });
+    await upsertSceneBodyMentions("s1", body, entries);
+    expect(mockFindMentioned).toHaveBeenCalledWith("新 駅", entries);
+  });
+
   it("does nothing when entries array is empty", async () => {
     await upsertSceneBodyMentions("s1", '{"type":"doc"}', []);
 

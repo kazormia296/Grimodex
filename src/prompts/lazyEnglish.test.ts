@@ -28,6 +28,8 @@ describe("英語の指示文の遅延読込", () => {
     const plotThread = await import("@/prompts/en/plotThread");
     const chatApi = await import("@/prompts/en/chatApi");
     const codexJudgment = await import("@/prompts/en/codexJudgment");
+    const codexRelationClassify =
+      await import("@/prompts/en/codexRelationClassify");
     const codexYomi = await import("@/prompts/en/codexYomi");
     const chatSystem = await import("@/prompts/en/chatSystem");
     const agentControl = await import("@/prompts/en/agentControl");
@@ -63,6 +65,8 @@ describe("英語の指示文の遅延読込", () => {
       "chatApi.buildSessionTitlePrompt": chatApi.buildSessionTitlePromptEn,
       "codexJudgment.buildCandidateJudgmentPrompt":
         codexJudgment.buildCandidateJudgmentPromptEn,
+      "codexRelationClassify.buildRelationClassifyPrompt":
+        codexRelationClassify.buildRelationClassifyPromptEn,
       "codexYomi.buildYomiEstimationPrompt":
         codexYomi.buildYomiEstimationPromptEn,
     };

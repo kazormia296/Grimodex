@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { strFromU8, unzipSync } from "fflate";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import type { publishCurrentProjectId } from "../../src/application/project/currentProjectAuthority.js";
@@ -54,6 +55,12 @@ vi.mock("electron", () => ({
   },
 }));
 
+// happy-dom では画像の読込みが終わらないため、地図の PNG 変換だけを省く。
+vi.mock("@/features/map/mapExport", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  svgToPngBlob: async () => null,
+}));
+
 vi.mock("./windows.js", () => ({
   focusPanelWindow: () => false,
   hasPanelWindow: () => false,
@@ -62,6 +69,7 @@ vi.mock("./windows.js", () => ({
 
 type Backend = NapiBackendLike & {
   shutdownWorkspaceLifecycle(): Promise<string>;
+  plotThreadPlanList(projectId: string): Promise<string>;
 };
 type Identified = { id: string };
 type BranchKind = "branch" | "merge";
@@ -76,6 +84,12 @@ type PlotStore = {
   setThreadColor(id: string, color: string | null): Promise<void>;
   reorderThread(id: string, sortOrder: string): Promise<void>;
   deleteThread(id: string): Promise<void>;
+  plans: Identified[];
+  addPlan(
+    threadId: string,
+    fields: { note: string; phaseType: "turn"; sortOrder: string },
+  ): Promise<void>;
+  deletePlan(id: string): Promise<void>;
   addMarker(threadId: string, nodeId: string, phaseType: string): Promise<void>;
   importPlotThreads(
     projectId: string,
@@ -137,6 +151,21 @@ interface RendererModules {
   "@/features/plot-threads/plotThreadStore": {
     usePlotThreadStore: { getState(): PlotStore };
   };
+  "@/features/export/zipExport/buildArchive": {
+    buildArchive(input: {
+      projectId: string;
+      settings: unknown;
+    }): Promise<Uint8Array>;
+  };
+  "@/features/export/zipExport/types": { DEFAULT_ZIP_EXPORT_SETTINGS: unknown };
+  "@/features/revision/projectSnapshotApi": {
+    createProjectSnapshot(input: { name: string }): Promise<Identified>;
+    restoreProjectSnapshot(
+      id: string,
+      name: string,
+      options: { scopes: Set<"body"> },
+    ): Promise<unknown>;
+  };
   "@/store/globalHistoryStore": {
     useGlobalHistoryStore: { getState(): History };
   };
@@ -152,6 +181,9 @@ function renderer<K extends keyof RendererModules>(
 const PROJECT = "default-project";
 let root: string | undefined;
 let backend: Backend | undefined;
+let gate: Awaited<
+  ReturnType<typeof import("./profileEgress.js").createProfileEgressGate>
+>;
 
 function dispatchToMain(channel: string, ...args: unknown[]) {
   const handler = mocks.handlers.get(channel);
@@ -196,7 +228,7 @@ beforeAll(async () => {
   const { createProfileEgressGate } = await import("./profileEgress.js");
   const { registerEventBus } = await import("./events.js");
   const { registerIpcRouter } = await import("./ipc.js");
-  const gate = await createProfileEgressGate(backend);
+  gate = await createProfileEgressGate(backend);
   registerEventBus(backend, undefined, gate);
   registerIpcRouter(backend, {}, undefined, undefined, { active: false }, gate);
   await import("../preload/index.js");
@@ -353,4 +385,88 @@ it("プロット線の全操作を、別の操作を挟んで取り消し・や�
     ]);
     expect(result.failed).toEqual([]);
   });
+});
+
+it("予定の削除を取消し・やり直し・取消しし、制限中の写しからも戻す", async () => {
+  const { usePlotThreadStore } = await renderer(
+    "@/features/plot-threads/plotThreadStore",
+  );
+  const { useGlobalHistoryStore } = await renderer(
+    "@/store/globalHistoryStore",
+  );
+  const snapshots = await renderer("@/features/revision/projectSnapshotApi");
+  const plot = usePlotThreadStore.getState;
+  const history = useGlobalHistoryStore.getState;
+  const stored = async () =>
+    JSON.parse(await backend!.plotThreadPlanList(PROJECT));
+  plot().resetForProject(PROJECT);
+  await plot().load(PROJECT);
+  await plot().addThread(PROJECT, "予定の筋");
+  const thread = plot().threads.find((t) => t.name === "予定の筋")!;
+  await plot().addPlan(thread.id, {
+    note: "private-note",
+    phaseType: "turn",
+    sortOrder: "a0",
+  });
+  const id = plot().plans[0]!.id;
+  const saved = [
+    expect.objectContaining({
+      id,
+      thread_id: thread.id,
+      note: "private-note",
+      phase_type: "turn",
+      sort_order: "a0",
+    }),
+  ];
+  history().clear();
+  await plot().deletePlan(id);
+  expect(await stored()).toEqual([]);
+  await history().undo();
+  expect(await stored()).toEqual(saved);
+  await history().redo();
+  expect(await stored()).toEqual([]);
+  await history().undo();
+  expect(await stored()).toEqual(saved);
+
+  const snapshot = await snapshots.createProjectSnapshot({ name: "plans" });
+  await plot().deletePlan(id);
+  expect(await stored()).toEqual([]);
+  const { buildArchive } = await renderer(
+    "@/features/export/zipExport/buildArchive",
+  );
+  const { DEFAULT_ZIP_EXPORT_SETTINGS } = await renderer(
+    "@/features/export/zipExport/types",
+  );
+  const files = unzipSync(
+    await buildArchive({
+      projectId: PROJECT,
+      settings: DEFAULT_ZIP_EXPORT_SETTINGS,
+    }),
+  );
+  expect(files["manifest.json"]).toBeDefined();
+  for (const bytes of Object.values(files)) {
+    expect(strFromU8(bytes)).not.toContain("private-note");
+  }
+  const { activateThroughMain } =
+    await import("./profileActivation.test.support.js");
+  expect(await activateThroughMain(backend!, gate)).toEqual({
+    status: "activated",
+  });
+  expect(gate.restricted).toBe(true);
+  const aux = await rows(
+    "SELECT payload_json FROM project_snapshot_aux WHERE snapshot_id = ?",
+    [snapshot.id],
+  );
+  expect(aux.length).toBeGreaterThan(0);
+  expect(JSON.stringify(aux)).not.toContain("private-note");
+  const context = await invoke("project_snapshot_restore_context", {
+    projectId: PROJECT,
+    snapshotId: snapshot.id,
+    scopes: ["body"],
+  });
+  expect(JSON.stringify(context)).not.toContain("private-note");
+  await snapshots.restoreProjectSnapshot(snapshot.id, "plans", {
+    scopes: new Set(["body"]),
+  });
+  expect(await stored()).toEqual(saved);
 });
