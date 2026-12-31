@@ -497,7 +497,7 @@ export function CodexEntityProposalReview({
               <input
                 className="rounded border border-input bg-background px-2 py-1 text-sm disabled:opacity-60"
                 value={nameValue}
-                disabled={applied}
+                disabled={applied || applying}
                 onChange={(event) => setDraftName(event.target.value)}
                 onBlur={() => {
                   if (!boundToStore || applied || draftName === null) return;
@@ -525,7 +525,7 @@ export function CodexEntityProposalReview({
               <textarea
                 className="min-h-[64px] rounded border border-input bg-background px-2 py-1 text-sm disabled:opacity-60"
                 value={summaryValue}
-                disabled={applied}
+                disabled={applied || applying}
                 onChange={(event) => setDraftSummary(event.target.value)}
                 onBlur={() => {
                   if (!boundToStore || applied || draftSummary === null) return;

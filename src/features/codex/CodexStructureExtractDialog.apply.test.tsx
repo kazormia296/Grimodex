@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
 import { createNewBindCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
@@ -19,6 +20,15 @@ const toastMocks = vi.hoisted(() => ({
 }));
 vi.mock("sonner", () => ({ toast: toastMocks }));
 
+const commitMock = vi.hoisted(() => vi.fn());
+vi.mock(
+  import("@/application/narrative-extraction/codexCommitCoordinator"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    prepareAndApplyCodexCommit: commitMock,
+  }),
+);
+const reviseMock = vi.hoisted(() => vi.fn());
 const applyMock = vi.hoisted(() => vi.fn());
 const readEntriesMock = vi.hoisted(() => vi.fn());
 const loadEntriesMock = vi.hoisted(() => vi.fn());
@@ -28,6 +38,7 @@ vi.mock("./codexStructureExtractionApi", async (importOriginal) => {
   return {
     ...actual,
     applyCodexStructureExtractionReview: applyMock,
+    reviseCodexStructureProposal: reviseMock,
     readCurrentCodexEntries: readEntriesMock,
     restoreCodexStructureExtractionReview: vi.fn(async () => null),
   };
@@ -40,6 +51,7 @@ vi.mock("@/features/project/projectStore", () => ({
 
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexStructureExtractDialog } from "./CodexStructureExtractDialog";
+import { compileCreateCodexEntryOperation } from "./extraction/compiler";
 import {
   registerRelationDraftFlusher,
   relationEditWaitPolicy,
@@ -62,17 +74,21 @@ function publishApprovedProjection() {
     activeWorkspacePath: "/w",
     workspaceOpenRevision: 1,
   } as never);
+  const entry = { name: "ミナ", aliases: [], summary: "見習い" };
+  const operation = compileCreateCodexEntryOperation({
+    ...entry,
+    narrativeEntityId: "ne-1",
+    typeSlug: "character",
+    entryId: "entry-mina",
+  });
   const proposal = createNewBindCodexEntityProposal(
     {
       narrativeEntityId: "ne-1",
-      canonicalName: "ミナ",
+      canonicalName: entry.name,
       aliases: [],
       coarseClass: "person",
       typeResolution: { status: "resolved", typeRef: "T0001" },
-      binding: {
-        kind: "create-new",
-        entry: { name: "ミナ", aliases: [], summary: null },
-      },
+      binding: { kind: "create-new", entry },
     },
     { proposalId: "c1" },
   );
@@ -101,6 +117,7 @@ function publishApprovedProjection() {
         applicability: "applicable",
         displayTitle: "ミナ",
         proposal,
+        compiledOperation: { ...operation, payload: { ...operation.payload } },
         evidence: [],
         safety: buildCodexEntityProposalSafetyFlags({
           bindingKind: "create-new",
@@ -226,12 +243,24 @@ function publishApprovedRelationProjection() {
   useCodexStructureExtractionStore.getState().selectRelationProposal("rel-1");
 }
 
+function expectEntityInputsDisabled() {
+  expect(screen.getByTestId("codex-entity-name-input")).toBeDisabled();
+  expect(screen.getByTestId("codex-entity-summary-input")).toBeDisabled();
+}
+
+function expectEntityInputsEnabled() {
+  expect(screen.getByTestId("codex-entity-name-input")).toBeEnabled();
+  expect(screen.getByTestId("codex-entity-summary-input")).toBeEnabled();
+}
+
 describe("CodexStructureExtractDialog の適用", () => {
   beforeEach(() => {
     currentProjectIdMock.value = "p1";
     // 画面の内容（publishApprovedProjection）を作った作業場を開いておく。
     setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
     resetCodexStructureExtractionStoreForTests();
+    commitMock.mockClear();
+    reviseMock.mockReset().mockResolvedValue(undefined);
     applyMock.mockReset();
     readEntriesMock.mockReset();
     loadEntriesMock.mockReset().mockResolvedValue(undefined);
@@ -381,9 +410,11 @@ describe("CodexStructureExtractDialog の適用", () => {
       <CodexStructureExtractDialog open onOpenChange={vi.fn()} folderId="f1" />,
     );
     fireEvent.click(screen.getByTestId("codex-structure-apply"));
+    expectEntityInputsDisabled();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "この作品では、Codex への取り込みはまだ使えません。承認・拒否は記録されます。",
     );
+    expectEntityInputsEnabled();
     expect(screen.getByTestId("codex-structure-apply")).toBeEnabled();
     expect(
       useCodexStructureExtractionStore.getState().projection,
@@ -497,12 +528,14 @@ describe("CodexStructureExtractDialog の適用", () => {
     );
     fireEvent.click(screen.getByTestId("codex-structure-apply"));
     await flushAll();
+    expectEntityInputsDisabled();
 
     edit.resolve(false);
     // 失敗の後、処理中の表示が解けるまで待ってから、適用されていないことを見る（確定前に見ない）。
-    await waitFor(() =>
-      expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
-    );
+    await waitFor(() => {
+      expectEntityInputsEnabled();
+      expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled();
+    });
     expect(applyMock).not.toHaveBeenCalled();
   });
 
@@ -641,9 +674,11 @@ describe("CodexStructureExtractDialog の適用", () => {
         />,
       );
       fireEvent.click(screen.getByTestId("codex-structure-apply"));
-      await waitFor(() =>
-        expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled(),
-      );
+      expectEntityInputsDisabled();
+      await waitFor(() => {
+        expectEntityInputsEnabled();
+        expect(screen.getByTestId("codex-structure-apply")).not.toBeDisabled();
+      });
 
       expect(applyMock).not.toHaveBeenCalled();
       expect(toastMocks.error).toHaveBeenCalledTimes(1);
@@ -884,6 +919,61 @@ describe("CodexStructureExtractDialog の適用", () => {
     },
   );
 
+  it.each([
+    ["名前", "codex-entity-name-input", "ミナ"],
+    ["概要", "codex-entity-summary-input", "見習い"],
+  ])(
+    "適用中に Entity タブへ戻っても%sは入力できず、成功後に開き直すと入力できる",
+    async (_, testId, approved) => {
+      const user = userEvent.setup();
+      const api = await vi.importActual<
+        typeof import("./codexStructureExtractionApi")
+      >("./codexStructureExtractionApi");
+      applyMock.mockImplementationOnce(api.applyCodexStructureExtractionReview);
+      publishApprovedRelationProjection();
+      const edit = deferred();
+      trackRelationEdit(edit.promise);
+      const onOpenChange = vi.fn();
+      const dialog = (open: boolean) => (
+        <CodexStructureExtractDialog
+          open={open}
+          onOpenChange={onOpenChange}
+          folderId="f1"
+        />
+      );
+      const view = render(dialog(true));
+      await user.click(screen.getByTestId("codex-structure-tab-relation"));
+      await user.click(screen.getByTestId("codex-structure-apply"));
+      await user.click(screen.getByTestId("codex-structure-tab-entity"));
+      expect(applyMock).not.toHaveBeenCalled();
+
+      // 入力後はフォーカスを動かさず、関係の保存を完了させる。
+      const field = screen.getByTestId(testId);
+      await user.type(field, "追記");
+      expect.soft(field).toHaveValue(approved);
+      expect.soft(field).toBeDisabled();
+      edit.resolve(true);
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(reviseMock).not.toHaveBeenCalled();
+      expect(commitMock.mock.calls[0][0].operations[0]).toMatchObject({
+        proposalId: "c1",
+        revisionId: "rev-c1",
+        operation: {
+          kind: "codex.entry.create",
+          payload: { entryId: "entry-mina", name: "ミナ", summary: "見習い" },
+        },
+      });
+      expect(useCodexStructureExtractionStore.getState().projection).toBeNull();
+
+      view.rerender(dialog(false));
+      act(publishApprovedProjection);
+      view.rerender(dialog(true));
+      const next = screen.getByTestId(testId);
+      await user.type(next, "追記");
+      expect(next).toHaveValue(`${approved}追記`);
+    },
+  );
+
   it("まとめての適用の待ち中は、関係の名前欄を触れなくする", async () => {
     publishApprovedRelationProjection();
     applyMock.mockResolvedValue(1);
@@ -917,12 +1007,16 @@ describe("CodexStructureExtractDialog の適用", () => {
     );
     fireEvent.click(screen.getByTestId("codex-structure-apply"));
     await flushAll();
+    expectEntityInputsDisabled();
     fireEvent.keyDown(document.body, { key: "Escape" });
     await flushAll();
 
     edit.resolve(true);
     await flushAll();
     expect(applyMock).not.toHaveBeenCalled();
+    expect(
+      useCodexStructureExtractionStore.getState().projection,
+    ).not.toBeNull();
   });
 
   it("待つ間に二度押しされても、まとめての適用は 1 回だけ行う", async () => {
