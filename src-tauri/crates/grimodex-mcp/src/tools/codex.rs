@@ -488,7 +488,16 @@ pub async fn update_codex_entry(
         Some(request_id),
         tags,
     )
-    .map_err(internal_err)?;
+    .map_err(|error| {
+        if error.is::<grimodex_db::agent_writes::CodexUpdateVersionConflict>() {
+            ErrorData::internal_error(
+                "version conflict; read the item again and retry with its current version",
+                None,
+            )
+        } else {
+            internal_err(error)
+        }
+    })?;
 
     let json = serde_json::json!({
         "id": params.entry_id,
@@ -774,6 +783,44 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[tokio::test]
+    async fn update_codex_entry_after_ui_tag_change_requires_current_version() {
+        let server = make_writable_server();
+        seed_updatable_codex_entry(&server, "mentioned");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO codex_tags (id, project_id, name) VALUES ('tag', 'p1', 'Lead')",
+                [],
+            )
+            .unwrap();
+        grimodex_db::domain_writes::set_entity_tags(
+            &server.conn,
+            serde_json::from_value(serde_json::json!({
+                "projectId": "p1", "requestId": "tags", "sessionId": "ui", "eventUid": "ui-tags",
+                "entityKind": "codex", "entityId": "entry", "tagIds": ["tag"],
+                "origin": "human", "updatedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = update_codex_entry(&server, codex_update_params("entry"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(
+            error.message,
+            "version conflict; read the item again and retry with its current version"
+        );
+        assert_eq!(error.data, None);
+        let mut retry = codex_update_params("entry");
+        retry.base_version = 2;
+        update_codex_entry(&server, retry).await.unwrap();
     }
 
     #[tokio::test]

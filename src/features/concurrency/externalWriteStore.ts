@@ -35,6 +35,7 @@ export interface ExternalEditConflict {
 interface WriteTarget {
   key: DocumentKey;
   isDirty?: () => boolean;
+  compareInstance?: string;
 }
 
 // タブ以外の詳細欄・連続表示も、実際に再読を受け取る間だけ登録する。
@@ -43,18 +44,40 @@ const targets = new Set<WriteTarget>();
 export function registerExternalWriteTarget(
   key: DocumentKey,
   isDirty?: () => boolean,
+  compareInstance?: string,
 ) {
-  const target = { key, isDirty };
+  const target = { key, isDirty, compareInstance };
   targets.add(target);
   return () => {
     targets.delete(target);
   };
 }
 
-export function useExternalReloadNonce(key: DocumentKey | null) {
+/** 同じ鍵を中央でも開いている時は、中央が未編集でも共有の帯で判断する。 */
+export function canComparePendingEdits(
+  stateKey: string,
+  instances: ReadonlySet<string> | undefined,
+) {
+  if (!instances?.size) return false;
+  const pending = new Set(instances);
+  for (const { key, compareInstance } of targets) {
+    if (encodeDocumentKey(key) !== stateKey) continue;
+    if (!compareInstance) return false;
+    pending.delete(compareInstance);
+  }
+  return pending.size === 0;
+}
+
+export function useExternalReloadNonce(
+  key: DocumentKey | null,
+  compareInstance?: string,
+) {
   useLayoutEffect(
-    () => (key ? registerExternalWriteTarget(key) : undefined),
-    [key],
+    () =>
+      key
+        ? registerExternalWriteTarget(key, undefined, compareInstance)
+        : undefined,
+    [key, compareInstance],
   );
   const encoded = key && encodeDocumentKey(key);
   return useExternalWriteStore((s) =>
@@ -90,15 +113,18 @@ interface ExternalWriteState {
   conflicts: ExternalEditConflict[];
   /** sceneId → monotonic nonce; EditorPane watches to reload clean buffers. */
   reloadNonce: Record<string, number>;
+  /** 帯で「再読み込み」を選んだ通知の番号。後から出た帯とは結び付けない。 */
+  userReloadNonce: Record<string, number>;
   pushConflict: (conflict: ExternalEditConflict) => void;
   shiftConflict: (document: DocumentReference) => void;
-  bumpReloadNonce: (document: DocumentReference) => void;
+  bumpReloadNonce: (document: DocumentReference, source?: "user") => void;
   clear: () => void;
 }
 
 export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
   conflicts: [],
   reloadNonce: {},
+  userReloadNonce: {},
 
   pushConflict: (conflict) => {
     const key = externalDocumentStateKey(
@@ -139,20 +165,23 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     unregisterExternalEditConflict(key);
   },
 
-  bumpReloadNonce: (document) => {
+  bumpReloadNonce: (document, source) => {
     const key = externalDocumentStateKey(document);
-    publishExternalDocumentReload(key);
+    publishExternalDocumentReload(key, source);
   },
 
   clear: () => {
     clearExternalEditConflictRegistry();
     clearExternalDocumentReloadRegistry();
-    set({ conflicts: [], reloadNonce: {} });
+    set({ conflicts: [], reloadNonce: {}, userReloadNonce: {} });
   },
 }));
 
-subscribeExternalDocumentReloads((stateKey, nonce) => {
+subscribeExternalDocumentReloads((stateKey, nonce, source) => {
   useExternalWriteStore.setState((state) => ({
+    ...(source === "user" && {
+      userReloadNonce: { ...state.userReloadNonce, [stateKey]: nonce },
+    }),
     reloadNonce: {
       ...state.reloadNonce,
       [stateKey]: nonce,

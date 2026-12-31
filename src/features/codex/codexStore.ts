@@ -17,6 +17,7 @@ import type {
   CodexEntryWriteResult,
   CodexEntryType,
   CodexMatchRow,
+  CodexSaveBase,
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
@@ -262,10 +263,9 @@ interface CodexState {
   update: (
     id: string,
     data: StructuralPatch,
-    options?: {
+    options?: CodexSaveBase & {
       /** 一覧が更新されても、操作の起点の行で照合し履歴を作る。 */
       seen?: CodexEntry;
-      baseVersion?: number;
       /**
        * baseVersion の版の行（保存の直前に読み直した行）。取り消しの値は、一覧の行ではなく
        * この行から作る。省くと一覧の行から作る。
@@ -301,9 +301,8 @@ interface CodexState {
   updateText: (
     id: string,
     data: TextPatch,
-    options?: {
+    options?: CodexSaveBase & {
       summaryForm?: "stored";
-      baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
       /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
@@ -667,6 +666,26 @@ function reflectEntryUpdate(
   }));
   if (scope === "update" && !isSelectionUnavailable(id))
     clearEntryUnverified(id);
+}
+
+/** 一覧の再保存はしない。画面の知らない途中の版を飛び越えない。 */
+export function reflectCodexTagWrite(
+  id: string,
+  version: number,
+  tags: readonly { name: string; color: string | null }[] | null,
+) {
+  recordWrite(id);
+  const cache =
+    tags && JSON.stringify(tags.map(({ name, color }) => ({ name, color })));
+  const apply = (row: CodexEntry) =>
+    row.id === id && row.version + 1 === version
+      ? { ...row, version, tagsCache: cache ?? row.tagsCache }
+      : row;
+  useCodexStore.setState((state) => ({
+    entries: state.entries.map(apply),
+    selectedEntry: state.selectedEntry && apply(state.selectedEntry),
+  }));
+  announceOwnWrite("codex", id, version);
 }
 
 function reflectUnverifiedWrite(
@@ -1046,6 +1065,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       try {
         updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
           baseVersion,
+          retryAfterTagChange: options?.retryAfterTagChange,
         });
         if (!updated) {
           toast.error(i18next.t("codex.store.updateFailed"));
@@ -1452,6 +1472,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       // 先に書いていれば衝突として弾かれ、本文を黙って上書きしない。
       updated = await updateCodexEntry(getCurrentProjectId(), id, data, {
         baseVersion: options?.baseVersion ?? before?.version ?? 0,
+        retryAfterTagChange: options?.retryAfterTagChange,
         ...(options && Object.hasOwn(options, "summaryForm")
           ? { summaryForm: options.summaryForm }
           : {}),

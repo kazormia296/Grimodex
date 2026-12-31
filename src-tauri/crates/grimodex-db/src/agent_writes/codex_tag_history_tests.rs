@@ -82,26 +82,65 @@ fn assert_tags(db: &Database, expected: &[&str]) {
     .unwrap();
 }
 
-fn set_tags(db: &Database, ids: &[&str]) {
-    let version = snapshot(db)["version"].clone();
-    set_entity_tags(
+// 版が変わらない経路での後続変更も、従来どおり履歴が保護する。
+fn import_tags(db: &Database, ids: &[&str]) {
+    set_tags(db, ids, NarrativeChangeOrigin::Import);
+}
+
+fn set_tags(db: &Database, ids: &[&str], origin: NarrativeChangeOrigin) {
+    let version = snapshot(db)["version"].as_i64().unwrap();
+    let before = db
+        .with_conn(|conn| codex_tag_links(conn, PROJECT, ENTRY))
+        .unwrap();
+    let changed = before.len() != ids.len() || ids.iter().any(|id| !before.contains_key(*id));
+    let replay = matches!(
+        origin,
+        NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+    );
+    let (original_transaction_id, undo_journal_id) = if replay {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id, undo_journal_id FROM narrative_change_transactions
+                 WHERE project_id = ?1 AND request_id = 'mcp-update'",
+                [PROJECT],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap()
+    } else {
+        (None, None)
+    };
+    let written = set_entity_tags(
         db,
         SetEntityTagsPayload {
             project_id: PROJECT.into(),
             request_id: uuid::Uuid::new_v4().to_string(),
             session_id: SESSION.into(),
             event_uid: uuid::Uuid::new_v4().to_string(),
-            origin: NarrativeChangeOrigin::Human,
-            original_transaction_id: None,
-            undo_journal_id: None,
+            origin,
+            original_transaction_id,
+            undo_journal_id,
             entity_kind: "codex".into(),
             entity_id: ENTRY.into(),
             tag_ids: ids.iter().map(|id| (*id).into()).collect(),
             updated_at: Some(chrono::Utc::now().to_rfc3339()),
         },
     )
-    .expect("save tags through the ordinary UI writer");
-    assert_eq!(snapshot(db)["version"], version);
+    .expect("save tags through the aggregate writer");
+    let advances = changed && (origin == NarrativeChangeOrigin::Human || replay);
+    assert_eq!(written, advances.then_some(version + 1));
+    assert_eq!(snapshot(db)["version"], version + i64::from(advances));
+}
+
+#[test]
+fn ui_tag_version_changes_only_for_a_different_set() {
+    let db = test_db();
+    create(&db, "mcp");
+    set_tags(&db, &["keep", "old"], NarrativeChangeOrigin::Human);
+    set_tags(&db, &["keep", "new"], NarrativeChangeOrigin::Human);
+    set_tags(&db, &["new", "keep"], NarrativeChangeOrigin::Human);
+    assert_eq!(snapshot(&db)["version"], 2);
+    assert_tags(&db, &["new", "keep"]);
 }
 
 fn mcp_tag_update(db: &Database) -> String {
@@ -155,6 +194,19 @@ fn assert_replay(db: &Database, journal: &str, direction: &str, tags: &[&str]) {
 }
 
 #[test]
+fn tag_writer_replay_advances_once_per_changed_set() {
+    let db = test_db();
+    create(&db, "mcp");
+    mcp_tag_update(&db);
+    set_tags(&db, &["keep", "old"], NarrativeChangeOrigin::Undo);
+    set_tags(&db, &["old", "keep"], NarrativeChangeOrigin::Undo);
+    set_tags(&db, &["keep", "new"], NarrativeChangeOrigin::Redo);
+    set_tags(&db, &["new", "keep"], NarrativeChangeOrigin::Redo);
+    assert_eq!(snapshot(&db)["version"], 4);
+    assert_tags(&db, &["new", "keep"]);
+}
+
+#[test]
 fn tag_update_undo_and_redo() {
     let db = test_db();
     create(&db, "mcp");
@@ -170,14 +222,14 @@ fn tag_delta_preserves_later_addition_and_removal() {
     let db = test_db();
     create(&db, "mcp");
     let journal = mcp_tag_update(&db);
-    set_tags(&db, &["new", "later"]);
+    import_tags(&db, &["new", "later"]);
     assert_replay(&db, &journal, "undo", &["later", "old"]);
     assert_replay(&db, &journal, "redo", &["new", "later"]);
 
     let db = test_db();
     create(&db, "mcp");
     let journal = mcp_tag_update(&db);
-    set_tags(&db, &["old", "later"]);
+    import_tags(&db, &["old", "later"]);
     assert_replay(&db, &journal, "undo", &["later", "old"]);
     assert_replay(&db, &journal, "redo", &["later", "old"]);
 }
@@ -196,9 +248,9 @@ fn ai_update_without_tags_preserves_later_tag_edits() {
     )
     .expect("edit the name without tags through Native AI");
     let journal = updated["undoJournalId"].as_str().unwrap();
-    set_tags(&db, &["later"]);
+    import_tags(&db, &["later"]);
     assert_replay(&db, journal, "undo", &["later"]);
-    set_tags(&db, &["new", "later"]);
+    import_tags(&db, &["new", "later"]);
     assert_replay(&db, journal, "redo", &["new", "later"]);
 }
 
@@ -221,7 +273,7 @@ fn assert_edit_tag_and_delete(db: &Database) {
         .unwrap();
     let mut ids = tag_ids.iter().map(String::as_str).collect::<Vec<_>>();
     ids.push("later");
-    set_tags(db, &ids);
+    set_tags(db, &ids, NarrativeChangeOrigin::Human);
     tag_ids.retain(|id| id != "keep");
     set_tags(
         db,
@@ -230,6 +282,7 @@ fn assert_edit_tag_and_delete(db: &Database) {
             .map(String::as_str)
             .chain(["later"])
             .collect::<Vec<_>>(),
+        NarrativeChangeOrigin::Human,
     );
     delete(db);
     assert_deleted(db);
@@ -290,7 +343,7 @@ fn old_journal_does_not_infer_delta_from_cache_snapshots() {
         Ok(())
     })
     .unwrap();
-    set_tags(&db, &["new", "keep", "later"]);
+    import_tags(&db, &["new", "keep", "later"]);
     assert_replay(&db, &journal, "undo", &["new", "later", "keep"]);
     assert_replay(&db, &journal, "redo", &["new", "later", "keep"]);
 }
@@ -360,16 +413,16 @@ fn tagged_create_redo_restores_remaining_tags_and_guards_new_tags() {
     let db = test_db();
     let created = create(&db, "mcp");
     let journal = created["undoJournalId"].as_str().unwrap();
-    set_tags(&db, &["old", "later"]);
+    import_tags(&db, &["old", "later"]);
     let error = replay_result(&db, journal, "undo").expect_err("cannot erase an added tag");
     assert!(error.to_string().contains("CODEX_HISTORY_CONTENT_ADDED"));
     assert_tags(&db, &["later", "old"]);
-    set_tags(&db, &["old"]);
+    import_tags(&db, &["old"]);
     replay(&db, journal, "undo");
     assert_deleted(&db);
     replay(&db, journal, "redo");
     assert_tags(&db, &["old"]);
-    set_tags(&db, &["old", "keep"]);
+    import_tags(&db, &["old", "keep"]);
     assert_tags(&db, &["old", "keep"]);
     let error = replay_result(&db, journal, "undo").expect_err("cannot erase a re-added tag");
     assert!(error.to_string().contains("CODEX_HISTORY_CONTENT_ADDED"));
@@ -388,7 +441,7 @@ fn tagged_delete_restore_skips_missing_definitions_and_redo_guards_added_tags() 
     .unwrap();
     replay(&db, journal, "undo");
     assert_tags(&db, &["keep"]);
-    set_tags(&db, &["keep", "later"]);
+    import_tags(&db, &["keep", "later"]);
     let error = replay_result(&db, journal, "redo").expect_err("cannot erase an added tag");
     assert!(error.to_string().contains("CODEX_HISTORY_CONTENT_ADDED"));
     assert_tags(&db, &["later", "keep"]);
@@ -438,24 +491,26 @@ fn cache_only_tags_survive_replay_of_changes_without_tag_delta() {
     assert_eq!(snapshot(&db)["tagsCache"], CACHE);
 }
 
-/// 画面のタグ保存は、関連の保存の後に同じ控えを項目の更新でも送り、版を進める。
+/// 画面のタグ保存は、関連と控えを書いた時点で項目の版も進める。
 /// その後の AI の更新の取り消しは版の不一致で拒まれ、タグは残り、続きの書き込みも通る。
 #[test]
 fn ui_tag_save_order_refuses_earlier_ai_update_undo_and_keeps_tags() {
     let db = test_db();
     create(&db, "mcp");
     let journal = mcp_tag_update(&db);
-    set_tags(&db, &["new", "keep", "later"]);
-    let cache = snapshot(&db)["tagsCache"].clone();
-    renderer_codex_update_impl(
+    let base = snapshot(&db)["version"].clone();
+    set_tags(&db, &["new", "keep", "later"], NarrativeChangeOrigin::Human);
+    let stale = agent_codex_update_with_request_impl(
         &db,
         payload(json!({
-            "projectId": PROJECT, "sessionId": SESSION, "surface": "manual",
-            "entryId": ENTRY, "baseVersion": snapshot(&db)["version"], "tagsCache": cache,
+            "projectId": PROJECT, "sessionId": SESSION, "surface": "mcp",
+            "entryId": ENTRY, "baseVersion": base,
         })),
-        human_context("ui-tag-cache"),
+        Some("stale"),
+        Some(&["Zulu".into()]),
     )
-    .expect("sync the cache as the detail view does");
+    .expect_err("the UI already changed the tags");
+    assert!(stale.to_string().contains("version conflict"), "{stale}");
     replay_result(&db, &journal, "undo").expect_err("the entry changed after the AI update");
     assert_tags(&db, &["new", "later", "keep"]);
     renderer_codex_update_impl(
@@ -502,7 +557,7 @@ fn cache_only_write_is_replayed_unless_the_entry_has_tag_links() {
     replay(&db, journal, "redo");
     assert_eq!(snapshot(&db)["tagsCache"], CACHE);
 
-    set_tags(&db, &["new"]);
+    import_tags(&db, &["new"]);
     let linked = snapshot(&db)["tagsCache"].clone();
     replay(&db, journal, "undo");
     assert_eq!(snapshot(&db)["tagsCache"], linked);
