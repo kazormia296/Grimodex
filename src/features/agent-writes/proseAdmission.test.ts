@@ -1138,7 +1138,7 @@ it("provides one closed shared admission", () => {
   _resetProseAdmissionForTests();
 });
 
-it("keeps the admission without production callers", () => {
+it("keeps the admission to its listed production callers", () => {
   const files = execFileSync(
     "git",
     ["ls-files", "-z", "--", "src", "electron"],
@@ -1162,7 +1162,9 @@ it("keeps the admission without production callers", () => {
   expect(production.length).toBeGreaterThan(0);
   expect(files).toContain(control);
   expect(importsAdmission(control)).toBe(true);
-  expect(production.filter(importsAdmission)).toEqual([]);
+  expect(production.filter(importsAdmission)).toEqual([
+    "src/features/agent-writes/prose.ts",
+  ]);
 });
 
 const external = (sourceSessionId = "session") => ({
