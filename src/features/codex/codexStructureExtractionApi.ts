@@ -5075,7 +5075,11 @@ async function decideInWriteScope(
       : undefined;
   const decide = async (): Promise<void | false> => {
     if (!writeScope.isCurrent()) return false;
-    if (pressed && generation !== getEntityReviewGeneration()) return false;
+    if (pressed && generation !== getEntityReviewGeneration()) {
+      if (bulkApprovals)
+        throw new BulkExactBindNoLongerSafeError("no-longer-safe");
+      return false;
+    }
     const projection = useCodexStructureExtractionStore.getState().projection;
     if (!projection)
       throw new Error("No active codex structure extraction review");

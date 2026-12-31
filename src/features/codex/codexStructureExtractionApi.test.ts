@@ -1823,6 +1823,51 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
       expect(result).toMatchObject({ approved: 0, approvedCreateNew: 0 });
     });
 
+    it("一括承認の途中で保存待ちの間にフォルダを替えても、残りの行を除外に数える", async () => {
+      publish([
+        createRow("c1", "ミナ"),
+        createRow("c2", "ヨル"),
+        createRow("c3", "ネル"),
+      ]);
+      let finishSave!: (result: { revisionId: string }) => void;
+      appendRevisionMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishSave = resolve;
+          }),
+      );
+      let save!: Promise<void>;
+      reviseAndDecideAsHumanMock.mockImplementationOnce(async () => {
+        save = reviseCodexStructureProposal({
+          proposalId: "c2",
+          patch: { summary: "騎士" },
+        });
+        return { revisionId: "approved-c1" };
+      });
+
+      const bulk = bulkApproveSafeCodexStructureProposals();
+      await vi.waitFor(() => expect(stored("c1")?.status).toBe("approved"));
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({
+        ...store.projection!,
+        folderId: "folder-b",
+        proposals: [],
+      });
+      finishSave({ revisionId: "rev-edited" });
+      await save;
+
+      const { approved, failed, excluded } = await bulk;
+      expect(approved + failed.length + excluded.length).toBe(3);
+      expect(approved).toBe(1);
+      expect(excluded).toEqual([
+        { proposalId: "c2", reason: "no-longer-safe" },
+        { proposalId: "c3", reason: "no-longer-safe" },
+      ]);
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ proposalId: "c1" }),
+      );
+    });
+
     it("個別承認の順番待ちで押した時の版が変わったら、後の版には書かない", async () => {
       publish([createRow("c1", "ミナ")]);
       appendRevisionMock.mockResolvedValue({ revisionId: "rev-edited" });
