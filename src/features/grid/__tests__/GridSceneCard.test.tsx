@@ -30,8 +30,13 @@ const { mockEditUnplacedBeat, mockLoadBeatById } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
   mockLoadBeatById: vi.fn(),
 }));
-const { mockDeleteNode } = vi.hoisted(() => ({
+const { mockDeleteNode, mockReadBodies } = vi.hoisted(() => ({
   mockDeleteNode: vi.fn(),
+  mockReadBodies: vi.fn(),
+}));
+vi.mock("@/features/tree/api", async (original) => ({
+  ...(await original<typeof import("@/features/tree/api")>()),
+  loadSceneContents: mockReadBodies,
 }));
 const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
   mockToastError: vi.fn(),
@@ -811,6 +816,7 @@ describe("GridSceneCard", () => {
 describe("GridSceneCard single delete keeps the selection unless the scene was deleted", () => {
   beforeEach(() => {
     mockDeleteNode.mockReset();
+    mockReadBodies.mockResolvedValue(new Map([["scene-1", ""]]));
     // 木の店の読み（選択の関数）を、この試験の削除の関数で作り直す。
     vi.mocked(useTreeStore).mockImplementation(((
       sel: (state: unknown) => unknown,
@@ -821,6 +827,31 @@ describe("GridSceneCard single delete keeps the selection unless the scene was d
         deleteNode: mockDeleteNode,
       })) as never);
     useGridStore.getState().clearSelection();
+  });
+
+  it("routes a single zero-count scene to the panel for the body check", () => {
+    mockDeleteNode.mockResolvedValue(false);
+    const onRequestDeleteConfirm = vi.fn();
+    render(
+      <GridSceneCard
+        scene={makeScene({ charCount: 0 })}
+        display={DEFAULT_DISPLAY}
+        onRequestDeleteConfirm={onRequestDeleteConfirm}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    expect(onRequestDeleteConfirm).toHaveBeenCalledExactlyOnceWith(["scene-1"]);
+    expect(mockDeleteNode).not.toHaveBeenCalled();
+  });
+
+  it("does not bypass confirmation without a panel when the body cannot be read", async () => {
+    mockDeleteNode.mockResolvedValue(true);
+    mockReadBodies.mockRejectedValue(new Error("read failed"));
+    render(<GridSceneCard scene={makeScene()} display={DEFAULT_DISPLAY} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "試験の削除" }));
+    });
+    expect(mockDeleteNode).not.toHaveBeenCalled();
   });
 
   it("requests confirmation for a scene with placed beats only", () => {

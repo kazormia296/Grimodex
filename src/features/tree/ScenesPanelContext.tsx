@@ -8,6 +8,7 @@ export interface OpenAiTreeArgs {
 }
 
 interface ScenesPanelContextValue {
+  initiateDelete: (ids: string[]) => void;
   openManageLabels: () => void;
   /** AI による tree scaffold/再編ダイアログを開く (案B)。 */
   openAiTree: (args: OpenAiTreeArgs) => void;

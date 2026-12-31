@@ -14,6 +14,8 @@ import {
 import {
   captureScope,
   destination,
+  entriesReady,
+  refreshEntries,
   sameDestination,
   watchClassification,
   type Destination,
@@ -122,20 +124,32 @@ export async function classifyRelations({
     (name) => !omitCategories.has(name),
   );
   if (!sentNames.length) return stopped;
+  let current = isOpen;
   try {
     const scope = captureScope(projectId, isOpen);
+    current = scope.current;
+    try {
+      const refresh = refreshEntries(projectId, scope.sameProject);
+      if (refresh) await refresh;
+    } catch {
+      throw new ConfirmationError();
+    }
+    if (!scope.current()) return stopped;
+    if (!entriesReady(projectId)) throw new ConfirmationError();
     const watch = watchClassification(projectId);
     let before: ClassificationList;
     let text: string;
     try {
+      if (watch.unsettled()) throw new ConfirmationError();
       const project = await getProject(projectId).catch(() => null);
       const lang = project?.language ?? "ja";
       await ensurePromptsForLanguage(lang);
       if (!scope.current()) return stopped;
       const fresh = await prepare(projectId, snapshot.triedNames);
-      before = fresh.list;
-      const change = compare(snapshot, fresh.preview);
       if (!scope.current()) return stopped;
+      before = fresh.list;
+      if (watch.unsettled(before)) throw new ConfirmationError();
+      const change = compare(snapshot, fresh.preview);
       if (change.namesChanged || change.routeChanged) return change;
       if (scope.notifyBlock()) return stopped;
       const route = snapshot.route;
@@ -144,6 +158,8 @@ export async function classifyRelations({
           return (
             !watch.changed() &&
             scope.current() &&
+            entriesReady(projectId) &&
+            !watch.unsettled() &&
             sameDestination(route, destination()) &&
             !scope.restricted()
           );
@@ -214,13 +230,13 @@ export async function classifyRelations({
         text,
         sentNames,
         before,
-        scope.canWrite,
+        scope,
       );
     } catch {
       return scope.canWrite() ? failed : stopped;
     }
   } catch (error) {
-    if (!isOpen()) return stopped;
+    if (!current()) return stopped;
     return error instanceof ConfirmationError
       ? { kind: "confirmationFailed" }
       : failed;
