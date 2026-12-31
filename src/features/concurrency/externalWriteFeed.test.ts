@@ -1716,6 +1716,19 @@ describe("「保持」の途中の未通知の行の照合", () => {
   const event: DocumentKey = { kind: "chronicle-event", id: "e1" };
   const entity = (entityType: string, entityId: string, opType: string) =>
     row(9, { domain: "codex", sceneId: null, entityType, entityId, opType });
+  it("保持中の未読の codex_tags は同じ項目の保持だけを一度止める", async () => {
+    const held = holdConflict(codex);
+    h.table!.push(entity("codex_tags", "c1", "codex.tags.set"));
+    await holdConflict(phase).confirmRead();
+    await holdConflict({ ...codex, id: "c2" }).confirmRead();
+    await interrupted(held.confirmRead());
+    expect(conflicts().at(-1)).toMatchObject({
+      documentKey: codex,
+      opType: "codex.tags.set",
+    });
+    await holdConflict(codex).confirmRead();
+  });
+
   it.each([
     [codex, entity("codex_entry", "c1", "entry.update"), true],
     [codex, entity("codex_entry", "c2", "entry.update"), false],

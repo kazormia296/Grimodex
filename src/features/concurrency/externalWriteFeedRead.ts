@@ -8,12 +8,14 @@ import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors"
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  canComparePendingEdits,
   registerExternalWriteTarget,
   useExternalWriteStore,
 } from "./externalWriteStore";
 import { setUnseenWriteDelivery } from "./keepConflictHold";
 import { and, asc, eq, gt, ne } from "drizzle-orm";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 
 export type ChangeEventRow = typeof changeEvents.$inferSelect;
 
@@ -252,6 +254,11 @@ function changesDetailDefinition(row: ExternalRowTarget) {
   );
 }
 
+/** タグの関連も項目の版を進める。断片のタグは版を進めない。 */
+export function isCodexEntryTarget(entityType: string | null) {
+  return entityType === "codex_entry" || entityType === "codex_tags";
+}
+
 export function mayRewriteDocument(
   row: ExternalRowTarget,
   document: DocumentKey,
@@ -293,7 +300,7 @@ export function mayRewriteDocument(
           );
         return (
           dirty &&
-          row.entityType === "codex_entry" &&
+          isCodexEntryTarget(row.entityType) &&
           [...(detailTargets.get(document.id) ?? [])].some((field) => {
             if (field.entryId !== row.entityId) return false;
             if (!row.detailDefinitionId) return true;
@@ -302,7 +309,7 @@ export function mayRewriteDocument(
         );
       }
       return (
-        row.entityType === "codex_entry" &&
+        isCodexEntryTarget(row.entityType) &&
         (row.entityId === document.id ||
           (!!document.draftOnly &&
             !!row.entityId &&
@@ -315,11 +322,24 @@ export function mayRewriteDocument(
   }
 }
 
+/** 後続の改名の波及などで共有の帯が出た鍵には、自動照合を送らない。 */
+export function flushDraftComparisons(
+  comparisons: ReadonlySet<string>,
+  isAuthoritative: () => boolean,
+) {
+  for (const key of comparisons) {
+    if (!isAuthoritative()) return;
+    if (!hasExternalEditConflictForStateKey(key))
+      useExternalWriteStore.getState().bumpReloadNonce(key);
+  }
+}
+
 export function notifyEditorDocument(
   documentKey: DocumentKey,
   event: ChangeEventRow,
   hold: boolean,
   reloaded?: Set<string>,
+  comparisons?: Set<string>,
 ): void {
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
@@ -328,6 +348,25 @@ export function notifyEditorDocument(
     state.isDocumentDirty?.(documentKey) ??
     state.dirtyDocumentIds.has(documentKey.id);
   const extStore = useExternalWriteStore.getState();
+  const key = encodeDocumentKey(documentKey);
+  if (
+    comparisons &&
+    dirty &&
+    !hold &&
+    documentKey.kind === "codex" &&
+    !documentKey.draftOnly &&
+    documentKey.phaseId === null &&
+    event.domain === "codex" &&
+    isCodexEntryTarget(event.entityType) &&
+    event.entityId === documentKey.id &&
+    !isUnaddressedWrite(event) &&
+    !extStore.conflicts.some(({ sceneId }) => sceneId === documentKey.id) &&
+    canComparePendingEdits(key, state.dirtyEditorInstances?.[key])
+  ) {
+    if (!reloaded?.has(key)) comparisons.add(key);
+    reloaded?.add(key);
+    return;
+  }
   if (dirty || hold) {
     if (
       documentKey.kind === "codex" &&
@@ -335,8 +374,7 @@ export function notifyEditorDocument(
       (event.domain === "codex" || isUnaddressedWrite(event)) &&
       // 既存の帯には「保持」中の再通知も従来どおり届ける。
       !extStore.conflicts.some(
-        ({ documentKey: key }) =>
-          key && encodeDocumentKey(key) === encodeDocumentKey(documentKey),
+        ({ documentKey: other }) => other && encodeDocumentKey(other) === key,
       )
     ) {
       const fields = [...(detailTargets.get(documentKey.id) ?? [])].filter(
@@ -354,7 +392,6 @@ export function notifyEditorDocument(
     });
   } else {
     // 改名の元の行と宛先の行が同じ読取りに入っても、再読は一度で足りる。
-    const key = encodeDocumentKey(documentKey);
     if (reloaded?.has(key)) return;
     reloaded?.add(key);
     extStore.bumpReloadNonce(documentKey);
