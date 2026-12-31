@@ -26,37 +26,72 @@ export interface MarkdownFileEntry {
   content: string;
 }
 
-/** Keep source line indices so only structural headings are removed. */
-function* markdownHeadings(lines: string[]) {
-  let fence = "";
-  for (const [index, line] of lines.entries()) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (marker) {
-      const run = marker[1]!;
-      const rest = line.slice(marker[0].length);
-      if (fence) {
-        if (run.startsWith(fence) && /^[ \t]*$/.test(rest)) fence = "";
-      } else if (run[0] === "~" || !rest.includes("`")) {
-        fence = run;
+/** Index explicit closes backwards so an unclosed fence never hides later blocks. */
+function fenceEnds(lines: string[]) {
+  const ends = new Map<number, number>();
+  // Nearest closing line by marker, indentation and opening run length.
+  const backticks: number[][] = [];
+  const tildes: number[][] = [];
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const marker = /^( *)((?:[-+*]|\d{1,9}[.)])[ \t]{1,4})?(`{3,}|~{3,})/.exec(
+      line,
+    );
+    if (!marker) continue;
+    const indent = marker[1]!.length;
+    const list = marker[2];
+    const run = marker[3]!;
+    const rest = line.slice(marker[0].length);
+    const closes = run[0] === "`" ? backticks : tildes;
+    if (indent <= 3 && (run[0] === "~" || !rest.includes("`"))) {
+      const maxIndent = list ? indent + list.length : 3;
+      let end = Infinity;
+      for (let col = 0; col <= maxIndent; col++) {
+        end = Math.min(end, closes[col]?.[run.length] ?? Infinity);
       }
-      continue;
+      ends.set(i, end);
     }
-    if (fence) continue;
-
-    const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (match) {
-      const heading = { level: match[1]!.length, title: match[2]!.trim() };
-      yield [index, heading] as const;
+    if (!list && /^[ \t]*$/.test(rest)) {
+      const atIndent = (closes[indent] ??= []);
+      for (let size = 3; size <= run.length; size++) atIndent[size] = i;
     }
   }
+  return ends;
+}
+
+/** Keep source line indices so only structural headings are removed. */
+function markdownHeadings(lines: string[]) {
+  const ends = fenceEnds(lines);
+  const headings = new Map<number, { level: number; title: string }>();
+  let firstUnclosed = Infinity;
+  for (let index = 0; index < lines.length; index++) {
+    const end = ends.get(index);
+    if (end === Infinity) {
+      firstUnclosed = Math.min(firstUnclosed, index);
+      continue;
+    }
+    if (end !== undefined) {
+      index = end;
+      continue;
+    }
+    const match = /^(#{1,6})\s+(.*)$/.exec(lines[index]!);
+    if (match) {
+      const level = match[1]!.length;
+      const title = match[2]!.trim();
+      if (title || level === 1) headings.set(index, { level, title });
+    }
+  }
+  return { headings, firstUnclosed };
 }
 
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
   const lines = text.split(/\r?\n/);
-  const headings = new Map(markdownHeadings(lines));
+  const { headings, firstUnclosed } = markdownHeadings(lines);
   const levels = new Set<number>();
-  for (const { level } of headings.values()) levels.add(level);
+  for (const { level, title } of headings.values()) {
+    if (title) levels.add(level);
+  }
   const minLevel = levels.size ? Math.min(...levels) : 1;
   const maxLevel = levels.size ? Math.max(...levels) : 1;
 
@@ -73,7 +108,16 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   let currentScene: ParsedScene | null = null;
   let bodyLines: string[] = [];
 
+  function startChapter(title = "Untitled"): ParsedChapter {
+    const chapter = { id: crypto.randomUUID(), title, scenes: [] };
+    chapters.push(chapter);
+    return chapter;
+  }
+
+  if (!levels.size && headings.size) currentChapter = startChapter();
+
   function flushScene(): void {
+    if (!currentScene && bodyLines.length) ensureScene();
     if (!currentScene) return;
     currentScene.body = "";
     currentScene.bodyMarkdown = bodyLines.join("\n").replace(/^\n+|\n+$/g, "");
@@ -86,9 +130,8 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
    * content. Synthesise a scene named after the chapter to hold it — this also
    * captures the entire chapter body when no H3 ever appears.
    *
-   * Returns false when there is no current chapter, signalling that the caller
-   * should drop the line (preamble text between the title and the first chapter
-   * heading has no natural home and is not preserved, matching prior behaviour).
+   * Preamble text normally has no scene. If it contains an unfinished fence,
+   * carry it into the first scene instead of losing the block.
    */
   function ensureScene(): boolean {
     if (currentScene) return true;
@@ -106,6 +149,7 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
     const heading = headings.get(index);
     if (heading) {
       const { level, title } = heading;
+      if (!title) continue;
 
       if (level === minLevel && skipTitle && !titleSkipped) {
         projectTitle = title;
@@ -116,25 +160,13 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
       if (level === chapterLevel) {
         flushScene();
         currentScene = null;
-        currentChapter = {
-          id: crypto.randomUUID(),
-          title,
-          scenes: [],
-        };
-        chapters.push(currentChapter);
+        currentChapter = startChapter(title);
         continue;
       }
 
       if (level === sceneLevel) {
-        flushScene();
-        if (!currentChapter) {
-          currentChapter = {
-            id: crypto.randomUUID(),
-            title: "Untitled",
-            scenes: [],
-          };
-          chapters.push(currentChapter);
-        }
+        if (currentScene) flushScene();
+        currentChapter ??= startChapter();
         currentScene = {
           id: crypto.randomUUID(),
           title,
@@ -153,8 +185,11 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
 
     // Skip leading blank lines until the first body line of the scene to keep
     // bodyMarkdown clean; once any body line exists, preserve blanks.
-    if (!currentScene && line.trim() === "") continue;
-    if (ensureScene()) bodyLines.push(line);
+    if (!currentScene && !bodyLines.length && line.trim() === "") continue;
+    if (!currentChapter && index === firstUnclosed) {
+      bodyLines = lines.slice(0, index).filter((_, i) => !headings.has(i));
+    }
+    if (ensureScene() || index >= firstUnclosed) bodyLines.push(line);
   }
 
   flushScene();
@@ -279,11 +314,14 @@ export function parseMarkdownMulti(
 
     const lines = file.content.split(/\r?\n/);
     let sceneTitle = titleFromFilename(filename);
-    for (const [index, { level, title }] of markdownHeadings(lines)) {
+    const { headings } = markdownHeadings(lines);
+    for (const [index, { level, title }] of headings) {
       if (level !== 1) continue;
-      projectTitle ??= title;
-      sceneTitle = title;
       lines.splice(index, 1);
+      if (title) {
+        projectTitle ??= title;
+        sceneTitle = title;
+      }
       break;
     }
 

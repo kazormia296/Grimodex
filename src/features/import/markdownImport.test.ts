@@ -6,7 +6,12 @@ import { DEFAULT_ZIP_EXPORT_SETTINGS } from "@/features/export/zipExport/types";
 import { markdownToPmJson } from "@/features/external-mount/markdownBridge";
 import { createNode } from "@/features/tree/api";
 import { importTree } from "./importApi";
-import { parseMarkdownZip } from "./markdownParser";
+import { chaptersToImportedNodes } from "./importTypes";
+import {
+  parseMarkdownMulti,
+  parseMarkdownSingle,
+  parseMarkdownZip,
+} from "./markdownParser";
 
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "p",
@@ -56,3 +61,49 @@ it("Markdown ZIP: 表に続くコードブロックの # 行も保存する", as
     ],
   });
 });
+
+it.each([
+  [
+    "箇条書き",
+    "single",
+    "# C\n## S1\n- ```\n  LIST-CODE\n  ```\n## S2\nLIST-END",
+  ],
+  [
+    "番号付き",
+    "single",
+    "# C\n## S1\n1. ```\n   ORDERED-CODE\n   ```\n## S2\nORDERED-END",
+  ],
+  ["閉じ忘れ", "single", "```md\nINTRO\n# C\n## S1\nFIRST\n## S2\nSECOND"],
+  ["空白2個", "multi", "#  \nBODY-TWO"],
+  ["空白1個", "multi", "# \nBODY-ONE"],
+])(
+  "%s: 元の本文行を場面に残し、書き込みまで届ける",
+  async (_, mode, source) => {
+    const roots =
+      mode === "multi"
+        ? parseMarkdownMulti([{ relPath: "First.md", content: source }]).tree
+        : chaptersToImportedNodes(parseMarkdownSingle(source).chapters);
+    const scenes = roots.flatMap((n) =>
+      n.kind === "folder" ? n.children : [n],
+    );
+    const body = scenes.flatMap((n) =>
+      n.kind === "scene" ? (n.bodyMarkdown?.split("\n") ?? []) : [],
+    );
+    const lines = source
+      .split("\n")
+      .filter((line) => line.trim() && !line.startsWith("#"));
+    expect(body.filter((line) => line.trim())).toEqual(lines);
+
+    vi.mocked(createNode).mockClear();
+    expect((await importTree(roots)).errors).toEqual([]);
+    const saved = vi
+      .mocked(createNode)
+      .mock.calls.map(([node]) => node.content);
+    for (const line of lines) {
+      // Fence delimiters become codeBlock nodes, not literal text.
+      if (!line.includes("```")) {
+        expect(saved.some((doc) => doc?.includes(line.trim()))).toBe(true);
+      }
+    }
+  },
+);

@@ -98,6 +98,68 @@ Content here.
     ]);
   });
 
+  it.each([
+    ["- ```", "  ```"],
+    ["1. ```", "   ```"],
+    ["* ~~~md", "  ~~~~"],
+    ["+ ```", "```"],
+  ])("リストの %s を閉じた後の場面を分ける", (open, close) => {
+    const body = `${open}\n  code\n# Comment\n${close}`;
+    const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
+    expect(result.chapters).toMatchObject([
+      {
+        title: "C",
+        scenes: [
+          { title: "S1", bodyMarkdown: body },
+          { title: "S2", bodyMarkdown: "End" },
+        ],
+      },
+    ]);
+  });
+
+  it("後続の章が空でも閉じ忘れを含む前書きの本文を残す", () => {
+    const intro = "Intro\n```md\n\nCode";
+    const result = parseMarkdownSingle(`${intro}\n# C`);
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "C", bodyMarkdown: intro }] },
+    ]);
+  });
+
+  it("場面にある空白だけの行と題名のない ## 行は従来どおり残す", () => {
+    const body = "   \nBody\n## \nLine";
+    const result = parseMarkdownSingle(`# C\n## S1\n${body}`);
+    expect(result.chapters[0]?.scenes[0]?.bodyMarkdown).toBe(body);
+  });
+
+  it("空の H1 だけでも既定名で本文を残す", () => {
+    const result = parseMarkdownSingle("#  \nBody");
+    expect(result.projectTitle).toBe("Imported Project");
+    expect(result.chapters).toMatchObject([
+      {
+        title: "Untitled",
+        scenes: [{ title: "Untitled", bodyMarkdown: "Body" }],
+      },
+    ]);
+  });
+
+  it("最初の章より前で閉じ忘れても、後続の章と場面を分ける", () => {
+    const result = parseMarkdownSingle(
+      "```md\nIntro\n# C1\n## S1\nOne\n## S2\nTwo\n# C2\n## S3\nThree",
+    );
+    expect(result.chapters).toMatchObject([
+      { title: "C1", scenes: [{ title: "S1" }, { title: "S2" }] },
+      { title: "C2", scenes: [{ title: "S3" }] },
+    ]);
+  });
+
+  it("閉じ忘れの後でも別の閉じたフェンス内は分割しない", () => {
+    const body = "```\n~~~\n# Comment\n~~~";
+    const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
+    expect(result.chapters).toMatchObject([
+      { scenes: [{ title: "S1", bodyMarkdown: body }, { title: "S2" }] },
+    ]);
+  });
+
   it("rescues H2-direct content as a synthetic scene named after the chapter", () => {
     // H1+H2+H3 mixed → chapterLevel=2, sceneLevel=3, skipTitle=true.
     // Content under ## that appears before any ### used to be silently dropped.
@@ -175,10 +237,44 @@ describe("parseMarkdownMulti", () => {
     }
   });
 
+  it.each(["#  ", "# "])(
+    "空の「%s」は除き、既定名と次の本文を残す",
+    (empty) => {
+      const result = parseMarkdownMulti([
+        { relPath: "01-First.md", content: `${empty}\nBody` },
+      ]);
+      expect(result.projectTitle).toBe("First");
+      expect(result.tree).toMatchObject([
+        { title: "First", bodyMarkdown: "Body" },
+      ]);
+    },
+  );
+
+  it("リストの開きより深い記号では閉じず、外の H1 だけを題名にする", () => {
+    const code = "1. ```md\n    ```\n# Comment\n   ````";
+    const result = parseMarkdownMulti([
+      { relPath: "scene.md", content: `${code}\n# Title\nEnd` },
+    ]);
+    expect(result.projectTitle).toBe("Title");
+    expect(result.tree).toMatchObject([
+      { title: "Title", bodyMarkdown: `${code}\nEnd` },
+    ]);
+  });
+
+  it("閉じ忘れの後の H1 も題名に使う", () => {
+    const result = parseMarkdownMulti([
+      { relPath: "First.md", content: "```sh\n# Title\nBody" },
+    ]);
+    expect(result.projectTitle).toBe("Title");
+    expect(result.tree).toMatchObject([
+      { title: "Title", bodyMarkdown: "```sh\nBody" },
+    ]);
+  });
+
   it("ファイルごとにフェンス外の最初の H1 だけを題名として取り除く", () => {
     const code = "~~~sh\n# Comment\n~~~";
     const result = parseMarkdownMulti([
-      { relPath: "01-First.md", content: "```sh\n# Unclosed" },
+      { relPath: "01-First.md", content: "```sh\n# Comment\n```" },
       {
         relPath: "02-Second.md",
         content: `${code}\n# Title\nBody\n# Later`.replaceAll("\n", "\r\n"),
@@ -186,7 +282,7 @@ describe("parseMarkdownMulti", () => {
     ]);
     expect(result.projectTitle).toBe("Title");
     expect(result.tree).toMatchObject([
-      { title: "First", bodyMarkdown: "```sh\n# Unclosed" },
+      { title: "First", bodyMarkdown: "```sh\n# Comment\n```" },
       { title: "Title", bodyMarkdown: `${code}\nBody\n# Later` },
     ]);
   });
