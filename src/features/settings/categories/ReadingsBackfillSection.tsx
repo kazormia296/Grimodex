@@ -14,6 +14,7 @@ import {
   type CodexEntry,
 } from "@/features/codex/api";
 import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
+import { CodexEntryWriteUnverifiedError } from "@/features/codex/entryExclusion";
 import { parseAliases } from "@/features/codex/codexMatcher";
 import {
   parseReadings,
@@ -56,7 +57,7 @@ interface EntrySave {
   failed: number;
   /** 書けたかどうかを確かめられなかった読みの数。件数には入れず、成功の文も出さない。 */
   unconfirmed: number;
-  /** 書けた行の版（書込みが版を返した時だけ）と、書けた後の行。 */
+  /** 詳細欄に知らせる版。読みの件数を確認できなくても、書込みが返した版は残す。 */
   version?: number;
   row?: CodexEntry;
 }
@@ -123,7 +124,7 @@ async function saveEstimatedReadings(
     added.push({ surface, yomi });
   }
   if (added.length === 0) return SKIPPED;
-  return writeEstimatedReadings(projectId, id, base.version, next, added);
+  return writeEstimatedReadings(projectId, id, base, next, added);
 }
 
 /**
@@ -133,10 +134,11 @@ async function saveEstimatedReadings(
 async function writeEstimatedReadings(
   projectId: string,
   id: string,
-  baseVersion: number,
+  base: CodexEntry,
   next: ReadingMap,
   added: ReadonlyArray<EstimatedReading>,
 ): Promise<EntrySave> {
+  const baseVersion = base.version;
   let saved: Awaited<ReturnType<typeof updateCodexEntry>>;
   try {
     saved = await updateCodexEntry(
@@ -147,7 +149,30 @@ async function writeEstimatedReadings(
     );
   } catch (err) {
     debugLog.error("ReadingsBackfill", "save failed", errorDetail(err));
-    return confirmAfterFailedWrite(projectId, id, baseVersion, added);
+    const result = await confirmAfterFailedWrite(
+      projectId,
+      id,
+      baseVersion,
+      added,
+    );
+    if (
+      result.unconfirmed > 0 &&
+      err instanceof CodexEntryWriteUnverifiedError &&
+      err.id === id &&
+      err.version === baseVersion + 1
+    ) {
+      // 確認を読めない時だけ、照合した行に送った読みと確定した版を載せる。削除を確認できた時は載せない。
+      return {
+        ...result,
+        version: err.version,
+        row: {
+          ...base,
+          readings: serializeReadings(next),
+          version: err.version,
+        },
+      };
+    }
+    return result;
   }
   // 戻り値 undefined = 0 行マッチ (実行中に対象が削除された等) = 未永続化。
   // written には数えない。
@@ -215,39 +240,60 @@ async function confirmAfterFailedWrite(
 async function reloadPanelAfterWrite(
   projectId: string,
   saved: ReadonlyArray<SavedEntry>,
-): Promise<void> {
-  try {
-    // 進行中の読み（書込みの前の一覧）に相乗りせず、書込みの後の一覧を読む。読んでいる間に
-    // プロジェクトが変われば、その結果は捨てられる。絞り込みの扱いは既存のまま。
-    await useCodexStore.getState().loadEntries({
-      afterWrite: () => getCurrentProjectId() === projectId,
-    });
-    const s2 = useCodexStore.getState();
-    const sel = s2.selectedEntry;
-    if (sel) {
-      // 一覧の行と書込みが返した行は、読み直しの後の別の書込みより古いことがある。版が新しい行を残す
-      // （同じ版なら一覧の行）。絞り込みで一覧に無い行は、書込みが返した行を候補にする。
-      let next: CodexEntry = sel;
-      const written = saved.find((s) => s.id === sel.id)?.row;
-      const inList = s2.entries.find((e) => e.id === sel.id);
-      for (const candidate of [written, inList]) {
-        if (candidate && candidate.version >= next.version) next = candidate;
-      }
-      // 表示の行だけを更新し、削除の起点は自分の保存通知で進める。
-      if (next !== sel) s2.updateShownSelectedEntry(next);
+): Promise<boolean> {
+  let loaded = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (getCurrentProjectId() !== projectId) return true;
+    try {
+      // 進行中の読み（書込みの前の一覧）に相乗りせず、書込みの後の一覧を読む。
+      await useCodexStore.getState().loadEntries({
+        propagateError: true,
+        afterWrite: () => getCurrentProjectId() === projectId,
+      });
+      loaded = getCurrentProjectId() === projectId;
+      if (loaded) break;
+    } catch (err) {
+      debugLog.error("ReadingsBackfill", "reload failed", errorDetail(err));
     }
-  } catch (err) {
-    debugLog.error("ReadingsBackfill", "reload failed", errorDetail(err));
+  }
+  if (getCurrentProjectId() !== projectId) return true;
+  const s2 = useCodexStore.getState();
+  const sel = s2.selectedEntry;
+  const inList = sel && s2.entries.find((entry) => entry.id === sel.id);
+  // 絞り込みや検索で一覧から外れた行も、全件の照合用データには残る。
+  const deleted =
+    sel &&
+    !inList &&
+    loaded &&
+    s2.completionTargetsProjectId === projectId &&
+    !s2.completionTargets.some((entry) => entry.id === sel.id);
+  if (sel?.projectId === projectId && !deleted) {
+    // 一覧の行と書込みが返した行は、読み直しの後の別の書込みより古いことがある。版が新しい行を残す
+    // （同じ版なら一覧の行）。絞り込みで一覧に無い行は、書込みが返した行を候補にする。
+    let next: CodexEntry = sel;
+    const written = saved.find((s) => s.id === sel.id)?.row;
+    for (const candidate of [written, inList]) {
+      if (
+        candidate?.projectId === projectId &&
+        candidate.version >= next.version
+      )
+        next = candidate;
+    }
+    // 表示の行だけを更新し、削除の起点は自分の保存通知で進める。
+    if (next !== sel) s2.updateShownSelectedEntry(next);
   }
   const now = useCodexStore.getState();
   for (const { id, version } of saved) {
+    if (deleted && sel?.id === id) continue;
     // 詳細欄が受ける行（選択中の行。無ければ一覧の行）の版が、書いた版と一致する時だけ知らせる。
     const shown =
       now.selectedEntry?.id === id
         ? now.selectedEntry
         : now.entries.find((e) => e.id === id);
-    if (shown?.version === version) announceOwnWrite("codex", id, version);
+    if (shown?.projectId === projectId && shown.version === version)
+      announceOwnWrite("codex", id, version);
   }
+  return loaded;
 }
 
 /**
@@ -261,6 +307,10 @@ export function ReadingsBackfillSection() {
   const projectLanguage = useSettingsStore((s) => s.projectLanguage);
   const enabled = isJapaneseProjectLanguage(projectLanguage);
   const [running, setRunning] = useState(false);
+  const [savedForReload, setSavedForReload] = useState<{
+    projectId: string;
+    saved: SavedEntry[];
+  } | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number }>({
     done: 0,
     total: 0,
@@ -270,6 +320,22 @@ export function ReadingsBackfillSection() {
     if (!enabled) return;
     const projectId = getCurrentProjectId();
     if (!projectId) return;
+    if (savedForReload) {
+      setRunning(true);
+      try {
+        if (
+          await reloadPanelAfterWrite(
+            savedForReload.projectId,
+            savedForReload.saved,
+          )
+        ) {
+          setSavedForReload(null);
+        }
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
     // 先頭で 1 回だけ policy を検査する。ここで弾かないと chunk 毎に
     // inferReadings が blockIfPolicyOff でエラートーストを連発しつつ空 Map を返し、
     // 最後に success(count:0) を出す矛盾トーストになる (レビュー指摘)。
@@ -349,7 +415,7 @@ export function ReadingsBackfillSection() {
             totals.failed += result.failed;
             totals.unconfirmed += result.unconfirmed;
             if (result.attempted) totals.attempted = true;
-            if (result.written > 0 && result.version !== undefined) {
+            if (result.version !== undefined) {
               totals.saved.push({
                 id,
                 version: result.version,
@@ -362,7 +428,9 @@ export function ReadingsBackfillSection() {
       } finally {
         // 途中で止まっても、保存できた分は画面に映す。書込みを試みたなら、書けなかった時も読み直す。
         if (totals.attempted) {
-          await reloadPanelAfterWrite(projectId, totals.saved);
+          if (!(await reloadPanelAfterWrite(projectId, totals.saved))) {
+            setSavedForReload({ projectId, saved: totals.saved });
+          }
         }
       }
       // 全部書けた時は今の文のまま。書けなかった読み（版の不一致・保存の失敗）がある時は、その件数を出す。
@@ -422,7 +490,11 @@ export function ReadingsBackfillSection() {
               done: progress.done,
               total: progress.total,
             })
-          : t("codex.readings.backfillRun")}
+          : t(
+              savedForReload
+                ? "codex.readings.backfillReload"
+                : "codex.readings.backfillRun",
+            )}
       </button>
     </SettingSection>
   );

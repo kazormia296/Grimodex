@@ -627,7 +627,7 @@ Codex エントリの詳細を取得する。
       "tags": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "タグ名のリスト（既存のタグを置き換える）"
+        "description": "タグ名のリスト（既存のタグを置き換える。[] で全部外す。（[] を除き）名前がすべて空か空白だけのリストは拒否する）"
       }
     },
     "required": ["request_id", "entry_id", "base_version"]

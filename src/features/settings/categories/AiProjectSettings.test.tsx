@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { RuntimeCapabilitiesProvider } from "@/runtime/runtimeCapabilitiesContext";
@@ -16,6 +17,7 @@ const settings = vi.hoisted(() => ({
   setters: new Map<string, ReturnType<typeof vi.fn>>(),
 }));
 const projectState = vi.hoisted(() => ({
+  isLoading: false,
   language: "ja",
   aiPolicy: null as string | null,
   updateField: vi.fn(),
@@ -38,7 +40,7 @@ vi.mock("../hooks/useProjectSettings", () => ({
       styleGuide: null,
       aiInstructions: null,
     },
-    isLoading: false,
+    isLoading: projectState.isLoading,
     updateField: projectState.updateField,
     updateAiPolicy: projectState.updateAiPolicy,
   }),
@@ -46,19 +48,22 @@ vi.mock("../hooks/useProjectSettings", () => ({
 
 vi.mock("../useSettingControl", () => ({
   useSettingBoolean: (key: string, fallback: boolean) => {
+    const [value, setValue] = useState(settings.values[key] ?? fallback);
     let setter = settings.setters.get(key);
     if (!setter) {
-      setter = vi.fn();
+      setter = vi.fn(setValue);
       settings.setters.set(key, setter);
     }
     return {
-      value: settings.values[key] ?? fallback,
+      value,
       setValue: setter,
     };
   },
 }));
 
 beforeEach(() => {
+  projectState.isLoading = false;
+  settings.values["ai.autoAcceptBodyProposals"] = false;
   settings.values["ai.semanticRecall"] = true;
   settings.values["ai.hybridRecall"] = true;
   settings.values["ai.semanticReranker"] = false;
@@ -87,6 +92,48 @@ function rerankerCheckbox(container: HTMLElement): HTMLInputElement {
   expect(container.contains(checkbox)).toBe(true);
   return checkbox;
 }
+
+describe("AiProjectSettings 本文提案の自動適用", () => {
+  const key = "ai.autoAcceptBodyProposals";
+  const label = "本文提案の自動適用（ヘッドレス）";
+
+  function renderEnabledCheckbox() {
+    settings.values[key] = true;
+    projectState.aiPolicy =
+      '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true}}';
+    renderSettings();
+    const row = screen.getByText(label).closest("[data-setting-row]");
+    const checkbox = row?.querySelector('input[type="checkbox"]');
+    if (!(checkbox instanceof HTMLInputElement)) {
+      throw new Error("本文提案の自動適用のチェックボックスが見つかりません");
+    }
+    return checkbox;
+  }
+
+  it("オフの作品には行を表示しない", () => {
+    renderSettings();
+    expect(screen.queryByText(label)).toBeNull();
+  });
+
+  it("オンの作品で本文書き込みが許可されていれば操作できる", () => {
+    const checkbox = renderEnabledCheckbox();
+    expect(checkbox.checked).toBe(true);
+    expect(checkbox.disabled).toBe(false);
+  });
+
+  it("オフにすると設定値が false になり行が消える", () => {
+    fireEvent.click(renderEnabledCheckbox());
+    expect(settings.setters.get(key)).toHaveBeenCalledWith(false);
+    expect(screen.queryByText(label)).toBeNull();
+  });
+
+  it("読み込み中はオンの作品でも行を表示しない", () => {
+    settings.values[key] = true;
+    projectState.isLoading = true;
+    renderSettings();
+    expect(screen.queryByText(label)).toBeNull();
+  });
+});
 
 describe("AiProjectSettings semantic reranker", () => {
   it("renders an opt-in toggle and persists explicit enablement", () => {

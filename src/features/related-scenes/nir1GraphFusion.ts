@@ -1,5 +1,6 @@
 import rankingPolicy from "../../../policies/narrative/nir1-related-scenes-ranking.json";
 import type {
+  RelatedScenesGraphListRow,
   RelatedScenesGraphOnlyRow,
   RelatedScenesGraphPathAttachment,
 } from "@/../electron/shared/relatedScenesSearchWire";
@@ -36,6 +37,7 @@ export type Nir1GraphDisplayRow = Nir1GraphBaseRow | Nir1GraphOnlyDisplayRow;
 
 export interface Nir1GraphFusion {
   readonly rows: readonly Nir1GraphDisplayRow[];
+  readonly graphOnlyList: readonly RelatedScenesGraphListRow[];
   /**
    * Counts only (no text, no ID): the path attachments the renderer's checks
    * discarded. A discarded Graph-only row is not counted: whether an Eligible
@@ -140,47 +142,61 @@ export function fuseNir1RelatedScenesGraph(
   const rows = baseRows(input.result);
   const graph = input.graph;
   if (input.graphOutcome !== "graph-ready" || !graph)
-    return { rows, dropped: { attachments: 0 } };
+    return { rows, graphOnlyList: [], dropped: { attachments: 0 } };
   const attachments = Array.isArray(graph.pathAttachments)
     ? graph.pathAttachments
     : [];
-  const dropAll = { rows, dropped: { attachments: attachments.length } };
+  const dropAll = {
+    rows,
+    graphOnlyList: [],
+    dropped: { attachments: attachments.length },
+  };
   if (
     !Array.isArray(graph.pathAttachments) ||
     !nonEmptyString(graph.queryBinding) ||
     graph.queryBinding !== input.queryBinding
   )
     return dropAll;
-  const index = new Map(rows.map((row, at) => [row.sceneId, at]));
+  const seen = new Set(rows.map((row) => row.sceneId));
   const attached = new Map<string, RelatedScenesGraphPathAttachment>();
   for (const attachment of attachments) {
     if (
-      !index.has(attachment?.sceneId) ||
+      !seen.has(attachment?.sceneId) ||
       attached.has(attachment.sceneId) ||
       !edgesWellFormed(attachment.edges)
     )
       return dropAll;
     attached.set(attachment.sceneId, attachment);
   }
+  // A Graph-only scene already displayed keeps its base row; the single slot is dropped (as on master).
+  const graphOnly =
+    graph.graphOnly &&
+    slotOpen(input.result) &&
+    !seen.has(graph.graphOnly.sceneId) &&
+    graphOnlyWellFormed(graph.graphOnly, input.querySceneId)
+      ? graph.graphOnly
+      : null;
   const fused: Nir1GraphDisplayRow[] = rows.map((row) => ({
     ...row,
     path: attached.get(row.sceneId) ?? null,
   }));
-  const graphOnly = graph.graphOnly;
   if (graphOnly) {
-    if (
-      slotOpen(input.result) &&
-      !index.has(graphOnly.sceneId) &&
-      graphOnlyWellFormed(graphOnly, input.querySceneId)
-    )
-      fused.push({
-        kind: "graph-only",
-        sceneId: graphOnly.sceneId,
-        sceneTitle: graphOnly.sceneTitle,
-        rank: rows.length + 1,
-        graphOnly,
-      });
-    // Otherwise the row is dropped silently (no counter, see `dropped`).
+    seen.add(graphOnly.sceneId);
+    fused.push({
+      kind: "graph-only",
+      sceneId: graphOnly.sceneId,
+      sceneTitle: graphOnly.sceneTitle,
+      rank: fused.length + 1,
+      graphOnly,
+    });
   }
-  return { rows: fused, dropped: { attachments: 0 } };
+  const graphOnlyList = (graph.graphOnlyList ?? [])
+    .slice(0, 3)
+    .filter((row) => {
+      if (row.sceneId === input.querySceneId || seen.has(row.sceneId))
+        return false;
+      seen.add(row.sceneId);
+      return true;
+    });
+  return { rows: fused, graphOnlyList, dropped: { attachments: 0 } };
 }

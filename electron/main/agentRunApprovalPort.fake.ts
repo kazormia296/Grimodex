@@ -27,6 +27,7 @@ type MutableLedgerEntry = {
 type Run = {
   runId: string;
   rootRunId: string;
+  route: "legacy" | "mastra";
   version: number;
   status: AgentRunStatus;
   ledger: MutableLedgerEntry[];
@@ -99,10 +100,15 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
   readonly #runs = new Map<string, Run>();
   readonly #interactions = new Map<string, Interaction>();
 
-  createRunningRun(runId: string, rootRunId = runId): AgentRunState {
+  createRunningRun(
+    runId: string,
+    rootRunId = runId,
+    route: Run["route"] = "legacy",
+  ): AgentRunState {
     const run = {
       runId,
       rootRunId,
+      route,
       version: 0,
       status: "running" as const,
       ledger: [],
@@ -201,20 +207,26 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
       fail("AGENT_RUN_PENDING_INTERACTION_EXISTS");
     }
     validateToolCallKey(input.executionId, input.toolCallId);
-    const entry = [...run.ledger]
-      .reverse()
-      .find((item) => item.toolCallId === input.toolCallId);
+    const entry = run.ledger.findLast(
+      (item) =>
+        item.toolCallId === input.toolCallId &&
+        (!input.detached ||
+          (item.capabilityState === "awaiting_approval" &&
+            item.executionState === "pending")),
+    );
     if (!entry) fail("AGENT_RUN_UNKNOWN_TOOL_CALL_ID");
     if (entry.executionId !== input.executionId)
       fail("AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH");
     if (entry.name !== input.toolName || entry.argsDigest !== input.argsDigest)
       fail("AGENT_RUN_TOOL_CALL_MISMATCH");
     this.#requireCas(input.runId, input.expectedVersion, "running");
+    if (input.detached && run.route !== "mastra")
+      fail("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
     if (this.#interactions.has(input.interactionId))
       throw new Error(
         "UNIQUE constraint failed: agent_run_interactions.interaction_id",
       );
-    run.status = "waiting_approval";
+    if (!input.detached) run.status = "waiting_approval";
     run.version += 1;
     this.#interactions.set(input.interactionId, {
       runId: input.runId,
@@ -257,12 +269,14 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
     return this.readRun(input.runId);
   }
 
-  async getPendingApproval(runId: string): Promise<PendingApproval | null> {
-    if (!this.#runs.has(runId)) return null;
-    const item = [...this.#interactions.values()].find(
-      (candidate) =>
-        candidate.runId === runId && candidate.status === "pending",
+  #pending(runId: string) {
+    return [...this.#interactions.values()].find(
+      (item) => item.runId === runId && item.status === "pending",
     );
+  }
+
+  async getPendingApproval(runId: string): Promise<PendingApproval | null> {
+    const item = this.#pending(runId);
     if (!item) return null;
     const {
       runId: _runId,
@@ -282,9 +296,7 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
     const run = this.#requireRun(runId);
     this.#requireActive(runId);
     const executionId = entries[0]!.executionId;
-    const pendingToolCallId = [...this.#interactions.values()].find(
-      (item) => item.runId === runId && item.status === "pending",
-    )?.toolCallId;
+    const pending = this.#pending(runId);
     const toolCallIds = new Set(
       run.ledger
         .filter((item) => item.executionId === executionId)
@@ -294,7 +306,12 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
       validateToolCallKey(entry.executionId, entry.toolCallId);
       if (entry.executionId !== executionId)
         fail("AGENT_RUN_TOOL_CALL_BATCH_EXECUTION_MISMATCH");
-      if (pendingToolCallId === entry.toolCallId)
+      if (
+        pending?.toolCallId === entry.toolCallId &&
+        (run.status !== "running" ||
+          pending.executionId === executionId ||
+          entry.capabilityState === "awaiting_approval")
+      )
         fail("AGENT_RUN_PENDING_INTERACTION_EXISTS");
       if (toolCallIds.has(entry.toolCallId))
         fail("AGENT_RUN_DUPLICATE_TOOL_CALL_ID");
@@ -325,6 +342,15 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
         item.toolCallId === call.toolCallId,
     );
     if (!entry) fail("AGENT_RUN_UNKNOWN_TOOL_CALL_ID");
+    if (
+      run.status === "running" &&
+      this.#pending(runId)?.toolCallId === call.toolCallId &&
+      (update.capabilityState === "awaiting_approval" ||
+        (entry.capabilityState === "awaiting_approval" &&
+          (update.capabilityState !== undefined ||
+            update.executionState !== undefined)))
+    )
+      fail("AGENT_RUN_PENDING_INTERACTION_EXISTS");
     if (
       update.mainOwnedProvenanceId === undefined &&
       update.capabilityState === undefined &&
@@ -366,6 +392,7 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
       readonly expectedVersion: number;
       readonly interactionId: string;
       readonly interactionVersion: number;
+      readonly detached?: AgentRunToolCallKey;
     },
     status: "resolved" | "superseded" | "expired",
     resolution: string,
@@ -373,7 +400,7 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
     const run = this.#requireCas(
       input.runId,
       input.expectedVersion,
-      "waiting_approval",
+      input.detached ? "running" : "waiting_approval",
     );
     const interaction = this.#interactions.get(input.interactionId);
     if (
@@ -382,9 +409,14 @@ export class FakeAgentRunApprovalPort implements AgentRunApprovalPort {
       interaction.status !== "pending" ||
       interaction.version !== input.interactionVersion
     ) {
-      this.#requireCas(input.runId, input.expectedVersion, "waiting_approval");
       fail("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
     }
+    if (
+      input.detached &&
+      (input.detached.executionId !== interaction.executionId ||
+        input.detached.toolCallId !== interaction.toolCallId)
+    )
+      fail("AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH");
     interaction.status = status;
     interaction.version += 1;
     interaction.resolution = resolution;

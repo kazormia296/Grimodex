@@ -2782,6 +2782,7 @@
       "backfillTitle": "読みの一括推定",
       "backfillDesc": "漢字を含む表記のうち読み未設定のものを AI が推定して登録します。IME 変換辞書・ルビ・五十音ソートに使われます。AI に秘匿（hidden）の項目は対象外です。",
       "backfillRun": "未設定の読みを一括推定",
+      "backfillReload": "読み直しが必要です。再読み込み",
       "backfillRunning": "推定中… ({{done}}/{{total}})",
       "backfillNone": "推定が必要な表記はありません",
       "backfillDone": "{{count}} 件の読みを登録しました",
