@@ -1,12 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { toast } from "sonner";
-import {
-  afterThreadDelete,
-  restoreTimelineSelectionIfCleared,
-  snapshotTimelineSelection,
-} from "./threadDeleteFailure";
-import { useTimelineStore } from "@/features/timeline/timelineStore";
+import { afterThreadDelete } from "./threadDeleteFailure";
 
 vi.mock("sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
@@ -47,48 +42,5 @@ describe("afterThreadDelete", () => {
     await settle();
     expect(onFailed).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
-  });
-});
-
-describe("restoreTimelineSelectionIfCleared", () => {
-  beforeEach(() => {
-    useTimelineStore.setState({
-      selectedNodeIds: [],
-      selectedPlotLinkId: null,
-      selectedPlotThreadId: null,
-    });
-  });
-
-  it("何も選ばれていない時は、削除前の選択を戻す", () => {
-    useTimelineStore.setState({
-      selectedNodeIds: [],
-      selectedPlotLinkId: "l1",
-      selectedPlotThreadId: "t1",
-    });
-    const kept = snapshotTimelineSelection();
-    useTimelineStore.setState({
-      selectedPlotLinkId: null,
-      selectedPlotThreadId: null,
-    });
-    restoreTimelineSelectionIfCleared(kept);
-    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
-    expect(useTimelineStore.getState().selectedPlotLinkId).toBe("l1");
-  });
-
-  it("削除を待つ間に作者が別の選択をしていたら、上書きしない", () => {
-    useTimelineStore.setState({
-      selectedNodeIds: [],
-      selectedPlotLinkId: null,
-      selectedPlotThreadId: "t1",
-    });
-    const kept = snapshotTimelineSelection();
-    useTimelineStore.setState({
-      selectedPlotLinkId: null,
-      selectedPlotThreadId: null,
-      selectedNodeIds: ["scene-b"],
-    });
-    restoreTimelineSelectionIfCleared(kept);
-    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["scene-b"]);
-    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
   });
 });

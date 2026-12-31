@@ -248,6 +248,23 @@ describe("PlotMarkerInspector", () => {
     );
   });
 
+  it("削除を待つ間は選択を外したままで、もう一度押しても 2 回消さない", () => {
+    const deleteThread = vi.fn(() => new Promise<void>(() => {}));
+    usePlotThreadStore.setState({ renameThread: vi.fn(), deleteThread });
+    useTimelineStore.setState({
+      selectedPlotLinkId: null,
+      selectedPlotThreadId: "t1",
+    });
+    const { getByText, queryByText } = render(
+      <PlotMarkerInspector width={224} onClose={vi.fn()} />,
+    );
+    fireEvent.click(getByText("スレッドを削除"));
+    fireEvent.click(getByText("削除する"));
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
+    expect(queryByText("スレッドを削除")).toBeNull();
+    expect(deleteThread).toHaveBeenCalledTimes(1);
+  });
+
   it("スレッド削除が失敗したら、知らせを 1 回出し、選択を残す", async () => {
     vi.mocked(toast.error).mockClear();
     const deleteThread = vi.fn().mockRejectedValue(new Error("refused"));

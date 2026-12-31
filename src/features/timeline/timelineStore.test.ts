@@ -313,3 +313,50 @@ describe("timelineStore persistent subscriber", () => {
     );
   });
 });
+
+describe("timelineStore – 選択の控えと復元", () => {
+  beforeEach(() => {
+    reset();
+  });
+
+  it("何も選ばれていない時は、控えた選択を戻す", () => {
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      selectedPlotLinkId: "l1",
+      selectedPlotThreadId: "t1",
+    });
+    const kept = useTimelineStore.getState().snapshotSelection();
+    useTimelineStore.getState().clearSelection();
+    useTimelineStore.getState().restoreSelectionIfCleared(kept);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
+    expect(useTimelineStore.getState().selectedPlotLinkId).toBe("l1");
+  });
+
+  it("作者が別の選択をしていたら、控えで上書きしない", () => {
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      selectedPlotLinkId: null,
+      selectedPlotThreadId: "t1",
+    });
+    const kept = useTimelineStore.getState().snapshotSelection();
+    useTimelineStore.getState().clearSelection();
+    useTimelineStore.setState({ selectedNodeIds: ["scene-b"] });
+    useTimelineStore.getState().restoreSelectionIfCleared(kept);
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["scene-b"]);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
+  });
+
+  it("戻した後も、範囲選択の起点（最後に単一選択した項目）が保たれる", () => {
+    const order = ["a", "b", "c", "d"];
+    const store = useTimelineStore.getState();
+    store.selectNode("c");
+    store.rangeSelectTo("a", order);
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["a", "b", "c"]);
+    const kept = useTimelineStore.getState().snapshotSelection();
+    useTimelineStore.getState().clearSelection();
+    useTimelineStore.getState().restoreSelectionIfCleared(kept);
+    useTimelineStore.getState().rangeSelectTo("d", order);
+    // 起点は c のまま。a を起点にすると a〜d になってしまう。
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["c", "d"]);
+  });
+});

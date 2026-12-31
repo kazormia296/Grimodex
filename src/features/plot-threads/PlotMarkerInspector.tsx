@@ -5,11 +5,7 @@ import { useTimelineStore } from "@/features/timeline/timelineStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { activeCodexPaletteSlots } from "@/lib/resolveCodexColors";
 import { usePlotThreadStore } from "./plotThreadStore";
-import {
-  afterThreadDelete,
-  restoreTimelineSelectionIfCleared,
-  snapshotTimelineSelection,
-} from "./threadDeleteFailure";
+import { afterThreadDelete } from "./threadDeleteFailure";
 import { PlotThreadCharacterArc } from "./PlotThreadCharacterArc";
 import { PlotBranchEditor } from "./PlotBranchEditor";
 import { PlotMarkerDeleteConfirmDialog } from "./PlotMarkerDeleteConfirmDialog";
@@ -255,11 +251,11 @@ export function PlotMarkerInspector({
   const removeSelectedThread = () => {
     if (!thread) return;
     // 先に選択を外す（削除を待つ間にもう一度押せないようにする）。失敗した時だけ戻す。
-    const kept = snapshotTimelineSelection();
+    const kept = useTimelineStore.getState().snapshotSelection();
     setSelectedPlotThreadId(null);
     setSelectedPlotLinkId(null);
     afterThreadDelete(deleteThread(thread.id), () =>
-      restoreTimelineSelectionIfCleared(kept),
+      useTimelineStore.getState().restoreSelectionIfCleared(kept),
     );
   };
   const onClickDeleteThread = () => {

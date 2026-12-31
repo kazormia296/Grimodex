@@ -21,11 +21,7 @@ import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useProjectStore } from "@/features/project/projectStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
-import {
-  afterThreadDelete,
-  restoreTimelineSelectionIfCleared,
-  snapshotTimelineSelection,
-} from "@/features/plot-threads/threadDeleteFailure";
+import { afterThreadDelete } from "@/features/plot-threads/threadDeleteFailure";
 import { TimelineHeader } from "./TimelineHeader";
 import { TimelineViewport } from "./TimelineViewport";
 import { TimelineInspector } from "./TimelineInspector";
@@ -378,11 +374,11 @@ export function TimelinePanel({ isActive = true }: SlotPanelProps = {}) {
             // 選択を全クリア（残ったシーン選択が DLG クローズ後の Delete で
             // 誤って消えるのを防ぐ）。インスペクタ経路と同じく削除は undo 可。
             // 失敗した時だけ、外した選択を元に戻す（作者の新しい選択は上書きしない）。
-            const kept = snapshotTimelineSelection();
+            const kept = useTimelineStore.getState().snapshotSelection();
             clearSelection();
             afterThreadDelete(
               usePlotThreadStore.getState().deleteThread(id),
-              () => restoreTimelineSelectionIfCleared(kept),
+              () => useTimelineStore.getState().restoreSelectionIfCleared(kept),
             );
             setPendingThreadDelete(null);
           }}
