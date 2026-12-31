@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import i18next from "@/lib/i18n";
 import type { CodexEntry } from "@/features/codex/api";
 import type { CrossReferenceEntry } from "@/features/codex/crossReference";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
@@ -175,6 +176,61 @@ describe("generateCorrelationBoard", () => {
       expect.objectContaining({ title: "組織A" }),
     ]);
   });
+
+  it("rejects without saving if one target is unavailable", async () => {
+    listCodexEntriesMock.mockResolvedValue([character("c0"), character("c1")]);
+    buildReportMock.mockResolvedValue([
+      refEntry("c0", ["s1"]),
+      { ...refEntry("c1", []), unavailable: true },
+    ]);
+
+    await expect(
+      generateCorrelationBoard("p1", {
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      }),
+    ).rejects.toThrow(i18next.t("map.correlationDialog.generateFailed"));
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "map_write_bundle",
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    { scope: "all characters", characterIds: null, third: refEntry("c2", []) },
+    {
+      scope: "only selected characters",
+      characterIds: ["c0", "c1"],
+      third: { ...refEntry("c2", []), unavailable: true },
+    },
+  ])(
+    "saves co-occurrences when $scope are available",
+    async ({ characterIds, third }) => {
+      listCodexEntriesMock.mockResolvedValue([
+        character("c0"),
+        character("c1"),
+        character("c2"),
+      ]);
+      buildReportMock.mockResolvedValue([
+        refEntry("c0", ["s1"]),
+        refEntry("c1", ["s1"]),
+        third,
+      ]);
+
+      await generateCorrelationBoard("p1", {
+        characterIds,
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      });
+
+      expect(captured.payload?.positions).toHaveLength(
+        characterIds?.length ?? 3,
+      );
+      expect(captured.payload?.edges).toHaveLength(1);
+    },
+  );
 
   it("throws when there are no target characters", async () => {
     listCodexEntriesMock.mockResolvedValue([lore("org1", "組織A")]);
