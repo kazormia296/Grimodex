@@ -2,6 +2,7 @@
 #[path = "hunt_mcp_write/cases.rs"]
 mod cases;
 
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -28,6 +29,9 @@ impl Work {
         Self(dir)
     }
 
+    fn db(&self) -> Connection {
+        Connection::open(self.0.join("grimodex.db")).unwrap()
+    }
     fn start(&self) -> Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_grimodex-mcp"))
             .env_clear()

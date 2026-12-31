@@ -2,6 +2,18 @@
 
 use serde_json::Value;
 
+/// Codex・断片の本文は、再保存時に段落内改行と区別できるようブロックを空行で区切る。
+pub fn body_to_markdown(doc: &Value) -> String {
+    match (doc["type"].as_str(), doc["content"].as_array()) {
+        (Some("doc"), Some(blocks)) => blocks
+            .iter()
+            .map(prosemirror_to_markdown)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => prosemirror_to_markdown(doc),
+    }
+}
+
 /// ProseMirror doc JSON を Markdown テキストに変換する。
 /// 変換できないノードは graceful fallback（子を再帰）。
 pub fn prosemirror_to_markdown(doc: &Value) -> String {
