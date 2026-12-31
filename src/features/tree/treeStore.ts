@@ -523,16 +523,20 @@ export function getAllProjectScenesInOrder(
 export function getAncestorFolders(
   nodes: TreeNodeData[],
   nodeId: string | null | undefined,
+  onCycle?: () => void,
 ): TreeNodeData[] {
   if (!nodeId) return [];
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const start = byId.get(nodeId);
   if (!start) return [];
   const result: TreeNodeData[] = [];
-  const guard = new Set<string>();
+  const guard = new Set([nodeId]);
   let parentId = start.parentId;
   while (parentId) {
-    if (guard.has(parentId)) break;
+    if (guard.has(parentId)) {
+      onCycle?.();
+      break;
+    }
     guard.add(parentId);
     const parent = byId.get(parentId);
     if (!parent) break;
@@ -2540,14 +2544,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   pendingRevealId: null,
 
   revealInTree(id) {
-    // Expand all ancestor folders so the node is visible
-    const nodeMap = Object.fromEntries(get().nodes.map((n) => [n.id, n]));
-    const ancestors: string[] = [];
-    let cur = nodeMap[id];
-    while (cur?.parentId) {
-      ancestors.push(cur.parentId);
-      cur = nodeMap[cur.parentId];
-    }
+    const ancestors = getAncestorFolders(get().nodes, id, () => {
+      toast.error(i18next.t("import.markdown.folderError"));
+    }).map((folder) => folder.id);
     if (ancestors.length > 0) {
       set((state) => ({
         expandedIds: [...new Set([...state.expandedIds, ...ancestors])],
