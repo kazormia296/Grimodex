@@ -368,3 +368,89 @@ it("偽の保存失敗の直後に、元のタブを閉じる操作で閉じら�
   await waitFor(() => expect(hasAnyPendingOrFailedAutoSave()).toBe(false));
   expect(docText(storage.row.content)).toBe(latest + "2");
 });
+
+// A を編集してから B へ切り替え、B の読込み中にさらに C へ切り替える、または画面を閉じる形。
+async function threeDatabaseScenes() {
+  const sceneB = makeNodeData({ id: "scene-b", status: "draft" });
+  const sceneC = makeNodeData({ id: "scene-c", status: "draft" });
+  const path = "fixture.gdx";
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path, openRevision: 1 });
+  useWorkspaceStore.setState({
+    activeWorkspaceId: path,
+    activeWorkspacePath: path,
+    workspaceOpenRevision: 1,
+    workspaceHydrated: true,
+    workspaceSwitchInProgress: false,
+  });
+  useProjectStore.setState({ currentProjectId: projectId });
+  seedWritableProject();
+  useTabStore.setState(useTabStore.getInitialState());
+  useTreeStore.setState({
+    projectId,
+    activeSceneId: id,
+    nodes: [scene, sceneB, sceneC],
+    scenes: [scene, sceneB, sceneC],
+  });
+  useSceneContentStore.getState().resetForProject();
+  const storageA = installSceneStorage(scene, "[]");
+  const storageB = installSceneStorage(sceneB, "[]");
+  const storageC = installSceneStorage(sceneC, "[]");
+  storageB.row.content = doc("next body");
+  storageC.row.content = doc("third body");
+  const byId = new Map([
+    [id, storageA],
+    [sceneB.id, storageB],
+    [sceneC.id, storageC],
+  ]);
+  const invoke = vi.fn(
+    async (
+      command: string,
+      args?: Parameters<typeof storageA.bridge.invoke>[1],
+    ) => {
+      const hit = [...byId.entries()].find(([sid]) =>
+        args?.params?.includes(sid),
+      );
+      if (hit) return hit[1].bridge.invoke(command, args);
+      if (command === "db_execute" && args?.sql?.includes('from "projects"')) {
+        return selectRow(projects, {
+          id: projectId,
+          title: "fixture",
+          language: "ja",
+        });
+      }
+      return storageA.bridge.invoke(command, args);
+    },
+  );
+  vi.stubGlobal("grimodex", { ...storageA.bridge, invoke });
+  useTabStore.getState().openPinned(sceneB.id);
+  useTabStore.getState().openPinned(sceneC.id);
+  useTabStore.getState().openPinned(id);
+  const { container, unmount } = render(<SceneEditor />);
+  await waitFor(() => expect(editorIn(container).isEditable).toBe(true));
+  const editor = editorIn(container);
+  expect(editor.getText()).toBe("old body");
+  append(editor, added);
+  const tab = (key: string) =>
+    container.querySelector<HTMLElement>(`[data-editor-tab-id="${key}"]`)!;
+  return { storageA, storageB, storageC, container, unmount, tab };
+}
+
+it("A の未保存の追記は、B の読込み中に C へ切り替えても A へ保存される", async () => {
+  const { storageA, tab } = await threeDatabaseScenes();
+  fireEvent.click(tab("scene-b"));
+  fireEvent.click(tab("scene-c"));
+  await waitFor(() =>
+    expect(docText(storageA.row.content)).toBe(latest),
+  );
+  await waitFor(() => expect(hasAnyPendingOrFailedAutoSave()).toBe(false));
+});
+
+it("A の未保存の追記は、B の読込み中に画面を閉じても A へ保存される", async () => {
+  const { storageA, tab, unmount } = await threeDatabaseScenes();
+  fireEvent.click(tab("scene-b"));
+  unmount();
+  await waitFor(() =>
+    expect(docText(storageA.row.content)).toBe(latest),
+  );
+});
