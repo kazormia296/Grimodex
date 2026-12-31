@@ -1508,6 +1508,8 @@ fn push_aux_scope(
 pub(crate) struct CanonicalRestorePlan {
     pub(crate) inserts: Vec<SnapshotInsertPlan>,
     pub(crate) dropped: BTreeMap<&'static str, i64>,
+    // プロンプトを renderer から送り返さず、計画照合後に採取済みの行だけを使う。
+    generation_logs: Vec<RawRow>,
 }
 
 pub(crate) fn build_canonical_restore_plan(
@@ -1985,7 +1987,72 @@ pub(crate) fn build_canonical_restore_plan(
         )?;
     }
 
-    Ok(CanonicalRestorePlan { inserts, dropped })
+    Ok(CanonicalRestorePlan {
+        inserts,
+        dropped,
+        generation_logs: take_aux_rows(&mut aux_rows, "generation_logs"),
+    })
+}
+
+/// 確認と適用で、Native が補う行と復元できない参照の数を揃える。
+fn resolve_native_rows(
+    conn: &Connection,
+    shape: &restore_links::RestoreShape<'_>,
+    inserts: &mut Vec<SnapshotInsertPlan>,
+    generation_logs: Vec<RawRow>,
+) -> anyhow::Result<Vec<LossNotice>> {
+    let mut notices = entity_settings::resolve(
+        conn,
+        shape.project_id,
+        shape.snapshot_id,
+        shape.scopes,
+        inserts,
+    )?;
+    if generation_logs.is_empty() {
+        return Ok(notices);
+    }
+
+    let scenes: HashSet<&str> = inserts
+        .iter()
+        .filter(|insert| {
+            insert.table == SnapshotRestoreTable::TreeNodes
+                && insert.row.get("node_type").and_then(Value::as_str) == Some("scene")
+        })
+        .filter_map(|insert| insert.row.get("id").and_then(Value::as_str))
+        .collect();
+    // 場面なしの記録は tree_nodes の削除で消えない。現在の ID と trace を優先する。
+    let (live_ids, live_traces): (HashSet<String>, HashSet<String>) = conn
+        .prepare(
+            "SELECT id, trace_id FROM generation_logs
+              WHERE project_id = ?1 AND scene_node_id IS NULL",
+        )?
+        .query_map([shape.project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let table = SnapshotRestoreTable::GenerationLogs;
+    let mut rows = Vec::new();
+    let mut dropped = 0;
+    for row in generation_logs {
+        let Some(scene_id) = nullable_row_id(&row, "scene_node_id", table.as_str())? else {
+            continue;
+        };
+        validate_insert_project(shape.project_id, table, &row)?;
+        if !scenes.contains(scene_id.as_str())
+            || live_ids.contains(required_snapshot_row_id(&row, "id", table)?)
+            || live_traces.contains(required_snapshot_row_id(&row, "trace_id", table)?)
+        {
+            dropped += 1;
+        } else {
+            rows.push(row);
+        }
+    }
+    push_canonical_rows(conn, inserts, table, rows, SnapshotInsertMode::Insert)?;
+    if dropped > 0 {
+        notices.push(LossNotice {
+            kind: "scene_generation_links".into(),
+            count: dropped,
+        });
+    }
+    Ok(notices)
 }
 
 /// Keep JSON values equivalent across SQLite -> N-API -> JavaScript roundtrips.
@@ -2677,12 +2744,11 @@ pub fn project_snapshot_restore_context(
         )?;
         let mut approval_loss_count = 0;
         let loss_notices = if structural && !requested_scopes.is_empty() {
-            let CanonicalRestorePlan { inserts, dropped } = build_canonical_restore_plan(
-                conn,
-                &project_id,
-                &snapshot_id,
-                &requested_scopes,
-            )?;
+            let CanonicalRestorePlan {
+                inserts,
+                dropped,
+                generation_logs,
+            } = build_canonical_restore_plan(conn, &project_id, &snapshot_id, &requested_scopes)?;
             let plan = restore_links::reshape_authorship_inserts(
                 conn,
                 &snapshot_id,
@@ -2706,16 +2772,11 @@ pub fn project_snapshot_restore_context(
             let resolved =
                 restore_missing_parents::resolve_with_dropped(conn, &shape, plan, dropped)?;
             let mut resolved_plan = resolved.plan;
-            let setting_notices = entity_settings::resolve(
-                conn,
-                &project_id,
-                &snapshot_id,
-                &requested_scopes,
-                &mut resolved_plan,
-            )?;
+            let native_notices =
+                resolve_native_rows(conn, &shape, &mut resolved_plan, generation_logs)?;
             let mut notices =
                 restore_links::count_losses(conn, &shape, &resolved_plan, &resolved.dropped)?;
-            notices.extend(setting_notices);
+            notices.extend(native_notices);
             notices
         } else {
             Vec::new()
@@ -3321,6 +3382,7 @@ pub fn apply_project_snapshot_restore(
         let CanonicalRestorePlan {
             inserts: canonical_inserts,
             dropped: plan_dropped,
+            generation_logs,
         } = ensure_restore_plan_is_snapshot_derived(
             &transaction,
             &payload.project_id,
@@ -3362,12 +3424,11 @@ pub fn apply_project_snapshot_restore(
             canonical_inserts,
             plan_dropped,
         )?;
-        let setting_notices = entity_settings::resolve(
+        let native_notices = resolve_native_rows(
             &transaction,
-            &payload.project_id,
-            &payload.snapshot_id,
-            &scopes,
+            &link_shape,
             &mut canonical_inserts,
+            generation_logs,
         )?;
         if scopes.contains(&RestoreScope::Codex) {
             let target_entry_types = canonical_inserts
@@ -3699,7 +3760,7 @@ pub fn apply_project_snapshot_restore(
         let link_dropped = restore_links::restore(&transaction, &link_shape, &parked_links)?;
         restore_links::ensure_nothing_left_parked(&transaction, &link_shape, &parked_links)?;
         let mut dropped = restore_links::merge_dropped(link_dropped.clone(), &plan_dropped);
-        dropped.extend(setting_notices);
+        dropped.extend(native_notices);
 
         let feed_after = capture_snapshot_feed_state(
             &transaction,
