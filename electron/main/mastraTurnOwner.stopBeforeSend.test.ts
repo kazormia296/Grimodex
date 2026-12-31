@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
-import { dispatchInvoke } from "../shared/ipcContract.js";
+import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
+import { dispatchInvoke, type NapiBackendLike } from "../shared/ipcContract.js";
 import { parseMastraAgentTurnStartResult } from "../shared/mastraAgentTurnWire.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
@@ -16,9 +17,23 @@ import {
   writes,
 } from "./mastraTurnOwner.stopWrite.testSupport.js";
 
-function memoryRun() {
-  const receipt = async ({ runId, stepNumber }: MemoryStepRead) =>
-    JSON.stringify({ runId, stepNumber, sdkMessageId: "message" });
+// 記憶が有効な回の設定。段の経路（durableRun）を通すために要る。
+function memoryOn(): Partial<Pick<NapiBackendLike, "authorMemorySettingsGet">> {
+  return {
+    authorMemorySettingsGet: async () =>
+      JSON.stringify({
+        ...DEFAULT_AUTHOR_MEMORY_SETTINGS,
+        semanticRecall: true,
+      }),
+  };
+}
+
+function memoryRun(opened: MemoryStepRead[] = []) {
+  const receipt = async (read: MemoryStepRead) => {
+    opened.push(read);
+    const { runId, stepNumber } = read;
+    return JSON.stringify({ runId, stepNumber, sdkMessageId: "message" });
+  };
   return {
     memoryOwner: new MemoryRuntimeOwner({
       memoryStepOpen: receipt,
@@ -48,7 +63,13 @@ function setup(
   fail?: "request.dispatched" | "execution.cancelled",
   policyRows?: unknown[],
 ) {
-  const h = fixture(writes, "", phase === "native" ? memoryRun() : {});
+  const memoryOpened: MemoryStepRead[] = [];
+  const h = fixture(
+    writes,
+    "",
+    phase === "native" ? memoryRun(memoryOpened) : {},
+    phase === "native" ? memoryOn() : {},
+  );
   const entered = deferred<void>();
   const release = deferred<void>();
   const hold = async () => {
@@ -106,7 +127,7 @@ function setup(
   }
   const audit = () =>
     events.map(({ executionId, eventType }) => [executionId, eventType]);
-  return { ...h, events, audit, started, stop, replies };
+  return { ...h, events, audit, started, stop, replies, memoryOpened };
 }
 
 it("壊れた AI 使用ポリシーによる送信前の停止を区別する", async () => {
@@ -227,6 +248,12 @@ it.each([
     );
     expect(h.writer).toHaveBeenCalledOnce();
     expect(h.sendWriteCompleted).toHaveBeenCalledOnce();
+    // 段の経路を通ったこと：記憶が有効な native の回だけ、信頼された Run で段を開く。
+    if (phase === "native") {
+      expect(h.memoryOpened.map(({ runId }) => runId)).toContain("trusted-run");
+    } else {
+      expect(h.memoryOpened).toEqual([]);
+    }
     expect(parseMastraAgentTurnStartResult(result)?.status).toBe("completed");
     if (result.status !== "completed" || !result.loopResult)
       throw new Error("missing loop result");
@@ -239,13 +266,57 @@ it.each([
 );
 
 it("Stop before a memory read between sends remains a cancellation", async () => {
+  const h = fixture(
+    [],
+    "",
+    {
+      ...memoryRun(),
+      loadRuntime: async () => ({
+        createMastraAgentRuntime: () => ({
+          async runTurn(input) {
+            const memory = input.memory!;
+            expect(memory.durableRun?.runId).toBe("trusted-run");
+            const { model } = createAgentLanguageModel({
+              ...input,
+              originalTools: [],
+              fixedRequestOptions: {
+                route: input.route,
+                systemCacheSegments: input.systemCacheSegments
+                  ? [...input.systemCacheSegments]
+                  : null,
+                systemVolatileTail: input.systemVolatileTail,
+              },
+            });
+            await model.doGenerate({
+              prompt: [
+                { role: "system", content: input.instructions },
+                { role: "user", content: [{ type: "text", text: "start" }] },
+              ],
+            });
+            expect(h.stop()).toBe(true);
+            await memory.backend.memoryResourceRead({
+              operation: "get",
+              projectId: memory.projectId,
+            });
+          },
+        }),
+      }),
+    },
+    memoryOn(),
+  );
+  await expect(h.start()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+  expect(h.sends()).toBe(1);
+});
+
+// 記憶が全部 off の回は、記憶の窓があっても信頼された Run を渡さない。送信の間の停止は、記憶の読みが無くても効く。
+it("with memory off no durable run is passed, and a stop between sends is still a cancellation", async () => {
+  const seen: unknown[] = [];
   const h = fixture([], "", {
     ...memoryRun(),
     loadRuntime: async () => ({
       createMastraAgentRuntime: () => ({
         async runTurn(input) {
-          const memory = input.memory!;
-          expect(memory.durableRun?.runId).toBe("trusted-run");
+          seen.push(input.memory?.durableRun);
           const { model } = createAgentLanguageModel({
             ...input,
             originalTools: [],
@@ -264,15 +335,12 @@ it("Stop before a memory read between sends remains a cancellation", async () =>
             ],
           });
           expect(h.stop()).toBe(true);
-          await memory.backend.memoryResourceRead({
-            operation: "get",
-            projectId: memory.projectId,
-          });
         },
       }),
     }),
   });
   await expect(h.start()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+  expect(seen).toEqual([undefined]);
   expect(h.sends()).toBe(1);
 });
 
