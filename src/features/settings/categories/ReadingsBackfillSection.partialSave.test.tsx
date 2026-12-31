@@ -705,7 +705,7 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
     ]);
   });
 
-  it("保存の後の読み直しだけが失敗しても、書けていた分を数えて、画面を読み直す", async () => {
+  it("codex_update 内の読み直し再試行で一度の失敗を吸収する", async () => {
     seedEntry({ id: "entry-0", name: "霧0" });
     await useCodexStore.getState().loadEntries();
     breakEntryReadAfterWrite = true;
@@ -723,30 +723,61 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
     expect(toast.success).toHaveBeenCalledWith(
       `codex.readings.backfillDone ${JSON.stringify({ count: 1 })}`,
     );
-    // 一覧の行と版が DB の確定値に一致する（再試行を含む読み直し）。
+    // api.ts の projectCodexEntryUpdate 内の再試行で確定行を取得できる。
     expect(storeEntry("entry-0")?.readings).toBe(row("entry-0").readings);
     expect(storeEntry("entry-0")?.version).toBe(row("entry-0").version);
   });
 
-  it("書込み後の読み直しは再試行で同期し、3回とも失敗した時は再読込を促す", async () => {
+  it("読み直しが2回失敗しても、確定した行を画面に反映する", async () => {
     seedEntry({ id: "entry-0", name: "霧0" });
     await useCodexStore.getState().loadEntries();
     breakEntryReadAfterWrite = true;
-    remainingReadFailures = 4;
+    remainingReadFailures = 2;
     failWriteResponseAfterCommit = true;
     inferReadingsMock.mockImplementation(async (entries) => answerAll(entries));
 
     await runBackfill();
-    await waitFor(() => expect(injectedReadFailures).toBe(4), {
+    await waitFor(() => expect(injectedReadFailures).toBe(2), {
       timeout: 15000,
     });
 
     expect(parseReadings(row("entry-0").readings)).toEqual({ 霧0: [yomi] });
+    expect(storeEntry("entry-0")?.readings).toBe(row("entry-0").readings);
+    expect(storeEntry("entry-0")?.version).toBe(row("entry-0").version);
+  });
+
+  it("全ての再読込が失敗した時は印を出し、再読込ボタンでDBと同期する", async () => {
+    seedEntry({ id: "entry-0", name: "霧0" });
+    await useCodexStore.getState().loadEntries();
+    useCodexStore.setState({ selectedEntry: storeEntry("entry-0") ?? null });
+    breakEntryReadAfterWrite = true;
+    remainingReadFailures = 7;
+    failWriteResponseAfterCommit = true;
+    inferReadingsMock.mockImplementation(async (entries) => answerAll(entries));
+
+    await runBackfill();
+    await waitFor(() => expect(injectedReadFailures).toBe(7), {
+      timeout: 15000,
+    });
+    expect(toast.error).toHaveBeenCalledWith("codex.readings.backfillFailed");
+    expect(storeEntry("entry-0")?.version).toBe(1);
+    expect(screen.getByTestId("readings-backfill-run").textContent).toContain(
+      "codex.readings.backfillReload",
+    );
+    const updatesBeforeReload = log.length;
+    const inferenceCallsBeforeReload = inferReadingsMock.mock.calls.length;
+
+    fireEvent.click(screen.getByTestId("readings-backfill-run"));
     await waitFor(() =>
       expect(screen.getByTestId("readings-backfill-run").textContent).toContain(
-        "codex.readings.backfillReload",
+        "codex.readings.backfillRun",
       ),
     );
+
+    expect(storeEntry("entry-0")?.readings).toBe(row("entry-0").readings);
+    expect(storeEntry("entry-0")?.version).toBe(row("entry-0").version);
+    expect(log).toHaveLength(updatesBeforeReload);
+    expect(inferReadingsMock).toHaveBeenCalledTimes(inferenceCallsBeforeReload);
   });
 
   it("一つも書けず、版の不一致だけだった時は、件数を入れない元の失敗の文を出す", async () => {

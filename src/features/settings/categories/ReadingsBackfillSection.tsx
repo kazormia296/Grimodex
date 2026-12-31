@@ -218,6 +218,7 @@ async function reloadPanelAfterWrite(
 ): Promise<boolean> {
   let loaded = false;
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (getCurrentProjectId() !== projectId) return true;
     try {
       // 進行中の読み（書込みの前の一覧）に相乗りせず、書込みの後の一覧を読む。
       await useCodexStore.getState().loadEntries({
@@ -230,7 +231,6 @@ async function reloadPanelAfterWrite(
       debugLog.error("ReadingsBackfill", "reload failed", errorDetail(err));
     }
   }
-  if (!loaded) return false;
   const s2 = useCodexStore.getState();
   const sel = s2.selectedEntry;
   if (sel) {
@@ -254,7 +254,7 @@ async function reloadPanelAfterWrite(
         : now.entries.find((e) => e.id === id);
     if (shown?.version === version) announceOwnWrite("codex", id, version);
   }
-  return true;
+  return loaded;
 }
 
 /**
@@ -269,6 +269,7 @@ export function ReadingsBackfillSection() {
   const enabled = isJapaneseProjectLanguage(projectLanguage);
   const [running, setRunning] = useState(false);
   const [reloadRequired, setReloadRequired] = useState(false);
+  const [savedForReload, setSavedForReload] = useState<SavedEntry[]>([]);
   const [progress, setProgress] = useState<{ done: number; total: number }>({
     done: 0,
     total: 0,
@@ -281,8 +282,9 @@ export function ReadingsBackfillSection() {
     if (reloadRequired) {
       setRunning(true);
       try {
-        if (await reloadPanelAfterWrite(projectId, [])) {
+        if (await reloadPanelAfterWrite(projectId, savedForReload)) {
           setReloadRequired(false);
+          setSavedForReload([]);
         }
       } finally {
         setRunning(false);
@@ -367,7 +369,6 @@ export function ReadingsBackfillSection() {
             totals.written += result.written;
             totals.failed += result.failed;
             totals.unconfirmed += result.unconfirmed;
-            if (result.unconfirmed > 0) setReloadRequired(true);
             if (result.attempted) totals.attempted = true;
             if (result.written > 0 && result.version !== undefined) {
               totals.saved.push({
@@ -382,8 +383,12 @@ export function ReadingsBackfillSection() {
       } finally {
         // 途中で止まっても、保存できた分は画面に映す。書込みを試みたなら、書けなかった時も読み直す。
         if (totals.attempted) {
-          if (!(await reloadPanelAfterWrite(projectId, totals.saved))) {
+          if (await reloadPanelAfterWrite(projectId, totals.saved)) {
+            setReloadRequired(false);
+            setSavedForReload([]);
+          } else {
             setReloadRequired(true);
+            setSavedForReload(totals.saved);
           }
         }
       }
