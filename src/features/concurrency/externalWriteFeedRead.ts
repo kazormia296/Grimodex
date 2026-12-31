@@ -283,7 +283,7 @@ export function notifyEditorDocument(
     if (
       documentKey.kind === "codex" &&
       documentKey.draftOnly &&
-      event.domain === "codex" &&
+      (event.domain === "codex" || isUnaddressedWrite(event)) &&
       // 既存の帯には「保持」中の再通知も従来どおり届ける。
       !extStore.conflicts.some(
         ({ documentKey: key }) =>

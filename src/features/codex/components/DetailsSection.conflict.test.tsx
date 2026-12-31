@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import i18next from "i18next";
+import { Activity } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
@@ -533,9 +534,31 @@ it("外の通知で値を読めなければ帯を出し、入力を残す", asyn
   expect(mutate).not.toHaveBeenCalled();
 });
 
-it("外の通知の比較中は保存せず、次の通知の後に返った古い値は捨てる", async () => {
+it("自動保存の応答待ちに隣の通知が来ても自分の書込みで帯を出さない", async () => {
+  seedField(neighborId, "服装", 1);
   await mountDetails();
+  const gate = deferred();
+  mutate.mockImplementationOnce(async (payload) => {
+    const result = persistDetail(payload);
+    await gate.promise;
+    return result;
+  });
   typeDetail(local);
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc(local));
+  typeDetail("追記");
+  externalDetailWrite(remote, neighborId);
+  await notifyEntry();
+  const duringSave = banner();
+  await act(async () => gate.resolve());
+  expect(duringSave).toBeNull();
+  expect(banner()).toBeNull();
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc("追記"));
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 2]);
+});
+
+async function startDelayedComparison() {
   const gate = deferred();
   // 保存側の値の読みは止めず、比較の定義読みだけを待たせる。
   const getDefinition = detailApi.getDefinition;
@@ -549,13 +572,68 @@ it("外の通知の比較中は保存せず、次の通知の後に返った古�
   await notifyEntry();
   expect(delayed).toHaveBeenCalledExactlyOnceWith(fieldId);
   delayed.mockRestore();
+  return () => act(async () => gate.resolve());
+}
+
+it.each([original, remote])(
+  "比較中に欄を外して戻すと、戻った時の値が変わった場合だけ帯を出す（%s）",
+  async (latest) => {
+    const view = await mountDetails();
+    typeDetail(local);
+    const finish = await startDelayedComparison();
+    await act(async () => view.unmount());
+    expect(mutate).not.toHaveBeenCalled();
+    externalDetailWrite(latest);
+    await act(async () => {
+      render(<DetailsSection entry={entry} />);
+    });
+    await finish();
+    await elapse();
+    expect(textEditor().getText()).toBe(local);
+    if (latest === original) {
+      expect(banner()).toBeNull();
+      expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+      expect(savedDetail()?.value).toBe(doc(local));
+    } else {
+      expect(banner()).toBeInTheDocument();
+      expect(mutate).not.toHaveBeenCalled();
+      await expectKeepSaved();
+    }
+  },
+);
+
+it("比較中に欄を隠して再表示しても、同じ値なら帯を出さず最新の版で保存する", async () => {
+  const details = (mode: "visible" | "hidden") => (
+    <Activity mode={mode}>
+      <DetailsSection entry={entry} />
+    </Activity>
+  );
+  const view = render(details("visible"));
+  await screen.findByTestId(`detail-field-${fieldId}`);
+  vi.useFakeTimers();
+  typeDetail(local);
+  const finish = await startDelayedComparison();
+  await act(async () => view.rerender(details("hidden")));
+  externalDetailWrite(original);
+  await act(async () => view.rerender(details("visible")));
+  await finish();
+  await elapse();
+  expect(banner()).toBeNull();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+  expect(savedDetail()?.value).toBe(doc(local));
+});
+
+it("外の通知の比較中は保存せず、次の通知の後に返った古い値は捨てる", async () => {
+  await mountDetails();
+  typeDetail(local);
+  const finish = await startDelayedComparison();
   expect(banner()).toBeNull();
   await elapse();
   expect(mutate).not.toHaveBeenCalled();
   externalDetailWrite(remote);
   await notifyEntry();
   expect(banner()).toBeInTheDocument();
-  await act(async () => gate.resolve());
+  await finish();
   await elapse();
   expect(mutate).not.toHaveBeenCalled();
   expect(banner()).toBeInTheDocument();
@@ -736,23 +814,32 @@ it("定義を削除したら未編集の欄を外し、編集中の欄は帯と�
   expect(screen.getByTestId("details-section-empty")).toBeInTheDocument();
 });
 
-it("作品復元の通知で未編集の欄だけ読み直し、入力中の欄には帯を出す", async () => {
+it.each([
+  ["revision", "project.snapshot.restore", "project_snapshot"],
+  ["narrative", "narrative.commit.undo", "narrative_apply_commit"],
+  ["narrative", "narrative.commit.redo", "narrative_apply_commit"],
+])("%s の %s で値の変わった入力欄だけに帯を出す", async (domain, op, type) => {
   seedField(neighborId, "服装", 1);
+  seedField("clean", "髪型", 2);
   await mountDetails();
   typeDetail(local);
-  externalDetailWrite(remote, neighborId);
-  await deliverChange(
-    "revision",
-    "project.snapshot.restore",
-    "project_snapshot",
-    "snapshot",
-  );
+  typeDetail(local, neighborId);
+  externalDetailWrite(remote);
+  externalDetailWrite(original, neighborId);
+  externalDetailWrite(remote, "clean");
+  await deliverChange(domain, op, type, "snapshot");
   expect(banner()).toBeInTheDocument();
   expect(banner(neighborId)).toBeNull();
-  expect(textEditor(neighborId).getText()).toBe(remote);
+  expect(banner("clean")).toBeNull();
+  expect(textEditor("clean").getText()).toBe(remote);
   await elapse();
   expect(textEditor().getText()).toBe(local);
-  expect(mutate).not.toHaveBeenCalled();
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(savedDetail(neighborId)?.value).toBe(doc(local));
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ definitionId: neighborId, baseVersion: 2 }),
+  );
+  await expectKeepSaved();
 });
 
 it("文字欄の自動保存が競合しても、保存待ちと再表示時の入力を残す", async () => {
