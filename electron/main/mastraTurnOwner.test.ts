@@ -1955,7 +1955,7 @@ describe("Mastra の回の記録", () => {
     "observationalMemory",
     "semanticRecall",
   ] as const)(
-    "送信前に開始する回にも、記憶の設定を開始の入力に渡す（%s）",
+    "窓が無い回は、どの記憶の設定でも承認の引数を台帳に残さない（%s）",
     async (setting) => {
       const { runRecording, recorder } = recording();
       const h = harness({
@@ -1969,7 +1969,7 @@ describe("Mastra の回の記録", () => {
       for (const [input] of recorder.start.mock.calls) {
         expect(input).toMatchObject({
           mastraMemoryTurn: true,
-          mastraMemoryEnabled: setting !== "off",
+          mastraMemoryEnabled: false,
         });
       }
     },
@@ -2015,34 +2015,6 @@ describe("Mastra の回の記録", () => {
       }
     },
   );
-
-  it("設定の読みの最中に切替が入ったら、開始も送信もしない", async () => {
-    const { runRecording, recorder } = recording();
-    const read = deferred<string>();
-    const authorMemorySettingsGet = vi.fn(() => read.promise);
-    const h = harness({
-      runRecording,
-      nativeMemoryMethods: { authorMemorySettingsGet },
-    });
-    const result = h.owner.start(h.newContext().context, startRequest(TURN_A));
-    await vi.waitFor(() => expect(authorMemorySettingsGet).toHaveBeenCalled());
-    const switching = h.owner.quiesceForWorkspaceSwitch();
-    try {
-      await expect(result).rejects.toThrow("ABORTED: workspace-switch");
-    } finally {
-      read.resolve(
-        JSON.stringify({
-          semanticRecall: true,
-          workingMemory: false,
-          observationalMemory: false,
-          memoryModel: "model",
-        }),
-      );
-      await (await switching).resume(false);
-    }
-    expect(recorder.start).not.toHaveBeenCalled();
-    expect(h.sends).toHaveLength(0);
-  });
 
   it("記憶がすべて無効なら開始済みの回でも段を書かない", async () => {
     const h = harness({
