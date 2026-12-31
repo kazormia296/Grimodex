@@ -119,10 +119,41 @@ describe("parseKakuyomuZip", () => {
     expect(result.tree).toMatchObject([{ children: [{ title: "話1", body }] }]);
   });
 
-  it.each([2, 4])(
+  it.each(["", "\n\u3000\n"])(
+    "宣言行の直後の空行%jを飛ばした先が既知の節なら本文を終える",
+    (gap) => {
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（1行）】\n本文\n${gap}【更新日時】\n2026-01-01`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
+      expect(result.warnings).toEqual([]);
+    },
+  );
+
+  it.each([3, 5, 4])(
+    "末尾の空行を除く3行か含む5行に一致する時だけ警告しない（宣言%d行）",
+    (lines) => {
+      const body = "冒頭\n\nEND-ONLY";
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（${lines}行）】\n${body}\n\n\u3000\n`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body }] }]);
+      expect(result.warnings).toEqual(
+        lines === 4 ? [expect.stringContaining("episode_0001.txt")] : [],
+      );
+    },
+  );
+
+  it.each([1, 2, 4])(
     "本文が宣言の%d行と異なる場合も全行を残して警告する",
     (lines) => {
-      const body = "冒頭\n【通知】\n末尾";
+      const body = "冒頭\n【通知】\nEND-ONLY";
       const result = parseKakuyomuZip(
         makeKakuyomuZip({
           "about.txt": FLAT_ABOUT,
@@ -144,6 +175,10 @@ describe("parseKakuyomuZip", () => {
     });
     const result = parseKakuyomuZip(zip);
 
+    expect(result.warnings).toEqual([
+      expect.stringContaining("episode_0001.txt"),
+      expect.stringContaining("episode_0002.txt"),
+    ]);
     expect(result.flatStructure).toBe(false);
     expect(countFoldersInTree(result.tree)).toBe(2);
     expect(countScenesInTree(result.tree)).toBe(2);

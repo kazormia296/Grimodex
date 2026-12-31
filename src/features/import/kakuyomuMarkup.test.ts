@@ -113,6 +113,15 @@ describe("kakuyomuBodyToProseMirror", () => {
 });
 
 describe("parseKakuyomuSections", () => {
+  it.each(["本文", "本文（1行）"])(
+    "【%s】で宣言直後でない既知の見出しも末尾まで残す",
+    (heading) => {
+      const body = "冒頭\n\n【通知】\n【タイトル】\nEND-ONLY";
+      const sections = parseKakuyomuSections(`【${heading}】\n${body}`);
+      expect(extractEpisodeBody(sections)).toBe(body);
+    },
+  );
+
   it("parses 【section】 blocks", () => {
     const text = "【タイトル】\r\n話1\r\n\r\n【本文（4行）】\r\n本文\r\n";
     const sections = parseKakuyomuSections(text);

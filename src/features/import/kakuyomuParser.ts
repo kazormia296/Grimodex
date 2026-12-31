@@ -58,23 +58,6 @@ interface ParsedEpisode {
   bodyProseMirror: string;
 }
 
-const KNOWN_ABOUT_KEYS = new Set([
-  "タイトル",
-  "作者名",
-  "連載状態",
-  "ジャンル",
-  "キャッチコピー",
-  "紹介文（1行）",
-  "セルフレイティング",
-  "タグ",
-  "イメージカラー",
-  "作成日時",
-  "更新日時",
-  "公開日時",
-  "文字数",
-  "目次",
-]);
-
 export function parseKakuyomuZip(zipBytes: Uint8Array): KakuyomuParseResult {
   // zip-bomb / 過大 zip による renderer の OOM/ハングを防ぐ (PIO-3)。
   const files = unzipSync(zipBytes, { filter: zipBombGuard() });
@@ -127,10 +110,6 @@ export function parseKakuyomuZip(zipBytes: Uint8Array): KakuyomuParseResult {
 
 function parseAboutMetadata(sections: Map<string, string>): KakuyomuMetadata {
   const metadata: KakuyomuMetadata = {};
-
-  for (const key of sections.keys()) {
-    if (!KNOWN_ABOUT_KEYS.has(key)) continue;
-  }
 
   metadata.title = sections.get("タイトル")?.trim() || undefined;
   metadata.author = sections.get("作者名")?.trim() || undefined;

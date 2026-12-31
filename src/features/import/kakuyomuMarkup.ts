@@ -35,10 +35,12 @@ export function kakuyomuBodyToProseMirror(text: string): string {
 
 function trimTrailingWhitespaceLines(text: string): string {
   const lines = text.split("\n");
-  while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
-    lines.pop();
-  }
+  removeTrailingBlankLines(lines);
   return lines.join("\n");
+}
+
+function removeTrailingBlankLines(lines: string[]): void {
+  while (lines.at(-1)?.trim() === "") lines.pop();
 }
 
 function splitParagraphBlocks(text: string): InlineNode[][] {
@@ -225,6 +227,32 @@ function trimSuffixFromLastText(nodes: InlineNode[], suffix: string): void {
   }
 }
 
+const SECTION_HEADER = /^【([^】]+)】$/;
+const COUNTED_BODY = /^本文（(\d+)行）$/;
+const KNOWN_SECTION_KEYS = new Set([
+  "タイトル",
+  "作者名",
+  "連載状態",
+  "ジャンル",
+  "キャッチコピー",
+  "紹介文（1行）",
+  "セルフレイティング",
+  "タグ",
+  "イメージカラー",
+  "作成日時",
+  "更新日時",
+  "公開日時",
+  "文字数",
+  "目次",
+  "本文",
+]);
+
+function hasKnownSectionAt(lines: string[], index: number): boolean {
+  while (lines[index]?.trim() === "") index++;
+  const key = SECTION_HEADER.exec(lines[index] ?? "")?.[1];
+  return !!key && (KNOWN_SECTION_KEYS.has(key) || COUNTED_BODY.test(key));
+}
+
 /** Split Kakuyomu 【section】 formatted text into key→value map. */
 export function parseKakuyomuSections(
   text: string,
@@ -244,17 +272,26 @@ export function parseKakuyomuSections(
   }
 
   for (const [index, line] of lines.entries()) {
-    const m = /^【([^】]+)】$/.exec(line);
+    const m = SECTION_HEADER.exec(line);
     if (m) {
       flush();
       currentKey = m[1]!;
-      // 本文は最後の節。行数がずれていても【…】を見出しに戻さない。
       if (source === "episode" && currentKey.startsWith("本文")) {
         valueLines = lines.slice(index + 1);
         if (valueLines.at(-1) === "") valueLines.pop();
-        const count = /^本文（(\d+)行）$/.exec(currentKey);
-        if (count && Number(count[1]) !== valueLines.length) {
-          onLineCountMismatch?.(Number(count[1]), valueLines.length);
+        const count = COUNTED_BODY.exec(currentKey);
+        if (!count) break;
+
+        // 宣言行の直後に既知の節がなければ、【通知】なども含めて末尾まで残す。
+        const declared = Number(count[1]);
+        if (hasKnownSectionAt(valueLines, declared)) {
+          valueLines.length = declared;
+        } else {
+          const actual = valueLines.length;
+          removeTrailingBlankLines(valueLines);
+          if (declared !== actual && declared !== valueLines.length) {
+            onLineCountMismatch?.(declared, actual);
+          }
         }
         break;
       }
