@@ -2091,6 +2091,8 @@
     "reasoningEffortLocked": "このモデルは effort を変更できません",
     "promptCopied": "プロンプト全文をコピーしました",
     "copyFailed": "コピーに失敗しました",
+    "sendQueue": "順番待ち",
+    "cancelQueuedMessage": "取り消す",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",
