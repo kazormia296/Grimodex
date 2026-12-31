@@ -2601,6 +2601,7 @@
     "lore": "設定・世界観",
     "aliasPlaceholder": "別名...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "保存されている別名を読み取れません。ここで別名を編集すると、元の内容は新しい一覧に置き換わります。",
     "addAlias": "別名",
     "kicker": "Codex",
     "untitled": "名称未設定",

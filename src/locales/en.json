@@ -2614,6 +2614,7 @@
     "lore": "Lore",
     "aliasPlaceholder": "Alias...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "The saved aliases could not be read. Editing aliases here will replace the original content with a new list.",
     "addAlias": "Alias",
     "kicker": "Codex",
     "untitled": "Untitled",
