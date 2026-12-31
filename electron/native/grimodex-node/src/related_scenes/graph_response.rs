@@ -13,7 +13,9 @@
 //!   opaque handle and the path that reaches it. No author action is needed
 //!   (K2/5). Every reason the row is absent (no candidate, ineligible, over a
 //!   limit, no free slot) is the one value `null`: the response can not tell
-//!   them apart (Mandatory defense 9).
+//!   them apart (Mandatory defense 9);
+//! * `graphOnlyList`: up to three further titles and verified relation paths,
+//!   without body text or navigation handles.
 //!
 //! What the operation keeps for the click is the CB-4 binding (digests and
 //! tokens) and the identifiers and tokens of the row's path: no response, no
@@ -402,12 +404,33 @@ pub(super) fn row_wire(fields: &RowFields<'_>, identity: &str) -> Option<Value> 
         "excerpt": fields.excerpt,
         "canonicalRange": {"start": fields.start_utf16, "end": fields.end_utf16},
         "navigationIdentity": identity,
-        "path": {
-            "hop": fields.path.hop,
-            "pinEntityId": fields.path.pin_entity_id,
-            "edges": fields.path.edges.iter().map(edge_wire).collect::<Vec<_>>(),
-        },
+        "path": path_wire(fields.path),
     }))
+}
+
+fn path_wire(path: &GraphPathAttachment) -> Value {
+    json!({
+        "hop": path.hop,
+        "pinEntityId": path.pin_entity_id,
+        "edges": path.edges.iter().map(edge_wire).collect::<Vec<_>>(),
+    })
+}
+
+pub(super) fn list_row_wire(path: &GraphPathAttachment, title: &str, rank: usize) -> Value {
+    let reason = path
+        .edges
+        .iter()
+        .map(|edge| edge.relation_type.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ")
+        .replace(['\r', '\n'], " ");
+    json!({
+        "sceneId": path.scene_id,
+        "sceneTitle": title,
+        "rank": rank,
+        "reason": reason,
+        "citations": path_wire(path),
+    })
 }
 
 fn graph_only_wire(
@@ -455,6 +478,9 @@ pub(super) fn response(
             "queryBinding": query_binding,
             "pathAttachments": qualified.attachments.iter().map(attachment_wire).collect::<Vec<_>>(),
             "graphOnly": graph_only,
+            "graphOnlyList": qualified.graph_only_list.iter().enumerate()
+                .map(|(i, row)| list_row_wire(&row.path, &row.title, i + 1))
+                .collect::<Vec<_>>(),
         }),
         click,
     }

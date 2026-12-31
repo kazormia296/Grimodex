@@ -39,6 +39,7 @@ vi.mock("@/features/editor/editorSessionStore", () => ({
 import {
   flushPendingSceneSaves,
   runPostEffect,
+  runPostEffectMulti,
   startPostEffectRun,
 } from "./api";
 import { usePostEffectRunStore } from "./runStore";
@@ -287,6 +288,56 @@ describe("runPostEffect 自動 cleanup", () => {
 
     expect(order).toEqual(["beforeStart", "invoke"]);
     expect(beforeStart).toHaveBeenCalledTimes(1);
+  });
+
+  it("非同期の最終確認中に対象が替われば起動せず購読を解除する", async () => {
+    let current = true;
+    mockInvoke.mockResolvedValue({ run_id: "r1", from_cache: false });
+    await expect(
+      runPostEffectMulti(
+        { ...baseReq, scope_type: "project", scenes: [] },
+        {
+          beforeStart: async () => {
+            await Promise.resolve();
+            current = false;
+          },
+          canDispatch: () => current,
+        },
+      ),
+    ).rejects.toThrow();
+    expect(mockInvoke).not.toHaveBeenCalled();
+    for (const s of subs) expect(s.unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("全体チェックの起動応答が作業場切替より遅れたら元の run にだけ中止を求める", async () => {
+    mockInvoke.mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "copy", openRevision: 2 });
+      return { run_id: "old", from_cache: false };
+    });
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await expect(
+      runPostEffect(baseReq, { canDispatch: () => true }),
+    ).rejects.toThrow("POST_EFFECT_WORKSPACE_CHANGED");
+    expect(mockInvoke).toHaveBeenLastCalledWith("abort_post_effect_run", {
+      runId: "old",
+      projectId: "p1",
+    });
+    for (const s of subs) expect(s.unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("IPC キュー待ち中に対象が替われば送信せず購読を解除する", async () => {
+    let current = true;
+    const send = vi.fn(() => ({ run_id: "r1", from_cache: false }));
+    mockInvoke.mockImplementation(async (_cmd, _args, guard) => {
+      current = false;
+      return !guard || guard.allow() ? send() : guard.cancelledValue;
+    });
+    await expect(
+      runPostEffect(baseReq, { canDispatch: (id) => current && id === "p1" }),
+    ).rejects.toThrow();
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    for (const s of subs) expect(s.unlisten).toHaveBeenCalledTimes(1);
   });
 
   it("subscribe が部分失敗したら成功済み listener を解除して dispatch しない", async () => {
