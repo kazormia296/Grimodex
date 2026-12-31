@@ -75,6 +75,8 @@ vi.mock("@/features/project/projectStore", () => ({
 }));
 
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { restoreCodexStructureExtractionReview } from "./codexStructureExtractionApi";
 import { CodexStructureExtractDialog } from "./CodexStructureExtractDialog";
 import { compileCreateCodexEntryOperation } from "./extraction/compiler";
 import {
@@ -1332,6 +1334,181 @@ describe("CodexStructureExtractDialog の適用", () => {
       await flushAll();
       expect(otherDecisionMock).toHaveBeenCalledTimes(1);
       expect(card("c1").getByText("☒")).toBeInTheDocument();
+    });
+
+    it("一括承認の途中は適用できず、完了後に除外の知らせなしで適用できる", async () => {
+      const send = deferred();
+      approveMock.mockImplementationOnce(async () => {
+        await send.promise;
+        return { revisionId: "rev-approved" };
+      });
+      openReview();
+      const { projection, setProjection } =
+        useCodexStructureExtractionStore.getState();
+      act(() =>
+        setProjection({
+          ...projection!,
+          proposals: projection!.proposals.map((row) => ({
+            ...row,
+            status: "unreviewed",
+          })),
+          baseDetailProposals: [{ ...baseReview(), status: "approved" }],
+        }),
+      );
+      expect(applyButton()).toBeEnabled();
+      fireEvent.click(approve("一括承認"));
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expectEntityInputsEnabled();
+      expect.soft(applyButton()).toBeDisabled();
+      fireEvent.click(applyButton());
+      await flushAll();
+      send.resolve(true);
+      await flushAll();
+      expect.soft(toastMocks.warning).not.toHaveBeenCalled();
+      expect(applyMock).not.toHaveBeenCalled();
+      expect(approveMock).toHaveBeenCalledTimes(2);
+      expect(applyButton()).toBeEnabled();
+      fireEvent.click(applyButton());
+      await flushAll();
+      expect(applyMock).toHaveBeenCalledTimes(1);
+    });
+
+    async function roundTrip() {
+      const original = useCodexStructureExtractionStore.getState().projection!;
+      const nodes = useTreeStore.getState().nodes;
+      onTestFinished(() => useTreeStore.setState({ nodes }));
+      act(() =>
+        useTreeStore.setState({
+          nodes: ["f1", "f2"].map((id) => ({
+            id,
+            parentId: null,
+            nodeType: "folder",
+            title: id,
+            sortOrder: id,
+          })),
+        } as never),
+      );
+      vi.mocked(restoreCodexStructureExtractionReview)
+        .mockResolvedValueOnce({ ...original, folderId: "f2", runId: "run-2" })
+        .mockResolvedValueOnce(original);
+      for (const value of ["f2", "f1"]) {
+        fireEvent.change(screen.getByTestId("codex-structure-folder-select"), {
+          target: { value },
+        });
+        await flushAll();
+        expect(
+          useCodexStructureExtractionStore.getState().projection?.folderId,
+        ).toBe(value);
+        if (value === "f2") expect(approve("承認")).toBeEnabled();
+      }
+    }
+
+    it.each(["承認", "一括承認"])(
+      "%sの送信中にフォルダを往復して押し直しても、判断も適用する項目も重複しない",
+      async (action) => {
+        const api = await vi.importActual<
+          typeof import("./codexStructureExtractionApi")
+        >("./codexStructureExtractionApi");
+        applyMock.mockImplementationOnce(
+          api.applyCodexStructureExtractionReview,
+        );
+        const send = deferred();
+        approveMock.mockImplementationOnce(async () => {
+          await send.promise;
+          return { revisionId: "rev-approved" };
+        });
+        openReview();
+        fireEvent.click(approve(action));
+        await flushAll();
+        expect(approveMock).toHaveBeenCalledTimes(1);
+        await roundTrip();
+        expect.soft(approve("承認")).toBeDisabled();
+        expect.soft(approve("一括承認")).toBeDisabled();
+        expect.soft(applyButton()).toBeDisabled();
+        fireEvent.click(approve("承認"));
+        await flushAll();
+        send.resolve(true);
+        await flushAll();
+        expect(approveMock).toHaveBeenCalledTimes(1);
+        expect(decision("拒否")).toBeEnabled();
+        expect(applyButton()).toBeEnabled();
+        fireEvent.click(applyButton());
+        await flushAll();
+        expect(commitMock).toHaveBeenCalledTimes(1);
+        expect(commitMock.mock.calls[0][0].operations).toMatchObject([
+          { proposalId: "c1", revisionId: "rev-approved" },
+          { proposalId: "c2", revisionId: "rev-c2" },
+        ]);
+      },
+    );
+
+    it.each(["送信失敗", "読取中断"])(
+      "フォルダの往復後に%sした判断の印を外し、承認し直せる",
+      async (outcome) => {
+        const wait = deferred();
+        if (outcome === "送信失敗") {
+          const getRun = vi
+            .spyOn(runRepository, "getRun")
+            .mockRejectedValueOnce(new Error("run not found"));
+          onTestFinished(() => getRun.mockRestore());
+          approveMock.mockImplementationOnce(async () => {
+            await wait.promise;
+            throw new Error("send failed");
+          });
+          openReview();
+        } else {
+          readEntriesMock.mockImplementationOnce(async () => {
+            await wait.promise;
+            return [];
+          });
+          openReview("bind-existing");
+        }
+        fireEvent.click(approve("承認"));
+        await flushAll();
+        await roundTrip();
+        expect.soft(approve("承認")).toBeDisabled();
+        wait.resolve(true);
+        await flushAll();
+        expect(approve("承認")).toBeEnabled();
+        expect(applyButton()).toBeEnabled();
+        fireEvent.click(approve("承認"));
+        await flushAll();
+        expect(approveMock).toHaveBeenCalledTimes(
+          outcome === "送信失敗" ? 2 : 1,
+        );
+        expect(card("c1").getByText("☑")).toBeInTheDocument();
+      },
+    );
+
+    it("作品切替後は往復前と同じ番号でも承認でき、古い応答は新しい判断の印を外さない", async () => {
+      const read = deferred();
+      const send = deferred();
+      readEntriesMock.mockImplementationOnce(async () => {
+        await read.promise;
+        return [];
+      });
+      approveMock.mockImplementationOnce(async () => {
+        await send.promise;
+        return { revisionId: "rev-new" };
+      });
+      openReview("bind-existing");
+      fireEvent.click(approve("承認"));
+      await roundTrip();
+      act(() => {
+        setCurrentWorkspaceIdentity(null);
+        setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
+      });
+      expect(approve("承認")).toBeEnabled();
+      fireEvent.click(approve("承認"));
+      read.resolve(true);
+      await flushAll();
+      expectRowBusy();
+      send.resolve(true);
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      expect(decision("拒否")).toBeEnabled();
+      expect(applyButton()).toBeEnabled();
     });
 
     it("個別の拒否を待つ行は一括から外した件数を知らせ、別の行だけを承認する", async () => {
