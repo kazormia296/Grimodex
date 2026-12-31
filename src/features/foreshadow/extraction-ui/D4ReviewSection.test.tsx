@@ -6,6 +6,12 @@ import {
   buildDroppedItemRows,
   buildForeshadowDroppedItemRows,
 } from "@/application/narrative-extraction/d4DroppedItemRows";
+import { prepareForeshadowReview } from "@/application/narrative-extraction/d4ForeshadowPlan";
+import { buildNarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/buildSnapshot";
+import type {
+  ForeshadowReviewCandidate,
+  ForeshadowReviewDrop,
+} from "../extraction/foreshadowReviewInput";
 import { D4ReviewSection } from "./D4ReviewSection";
 
 const empty = {
@@ -134,21 +140,142 @@ it.each([
   ],
 ] as const)(
   "取り込めなかった伏線の理由 %s を日英で表示する",
-  async (reason, ja, en) => {
-    const dropped = buildForeshadowDroppedItemRows(
-      [{ index: 0, reason }],
-      () => null,
+  (reason, ja, en) => expectReason([{ index: 0, reason }], ja, en),
+);
+
+async function expectReason(
+  drops: readonly ForeshadowReviewDrop[],
+  ja: string,
+  en: string,
+) {
+  const dropped = buildForeshadowDroppedItemRows(drops, () => null);
+  for (const [lng, text] of [
+    ["ja", ja],
+    ["en", en],
+  ]) {
+    await changeUiLanguage(lng);
+    const { unmount } = render(
+      <D4ReviewSection view={{ ...empty, dropped }} onDiscard={vi.fn()} />,
     );
-    for (const [lng, text] of [
-      ["ja", ja],
-      ["en", en],
-    ]) {
-      await changeUiLanguage(lng);
-      const { unmount } = render(
-        <D4ReviewSection view={{ ...empty, dropped }} onDiscard={vi.fn()} />,
-      );
-      expect(screen.getByRole("listitem").textContent).toBe(text);
-      unmount();
-    }
+    expect(screen.getByRole("listitem").textContent).toBe(text);
+    unmount();
+  }
+}
+
+const mark = (quote: string, sceneId = "a") => ({
+  sceneId,
+  explanation: "鍵の行方",
+  citations: [{ sourceRef: sceneId === "a" ? "S0001" : "S0002", quote }],
+});
+const setup = mark("鍵を拾う。");
+
+async function prepare(changes: Partial<ForeshadowReviewCandidate>) {
+  const createdAt = "2026-12-01T00:00:00Z";
+  const result = await buildNarrativeCorpusSnapshot({
+    snapshotId: "snapshot",
+    language: "ja",
+    origin: { kind: "grimodex-project", projectId: "project" },
+    createdAt,
+    omissions: [],
+    documents: ["雨が降る。鍵を拾う。雨が降る。扉を開ける。", "鍵を返す。"].map(
+      (text, orderIndex) => ({
+        sourceKey: `scene-${orderIndex}`,
+        parentSourceKey: null,
+        title: "駅",
+        orderIndex,
+        proseMirrorJson: JSON.stringify({
+          type: "doc",
+          content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+        }),
+        origin: {
+          kind: "project-node",
+          projectId: "project",
+          nodeId: orderIndex === 0 ? "a" : "b",
+          sourceVersion: 1,
+          sourceUpdatedAt: createdAt,
+          sourceUri: null,
+        },
+      }),
+    ),
+  });
+  if (!result.ok) throw new Error(JSON.stringify(result.diagnostics));
+  return prepareForeshadowReview(result.snapshot, {
+    ok: true,
+    outcome: "accepted",
+    candidates: [
+      {
+        title: "鍵",
+        intent: "鍵を使う",
+        rationale: "鍵を拾った",
+        centralConcern: "鍵の行方",
+        entryIds: [],
+        removedEntryIdCount: 0,
+        setups: [setup],
+        payoffs: [],
+        links: [],
+        ...changes,
+      },
+    ],
+    dropped: [],
+    sentEntries: [],
+    sentForeshadowIds: [],
+    counts: { droppedEntries: 0, detailsExcluded: 0 },
+    maxCandidates: 14,
+    atCandidateLimit: false,
+    promptVersion: "foreshadow-review-prompt@3",
+    responseVersion: "foreshadow-review-response@1",
+  });
+}
+
+const insufficient = [
+  "この伏線は、取り込むための情報がまだ足りません。",
+  "This foreshadow does not yet have enough detail to import.",
+] as const;
+
+it.each([
+  [
+    "同じ場面だけの仕込みと回収",
+    {
+      payoffs: [mark("扉を開ける。")],
+      links: [{ setupIndex: 0, payoffIndex: 0 }],
+    },
+    "この場面だけでは、仕込みと回収の両方を指せません。",
+    "This passage alone cannot point to both a setup and a payoff.",
+  ],
+  [
+    "同じ位置の印の重複",
+    { setups: [setup, setup] },
+    "同じ引用を持つ印が 2 つあるため、取り込めませんでした。",
+    "Two marks quote the same passage, so it could not be imported.",
+  ],
+  [
+    "引用が複数箇所に一致",
+    { setups: [mark("雨が降る。")] },
+    "引用の文が本文に 2 か所以上あるため、どこを指すか決められませんでした。",
+    "The quoted sentence appears more than once in the text, so its place could not be decided.",
+  ],
+  ["仕込みだけで関心が空", { centralConcern: " " }, ...insufficient],
+  [
+    "新規伏線の下限未満",
+    { setups: [], payoffs: [mark("扉を開ける。"), mark("鍵を返す。", "b")] },
+    ...insufficient,
+  ],
+  [
+    "引用が本文にない",
+    { setups: [mark("晴れた。")] },
+    "引用が本文と一致しません",
+    "The quote does not match the scene text",
+  ],
+] as const)(
+  "後段の判定：%s の理由を日英で表示する",
+  async (_, changes, ja, en) => {
+    const { dropped } = await prepare(changes);
+    await expectReason(dropped, ja, en);
   },
 );
+
+it("後段の判定：引用が本文の一か所だけに一致すれば提案を残す", async () => {
+  const { items, dropped } = await prepare({});
+  expect(dropped).toEqual([]);
+  expect(items).toMatchObject([{ anchors: [{ quote: "鍵を拾う。" }] }]);
+});

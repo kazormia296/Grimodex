@@ -3739,7 +3739,12 @@
       "authorStrength": "作者評価"
     },
     "reviewExtract": {
+      "incomplete": "見直しを完了できませんでした。もう一度見直すと取り込める場合があります。",
       "dropped": {
+        "same-scene-only": "この場面だけでは、仕込みと回収の両方を指せません。",
+        "duplicate-child": "同じ引用を持つ印が 2 つあるため、取り込めませんでした。",
+        "ambiguous-quote": "引用の文が本文に 2 か所以上あるため、どこを指すか決められませんでした。",
+        "insufficient-detail": "この伏線は、取り込むための情報がまだ足りません。",
         "invalid-candidate": "AI の返事の形が読めませんでした",
         "unknown-existing-foreshadow": "結び付け先の伏線が見つかりません",
         "candidate-without-setup-or-payoff": "仕込みの場面も回収の場面もありません",

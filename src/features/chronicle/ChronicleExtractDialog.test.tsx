@@ -172,6 +172,7 @@ beforeEach(() => {
   );
 });
 
+import { changeUiLanguage } from "@/lib/i18n";
 import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
 import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
 import { chronicleCurrentSceneOptionValue } from "./chronicleExtractScene";
@@ -731,6 +732,35 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     act(() => useChronicleExtractionStore.getState().endReviewMutation());
     expect(batchButton()).toBeEnabled();
   });
+
+  it.each([
+    [
+      "ja",
+      "見直しを完了できませんでした。もう一度見直すと取り込める場合があります。",
+    ],
+    [
+      "en",
+      "The review could not be completed. Running the review again may import them.",
+    ],
+  ])(
+    "伏線の見直しが未完了の時だけ案内を表示する（%s）",
+    async (lng, message) => {
+      await changeUiLanguage(lng);
+      try {
+        seedProjection();
+        renderBatch();
+        expect(screen.queryByText(message)).toBeNull();
+        act(() =>
+          useChronicleExtractionStore.setState({
+            foreshadowReview: { ok: false, reason: "send-failed" },
+          }),
+        );
+        expect(screen.getByText(message)).toBeVisible();
+      } finally {
+        await changeUiLanguage("ja");
+      }
+    },
+  );
 
   it("再表示で同じ見直しの bundle を読み直し、破棄後もその run の結果で更新する", async () => {
     seedProjection();

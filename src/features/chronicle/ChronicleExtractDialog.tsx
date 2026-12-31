@@ -151,9 +151,8 @@ export function ChronicleExtractDialog({
   const foreshadowReceiver = useChronicleExtractionStore(
     (s) => s.foreshadowReceiver,
   );
-  const reviewView = useChronicleExtractionStore(
-    (s) => s.foreshadowReview?.view,
-  );
+  const review = useChronicleExtractionStore((s) => s.foreshadowReview);
+  const reviewView = review?.view;
   const recovery = useChronicleExtractionStore((s) => s.recovery);
   const reviewMutationInFlight = useChronicleExtractionStore(
     (s) => s.reviewMutationCount > 0,
@@ -1139,6 +1138,11 @@ export function ChronicleExtractDialog({
           )}
         </div>
 
+        {open && scopedRunProjection && review?.ok === false && (
+          <p role="status" className="text-xs text-destructive">
+            {t("foreshadow.reviewExtract.incomplete")}
+          </p>
+        )}
         {open && scopedRunProjection && reviewView && (
           <D4ReviewSection
             view={reviewView}

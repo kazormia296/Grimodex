@@ -87,17 +87,24 @@ export async function prepareForeshadowReview(
     sourceViews,
     createAnchorId: () => `ev:${createId()}`,
   };
-  const resolve = async ({
-    citations,
-  }: Pick<ForeshadowReviewSetup, "citations">) => {
-    const result = await resolveD4Citations(citations, context);
-    return result.ok ? result.anchors : null;
-  };
+  const reasons = new Map<number, ForeshadowReviewDrop["reason"]>();
   const resolved = await Promise.all(
-    review.candidates.map(async ({ setups, payoffs }) => ({
-      setups: await Promise.all(setups.map(resolve)),
-      payoffs: await Promise.all(payoffs.map(resolve)),
-    })),
+    review.candidates.map(async ({ setups, payoffs }, index) => {
+      const resolve = async ({
+        citations,
+      }: Pick<ForeshadowReviewSetup, "citations">) => {
+        const result = await resolveD4Citations(citations, context);
+        if (result.ok) return result.anchors;
+        if (result.failures.some(({ status }) => status === "ambiguous")) {
+          reasons.set(index, "ambiguous-quote");
+        }
+        return null;
+      };
+      return {
+        setups: await Promise.all(setups.map(resolve)),
+        payoffs: await Promise.all(payoffs.map(resolve)),
+      };
+    }),
   );
   const signals = adaptForeshadowSignals({
     parse: review,
@@ -141,7 +148,7 @@ export async function prepareForeshadowReview(
     knownAnchorIds: new Set(locations.keys()),
     createId,
   });
-  const { units } = buildForeshadowReviewPlan({
+  const { units, rejected } = buildForeshadowReviewPlan({
     plan,
     anchorLocations: locations,
   });
@@ -154,18 +161,32 @@ export async function prepareForeshadowReview(
       payload: payloadFor(unit),
       anchors: anchors[unit.planned.item.source.acceptedIndex],
     }));
+  for (const { acceptedIndex } of signals.dropped) {
+    if (!reasons.has(acceptedIndex)) {
+      reasons.set(acceptedIndex, "invalid-quote");
+    }
+  }
+  for (const { acceptedIndex, reason } of paired.dropped) {
+    if (reason === "same-scene-only") reasons.set(acceptedIndex, reason);
+  }
+  for (const { acceptedIndex, reason } of plan.notEligible) {
+    if (
+      reason === "setup-only-not-eligible" ||
+      reason === "not-meeting-new-foreshadow-minimum"
+    ) {
+      reasons.set(acceptedIndex, "insufficient-detail");
+    }
+  }
+  for (const { acceptedIndex, reason } of rejected) {
+    if (reason === "duplicate-child") reasons.set(acceptedIndex, reason);
+  }
   const retained = new Set(items.map(({ index }) => index));
   review.candidates.forEach(({ setups, payoffs }, index) => {
     if (retained.has(index)) return;
     const scenes = new Set([...setups, ...payoffs].map((s) => s.sceneId));
-    const reason: ForeshadowReviewDrop["reason"] = signals.dropped.some(
-      (d) => d.acceptedIndex === index,
-    )
-      ? "invalid-quote"
-      : "invalid-candidate";
     dropped.push({
       index,
-      reason,
+      reason: reasons.get(index) ?? "invalid-candidate",
       sceneId: scenes.size === 1 ? [...scenes][0] : undefined,
     });
   });

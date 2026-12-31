@@ -73,7 +73,11 @@ export type ForeshadowReviewDropReason =
   | "mixed-scene"
   | "no-evidence"
   | "invalid-quote"
-  | "invalid-link";
+  | "invalid-link"
+  | "same-scene-only"
+  | "duplicate-child"
+  | "ambiguous-quote"
+  | "insufficient-detail";
 export interface ForeshadowReviewDrop {
   readonly index: number;
   readonly reason: ForeshadowReviewDropReason;

@@ -3758,7 +3758,12 @@
       "authorStrength": "Author assessment"
     },
     "reviewExtract": {
+      "incomplete": "The review could not be completed. Running the review again may import them.",
       "dropped": {
+        "same-scene-only": "This passage alone cannot point to both a setup and a payoff.",
+        "duplicate-child": "Two marks quote the same passage, so it could not be imported.",
+        "ambiguous-quote": "The quoted sentence appears more than once in the text, so its place could not be decided.",
+        "insufficient-detail": "This foreshadow does not yet have enough detail to import.",
         "invalid-candidate": "The AI's reply could not be read",
         "unknown-existing-foreshadow": "The foreshadow it refers to was not found",
         "candidate-without-setup-or-payoff": "It has neither a setup nor a payoff scene",
