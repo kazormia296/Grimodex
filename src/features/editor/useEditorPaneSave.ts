@@ -292,9 +292,13 @@ export function useEditorPaneSave({
           );
         }
       }
-      const snapshot = staged?.snapshot ?? mutationGate.captureSave();
-      const doc = staged?.doc ?? editorRef.current?.state.doc;
+      const snapshot = staged?.snapshot ?? mutationGate.captureSave(preEditor);
+      const doc = staged?.doc ?? preEditor?.state.doc;
       if (!snapshot || !doc) {
+        // 未保存の本文を持つ切替元では、書けなかった flush を成功扱いにしない。
+        if (isDirtyRef.current) {
+          throw new Error("Cannot save an editor document before it is loaded");
+        }
         // coreSave 側でも skip するが、ここで弾かないと後続の auto-revision が
         // 未ロードの空 doc を getJSON してリビジョン履歴に書き込んでしまう
         // (実機ログで確認: save skipped 直後に空 doc の revision insert)。
@@ -560,7 +564,8 @@ export function useEditorPaneSave({
           () =>
             loaded === loadedDocumentKeyRef.current &&
             !isDirtyRef.current &&
-            editorRef.current?.state.doc === doc &&
+            editorRef.current === preEditor &&
+            preEditor?.state.doc === doc &&
             mutationGate.mayClearDirty(saved),
         );
       }
@@ -600,8 +605,23 @@ export function useEditorPaneSave({
               discardCountAtIssue,
             );
           }
-        : (saveContext?: DocumentSaveContext) =>
-            saveLatestFn(saveContext, discardCountAtIssue, undefined, direct);
+        : (saveContext?: DocumentSaveContext) => {
+            if (loadedDocumentKeyRef.current !== saveKey) {
+              // 読み直しで鍵が変わっても、打った文が残っていなければ失敗にしない。
+              if (isDirtyRef.current) {
+                throw new Error(
+                  "Cannot save an editor document before it is loaded",
+                );
+              }
+              return Promise.resolve({ persisted: false, committed: false });
+            }
+            return saveLatestFn(
+              saveContext,
+              discardCountAtIssue,
+              undefined,
+              direct,
+            );
+          };
       if (!saveKey) {
         const result = await saveLatest(context);
         if (result.persisted) context?.reportPersisted?.(result);
@@ -637,8 +657,33 @@ export function useEditorPaneSave({
     documentKey: () => loadedDocumentKeyRef.current,
     detachedOwner: () => editorInstanceIdRef.current,
   });
-  const { schedule, cancel, pause, resume, flush } = autoSave;
+  const { schedule, cancel, pause, resume, flush: flushAutoSave } = autoSave;
   const { prepare, captureReservation, status } = autoSave;
+  const flush = useCallback<AutoSave["flush"]>(
+    (options) => {
+      // 切替時は、直接保存で同じ本文・版・世代が確定した予約だけを先に消化する。
+      if (
+        loadedDocumentKeyRef.current !== null &&
+        !inputProjectionReadyRef.current &&
+        !isDirtyRef.current &&
+        status() === "unsaved"
+      ) {
+        prepare(
+          () => isDirtyRef.current,
+          () => true,
+        );
+      }
+      return flushAutoSave(options);
+    },
+    [
+      flushAutoSave,
+      inputProjectionReadyRef,
+      isDirtyRef,
+      loadedDocumentKeyRef,
+      prepare,
+      status,
+    ],
+  );
   // 変換中と入力中の条件は呼び手の canSave が持つ。
   const prepareSave = useCallback(
     (canSave?: () => boolean, report?: (result: SaveAheadResult) => void) => {

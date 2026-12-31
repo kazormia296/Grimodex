@@ -8436,7 +8436,7 @@ fn is_scene_event_link_batch_snapshot(snap: &Value) -> bool {
 // (DELETE → INSERT OR IGNORE) and always scoped to `project_id` (XPROJ).
 // ---------------------------------------------------------------------------
 
-/// Rows per multi-row INSERT chunk. Keeps bind variables (up to 3 per row)
+/// Rows per multi-row INSERT chunk. Keeps bind variables (up to 4 per row)
 /// well below SQLite's default limit of 999.
 const INSERT_CHUNK_ROWS: usize = 100;
 
@@ -8465,12 +8465,20 @@ fn batch_insert_event_participants(
     Ok(())
 }
 
+/// 「描く」は作者の明示的な選択であり、出来事の作成時には付けない。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InitialSceneLinkKind<'a> {
+    Unclassified,
+    TouchFor(&'a std::collections::BTreeSet<String>),
+}
+
 /// Bulk-insert fresh scene-link incarnations for one event. Every successful
 /// physical insertion receives a UUID distinct from any prior incarnation.
 fn batch_insert_scene_events(
     conn: &rusqlite::Connection,
     event_id: &str,
     scene_ids: &[&str],
+    kind: InitialSceneLinkKind<'_>,
 ) -> anyhow::Result<SceneEventIncarnations> {
     let incarnations = scene_ids
         .iter()
@@ -8479,16 +8487,20 @@ fn batch_insert_scene_events(
     let rows = incarnations.iter().collect::<Vec<_>>();
     let mut inserted = 0usize;
     for chunk in rows.chunks(INSERT_CHUNK_ROWS) {
-        let placeholders = vec!["(?, ?, ?)"; chunk.len()].join(", ");
+        let placeholders = vec!["(?, ?, ?, ?)"; chunk.len()].join(", ");
         let sql = format!(
             "INSERT OR IGNORE INTO scene_events
-             (scene_id, event_id, incarnation_token) VALUES {placeholders}"
+             (scene_id, event_id, incarnation_token, kind) VALUES {placeholders}"
         );
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 4);
         for (scene_id, token) in chunk {
             params.push(scene_id);
             params.push(&event_id);
             params.push(token);
+            params.push(match kind {
+                InitialSceneLinkKind::TouchFor(ids) if ids.contains(*scene_id) => &"touch",
+                _ => &"unclassified",
+            });
         }
         inserted += conn.execute(&sql, params.as_slice())?;
     }
@@ -8769,7 +8781,12 @@ pub(crate) fn apply_event_snapshot(
         } else if !legacy_scene_ids.is_empty() {
             // Public-floor journals predate incarnation tokens. Replaying one
             // necessarily creates a fresh association generation.
-            batch_insert_scene_events(conn, id, &legacy_scene_ids)?;
+            batch_insert_scene_events(
+                conn,
+                id,
+                &legacy_scene_ids,
+                InitialSceneLinkKind::Unclassified,
+            )?;
         }
     }
 
@@ -9209,7 +9226,12 @@ fn replay_event_scene_association_snapshot(
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        let fresh = batch_insert_scene_events(conn, &target.event_id, &scene_ids)?;
+        let fresh = batch_insert_scene_events(
+            conn,
+            &target.event_id,
+            &scene_ids,
+            InitialSceneLinkKind::Unclassified,
+        )?;
         if target.kind != "unclassified" {
             anyhow::ensure!(
                 target.shape == SceneEventSnapshotShape::Single,
@@ -10095,6 +10117,7 @@ pub(crate) struct EventCreateTxInput<'a> {
     pub reveal_scene_id: Option<&'a str>,
     pub participants: &'a [String],
     pub scene_ids: &'a [String],
+    pub scene_link_kind: InitialSceneLinkKind<'a>,
     pub request_hash: Option<&'a str>,
     pub now: &'a str,
     pub timestamp: i64,
@@ -10201,7 +10224,7 @@ pub(crate) fn apply_event_create_in_tx(
         .collect();
     batch_insert_event_participants(conn, input.event_id, &participant_rows)?;
     let scene_id_refs: Vec<&str> = input.scene_ids.iter().map(String::as_str).collect();
-    batch_insert_scene_events(conn, input.event_id, &scene_id_refs)?;
+    batch_insert_scene_events(conn, input.event_id, &scene_id_refs, input.scene_link_kind)?;
 
     let after_snapshot = collect_event_snapshot(conn, input.event_id)?;
     let after = after_snapshot.to_string();
@@ -10359,6 +10382,7 @@ pub fn agent_event_create_with_authority_impl(
                     reveal_scene_id: reveal_scene_id.as_deref(),
                     participants: &participants,
                     scene_ids: &scene_ids,
+                    scene_link_kind: InitialSceneLinkKind::Unclassified,
                     request_hash: Some(&request_hash),
                     now: &now,
                     timestamp,
@@ -12588,8 +12612,12 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
             let before_feed = collect_event_snapshot(conn, &payload.event_id)?;
             let scene_id_refs: Vec<&str> =
                 added_scene_ids.iter().map(String::as_str).collect();
-            let added_incarnations =
-                batch_insert_scene_events(conn, &payload.event_id, &scene_id_refs)?;
+            let added_incarnations = batch_insert_scene_events(
+                conn,
+                &payload.event_id,
+                &scene_id_refs,
+                InitialSceneLinkKind::Unclassified,
+            )?;
             let after_feed = collect_event_snapshot(conn, &payload.event_id)?;
             let before_snapshot = scene_event_link_batch_snapshot(
                 &payload.event_id,
