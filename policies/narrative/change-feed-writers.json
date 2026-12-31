@@ -3612,6 +3612,28 @@
       "canonical": { "origin": "agent", "opType": "codex.mutate" }
     },
     {
+      "id": "codex.relation.category.set.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event"],
+      "authorityVariants": [
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],"allowedCallers":["human-ui","manual-wrapper","typed-domain-api"]}
+      ],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Relation categories notify readers but do not participate in relation snapshots, extraction revisions, context expansion or index inputs.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/codex_writes.rs",
+        "symbol": "relation_category_set"
+      },
+      "routes": [],
+      "writerIds": ["codex.relation"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
       "id": "codex.mutate.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],

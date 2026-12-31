@@ -355,6 +355,7 @@ function harness(
     nativeWriterMethods?: Partial<
       Pick<
         NapiBackendLike,
+        | "sessionWorkMain"
         | "agentForeshadowCreate"
         | "agentCodexUpdate"
         | "agentEventCreate"
@@ -1784,6 +1785,77 @@ describe("Mastra の回の記録", () => {
       expect(questionDeliveries).toHaveLength(0);
     },
   );
+
+  it("計画の有効な回は記録開始後に一度だけ古い承認待ちを閉じ、初回送信はその完了を待つ", async () => {
+    const { runRecording, recorder } = recording();
+    const pending = deferred<string>();
+    const sessionWorkMain = vi.fn(() => pending.promise);
+    const h = harness({
+      runRecording,
+      sessionPlanToolsOpen: true,
+      nativeWriterMethods: { sessionWorkMain },
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await sendPreparedRequest(input, auditRequestFor(input), 1);
+      },
+    });
+    const request = startRequest(TURN_A);
+    const result = h.owner.start(h.newContext().context, request);
+    await vi.waitFor(() => expect(sessionWorkMain).toHaveBeenCalledOnce());
+    expect(recorder.start).toHaveBeenCalledBefore(sessionWorkMain);
+    expect(sessionWorkMain).toHaveBeenCalledWith({
+      op: "resolve_stale_approval_links",
+      projectId: request.projectId,
+      chatSessionId: request.chatSessionId,
+    });
+    expect(h.sends).toHaveLength(0);
+    expect(h.appended).toHaveLength(0);
+    pending.resolve("1");
+    completed(await result);
+    expect(h.sends).toHaveLength(2);
+    expect(sessionWorkMain).toHaveBeenCalledOnce();
+  });
+
+  it("計画の片付け中の切替は Native の完了を待ち、元の回は送信しない", async () => {
+    const { runRecording } = recording();
+    const pending = deferred<string>();
+    const sessionWorkMain = vi.fn(() => pending.promise);
+    const h = harness({
+      runRecording,
+      sessionPlanToolsOpen: true,
+      nativeWriterMethods: { sessionWorkMain },
+    });
+    const result = h.owner.start(h.newContext().context, startRequest(TURN_A));
+    await vi.waitFor(() => expect(sessionWorkMain).toHaveBeenCalledOnce());
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    const switched = vi.fn();
+    void switching.then(switched);
+    try {
+      await expect(result).rejects.toThrow("ABORTED: workspace-switch");
+      await flush();
+      expect(switched).not.toHaveBeenCalled();
+    } finally {
+      pending.resolve("0");
+      await (await switching).resume(false);
+    }
+    expect(h.sends).toHaveLength(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("計画の片付けに失敗したら送信せず、Native の例外を渡さない", async () => {
+    const { runRecording } = recording();
+    const h = harness({
+      runRecording,
+      sessionPlanToolsOpen: true,
+      nativeWriterMethods: {
+        sessionWorkMain: vi.fn().mockRejectedValue(new Error("native detail")),
+      },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow("MASTRA_AGENT_TURN_FAILED");
+    expect(h.sends).toHaveLength(0);
+  });
 
   it("記録の開始（recorder.start）を待ってから送信を受理し、同じ設定で送る", async () => {
     const { runRecording, recorder } = recording();
@@ -12026,7 +12098,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       const links = new Map<unknown, unknown>();
       const sessionWorkMain = vi.fn(
         async (payload: Record<string, unknown>) => {
-          if (payload.op === "read_plan") return onePlan;
+          if (payload.op === "proposal_candidate") return oneCandidate;
           if (payload.op !== "record_task_link")
             throw new Error("unexpected op");
           if (payload.outcome === "pending") await gate.promise;
@@ -12081,7 +12153,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     const checked = deferred<void>();
     const gate = deferred<void>();
     const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) =>
-      payload.op === "read_plan" ? onePlan : '"recorded"',
+      payload.op === "proposal_candidate" ? oneCandidate : '"recorded"',
     );
     const { h, context, started } = await startProposalTurn(
       {
@@ -12113,7 +12185,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
   it("紐付けの failed 更新も失敗したら固定の警告を出し、確認の例外を保つ", async () => {
     const sessionWorkMain = vi
       .fn()
-      .mockResolvedValueOnce(onePlan)
+      .mockResolvedValueOnce(oneCandidate)
       .mockResolvedValueOnce('"recorded"')
       .mockRejectedValueOnce(new Error("native detail"));
     const stopped = new Error("stopped");
@@ -12240,22 +12312,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
   });
 
   // The real link module through the owner, with the native `sessionWorkMain` spied.
-  const onePlan = JSON.stringify({
-    planId: "plan",
-    version: 1,
-    tasks: [
-      {
-        taskId: "task-1",
-        version: 1,
-        title: "T",
-        criterion: null,
-        expectsWrite: false,
-        status: "in_progress",
-        statusReason: null,
-        doneBy: null,
-      },
-    ],
-  });
+  const oneCandidate = JSON.stringify({ taskId: "task-1" });
 
   const proposalPort: SessionPlanProposalPort = {
     stagingIdOf: agentAuthorityStagingIdFor,
@@ -12265,7 +12322,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
 
   it("reads the plan, links pending before delivery, then settles proposed through the owner (D35)", async () => {
     const sessionWorkMain = vi.fn(async (payload: Record<string, unknown>) => {
-      if (payload.op === "read_plan") return onePlan;
+      if (payload.op === "proposal_candidate") return oneCandidate;
       if (payload.op === "record_task_link") {
         // The pending link must already be written when the question is delivered.
         if (payload.outcome === "pending") {
@@ -12303,7 +12360,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       {
         projectId: "project-1",
         chatSessionId: `session-${TURN_A}`,
-        op: "read_plan",
+        op: "proposal_candidate",
       },
       expect.objectContaining({
         op: "record_task_link",
@@ -12474,6 +12531,11 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     let status: string = initialStatus;
     let version = 1;
     return vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.op === "proposal_candidate") {
+        return JSON.stringify({
+          taskId: status === "in_progress" ? "task-1" : null,
+        });
+      }
       if (payload.op === "read_plan") {
         return JSON.stringify({
           planId: "plan-1",
@@ -12931,7 +12993,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
       "read_plan",
       "set_task_status_agent",
-      "read_plan",
+      "proposal_candidate",
       "record_task_link",
       "record_task_link",
     ]);
@@ -13205,7 +13267,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       { id: "call-done", message: "SESSION_PLAN_REFUSED" },
     ]);
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
-      "read_plan",
+      "proposal_candidate",
       "record_task_link",
       "record_task_link",
     ]);
@@ -13404,7 +13466,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     ]);
     expect(questionDeliveries).toHaveLength(1);
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
-      "read_plan",
+      "proposal_candidate",
       "record_task_link",
       "record_task_link",
     ]);
@@ -13460,7 +13522,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
 
     // The refusal is the same as an authority revocation (U4): pending -> failed, once.
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
-      "read_plan",
+      "proposal_candidate",
       "record_task_link",
       "record_task_link",
     ]);
@@ -13559,7 +13621,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
     await started.catch(() => undefined);
 
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
-      "read_plan",
+      "proposal_candidate",
       "record_task_link",
     ]);
     expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({
@@ -13611,7 +13673,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
 
     // A result answer is not a refusal: the proposal was run, so nothing settles it failed.
     expect(sessionWorkMain.mock.calls.map(([payload]) => payload.op)).toEqual([
-      "read_plan",
+      "proposal_candidate",
       "record_task_link",
     ]);
     expect(sessionWorkMain.mock.calls.at(-1)?.[0]).toMatchObject({

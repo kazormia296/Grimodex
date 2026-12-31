@@ -10,6 +10,7 @@ import type { Nir1GraphJoinOutcome } from "./nir1RelatedScenesGraphJoin";
 import type {
   RelatedRuleScene,
   RelatedScenesBeginResponse,
+  RelatedScenesGraphListRow,
   RelatedScenesGraphOnlyRow,
   RelatedScenesGraphPathAttachment,
 } from "@/../electron/shared/relatedScenesSearchWire";
@@ -23,6 +24,7 @@ export interface Nir1RelatedScenesGraphPayload {
   readonly queryBinding: string;
   readonly pathAttachments: readonly RelatedScenesGraphPathAttachment[];
   readonly graphOnly: RelatedScenesGraphOnlyRow | null;
+  readonly graphOnlyList?: readonly RelatedScenesGraphListRow[];
 }
 
 export interface Nir1RelatedScenesFetchOptions {

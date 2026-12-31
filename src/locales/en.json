@@ -2798,6 +2798,7 @@
       "backfillTitle": "Bulk reading estimation",
       "backfillDesc": "AI estimates readings for kanji-bearing surfaces that have none. Used for IME dictionary injection, ruby, and kana sorting. Entries hidden from AI are excluded.",
       "backfillRun": "Estimate all missing readings",
+      "backfillReload": "Reload required. Reload list",
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
       "backfillDone": "Registered {{count}} readings",
