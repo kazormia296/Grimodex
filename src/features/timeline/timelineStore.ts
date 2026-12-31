@@ -39,6 +39,12 @@ export interface TimelineSelectionSnapshot {
   lastSingleSelectId: string | null;
 }
 
+/** 選択を外す前の控えと、その時点の選択の世代。世代が変わった後は戻さない。 */
+export interface TimelineSelectionToken {
+  kept: TimelineSelectionSnapshot;
+  gen: number;
+}
+
 export const INSPECTOR_WIDTH_MIN = 160;
 export const INSPECTOR_WIDTH_MAX = 480;
 export const INSPECTOR_WIDTH_DEFAULT = 224;
@@ -75,6 +81,8 @@ interface TimelineState {
   selectedPlotLinkId: string | null;
   /** threads モードで選択中のスレッド(plot_threads.id)。レーン見出しクリックで設定。 */
   selectedPlotThreadId: string | null;
+  /** 選択を書くたびに進む。控えの世代と比べて、作者の新しい選択を上書きしないために使う。 */
+  selectionGen: number;
   setAxisMode: (mode: AxisMode) => void;
   togglePlotSubwaySort: () => void;
   setSelectedPlotLinkId: (id: string | null) => void;
@@ -87,8 +95,8 @@ interface TimelineState {
   toggleSelect: (id: string) => void;
   rangeSelectTo: (id: string, orderedIds: string[]) => void;
   clearSelection: () => void;
-  snapshotSelection: () => TimelineSelectionSnapshot;
-  restoreSelectionIfCleared: (kept: TimelineSelectionSnapshot) => void;
+  clearSelectionKeeping: () => TimelineSelectionToken;
+  restoreSelectionIfCleared: (token: TimelineSelectionToken) => void;
   toggleInspector: () => void;
   toggleDisplay: (key: keyof TimelineState["display"]) => void;
   setPendingEditNodeId: (id: string | null) => void;
@@ -109,6 +117,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
   pendingEditNodeId: null,
   selectedPlotLinkId: null,
   selectedPlotThreadId: null,
+  selectionGen: 0,
   setAxisMode: (mode) =>
     set({
       axisMode: mode,
@@ -116,22 +125,24 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     }),
   togglePlotSubwaySort: () =>
     set((s) => ({ plotSubwaySort: !s.plotSubwaySort })),
-  setSelectedPlotLinkId: (selectedPlotLinkId) => set({ selectedPlotLinkId }),
+  setSelectedPlotLinkId: (selectedPlotLinkId) =>
+    set((s) => ({ selectedPlotLinkId, selectionGen: s.selectionGen + 1 })),
   setSelectedPlotThreadId: (selectedPlotThreadId) =>
-    set({ selectedPlotThreadId }),
+    set((s) => ({ selectedPlotThreadId, selectionGen: s.selectionGen + 1 })),
   setSpacingMode: (spacingMode) => set({ spacingMode }),
   setZoom: (zoom) => set({ zoom: Math.max(0.25, Math.min(4, zoom)) }),
   setScrollOffset: (scrollOffset) => set({ scrollOffset }),
   setInspectorWidth: (px) => set({ inspectorWidth: clampInspectorWidth(px) }),
   selectNode: (id) => {
     lastSingleSelectId = id;
-    set({ selectedNodeIds: [id] });
+    set((s) => ({ selectedNodeIds: [id], selectionGen: s.selectionGen + 1 }));
   },
   toggleSelect: (id) =>
     set((s) => ({
       selectedNodeIds: s.selectedNodeIds.includes(id)
         ? s.selectedNodeIds.filter((x) => x !== id)
         : [...s.selectedNodeIds, id],
+      selectionGen: s.selectionGen + 1,
     })),
   rangeSelectTo: (id, orderedIds) => {
     // Prefer the last explicitly single-selected node as anchor;
@@ -141,45 +152,56 @@ export const useTimelineStore = create<TimelineState>((set, get) => ({
     const anchorIdx = orderedIds.indexOf(anchor);
     const targetIdx = orderedIds.indexOf(id);
     if (anchorIdx === -1 || targetIdx === -1) {
-      set({ selectedNodeIds: [id] });
+      set((s) => ({ selectedNodeIds: [id], selectionGen: s.selectionGen + 1 }));
       return;
     }
     const lo = Math.min(anchorIdx, targetIdx);
     const hi = Math.max(anchorIdx, targetIdx);
-    set({ selectedNodeIds: orderedIds.slice(lo, hi + 1) });
+    set((s) => ({
+      selectedNodeIds: orderedIds.slice(lo, hi + 1),
+      selectionGen: s.selectionGen + 1,
+    }));
   },
   clearSelection: () => {
     lastSingleSelectId = null;
-    set({
+    set((s) => ({
       selectedNodeIds: [],
       selectedPlotLinkId: null,
       selectedPlotThreadId: null,
-    });
+      selectionGen: s.selectionGen + 1,
+    }));
   },
-  snapshotSelection: () => {
+  // 選択の控えを取ってから外す。返す世代は外した直後のもので、これ以後の書込みで変わる。
+  clearSelectionKeeping: () => {
     const s = get();
-    return {
+    const kept: TimelineSelectionSnapshot = {
       selectedNodeIds: s.selectedNodeIds,
       selectedPlotLinkId: s.selectedPlotLinkId,
       selectedPlotThreadId: s.selectedPlotThreadId,
       lastSingleSelectId,
     };
+    get().clearSelection();
+    return { kept, gen: get().selectionGen };
   },
-  // 作者が何も選んでいない時だけ戻す。別の選択をしていた時は上書きしない。
-  restoreSelectionIfCleared: (kept) => {
+  // 外した後に作者が何も選び直しておらず（世代が同じ）、今も何も選んでいない時だけ戻す。
+  restoreSelectionIfCleared: (token) => {
     const s = get();
+    if (token.gen !== s.selectionGen) return;
     if (
-      s.selectedNodeIds.length === 0 &&
-      s.selectedPlotLinkId === null &&
-      s.selectedPlotThreadId === null
+      s.selectedNodeIds.length !== 0 ||
+      s.selectedPlotLinkId !== null ||
+      s.selectedPlotThreadId !== null
     ) {
-      lastSingleSelectId = kept.lastSingleSelectId;
-      set({
-        selectedNodeIds: kept.selectedNodeIds,
-        selectedPlotLinkId: kept.selectedPlotLinkId,
-        selectedPlotThreadId: kept.selectedPlotThreadId,
-      });
+      return;
     }
+    const { kept } = token;
+    lastSingleSelectId = kept.lastSingleSelectId;
+    set((cur) => ({
+      selectedNodeIds: kept.selectedNodeIds,
+      selectedPlotLinkId: kept.selectedPlotLinkId,
+      selectedPlotThreadId: kept.selectedPlotThreadId,
+      selectionGen: cur.selectionGen + 1,
+    }));
   },
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
   toggleDisplay: (key) =>

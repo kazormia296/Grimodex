@@ -250,10 +250,9 @@ export function PlotMarkerInspector({
     // 先に選択を外す（削除を待つ間にもう一度押せないようにする）。失敗した時だけ戻す。
     // 場面の選択も含めて外す（他の削除の経路と同じ）。失敗した時だけ戻す。
     const timeline = useTimelineStore.getState();
-    const kept = timeline.snapshotSelection();
-    timeline.clearSelection();
+    const token = timeline.clearSelectionKeeping();
     afterThreadDelete(deleteThread(thread.id), () =>
-      useTimelineStore.getState().restoreSelectionIfCleared(kept),
+      useTimelineStore.getState().restoreSelectionIfCleared(token),
     );
   };
   const onClickDeleteThread = () => {
