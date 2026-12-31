@@ -128,8 +128,7 @@ function graphOnlyWellFormed(
  * Display rows of a Related Scenes query with its `graph-ready` Graph (CP-3b,
  * DR-CP3B-4). Pure and DOM-free so CP-4's R+IR+Graph arm can call it.
  *
- * Except for duplicates of the adopted Graph-only row, R/R+IR rows keep
- * their membership, order, rank and excerpt; Native's path
+ * The R/R+IR rows keep their membership, order, rank and excerpt; Native's path
  * is attached to them, and the one Graph-only target is appended last (rank
  * n+1) when IR did not use the common slot and R has fewer than 8 Scenes. The
  * renderer copies Native's decision and never synthesizes a row. A mismatch
