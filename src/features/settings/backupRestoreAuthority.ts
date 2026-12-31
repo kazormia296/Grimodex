@@ -156,7 +156,7 @@ export async function restoreBackupWithWorkspaceAuthority(
   }, getLoadedProjectId);
   const stopWatchingProject = subscribeCurrentProjectChange(scope);
   let lease: QuiescenceLease | undefined;
-  let resumeTabAutoSave: ((restoreBinding: boolean) => void) | undefined;
+  let resumeTabAutoSave: ((resume: boolean) => void) | undefined;
   let saveRefused = false;
   let rendererTerminal = false;
   let rendererNotAdmitted = false;
@@ -306,8 +306,8 @@ export async function restoreBackupWithWorkspaceAuthority(
     if (saveRefused && restorePreviousBinding) {
       set({ workspaceHydrated: previousLifecycle.workspaceHydrated });
     }
-    // 差し替え後の購読は再読込みに任せ、旧配置は同じ束縛にだけ戻す。
-    resumeTabAutoSave?.(!switchStarted || restoreBinding);
+    // 記録や IME の束縛は戻さずとも、タブは再公開された作品・作業場を自分で照合できる。
+    resumeTabAutoSave?.(!rendererTerminal && (!saveRefused || restoreBinding));
     lease?.release({
       disposition: rendererTerminal ? "renderer-teardown" : "resume",
     });

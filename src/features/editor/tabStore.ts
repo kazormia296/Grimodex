@@ -257,10 +257,13 @@ interface TabState {
   /** Wait for issued writes and persist only a changed layout before reset. */
   flushPendingTabState: () => Promise<void>;
   /** Release the pause after a swap; reuse the old subscription only if its binding survived. */
-  suspendTabAutoSave: () => Promise<(restoreBinding?: boolean) => void>;
+  suspendTabAutoSave: () => Promise<(resume?: boolean) => void>;
 
   /** Start auto-saving tab state on changes (debounced). */
-  initAutoSave: (projectId: string) => void;
+  initAutoSave: (
+    projectId: string,
+    beforePause?: TabPersistenceSnapshot,
+  ) => void;
 
   /** Stop auto-saving (cleanup subscription). */
   disposeAutoSave?: () => void;
@@ -334,13 +337,19 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
     return writeTail;
   }
 
-  function isCurrentOwner(projectId: string, epoch: number) {
+  function isCurrentTabProject(projectId: string, epoch: number) {
     return (
       !suspended &&
       epoch === tabStateAuthorityEpoch &&
       get().tabStateHydrated &&
       get().tabStateProjectId === projectId &&
-      getLoadedProjectId() === projectId &&
+      getLoadedProjectId() === projectId
+    );
+  }
+
+  function isCurrentOwner(projectId: string, epoch: number) {
+    return (
+      isCurrentTabProject(projectId, epoch) &&
       isSameWorkspaceIdentity(tabWorkspace)
     );
   }
@@ -892,27 +901,36 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
 
     async suspendTabAutoSave() {
       await get().flushPendingTabState();
-      const { disposeAutoSave, tabStateProjectId } = get();
+      const beforePause = get();
+      const { disposeAutoSave, tabStateProjectId } = beforePause;
       const epoch = ++tabStateAuthorityEpoch;
       suspended = true;
       disposeAutoSave?.();
-      return (restoreBinding = true) => {
+      return (resume = true) => {
         if (epoch !== tabStateAuthorityEpoch || !suspended) return;
         suspended = false;
-        if (restoreBinding && disposeAutoSave && tabStateProjectId) {
-          get().initAutoSave(tabStateProjectId);
+        if (resume && disposeAutoSave && tabStateProjectId) {
+          get().initAutoSave(tabStateProjectId, beforePause);
         }
       };
     },
 
-    initAutoSave(projectId) {
+    initAutoSave(projectId, beforePause) {
       // StrictMode, Project activation, and a queued replacement init may all
       // converge here. Exactly one subscriber owns persistence at a time.
       get().disposeAutoSave?.();
       const authorityEpoch = tabStateAuthorityEpoch;
       tabWorkspace ??= getCurrentWorkspaceIdentity();
+      // Ready が後着する場合は購読だけを戻し、再公開まで予約も書込みもしない。
+      const waitingForReady =
+        beforePause && getCurrentWorkspaceIdentity() === null;
+      if (
+        !tabWorkspace ||
+        !isCurrentTabProject(projectId, authorityEpoch) ||
+        (!waitingForReady && !isSameWorkspaceIdentity(tabWorkspace))
+      )
+        return;
       const current = () => isCurrentOwner(projectId, authorityEpoch);
-      if (!tabWorkspace || !current()) return;
       let timer: ReturnType<typeof setTimeout> | null = null;
       let pending = false;
       const cancelTimer = () => {
@@ -947,7 +965,10 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
         });
       };
 
-      const unsubscribe = useTabStore.subscribe((state, prev) => {
+      const scheduleIfChanged = (
+        state: TabPersistenceSnapshot,
+        prev: TabPersistenceSnapshot,
+      ) => {
         if (!current()) return discardStaleChange();
         // Only save when tab-related state changes
         if (
@@ -968,7 +989,8 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
         timer = setTimeout(() => {
           void queueWrite(savePending);
         }, SAVE_DEBOUNCE_MS);
-      });
+      };
+      const unsubscribe = useTabStore.subscribe(scheduleIfChanged);
 
       const disposeAutoSave = () => {
         cancelPending();
@@ -979,6 +1001,7 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
         }
       };
       set({ disposeAutoSave });
+      if (beforePause) scheduleIfChanged(get(), beforePause);
     },
   };
 };

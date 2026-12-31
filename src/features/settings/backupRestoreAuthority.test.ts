@@ -249,22 +249,108 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
       );
     });
 
-    it("復元が受理されなければ識別情報の再公開だけで旧配置を書かない", async () => {
+    async function expectSingleTabSave(nodeId: string) {
+      const save = vi.mocked(settings.setProjectSetting);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(save).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(save).toHaveBeenCalledExactlyOnceWith(
+        "project-a",
+        "editor.tabState",
+        expect.any(String),
+      );
+      expect(JSON.parse(save.mock.calls[0][2])).toMatchObject({
+        activeTabId: nodeId,
+        tabs: [{ nodeId }],
+      });
+    }
+
+    describe.each([
+      ["復元の不受理", "NEX_WORKSPACE_RESTORE_NOT_ADMITTED"],
+      ["分類できないエラー", "restore handoff is uncertain"],
+      ["束縛交替後の別窓による中止", "PANEL_WINDOWS_STILL_OPEN"],
+    ])("%sの後", (_, reason) => {
+      async function interrupt(during: () => void) {
+        restoreMock.mockImplementationOnce(async () => {
+          if (reason === "PANEL_WINDOWS_STILL_OPEN") {
+            set({ workspaceLifecycleBindingToken: "new-token" });
+          }
+          during();
+          if (reason === "NEX_WORKSPACE_RESTORE_NOT_ADMITTED")
+            return notAdmittedOutcome();
+          throw new Error(reason);
+        });
+        await expect(
+          restoreBackupWithWorkspaceAuthority("backup.db"),
+        ).rejects.toThrow(reason);
+      }
+
+      it("同じ作業場の再公開だけでは書かず、次の変更から500ms後に今の配置を保存する", async () => {
+        await interrupt(() => setCurrentWorkspaceIdentity(identity));
+        await vi.advanceTimersByTimeAsync(501);
+        expect(settings.setProjectSetting).not.toHaveBeenCalled();
+
+        tabs.openPinned("after");
+        await expectSingleTabSave("after");
+      });
+
+      it("停止中に変えた配置は同じ束縛で再開してから最後の状態だけを保存する", async () => {
+        await interrupt(() => {
+          tabs.openPreview("first");
+          tabs.openPreview("last");
+          setCurrentWorkspaceIdentity(identity);
+        });
+        await expectSingleTabSave("last");
+      });
+
+      it.each([
+        ["別の作品", "project-b", identity],
+        ["別の作業場", "project-a", { ...identity, path: "/workspace/b" }],
+        ["作業場の開き直し", "project-a", { ...identity, openRevision: 4 }],
+      ] as const)(
+        "%sには旧画面の配置を書かない",
+        async (_, project, workspace) => {
+          await interrupt(() => {
+            tabs.openPinned("during");
+            publishCurrentProjectId(project);
+            setCurrentWorkspaceIdentity(workspace);
+          });
+          tabs.openPinned("stale");
+          await vi.advanceTimersByTimeAsync(501);
+          expect(settings.setProjectSetting).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it("不受理の後に同じ作業場の Ready が届いた場合も、次の変更から保存する", async () => {
       restoreMock.mockImplementationOnce(async () => {
-        setCurrentWorkspaceIdentity(identity);
+        applyWorkspaceLifecycleProjectionForTest(get, set, {
+          ...ready,
+          status: "transition",
+          activation: "none",
+        });
         return notAdmittedOutcome();
       });
       await expect(
         restoreBackupWithWorkspaceAuthority("backup.db"),
       ).rejects.toThrow("NEX_WORKSPACE_RESTORE_NOT_ADMITTED");
-      tabs.openPinned("stale");
+      tabs.openPreview("unpublished");
+      await vi.advanceTimersByTimeAsync(501);
+      applyWorkspaceLifecycleProjectionForTest(get, set, {
+        ...ready,
+        revision: 5,
+      });
       await vi.advanceTimersByTimeAsync(501);
       expect(settings.setProjectSetting).not.toHaveBeenCalled();
+
+      tabs.openPreview("after");
+      await expectSingleTabSave("after");
     });
 
     it("復元成功後は旧画面から書かず、再読込みした作品の配置だけを保存する", async () => {
       await restoreBackupWithWorkspaceAuthority("backup.db");
       expect(isRendererTeardownStarted()).toBe(true);
+      setCurrentWorkspaceIdentity(identity);
       tabs.openPinned("stale");
       await vi.advanceTimersByTimeAsync(501);
       expect(settings.setProjectSetting).not.toHaveBeenCalled();
