@@ -20,8 +20,10 @@ import {
   initializeWorkspaceProject,
   invalidateWorkspaceProjectLoads,
 } from "@/application/project/workspaceProjectCommands";
-import { confirmStopActiveTurn } from "@/application/lifecycle/chatStopConfirm";
-import { captureChatSwitchGuard } from "@/lib/activeTurnStopRegistry";
+import {
+  canProceedAfterChatStop,
+  confirmStopActiveTurn,
+} from "@/application/lifecycle/chatStopConfirm";
 import {
   getCurrentImeWorkspaceIdentity,
   setCurrentImeWorkspaceIdentity,
@@ -140,9 +142,11 @@ export function createWorkspaceOpenHandler(
     let interruption: LifecycleInterruptionKind | null = null;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
-      const canSwitch = captureChatSwitchGuard();
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
-      if ((stopDecision !== true && !(await stopDecision)) || !canSwitch()) {
+      if (
+        stopDecision !== true &&
+        !canProceedAfterChatStop(await stopDecision)
+      ) {
         openDeclined = true;
         trace.fail();
         return "blocked";
