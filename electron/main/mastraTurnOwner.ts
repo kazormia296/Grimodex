@@ -3313,12 +3313,25 @@ export function createMastraTurnOwner(
               turn.recordingRefused = true;
               return;
             }
+            // 送信前の開始も、段の開始（下の run の読み）と同じ記憶設定の判定を使う。
+            const sendSettings = await getAuthorMemorySettings(
+              backend,
+              workspacePath,
+              turn.projectId,
+            );
+            assertActionLive(turn);
             await (starting ??= startRecording(
               turn,
               memoryRunKey,
               request.userMessageId,
               credentials.settings,
               runtimeInput.route,
+              undefined,
+              Boolean(
+                sendSettings.workingMemory ||
+                sendSettings.observationalMemory ||
+                sendSettings.semanticRecall,
+              ),
             ));
             assertActionLive(turn);
             // 記憶なしの初回は送信準備後に競合が分かる。監査の開始前に同じ引数を絞り直す。

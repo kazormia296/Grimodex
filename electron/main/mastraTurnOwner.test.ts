@@ -85,7 +85,6 @@ vi.mock("./events.js", async (importOriginal) => {
 });
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
-import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
 import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
@@ -213,15 +212,35 @@ const CHAT_POLICY_SQL = "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1";
 const FULL_AI_POLICY_JSON =
   '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
 
-function memorySettings(enabled: boolean) {
+// 真偽は semanticRecall の on・off。名前は、その設定だけを on にする。
+// "unset" は設定が読めない（空の応答）、"invalid" は壊れた JSON。
+function memorySettings(
+  enabled:
+    | boolean
+    | "off"
+    | "workingMemory"
+    | "observationalMemory"
+    | "semanticRecall"
+    | "unset"
+    | "invalid",
+) {
   return {
-    authorMemorySettingsGet: async () =>
-      JSON.stringify({
-        semanticRecall: enabled,
-        workingMemory: false,
-        observationalMemory: false,
+    authorMemorySettingsGet: async () => {
+      if (enabled === "unset") return "null";
+      if (enabled === "invalid") return "{not json";
+      const on =
+        enabled === true
+          ? "semanticRecall"
+          : enabled === false || enabled === "off"
+            ? undefined
+            : enabled;
+      return JSON.stringify({
+        semanticRecall: on === "semanticRecall",
+        workingMemory: on === "workingMemory",
+        observationalMemory: on === "observationalMemory",
         memoryModel: "model",
-      }),
+      });
+    },
   };
 }
 
@@ -1906,7 +1925,12 @@ describe("Mastra の回の記録", () => {
     );
   });
 
-  it.each(["off", "workingMemory", "observationalMemory", "semanticRecall"])(
+  it.each([
+    "off",
+    "workingMemory",
+    "observationalMemory",
+    "semanticRecall",
+  ] as const)(
     "記憶設定から台帳に引数を残せる回を決める（%s）",
     async (setting) => {
       const { runRecording, recorder } = recording();
@@ -1922,6 +1946,45 @@ describe("Mastra の回の記録", () => {
         mastraMemoryTurn: true,
         mastraMemoryEnabled: setting !== "off",
       });
+    },
+  );
+
+  it.each(["off", "semanticRecall"] as const)(
+    "送信前に開始する回にも、記憶の設定を開始の入力に渡す（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({
+          mastraMemoryTurn: true,
+          mastraMemoryEnabled: setting !== "off",
+        });
+      }
+    },
+  );
+
+  it.each(["unset", "invalid"] as const)(
+    "記憶の設定が読めない（%s）回は、記憶なしとして開始に false を渡す",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({ mastraMemoryEnabled: false });
+      }
     },
   );
 
