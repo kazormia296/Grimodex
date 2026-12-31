@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   buildChronicleSceneOrder,
   buildChronicleTemporalViewModel,
@@ -171,6 +171,186 @@ describe("buildChronicleTemporalViewModel", () => {
     expect(buildChronicleTemporalViewModel(mixed, [], calendar)).toEqual(
       buildChronicleTemporalViewModel(baseline, [], calendar),
     );
+  });
+
+  describe("描く結びの作中時刻", () => {
+    const scene = (
+      id: string,
+      start: number | null,
+      end: number | null = null,
+    ) => ({
+      ...inputs.scenes[0],
+      sceneId: id,
+      storyTimeOrder: null,
+      chronicleStartTime: start,
+      chronicleStartGranularity: start === null ? "none" : "day",
+      chronicleEndTime: end,
+      chronicleEndGranularity: end === null ? "none" : "day",
+    });
+    const draw = (id: string, start: number | null, ...ids: string[]) => ({
+      ...event(id, start, start === null ? "unknown" : "exact"),
+      linkedSceneIds: ids,
+      linkedSceneLinks: ids.map((sceneId) => ({
+        sceneId,
+        kind: "draw" as const,
+      })),
+    });
+    const span = (start: number, end = start) => ({
+      start: start * 1440,
+      end: (end + 1) * 1440,
+    });
+    const layout = (
+      events: ChronicleTemporalInputsV1["events"],
+      scenes: ChronicleTemporalInputsV1["scenes"],
+    ) =>
+      buildChronicleTemporalViewModel(
+        { ...inputs, events, scenes },
+        [],
+        calendar,
+      );
+
+    it("場面の期間を出来事が借り、前後の線を足さず場面の段に置く", () => {
+      const e = draw("e", null, "s");
+      const s = scene("s", 2, 4);
+      const snapshot = structuredClone({ e, s });
+      const result = layout([event("a", 1), e, event("b", 5)], [s]);
+      expect(result.storageEventIds).toEqual([]);
+      const borrower = result.sections.find(({ id }) => id === "e");
+      expect(borrower).toMatchObject({
+        stage: 1,
+        borrowedSpan: span(2, 4),
+        reasons: [{ kind: "間に起きる" }],
+      });
+      expect(
+        result.sections.find(({ id }) => id === "s")?.reasons,
+      ).toContainEqual(borrower!.reasons[0]);
+      expect({ e, s }).toEqual(snapshot);
+      expectTypeOf(borrower!.borrowedSpan).toEqualTypeOf<
+        { start: number; end: number } | undefined
+      >();
+      expect(Object.keys(borrower!.borrowedSpan!).sort()).toEqual([
+        "end",
+        "start",
+      ]);
+    });
+
+    it("場面は描く出来事の最早の開始から最遅の終わりまでを借りる", () => {
+      const wide = {
+        ...draw("wide", 4, "s"),
+        endTime: 7,
+        endGranularity: "day",
+      };
+      const early = draw("early", 2, "s");
+      const result = layout([early, wide], [scene("s", null)]);
+      expect(result.sections.find(({ id }) => id === "s")).toMatchObject({
+        borrowedSpan: span(2, 7),
+        reasons: [{ kind: "間に起きる" }, { kind: "間に起きる" }],
+      });
+      expect(layout([wide, early], [scene("s", null)])).toEqual(result);
+      expect(layout([early], [scene("s", null)]).sections).toContainEqual(
+        expect.objectContaining({ id: "s", borrowedSpan: span(2) }),
+      );
+    });
+
+    it("おおよその時刻を借りても段を増やさず、貸し手の見込みの段に置く", () => {
+      const result = layout(
+        [draw("e", null, "s"), event("a", 1), event("b", 2), event("c", 3)],
+        [{ ...scene("s", 2), chroniclePrecision: "approx" }],
+      );
+      expect(result.sections.find(({ id }) => id === "s")?.stage).toBe(1);
+      expect(result.sections.find(({ id }) => id === "e")).toMatchObject({
+        stage: 1,
+        reasons: [{ kind: "間に起きる" }],
+      });
+    });
+
+    it("両方の日付を保ち、一部でも重なる期間は食い違いにしない", () => {
+      const overlap = {
+        ...draw("e", 1, "s"),
+        endTime: 2,
+        endGranularity: "day",
+      };
+      const result = layout(
+        [overlap, draw("late", 5, "s")],
+        [scene("s", 2, 4)],
+      );
+      expect(result.sections.every((section) => !section.borrowedSpan)).toBe(
+        true,
+      );
+      expect(result.drawConflicts).toEqual([
+        {
+          eventId: "late",
+          left: { id: "event:late", span: span(5) },
+          right: { id: "scene:s", span: span(2, 4) },
+        },
+      ]);
+      expect(result.sections.find(({ id }) => id === "s")?.stage).toBe(1);
+    });
+
+    it("複数の場面の共通期間だけを借り、重ならなければどちらも選ばない", () => {
+      const e = draw("e", null, "b", "a");
+      const a = scene("a", 1, 3);
+      expect(layout([e], [a, scene("b", 3, 5)]).sections).toContainEqual(
+        expect.objectContaining({ id: "e", borrowedSpan: span(3) }),
+      );
+      const disjoint = [a, scene("b", 4)];
+      const result = layout([e], disjoint);
+      expect(result.drawConflicts).toEqual([
+        {
+          eventId: "e",
+          left: { id: "scene:a", span: span(1, 3) },
+          right: { id: "scene:b", span: span(4) },
+        },
+      ]);
+      expect(result.storageEventIds).toEqual(["e"]);
+      expect(
+        layout([draw("e", null, "a", "b")], [...disjoint].reverse()),
+      ).toEqual(result);
+    });
+
+    it.each(["touch", "unclassified"] as const)(
+      "%s は種類の無い入力と同じ結果になる",
+      (kind) => {
+        const scenes = [scene("s", 1), scene("empty", null)];
+        const events = [draw("e", null, "s"), draw("dated", 3, "empty", "s")];
+        expect(
+          layout(
+            events.map((row) => ({
+              ...row,
+              linkedSceneLinks: row.linkedSceneLinks.map(({ sceneId }) => ({
+                sceneId,
+                kind,
+              })),
+            })),
+            scenes,
+          ),
+        ).toEqual(
+          layout(
+            events.map(({ linkedSceneLinks: _, ...row }) => row),
+            scenes,
+          ),
+        );
+      },
+    );
+
+    it("不明の日付も借りた位置も前後の根拠にせず、借りた位置を別の結びへ渡さない", () => {
+      const result = layout(
+        [draw("e", null, "s", "empty"), event("a", 1)],
+        [
+          { ...scene("s", 2), chroniclePrecision: "unknown" },
+          scene("empty", null),
+        ],
+      );
+      expect(
+        result.sections.find(({ id }) => id === "e")?.borrowedSpan,
+      ).toEqual(span(2));
+      expect(result.sections.some(({ id }) => id === "empty")).toBe(false);
+      expect(
+        result.sections
+          .flatMap(({ reasons }) => reasons)
+          .some(({ kind }) => kind === "日付"),
+      ).toBe(false);
+    });
   });
 
   it("builds the 1,000-event screen model within two seconds", () => {
