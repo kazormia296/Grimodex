@@ -50,7 +50,7 @@ describe("Matrix のタグ列と CSV 出力", () => {
   });
 
   it.each(["codex-all", "subplot"] as const)(
-    "%s で保存したタグが一覧と CSV 列に残る",
+    "%s で保存したタグが一覧と CSV 列に表示される",
     async (mode) => {
       await db.run(
         "INSERT INTO codex_tags (id, project_id, name) VALUES ('t','default-project','subplot')",
