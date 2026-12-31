@@ -32,7 +32,7 @@ import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { createEditorMutationGate } from "./document/mutationGate";
 import { createLoadedEditorBinding } from "./document/types";
-import { collectEditorRecoveryDrafts } from "./editorSaveRegistry";
+import { collectEditorRecoveryDrafts, saveScene } from "./editorSaveRegistry";
 import {
   append,
   doc,
@@ -440,9 +440,7 @@ it("A の未保存の追記は、B の読込み中に C へ切り替えても A 
   const { storageA, tab } = await threeDatabaseScenes();
   fireEvent.click(tab("scene-b"));
   fireEvent.click(tab("scene-c"));
-  await waitFor(() =>
-    expect(docText(storageA.row.content)).toBe(latest),
-  );
+  await waitFor(() => expect(docText(storageA.row.content)).toBe(latest));
   await waitFor(() => expect(hasAnyPendingOrFailedAutoSave()).toBe(false));
 });
 
@@ -450,7 +448,64 @@ it("A の未保存の追記は、B の読込み中に画面を閉じても A へ
   const { storageA, tab, unmount } = await threeDatabaseScenes();
   fireEvent.click(tab("scene-b"));
   unmount();
-  await waitFor(() =>
-    expect(docText(storageA.row.content)).toBe(latest),
+  await waitFor(() => expect(docText(storageA.row.content)).toBe(latest));
+});
+
+it("読み直しで鍵が変わり、打った文が無い時は、待っていた保存を失敗にしない", async () => {
+  const { storage } = await tabs("file");
+  await flush();
+  expect(docText(storage.row.content)).toBe(latest);
+  const { pending, release } = await holdWriteResponse(
+    storage,
+    "save_scene_body_bundle",
+    () => saveScene(id),
   );
+  const second = saveScene(id).then(
+    () => "ok",
+    (e: unknown) => String(e),
+  );
+  await act(async () => {
+    await Promise.resolve();
+    useExternalWriteStore
+      .getState()
+      .bumpReloadNonce({ kind: "tree", id, storage: "database" });
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
+  await act(async () => {
+    release();
+    await pending;
+  });
+  expect(await second).toBe("ok");
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+});
+
+it("読み直しで鍵が変わり、打った文が残る時は、失敗として見える", async () => {
+  const { storage, editor } = await tabs("file");
+  const { pending, release } = await holdWriteResponse(
+    storage,
+    "save_scene_body_bundle",
+    () => saveScene(id),
+  );
+  append(editor, "2");
+  const second = flushAllAutoSaves().then(
+    () => "ok",
+    (e: unknown) => String(e),
+  );
+  await act(async () => {
+    await Promise.resolve();
+    useExternalWriteStore
+      .getState()
+      .bumpReloadNonce({ kind: "tree", id, storage: "database" });
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
+  await act(async () => {
+    release();
+    await pending;
+  });
+  expect(await second).toContain("before it is loaded");
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
 });

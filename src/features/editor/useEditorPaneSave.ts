@@ -607,9 +607,13 @@ export function useEditorPaneSave({
           }
         : (saveContext?: DocumentSaveContext) => {
             if (loadedDocumentKeyRef.current !== saveKey) {
-              throw new Error(
-                "Cannot save an editor document before it is loaded",
-              );
+              // 読み直しで鍵が変わっても、打った文が残っていなければ失敗にしない。
+              if (isDirtyRef.current) {
+                throw new Error(
+                  "Cannot save an editor document before it is loaded",
+                );
+              }
+              return Promise.resolve({ persisted: false, committed: false });
             }
             return saveLatestFn(
               saveContext,
@@ -671,7 +675,14 @@ export function useEditorPaneSave({
       }
       return flushAutoSave(options);
     },
-    [flushAutoSave, inputProjectionReadyRef, isDirtyRef, prepare, status],
+    [
+      flushAutoSave,
+      inputProjectionReadyRef,
+      isDirtyRef,
+      loadedDocumentKeyRef,
+      prepare,
+      status,
+    ],
   );
   // 変換中と入力中の条件は呼び手の canSave が持つ。
   const prepareSave = useCallback(
