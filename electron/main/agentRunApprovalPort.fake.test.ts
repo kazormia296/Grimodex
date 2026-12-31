@@ -5,8 +5,8 @@ describeAgentRunApprovalPortContract("FakeAgentRunApprovalPort", () => {
   const port = new FakeAgentRunApprovalPort();
   return {
     port,
-    createRunningRun: (runId, rootRunId) =>
-      port.createRunningRun(runId, rootRunId),
+    createRunningRun: (runId, rootRunId, route) =>
+      port.createRunningRun(runId, rootRunId, route),
     readRun: (runId) => port.readRun(runId),
     stopRun: (runId) => port.stopRun(runId),
     interrupt: (runId, expectedVersion) =>
