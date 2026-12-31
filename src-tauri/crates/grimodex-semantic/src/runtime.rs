@@ -281,6 +281,7 @@ enum FlightTerminal {
 #[cfg(feature = "semantic-embedding")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReindexOutcome {
+    cancelled: bool,
     chunks_indexed: usize,
     total_items: usize,
     last_item_id: String,
@@ -1512,15 +1513,41 @@ impl SemanticRuntime {
         )
     }
 
+    fn ensure_reindex_completed(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        domain: &str,
+        outcome: &ReindexOutcome,
+    ) -> Result<()> {
+        let reason = if !self.request_is_current(request) {
+            "semantic-reindex-workspace-epoch-cancelled"
+        } else if outcome.cancelled {
+            "semantic-reindex-model-changed"
+        } else {
+            return Ok(());
+        };
+        audit_non_execution(
+            request,
+            Some(project_id),
+            "execution.cancelled",
+            reason,
+            json!({ "domain": domain }),
+        )?;
+        Err(anyhow!(BACKGROUND_CANCELLED_MESSAGE))
+    }
+
     fn reindex_items(
         &self,
         request: &SemanticRequest,
+        project_id: &str,
+        spec: &'static EmbeddingModelSpec,
         ids: &[String],
-        scene_progress: Option<(&str, &str)>,
+        scene_run_id: Option<&str>,
         mut index: impl FnMut(&str) -> Result<Option<usize>>,
     ) -> Result<ReindexOutcome> {
         let report = |scene_index: usize, chunks_indexed, done| {
-            if let Some((project_id, run_id)) = scene_progress {
+            if let Some(run_id) = scene_run_id {
                 self.emit(
                     REINDEX_PROGRESS_EVENT,
                     &SemanticReindexProgress {
@@ -1535,6 +1562,14 @@ impl SemanticRuntime {
                 );
             }
         };
+        // A foreground save can switch models while this item waits for admission.
+        let mut index_if_current = |id: &str| {
+            let language = project_language(request.db(), project_id)?;
+            if !std::ptr::eq(spec_for_language(&language), spec) {
+                return Ok(None);
+            }
+            index(id)
+        };
         let mut processed = 0;
         let mut chunks_indexed = 0;
         for id in ids {
@@ -1542,7 +1577,7 @@ impl SemanticRuntime {
             // so they propagate instead of producing a partial success.
             let Ok(result) = self.embedder_admission.background(
                 || self.ensure_background_request_current(request),
-                || Ok(index(id)),
+                || Ok(index_if_current(id)),
             ) else {
                 break;
             };
@@ -1557,6 +1592,7 @@ impl SemanticRuntime {
         }
         report(processed, chunks_indexed, true);
         Ok(ReindexOutcome {
+            cancelled: processed < ids.len(),
             chunks_indexed,
             total_items: ids.len(),
             last_item_id: ids[..processed].last().cloned().unwrap_or_default(),
@@ -1591,14 +1627,15 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
                         });
                     }
                     let model_id = spec.full_model_id();
-                    let scene_ids = list_scene_ids_in_project(request.db(), project_id)?;
-                    self.reindex_items(request, &scene_ids, Some((project_id, &run_id)), |id| {
+                    let ids = list_scene_ids_in_project(request.db(), project_id)?;
+                    self.reindex_items(request, project_id, spec, &ids, Some(&run_id), |id| {
                         let outcome = self.with_admitted_embedder(spec, |embedder| {
                             index_scene(request, embedder, project_id, id, &model_id, spec, || {
                                 self.request_is_current(request)
@@ -1616,16 +1653,7 @@ impl SemanticRuntime {
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "scene" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "scene", &completion.outcome)?;
         self.emit_joined_scene_completion(&completion, project_id, &run_id);
         audit_reindex_non_execution(request, project_id, "scene", &completion)?;
         Ok(completion.outcome.chunks_indexed)
@@ -1649,6 +1677,7 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
@@ -1656,7 +1685,7 @@ impl SemanticRuntime {
                     }
                     let model_id = spec.full_model_id();
                     let ids = list_entry_ids_in_project(request.db(), project_id)?;
-                    self.reindex_items(request, &ids, None, |id| {
+                    self.reindex_items(request, project_id, spec, &ids, None, |id| {
                         let outcome = self.with_admitted_embedder(spec, |embedder| {
                             index_codex(request, embedder, project_id, id, &model_id, spec)
                         })?;
@@ -1669,16 +1698,7 @@ impl SemanticRuntime {
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "codex" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "codex", &completion.outcome)?;
         audit_reindex_non_execution(request, project_id, "codex", &completion)?;
         Ok(completion.outcome.chunks_indexed)
     }
@@ -1701,6 +1721,7 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
@@ -1708,7 +1729,7 @@ impl SemanticRuntime {
                     }
                     let model_id = spec.full_model_id();
                     let ids = list_event_ids_in_project(request.db(), project_id)?;
-                    self.reindex_items(request, &ids, None, |id| {
+                    self.reindex_items(request, project_id, spec, &ids, None, |id| {
                         let outcome = self.with_admitted_embedder(spec, |embedder| {
                             index_event(request, embedder, project_id, id, &model_id, spec)
                         })?;
@@ -1721,16 +1742,7 @@ impl SemanticRuntime {
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "events" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "events", &completion.outcome)?;
         audit_reindex_non_execution(request, project_id, "events", &completion)?;
         Ok(completion.outcome.chunks_indexed)
     }
@@ -1753,6 +1765,7 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
@@ -1760,7 +1773,7 @@ impl SemanticRuntime {
                     }
                     let model_id = spec.full_model_id();
                     let ids = list_message_ids_in_project(request.db(), project_id)?;
-                    self.reindex_items(request, &ids, None, |id| {
+                    self.reindex_items(request, project_id, spec, &ids, None, |id| {
                         let outcome = self.with_admitted_embedder(spec, |embedder| {
                             index_chat(request, embedder, project_id, id, &model_id, spec)
                         })?;
@@ -1773,16 +1786,7 @@ impl SemanticRuntime {
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "chat" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "chat", &completion.outcome)?;
         audit_reindex_non_execution(request, project_id, "chat", &completion)?;
         Ok(completion.outcome.chunks_indexed)
     }
@@ -2402,14 +2406,9 @@ mod tests {
     }
 
     #[cfg(feature = "semantic-embedding")]
-    #[test]
-    fn reindex_yields_to_search_then_indexes_every_entry_with_current_content() -> Result<()> {
-        use std::sync::mpsc;
-
-        let runtime = runtime(Arc::new(RecordingEvents::default()));
+    fn codex_reindex_request(runtime: &SemanticRuntime) -> Result<SemanticRequest> {
         let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
-        let db = request.db();
-        db.with_conn(|conn| {
+        request.db().with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO codex_types (id, project_id, slug, label) VALUES ('t', 'p1', 't', 'T');
                  INSERT INTO codex_entries (id, project_id, type, name, content) VALUES
@@ -2418,6 +2417,86 @@ mod tests {
             )?;
             Ok(())
         })?;
+        Ok(request)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn public_codex_reindex_returns_without_reacquiring_admission() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = codex_reindex_request(&runtime)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(runtime.codex_reindex_all(&request, "p1")).unwrap();
+        });
+        // A nonempty run must reach model loading, not block on its own permit.
+        let result = rx.recv_timeout(Duration::from_secs(5))?;
+        worker.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("is not installed"));
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_preserves_new_model_chunks_after_language_switch() -> Result<()> {
+        use crate::spec::{SPEC_EN, SPEC_JA};
+
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = codex_reindex_request(&runtime)?;
+        let db = request.db();
+        let ids = list_entry_ids_in_project(db, "p1")?;
+        let store = |id: &str, spec: &EmbeddingModelSpec| -> Result<()> {
+            let (text, hash) = read_codex_for_index(db, id)?.unwrap();
+            let result = upsert_codex_chunk(
+                db,
+                id,
+                &hash,
+                &vec![0; spec.embedding_dim * 4],
+                &text,
+                &spec.full_model_id(),
+                spec.embedding_dim,
+                spec.chunker_version,
+            )?;
+            assert_eq!(result, CodexUpsertOutcome::Indexed(1));
+            Ok(())
+        };
+        let outcome = runtime.reindex_items(&request, "p1", &SPEC_JA, &ids, None, |id| {
+            store(id, &SPEC_JA)?;
+            if id == "a" {
+                db.with_conn(|conn| {
+                    conn.execute("UPDATE projects SET language = 'en' WHERE id = 'p1'", [])?;
+                    Ok(())
+                })?;
+                // The next entry's content hash is unchanged across models.
+                store("b", &SPEC_EN)?;
+            }
+            Ok(Some(1))
+        })?;
+        let model: String = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT model_id FROM codex_chunks WHERE entry_id = 'b'",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        assert_eq!(model, SPEC_EN.full_model_id());
+        assert_eq!(outcome.chunks_indexed, 1);
+        assert_eq!(outcome.last_item_id, "a");
+        let error = runtime
+            .ensure_reindex_completed(&request, "p1", "codex", &outcome)
+            .unwrap_err();
+        assert_eq!(error.to_string(), BACKGROUND_CANCELLED_MESSAGE);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_yields_to_search_then_indexes_every_entry_with_current_content() -> Result<()> {
+        use std::sync::mpsc;
+
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = codex_reindex_request(&runtime)?;
+        let db = request.db();
         let ids = list_entry_ids_in_project(db, "p1")?;
         let admission = &runtime.embedder_admission;
         let (started, first_item) = mpsc::channel();
@@ -2446,7 +2525,8 @@ mod tests {
                     Ok(hits)
                 })
             });
-            let outcome = runtime.reindex_items(&request, &ids, None, |id| {
+            let spec = spec_for_language("ja");
+            let outcome = runtime.reindex_items(&request, "p1", spec, &ids, None, |id| {
                 let (text, hash) = read_codex_for_index(db, id)?.unwrap();
                 if id == "a" {
                     started.send(())?;
@@ -2497,14 +2577,16 @@ mod tests {
         let runtime = runtime(Arc::clone(&events));
         let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
         let ids = ["a".to_owned(), "b".to_owned()];
-        let progress = Some(("p1", "run"));
+        let spec = spec_for_language("ja");
         let error = runtime
-            .reindex_items(&request, &ids, progress, |_| anyhow::bail!("index error"))
+            .reindex_items(&request, "p1", spec, &ids, Some("run"), |_| {
+                anyhow::bail!("index error")
+            })
             .unwrap_err();
         assert_eq!(error.to_string(), "index error");
         assert!(events.values.lock().unwrap().is_empty());
 
-        let outcome = runtime.reindex_items(&request, &ids, progress, |id| {
+        let outcome = runtime.reindex_items(&request, "p1", spec, &ids, Some("run"), |id| {
             assert_eq!(id, "a");
             runtime.semantic_cancel_background();
             Ok(Some(2))
@@ -2552,6 +2634,7 @@ mod tests {
                             starts.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(std::time::Duration::from_millis(100));
                             Ok(ReindexOutcome {
+                                cancelled: false,
                                 chunks_indexed: 7,
                                 total_items: 3,
                                 last_item_id: "s3".to_string(),
@@ -2635,6 +2718,7 @@ mod tests {
                             Ok(ReindexOutcome {
                                 chunks_indexed: 1,
                                 total_items: 1,
+                                cancelled: false,
                                 last_item_id: model_id.to_string(),
                             })
                         },
@@ -2732,6 +2816,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: "en".to_string(),
                     })
                 },
@@ -2803,6 +2888,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: "ja-old".to_string(),
                     })
                 },
@@ -2852,6 +2938,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: selected.to_string(),
                     })
                 },
@@ -2884,6 +2971,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: "unexpected-ja3".to_string(),
                     })
                 },
@@ -2962,6 +3050,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: actual_spec.dir_name.to_string(),
                     })
                 },
@@ -3008,6 +3097,7 @@ mod tests {
         let runtime = runtime(Arc::clone(&events));
         let completion = SingleflightCompletion {
             outcome: ReindexOutcome {
+                cancelled: false,
                 chunks_indexed: 9,
                 total_items: 4,
                 last_item_id: "scene-4".to_string(),
