@@ -185,6 +185,66 @@ describe("関係分類の確認画面", () => {
     expect(io.classify).toHaveBeenCalledTimes(1);
   });
 
+  it.each([0, 2])("再確認の選択：再取得の失敗 %i 回", async (failures) => {
+    io.classify.mockResolvedValueOnce({ kind: "confirmationFailed" });
+    io.preview.mockResolvedValueOnce({
+      ...preview,
+      relationNames: ["師弟", "親子", "兄弟"],
+      existingCategories: ["家族", "親族"],
+    });
+    if (failures)
+      io.preview
+        .mockRejectedValueOnce(new io.confirmation())
+        .mockRejectedValueOnce(new Error());
+    io.preview.mockResolvedValueOnce({
+      ...preview,
+      relationNames: ["師弟", "友人"],
+      existingCategories: ["家族", "友好"],
+    });
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    for (const name of ["師弟", "兄弟", "家族", "親族"])
+      fireEvent.click(checkbox(name));
+    fireEvent.click(button(send));
+    for (let i = 0; i <= failures; i++) {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        i === 2 ? /分類できませんでした/ : /除外の設定/,
+      );
+      fireEvent.click(
+        within(screen.getByRole("dialog")).getByRole("button", { name: title }),
+      );
+    }
+    await screen.findByRole("button", { name: send });
+    expect(checkbox("師弟")).toBeChecked();
+    expect(checkbox("家族")).toBeChecked();
+    expect(checkbox("友人")).not.toBeChecked();
+    expect(checkbox("友好")).not.toBeChecked();
+    fireEvent.click(button(send));
+    expect(io.classify.mock.calls[1][0]).toMatchObject({
+      omitNames: new Set(["師弟"]),
+      omitCategories: new Set(["家族"]),
+    });
+  });
+
+  it.each(["失敗", "例外", "結果"])("次の一覧の初期選択：%s", async (mode) => {
+    if (mode === "失敗")
+      io.classify.mockResolvedValueOnce({ kind: "failed", tried: [] });
+    if (mode === "例外") io.classify.mockRejectedValueOnce(new Error());
+    await openDialog();
+    await screen.findByRole("button", { name: send });
+    fireEvent.click(checkbox("師弟"));
+    fireEvent.click(checkbox("家族"));
+    fireEvent.click(button(send));
+    fireEvent.click(
+      await within(screen.getByRole("dialog")).findByRole("button", {
+        name: title,
+      }),
+    );
+    await screen.findByRole("button", { name: send });
+    expect(checkbox("師弟")).not.toBeChecked();
+    expect(checkbox("家族")).not.toBeChecked();
+  });
+
   it("送る前の読取エラーを表示し、一覧を再度確認するまで送れない", async () => {
     io.preview.mockRejectedValueOnce(new io.confirmation()).mockResolvedValue({
       ...preview,

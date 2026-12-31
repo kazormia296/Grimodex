@@ -1,5 +1,6 @@
 import { setCodexRelationCategories } from "../codexRelationApi";
 import { closedNameKey } from "./names";
+import type { captureScope } from "./relationClassifyGuard";
 import {
   parseRelationClassifyResponse,
   RelationClassifyResponseError,
@@ -32,11 +33,11 @@ export async function applyClassifications(
   text: string,
   sentNames: string[],
   before: ClassificationList,
-  canWrite: () => boolean,
+  scope: ReturnType<typeof captureScope>,
 ): Promise<WriteOutcome> {
-  if (!canWrite()) return { kind: "stopped" };
+  if (!scope.canWrite()) return { kind: "stopped" };
   const { closedNameKeys } = await readClassificationList(projectId);
-  if (!canWrite()) return { kind: "stopped" };
+  if (!scope.canWrite()) return { kind: "stopped" };
   let assignments: Map<string, string>;
   try {
     ({ assignments } = parseRelationClassifyResponse(text, {
@@ -62,7 +63,13 @@ export async function applyClassifications(
   const applied = new Map<string, ClassifiedGroup>();
   let done = 0,
     skipped = 0;
+  const canContinue = () =>
+    done > 0 ? scope.current() && !scope.restricted() : scope.canWrite();
   for (let start = 0; start < targets.length; start += WRITE_LIMIT) {
+    if (!canContinue()) {
+      if (!done) return { kind: "stopped" };
+      break;
+    }
     const batch = targets.slice(start, start + WRITE_LIMIT);
     try {
       const now = await readClassificationList(
@@ -78,7 +85,10 @@ export async function applyClassifications(
           return [];
         return [{ id, baseVersion, category }];
       });
-      if (!canWrite()) return { kind: "stopped" };
+      if (!canContinue()) {
+        if (!done) return { kind: "stopped" };
+        break;
+      }
       skipped += batch.length - items.length;
       if (!items.length) continue;
       const { appliedIds, skippedIds } = await setCodexRelationCategories(
@@ -86,7 +96,7 @@ export async function applyClassifications(
         "ai",
         items,
       );
-      if (!canWrite()) return { kind: "stopped" };
+      if (!scope.current()) return { kind: "stopped" };
       done += appliedIds.length;
       skipped += skippedIds.length;
       const written = new Set(appliedIds);
@@ -101,11 +111,11 @@ export async function applyClassifications(
         applied.set(name, group);
       }
     } catch {
-      if (!canWrite()) return { kind: "stopped" };
-      if (!done) return { kind: "failed", tried };
-      break;
+      if (done) break;
+      return scope.canWrite() ? { kind: "failed", tried } : { kind: "stopped" };
     }
   }
+  if (!scope.current()) return { kind: "stopped" };
   return {
     kind: "result",
     tried,

@@ -102,8 +102,22 @@ vi.mock("../codexRelationApi", () => ({
 vi.mock("../codexRelationEvents", () => ({
   subscribeCodexRelationsChanged: m.relations,
 }));
-vi.mock("../codexStore", () => ({ useCodexStore: { subscribe: m.entries } }));
-vi.mock("../phaseStore", () => ({ usePhaseStore: { subscribe: m.phases } }));
+vi.mock("../codexStore", () => ({
+  useCodexStore: {
+    subscribe: m.entries,
+    getState: () => ({
+      completionTargets: m.s.entries,
+      completionTargetsProjectId: "p",
+    }),
+  },
+}));
+vi.mock("../phaseStore", () => ({
+  usePhaseStore: {
+    subscribe: m.phases,
+    getState: () => ({ phasesByEntry: {} }),
+  },
+  hasUnverifiedPhaseList: () => false,
+}));
 vi.mock("@/features/chat/modelRouting", () => ({
   resolveRoleSendOverride: () => m.s.override,
 }));
@@ -247,6 +261,55 @@ it("確認した関係名と分類名だけを指定の送り先に送る", asyn
     tokensOut: 7,
   });
   expect(m.unsubscribe).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ["モデル", { model: "" }],
+  ["提供元", { provider: "unknown" }],
+] as const)("送り先の確認：%s", async (_, settings) => {
+  const input = await request();
+  Object.assign(m.s.settings, settings);
+  expect((await classifyRelations(input)).kind).toBe("failed");
+  expect(m.audit).not.toHaveBeenCalled();
+  expect(m.dispatch).not.toHaveBeenCalled();
+});
+
+it("送信前の確認：関係の版", async () => {
+  const input = await request();
+  m.s.rows[0].version++;
+  expect(await classifyRelations(input)).toMatchObject({
+    kind: "result",
+    done: 1,
+  });
+  expect(m.dispatch).toHaveBeenCalledTimes(1);
+});
+
+it("送信前の確認：作品の照合", async () => {
+  const input = await request();
+  m.project.mockImplementationOnce(async () => {
+    m.s.project = "other";
+    return { language: "ja" };
+  });
+  expect(await classifyRelations(input)).toEqual({ kind: "stopped" });
+  expect(m.audit).not.toHaveBeenCalled();
+  expect(m.dispatch).not.toHaveBeenCalled();
+  expect(m.unsubscribe).toHaveBeenCalledTimes(3);
+});
+
+it("監査時の確認：一覧の項目名", async () => {
+  m.audit.mockImplementationOnce(async (input) => {
+    const before = structuredClone(m.s.entries);
+    m.s.entries[0].name = "別の名前";
+    m.entries.mock.calls[0][0]({ entries: m.s.entries }, { entries: before });
+    return input;
+  });
+  expect(await send()).toMatchObject({
+    kind: "changed",
+    namesChanged: false,
+    routeChanged: false,
+  });
+  expect(m.dispatch).not.toHaveBeenCalled();
+  expect(m.cancel).toHaveBeenCalledTimes(1);
 });
 
 it("英語作品の割り当てと互換エンドポイントを使う", async () => {
@@ -609,6 +672,69 @@ it.each(["成功", "最初に失敗", "途中で失敗", "読み取り失敗"])(
       });
   },
 );
+
+function notices() {
+  return [...m.policy.mock.results, ...m.license.mock.results].filter(
+    ({ value }) => value === true,
+  ).length;
+}
+
+it.each(["使用設定", "ライセンス", "画面", "作品"])(
+  "分類の書込みと件数：%s",
+  async (mode) => {
+    m.s.rows = Array.from({ length: 501 }, (_, i) => m.row(String(i)));
+    m.write.mockImplementationOnce(
+      async (_project, _source, items: { id: string }[]) => {
+        if (mode === "使用設定") m.s.blocked = true;
+        if (mode === "ライセンス") m.s.restricted = true;
+        if (mode === "画面") m.s.open = false;
+        if (mode === "作品") m.s.project = "other";
+        return { appliedIds: items.map((row) => row.id), skippedIds: [] };
+      },
+    );
+    const output = await send();
+    if (mode === "画面" || mode === "作品")
+      expect(output).toEqual({ kind: "stopped" });
+    else
+      expect(output).toMatchObject({ kind: "result", done: 500, pending: 1 });
+    expect(m.write).toHaveBeenCalledTimes(1);
+    expect(notices()).toBe(0);
+  },
+);
+
+it.each([0, 500])("分類の書込みと通知：適用 %i 件", async (done) => {
+  m.s.rows = Array.from({ length: 501 }, (_, i) => m.row(String(i)));
+  m.write.mockImplementationOnce(
+    async (_project, _source, items: { id: string }[]) => {
+      m.read.mockImplementationOnce(() => {
+        m.s.blocked = true;
+        throw new Error();
+      });
+      const ids = items.map((row) => row.id);
+      return { appliedIds: ids.slice(0, done), skippedIds: ids.slice(done) };
+    },
+  );
+  const output = await send();
+  if (done) expect(output).toMatchObject({ kind: "result", done, pending: 1 });
+  else expect(output).toEqual({ kind: "stopped" });
+  expect(m.write).toHaveBeenCalledTimes(1);
+  expect(notices()).toBe(done ? 0 : 1);
+});
+
+it("分類の書込み直前の使用設定", async () => {
+  m.dispatch.mockImplementationOnce(() => {
+    m.snapshot
+      .mockResolvedValueOnce({ entries: m.s.entries, phases: [] })
+      .mockImplementationOnce(() => {
+        m.s.blocked = true;
+        return { entries: m.s.entries, phases: [] };
+      });
+    return response();
+  });
+  expect(await send()).toEqual({ kind: "stopped" });
+  expect(m.write).not.toHaveBeenCalled();
+  expect(notices()).toBe(1);
+});
 
 it("人が直した分類は次回の候補に使い、その関係には書かない", async () => {
   m.s.rows[0].category = "教育";

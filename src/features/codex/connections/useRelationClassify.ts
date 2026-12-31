@@ -28,18 +28,27 @@ export function useRelationClassify(projectId: string) {
   const [omitNames, setOmitNames] = useState(new Set<string>());
   const [omitCategories, setOmitCategories] = useState(new Set<string>());
 
+  const refreshSelection = useCallback((preview: Preview) => {
+    setOmitNames((previous) =>
+      selectionAfterRefresh(previous, preview.relationNames),
+    );
+    setOmitCategories((previous) =>
+      selectionAfterRefresh(previous, preview.existingCategories),
+    );
+  }, []);
+
   const load = useCallback(
     async (current: { closed: boolean }) => {
       setState({ kind: "loading" });
-      setOmitNames(new Set());
-      setOmitCategories(new Set());
       try {
         const preview = await previewRelations(
           projectId,
           new Set(tried.current),
         );
-        if (!current.closed)
+        if (!current.closed) {
+          refreshSelection(preview);
           setState({ kind: "preview", preview, notices: [] });
+        }
       } catch (error) {
         if (!current.closed)
           setState(
@@ -49,7 +58,7 @@ export function useRelationClassify(projectId: string) {
           );
       }
     },
-    [projectId],
+    [projectId, refreshSelection],
   );
 
   useLayoutEffect(() => {
@@ -82,6 +91,7 @@ export function useRelationClassify(projectId: string) {
       return;
     busy.current = true;
     setSending(true);
+    let keepSelection = false;
     try {
       const outcome = await classifyRelations({
         projectId,
@@ -96,17 +106,11 @@ export function useRelationClassify(projectId: string) {
         if (outcome.namesChanged) notices.push("namesChanged");
         if (outcome.routeChanged) notices.push("routeChanged");
         if (!notices.length) notices.push("confirmationFailed");
-        setOmitNames(
-          selectionAfterRefresh(omitNames, outcome.preview.relationNames),
-        );
-        setOmitCategories(
-          selectionAfterRefresh(
-            omitCategories,
-            outcome.preview.existingCategories,
-          ),
-        );
+        keepSelection = true;
+        refreshSelection(outcome.preview);
         setState({ kind: "preview", preview: outcome.preview, notices });
       } else {
+        keepSelection = outcome.kind === "confirmationFailed";
         if ("tried" in outcome)
           for (const name of outcome.tried) tried.current.add(name);
         setState(outcome);
@@ -115,7 +119,13 @@ export function useRelationClassify(projectId: string) {
       if (!current.closed) setState({ kind: "failed", tried: [] });
     } finally {
       busy.current = false;
-      if (!current.closed) setSending(false);
+      if (!current.closed) {
+        if (!keepSelection) {
+          setOmitNames(new Set());
+          setOmitCategories(new Set());
+        }
+        setSending(false);
+      }
     }
   }
 
