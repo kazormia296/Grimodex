@@ -2510,8 +2510,8 @@ export function createAgentRunRecorder({
           matchesExecution(run),
         recordDetachedApprovalFailure() {
           run.detachedApprovalFailed = true;
-          run.dirty = true;
-          logger?.warn("AGENT_RUN_RECORDER_FAILED");
+          if (activeStatuses.has(run.state.status)) run.dirty = true;
+          logger?.warn(`${run.state.runId} AGENT_RUN_RECORDER_FAILED`);
         },
         async transact(op) {
           assertAdmission(scope, run);

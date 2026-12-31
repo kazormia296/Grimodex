@@ -584,7 +584,9 @@ export function createAgentApprovalExchange<
           : dependencies.port.invalidateApproval({ ...input, outcome });
       });
     } catch {
-      return request.signal.aborted ? "aborted" : "port_failed";
+      if (request.signal.aborted) return "aborted";
+      if (request.detached) request.run.recordDetachedApprovalFailure?.();
+      return "port_failed";
     }
     try {
       await dependencies.port.updateToolCall(
@@ -691,9 +693,9 @@ export function createAgentApprovalExchange<
         }),
       );
     } catch {
-      return request.signal.aborted
-        ? { kind: "aborted" }
-        : { kind: "refused", reason: "port_failed" };
+      if (request.signal.aborted) return { kind: "aborted" };
+      if (request.detached) request.run.recordDetachedApprovalFailure?.();
+      return { kind: "refused", reason: "port_failed" };
     }
 
     let prepared: PreparedAgentApprovalCapability<TGrant> | null;
@@ -873,6 +875,11 @@ export function createAgentApprovalExchange<
     if (!AGENT_APPROVAL_PROTECTED_TOOLS.has(input.toolName))
       return { kind: "refused", reason: "not_protected" };
     if (input.signal.aborted) return { kind: "aborted" };
+    if (
+      input.detached &&
+      typeof input.run.recordDetachedApprovalFailure !== "function"
+    )
+      return { kind: "refused", reason: "port_failed" };
     const key = requestKey(input);
     if (activeRequests.has(key))
       return { kind: "refused", reason: "duplicate" };

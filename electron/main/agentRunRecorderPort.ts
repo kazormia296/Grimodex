@@ -134,7 +134,7 @@ export type AgentRunResolution =
       readonly chatSessionId?: string;
       /** 解決した回と workspace が引き続き台帳更新を受け付けるか。 */
       isCurrent(): boolean;
-      /** 期限切れの書込みに入る前に失敗した場合も、この回を要確認にする。 */
+      /** 切り出しの待ちでは必須。決着の書込みに入る前の失敗でも回を要確認にする。 */
       recordDetachedApprovalFailure?(): void;
       /**
        * 今の version を op に渡し、返った version を持つ。Run ごとに直列。

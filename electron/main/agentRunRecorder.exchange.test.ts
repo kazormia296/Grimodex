@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgentRunInterruptReason } from "../shared/agentRunTypes.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  AGENT_APPROVAL_CAPABILITY_TTL_MS,
   AGENT_APPROVAL_WAIT_TIMEOUT_MS,
   createAgentApprovalExchange,
+  type AgentApprovalRunHandle,
   type AgentApprovalTarget,
 } from "./agentApprovalExchange.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
@@ -163,7 +165,14 @@ async function fixture(detached = false) {
       agentRunMarkNotResumable: unexpected,
       agentRunBeginFinalizing: unexpected,
       agentRunFinishFinalizing: unexpected,
-      agentRunFinishWithoutMessages: unexpected,
+      agentRunFinishWithoutMessages: wire((input: { runId: string }) => {
+        expect(input).toEqual({
+          runId,
+          expectedVersion: 1,
+          target: "user_stop",
+        });
+        return native.stopRun(input.runId);
+      }),
       agentRunRecoverFinalizing: unexpected,
       agentRunInvalidateApproval: unexpected,
     },
@@ -189,6 +198,9 @@ async function fixture(detached = false) {
   let expire!: () => void;
   const newId = vi.fn(() => interactionId);
   const readTarget = vi.fn((): AgentApprovalTarget | null => target);
+  const activate = vi.fn();
+  const revoke = vi.fn();
+  const timers: number[] = [];
   const exchange = createAgentApprovalExchange({
     port: recorder,
     acquireWait: () => () => undefined,
@@ -197,13 +209,19 @@ async function fixture(detached = false) {
     readTarget,
     prepareCapability: () => ({
       grant: { mainOwnedProvenanceId: "grant" },
-      activate: vi.fn(),
-      revoke: vi.fn(),
+      activate,
+      revoke,
     }),
     onPending,
+    now: () => 1000,
     setTimer: (ms, fn) => {
-      expect(ms).toBe(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
-      expire = fn;
+      timers.push(ms);
+      if (timers.length === 1) {
+        expect(ms).toBe(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+        expire = fn;
+      } else {
+        expect(ms).toBe(AGENT_APPROVAL_CAPABILITY_TTL_MS);
+      }
       return () => {};
     },
     newId,
@@ -211,6 +229,10 @@ async function fixture(detached = false) {
 
   return {
     native,
+    recorder,
+    activate,
+    revoke,
+    timers,
     lookup,
     warn,
     duringWrite,
@@ -226,11 +248,11 @@ async function fixture(detached = false) {
     update: vi.spyOn(recorder, "updateToolCall"),
     reject: () =>
       exchange.resolve({ ...turn, interactionId, decision: "rejected" }),
-    request: () =>
+    request: (handle: AgentApprovalRunHandle = run) =>
       exchange.request({
         ...response,
         ...(detached && { detached: true as const }),
-        run,
+        run: handle,
         toolName,
         modelInput,
         observed: target,
@@ -302,6 +324,120 @@ describe("Detached approval recording", () => {
       if (kind === "timeout") expect(f.update).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("issues the capability after detached approval without hiding the Run", async () => {
+    const f = await fixture(true);
+    const request = f.request();
+    await f.pending;
+    expect(f.approve()).toBe("accepted");
+    expect(await request).toEqual({
+      kind: "approved",
+      interactionId,
+      grant: { mainOwnedProvenanceId: "grant" },
+    });
+    expect(f.duringWrite).toEqual([runId, runId]);
+    expect(f.lookup()).toBe(runId);
+    expect(f.native.readRun(runId)).toEqual({
+      runId,
+      version: 2,
+      status: "running",
+    });
+    expect(f.native.readInteraction(interactionId)).toMatchObject({
+      status: "resolved",
+      resolution: "approved",
+    });
+    expect(f.native.readToolCall(runId, call)).toMatchObject({
+      capabilityState: "issued",
+      mainOwnedProvenanceId: "grant",
+    });
+    expect(f.timers).toEqual([
+      AGENT_APPROVAL_WAIT_TIMEOUT_MS,
+      AGENT_APPROVAL_CAPABILITY_TTL_MS,
+    ]);
+    expect(f.activate).toHaveBeenCalledExactlyOnceWith(
+      AGENT_APPROVAL_CAPABILITY_TTL_MS,
+    );
+    expect(f.revoke).not.toHaveBeenCalled();
+    f.abort();
+    expect(f.revoke).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a detached wait without a failure recorder before writing", async () => {
+    const f = await fixture(true);
+    const transact = vi
+      .fn()
+      .mockRejectedValue(new Error("unexpected transaction"));
+    expect(await f.request({ runId, transact })).toEqual({
+      kind: "refused",
+      reason: "port_failed",
+    });
+    expect(f.update).not.toHaveBeenCalled();
+    expect(transact).not.toHaveBeenCalled();
+  });
+
+  it.each(["rejected", "superseded", "approved"] as const)(
+    "closes the wait and refuses the next Run check when the %s transaction fails before Native",
+    async (decision) => {
+      const f = await fixture(true);
+      const request = f.request();
+      await f.pending;
+      f.transactions.mockRejectedValueOnce(new Error("private data"));
+      if (decision === "superseded") f.readTarget.mockReturnValue(null);
+      expect(decision === "rejected" ? f.reject() : f.approve()).toBe(
+        "accepted",
+      );
+      expect(await request).toEqual({ kind: "refused", reason: "port_failed" });
+      expect(f.approve()).toBe("unknown");
+      expect(f.duringWrite).toEqual([runId]);
+      expect(f.activate).not.toHaveBeenCalled();
+      expect(await f.appendResponse()).toBe("recorded");
+      expect(f.lookup()).toBeUndefined();
+      expect(f.warn).toHaveBeenCalledExactlyOnceWith(
+        `${runId} AGENT_RUN_RECORDER_FAILED`,
+      );
+      // The owner stops the Run after the failed check; only terminal cleanup closes the stored wait.
+      await f.recorder.finishWithoutMessages(turn, "user_stop");
+      expect(f.state()).toMatchObject({
+        run: "cancelled",
+        interaction: "cancelled",
+      });
+    },
+  );
+
+  it.each(["rejected", "approved"] as const)(
+    "does not mark a %s transaction aborted before Native as a recording failure",
+    async (decision) => {
+      const f = await fixture(true);
+      const request = f.request();
+      await f.pending;
+      f.transactions.mockImplementationOnce(async () => {
+        f.abort();
+        throw new Error("aborted");
+      });
+      if (decision === "rejected") f.reject();
+      else f.approve();
+      expect(await request).toEqual({ kind: "aborted" });
+      expect(f.lookup()).toBe(runId);
+      expect(f.warn).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a confirmed interruption available for read-only continuation after late expiry", async () => {
+    const f = await fixture(true);
+    const request = f.request();
+    await f.pending;
+    const receipt = await f.recorder.interrupt(turn, "renderer_lost");
+    expect(receipt).toMatchObject({ status: "interrupted", version: 2 });
+    f.expire();
+    expect(await request).toEqual({ kind: "refused", reason: "port_failed" });
+    expect(f.lookup()).toBeUndefined();
+    const scope = f.recorder.openInterruptedRun();
+    expect(scope.isCurrent()).toBe(true);
+    expect(
+      scope.isDriving(runId, turn.chatSessionId, undefined, receipt?.version),
+    ).toBe(false);
+    expect(scope.isDriving(runId, turn.chatSessionId, undefined, 1)).toBe(true);
+  });
 
   it("does not accept a stale expiry receipt as a closed approval", async () => {
     const f = await fixture(true);
