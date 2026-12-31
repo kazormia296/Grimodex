@@ -510,7 +510,8 @@ export function CodexDetailContent({
         editingTags ||
         isEditingCodexTags(base.id) ||
         pendingStructuralPatchRef.current.tagsCache !== undefined ||
-        failedWriteRef.current
+        (failedWriteRef.current &&
+          (queuedWritesRef.current > 0 || hasUnsavedDraftRef.current()))
       )
         return "conflict";
       if (
@@ -758,7 +759,14 @@ export function CodexDetailContent({
 
     let cancelled = false;
     const isExplicitReload =
-      !shared || hasExternalEditConflictForStateKey(documentStateKey);
+      !shared ||
+      useExternalWriteStore.getState().userReloadNonce[documentStateKey] ===
+        externalReloadNonce;
+    // 自動照合の開始待ち・読取り中に届いた共有の帯を、照合の結果で外さない。
+    const interrupted = () =>
+      cancelled ||
+      (!isExplicitReload &&
+        hasExternalEditConflictForStateKey(documentStateKey));
     // 自動の照合は保存予約を止めない。読み直しを選んだ時だけ下書きを保留する。
     const comparingDraft =
       !isExplicitReload &&
@@ -795,12 +803,12 @@ export function CodexDetailContent({
     const reload = async () => {
       try {
         if (isExplicitReload) await writeTailRef.current;
-        if (cancelled) return;
+        if (interrupted()) return;
         const latest = await readEntryForDraft();
+        if (interrupted()) return;
         if (!latest) {
           throw new Error(`Codex entry '${entry.id}' no longer exists`);
         }
-        if (cancelled) return;
         const nameDraft = nameDraftRef.current;
         const preserveName =
           nameDraft !== null &&
@@ -859,10 +867,10 @@ export function CodexDetailContent({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
         const { shiftConflict } = useExternalWriteStore.getState();
-        if (shared) shiftConflict(documentKey);
+        if (shared && isExplicitReload) shiftConflict(documentKey);
         shiftConflict(draft.draftKey!);
       } catch (error) {
-        if (cancelled) return;
+        if (interrupted()) return;
         toast.error(i18next.t("autoSave.failed", { reason: rootCause(error) }));
         // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
         if (
@@ -991,6 +999,7 @@ export function CodexDetailContent({
     if (next === pendingStructuralPatchRef.current) return;
     pendingStructuralPatchRef.current = next;
     if (Object.keys(next).length === 0 && !hasUnsavedDraftRef.current()) {
+      failedWriteRef.current = false;
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);

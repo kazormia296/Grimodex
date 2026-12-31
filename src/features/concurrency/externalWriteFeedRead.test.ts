@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import {
+  createEditorInstanceId,
   detailDraftKey,
   encodeDocumentKey,
   type DocumentKey,
@@ -192,6 +193,16 @@ it("codex_tags は同じ項目の detail-value と detail-override の下書き�
     ["detail-override:p:d"],
   ]);
   expectDelivery([entry], []);
+});
+
+it("別の項目や別の段階を中央で開いていても詳細欄だけの鍵は照合する", async () => {
+  const key = { ...entry, id: "other" };
+  const instance = createEditorInstanceId("detail");
+  close.push(registerExternalWriteTarget(key, undefined, instance));
+  close.push(registerExternalWriteTarget({ ...key, phaseId: "other-phase" }));
+  useEditorSessionStore.getState().setDocumentDirty(key, true, instance);
+  await deliver("codex", "codex.tags.set", "codex_tags", key.id);
+  expectDelivery([key], []);
 });
 
 it("項目の更新はその本文と詳細値の下書きだけに届く", async () => {

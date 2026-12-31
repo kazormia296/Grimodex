@@ -710,7 +710,10 @@ function runCodexEntryWrite(
       // 同じ保存の capture を閉じる前に、版の拒否だけ一度送り直す。
       if (!(error instanceof CodexVersionConflictError && error.nativeMismatch))
         throw error;
-      const baseVersion = await opts?.retryAfterTagChange?.();
+      // 再読できなければタグだけの変更とは確かめられず、元の版の拒否が残る。
+      const baseVersion = await opts
+        ?.retryAfterTagChange?.()
+        .catch(() => undefined);
       if (baseVersion === undefined) throw error;
       return commitCodexEntryUpdate(
         projectId,

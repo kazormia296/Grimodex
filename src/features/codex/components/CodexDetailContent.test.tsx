@@ -957,11 +957,12 @@ describe("CodexDetailContent draft integrity", () => {
     });
     fireEvent.click(screen.getByTestId("reload"));
     act(() => {
-      useExternalWriteStore.getState().bumpReloadNonce({
-        kind: "codex",
-        id: INITIAL_ENTRY.id,
-        phaseId: null,
-      });
+      useExternalWriteStore
+        .getState()
+        .bumpReloadNonce(
+          { kind: "codex", id: INITIAL_ENTRY.id, phaseId: null },
+          "user",
+        );
     });
     await waitFor(() =>
       expect(screen.getByTestId("draft-name")).toHaveValue("Persisted winner"),
@@ -1020,11 +1021,12 @@ describe("CodexDetailContent draft integrity", () => {
     });
     holdReload = true;
     act(() => {
-      useExternalWriteStore.getState().bumpReloadNonce({
-        kind: "codex",
-        id: entry.id,
-        phaseId: null,
-      });
+      useExternalWriteStore
+        .getState()
+        .bumpReloadNonce(
+          { kind: "codex", id: entry.id, phaseId: null },
+          "user",
+        );
     });
 
     // 読み直しの読みが返る前に、一回目の読みを確定する（この保存は、まだ決着しない）。

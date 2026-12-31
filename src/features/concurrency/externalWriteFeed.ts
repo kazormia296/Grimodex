@@ -33,6 +33,7 @@ import {
   clearHistoryForRestore,
   eventChangesDocumentAggregate,
   fetchExternalRows,
+  flushDraftComparisons,
   isCodexEntryTarget,
   isNarrativeCommit,
   isSceneRestore,
@@ -413,6 +414,7 @@ async function fanOut(
     }
   }
 
+  const comparisons = new Set<string>();
   for (const ev of resolveDetailTargets(events, projectId)) {
     if (!isAuthoritative()) return;
     const chronicleBulk = bulkTargets.get(ev);
@@ -444,12 +446,8 @@ async function fanOut(
       continue;
     if (!isAuthoritative()) return;
     if (entryId) {
-      notifyEditorDocument(
-        { kind: "codex", id: entryId, phaseId: null },
-        ev,
-        inlineAiPending,
-        reloaded,
-      );
+      const key = { kind: "codex", id: entryId, phaseId: null } as const;
+      notifyEditorDocument(key, ev, inlineAiPending, reloaded, comparisons);
     }
     if (ev.entityType === "snippet" && ev.entityId) {
       invalidateHistoryForEntity(ev.entityType, ev.entityId);
@@ -468,6 +466,8 @@ async function fanOut(
       );
     }
   }
+
+  flushDraftComparisons(comparisons, isAuthoritative);
 }
 
 async function pollTick(

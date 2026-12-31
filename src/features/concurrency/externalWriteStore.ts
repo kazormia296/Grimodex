@@ -53,14 +53,17 @@ export function registerExternalWriteTarget(
   };
 }
 
-/** 保存待ちの全員が自分の土台と照合できる時だけ、帯を出す前に読み直す。 */
+/** 同じ鍵を中央でも開いている時は、中央が未編集でも共有の帯で判断する。 */
 export function canComparePendingEdits(
+  stateKey: string,
   instances: ReadonlySet<string> | undefined,
 ) {
   if (!instances?.size) return false;
   const pending = new Set(instances);
-  for (const { compareInstance } of targets) {
-    if (compareInstance) pending.delete(compareInstance);
+  for (const { key, compareInstance } of targets) {
+    if (encodeDocumentKey(key) !== stateKey) continue;
+    if (!compareInstance) return false;
+    pending.delete(compareInstance);
   }
   return pending.size === 0;
 }
@@ -110,15 +113,18 @@ interface ExternalWriteState {
   conflicts: ExternalEditConflict[];
   /** sceneId → monotonic nonce; EditorPane watches to reload clean buffers. */
   reloadNonce: Record<string, number>;
+  /** 帯で「再読み込み」を選んだ通知の番号。後から出た帯とは結び付けない。 */
+  userReloadNonce: Record<string, number>;
   pushConflict: (conflict: ExternalEditConflict) => void;
   shiftConflict: (document: DocumentReference) => void;
-  bumpReloadNonce: (document: DocumentReference) => void;
+  bumpReloadNonce: (document: DocumentReference, source?: "user") => void;
   clear: () => void;
 }
 
 export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
   conflicts: [],
   reloadNonce: {},
+  userReloadNonce: {},
 
   pushConflict: (conflict) => {
     const key = externalDocumentStateKey(
@@ -159,20 +165,23 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     unregisterExternalEditConflict(key);
   },
 
-  bumpReloadNonce: (document) => {
+  bumpReloadNonce: (document, source) => {
     const key = externalDocumentStateKey(document);
-    publishExternalDocumentReload(key);
+    publishExternalDocumentReload(key, source);
   },
 
   clear: () => {
     clearExternalEditConflictRegistry();
     clearExternalDocumentReloadRegistry();
-    set({ conflicts: [], reloadNonce: {} });
+    set({ conflicts: [], reloadNonce: {}, userReloadNonce: {} });
   },
 }));
 
-subscribeExternalDocumentReloads((stateKey, nonce) => {
+subscribeExternalDocumentReloads((stateKey, nonce, source) => {
   useExternalWriteStore.setState((state) => ({
+    ...(source === "user" && {
+      userReloadNonce: { ...state.userReloadNonce, [stateKey]: nonce },
+    }),
     reloadNonce: {
       ...state.reloadNonce,
       [stateKey]: nonce,

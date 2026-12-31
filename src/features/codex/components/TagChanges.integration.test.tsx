@@ -12,10 +12,10 @@ import {
   within,
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import type { Editor } from "@tiptap/core";
-import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import i18next from "i18next";
 import { changeEvents, codexEntries, codexTags, snippets } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -29,6 +29,7 @@ import { CodexManagementPanel } from "../CodexManagementPanel";
 import "@/application/composition/runtimeStoreComposition";
 import {
   pollExternalWritesForTest,
+  processExternalEventsForTest,
   startExternalWriteFeed,
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
@@ -39,8 +40,13 @@ import {
   awaitPendingEditorWrites,
   hasUnresolvedEditorChanges,
 } from "@/lib/editorQuiescence";
+import * as api from "../api";
 import { useCodexStore } from "../codexStore";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  registerExternalWriteTarget,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 import { TagsChip } from "./TagsChip";
 import { replaceSummary, summaryText } from "./summaryField.testSupport";
@@ -328,6 +334,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // 帯を残して終える試験の下書きを、次の試験で開く同じ ID に戻さない。
+  discardAllAutoSaves();
   cleanup();
   stopExternalWriteFeed();
   db.close();
@@ -812,6 +820,189 @@ async function draftSummary() {
   replaceSummary(field, "手元の概要");
   return field;
 }
+
+const entryKey = { kind: "codex", id: entry.id, phaseId: null } as const;
+const entryNonce = () =>
+  useExternalWriteStore.getState().reloadNonce[
+    externalDocumentStateKey(entryKey)
+  ];
+
+function externalRow(sequence: number, opType: string, entityId = entry.id) {
+  const tags = opType === "codex.tags.set";
+  return {
+    id: sequence,
+    projectId,
+    sessionId: "other-window",
+    sequence,
+    eventUid: `external-${sequence}`,
+    sceneId: null,
+    domain: "codex",
+    opType,
+    entityType: tags ? "codex_tags" : "codex_entry",
+    entityId,
+    payload: opType === "entry.update" ? '{"fields":["tags"]}' : "{}",
+    timestamp: Date.now(),
+    prevHash: "0",
+    hash: "1",
+  };
+}
+
+function tagRow(sequence: number, opType = "codex.tags.set") {
+  replaceTags("codex", entry.id, ["A"], timestamp);
+  expect(
+    updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
+  ).toBe(true);
+  return externalRow(sequence, opType);
+}
+
+const deliver = (...rows: ReturnType<typeof externalRow>[]) =>
+  act(() => processExternalEventsForTest(rows, projectId));
+
+function expectSharedConflict() {
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe(
+    "手元の概要",
+  );
+  expect(useEditorSessionStore.getState().isDocumentDirty(entryKey)).toBe(true);
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  expect(
+    useExternalWriteStore.getState().conflicts.map((c) => c.documentKey),
+  ).toEqual([entryKey]);
+  expect(codexUpdates()).toEqual([]);
+}
+
+it.each([
+  ["codex.tags.set", entry.id],
+  ["codex.tags.set", "entry-2"],
+  ["entry.update", "entry-2"],
+])(
+  "codex: 同じ poll の %s と %s の改名の波及は概要と共有の帯を残す",
+  async (op, id) => {
+    await draftSummary();
+    await deliver(tagRow(1, op), externalRow(2, "codex.renamePropagate", id));
+    expectSharedConflict();
+    expect(entryNonce()).toBeUndefined();
+  },
+);
+
+it("codex: タグの照合を読んでいる間に次の poll で出た共有の帯と概要を残す", async () => {
+  await draftSummary();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const read = api.getCodexEntry;
+  const pending = vi
+    .spyOn(api, "getCodexEntry")
+    .mockImplementationOnce(async (...args) => {
+      const row = await read(...args);
+      await gate;
+      return row;
+    });
+  try {
+    await deliver(tagRow(1));
+    expect(pending).toHaveBeenCalledOnce();
+    await deliver(externalRow(2, "codex.renamePropagate", "entry-2"));
+    expectSharedConflict();
+  } finally {
+    await act(async () => release());
+    pending.mockRestore();
+  }
+  expectSharedConflict();
+  expect(entryNonce()).toBe(1);
+});
+
+it("codex: タグの照合通知から effect までに出た帯を再読み込みと取り違えない", async () => {
+  await draftSummary();
+  const unsubscribe = useExternalWriteStore.subscribe((state, previous) => {
+    if (state.reloadNonce === previous.reloadNonce) return;
+    state.pushConflict({
+      documentKey: entryKey,
+      sceneId: entry.id,
+      domain: "codex",
+      opType: "codex.renamePropagate",
+      entityId: "entry-2",
+    });
+  });
+  try {
+    await deliver(tagRow(1));
+  } finally {
+    unsubscribe();
+  }
+  expectSharedConflict();
+});
+
+it("codex: 共有の帯の後の poll でタグが届いても、再読み込みを押すまで概要を残す", async () => {
+  await draftSummary();
+  await deliver(externalRow(1, "codex.renamePropagate", "entry-2"));
+  expectSharedConflict();
+  await deliver(tagRow(2));
+  expectSharedConflict();
+  expect(entryNonce()).toBeUndefined();
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("external-edit-reload"));
+  });
+  expect(summaryText(screen.getByTestId("codex-detail-summary"))).toBe("");
+  expect(useEditorSessionStore.getState().isDocumentDirty(entryKey)).toBe(
+    false,
+  );
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  expect(codexUpdates()).toEqual([]);
+});
+
+it("codex: 同じ項目を中央でも開いていればタグの照合ではなく共有の帯を出す", async () => {
+  await draftSummary();
+  // 広い表示・タブの EditorPane は照合用の instance を渡さずに登録する。
+  const close = registerExternalWriteTarget({ ...entryKey });
+  try {
+    await deliver(tagRow(1));
+    expectSharedConflict();
+    expect(entryNonce()).toBeUndefined();
+  } finally {
+    close();
+  }
+});
+
+it.each([false, true])(
+  "codex: 保存に失敗した名前が画面に残る間だけタグの照合を止める（元に戻す: %s）",
+  async (revert) => {
+    const input = await openForExternalTags();
+    failEntryReads = true;
+    rename("Draft");
+    await waitFor(() =>
+      expect(toasts()).toContain(i18next.t("codex.store.updateFailed")),
+    );
+    failEntryReads = false;
+    expect(input.value).toBe("Draft");
+    expect(useEditorSessionStore.getState().isDocumentDirty(entryKey)).toBe(
+      true,
+    );
+    if (revert) rename(entry.name);
+    await deliver(tagRow(1));
+    expect(input.value).toBe(revert ? entry.name : "Draft");
+    expect(useEditorSessionStore.getState().isDocumentDirty(entryKey)).toBe(
+      !revert,
+    );
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(
+      revert ? 0 : 1,
+    );
+  },
+);
+
+it("codex: 版の拒否後にタグの再読が失敗しても版の不一致を知らせる", async () => {
+  const input = await openForExternalTags();
+  codexUpdate.nativeMismatch = true;
+  const release = blockWrite("gate");
+  rename("Draft");
+  await waitFor(() => expect(codexUpdate.started).toBe(1));
+  tagRow(1);
+  failEntryReads = true;
+  await release();
+  await waitFor(() => expect(toasts()).toHaveLength(1));
+  failEntryReads = false;
+  expect(toasts()).toEqual([i18next.t("codex.store.editConflict")]);
+  expect(input.value).toBe("Draft");
+  expect(codexUpdates()).toMatchObject([{ ok: false }]);
+});
 
 function expectSavedSummary(version = 2) {
   expect(
