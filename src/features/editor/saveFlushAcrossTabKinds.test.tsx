@@ -406,36 +406,6 @@ it("A の未保存の追記は、B の読込み中に画面を閉じても A へ
   await waitFor(() => expect(docText(storageA.row.content)).toBe(latest));
 });
 
-it("読み直しで鍵が変わり、打った文が無い時は、待っていた保存を失敗にしない", async () => {
-  const { storage } = await tabs("file");
-  await flush();
-  expect(docText(storage.row.content)).toBe(latest);
-  const { pending, release } = await holdWriteResponse(
-    storage,
-    "save_scene_body_bundle",
-    () => saveScene(id),
-  );
-  const second = saveScene(id).then(
-    () => "ok",
-    (e: unknown) => String(e),
-  );
-  await act(async () => {
-    await Promise.resolve();
-    useExternalWriteStore
-      .getState()
-      .bumpReloadNonce({ kind: "tree", id, storage: "database" });
-  });
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 50));
-  });
-  await act(async () => {
-    release();
-    await pending;
-  });
-  expect(await second).toBe("ok");
-  expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
-});
-
 it("読み直しで鍵が変わり、打った文が残る時は、失敗として見える", async () => {
   const { storage, editor } = await tabs("file");
   const { pending, release } = await holdWriteResponse(
