@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { JSONContent } from "@tiptap/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexEntry } from "@/features/codex/api";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -143,6 +144,69 @@ it.each([
 ])("本文と概要が空の設定が再読込後も残る：%o", async (fields) => {
   captureCodexDeletion({ ...codex, entry: { ...entry, ...fields } });
   expect(await reloaded()).toMatchObject(fields);
+});
+
+function bodyDoc(...content: JSONContent[]) {
+  return JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content }],
+  });
+}
+
+const ruby = (base: string) => ({
+  type: "ruby",
+  attrs: { base, annotation: "ほしぞら" },
+});
+
+describe.each([
+  {
+    name: "設定",
+    capture: (content: string) =>
+      captureCodexDeletion({
+        ...codex,
+        entry: {
+          ...entry,
+          content,
+          aliases: "[]",
+          parentId: null,
+          notes: null,
+        },
+      }),
+  },
+  {
+    name: "出典のない断片",
+    capture: (content: string) =>
+      captureSnippetDeletion({
+        ...input,
+        snippet: {
+          ...snippet,
+          content,
+          sceneId: null,
+          sourceChatMessageId: null,
+        },
+      }),
+  },
+])("$nameの本文のルビ", ({ capture }) => {
+  it("ルビだけでも再読込後に元の本文が1件残る", async () => {
+    const body = bodyDoc(ruby("星空"));
+    capture(body);
+    expect(await reloaded()).toMatchObject({ body });
+    expect(store().items.size).toBe(1);
+  });
+
+  it("読みがあっても親文字が空白だけなら退避しない", async () => {
+    capture(bodyDoc(ruby(" 　")));
+    expect(await reloaded()).toBeUndefined();
+  });
+
+  it("プレビューには前後の文字と親文字が本文の順に残る", async () => {
+    const text = (text: string) => ({ type: "text", text });
+    capture(bodyDoc(text("前"), ruby("星空"), text("後")));
+    await reloaded();
+    expect(store().items.get(input.tempId)?.previewMeta).toMatchObject({
+      bodyPreview: "前 星空 後",
+    });
+  });
 });
 
 it("本文を空にした断片の出典場面が再読込後も残る", async () => {
