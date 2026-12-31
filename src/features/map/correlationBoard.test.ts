@@ -200,12 +200,12 @@ describe("generateCorrelationBoard", () => {
   it.each([
     { scope: "all characters", characterIds: null, third: refEntry("c2", []) },
     {
-      scope: "only selected characters",
+      scope: "selection narrowed to readable entries",
       characterIds: ["c0", "c1"],
       third: refEntry("c2", []),
     },
   ])(
-    "saves co-occurrences when $scope are available",
+    "saves co-occurrences when $scope are readable",
     async ({ characterIds, third }) => {
       listCodexEntriesMock.mockResolvedValue([
         character("c0"),
@@ -251,7 +251,7 @@ describe("generateCorrelationBoard", () => {
         includeParentFrames: false,
         engine: new SyncForceLayoutEngine(),
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow(i18next.t("map.correlationDialog.generateFailed"));
     expect(captured.payload).toBeNull();
   });
 
