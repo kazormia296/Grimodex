@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type Handler = (
   event: unknown,
@@ -53,6 +54,7 @@ function renderer(specifier: string): Promise<Record<string, any>> {
 
 const projectId = "default-project";
 let root: string;
+let workspacePath: string;
 let backend: NapiBackendLike;
 let invokeRoute: (
   command: string,
@@ -85,6 +87,7 @@ beforeAll(async () => {
   const event = { sender: { id: 9, isDestroyed: () => false, once: vi.fn() } };
   invokeRoute = (command, args = {}) => handler(event, command, args);
   const path = join(root, "workspace");
+  workspacePath = path;
   const opened = await invokeRoute("open_workspace", { path });
   if (!opened.ok) throw new Error(opened.error);
   vi.stubGlobal(
@@ -125,7 +128,7 @@ async function storedAliases(id: string): Promise<{
   name: string;
 }> {
   const { getCodexEntry } = await renderer("@/features/codex/api");
-  const row = await getCodexEntry(id);
+  const row = await getCodexEntry(projectId, id);
   return {
     aliases: row.aliases,
     excludedAliases: row.excludedAliases,
@@ -133,14 +136,20 @@ async function storedAliases(id: string): Promise<{
   };
 }
 
-/** 旧データの混在の列を、native の検査を通さずに DB へ直接置く（既存の行の再現）。 */
+/**
+ * 旧データの列を、作業場の DB の file へ直接置く（native の守りは書込みの IPC だけを
+ * 止めるので、試験の準備はその外で行う）。native の接続と競合しないよう子プロセスで開き、
+ * 置いたらすぐ閉じる。
+ */
 async function setLegacyAliases(id: string, raw: string) {
-  const result = await invokeRoute("db_execute", {
-    sql: "UPDATE codex_entries SET aliases = ? WHERE id = ?",
-    params: [raw, id],
-    method: "run",
-  });
-  if (!result.ok) throw new Error(result.error);
+  const db = await openSqliteInChildProcess(join(workspacePath, "grimodex.db"));
+  try {
+    await db
+      .prepare("UPDATE codex_entries SET aliases = ? WHERE id = ?")
+      .run(raw, id);
+  } finally {
+    await db.close();
+  }
 }
 
 async function createEntry(name: string): Promise<string> {
@@ -162,6 +171,7 @@ it("混在の列は、名前だけの保存で 1 byte も変えない", async ()
   const legacy = '["別名",1]';
   await setLegacyAliases(id, legacy);
   const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  await useCodexStore.getState().loadEntries({ propagateError: true });
   await useCodexStore.getState().update(id, { name: "改名" });
   const stored = await storedAliases(id);
   expect(stored.name).toBe("改名");
@@ -172,6 +182,7 @@ it("表示の文字に直した列は、追加と削除が native の検査を�
   const id = await createEntry("追加対象");
   const { useCodexStore } = await renderer("@/features/codex/codexStore");
   const store = useCodexStore.getState();
+  await store.loadEntries({ propagateError: true });
   await store.update(id, { aliases: JSON.stringify(["別名", "1", "追加"]) });
   expect((await storedAliases(id)).aliases).toBe(
     JSON.stringify(["別名", "1", "追加"]),
@@ -184,6 +195,7 @@ it("読めない列は、新しい一覧で置き換えて保存できる", asyn
   const id = await createEntry("置換対象");
   await setLegacyAliases(id, '{"壊れ":true}');
   const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  await useCodexStore.getState().loadEntries({ propagateError: true });
   await useCodexStore.getState().update(id, { aliases: '["新しい"]' });
   expect((await storedAliases(id)).aliases).toBe('["新しい"]');
 });

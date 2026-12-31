@@ -1227,6 +1227,7 @@ describe("詳細の別名と読みの保存", () => {
       "UPDATE codex_entries SET aliases='[', excluded_aliases='{}' WHERE id=?",
     ).run(entry.id);
     await openTracking();
+    expect(log).toEqual([]);
     expect(screen.getByTestId("aliases-add-button")).toBeEnabled();
     expect(screen.getByTestId("excluded-aliases-add-button")).toBeEnabled();
     await addAlias("追加");

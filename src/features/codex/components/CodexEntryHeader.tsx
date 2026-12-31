@@ -234,14 +234,14 @@ export function CodexEntryHeader({
               <AliasesField
                 label={t("codex.aliasesLabel")}
                 aliases={aliases}
-                values={aliasValues ?? []}
+                values={aliasValues === null ? [] : aliasValues}
                 onChange={onAliasesChange}
                 variant="hero"
               />
             ) : (
               <AliasesChip
                 aliases={aliases}
-                values={aliasValues ?? []}
+                values={aliasValues === null ? [] : aliasValues}
                 onChange={onAliasesChange}
               />
             )}

@@ -62,7 +62,7 @@ export function TrackingTab({
       )}
       <ExcludedAliasesField
         excludedAliases={excludedAliases}
-        values={excludedAliasValues ?? []}
+        values={excludedAliasValues === null ? [] : excludedAliasValues}
         onChange={onExcludedAliasesChange}
       />
       {projectId && entryId && isCodexIdentityCorrectionUiEnabled() && (

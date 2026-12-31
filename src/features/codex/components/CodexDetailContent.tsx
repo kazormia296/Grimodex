@@ -1613,8 +1613,11 @@ export function CodexDetailContent({
     const reconciled = serializeReadings(
       reconcileReadingKeys(readings, oldSurfaces, newSurfaces),
     );
+    // 別名の列が読めない時は、古い表記を判定できないので読みを動かさない。
     const readingsChanged =
-      readingColumn && reconciled !== serializeReadings(readings);
+      aliasValues !== null &&
+      readingColumn &&
+      reconciled !== serializeReadings(readings);
     // 作者が編集した列は、画面に出ている文字の列として保存する（数値・真偽値も文字に直す）。
     const raw = JSON.stringify(displayAliases(newAliases));
     setRawAliases(raw);
