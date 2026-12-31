@@ -14,10 +14,7 @@ import { RevisionRowSkeletonList } from "@/components/ui/skeleton-patterns";
 import type { RevisionMeta } from "./api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getNode } from "@/features/tree/api";
-import {
-  countSceneBodyCharsFromJson,
-  rubyBaseText,
-} from "@/features/editor/charCountForBody";
+import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
 import { restoreSceneRevisionNative } from "./revisionRestoreNative";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -102,7 +99,9 @@ function RevisionListItem({
 
 function extractNodeText(node: JSONContent): string {
   if (node.type === "text") return node.text ?? "";
-  if (node.type === "ruby") return rubyBaseText(node);
+  if (node.type === "ruby") {
+    return typeof node.attrs?.base === "string" ? node.attrs.base : "";
+  }
   return (node.content ?? []).map(extractNodeText).join("");
 }
 
@@ -438,7 +437,7 @@ export function RevisionHistoryModal() {
         content: selectedContent,
         currentContent: node.content,
         expectedVersion: node.version,
-        charCount: countSceneBodyCharsFromJson(selectedContent, "withRubyBase"),
+        charCount: countSceneBodyCharsFromJson(selectedContent),
         placedBeatPreview: (() => {
           const preview = extractPlacedBeatPreviewFromString(selectedContent);
           return preview === "[]" ? null : preview;

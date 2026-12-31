@@ -15,7 +15,7 @@ import { useCurrentProject } from "@/features/project/projectStore";
 import { useSettingNumber } from "@/features/settings/useSettingControl";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
-  countSceneBodyChars,
+  countSceneBodyCharsForDisplay,
   getSceneBodyTextForDisplay,
 } from "@/features/editor/charCountForBody";
 import { markStart, markEnd } from "@/lib/perfLog";
@@ -91,16 +91,16 @@ export function EditorStatsFooter({
   langRef.current = lang;
 
   const recompute = useCallback((e: Editor) => {
-    const { doc } = e.state;
-    const text = getSceneBodyTextForDisplay(doc);
-    setCharCount(text.length);
+    const text = getSceneBodyTextForDisplay(e.state.doc);
+    const count = countSceneBodyCharsForDisplay(e.state.doc);
+    setCharCount(count);
     setWordCount(countWords(text, langRef.current));
-    const bc = countBeats(doc);
+    const bc = countBeats(e.state.doc);
     setBeatTotal(bc.total);
     setBeatGenerated(bc.generated);
     const sid = getSyncSceneIdRef.current();
     if (sid && syncToTreeRef.current) {
-      useTreeStore.getState().setCharCount(sid, countSceneBodyChars(doc));
+      useTreeStore.getState().setCharCount(sid, count);
     }
   }, []);
 
