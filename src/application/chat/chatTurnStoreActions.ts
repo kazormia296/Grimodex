@@ -574,6 +574,7 @@ export function createChatTurnStoreActions(
         toast.error(i18next.t("agentRunInterrupt.rewriteRefused"));
       const admission = {
         turnId: sendTurnId,
+        route: turnRoute,
         provider: turnRoute?.provider,
         chatSessionId: sessionIdForPersist,
         projectId: turnProjectId,
@@ -598,7 +599,6 @@ export function createChatTurnStoreActions(
         chatMessageId: assistantMsg.id,
         userMessageId: userMsg.id,
         assistantMessage: assistantMsg,
-        route: turnRoute,
         set,
         userQuestionRuntime,
         assertAuthority: assertTurnAuthority,
