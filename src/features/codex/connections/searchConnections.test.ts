@@ -296,6 +296,32 @@ describe("searchConnections", () => {
     });
   });
 
+  it("分類名と分類なしを区別し、複数の分類を選べる", () => {
+    const relations = [
+      { ...relation("ad", "a", "d"), category: "未分類" },
+      { ...relation("ab", "a", "b"), category: null },
+      { ...relation("bd", "b", "d"), category: null },
+      { ...relation("ac", "a", "c"), category: "同僚" },
+      { ...relation("cd", "c", "d"), category: "友人" },
+    ];
+    const search = (categories: (string | null)[]) =>
+      searchConnections({ ...input(relations), filter: { categories } });
+    expect(search(["未分類"])).toMatchObject({
+      kind: "list",
+      paths: [{ entryIds: ["a", "d"] }],
+    });
+    expect(search([null])).toMatchObject({
+      kind: "list",
+      paths: [{ entryIds: ["a", "b", "d"] }],
+    });
+    expect(search(["同僚"])).toEqual({ kind: "filter_zero" });
+    expect(search(["同僚", "友人"])).toMatchObject({
+      kind: "list",
+      paths: [{ entryIds: ["a", "c", "d"] }],
+    });
+    expect(search([])).toEqual(searchConnections(input(relations)));
+  });
+
   it("記録あり・記録なし・両方で絞り込む", () => {
     const relations = [
       relation("ad", "a", "d"),

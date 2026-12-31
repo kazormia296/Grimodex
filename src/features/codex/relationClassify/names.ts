@@ -5,6 +5,7 @@ export function closedNameKey(raw: string): string {
   return raw
     .normalize("NFC")
     .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cs}]/gu, "")
+    .normalize("NFC")
     .replace(/[\s\p{Cc}]+/gu, " ")
     .trim()
     .toLowerCase();
@@ -16,7 +17,7 @@ export function checkName(raw: string, limit: number) {
     return { error: "invalidCharacters" } as const;
   }
   const trimmed = raw.trim();
-  if (!trimmed) return { error: "invalidCharacters" } as const;
+  if (!closedNameKey(trimmed)) return { error: "invalidCharacters" } as const;
   const name = trimmed.normalize("NFC");
   if ([...name].length > limit) return { error: "tooLong" } as const;
   return { name } as const;

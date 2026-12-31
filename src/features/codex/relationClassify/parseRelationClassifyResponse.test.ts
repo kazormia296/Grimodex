@@ -17,6 +17,10 @@ function parse(assignments: unknown[], allExistingCategories: string[] = []) {
 }
 
 describe("関係の分類の応答", () => {
+  it("空の配列は分類がない結果として扱う", () => {
+    expect(parse([])).toEqual({ assignments: new Map(), discarded: 0 });
+  });
+
   it("送った名前に完全一致し、すべての条件を満たす最初の行を採る", () => {
     const result = parse([
       null,
@@ -63,7 +67,6 @@ describe("関係の分類の応答", () => {
     "内緒 {…} " +
       JSON.stringify({ assignments: [{ name: "親子", category: "家族" }] }),
     '{"assignments":{}}',
-    '{"assignments":[]}',
     '{"assignments":[{"name":"内緒","category":"家族"}]}',
   ])("有効な行がないときは内容を含まない共通の例外を返す (%#)", (text) => {
     const read = () => parseRelationClassifyResponse(text, context);
@@ -72,6 +75,7 @@ describe("関係の分類の応答", () => {
   });
 
   it.each([
+    "\u3164",
     "a\u0000b",
     "a\u200bb",
     "a\u2028",
