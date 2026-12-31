@@ -1988,6 +1988,29 @@ describe("Mastra の回の記録", () => {
     },
   );
 
+  it.each(["off", "semanticRecall"] as const)(
+    "窓がある回（memoryRunId あり）の開始にも、記憶の設定を渡す（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun: () => recorded.runId },
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({
+          mastraMemoryTurn: true,
+          mastraMemoryEnabled: setting !== "off",
+        });
+      }
+    },
+  );
+
   it("記憶がすべて無効なら開始済みの回でも段を書かない", async () => {
     const h = harness({
       memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
