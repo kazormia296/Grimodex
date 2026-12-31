@@ -1,0 +1,349 @@
+use super::*;
+use crate::{agent_writes, profile_egress_policy, test_support, PROTECTED_WRITER_SQL_ERROR};
+use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
+use serde_json::json;
+
+fn seeded() -> anyhow::Result<Database> {
+    let db = test_support::current_schema_memory()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects(id) VALUES ('p'), ('other');
+             INSERT INTO plot_threads(id,project_id,name,sort_order)
+                VALUES ('t','p','Thread','a0'), ('foreign','other','Other','a1');
+             INSERT INTO tree_nodes(id,project_id,node_type)
+                VALUES ('s','p','scene'), ('f','other','scene'), ('folder','p','folder');",
+        )?;
+        Ok(())
+    })?;
+    Ok(db)
+}
+
+#[test]
+fn upgrade_from_59_preserves_threads_without_full_migration() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "DROP TABLE plot_thread_plans;
+             DROP INDEX idx_tree_story_time;
+             PRAGMA user_version=59;",
+        )?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+            grimodex_core::SCHEMA_VERSION
+        );
+        assert!(has_current_schema_checkpoint_invariants(conn)?);
+        assert!(conn
+            .prepare("SELECT 1 FROM plot_threads WHERE id='t'")?
+            .exists([])?);
+        assert!(!conn
+            .prepare("SELECT 1 FROM plot_thread_plans")?
+            .exists([])?);
+        assert!(!conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE name='idx_tree_story_time'")?
+            .exists([])?);
+        Ok(())
+    })
+}
+
+#[test]
+fn incompatible_plan_table_is_not_stamped_as_current() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "ALTER TABLE plot_thread_plans ADD COLUMN unexpected TEXT;
+             PRAGMA user_version=59;",
+        )?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })?;
+    assert!(db.migrate().is_err());
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+            59
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn plans_are_closed_and_protected_from_generic_sql() -> anyhow::Result<()> {
+    use crate::execute::SqlOrigin;
+    let db = seeded()?;
+    assert!(profile_egress_policy::is_closed_table("plot_thread_plans"));
+    assert!(!profile_egress_policy::is_read_open_table(
+        "plot_thread_plans"
+    ));
+    assert!(db
+        .execute_renderer_profile_egress("SELECT note FROM plot_thread_plans", &[], "all")
+        .is_err());
+    for sql in [
+        "INSERT INTO plot_thread_plans(id,thread_id,sort_order) VALUES ('x','t','a0')",
+        "UPDATE plot_thread_plans SET note='other'",
+        "DELETE FROM plot_thread_plans",
+    ] {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let Err(error) = db.execute_untrusted(origin, sql, &[], "run") else {
+                anyhow::bail!("generic SQL accepted: {sql}");
+            };
+            assert!(
+                error.to_string().contains(PROTECTED_WRITER_SQL_ERROR),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn human() -> anyhow::Result<RendererCanonicalWriteContext> {
+    Ok(serde_json::from_value(json!({
+        "requestId":"request", "eventUid":"event", "origin":"human",
+        "authorityRoute":"human-direct", "caller":"human-ui",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+    }))?)
+}
+
+fn plan(id: &str) -> PlanInput {
+    PlanInput {
+        id: id.into(),
+        thread_id: "t".into(),
+        note: String::new(),
+        phase_type: None,
+        sort_order: "a0".into(),
+    }
+}
+
+#[test]
+fn author_edits_unplaced_plans_without_feed_and_thread_delete_cascades() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let author = human()?;
+    let feed_rows = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM narrative_change_transactions) +
+                        (SELECT count(*) FROM narrative_change_events) +
+                        (SELECT count(*) FROM change_events)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+    };
+    let before = feed_rows()?;
+    let mut first = plan("a");
+    create(&db, "p", &first, &author)?;
+    create(&db, "p", &plan("b"), &author)?;
+    let rows = list(&db, "p")?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "a");
+    assert_eq!(rows[0]["note"], "");
+    assert!(rows[0]["phase_type"].is_null());
+    assert_eq!(rows[0].get("after_node_id"), Some(&serde_json::Value::Null));
+    assert_eq!(rows[0]["version"], 0);
+    assert!(create(&db, "p", &first, &author).is_err());
+    first.note = "予定の文".into();
+    first.phase_type = Some("turn".into());
+    first.sort_order = "a1".into();
+    update(&db, "p", &first, 0, &author)?;
+    assert!(update(&db, "p", &first, 0, &author).is_err());
+    assert!(delete(&db, "p", "a", 0, &author).is_err());
+    let rows = list(&db, "p")?;
+    assert_eq!(rows[1]["note"], "予定の文");
+    assert_eq!(rows[1]["phase_type"], "turn");
+    assert_eq!(rows[1]["version"], 1);
+    delete(&db, "p", "a", 1, &author)?;
+    assert_eq!(list(&db, "p")?, rows[..1]);
+    assert_eq!(feed_rows()?, before);
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM plot_threads WHERE id='t'", [])?;
+        assert!(!conn
+            .prepare("SELECT 1 FROM plot_thread_plans")?
+            .exists([])?);
+        Ok(())
+    })
+}
+
+fn thread_delete(db: &Database) -> anyhow::Result<super::super::PlotThreadDeleteSnapshotPayload> {
+    let row = &db.execute("SELECT * FROM plot_threads WHERE id='t'", &[], "get")?[0];
+    Ok(serde_json::from_value(json!({
+        "requestId":"request", "eventUid":"event", "sessionId":"session", "origin":"human",
+        "projectId":"p", "thread":{
+            "id":"t", "projectId":"p", "name":"Thread", "sortOrder":"a0",
+            "createdAt":row["created_at"], "updatedAt":row["updated_at"]
+        }
+    }))?)
+}
+
+#[test]
+fn thread_undo_restores_plans_and_only_surviving_positions() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('gone','p','scene');
+             INSERT INTO plot_thread_plans(id,thread_id,note,phase_type,after_node_id,sort_order,version)
+             VALUES ('a','t','later',NULL,'gone','a1',0), ('b','t','first','turn','s','a0',3);",
+        )?;
+        Ok(())
+    })?;
+    let mut expected = list(&db, "p")?;
+    let snapshot = thread_delete(&db)?.with_plan_snapshot(&db, &human()?)?;
+    let receipt = super::super::delete_snapshot(&db, snapshot.clone())?;
+    assert!(receipt["deleted"].as_bool().unwrap());
+    assert!(list(&db, "p")?.is_empty());
+    db.execute("DELETE FROM tree_nodes WHERE id='gone'", &[], "run")?;
+    let mut undo = human()?;
+    undo.request_id = "undo-request".into();
+    undo.event_uid = "undo-event".into();
+    let result = snapshot.undo_thread_delete(&db, &undo)?;
+    assert_eq!(result["thread"]["id"], "t");
+    let replay = snapshot.undo_thread_delete(&db, &undo)?;
+    assert_eq!(replay["__idempotency"]["entityPresent"], true);
+    expected[0]["version"] = json!(4);
+    expected[1]["version"] = json!(1);
+    expected[1]["after_node_id"] = Value::Null;
+    assert_eq!(list(&db, "p")?, expected);
+    let counts = db.execute(
+        "SELECT (SELECT count(*) FROM narrative_change_events) AS events,
+                (SELECT count(*) FROM change_events) AS changes",
+        &[],
+        "get",
+    )?;
+    assert_eq!(counts[0]["events"], 2);
+    assert_eq!(counts[0]["changes"], 2);
+    Ok(())
+}
+
+#[test]
+fn thread_plans_require_author_and_exact_snapshot() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let author = human()?;
+    let mut first = plan("a");
+    create(&db, "p", &first, &author)?;
+    let agent = agent_writes::tests::renderer_agent_context("request", "event");
+    assert!(thread_delete(&db)?.with_plan_snapshot(&db, &agent).is_err());
+    let stale = thread_delete(&db)?.with_plan_snapshot(&db, &author)?;
+    first.note = "new note".into();
+    update(&db, "p", &first, 0, &author)?;
+    assert!(super::super::delete_snapshot(&db, stale.clone()).is_err());
+    let current = thread_delete(&db)?.with_plan_snapshot(&db, &author)?;
+    super::super::delete_snapshot(&db, current.clone())?;
+    let agent_undo =
+        agent_writes::tests::renderer_agent_context("agent-undo-request", "agent-undo-event");
+    let err = current.undo_thread_delete(&db, &agent_undo).unwrap_err();
+    assert!(
+        err.to_string().contains("is not allowed for this writer"),
+        "{err}"
+    );
+    let mut author_undo = human()?;
+    author_undo.request_id = "author-undo-request".into();
+    author_undo.event_uid = "author-undo-event".into();
+    let err = stale.undo_thread_delete(&db, &author_undo).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("PLOT_THREAD_DELETE_IDEMPOTENCY_CONFLICT"),
+        "{err}"
+    );
+    assert!(list(&db, "p")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn thread_delete_rejects_a_missing_plan_snapshot() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let snapshot = thread_delete(&db)?;
+    create(&db, "p", &plan("late"), &human()?)?;
+    let err = super::super::delete_snapshot(&db, snapshot).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("PLOT_THREAD_DELETE_PRECONDITION_FAILED"));
+    assert_eq!(list(&db, "p")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn deleting_scene_clears_position_but_keeps_plan() -> anyhow::Result<()> {
+    let db = seeded()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO plot_thread_plans(id,thread_id,after_node_id,sort_order)
+                VALUES ('a','t','s','a0');
+             DELETE FROM tree_nodes WHERE id='s';",
+        )?;
+        Ok(())
+    })?;
+    let rows = list(&db, "p")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "a");
+    assert_eq!(rows[0].get("after_node_id"), Some(&serde_json::Value::Null));
+    Ok(())
+}
+
+#[test]
+fn valid_non_author_routes_cannot_write_plans() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let existing = plan("a");
+    create(&db, "p", &existing, &human()?)?;
+    let projection = serde_json::from_value(json!({
+        "requestId":"request", "eventUid":"event", "origin":"ai-apply",
+        "authorityRoute":"interpreter-projection", "caller":"proposal-review",
+        "controls":["proposal-revision","decision","prepared-commit","application-id",
+                    "source-basis-occ","field-authority","typed-writer"]
+    }))?;
+    for context in [
+        agent_writes::tests::renderer_agent_context("req", "evt"),
+        projection,
+    ] {
+        agent_writes::validate_renderer_authority_context(&context)?;
+        assert!(create(&db, "p", &plan("b"), &context).is_err());
+        assert!(update(&db, "p", &existing, 0, &context).is_err());
+        assert!(delete(&db, "p", "a", 0, &context).is_err());
+    }
+    let mut mcp = human()?;
+    mcp.caller = "mcp".into();
+    assert!(create(&db, "p", &plan("b"), &mcp).is_err());
+    assert!(update(&db, "p", &existing, 0, &mcp).is_err());
+    assert!(delete(&db, "p", "a", 0, &mcp).is_err());
+    let rows = list(&db, "p")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["version"], 0);
+    Ok(())
+}
+
+#[test]
+fn project_and_phase_checks_cover_writes_and_future_scene_anchor() -> anyhow::Result<()> {
+    let db = seeded()?;
+    let author = human()?;
+    let mut raw = json!({"id":"a", "threadId":"t", "sortOrder":"a0"});
+    let mut input: PlanInput = serde_json::from_value(raw.clone())?;
+    raw["afterNodeId"] = json!("s");
+    assert!(serde_json::from_value::<PlanInput>(raw).is_err());
+    assert_eq!(input.note, "");
+    assert!(create(&db, "other", &input, &author).is_err());
+    input.phase_type = Some("invalid".into());
+    assert!(create(&db, "p", &input, &author).is_err());
+    input.phase_type = None;
+    create(&db, "p", &input, &author)?;
+    assert!(list(&db, "other")?.is_empty());
+    assert!(update(&db, "other", &input, 0, &author).is_err());
+    assert!(delete(&db, "other", "a", 0, &author).is_err());
+    input.phase_type = Some("invalid".into());
+    assert!(update(&db, "p", &input, 0, &author).is_err());
+    input.phase_type = None;
+    input.thread_id = "foreign".into();
+    assert!(update(&db, "other", &input, 0, &author).is_err());
+    db.with_conn(|conn| {
+        validate_after_node(conn, "t", "s")?;
+        assert!(validate_after_node(conn, "missing", "s").is_err());
+        for id in ["f", "folder", "missing"] {
+            assert!(validate_after_node(conn, "t", id).is_err());
+        }
+        assert!(conn
+            .execute("UPDATE plot_thread_plans SET phase_type='invalid'", [])
+            .is_err());
+        Ok(())
+    })
+}

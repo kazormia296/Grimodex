@@ -606,21 +606,26 @@ impl Database {
             && has_context_mode()?
             && has_v56_checkpoint_invariants_without_author_column(&conn)?)
             || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
-            || (current == 58
+            || (matches!(current, 58..=61)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
                     || has_v58_checkpoint_invariants(&conn)?))
+            || (current == 59
+                && has_context_mode()?
+                && grimodex_core::workspace_schema::has_v59_checkpoint_invariants(&conn)?)
             || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
-            || (current == SCHEMA_VERSION
+            || (matches!(current, 59 | SCHEMA_VERSION)
                 && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
                 && (!has_author_reveal_scene_column(&conn)?
-                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?))
+                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?
+                    || (current == SCHEMA_VERSION
+                        && !grimodex_core::workspace_schema::has_plot_thread_plan_storage(&conn)?)))
         {
-            // 作者の開示場面とゴミ箱の表は既存の行を保つ差分移行で追加する。
+            // 作者の開示場面、ゴミ箱の表、プロットの予定は既存の行を保つ差分移行で追加する。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -1949,7 +1954,9 @@ impl Database {
                 depth_hint          INTEGER,
                 source_map_edge_id  TEXT,
                 created_at          TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
+                updated_at          TEXT NOT NULL DEFAULT (datetime('now')),
+                category            TEXT,
+                category_source     TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human'))
             );
             CREATE INDEX IF NOT EXISTS idx_codex_relations_project
                 ON codex_relations(project_id);
@@ -2775,6 +2782,7 @@ impl Database {
                 scene_id  TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE,
                 event_id  TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 incarnation_token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'unclassified',
                 PRIMARY KEY (scene_id, event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_scene_events_event
@@ -5109,6 +5117,16 @@ impl Database {
         Ok(())
     }
 
+    pub(super) fn add_codex_relation_category_columns(conn: &Connection) -> anyhow::Result<()> {
+        Self::add_column_if_missing(conn, "codex_relations", "category", "TEXT")?;
+        Self::add_column_if_missing(
+            conn,
+            "codex_relations",
+            "category_source",
+            "TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human'))",
+        )
+    }
+
     // Runs inside the caller's migration savepoint, including the schema stamp.
     fn finish_schema_upgrade(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
@@ -5145,6 +5163,18 @@ impl Database {
         for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
             conn.execute_batch(ddl)?;
         }
+        Self::add_column_if_missing(
+            conn,
+            "scene_events",
+            "kind",
+            "TEXT NOT NULL DEFAULT 'unclassified'",
+        )?;
+        Self::add_codex_relation_category_columns(conn)?;
+        conn.execute_batch(&grimodex_core::workspace_schema::plot_thread_plans_ddl())?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_plot_thread_plans_thread
+                ON plot_thread_plans(thread_id, sort_order, id)",
+        )?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
         anyhow::ensure!(
@@ -16269,6 +16299,76 @@ mod tests {
             Ok(())
         })
         .expect("verify upgraded codex_relations");
+    }
+
+    #[test]
+    fn relation_category_upgrade_preserves_existing_relation_and_version() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE codex_relations DROP COLUMN category_source;
+                 ALTER TABLE codex_relations DROP COLUMN category;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO codex_entries (id, project_id) VALUES ('a','p'), ('b','p');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, semantic_key, version, updated_at)
+                 VALUES ('r','p','a','b','Friend','key',7,'original');",
+            )?;
+            conn.pragma_update(None, "user_version", 61)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM codex_relations WHERE id='r' AND project_id='p'
+                   AND from_codex_id='a' AND to_codex_id='b' AND label='Friend'
+                   AND semantic_key='key' AND version=7 AND updated_at='original'
+                   AND category IS NULL AND category_source IS NULL",
+                )?
+                .exists([])?);
+            let error = conn
+                .execute("UPDATE codex_relations SET category_source='other'", [])
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn scene_event_kind_upgrades_existing_links_without_replacing_them() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE scene_events DROP COLUMN kind;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('s','p','scene');
+                 INSERT INTO events (id, project_id, title, ordinal, created_at, updated_at)
+                 VALUES ('e','p','E','a0',datetime('now'),datetime('now'));
+                 INSERT INTO scene_events (scene_id,event_id,incarnation_token) VALUES ('s','e','original');",
+            )?;
+            conn.pragma_update(None, "user_version", grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM scene_events WHERE scene_id='s' AND event_id='e'
+                AND incarnation_token='original' AND kind='unclassified'"
+                )?
+                .exists([])?);
+            Ok(())
+        })
     }
 
     #[test]

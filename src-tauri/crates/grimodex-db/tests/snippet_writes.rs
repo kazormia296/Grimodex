@@ -131,6 +131,33 @@ fn replay(db: &Database, journal_id: &str, direction: &str, request_id: &str) {
 }
 
 #[test]
+fn snippet_create_undo_redo_preserves_usage_count() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    db.with_conn(|conn| {
+        for _ in 0..7 {
+            conn.execute(
+                "UPDATE snippets SET usage_count = usage_count + 1 WHERE id = 'snippet-1'",
+                [],
+            )?;
+        }
+        Ok(())
+    })?;
+    replay(&db, "create", "undo", "undo-create");
+    assert_eq!(count(&db, "snippets"), 0);
+    replay(&db, "create", "redo", "redo-create");
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, 7);
+    Ok(())
+}
+
+#[test]
 fn snippet_delete_undo_preserves_usage_count() -> anyhow::Result<()> {
     let db = fixture();
     create(&db, create_payload("create"))?;
@@ -200,6 +227,63 @@ fn snippet_delete_redo_keeps_the_usage_count_for_the_next_undo() -> anyhow::Resu
         )?)
     })?;
     assert_eq!(restored, 8);
+    Ok(())
+}
+
+#[test]
+fn snippet_edit_undo_keeps_the_current_usage_count() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    let updated = update(&db, update_payload("edit", 1))?;
+    let journal = updated["undoJournalId"]
+        .as_str()
+        .expect("update journal")
+        .to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 9 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    replay(&db, &journal, "undo", "undo-edit");
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, 9);
+    Ok(())
+}
+
+#[test]
+fn snippet_edit_redo_keeps_the_current_usage_count() -> anyhow::Result<()> {
+    let db = fixture();
+    create(&db, create_payload("create"))?;
+    let updated = update(&db, update_payload("edit", 1))?;
+    let journal = updated["undoJournalId"]
+        .as_str()
+        .expect("update journal")
+        .to_string();
+    replay(&db, &journal, "undo", "undo-edit");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET usage_count = 4 WHERE id = 'snippet-1'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    replay(&db, &journal, "redo", "redo-edit");
+    let restored: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT usage_count FROM snippets WHERE id = 'snippet-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(restored, 4);
     Ok(())
 }
 

@@ -50,6 +50,8 @@ function makeRel(from: string, to: string, label: string): CodexRelationRow {
     version: 1,
     depthHint: null,
     sourceMapEdgeId: null,
+    category: null,
+    categorySource: null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };

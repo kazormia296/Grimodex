@@ -27,6 +27,7 @@ import {
   IPC_BACKEND_UNAVAILABLE_MARKER,
   IPC_UNIMPLEMENTED_MARKER,
   isNir1LocalGenerationCommand,
+  requireAuthorOrderListArgs,
   toErrorString,
 } from "../shared/ipcContract.js";
 import {
@@ -131,6 +132,7 @@ import type {
   MastraTurnOwner,
   MastraTurnSwitchLease,
 } from "./mastraTurnOwner.js";
+import { defaultEventCreatePrecision } from "../shared/chronicleEventDate.js";
 import {
   PROFILE_ACTIVATION_REQUEST_COMMAND,
   PROFILE_EGRESS_STATUS_COMMAND,
@@ -215,8 +217,8 @@ const CODEX_RENDERER_COMMANDS = new Set([
 ]);
 
 // Chronicle has the same split as Codex: manual/import/history/restore
-// mutations use explicit renderer commands, while every `agent_*` command
-// remains capability-bound below.
+// mutations use explicit renderer commands. The kind writer is human-only
+// despite its agent_ prefix.
 const RENDERER_CHRONICLE_COMMANDS = new Set([
   "event_create",
   "event_update",
@@ -231,6 +233,7 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "agent_scene_event_set_kind",
   "narrative_author_order_create",
   "narrative_author_order_cancel",
   // 構造の健全性の判断（保留・確認済み・却下・再開）。人の操作の経路だけを通す。
@@ -304,6 +307,7 @@ export interface AgentAuthorityCapabilityRecord {
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly humanApproval?: AgentEventUpdateApproval;
+  readonly onTreeCommitted?: (updates: unknown, versions: unknown) => void;
   /**
    * Main-issued staging id of a `propose_scene_body` capability (D47). The
    * renderer and the model never supply it; bind replaces any payload value.
@@ -533,6 +537,7 @@ export interface PrepareAgentAuthorityCapabilityInput {
   readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly humanApproval?: AgentEventUpdateApproval;
+  readonly onTreeCommitted?: AgentAuthorityCapabilityRecord["onTreeCommitted"];
 }
 
 function snapshotHumanApproval(approval: AgentEventUpdateApproval) {
@@ -593,6 +598,9 @@ export function prepareAgentAuthorityCapability(
     ...(input.origin ? { origin: input.origin } : {}),
     ...(input.issuer ? { issuer: input.issuer } : {}),
     ...(input.stillApproved ? { stillApproved: input.stillApproved } : {}),
+    ...(input.onTreeCommitted
+      ? { onTreeCommitted: input.onTreeCommitted }
+      : {}),
     ...(input.humanApproval
       ? { humanApproval: snapshotHumanApproval(input.humanApproval) }
       : {}),
@@ -638,6 +646,29 @@ function pruneAgentAuthorityCapabilities(now = Date.now()): void {
   for (const [token, record] of agentAuthorityCapabilities) {
     if (record.expiresAt <= now) agentAuthorityCapabilities.delete(token);
   }
+}
+
+/** 画面への依頼直前の確認。実行時の一回限りの消費はここでは行わない。 */
+export function isAgentAuthorityGrantCurrent(
+  grant: AgentAuthorityCapabilityGrant,
+  senderId: number,
+  projectId: string,
+  toolCallId: string,
+  toolName: string,
+): boolean {
+  const record = agentAuthorityCapabilities.get(grant.capability);
+  return (
+    !!record &&
+    record.senderId === senderId &&
+    record.projectId === projectId &&
+    record.toolCallId === toolCallId &&
+    record.toolName === toolName &&
+    record.executionId === grant.executionId &&
+    record.mainOwnedProvenanceId === grant.mainOwnedProvenanceId &&
+    record.chatMessageId === grant.chatMessageId &&
+    record.expiresAt > Date.now() &&
+    (record.stillApproved?.() ?? true)
+  );
 }
 
 /**
@@ -908,7 +939,13 @@ function agentMutationProjectionMatches(
   ) {
     return false;
   }
-  const defaults = AGENT_TOOL_INPUT_DEFAULTS[toolName];
+  const defaults =
+    toolName === "create_event"
+      ? {
+          ...AGENT_TOOL_INPUT_DEFAULTS[toolName],
+          precision: defaultEventCreatePrecision(modelInput),
+        }
+      : AGENT_TOOL_INPUT_DEFAULTS[toolName];
   for (const field of spec.fields) {
     const expected = readAgentProjectionField(
       spec,
@@ -1931,6 +1968,13 @@ function authorityRouteForRendererCommand(
     return "human-direct";
   }
 
+  if (
+    cmd === "agent_scene_event_set_kind" &&
+    payload.authorityRoute !== undefined &&
+    payload.authorityRoute !== "human-direct"
+  )
+    return undefined;
+
   if (HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)) {
     return payload.origin === "human" ? "human-direct" : undefined;
   }
@@ -2117,6 +2161,10 @@ export function bindRendererAuthorityForIpc(
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
   // The approval exchange owns Native's optional expected snapshot.
   if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
+  if (cmd === "agent_scene_event_set_kind") {
+    boundPayload.caller = "manual-wrapper";
+    delete boundPayload.expected;
+  }
   if (HISTORY_REPLAY_COMMANDS.has(cmd)) {
     // The replay direction is part of the typed request, but the route,
     // caller, and controls are Main-owned. This prevents a renderer from
@@ -2462,6 +2510,13 @@ export function registerIpcRouter(
             ? extraShellHandlers(win)
             : extraShellHandlers;
         const rawArgs = isRecord(args) ? args : {};
+        if (cmd === "narrative_author_order_list") {
+          try {
+            requireAuthorOrderListArgs(rawArgs);
+          } catch (error) {
+            return { ok: false, error: toErrorString(error) };
+          }
+        }
         if (cmd === "narrative_extraction_discard_unreadable_d4_proposal") {
           const keys = Object.keys(rawArgs).sort();
           if (
@@ -2525,6 +2580,7 @@ export function registerIpcRouter(
           approvalOwnerIsCurrent,
         );
         let stillApproved: AgentAuthorityCapabilityRecord["stillApproved"];
+        let onTreeCommitted: AgentAuthorityCapabilityRecord["onTreeCommitted"];
         let humanApproval: AgentEventUpdateApproval | undefined;
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
@@ -2533,6 +2589,11 @@ export function registerIpcRouter(
           (capability) => {
             const { stillApproved: check, expiresAt } = capability;
             humanApproval = capability.humanApproval;
+            if (
+              capability.origin === "approval-exchange" &&
+              cmd === "ai_tree_plan_apply"
+            )
+              onTreeCommitted = capability.onTreeCommitted;
             // 承認の後の期限は、受付だけでなく書込みの直前にも守る。
             if (check) stillApproved = () => Date.now() < expiresAt && check();
             ledger?.bindCapability(capability);
@@ -3271,6 +3332,17 @@ export function registerIpcRouter(
           }
         }
         if (envelope.ok) {
+          if (
+            onTreeCommitted &&
+            isRecord(canonicalArgs.payload) &&
+            isRecord(envelope.value) &&
+            envelope.value.changeEventUid === canonicalArgs.payload.requestId
+          ) {
+            onTreeCommitted(
+              canonicalArgs.payload.updates,
+              envelope.value.versions,
+            );
+          }
           postprocessSuccessfulWriter(
             cmd,
             boundArgs,

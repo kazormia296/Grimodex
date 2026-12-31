@@ -1,4 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { loadToolCatalog } from "./toolCatalog";
+
+// 道具の一覧は送信の前に読み込まれる。この試験は読み込み後の状態で、送信と同じ道具を使う。
+beforeAll(async () => {
+  await loadToolCatalog();
+});
 import i18next from "@/lib/i18n";
 
 // Mock deps so executors can be dispatched without a real Tauri / DB runtime.
@@ -454,6 +468,7 @@ describe("EXECUTORS — read-only allowlist invariant", () => {
     "run_app_command",
     "set_event_participants",
     "show_figure",
+    "show_page",
     "stamp_scene_event",
     "unstamp_scene_event",
     "update_codex_entry",

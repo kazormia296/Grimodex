@@ -2484,7 +2484,7 @@ mod tests {
     #[test]
     fn sourced_reply_retry_at_open_and_discard() -> anyhow::Result<()> {
         use crate::agent_runs::{self, ActiveStatus, InterruptReason, RunRoute, RunStart};
-        use crate::mastra_memory::{message_read, message_write};
+        use crate::mastra_memory::{message_read, message_write_with_owner};
         use serde_json::json;
         for retry in ["open", "discard", "copy"] {
             let dir = crate::agent_runs_schema_tests::temp_workspace();
@@ -2514,10 +2514,10 @@ mod tests {
             db.lock()?.execute_batch("INSERT INTO mastra_resources(id, project_id, created_at, updated_at) VALUES ('resource','p','now','now');")?;
             let content = json!({"format":2,"parts":[{"type":"text","text":"late"}]});
             for input in [
-                json!({"operation":"save","messages":[{"id":"active-reply","threadId":session,"role":"assistant","createdAt":"2026-11-01T00:00:00Z","content":content}]}),
+                json!({"operation":"save","runId":session,"turnId":"turn","messages":[{"id":"active-reply","threadId":session,"role":"assistant","createdAt":"2026-11-01T00:00:00Z","content":content}]}),
                 json!({"operation":"update","messages":[{"id":"active-reply","content":content}]}),
             ] {
-                message_write(&db, serde_json::from_value(input)?)?;
+                message_write_with_owner(&db, serde_json::from_value(input)?, Some("owner"))?;
             }
             for input in [
                 json!({"operation":"turnHistory","projectId":"p","resourceId":"resource","threadId":session,"page":0,"perPage":10}),
@@ -2762,7 +2762,9 @@ mod tests {
     #[test]
     fn unreadable_checkpoint_copies_keep_replies_and_allow_session_writes() -> anyhow::Result<()> {
         use crate::chat_typed_writes::{delete_session, DeleteSessionRequest};
-        use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
+        use crate::mastra_memory::{
+            message_write_with_owner, MemoryMessageInput, MessageWriteCommand,
+        };
         use serde_json::json;
 
         let dir = crate::agent_runs_schema_tests::temp_workspace();
@@ -2833,11 +2835,13 @@ mod tests {
                 Ok(())
             })?;
             copy.rebuild_fts_if_stale()?;
-            message_write(
+            crate::agent_runs::discard_run(&copy, "mastra-active", "owner", 1)?;
+            crate::mastra_memory::tests::start_memory_run(&copy, "p", "mastra-active", "next");
+            message_write_with_owner(
                 &copy,
                 MessageWriteCommand::Save {
-                    run_id: None,
-                    turn_id: None,
+                    run_id: Some("next".into()),
+                    turn_id: Some("turn".into()),
                     messages: vec![MemoryMessageInput {
                         id: "next".into(),
                         thread_id: "mastra-active".into(),
@@ -2850,6 +2854,7 @@ mod tests {
                         expected_seed_digest: None,
                     }],
                 },
+                Some("owner"),
             )?;
             assert!(copy
                 .lock()?

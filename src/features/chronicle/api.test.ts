@@ -141,6 +141,7 @@ vi.mock("@/db/client", async () => {
       scene_id TEXT NOT NULL,
       event_id TEXT NOT NULL,
       incarnation_token TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'unclassified',
       PRIMARY KEY (scene_id, event_id)
     );
   `);
@@ -709,6 +710,19 @@ describe("deleteEvent (fail-closed scoping)", () => {
 });
 
 describe("createEvent", () => {
+  it.each([
+    [{}, "unknown"],
+    [{ startTime: 0 }, "exact"],
+    [{ precision: "exact" }, "exact"],
+    [{ startTime: 0, precision: "approx" }, "approx"],
+  ] as const)(
+    "日付の有無と指定に応じて確度を保存する: %j",
+    async (fields, precision) => {
+      const event = await createEvent({ projectId: "p1", ...fields });
+      expect(event.precision).toBe(precision);
+    },
+  );
+
   it("取り込みの作成は、版の読みの誤りをそのまま失敗として返す", async () => {
     const error = new Error("read");
     const handleInvoke = chronicleTestDb.handleInvoke;
@@ -793,7 +807,7 @@ describe("linkSceneToEvent", () => {
     await linkSceneToEvent("p1", "s1", "e1");
 
     expect(await listSceneEvents(["e1"])).toEqual([
-      { sceneId: "s1", eventId: "e1" },
+      { sceneId: "s1", eventId: "e1", kind: "unclassified" },
     ]);
   });
 
@@ -871,7 +885,7 @@ describe("linkScenesToEvent (一括リンク)", () => {
     await linkScenesToEvent("p1", ["s1", "note-1"], "e1");
 
     expect(await listSceneEvents(["e1"])).toEqual([
-      { sceneId: "s1", eventId: "e1" },
+      { sceneId: "s1", eventId: "e1", kind: "unclassified" },
     ]);
     expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(invokeTauri)).toHaveBeenCalledWith(
@@ -898,12 +912,14 @@ describe("linkScenesToEvent (一括リンク)", () => {
   it("重複 sceneId・既存リンクはデデュープされる（onConflictDoNothing）", async () => {
     await seedScene("s1", "p1");
     await seed("e1", "p1", "a0");
-    await db.insert(sceneEvents).values({ sceneId: "s1", eventId: "e1" });
+    await db
+      .insert(sceneEvents)
+      .values({ sceneId: "s1", eventId: "e1", kind: "draw" });
 
     await linkScenesToEvent("p1", ["s1", "s1"], "e1");
 
     expect(await listSceneEvents(["e1"])).toEqual([
-      { sceneId: "s1", eventId: "e1" },
+      { sceneId: "s1", eventId: "e1", kind: "draw" },
     ]);
   });
 
@@ -946,7 +962,7 @@ describe("unlinkSceneFromEvent (fail-closed scoping)", () => {
     await unlinkSceneFromEvent("p2", "s1", "e1");
 
     expect(await listSceneEvents(["e1"])).toEqual([
-      { sceneId: "s1", eventId: "e1" },
+      { sceneId: "s1", eventId: "e1", kind: "unclassified" },
     ]);
   });
 });
@@ -1058,7 +1074,9 @@ describe("listSceneEventsForProject (XPROJ via events JOIN)", () => {
     await seedSceneEvent("sx", "x1"); // 別 project
 
     const rows = await listSceneEventsForProject("p1");
-    expect(rows).toEqual([{ sceneId: "s1", eventId: "e1" }]);
+    expect(rows).toEqual([
+      { sceneId: "s1", eventId: "e1", kind: "unclassified" },
+    ]);
   });
 
   it("opts.eventIds で絞る", async () => {
@@ -1068,7 +1086,9 @@ describe("listSceneEventsForProject (XPROJ via events JOIN)", () => {
     await seedSceneEvent("s2", "e2");
 
     const rows = await listSceneEventsForProject("p1", { eventIds: ["e1"] });
-    expect(rows).toEqual([{ sceneId: "s1", eventId: "e1" }]);
+    expect(rows).toEqual([
+      { sceneId: "s1", eventId: "e1", kind: "unclassified" },
+    ]);
   });
 
   it("opts.sceneIds で絞る", async () => {
@@ -1077,7 +1097,9 @@ describe("listSceneEventsForProject (XPROJ via events JOIN)", () => {
     await seedSceneEvent("s2", "e1");
 
     const rows = await listSceneEventsForProject("p1", { sceneIds: ["s2"] });
-    expect(rows).toEqual([{ sceneId: "s2", eventId: "e1" }]);
+    expect(rows).toEqual([
+      { sceneId: "s2", eventId: "e1", kind: "unclassified" },
+    ]);
   });
 
   it("空フィルタ配列は何も返さない", async () => {

@@ -74,6 +74,16 @@ describe("rollupModelContribution", () => {
   it("returns empty for no passages", () => {
     expect(rollupModelContribution([])).toEqual([]);
   });
+
+  it("uses scene-beat-excluded chars without changing passage counts", () => {
+    const passages = [passage({ charCount: 8, provenance: { kind: "chat" } })];
+    const report = buildProvenanceAnalytics(passages, [], [3]);
+    expect(report.modelContribution).toEqual([
+      { model: "claude-sonnet-4-6", chars: 3, passages: 1 },
+    ]);
+    expect(report.kindDistribution.chat).toEqual({ chars: 3, passages: 1 });
+    expect(passages[0].charCount).toBe(8);
+  });
 });
 
 describe("rollupKindDistribution", () => {

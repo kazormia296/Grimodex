@@ -1558,6 +1558,18 @@ fn validate_tool_call_key(execution_id: &str, tool_call_id: &str) -> Result<()> 
 const MAX_LEDGER_ENTRY_ARGS_BYTES: usize = 256 * 1024;
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 
+fn pending_tool_call(tx: &Transaction<'_>, run_id: &str) -> Result<Option<(String, bool)>> {
+    Ok(tx
+        .query_row(
+            "SELECT i.tool_call_id, i.kind='approval' AND r.route='mastra' AND r.status='running'
+               FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+              WHERE i.run_id=?1 AND i.status='pending'",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub fn append_tool_calls(
     db: &Database,
     run_id: &str,
@@ -1571,14 +1583,11 @@ pub fn append_tool_calls(
             .execution_id
             .as_str();
         let mut ledger = read_ledger(tx, run_id, owner, true)?;
-        let pending_tool_call_id: Option<String> = tx
-            .query_row(
-                "SELECT tool_call_id FROM agent_run_interactions
-                  WHERE run_id=?1 AND status='pending'",
-                [run_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let pending = pending_tool_call(tx, run_id)?;
+        let detached_execution = match &pending {
+            Some((id, true)) => Some(latest_tool_call(&ledger, id, true)?.execution_id.as_str()),
+            _ => None,
+        };
         let mut tool_call_ids: HashSet<_> = ledger
             .iter()
             .filter(|entry| entry.execution_id == execution_id)
@@ -1591,7 +1600,11 @@ pub fn append_tool_calls(
                 "AGENT_RUN_TOOL_CALL_BATCH_EXECUTION_MISMATCH"
             );
             ensure!(
-                pending_tool_call_id.as_deref() != Some(entry.tool_call_id.as_str()),
+                pending
+                    .as_ref()
+                    .is_none_or(|(id, _)| *id != entry.tool_call_id)
+                    || detached_execution.is_some_and(|pending_id| pending_id != execution_id
+                        && !matches!(entry.capability_state, CapabilityState::AwaitingApproval)),
                 "AGENT_RUN_PENDING_INTERACTION_EXISTS"
             );
             ensure!(
@@ -1725,6 +1738,16 @@ pub fn update_tool_call(db: &Database, update: ToolCallUpdate<'_>) -> Result<()>
             .iter_mut()
             .find(|entry| entry.execution_id == execution_id && entry.tool_call_id == tool_call_id)
             .context("AGENT_RUN_UNKNOWN_TOOL_CALL_ID")?;
+        // 切り出した待ちの目印を、決着より先に消したり別の実行に移したりしない。
+        if matches!(capability_state, Some(CapabilityState::AwaitingApproval))
+            || (matches!(entry.capability_state, CapabilityState::AwaitingApproval)
+                && (capability_state.is_some() || execution_state.is_some()))
+        {
+            ensure!(
+                !matches!(pending_tool_call(tx, run_id)?, Some((id, true)) if id == tool_call_id),
+                "AGENT_RUN_PENDING_INTERACTION_EXISTS"
+            );
+        }
         ensure!(
             main_owned_provenance_id.is_some()
                 || capability_state.is_some()
@@ -1868,7 +1891,7 @@ fn open_interaction_target(
     execution_id: &str,
     tool_call_id: &str,
     args_digest: &str,
-    tool_name: Option<&str>,
+    approval: Option<(&str, bool)>,
 ) -> Result<(String, String)> {
     let target = tx.query_row(
         "SELECT root_run_id,chat_session_id FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
@@ -1883,23 +1906,32 @@ fn open_interaction_target(
     ensure!(!exists, "AGENT_RUN_PENDING_INTERACTION_EXISTS");
     validate_tool_call_key(execution_id, tool_call_id)?;
     let ledger = read_ledger(tx, run_id, owner, false)?;
-    let entry = latest_tool_call(&ledger, tool_call_id)?;
+    let entry = latest_tool_call(&ledger, tool_call_id, matches!(approval, Some((_, true))))?;
     ensure!(
         entry.execution_id == execution_id,
         "AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH"
     );
     ensure!(
-        entry.args_digest == args_digest && tool_name.is_none_or(|name| entry.name == name),
+        entry.args_digest == args_digest && approval.is_none_or(|(name, _)| entry.name == name),
         "AGENT_RUN_TOOL_CALL_MISMATCH"
     );
     Ok(target)
 }
 
-fn latest_tool_call<'a>(ledger: &'a [LedgerEntry], tool_call_id: &str) -> Result<&'a LedgerEntry> {
+fn latest_tool_call<'a>(
+    ledger: &'a [LedgerEntry],
+    tool_call_id: &str,
+    detached: bool,
+) -> Result<&'a LedgerEntry> {
+    // 期限切れの行も awaiting_approval に残る。次の待ちは新しい実行の行に結び付く。
     ledger
         .iter()
-        .rev()
-        .find(|entry| entry.tool_call_id == tool_call_id)
+        .rfind(|entry| {
+            entry.tool_call_id == tool_call_id
+                && (!detached
+                    || (matches!(entry.capability_state, CapabilityState::AwaitingApproval)
+                        && matches!(entry.execution_state, ExecutionState::Pending)))
+        })
         .context("AGENT_RUN_UNKNOWN_TOOL_CALL_ID")
 }
 
@@ -2062,6 +2094,36 @@ pub struct OpenApproval<'a> {
 }
 
 pub fn open_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunState> {
+    open_approval_in_mode(db, approval, false)
+}
+
+pub fn open_detached_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunState> {
+    open_approval_in_mode(db, approval, true)
+}
+
+fn advance_detached_version(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    owner: &str,
+    version: i64,
+) -> Result<()> {
+    require_cas(
+        tx,
+        run_id,
+        owner,
+        tx.execute(
+            "UPDATE agent_runs SET version=version+1 WHERE run_id=?1 AND execution_owner=?2
+           AND route='mastra' AND status='running' AND version=?3",
+            params![run_id, owner, version],
+        )?,
+    )
+}
+
+fn open_approval_in_mode(
+    db: &Database,
+    approval: &OpenApproval<'_>,
+    detached: bool,
+) -> Result<RunState> {
     ensure!(
         approval.request.len() <= MAX_INTERACTION_REQUEST_BYTES,
         "AGENT_RUN_REQUEST_TOO_LARGE"
@@ -2075,19 +2137,28 @@ pub fn open_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunSt
             approval.execution_id,
             approval.tool_call_id,
             approval.args_digest,
-            Some(approval.tool_name),
+            Some((approval.tool_name, detached)),
         )?;
-        require_cas(
-            tx,
-            approval.run_id,
-            approval.owner,
-            tx.execute(
-                "UPDATE agent_runs SET status='waiting_approval',version=version+1,
-                    activity_at=datetime('now'),updated_at=datetime('now')
-              WHERE run_id=?1 AND execution_owner=?2 AND status='running' AND version=?3",
-                params![approval.run_id, approval.owner, approval.expected_version],
-            )?,
-        )?;
+        if detached {
+            advance_detached_version(
+                tx,
+                approval.run_id,
+                approval.owner,
+                approval.expected_version,
+            )?;
+        } else {
+            require_cas(
+                tx,
+                approval.run_id,
+                approval.owner,
+                tx.execute(
+                    "UPDATE agent_runs SET status='waiting_approval',version=version+1,
+                        activity_at=datetime('now'),updated_at=datetime('now')
+                  WHERE run_id=?1 AND execution_owner=?2 AND status='running' AND version=?3",
+                    params![approval.run_id, approval.owner, approval.expected_version],
+                )?,
+            )?;
+        }
         tx.execute(
             "INSERT INTO agent_run_interactions
                 (interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,args_digest,request,target_basis,status)
@@ -2098,7 +2169,11 @@ pub fn open_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunSt
         Ok(RunState::new(
             approval.run_id,
             approval.expected_version + 1,
-            "waiting_approval",
+            if detached {
+                "running"
+            } else {
+                "waiting_approval"
+            },
         ))
     })
 }
@@ -2115,58 +2190,76 @@ pub struct PendingApproval {
 }
 
 pub fn get_pending_approval(db: &Database, run_id: &str) -> Result<Option<PendingApproval>> {
-    db.with_conn(|conn| {
-        let pending = conn
-            .query_row(
-                "SELECT i.interaction_id,i.version,i.tool_call_id,i.tool_name,i.args_digest,
-                        i.target_basis,r.tool_call_ledger
+    db.with_conn(|conn| read_pending_approval(conn, run_id))
+}
+
+fn read_pending_approval(conn: &Connection, run_id: &str) -> Result<Option<PendingApproval>> {
+    let pending = conn
+        .query_row(
+            "SELECT i.interaction_id,i.version,i.tool_call_id,i.tool_name,i.args_digest,
+                        i.target_basis,r.tool_call_ledger,r.route='mastra',r.status
                    FROM agent_run_interactions i JOIN agent_runs r
                      ON r.run_id=i.run_id AND r.root_run_id=i.root_run_id
                   WHERE i.run_id=?1 AND i.kind='approval' AND i.status='pending'",
-                [run_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            interaction_id,
-            version,
-            tool_call_id,
-            tool_name,
-            args_digest,
-            target_basis,
-            ledger,
-        )) = pending
-        else {
-            return Ok(None);
-        };
-        let ledger: Vec<LedgerEntry> = serde_json::from_str(&ledger)?;
-        let execution_id = latest_tool_call(&ledger, &tool_call_id)?
-            .execution_id
-            .clone();
-        validate_tool_call_key(&execution_id, &tool_call_id)?;
-        Ok(Some(PendingApproval {
-            interaction_id,
-            version,
-            execution_id,
-            tool_call_id,
-            tool_name,
-            args_digest,
-            target_basis: target_basis
-                .as_deref()
-                .map(decode_target_basis)
-                .transpose()?,
-        }))
-    })
+            [run_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, bool>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        interaction_id,
+        version,
+        tool_call_id,
+        tool_name,
+        args_digest,
+        target_basis,
+        ledger,
+        mastra,
+        status,
+    )) = pending
+    else {
+        return Ok(None);
+    };
+    let ledger: Vec<LedgerEntry> = serde_json::from_str(&ledger)?;
+    let entry = match status.as_str() {
+        "running" => {
+            ensure!(mastra, "AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+            latest_tool_call(&ledger, &tool_call_id, true)?
+        }
+        // 中断後は従来の待ちも残る。目印がない旧形式は従来の規則で読む。
+        "interrupted" | "finalizing" if mastra => latest_tool_call(&ledger, &tool_call_id, true)
+            .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))?,
+        _ => latest_tool_call(&ledger, &tool_call_id, false)?,
+    };
+    ensure!(
+        entry.name == tool_name && entry.args_digest == args_digest,
+        "AGENT_RUN_TOOL_CALL_MISMATCH"
+    );
+    let execution_id = entry.execution_id.clone();
+    validate_tool_call_key(&execution_id, &tool_call_id)?;
+    Ok(Some(PendingApproval {
+        interaction_id,
+        version,
+        execution_id,
+        tool_call_id,
+        tool_name,
+        args_digest,
+        target_basis: target_basis
+            .as_deref()
+            .map(decode_target_basis)
+            .transpose()?,
+    }))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2199,17 +2292,53 @@ impl ApprovalInvalidation {
     }
 }
 
+pub struct DetachedApproval<'a> {
+    pub run_id: &'a str,
+    pub owner: &'a str,
+    pub run_version: i64,
+    pub interaction_id: &'a str,
+    pub interaction_version: i64,
+    pub execution_id: &'a str,
+    pub tool_call_id: &'a str,
+}
+
 fn close_approval(
     db: &Database,
     run_id: &str,
     owner: &str,
     run_version: i64,
-    interaction_id: &str,
-    interaction_version: i64,
+    interaction: (&str, i64),
+    detached_key: Option<(&str, &str)>,
     outcome: (&str, Option<&str>),
 ) -> Result<RunState> {
+    let (interaction_id, interaction_version) = interaction;
     let (status, resolution) = outcome;
     immediate(db, |tx| {
+        if let Some((execution_id, tool_call_id)) = detached_key {
+            advance_detached_version(tx, run_id, owner, run_version)?;
+            let pending = read_pending_approval(tx, run_id)?
+                .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+            ensure!(
+                pending.interaction_id == interaction_id && pending.version == interaction_version,
+                "AGENT_RUN_VERSION_OR_STATUS_MISMATCH"
+            );
+            ensure!(
+                pending.execution_id == execution_id && pending.tool_call_id == tool_call_id,
+                "AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH"
+            );
+        } else {
+            require_cas(
+                tx,
+                run_id,
+                owner,
+                tx.execute(
+                    "UPDATE agent_runs SET status='running',version=version+1,
+                    activity_at=datetime('now'),updated_at=datetime('now')
+              WHERE run_id=?1 AND execution_owner=?2 AND status='waiting_approval' AND version=?3",
+                    params![run_id, owner, run_version],
+                )?,
+            )?;
+        }
         require_cas(
             tx,
             run_id,
@@ -2217,28 +2346,14 @@ fn close_approval(
             tx.execute(
                 "UPDATE agent_run_interactions SET status=?1,resolution=?2,version=version+1
               WHERE interaction_id=?3 AND run_id=?4 AND kind='approval' AND status='pending'
-                AND version=?5 AND EXISTS (SELECT 1 FROM agent_runs WHERE run_id=?4
-                AND execution_owner=?6 AND status='waiting_approval' AND version=?7)",
+                AND version=?5",
                 params![
                     status,
                     resolution,
                     interaction_id,
                     run_id,
-                    interaction_version,
-                    owner,
-                    run_version
+                    interaction_version
                 ],
-            )?,
-        )?;
-        require_cas(
-            tx,
-            run_id,
-            owner,
-            tx.execute(
-                "UPDATE agent_runs SET status='running',version=version+1,
-                    activity_at=datetime('now'),updated_at=datetime('now')
-              WHERE run_id=?1 AND execution_owner=?2 AND status='waiting_approval' AND version=?3",
-                params![run_id, owner, run_version],
             )?,
         )?;
         Ok(RunState::new(run_id, run_version + 1, "running"))
@@ -2259,8 +2374,8 @@ pub fn decide_approval(
         run_id,
         owner,
         run_version,
-        interaction_id,
-        interaction_version,
+        (interaction_id, interaction_version),
+        None,
         ("resolved", Some(decision.sql())),
     )
 }
@@ -2279,10 +2394,45 @@ pub fn invalidate_approval(
         run_id,
         owner,
         run_version,
-        interaction_id,
-        interaction_version,
+        (interaction_id, interaction_version),
+        None,
         (invalidation.sql(), None),
     )
+}
+
+fn close_detached_approval(
+    db: &Database,
+    target: &DetachedApproval<'_>,
+    outcome: (&str, Option<&str>),
+) -> Result<RunState> {
+    close_approval(
+        db,
+        target.run_id,
+        target.owner,
+        target.run_version,
+        (target.interaction_id, target.interaction_version),
+        Some((target.execution_id, target.tool_call_id)),
+        outcome,
+    )
+}
+
+pub fn decide_detached_approval(
+    db: &Database,
+    target: &DetachedApproval<'_>,
+    decision: ApprovalDecision,
+) -> Result<RunState> {
+    close_detached_approval(db, target, ("resolved", Some(decision.sql())))
+}
+
+pub fn invalidate_detached_approval(
+    db: &Database,
+    target: &DetachedApproval<'_>,
+) -> Result<RunState> {
+    close_detached_approval(db, target, (ApprovalInvalidation::Superseded.sql(), None))
+}
+
+pub fn expire_detached_approval(db: &Database, target: &DetachedApproval<'_>) -> Result<RunState> {
+    close_detached_approval(db, target, (ApprovalInvalidation::Expired.sql(), None))
 }
 
 fn validate_resolution(resolution: &str) -> Result<()> {

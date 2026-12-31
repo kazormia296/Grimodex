@@ -781,18 +781,11 @@ type Executor = (
  * `useTreeStore` の差し替え）が今までどおり効く。本文は renderer の
  * `loadSceneContent(s)`（未着の書込みを待ってから SELECT する）のまま。
  */
-const LEGACY_READ_CONTEXT: CoreReadContext = {
-  visibleCodexNames: async (projectId, ids) => {
-    const sceneId = useTreeStore.getState().activeSceneId?.trim() || null;
-    try {
-      const rows = await getSharedCodexNameRows(projectId);
-      return visibleMentionNames(ids, rows, projectId, [sceneId]);
-    } catch {
-      return new Map();
-    }
-  },
+const READ_PORTS: Pick<
+  CoreReadContext,
+  "getDb" | "body" | "native" | "countTokens"
+> = {
   getDb: () => db,
-  getTreeState: () => useTreeStore.getState(),
   body: {
     barrier: "pending-writes-awaited",
     readSceneBody: (sceneId) => loadSceneContent(sceneId),
@@ -819,7 +812,29 @@ const LEGACY_READ_CONTEXT: CoreReadContext = {
   countTokens: (text) => countTokens(text),
 };
 
-const CORE_READ_EXECUTORS = createReadExecutors(LEGACY_READ_CONTEXT);
+function coreReadsForScene(currentSceneId?: string | null) {
+  const getTreeState = () => {
+    const tree = useTreeStore.getState();
+    return currentSceneId === undefined
+      ? tree
+      : { ...tree, activeSceneId: currentSceneId };
+  };
+  return createReadExecutors({
+    ...READ_PORTS,
+    getTreeState,
+    visibleCodexNames: async (projectId, ids) => {
+      const sceneId = getTreeState().activeSceneId?.trim() || null;
+      try {
+        const rows = await getSharedCodexNameRows(projectId);
+        return visibleMentionNames(ids, rows, projectId, [sceneId]);
+      } catch {
+        return new Map();
+      }
+    },
+  });
+}
+
+const CORE_READ_EXECUTORS = coreReadsForScene();
 
 /**
  * project が無いときの結果（core は projectId を必須にして throw する。DR-MP4-3）。
@@ -845,8 +860,11 @@ const LEGACY_NO_PROJECT_CONTENT: Record<CoreReadToolName, () => unknown> = {
 };
 
 function coreReadExecutor(name: CoreReadToolName): Executor {
-  const run = CORE_READ_EXECUTORS[name];
   return async (params, _requestId, _authorization, context) => {
+    const sceneId = turnSceneId(context);
+    const run = (
+      sceneId === undefined ? CORE_READ_EXECUTORS : coreReadsForScene(sceneId)
+    )[name];
     try {
       // 版を返さない tool の executor は、2 つ目の引数を受けない。
       return await run(params, context?.includeSourceBasis);
@@ -953,6 +971,15 @@ function codexEntryExecutor(): Executor {
       }
       throw e;
     }
+  };
+}
+
+function displayScope(context?: ChatToolRunContext) {
+  const scene = turnSceneId(context);
+  return {
+    projectId: context?.scope?.projectId ?? getLoadedProjectId(),
+    currentSceneId:
+      scene === undefined ? useTreeStore.getState().activeSceneId : scene,
   };
 }
 
@@ -1457,13 +1484,12 @@ export const MUTATING_EXECUTORS: Record<string, Executor> = {
   apply_layout_preset: async (params) =>
     (await import("./appUiTools")).applyLayoutPresetTool(params),
   show_figure: async (params, _requestId, _authorization, context) => {
-    const scene = turnSceneId(context);
-    const scope = {
-      projectId: context?.scope?.projectId ?? getLoadedProjectId(),
-      currentSceneId:
-        scene === undefined ? useTreeStore.getState().activeSceneId : scene,
-    };
+    const scope = displayScope(context);
     return (await import("./chatFigureTools")).showFigureTool(params, scope);
+  },
+  show_page: async (params, _requestId, _authorization, context) => {
+    const scope = displayScope(context);
+    return (await import("./chatFigureTools")).showPageTool(params, scope);
   },
   // 設定変更の提案。設定は変えず、検証済みの提案を返す（適用は利用者のカードのクリック）。
   // 実装は初回の呼び出しまで読み込まない。DURABLE_MUTATION_TOOLS には入れない（DB を書かない）。

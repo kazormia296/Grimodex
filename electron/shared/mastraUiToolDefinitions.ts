@@ -5,6 +5,9 @@ import {
 } from "./agentSettingCatalog.js";
 import { CHAT_FIGURES_OPEN } from "./chatFigureAvailability.js";
 import { SHOW_FIGURE } from "./chatFigureTool.js";
+import { CHAT_PAGES_OPEN } from "./chatPageAvailability.js";
+import { CHAT_PAGE_LIMITS } from "./chatPage.js";
+import { PAGE_DESCRIPTION, SHOW_PAGE } from "./chatPageTool.js";
 import { CHAT_FIGURE_LIMITS as limits } from "./chatFigure.js";
 import type { AgentReadToolDefinition } from "./agentReadToolDefinitions.js";
 
@@ -25,6 +28,7 @@ export const MASTRA_UI_TOOL_NAMES = [
   GET_APP_HELP_INDEX_TOOL,
   GET_APP_HELP_TOOL,
   ...(CHAT_FIGURES_OPEN ? ([SHOW_FIGURE] as const) : []),
+  ...(CHAT_PAGES_OPEN ? ([SHOW_PAGE] as const) : []),
 ] as const;
 export type MastraUiToolName = (typeof MASTRA_UI_TOOL_NAMES)[number];
 
@@ -32,6 +36,10 @@ export const UI_OPERATION_TOOL_NAMES = Object.freeze([
   RUN_APP_COMMAND_TOOL,
   APPLY_LAYOUT_PRESET_TOOL,
 ]);
+export function isUiOperationTool(name: string): boolean {
+  return UI_OPERATION_TOOL_NAMES.some((tool) => tool === name);
+}
+
 /** Shared by the legacy renderer and Main's Mastra bindings. */
 export const MAX_UI_OPERATIONS_PER_TURN = 10;
 
@@ -74,6 +82,36 @@ const PROPOSE_SETTING_DESCRIPTION = (() => {
     "Anything else (API keys, providers, endpoints, sending or export options, other settings) cannot be proposed: tell the user where it is in the settings screen instead (get_app_help_index)."
   );
 })();
+
+function pageDefinition(): AgentReadToolDefinition {
+  const limits = CHAT_PAGE_LIMITS;
+  const properties = {
+    title: { type: "string", maxLength: limits.titleChars },
+    summary: { type: "string", maxLength: limits.summaryChars },
+    html: { type: "string", maxLength: limits.htmlChars },
+    refs: {
+      type: "array",
+      maxItems: limits.refs,
+      items: {
+        type: "object",
+        required: ["kind", "id"],
+        properties: {
+          kind: { type: "string", enum: ["codex", "scene"] },
+          id: { type: "string", maxLength: limits.idChars },
+        },
+      },
+    },
+  };
+  return {
+    name: SHOW_PAGE,
+    description: PAGE_DESCRIPTION,
+    inputSchema: {
+      type: "object",
+      required: ["title", "summary", "html", "refs"],
+      properties,
+    },
+  };
+}
 
 function figureDefinition(): AgentReadToolDefinition {
   const key = { type: "string", maxLength: limits.nodeKeyChars };
@@ -272,5 +310,6 @@ export function createMastraUiToolDefinitions(): AgentReadToolDefinition[] {
       },
     },
     ...(CHAT_FIGURES_OPEN ? [figureDefinition()] : []),
+    ...(CHAT_PAGES_OPEN ? [pageDefinition()] : []),
   ];
 }

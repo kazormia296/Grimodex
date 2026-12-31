@@ -13,6 +13,8 @@ const names = [
   "readChronicleTemporalInputs",
   "read_chronicle_temporal_inputs",
   "ChronicleTemporalInputsV1",
+  "linkedSceneLinks",
+  "linked_scene_links",
 ];
 const source = (file: string) => readFileSync(path.join(root, file), "utf8");
 const containsName = (text: string) =>
@@ -53,6 +55,7 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
     "src-tauri/crates/grimodex-db/src/narrative_extraction/scene_scope.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/mod.rs",
     "src-tauri/crates/grimodex-db/src/chronicle_read.rs",
+    "src/lib/browser-mock.ts",
     "src/lib/chronicleTemporalInputs.ts",
     "src/lib/chronicleTemporalInputs.test.ts",
     "src/lib/tauri.ts",
@@ -60,6 +63,17 @@ it("年表の入力を読む名前は作者の画面の経路と試験だけに�
     // 作者の画面（ChroniclePanel の query）だけから読む hook。AI・MCP・自動の経路からは import しない。
     "src/features/chronicle/useChronicleTemporalInputs.ts",
     "src/features/chronicle/useChronicleTemporalInputs.test.tsx",
+    "src/features/chronicle/ChroniclePanel.temporal.test.tsx",
+    "src/features/chronicle/ChronicleTemporalView.browser.test.tsx",
+    "src/features/chronicle/ChronicleTemporalView.test.tsx",
+    "src/features/chronicle/chronicleTemporalViewModel.test.ts",
+    "src/features/chronicle/chronicleTemporalViewModel.ts",
+    // 作者が結びの種類を見て選ぶ欄。作者の画面の部品と、その試験だけ。
+    "src/features/chronicle/ChronicleInspector.tsx",
+    "src/features/chronicle/ChroniclePanel.tsx",
+    "src/features/chronicle/ChroniclePanelTyping.browser.test.tsx",
+    "src/features/chronicle/SceneLinkField.tsx",
+    "src/features/chronicle/SceneLinkField.test.tsx",
   ]);
   const hits = execFileSync(
     "git",

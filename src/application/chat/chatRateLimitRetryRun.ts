@@ -1,7 +1,9 @@
 import type { ChatTurnStoreActionCompositionPorts } from "./chatTurnStoreActions";
 import type { ChatState } from "./chatStoreTypes";
+import type { ChatRetryTarget } from "./chatRateLimitRetry";
 
 interface RetryTicket {
+  target: ChatRetryTarget;
   attempt: number;
   current(): boolean;
   allowed(): boolean;
@@ -25,11 +27,22 @@ export function createRetryRun(
   const restore = () => !saved && ticket.restore();
   const cancel = (stopping = false) => {
     cancelled = true;
-    awaitingCapture =
-      started &&
-      !!turnRuntime.coordinator.current()?.preTransportAdmissionPending;
+    const { activeSessionId, activeProjectId } = ticket.target;
+    const turn = started
+      ? turnRuntime.coordinator.current(activeSessionId)
+      : null;
+    awaitingCapture = !!turn?.preTransportAdmissionPending;
     ticket.release();
-    if (started && !stopping) get().stopGeneration();
+    // release の同期通知中に表示先や回そのものが替わる場合がある。
+    const state = get();
+    if (
+      turn &&
+      !stopping &&
+      state.activeSessionId === activeSessionId &&
+      state.activeProjectId === activeProjectId &&
+      turnRuntime.coordinator.isCurrent(turn)
+    )
+      state.stopGeneration();
     return !awaitingCapture && restore();
   };
   const run = async () => {
@@ -43,6 +56,7 @@ export function createRetryRun(
         ...options,
         _rateLimitRetry: ticket.attempt,
         _retryTurn: {
+          target: ticket.target,
           current: () =>
             !cancelled && (ticket.current() || accepted) && ticket.allowed(),
           saved: () => {

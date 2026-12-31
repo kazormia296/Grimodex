@@ -272,7 +272,8 @@ fn 取り消しの後に人の通常の概要の保存ができる() -> anyhow::
         &db,
         serde_json::from_value::<RendererCodexUpdateWire>(json!({
             "projectId": "project-1", "entryId": "entry-a", "sessionId": "rename-session",
-            "surface": "manual", "baseVersion": restored.version, "summary": edited
+            "surface": "manual", "baseVersion": restored.version,
+            "summary": edited, "summaryForm": "stored"
         }))?,
         serde_json::from_value(json!({
             "requestId": "edit", "eventUid": "event-edit", "origin": "human",

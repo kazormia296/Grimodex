@@ -1,5 +1,8 @@
 import { toast } from "sonner";
-import type { LinkRestoreResult } from "../../../electron/shared/ipcContract.js";
+import type {
+  LinkRestoreResult,
+  SkippedLink,
+} from "../../../electron/shared/ipcContract.js";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
@@ -23,10 +26,20 @@ export function registerRestoredLinkListsReloader(
 export const LINE_BREAKS = { className: "whitespace-pre-line" };
 
 export function skippedLinkMessage(
-  skipped: readonly { kind: string; reason: string; count: number }[],
+  skipped: readonly (Pick<SkippedLink, "count" | "versionCounts"> & {
+    kind: string;
+    reason: string;
+  })[],
 ): string {
   const byReason = new Map<string, Map<string, number>>();
-  for (const { kind, reason, count } of skipped) {
+  let versions = 0;
+  let restored = 0;
+  for (const { kind, reason, count, versionCounts } of skipped) {
+    if (versionCounts) {
+      versions += versionCounts.total;
+      restored += versionCounts.restored;
+      continue;
+    }
     const counts = byReason.get(reason) ?? new Map<string, number>();
     counts.set(kind, (counts.get(kind) ?? 0) + count);
     byReason.set(reason, counts);
@@ -35,19 +48,23 @@ export function skippedLinkMessage(
     Array.from(counts.values()).reduce((sum, count) => sum + count, 0);
   // 理由の行は、件数の多い順に並べる。
   const lines = Array.from(byReason).sort((a, b) => total(b[1]) - total(a[1]));
-  return lines
-    .map(([reason, counts]) => {
-      const items = Array.from(counts, ([kind, count]) =>
-        i18next.t("trashBin.linkCount", {
-          kind: i18next.t(`trashBin.linkKinds.${kind}`),
-          count,
-        }),
-      );
-      return i18next.t(`trashBin.linkReasons.${reason}`, {
-        items: items.join(i18next.t("trashBin.linkSeparator")),
-      });
-    })
-    .join("\n");
+  const messages = lines.map(([reason, counts]) => {
+    const items = Array.from(counts, ([kind, count]) =>
+      i18next.t("trashBin.linkCount", {
+        kind: i18next.t(`trashBin.linkKinds.${kind}`),
+        count,
+      }),
+    );
+    return i18next.t(`trashBin.linkReasons.${reason}`, {
+      items: items.join(i18next.t("trashBin.linkSeparator")),
+    });
+  });
+  if (versions) {
+    messages.push(
+      i18next.t("trashBin.versionsRestored", { versions, restored }),
+    );
+  }
+  return messages.join("\n");
 }
 
 export async function afterLinkRestore(

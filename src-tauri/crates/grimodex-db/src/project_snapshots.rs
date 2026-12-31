@@ -6535,6 +6535,60 @@ mod tests {
     }
 
     #[test]
+    fn codex_restore_preserves_relation_category_and_accepts_legacy_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name) VALUES ('c1','p1','Character'), ('c2','p1','Peer');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, category, category_source)
+                 VALUES ('r','p1','c1','c2','Friends','友人','ai');",
+            )?;
+            Ok(())
+        })?;
+        for id in ["classified", "legacy"] {
+            let mut snapshot = character_snapshot(id);
+            let mut peer = snapshot.codex_rows[0].clone();
+            peer.insert("entry_id".into(), json!("c2"));
+            peer.insert("name".into(), json!("Peer"));
+            snapshot.codex_rows.push(peer);
+            create_project_snapshot(&db, snapshot)?;
+        }
+        db.with_conn(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE project_snapshot_aux SET payload_json =
+                     json_remove(payload_json, '$.rows[0].category', '$.rows[0].category_source')
+                 WHERE snapshot_id='legacy' AND scope='codex_relations'
+                   AND json_extract(payload_json, '$.rows[0].id')='r'",
+                    [],
+                )?,
+                1
+            );
+            conn.execute(
+                "UPDATE codex_relations SET category='仲間', category_source='human'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        for (id, name, source) in [
+            ("classified", json!("友人"), json!("ai")),
+            ("legacy", Value::Null, Value::Null),
+        ] {
+            let payload = canonical_restore_payload(&db, id, id, vec![RestoreScope::Codex]);
+            apply_project_snapshot_restore(&db, payload)?;
+            let rows = db.execute(
+                "SELECT category, category_source FROM codex_relations WHERE id='r'",
+                &[],
+                "get",
+            )?;
+            assert_eq!(rows[0]["category"], name, "{id}");
+            assert_eq!(rows[0]["category_source"], source, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn body_restore_preserves_event_date_origin_and_accepts_legacy_rows() -> anyhow::Result<()> {
         let db = fixture();
         db.execute(
@@ -6620,6 +6674,114 @@ mod tests {
         let mut later = empty_snapshot("later");
         later.tree_rows.clear();
         create_project_snapshot(&db, later)
+    }
+
+    fn restore_with_plot_thread_plan(
+        scope: RestoreScope,
+        plan: Option<(&str, &str)>,
+        expected_loss: Option<i64>,
+    ) -> anyhow::Result<Vec<RawRow>> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('saved', 'p1', 'Saved', 'a')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("before-plan"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('later', 'p1', 'Later', 'b');
+                 INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
+                 VALUES ('later-scene', 'p1', 'scene', 'b');
+                 UPDATE labels SET name = 'Changed' WHERE id = 'l1';",
+            )?;
+            if let Some((thread_id, after_node_id)) = plan {
+                conn.execute(
+                    "INSERT INTO plot_thread_plans (id, thread_id, after_node_id, note, sort_order)
+                     VALUES ('plan', ?1, ?2, 'Note', 'a')",
+                    [thread_id, after_node_id],
+                )?;
+            }
+            Ok(())
+        })?;
+        let preview =
+            project_snapshot_restore_context(&db, "p1".into(), "before-plan".into(), vec![scope])?;
+        let payload = canonical_restore_payload(&db, "restore", "before-plan", vec![scope]);
+        let restored = apply_project_snapshot_restore(&db, payload)?;
+        assert!(!restored.no_op);
+        assert_eq!(restored.dropped, preview.loss_notices);
+        assert_eq!(
+            restored
+                .dropped
+                .iter()
+                .find(|notice| notice.kind == "plot_thread_plans")
+                .map(|notice| notice.count),
+            expected_loss
+        );
+        db.execute(
+            "SELECT id, thread_id, after_node_id, note FROM plot_thread_plans",
+            &[],
+            "all",
+        )
+    }
+
+    #[test]
+    fn restore_links_keeps_plot_thread_plan_and_scene() -> anyhow::Result<()> {
+        assert_eq!(
+            restore_with_plot_thread_plan(RestoreScope::Body, Some(("saved", "t1")), None)?,
+            [raw(json!({
+                "id": "plan", "thread_id": "saved", "after_node_id": "t1", "note": "Note"
+            }))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_clears_plot_thread_plan_position_for_missing_scene() -> anyhow::Result<()> {
+        assert_eq!(
+            restore_with_plot_thread_plan(
+                RestoreScope::Body,
+                Some(("saved", "later-scene")),
+                None,
+            )?,
+            [raw(json!({
+                "id": "plan", "thread_id": "saved", "after_node_id": null, "note": "Note"
+            }))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_removes_plot_thread_plan_for_missing_thread() -> anyhow::Result<()> {
+        let rows =
+            restore_with_plot_thread_plan(RestoreScope::Body, Some(("later", "t1")), Some(1))?;
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_omits_plot_thread_plan_notice_without_plans() -> anyhow::Result<()> {
+        assert!(restore_with_plot_thread_plan(RestoreScope::Body, None, None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_links_leaves_plot_thread_plan_untouched_without_body() -> anyhow::Result<()> {
+        assert_eq!(
+            restore_with_plot_thread_plan(
+                RestoreScope::Labels,
+                Some(("later", "later-scene")),
+                None,
+            )?,
+            [raw(json!({
+                "id": "plan", "thread_id": "later", "after_node_id": "later-scene", "note": "Note"
+            }))]
+        );
+        Ok(())
     }
 
     #[test]

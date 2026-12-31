@@ -729,7 +729,7 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
       expect(uiToolCalls()).toEqual([]);
     });
 
-    it("作品・会話の切替で止まった提案だけの回は、空の行を保存しない", async () => {
+    it("作品切替で明示停止した提案だけの回は、空の行を保存しない", async () => {
       const renderFrames = stubFrames();
       const { assistants } = await stopDuringTool(
         ["propose_scene_body"],
@@ -741,6 +741,7 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
           inputs: proposalInputs,
           waitForRender: false,
           stop: () => {
+            useChatStore.getState().stopGeneration("project_switch");
             useChatStore.getState().setActiveSceneId("other-scene");
             renderFrames();
           },
@@ -1124,7 +1125,7 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
       },
     );
 
-    it("作品・会話の切替で止まった回は、描画の前の本文を画面に入れない", async () => {
+    it("作品切替で明示停止した回は、描画の前の本文を画面に入れない", async () => {
       const renderFrames = stubFrames();
       await stopDuringTool(
         ["update_event"],
@@ -1135,6 +1136,7 @@ describe("道具の書込みの待ち中に権限が変わったとき", () => {
         {
           waitForRender: false,
           stop: () => {
+            useChatStore.getState().stopGeneration("project_switch");
             useChatStore.getState().setActiveSceneId("other-scene");
             renderFrames();
           },

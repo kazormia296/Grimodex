@@ -49,6 +49,7 @@ export interface ChatContextPreparationInput {
   figureResumeAnchor?: ResumeAnchor;
   /** 今回の送信先に渡す道具に show_figure がある。 */
   showFigureAvailable?: boolean;
+  showPageAvailable?: boolean;
   activeSceneId: string;
   activeProjectId: string | null;
   chatScope: ChatScope;
@@ -83,6 +84,7 @@ export type ChatContextPreparationSnapshotInput = Pick<
   ChatContextPreparationInput,
   | "privacy"
   | "showFigureAvailable"
+  | "showPageAvailable"
   | "projectId"
   | "effectiveSceneId"
   | "activeSceneId"
@@ -100,17 +102,22 @@ export type ChatContextPreparationSnapshotInput = Pick<
 export function captureFigureHistory(
   sessionId: string,
   messages: readonly ChatMessage[],
+  pageRevision?: (message: ChatMessage) => number | undefined,
 ) {
-  return {
-    sessionId,
-    metadata: messages.flatMap((message) =>
-      message.sessionId === sessionId &&
-      message.role === "assistant" &&
-      message.metadata
-        ? [message.metadata]
-        : [],
-    ),
-  };
+  const metadata: string[] = [];
+  let revise: { row: number; index: number } | undefined;
+  for (const message of messages) {
+    if (
+      message.sessionId !== sessionId ||
+      message.role !== "assistant" ||
+      !message.metadata
+    )
+      continue;
+    const index = pageRevision?.(message);
+    if (index !== undefined) revise = { row: metadata.length, index };
+    metadata.push(message.metadata);
+  }
+  return { sessionId, metadata, ...(revise && { revise }) };
 }
 
 /** Opaque composition-owned snapshot captured before a send can yield. */

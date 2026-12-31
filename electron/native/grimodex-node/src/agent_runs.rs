@@ -542,6 +542,40 @@ struct InvalidateApprovalPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DetachedApprovalPayload {
+    run_id: String,
+    run_version: i64,
+    interaction_id: String,
+    interaction_version: i64,
+    execution_id: String,
+    tool_call_id: String,
+}
+
+impl DetachedApprovalPayload {
+    fn with_owner<'a>(&'a self, owner: &'a str) -> db_runs::DetachedApproval<'a> {
+        db_runs::DetachedApproval {
+            run_id: &self.run_id,
+            owner,
+            run_version: self.run_version,
+            interaction_id: &self.interaction_id,
+            interaction_version: self.interaction_version,
+            execution_id: &self.execution_id,
+            tool_call_id: &self.tool_call_id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideDetachedApprovalPayload {
+    #[serde(with = "ApprovalDecisionWire")]
+    decision: ApprovalDecision,
+    #[serde(flatten)]
+    target: DetachedApprovalPayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EvidencePayload {
     run_id: String,
     version: i64,
@@ -1195,6 +1229,80 @@ impl Backend {
                 .map(RunStateWire::from)
             },
         )
+    }
+
+    /// Mastra の回を実行中のまま、承認待ちを開く。
+    #[napi(
+        ts_args_type = "payload: { runId: string; expectedVersion: number; interactionId: string; executionId: string; toolCallId: string; toolName: string; argsDigest: string; request: string; targetBasis?: ReadonlyArray<{ sourceKind: string; sourceId: string } & ({ version: string } | { contentHash: string })> | null }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_open_detached_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: OpenApprovalPayload| {
+            db_runs::open_detached_approval(
+                db,
+                &OpenApproval {
+                    run_id: &input.run_id,
+                    interaction_id: &input.interaction_id,
+                    owner: &owner.id,
+                    expected_version: input.expected_version,
+                    execution_id: &input.execution_id,
+                    tool_call_id: &input.tool_call_id,
+                    tool_name: &input.tool_name,
+                    args_digest: &input.args_digest,
+                    request: &input.request,
+                    target_basis: input.target_basis.as_deref(),
+                },
+            )
+            .map(OpenInteractionWire::from)
+        })
+    }
+
+    /// 切り出した承認待ちに作者の判断を記録する。
+    #[napi(
+        ts_args_type = "payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string; decision: 'approved' | 'rejected' }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_decide_detached_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(
+            env,
+            payload,
+            |db, owner, input: DecideDetachedApprovalPayload| {
+                db_runs::decide_detached_approval(
+                    db,
+                    &input.target.with_owner(&owner.id),
+                    input.decision,
+                )
+                .map(RunStateWire::from)
+            },
+        )
+    }
+
+    /// 対象が変わったため、切り出した承認待ちを無効にする。
+    #[napi(
+        ts_args_type = "payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_invalidate_detached_approval(
+        &self,
+        env: Env,
+        payload: Value,
+    ) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: DetachedApprovalPayload| {
+            db_runs::invalidate_detached_approval(db, &input.with_owner(&owner.id))
+                .map(RunStateWire::from)
+        })
+    }
+
+    /// 回を中断せず、切り出した承認待ちだけを期限切れにする。
+    #[napi(
+        ts_args_type = "payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_expire_detached_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: DetachedApprovalPayload| {
+            db_runs::expire_detached_approval(db, &input.with_owner(&owner.id))
+                .map(RunStateWire::from)
+        })
     }
 
     #[napi(ts_return_type = "Promise<string>")]

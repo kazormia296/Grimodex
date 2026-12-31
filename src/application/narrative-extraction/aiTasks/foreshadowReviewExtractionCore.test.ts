@@ -86,7 +86,11 @@ const scene = {
 const foreshadow = (overrides: Partial<Foreshadow> = {}): Foreshadow => ({
   id: "f1",
   title: "Key",
-  intent: "secret",
+  intent: null,
+  payoffSceneId: null,
+  payoffFromPos: null,
+  payoffToPos: null,
+  payoffConfirmed: false,
   excludedFromAi: false,
   ...overrides,
 });
@@ -168,13 +172,21 @@ const instructionsSent = (send: unknown): string[] =>
     ([request]) => request.instruction,
   );
 
-// 字数の数え方（この単位）：題・意図・要約（読取不能は印）・本文・詳細の値・作者の指示。
+// 字数の数え方（この単位）：題・意図・回収予定・要約（読取不能は印）・本文・詳細の値・作者の指示。
 // 場面の本文は別に数える。
 const countedWithoutScenes = (i: ForeshadowReviewInput): number =>
-  i.existingForeshadows.reduce(
-    (sum, f) => sum + f.title.length + (f.intent?.length ?? 0),
-    0,
-  ) +
+  i.existingForeshadows.reduce((sum, f) => {
+    const target = i.scenes.find((s) => s.sceneId === f.payoffSceneId);
+    const base = sum + f.title.length + (f.intent?.length ?? 0);
+    if (!target) return base;
+    return (
+      base +
+      target.sourceRef.length +
+      String(f.payoffFromPos ?? "").length +
+      String(f.payoffToPos ?? "").length +
+      String(f.payoffConfirmed).length
+    );
+  }, 0) +
   i.codexEntries.reduce(
     (sum, e) =>
       sum +
@@ -191,18 +203,30 @@ const withTotal = (
   target: number,
   overrides: Partial<ForeshadowReviewInput>,
 ): ForeshadowReviewInput => {
-  const others = countedWithoutScenes(input({ ...overrides, scenes: [] }));
+  const others = countedWithoutScenes(input(overrides));
   return input({
     ...overrides,
     scenes: [{ ...scene, bodyText: "a".repeat(target - others) }],
   });
 };
-// 総字数の各欄。欄を一つずつ 1,000 字にし、その欄の加算が無いと境目で落ちるようにする。
+// 総字数の各欄。各欄の加算が無いと境目で落ちるようにする。
 const totalParts: [string, Partial<ForeshadowReviewInput>][] = [
   ["題", { existingForeshadows: [foreshadow({ title: "t".repeat(1_000) })] }],
   [
     "意図",
     { existingForeshadows: [foreshadow({ intent: "i".repeat(1_000) })] },
+  ],
+  [
+    "回収予定",
+    {
+      existingForeshadows: [
+        foreshadow({
+          payoffSceneId: scene.sceneId,
+          payoffFromPos: 0,
+          payoffToPos: 10,
+        }),
+      ],
+    },
   ],
   [
     "要約",
@@ -418,6 +442,15 @@ describe("D4 foreshadow review extraction prep", () => {
     expect(twentyOne.send).not.toHaveBeenCalled();
   });
 
+  it("excludedFromAi が false の伏線を送る", async () => {
+    const d = deps();
+    const item = foreshadow({ excludedFromAi: false });
+    const result = await run(input({ existingForeshadows: [item] }), d);
+    expect(result).toMatchObject({ ok: true, sentForeshadowIds: [item.id] });
+    expect(d.send).toHaveBeenCalledOnce();
+    expect(instructionsSent(d.send)[0]).toContain("- id: f1／題: Key");
+  });
+
   it("stops with invalid-input and sends nothing for an excluded foreshadow", async () => {
     const d = deps();
     expect(
@@ -552,7 +585,9 @@ describe("D4 foreshadow review extraction prep", () => {
             bodyText: "A silver key.",
           },
         ],
-        existingForeshadows: [{ id: "f1", title: "Key", intent: "secret" }],
+        existingForeshadows: [
+          { id: "f1", title: "Key", intent: null, payoff: null },
+        ],
         codexEntries: [
           {
             id: "e1",
@@ -590,7 +625,11 @@ describe("D4 foreshadow review extraction prep", () => {
       authorMemo: "MEMO-OUTSIDE",
       scenes: [{ ...scene, authorNote: "SCENE-OUTSIDE" }],
       existingForeshadows: [
-        { ...foreshadow(), excludedNote: "FORESHADOW-OUTSIDE" },
+        {
+          ...foreshadow(),
+          notes: "NOTES-OUTSIDE",
+          excludedNote: "FORESHADOW-OUTSIDE",
+        },
       ],
       codexEntries: [
         {
@@ -607,6 +646,7 @@ describe("D4 foreshadow review extraction prep", () => {
       "MEMO-OUTSIDE",
       "SCENE-OUTSIDE",
       "FORESHADOW-OUTSIDE",
+      "NOTES-OUTSIDE",
       "ENTRY-OUTSIDE",
       "DETAIL-OUTSIDE",
     ]) {
@@ -627,7 +667,9 @@ describe("D4 foreshadow review extraction prep", () => {
           bodyText: "A silver key.",
         },
       ],
-      existingForeshadows: [{ id: "f1", title: "Key", intent: "secret" }],
+      existingForeshadows: [
+        { id: "f1", title: "Key", intent: null, payoff: null },
+      ],
       codexEntries: [],
       customInstruction: "",
       responseVersion: FORESHADOW_REVIEW_RESPONSE_VERSION,

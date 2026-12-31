@@ -83,6 +83,88 @@ it("6件目の上限拒否を、他の拒否と同じ形で AI に返す", async
   });
 });
 
+it("承認が表示されている間は同じ窓の UI 道具を待たせる", async () => {
+  const { approval, wiring } = approvalFixture(false);
+  const held = vi.spyOn(approval.runs, "holdForMain");
+  const h = fixture(
+    [{ id: "call", name: "apply_ai_tree_plan", input: scaffold }],
+    "",
+    { approval },
+  );
+  const started = h.run();
+  try {
+    await vi.waitFor(() => expect(approval.waits.size).toBe(1));
+    const { operationId, senderId } = held.mock.calls[0]![0];
+    const { interactionId } = vi.mocked(approval.recorder.openApproval).mock
+      .calls[0]![0];
+    const shown = vi.fn();
+    void h.question.then(shown);
+    const ui = h.owner.requestUiTool(operationId, "ui", "get_ui_state", {});
+    void ui.catch(() => undefined);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(shown).not.toHaveBeenCalled();
+    expect(
+      wiring.answer({
+        senderId,
+        projectId,
+        interactionId,
+        decision: "rejected",
+      }),
+    ).toBe("accepted");
+    const q = await h.question;
+    await h.owner.answer(h.context, {
+      requestId: q.requestId,
+      result: {
+        name: q.toolName,
+        toolCallId: q.toolCallId,
+        content: {},
+        summary: "ok",
+        tokensUsed: 1,
+      },
+    });
+    await expect(ui).resolves.toMatchObject({ toolCallId: "ui" });
+    await started;
+  } finally {
+    h.stop();
+    await started.catch(() => undefined);
+  }
+});
+
+it("承認受理から送信直前の権限確認までに61秒経つと適用を送らない", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { approval } = approvalFixture();
+  const h = fixture(
+    [{ id: "call", name: "apply_ai_tree_plan", input: scaffold }],
+    "",
+    { approval },
+  );
+  const begin = approval.runs.beginFromMain;
+  const delayed = vi.fn();
+  approval.runs.beginFromMain = async (call) => {
+    const result = await begin(call);
+    vi.spyOn(h.backend, "dbExecute").mockImplementationOnce(async () => {
+      delayed();
+      vi.setSystemTime(Date.now() + 61_000);
+      return h.policyRow(true);
+    });
+    return result;
+  };
+  const shown = vi.fn();
+  void h.question.then(shown);
+  const started = h.run();
+  try {
+    await vi.waitFor(() => expect(delayed).toHaveBeenCalledOnce());
+    expect(shown).not.toHaveBeenCalled();
+    const result = await started;
+    expect(result.toolCallRecords[0]?.resultSummary).toBe(
+      AGENT_RUN_FIXED_TEXT_LOCALES.ja.notExecuted,
+    );
+  } finally {
+    h.stop();
+    await started.catch(() => undefined);
+  }
+});
+
 for (const tool of tools) {
   const delegated = tool.name === "apply_ai_tree_plan";
   it("交換なしでは応答時の許可を使わない: " + tool.name, async () => {

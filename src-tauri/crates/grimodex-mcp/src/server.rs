@@ -615,7 +615,7 @@ impl GrimodexServer {
 
     /// Create a chronicle event (tracked; undo-able). knowledgeWrite gate.
     #[tool(
-        description = "Create a chronicle event: title, start_time (required, days from the in-world epoch), and precision (required: exact|approx|unknown); note, kind ('generic'|'birth'|'death', default generic), primary_codex_id, location_codex_id, end_time, start_minute/end_minute (time of day, 0-1439, 24h clock), start_granularity ('season'|'year'|'month'|'day'|'time'; omitted values are inferred from the supplied date/time), end_granularity ('none'|'season'|'year'|'month'|'day'|'time'), participant_codex_ids, scene_ids. start_granularity cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. Returns id, title, and the initial version; pass that version as base_version to the next Event aggregate write. Tracked (undo_journal + change_event). Disabled in readonly mode."
+        description = "Create a chronicle event: title, optional start_time (days from the in-world epoch), and precision (required for dated events: exact|approx|unknown); note, kind ('generic'|'birth'|'death', default generic), primary_codex_id, location_codex_id, end_time, start_minute/end_minute (time of day, 0-1439, 24h clock), start_granularity and end_granularity ('none'|'season'|'year'|'month'|'day'|'time'; inferred when omitted), participant_codex_ids, scene_ids. To put an undated event in the holding area, omit both dates and minutes and omit both granularities or use 'none'. Returns id, title, and the initial version; pass that version as base_version to the next Event aggregate write. Tracked (undo_journal + change_event). Disabled in readonly mode."
     )]
     async fn create_event(
         &self,
@@ -637,7 +637,8 @@ impl GrimodexServer {
 
     /// Delete a chronicle event (cascade snapshot). knowledgeWrite gate.
     #[tool(
-        description = "Delete a chronicle event by event_id. Author-owned events are protected. base_version is required and must equal the latest version returned by create/list/detail/a previous write; stale versions fail without mutation. Its participants, scene links, and causal relations cascade. A snapshot is recorded before deletion. Scoped to the active project. Tracked. Cannot be undone through the app's Undo command. Disabled in readonly mode."
+        description = "Delete a chronicle event by event_id. Author-owned events are protected. base_version is required and must equal the latest version returned by create/list/detail/a previous write; stale versions fail without mutation. Its participants, scene links, and causal relations cascade. A snapshot is recorded before deletion. Scoped to the active project. Tracked. Cannot be undone through the app's Undo command. Disabled in readonly mode.",
+        annotations(destructive_hint = true)
     )]
     async fn delete_event(
         &self,
@@ -659,7 +660,8 @@ impl GrimodexServer {
 
     /// Remove a scene↔event stamp. knowledgeWrite gate.
     #[tool(
-        description = "Remove a chronicle scene↔event stamp (scene_id + event_id). Tracked. Disabled in readonly mode."
+        description = "Remove a chronicle scene↔event stamp (scene_id + event_id). Tracked. Disabled in readonly mode.",
+        annotations(destructive_hint = true)
     )]
     async fn unstamp_scene_event(
         &self,
@@ -692,7 +694,8 @@ impl GrimodexServer {
 
     /// Remove a causal edge between two events. knowledgeWrite gate.
     #[tool(
-        description = "Remove a causal edge between two chronicle events (cause_event_id → effect_event_id). Tracked. Disabled in readonly mode."
+        description = "Remove a causal edge between two chronicle events (cause_event_id → effect_event_id). Tracked. Disabled in readonly mode.",
+        annotations(destructive_hint = true)
     )]
     async fn remove_event_relation(
         &self,
@@ -1445,6 +1448,39 @@ mod tool_route_tests {
         assert_eq!(policy_writes.len(), WRITE_TOOL_PAYLOADS.len());
         assert_eq!(ledger_writes.len(), 14);
         assert_eq!(ledger_writes, policy_writes);
+    }
+
+    #[test]
+    fn data_deleting_tools_carry_destructive_hint_only() {
+        // tools/list と同じ一覧から、削除の道具だけに破壊的操作の印が出ることを確かめる。
+        let mut destructive: Vec<String> = GrimodexServer::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.destructive_hint)
+                    == Some(true)
+            })
+            .map(|tool| tool.name.to_string())
+            .collect();
+        destructive.sort();
+        assert_eq!(
+            destructive,
+            vec![
+                "delete_event".to_string(),
+                "remove_event_relation".to_string(),
+                "unstamp_scene_event".to_string(),
+            ]
+        );
+        for tool in GrimodexServer::tool_router().list_all() {
+            let hint = tool.annotations.as_ref().and_then(|a| a.destructive_hint);
+            assert!(
+                hint.is_none() || destructive.iter().any(|name| name == tool.name.as_ref()),
+                "{} must not carry a destructive hint",
+                tool.name
+            );
+        }
     }
 
     #[test]

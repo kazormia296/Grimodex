@@ -10,7 +10,10 @@ import {
 } from "@/application/lifecycle/quiescenceCoordinator";
 import type { LifecycleTransitionInput } from "@/application/lifecycle/lifecycleTrace";
 import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard";
-import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import {
+  captureChatSwitchGuard,
+  getActiveTurnStopper,
+} from "@/lib/activeTurnStopRegistry";
 import { settleCurrentTimelapseGenesisBeforeQuiescence } from "./genesisBarrier";
 
 let preparingSwitches = 0;
@@ -33,23 +36,25 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
   reason: QuiescenceLeaseReason,
   options?: LeaseAfterGenesisOptions,
 ): Promise<QuiescenceLease> {
+  // 準備を始めるだけで別の会話にも取消しが届くため、先に断る。
+  const canSwitch =
+    reason === "audit-export" ? () => true : captureChatSwitchGuard();
+  if (!canSwitch()) return Promise.reject(switchRefusedError());
   getActiveTurnStopper()?.cancelPendingRetry?.();
+  if (!canSwitch()) return Promise.reject(switchRefusedError());
   const switching = reason === "project-load" || reason === "workspace-open";
   // 呼び手の入口と同じ条件にする。確かめられない提案の差分は切替を止めないので、流す。
   const pendingDiff = isInlineAiBlockingLeave;
   // ほかの枠がある間は予約も読み取りも閉じているので、流さない。確定待ちの AI の
   // 差分がある間は呼び手が切替を断るので、保存も走らせない。
-  if (!switching || !canScheduleQuiescenceMutation() || pendingDiff()) {
-    return acquireAfterGenesis(reason, options);
-  }
-  const responding = () => getActiveTurnStopper()?.isActive() === true;
-  const wasResponding = responding();
+  const drain = switching && canScheduleQuiescenceMutation() && !pendingDiff();
   // 枠を取るまでは画面が使える。その間に AI の差分や応答が始まると、呼び手の入口の
   // 確認が古くなるので、枠を取らずに切替を止める。
-  const startedAi = () => pendingDiff() || (!wasResponding && responding());
+  const startedAi = () => (drain && pendingDiff()) || !canSwitch();
   const refuseIfAiStarted = () => {
     if (startedAi()) throw switchRefusedError();
   };
+  if (!drain) return acquireAfterGenesis(reason, options, refuseIfAiStarted);
   preparingSwitches++;
   return drainWritersBeforeReadSeal(startedAi)
     .then(() => {
@@ -64,7 +69,7 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
 function acquireAfterGenesis(
   reason: QuiescenceLeaseReason,
   options: LeaseAfterGenesisOptions | undefined,
-  beforeAcquire?: () => void,
+  beforeAcquire: () => void,
 ): Promise<QuiescenceLease> {
   const preparation = prepareQuiescenceLease(reason);
   return (async () => {
@@ -108,7 +113,7 @@ function acquireAfterGenesis(
           "AbortError",
         );
       }
-      beforeAcquire?.();
+      beforeAcquire();
       return preparation.acquire(
         options?.transition ? { transition: options.transition } : undefined,
       );

@@ -107,7 +107,15 @@ async function fixture(open = true, emptyResource = false) {
     ): MastraAgentTurnStartRequest;
   };
   const request = startRequest({ projectId });
-  const storage = new NativeMemoryStorage(native, projectId);
+  const pastKey = { runId: "past-run", turnId: "past-turn" };
+  const storage = new NativeMemoryStorage(
+    native,
+    projectId,
+    undefined,
+    undefined,
+    undefined,
+    () => pastKey,
+  );
   const now = new Date();
   const resourceId = randomUUID();
   if (emptyResource) {
@@ -332,6 +340,7 @@ async function fixture(open = true, emptyResource = false) {
     pending,
     counts,
     storage,
+    pastKey,
     resourceId,
     native,
     run,
@@ -611,6 +620,18 @@ it.each([
       key: "observationalMemory",
       value: true,
     });
+    await f.native.agentRunStart({
+      ...f.pastKey,
+      projectId: f.request.projectId,
+      chatSessionId: f.request.chatSessionId,
+      route: "mastra",
+      mastraMemoryTurn: true,
+      originUserMessageId: "past-user",
+      originAssistantMessageId: "past",
+      modelProviderId: "fixture",
+      modelId: "fixture",
+      endpointHash: "fixture",
+    });
     await f.storage.saveMessages({
       messages: [
         {
@@ -625,6 +646,11 @@ it.each([
           },
         },
       ],
+    });
+    await f.native.agentRunFinishWithoutMessages!({
+      runId: f.pastKey.runId,
+      expectedVersion: 0,
+      target: "completed",
     });
   }
   const base = f.counts();

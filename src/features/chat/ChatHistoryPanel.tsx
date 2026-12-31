@@ -13,6 +13,7 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { PanelHeader } from "@/features/layout/PanelHeader";
 import { SessionCard } from "./components/SessionCard";
+import { SessionActivity } from "./components/SessionActivity";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -69,7 +70,6 @@ export function ChatHistoryPanel() {
   } = useChatHistoryStore();
 
   const activeSessionId = useChatStore((s) => s.activeSessionId);
-  const waiting = useChatStore((s) => s.pendingUserQuestionBySession);
   const selectSession = useChatStore((s) => s.selectSession);
 
   const nodes = useTreeStore((s) => s.nodes);
@@ -351,11 +351,7 @@ export function ChatHistoryPanel() {
                         ? (nodeMap[group.nodeId]?.title ?? group.nodeId)
                         : "Project scope"}{" "}
                   › {group.sessionTitle}
-                  {waiting.has(sessionId) && (
-                    <span className="ml-1 text-primary">
-                      {t("chat.waitingForAnswer")}
-                    </span>
-                  )}
+                  <SessionActivity sessionId={sessionId} inline />
                   <span className="ml-1 font-normal opacity-60">
                     ({group.hits.length})
                   </span>

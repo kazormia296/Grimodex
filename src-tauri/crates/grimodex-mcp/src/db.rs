@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
+mod attribution_v2;
+
 // ─── Schema types ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2915,7 +2917,14 @@ pub fn chronicle_create_event(
     let reveal_scene_id = input.reveal_scene_id.filter(|s| !s.is_empty());
 
     in_immediate_tx(conn, |conn| {
-        require_event_date(input.start_time, start_granularity)?;
+        grimodex_core::chronicle_time::validate_event_create_dates(
+            input.start_time,
+            input.start_minute,
+            start_granularity,
+            input.end_time,
+            input.end_minute,
+            end_granularity,
+        )?;
         let canonical_start = normalize_chronicle_timestamp(ChronicleTimestamp {
             day: input.start_time,
             minute: input.start_minute,
@@ -3661,6 +3670,7 @@ pub(crate) mod tests {
     use grimodex_core::summary_document::summary_doc_from_plain;
     use rusqlite::Connection;
 
+    mod attribution_report_v2;
     mod phase_detail_hidden;
     mod summary_attribution_fixture;
     mod summary_documents;
@@ -4098,6 +4108,7 @@ pub(crate) mod tests {
                 scene_id TEXT NOT NULL,
                 event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 incarnation_token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'unclassified',
                 PRIMARY KEY (scene_id, event_id)
             );
             CREATE TABLE event_relations (
@@ -6506,6 +6517,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_chronicle_create_accepts_undated_event() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        let input = chronicle_create_input("undated", None, None, "none", None, None, "none");
+        let created = chronicle_create_event(&conn, input).unwrap();
+        let saved = chronicle_date_state(&conn, &created.entity_id);
+        assert_eq!(saved.start_time, None);
+        assert_eq!(saved.start_granularity, "none");
+        assert_eq!(saved.end_time, None);
+        assert_eq!(saved.end_granularity, "none");
+    }
+
+    #[test]
     fn test_chronicle_create_rejects_invalid_dates_without_side_effects() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
@@ -6546,6 +6570,14 @@ pub(crate) mod tests {
                     "time",
                 ),
                 "must not precede start timestamp",
+            ),
+            (
+                chronicle_create_input("hidden day", Some(0), None, "none", None, None, "none"),
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
+            ),
+            (
+                chronicle_create_input("end minute", Some(0), None, "day", None, Some(1), "none"),
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
                 chronicle_create_input("coarse without day", None, None, "day", None, None, "none"),
@@ -6598,7 +6630,7 @@ pub(crate) mod tests {
                 Some(18 * 60),
                 "day",
                 Some(11),
-                Some(20 * 60),
+                Some(121),
                 "none",
             ),
         )
@@ -6630,7 +6662,7 @@ pub(crate) mod tests {
         let initial_token: String = conn
             .query_row(
                 "SELECT incarnation_token FROM scene_events
-                 WHERE scene_id = 's1' AND event_id = ?1",
+                 WHERE scene_id = 's1' AND event_id = ?1 AND kind = 'unclassified'",
                 params![created.entity_id],
                 |row| row.get(0),
             )
@@ -6660,7 +6692,7 @@ pub(crate) mod tests {
         let replacement_token: String = conn
             .query_row(
                 "SELECT incarnation_token FROM scene_events
-                 WHERE scene_id = 's1' AND event_id = ?1",
+                 WHERE scene_id = 's1' AND event_id = ?1 AND kind = 'unclassified'",
                 params![created.entity_id],
                 |row| row.get(0),
             )

@@ -93,6 +93,14 @@ pub struct SkippedLink {
     pub kind: String,
     pub reason: String,
     pub count: usize,
+    #[serde(default, rename = "versionCounts", skip_serializing_if = "Option::is_none")]
+    pub version_counts: Option<VersionCounts>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
+pub struct VersionCounts {
+    pub total: usize,
+    pub restored: usize,
 }
 
 fn require_non_empty(value: &str, name: &str) -> anyhow::Result<()> {
@@ -819,7 +827,7 @@ fn restore_snippet_in_tx(
     let new_id = restore_id("snippet", item_id);
     let mut broken_links = Vec::new();
     let scene_id = match optional_string(payload, "sceneId") {
-        Some(scene_id) if project_row_exists(conn, "tree_nodes", "id", &scene_id, project_id)? => {
+        Some(scene_id) if phases::scene_exists(conn, project_id, &scene_id)? => {
             Some(scene_id)
         }
         Some(_) => {
@@ -972,7 +980,7 @@ fn restore_foreshadow_in_tx(
     let new_id = restore_id("foreshadow", item_id);
     let mut broken_links = Vec::new();
     let payoff_scene_id = match optional_string(payload, "payoffSceneRef") {
-        Some(scene_id) if project_row_exists(conn, "tree_nodes", "id", &scene_id, project_id)? => {
+        Some(scene_id) if phases::scene_exists(conn, project_id, &scene_id)? => {
             Some(scene_id)
         }
         Some(_) => {
@@ -1168,10 +1176,12 @@ pub fn restore(
             if links.as_ref().is_none_or(|outcome| outcome.unrecorded) {
                 restored.broken_links.push("linksNotSaved".into());
             }
-            if let Some(outcome) = links {
-                skipped_links = outcome.skipped;
-                phase_events.extend(outcome.events);
-            }
+            let mut outcome = links.unwrap_or_default();
+            links::finish(
+                &tx, &payload.project_id, &trash_row.1, &item_payload, &mut restored, &mut outcome,
+            )?;
+            skipped_links = outcome.skipped;
+            phase_events.extend(outcome.events);
         }
         if trash_row.1 == "foreshadow" {
             // 伏線の持ち物は控えないので、削除の履歴から件数だけを知らせる。
@@ -1183,8 +1193,39 @@ pub fn restore(
                 Some(unsaved) => skipped_links = unsaved,
                 None => restored.broken_links.push("linksNotSaved".into()),
             }
+            if let Some(original) = item_payload["originalId"].as_str() {
+                let mut outcome = links::restore(
+                    &tx, &payload.project_id, "foreshadow", original, &payload.item_id, &restored.new_id, false,
+                )?.unwrap_or_default();
+                links::finish(
+                    &tx, &payload.project_id, "foreshadow", &item_payload, &mut restored, &mut outcome,
+                )?;
+                skipped_links.extend(outcome.skipped);
+                phase_events.extend(outcome.events);
+            }
         }
         let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
+        // 同じ復元で作った本体や段階の参照は、最終状態を復元の事象に含める。
+        let mut changes: Vec<NarrativeChangeEventInput> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        for event in phase_events {
+            if event.object_key == object_key {
+                continue;
+            }
+            let index = *positions.entry(event.object_key.clone()).or_insert(changes.len());
+            if let Some(prior) = changes.get_mut(index) {
+                prior.after_version = event.after_version;
+                prior.after_digest = event.after_digest;
+                if prior.mutation_kind != "restore" {
+                    prior.changed_paths.extend(event.changed_paths);
+                    prior.changed_paths.sort();
+                    prior.changed_paths.dedup();
+                    prior.structural_impact = Some(json!({ "changedPaths": prior.changed_paths }));
+                }
+            } else {
+                changes.push(event);
+            }
+        }
         let feed_state = restored_feed_state(&tx, &payload.project_id, &object_key, &restored)?;
         let occurred_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let timestamp = Utc::now().timestamp_millis();
@@ -1235,7 +1276,7 @@ pub fn restore(
                     text_impact: None,
                     structural_impact: Some(json!({ "changedPaths": ["/"] })),
                 })
-                .chain(phase_events)
+                .chain(changes)
                 .collect(),
             },
         )?;
@@ -1317,7 +1358,6 @@ pub fn prune(
         for (table, time) in [
             ("trash_items", "deleted_at"),
             ("trash_restored_ids", "created_at"),
-            ("trash_pending_links", "created_at"),
         ] {
             tx.execute(
                 &format!(
@@ -1334,6 +1374,7 @@ pub fn prune(
                 params![project_id, max_count],
             )?;
         }
+        links::prune_pending(&tx, &project_id, &cutoff, max_count)?;
         let count = tx.query_row(
             "SELECT count(*) FROM trash_items WHERE project_id=?1",
             [&project_id],

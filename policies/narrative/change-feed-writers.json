@@ -2455,6 +2455,63 @@
       "canonical": { "origin": "renderer", "opType": "plot.thread.delete" }
     },
     {
+      "id": "plot.plan.create.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "An author's unplaced plan is not narrative evidence or a scene marker.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
+        "symbol": "create"
+      },
+      "routes": [],
+      "writerIds": ["plot_threads.plan"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
+      "id": "plot.plan.update.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Editing an author's plan does not change narrative evidence.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
+        "symbol": "update"
+      },
+      "routes": [],
+      "writerIds": ["plot_threads.plan"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
+      "id": "plot.plan.delete.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Removing an author's plan does not delete narrative evidence.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
+        "symbol": "delete"
+      },
+      "routes": [],
+      "writerIds": ["plot_threads.plan"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
       "id": "plot.marker.create.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
@@ -4365,6 +4422,46 @@
         "transactionId"
       ],
       "canonical": { "origin": "agent", "opType": "event.scene-link" }
+    },
+    {
+      "id": "agent.event.scene-kind-set",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "authorityVariants": [
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]}
+      ],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Changing a scene link kind affects the event's offpage status.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/agent_writes.rs","symbol":"agent_scene_event_set_kind_impl"},
+      "routes": [
+        {"surface":"electron-ipc","name":"agent_scene_event_set_kind","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"agent_scene_event_set_kind","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["chronicle.event"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
+      "canonical": {"origin":"agent","opType":"event.scene-kind"},
+      "runtimeEvidence": {
+        "schemaVersion": 1,
+        "status": "verified",
+        "evidenceId": "scene-kind-set-regressions",
+        "commands": [
+          "pnpm test:electron --run electron/main/ipc.test.ts",
+          "pnpm exec vitest run --config vitest.electron-native.config.ts electron/main/deleteReferenceFeed.pipeline.spec.ts",
+          "pnpm test --run src/lib/browser-mock.canonical-writers.test.ts src/lib/browser-mock.domain-parity.test.ts",
+          "node scripts/quality/validate-change-feed-writers.mjs --require-runtime-coverage"
+        ],
+        "testFiles": [
+          "electron/main/ipc.test.ts",
+          "electron/main/deleteReferenceFeed.pipeline.spec.ts",
+          "electron/shared/ipcContract.test.ts",
+          "src/lib/browser-mock.canonical-writers.test.ts",
+          "src/lib/browser-mock.domain-parity.test.ts",
+          "scripts/quality/validate-change-feed-writers.test.mjs"
+        ],
+        "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+      }
     },
     {
       "id": "agent.event.scene-link-batch",

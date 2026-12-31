@@ -1,6 +1,6 @@
 import { isAgentEventSecretInputSupported } from "@/../electron/shared/agentEventSecretWritePolicy";
 import { isAgentForeshadowSecretInputSupported } from "@/../electron/shared/agentForeshadowSecretWritePolicy";
-import { TOOL_MAP } from "./toolDefinitions";
+import { requireToolCatalog } from "./toolCatalog";
 
 export const UNSUPPORTED_EVENT_SECRET_ERROR =
   "secret is no longer supported: events cannot be hidden from the AI. Omit it.";
@@ -18,7 +18,8 @@ export function unsupportedWriteToolInput(
   if (!isAgentForeshadowSecretInputSupported(name, params))
     return UNSUPPORTED_FORESHADOW_SECRET_ERROR;
 
-  const properties = TOOL_MAP.get(name)?.inputSchema.properties;
+  const properties =
+    requireToolCatalog().TOOL_MAP.get(name)?.inputSchema.properties;
   if (!properties) return null;
   // These older calls can carry secret=false even though current schemas omit it.
   const legacySecret =

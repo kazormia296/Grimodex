@@ -85,6 +85,9 @@ export function ChatDialogs({
       contextMenu.messageRole !== "assistant" ||
       regenerationSourceUser(state.messages, contextMenu.messageId) !== null,
   );
+  const sessionsLoading = useChatStore(
+    (state) => state.isLoadingSessions || state.isLoadingMessages,
+  );
   const resolvedPromptProvider = promptViewSnapshot?.provider ?? promptProvider;
   const promptContextWindow = promptViewSnapshot?.model
     ? (promptViewSnapshot.contextWindow ??
@@ -123,7 +126,7 @@ export function ChatDialogs({
           sceneTitle={sceneTitle}
           activeSceneId={activeSceneId ?? ""}
           onClose={onCloseSessions}
-          mutationsDisabled={contextMutationsDisabled}
+          mutationsDisabled={sessionsLoading}
         />
       )}
       {contextMenu && (

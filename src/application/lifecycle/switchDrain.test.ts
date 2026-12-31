@@ -178,6 +178,20 @@ describe.each(["project-load", "workspace-open"] as const)(
       expect(isQuiescenceLeaseActive()).toBe(false);
     });
 
+    it("準備中に別の回が始まり終了したら応答中の真偽値が同じでも断る", async () => {
+      let generation = 1;
+      registerActiveTurnStopper({
+        isActive: () => true,
+        scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+        stop: vi.fn(),
+      });
+      writer.afterSave = () => {
+        generation++;
+      };
+      await expect(switchScope(reason)).rejects.toThrow(StrictQuiescenceError);
+      expect(isQuiescenceLeaseActive()).toBe(false);
+    });
+
     it("1 回きりの書込みが流しの間に失敗したら、切替を止める", async () => {
       let fail!: (error: Error) => void;
       void trackPendingEditorWrite(

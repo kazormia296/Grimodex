@@ -54,7 +54,8 @@ export interface AgentApprovalRequest {
   readonly toolName: string;
   readonly model: string | null;
   readonly modelInput: Record<string, unknown>;
-  readonly observed: AgentApprovalObservation | null;
+  readonly observed: AgentApprovalTarget | null;
+  readonly onTreeCommitted?: (updates: unknown, versions: unknown) => void;
   readonly run: AgentApprovalRunHandle;
   readonly signal: AbortSignal;
 }
@@ -243,9 +244,12 @@ function canonicalVersions(
 }
 
 function sameObservation(
+  toolName: string,
   observed: AgentApprovalObservation | null,
   target: AgentApprovalTarget,
 ): boolean {
+  if (toolName === "apply_ai_tree_plan" && !target.treeStateHash) return false;
+  if (observed?.treeStateHash !== target.treeStateHash) return false;
   if (observed === null)
     return (
       target.basis === null &&
@@ -629,7 +633,11 @@ export function createAgentApprovalExchange<
     let targetMatches = false;
     if (target !== null) {
       try {
-        targetMatches = sameObservation(originalTarget, target);
+        targetMatches = sameObservation(
+          request.toolName,
+          originalTarget,
+          target,
+        );
       } catch {
         targetMatches = false;
       }
@@ -851,7 +859,7 @@ export function createAgentApprovalExchange<
     let release: ((counted: boolean) => void) | null | undefined;
     try {
       let modelInput: Record<string, unknown>;
-      let observed: AgentApprovalObservation | null;
+      let observed: AgentApprovalRequest["observed"];
       try {
         modelInput = cloneFrozenJson(input.modelInput);
         if (!Object.hasOwn(input, "observed"))
@@ -900,7 +908,11 @@ export function createAgentApprovalExchange<
         return { kind: "refused", reason: "target_unreadable" };
       let observationMatches = false;
       try {
-        observationMatches = sameObservation(observed, target);
+        observationMatches = sameObservation(
+          captured.toolName,
+          observed,
+          target,
+        );
       } catch {
         observationMatches = false;
       }

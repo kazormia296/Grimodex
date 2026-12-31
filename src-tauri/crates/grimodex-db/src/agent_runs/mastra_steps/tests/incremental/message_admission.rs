@@ -37,8 +37,9 @@ fn assert_empty(db: &Database) {
 fn 待機中の自分の返答は破棄で消える() {
     for state in ["waiting_user", "waiting_approval"] {
         let db = started();
+        save_owned(&db, "sdk-assistant", "assistant").unwrap();
         execute(&db, &format!("UPDATE agent_runs SET status='{state}'"));
-        save(&db, "sdk-assistant", "assistant").unwrap();
+        assert_eq!(save_owned(&db, "late", "assistant").unwrap(), refused());
         assert_eq!(
             checkpoint(&db)["writtenMessageIds"],
             json!(["sdk-assistant"])
@@ -52,7 +53,13 @@ fn 待機中の自分の返答は破棄で消える() {
 #[test]
 fn 同じ会話の別の窓の行は破棄後も残る() {
     for state in ["running", "waiting_user", "waiting_approval", "finalizing"] {
-        let db = started();
+        let db = current_schema_memory().unwrap();
+        seed_sessions(&db);
+        start(&db, "other", "s", RunRoute::Mastra, true);
+        save_row(&db, "other-window", "assistant", "other").unwrap();
+        finish_run_without_messages(&db, "other", "owner", 0, TerminalOutcome::Completed).unwrap();
+        begin(&db, &initial()).unwrap();
+        save_owned(&db, "sdk-assistant", "assistant").unwrap();
         if state == "finalizing" {
             begin_finalizing(
                 &db,
@@ -65,15 +72,23 @@ fn 同じ会話の別の窓の行は破棄後も残る() {
             )
             .unwrap();
         } else {
-            execute(&db, &format!("UPDATE agent_runs SET status='{state}'"));
+            execute(
+                &db,
+                &format!("UPDATE agent_runs SET status='{state}' WHERE run_id='m'"),
+            );
         }
-        save(&db, "other-window", "assistant").unwrap();
-        save(&db, "sdk-assistant", "assistant").unwrap();
+        assert_eq!(
+            save_row(&db, "late", "assistant", "other").unwrap(),
+            refused()
+        );
         assert_eq!(
             checkpoint(&db)["writtenMessageIds"],
             json!(["sdk-assistant"])
         );
-        execute(&db, "UPDATE agent_runs SET status='interrupted'");
+        execute(
+            &db,
+            "UPDATE agent_runs SET status='interrupted' WHERE run_id='m'",
+        );
         runs::discard_run(&db, "m", "owner", i64::from(state == "finalizing")).unwrap();
         assert_eq!(
             scalar::<String>(&db, "SELECT group_concat(id) FROM chat_messages"),
@@ -85,7 +100,7 @@ fn 同じ会話の別の窓の行は破棄後も残る() {
 #[test]
 fn 取り込み済みの質問と次の返答を一緒に保存する() {
     let db = started();
-    save(&db, "question", "user").unwrap();
+    save_owned(&db, "question", "user").unwrap();
     execute(&db, "INSERT INTO nir1_generation_message_versions(id,project_id,session_id,message_id,origin,body_digest,created_at_ms)
         VALUES ('v','p','s','question','human','sha256:test',1);
         DELETE FROM chat_messages WHERE id='question';");
@@ -105,13 +120,13 @@ fn 取り込み済みの質問と次の返答を一緒に保存する() {
 fn 編集と再生成の後は新しい行の本文を保つ() {
     for role in ["user", "assistant"] {
         let db = started();
-        save(&db, "old", role).unwrap();
+        save_owned(&db, "old", role).unwrap();
         crate::chat_typed_writes::delete_messages_by_ids(
             &db,
             serde_json::from_value(json!({"messageIds":["old"]})).unwrap(),
         )
         .unwrap();
-        save(&db, "replacement", role).unwrap();
+        save_owned(&db, "replacement", role).unwrap();
         let mut old = message("old");
         old["role"] = json!(role);
         old["previouslyStored"] = json!(true);
@@ -175,25 +190,40 @@ fn 本文が更新された行への保存と更新は作者の文を保つ() {
 }
 
 #[test]
-fn 記録なしの保存でも既読行と新規行を区別する() {
-    let db = current_schema_memory().unwrap();
-    seed_sessions(&db);
-    save(&db, "read", "assistant").unwrap();
+fn 鍵なしの保存は削除済みと新規の行を拒み既存行だけを更新する() {
+    let db = started();
+    let saved = write(
+        &db,
+        keyed(json!([message("read"), message("existing")])),
+        "owner",
+    );
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 2);
     execute(&db, "DELETE FROM chat_messages WHERE id='read'");
     let mut known = message("read");
     known["previouslyStored"] = json!(true);
+    let mut existing = message("existing");
+    existing["content"]["parts"][1]["text"] = json!("updated");
     let result = message_write(
         &db,
-        serde_json::from_value(json!({"operation":"save","messages":[known,message("new")]}))
-            .unwrap(),
+        serde_json::from_value(
+            json!({"operation":"save","messages":[known,message("new"),existing]}),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(result["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(result["messages"][0]["id"], "new");
-    assert_eq!(result["refusedNewMessages"], 1);
+    assert_eq!(result["messages"][0]["id"], "existing");
+    assert_eq!(result["refusedNewMessages"], 2);
     assert_eq!(
-        scalar::<String>(&db, "SELECT group_concat(id) FROM chat_messages"),
-        "new"
+        scalar::<String>(
+            &db,
+            "SELECT group_concat(id||':'||content) FROM chat_messages"
+        ),
+        "existing:updated"
+    );
+    assert_eq!(
+        checkpoint(&db)["writtenMessageIds"],
+        json!(["read", "existing"])
     );
 }
 
@@ -239,7 +269,7 @@ fn 新規行の鍵と所有者と会話と作品を独立に照合する() {
 }
 
 #[test]
-fn 実行中の記憶の回だけに新規行を控える() {
+fn 実行中の記憶の回だけに新規行を控え鍵なしの保存は拒む() {
     let db = started();
     let result = write(&db, keyed(json!([message("running")])), "owner");
     assert!(result.get("refusedNewMessages").is_none());
@@ -271,9 +301,9 @@ fn 実行中の記憶の回だけに新規行を控える() {
         start(&db, "m", "s", route, false);
         assert_eq!(write(&db, request.clone(), "owner"), refused());
         assert_empty(&db);
-        let saved = save(&db, "reply", "assistant").unwrap();
-        assert_eq!(saved["messages"][0]["id"], "reply");
-        assert!(saved.get("refusedNewMessages").is_none());
+        let unkeyed = json!({"operation":"save", "messages":[message("reply")]});
+        assert_eq!(write(&db, unkeyed, "owner"), refused());
+        assert_empty(&db);
     }
 }
 
@@ -399,7 +429,7 @@ fn 終端後の混在保存は既存行を更新し新規行の拒否だけ数�
         TerminalOutcome::UserStop,
     ] {
         let db = started();
-        save(&db, "stored", "assistant").unwrap();
+        save_owned(&db, "stored", "assistant").unwrap();
         finish_run_without_messages(&db, "m", "owner", 0, outcome).unwrap();
         let mut existing = message("stored");
         existing["previouslyStored"] = json!(true);

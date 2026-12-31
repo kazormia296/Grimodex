@@ -11,6 +11,7 @@ import {
   type AgentApprovalRunHandle,
 } from "./agentApprovalExchange.js";
 import { readAgentApprovalEventPreview } from "./agentApprovalEventPreview.js";
+import { canonicalAgentToolInput } from "./agentToolInputDigest.js";
 import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import type {
@@ -61,7 +62,8 @@ function makeDb() {
     );
     CREATE TABLE scene_events (
       scene_id TEXT NOT NULL, event_id TEXT NOT NULL,
-      incarnation_token TEXT NOT NULL, PRIMARY KEY(scene_id, event_id)
+      incarnation_token TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'unclassified',
+      PRIMARY KEY(scene_id, event_id)
     );
     CREATE TABLE event_relations (
       project_id TEXT NOT NULL, cause_event_id TEXT NOT NULL,
@@ -162,6 +164,61 @@ const participant = {
 };
 
 describe("event approval previews", () => {
+  it.each([{}, { startGranularity: "none", endGranularity: "none" }])(
+    "sends an undated create for approval: %j",
+    async (fields) => {
+      const { readDb } = makeDb();
+      const agentEventCreatePreview = vi
+        .fn()
+        .mockResolvedValue(JSON.stringify(plannedPreview));
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: { backend: { agentEventCreatePreview } },
+      });
+      const input = { title: "Undated", ...fields };
+      const result = await read(requestFor("p1", "create_event", input));
+      expect(result?.cardFacts?.eventPreview).toEqual(plannedPreview);
+      const approved = canonicalAgentToolInput(
+        "create_event",
+        input,
+        true,
+        "effective",
+        "model",
+      );
+      const payload = { ...input, startTime: null, precision: "unknown" };
+      expect(approved).not.toEqual(
+        canonicalAgentToolInput("create_event", {
+          ...payload,
+          precision: "exact",
+        }),
+      );
+      expect(approved).toEqual(
+        canonicalAgentToolInput("create_event", payload),
+      );
+      expect(approved).not.toEqual(
+        canonicalAgentToolInput("create_event", { ...payload, startTime: 0 }),
+      );
+      expect(agentEventCreatePreview).toHaveBeenCalledWith({
+        projectId: "p1",
+        payload: expect.objectContaining({
+          ...input,
+          startTime: null,
+          endTime: null,
+          precision: "unknown",
+        }),
+      });
+    },
+  );
+
+  it("keeps exact as the dated default for input matching", () => {
+    expect(canonicalAgentToolInput("create_event", { startTime: 0 })).toEqual(
+      canonicalAgentToolInput("create_event", {
+        startTime: 0,
+        precision: "exact",
+      }),
+    );
+  });
+
   it("sends create defaults and update and participant patches, adding basis only for participants", async () => {
     const { readDb, statements } = makeDb();
     const backend = {
@@ -368,7 +425,13 @@ describe("event approval previews", () => {
       { participantCodexIds: ["entry-1", ""] },
     ],
     ["create_event", eventCreateInput, { sceneIds: "scene-1" }],
-    ["create_event", eventCreateInput, { startTime: undefined }],
+    ["create_event", eventCreateInput, { startTime: undefined, endTime: 1 }],
+    [
+      "create_event",
+      eventCreateInput,
+      { startTime: undefined, startGranularity: "day" },
+    ],
+    ["create_event", eventCreateInput, { startGranularity: "none" }],
     ["create_event", eventCreateInput, { precision: undefined }],
     ["update_event", eventUpdateInput, { title: " New event " }],
     ["update_event", eventUpdateInput, { note: " note " }],
@@ -964,7 +1027,7 @@ describe("createAgentApprovalTargetReader", () => {
     sqlite.exec(`
       INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-2', 'p1', 'Second', 1);
       INSERT INTO event_participants VALUES ('event-1', 'entry-2', NULL), ('event-1', 'entry-1', 'private role');
-      INSERT INTO scene_events VALUES ('scene-1', 'event-1', '');
+      INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-1', 'event-1', '');
       INSERT INTO events (id, project_id, title, version) VALUES ('event-3', 'p1', 'Third', 1);
       INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-3', 'event-1');
     `);
@@ -1042,7 +1105,7 @@ describe("createAgentApprovalTargetReader", () => {
         start_minute = 75, end_minute = 135, primary_codex_id = 'entry-1',
         location_codex_id = 'location', reveal_scene_id = 'reveal' WHERE id = 'event-1';
       INSERT INTO event_participants VALUES ('event-1', 'entry-1', 'lead'), ('event-1', 'entry-2', NULL);
-      INSERT INTO scene_events VALUES ('scene-1', 'event-1', 'link');
+      INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-1', 'event-1', 'link');
       INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-2', 'event-1');
     `);
     const request = requestFor("p1", "delete_event", { eventId: "event-1" });
@@ -1157,7 +1220,7 @@ describe("createAgentApprovalTargetReader", () => {
 
   it.each([
     "INSERT INTO event_participants VALUES ('event-1', 'entry-other', 'role')",
-    "INSERT INTO scene_events VALUES ('scene-other', 'event-1', '')",
+    "INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-other', 'event-1', '')",
     "INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-other')",
     "INSERT INTO event_relations VALUES ('p1', 'event-other', 'event-1')",
     "INSERT INTO event_relations VALUES ('p2', 'event-1', 'event-2')",
@@ -1511,7 +1574,9 @@ describe("createAgentApprovalTargetReader", () => {
       refLabels: sceneLinkLabels,
       linkedBefore: false,
     });
-    sqlite.exec("INSERT INTO scene_events VALUES ('scene-1', 'event-1', '')");
+    sqlite.exec(
+      "INSERT INTO scene_events (scene_id, event_id, incarnation_token) VALUES ('scene-1', 'event-1', '')",
+    );
     const linkPresent = await read("stamp_scene_event", {
       sceneId: "scene-1",
       eventId: "event-1",
@@ -1686,10 +1751,14 @@ describe("createAgentApprovalTargetReader", () => {
     await expect(
       readTarget(
         requestFor("p1", "apply_ai_tree_plan", {
-          ops: [{ op: "create", tempId: "tmp:1" }],
+          ops: [
+            { op: "create", tempId: "tmp:1", parentRef: null },
+            { op: "create", tempId: "tmp:2", parentRef: "tmp:1" },
+          ],
         }),
       ),
     ).resolves.toMatchObject({
+      treeStateHash: expect.any(String),
       basis: null,
       baseVersions: null,
       expected: null,
@@ -1743,13 +1812,19 @@ describe("createAgentApprovalTargetReader", () => {
             parentRef: "scene-1",
             pos: { afterRef: "tmp:2" },
           },
-          { op: "create", tempId: "tmp:2", parentRef: "scene-other" },
+          {
+            op: "create",
+            tempId: "tmp:2",
+            parentRef: "new-parent",
+            pos: { afterRef: "scene-other" },
+          },
         ],
       }),
     );
     expect(result).toEqual({
       summary:
         '{"v":1,"tool":"apply_ai_tree_plan","count":1,"targets":[{"kind":"tree_node","id":"scene-1"}]}',
+      treeStateHash: expect.stringMatching(/^[0-9a-f]{64}$/),
       basis: [{ sourceKind: "tree_node", sourceId: "scene-1", version: "5" }],
       baseVersions: [{ id: "scene-1", version: 5 }],
       expected: null,
@@ -1765,39 +1840,97 @@ describe("createAgentApprovalTargetReader", () => {
       },
     });
     expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1"]);
+    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1", "new-parent"]);
     expect(query.mock.calls[1]?.[1]).toEqual([
       "p1",
-      "new-parent",
       "sibling",
       "old-parent",
       "scene-other",
     ]);
   });
 
-  it("gives create-only plans display labels even when the lookup fails", async () => {
+  it("同じ題の移動先を区別し、移動先の版だけの変化は照合に含めない", async () => {
+    const { sqlite, readDb } = makeDb();
+    insertNode(sqlite, "folder-1", "Folder");
+    insertNode(sqlite, "folder-2", "Folder");
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const read = (newParentRef: string) =>
+      readTarget(
+        requestFor("p1", "apply_ai_tree_plan", {
+          ops: [{ op: "move", nodeId: "scene-1", newParentRef }],
+        }),
+      );
+    const before = await read("folder-1");
+    expect(before?.treeStateHash).toBeDefined();
+    const other = await read("folder-2");
+    expect(other?.treeStateHash).toBeDefined();
+    expect(other?.treeStateHash).not.toBe(before?.treeStateHash);
+    sqlite.exec("UPDATE tree_nodes SET version = 2 WHERE id = 'folder-1'");
+    expect(await read("folder-1")).toEqual(before);
+    expect(await read("scene-other")).toBeNull();
+  });
+
+  it.each([false, true])(
+    "作成先の ID・題・親だけを照合し、別作品の作成先を拒む（混在: %s）",
+    async (mixed) => {
+      const { sqlite, readDb } = makeDb();
+      insertNode(sqlite, "folder-1", "Folder");
+      insertNode(sqlite, "folder-2", "Folder");
+      const readTarget = createAgentApprovalTargetReader({ readDb });
+      const read = (parentRef: string) =>
+        readTarget(
+          requestFor("p1", "apply_ai_tree_plan", {
+            ops: [
+              { op: "create", tempId: "tmp:1", parentRef },
+              ...(mixed ? [{ op: "rename", nodeId: "scene-1" }] : []),
+            ],
+          }),
+        );
+      const before = await read("folder-1");
+      expect(before?.treeStateHash).toBeDefined();
+      expect(before?.baseVersions).toEqual(
+        mixed ? [{ id: "scene-1", version: 5 }] : null,
+      );
+      expect((await read("folder-2"))?.treeStateHash).not.toBe(
+        before?.treeStateHash,
+      );
+      sqlite.exec("UPDATE tree_nodes SET version = 2 WHERE id = 'folder-1'");
+      expect(await read("folder-1")).toEqual(before);
+      for (const change of [
+        "parent_id = 'folder-2'",
+        "parent_id = NULL, title = 'Changed'",
+      ]) {
+        sqlite.exec(`UPDATE tree_nodes SET ${change} WHERE id = 'folder-1'`);
+        const after = await read("folder-1");
+        expect(after?.treeStateHash).toBeDefined();
+        expect(after?.treeStateHash).not.toBe(before?.treeStateHash);
+        expect(after?.basis).toEqual(before?.basis);
+      }
+      expect(await read("scene-other")).toBeNull();
+    },
+  );
+
+  it("作成だけの案でも作成先を読めなければ拒む", async () => {
     const query = vi.fn(makeDb().readDb);
     const readTarget = createAgentApprovalTargetReader({ readDb: query });
     const request = requestFor("p1", "apply_ai_tree_plan", {
       ops: [{ op: "create", tempId: "tmp:1", parentRef: "scene-1" }],
     });
-    const observation = {
+    await expect(readTarget(request)).resolves.toEqual({
       summary: '{"v":1,"tool":"apply_ai_tree_plan","count":0,"targets":[]}',
+      treeStateHash: expect.any(String),
       basis: null,
       baseVersions: null,
       expected: null,
-    };
-    for (const title of ["Scene one", null]) {
-      if (title === null)
-        query.mockRejectedValueOnce(new Error("label read failed"));
-      await expect(readTarget(request)).resolves.toEqual({
-        ...observation,
-        cardFacts: {
-          refLabels: new Map(),
-          treeNodes: new Map([["scene-1", { title, parentId: null }]]),
-        },
-      });
-    }
+      cardFacts: {
+        refLabels: new Map(),
+        treeNodes: new Map([
+          ["scene-1", { title: "Scene one", parentId: null }],
+        ]),
+      },
+    });
+    query.mockRejectedValueOnce(new Error("parent read failed"));
+    await expect(readTarget(request)).resolves.toBeNull();
     expect(query).toHaveBeenCalledTimes(2);
     await expect(
       readTarget(requestFor("p1", "apply_ai_tree_plan", { ops: [null] })),
@@ -1913,13 +2046,8 @@ describe("createAgentApprovalTargetReader", () => {
     });
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const modelInput = inputFor(toolName);
-      const target = await readTarget(requestFor("p1", toolName, modelInput));
-      expect(target).not.toBeNull();
-      const observed = {
-        basis: target!.basis,
-        baseVersions: target!.baseVersions,
-        expected: target!.expected,
-      };
+      const observed = await readTarget(requestFor("p1", toolName, modelInput));
+      expect(observed).not.toBeNull();
       const runId = `run-${toolName}`;
       const callId = `call-${toolName}`;
       const interactionId = `interaction-${toolName}`;

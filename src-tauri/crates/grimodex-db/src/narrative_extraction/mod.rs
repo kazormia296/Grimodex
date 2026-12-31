@@ -219,6 +219,11 @@ pub use material_membership_root::{
 };
 mod models;
 mod nir_feed_canonical;
+mod phase_fields;
+pub use phase_fields::{
+    decode_phase_field_value, read_phase_field_definition, PhaseFieldDefinition,
+    PhaseFieldOption, PhaseFieldReadError, PhaseFieldStoredValue,
+};
 mod phase_operations;
 mod phase_review;
 mod phase_snapshots;
@@ -551,6 +556,7 @@ pub use verify_coverage::VerifyCoverageCheck;
 
 pub(crate) use foreshadow_operations::collect_aggregate_snapshot;
 pub(crate) use foreshadow_undo::{
+    restore_foreshadow_scene_link,
     delete_snapshot_at_version, ensure_matches_snapshot as ensure_foreshadow_snapshot_matches,
     reapply_created_snapshot,
 };

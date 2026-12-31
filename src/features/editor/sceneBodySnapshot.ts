@@ -3,6 +3,7 @@ import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { sceneBeatRanges } from "@/features/attribution/sceneBeatRanges";
 
 const MAX_PREVIEW_BEATS = 8;
 const MAX_PREVIEW_CHARS = 60;
@@ -67,11 +68,20 @@ export interface SceneBodyDerivedSnapshot {
  * without issuing a second DB read immediately after save.
  */
 export function deriveSceneAiRatio(
-  snapshot: Pick<SceneBodyDerivedSnapshot, "charCount" | "authorshipSpans">,
+  snapshot: Pick<
+    SceneBodyDerivedSnapshot,
+    "charCount" | "authorshipSpans" | "contentJson"
+  >,
 ): number | undefined {
   let ai = 0;
   let unknown = 0;
+  const beatRanges = sceneBeatRanges(snapshot.contentJson);
   for (const span of snapshot.authorshipSpans) {
+    if (
+      beatRanges.some(([from, to]) => span.fromPos >= from && span.toPos <= to)
+    ) {
+      continue;
+    }
     const length = Math.max(0, span.toPos - span.fromPos);
     if (span.source === "ai") ai += length;
     else if (span.source === "unknown") unknown += length;

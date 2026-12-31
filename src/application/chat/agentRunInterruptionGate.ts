@@ -42,7 +42,14 @@ export function checkSelectedRun(
   const store = useAgentRunInterruptionStore;
   const { selection, byConversation, isIdle } = store.getState();
   const isBusy = () => isInterruptedRunBusy(store.getState(), selection);
-  const canProceed = () => isCurrent() && targetIsCurrent();
+  // 再開の読込中はまだ control がない。別会話からの送信もここで止める。
+  const startsTurn =
+    entry === "send" || entry === "continue" || entry === "regenerate";
+  const canProceed = () =>
+    (!startsTurn ||
+      [...store.getState().resuming.values()].every((op) => op.rechecking)) &&
+    isCurrent() &&
+    targetIsCurrent();
   if (checking || isBusy() || !canProceed()) return Promise.resolve(false);
   const pass = (statusIsCurrent = () => true) => {
     if (!cut) return entry === "discard" ? Promise.resolve(false) : true;
@@ -82,7 +89,10 @@ export function checkSelectedRun(
     cached.phase === "waiting_for_recovery";
   if (
     (cached === "none" && !requireMastra) ||
-    (waitingForRecovery && !cut && !requireMastra)
+    (waitingForRecovery &&
+      cached.originRoute !== "mastra" &&
+      !cut &&
+      !requireMastra)
   )
     return passKnownStatus(cached);
 
@@ -91,7 +101,9 @@ export function checkSelectedRun(
   checking = true;
   return (async () => {
     const run =
-      typeof cached === "object" && !waitingForRecovery
+      typeof cached === "object" &&
+      !waitingForRecovery &&
+      !(cut && cached.status === "mastra_active")
         ? cached
         : await store.getState().refresh();
     if (!canProceed() || store.getState().selection?.key !== selection.key)
@@ -138,13 +150,22 @@ export function checkSelectedRun(
         (unverified ||
           ("originRoute" in run && run.originRoute === "mastra")) &&
         requireMastra &&
-        (entry === "send" || entry === "continue" || entry === "regenerate")
+        startsTurn
       ) {
         requireMastra();
         return true;
       }
       if (!cut) return !unavailable && entry !== "discard";
-      if (run !== "none" && unverified) {
+      const mastraRecovery =
+        typeof run === "object" &&
+        run.status === "found" &&
+        run.originRoute === "mastra" &&
+        run.phase === "waiting_for_recovery";
+      if (
+        (run !== "none" && unverified) ||
+        (typeof run === "object" && run.status === "mastra_active") ||
+        mastraRecovery
+      ) {
         ensureAgentRunInterruptTranslations();
         toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
         return false;
@@ -175,7 +196,7 @@ export function checkSelectedRun(
     if (
       requireMastra &&
       interruptedRun.originRoute === "mastra" &&
-      (entry === "send" || entry === "continue" || entry === "regenerate")
+      startsTurn
     ) {
       if (!matchesRun()) return false;
       requireMastra();
@@ -292,8 +313,11 @@ export async function interruptedDeletionNote(
       if (!isCurrent()) return null;
       if (
         typeof status === "object" &&
-        status.status === "unavailable" &&
-        !canDiscardUnreadableRun(status)
+        ((status.status === "unavailable" &&
+          !canDiscardUnreadableRun(status)) ||
+          (status.status === "found" &&
+            status.originRoute === "mastra" &&
+            status.phase === "waiting_for_recovery"))
       ) {
         note = "deleteNoticeUnverified";
         continue;

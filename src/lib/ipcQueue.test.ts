@@ -6,6 +6,7 @@ import {
   enqueueIpc,
   enqueueTrackedMutationIpc,
   resetIpcQueueForTests,
+  waitForIpcMutationBarrierRelease,
 } from "./ipcQueue";
 import { flushQuiescenceProviderStage } from "./quiescenceProviders";
 
@@ -110,6 +111,22 @@ describe("enqueueIpc", () => {
     });
     expect(answer).not.toHaveBeenCalled();
     releaseBarrier();
+  });
+
+  it("完了通知の再送待ちは最後の書込み遮断が解除された時だけ起こす", async () => {
+    expect(waitForIpcMutationBarrierRelease()).toBeNull();
+    const first = acquireIpcMutationAdmissionBarrier();
+    const second = acquireIpcMutationAdmissionBarrier();
+    const wake = vi.fn();
+    const waiting = waitForIpcMutationBarrierRelease()!.then(wake);
+    first();
+    first();
+    await Promise.resolve();
+    expect(wake).not.toHaveBeenCalled();
+    second();
+    await waiting;
+    expect(wake).toHaveBeenCalledOnce();
+    expect(waitForIpcMutationBarrierRelease()).toBeNull();
   });
 
   it("starts timeout when execution begins, not while queued", async () => {

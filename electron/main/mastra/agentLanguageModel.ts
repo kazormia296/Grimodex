@@ -26,6 +26,7 @@ import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
 import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
 import { SHOW_FIGURE } from "../../shared/chatFigureTool.js";
+import { SHOW_PAGE } from "../../shared/chatPageTool.js";
 
 import {
   AgentModelError,
@@ -593,7 +594,10 @@ function parseBlock(value: unknown): AgentWireBlock {
     case "tool_use": {
       // 図の形式エラーは道具の検査で返し、会話を続ける。
       const input =
-        value.name === SHOW_FIGURE && !isRecord(value.input) ? {} : value.input;
+        (value.name === SHOW_FIGURE || value.name === SHOW_PAGE) &&
+        !isRecord(value.input)
+          ? {}
+          : value.input;
       if (
         typeof value.id !== "string" ||
         typeof value.name !== "string" ||
@@ -911,6 +915,7 @@ function assertSynchronousClosureResult(value: unknown, name: string): void {
 export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly send: AgentSend;
   readonly audit: AgentAuditSink<H>;
+  readonly agentOff?: true;
   /** main が持つ turn 開始時の tool 定義（`snapshotAgentTools` の結果）。名前で引いて元の定義へ戻す。 */
   readonly originalTools: readonly AgentWireToolDefinition[];
   /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
@@ -982,6 +987,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           grimodex.route.provider,
           grimodex.route,
           options.fixedRequestOptions,
+          options.agentOff,
         );
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);

@@ -2182,6 +2182,7 @@
       "clear": "スレッド focus を解除"
     },
     "sessions": "Sessions",
+    "replying": "返事中",
     "waitingForAnswer": "答えを待っている",
     "otherSessionWaitingForAnswer": "別の会話が答えを待っています",
     "newSession": "新しいセッションを作成",
@@ -3780,6 +3781,7 @@
     "linksNotSaved": "この記録は紐づけを保存していないため、紐づけは戻りません",
     "linksExpired": "紐づけの保存期限を過ぎていたため戻せません",
     "linksOnCopy": "紐づけはゴミ箱から復元した写しの側に付いています",
+    "versionsRestored": "版の履歴は {{versions}} 件のうち {{restored}} 件を戻しました",
     "linkCount": "{{kind}} {{count}} 件",
     "linkSeparator": "、",
     "linkKinds": {
@@ -3828,6 +3830,9 @@
       "childEntry": "子エントリ"
     },
     "linkReasons": {
+      "pending": "{{items}}：相手はゴミ箱にあります。相手を復元した時に結びます",
+      "limit": "{{items}}は、保存の上限を超えたため戻していません",
+      "expired": "{{items}}は、保存期限を過ぎていたため戻していません",
       "notFound": "{{items}}は、相手が見つからないため戻していません",
       "notRestored": "{{items}}は戻していません",
       "notSaved": "{{items}}は、控えがないため戻していません",
@@ -4482,6 +4487,8 @@
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
     "proposalSaveNotConfirmed": "本文の保存を確認できず、この提案は表示を見送りました。場面を開き直すと表示される場合があります。",
     "proposalSavePaused": "本文の保存を続けて確認できないため、この場面では提案の表示を止めました。場面を開き直すと再開します。",
+    "proposalSaveConfirmed": "本文の保存を確認できました。止めていた提案は、場面を開き直すと表示されます。本文が変わって位置が合わない提案は表示されません。",
+    "proposalSaveConfirmedUnavailable": "本文の保存を確認できました。本文が変わったため、残っていた提案は表示できません。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
@@ -4971,7 +4978,8 @@
         "map_source_links": "マップの出所の参照",
         "snippet_source_message": "スニペットの元のチャットメッセージ",
         "analysis_run_links": "分析の実行との関連",
-        "analysis_annotations": "分析の注釈"
+        "analysis_annotations": "分析の注釈",
+        "plot_thread_plans": "プロットの予定"
       }
     }
   },
@@ -5414,6 +5422,23 @@
     }
   },
   "externalMount": {
+    "missingScenes": {
+      "notice_one": "外部フォルダでファイルが見つからなくなったシーンが {{count}} 件あります。",
+      "notice_other": "外部フォルダでファイルが見つからなくなったシーンが {{count}} 件あります。",
+      "view": "シーンを見る",
+      "keep": "アプリの中に残す",
+      "dismiss": "知らせを閉じる",
+      "kept_one": "{{count}} 件のシーンをアプリの中に残しました。",
+      "kept_other": "{{count}} 件のシーンをアプリの中に残しました。",
+      "title": "見つからなくなったシーン",
+      "trash": "要らないシーンはここで削除できます。削除したシーンはゴミ箱に入ります。",
+      "noTrash": "要らないシーンはここで削除できます。ゴミ箱を使わない設定のため、削除したシーンはゴミ箱に入りません。",
+      "delete": "削除",
+      "close": "閉じる",
+      "empty": "見つからなくなったシーンはありません。",
+      "returnedOne": "見つからなくなっていたシーン「{{title}}」が戻りました。本文はファイルの内容です。前の本文はリビジョン履歴にあります。",
+      "returnedMany": "見つからなくなっていたシーン {{count}} 件が戻りました。本文はファイルの内容です。前の本文は、それぞれのリビジョン履歴にあります。"
+    },
     "title": "外部 MD ルート",
     "description": "Markdown ファイルのフォルダをマウントします。ファイルと双方向同期し、Git 管理は外部で行います。",
     "remove": "マウントを解除",
@@ -6391,7 +6416,14 @@
       "unknownThread": "（不明なスレッド）"
     }
   },
+  "phaseSourcePicker": {
+    "choices": "出典候補",
+    "confirm": "確定",
+    "emptyQuote": "引用が空です",
+    "noScene": "場面がありません"
+  },
   "chronicle": {
+    "undatedColumn": "日付なし",
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
     "detail": {
@@ -6410,6 +6442,12 @@
     "noProject": "プロジェクトを開いてください",
     "zoomIn": "拡大",
     "zoomOut": "縮小",
+    "temporalMode": "日付／前後",
+    "temporalDate": "日付",
+    "temporalBeforeAfter": "前後",
+    "temporalStorage": "置き場",
+    "sceneOrder": "場面の順",
+    "sceneOrderUnset": "作中順未設定",
     "unassigned": "未割当",
     "viewportLabel": "作中年表",
     "scrollbarLabel": "作中年表の水平スクロール",
@@ -6500,6 +6538,10 @@
     "pull": "シーンから取込",
     "pullHint": "参照シーンの作中時間をこのイベントへ取り込む",
     "linkedScenes": "参照シーン",
+    "sceneLinkKind": "結びの種類",
+    "sceneLinkDraw": "描く",
+    "sceneLinkTouch": "触れる",
+    "sceneLinkUnclassified": "未分類",
     "linkScene": "シーンを追加",
     "linkSceneSearch": "シーンを検索…",
     "noLinkedScenes": "参照シーンなし",

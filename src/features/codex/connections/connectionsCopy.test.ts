@@ -29,6 +29,23 @@ const copy = {
   kindLocation: ["場所", "Location"],
   kindItem: ["物", "Item"],
   kindLore: ["設定", "Lore"],
+  filterName: ["関係の名前", "Relation name"],
+  filterDirection: ["向き", "Direction"],
+  filterKind: ["間に入る項目の種類", "Kinds of entries in between"],
+  filterAll: ["全部", "All"],
+  filterActive: ["絞り込み中", "Filtered"],
+  filterClear: ["絞り込みを解除", "Clear filters"],
+  dirForward: ["登録の向きどおり", "Along the direction you set"],
+  dirReverse: ["逆向き", "Reverse"],
+  dirNone: ["向きなし", "No direction"],
+  filterZero: [
+    "絞り込みに合うつながりが見つかりません。",
+    "No connections match the filters.",
+  ],
+  filterZeroHint: [
+    "絞り込みを解除すると、つながりが出ます。",
+    "Clear the filters to see the connections.",
+  ],
   searching: ["つながりを調べています…", "Looking for connections…"],
   listHeading: [
     "見つかったつながり（間の項目が少ない順）",

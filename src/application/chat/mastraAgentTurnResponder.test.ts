@@ -14,6 +14,7 @@ const response = vi.hoisted(() => ({
   },
   toolExecutors: { executeTool: vi.fn() },
   showFigureTool: vi.fn(),
+  showPageTool: vi.fn(),
 }));
 
 vi.mock("@/lib/mastraAgentTurn", () => ({
@@ -23,6 +24,7 @@ vi.mock("@/lib/mastraAgentTurn", () => ({
 vi.mock("@/features/chat/agent/appHelpTools", () => response.help);
 vi.mock("@/features/chat/agent/chatFigureTools", () => ({
   showFigureTool: response.showFigureTool,
+  showPageTool: response.showPageTool,
 }));
 vi.mock("./chatAgentToolHandlers", () => response.chatAgent);
 vi.mock("@/features/chat/agent/toolExecutors", () => response.toolExecutors);
@@ -41,6 +43,11 @@ vi.mock("@/features/chat/agent/askUser", () => ({
 
 import type { MastraAgentTurnQuestionPayload } from "@/../electron/shared/mastraAgentTurnWire";
 import { useLayoutStore } from "@/features/layout/layoutStore";
+import {
+  createTurnControl,
+  createTurnCoordinator,
+  createTurnRequest,
+} from "@/features/chat/turn/turnCoordinator";
 import { registerMastraAgentTurnResponder } from "./mastraAgentTurnResponder";
 import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 
@@ -106,6 +113,41 @@ describe("registerMastraAgentTurnResponder", () => {
     unregister();
   });
 
+  it("ページの参照は回の作品と場面で解決する", async () => {
+    const scope = { projectId: "work", currentSceneId: "scene" };
+    const args = { title: "題", summary: "概要", html: "文", refs: [] };
+    const page = { ...args, version: 1, kind: "html" };
+    const content = { shown: true, fixes: [] };
+    response.showPageTool.mockResolvedValue({
+      content,
+      page,
+      summary: "Page shown.",
+      tokensUsed: 1,
+    });
+    const unregister = await registerMastraAgentTurnResponder(
+      "turn-1",
+      vi.fn(),
+      {} as never,
+      scope,
+    );
+    receive({
+      turnId: "turn-1",
+      requestId: "req-1",
+      toolCallId: "p",
+      toolName: "show_page",
+      args,
+      deadlineAt: Date.now() + 10000,
+    });
+    await vi.waitFor(() =>
+      expect(response.answer).toHaveBeenCalledWith({
+        requestId: "req-1",
+        result: expect.objectContaining({ name: "show_page", page, content }),
+      }),
+    );
+    expect(response.showPageTool).toHaveBeenCalledWith(args, scope);
+    unregister();
+  });
+
   it("does not start an expired tool handler", async () => {
     const unregister = await registerMastraAgentTurnResponder(
       "turn-1",
@@ -132,6 +174,62 @@ describe("registerMastraAgentTurnResponder", () => {
     });
     unregister();
   });
+
+  it.each([
+    ["run_app_command", "runAppCommandTool", { command: "focusScenes" }],
+    [
+      "apply_layout_preset",
+      "applyLayoutPresetTool",
+      { preset: "builtin:plan" },
+    ],
+  ] as const)(
+    "準備中に別会話に移ったら %s を実行せず道具のエラーを返す",
+    async (toolName, handler, args) => {
+      const tools = await import("@/features/chat/agent/appUiTools");
+      const execute = vi.spyOn(tools, handler).mockImplementation(() => {
+        throw new Error("unexpected execution");
+      });
+      let visible = true;
+      const unregister = await registerMastraAgentTurnResponder(
+        "turn-1",
+        vi.fn(),
+        {} as never,
+        undefined,
+        () => visible,
+      );
+      try {
+        const question = {
+          turnId: "turn-1",
+          requestId: "req-1",
+          toolCallId: "tool-1",
+          toolName,
+          args,
+          deadlineAt: Date.now() + 10000,
+        };
+        receive(question);
+        visible = false;
+        await vi.waitFor(() => expect(response.answer).toHaveBeenCalledOnce());
+        expect(execute).not.toHaveBeenCalled();
+        expect(response.answer).toHaveBeenCalledWith({
+          requestId: "req-1",
+          result: expect.objectContaining({
+            name: toolName,
+            error: `Tool not available this turn: ${toolName}`,
+          }),
+        });
+        // 非表示で届いた要求は、直後に元の会話を開いても実行しない。
+        receive({ ...question, requestId: "req-2", toolCallId: "tool-2" });
+        visible = true;
+        await vi.waitFor(() =>
+          expect(response.answer).toHaveBeenCalledTimes(2),
+        );
+        expect(execute).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+        execute.mockRestore();
+      }
+    },
+  );
 
   it("refuses a revoked turn before the layout handler can reserve a save", async () => {
     const applyPreset = vi
@@ -222,6 +320,167 @@ describe("registerMastraAgentTurnResponder", () => {
     expect(response.help.getUiStateTool).not.toHaveBeenCalled();
     unregister();
   });
+
+  const delegatedQuestion = {
+    turnId: "turn-1",
+    requestId: "req-1",
+    toolCallId: "call",
+    toolName: "propose_scene_body",
+    args: {},
+    authorization: {
+      capability: "cap",
+      executionId: "execution",
+      chatMessageId: "message",
+      mainOwnedProvenanceId: "provenance",
+    },
+  } as const;
+
+  it.each(["期限切れ", "権限失効"])(
+    "委譲の%sは通信失敗後も未実行の通知だけを再送し、no-pending で終える",
+    async (reason) => {
+      const unregister = await registerMastraAgentTurnResponder(
+        "turn-1",
+        () => {
+          throw new Error("revoked");
+        },
+        {} as never,
+      );
+      vi.useFakeTimers();
+      try {
+        response.answer
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValueOnce({ kind: "invalid-response" })
+          .mockResolvedValueOnce({ kind: "refused", reason: "no-pending" });
+        receive({
+          ...delegatedQuestion,
+          deadlineAt: Date.now() + (reason === "期限切れ" ? -1 : 10_000),
+        });
+        unregister();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(response.answer).toHaveBeenCalledTimes(3);
+        expect(response.answer.mock.calls[1]).toEqual(
+          response.answer.mock.calls[0],
+        );
+        expect(response.answer.mock.calls[2]).toEqual(
+          response.answer.mock.calls[0],
+        );
+        expect(response.toolExecutors.executeTool).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("結果を複製できなくても、期限後は送れる終了通知に切り替える", async () => {
+    const unregister = await registerMastraAgentTurnResponder(
+      "turn-1",
+      () => {},
+      {} as never,
+    );
+    const summary = "x".repeat(3998) + "🌲x";
+    response.toolExecutors.executeTool.mockResolvedValue({
+      content: { invalid: () => {} },
+      summary,
+      tokensUsed: 1,
+    });
+    const received = vi.fn();
+    response.answer.mockImplementation(async (request) => {
+      received(structuredClone(request));
+      return { kind: "refused", reason: "no-pending" };
+    });
+    vi.useFakeTimers();
+    try {
+      receive({ ...delegatedQuestion, deadlineAt: Date.now() + 10_000 });
+      await vi.waitFor(() => expect(response.answer).toHaveBeenCalledOnce());
+      expect(response.answer.mock.calls[0]![0].result.summary).toBe(
+        "x".repeat(3998) + "…",
+      );
+      unregister();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(received).toHaveBeenCalledExactlyOnceWith({
+        requestId: "req-1",
+        result: expect.objectContaining({
+          toolCallId: "call",
+          error: expect.any(String),
+        }),
+      });
+      expect(response.toolExecutors.executeTool).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["読込中", "実行中"])(
+    "委譲の%sに解除しても未実行か完了を返し、実行中だけ従来経路を止める",
+    async (phase) => {
+      const coordinator = createTurnCoordinator();
+      const control = createTurnControl({
+        request: createTurnRequest({
+          requestId: "next",
+          workspace: null,
+          projectId: "p",
+          sceneId: null,
+          sessionId: "other",
+          scope: "project",
+          scopeAnchorId: null,
+          routeAuthorityKey: null,
+        }),
+        userMessageId: "user",
+        assistantMessageId: "assistant",
+        surface: "agent",
+        transport: "http",
+      });
+      let finish!: () => void;
+      const writing = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      response.toolExecutors.executeTool.mockImplementation(async () => {
+        await writing;
+        return { content: null, summary: "done", tokensUsed: 1 };
+      });
+      const unregister = await registerMastraAgentTurnResponder(
+        "turn-1",
+        () => {},
+        {} as never,
+      );
+      receive({
+        turnId: "turn-1",
+        requestId: "req-1",
+        toolCallId: "call",
+        toolName: "propose_scene_body",
+        args: {},
+        authorization: {
+          capability: "cap",
+          executionId: "execution",
+          chatMessageId: "message",
+          mainOwnedProvenanceId: "provenance",
+        },
+        deadlineAt: Date.now() + 10_000,
+      });
+      if (phase === "実行中")
+        await vi.waitFor(() =>
+          expect(response.toolExecutors.executeTool).toHaveBeenCalledOnce(),
+        );
+      unregister();
+      try {
+        if (phase === "実行中")
+          expect(coordinator.claimExclusive(control)).toBe(false);
+      } finally {
+        finish();
+      }
+      await vi.waitFor(() => expect(response.answer).toHaveBeenCalledOnce());
+      expect(response.answer).toHaveBeenCalledWith({
+        requestId: "req-1",
+        ...(phase === "読込中"
+          ? { refusal: "authority-revoked" }
+          : { result: expect.objectContaining({ toolCallId: "call" }) }),
+      });
+      expect(response.toolExecutors.executeTool).toHaveBeenCalledTimes(
+        phase === "実行中" ? 1 : 0,
+      );
+      expect(coordinator.claimExclusive(control)).toBe(true);
+    },
+  );
 
   it("runs a Main-authorized tree tool through the existing renderer writer and returns its undo id", async () => {
     const authorization = {

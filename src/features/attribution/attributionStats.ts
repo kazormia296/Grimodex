@@ -22,6 +22,7 @@ export function computeAttributionStats(
   };
 
   doc.descendants((node) => {
+    if (node.type.name === "sceneBeat") return false;
     if (!node.isText) return;
     const len = node.text?.length ?? 0;
     stats.total += len;

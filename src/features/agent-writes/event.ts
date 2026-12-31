@@ -1,5 +1,6 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
+import type { SceneEventLink } from "@/lib/chronicleTemporalInputs";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -11,6 +12,7 @@ import { scheduleEventIndex } from "@/features/semantic-search/scheduler";
 import { markCodexContentAsAi } from "./codex";
 import { applyUndoJournal } from "./undoJournal";
 import type { EventKind, EventPrecision, EventGranularity } from "@/db/schema";
+import { defaultEventCreatePrecision } from "@/../electron/shared/chronicleEventDate";
 import { getEventVersion } from "@/features/chronicle/version";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
@@ -212,7 +214,9 @@ async function trackedEventWrite(
     commandKind === "agent_event_create" || commandKind === "agent_event_delete"
       ? createOwnerStickyMemory(projectId)
       : undefined;
-  const requiresRequestId = commandKind !== null;
+  // 種類変更は人専用で、通常のリンクのような AI 用と手動用の命令の対を持たない。
+  const isSetSceneKind = command === "agent_scene_event_set_kind";
+  const requiresRequestId = commandKind !== null || isSetSceneKind;
   const suppliedRequestId =
     opts?.requestId ??
     (typeof payload.requestId === "string" &&
@@ -254,7 +258,12 @@ async function trackedEventWrite(
             ? { mainOwnedProvenanceId: opts.mainOwnedProvenanceId }
             : {}),
         })
-      : createCanonicalWriteContext(authorityOrigin, undefined, requestId)
+      : createCanonicalWriteContext(
+          authorityOrigin,
+          undefined,
+          requestId,
+          isSetSceneKind ? { caller: "manual-wrapper" } : undefined,
+        )
     : null;
   if (commandKind === "agent_event_delete" && writeHistorySink()) {
     const eventId = payload.eventId as string;
@@ -468,7 +477,7 @@ export async function agentCreateEvent(
       ...(input.endGranularity !== undefined
         ? { endGranularity: input.endGranularity }
         : {}),
-      precision: input.precision ?? "exact",
+      precision: input.precision ?? defaultEventCreatePrecision(input),
       kind: input.kind ?? "generic",
       secret: false,
       revealSceneId: input.revealSceneId ?? null,
@@ -789,6 +798,21 @@ export function uiLinkSceneEvent(
     ...UI_WRITE_OPTS,
     requestId: crypto.randomUUID(),
   });
+}
+
+export type { SceneEventLink };
+
+export async function uiSetSceneEventKind(
+  sceneId: string,
+  eventId: string,
+  kind: SceneEventLink["kind"],
+): Promise<void> {
+  await trackedEventWrite(
+    "agent_scene_event_set_kind",
+    { requestId: crypto.randomUUID(), sceneId, eventId, kind },
+    "chronicle.agentHistoryUpdate",
+    UI_WRITE_OPTS,
+  );
 }
 
 export function uiUnlinkSceneEvent(

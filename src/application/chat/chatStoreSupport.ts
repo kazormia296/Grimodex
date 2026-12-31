@@ -197,8 +197,10 @@ export {
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
 } from "./chatNormalTurnStream";
+export { createTurnView } from "./chatTurnView";
 export {
   holdAgentRows,
+  removeTurnRows,
   markFailedReply,
   mentionedScenesMetadata,
   replaceReplyRow,

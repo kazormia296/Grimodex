@@ -11,10 +11,7 @@ import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenc
 import { isTreeNavigationLeaseActive } from "@/lib/chatNavigationGuard";
 
 interface ChatScopeActionRuntime {
-  turnRuntime: Pick<
-    ChatTurnRuntime,
-    "coordinator" | "hasPendingCompletedTurnPersistence"
-  >;
+  turnRuntime: Pick<ChatTurnRuntime, "hasPendingCompletedTurnPersistence">;
   notifyPendingCompletedTurnPersistence: () => void;
   resetRecallPromote: () => void;
 }
@@ -28,11 +25,27 @@ type ChatScopeActions = Pick<
   | "setChatScope"
 >;
 
-// 同時に動く回は一つ。並行化時は選択対象の回ごとに回答待ちを判定する。
-export function streamBlocksChatSelection(
-  state: Pick<ChatState, "isStreaming" | "pendingUserQuestionBySession">,
+// 会話の枠で復元できない表示専用のストリームは切り替えない。
+export function streamBlocksChatSelection(state: ChatState): boolean {
+  return (
+    state.isStreaming &&
+    !state.streamingSessionIds.has(state.activeSessionId) &&
+    !state.pendingUserQuestionBySession.has(state.activeSessionId)
+  );
+}
+
+// 表示中の会話が送信中か（別の会話の送信は含めない）。
+function activeSessionStreaming(
+  state: Pick<
+    ChatState,
+    "activeSessionId" | "streamingSessionIds" | "pendingUserQuestionBySession"
+  >,
 ): boolean {
-  return state.isStreaming && !state.pendingUserQuestionBySession?.size;
+  return (
+    state.activeSessionId !== null &&
+    state.streamingSessionIds.has(state.activeSessionId) &&
+    !state.pendingUserQuestionBySession.has(state.activeSessionId)
+  );
 }
 
 export function isChatAuthorityMutationBlocked(input: {
@@ -60,28 +73,11 @@ export function createChatScopeStoreActions(
     scopeAnchor: null,
   });
 
-  const blockDestructiveMutation = (
-    allowAnchoredStreamSwitch = false,
-  ): boolean => {
+  const blockDestructiveMutation = (changingProject = false): boolean => {
     const current = get();
-    const isActiveAnchoredChatStream = (): boolean => {
-      const turn = runtime.turnRuntime.coordinator.current();
-      const current = get();
-      return Boolean(
-        turn?.surface === "chat" &&
-        turn.phase === "streaming" &&
-        turn.transportStarted &&
-        turn.transport === "http" &&
-        (turn.request.scope === "folder" ||
-          turn.request.scope === "codex" ||
-          turn.request.scope === "snippet") &&
-        turn.request.scope === current.chatScope &&
-        turn.request.scopeAnchorId === current.scopeAnchorId,
-      );
-    };
     const isStreaming =
-      streamBlocksChatSelection(current) &&
-      !(allowAnchoredStreamSwitch && isActiveAnchoredChatStream());
+      streamBlocksChatSelection(current) ||
+      (changingProject && current.streamingSessionIds.size > 0);
     const hasPendingCompletedTurnPersistence =
       runtime.turnRuntime.hasPendingCompletedTurnPersistence();
     if (
@@ -99,7 +95,7 @@ export function createChatScopeStoreActions(
 
   return {
     resetForProject: (projectId) => {
-      if (blockDestructiveMutation()) return;
+      if (blockDestructiveMutation(true)) return;
       invalidateSessionScopeAuthority();
       set({
         activeSessionId: null,
@@ -158,7 +154,19 @@ export function createChatScopeStoreActions(
         Boolean(anchorId) &&
         before.chatScope === scope &&
         anchorId !== before.scopeAnchorId;
-      if (blockDestructiveMutation(anchoredStreamSwitch)) return;
+      // 表示中の会話が送信中なら、同じ種類の anchor の差し替え以外は切り替えない。
+      // 会話の行がまだ無い最初の送信（activeSessionId が null）は、差し替えの例外に入れない。
+      const sendingInView =
+        before.activeSessionId === null
+          ? before.isStreaming
+          : activeSessionStreaming(before);
+      if (
+        sendingInView &&
+        !(anchoredStreamSwitch && before.activeSessionId !== null)
+      ) {
+        return;
+      }
+      if (blockDestructiveMutation()) return;
       const current = get();
       // scope === "folder" / "codex" / "snippet" のとき anchorId 必須。
       // 空指定なら scene に fallback。includeBodies は scope ごとの
@@ -217,8 +225,8 @@ export function createChatScopeStoreActions(
           current.chatScope === "scene" &&
           (id !== current.activeSceneId || !activeSessionTargetsScene);
         // This action is the commit sink for already-published Tree authority,
-        // not the user-request admission gate. Request paths veto preflight,
-        // Agent, and sticky persistence before publishing the Tree id. Once
+        // not the user-request admission gate. Request paths veto sticky
+        // persistence before publishing the Tree id. Once
         // published, Chat must mirror it even if persistence becomes sticky
         // between the two synchronous store notifications.
         if (
@@ -229,12 +237,6 @@ export function createChatScopeStoreActions(
           return;
         }
         if (resetSceneScope) {
-          // 回答待ちでない通常のストリームは、以前の場面に確定してから表示を消す。
-          if (streamBlocksChatSelection(current)) {
-            const turn = runtime.turnRuntime.coordinator.current();
-            if (turn && !turn.aborted) turn.stoppedBySceneReset = true;
-            current.stopGeneration();
-          }
           invalidateSessionScopeAuthority();
           runtime.resetRecallPromote();
           set({ ...clearedScopeView(), activeSceneId: id });
@@ -249,7 +251,7 @@ export function createChatScopeStoreActions(
     setActiveProjectId: (id) => {
       const current = get();
       if (current.activeProjectId !== id) {
-        if (blockDestructiveMutation()) return;
+        if (blockDestructiveMutation(true)) return;
         invalidateSessionScopeAuthority();
         runtime.resetRecallPromote();
         set({ ...clearedScopeView(), activeProjectId: id });

@@ -197,8 +197,8 @@ describe("EventDateFields interval invariants", () => {
   });
 });
 
-describe("EventDateFields の開始の「なし」（CED/1 の N6）", () => {
-  const options = (requireDate: boolean, startGranularity: "none" | "day") => {
+describe("EventDateFields の開始の「未指定」", () => {
+  const options = (isEvent: boolean, startGranularity: "none" | "day") => {
     render(
       <EventDateFields
         calendar={calendar}
@@ -209,7 +209,7 @@ describe("EventDateFields の開始の「なし」（CED/1 の N6）", () => {
         endMinute={null}
         endGranularity="none"
         onPatch={vi.fn()}
-        requireDate={requireDate}
+        isEvent={isEvent}
       />,
     );
     const select = screen.getByRole("combobox", { name: "開始の粒度" });
@@ -219,8 +219,11 @@ describe("EventDateFields の開始の「なし」（CED/1 の N6）", () => {
     }));
   };
 
-  it("出来事の欄は「なし」を出さない", () => {
-    expect(options(true, "day").map((o) => o.value)).toEqual([
+  it("出来事の開始を未指定に戻せる", () => {
+    const choices = options(true, "day");
+    expect(choices[0]).toEqual({ value: "none", disabled: false });
+    expect(choices.map((o) => o.value)).toEqual([
+      "none",
       "season",
       "year",
       "month",
@@ -231,7 +234,7 @@ describe("EventDateFields の開始の「なし」（CED/1 の N6）", () => {
 
   it("日時の無い出来事は「なし」を選択済みで見せ、年月日と日時だけ選べる", () => {
     expect(options(true, "none")).toEqual([
-      { value: "none", disabled: true },
+      { value: "none", disabled: false },
       { value: "day", disabled: false },
       { value: "time", disabled: false },
     ]);

@@ -18,6 +18,7 @@ import {
 import {
   listNodes,
   listAllNodes,
+  listArchivedScenes,
   listNoteContents,
   listProjectSceneDocuments,
   loadProjectNarrativeSourceRows,
@@ -168,6 +169,25 @@ describe("listNodes projection", () => {
     expect("content" in childRows[0]).toBe(false);
     expect("unplacedBeatsDoc" in childRows[0]).toBe(false);
   });
+});
+
+it("保管の一覧はこの作品のファイル付き場面の題と場所だけを読む", async () => {
+  const archivedAt = "2026-01-01";
+  const sourceUri = "external-root://r/dir/s.md";
+  await insertNode({ id: "dir", nodeType: "folder", sourceUri, archivedAt });
+  await insertNode({
+    id: "s",
+    nodeType: "scene",
+    sourceUri,
+    archivedAt,
+    content: SCENE_DOC,
+  });
+  await insertNode({ id: "other", nodeType: "scene", archivedAt });
+  await insertNode({ id: "live", nodeType: "scene", sourceUri });
+  expect(await listArchivedScenes(PROJECT_ID)).toEqual([
+    { id: "s", title: "s", sourceUri, archivedAt },
+  ]);
+  expect(await listArchivedScenes("another-project")).toEqual([]);
 });
 
 describe("listAllNodes projection", () => {

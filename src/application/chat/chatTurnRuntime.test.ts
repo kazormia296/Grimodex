@@ -78,6 +78,27 @@ function completedTurnInput(turnId: string, retry: () => Promise<void>) {
 }
 
 describe("createChatTurnRuntime", () => {
+  it("送信準備と Mastra の受付を会話ごとに保持し、別の回の解放を無視する", () => {
+    const runtime = createChatTurnRuntime();
+    const first = runtime.claimSendPreflight("scope", "a")!;
+    const second = runtime.claimSendPreflight("scope", "b")!;
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(runtime.claimSendPreflight("scope", "a")).toBeNull();
+    runtime.clearSendPreflight("a");
+    expect(runtime.isSendPreflightCurrent(first)).toBe(false);
+    expect(runtime.isSendPreflightCurrent(second)).toBe(true);
+    expect(runtime.claimMastraTurn("a1", "a")).toBe(true);
+    expect(runtime.claimMastraTurn("a2", "a")).toBe(false);
+    expect(runtime.claimMastraTurn("a1", "b")).toBe(false);
+    expect(runtime.claimMastraTurn("b1", "b")).toBe(true);
+    runtime.releaseMastraTurn("a1");
+    expect(runtime.claimMastraTurn("a2", "a")).toBe(true);
+    runtime.releaseMastraTurn("a1");
+    expect(runtime.hasActiveMastraTurn("a")).toBe(true);
+    expect(runtime.hasActiveMastraTurn("b")).toBe(true);
+  });
+
   it("uses the production Mastra abort decision", () => {
     const input = {
       explicitlyAborted: false,

@@ -40,6 +40,15 @@ describe("describeRestoreLoss", () => {
     });
   });
 
+  it("lists lost plot plans separately from unknown kinds", () => {
+    expect(
+      describeRestoreLoss([{ kind: "plot_thread_plans", count: 2 }]),
+    ).toMatchObject({
+      items: [{ kind: "plot_thread_plans", count: 2 }],
+      otherCount: 0,
+    });
+  });
+
   it("returns an empty summary for missing or empty notices", () => {
     const empty = {
       items: [],

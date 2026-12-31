@@ -304,6 +304,7 @@ async function setup() {
       ({
         activeSessionId: request.chatSessionId,
         activeProjectId: request.projectId,
+        pendingUserQuestionBySession: new Map(),
         chatScope: "project",
         messages: [],
       }) as unknown as ChatState,
@@ -337,7 +338,7 @@ async function setup() {
       set: chat.setState,
       subscribe: chat.subscribe,
       turnRuntime: {
-        coordinator: { current: () => null },
+        coordinator: { any: () => null },
         hasPendingCompletedTurnPersistence: () => false,
         hasPendingTurns: () => false,
         trackTurn,
@@ -823,6 +824,36 @@ it("参照付きの読めない回は帯から破棄でき、返された参照�
   );
 });
 
+it.each([
+  [
+    "ja",
+    {
+      previousRunUnverified: "前の回の状態を、まだ確かめられていません。",
+      checkAgainHint: "少し時間をおいてから、もう一度確かめてください。",
+      checkAgain: "もう一度確かめる",
+      rewriteRefused: "今回は、AI が書き換えることはできません。",
+    },
+  ],
+  [
+    "en",
+    {
+      previousRunUnverified:
+        "The state of the previous reply has not been confirmed yet.",
+      checkAgainHint: "Please wait a little, then check again.",
+      checkAgain: "Check again",
+      rewriteRefused: "The AI can't rewrite anything this time.",
+    },
+  ],
+] as const)("再確認と書き換えの断りの文言 (%s)", async (language, expected) => {
+  const { ensureAgentRunInterruptTranslations } =
+    await import("./agentRunInterruptTranslations");
+  const { default: i18next } = await import("@/lib/i18n");
+  ensureAgentRunInterruptTranslations();
+  expect(
+    i18next.getResource(language, "translation", "agentRunInterrupt"),
+  ).toMatchObject(expected);
+});
+
 it("控えが不正で依頼文を確認できない帯は、破棄を出さずに再確認できる", async () => {
   respond({ status: "unavailable", runId: run.runId, version: 9 });
   const { chat, start, checkAgentRunEntry } = await setup();
@@ -830,6 +861,14 @@ it("控えが不正で依頼文を確認できない帯は、破棄を出さず�
   const { default: InterruptedRunBar } =
     await import("@/features/chat/components/InterruptedRunBar");
   render(<InterruptedRunBar />);
+  expect(
+    screen.getByRole("heading", {
+      name: "前の回の状態を、まだ確かめられていません。",
+    }),
+  ).toBeTruthy();
+  expect(
+    screen.getByText("少し時間をおいてから、もう一度確かめてください。"),
+  ).toBeTruthy();
   expect(
     screen.getByText("再開に必要な記録を確認できませんでした。"),
   ).toBeTruthy();
@@ -853,8 +892,13 @@ it("控えが不正で依頼文を確認できない帯は、破棄を出さず�
   ];
   mocks.listMessages.mockResolvedValue(saved);
   respond(discardable, "discarded_unreadable");
-  fireEvent.click(screen.getByRole("button", { name: "再試行" }));
-  fireEvent.click(await screen.findByRole("button", { name: "破棄" }));
+  fireEvent.click(screen.getByRole("button", { name: "もう一度確かめる" }));
+  const discard = await screen.findByRole("button", { name: "破棄" });
+  expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith(status, request);
+  expect(
+    screen.queryByText("少し時間をおいてから、もう一度確かめてください。"),
+  ).toBeNull();
+  fireEvent.click(discard);
   fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
   await waitFor(() => expect(chat.getState().messages).toEqual(saved));
 });
@@ -943,6 +987,74 @@ const mastraRun: AgentRunInterruptedStatus = {
   contentAvailable: false,
   userMessageComplete: true,
 };
+
+const approvalRecovery: AgentRunInterruptedStatus = {
+  ...run,
+  version: run.version - 1,
+  resumable: false,
+  resumeKind: null,
+  contentAvailable: false,
+  userMessageComplete: true,
+  phase: "waiting_for_recovery",
+  runStatus: "waiting_approval",
+  waitingFor: "approval",
+  reason: { kind: "fixed", code: "waiting_for_recovery" },
+};
+
+const mastraApprovalRecovery: AgentRunInterruptedStatus = {
+  ...approvalRecovery,
+  originRoute: "mastra",
+};
+
+async function setupApprovalRecovery(recovery: AgentRunInterruptedStatus) {
+  respond(recovery);
+  const entry = await setup();
+  await entry.loadAgentRunInterruptionGate();
+  const { useAgentRunInterruptionStore } =
+    await import("./agentRunInterruptionStore");
+  await waitFor(() => {
+    const { selection, byConversation } =
+      useAgentRunInterruptionStore.getState();
+    expect(selection && byConversation.get(selection.key)).toEqual(recovery);
+  });
+  mocks.invoke.mockClear();
+  return entry;
+}
+
+it("Mastra の承認回収待ちが続いていれば読み直し後に返答の削除を通す", async () => {
+  const { start, operation } = await setupApprovalRecovery(
+    mastraApprovalRecovery,
+  );
+  await expect(start("deleteReply")).resolves.toBe(true);
+  expect(mocks.invoke).toHaveBeenCalledWith(status, request);
+  expect(mocks.dialogLoaded).not.toHaveBeenCalled();
+  expect(operation).toHaveBeenCalledOnce();
+});
+
+it("旧経路の承認回収待ちなら読み直さず同期で返答の削除を通す", async () => {
+  const { start, operation } = await setupApprovalRecovery(approvalRecovery);
+  expect(start("deleteReply")).toBe(true);
+  expect(mocks.invoke).not.toHaveBeenCalled();
+  expect(operation).toHaveBeenCalledOnce();
+});
+
+it.each(["deleteReply", "adopt"] as const)(
+  "%s は Mastra の承認回収待ちを読み直し、中断に変わっていれば破棄を確認する",
+  async (kind) => {
+    const { start, operation } = await setupApprovalRecovery(
+      mastraApprovalRecovery,
+    );
+    respond(mastraRun);
+    const decision = start(kind);
+    expect(operation).not.toHaveBeenCalled();
+    const cancel = await screen.findByTestId("agent-run-discard-cancel");
+    expect(mocks.invoke).toHaveBeenCalledWith(status, request);
+    expect(operation).not.toHaveBeenCalled();
+    fireEvent.click(cancel);
+    await expect(decision).resolves.toBe(false);
+    expect(operation).not.toHaveBeenCalled();
+  },
+);
 
 async function confirmOnce(key: "historyCut", accept: boolean) {
   const { default: i18next } = await import("@/lib/i18n");
@@ -1448,6 +1560,22 @@ it.each(["会話", "プロジェクトの全チャット履歴"])(
       mocks.invoke.mock.calls.every(([command]) => command === status),
     ).toBe(true);
     expect(mocks.addMessage).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["会話", "全履歴"])(
+  "Mastra の承認回収待ちなら%sの削除確認に未確認の注記を足す",
+  async (scope) => {
+    respond(mastraApprovalRecovery);
+    const { chat, captureAgentRunEntryAuthority, checkAgentRunDeletion } =
+      await setup();
+    mocks.listSessions.mockResolvedValue([{ id: request.chatSessionId }]);
+    const note = await checkAgentRunDeletion(
+      captureAgentRunEntryAuthority(chat.getState),
+      request.projectId,
+      scope === "会話" ? request.chatSessionId : undefined,
+    );
+    expect(note).toBe("中断した実行がある場合は、それも残しません。");
   },
 );
 

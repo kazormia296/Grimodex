@@ -11,6 +11,7 @@ import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvent
 import { star } from "../figure/chatFigure.fixture";
 import { toast } from "sonner";
 import { ChatMessage } from "./ChatMessage";
+import type { ToolCallRecord } from "../agent/agentTypes";
 import type { ChatMessage as ChatMessageType } from "../chatTypes";
 import {
   handleCopyWithAttribution,
@@ -33,7 +34,8 @@ vi.mock("react-markdown", () => ({
   ),
 }));
 vi.mock("remark-gfm", () => ({ default: () => ({}) }));
-vi.mock("react-i18next", () => ({
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
   useTranslation: () => ({ t: (k: string) => k }),
 }));
 vi.mock("@/lib/perfLog", () => ({ recordMark: vi.fn() }));
@@ -81,7 +83,15 @@ vi.mock("./MessageBadge", () => ({
   MessageBadge: ({ stopReason }: { stopReason?: "approval_timeout" }) =>
     stopReason && <span data-testid="stop-reason">{stopReason}</span>,
 }));
-vi.mock("./ToolCallBlock", () => ({ ToolCallBlock: () => null }));
+vi.mock("@/features/commands/uiOperationUndo", () => ({
+  useUiUndoStore: (
+    select: (state: { entries: Record<string, never> }) => unknown,
+  ) => select({ entries: {} }),
+}));
+vi.mock("../page/ChatPageFrame", () => ({ ChatPageFrame: () => null }));
+vi.mock("../figure/prepareFigureAttachment", () => ({
+  lastDisplay: () => null,
+}));
 vi.mock("./SettingProposalCard", () => ({
   SettingProposalCard: ({ proposal }: { proposal: { id: string } }) => (
     <div data-testid={`proposal-card-${proposal.id}`} />
@@ -182,6 +192,7 @@ const { listRelations, openEntry, targets } = vi.hoisted(() => ({
 }));
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getLoadedProjectId: () => "project",
+  getProjectRevision: () => 1,
   subscribeCurrentProjectChange: () => () => {},
 }));
 vi.mock("@/features/codex/codexRelationApi", () => ({
@@ -201,6 +212,36 @@ vi.mock("@/features/editor/codexHighlightStore", () => ({
 vi.mock("@/features/codex/multiwindow/codexSelectionRouting", () => ({
   requestOpenInCodex: openEntry,
 }));
+
+it("ページの読み込み中も失敗後も返事の本文を表示する", async () => {
+  let fail!: (error: Error) => void;
+  const load = vi.fn(
+    () =>
+      new Promise<never>((_, reject) => {
+        fail = reject;
+      }),
+  );
+  vi.doMock("../page/ChatPageCard", load);
+  try {
+    const view = renderMsg();
+    expect(load).not.toHaveBeenCalled();
+    view.unmount();
+    renderMsg({
+      metadata: JSON.stringify({
+        tool_calls: [{ name: "show_page", page: {} }],
+      }),
+    });
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+    await act(async () => {
+      fail(new Error("chunk unavailable"));
+      await vi.dynamicImportSettled();
+    });
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+  } finally {
+    vi.doUnmock("../page/ChatPageCard");
+  }
+});
 
 describe("ChatMessage — 関係図", () => {
   const diagram = star(3);
@@ -285,6 +326,36 @@ describe("ChatMessage — 関係図", () => {
     expect(screen.queryByText(/chatFigure\.(aiRead|registered)/)).toBeNull();
     expect(screen.getByText(/現在名 → 相手: 友人/)).toBeTruthy();
     expect(line.getAttribute("stroke-dasharray")).toBe("2 4");
+  });
+
+  it("読み込み後に図表の注記とページの見出しを表示する", async () => {
+    const page = {
+      version: 1,
+      kind: "html",
+      title: "航路",
+      summary: "島への道",
+      html: "<p>海</p>",
+      refs: [],
+    };
+    // 失敗時に React.lazy が保持した空のカードを引き継がない。
+    vi.resetModules();
+    const { ChatMessage } = await import("./ChatMessage");
+    const msg = fakeMsg({
+      metadata: JSON.stringify({
+        tool_calls: [record, { name: "show_page", page }],
+      }),
+    });
+    vi.stubGlobal("location", { protocol: "app:", host: "bundle" });
+    try {
+      listRelations.mockResolvedValue([]);
+      render(<ChatMessage msg={msg} isStreaming={false} onInsert={vi.fn()} />);
+      expect(await screen.findByText(figure.note)).toBeInTheDocument();
+      expect(
+        await screen.findByRole("heading", { name: page.title }),
+      ).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -380,6 +451,68 @@ describe("ChatMessage — 擬似ツール記法の除去", () => {
     const bubble = screen.getByTestId("chat-message-m2");
     // user メッセージは加工せずそのまま（万一の貼り付け内容を壊さない）。
     expect(bubble.textContent).toContain("これは原文");
+  });
+});
+
+describe("ChatMessage — Mastra の書込み結果", () => {
+  it("本文がなくても各道具のカードに引数と結果を一度ずつ出し、画面の退避がないときは戻すボタンを出さない", () => {
+    const records: ToolCallRecord[] = [
+      {
+        name: "create_event",
+        params: { title: "出発" },
+        resultSummary: "create_event completed",
+        tokensUsed: 12,
+        undoId: "journal-1",
+      },
+      {
+        name: "update_codex_entry",
+        params: { id: "entry-1", name: "港" },
+        resultSummary: "update_codex_entry completed",
+        tokensUsed: 14,
+        undoId: "journal-2",
+      },
+      {
+        name: "stamp_scene_event",
+        params: { sceneId: "scene-1", eventId: "event-1" },
+        resultSummary: "stamp_scene_event completed",
+        tokensUsed: 16,
+        undoId: "journal-3",
+      },
+    ];
+    renderMsg({
+      content: "",
+      metadata: JSON.stringify({ tool_calls: records }),
+    });
+
+    for (const { name, params, resultSummary } of records) {
+      const header = screen.getByRole("button", {
+        name: new RegExp(`^${name}`),
+      });
+      for (const [key, value] of Object.entries(params)) {
+        expect(header).toHaveTextContent(`${key}: ${JSON.stringify(value)}`);
+      }
+      expect(header.parentElement).toHaveTextContent(resultSummary);
+    }
+    expect(
+      screen.queryByRole("button", { name: "agentUiOps.undoAria" }),
+    ).toBeNull();
+  });
+
+  it("undoId のない失敗は成功の概要ではなくエラー文を出し、戻すボタンを出さない", () => {
+    const failed: ToolCallRecord = {
+      name: "create_event",
+      params: { title: "出発" },
+      resultSummary: "Error: エラーが発生しました",
+      tokensUsed: 0,
+    };
+    renderMsg({ metadata: JSON.stringify({ tool_calls: [failed] }) });
+
+    const header = screen.getByRole("button", { name: /^create_event/ });
+    expect(header.parentElement).toHaveTextContent(failed.resultSummary);
+    expect(screen.queryByText(/create_event completed/)).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "agentUiOps.undoAria" }),
+    ).toBeNull();
   });
 });
 

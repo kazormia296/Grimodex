@@ -36,9 +36,15 @@ const skipSpace = (text: string) => text.replace(/^\p{White_Space}+/u, "");
 function startTag(rest: string) {
   let source: string | undefined;
   let model: string | undefined;
+  let dataType: string | undefined;
   while ((rest = skipSpace(rest))) {
     if (rest.startsWith(">") || rest.startsWith("/>")) {
-      return { rest: rest.slice(rest[0] === ">" ? 1 : 2), source, model };
+      return {
+        rest: rest.slice(rest[0] === ">" ? 1 : 2),
+        source,
+        model,
+        dataType,
+      };
     }
     if (rest.startsWith("/")) {
       rest = rest.slice(1);
@@ -61,10 +67,14 @@ function startTag(rest: string) {
     }
     if (/^data-authorship$/i.test(name)) source ??= value;
     if (/^model$/i.test(name)) model ??= value;
+    if (/^data-type$/i.test(name)) dataType ??= value;
   }
 }
 
-export function countHtml(html: string): AuthorshipCounts {
+export function countHtml(
+  html: string,
+  includeSceneBeatMarks = false,
+): AuthorshipCounts {
   const counts: AuthorshipCounts = {
     human: 0,
     ai: 0,
@@ -73,6 +83,7 @@ export function countHtml(html: string): AuthorshipCounts {
     aiByModel: Object.create(null) as Record<string, number>,
   };
   const frames: Frame[] = [];
+  let sceneBeatDepth = 0;
   while (html) {
     const frame = frames.at(-1) ?? unmarked;
     if (html.startsWith("<!--")) {
@@ -86,6 +97,14 @@ export function countHtml(html: string): AuthorshipCounts {
     if (tag?.[1] === "") {
       const token = startTag(html.slice(tag[0].length));
       if (!token) break;
+      if (token.dataType === "scene-beat") {
+        if (!includeSceneBeatMarks) {
+          const close = /<\/div\s*>/i.exec(token.rest);
+          html = close ? token.rest.slice(close.index + close[0].length) : "";
+          continue;
+        }
+        sceneBeatDepth++;
+      }
       if (span) {
         const source = decode(token.source ?? "");
         if (source === "ai") {
@@ -102,13 +121,16 @@ export function countHtml(html: string): AuthorshipCounts {
       const end = html.indexOf(">", tag?.[0].length ?? 2);
       if (end < 0) break;
       if (span) frames.pop();
+      if (tag?.[2].toLowerCase() === "div" && sceneBeatDepth > 0)
+        sceneBeatDepth--;
       html = html.slice(end + 1);
     } else {
       const end = html.indexOf("<", 1);
       const text = end < 0 ? html : html.slice(0, end);
       const length = decode(text).length;
-      counts[frame.source] += length;
-      if (frame.model)
+      if (sceneBeatDepth === 0 || includeSceneBeatMarks)
+        counts[frame.source] += length;
+      if ((sceneBeatDepth === 0 || includeSceneBeatMarks) && frame.model)
         counts.aiByModel[frame.model] =
           (counts.aiByModel[frame.model] ?? 0) + length;
       html = html.slice(text.length);

@@ -501,7 +501,9 @@ describe("Mastra adapter の特性試験（現行の loop と bytes 一致）", 
         .map((tool) => tool.name)
         .filter(
           (name) =>
-            !SESSION_PLAN_TOOL_NAMES.includes(name) && name !== "show_figure",
+            !SESSION_PLAN_TOOL_NAMES.includes(name) &&
+            name !== "show_figure" &&
+            name !== "show_page",
         )
         .sort(),
     );

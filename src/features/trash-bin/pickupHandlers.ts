@@ -30,7 +30,6 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useMapStore } from "@/features/map/mapStore";
-import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 
 /**
@@ -163,9 +162,11 @@ export async function dispatchDrop(
 function refreshAfterRestore(target: DropTarget): void {
   switch (target.kind) {
     case "scenes-panel":
+      void useSnippetStore.getState().loadEntries();
       void useTreeStore.getState().loadTree(getCurrentProjectId());
       return;
     case "codex-panel":
+      void useTreeStore.getState().loadTree(getCurrentProjectId());
       void useCodexStore.getState().loadEntries();
       return;
     case "snippets-panel":
@@ -174,8 +175,7 @@ function refreshAfterRestore(target: DropTarget): void {
     case "map-panel":
       useMapStore.getState().bumpBoardDataVersion();
       return;
-    case "foreshadow-panel":
-      void useForeshadowStore.getState().load(getCurrentProjectId());
+    case "foreshadow-panel": // 紐づけの一覧と一緒に再読込する。
       return;
     case "scene-editor":
     case "codex-editor":
@@ -269,7 +269,8 @@ export async function pickupAndDispatch(
     if (
       (target.kind === "scenes-panel" && item.subKind === "scene") ||
       target.kind === "codex-panel" ||
-      target.kind === "snippets-panel"
+      target.kind === "snippets-panel" ||
+      target.kind === "foreshadow-panel"
     ) {
       await reloadRestoredLinks(item.projectId);
     }

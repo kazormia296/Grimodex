@@ -246,6 +246,7 @@ function resetStore() {
     streamingDraft: null,
     sessions: [],
     pendingUserQuestionBySession: new Map(),
+    streamingSessionIds: new Set(),
     isStreaming: false,
     isLoadingSessions: false,
     isLoadingMessages: false,
@@ -315,7 +316,8 @@ describe("ChatPanel", () => {
     ];
     vi.mocked(chatApi.listSessions).mockResolvedValue(sessions);
     useChatStore.setState({
-      isStreaming: true,
+      streamingSessionIds: new Set(["A"]),
+      isStreaming: false,
       chatScope: "project",
       activeSessionId: "B",
       sessions,
@@ -327,21 +329,22 @@ describe("ChatPanel", () => {
   }
 
   it.each([
-    ["ja", "別の会話が答えを待っています", "答えを待っている"],
+    ["ja", "別の会話が答えを待っています", "答えを待っている", "返事中"],
     [
       "en",
       "Another conversation is waiting for an answer",
       "Waiting for an answer",
+      "Replying",
     ],
   ])(
     "別の会話の回答待ちを入力欄と一覧に示し、回答後に消す (%s)",
-    async (language, notice, label) => {
+    async (language, notice, label, replying) => {
       await changeUiLanguage(language);
       try {
         const user = userEvent.setup();
         const runtime = await showBWhileAWaits();
         const input = screen.getByRole("textbox");
-        expect(input).toBeDisabled();
+        await waitFor(() => expect(input).toBeEnabled());
         expect(input.parentElement?.previousElementSibling).toBe(
           screen.getByText(notice),
         );
@@ -359,6 +362,7 @@ describe("ChatPanel", () => {
         );
         expect(screen.queryByText(notice)).toBeNull();
         expect(title.parentElement).not.toHaveTextContent(label);
+        expect(title.parentElement).toHaveTextContent(replying);
       } finally {
         vi.mocked(chatApi.listSessions).mockResolvedValue([]);
         await act(() => changeUiLanguage("ja"));
@@ -395,6 +399,7 @@ describe("ChatPanel", () => {
       act(() =>
         useChatStore.setState({
           activeSessionId: sessionId,
+          isStreaming: sessionId === "A",
           messages: [
             {
               id: `u${sessionId}`,
@@ -1034,6 +1039,29 @@ describe("ChatPanel", () => {
 
     const strong = screen.getByText("太字テスト");
     expect(strong.tagName).toBe("STRONG");
+  });
+
+  it("裏の質問は表示中の返事の表示と新規会話を妨げない", async () => {
+    await showBWhileAWaits();
+    act(() =>
+      useChatStore.setState({
+        streamingSessionIds: new Set(["A", "B"]),
+        isStreaming: true,
+        messages: [
+          {
+            id: "reply",
+            sessionId: "B",
+            role: "assistant",
+            content: "返事",
+            createdAt: "1",
+          },
+        ],
+      }),
+    );
+    expect(screen.getByTestId("streaming-indicator")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "新しいセッションを作成" }),
+    ).toBeEnabled();
   });
 
   it("shows streaming indicator during response generation", () => {

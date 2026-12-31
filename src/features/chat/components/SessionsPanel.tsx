@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { formatInstant } from "@/lib/time";
 import { useChatStore } from "@/features/chat/chatStore";
+import { SessionActivity } from "./SessionActivity";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
   captureAgentRunEntryAuthority,
@@ -115,8 +116,10 @@ function SessionItem({
 }: SessionItemProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(session.title);
-  const waiting = useChatStore((state) =>
-    state.pendingUserQuestionBySession?.has(session.id),
+  const busy = useChatStore(
+    (state) =>
+      state.streamingSessionIds?.has(session.id) ||
+      state.pendingUserQuestionBySession?.has(session.id),
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
@@ -259,9 +262,7 @@ function SessionItem({
             {session.title}
           </p>
         )}
-        {waiting && (
-          <p className="text-xs text-primary">{t("chat.waitingForAnswer")}</p>
-        )}
+        <SessionActivity sessionId={session.id} />
         <p className="text-[10px] text-muted-foreground">{date}</p>
       </div>
       <div className="relative">
@@ -303,7 +304,7 @@ function SessionItem({
               </button>
               <button
                 type="button"
-                disabled={mutationsDisabled}
+                disabled={mutationsDisabled || busy}
                 onClick={(e) => {
                   e.stopPropagation();
                   setMenuOpen(false);
@@ -330,6 +331,7 @@ export function SessionsPanel({
   const sessions = useChatStore((s) => s.sessions);
   const isLoadingSessions = useChatStore((s) => s.isLoadingSessions);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
+  const isStreaming = useChatStore((s) => s.isStreaming);
   const loadSessions = useChatStore((s) => s.loadSessions);
   const selectSession = useChatStore((s) => s.selectSession);
   const createNewSession = useChatStore((s) => s.createNewSession);
@@ -518,7 +520,7 @@ export function SessionsPanel({
                 onSelect={() => handleSelect(session.id)}
                 onRename={(newTitle) => handleRename(session.id, newTitle)}
                 onDelete={() => handleDelete(session.id)}
-                mutationsDisabled={mutationsDisabled}
+                mutationsDisabled={mutationsDisabled || isStreaming}
               />
             ))
           )}

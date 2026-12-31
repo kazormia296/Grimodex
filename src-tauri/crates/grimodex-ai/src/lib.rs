@@ -4832,6 +4832,7 @@ pub async fn call_post_effect_api_prepared(
     settings: &AiSettings,
     api_key: &str,
     prepared: &PreparedPostEffectRequest,
+    cancel: impl Future<Output = ()>,
 ) -> anyhow::Result<String> {
     let client = ai_http_client()?;
     let endpoints = settings.endpoints();
@@ -4849,21 +4850,19 @@ pub async fn call_post_effect_api_prepared(
     match prepared.route {
         PostEffectRequestRoute::AnthropicMessages => {
             let url = format!("{}/messages", settings.provider.base_url(endpoints));
-            let resp = client
+            let req = client
                 .post(url.as_str())
                 .header("x-api-key", api_key)
                 .header("anthropic-version", "2023-06-01")
                 .header("anthropic-beta", "prompt-caching-2024-07-31")
                 .header("content-type", "application/json")
-                .json(&prepared.body)
-                .send()
-                .await?;
-            let resp = error_with_response_body(resp, &url).await?;
-            let result: serde_json::Value = resp.json().await?;
+                .json(&prepared.body);
+            let result = post_effect_wire::send_json(req.send(), Some(&url), cancel).await?;
             extract_first_text_block_anthropic(&result)
         }
         PostEffectRequestRoute::Responses => {
-            crate::ai_responses::post_effect_prepared(settings, api_key, &prepared.body).await
+            crate::ai_responses::post_effect_prepared(settings, api_key, &prepared.body, cancel)
+                .await
         }
         PostEffectRequestRoute::ChatCompletions => {
             let api_variant = resolve_api_variant(None, settings, &settings.model);
@@ -4889,9 +4888,9 @@ pub async fn call_post_effect_api_prepared(
                     .header("HTTP-Referer", "https://github.com/kazormia296/Grimodex")
                     .header("X-Title", "Grimodex");
             }
-            let resp = req.json(&prepared.body).send().await?;
-            let resp = error_with_response_body(resp, &url).await?;
-            let result: serde_json::Value = resp.json().await?;
+            let result =
+                post_effect_wire::send_json(req.json(&prepared.body).send(), Some(&url), cancel)
+                    .await?;
             // トークン上限による途中切断は後段の JSON パース失敗として現れ、
             // 原因が分かりにくい。診断の足がかりとして finish_reason を残す。
             if result["choices"][0]["finish_reason"].as_str() == Some("length") {
@@ -4916,7 +4915,7 @@ pub async fn call_post_effect_api(
 ) -> anyhow::Result<String> {
     let prepared =
         prepare_post_effect_request(settings, system_prompt, codex_content, scene_content)?;
-    call_post_effect_api_prepared(settings, api_key, &prepared).await
+    call_post_effect_api_prepared(settings, api_key, &prepared, std::future::pending()).await
 }
 
 fn extract_first_text_block_anthropic(result: &serde_json::Value) -> anyhow::Result<String> {
@@ -6342,6 +6341,87 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn post_effect_cancel_closes_in_flight_http() -> anyhow::Result<()> {
+        use PostEffectRequestRoute::*;
+        for (wire, route) in [
+            (true, ChatCompletions),
+            (false, ChatCompletions),
+            (false, AnthropicMessages),
+            (false, Responses),
+        ] {
+            for partial_body in [false, true] {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+                let mut settings = post_effect_settings(AiProvider::OpenaiCompatible, "test");
+                settings.openai_compatible.base_url =
+                    format!("http://{}/v1", listener.local_addr()?);
+                // 送信先はループバックに固定し、応答を待つ分岐だけを切り替える。
+                let mut prepared = prepare_post_effect_request(&settings, "system", None, "test")?;
+                prepared.route = route;
+                let (tx, rx) = futures::channel::oneshot::channel();
+                let cancel = async { rx.await.expect("server dropped cancellation") };
+                let send = async {
+                    if wire {
+                        let body = prepared.body.to_string();
+                        post_effect_wire::send(&settings, route, "", body, cancel).await
+                    } else {
+                        call_post_effect_api_prepared(&settings, "", &prepared, cancel).await
+                    }
+                };
+                let server = async {
+                    let (mut stream, _) = listener.accept().await?;
+                    read_test_http_request(&mut stream).await?;
+                    if partial_body {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    tx.send(()).expect("request stopped before cancellation");
+                    assert_eq!(stream.read(&mut [0]).await?, 0, "expected client EOF");
+                    Ok::<_, anyhow::Error>(())
+                };
+                let (result, closed) = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(send, server)
+                })
+                .await?;
+                closed?;
+                assert!(result.unwrap_err().is::<post_effect_wire::Cancelled>());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_effect_wire_without_cancel_returns_response() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mut settings = post_effect_settings(AiProvider::OpenaiCompatible, "test");
+        settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+        let prepared = prepare_post_effect_request(&settings, "system", None, "test")?;
+        let send = post_effect_wire::send(
+            &settings,
+            prepared.route,
+            "",
+            prepared.body.to_string(),
+            std::future::pending(),
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            read_test_http_request(&mut stream).await?;
+            let reply = serde_json::json!({
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+            });
+            write_test_json_response(&mut stream, &reply).await
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(send, server)
+        })
+        .await??;
+        let response: serde_json::Value = serde_json::from_str(&result)?;
+        assert_eq!(response["blocks"][0]["content"], "ok");
+        Ok(())
+    }
+
     #[test]
     fn prepared_post_effect_anthropic_body_is_exact_and_cache_aware() {
         let prepared = prepare_post_effect_request(
@@ -7715,6 +7795,7 @@ mod tests {
             "propose_scene_body",
             "propose_setting_change",
             "show_figure",
+            "show_page",
             "remove_event_relation",
             "set_event_participants",
             "stamp_scene_event",

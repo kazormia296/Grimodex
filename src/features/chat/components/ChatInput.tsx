@@ -50,6 +50,7 @@ import {
   ROLE_PROVIDERS_KEY,
 } from "../modelRouting";
 import { resolveAinoveristApiVariant } from "../aiNovelist";
+import { PageRevisionNotice } from "../page/PageRevisionNotice";
 import { getChatInputExtensions } from "../extensions/chatInputExtensions";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { CodexPopover } from "@/features/editor/CodexPopover";
@@ -417,8 +418,13 @@ export function ChatInput({
   // 送信先の保存・authority 検証が成功するまでは消費せず、失敗時に
   // composer 本文と一緒に再送できるよう保持する。
   const pendingCommandRef = useRef<string | null>(null);
+  const activeSessionId = useChatStore((state) => state.activeSessionId);
+  const pendingSubmissions = useRef(new Set<string | null>());
+  const [submittedIds, setSubmittedIds] = useState<ReadonlySet<string | null>>(
+    new Set(),
+  );
+  const isSubmitting = submittedIds.has(activeSessionId);
   const submissionPendingRef = useRef(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
   // 書きかけの保存先。送信の受付で消せるよう、submitDraft から参照する。
   const draftDiscardRef = useRef<ChatInputDraftController | null>(null);
   const buildPendingCommandInstruction = useCallback(
@@ -435,9 +441,11 @@ export function ChatInput({
       markdown: string,
       options?: Omit<ChatSendOptions, "commandInstruction">,
     ): Promise<void> => {
-      if (isStreaming || submissionPendingRef.current) return;
+      const sessionId = useChatStore.getState().activeSessionId;
+      if (isStreaming || pendingSubmissions.current.has(sessionId)) return;
+      pendingSubmissions.current.add(sessionId);
       submissionPendingRef.current = true;
-      setIsSubmitting(true);
+      setSubmittedIds(new Set(pendingSubmissions.current));
       const commandId = pendingCommandRef.current;
       const commandInstruction = buildPendingCommandInstruction(commandId);
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
@@ -459,6 +467,11 @@ export function ChatInput({
           },
         });
         if (!accepted || failed) return;
+        if (
+          !draftCapture &&
+          useChatStore.getState().activeSessionId !== sessionId
+        )
+          return;
         // 送信を受け付けたら書きかけの保存を消す（失敗時は残して再送できるようにする）。
         // 返り値は「入力欄を空にしてよいか」。準備中に別の会話へ移り、入力欄がその会話の
         // 下書きに入れ替わっていたら空にしない。
@@ -474,9 +487,10 @@ export function ChatInput({
       } catch {
         return;
       } finally {
-        submissionPendingRef.current = false;
+        pendingSubmissions.current.delete(sessionId);
+        submissionPendingRef.current = pendingSubmissions.current.size > 0;
         draftDiscardRef.current?.receive();
-        setIsSubmitting(false);
+        setSubmittedIds(new Set(pendingSubmissions.current));
       }
     },
     [buildPendingCommandInstruction, isStreaming, onSend],
@@ -1131,6 +1145,7 @@ export function ChatInput({
 
       {/* 場面の範囲で開いているノートが AI から除外なら、送られない旨を 1 行出す */}
       <ExcludedSceneNoteNotice />
+      <PageRevisionNotice />
 
       {/* 1px border + 8px inset + 16px action radius = 25px. The shell and
           Send/Stop arcs therefore share the same bottom-right centre. */}

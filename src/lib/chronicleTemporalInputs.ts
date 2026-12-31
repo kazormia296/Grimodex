@@ -37,6 +37,10 @@ export type ChronicleTemporalInputsV1 = {
     endGranularity: string;
     precision: string;
     linkedSceneIds: string[];
+    linkedSceneLinks?: {
+      sceneId: string;
+      kind: "draw" | "touch" | "unclassified";
+    }[];
     version: number;
     createdAt: string;
     updatedAt: string;
@@ -65,3 +69,8 @@ export function readChronicleTemporalInputs(
     projectId,
   });
 }
+
+/** 出来事と場面の結び 1 件（読み取りの形）。 */
+export type SceneEventLink = NonNullable<
+  ChronicleTemporalInputsV1["events"][number]["linkedSceneLinks"]
+>[number];

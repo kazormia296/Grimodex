@@ -56,6 +56,7 @@ import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
   deleteTreeSubtree,
+  type DeleteTreeSubtreePorts,
   type TreeRestoredFields,
 } from "@/application/tree/deleteTreeSubtree";
 import { requestOpenEditorDocument } from "@/application/editor/editorNavigationRegistry";
@@ -651,7 +652,15 @@ export async function prepareTreeHydration(
     api.listNodes(projectId),
     api.listNoteContents(projectId),
   ]);
-  const nodes = raw.map((node) => toNodeData(node, noteContents.get(node.id)));
+  // 旧版で既に親だけが保管された場合も、一覧から普通の項目をたどれるようにする。
+  const listed = new Set(raw.map((node) => node.id));
+  const nodes = raw.map((row) => {
+    const node = toNodeData(row, noteContents.get(row.id));
+    if (!node.sourceUri && node.parentId && !listed.has(node.parentId)) {
+      node.parentId = null;
+    }
+    return node;
+  });
   const scenes = computeScenes(nodes);
   const activeNode = previousActiveSceneId
     ? nodes.find((node) => node.id === previousActiveSceneId)
@@ -849,12 +858,12 @@ interface TreeState {
     id: string,
     codexEntryId: string | null,
     options?: TreeNodeMutationOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   updateLocation: (
     id: string,
     codexEntryId: string | null,
     options?: TreeNodeMutationOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** シーンの作中暦日付（chronicle*）を永続化＋store 楽観更新する。 */
   updateChronicleDate: (
     id: string,
@@ -953,7 +962,7 @@ function isValidOrderKey(key: string): boolean {
  * 始まりで 27 文字必要だが 2 文字）が混入することがある。`generateKeyBetween`
  * は不正キーで例外を投げるので、無効な兄弟は事前に除外する。
  */
-function nextSortOrder(
+export function nextSortOrder(
   siblings: TreeNodeData[],
   afterId: string | null | undefined,
 ): string {
@@ -1641,7 +1650,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     const skippedLinks: SkippedLink[] = [];
     let linksExpired = false;
     let restoredScene = false;
-    return deleteTreeSubtree(id, {
+    const ports: DeleteTreeSubtreePorts = {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
       getNodes: () => get().nodes,
@@ -1664,6 +1673,19 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         snapshots.clear();
         for (const scene of receipt?.sceneLinkSnapshots ?? [])
           snapshots.set(scene.sceneId, scene);
+        return receipt?.deletedIds;
+      },
+      loadMovedNodes: async (ids) => {
+        const targets = new Set(ids);
+        return (await api.listNodes(projectId, null))
+          .filter((row) => targets.has(row.id))
+          .map(({ id, parentId, sortOrder, updatedAt, version }) => ({
+            id,
+            parentId,
+            sortOrder,
+            updatedAt,
+            version,
+          }));
       },
       flushPendingAutoSaves: (nodeId) =>
         flushAutoSavesForEntity("tree", nodeId),
@@ -1747,6 +1769,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         // Codex entry was deleted in the meantime is NULL there. Mirror both
         // in the store (only well-typed values).
         const fields: TreeRestoredFields = {};
+        if (node.archivedAt || created?.archivedAt) {
+          fields.archivedAt = created?.archivedAt ?? null;
+        }
         // The link was left off: the store must not keep a `sourceUri` the
         // database row no longer has (two Scenes on one file in the store).
         if (restoreSource && snapshot) {
@@ -1813,11 +1838,30 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       makeTrashTempId: (node) =>
         `trash-${node.nodeType}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${node.id}`,
       recordChange: () => {},
-      notifyDeleteFailure: (error) =>
+      notifyDeleteFailure: (error) => {
+        if (options?.withArchivedScene) throw error;
         toast.error(i18next.t("tree.errors.deleteFailed"), {
           description: String(error),
-        }),
+        });
+      },
       deletedLabel: i18next.t("tree.undo.deleted"),
+    };
+    if (!options?.withArchivedScene) return deleteTreeSubtree(id, ports);
+    return options.withArchivedScene((scene) => {
+      if (
+        scene.id !== id ||
+        scene.projectId !== projectId ||
+        projectId !== get().projectId ||
+        scene.nodeType !== "scene" ||
+        !scene.archivedAt ||
+        get().nodes.some((node) => node.id === id) ||
+        ports.isReplaying()
+      )
+        return Promise.resolve(false);
+      return deleteTreeSubtree(id, {
+        ...ports,
+        archivedScene: toNodeData(scene),
+      });
     });
   },
 
@@ -2111,9 +2155,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
 
   async updatePovCharacter(id, codexEntryId, options) {
     const node = get().nodes.find((n) => n.id === id);
-    if (!node) return;
+    if (!node) return false;
     const old = node.povCharacterId ?? null;
-    if (old === codexEntryId) return; // 同値は書込み・履歴とも no-op（ドラッグ等の空振り対策）
+    if (old === codexEntryId) return true; // 同値は書込み・履歴とも no-op（ドラッグ等の空振り対策）
     const persisted = await updateNodeWithMutationOptions(
       id,
       { povCharacterId: codexEntryId },
@@ -2174,13 +2218,14 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
   async updateLocation(id, codexEntryId, options) {
     const node = get().nodes.find((n) => n.id === id);
-    if (!node) return;
+    if (!node) return false;
     const old = node.locationId ?? null;
-    if (old === codexEntryId) return; // 同値は no-op
+    if (old === codexEntryId) return true; // 同値は no-op
     const persisted = await updateNodeWithMutationOptions(
       id,
       { locationId: codexEntryId },
@@ -2241,6 +2286,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
   async updateChronicleDate(id, patch, options) {
