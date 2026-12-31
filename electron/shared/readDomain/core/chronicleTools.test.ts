@@ -234,8 +234,8 @@ describe("年表の読み取り結果の前後登録", () => {
     before:
       before === "s1"
         ? { kind: "scene", title: "scene-s1" }
-        : { kind: "event", title: `title-${before}` },
-    after: { kind: "event", title: `title-${after}` },
+        : { kind: "event", title: `title-${before}`, position: "unknown" },
+    after: { kind: "event", title: `title-${after}`, position: "unknown" },
     relation: "before",
   });
   const events = [
@@ -281,6 +281,73 @@ describe("年表の読み取り結果の前後登録", () => {
     );
     return { executors, listAuthorOrders };
   }
+
+  it("端に一覧と同じ位置・開示印を付け、後の隠しを再送に反映する", async () => {
+    enableOrders();
+    const orderedEvents = [
+      event("left", { primaryCodexId: "person", revealSceneId: "s1" }),
+      event("right", { locationCodexId: "place" }),
+    ];
+    const listAuthorOrders = vi.fn(async () => [
+      order(item("left"), item("right")),
+    ]);
+    const c = makeCtx({
+      events: orderedEvents,
+      sceneEvents: orderedEvents.map(({ id }) => ({
+        sceneId: "s1",
+        eventId: id,
+      })),
+      names: { person: "Person", place: "Place" },
+      listAuthorOrders,
+    });
+    let hideEndpoints = false;
+    const hiddenIds = (ids: readonly string[]) =>
+      new Set(
+        hideEndpoints
+          ? ids.filter((id) => id === "person" || id === "place")
+          : [],
+      );
+    c.chronicle.listHiddenCodexIds.mockImplementation(async (_projectId, ids) =>
+      hiddenIds(ids),
+    );
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_projectId, ids) => ({
+        hidden: hiddenIds(ids),
+        evidence: {
+          rows: ids.map((id) => ({ id, version: 1 })),
+          texts: new Map(ids.map((id) => [id, { released: false }])),
+          phases: [],
+        },
+      }),
+    );
+    const first = await c.executors.list_events({}, undefined, true);
+    const pair = (
+      first.content as {
+        authorOrders: { registered: Array<{ before: object; after: object }> };
+      }
+    ).authorOrders.registered[0]!;
+    expect(pair.before).toMatchObject({
+      kind: "event",
+      title: "title-left",
+      position: "unknown",
+      revealScene: { id: "s1", title: "scene-s1", revealedToReader: true },
+    });
+    expect(pair.after).toMatchObject({
+      kind: "event",
+      title: "title-right",
+      position: "unknown",
+    });
+    expect(new Set(first.exposure?.map(({ entryId }) => entryId))).toEqual(
+      new Set(["person", "place"]),
+    );
+
+    hideEndpoints = true;
+    const resent = await c.executors.list_events({});
+    expect(resent.content).toHaveProperty("authorOrders", {
+      registered: [],
+      inferred: [],
+    });
+  });
 
   it.each(tools)(
     "%s: 門が閉じている時は登録を読まず欄も出さない",
@@ -453,7 +520,7 @@ describe("年表の読み取り結果の前後登録", () => {
       });
       const registered = [
         {
-          before: { kind: "event", title: "title-a" },
+          before: { kind: "event", title: "title-a", position: "unknown" },
           after: { kind: "scene", title: "scene-s1" },
           relation: "before",
         },
@@ -2411,9 +2478,9 @@ describe("get_event_detail", () => {
       "getSceneEvents",
       "listRelations",
       "getCalendar",
-      "listHiddenCodexIds",
       "getTreeState", // the nodes, for the scene titles
       "getReadingOrder",
+      "listHiddenCodexIds",
     ]);
   });
 });
@@ -2636,10 +2703,10 @@ describe("get_character_timeline", () => {
       "listParticipants",
       "getCalendar",
       "getCodexNames",
-      "listHiddenCodexIds",
       "getSceneEvents",
       "getTreeState",
       "getReadingOrder",
+      "listHiddenCodexIds",
     ]);
     expect(c.chronicle.listParticipants).toHaveBeenCalledWith("p1");
     expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledWith("p1", ["c1"]);
