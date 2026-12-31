@@ -144,22 +144,25 @@ function prefacePreview(lines: readonly string[]): string[] | undefined {
       line = line.slice(end + 3);
       inComment = false;
     }
-    // 「<」の直後が英字か「/」のときだけ、タグと見る（1 < 2 は残す）。
-    // 属性値内の > では閉じず、閉じ忘れは次の「>」まで（前書きに無ければ行末まで）除く。
     const laterHasClose = index < lastCloseIndex;
-    const text = line
-      .replace(/<!--.*?(-->|$)/gs, (_, end: string) => {
-        inComment = !end;
-        return "";
-      })
-      .replace(
-        /<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/gi,
-        (tag: string) => {
-          if (!tag.endsWith(">") && laterHasClose && !inComment) inTag = true;
-          return "";
-        },
-      );
-    if (visibleText.test(text)) excerpt.push(text);
+    const noComment = line.replace(/<!--.*?(-->|$)/gs, (_, end: string) => {
+      inComment = !end;
+      return "";
+    });
+    // 行をまたぐタグは、行頭（空白だけが前にある）の「<」＋英字か「/」だけ。
+    // 閉じ忘れは次の「>」まで（前書きに無ければ行末まで）除く。
+    const lead =
+      /^\s*<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/i.exec(
+        noComment,
+      )?.[0];
+    let rest = noComment;
+    if (lead !== undefined) {
+      if (!lead.endsWith(">") && laterHasClose && !inComment) inTag = true;
+      rest = noComment.slice(lead.length);
+    }
+    // 行の途中の「<」は、同じ行で閉じるタグだけ除く（「a<b」「1 < 2」は残す）。
+    const text = rest.replace(/<\/?[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi, "");
+    if (visibleText.test(text)) excerpt.push(text.trim());
     if (excerpt.length === 2) break;
   }
   return excerpt;

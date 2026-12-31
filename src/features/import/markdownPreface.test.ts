@@ -115,8 +115,14 @@ it("知らせの抜粋は、タグの途中で始まる複数行コメントの�
     parseMarkdownSingle(
       "a<b の場合 <!-- 要確認\n後で直す -->\n本文です\n# 章\n本文",
     ).prefaceLines,
-  ).toEqual(["a", "本文です"]);
+  ).toEqual(["a<b の場合", "本文です"]);
   expect(
     parseMarkdownSingle("<p <!--\nメモ -->\n序文\n# 章\n本文").prefaceLines,
   ).toEqual(["序文"]);
+});
+
+it("知らせの抜粋は、行の途中の「<」を地の文として残し、後の行の「>」で本文を落とさない", () => {
+  expect(
+    parseMarkdownSingle("a<b の場合\n本文\n1 > 0\n# 章\n本文").prefaceLines,
+  ).toEqual(["a<b の場合", "本文"]);
 });
