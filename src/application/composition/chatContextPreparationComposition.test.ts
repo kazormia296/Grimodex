@@ -1109,13 +1109,31 @@ describe("最初の送信に採択された Codex の露出", () => {
       );
       expect(result.volatileTail).toContain(html);
     });
-    it.each([{ title: "秘密の船&#x9577;" }, { summary: "白い船&#38263;" }])(
-      "通常の要約でも文字参照を解いて照合する %o",
+    it("除外に当たらない題と説明の % は書き換えずに添える", async () => {
+      m.pages = true;
+      const title = "100%";
+      const summary = "%zz/%E6%B5%B7";
+      const messages = [pageRow({ ...page, title, summary, refs: [] })];
+      const result = await prepare({ ...pageSend, messages });
+      expect(result.prompt).toContain(
+        `${pageHeading}\n題: ${title}\n説明: ${summary}`,
+      );
+    });
+    it.each([
+      { title: "秘密の船&#x9577;" },
+      { summary: "白い船&#38263;" },
+      { title: `100%${encodeURIComponent("秘密の船長")}` },
+      { summary: "%zz/%E7%A7%98%E5%AF%86の船&#x9577;" },
+      { summary: "100%/closed%2Did" },
+      { summary: "100%%E7%A7" },
+    ])(
+      "通常の要約でも復号後に除外名・ID と一致するか復号できなければ添えない %o",
       async (change) => {
         m.pages = true;
         const messages = [pageRow({ ...page, ...change, refs: [] })];
         const result = await prepare({ ...pageSend, messages });
         expect(result.prompt).not.toContain(pageHeading);
+        expect(result.volatileTail ?? "").not.toContain(pageHeading);
       },
     );
     it.each(["1234", "　"])(
