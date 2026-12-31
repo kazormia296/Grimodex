@@ -1,0 +1,76 @@
+{
+  "# C / ## S1 / # S2 / ## After / ## S3": [
+    "Imported Project",
+    ["C", "S1"],
+    ["S2", "S2", "After", "S3"]
+  ],
+  "# C / ## S1 / # S2 / ## S3": [
+    "Imported Project",
+    ["C", "S1"],
+    ["S2", "S2", "S3"]
+  ],
+  "# C / ## S1 / ## Before / # S2 / ## After / ## S3": [
+    "Imported Project",
+    ["C", "S1", "Before"],
+    ["S2", "S2", "After", "S3"]
+  ],
+  "# C / ## S1 / ## Before / # S2 / ## S3": [
+    "Imported Project",
+    ["C", "S1", "Before"],
+    ["S2", "S2", "S3"]
+  ],
+  "# C / ## S1 / ## Before / ## S2 / ## After / ## S3": [
+    "Imported Project",
+    ["C", "S1", "Before", "S2", "After", "S3"]
+  ],
+  "# C / ## S1 / ## Before / ## S2 / ## S3": [
+    "Imported Project",
+    ["C", "S1", "Before", "S2", "S3"]
+  ],
+  "# C / ## S1 / ## Before / ### S2 / ## After / ## S3": [
+    "C",
+    ["S1", "S1"],
+    ["Before", "Before", "S2"],
+    ["After", "After"],
+    ["S3", "S3"]
+  ],
+  "# C / ## S1 / ## Before / ### S2 / ## S3": [
+    "C",
+    ["S1", "S1"],
+    ["Before", "Before", "S2"],
+    ["S3", "S3"]
+  ],
+  "# C / ## S1 / ## Before / #### S2 / ## After / ## S3": [
+    "C",
+    ["S1", "S1"],
+    ["Before", "Before"],
+    ["After", "After"],
+    ["S3", "S3"]
+  ],
+  "# C / ## S1 / ## Before / #### S2 / ## S3": [
+    "C",
+    ["S1", "S1"],
+    ["Before", "Before"],
+    ["S3", "S3"]
+  ],
+  "# C / ## S1 / ## S2 / ## After / ## S3": [
+    "Imported Project",
+    ["C", "S1", "S2", "After", "S3"]
+  ],
+  "# C / ## S1 / ## S2 / ## S3": ["Imported Project", ["C", "S1", "S2", "S3"]],
+  "# C / ## S1 / ## S3": ["Imported Project", ["C", "S1", "S3"]],
+  "# C / ## S1 / ### S2 / ## After / ## S3": [
+    "C",
+    ["S1", "S1", "S2"],
+    ["After", "After"],
+    ["S3", "S3"]
+  ],
+  "# C / ## S1 / ### S2 / ## S3": ["C", ["S1", "S1", "S2"], ["S3", "S3"]],
+  "# C / ## S1 / #### S2 / ## After / ## S3": [
+    "C",
+    ["S1", "S1"],
+    ["After", "After"],
+    ["S3", "S3"]
+  ],
+  "# C / ## S1 / #### S2 / ## S3": ["C", ["S1", "S1"], ["S3", "S3"]]
+}
