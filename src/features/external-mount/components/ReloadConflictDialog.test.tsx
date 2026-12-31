@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -86,6 +93,33 @@ describe("ReloadConflictDialog", () => {
     expect(resolveReloadConflict).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(useExternalRootStore.getState().conflicts).toEqual([conflict]);
+  });
+
+  it("1 件目を選んだ後に出る 2 件目は、押し続けの Enter で選ばれず、焦点は見出しに戻る", async () => {
+    resolveReloadConflict.mockClear();
+    const user = userEvent.setup();
+    const second = { ...conflict, sceneId: "scene-2", relPath: "b.md" };
+    useExternalRootStore.setState({ conflicts: [conflict] });
+    render(<ReloadConflictDialog />);
+
+    await user.tab();
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(resolveReloadConflict).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      useExternalRootStore.setState({ conflicts: [second] });
+    });
+    const title = screen.getByText("externalMount.conflictTitle");
+    await waitFor(() => expect(document.activeElement).toBe(title));
+
+    const reload = screen.getByRole("button", { name: "externalMount.reload" });
+    expect(fireEvent.keyDown(reload, { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    await user.keyboard("{Enter}");
+    expect(resolveReloadConflict).toHaveBeenCalledTimes(1);
+    expect(useExternalRootStore.getState().conflicts).toEqual([second]);
   });
 
   it("上に終了失敗の画面が出ても操作でき、閉じた後に競合へ答えられる", async () => {
