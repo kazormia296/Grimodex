@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useState, useEffect, useCallback } from "react";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTranslation } from "react-i18next";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEditor, EditorContent, type JSONContent } from "@tiptap/react";
 import { toast } from "sonner";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { useRevisionStore } from "./revisionStore";
@@ -14,7 +14,10 @@ import { RevisionRowSkeletonList } from "@/components/ui/skeleton-patterns";
 import type { RevisionMeta } from "./api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getNode } from "@/features/tree/api";
-import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
+import {
+  countSceneBodyCharsFromJson,
+  rubyBaseText,
+} from "@/features/editor/charCountForBody";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
 import { restoreSceneRevisionNative } from "./revisionRestoreNative";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -97,18 +100,16 @@ function RevisionListItem({
 // Block-level diff helpers
 // ---------------------------------------------------------------------------
 
-function extractNodeText(node: Record<string, unknown>): string {
-  if (node.type === "text") return (node.text as string) ?? "";
-  const children = (node.content as Record<string, unknown>[]) ?? [];
-  return children.map(extractNodeText).join("");
+function extractNodeText(node: JSONContent): string {
+  if (node.type === "text") return node.text ?? "";
+  if (node.type === "ruby") return rubyBaseText(node);
+  return (node.content ?? []).map(extractNodeText).join("");
 }
 
 function extractTopLevelTexts(contentString: string): string[] {
   try {
-    const json = JSON.parse(contentString) as { content?: unknown[] };
-    return (json.content ?? []).map((n) =>
-      extractNodeText(n as Record<string, unknown>),
-    );
+    const json = JSON.parse(contentString) as JSONContent;
+    return (json.content ?? []).map(extractNodeText);
   } catch {
     return [];
   }
@@ -437,7 +438,7 @@ export function RevisionHistoryModal() {
         content: selectedContent,
         currentContent: node.content,
         expectedVersion: node.version,
-        charCount: countSceneBodyCharsFromJson(selectedContent),
+        charCount: countSceneBodyCharsFromJson(selectedContent, "withRubyBase"),
         placedBeatPreview: (() => {
           const preview = extractPlacedBeatPreviewFromString(selectedContent);
           return preview === "[]" ? null : preview;

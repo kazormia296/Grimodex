@@ -676,6 +676,8 @@ export async function prepareTreeHydration(
     : (scenes[0]?.id ?? "");
   const charCounts: Record<string, number> = {};
   for (const node of nodes) {
+    // 旧版の保存値 0 は親文字だけの場面も含む。本文から数え直した 0 と区別する。
+    if (node.nodeType === "scene" && node.charCount === 0) continue;
     if (node.nodeType === "scene" || node.nodeType === "note") {
       charCounts[node.id] = node.charCount;
     }

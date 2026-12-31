@@ -4,6 +4,7 @@ import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { sceneBeatRanges } from "@/features/attribution/sceneBeatRanges";
+import { rubyBaseText } from "./charCountForBody";
 
 const MAX_PREVIEW_BEATS = 8;
 const MAX_PREVIEW_CHARS = 60;
@@ -164,8 +165,9 @@ export function deriveSceneBodySnapshot(
       if (pov) beatPovOverrides.add(pov);
     }
 
-    if (node.isText && parent?.type.name !== "sceneBeat") {
-      charCount += node.text?.length ?? 0;
+    if (parent?.type.name !== "sceneBeat") {
+      if (node.isText) charCount += node.text?.length ?? 0;
+      else if (nodeType === "ruby") charCount += rubyBaseText(node).length;
     }
 
     if (!includeSidecars) return true;

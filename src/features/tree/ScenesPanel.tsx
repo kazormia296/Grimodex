@@ -292,8 +292,11 @@ export function ScenesPanel() {
       const needsConfirm = ids.flatMap(collectAll).some((id) => {
         const node = nodeMap[id];
         if (!node || node.nodeType === "folder") return false;
+        const count = liveCharCounts[id];
+        // 保存値だけでは空と断定できない場面は、本文を未読でも確認する。
+        if (node.nodeType === "scene" && count == null) return true;
         return hasSceneDeleteContent(
-          liveCharCounts[id] ?? node.charCount ?? 0,
+          count ?? node.charCount ?? 0,
           node.synopsis,
           nodePreviews[id]?.placed,
         );
