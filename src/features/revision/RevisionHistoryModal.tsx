@@ -13,6 +13,7 @@ import { EditorContentSkeleton } from "@/features/editor/EditorContentSkeleton";
 import { RevisionRowSkeletonList } from "@/components/ui/skeleton-patterns";
 import type { RevisionMeta } from "./api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import { getNode } from "@/features/tree/api";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
@@ -444,6 +445,10 @@ export function RevisionHistoryModal() {
         })(),
       });
 
+      // file の場面は書き戻し側で予約する。
+      if (!fileUri && node.projectId === getCurrentProjectId()) {
+        scheduleSceneIndex(entityId);
+      }
       // 開いている画面は、Native の確定の後に文書ごとの再読込で変える。主の
       // エディタへ直接入れると、分割表示で別の場面の画面を書き換える。
       notifySameRendererDocumentWrite(documentKey, {

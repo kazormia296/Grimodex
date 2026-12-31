@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => ({
   invoke: vi.fn(),
   notify: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
   currentProjectId: "project-1",
 }));
 
@@ -49,6 +50,10 @@ vi.mock("@/features/project/projectStore", async (importOriginal) => ({
 }));
 
 vi.mock("../mentionRescanQueue", () => ({ enqueueRescan: vi.fn() }));
+vi.mock("@/features/semantic-search/scheduler", async (original) => ({
+  ...(await original<typeof import("@/features/semantic-search/scheduler")>()),
+  scheduleSceneIndex: h.scheduleSceneIndex,
+}));
 
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
@@ -146,6 +151,7 @@ const notified = () =>
 beforeEach(() => {
   h.invoke.mockReset();
   h.notify.mockReset();
+  h.scheduleSceneIndex.mockClear();
   h.notify.mockReturnValue("reload");
   h.currentProjectId = PROJECT_ID;
   h.invoke.mockResolvedValue({
@@ -655,6 +661,26 @@ describe("applyRenamePropagation の後の通知", () => {
 });
 
 describe("applyRenamePropagation の後の通知（場面）", () => {
+  it("反映・取消し・やり直しの確定ごとに、本文を変えた場面だけを索引に予約する", async () => {
+    await apply([sceneTitleOf("s1"), sceneBodyOf("s2"), sceneBodyOf("s3")]);
+    const expected = [["s2"], ["s3"]];
+    expect(h.scheduleSceneIndex.mock.calls).toEqual(expected);
+    await useGlobalHistoryStore.getState().undo();
+    expect(h.scheduleSceneIndex.mock.calls).toEqual([...expected, ...expected]);
+    await useGlobalHistoryStore.getState().redo();
+    expect(h.scheduleSceneIndex.mock.calls).toEqual([
+      ...expected,
+      ...expected,
+      ...expected,
+    ]);
+  });
+
+  it("改名の保存に失敗した場面は予約しない", async () => {
+    h.invoke.mockRejectedValueOnce(new Error("failed"));
+    await expect(apply([sceneBodyOf("s1")])).rejects.toThrow("failed");
+    expect(h.scheduleSceneIndex).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["scene-body", sceneBodyOf],
     ["node-title", sceneTitleOf],

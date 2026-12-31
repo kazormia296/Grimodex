@@ -44,6 +44,7 @@ vi.mock("./api", () => ({
   downloadSemanticModel: mockDownloadSemanticModel,
   semanticIndexStatus: mockSemanticIndexStatus,
   semanticReindexAll: mockSemanticReindexAll,
+  semanticCancelBackground: vi.fn(async () => 1),
 }));
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
 vi.mock("@/features/workspace/store", () => ({
@@ -67,6 +68,7 @@ vi.mock("@/features/layout/multiwindow/panelWindow", () => ({
 }));
 vi.mock("@/lib/perfLog", () => ({
   hasRuntimePerformanceCapability: () => runtime.performanceCapability,
+  recordCounter: vi.fn(),
 }));
 
 import {
@@ -82,6 +84,10 @@ import {
   _resetAutoIndexForTests,
 } from "./autoIndex";
 import { useReindexProgressStore } from "./reindexProgressStore";
+import { cancelSemanticBackgroundForLifecycle } from "./semanticLifecycle";
+import { scheduleSceneIndex, _pendingCount } from "./scheduler";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -347,6 +353,38 @@ describe("ensureSceneIndexed", () => {
       "p1",
       expect.any(String),
     );
+  });
+
+  it("自動保存の予約を取り消して同じ作品に戻ったら、本文が古い場面を補完する", async () => {
+    const full = { indexedSceneCount: 1, nonemptySceneCount: 1 };
+    mockSemanticIndexStatus
+      .mockResolvedValueOnce(sceneStatus(full))
+      .mockResolvedValueOnce(sceneStatus({ ...full, staleChunkCount: 1 }));
+    activateSemanticIndexScope(runtime.workspacePath, "p1");
+    await ensureSceneIndexed("p1");
+    expect(mockSemanticReindexAll).not.toHaveBeenCalled();
+    publishCurrentProjectId("p1");
+    setCurrentWorkspaceIdentity({
+      path: runtime.workspacePath,
+      openRevision: 1,
+    });
+    try {
+      scheduleSceneIndex("scene");
+      expect(_pendingCount()).toBe(1);
+      const lease = acquireQuiescenceLease("window-close");
+      await cancelSemanticBackgroundForLifecycle();
+      expect(_pendingCount()).toBe(0);
+      lease.release();
+      await ensureSceneIndexed("p1");
+      expect(mockSemanticIndexStatus).toHaveBeenCalledTimes(2);
+      expect(mockSemanticReindexAll).toHaveBeenCalledWith(
+        "p1",
+        expect.any(String),
+      );
+    } finally {
+      publishCurrentProjectId(null);
+      setCurrentWorkspaceIdentity(null);
+    }
   });
 
   it("skips when scenes fully indexed and fresh", async () => {

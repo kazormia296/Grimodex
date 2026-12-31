@@ -22,6 +22,7 @@ import { useRevisionStore } from "./revisionStore";
 const mocks = vi.hoisted(() => ({
   getNode: vi.fn(),
   restore: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
   notify: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
@@ -32,6 +33,10 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
   getNode: mocks.getNode,
+}));
+vi.mock("@/features/semantic-search/scheduler", async (original) => ({
+  ...(await original<typeof import("@/features/semantic-search/scheduler")>()),
+  scheduleSceneIndex: mocks.scheduleSceneIndex,
 }));
 vi.mock("./revisionRestoreNative", () => ({
   restoreSceneRevisionNative: mocks.restore,
@@ -122,6 +127,21 @@ afterEach(() => {
 });
 
 describe("version restore", () => {
+  it("DB の復元確定後にその場面だけを索引に予約する", async () => {
+    open(null);
+    await restore();
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
+  });
+
+  it("復元の失敗時は索引を予約しない", async () => {
+    mocks.restore.mockRejectedValueOnce(new Error("failed"));
+    open(null);
+    await restore();
+    expect(mocks.restore).toHaveBeenCalledOnce();
+    expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
+  });
+
   it("never writes into the primary editor, which may show another document", async () => {
     open(null);
     await restore();
@@ -147,6 +167,7 @@ describe("version restore", () => {
     await restore();
 
     expect(storageOf()).toBe("file");
+    expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
     expect(mocks.flushWriteBacks.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.getNode.mock.invocationCallOrder[0],
     );

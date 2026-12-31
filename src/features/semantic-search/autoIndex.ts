@@ -382,6 +382,11 @@ export async function ensureSemanticIndexesOnOpen(
   await ensureSceneIndexed(projectId, scope.workspaceKey);
 }
 
+/** 保存後の予約が取り消された場合、同じ作品に戻っても本文の hash を再確認する。 */
+export function resetSceneIndexGuardForLifecycle(): void {
+  if (activeScopeGuardKey) sceneAttempted.delete(activeScopeGuardKey);
+}
+
 /** Reset this workspace/project's once-per-session guards after language change. */
 export function resetIndexGuards(
   projectId: string,
