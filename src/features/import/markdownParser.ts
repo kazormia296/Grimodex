@@ -44,17 +44,15 @@ function fenceEnds(lines: string[]) {
   const ends = new Map<number, number>();
   let open: { index: number; length: number } | undefined;
   for (const [index, source] of lines.entries()) {
-    const line = source.trim();
-    const run = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
-    if (!run) continue;
-    const rest = line.slice(run.length);
-    if (run.startsWith("~")) {
-      // 言語名が直結した場合だけ曖昧。裸の ~~~ や飾りは本文。
-      if (fenceLanguage.test(rest)) return;
-      continue;
-    }
-    if (!source.startsWith("`")) return;
-    if (rest && (open || !fenceLanguage.test(rest.trimStart()))) return;
+    // 言語名が直結した場合だけ曖昧。裸の ~~~ や飾りは本文。
+    const tilde = source.lastIndexOf("~~~");
+    if (tilde >= 0 && fenceLanguage.test(source.slice(tilde + 3).trimEnd()))
+      return;
+    if (!source.includes("```")) continue;
+    const run = /^`{3,}/.exec(source)?.[0];
+    if (!run) return;
+    const rest = source.slice(run.length).trim();
+    if (rest && (open || !fenceLanguage.test(rest))) return;
 
     if (!open) {
       open = { index, length: run.length };
@@ -66,20 +64,37 @@ function fenceEnds(lines: string[]) {
   return open ? undefined : ends;
 }
 
-/** Keep source line indices so only structural headings are removed. */
-function markdownHeadings(lines: string[], mode: MarkdownMode) {
+/** 区切り線の間に普通の文が一行でもあれば、前書き全体を残す。 */
+function frontmatterLength(lines: string[]): number {
+  if (lines[0] !== "---") return 0;
+  let afterKey = false;
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (line === "---") return index + 1;
+    if (!line.trim() || line.startsWith("#")) continue;
+    if (afterKey && /^[ \t]/.test(line)) continue;
+    afterKey = /^[A-Za-z0-9_.-]+:(?:[ \t]|$)/.test(line);
+    if (!afterKey && !/^-[ \t]+\S/.test(line)) return 0;
+  }
+  return 0;
+}
+
+/** 囲みの曖昧さはファイル全体で調べ、見出しと本文からは先頭の YAML を除く。 */
+function markdownContent(text: string, mode: MarkdownMode) {
+  const lines = text.split(lineBreak);
   const ends = fenceEnds(lines);
+  const start = frontmatterLength(lines);
   const headings = new Map<number, { level: number; title: string }>();
-  for (let index = 0; index < lines.length; index++) {
+  for (let index = start; index < lines.length; index++) {
     const end = ends?.get(index);
     if (end !== undefined) {
       index = end;
       continue;
     }
     const heading = matchHeading(lines[index]!, mode);
-    if (heading) headings.set(index, heading);
+    if (heading) headings.set(index - start, heading);
   }
-  return headings;
+  return { lines: start ? lines.slice(start) : lines, headings };
 }
 
 /** 字下げや行末の空白を残すため、本文の前後の空行だけを除く。 */
@@ -93,8 +108,7 @@ function joinBodyLines(lines: string[]): string {
 
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
-  const lines = text.split(lineBreak);
-  const headings = markdownHeadings(lines, "single");
+  const { lines, headings } = markdownContent(text, "single");
   const levels = new Set<number>();
   for (const { level } of headings.values()) levels.add(level);
   const minLevel = levels.size ? Math.min(...levels) : 1;
@@ -308,9 +322,8 @@ export function parseMarkdownMulti(
       current = child as FolderBuilder;
     }
 
-    const lines = file.content.split(lineBreak);
+    const { lines, headings } = markdownContent(file.content, "multi");
     let sceneTitle = titleFromFilename(filename);
-    const headings = markdownHeadings(lines, "multi");
     for (const [index, { level, title }] of headings) {
       if (level !== 1) continue;
       lines.splice(index, 1);

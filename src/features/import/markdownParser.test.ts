@@ -28,6 +28,7 @@ const continuedLists = [
 ] as const;
 const nextBlock = "```\nTwo\n```";
 const emptyAfterTitle = "# T\n#  \n## C\n### S\nB";
+const yaml = "---\ntitle: 題\ntags:\n  - A\n- B\n\n# 注釈\n---";
 
 describe("parseMarkdownSingle", () => {
   it.each(["\u3000", "\u00a0", "\u2028"])(
@@ -81,6 +82,13 @@ describe("parseMarkdownSingle", () => {
     "~~~md\ncode\n~~~",
     "  ~~~~c++\ncode\n  ~~~~",
     "~~~A1+#._-　\ncode\n~~~",
+    "- ```",
+    "1. ```sh",
+    "> ```",
+    "文中の ```例``` です。",
+    "~~~ 飾り ```",
+    "> ~~~md",
+    "文中の ~~~~c++　",
     "```回想\ncode\n```",
     "```js meta\ncode\n```",
     "```js```",
@@ -97,6 +105,23 @@ describe("parseMarkdownSingle", () => {
           { title: "S1", bodyMarkdown: "```" },
           { title: "Before", bodyMarkdown: ["```", block, "```js"].join("\n") },
           { title: "After", bodyMarkdown: "```" },
+        ],
+      },
+    ]);
+  });
+
+  it("印の直後に開いて行頭で閉じる二組の間でも場面を分ける", () => {
+    const first = "- ```\n  One\n```";
+    const second = "- ```\n  Two\n```";
+    const result = parseMarkdownSingle(
+      `# C\n## S1\n${first}\n## S2\n${second}`,
+    );
+    expect(result.chapters).toMatchObject([
+      {
+        title: "C",
+        scenes: [
+          { title: "S1", bodyMarkdown: first },
+          { title: "S2", bodyMarkdown: second },
         ],
       },
     ]);
@@ -395,6 +420,37 @@ Content here.
     ]);
   });
 
+  it.each([
+    ["YAML のみ", yaml, "B"],
+    ["YAML に続く前書き", `${yaml}\n前書き。`, "前書き。\nB"],
+    ["区切り線", "---\n前書き。\n---", "---\n前書き。\n---\nB"],
+    ["閉じなし", "---\ntitle: 題", "---\ntitle: 題\nB"],
+    ["普通の文が混在", "---\na: b\n本文。\n---", "---\na: b\n本文。\n---\nB"],
+    ["単独の字下げ", "---\n  本文。\n---", "---\n  本文。\n---\nB"],
+    ["全角の名前", "---\n題: 値\n---", "---\n題: 値\n---\nB"],
+    ["先頭以外", "序\n---\na: b\n---", "序\n---\na: b\n---\nB"],
+    ["閉じの末尾に空白", "---\na: b\n--- ", "---\na: b\n--- \nB"],
+  ])("%s: 先頭の YAML だけを除いて前書きを残す", (_, prefix, body) => {
+    const result = parseMarkdownSingle(`${prefix}\n# C\n## S\nB`);
+    expect(result.chapters).toMatchObject([
+      { title: "C", scenes: [{ title: "S", bodyMarkdown: body }] },
+    ]);
+  });
+
+  it("YAML の値にある文中の記号でもファイル全体の囲みを無効にする", () => {
+    const result = parseMarkdownSingle(
+      "---\nexample: ```code```\n---\n# C\n## S1\n```\n## S2\n```",
+    );
+    expect(result.chapters).toMatchObject([
+      {
+        scenes: [
+          { title: "S1", bodyMarkdown: "```" },
+          { title: "S2", bodyMarkdown: "```" },
+        ],
+      },
+    ]);
+  });
+
   it("空の章と続く章の本文を分ける", () => {
     const result = parseMarkdownSingle("#  \nBODY\n# C\n## S1\nB");
     expect(result.chapters).toMatchObject([
@@ -529,6 +585,7 @@ Content here.
       "### C",
       "#### S",
       "# D",
+      "# Code",
       "# Inner",
       "# 章\u2028",
       "# 章\u2029",
@@ -567,6 +624,7 @@ Content here.
       },
       {
         source: "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# Code\n```\nEND",
+        synthetic: ["Code"],
       },
       {
         source: "# C\n## S1\n````\nOne\n```md\n# Inner\n```\nEND",
@@ -746,6 +804,23 @@ describe("parseMarkdownMulti", () => {
       { title: "First", bodyMarkdown: "```sh\n# Comment\n```" },
       { title: "Title", bodyMarkdown: `${code}\nBody\n# Later` },
     ]);
+  });
+
+  it("フォルダと ZIP では各ファイルの YAML の注釈を題名にせず前書きを残す", () => {
+    const files = {
+      "a.md": `${yaml}\n前書き。\n# 題名\n本文`.replaceAll("\n", "\r\n"),
+      "b.md": "---\n前書き。\n---\n# 次\n本文",
+    };
+    const folder = parseMarkdownMulti(
+      Object.entries(files).map(([relPath, content]) => ({ relPath, content })),
+    );
+    for (const result of [folder, parseMarkdownZip(makeZip(files))]) {
+      expect(result.projectTitle).toBe("題名");
+      expect(result.tree).toMatchObject([
+        { title: "題名", bodyMarkdown: "前書き。\n本文" },
+        { title: "次", bodyMarkdown: "---\n前書き。\n---\n本文" },
+      ]);
+    }
   });
 
   it("フォルダと ZIP で H1 を除いた本文の全角字下げと行末の半角空白を残す", () => {
