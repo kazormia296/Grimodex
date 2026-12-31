@@ -362,6 +362,14 @@ pub async fn update_codex_entry(
         ));
     }
 
+    let tags = params.tags.as_deref();
+    if tags.is_some_and(|tags| !tags.is_empty() && tags.iter().all(|tag| tag.trim().is_empty())) {
+        return Err(ErrorData::invalid_params(
+            "tags must contain a non-blank name or be [] to clear all tags",
+            None,
+        ));
+    }
+
     let name = if let Some(n) = &params.name {
         Some(
             sanitize::sanitize_name(n)
@@ -478,7 +486,7 @@ pub async fn update_codex_entry(
             authorship_span_lanes: Some(lanes),
         },
         Some(request_id),
-        params.tags.as_deref(),
+        tags,
     )
     .map_err(internal_err)?;
 
