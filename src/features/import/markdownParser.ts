@@ -129,10 +129,14 @@ function prefacePreview(lines: readonly string[]): string[] | undefined {
     let line = source;
     // 行をまたぐ開始タグは、コメントと同じく次の「>」まで除く。
     if (inTag) {
+      // コメントが先に始まるなら、タグはそこで終わったものとして、コメントの処理に任せる。
       const end = line.indexOf(">");
-      if (end === -1) continue;
-      line = line.slice(end + 1);
+      const comment = line.indexOf("<!--");
       inTag = false;
+      if (comment === -1 || (end !== -1 && end < comment)) {
+        if (end === -1) continue;
+        line = line.slice(end + 1);
+      }
     }
     if (inComment) {
       const end = line.indexOf("-->");
@@ -151,7 +155,7 @@ function prefacePreview(lines: readonly string[]): string[] | undefined {
       .replace(
         /<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/gi,
         (tag: string) => {
-          if (!tag.endsWith(">") && laterHasClose) inTag = true;
+          if (!tag.endsWith(">") && laterHasClose && !inComment) inTag = true;
           return "";
         },
       );
