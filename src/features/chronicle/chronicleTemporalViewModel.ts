@@ -92,7 +92,7 @@ function chronicleTemporalLayoutInput(
           ? ("おおよそ" as const)
           : ("不明" as const),
     linkedSceneIds: event.linkedSceneIds,
-    linkedSceneLinks: event.linkedSceneLinks,
+    sceneBindings: event.linkedSceneLinks,
     hasDate: hasChronicleDate(event),
   }));
   return {

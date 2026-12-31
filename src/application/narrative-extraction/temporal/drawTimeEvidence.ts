@@ -45,7 +45,7 @@ export function drawTimeEvidence({
   }
 
   for (const event of events) {
-    const links = event.linkedSceneLinks?.filter(({ kind }) => kind === "draw");
+    const links = event.sceneBindings?.filter(({ kind }) => kind === "draw");
     if (!links?.length) continue;
     const eventKey = `event:${event.id}`;
     const eventTime = event.hasDate && spanOf(event.start);

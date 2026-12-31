@@ -21,7 +21,7 @@ export interface ChronicleLayoutEvent {
   readonly id: string;
   readonly timeAxis: TemporalTimelineRef;
   readonly start: LayoutDate;
-  readonly linkedSceneLinks?: readonly SceneEventLink[];
+  readonly sceneBindings?: readonly SceneEventLink[];
   readonly certainty: "確定" | "おおよそ" | "不明";
   readonly linkedSceneIds: readonly string[];
   readonly hasDate: boolean;
