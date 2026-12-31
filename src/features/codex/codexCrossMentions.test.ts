@@ -7,10 +7,10 @@ import {
   _clearCodexCrossMentionCaches,
   _reverseMemoSize,
 } from "./codexCrossMentions";
-import { extractPlainText } from "./prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "./prosemirrorTextExtractor";
 
 vi.mock("./prosemirrorTextExtractor", () => ({
-  extractPlainText: vi.fn((content: string) => `plain:${content}`),
+  extractTextNodesOnly: vi.fn((content: string) => `plain:${content}`),
 }));
 
 function makeEntry(
@@ -37,7 +37,7 @@ function makeEntry(
 describe("getEntryScanText", () => {
   beforeEach(() => {
     _clearCodexCrossMentionCaches();
-    vi.mocked(extractPlainText).mockClear();
+    vi.mocked(extractTextNodesOnly).mockClear();
   });
 
   it("scans the plain text of a document summary, not its JSON", () => {
@@ -60,7 +60,7 @@ describe("getEntryScanText", () => {
     const first = getEntryScanText(entry);
     const second = getEntryScanText(entry);
     expect(first).toBe(second);
-    expect(extractPlainText).toHaveBeenCalledTimes(1);
+    expect(extractTextNodesOnly).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -5,7 +5,7 @@ use rmcp::ErrorData;
 use schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::convert::prosemirror_to_markdown;
+use crate::convert::{body_to_markdown, prosemirror_to_markdown};
 use crate::db::{self, CodexEntryFull, CodexFilter};
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
@@ -70,7 +70,7 @@ pub async fn get_codex_entry(
         .into_iter()
         .map(|mut e| {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&e.content) {
-                e.content = prosemirror_to_markdown(&v);
+                e.content = body_to_markdown(&v);
             }
             if let Some(notes) = &e.notes {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(notes) {
