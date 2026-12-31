@@ -1369,7 +1369,8 @@
       "rebuildMentionCache": "Rebuild Codex mention cache",
       "scanning": "Scanning…",
       "running": "Running…",
-      "exportUnreadableAliases": "{{count}} items have aliases that could not be read. Their aliases were exported as the stored text."
+      "exportUnreadableAliases_one": "{{count}} item has aliases that could not be read. Its aliases were exported as the stored text.",
+      "exportUnreadableAliases_other": "{{count}} items have aliases that could not be read. Their aliases were exported as the stored text."
     },
     "codex": {
       "titleFontSection": "Title appearance",
