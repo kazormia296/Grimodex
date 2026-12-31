@@ -272,6 +272,13 @@ it("Stop before a memory read between sends remains a cancellation", async () =>
       }),
     }),
   });
+  h.backend.authorMemorySettingsGet = async () =>
+    JSON.stringify({
+      semanticRecall: true,
+      workingMemory: false,
+      observationalMemory: false,
+      memoryModel: "",
+    });
   await expect(h.start()).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
   expect(h.sends()).toBe(1);
 });

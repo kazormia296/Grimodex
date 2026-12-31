@@ -207,11 +207,13 @@ export async function createTurnReadBindings(
               text,
               tokensUsed: countTokens(text),
               summary: ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
+              ...(context.includeSourceBasis ? { exposure: [] } : {}),
             };
           }
         }
         const result = await execute(
           args as Record<string, unknown>,
+          context?.includeSourceBasis,
           context?.includeSourceBasis,
         );
         if (
@@ -227,6 +229,7 @@ export async function createTurnReadBindings(
               ? result.summary || "No result (not found)."
               : JSON.stringify(result.content)!,
           ...(result.sourceBasis ? { sourceBasis: result.sourceBasis } : {}),
+          ...(result.exposure ? { exposure: result.exposure } : {}),
           tokensUsed: result.tokensUsed,
           summary: result.summary,
         };

@@ -253,7 +253,7 @@ function invalidPrompt(message: string): AgentModelError {
 }
 
 /** key 順を無視した同値判定（tool_use の input を戻してよいかの確認用）。 */
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, inner: unknown) => {
     if (isRecord(inner)) {
       return Object.fromEntries(

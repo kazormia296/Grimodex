@@ -2651,6 +2651,48 @@ describe("AgentRun recorder", () => {
     );
   });
 
+  it("Mastra の起点を段 0 として一度だけ渡し、legacy の応答 checkpoint では上書きしない", async () => {
+    const { recorder, backend } = fixture();
+    const origin = {
+      request: "request",
+      activeSceneId: null,
+      effectiveSceneId: "scene",
+      language: "en" as const,
+      limits: { tokenBudget: 500, maxToolCalls: 4, maxUserQuestions: 2 },
+    };
+    const input = {
+      ...turn,
+      route: "mastra" as const,
+      mastraMemoryTurn: true,
+      mastraOrigin: origin,
+    };
+    expect(await recorder.start(input)).toMatchObject({ kind: "recorded" });
+    const checkpoint = { format: "mastra-resume-1", origin };
+    expect(backend.agentRunStart).toHaveBeenCalledWith(
+      expect.objectContaining({
+        initialCheckpoint: {
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        },
+      }),
+    );
+    expect(
+      await recorder.start({
+        ...input,
+        mastraOrigin: { ...origin, request: "other" },
+      }),
+    ).toMatchObject({ kind: "unrecorded" });
+    expect(backend.agentRunStart).toHaveBeenCalledOnce();
+    await recorder.recordResponse({
+      ...turn,
+      executionId: "execution",
+      chatMessageId: turn.assistantMessageId,
+      model: turn.modelId,
+      toolUses: [],
+    });
+    expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+  });
+
   it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
     for (const input of [turn, { ...turn, route: "mastra" as const }]) {
       const { recorder } = fixture();

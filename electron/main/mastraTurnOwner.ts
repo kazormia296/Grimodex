@@ -163,7 +163,10 @@ import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
 } from "../shared/agentRunResumeWire.js";
-import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
+import type {
+  MastraMemoryRunLookup,
+  MastraRunOrigin,
+} from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import {
@@ -1448,6 +1451,7 @@ export function createMastraTurnOwner(
     userMessageId: string,
     settings: unknown,
     route: AgentRoute,
+    mastraOrigin?: MastraRunOrigin,
   ) {
     const binding = resolveAgentRunBinding(settings, route);
     if (!lifecycle || turn.recordingRefused || !binding || binding.reason) {
@@ -1495,6 +1499,7 @@ export function createMastraTurnOwner(
         userMessageId,
         route: "mastra",
         mastraMemoryTurn: true,
+        ...(mastraOrigin && { mastraOrigin }),
       });
     } catch {
       // Never forward Native error text or treat an unknown failure as a write failure.
@@ -2424,7 +2429,9 @@ export function createMastraTurnOwner(
         ? () => MASTRA_CHAT_STREAM_PREFIX + randomUUID()
         : randomUUID,
     });
-    const memoryRunRecorder = options.memoryOwner && options.memoryRunRecorder;
+    const memoryRunRecorder =
+      options.memoryOwner &&
+      (options.runRecording?.memoryRunRecorder ?? options.memoryRunRecorder);
     const memoryRunKey = {
       senderId: sender.id,
       operationId: request.turnId,
@@ -2442,7 +2449,7 @@ export function createMastraTurnOwner(
     const turn: Turn = {
       assertCurrentMemoryRun: memoryRunRecorder
         ? (waiting) => {
-            const expected = memoryRunId ?? turn.recordingStarted?.runId;
+            const expected = turn.recordingStarted?.runId ?? memoryRunId;
             if (
               turn.finished ||
               attached.get(turn.turnId) !== turn ||
@@ -2508,11 +2515,12 @@ export function createMastraTurnOwner(
       void forceAbort(turn, "sender-gone");
     });
     const progress = createMastraAgentTurnProgressSender(sender, turn.turnId);
-    let loopState = createAgentLoopRuleState({
+    const limits = {
       tokenBudget: request.loop.tokenBudget,
       maxToolCalls: request.loop.maxToolCalls,
       maxUserQuestions: request.loop.maxUserQuestions,
-    });
+    };
+    let loopState = createAgentLoopRuleState(limits);
     let limitReplyReceived = false;
     let finalText = "";
     let tokensIn: number | null = null;
@@ -3625,6 +3633,10 @@ export function createMastraTurnOwner(
                 )
               : undefined;
             assertActionLive(turn);
+            const useSteps =
+              settings.workingMemory ||
+              settings.observationalMemory ||
+              settings.semanticRecall;
             if (options.runRecording || !memoryRunId) {
               await assertTurnAuthority(turn, backend);
               assertScope();
@@ -3634,6 +3646,16 @@ export function createMastraTurnOwner(
                 request.userMessageId,
                 credentials.settings,
                 runtimeInput.route,
+                useSteps
+                  ? {
+                      request: split.messages.at(-1)!.content,
+                      // M の読み手の activeSceneId は、この回に渡された実効場面。
+                      activeSceneId: turn.currentSceneId,
+                      effectiveSceneId: turn.currentSceneId,
+                      language: request.loop.language,
+                      limits,
+                    }
+                  : undefined,
               );
               assertScope();
             }
@@ -3644,6 +3666,7 @@ export function createMastraTurnOwner(
                 bindings: turnReadBindings?.bindings ?? [],
               });
             }
+            const runId = turn.recordingStarted?.runId ?? memoryRunId;
             turn.memorySaved = false;
             let saveThrew = false;
             const generation = runTurn({
@@ -3666,18 +3689,23 @@ export function createMastraTurnOwner(
                 chatSessionId: turn.chatSessionId,
                 authorWorkingMemoryEnabled: settings.workingMemory,
                 ...(summary ? { summary } : {}),
-                getSaveRun: () => {
-                  const runId = memoryRunId ?? turn.recordingStarted?.runId;
-                  return runId === undefined
+                getSaveRun: () =>
+                  runId === undefined
                     ? undefined
-                    : { runId, turnId: turn.turnId };
-                },
-                ...(memoryRunId && !options.runRecording
+                    : { runId, turnId: turn.turnId },
+                ...(useSteps && runId
                   ? {
                       durableRun: {
-                        runId: memoryRunId,
+                        runId,
                         turnId: turn.turnId,
                         assistantMessageId: turn.chatMessageId,
+                        // 上限の知らせを付ける次の送信では段を開かない。最後の結果と一緒に控える。
+                        getCounts: (nextSend) => ({
+                          tokensUsed: loopState.tokensUsed,
+                          limitNoticeSend: getAgentLimitReason(loopState)
+                            ? nextSend
+                            : null,
+                        }),
                       },
                     }
                   : {}),

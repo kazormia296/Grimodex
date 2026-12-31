@@ -180,10 +180,26 @@ interface RunBinding extends RunKey {
   chatSessionId: string;
 }
 
+export interface MastraRunOrigin {
+  request: string;
+  activeSceneId: string | null;
+  effectiveSceneId: string | null;
+  language: "ja" | "en";
+  limits: AgentRunStartW0["limits"];
+}
+
+type InitialCheckpoint =
+  | ReturnType<typeof buildInitialAgentRunCheckpoint>
+  | {
+      checkpoint: { format: "mastra-resume-1"; origin: MastraRunOrigin };
+      digest: string;
+    };
+
 interface StartInput extends RunBinding {
   route: "legacy" | "mastra";
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
+  mastraOrigin?: MastraRunOrigin;
   userMessageId: string;
   userMessage?: string;
   w0?: AgentRunStartW0;
@@ -773,7 +789,7 @@ export function createAgentRunRecorder({
     scope: Workspace,
     input: StartInput,
     binding: RunBinding,
-    initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>,
+    initialCheckpoint: InitialCheckpoint,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
     if (input.mastraMemoryTurn && input.route !== "mastra")
@@ -841,10 +857,11 @@ export function createAgentRunRecorder({
         assistantMessageId: payload.originAssistantMessageId,
       },
       state,
-      checkpoint: initialCheckpoint && {
-        value: initialCheckpoint.checkpoint,
-        step: 1,
-      },
+      // Mastra の段 0 以降の更新は記憶側の取引だけが行う。
+      checkpoint:
+        initialCheckpoint && "v" in initialCheckpoint.checkpoint
+          ? { value: initialCheckpoint.checkpoint, step: 1 }
+          : undefined,
       issuedProvenance: new Map(),
       dirty: false,
       pendingTransitions: 0,
@@ -1922,8 +1939,24 @@ export function createAgentRunRecorder({
       if (scope.quiescing) return refused;
       if (!isEnabled()) return { kind: "not_recording" };
       const { w0, userMessage } = input;
-      let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
-      if (w0 !== undefined) {
+      let initialCheckpoint: InitialCheckpoint;
+      if (input.mastraOrigin !== undefined) {
+        if (
+          input.route !== "mastra" ||
+          !input.mastraMemoryTurn ||
+          input.supersede !== undefined ||
+          w0 !== undefined
+        )
+          return refused;
+        const checkpoint = {
+          format: "mastra-resume-1" as const,
+          origin: structuredClone(input.mastraOrigin),
+        };
+        initialCheckpoint = {
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        };
+      } else if (w0 !== undefined) {
         if (
           input.route !== "legacy" ||
           input.mastraMemoryTurn ||
