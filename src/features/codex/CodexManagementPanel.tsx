@@ -42,6 +42,7 @@ import { CodexIntegrityReport } from "./CodexIntegrityReport";
 import { CodexCandidatesReport } from "./CodexCandidatesReport";
 import { sortEntries, CODEX_SORT_OPTIONS } from "./codexSort";
 import type { CodexEntry, CodexEntryType, CodexMatchRow } from "./api";
+import { ensureBuiltinTypes } from "./typeApi";
 import type { CodexType } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
@@ -65,7 +66,10 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { EditorPane } from "@/features/editor/EditorPane";
 import { useMatrixStore } from "@/features/matrix/matrixStore";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
-import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentProjectId,
+  getCurrentProjectLanguage,
+} from "@/features/project/projectStore";
 
 let newEntryQueue: Promise<unknown> = Promise.resolve();
 /** 複製の保存待ちの間の項目。同じ項目の複製は重ねない。 */
@@ -694,6 +698,14 @@ export function CodexManagementPanel({
     setScrollToEntryId(pendingEntryId);
     clearPendingEntry();
   }, [pendingEntryId, entries, handleSelectEntry, clearPendingEntry]);
+
+  // 組み込みタイプの補完（言語の付け替えを含む）。一覧はストアの値を使う。
+  useEffect(() => {
+    void ensureBuiltinTypes(
+      getCurrentProjectId(),
+      getCurrentProjectLanguage(),
+    ).catch(() => {});
+  }, []);
 
   // S1: collect all unique tag names from entries
   useEffect(() => {

@@ -132,6 +132,7 @@ vi.mock("./search", () => ({
 // Keep the store's type read off the real browser DB.
 vi.mock("./typeApi", () => ({
   listCodexTypes: vi.fn(() => Promise.resolve([])),
+  ensureBuiltinTypes: vi.fn(() => Promise.resolve()),
 }));
 
 import {
@@ -144,7 +145,7 @@ import {
 } from "./api";
 import type { CodexMatchRow } from "./api";
 import { listPhasesByEntry, waitEntryStageWrites } from "./phaseApi";
-import { listCodexTypes, type CodexType } from "./typeApi";
+import { ensureBuiltinTypes, listCodexTypes, type CodexType } from "./typeApi";
 import { toast } from "sonner";
 import i18next from "i18next";
 import {
@@ -335,6 +336,17 @@ describe("CodexManagementPanel", () => {
       expect(screen.getByTestId("codex-filter-location")).toBeInTheDocument();
       expect(screen.getByTestId("codex-filter-item")).toBeInTheDocument();
       expect(screen.getByTestId("codex-filter-lore")).toBeInTheDocument();
+    });
+
+    it("開いたときに組み込みタイプの補完を、現在の作品で呼ぶ", async () => {
+      publishCurrentProjectId("A");
+      render(<CodexManagementPanel />);
+      await waitFor(() =>
+        expect(vi.mocked(ensureBuiltinTypes)).toHaveBeenCalledWith(
+          "A",
+          expect.anything(),
+        ),
+      );
     });
 
     it("作品を切り替えると開いたままの一覧に新しいタイプだけが表示される", async ({
