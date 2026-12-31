@@ -14,6 +14,8 @@ import { AuthorshipMark } from "./AuthorshipMark";
 import { RubyNode } from "@/features/editor/RubyNode";
 import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
 import { SceneBreakNode } from "@/features/editor/SceneBreakNode";
+import { StoredImage } from "@/features/editor/storedNodeClipboard";
+import { createCodexMentionNodeExtension } from "@/features/codex/CodexMentionExtension";
 
 const span = (overrides: Partial<SpanRef>): SpanRef => ({
   id: "span-1",
@@ -367,6 +369,55 @@ describe("extractSpansFromDoc → excerptFromPmJson round-trip", () => {
     const json = JSON.stringify(editor.state.doc.toJSON());
     return excerptFromPmJson(json, span.from, span.to);
   }
+
+  it("uses schema positions after empty sceneBeat, hardBreak, mention, and image nodes", () => {
+    const editor = new Editor({
+      extensions: [
+        StarterKit,
+        AuthorshipMark,
+        SceneBeatNode,
+        createCodexMentionNodeExtension(),
+        StoredImage,
+      ],
+    });
+    const { schema } = editor;
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.sceneBeat.create(),
+      schema.nodes.paragraph.create(null, [
+        schema.text("前"),
+        schema.nodes.hardBreak.create(),
+        schema.text("中"),
+        schema.nodes.mention.create({ id: "entry-1", label: "人物" }),
+        schema.text("次"),
+        schema.nodes.image.create({ src: "image.png" }),
+        schema.text("末尾"),
+      ]),
+    ]);
+    editor.view.dispatch(
+      editor.state.tr.replaceWith(
+        0,
+        editor.state.doc.content.size,
+        doc.content,
+      ),
+    );
+
+    let range: { from: number; to: number } | undefined;
+    editor.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "末尾") {
+        range = { from: pos, to: pos + node.nodeSize };
+        return false;
+      }
+    });
+    expect(range).toBeDefined();
+    expect(
+      excerptFromPmJson(
+        JSON.stringify(editor.state.doc.toJSON()),
+        range!.from,
+        range!.to,
+      ),
+    ).toBe("末尾");
+    editor.destroy();
+  });
 
   it("round-trips a plain paragraph span (PM doc opening +1 + paragraph opening +1)", () => {
     const editor = build();

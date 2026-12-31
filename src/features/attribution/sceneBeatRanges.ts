@@ -5,10 +5,6 @@ export interface SceneBeatJsonNode {
   content?: SceneBeatJsonNode[];
 }
 
-export function isSceneBeatNodeType(type: string | undefined): boolean {
-  return type === "sceneBeat";
-}
-
 export function pmJsonNodeSize(node: SceneBeatJsonNode): number {
   if (node.type === "text") return node.text?.length ?? 0;
   if (
@@ -41,7 +37,7 @@ export function sceneBeatRanges(content: string): [number, number][] {
     const ranges: [number, number][] = [];
     const visit = (node: SceneBeatJsonNode, pos: number): void => {
       const size = pmJsonNodeSize(node);
-      if (isSceneBeatNodeType(node.type)) {
+      if (node.type === "sceneBeat") {
         ranges.push([pos + 1, pos + size - 1]);
       }
       let childPos = pos + (node.type === "doc" ? 0 : 1);

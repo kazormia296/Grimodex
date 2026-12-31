@@ -17,7 +17,7 @@ import type {
 import { buildProjectAuthorshipReport } from "./projectAuthorship";
 import { getMessagePrompt } from "@/features/chat/chatApi";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
-import { sceneBeatRanges } from "./sceneBeatRanges";
+import { pmJsonNodeSize, sceneBeatRanges } from "./sceneBeatRanges";
 
 export interface SpanRef {
   id: string;
@@ -725,15 +725,11 @@ interface PMNodeJson {
   content?: PMNodeJson[];
 }
 
-function isLeafBlock(type: string | undefined): boolean {
-  return type === "paragraph" || type === "heading" || type === "codeBlock";
-}
-
 // PM size の規約に厳密に従う walker。`extractDbSpans` が
 // `doc.descendants` から保存する fromPos/toPos と同じ座標系で抽出する。
 //   - doc: top-level container, opening/closing なし
 //   - text: size = text.length
-//   - atom (ruby / horizontalRule / sceneBreak): size = 1
+//   - PM leaf nodes (ruby / mention / hardBreak / horizontalRule / sceneBreak / image): size = 1
 //   - 通常 block (paragraph/heading/codeBlock 等): opening +1 + content + closing +1
 //   - 空 leaf block: size = 2
 //   - sceneBeat: 著者の構成意図のため抜粋テキストには含めないが、size は
@@ -766,9 +762,7 @@ function textBetweenPmPositions(
       }
       return pos + 1;
     }
-    if (node.type === "horizontalRule" || node.type === "sceneBreak") {
-      return pos + 1;
-    }
+    if (pmJsonNodeSize(node) === 1) return pos + 1;
 
     const isTopLevel = node.type === "doc";
     const skipText = node.type === "sceneBeat";
@@ -776,7 +770,7 @@ function textBetweenPmPositions(
 
     if (children.length === 0) {
       if (isTopLevel) return pos;
-      return isLeafBlock(node.type) ? pos + 2 : pos;
+      return pos + pmJsonNodeSize(node);
     }
 
     const prevSuppress = suppressText;
