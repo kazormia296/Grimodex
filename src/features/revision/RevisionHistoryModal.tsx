@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useState, useEffect, useCallback } from "react";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTranslation } from "react-i18next";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEditor, EditorContent, type JSONContent } from "@tiptap/react";
 import { toast } from "sonner";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { useRevisionStore } from "./revisionStore";
@@ -97,18 +97,18 @@ function RevisionListItem({
 // Block-level diff helpers
 // ---------------------------------------------------------------------------
 
-function extractNodeText(node: Record<string, unknown>): string {
-  if (node.type === "text") return (node.text as string) ?? "";
-  const children = (node.content as Record<string, unknown>[]) ?? [];
-  return children.map(extractNodeText).join("");
+function extractNodeText(node: JSONContent): string {
+  if (node.type === "text") return node.text ?? "";
+  if (node.type === "ruby") {
+    return typeof node.attrs?.base === "string" ? node.attrs.base : "";
+  }
+  return (node.content ?? []).map(extractNodeText).join("");
 }
 
 function extractTopLevelTexts(contentString: string): string[] {
   try {
-    const json = JSON.parse(contentString) as { content?: unknown[] };
-    return (json.content ?? []).map((n) =>
-      extractNodeText(n as Record<string, unknown>),
-    );
+    const json = JSON.parse(contentString) as JSONContent;
+    return (json.content ?? []).map(extractNodeText);
   } catch {
     return [];
   }
