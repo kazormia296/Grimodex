@@ -1,7 +1,14 @@
 // @vitest-environment happy-dom
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { act, cleanup, render, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  within,
+} from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { advanceProjectLoadGeneration } from "@/application/project/currentProjectAuthority";
@@ -21,6 +28,8 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
+import { useFullCheckStore } from "../fullCheckStore";
+import { IssuesInbox } from "../IssuesInbox";
 import { useKouetsuStore } from "../kouetsuStore";
 import { DashboardStage } from "./DashboardStage";
 import { fixIssue } from "./issueActions";
@@ -32,6 +41,7 @@ vi.mock("@/features/lint/projectScan", () => ({ scanProject: vi.fn() }));
 vi.mock("@/features/lint/useLinter", () => ({ runLintNow: vi.fn() }));
 vi.mock("@/features/post-effect/api", () => ({
   listAnnotationsForProject: async () => ({ annotations: [] }),
+  listPostEffectRuns: async () => [],
   listSceneLensForProject: async () => [],
 }));
 
@@ -86,7 +96,7 @@ function publish(projectId: string, revision: number) {
 beforeEach(() => {
   setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 1 });
   publish("A", 1);
-  useKouetsuStore.setState({ scope: { type: "project" } });
+  useKouetsuStore.setState({ scope: { type: "project" }, dashboardOn: false });
   useLintConfigStore.setState({ isLoaded: true });
   vi.mocked(scanProject).mockResolvedValue(result);
 });
@@ -99,6 +109,7 @@ afterEach(() => {
   setRightEditor(null);
   editor?.destroy();
   rightEditor?.destroy();
+  useFullCheckStore.setState(useFullCheckStore.getInitialState());
   useTabStore.setState(useTabStore.getInitialState());
   useLinearEditorStore.setState(useLinearEditorStore.getInitialState());
   scan().clear();
@@ -204,7 +215,7 @@ function renderLintTile() {
 
 const cleanScene = { ...scene, sceneText: "X……Z", diagnostics: [] };
 
-it("全章の指摘10件のうち1件を直すと一覧から消え、再検査まで問題なしと表示しない", async () => {
+async function scanTenIssues() {
   const sceneText = scene.sceneText.repeat(10);
   const diagnostics = Array.from({ length: 10 }, (_, i) => {
     const start = i * scene.sceneText.length + 1;
@@ -217,7 +228,70 @@ it("全章の指摘10件のうち1件を直すと一覧から消え、再検査�
     scenes: [{ ...scene, sceneText, diagnostics }],
   });
   await scan().start("A");
-  const editor = openEditor(sceneId, 0, sceneText);
+  return { editor: openEditor(sceneId, 0, sceneText), sceneText, diagnostics };
+}
+
+async function rescanClean(editor: Editor) {
+  editor.commands.setContent(`<p>${cleanScene.sceneText.repeat(10)}</p>`);
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [{ ...cleanScene, sceneText: editor.getText() }],
+  });
+  await act(() => scan().start("A"));
+}
+
+it("既定のサマリーは10件中1件を直すと未実行になり、再検査で0件なら緑に戻る", async () => {
+  const { editor, sceneText } = await scanTenIssues();
+  const ui = render(<IssuesInbox />);
+  expect(ui.getByText("10")).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(ui.getAllByText("Fix")[0]);
+  });
+  expect(editor.getText()).toBe(sceneText.replace("…", "……"));
+  expect(ui.getByText("Open 0")).toBeInTheDocument();
+  expect(ui.queryByText("Open の指摘はありません")).toBeNull();
+  expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).toBeNull();
+  expect(ui.getByText("未実行")).toBeInTheDocument();
+
+  await rescanClean(editor);
+  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
+  expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).not.toBeNull();
+  expect(ui.queryByText("未実行")).toBeNull();
+});
+
+it("無効化のない全章検査で0件なら既定のサマリーに緑のチェックを表示する", async () => {
+  vi.mocked(scanProject).mockResolvedValueOnce({
+    ...result,
+    scenes: [cleanScene],
+  });
+  await scan().start("A");
+  const ui = render(<IssuesInbox />);
+  await act(async () => {});
+  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
+  expect(ui.container.querySelector('svg[class*="kouetsu-ok"]')).not.toBeNull();
+});
+
+it("全体チェック完了後に修正した校正の行は検出なしではなく未実行を表示する", async () => {
+  await scan().start("A");
+  openEditor(sceneId);
+  useFullCheckStore.setState(({ steps }) => ({
+    runState: "done",
+    pipelineVisible: true,
+    steps: { ...steps, lint: { state: "done", count: 1 } },
+    findingsTotal: 1,
+  }));
+  const ui = render(<IssuesInbox />);
+  fireEvent.click(ui.getByRole("button", { name: "校正 1件" }));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Fix"));
+  });
+  expect(ui.getByText("完了 — 指摘 1件")).toBeInTheDocument();
+  expect(ui.queryByText("検出なし")).toBeNull();
+  expect(ui.getByText("未実行")).toBeInTheDocument();
+});
+
+it("全章の指摘10件のうち1件を直すと一覧から消え、再検査まで問題なしと表示しない", async () => {
+  const { editor, sceneText, diagnostics } = await scanTenIssues();
   const tile = renderLintTile();
   expect(tile.textContent).toContain("10");
   const issue = fromLintDiagnostic(sceneId, 0, diagnostics[0]);
@@ -229,12 +303,7 @@ it("全章の指摘10件のうち1件を直すと一覧から消え、再検査�
   expect(tile.textContent).not.toContain("問題なし");
   expect(tile.textContent).toContain("未実行");
 
-  editor.commands.setContent(`<p>${cleanScene.sceneText.repeat(10)}</p>`);
-  vi.mocked(scanProject).mockResolvedValueOnce({
-    ...result,
-    scenes: [{ ...cleanScene, sceneText: editor.getText() }],
-  });
-  await act(() => scan().start("A"));
+  await rescanClean(editor);
   expect(tile.textContent).toContain("問題なし");
 });
 
@@ -265,12 +334,16 @@ it("無効化した場面を含むフォルダだけを未実行に戻す", asyn
   await scan().start("A");
   useKouetsuStore.getState().setScope({ type: "folder", anchorId: "f" });
   const tile = renderLintTile();
+  const ui = within(render(<IssuesInbox />).container);
   await act(async () => scan().invalidateScene(sceneId, scan().owner));
   expect(tile.textContent).toContain("未実行");
+  expect(ui.queryByText("Open の指摘はありません")).toBeNull();
+  expect(ui.getByText("未実行")).toBeInTheDocument();
   act(() =>
     useKouetsuStore.getState().setScope({ type: "folder", anchorId: "g" }),
   );
   expect(tile.textContent).toContain("問題なし");
+  expect(ui.getByText("Open の指摘はありません")).toBeInTheDocument();
 });
 
 it("修正直前に本文・場面・診断の所属を確かめ、一致時だけ置換する", async () => {

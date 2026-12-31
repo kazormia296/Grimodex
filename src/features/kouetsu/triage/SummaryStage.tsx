@@ -1,11 +1,13 @@
 import { useTranslation } from "react-i18next";
 import { CheckCircle2 } from "lucide-react";
+import { useResolvedKouetsuScope } from "../useResolvedKouetsuScope";
 import { SEV_DOT_CLASS, SEV_LABEL_KEY } from "./catalog";
+import { useLintCurrent } from "./DashboardStage";
 import type { SevCounts } from "./issueModel";
 
 /**
  * 既定ステージ（デザイン 1b のサマリーストリップ）: 開いている件数 +
- * 重大度分布バー + 凡例。0 件時は「開いている指摘はありません」。
+ * 重大度分布バー + 凡例。0 件時は校正済みの範囲だけ緑のチェックを出す。
  * lastCheckLabel は相対時刻の文字列（未実行なら null で非表示）。
  */
 export function SummaryStage({
@@ -16,7 +18,16 @@ export function SummaryStage({
   lastCheckLabel: string | null;
 }) {
   const { t } = useTranslation();
+  const lintCurrent = useLintCurrent(useResolvedKouetsuScope());
   const openCount = counts.high + counts.mid + counts.low;
+
+  if (openCount === 0 && !lintCurrent) {
+    return (
+      <div className="shrink-0 border-b border-border px-3 py-2.5 text-xs text-muted-foreground">
+        {t("kouetsu.triage.neverRun")}
+      </div>
+    );
+  }
 
   if (openCount === 0) {
     return (
