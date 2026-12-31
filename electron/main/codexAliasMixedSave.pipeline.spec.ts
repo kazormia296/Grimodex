@@ -137,19 +137,33 @@ async function storedAliases(id: string): Promise<{
 }
 
 /**
- * 旧データの列を、作業場の DB の file へ直接置く（native の守りは書込みの IPC だけを
- * 止めるので、試験の準備はその外で行う）。native の接続と競合しないよう子プロセスで開き、
- * 置いたらすぐ閉じる。
+ * 旧データの行を、変更の記録のない新しい id で作業場の DB の file へ入れる。
+ * 雛形は作成の経路で作り（列の既定値を揃えるため）、その行を新しい id へ複製して
+ * aliases だけを旧データの値に置く。native の接続と競合しないよう子プロセスで開き、
+ * 書いたらすぐ閉じる。作成の経路で作った行の指紋とは食い違わせない。
  */
-async function setLegacyAliases(id: string, raw: string) {
+async function createLegacyEntry(name: string, raw: string): Promise<string> {
+  const template = await createEntry(name);
+  const id = crypto.randomUUID();
   const db = await openSqliteInChildProcess(join(workspacePath, "grimodex.db"));
   try {
+    const columns = (
+      await db.prepare("PRAGMA table_info(codex_entries)").all()
+    ).map((column) => String(column.name));
+    const copied = columns.filter((column) => column !== "id");
+    const list = copied.join(", ");
+    await db
+      .prepare(
+        `INSERT INTO codex_entries (id, ${list}) SELECT ?, ${list} FROM codex_entries WHERE id = ?`,
+      )
+      .run(id, template);
     await db
       .prepare("UPDATE codex_entries SET aliases = ? WHERE id = ?")
       .run(raw, id);
   } finally {
     await db.close();
   }
+  return id;
 }
 
 async function createEntry(name: string): Promise<string> {
@@ -167,9 +181,8 @@ async function createEntry(name: string): Promise<string> {
 }
 
 it("混在の列は、名前だけの保存で 1 byte も変えない", async () => {
-  const id = await createEntry("原名");
   const legacy = '["別名",1]';
-  await setLegacyAliases(id, legacy);
+  const id = await createLegacyEntry("原名", legacy);
   const { useCodexStore } = await renderer("@/features/codex/codexStore");
   await useCodexStore.getState().loadEntries({ propagateError: true });
   await useCodexStore.getState().update(id, { name: "改名" });
@@ -192,8 +205,7 @@ it("表示の文字に直した列は、追加と削除が native の検査を�
 });
 
 it("読めない列は、新しい一覧で置き換えて保存できる", async () => {
-  const id = await createEntry("置換対象");
-  await setLegacyAliases(id, '{"壊れ":true}');
+  const id = await createLegacyEntry("置換対象", '{"壊れ":true}');
   const { useCodexStore } = await renderer("@/features/codex/codexStore");
   await useCodexStore.getState().loadEntries({ propagateError: true });
   await useCodexStore.getState().update(id, { aliases: '["新しい"]' });
