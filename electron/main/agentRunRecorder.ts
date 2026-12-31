@@ -1,10 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
-import {
-  AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES,
-  AGENT_RUN_RESUME_ACK_DEADLINE_MS,
-} from "../shared/agentRunLimits.js";
+import { AGENT_RUN_RESUME_ACK_DEADLINE_MS } from "../shared/agentRunLimits.js";
 import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
@@ -330,19 +327,12 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
+// 全文を残す引数の大きさの上限は Native が検査する。残さない引数には掛けない。
 function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
-  if (
-    run.route === "legacy" ||
+  return run.route === "legacy" ||
     (run.mastraMemoryEnabled && MASTRA_APPROVAL_TOOLS.has(name))
-  )
-    return input;
-  // Native には全文を渡さないので、省略前に同じ引数上限を検査する。
-  if (
-    Buffer.byteLength(JSON.stringify(input)) >
-    AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES
-  )
-    throw new Error("AGENT_RUN_LEDGER_TOO_LARGE");
-  return null;
+    ? input
+    : null;
 }
 
 interface TrackedRun {

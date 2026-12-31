@@ -3074,36 +3074,36 @@ describe("AgentRun recorder", () => {
     },
   );
 
-  it("Mastra の読みは引数を省く前の UTF-8 バイト数で台帳の上限を判定する", async () => {
-    const { backend, recorder } = fixture();
-    await recorder.start({ ...turn, route: "mastra" });
-    const prefix = { text: "あ" };
-    const text =
-      prefix.text +
-      "x".repeat(
-        AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES -
-          Buffer.byteLength(JSON.stringify(prefix)),
-      );
-    const record = (executionId: string, text: string) =>
-      recorder.recordResponse({
-        ...response,
-        executionId,
-        toolUses: [{ id: "read", name: "get_scene", input: { text } }],
+  it.each([
+    { name: "get_scene", mastraMemoryEnabled: false },
+    { name: "get_scene", mastraMemoryEnabled: true },
+    { name: "delete_event", mastraMemoryEnabled: false },
+  ])(
+    "全文を残さない道具は、引数が台帳の上限を超えても書込みを断らない（%j）",
+    async ({ name, mastraMemoryEnabled }) => {
+      const { backend, recorder } = fixture();
+      await recorder.start({ ...turn, route: "mastra", mastraMemoryEnabled });
+      const input = {
+        text: "あ".repeat(AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES),
+      };
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          toolUses: [{ id: "call", name, input }],
+        }),
+      ).toBe("recorded");
+      expect(backend.agentRunAppendToolCalls.mock.calls[0]![0]).toMatchObject({
+        entries: [
+          {
+            canonicalArgs: null,
+            argsDigest: sha256Hex(canonicalJson(input)),
+            executionState: "pending",
+          },
+        ],
       });
-    expect(await record("exact", text)).toBe("recorded");
-    expect(await record("over", text + "x")).toBe("marked_not_resumable");
-    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledOnce();
-    expect(backend.agentRunAppendToolCalls.mock.calls[0]![0]).toMatchObject({
-      entries: [
-        {
-          canonicalArgs: null,
-          argsDigest: sha256Hex(canonicalJson({ text })),
-          executionState: "pending",
-        },
-      ],
-    });
-    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
-  });
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { first: "作者の発言", retry: "別の発言" },
