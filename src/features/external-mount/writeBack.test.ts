@@ -185,9 +185,24 @@ describe("writeBack mute", () => {
       expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
     });
 
+    it("競合後の読み直し中に届いた新しい競合を置き換えない", async () => {
+      const newer = conflict("newer");
+      mockReadExternalFile
+        .mockResolvedValueOnce("")
+        .mockResolvedValue("external");
+      mockGetExternalFileMtime.mockImplementationOnce(async () => {
+        useExternalRootStore.getState().enqueueConflict(newer);
+        return mtime;
+      });
+      await failWrite("EXTERNAL_MOUNT_WRITE_CONFLICT", "File changed");
+      expect(useExternalRootStore.getState().conflicts).toEqual([newer]);
+    });
+
     it("ファイルが無いときは競合を通知しない", async () => {
       await failWrite("UNKNOWN", "ENOENT: no such file");
       expect(toast.error).not.toHaveBeenCalled();
+      expect(mockReadExternalFile).toHaveBeenCalledOnce();
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
     });
   });
 

@@ -93,6 +93,13 @@ export async function cancelWriteBack(sceneId: string): Promise<void> {
   throw new Error("External write-back cancellation did not reach quiescence");
 }
 
+function isWriteConflict(error: unknown): boolean {
+  return (
+    error instanceof IpcInvokeError &&
+    error.code === "EXTERNAL_MOUNT_WRITE_CONFLICT"
+  );
+}
+
 async function flushWriteBack(
   sceneId: string,
   sourceUri: string,
@@ -103,6 +110,18 @@ async function flushWriteBack(
   // 保管中の場面は書かずに終える。本文は DB にあり、表示にする時の照合で扱う。
   if ((await getNode(sceneId))?.archivedAt) return;
   const { rootId, relPath } = parsed;
+  const enqueueConflict = async (incomingContent: string) => {
+    const incomingMtime = await mountApi.getExternalFileMtime(rootId, relPath);
+    // 読み直す間に届いた競合を古い読みで置き換えない。
+    if (hasReloadConflict(sceneId)) return;
+    useExternalRootStore.getState().enqueueConflict({
+      sceneId,
+      rootId,
+      relPath,
+      incomingContent,
+      incomingMtime,
+    });
+  };
   const markdown = pmJsonToMarkdown(pmJson);
   const incomingContent = await mountApi.readExternalFile(rootId, relPath);
   // 書き込む場合は、競合の確認から書込みの開始まで await を挟まない。
@@ -113,21 +132,30 @@ async function flushWriteBack(
     incomingContent !== markdown &&
     !isCurrentDiskContent(sceneId, sourceUri, incomingContent)
   ) {
-    const incomingMtime = await mountApi.getExternalFileMtime(rootId, relPath);
-    if (!hasReloadConflict(sceneId)) {
-      useExternalRootStore.getState().enqueueConflict({
-        sceneId,
-        rootId,
-        relPath,
-        incomingContent,
-        incomingMtime,
-      });
-    }
+    await enqueueConflict(incomingContent);
     throw new Error("External write-back is waiting for the reload conflict");
   }
   useExternalRootStore.getState().mutePath(rootId, relPath);
   rememberDiskContent(sceneId, sourceUri, markdown, true);
-  await mountApi.writeExternalFile(rootId, relPath, markdown, incomingContent);
+  try {
+    await mountApi.writeExternalFile(
+      rootId,
+      relPath,
+      markdown,
+      incomingContent,
+    );
+  } catch (error) {
+    if (!isWriteConflict(error)) throw error;
+    // 書けなかった本文を控えから外し、次の監視通知も受け付ける。
+    rememberDiskContent(sceneId, sourceUri, incomingContent);
+    useExternalRootStore.getState().mutePath(rootId, relPath, 0);
+    try {
+      await enqueueConflict(await mountApi.readExternalFile(rootId, relPath));
+    } catch {
+      // 読み直せなくても、元の競合を通知して下書きを次の照合に残す。
+    }
+    throw error;
+  }
   rememberDiskContent(sceneId, sourceUri, markdown);
   // persistSceneBody commits this exact snapshot to the DB before scheduling
   // OUT. Rewriting it after the slower disk await lets an old disk write land
@@ -150,10 +178,7 @@ function startWriteBack(sceneId: string, draft: WriteBackDraft): Promise<void> {
     .catch((error: unknown) => {
       if (inFlightWrites.get(sceneId) === write) {
         failedWrites.set(sceneId, { draft, error });
-        if (
-          error instanceof IpcInvokeError &&
-          error.code === "EXTERNAL_MOUNT_WRITE_CONFLICT"
-        ) {
+        if (isWriteConflict(error)) {
           toast.error(i18next.t("externalMount.toast.writeConflict"));
         }
       }
