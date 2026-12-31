@@ -26,6 +26,7 @@ import {
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import {
@@ -183,10 +184,9 @@ beforeEach(() => {
     db.exec(`CREATE TABLE ${getTableName(table)} (${columns.join(",")})`);
   }
   for (const item of [entry, otherEntry]) {
-    db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(
-      item.id,
-      item.projectId,
-    );
+    db.prepare(
+      "INSERT INTO codex_entries (id, project_id, type) VALUES (?, ?, ?)",
+    ).run(item.id, item.projectId, item.type);
   }
   db.prepare(
     `INSERT INTO codex_detail_definitions
@@ -304,6 +304,7 @@ function notify(
   opType = "phase.update",
   entityType = "phase",
   entityId = phaseId,
+  valueId?: string,
 ) {
   registerExternalWriteProjectors({
     reloadForeshadows: vi.fn(),
@@ -312,29 +313,36 @@ function notify(
     reloadLabels: vi.fn(),
     reloadProjects: vi.fn(),
   });
-  return act(() =>
-    processExternalEventsForTest(
-      [
+  const event = {
+    id: 1,
+    sequence: 1,
+    timestamp: 1,
+    projectId: entry.projectId,
+    sessionId: "other",
+    eventUid: opType,
+    domain: "codex",
+    opType,
+    entityType,
+    entityId,
+    sceneId: null,
+    payload: "{}",
+    prevHash: "0",
+    hash: "1",
+  };
+  // 値の保存では、値の行とその持ち主への通知がこの順で届く。
+  const events = valueId
+    ? [
         {
-          id: 1,
-          sequence: 1,
-          timestamp: 1,
-          projectId: entry.projectId,
-          sessionId: "other",
-          eventUid: opType,
-          domain: "codex",
-          opType,
-          entityType,
-          entityId,
-          sceneId: null,
-          payload: "{}",
-          prevHash: "0",
-          hash: "1",
+          ...event,
+          eventUid: "detail.value.upsert",
+          opType: "detail.value.upsert",
+          entityType: "detail",
+          entityId: valueId,
         },
-      ],
-      entry.projectId,
-    ),
-  );
+        { ...event, id: 2, sequence: 2 },
+      ]
+    : [event];
+  return act(() => processExternalEventsForTest(events, entry.projectId));
 }
 
 it("段階の通知で隣だけ変われば上書きの入力を残し、新しい版で一度だけ保存する", async () => {
@@ -701,6 +709,51 @@ async function conflict() {
   await blur();
   expect(banner()).toBeInTheDocument();
 }
+
+async function mountWithValues() {
+  seedNeighbor();
+  const insert = db.prepare(
+    "INSERT INTO codex_detail_values (id, entry_id, definition_id, version) VALUES (?, ?, ?, 1)",
+  );
+  insert.run("value-a", entry.id, fieldId);
+  insert.run("value-b", entry.id, neighborId);
+  return mountDetails();
+}
+
+async function releaseAfterNotification(valueId?: string) {
+  await conflict();
+  const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
+  const held = holdConflict(key);
+  if (valueId) await notify("entry.update", "codex_entry", entry.id, valueId);
+  else await notify();
+  expect(mutate).not.toHaveBeenCalled();
+  return act(() => held.release());
+}
+
+it("上書きの保持中に同じ項目の別の欄の値が届いても取りやめない", async () => {
+  await mountWithValues();
+  expect(await releaseAfterNotification("value-b")).toBe(true);
+  expect(banner()).toBeNull();
+});
+
+it.each([
+  ["同じ欄の値", "value-a"],
+  ["未登録の値", "unknown"],
+  ["段階", undefined],
+])("上書きの保持中に%sの通知が届くと取りやめる", async (_, valueId) => {
+  await mountWithValues();
+  expect(await releaseAfterNotification(valueId)).toBe(false);
+  expect(banner()).toBeInTheDocument();
+});
+
+it("閉じた画面でだけ読んだ値の通知は上書きの保持を取りやめる", async () => {
+  const view = await mountWithValues();
+  view.unmount();
+  db.exec("DELETE FROM codex_detail_values");
+  await mountDetails();
+  expect(await releaseAfterNotification("value-b")).toBe(false);
+  expect(banner()).toBeInTheDocument();
+});
 
 it("同じ欄の競合では直下の帯を出し、打ち足しや流しでも書き直さない", async () => {
   await mountDetails();

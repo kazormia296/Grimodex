@@ -113,9 +113,28 @@ describe("kakuyomuBodyToProseMirror", () => {
 });
 
 describe("parseKakuyomuSections", () => {
+  it.each(["\n　\n続き", "\n　\n", ""])(
+    "後続行の有無にかかわらず本文を終えた見出しを返す（末尾: %j）",
+    (tail) => {
+      const result = parseKakuyomuSections(
+        `【タイトル】\n話1\n【本文（1行）】\n本文\n\n【文字数】${tail}`,
+      );
+      expect(result.bodyBoundary).toEqual({ heading: "文字数" });
+    },
+  );
+
+  it.each(["本文", "本文（1行）"])(
+    "【%s】で宣言直後でない既知の見出しも末尾まで残す",
+    (heading) => {
+      const body = "冒頭\n\n【通知】\n【タイトル】\nEND-ONLY";
+      const { sections } = parseKakuyomuSections(`【${heading}】\n${body}`);
+      expect(extractEpisodeBody(sections)).toBe(body);
+    },
+  );
+
   it("parses 【section】 blocks", () => {
     const text = "【タイトル】\r\n話1\r\n\r\n【本文（4行）】\r\n本文\r\n";
-    const sections = parseKakuyomuSections(text);
+    const { sections } = parseKakuyomuSections(text);
     expect(sections.get("タイトル")).toBe("話1");
     expect(extractEpisodeBody(sections)).toBe("本文");
   });

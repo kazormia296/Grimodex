@@ -83,7 +83,7 @@ export function useScenesDerivedData(args: {
     for (const [parentId, children] of treeIndex.childrenByParent) {
       const key = parentId ?? "root";
       if (!cm[key]) cm[key] = [];
-      cm[key].push(...children.map((node) => node.id));
+      for (const child of children) cm[key].push(child.id);
     }
     return { childMap: cm, nodeMap: nm, index: treeIndex };
   }, [nodes, sortMode, charCounts]);

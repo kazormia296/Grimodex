@@ -5,7 +5,7 @@ use rmcp::ErrorData;
 use schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::convert::prosemirror_to_markdown;
+use crate::convert::body_to_markdown;
 use crate::db;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
@@ -229,7 +229,7 @@ fn snippet_html_text(html: &str) -> String {
 pub(crate) fn snippet_text(raw: String) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
         if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
-            return prosemirror_to_markdown(&v);
+            return body_to_markdown(&v);
         }
     }
     if is_stored_html(&raw) {
@@ -416,6 +416,12 @@ mod tests {
             ),
             "本文"
         );
+    }
+
+    #[test]
+    fn snippet_markdown_preserves_paragraphs_and_inline_line_endings() {
+        let body = "　甲\r\n続き  \n\n\t乙\n末尾　";
+        assert_eq!(snippet_text(sanitize::markdown_to_prosemirror(body)), body);
     }
 
     #[test]
@@ -689,7 +695,7 @@ mod tests {
         assert_eq!(content("plain"), plain);
         assert_eq!(
             content("doc"),
-            prosemirror_to_markdown(&serde_json::from_str(doc).unwrap())
+            crate::convert::prosemirror_to_markdown(&serde_json::from_str(doc).unwrap())
         );
         assert_eq!(content("html"), "@手書き@場面散文@人物\n前");
         let saved: String = server

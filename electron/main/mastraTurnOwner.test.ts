@@ -85,6 +85,7 @@ vi.mock("./events.js", async (importOriginal) => {
 });
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
+import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
 import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
@@ -1127,6 +1128,13 @@ type Recorder = ReturnType<
 >;
 const recorded = { kind: "recorded", runId: "test-run" } as const;
 const admittedMemoryRun = { resolveMastraMemoryRun: () => "trusted-run" };
+const memorySettings = (enabled: string) => ({
+  authorMemorySettingsGet: async () =>
+    JSON.stringify({
+      ...DEFAULT_AUTHOR_MEMORY_SETTINGS,
+      ...(enabled === "off" ? {} : { [enabled]: true }),
+    }),
+});
 function recording() {
   const recorder = {
     start: vi.fn<Recorder["start"]>().mockResolvedValue(recorded),
@@ -1892,6 +1900,40 @@ describe("Mastra の回の記録", () => {
     );
   });
 
+  it.each(["off", "workingMemory", "observationalMemory", "semanticRecall"])(
+    "記憶設定から台帳に引数を残せる回を決める（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls[0]![0]).toMatchObject({
+        mastraMemoryTurn: true,
+        mastraMemoryEnabled: setting !== "off",
+      });
+    },
+  );
+
+  it("記憶がすべて無効なら開始済みの回でも段を書かない", async () => {
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings("off"),
+      beforeModel: async (input) => {
+        expect(input.memory).toBeDefined();
+        expect(input.memory).not.toHaveProperty("durableRun");
+      },
+    });
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+  });
+
   it.each([true, false])(
     "メモリと同じ記録器では登録後から回を照合し、段は渡さない（継続: %s）",
     async (live) => {
@@ -1953,6 +1995,7 @@ describe("Mastra の回の記録", () => {
       expect(recorder.recordResponse).toHaveBeenCalledOnce(),
     );
     expect(h.issue).not.toHaveBeenCalled();
+    expect(h.read).not.toHaveBeenCalled();
     pending.resolve("recorded");
     completed(await result);
     expect(h.sends).toHaveLength(2);
@@ -1972,6 +2015,7 @@ describe("Mastra の回の記録", () => {
       model: first.args.model,
       toolUses: [
         { id: "call-0", name: writeName, input: { title: "fixture-0" } },
+        { id: "call-1", name: readName, input: { title: "fixture-1" } },
       ],
     });
     expect(recorder.recordResponse.mock.calls[1]![0].toolUses).toEqual([]);
@@ -2023,6 +2067,27 @@ describe("Mastra の回の記録", () => {
       expect(result.loopResult?.finalText).toBe("ok");
     },
   );
+
+  it("読みだけの応答を記録できなくても読みは許し、次の応答の書込みは断る", async () => {
+    const { runRecording, recorder } = recording();
+    recorder.recordResponse.mockResolvedValueOnce("marked_not_resumable");
+    const h = writes(runRecording, {
+      responses: [tools(readName), tools(writeName)],
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, h.request),
+    );
+    expect(recorder.recordResponse).toHaveBeenCalledOnce();
+    expect(recorder.recordResponse.mock.calls[0]![0].toolUses).toMatchObject([
+      { id: "call-0", name: readName },
+    ]);
+    expect(h.read).toHaveBeenCalledOnce();
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.write).not.toHaveBeenCalled();
+    expect(
+      result.loopResult?.toolCallRecords.map((r) => r.resultSummary),
+    ).toEqual(["read", registry.MASTRA_WRITE_REFUSED_SUMMARY]);
+  });
 
   it("応答の記録が失敗した後は発行済みの札も照会・消費しない", async () => {
     const { runRecording, recorder } = recording();
@@ -4893,6 +4958,7 @@ describe("M4 read bindings (T-b)", () => {
       );
       const h = harness({
         memoryOwner,
+        nativeMemoryMethods: memorySettings("semanticRecall"),
         ...(durable
           ? { memoryRunRecorder: admittedMemoryRun }
           : { runRecording: recording().runRecording }),
@@ -4964,6 +5030,7 @@ describe("M4 read bindings (T-b)", () => {
         memoryMessageWrite,
       } as unknown as NativeMemoryBackend),
       memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings("semanticRecall"),
       responses: [responseWith("tool_use", "", ["get_scene"]), reply],
       runTurn: async (input) => {
         const { createMastraAgentRuntime } =
@@ -5106,6 +5173,7 @@ describe("M4 read bindings (T-b)", () => {
       const h = harness({
         memoryOwner,
         memoryRunRecorder: admittedMemoryRun,
+        nativeMemoryMethods: memorySettings("semanticRecall"),
         responses: [responseWith("tool_use", "", ["get_scene"]), reply],
         runTurn: async (input) => {
           const { createMastraAgentRuntime } =
@@ -7225,6 +7293,7 @@ describe("workspace lifecycle with the optional M participant", () => {
     const h = harness({
       memoryOwner,
       memoryRunRecorder: { resolveMastraMemoryRun },
+      nativeMemoryMethods: memorySettings("semanticRecall"),
       runTurn: async (input) => {
         expect(input.memory?.durableRun).toEqual({
           runId: "trusted-run",
@@ -13051,7 +13120,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
   });
 
   it.each([false, true])(
-    "既定の回は計画の更新を実行も記録もしない（回の記録: %s）",
+    "既定の回は計画の更新を実行せず、記録時は呼び出しを残す（回の記録: %s）",
     async (enabled) => {
       const sessionWorkMain = planNative("ready");
       const observed = newObserved();
@@ -13085,7 +13154,9 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       ]);
       expect(sessionWorkMain).not.toHaveBeenCalled();
       const uses = recorder.recordResponse.mock.calls.map(([r]) => r.toolUses);
-      expect(uses).toEqual(enabled ? [[], []] : []);
+      expect(uses).toMatchObject(
+        enabled ? [[{ id: "update", name: "update_session_plan" }], []] : [],
+      );
     },
   );
 

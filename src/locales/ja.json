@@ -529,6 +529,8 @@
       "success": "インポート完了: フォルダ {{folders}} / シーン {{scenes}}（{{imported}} ノード）",
       "warnings": {
         "emptyBody": "{{file}}: 本文が空です",
+        "bodyLineCountMismatch": "{{file}}: 本文の行数が見出しの記載（{{declared}}行）と異なります。ファイル内の{{actual}}行を読み込みました。",
+        "bodyEndedAtHeading": "{{file}}: 【{{heading}}】から後ろは、本文に入れませんでした。続きの文が入っていないか、元のファイルで確かめてください。",
         "missingEpisodeFile": "目次 episode {{num}} に対応する {{file}} がありません",
         "titleMismatch": "episode {{num}}: 目次タイトル「{{tocTitle}}」とファイルタイトル「{{fileTitle}}」が異なります（ファイル側を採用）",
         "episodeNotInToc": "{{file}} が目次に見つかりません — ツリー末尾に追加します"
@@ -4003,7 +4005,8 @@
       "moved": "移動"
     },
     "errors": {
-      "deleteFailed": "ノード削除に失敗しました"
+      "deleteFailed": "ノード削除に失敗しました",
+      "revealCycle": "フォルダの親子関係が壊れているため、この場面をツリーに表示できません。"
     },
     "applyScopeDefaultToChapter": "この章の未設定の場面に既定を当てる"
   },

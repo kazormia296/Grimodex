@@ -167,6 +167,11 @@ interface PlotThreadState {
   activeProjectId: string | null;
   threads: PlotThreadRow[];
   plans: PlotThreadPlan[];
+  /**
+   * false while the plan list could not be read. The plans are then unknown, not
+   * empty, so plan writes stay off until a reload reads them.
+   */
+  plansReadable: boolean;
   addPlan: (threadId: string, fields: PlanFields) => Promise<void>;
   updatePlan: (id: string, patch: Partial<PlanFields>) => Promise<void>;
   deletePlan: (id: string) => Promise<void>;
@@ -532,6 +537,14 @@ function captureBoundPlotAuthority(
   return captureMutationAuthority(projectId, getCurrentProjectId);
 }
 
+/** 読めなかった予定を書き換えようとした時の失敗。履歴の段を進めず残すために code を持つ。 */
+function plansUnreadableError(): Error {
+  return Object.assign(
+    new Error("plot plans are unreadable; reload before changing them"),
+    { code: "PLOT_PLANS_UNREADABLE" },
+  );
+}
+
 async function changePlan(
   get: () => PlotThreadState,
   set: (state: Pick<PlotThreadState, "plans">) => void,
@@ -539,12 +552,15 @@ async function changePlan(
   before: PlotThreadPlan | undefined,
   after: PlotPlanInput | undefined,
 ) {
+  // 読めなかった予定は、読めている予定の代わりに書き換えない。
+  if (!get().plansReadable) return;
   const authority = captureBoundPlotAuthority(get());
   if (!authority || (!before && !after)) return;
   const { projectId } = authority;
   // 履歴で同じ行を作り直すたびに、元の追加とは別の要求にする。
   let createRequestId = before ? undefined : id;
   const apply = async (from?: PlotPlanInput, to?: PlotPlanInput) => {
+    if (!get().plansReadable) throw plansUnreadableError();
     const outcome = await runAuthoritativeMutation(authority, async () => {
       if (!from && to) {
         createRequestId ??= crypto.randomUUID();
@@ -592,6 +608,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
   activeProjectId: null,
   threads: [],
   plans: [],
+  plansReadable: true,
   links: [],
   branches: [],
   loading: false,
@@ -603,6 +620,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
       activeProjectId: projectId,
       threads: [],
       plans: [],
+      plansReadable: true,
       links: [],
       branches: [],
       loading: false,
@@ -615,9 +633,25 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
     const generation = ++plotLoadGeneration;
     set({ loading: true });
     try {
-      const [threads, plans, links, branches] = await Promise.all([
+      const [threads, planRead, links, branches] = await Promise.all([
         listPlotThreads(projectId),
-        listPlotThreadPlans(projectId),
+        // 予定だけの読込みの失敗は、筋・つながり・分岐の読込みを巻き込まない。
+        // 予定は「読めなかった」として持ち、予定の書込みを止める。失敗は
+        // 状態を置いた後に投げ直し、一部の読込み失敗としての扱いを残す。
+        listPlotThreadPlans(projectId).then(
+          (plans) => ({ plans, readable: true, error: undefined }),
+          (error: unknown) => {
+            debugLog.warn("plot-threads", "plot plans read failed", {
+              sensitivity: "safe",
+              fields: { operation: "load", outcome: "failed" },
+            });
+            return {
+              plans: [] as PlotThreadPlan[],
+              readable: false,
+              error: error ?? new Error("plot plans read failed"),
+            };
+          },
+        ),
         listPlotThreadLinks(projectId),
         listPlotThreadBranches(projectId),
       ]);
@@ -627,9 +661,18 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
         get().activeProjectId !== projectId ||
         !isCurrentMutationAuthority(authority)
       ) {
+        if (planRead.error !== undefined) throw planRead.error;
         return;
       }
-      set({ threads, plans, links, branches, loading: false });
+      set({
+        threads,
+        plans: planRead.readable ? planRead.plans : get().plans,
+        plansReadable: planRead.readable,
+        links,
+        branches,
+        loading: false,
+      });
+      if (planRead.error !== undefined) throw planRead.error;
     } catch (error) {
       if (
         generation === plotLoadGeneration &&
@@ -643,6 +686,7 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
   },
 
   addPlan: async (threadId, fields) => {
+    if (!get().plansReadable) return;
     const authority = captureBoundPlotAuthority(get());
     if (!authority || !get().threads.some((t) => t.id === threadId)) return;
     const signature = JSON.stringify([

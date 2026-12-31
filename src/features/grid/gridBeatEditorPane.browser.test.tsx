@@ -338,6 +338,7 @@ async function invoke(
       "trash_bin_list",
       "plot_thread_list",
       "plot_thread_list_links",
+      "plot_thread_plan_list",
     ].includes(command)
   )
     return success([]);

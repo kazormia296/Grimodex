@@ -509,6 +509,118 @@ describe("plotThreadStore", () => {
     });
   });
 
+  it("予定だけの読込みが失敗しても、筋・つながりは出る。予定は読めなかったとして書込みを止める", async () => {
+    currentProject.value = "p1";
+    usePlotThreadStore.getState().resetForProject("p1");
+    const plan = {
+      id: "plan-existing",
+      threadId: "t1",
+      version: 2,
+      note: "memo",
+      phaseType: null,
+      afterNodeId: null,
+      sortOrder: "a0",
+      createdAt: "x",
+      updatedAt: "y",
+    };
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadLinks).mockResolvedValueOnce([linkRow("l1")]);
+    mock(listPlotThreadPlans).mockRejectedValueOnce(
+      new Error("plans unavailable"),
+    );
+
+    await expect(usePlotThreadStore.getState().load("p1")).rejects.toThrow(
+      "plans unavailable",
+    );
+    expect(usePlotThreadStore.getState()).toMatchObject({
+      threads: [expect.objectContaining({ id: "t1" })],
+      links: [expect.objectContaining({ id: "l1" })],
+      plansReadable: false,
+      loading: false,
+    });
+
+    usePlotThreadStore.setState({ plans: [plan as never] });
+    await usePlotThreadStore.getState().addPlan("t1", {
+      note: "作者の予定",
+      phaseType: null,
+      sortOrder: "a0",
+    });
+    await usePlotThreadStore.getState().updatePlan("plan-existing", {
+      note: "直す",
+    });
+    await usePlotThreadStore.getState().deletePlan("plan-existing");
+    expect(createPlotThreadPlan).not.toHaveBeenCalled();
+    expect(updatePlotThreadPlan).not.toHaveBeenCalled();
+    expect(deletePlotThreadPlan).not.toHaveBeenCalled();
+    expect(usePlotThreadStore.getState().plans).toHaveLength(1);
+  });
+
+  it("読めなくなった予定の取り消しは、書かずに履歴の段を残す", async () => {
+    currentProject.value = "p1";
+    usePlotThreadStore.getState().resetForProject("p1");
+    useGlobalHistoryStore.getState().clear();
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans).mockResolvedValueOnce([]);
+    await usePlotThreadStore.getState().load("p1");
+    mock(createPlotThreadPlan).mockImplementation(async (_, plan) => ({
+      ...plan,
+      version: 0,
+      afterNodeId: null,
+    }));
+    await usePlotThreadStore.getState().addPlan("t1", {
+      note: "作者の予定",
+      phaseType: null,
+      sortOrder: "a0",
+    });
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans).mockRejectedValueOnce(
+      new Error("plans unavailable"),
+    );
+    await expect(usePlotThreadStore.getState().load("p1")).rejects.toThrow(
+      "plans unavailable",
+    );
+    expect(usePlotThreadStore.getState().plans).toHaveLength(1);
+
+    await expect(useGlobalHistoryStore.getState().undo()).rejects.toThrow(
+      "plot plans are unreadable",
+    );
+    expect(deletePlotThreadPlan).not.toHaveBeenCalled();
+    expect(createPlotThreadPlan).toHaveBeenCalledTimes(1);
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+    expect(usePlotThreadStore.getState().plans).toHaveLength(1);
+  });
+
+  it("予定の読み直しに成功すると、予定は普通に使える", async () => {
+    currentProject.value = "p1";
+    usePlotThreadStore.getState().resetForProject("p1");
+    mock(listPlotThreads)
+      .mockResolvedValueOnce([row("t1", "a0")])
+      .mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans)
+      .mockRejectedValueOnce(new Error("plans unavailable"))
+      .mockResolvedValueOnce([]);
+    mock(createPlotThreadPlan).mockImplementation(async (_, plan) => ({
+      ...plan,
+      version: 0,
+      afterNodeId: null,
+    }));
+
+    await expect(usePlotThreadStore.getState().load("p1")).rejects.toThrow();
+    expect(usePlotThreadStore.getState().plansReadable).toBe(false);
+
+    await usePlotThreadStore.getState().load("p1");
+    expect(usePlotThreadStore.getState().plansReadable).toBe(true);
+    await usePlotThreadStore.getState().addPlan("t1", {
+      note: "読み直し後の予定",
+      phaseType: null,
+      sortOrder: "a0",
+    });
+    expect(createPlotThreadPlan).toHaveBeenCalledTimes(1);
+    expect(usePlotThreadStore.getState().plans).toHaveLength(1);
+  });
+
   it("rejects an old Project callback after the synchronous commit reset", async () => {
     usePlotThreadStore.setState({ threads: [row("old", "a0")] });
     const renameFromOldRender = usePlotThreadStore.getState().renameThread;
