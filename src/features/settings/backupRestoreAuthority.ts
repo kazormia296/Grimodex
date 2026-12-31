@@ -1,5 +1,6 @@
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import type { QuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { captureNarrativeExtractionWorkspaceBinding } from "@/application/narrative-extraction/nativeApi";
 import {
   advanceProjectLoadGeneration,
   getCurrentProjectId,
@@ -9,6 +10,8 @@ import {
 import { isUnsettledSaveError } from "@/lib/tauri";
 import { cancelWorkspaceScopedSchedules } from "@/application/workspace/workspaceScheduleQuiescence";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
+import { useTabStore } from "@/features/editor/tabStore";
+import { LAST_ACTIVE_PROJECT_KEY } from "@/features/project/projectStore";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
@@ -22,13 +25,13 @@ import {
   applyWorkspaceLifecycleUnchangedProof,
   cancelExplicitWorkspaceHydration,
   captureSaveRefusalScope,
-  isSameLifecycleBinding,
 } from "@/features/workspace/workspaceLifecycleProjection";
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+import { getSetting } from "./api";
 import { restoreBackup } from "./backupApi";
 
 /**
@@ -71,12 +74,29 @@ export function isRestoreUnchangedError(error: unknown): boolean {
   return String(error).includes(RESTORE_UNCHANGED);
 }
 
-function hasExactUnchangedProof(
+// 作品の選択と、同じパスに開き直した DB も区別できる Native の束縛を照合する。
+// 読めない場合は復元自体を妨げず、結果不明時の再開だけを諦める。
+async function readRestoreBinding(
+  lease: QuiescenceLease,
+  path: string,
+  projectId: string,
+) {
+  lease.openControlledReadPhase();
+  try {
+    if ((await getSetting(LAST_ACTIVE_PROJECT_KEY)) !== projectId) return null;
+    return await captureNarrativeExtractionWorkspaceBinding(path);
+  } catch {
+    return null;
+  } finally {
+    lease.sealReadsForAuthorityCommit();
+  }
+}
+
+function hasMatchingReadyProof(
   outcome: WorkspaceRestoreOutcome,
   previous: ReturnType<typeof useWorkspaceStore.getState>,
 ): boolean {
   if (
-    outcome.status !== "unchanged" ||
     outcome.operationOutcome === "succeeded" ||
     outcome.lifecycle.status !== "ready" ||
     outcome.lifecycle.activation !== "ready" ||
@@ -89,15 +109,12 @@ function hasExactUnchangedProof(
     return false;
   }
   const observedRevision = previous.workspaceLifecycleRevision ?? 0;
+  if (observedRevision > outcome.lifecycle.revision) return false;
+  // 不受理では同じ Ready の先着を許し、再公開時に recoverTabs が作品と世代も照合する。
+  if (outcome.status === "not-admitted") return true;
   const currentRevision =
     useWorkspaceStore.getState().workspaceLifecycleRevision ?? observedRevision;
-  // A lifecycle observation newer than this operation's proof invalidates the
-  // old binding even when the opaque token happens to be retained by a
-  // background projection. The exact revision is the operation boundary.
-  return (
-    observedRevision <= outcome.lifecycle.revision &&
-    currentRevision <= outcome.lifecycle.revision
-  );
+  return currentRevision <= outcome.lifecycle.revision;
 }
 
 /**
@@ -155,10 +172,12 @@ export async function restoreBackupWithWorkspaceAuthority(
   }, getLoadedProjectId);
   const stopWatchingProject = subscribeCurrentProjectChange(scope);
   let lease: QuiescenceLease | undefined;
+  let resumeTabAutoSave: ((resume: boolean) => void) | undefined;
   let saveRefused = false;
   let rendererTerminal = false;
-  let rendererNotAdmitted = false;
   let restorePreviousBinding = false;
+  let republishForTabs = false;
+  let resumeTabs = false;
 
   try {
     lease = await acquireQuiescenceLeaseAfterTimelapseGenesis(...leaseArgs);
@@ -169,6 +188,12 @@ export async function restoreBackupWithWorkspaceAuthority(
     await flushStrictQuiescence(undefined, {
       transition: lease.transition,
     });
+    resumeTabAutoSave = await useTabStore.getState().suspendTabAutoSave();
+    const previousBinding = await readRestoreBinding(
+      lease,
+      previousIdentity.path,
+      projectId,
+    );
     clearRetainedEditorRecoveryDraftsForScopeChange();
 
     // Keep the old identity published while old-scope persistence drains. It
@@ -179,20 +204,20 @@ export async function restoreBackupWithWorkspaceAuthority(
     switchStarted = true;
     scope("before-unbind");
     setCurrentWorkspaceIdentity(null);
-    lease.sealReadsForAuthorityCommit();
+    const before = scope();
+    // 結果が Ready 通知を追い越したときは、同じ束縛の再公開までタブ側で待つ。
+    const recoverTabs = (canRepublish: boolean) => {
+      if (!before.valid) return;
+      const { same, attached } = scope();
+      republishForTabs = same && canRepublish;
+      resumeTabs =
+        same || (attached && get().workspaceLifecycleStatus === "transition");
+    };
     try {
-      const before = get();
-      scope();
-      // 別窓が閉じず Main が Native の前に断った時は、結果が返らない。固定の code に加えて、
-      // 見ている束縛（token と状態）が変わっていない時だけ、旧い束縛を戻す。
       const outcome = await restoreBackup(fileName).catch((error: unknown) => {
         if (isUnsettledSaveError(error, "restore_backup")) {
           saveRefused = true;
           scope(error);
-        } else if (isPanelWindowsStillOpenError(error)) {
-          restorePreviousBinding = [before, useWorkspaceStore.getState()].every(
-            (state) => isSameLifecycleBinding(previousLifecycle, state),
-          );
         }
         throw error;
       });
@@ -207,11 +232,10 @@ export async function restoreBackupWithWorkspaceAuthority(
         rendererTerminal = true;
       } else if (
         outcome.status === "unchanged" &&
-        hasExactUnchangedProof(outcome, previousLifecycle)
+        hasMatchingReadyProof(outcome, previousLifecycle)
       ) {
-        // Only this strict operation-scoped proof may return the old binding.
-        // The lifecycle token and revision must still match the renderer's
-        // last Ready observation; a string error marker is never sufficient.
+        // Only this operation-scoped proof can resume the full lifecycle
+        // after admission; a string error marker is never sufficient.
         if (
           !applyWorkspaceLifecycleUnchangedProof(
             useWorkspaceStore.getState,
@@ -229,7 +253,10 @@ export async function restoreBackupWithWorkspaceAuthority(
           `${RESTORE_UNCHANGED}: restore left the exact binding unchanged${reason}`,
         );
       } else if (outcome.status === "not-admitted") {
-        rendererNotAdmitted = true;
+        // 不受理でも別の切替が進行中なら、その持ち主の Ready まで公開しない。
+        if (outcome.lifecycle.status === "transition") recoverTabs(false);
+        else if (hasMatchingReadyProof(outcome, previousLifecycle))
+          recoverTabs(true);
         throw new Error(
           `${RESTORE_NOT_ADMITTED}: ${outcome.reasonCode ?? "lifecycle-not-admitted"}`,
         );
@@ -283,31 +310,48 @@ export async function restoreBackupWithWorkspaceAuthority(
         }
       } else if (isTerminalRestoreError(error)) {
         rendererTerminal = true;
-      } else if (isRestoreNotAdmittedError(error)) {
-        // The Native request never acquired the transition. The concurrent
-        // owner may still be draining/replacing the workspace, so never
-        // restore hydration, IME, recorder, or the old binding.
-        rendererNotAdmitted = true;
-      } else if (isRestoreUnchangedError(error)) {
-        // The proof was checked above. Keep the old scope alive, but continue
-        // surfacing the failed Restore to the caller.
+      } else if (isPanelWindowsStillOpenError(error)) {
+        // Main が Native を呼ぶ前に拒否。作品の交替・再読込も含めて照合する。
+        restorePreviousBinding = scope().valid;
+        if (!restorePreviousBinding) recoverTabs(false);
+      } else if (
+        !isRestoreNotAdmittedError(error) &&
+        !isRestoreUnchangedError(error) &&
+        before.valid &&
+        previousBinding
+      ) {
+        const current = await readRestoreBinding(
+          lease,
+          previousIdentity.path,
+          projectId,
+        );
+        if (
+          current &&
+          current.authorityId === previousBinding.authorityId &&
+          current.generation === previousBinding.generation &&
+          current.authorityInstanceId === previousBinding.authorityInstanceId
+        ) {
+          recoverTabs(true);
+        }
       }
       throw error;
     }
   } finally {
     stopWatchingProject();
-    if (switchStarted) {
-      endWorkspaceSwitch({
-        restoreBinding:
-          !rendererTerminal && !rendererNotAdmitted && restorePreviousBinding,
-      });
-    }
-    if (!rendererTerminal && !rendererNotAdmitted && restorePreviousBinding) {
+    const restoreBinding = !rendererTerminal && restorePreviousBinding;
+    if (switchStarted) endWorkspaceSwitch({ restoreBinding });
+    // タブの照合結果は記録の再開を許可しない。先に届いた同じ Ready は再公開しない。
+    if (
+      restoreBinding ||
+      (!rendererTerminal && republishForTabs && !getCurrentWorkspaceIdentity())
+    )
       setCurrentWorkspaceIdentity(previousIdentity);
-    }
     if (saveRefused && restorePreviousBinding) {
       set({ workspaceHydrated: previousLifecycle.workspaceHydrated });
     }
+    resumeTabAutoSave?.(
+      !rendererTerminal && (!switchStarted || restoreBinding || resumeTabs),
+    );
     lease?.release({
       disposition: rendererTerminal ? "renderer-teardown" : "resume",
     });

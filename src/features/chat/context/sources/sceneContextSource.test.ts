@@ -619,6 +619,22 @@ describe("collectSceneContext", () => {
     expect(result).toMatchObject({ diagnostics: [] });
   });
 
+  it("文脈に入れる時点で保存済み本文を照合できない候補は渡さない", async () => {
+    const result = await collectSceneContext(
+      request({
+        purpose: "send",
+        outgoingUserMessage: "Find related material",
+        semanticRecallEnabled: true,
+      }),
+      createSceneContextSourceDeps({
+        fetchSemanticRecall: async () => [
+          { sceneId: "other", sceneTitle: "Other", chunkText: "old", score: 1 },
+        ],
+      }),
+    );
+    expect(result.promptInput.semanticRecall).toBeUndefined();
+  });
+
   it("retains independent optional source failures as deterministic diagnostics", async () => {
     const result = await collectSceneContext(
       request({

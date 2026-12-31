@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   getNode: vi.fn(),
   getRevision: vi.fn(),
   restore: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
   notify: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
@@ -34,6 +35,10 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
   getNode: mocks.getNode,
+}));
+vi.mock("@/features/semantic-search/scheduler", async (original) => ({
+  ...(await original<typeof import("@/features/semantic-search/scheduler")>()),
+  scheduleSceneIndex: mocks.scheduleSceneIndex,
 }));
 vi.mock("./api", () => ({ getRevision: mocks.getRevision }));
 vi.mock("./revisionRestoreNative", () => ({
@@ -161,6 +166,31 @@ it("highlights changes to ruby bases but not readings in the comparison", async 
 });
 
 describe("version restore", () => {
+  it("DB の復元確定後にその場面だけを索引に予約する", async () => {
+    open(null);
+    await restore();
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
+  });
+
+  it("索引の予約が失敗しても確定した復元を成功として扱う", async () => {
+    mocks.scheduleSceneIndex.mockImplementationOnce(() => {
+      throw new Error("scheduler stopped");
+    });
+    open(null);
+    await restore();
+    expect(mocks.notify).toHaveBeenCalledOnce();
+    expect(toast.success).toHaveBeenCalledWith(i18next.t("revision.restored"));
+  });
+
+  it("復元の失敗時は索引を予約しない", async () => {
+    mocks.restore.mockRejectedValueOnce(new Error("failed"));
+    open(null);
+    await restore();
+    expect(mocks.restore).toHaveBeenCalledOnce();
+    expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
+  });
+
   it("restores the selected body with only text nodes in the saved count", async () => {
     const content = rubyDoc("橋", "そら");
     open(null, content);
@@ -199,6 +229,7 @@ describe("version restore", () => {
     await restore();
 
     expect(storageOf()).toBe("file");
+    expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
     expect(mocks.flushWriteBacks.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.getNode.mock.invocationCallOrder[0],
     );
@@ -249,6 +280,8 @@ describe("version restore", () => {
     open("external-root://root/a.md");
     await restore();
 
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(mocks.restore).toHaveBeenCalledBefore(mocks.scheduleSceneIndex);
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith(
       i18next.t("revision.restoredFileNotWritten"),

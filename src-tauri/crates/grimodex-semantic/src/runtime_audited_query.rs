@@ -206,9 +206,9 @@ impl SemanticRuntime {
         limit: usize,
         scene_scope: Option<&str>,
         description_mode: Option<bool>,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<SceneSearchResult> {
         self.validate_audited_query_current(query)?;
-        let hits = run_search(
+        let hits = search_with_repairs(
             query.request.db(),
             &query.request.epoch.caches.scene,
             &query.vector,
@@ -216,9 +216,11 @@ impl SemanticRuntime {
             scene_scope,
             limit,
             description_mode.unwrap_or(false),
-            &query.identity.model_id,
-            query.identity.embedding_dim,
-            &query.identity.chunker_version,
+            IndexSpec {
+                model: &query.identity.model_id,
+                dim: query.identity.embedding_dim,
+                chunker: &query.identity.chunker_version,
+            },
         )?;
         self.validate_audited_query_current(query)?;
         Ok(hits)

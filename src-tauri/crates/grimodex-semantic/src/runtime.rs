@@ -21,18 +21,16 @@ use crate::codex_index::{collect_codex_index_status, CodexIndexStatus};
 use crate::codex_search::CodexSearchCache;
 use crate::events_index::{collect_events_index_status, EventsIndexStatus};
 use crate::events_search::EventsSearchCache;
-use crate::index::{
-    collect_index_status, count_indexable_scenes, list_unindexed_scene_contents, project_language,
-    IndexStatusReport,
-};
+use crate::index::freshness::{saved_scene, scene_inventory, IndexSpec, SceneKey};
+use crate::index::{project_language, IndexStatusReport};
 use crate::preview::{slice_context_verified, PreviewContext};
 use crate::search::SearchCache;
 use crate::spec::spec_for_language;
 
 #[cfg(feature = "semantic-embedding")]
 use crate::chat_index::{
-    list_message_ids_in_project, project_language_for_chat_message, read_chat_message_for_index,
-    upsert_chat_chunk, ChatUpsertOutcome,
+    chat_inventory, project_language_for_chat_message, read_chat_message_for_index,
+    upsert_scoped_chat_chunk, ChatUpsertOutcome,
 };
 #[cfg(feature = "semantic-embedding")]
 use crate::chat_search::{run_chat_search, ChatSearchHit};
@@ -56,11 +54,11 @@ use crate::events_index::{
 use crate::events_search::{run_events_search, EventSearchHit};
 #[cfg(feature = "semantic-embedding")]
 use crate::index::{
-    embed_scene_payloads_cancellable_with, list_scene_ids_in_project, project_language_for_scene,
-    read_scene_for_index, upsert_scene_chunks, UpsertOutcome,
+    embed_chunks_cancellable, list_scene_ids_in_project, project_language_for_scene, scene_chunks,
+    upsert_scoped_scene_chunks, UpsertOutcome,
 };
 #[cfg(feature = "semantic-embedding")]
-use crate::search::{run_search, SearchHit};
+use crate::search::{search_with_repairs, SceneSearchResult};
 #[cfg(feature = "semantic-embedding")]
 use crate::spec::EmbeddingModelSpec;
 #[cfg(feature = "semantic-embedding")]
@@ -151,6 +149,29 @@ pub struct ModelDownloadProgress {
     pub error: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecallKeys {
+    pub scenes: Vec<SceneKey>,
+    pub messages: Vec<MessageKey>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MessageKey {
+    pub message_id: String,
+    pub session_id: String,
+    pub content_hash: String,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedRecall {
+    pub scene_ids: Vec<String>,
+    pub message_ids: Vec<String>,
+    pub repair_scene_ids: Vec<String>,
+}
+
 pub struct SemanticCaches {
     pub scene: SearchCache,
     pub codex: CodexSearchCache,
@@ -225,6 +246,13 @@ enum ReindexDomain {
 }
 
 #[cfg(feature = "semantic-embedding")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneIndexMode {
+    Automatic,
+    Manual,
+}
+
+#[cfg(feature = "semantic-embedding")]
 #[derive(Clone, Debug, Eq)]
 struct FlightKey {
     generation: u64,
@@ -281,6 +309,7 @@ enum FlightTerminal {
 #[cfg(feature = "semantic-embedding")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReindexOutcome {
+    cancelled: bool,
     chunks_indexed: usize,
     total_items: usize,
     last_item_id: String,
@@ -299,16 +328,18 @@ struct ReindexFlight {
     ready: Condvar,
     model: ModelIdentity,
     leader_run_id: Option<String>,
+    on_open: bool,
 }
 
 #[cfg(feature = "semantic-embedding")]
 impl ReindexFlight {
-    fn new(model: ModelIdentity, leader_run_id: Option<String>) -> Self {
+    fn new(model: ModelIdentity, scene_run: Option<(&str, SceneIndexMode)>) -> Self {
         Self {
             result: Mutex::new(None),
             ready: Condvar::new(),
             model,
-            leader_run_id,
+            leader_run_id: scene_run.map(|(id, _)| id.to_owned()),
+            on_open: matches!(scene_run, Some((_, SceneIndexMode::Automatic))),
         }
     }
 }
@@ -572,7 +603,7 @@ impl SemanticRuntime {
         domain: ReindexDomain,
         project_id: &str,
         requested_spec: &'static EmbeddingModelSpec,
-        run_id: Option<&str>,
+        scene_run: Option<(&str, SceneIndexMode)>,
         mut resolve_current_spec: impl FnMut() -> Result<&'static EmbeddingModelSpec>,
         operation: impl FnOnce(&'static EmbeddingModelSpec) -> Result<ReindexOutcome>,
     ) -> Result<SingleflightCompletion> {
@@ -592,8 +623,7 @@ impl SemanticRuntime {
                 match flights.get(&key) {
                     Some(flight) => (Arc::clone(flight), flight.model == desired_model, false),
                     None => {
-                        let flight =
-                            Arc::new(ReindexFlight::new(desired_model, run_id.map(str::to_owned)));
+                        let flight = Arc::new(ReindexFlight::new(desired_model, scene_run));
                         flights.insert(key.clone(), Arc::clone(&flight));
                         (flight, true, true)
                     }
@@ -602,7 +632,10 @@ impl SemanticRuntime {
 
             if !leader {
                 let terminal = wait_for_reindex_flight(&flight)?;
-                if same_model {
+                // 起動時の絞り込んだ補完は、手動の全件検査を代行できない。
+                let needs_full_scan =
+                    flight.on_open && matches!(scene_run, Some((_, SceneIndexMode::Manual)));
+                if same_model && !needs_full_scan {
                     match terminal {
                         FlightTerminal::Completed(completed) => {
                             return completed
@@ -621,8 +654,8 @@ impl SemanticRuntime {
                     }
                 }
 
-                // A different model must run after the prior model, even when
-                // the prior operation failed. Re-resolve after waiting so an
+                // A different model or wider scan must run after the prior flight.
+                // Re-resolve after waiting so an
                 // obsolete queued request adopts the latest project spec.
                 self.remove_reindex_flight(&key, &flight)?;
                 desired_spec = resolve_current_spec()?;
@@ -741,19 +774,28 @@ impl SemanticRuntime {
         request: &SemanticRequest,
         project_id: &str,
     ) -> Result<IndexStatusReport> {
+        self.scene_status(request, project_id, false)
+    }
+
+    pub fn scene_status(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        on_open: bool,
+    ) -> Result<IndexStatusReport> {
         let db = request.db();
         let language = project_language(db, project_id)?;
         let spec = spec_for_language(&language);
-        let mut report = collect_index_status(
+        let (report, _) = scene_inventory(
             db,
             project_id,
-            &spec.full_model_id(),
-            spec.embedding_dim,
-            spec.chunker_version,
+            IndexSpec {
+                model: &spec.full_model_id(),
+                dim: spec.embedding_dim,
+                chunker: spec.chunker_version,
+            },
+            on_open,
         )?;
-        let contents = list_unindexed_scene_contents(db, project_id)?;
-        report.nonempty_scene_count =
-            report.indexed_scene_count + count_indexable_scenes(&contents, spec);
         Ok(report)
     }
 
@@ -803,6 +845,56 @@ impl SemanticRuntime {
             spec.embedding_dim,
             spec.chunker_version,
         )
+    }
+
+    pub fn verify_recall(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        keys: RecallKeys,
+    ) -> Result<VerifiedRecall> {
+        anyhow::ensure!(
+            keys.scenes.len() + keys.messages.len() <= 16,
+            "too many recall candidates"
+        );
+        let db = request.db();
+        let spec = spec_for_language(&project_language(db, project_id)?);
+        let key = IndexSpec {
+            model: &spec.full_model_id(),
+            dim: spec.embedding_dim,
+            chunker: spec.chunker_version,
+        };
+        let mut result = VerifiedRecall::default();
+        for expected in keys.scenes {
+            let id = &expected.scene_id;
+            let Some(scene) = saved_scene(db, project_id, id, false, key)? else {
+                continue;
+            };
+            if scene.current.as_ref() == Some(&expected) {
+                result.scene_ids.push(id.clone());
+            } else if scene.current.is_none()
+                && request
+                    .epoch
+                    .caches
+                    .scene
+                    .request_repair(project_id, id, &scene.hash)
+            {
+                result.repair_scene_ids.push(id.clone());
+            }
+        }
+        for expected in keys.messages {
+            if let Some(message) =
+                crate::chat_index::read_chat_message_for_index(db, &expected.message_id)?
+            {
+                if message.project_id == project_id
+                    && message.session_id == expected.session_id
+                    && message.hash == expected.content_hash
+                {
+                    result.message_ids.push(expected.message_id);
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn semantic_chunk_context(
@@ -865,7 +957,7 @@ impl SemanticRuntime {
         let language = project_language(request.db(), project_id)?;
         let spec = spec_for_language(&language);
         let current_model_id = spec.full_model_id();
-        request.db().with_conn(|connection| {
+        let mut report = request.db().with_conn(|connection| {
             let total_chunks = connection.query_row(
                 "SELECT COUNT(*) FROM scene_chunks sc \
                  JOIN tree_nodes tn ON tn.id = sc.scene_id \
@@ -901,9 +993,7 @@ impl SemanticRuntime {
                     chunker_version: chunker_version.clone(),
                     content_hash: row.get(10)?,
                     embedding_norm: l2_norm_of_f32_le(&blob),
-                    is_stale: model_id != current_model_id
-                        || embedding_dim != spec.embedding_dim as i64
-                        || chunker_version != spec.chunker_version,
+                    is_stale: false,
                 })
             })?;
             let chunks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -917,7 +1007,29 @@ impl SemanticRuntime {
                 returned_chunks: chunks.len(),
                 chunks,
             })
-        })
+        })?;
+        let spec = IndexSpec {
+            model: &report.current_model_id,
+            dim: spec.embedding_dim,
+            chunker: spec.chunker_version,
+        };
+        for group in report.chunks.chunk_by_mut(|a, b| a.scene_id == b.scene_id) {
+            let scene = saved_scene(request.db(), project_id, &group[0].scene_id, true, spec)?;
+            for chunk in group {
+                chunk.is_stale = !scene.as_ref().is_some_and(|s| {
+                    SceneKey {
+                        scene_id: chunk.scene_id.clone(),
+                        model_id: chunk.model_id.clone(),
+                        embedding_dim: chunk.embedding_dim as usize,
+                        chunker_version: chunk.chunker_version.clone(),
+                        content_hash: chunk.content_hash.clone(),
+                    }
+                    .matches(&chunk.scene_id, spec, Some(&s.hash))
+                        == Some(true)
+                });
+            }
+        }
+        Ok(report)
     }
 }
 
@@ -1214,18 +1326,15 @@ impl SemanticRuntime {
                     "SEMANTIC_INDEX_AUTHORITY_MISMATCH: scene {scene_id} does not belong to project {expected_project_id}"
                 )
             })?;
-        let language = project_language_for_scene(request.db(), scene_id)?;
-        let spec = spec_for_language(&language);
-        let model_id = spec.full_model_id();
-        let outcome = self.with_embedder(spec, |embedder| {
-            index_scene(
+        let outcome = self.embedder_admission.foreground(|| {
+            let language = project_language_for_scene(request.db(), scene_id)?;
+            let spec = spec_for_language(&language);
+            self.index_scene_admitted(
                 request,
-                embedder,
                 &project_id,
                 scene_id,
-                &model_id,
+                SceneIndexMode::Automatic,
                 spec,
-                || self.request_is_current(request),
             )
         })?;
         self.ensure_background_request_current(request)?;
@@ -1239,7 +1348,44 @@ impl SemanticRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn index_scene_admitted(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        scene_id: &str,
+        mode: SceneIndexMode,
+        spec: &'static EmbeddingModelSpec,
+    ) -> Result<Option<UpsertOutcome>> {
+        index_scene(
+            request,
+            project_id,
+            scene_id,
+            mode,
+            spec,
+            || self.request_is_current(request),
+            |text| {
+                self.with_admitted_embedder(spec, |embedder| {
+                    audited_embedding(
+                        request,
+                        project_id,
+                        AuditedEmbeddingInput {
+                            path_id: "semantic_embedding_index",
+                            inference_kind: "embedding.document",
+                            spec,
+                            model_artifact_identity: embedder.model_artifact_identity().clone(),
+                            tokenizer_identity: embedder.tokenizer_identity().clone(),
+                            raw_text: text,
+                            model_prefix: spec.document_prefix,
+                            metadata: json!({ "domain": "scene", "sceneId": scene_id }),
+                        },
+                        || embedder.embed_document(text),
+                    )
+                })
+            },
+        )
+    }
+
+    /// 旧シェルの検索結果は配列のまま維持する。
     pub fn semantic_search(
         &self,
         request: &SemanticRequest,
@@ -1248,7 +1394,28 @@ impl SemanticRuntime {
         limit: usize,
         scene_scope: Option<&str>,
         description_mode: Option<bool>,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<Vec<crate::search::SearchHit>> {
+        Ok(self
+            .semantic_search_with_repairs(
+                request,
+                project_id,
+                query,
+                limit,
+                scene_scope,
+                description_mode,
+            )?
+            .hits)
+    }
+
+    pub fn semantic_search_with_repairs(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+        scene_scope: Option<&str>,
+        description_mode: Option<bool>,
+    ) -> Result<SceneSearchResult> {
         let language = project_language(request.db(), project_id)?;
         let spec = spec_for_language(&language);
         let model_id = spec.full_model_id();
@@ -1277,7 +1444,7 @@ impl SemanticRuntime {
             )?;
             Ok((embedding, embedder.embedding_dim()))
         })?;
-        run_search(
+        search_with_repairs(
             request.db(),
             &request.epoch.caches.scene,
             &query_embedding,
@@ -1285,9 +1452,11 @@ impl SemanticRuntime {
             scene_scope,
             limit,
             description_mode.unwrap_or(false),
-            &model_id,
-            embedding_dim,
-            spec.chunker_version,
+            IndexSpec {
+                model: &model_id,
+                dim: embedding_dim,
+                chunker: spec.chunker_version,
+            },
         )
     }
 
@@ -1512,11 +1681,111 @@ impl SemanticRuntime {
         )
     }
 
+    fn ensure_reindex_completed(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        domain: &str,
+        outcome: &ReindexOutcome,
+    ) -> Result<()> {
+        let reason = if !self.request_is_current(request) {
+            "semantic-reindex-workspace-epoch-cancelled"
+        } else if outcome.cancelled {
+            "semantic-reindex-model-changed"
+        } else {
+            return Ok(());
+        };
+        audit_non_execution(
+            request,
+            Some(project_id),
+            "execution.cancelled",
+            reason,
+            json!({ "domain": domain }),
+        )?;
+        Err(anyhow!(BACKGROUND_CANCELLED_MESSAGE))
+    }
+
+    fn reindex_items(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        spec: &'static EmbeddingModelSpec,
+        ids: &[String],
+        scene_run_id: Option<&str>,
+        mut index: impl FnMut(&str) -> Result<Option<usize>>,
+    ) -> Result<ReindexOutcome> {
+        let report = |scene_index: usize, chunks_indexed, done| {
+            if let Some(run_id) = scene_run_id {
+                self.emit(
+                    REINDEX_PROGRESS_EVENT,
+                    &SemanticReindexProgress {
+                        scene_index,
+                        scene_id: ids[..scene_index].last().cloned().unwrap_or_default(),
+                        total_scenes: ids.len(),
+                        chunks_indexed,
+                        done,
+                        project_id: project_id.to_owned(),
+                        run_id: run_id.to_owned(),
+                    },
+                );
+            }
+        };
+        // A foreground save can switch models while this item waits for admission.
+        let mut index_if_current = |id: &str| {
+            let language = project_language(request.db(), project_id)?;
+            if !std::ptr::eq(spec_for_language(&language), spec) {
+                return Ok(None);
+            }
+            index(id)
+        };
+        let mut processed = 0;
+        let mut chunks_indexed = 0;
+        for id in ids {
+            // Only epoch cancellation ends the wait. Keep indexing errors separate
+            // so they propagate instead of producing a partial success.
+            let Ok(result) = self.embedder_admission.background(
+                || self.ensure_background_request_current(request),
+                || Ok(index_if_current(id)),
+            ) else {
+                break;
+            };
+            // 部分的に確定した後の失敗も、invoke を待たない別窓に終了を知らせる。
+            if processed > 0 && result.is_err() {
+                report(processed, chunks_indexed, true);
+            }
+            let Some(count) = result? else {
+                break;
+            };
+            chunks_indexed += count;
+            processed += 1;
+            if processed < ids.len() {
+                report(processed, chunks_indexed, false);
+            }
+        }
+        report(processed, chunks_indexed, true);
+        Ok(ReindexOutcome {
+            cancelled: processed < ids.len(),
+            chunks_indexed,
+            total_items: ids.len(),
+            last_item_id: ids[..processed].last().cloned().unwrap_or_default(),
+        })
+    }
+
     pub fn semantic_reindex_all(
         &self,
         request: &SemanticRequest,
         project_id: &str,
         run_id: Option<&str>,
+    ) -> Result<usize> {
+        self.reindex_scenes(request, project_id, run_id, false)
+    }
+
+    pub fn reindex_scenes(
+        &self,
+        request: &SemanticRequest,
+        project_id: &str,
+        run_id: Option<&str>,
+        on_open: bool,
     ) -> Result<usize> {
         let run_id = match run_id {
             Some(value) if (1..=256).contains(&value.chars().count()) => value.to_string(),
@@ -1526,12 +1795,17 @@ impl SemanticRuntime {
         self.ensure_background_request_current(request)?;
         let language = project_language(request.db(), project_id)?;
         let requested_spec = spec_for_language(&language);
+        let mode = if on_open {
+            SceneIndexMode::Automatic
+        } else {
+            SceneIndexMode::Manual
+        };
         let completion = self.run_reindex_singleflight(
             request,
             ReindexDomain::Scene,
             project_id,
             requested_spec,
-            Some(&run_id),
+            Some((&run_id, mode)),
             || {
                 let current_language = project_language(request.db(), project_id)?;
                 Ok(spec_for_language(&current_language))
@@ -1540,121 +1814,43 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
                         });
                     }
-                    let model_id = spec.full_model_id();
-                    let scene_ids = list_scene_ids_in_project(request.db(), project_id)?;
-                    let total_scenes = scene_ids.len();
-                    if total_scenes == 0 {
-                        self.emit(
-                            REINDEX_PROGRESS_EVENT,
-                            &SemanticReindexProgress {
-                                scene_index: 0,
-                                scene_id: String::new(),
-                                total_scenes: 0,
-                                chunks_indexed: 0,
-                                done: true,
-                                project_id: project_id.to_string(),
-                                run_id: run_id.clone(),
+                    let ids = if on_open {
+                        scene_inventory(
+                            request.db(),
+                            project_id,
+                            IndexSpec {
+                                model: &spec.full_model_id(),
+                                dim: spec.embedding_dim,
+                                chunker: spec.chunker_version,
                             },
-                        );
-                        return Ok(ReindexOutcome {
-                            chunks_indexed: 0,
-                            total_items: 0,
-                            last_item_id: String::new(),
-                        });
-                    }
-                    self.with_embedder(spec, |embedder| {
-                        let mut total = 0_usize;
-                        let mut last_item_id = String::new();
-                        for (index, scene_id) in scene_ids.iter().enumerate() {
-                            if !self.request_is_current(request) {
-                                self.emit(
-                                    REINDEX_PROGRESS_EVENT,
-                                    &SemanticReindexProgress {
-                                        scene_index: index,
-                                        scene_id: last_item_id.clone(),
-                                        total_scenes,
-                                        chunks_indexed: total,
-                                        done: true,
-                                        project_id: project_id.to_string(),
-                                        run_id: run_id.clone(),
-                                    },
-                                );
-                                return Ok(ReindexOutcome {
-                                    chunks_indexed: total,
-                                    total_items: total_scenes,
-                                    last_item_id,
-                                });
+                            true,
+                        )?
+                        .1
+                    } else {
+                        list_scene_ids_in_project(request.db(), project_id)?
+                    };
+                    self.reindex_items(request, project_id, spec, &ids, Some(&run_id), |id| {
+                        let outcome =
+                            self.index_scene_admitted(request, project_id, id, mode, spec)?;
+                        match outcome {
+                            Some(UpsertOutcome::Indexed(count)) => {
+                                request.epoch.caches.scene.invalidate(id)?;
+                                Ok(Some(count))
                             }
-                            let Some(outcome) = index_scene(
-                                request,
-                                embedder,
-                                project_id,
-                                scene_id,
-                                &model_id,
-                                spec,
-                                || self.request_is_current(request),
-                            )?
-                            else {
-                                self.emit(
-                                    REINDEX_PROGRESS_EVENT,
-                                    &SemanticReindexProgress {
-                                        scene_index: index,
-                                        scene_id: last_item_id.clone(),
-                                        total_scenes,
-                                        chunks_indexed: total,
-                                        done: true,
-                                        project_id: project_id.to_string(),
-                                        run_id: run_id.clone(),
-                                    },
-                                );
-                                return Ok(ReindexOutcome {
-                                    chunks_indexed: total,
-                                    total_items: total_scenes,
-                                    last_item_id,
-                                });
-                            };
-                            if let UpsertOutcome::Indexed(count) = outcome {
-                                request.epoch.caches.scene.invalidate(scene_id)?;
-                                total += count;
-                            }
-                            last_item_id = scene_id.clone();
-                            self.emit(
-                                REINDEX_PROGRESS_EVENT,
-                                &SemanticReindexProgress {
-                                    scene_index: index + 1,
-                                    scene_id: scene_id.clone(),
-                                    total_scenes,
-                                    chunks_indexed: total,
-                                    done: index + 1 == total_scenes,
-                                    project_id: project_id.to_string(),
-                                    run_id: run_id.clone(),
-                                },
-                            );
+                            Some(_) => Ok(Some(0)),
+                            None => Ok(None),
                         }
-                        Ok(ReindexOutcome {
-                            chunks_indexed: total,
-                            total_items: total_scenes,
-                            last_item_id,
-                        })
                     })
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "scene" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "scene", &completion.outcome)?;
         self.emit_joined_scene_completion(&completion, project_id, &run_id);
         audit_reindex_non_execution(request, project_id, "scene", &completion)?;
         Ok(completion.outcome.chunks_indexed)
@@ -1678,6 +1874,7 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
@@ -1685,47 +1882,20 @@ impl SemanticRuntime {
                     }
                     let model_id = spec.full_model_id();
                     let ids = list_entry_ids_in_project(request.db(), project_id)?;
-                    let total_items = ids.len();
-                    let last_item_id = ids.last().cloned().unwrap_or_default();
-                    if ids.is_empty() {
-                        return Ok(ReindexOutcome {
-                            chunks_indexed: 0,
-                            total_items,
-                            last_item_id,
-                        });
-                    }
-                    self.with_embedder(spec, |embedder| {
-                        let mut total = 0;
-                        for id in ids {
-                            if !self.request_is_current(request) {
-                                break;
-                            }
-                            if let CodexUpsertOutcome::Indexed(count) =
-                                index_codex(request, embedder, project_id, &id, &model_id, spec)?
-                            {
-                                request.epoch.caches.codex.invalidate(&id)?;
-                                total += count;
-                            }
+                    self.reindex_items(request, project_id, spec, &ids, None, |id| {
+                        let outcome = self.with_admitted_embedder(spec, |embedder| {
+                            index_codex(request, embedder, project_id, id, &model_id, spec)
+                        })?;
+                        if let CodexUpsertOutcome::Indexed(count) = outcome {
+                            request.epoch.caches.codex.invalidate(id)?;
+                            return Ok(Some(count));
                         }
-                        Ok(ReindexOutcome {
-                            chunks_indexed: total,
-                            total_items,
-                            last_item_id,
-                        })
+                        Ok(Some(0))
                     })
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "codex" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "codex", &completion.outcome)?;
         audit_reindex_non_execution(request, project_id, "codex", &completion)?;
         Ok(completion.outcome.chunks_indexed)
     }
@@ -1748,6 +1918,7 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
@@ -1755,47 +1926,20 @@ impl SemanticRuntime {
                     }
                     let model_id = spec.full_model_id();
                     let ids = list_event_ids_in_project(request.db(), project_id)?;
-                    let total_items = ids.len();
-                    let last_item_id = ids.last().cloned().unwrap_or_default();
-                    if ids.is_empty() {
-                        return Ok(ReindexOutcome {
-                            chunks_indexed: 0,
-                            total_items,
-                            last_item_id,
-                        });
-                    }
-                    self.with_embedder(spec, |embedder| {
-                        let mut total = 0;
-                        for id in ids {
-                            if !self.request_is_current(request) {
-                                break;
-                            }
-                            if let EventUpsertOutcome::Indexed(count) =
-                                index_event(request, embedder, project_id, &id, &model_id, spec)?
-                            {
-                                request.epoch.caches.events.invalidate(&id)?;
-                                total += count;
-                            }
+                    self.reindex_items(request, project_id, spec, &ids, None, |id| {
+                        let outcome = self.with_admitted_embedder(spec, |embedder| {
+                            index_event(request, embedder, project_id, id, &model_id, spec)
+                        })?;
+                        if let EventUpsertOutcome::Indexed(count) = outcome {
+                            request.epoch.caches.events.invalidate(id)?;
+                            return Ok(Some(count));
                         }
-                        Ok(ReindexOutcome {
-                            chunks_indexed: total,
-                            total_items,
-                            last_item_id,
-                        })
+                        Ok(Some(0))
                     })
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "events" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "events", &completion.outcome)?;
         audit_reindex_non_execution(request, project_id, "events", &completion)?;
         Ok(completion.outcome.chunks_indexed)
     }
@@ -1818,54 +1962,35 @@ impl SemanticRuntime {
                 request.db().with_background_connection_priority(|| {
                     if !self.request_is_current(request) {
                         return Ok(ReindexOutcome {
+                            cancelled: true,
                             chunks_indexed: 0,
                             total_items: 0,
                             last_item_id: String::new(),
                         });
                     }
                     let model_id = spec.full_model_id();
-                    let ids = list_message_ids_in_project(request.db(), project_id)?;
-                    let total_items = ids.len();
-                    let last_item_id = ids.last().cloned().unwrap_or_default();
-                    if ids.is_empty() {
-                        return Ok(ReindexOutcome {
-                            chunks_indexed: 0,
-                            total_items,
-                            last_item_id,
-                        });
-                    }
-                    self.with_embedder(spec, |embedder| {
-                        let mut total = 0;
-                        for id in ids {
-                            if !self.request_is_current(request) {
-                                break;
-                            }
-                            if let ChatUpsertOutcome::Indexed(count) =
-                                index_chat(request, embedder, project_id, &id, &model_id, spec)?
-                            {
-                                request.epoch.caches.chat.invalidate(&id)?;
-                                total += count;
-                            }
+                    let ids = chat_inventory(
+                        request.db(),
+                        project_id,
+                        &model_id,
+                        spec.embedding_dim,
+                        spec.chunker_version,
+                    )?
+                    .1;
+                    self.reindex_items(request, project_id, spec, &ids, None, |id| {
+                        let outcome = self.with_admitted_embedder(spec, |embedder| {
+                            index_chat(request, embedder, project_id, id, &model_id, spec)
+                        })?;
+                        if let ChatUpsertOutcome::Indexed(count) = outcome {
+                            request.epoch.caches.chat.invalidate(id)?;
+                            return Ok(Some(count));
                         }
-                        Ok(ReindexOutcome {
-                            chunks_indexed: total,
-                            total_items,
-                            last_item_id,
-                        })
+                        Ok(Some(0))
                     })
                 })
             },
         )?;
-        if let Err(error) = self.ensure_background_request_current(request) {
-            audit_non_execution(
-                request,
-                Some(project_id),
-                "execution.cancelled",
-                "semantic-reindex-workspace-epoch-cancelled",
-                json!({ "domain": "chat" }),
-            )?;
-            return Err(error);
-        }
+        self.ensure_reindex_completed(request, project_id, "chat", &completion.outcome)?;
         audit_reindex_non_execution(request, project_id, "chat", &completion)?;
         Ok(completion.outcome.chunks_indexed)
     }
@@ -1943,44 +2068,60 @@ fn project_id_for_chat(db: &Database, message_id: &str) -> Result<Option<String>
 #[cfg(feature = "semantic-embedding")]
 fn index_scene(
     request: &SemanticRequest,
-    embedder: &mut Embedder,
     project_id: &str,
     scene_id: &str,
-    model_id: &str,
+    mode: SceneIndexMode,
     spec: &'static EmbeddingModelSpec,
     mut should_continue: impl FnMut() -> bool,
+    mut embed: impl FnMut(&str) -> Result<Vec<f32>>,
 ) -> Result<Option<UpsertOutcome>> {
     if !should_continue() {
         return Ok(None);
     }
-    let Some((content, initial_hash)) = read_scene_for_index(request.db(), scene_id)? else {
+    let key = IndexSpec {
+        model: &spec.full_model_id(),
+        dim: spec.embedding_dim,
+        chunker: spec.chunker_version,
+    };
+    let Some(scene) = saved_scene(request.db(), project_id, scene_id, true, key)? else {
         return Ok(Some(UpsertOutcome::SkippedNotScene));
     };
-    let Some(payloads) = embed_scene_payloads_cancellable_with(
-        embedder,
-        scene_id,
-        &content,
-        spec,
-        &mut should_continue,
-        |embedder, text| {
-            let model_artifact_identity = embedder.model_artifact_identity().clone();
-            let tokenizer_identity = embedder.tokenizer_identity().clone();
-            audited_embedding(
-                request,
-                project_id,
-                AuditedEmbeddingInput {
-                    path_id: "semantic_embedding_index",
-                    inference_kind: "embedding.document",
-                    spec,
-                    model_artifact_identity,
-                    tokenizer_identity,
-                    raw_text: text,
-                    model_prefix: spec.document_prefix,
-                    metadata: json!({ "domain": "scene", "sceneId": scene_id }),
-                },
-                || embedder.embed_document(text),
-            )
+    if scene.current.is_some() {
+        return Ok(Some(UpsertOutcome::Indexed(0)));
+    }
+    let Ok(chunks) = scene_chunks(&scene.content, spec) else {
+        // 壊れた本文を空の場面として上書きしない。推論・監査・DB の失敗は伝播する。
+        return Ok(Some(UpsertOutcome::SkippedNotScene));
+    };
+    // 印だけの変更なら、同じ場面・同じ仕様の同一入力をもう一度推論する必要はない。
+    let (stored, damaged) =
+        crate::search::read_scene_chunks(request.db(), scene_id, key.model, key.dim, key.chunker)?;
+    if damaged
+        && !request
+            .epoch
+            .caches
+            .scene
+            .start_vector_repair(project_id, scene_id, &scene.hash)
+        && mode == SceneIndexMode::Automatic
+    {
+        return Ok(Some(UpsertOutcome::Indexed(0)));
+    }
+    let mut vectors: HashMap<_, _> = stored
+        .into_iter()
+        .map(|c| (c.chunk_text, c.embedding))
+        .collect();
+    let Some(payloads) = embed_chunks_cancellable(
+        &chunks,
+        spec.embedding_dim,
+        |text| {
+            if let Some(vector) = vectors.get(text) {
+                return Ok(vector.clone());
+            }
+            let vector = embed(text)?;
+            vectors.insert(text.to_owned(), vector.clone());
+            Ok(vector)
         },
+        &mut should_continue,
     )?
     else {
         return Ok(None);
@@ -1988,14 +2129,13 @@ fn index_scene(
     if !should_continue() {
         return Ok(None);
     }
-    upsert_scene_chunks(
+    upsert_scoped_scene_chunks(
         request.db(),
+        Some(project_id),
         scene_id,
-        &initial_hash,
+        &scene.hash,
         &payloads,
-        model_id,
-        embedder.embedding_dim(),
-        spec.chunker_version,
+        key,
     )
     .map(Some)
 }
@@ -2093,9 +2233,42 @@ fn index_chat(
     model_id: &str,
     spec: &'static EmbeddingModelSpec,
 ) -> Result<ChatUpsertOutcome> {
-    let Some(input) = read_chat_message_for_index(request.db(), message_id)? else {
+    let Some(input) = read_chat_message_for_index(request.db(), message_id)?
+        .filter(|input| input.project_id == project_id)
+    else {
         return Ok(ChatUpsertOutcome::SkippedMissing);
     };
+    let key = IndexSpec {
+        model: model_id,
+        dim: spec.embedding_dim,
+        chunker: spec.chunker_version,
+    };
+    let write = |embedding: &[u8]| {
+        upsert_scoped_chat_chunk(
+            request.db(),
+            message_id,
+            &input.hash,
+            embedding,
+            &input.text,
+            key,
+            Some((project_id, &input.session_id)),
+        )
+    };
+    let existing = request.db().with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT embedding, content_hash, session_id FROM chat_message_chunks
+             WHERE project_id=? AND message_id=? AND model_id=? AND embedding_dim=? AND chunker_version=? AND text=?
+               AND typeof(embedding) = 'blob' AND length(embedding) = embedding_dim * 4",
+            params![project_id, message_id, model_id, spec.embedding_dim as i64, spec.chunker_version, input.text],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        ).optional()?)
+    })?;
+    if let Some((embedding, hash, session)) = existing {
+        if hash == input.hash && session == input.session_id {
+            return Ok(ChatUpsertOutcome::Indexed(0));
+        }
+        return write(&embedding);
+    }
     let model_artifact_identity = embedder.model_artifact_identity().clone();
     let tokenizer_identity = embedder.tokenizer_identity().clone();
     let vector = audited_embedding(
@@ -2114,16 +2287,7 @@ fn index_chat(
         || embedder.embed_document(&input.text),
     )?;
     let embedding = embedding_to_le_bytes(&vector, embedder.embedding_dim())?;
-    upsert_chat_chunk(
-        request.db(),
-        message_id,
-        &input.hash,
-        &embedding,
-        &input.text,
-        model_id,
-        embedder.embedding_dim(),
-        spec.chunker_version,
-    )
+    write(&embedding)
 }
 
 #[cfg(feature = "semantic-embedding")]
@@ -2485,6 +2649,737 @@ mod tests {
     }
 
     #[cfg(feature = "semantic-embedding")]
+    fn indexed_scene_pair(runtime: &SemanticRuntime) -> Result<SemanticRequest> {
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let spec = spec_for_language("ja");
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}"#;
+        for id in ["a", "b"] {
+            request.db().with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tree_nodes (id, project_id, node_type, sort_order, content)
+                              VALUES (?1, 'p1', 'scene', ?1, ?2)",
+                    params![id, doc],
+                )?;
+                Ok(())
+            })?;
+            crate::index::upsert_scene_chunks(
+                request.db(),
+                id,
+                &crate::index::compute_content_hash(doc),
+                &[crate::index::ChunkPayload {
+                    text: "A".into(),
+                    char_start: 0,
+                    char_end: 1,
+                    dialogue_ratio: 0.0,
+                    embedding: vec![0; spec.embedding_dim * 4],
+                }],
+                &spec.full_model_id(),
+                spec.embedding_dim,
+                spec.chunker_version,
+            )?;
+        }
+        Ok(request)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    fn check_corrupt_scene_vector(embedding: &[u8]) -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        let model = spec.full_model_id();
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET embedding = ? WHERE scene_id = 'b'",
+                [embedding],
+            )?;
+            Ok(())
+        })?;
+        let search = || {
+            search_with_repairs(
+                request.db(),
+                &request.epoch.caches.scene,
+                &vec![0.0; spec.embedding_dim],
+                "p1",
+                None,
+                2,
+                false,
+                IndexSpec {
+                    model: &model,
+                    dim: spec.embedding_dim,
+                    chunker: spec.chunker_version,
+                },
+            )
+        };
+        let result = search()?;
+        assert_eq!(result.repair_scene_ids, ["b"]);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].scene_id, "a");
+        assert_eq!(
+            runtime
+                .semantic_index_status(&request, "p1")?
+                .stale_chunk_count,
+            1
+        );
+
+        let mut charged = Vec::new();
+        for id in result.repair_scene_ids {
+            let failed = index_scene(
+                &request,
+                "p1",
+                &id,
+                SceneIndexMode::Automatic,
+                spec,
+                || true,
+                |text| {
+                    charged.push((id.clone(), text.to_owned()));
+                    anyhow::bail!("embedding failed")
+                },
+            );
+            assert!(failed.is_err());
+        }
+        request.epoch.caches.scene.clear()?;
+        for _ in 0..2 {
+            assert!(search()?.repair_scene_ids.is_empty());
+        }
+        assert_eq!(charged, [("b".to_owned(), "A".to_owned())]);
+
+        // 手動一括と同じ項目別処理に固定ベクトルを渡す。正常な場面は推論しない。
+        let ids = list_scene_ids_in_project(request.db(), "p1")?;
+        let mut embedded = Vec::new();
+        let outcome = runtime.reindex_items(&request, "p1", spec, &ids, None, |id| {
+            let result = index_scene(
+                &request,
+                "p1",
+                id,
+                SceneIndexMode::Manual,
+                spec,
+                || true,
+                |text| {
+                    embedded.push((id.to_owned(), text.to_owned()));
+                    Ok(vec![1.0; spec.embedding_dim])
+                },
+            )?;
+            let Some(UpsertOutcome::Indexed(count)) = result else {
+                anyhow::bail!("scene was not indexed");
+            };
+            Ok(Some(count))
+        })?;
+        assert_eq!(outcome.chunks_indexed, 1);
+        assert_eq!(embedded, [("b".to_owned(), "A".to_owned())]);
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        assert_eq!(search()?.hits.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_failed_save_repair_does_not_send_again_or_schedule_on_search() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE scene_chunks SET embedding = x'ff' WHERE scene_id = 'b'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut charged = 0;
+        for _ in 0..2 {
+            let _ = index_scene(
+                &request,
+                "p1",
+                "b",
+                SceneIndexMode::Automatic,
+                spec,
+                || true,
+                |_| {
+                    charged += 1;
+                    anyhow::bail!("embedding failed")
+                },
+            );
+        }
+        assert_eq!(charged, 1);
+        let result = search_with_repairs(
+            request.db(),
+            &request.epoch.caches.scene,
+            &vec![1.0; spec.embedding_dim],
+            "p1",
+            Some("b"),
+            1,
+            false,
+            IndexSpec {
+                model: &spec.full_model_id(),
+                dim: spec.embedding_dim,
+                chunker: spec.chunker_version,
+            },
+        )?;
+        assert!(result.repair_scene_ids.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_short_vector_repairs_only_its_scene_once() -> Result<()> {
+        check_corrupt_scene_vector(&[0; 4])
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_nan_vector_repairs_only_its_scene_once() -> Result<()> {
+        let mut embedding = vec![0; spec_for_language("ja").embedding_dim * 4];
+        embedding[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        check_corrupt_scene_vector(&embedding)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_bulk_repairs_partial_vector_damage_without_reembedding() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        let key = IndexSpec {
+            model: &spec.full_model_id(),
+            dim: spec.embedding_dim,
+            chunker: spec.chunker_version,
+        };
+        let scene = saved_scene(request.db(), "p1", "b", false, key)?.unwrap();
+        let vector = |value: f32| crate::index::ChunkPayload {
+            text: "A".into(),
+            char_start: 0,
+            char_end: 1,
+            dialogue_ratio: 0.0,
+            embedding: value.to_le_bytes().repeat(spec.embedding_dim),
+        };
+        upsert_scoped_scene_chunks(
+            request.db(),
+            Some("p1"),
+            "b",
+            &scene.hash,
+            &[vector(-1.0), vector(f32::NAN)],
+            key,
+        )?;
+        // 正常な断片が順位外でも、読込時に見つけた破損は予約する。
+        let result = search_with_repairs(
+            request.db(),
+            &request.epoch.caches.scene,
+            &vec![1.0; spec.embedding_dim],
+            "p1",
+            None,
+            1,
+            false,
+            key,
+        )?;
+        assert_eq!(result.hits[0].scene_id, "a");
+        // 起動時の補完が結果を公開し、まだ登録を外していない間に手動の全件が来る。
+        let opening = ReindexFlight::new(
+            ModelIdentity::for_spec(spec),
+            Some(("open", SceneIndexMode::Automatic)),
+        );
+        *opening.result.lock().unwrap() = Some(FlightTerminal::Completed(Ok(ReindexOutcome {
+            cancelled: false,
+            chunks_indexed: 0,
+            total_items: 0,
+            last_item_id: String::new(),
+        })));
+        runtime.reindex_flights.lock().unwrap().insert(
+            FlightKey {
+                generation: request.epoch.generation,
+                domain: ReindexDomain::Scene,
+                project_id: "p1".into(),
+            },
+            Arc::new(opening),
+        );
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 1);
+        assert_eq!(result.repair_scene_ids, ["b"]);
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_repeated_save_and_bulk_never_load_a_model_for_current_text() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        assert_eq!(runtime.semantic_index_scene(&request, "p1", "a")?, 0);
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_open_rechecks_later_writes_but_not_by_timestamp_alone() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute("UPDATE scene_chunks SET updated_at = 1", [])?;
+            conn.execute("UPDATE tree_nodes SET content = '{}' WHERE id = 'a'", [])?;
+            Ok(())
+        })?;
+        assert_eq!(
+            runtime
+                .scene_status(&request, "p1", true)?
+                .stale_chunk_count,
+            1
+        );
+        runtime.reindex_scenes(&request, "p1", None, true)?;
+        let status = runtime.semantic_index_status(&request, "p1")?;
+        assert_eq!(
+            (status.indexed_chunk_count, status.stale_chunk_count),
+            (1, 0)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_explicit_status_does_not_count_an_emptied_scene_as_nonempty() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content = '{}' WHERE id = 'a'", [])?;
+            Ok(())
+        })?;
+        let status = runtime.semantic_index_status(&request, "p1")?;
+        assert_eq!(status.stale_chunk_count, 1);
+        assert_eq!(status.nonempty_scene_count, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_corrupt_json_does_not_block_clearing_a_later_scene() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = CASE id WHEN 'a' THEN '{' ELSE '{}' END",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(runtime.semantic_reindex_all(&request, "p1", None)?, 0);
+        let dump = runtime.semantic_debug_dump(&request, "p1", None, None)?;
+        assert_eq!(dump.total_chunks, 1);
+        assert_eq!(dump.chunks[0].scene_id, "a");
+        assert!(dump.chunks[0].is_stale);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_mark_only_save_retains_search_without_embedding_the_same_prose() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        request.db().with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content = json_set(content, '$.content[0].content[0].marks', json('[{\"type\":\"foreshadowPayoff\"}]')) WHERE id='a'", [])?;
+            Ok(())
+        })?;
+        let spec = spec_for_language("ja");
+        let search = || {
+            crate::search::run_search(
+                request.db(),
+                &request.epoch.caches.scene,
+                &vec![0.0; spec.embedding_dim],
+                "p1",
+                Some("a"),
+                1,
+                false,
+                &spec.full_model_id(),
+                spec.embedding_dim,
+                spec.chunker_version,
+            )
+        };
+        assert!(search()?.is_empty());
+        runtime.semantic_index_scene(&request, "p1", "a")?;
+        assert_eq!(search()?[0].chunk_text, "A");
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_only_changed_scene_reaches_the_metered_boundary_once() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        request.db().with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = replace(content, 'A', 'Changed') WHERE id = 'b'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let mut charged = Vec::new();
+        for id in ["a", "b", "b"] {
+            index_scene(
+                &request,
+                "p1",
+                id,
+                SceneIndexMode::Automatic,
+                spec,
+                || true,
+                |text| {
+                    charged.push((id, text.to_owned()));
+                    Ok(vec![0.0; spec.embedding_dim])
+                },
+            )?;
+        }
+        assert_eq!(charged, [("b", "Changed".to_owned())]);
+        assert_eq!(
+            runtime
+                .semantic_index_status(&request, "p1")?
+                .stale_chunk_count,
+            0
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn freshness_rechecks_saved_body_and_project_at_recall_and_repairs_once_per_hash() -> Result<()>
+    {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = indexed_scene_pair(&runtime)?;
+        let spec = spec_for_language("ja");
+        let search = || {
+            search_with_repairs(
+                request.db(),
+                &request.epoch.caches.scene,
+                &vec![0.0; spec.embedding_dim],
+                "p1",
+                Some("b"),
+                1,
+                false,
+                IndexSpec {
+                    model: &spec.full_model_id(),
+                    dim: spec.embedding_dim,
+                    chunker: spec.chunker_version,
+                },
+            )
+        };
+        let hit = search()?.hits.remove(0);
+        let verify = |project| {
+            runtime.verify_recall(
+                &request,
+                project,
+                RecallKeys {
+                    scenes: vec![hit.index_key.clone()],
+                    messages: vec![],
+                },
+            )
+        };
+        assert_eq!(verify("p1")?.scene_ids, ["b"]);
+        let foreign = verify("p2")?;
+        assert!(foreign.scene_ids.is_empty() && foreign.repair_scene_ids.is_empty());
+        for (value, requests) in [("B", 1), ("C", 1), ("B", 0)] {
+            request.db().with_conn(|conn| {
+                conn.execute("UPDATE tree_nodes SET content = ? WHERE id = 'b'", [value])?;
+                Ok(())
+            })?;
+            let current = verify("p1")?;
+            assert!(current.scene_ids.is_empty());
+            assert_eq!(current.repair_scene_ids.len(), requests);
+            assert!(search()?.repair_scene_ids.is_empty());
+            assert!(search()?.hits.is_empty());
+        }
+        assert_eq!(
+            runtime
+                .scene_status(&request, "p1", true)?
+                .stale_chunk_count,
+            0
+        );
+        assert_eq!(
+            runtime
+                .semantic_index_status(&request, "p1")?
+                .stale_chunk_count,
+            1
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    fn codex_reindex_request(runtime: &SemanticRuntime) -> Result<SemanticRequest> {
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        request.db().with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_types (id, project_id, slug, label) VALUES ('t', 'p1', 't', 'T');
+                 INSERT INTO codex_entries (id, project_id, type, name, content) VALUES
+                    ('a', 'p1', 't', 'A', '{}'), ('b', 'p1', 't', 'B', '{}'),
+                    ('c', 'p1', 't', 'C', '{}');",
+            )?;
+            Ok(())
+        })?;
+        Ok(request)
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn public_codex_reindex_returns_without_reacquiring_admission() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = codex_reindex_request(&runtime)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(runtime.codex_reindex_all(&request, "p1")).unwrap();
+        });
+        // A nonempty run must reach model loading, not block on its own permit.
+        let result = rx.recv_timeout(Duration::from_secs(5))?;
+        worker.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("is not installed"));
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_preserves_new_model_chunks_after_language_switch() -> Result<()> {
+        use crate::spec::{SPEC_EN, SPEC_JA};
+
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = codex_reindex_request(&runtime)?;
+        let db = request.db();
+        let ids = list_entry_ids_in_project(db, "p1")?;
+        let store = |id: &str, spec: &EmbeddingModelSpec| -> Result<()> {
+            let (text, hash) = read_codex_for_index(db, id)?.unwrap();
+            let result = upsert_codex_chunk(
+                db,
+                id,
+                &hash,
+                &vec![0; spec.embedding_dim * 4],
+                &text,
+                &spec.full_model_id(),
+                spec.embedding_dim,
+                spec.chunker_version,
+            )?;
+            assert_eq!(result, CodexUpsertOutcome::Indexed(1));
+            Ok(())
+        };
+        let outcome = runtime.reindex_items(&request, "p1", &SPEC_JA, &ids, None, |id| {
+            store(id, &SPEC_JA)?;
+            if id == "a" {
+                db.with_conn(|conn| {
+                    conn.execute("UPDATE projects SET language = 'en' WHERE id = 'p1'", [])?;
+                    Ok(())
+                })?;
+                // The next entry's content hash is unchanged across models.
+                store("b", &SPEC_EN)?;
+            }
+            Ok(Some(1))
+        })?;
+        let model: String = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT model_id FROM codex_chunks WHERE entry_id = 'b'",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        assert_eq!(model, SPEC_EN.full_model_id());
+        assert_eq!(outcome.chunks_indexed, 1);
+        assert_eq!(outcome.last_item_id, "a");
+        let error = runtime
+            .ensure_reindex_completed(&request, "p1", "codex", &outcome)
+            .unwrap_err();
+        assert_eq!(error.to_string(), BACKGROUND_CANCELLED_MESSAGE);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_yields_to_search_then_indexes_every_entry_with_current_content() -> Result<()> {
+        use std::sync::mpsc;
+
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = codex_reindex_request(&runtime)?;
+        let db = request.db();
+        let ids = list_entry_ids_in_project(db, "p1")?;
+        let admission = &runtime.embedder_admission;
+        let (started, first_item) = mpsc::channel();
+        // Use a fixed vector instead of requiring an installed ONNX model.
+        let (outcome, hits) = std::thread::scope(|scope| -> Result<_> {
+            let search = scope.spawn(move || -> Result<_> {
+                first_item.recv_timeout(Duration::from_secs(5))?;
+                admission.foreground(|| {
+                    let hits = run_codex_search(
+                        db,
+                        &CodexSearchCache::default(),
+                        &[1.0],
+                        "p1",
+                        10,
+                        "model",
+                        1,
+                        "v1",
+                    )?;
+                    db.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE codex_entries SET name = 'Edited' WHERE id = 'b'",
+                            [],
+                        )?;
+                        Ok(())
+                    })?;
+                    Ok(hits)
+                })
+            });
+            let spec = spec_for_language("ja");
+            let outcome = runtime.reindex_items(&request, "p1", spec, &ids, None, |id| {
+                let (text, hash) = read_codex_for_index(db, id)?.unwrap();
+                if id == "a" {
+                    started.send(())?;
+                    assert!(admission.wait_for_foreground_waiters(1));
+                }
+                let result = upsert_codex_chunk(
+                    db,
+                    id,
+                    &hash,
+                    &1.0_f32.to_le_bytes(),
+                    &text,
+                    "model",
+                    1,
+                    "v1",
+                )?;
+                assert_eq!(result, CodexUpsertOutcome::Indexed(1));
+                Ok(Some(1))
+            })?;
+            Ok((outcome, search.join().unwrap()?))
+        })?;
+        let status = collect_codex_index_status(db, "p1", "model", 1, "v1")?;
+        assert_eq!(status.total_entry_count, 3);
+        assert_eq!(status.indexed_entry_count, status.total_entry_count);
+        assert_eq!(outcome.chunks_indexed, status.total_entry_count);
+        assert_eq!(
+            hits.len(),
+            1,
+            "search should run between the first two items"
+        );
+        assert_eq!(hits[0].entry_id, "a");
+        let (text, hash) = read_codex_for_index(db, "b")?.unwrap();
+        let indexed = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT text, content_hash FROM codex_chunks WHERE entry_id = 'b'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?)
+        })?;
+        assert!(text.contains("Edited"));
+        assert_eq!(indexed, (text, hash));
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_search_never_returns_the_previous_event_title() -> Result<()> {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let db = request.db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO events (id, project_id, title, ordinal, kind, created_at, updated_at)
+                 VALUES ('a', 'p1', 'First', 'a0', 'generic', datetime('now'), datetime('now')),
+                        ('b', 'p1', 'Before', 'a1', 'generic', datetime('now'), datetime('now'));",
+            )?;
+            Ok(())
+        })?;
+        let index = |id: &str| -> Result<()> {
+            let (text, hash) = read_event_for_index(db, id)?.unwrap();
+            upsert_event_chunk(db, id, &hash, &1.0_f32.to_le_bytes(), &text, "m", 1, "v")?;
+            request.epoch.caches.events.invalidate(id)
+        };
+        let search =
+            |cache: &EventsSearchCache| run_events_search(db, cache, &[1.0], "p1", 10, "m", 1, "v");
+        let cache = &request.epoch.caches.events;
+        index("b")?;
+        assert_eq!(search(cache)?[0].title, "Before");
+
+        let ids = ["a".to_owned(), "b".to_owned()];
+        let spec = spec_for_language("ja");
+        let outcome = runtime.reindex_items(&request, "p1", spec, &ids, None, |id| {
+            index(id)?;
+            if id == "a" {
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE events SET title = 'After', kind = 'birth' WHERE id = 'b'",
+                        [],
+                    )?;
+                    Ok(())
+                })?;
+                for cache in [cache, &EventsSearchCache::new()] {
+                    let hits = search(cache)?;
+                    assert!(hits.iter().any(|hit| hit.event_id == "a"));
+                    let edited = hits.iter().find(|hit| hit.event_id == "b").unwrap();
+                    assert_eq!(edited.title, "After");
+                    assert_eq!(edited.kind, "birth");
+                }
+            }
+            Ok(Some(1))
+        })?;
+        assert_eq!(outcome.chunks_indexed, 2);
+        assert!(search(cache)?.iter().any(|hit| hit.title == "After"));
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_reports_last_scene_on_cancellation_but_propagates_item_errors() -> Result<()> {
+        let events = Arc::new(RecordingEvents::default());
+        let runtime = runtime(Arc::clone(&events));
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let ids = ["a".to_owned(), "b".to_owned()];
+        let spec = spec_for_language("ja");
+        let error = runtime
+            .reindex_items(&request, "p1", spec, &ids, Some("run"), |_| {
+                anyhow::bail!("index error")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "index error");
+        assert!(events.values.lock().unwrap().is_empty());
+
+        let outcome = runtime.reindex_items(&request, "p1", spec, &ids, Some("run"), |id| {
+            assert_eq!(id, "a");
+            runtime.semantic_cancel_background();
+            Ok(Some(2))
+        })?;
+        assert_eq!(outcome.chunks_indexed, 2);
+        assert_eq!(outcome.last_item_id, "a");
+        let values = events.values.lock().unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].1["done"], false);
+        assert_eq!(values[1].1["done"], true);
+        assert_eq!(values[1].1["sceneId"], "a");
+        assert_eq!(values[1].1["sceneIndex"], 1);
+        assert_eq!(values[1].1["totalScenes"], 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn reindex_reports_terminal_progress_to_other_windows_after_partial_failure() -> Result<()> {
+        let events = Arc::new(RecordingEvents::default());
+        let runtime = runtime(Arc::clone(&events));
+        let request = runtime.pin_request(|| Ok::<_, anyhow::Error>(database("p1")))?;
+        let ids = ["a".to_owned(), "b".to_owned()];
+        let result = runtime.reindex_items(
+            &request,
+            "p1",
+            spec_for_language("ja"),
+            &ids,
+            Some("run"),
+            |id| {
+                if id == "b" {
+                    anyhow::bail!("index error");
+                }
+                Ok(Some(2))
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "index error");
+        let values = events.values.lock().unwrap();
+        assert_eq!(values.len(), 2);
+        let (name, payload) = &values[1];
+        assert_eq!(name, REINDEX_PROGRESS_EVENT);
+        assert_eq!(payload["done"], true);
+        assert_eq!(payload["sceneIndex"], 1);
+        assert_eq!(payload["runId"], "run");
+        assert_eq!(payload["projectId"], "p1");
+        Ok(())
+    }
+
+    #[cfg(feature = "semantic-embedding")]
     #[test]
     fn bulk_reindex_is_single_flight_per_epoch_domain_and_project() {
         let runtime = runtime(Arc::new(RecordingEvents::default()));
@@ -2509,12 +3404,13 @@ mod tests {
                         ReindexDomain::Scene,
                         "p1",
                         &crate::spec::SPEC_JA,
-                        Some(&run_id),
+                        Some((&run_id, SceneIndexMode::Manual)),
                         || Ok(&crate::spec::SPEC_JA),
                         |_spec| {
                             starts.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(std::time::Duration::from_millis(100));
                             Ok(ReindexOutcome {
+                                cancelled: false,
                                 chunks_indexed: 7,
                                 total_items: 3,
                                 last_item_id: "s3".to_string(),
@@ -2598,6 +3494,7 @@ mod tests {
                             Ok(ReindexOutcome {
                                 chunks_indexed: 1,
                                 total_items: 1,
+                                cancelled: false,
                                 last_item_id: model_id.to_string(),
                             })
                         },
@@ -2695,6 +3592,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: "en".to_string(),
                     })
                 },
@@ -2766,6 +3664,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: "ja-old".to_string(),
                     })
                 },
@@ -2815,6 +3714,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: selected.to_string(),
                     })
                 },
@@ -2847,6 +3747,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: "unexpected-ja3".to_string(),
                     })
                 },
@@ -2925,6 +3826,7 @@ mod tests {
                     Ok(ReindexOutcome {
                         chunks_indexed: 1,
                         total_items: 1,
+                        cancelled: false,
                         last_item_id: actual_spec.dir_name.to_string(),
                     })
                 },
@@ -2971,6 +3873,7 @@ mod tests {
         let runtime = runtime(Arc::clone(&events));
         let completion = SingleflightCompletion {
             outcome: ReindexOutcome {
+                cancelled: false,
                 chunks_indexed: 9,
                 total_items: 4,
                 last_item_id: "scene-4".to_string(),
@@ -3016,7 +3919,7 @@ mod tests {
                         ReindexDomain::Scene,
                         "p1",
                         &crate::spec::SPEC_JA,
-                        Some("run"),
+                        Some(("run", SceneIndexMode::Manual)),
                         || Ok(&crate::spec::SPEC_JA),
                         |_spec| {
                             starts.fetch_add(1, Ordering::SeqCst);

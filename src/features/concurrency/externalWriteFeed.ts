@@ -35,6 +35,8 @@ import {
   clearHistoryForRestore,
   eventChangesDocumentAggregate,
   fetchExternalRows,
+  flushDraftComparisons,
+  isCodexEntryTarget,
   isNarrativeCommit,
   isSceneRestore,
   mayRewriteDocument,
@@ -125,16 +127,15 @@ function invalidateHistoryForEntity(
 ): void {
   if (!entityId) return;
   // Best-effort: external write on a tracked entity invalidates fragile closures.
-  const kind =
-    entityType === "codex_entry"
-      ? "codex"
-      : entityType === "snippet"
-        ? "snippets"
-        : entityType === "tree_batch"
-          ? "scenes"
-          : entityType === "event"
-            ? "chronicle"
-            : null;
+  const kind = isCodexEntryTarget(entityType)
+    ? "codex"
+    : entityType === "snippet"
+      ? "snippets"
+      : entityType === "tree_batch"
+        ? "scenes"
+        : entityType === "event"
+          ? "chronicle"
+          : null;
   if (!kind) return;
   useGlobalHistoryStore.getState().invalidateForEntity(kind, entityId);
 }
@@ -300,7 +301,7 @@ export function notifyOpenDocuments(
   reloaded?: Set<string>,
 ) {
   const openOnly = targetsOpenDocumentsOnly(event);
-  if (!openOnly && event.entityType !== "codex_entry") return false;
+  if (!openOnly && !isCodexEntryTarget(event.entityType)) return false;
   for (const { key, dirty } of openExternalWriteTargets()) {
     if (!isAuthoritative()) break;
     // 項目の本文は通常の宛先に任せ、ここでは詳細値の下書きだけを拾う。
@@ -426,6 +427,7 @@ async function fanOut(
     }
   }
 
+  const comparisons = new Set<string>();
   for (const ev of resolveDetailTargets(events, projectId)) {
     if (!isAuthoritative()) return;
     const chronicleBulk = bulkTargets.get(ev);
@@ -451,18 +453,14 @@ async function fanOut(
       }
     }
     invalidateEventMetadataHistory(ev);
-    const entryId = ev.entityType === "codex_entry" && ev.entityId;
+    const entryId = isCodexEntryTarget(ev.entityType) && ev.entityId;
     if (entryId) invalidateHistoryForEntity(ev.entityType, entryId);
     if (notifyOpenDocuments(ev, inlineAiPending, isAuthoritative, reloaded))
       continue;
     if (!isAuthoritative()) return;
     if (entryId) {
-      notifyEditorDocument(
-        { kind: "codex", id: entryId, phaseId: null },
-        ev,
-        inlineAiPending,
-        reloaded,
-      );
+      const key = { kind: "codex", id: entryId, phaseId: null } as const;
+      notifyEditorDocument(key, ev, inlineAiPending, reloaded, comparisons);
     }
     if (ev.entityType === "snippet" && ev.entityId) {
       invalidateHistoryForEntity(ev.entityType, ev.entityId);
@@ -481,6 +479,8 @@ async function fanOut(
       );
     }
   }
+
+  flushDraftComparisons(comparisons, isAuthoritative);
 }
 
 async function pollTick(
