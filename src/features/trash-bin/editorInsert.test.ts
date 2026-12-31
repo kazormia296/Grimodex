@@ -3,13 +3,14 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { RubyNode } from "@/features/editor/RubyNode";
 import { insertTrashItemIntoEditor } from "./editorInsert";
 import { Plugin } from "@tiptap/pm/state";
 import type { TrashItemData } from "./types";
 
 function createTestEditor(content = "<p></p>"): Editor {
   return new Editor({
-    extensions: [StarterKit, AuthorshipMark],
+    extensions: [StarterKit, AuthorshipMark, RubyNode],
     content,
   });
 }
@@ -17,7 +18,7 @@ function createTestEditor(content = "<p></p>"): Editor {
 function authorshipSources(editor: Editor): string[] {
   const sources: string[] = [];
   editor.state.doc.descendants((node) => {
-    if (!node.isText) return;
+    // ルビ（atom）の出典も数える。
     const mark = node.marks.find((m) => m.type.name === "authorship");
     if (mark) sources.push(mark.attrs.source as string);
   });
@@ -25,7 +26,11 @@ function authorshipSources(editor: Editor): string[] {
 }
 
 function makeTextFragmentItem(
-  spans: Array<{ text: string; source: "human" | "ai" | "unknown" }>,
+  spans: Array<{
+    text: string;
+    source: "human" | "ai" | "unknown";
+    ruby?: string;
+  }>,
 ): TrashItemData {
   const text = spans.map((s) => s.text).join("");
   return {
@@ -46,6 +51,7 @@ function makeTextFragmentItem(
         chatMessageId: null,
         traceId: null,
         timestamp: null,
+        ...(s.ruby ? { ruby: s.ruby } : {}),
       })),
     },
     charCount: [...text].length,
@@ -80,6 +86,54 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     const sources = authorshipSources(editor);
     expect(sources).toContain("human");
     expect(sources).toContain("ai");
+  });
+
+  it("読みの残る親文字は、ふりがな付きのルビで出典を保って入る", () => {
+    const item = makeTextFragmentItem([
+      { text: "前", source: "human" },
+      { text: "山田", source: "ai", ruby: "やまだ" },
+    ]);
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    const rubies: unknown[] = [];
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubies.push(node.attrs);
+    });
+    expect(rubies).toEqual([{ base: "山田", annotation: "やまだ" }]);
+    expect(authorshipSources(editor)).toEqual(["human", "ai"]);
+  });
+
+  it("コードブロックの中では読みを入れず、親文字だけでブロックを割らずに入る", () => {
+    editor.destroy();
+    editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark, RubyNode],
+      content: "<pre><code>abcd</code></pre>",
+    });
+    editor.commands.setTextSelection(3);
+    const item = makeTextFragmentItem([
+      { text: "山田", source: "ai", ruby: "やまだ" },
+    ]);
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    const json = editor.getJSON();
+    expect(json.content?.[0]).toMatchObject({
+      type: "codeBlock",
+      content: [{ type: "text", text: "ab山田cd" }],
+    });
+    let rubyCount = 0;
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubyCount += 1;
+    });
+    expect(rubyCount).toBe(0);
+  });
+
+  it("読みの無い旧い記録は、今どおり親文字だけの本文で入る", () => {
+    const item = makeTextFragmentItem([{ text: "山田", source: "ai" }]);
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    let rubyCount = 0;
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubyCount += 1;
+    });
+    expect(rubyCount).toBe(0);
+    expect(editor.getText()).toBe("山田");
   });
 
   it("falls back to text when spans is empty", () => {

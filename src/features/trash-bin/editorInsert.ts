@@ -24,8 +24,9 @@ import type {
 } from "./types";
 
 interface InsertContent {
-  type: "text";
-  text: string;
+  type: "text" | "ruby";
+  text?: string;
+  attrs?: Record<string, unknown>;
   marks?: Array<{
     type: string;
     attrs?: Record<string, unknown>;
@@ -36,13 +37,14 @@ interface InsertContent {
  * 文字屑の spans を ProseMirror の content node 配列に変換。
  * authorship mark の各属性は AuthorshipMark.ts の default を踏襲。
  */
-function spansToContent(spans: TrashSpan[]): InsertContent[] {
+function spansToContent(
+  spans: TrashSpan[],
+  allowRuby: boolean,
+): InsertContent[] {
   return spans
     .filter((s) => s.text.length > 0)
-    .map((span) => ({
-      type: "text" as const,
-      text: span.text,
-      marks: [
+    .map((span) => {
+      const marks = [
         {
           type: "authorship",
           attrs: {
@@ -53,8 +55,17 @@ function spansToContent(spans: TrashSpan[]): InsertContent[] {
             traceId: span.traceId ?? null,
           },
         },
-      ],
-    }));
+      ];
+      // 読みが残る親文字は、ふりがな付きのルビで入れ直す。読みの無い span は今どおり。
+      if (span.ruby && allowRuby) {
+        return {
+          type: "ruby" as const,
+          attrs: { base: span.text, annotation: span.ruby },
+          marks,
+        };
+      }
+      return { type: "text" as const, text: span.text, marks };
+    });
 }
 
 function authoredContent(
@@ -165,11 +176,16 @@ export function insertTrashItemIntoEditor(
   };
   const lengthOf = (texts: string[]) =>
     texts.reduce((n, text) => n + [...text].length, 0);
+  // ルビは親文字の文字数で数える（読みは本文の文字数に入れない）。
+  const contentText = (c: InsertContent) =>
+    c.type === "ruby" ? String(c.attrs?.base ?? "") : (c.text ?? "");
   const insertInline = (content: InsertContent[]) =>
-    insert(content, lengthOf(content.map((c) => c.text)));
+    insert(content, lengthOf(content.map(contentText)));
   if (item.kind === "text-fragment") {
     const payload = item.payload as TextFragmentPayload;
-    const content = spansToContent(payload.spans ?? []);
+    // コードブロックの中にはルビを入れられない。入れると本文が段落に割れるので、親文字だけで入れる。
+    const inCode = editor.state.selection.$from.parent.type.spec.code === true;
+    const content = spansToContent(payload.spans ?? [], !inCode);
     if (content.length === 0) {
       // spans が空 (純テキスト保持のみ) → previewText を fallback で挿入
       const text = payload.text ?? item.previewText;

@@ -956,6 +956,43 @@ describe("legacy AI evidence collection", () => {
     expect(await exportTrash(true)).toEqual(baseline);
   });
 
+  it("文字屑の span から読みだけを外し、親文字・出典と読みの無い行は変えない", () => {
+    const row = {
+      kind: "text-fragment",
+      subKind: "text-fragment",
+      payload: JSON.stringify({
+        text: "山田前",
+        spans: [
+          { text: "山田", source: "ai", model: null, ruby: "やまだ" },
+          { text: "前", source: "human", model: null },
+        ],
+      }),
+    };
+    expect(
+      JSON.parse(
+        withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row }).row
+          .payload as string,
+      ),
+    ).toEqual({
+      text: "山田前",
+      spans: [
+        { text: "山田", source: "ai", model: null },
+        { text: "前", source: "human", model: null },
+      ],
+    });
+    const plain = {
+      ...row,
+      payload: JSON.stringify({
+        text: "前",
+        spans: [{ text: "前", source: "human", model: null }],
+      }),
+    };
+    expect(
+      withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row: plain })
+        .row,
+    ).toEqual(plain);
+  });
+
   it("復元用の欄を除く処理は伏線の intent を保つ", () => {
     const row = {
       subKind: "foreshadow",
