@@ -155,7 +155,17 @@ export function createChatScopeStoreActions(
         before.chatScope === scope &&
         anchorId !== before.scopeAnchorId;
       // 表示中の会話が送信中なら、同じ種類の anchor の差し替え以外は切り替えない。
-      if (activeSessionStreaming(before) && !anchoredStreamSwitch) return;
+      // 会話の行がまだ無い最初の送信（activeSessionId が null）は、差し替えの例外に入れない。
+      const sendingInView =
+        before.activeSessionId === null
+          ? before.isStreaming
+          : activeSessionStreaming(before);
+      if (
+        sendingInView &&
+        !(anchoredStreamSwitch && before.activeSessionId !== null)
+      ) {
+        return;
+      }
       if (blockDestructiveMutation()) return;
       const current = get();
       // scope === "folder" / "codex" / "snippet" のとき anchorId 必須。

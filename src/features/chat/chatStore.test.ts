@@ -10906,6 +10906,28 @@ describe("useChatStore", () => {
       });
     });
 
+    it("会話の行がまだ無い最初の送信中は、範囲を切り替えず送信を保つ", () => {
+      useChatStore.setState({
+        activeProjectId: "proj-1",
+        activeSceneId: "scene-a",
+        activeSessionId: null,
+        sessions: [],
+        chatScope: "scene",
+        scopeAnchorId: null,
+        isStreaming: true,
+        streamingSessionIds: new Set(["pending-session"]),
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "scene",
+        scopeAnchorId: null,
+        activeSessionId: null,
+        isStreaming: true,
+      });
+    });
+
     it("Agent の送信を続けたまま別のスニペットに移る", async () => {
       const { getSnippet } = await import("@/features/snippets/api");
       vi.mocked(getSnippet).mockResolvedValueOnce({
