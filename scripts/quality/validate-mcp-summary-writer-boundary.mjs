@@ -43,6 +43,8 @@ const ALLOWED = {
     "AuthorshipSpanInput",
     "agent_undo_journal_impl",
     "AgentUndoJournalPayload",
+    // Error type only: it lets the tool report a version conflict, not write.
+    "CodexUpdateVersionConflict",
   ],
 };
 

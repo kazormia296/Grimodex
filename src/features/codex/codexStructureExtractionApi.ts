@@ -49,6 +49,10 @@ import {
   prepareAndApplyCodexCommit,
 } from "@/application/narrative-extraction/codexCommitCoordinator";
 import { isCurrentReviewWorkspace } from "./reviewWorkspace";
+import {
+  useBulkEntityDecision,
+  usePendingEntityDecisions,
+} from "./entityReviewEdits";
 import { buildProjectNarrativeSnapshot } from "@/application/narrative-extraction/projectSnapshotAdapter";
 import {
   appendDecision,
@@ -5431,7 +5435,7 @@ export interface BulkApproveSafeCodexStructureResult {
     readonly error: string;
   }[];
   /**
-   * 一括の対象だったが、実行時の再検査で外した結び付け。承認せず 1 件ずつの確認に残す。
+   * 一括の対象だったが、個別判断中か実行時の再検査で外した提案。
    * `codex-unreadable` は今の Codex を読めなかったもの（新規作成は通す）。
    */
   readonly excluded: readonly {
@@ -5496,9 +5500,15 @@ export async function bulkApproveSafeCodexStructureProposals(
     !isLearnedRuleChangeBlocked(proposal) &&
     !proposal.identityRuleExclusionApplied &&
     isSafeForCodexEntityBulkApprove(proposal.safety);
-  const targets = projection.proposals.filter(isTarget);
+  const batch = useBulkEntityDecision.getState();
+  const pending = batch?.pending ?? usePendingEntityDecisions.getState();
+  const targets = projection.proposals.filter((proposal) =>
+    batch ? batch.ids.has(proposal.proposalId) : isTarget(proposal),
+  );
   const bindsExist = targets.some(
-    (proposal) => proposal.proposal.payload.binding.kind === "bind-existing",
+    (proposal) =>
+      !pending.has(proposal.proposalId) &&
+      proposal.proposal.payload.binding.kind === "bind-existing",
   );
 
   let entries: readonly CurrentCodexEntryRecord[] | null = null;
@@ -5540,7 +5550,12 @@ export async function bulkApproveSafeCodexStructureProposals(
     const proposal = latest.proposals.find(
       (item) => item.proposalId === initial.proposalId,
     );
-    if (!proposal || !isTarget(proposal)) {
+    if (
+      !proposal ||
+      !isTarget(proposal) ||
+      pending.has(initial.proposalId) ||
+      usePendingEntityDecisions.getState().has(initial.proposalId)
+    ) {
       excluded.push({
         proposalId: initial.proposalId,
         reason: "no-longer-safe",

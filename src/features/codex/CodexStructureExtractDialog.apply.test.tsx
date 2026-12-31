@@ -1334,6 +1334,55 @@ describe("CodexStructureExtractDialog の適用", () => {
       expect(card("c1").getByText("☒")).toBeInTheDocument();
     });
 
+    it("個別の拒否を待つ行は一括から外した件数を知らせ、別の行だけを承認する", async () => {
+      const send = deferred();
+      otherDecisionMock.mockReturnValueOnce(send.promise);
+      openReview();
+      act(() =>
+        useCodexStructureExtractionStore
+          .getState()
+          .updateProposalStatus("c2", "unreviewed"),
+      );
+      fireEvent.click(decision("拒否"));
+      fireEvent.click(approve("一括承認"));
+      await flushAll();
+      expect(approveMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ proposalId: "c2" }),
+      );
+      expect(toastMocks.warning).toHaveBeenCalledExactlyOnceWith(
+        "1 件は承認の直前に条件が変わったため、一括から外しました",
+      );
+      expect(decision("承認")).toBeDisabled();
+      send.resolve(true);
+      await flushAll();
+      expect(card("c1").getByText("☒")).toBeInTheDocument();
+      expect(card("c2").getByText("☑")).toBeInTheDocument();
+      expect(approveMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["拒否", "承認", "保留"])(
+      "一括承認の送信中に同じ行の%sを押しても、一括の承認だけを一度書く",
+      async (name) => {
+        const send = deferred();
+        approveMock.mockImplementationOnce(async () => {
+          await send.promise;
+          return { revisionId: "rev-approved" };
+        });
+        openReview();
+        fireEvent.click(approve("一括承認"));
+        await flushAll();
+        expect(approveMock).toHaveBeenCalledTimes(1);
+        fireEvent.click(decision(name));
+        await flushAll();
+        send.resolve(true);
+        await flushAll();
+        expect(otherDecisionMock).not.toHaveBeenCalled();
+        expect(approveMock).toHaveBeenCalledTimes(1);
+        expect(card("c1").getByText("☑")).toBeInTheDocument();
+        expect(decision("拒否")).toBeEnabled();
+      },
+    );
+
     it.each(["拒否", "保留"])(
       "%sの送信中も同じ行を止め、反映後に承認を受け付ける",
       async (name) => {
