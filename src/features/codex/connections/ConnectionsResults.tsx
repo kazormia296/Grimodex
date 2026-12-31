@@ -43,7 +43,13 @@ export function ConnectionsResults({
         </p>
       </div>
     );
-  if (result.kind === "filter_zero") return null;
+  if (result.kind === "filter_zero")
+    return (
+      <div>
+        <p>{t("codex.connections.filterZero")}</p>
+        <p>{t("codex.connections.filterZeroHint")}</p>
+      </div>
+    );
   if (result.kind === "no_path_within_limit")
     return (
       <p
