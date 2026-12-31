@@ -23,8 +23,10 @@ function buildAncestors(
   nodesById: Record<string, TreeNodeData>,
 ): TreeNodeData[] {
   const chain: TreeNodeData[] = [];
+  const visited = new Set<string>();
   let cur = id ? nodesById[id] : null;
-  while (cur) {
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
     chain.unshift(cur);
     cur = cur.parentId ? nodesById[cur.parentId] : null;
   }

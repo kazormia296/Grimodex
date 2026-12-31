@@ -2542,13 +2542,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   revealInTree(id) {
     // Expand all ancestor folders so the node is visible
     const nodeMap = Object.fromEntries(get().nodes.map((n) => [n.id, n]));
-    const ancestors: string[] = [];
-    let cur = nodeMap[id];
-    while (cur?.parentId) {
-      ancestors.push(cur.parentId);
-      cur = nodeMap[cur.parentId];
+    const ancestors = new Set<string>();
+    let parentId = nodeMap[id]?.parentId;
+    while (parentId && parentId !== id && !ancestors.has(parentId)) {
+      ancestors.add(parentId);
+      parentId = nodeMap[parentId]?.parentId;
     }
-    if (ancestors.length > 0) {
+    if (ancestors.size > 0) {
       set((state) => ({
         expandedIds: [...new Set([...state.expandedIds, ...ancestors])],
       }));
