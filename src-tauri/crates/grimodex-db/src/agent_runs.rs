@@ -2607,6 +2607,46 @@ pub fn recover_finalizing(
     })
 }
 
+/// 起動時の回収で使う。引数の全文が台帳に無い承認は再開できないため、その承認待ちの行だけを閉じる。
+/// 決定済みの行と、台帳の項目を特定できない行は変えない。
+fn close_unresumable_approval(tx: &Transaction<'_>, run_id: &str) -> Result<()> {
+    let pending = tx
+        .query_row(
+            "SELECT i.interaction_id,i.tool_call_id,r.tool_call_ledger
+               FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+              WHERE i.run_id=?1 AND i.kind='approval' AND i.status='pending'
+                AND i.resolution IS NULL",
+            [run_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((interaction_id, tool_call_id, ledger)) = pending else {
+        return Ok(());
+    };
+    // 読めない台帳は引数が無いことの根拠にせず、行を残して回収を続ける。
+    let Ok(ledger) = serde_json::from_str::<Vec<LedgerEntry>>(&ledger) else {
+        return Ok(());
+    };
+    let unresumable = latest_tool_call(&ledger, &tool_call_id, true)
+        .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))
+        .is_ok_and(|entry| entry.canonical_args.is_null());
+    if unresumable {
+        tx.execute(
+            "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL,
+                    version=version+1,status='cancelled'
+              WHERE interaction_id=?1 AND status='pending'",
+            [interaction_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Hold the owner's lock until the recovery transaction has committed or rolled back.
 pub fn recover_owner(
     db: &Database,
@@ -2649,14 +2689,18 @@ pub fn recover_owner(
                 } else {
                     None
                 };
-                recover_run_in_tx(
+                let result = recover_run_in_tx(
                     tx,
                     owner,
                     run,
                     cancelled_target,
                     evidence,
                     InterruptReason::AppShutdown,
-                )
+                )?;
+                if result.outcome == RecoveryOutcome::Interrupted {
+                    close_unresumable_approval(tx, &result.run_id)?;
+                }
+                Ok(result)
             })
             .collect()
     })
