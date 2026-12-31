@@ -52,6 +52,8 @@ vi.mock("../relationClassify/editRelationCategory", () => ({
   listCategoryNames: async () => ["家族", "親族"],
 }));
 import { ConnectionsEntry } from "./ConnectionsEntry";
+// 遅延読込みの時間を最初の試験の待ち時間に含めない。
+import "./RelationClassifyDialog";
 
 const entry = { id: "self", projectId: "work" } as CodexEntry;
 const title = "関係の名前を分類する";
