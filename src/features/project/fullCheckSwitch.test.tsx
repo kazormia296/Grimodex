@@ -219,7 +219,7 @@ it.each([true, false])(
       expect(useFullCheckStore.getState().running).toBe(false),
     );
     expect(useFullCheckStore.getState().failures).toEqual([]);
-    // 作品・場面・本文のすべてが A のままであること（B への起動が 1 件も無いことだけでは見逃すため）。
+    // 起動が作品 A・本文 X…Z の 1 件のままであること（B への起動が 1 件も無いことだけでは見逃すため）。
     expect(starts).toEqual([
       { effect: "typo_detection", project: "A", text: "X…Z" },
     ]);
