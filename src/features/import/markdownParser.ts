@@ -37,46 +37,28 @@ function matchHeading(line: string, mode: MarkdownMode) {
   if (mode === "multi" && /^#\s+$/.test(line)) return { level: 1, title: "" };
 }
 
-// CommonMark tab stops are four columns apart, including after a list marker.
-function columns(prefix: string): number {
-  let col = 0;
-  for (const char of prefix) col += char === "\t" ? 4 - (col % 4) : 1;
-  return col;
-}
+const fenceLanguage = /^[A-Za-z0-9+#._-]+$/;
 
 /** 一つでも対が曖昧なら、それまでに閉じた範囲も含めて全て破棄する。 */
 function fenceEnds(lines: string[]) {
   const ends = new Map<number, number>();
-  let open: { index: number; run: string } | undefined;
-  let contentIndent = 0;
+  let open: { index: number; length: number } | undefined;
   for (const [index, source] of lines.entries()) {
-    const line = source.trimEnd();
-    if (!line) continue;
-    const prefix =
-      /^([ \t]*)((?:[-+*]|\d{1,9}[.)])[ \t]{1,4})?(`{3,}|~{3,})?/.exec(line)!;
-    const [, space, list, run] = prefix;
-    const indent = columns(space!);
-    // リスト本文より浅い行（行頭の見出しを含む）は囲みを継続できない。
-    if (indent < contentIndent) {
-      if (open) return;
-      contentIndent = 0;
+    const line = source.trim();
+    const run = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
+    if (!run) continue;
+    const rest = line.slice(run.length);
+    if (run.startsWith("~")) {
+      // 言語名が直結した場合だけ曖昧。裸の ~~~ や飾りは本文。
+      if (fenceLanguage.test(rest)) return;
+      continue;
     }
-    if (!open && list) {
-      if (indent > 3) continue;
-      contentIndent = columns(space! + list);
-    }
-    if (!run || indent > contentIndent + 3) continue;
+    if (!source.startsWith("`")) return;
+    if (rest && (open || !fenceLanguage.test(rest.trimStart()))) return;
 
-    const rest = line.slice(prefix[0].length);
-    const tilde = run[0] === "~";
-    if (tilde ? rest.endsWith("~~~") : rest.includes("`")) continue;
     if (!open) {
-      // 裸の ~~~ は区切り線。言語付きの囲みを閉じるときだけ数える。
-      if (tilde && !rest) continue;
-      open = { index, run };
-    } else if (run[0] === open.run[0]) {
-      if (list || rest) return;
-      if (run.length < open.run.length) continue;
+      open = { index, length: run.length };
+    } else if (run.length >= open.length) {
       ends.set(open.index, index);
       open = undefined;
     }
@@ -179,8 +161,9 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
       ) {
         flushScene();
         currentScene = null;
-        const loneEmptyH1 = !title && level === 1 && headings.size === 1;
-        currentChapter = startChapter(loneEmptyH1 ? undefined : title);
+        const useDefaultTitle =
+          !title && (level === 2 || (level === 1 && headings.size === 1));
+        currentChapter = startChapter(useDefaultTitle ? undefined : title);
         continue;
       }
 

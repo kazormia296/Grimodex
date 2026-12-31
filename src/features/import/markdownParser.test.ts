@@ -34,7 +34,14 @@ describe("parseMarkdownSingle", () => {
     "囲みの末尾の %j は開閉の判定だけで取り除く",
     (space) => {
       const fence = "```" + space;
-      const body = `${fence}\n## Code\n${fence}\n~~~md\n## Text\n~~~${space}`;
+      const body = [
+        fence,
+        "## Code",
+        fence,
+        "```js" + space,
+        "## Text",
+        fence,
+      ].join("\n");
       expect(parseMarkdownSingle(`# C\n## S\n${body}`).chapters).toMatchObject([
         { title: "C", scenes: [{ title: "S", bodyMarkdown: body }] },
       ]);
@@ -50,28 +57,61 @@ describe("parseMarkdownSingle", () => {
     },
   );
 
-  it("~~~ 回想 ~~~ と裸の ~~~ の間も場面を分ける", () => {
-    const result = parseMarkdownSingle("# C\n## S1\n~~~ 回想 ~~~\n## S2\n~~~");
+  it.each(["~~~ 回想", "~~~回想", "~~~ 回想 ~~~", "~~~md~~~", "~~~ md", "~~~"])(
+    "%s は本文のまま、ほかの囲みだけを有効にする",
+    (decoration) => {
+      const body = "```\n## Code\n```\n" + decoration;
+      const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\n~~~`);
+      expect(result.chapters).toMatchObject([
+        {
+          scenes: [
+            { title: "S1", bodyMarkdown: body },
+            { title: "S2", bodyMarkdown: "~~~" },
+          ],
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    " ```\ncode\n```",
+    "```\ncode\n ```",
+    "\t```js\ncode\n\t```",
+    "　```\ncode\n```",
+    "~~~md\ncode\n~~~",
+    "  ~~~~c++\ncode\n  ~~~~",
+    "~~~A1+#._-　\ncode\n~~~",
+    "```回想\ncode\n```",
+    "```js meta\ncode\n```",
+    "```js```",
+    "```",
+  ])("%j があれば前後の対の中も見出しで分ける", (block) => {
+    const result = parseMarkdownSingle(
+      ["# C\n## S1\n```\n## Before\n```", block, "```js\n## After\n```"].join(
+        "\n",
+      ),
+    );
     expect(result.chapters).toMatchObject([
       {
         scenes: [
-          { title: "S1", bodyMarkdown: "~~~ 回想 ~~~" },
-          { title: "S2", bodyMarkdown: "~~~" },
+          { title: "S1", bodyMarkdown: "```" },
+          { title: "Before", bodyMarkdown: ["```", block, "```js"].join("\n") },
+          { title: "After", bodyMarkdown: "```" },
         ],
       },
     ]);
   });
 
-  it("リストの囲みに字下げのない続き行があれば、前の囲みでも場面を分ける", () => {
+  it("リストに字下げした閉じがあれば、前の囲みでも場面を分ける", () => {
     const list = "- ```sh\ncode\n  ```";
     const result = parseMarkdownSingle(
-      `# C\n## S1\n~~~md\n## S2\n~~~\n${list}`,
+      "# C\n## S1\n```md\n## S2\n```\n" + list,
     );
     expect(result.chapters).toMatchObject([
       {
         scenes: [
-          { title: "S1", bodyMarkdown: "~~~md" },
-          { title: "S2", bodyMarkdown: `~~~\n${list}` },
+          { title: "S1", bodyMarkdown: "```md" },
+          { title: "S2", bodyMarkdown: "```\n" + list },
         ],
       },
     ]);
@@ -95,16 +135,16 @@ describe("parseMarkdownSingle", () => {
     },
   );
 
-  it("リストの続きで閉じ忘れたら別種の囲みの中でも章を分ける", () => {
+  it("リストの続きに字下げした開きがあれば後の対の中でも章を分ける", () => {
     const first = continuedLists[0][1];
-    const second = "~~~md\n# x\n~~~";
+    const second = "```md\n# x\n```";
     const result = parseMarkdownSingle(
       `# C\n## S1\n${first}\n# D\n## S2\n${second}`,
     );
     expect(result.chapters).toMatchObject([
       { title: "C", scenes: [{ title: "S1", bodyMarkdown: first }] },
-      { title: "D", scenes: [{ title: "S2", bodyMarkdown: "~~~md" }] },
-      { title: "x", scenes: [{ title: "x", bodyMarkdown: "~~~" }] },
+      { title: "D", scenes: [{ title: "S2", bodyMarkdown: "```md" }] },
+      { title: "x", scenes: [{ title: "x", bodyMarkdown: "```" }] },
     ]);
   });
 
@@ -235,9 +275,8 @@ Content here.
   });
 
   it("フェンス内の見出しは階層の推定から除き、閉じた後の場面で分割する", () => {
-    // 「~~~~ text」は言語指定付きの新しい開きなので、ここでは深すぎる閉じを使う。
     const body =
-      "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n    ~~~~\n## Code\n~~~~~";
+      "Intro\n\n```` C++\n### Example\n~~~\n```\n    ~~~~\n## Code\n`````";
     const parsed = parseMarkdownSingle(
       `# Chapter\n## First\n${body}\n## Second\nEnd`,
     );
@@ -253,8 +292,7 @@ Content here.
   });
 
   it("長い囲みに同じ記号の言語指定があれば前後とも見出しで分ける", () => {
-    const body =
-      "Intro\n\n  ~~~~md\n### Example\n~~~\n```\n~~~~ text\n## Code\n~~~~~";
+    const body = "Intro\n\n````md\n### Example\n~~~\n``` text\n## Code\n`````";
     const result = parseMarkdownSingle(
       `# Chapter\n## First\n${body}\n## Second\nEnd`,
     );
@@ -262,11 +300,11 @@ Content here.
       {
         title: "First",
         scenes: [
-          { title: "First", bodyMarkdown: "Intro\n\n  ~~~~md" },
-          { title: "Example", bodyMarkdown: "~~~\n```\n~~~~ text" },
+          { title: "First", bodyMarkdown: "Intro\n\n````md" },
+          { title: "Example", bodyMarkdown: "~~~\n``` text" },
         ],
       },
-      { title: "Code", scenes: [{ title: "Code", bodyMarkdown: "~~~~~" }] },
+      { title: "Code", scenes: [{ title: "Code", bodyMarkdown: "`````" }] },
       { title: "Second", scenes: [{ bodyMarkdown: "End" }] },
     ]);
   });
@@ -281,7 +319,6 @@ Content here.
     ["* ~~~md", "  ~~~~"],
     ["+ ```", "```"],
   ])("リストの %s を「%s」で閉じた後の場面を分ける", (open, close) => {
-    // master と CommonMark ともに行頭の # はリストを終える見出しで、字下げした # は本文。
     const body = `${open}\n   code\n   # Comment\n${close}`;
     const result = parseMarkdownSingle(`# C\n## S1\n${body}\n## S2\nEnd`);
     expect(result.chapters).toMatchObject([
@@ -394,6 +431,17 @@ Content here.
     expect(result.chapters[0]?.scenes[0]?.bodyMarkdown).toBe(body);
   });
 
+  it("空の H2 の章名は Untitled にして本文を残す", () => {
+    const result = parseMarkdownSingle("##  \nBody\n## C\nEnd");
+    expect(result.chapters).toMatchObject([
+      {
+        title: "Untitled",
+        scenes: [{ title: "Untitled", bodyMarkdown: "Body" }],
+      },
+      { title: "C", scenes: [{ title: "C", bodyMarkdown: "End" }] },
+    ]);
+  });
+
   it("空の H1 だけでも既定名で本文を残す", () => {
     const result = parseMarkdownSingle("#  \nBody");
     expect(result.projectTitle).toBe("Imported Project");
@@ -445,7 +493,7 @@ Content here.
     ]);
   });
 
-  it.each(["```js", "~~~md", "``` js", "~~~ md"])(
+  it.each(["```js", "``` js"])(
     "囲みの途中に同じ記号の %s があれば全ての見出しで分ける",
     (open) => {
       const second = `${open}\n# x\n${open.slice(0, 3)}`;
@@ -506,7 +554,7 @@ Content here.
       { source: "# C\n## S1\u2028\nOne\n## S2\nTwo" },
       { source: emptyAfterTitle },
       { source: "Intro\n```\n# x\nCODE\n```\n# C\n## S1\nB" },
-      { source: "##  \r\nBODY\r\n## S2\r\nEND", synthetic: ["", "S2"] },
+      { source: "##  \r\nBODY\r\n## S2\r\nEND", synthetic: ["Untitled", "S2"] },
       {
         source: "#  \nBODY\n# C\n## S1\n~~~\n## S2\n~~~\nEND",
         synthetic: [""],
@@ -518,8 +566,7 @@ Content here.
         ),
       },
       {
-        source: "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# Inner\n```\nEND",
-        synthetic: ["Inner"],
+        source: "# C\n## S1\n1. ```\n   CODE\n## S2\n```md\n# Code\n```\nEND",
       },
       {
         source: "# C\n## S1\n````\nOne\n```md\n# Inner\n```\nEND",
@@ -548,6 +595,7 @@ Content here.
       const expected = source.split(/\r*\n/).flatMap((line, i) => {
         if (blanks.includes(i + 1)) return [];
         if (source === emptyAfterTitle && line === "#  ") return line;
+        if (line === "##  ") return "Untitled";
         return headings.includes(line)
           ? line.replace(/^#+ +/, "").trimEnd()
           : line;
@@ -649,16 +697,14 @@ describe("parseMarkdownMulti", () => {
     },
   );
 
-  it("リスト内の閉じの後にある最初の H1 を題名にする", () => {
-    // CommonMark ではリスト本文より 1〜3 桁深い閉じも有効。
-    const code = "1. ```md\n    ```";
-    const rest = "   ````\n# Title\nEnd";
+  it("リストに字下げした閉じがあれば、前の対の中の最初の H1 を題名にする", () => {
+    const rest = "1. ```md\n    ```\n# Comment\n# Title\nEnd";
     const result = parseMarkdownMulti([
-      { relPath: "scene.md", content: `${code}\n# Comment\n${rest}` },
+      { relPath: "scene.md", content: "```\n# Inside\n```\n" + rest },
     ]);
-    expect(result.projectTitle).toBe("Comment");
+    expect(result.projectTitle).toBe("Inside");
     expect(result.tree).toMatchObject([
-      { title: "Comment", bodyMarkdown: `${code}\n${rest}` },
+      { title: "Inside", bodyMarkdown: "```\n```\n" + rest },
     ]);
   });
 
@@ -676,18 +722,18 @@ describe("parseMarkdownMulti", () => {
     const code = "```\n# Inside\n```";
     const content = `${code}\n# Outside\nBody`;
     const result = parseMarkdownMulti([
-      { relPath: "a.md", content: `${content}\n~~~md` },
+      { relPath: "a.md", content: content + "\n```md" },
       { relPath: "b.md", content },
     ]);
     expect(result.projectTitle).toBe("Inside");
     expect(result.tree).toMatchObject([
-      { title: "Inside", bodyMarkdown: "```\n```\n# Outside\nBody\n~~~md" },
+      { title: "Inside", bodyMarkdown: "```\n```\n# Outside\nBody\n```md" },
       { title: "Outside", bodyMarkdown: `${code}\nBody` },
     ]);
   });
 
   it("ファイルごとにフェンス外の最初の H1 だけを題名として取り除く", () => {
-    const code = "~~~sh\n# Comment\n~~~";
+    const code = "``` sh\n# Comment\n```";
     const result = parseMarkdownMulti([
       { relPath: "01-First.md", content: "```sh\n# Comment\n```" },
       {
