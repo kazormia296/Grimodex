@@ -42,11 +42,12 @@ fn setup() -> anyhow::Result<Database> {
         conn.execute_batch(
             "INSERT INTO projects(id) VALUES ('p'),('q');
              INSERT INTO tree_nodes(id,project_id,node_type,version) VALUES
-                ('s','p','scene',2),('folder','p','folder',2),('t','q','scene',2);
+                ('s','p','scene',2),('folder','p','folder',2),('t','q','scene',2),('u','p','scene',2);
              UPDATE tree_nodes SET story_time_order='a1', chronicle_start_time=40,
                 chronicle_start_granularity='day', title='private title', content='private body';
              INSERT INTO events(id,project_id,title,start_time,start_granularity,precision,version)
-                VALUES ('e','p','E',42,'day','unknown',3),('f','q','F',42,'day','unknown',3);
+                VALUES ('e','p','E',42,'day','unknown',3),('f','q','F',42,'day','unknown',3),
+                       ('g','p','G',43,'day','unknown',3);
              INSERT INTO scene_events(scene_id,event_id) VALUES ('s','e');",
         )?;
         bind_axis(conn, "s", axis())
@@ -80,6 +81,13 @@ fn add(db: &Database, input: Value, request: &str) -> anyhow::Result<Value> {
     create(db, serde_json::from_value(input)?, human(request))
 }
 
+fn cancellation(project: &str, row: &Value, seen: i64) -> Value {
+    json!({
+        "projectId": project, "sessionId": "session", "orderId": row["orderId"],
+        "rowVersion": seen, "seen": row["seen"]
+    })
+}
+
 fn list(db: &Database, project: &str) -> anyhow::Result<Value> {
     author_orders::list(db, project, false)
 }
@@ -87,12 +95,83 @@ fn list(db: &Database, project: &str) -> anyhow::Result<Value> {
 fn remove(db: &Database, project: &str, row: &Value, seen: i64) -> anyhow::Result<Value> {
     cancel(
         db,
-        serde_json::from_value(json!({
-            "projectId": project, "sessionId": "session", "orderId": row["orderId"],
-            "rowVersion": seen, "seen": row["seen"]
-        }))?,
+        serde_json::from_value(cancellation(project, row, seen))?,
         human("cancel"),
     )
+}
+
+#[test]
+fn author_orders_reject_agent_create_and_cancel() -> anyhow::Result<()> {
+    let db = setup()?;
+    let agent: RendererCanonicalWriteContext = serde_json::from_value(json!({
+        "requestId":"agent", "eventUid":"agent-event", "origin":"ai-apply",
+        "authorityRoute":"interactive-agent-command", "caller":"chat-tool-executor",
+        "controls":["knowledge-write-policy","stable-request-id","agent-provenance","field-authority",
+                    "typed-writer","occ","undo-journal","change-event","change-feed"],
+        "provenance":{"requestId":"agent","traceId":"trace"}
+    }))?;
+    let denied = "Authority route 'interactive-agent-command' is not allowed for this writer";
+    let input = serde_json::from_value(pair("p", "s", "e"))?;
+    assert_eq!(
+        create(&db, input, agent.clone()).unwrap_err().to_string(),
+        denied
+    );
+    assert_eq!(list(&db, "p")?, json!([]));
+
+    let row = add(&db, pair("p", "s", "e"), "create")?;
+    let input = serde_json::from_value(cancellation("p", &row, 0))?;
+    assert_eq!(cancel(&db, input, agent).unwrap_err().to_string(), denied);
+    assert_eq!(list(&db, "p")?, json!([row]));
+    Ok(())
+}
+
+#[test]
+fn author_orders_reject_archived_scene_or_parent() -> anyhow::Result<()> {
+    for archived in ["s", "folder"] {
+        let db = setup()?;
+        db.with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET parent_id='folder' WHERE id='s'", [])?;
+            conn.execute(
+                "UPDATE tree_nodes SET archived_at='now' WHERE id=?1",
+                [archived],
+            )?;
+            Ok(())
+        })?;
+        assert!(add(&db, pair("p", "s", "e"), "archived").is_err());
+        assert_eq!(list(&db, "p")?, json!([]));
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET archived_at=NULL WHERE id=?1",
+                [archived],
+            )?;
+            Ok(())
+        })?;
+        add(&db, pair("p", "s", "e"), "restored")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn author_orders_create_scene_to_scene() -> anyhow::Result<()> {
+    let db = setup()?;
+    let mut input = pair("p", "s", "e");
+    let second = pair("p", "u", "e");
+    input["after"] = second["before"].clone();
+    input["seen"]["after"] = second["seen"]["before"].clone();
+    let row = add(&db, input, "scenes")?;
+    assert_eq!(list(&db, "p")?, json!([row]));
+    Ok(())
+}
+
+#[test]
+fn author_orders_create_event_to_event() -> anyhow::Result<()> {
+    let db = setup()?;
+    let mut input = pair("p", "s", "g");
+    input["before"] = json!({"kind":"event", "eventId":"e"});
+    input["seen"]["before"] = json!(3);
+    let row = add(&db, input, "events")?;
+    assert_eq!(list(&db, "p")?, json!([row]));
+    Ok(())
 }
 
 #[test]

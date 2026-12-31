@@ -448,6 +448,8 @@ struct TemporalEvent {
     end_granularity: String,
     linked_scene_ids: Vec<String>,
     linked_scene_links: Vec<TemporalSceneLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date_origin: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
@@ -552,7 +554,7 @@ pub fn read_chronicle_temporal_inputs(
     let mut events = conn
         .prepare(
             "SELECT id, ordinal, precision, start_time, end_time, start_minute, end_minute,
-                    start_granularity, end_granularity, version, created_at, updated_at
+                    start_granularity, end_granularity, version, created_at, updated_at, date_origin
                FROM events WHERE project_id = ?1 ORDER BY ordinal, id",
         )?
         .query_map([project_id], |row| {
@@ -569,6 +571,9 @@ pub fn read_chronicle_temporal_inputs(
                 version: row.get(9)?,
                 created_at: row.get(10)?,
                 updated_at: row.get(11)?,
+                date_origin: row
+                    .get::<_, Option<String>>(12)?
+                    .filter(|origin| origin == "app-provisional"),
                 linked_scene_ids: Vec::new(),
                 linked_scene_links: Vec::new(),
             })
@@ -3176,8 +3181,8 @@ mod tests {
                     chronicle_end_time = 30, chronicle_end_minute = 40, chronicle_start_granularity = 'time',
                     chronicle_end_granularity = 'day', chronicle_precision = 'approx', version = 5, updated_at = 's' WHERE id = 's1';
                  INSERT INTO events (id, project_id, start_time, end_time, start_minute, end_minute,
-                    start_granularity, end_granularity, precision, version, created_at, updated_at)
-                    VALUES ('e', 'p1', 1, 2, 3, 4, 'day', 'time', 'unknown', 6, 'c', 'u');
+                    start_granularity, end_granularity, precision, date_origin, version, created_at, updated_at)
+                    VALUES ('e', 'p1', 1, 2, 3, 4, 'day', 'time', 'unknown', 'app-provisional', 6, 'c', 'u');
                  INSERT INTO project_calendar (project_id, version, updated_at) VALUES ('p1', 7, 't');",
             )?;
             let axis = json!({"kind":"unresolved", "reason":"legacy-axis-unknown"});
@@ -3189,7 +3194,8 @@ mod tests {
                     "queryIdentity":{"timeline":axis, "worldline":axis, "narrativeLayer":axis}, "version":5, "updatedAt":"s"}],
                 "events":[{"eventId":"e", "ordinal":"a0", "startTime":1, "endTime":2, "startMinute":3,
                     "endMinute":4, "startGranularity":"day", "endGranularity":"time", "precision":"unknown",
-                    "linkedSceneIds":[], "linkedSceneLinks":[], "version":6, "createdAt":"c", "updatedAt":"u"}],
+                    "linkedSceneIds":[], "linkedSceneLinks":[], "dateOrigin":"app-provisional",
+                    "version":6, "createdAt":"c", "updatedAt":"u"}],
                 "calendar":{"daysPerYear":360, "seasonBoundaries":"[]", "startYear":0, "months":"[]",
                     "weekdayNames":"[]", "weekdayStartIndex":0, "leapRule":"{\"kind\":\"none\"}",
                     "ageReckoning":"full", "reform":"null", "version":7, "updatedAt":"t"}

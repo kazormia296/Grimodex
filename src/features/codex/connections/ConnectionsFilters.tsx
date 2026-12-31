@@ -6,10 +6,16 @@ import type {
 
 interface ConnectionsFiltersProps {
   readonly labels: readonly string[];
+  readonly evidenceOnly?: boolean;
   readonly result: SearchConnectionsResult;
   readonly value: SearchConnectionsFilter;
   readonly onChange: (value: SearchConnectionsFilter) => void;
 }
+
+type FilterField = Exclude<
+  keyof SearchConnectionsFilter,
+  "evidenceRelationIds"
+>;
 
 const directions: NonNullable<SearchConnectionsFilter["directions"]>[number][] =
   ["forward", "reverse", "symmetric"];
@@ -22,6 +28,7 @@ const kinds: NonNullable<SearchConnectionsFilter["kinds"]>[number][] = [
 
 export function ConnectionsFilters({
   labels,
+  evidenceOnly,
   result,
   value,
   onChange,
@@ -42,9 +49,10 @@ export function ConnectionsFilters({
   const selectedCount =
     (value.names?.length ?? 0) +
     (value.directions?.length ?? 0) +
-    (value.kinds?.length ?? 0);
+    (value.kinds?.length ?? 0) +
+    (value.evidence?.length ?? 0);
   const toggle = <T extends string>(
-    key: "names" | "directions" | "kinds",
+    key: FilterField,
     current: readonly T[] | undefined,
     item: T,
   ) => {
@@ -60,7 +68,7 @@ export function ConnectionsFilters({
     legend: string,
     items: readonly T[],
     current: readonly T[] | undefined,
-    key: "names" | "directions" | "kinds",
+    key: FilterField,
     label: (item: T) => string,
   ) => (
     <fieldset className="flex flex-wrap items-center gap-1.5">
@@ -101,31 +109,48 @@ export function ConnectionsFilters({
           </button>
         </div>
       )}
-      {field(
-        "codex.connections.filterName",
-        labels,
-        value.names,
-        "names",
-        (item) => item,
+      {!evidenceOnly && (
+        <>
+          {field(
+            "codex.connections.filterName",
+            labels,
+            value.names,
+            "names",
+            (item) => item,
+          )}
+          {field(
+            "codex.connections.filterDirection",
+            directions,
+            value.directions,
+            "directions",
+            (item) =>
+              t(
+                `codex.connections.${{ forward: "dirForward", reverse: "dirReverse", symmetric: "dirNone" }[item]}`,
+              ),
+          )}
+          {field(
+            "codex.connections.filterKind",
+            kinds,
+            value.kinds,
+            "kinds",
+            (item) =>
+              t(
+                `codex.connections.kind${item[0].toUpperCase()}${item.slice(1)}`,
+              ),
+          )}
+        </>
       )}
-      {field(
-        "codex.connections.filterDirection",
-        directions,
-        value.directions,
-        "directions",
-        (item) =>
-          t(
-            `codex.connections.${{ forward: "dirForward", reverse: "dirReverse", symmetric: "dirNone" }[item]}`,
-          ),
-      )}
-      {field(
-        "codex.connections.filterKind",
-        kinds,
-        value.kinds,
-        "kinds",
-        (item) =>
-          t(`codex.connections.kind${item[0].toUpperCase()}${item.slice(1)}`),
-      )}
+      {value.evidenceRelationIds &&
+        field(
+          "codex.connections.filterEvidence",
+          ["recorded", "unrecorded"],
+          value.evidence,
+          "evidence",
+          (item) =>
+            item === "recorded"
+              ? t("codex.connections.filterRecorded")
+              : t("codex.connections.filterUnrecorded"),
+        )}
     </section>
   );
 }

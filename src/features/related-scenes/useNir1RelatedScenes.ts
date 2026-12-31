@@ -37,6 +37,18 @@ function awaitsGraphReady(value: Nir1RelatedScenesFetchResult): boolean {
   );
 }
 
+function hasRevokedScene(
+  value: Nir1RelatedScenesFetchResult | null,
+  revoked: (sceneId: string) => boolean,
+): boolean {
+  if (value?.graphOutcome !== "graph-ready" || !value.graph) return false;
+  const { graphOnly, graphOnlyList } = value.graph;
+  return (
+    (graphOnly != null && revoked(graphOnly.sceneId)) ||
+    (graphOnlyList?.some((row) => revoked(row.sceneId)) ?? false)
+  );
+}
+
 export function useNir1RelatedScenes(enabled: boolean) {
   const sceneId = useTreeStore((state) => state.activeSceneId);
   const nodes = useTreeStore((state) => state.nodes);
@@ -107,11 +119,7 @@ export function useNir1RelatedScenes(enabled: boolean) {
     if (!enabled || !isNir1GraphUiEnabled()) return;
     return subscribeNir1GraphOnlyRevocation((revokedSceneId) => {
       const generation = current.current;
-      const value = shown.current;
-      if (
-        value?.graphOutcome === "graph-ready" &&
-        value.graph?.graphOnly?.sceneId === revokedSceneId
-      ) {
+      if (hasRevokedScene(shown.current, (id) => id === revokedSceneId)) {
         if (revokedGeneration.current === generation) return;
         revokedGeneration.current = generation;
         setRefresh((count) => count + 1);
@@ -343,11 +351,8 @@ export function useNir1RelatedScenes(enabled: boolean) {
           const revoked = revokedDuringFetch.current;
           if (revoked?.generation === generation) {
             revokedDuringFetch.current = null;
-            const graphOnlyId = value.graph?.graphOnly?.sceneId;
             if (
-              value.graphOutcome === "graph-ready" &&
-              graphOnlyId !== undefined &&
-              revoked.sceneIds.has(graphOnlyId) &&
+              hasRevokedScene(value, (id) => revoked.sceneIds.has(id)) &&
               revokedGeneration.current !== generation
             ) {
               revokedGeneration.current = generation;

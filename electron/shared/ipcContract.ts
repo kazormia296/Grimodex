@@ -9672,16 +9672,19 @@ const chronicleChecks = (() => {
     createdAt: text,
     ...revision,
   };
-  const event = record(eventFields);
-  const eventWithLinks = record({
-    ...eventFields,
-    linkedSceneLinks: list(
-      record({
-        sceneId: text,
-        kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
-      }),
-    ),
-  });
+  const linkedSceneLinks = list(
+    record({
+      sceneId: text,
+      kind: (v) => v === "draw" || v === "touch" || v === "unclassified",
+    }),
+  );
+  const withLinks = { ...eventFields, linkedSceneLinks };
+  const withDateOrigin = (fields: Record<string, Check>) =>
+    record({ ...fields, dateOrigin: (v) => v === "app-provisional" });
+  const event = (v: unknown) =>
+    record(eventFields)(v) || withDateOrigin(eventFields)(v);
+  const eventWithLinks = (v: unknown) =>
+    record(withLinks)(v) || withDateOrigin(withLinks)(v);
   const valid = record({
     projectId: text,
     scenes: list(record({ sceneId: text, ...sceneTime, ...revision })),

@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
-import { AGENT_RUN_RESUME_ACK_DEADLINE_MS } from "../shared/agentRunLimits.js";
+import {
+  AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES,
+  AGENT_RUN_RESUME_ACK_DEADLINE_MS,
+} from "../shared/agentRunLimits.js";
 import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
@@ -23,6 +26,7 @@ import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
 } from "./agentRunAdoptBatch.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import {
   releaseApprovalWaits,
@@ -80,6 +84,14 @@ type RunBackend = Required<
     | "agentRunGetPendingApproval"
     | "agentRunUpdateToolCall"
   >
+>;
+type DetachedWrite = () => Promise<string> | undefined;
+type DetachedBackend = Pick<
+  NapiBackendLike,
+  | "agentRunOpenDetachedApproval"
+  | "agentRunDecideDetachedApproval"
+  | "agentRunInvalidateDetachedApproval"
+  | "agentRunExpireDetachedApproval"
 >;
 type InterruptedReadBackend = Pick<
   NapiBackendLike,
@@ -155,6 +167,7 @@ interface InterruptedRunScope {
 }
 
 type Backend = RunBackend &
+  DetachedBackend &
   InterruptedReadBackend &
   Pick<
     NapiBackendLike,
@@ -200,6 +213,8 @@ interface StartInput extends RunBinding {
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
   mastraOrigin?: MastraRunOrigin;
+  /** 回の開始時の記憶設定。Native の経路識別とは別に Main 内だけで使う。 */
+  mastraMemoryEnabled?: boolean;
   userMessageId: string;
   userMessage?: string;
   w0?: AgentRunStartW0;
@@ -315,9 +330,26 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
+function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
+  if (
+    run.route === "legacy" ||
+    (run.mastraMemoryEnabled && MASTRA_APPROVAL_TOOLS.has(name))
+  )
+    return input;
+  // Native には全文を渡さないので、省略前に同じ引数上限を検査する。
+  if (
+    Buffer.byteLength(JSON.stringify(input)) >
+    AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES
+  )
+    throw new Error("AGENT_RUN_LEDGER_TOO_LARGE");
+  return null;
+}
+
 interface TrackedRun {
   binding: RunBinding;
+  route: StartInput["route"];
   mastraMemoryTurn: boolean;
+  mastraMemoryEnabled: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   checkpoint?: {
@@ -328,6 +360,8 @@ interface TrackedRun {
   };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
+  /** run の状態の再読は、承認の書込みの成否の根拠にならない。 */
+  detachedApprovalFailed?: true;
   pendingTransitions: number;
   interruptRequested?: boolean;
   resumeAck?: ResumeAck;
@@ -561,16 +595,21 @@ export function createAgentRunRecorder({
 
   async function native<T>(
     scope: Workspace,
-    method: keyof RunBackend | "agentRunWriteCheckpoint" | "agentRunClaim",
+    method:
+      | keyof RunBackend
+      | "agentRunWriteCheckpoint"
+      | "agentRunClaim"
+      | DetachedWrite,
     payload: unknown,
     id: string,
   ): Promise<T> {
     assertAvailable(scope);
     let result: T;
     try {
-      const call = backend[method];
-      if (!call) throw new Error("AGENT_RUN_RECORDER_FAILED");
-      result = JSON.parse(await call.call(backend, payload)) as T;
+      const pending =
+        typeof method === "function" ? method() : backend[method]?.(payload);
+      if (!pending) throw new Error("AGENT_RUN_RECORDER_FAILED");
+      result = JSON.parse(await pending) as T;
     } catch (error) {
       const message = error instanceof Error ? error.message : error;
       if (
@@ -785,6 +824,28 @@ export function createAgentRunRecorder({
     return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
   }
 
+  function writeDetachedApproval<T extends AgentRunState = AgentRunState>(
+    runId: string,
+    expectedVersion: number,
+    write: DetachedWrite,
+  ): Promise<T> {
+    return fromPort(runId, (scope, run) =>
+      mutate(run, async () => {
+        const state = await native<T>(scope, write, undefined, runId);
+        if (
+          state.status !== "running" ||
+          !isAgentRunReadVersion(state.version) ||
+          state.version !== expectedVersion + 1
+        )
+          throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+        return save(run, state);
+      }).catch((error: unknown) => {
+        run.detachedApprovalFailed = true;
+        throw error;
+      }),
+    );
+  }
+
   async function startRun(
     scope: Workspace,
     input: StartInput,
@@ -849,7 +910,9 @@ export function createAgentRunRecorder({
     if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
     const run: TrackedRun = {
       binding,
+      route: input.route,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
+      mastraMemoryEnabled: input.mastraMemoryEnabled === true,
       persistenceKey: {
         projectId: binding.projectId,
         chatSessionId: binding.chatSessionId,
@@ -1611,7 +1674,9 @@ export function createAgentRunRecorder({
           const { user, assistant } = checkpoint.value.origin;
           const run: TrackedRun = {
             binding,
+            route: "legacy",
             mastraMemoryTurn: false,
+            mastraMemoryEnabled: false,
             state: { runId, version: expectedVersion + 1, status },
             persistenceKey: {
               projectId,
@@ -1923,6 +1988,7 @@ export function createAgentRunRecorder({
       const run = workspace.operations.get(operationKey(key))?.run;
       if (
         !run?.mastraMemoryTurn ||
+        run.detachedApprovalFailed ||
         run.dirty ||
         run.pendingTransitions > 0 ||
         (run.state.status !== "running" && run.state.status !== waiting) ||
@@ -1978,6 +2044,7 @@ export function createAgentRunRecorder({
         chatSessionId,
         route: input.route,
         mastraMemoryTurn: input.mastraMemoryTurn ?? false,
+        mastraMemoryEnabled: input.mastraMemoryEnabled === true,
         userMessageId: input.userMessageId,
         assistantMessageId: input.assistantMessageId,
         providerId: input.providerId,
@@ -2081,7 +2148,12 @@ export function createAgentRunRecorder({
             let result: ResponseResult = "recorded";
             let binding: ExecutionBinding | undefined;
             try {
-              if (validToolUses.length === 0) {
+              if (
+                run.route === "mastra" &&
+                validToolUses.length !== toolUses.length
+              ) {
+                result = "marked_not_resumable";
+              } else if (validToolUses.length === 0) {
                 await prepare(scope, run);
                 await addAudit(scope, run, executionId);
               } else {
@@ -2089,7 +2161,7 @@ export function createAgentRunRecorder({
                   ({ id, name, input }): AgentRunLedgerEntry => ({
                     toolCallId: id,
                     name,
-                    canonicalArgs: input,
+                    canonicalArgs: ledgerArgs(run, name, input),
                     argsDigest:
                       toolInputDigest(name, input) ??
                       sha256Hex(canonicalJson(input)),
@@ -2331,7 +2403,14 @@ export function createAgentRunRecorder({
 
     forgetAll,
 
-    openApproval(input) {
+    openApproval({ detached, ...input }) {
+      if (detached) {
+        return writeDetachedApproval<
+          AgentRunState & { interactionVersion: number }
+        >(input.runId, input.expectedVersion, () =>
+          backend.agentRunOpenDetachedApproval?.(input),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2345,7 +2424,17 @@ export function createAgentRunRecorder({
       );
     },
 
-    decideApproval({ expectedVersion, ...input }) {
+    decideApproval({ expectedVersion, detached, ...input }) {
+      if (detached) {
+        return writeDetachedApproval(input.runId, expectedVersion, () =>
+          backend.agentRunDecideDetachedApproval?.({
+            ...input,
+            runVersion: expectedVersion,
+            executionId: detached.executionId,
+            toolCallId: detached.toolCallId,
+          }),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2357,7 +2446,21 @@ export function createAgentRunRecorder({
       );
     },
 
-    invalidateApproval({ expectedVersion, outcome, ...input }) {
+    invalidateApproval({ expectedVersion, outcome, detached, ...input }) {
+      if (detached) {
+        const method =
+          outcome === "expired"
+            ? "agentRunExpireDetachedApproval"
+            : "agentRunInvalidateDetachedApproval";
+        return writeDetachedApproval(input.runId, expectedVersion, () =>
+          backend[method]?.({
+            ...input,
+            runVersion: expectedVersion,
+            executionId: detached.executionId,
+            toolCallId: detached.toolCallId,
+          }),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2471,6 +2574,11 @@ export function createAgentRunRecorder({
           scope.runs.get(run.state.runId) === run &&
           !run.interruptRequested &&
           matchesExecution(run),
+        recordDetachedApprovalFailure() {
+          run.detachedApprovalFailed = true;
+          if (activeStatuses.has(run.state.status)) run.dirty = true;
+          logger?.warn(`${run.state.runId} AGENT_RUN_RECORDER_FAILED`);
+        },
         async transact(op) {
           assertAdmission(scope, run);
           if (transactions.getStore()) {

@@ -134,6 +134,7 @@ import {
 } from "./agentWriteTicket.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
+  resolveStaleApprovalLinks,
   SESSION_PLAN_LINKED_PROPOSAL_TOOL_NAME,
   type SessionPlanLinkResult,
   type SessionPlanProposalPort,
@@ -169,10 +170,7 @@ import type {
 } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
-import {
-  AGENT_APPROVAL_PROTECTED_TOOLS,
-  MASTRA_APPROVAL_TOOLS,
-} from "./agentApprovalProtectedTools.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import {
   createMastraApproval,
   mastraApprovalText,
@@ -1454,6 +1452,7 @@ export function createMastraTurnOwner(
     settings: unknown,
     route: AgentRoute,
     mastraOrigin?: MastraRunOrigin,
+    mastraMemoryEnabled = false,
   ) {
     const binding = resolveAgentRunBinding(settings, route);
     if (!lifecycle || turn.recordingRefused || !binding || binding.reason) {
@@ -1502,6 +1501,7 @@ export function createMastraTurnOwner(
         route: "mastra",
         mastraMemoryTurn: true,
         ...(mastraOrigin && { mastraOrigin }),
+        mastraMemoryEnabled,
       });
     } catch {
       // Never forward Native error text or treat an unknown failure as a write failure.
@@ -1619,8 +1619,7 @@ export function createMastraTurnOwner(
             chatMessageId: turn.chatMessageId,
             model: args.model ?? turn.recordingStarted.modelId,
             toolUses: response.blocks.flatMap((block) =>
-              block.type === "tool_use" &&
-              AGENT_APPROVAL_PROTECTED_TOOLS.has(block.name)
+              block.type === "tool_use"
                 ? [{ id: block.id, name: block.name, input: block.input }]
                 : [],
             ),
@@ -3262,6 +3261,7 @@ export function createMastraTurnOwner(
         ...sessionPlanBindings,
       ];
       let starting: Promise<void> | undefined;
+      let approvalCleanup: Promise<void> | undefined;
       const limitReached = new Error("Agent limit response received");
       const runtimeInput: MastraAgentTurnInput = {
         agentOff: request.agentOff,
@@ -3324,6 +3324,25 @@ export function createMastraTurnOwner(
             // 記憶なしの初回は送信準備後に競合が分かる。監査の開始前に同じ引数を絞り直す。
             if (turn.readOnlyContinuation)
               preparedSendProgress.restrictToReads();
+          }
+          // 回の回収・登録後、最初の送信前だけ。記録できない回には書き込まない。
+          if (
+            planToolsOpen &&
+            sendIndex === 0 &&
+            !turn.recordingRefused &&
+            (turn.recordingStarted || memoryRunId)
+          ) {
+            if (!approvalCleanup) {
+              approvalCleanup = resolveStaleApprovalLinks({
+                backend,
+                projectId: turn.projectId,
+                chatSessionId: turn.chatSessionId,
+              });
+              // 切替時は、承認の操作と同じく Native の完了まで待つ。
+              trackRead(turn, approvalCleanup);
+            }
+            await approvalCleanup;
+            await assertTurnAuthority(turn, backend);
           }
         },
         toolDefinitions,
@@ -3642,6 +3661,10 @@ export function createMastraTurnOwner(
               turn.projectId,
             );
             assertActionLive(turn);
+            const memoryEnabled =
+              settings.workingMemory ||
+              settings.observationalMemory ||
+              settings.semanticRecall;
             const summary = settings.observationalMemory
               ? await admittedMemorySummary(
                   turn,
@@ -3676,6 +3699,7 @@ export function createMastraTurnOwner(
                       limits,
                     }
                   : undefined,
+                memoryEnabled,
               );
               assertScope();
             }

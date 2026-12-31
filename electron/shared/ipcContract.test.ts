@@ -2765,6 +2765,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       },
     };
 
+    it("dateOrigin は app-provisional のみ省略可能な画面用欄として受け入れる", async () => {
+      const method = vi.fn().mockResolvedValue(
+        JSON.stringify({
+          ...response,
+          events: [{ ...response.events[0], dateOrigin: "app-provisional" }],
+        }),
+      );
+      const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });
+      expect(
+        await dispatchInvoke(command, request, { backend, shell: noShell }),
+      ).toMatchObject({
+        ok: true,
+        value: { events: [{ dateOrigin: "app-provisional" }] },
+      });
+      method.mockResolvedValue(
+        JSON.stringify({
+          ...response,
+          events: [{ ...response.events[0], dateOrigin: "human" }],
+        }),
+      );
+      const rejected = await dispatchInvoke(command, request, {
+        backend,
+        shell: noShell,
+      });
+      expect(rejected.ok).toBe(false);
+    });
+
     it("Main の識別だけを末尾に渡し、要求には入れない", async () => {
       const method = vi.fn().mockResolvedValue(JSON.stringify(response));
       const { backend } = fakeBackend({ chronicleTemporalInputsRead: method });

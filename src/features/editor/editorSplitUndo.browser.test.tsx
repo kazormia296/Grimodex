@@ -65,9 +65,9 @@ vi.mock("@/features/editor/document/sceneSidecars", () => ({
   applySceneSidecars: vi.fn(),
 }));
 
-// 読込時の placed beat preview の補完はこの試験と無関係なので書込みをしない。
+// 読込時の placed beat preview の補完はこの試験と無関係なので store を更新しない。
 vi.mock("@/features/editor/placedBeatPreviewBackfill", () => ({
-  backfillPlacedBeatPreview: vi.fn(async (binding: unknown) => binding),
+  fillPlacedBeatPreview: vi.fn(),
 }));
 
 vi.mock("@/features/revision/autoRevisionScheduler", () => ({
