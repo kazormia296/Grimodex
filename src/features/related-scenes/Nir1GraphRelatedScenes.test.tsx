@@ -175,7 +175,9 @@ describe("Nir1GraphRelatedScenes", () => {
         ],
       }),
     );
-    const list = screen.getByRole("region", { name: "関係の別の一覧" });
+    const list = screen.getByRole("region", {
+      name: "関係でつながるほかの場面",
+    });
     expect(within(list).getAllByText("Other title")).toHaveLength(1);
     expect(list.textContent).toContain(row.reason);
     expect(list.textContent).toContain("Seed quote");

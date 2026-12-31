@@ -35,20 +35,6 @@ describe("Related Scenes Graph translations", () => {
     expect(existing).toBeTruthy();
 
     ensureNir1GraphTranslations();
-    expect(
-      i18next.getResource(
-        "ja",
-        "translation",
-        "relatedScenes.graph.listHeading",
-      ),
-    ).toBe("関係の別の一覧");
-    expect(
-      i18next.getResource(
-        "en",
-        "translation",
-        "relatedScenes.graph.listHeading",
-      ),
-    ).toBe("Other related scenes");
 
     expect(
       i18next.getResource(
@@ -69,6 +55,17 @@ describe("Related Scenes Graph translations", () => {
     ).toBe(existing);
     expect(i18next.getResource("en", "translation", "relatedScenes.rank")).toBe(
       en.relatedScenes.rank,
+    );
+  });
+
+  it("register the separate list heading in ja and en", () => {
+    ensureNir1GraphTranslations();
+    const key = "relatedScenes.graph.listHeading";
+    expect(i18next.getResource("ja", "translation", key)).toBe(
+      "関係でつながるほかの場面",
+    );
+    expect(i18next.getResource("en", "translation", key)).toBe(
+      "Other related scenes",
     );
   });
 });
