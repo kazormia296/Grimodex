@@ -213,6 +213,92 @@ it.each([
   expect(editor.getText()).toBe("質問B");
 });
 
+async function startQueue() {
+  render(<ChatPanel />);
+  const input = screen.getByRole("textbox") as HTMLElement & { editor: Editor };
+  const { editor } = input;
+  const calls = vi.mocked(cliApi.sendCliChatStream).mock.calls;
+  const send = async (text: string) => {
+    act(() => {
+      editor.commands.insertContent(text);
+    });
+    await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+    expect(editor.isEmpty).toBe(true);
+  };
+  await send("最初");
+  await send("続き");
+  return { input, editor, calls, send };
+}
+
+it.each([
+  { draft: "", expected: "最初\n\n続き" },
+  { draft: "書きかけ", expected: "最初\n\n続き\n\n書きかけ" },
+])(
+  "一件目の CLI が無応答なら、順番待ちの文と送信順に戻す（入力: $draft）",
+  async ({ draft, expected }) => {
+    const { input, editor, calls } = await startQueue();
+    expect(state().queuedMessages.map((m) => m.content)).toEqual(["続き"]);
+    if (draft) {
+      act(() => {
+        editor.commands.insertContent(draft);
+      });
+      fireEvent.blur(input);
+    }
+    const stored = draft ? { doc: editor.getJSON(), commandId: null } : null;
+    await act(async () => calls[0][2].onError("ENOENT"));
+    await expectSettled(() => expect(state().error).toBe("ENOENT"));
+    expect(editor.getText()).toBe(expected);
+    expect(state().messages).toEqual(history);
+    expect(state().queuedMessages).toEqual([]);
+    expect(calls).toHaveLength(1);
+    fireEvent.blur(input);
+    expect(readChatInputDraft(key)).toEqual(stored);
+  },
+);
+
+it("一件目の CLI が無応答なら、開き直した入力欄にも送信順に戻す", async () => {
+  const { calls } = await startQueue();
+  cleanup();
+  render(<ChatPanel />);
+  const { editor } = screen.getByRole("textbox") as HTMLElement & {
+    editor: Editor;
+  };
+  await act(async () => calls[0][2].onError("ENOENT"));
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getText()).toBe("最初\n\n続き");
+});
+
+it("一件目の CLI が無応答なら、メンションとコマンドを保って書きかけの前に戻す", async () => {
+  const { editor, input, draft } = await submit();
+  act(() => {
+    editor.commands.insertContent("続き");
+  });
+  await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+  expect(state().queuedMessages.map((m) => m.content)).toEqual(["続き"]);
+  act(() => {
+    editor.commands.insertContent("書きかけ");
+  });
+  const stored = { doc: editor.getJSON(), commandId: null };
+  await act(async () => {
+    vi.mocked(cliApi.sendCliChatStream).mock.calls[0][2].onError("ENOENT");
+  });
+  await expectSettled(() => expect(state().error).toBe("ENOENT"));
+  expect(editor.getJSON().content?.[0]).toEqual(draft.doc.content?.[0]);
+  expect(editor.getText()).toBe("@場面質問A\n\n続き\n\n書きかけ");
+  fireEvent.blur(input);
+  expect(readChatInputDraft(key)).toEqual(stored);
+  act(() => useChatStore.setState({ activeSessionId: "s2" }));
+  expect(editor.isEmpty).toBe(true);
+  act(() => useChatStore.setState({ activeSessionId: "s1" }));
+  expect(editor.getText()).toBe("@場面質問A\n\n続き\n\n書きかけ");
+  expect(editor.getJSON().content?.[0]).toEqual(draft.doc.content?.[0]);
+  act(() => {
+    editor.commands.insertContent("の文");
+  });
+  fireEvent.blur(input);
+  expect(readChatInputDraft(key)?.commandId).toBe(draft.commandId);
+});
+
 it.each([
   { later: "なし", draft: "", expected: "続き" },
   { later: "なし", draft: "書きかけ", expected: "続き\n\n書きかけ" },
@@ -221,21 +307,7 @@ it.each([
 ])(
   "順番待ちの二件目の CLI が無応答なら、仮行を消して送信順に戻す（後続: $later、入力: $draft）",
   async ({ later, draft, expected }) => {
-    render(<ChatPanel />);
-    const input = screen.getByRole("textbox") as HTMLElement & {
-      editor: Editor;
-    };
-    const { editor } = input;
-    const calls = vi.mocked(cliApi.sendCliChatStream).mock.calls;
-    const send = async (text: string) => {
-      act(() => {
-        editor.commands.insertContent(text);
-      });
-      await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
-      expect(editor.isEmpty).toBe(true);
-    };
-    await send("最初");
-    await send("続き");
+    const { input, editor, calls, send } = await startQueue();
     if (later === "受理前") await send("最後");
     await act(async () => {
       calls[0][2].onTextDelta("返答");

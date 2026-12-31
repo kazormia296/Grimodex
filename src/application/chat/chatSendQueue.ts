@@ -193,9 +193,20 @@ export function createChatSendQueue({
         });
       },
     };
+    const request = { ...options, _queueTurn: turn };
+    const notify = options?._onCliNoResponse;
+    if (!queued && notify) {
+      request._onCliNoResponse = (id, returnAs) => {
+        if (returnAs) return notify(id, returnAs);
+        // 一件目は入力欄が元のノードを持つ。先に同じ回の後続を返しておく。
+        const following = queues.get(id);
+        if (following?.owns(owner)) following.restore();
+        return notify(id);
+      };
+    }
     let success = false;
     try {
-      await send(content, instruction, { ...options, _queueTurn: turn });
+      await send(content, instruction, request);
       success = !!turn.completed;
     } finally {
       if (owner?.sessionId) {

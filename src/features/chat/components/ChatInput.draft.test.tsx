@@ -177,6 +177,21 @@ describe("ChatInput の書きかけの保存", () => {
     expect(editor().getJSON()).toEqual(doc);
   });
 
+  it("順番待ちの復元後は書きかけの末尾から入力を続けられる", () => {
+    const { editor } = renderInput(async () => true);
+    act(() => {
+      editor().commands.insertContent("書きかけ");
+      returnQueuedInput(TARGET, 0, "続き");
+    });
+    const { doc, selection } = editor().state;
+    expect(selection.empty).toBe(true);
+    expect(selection.from).toBe(doc.content.size - 1);
+    act(() => {
+      editor().commands.insertContent("の文");
+    });
+    expect(editor().getText()).toBe("続き\n\n書きかけの文");
+  });
+
   it("順番待ちから戻した Markdown を再送しても記号をエスケープしない", async () => {
     const onSend = vi.fn(async () => true);
     const { editor } = renderInput(onSend);
