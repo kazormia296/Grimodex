@@ -304,3 +304,96 @@ it("Native で短くなる値も Main で上限を超えたら断る。承認不
   expect(mastraApprovalArgsTooLarge("apply_ai_tree_plan", input)).toBe(true);
   expect(mastraApprovalArgsTooLarge("create_foreshadow", input)).toBe(false);
 });
+it.each(["Stop", "closeSender", "closeAll"] as const)(
+  "回答待ちの最中の %s は中断で決着し、登録とタイマーを残さず、後の回答を受けない",
+  async (method) => {
+    const f = await fixture();
+    const wait = await f.start();
+    const interactionId = await wait.opened;
+    if (!interactionId) throw new Error("承認待ちなし");
+    const answer = { ...scope, interactionId, decision: "approved" as const };
+    const entry = f.waits.get(interactionId);
+    if (!entry) throw new Error("承認の登録なし");
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    if (method === "Stop") f.mastra.close("stopped");
+    else if (method === "closeSender") f.runs.closeSender(scope.senderId);
+    else f.runs.closeAll();
+
+    const settled = await wait.completion;
+    expect(settled.result).toEqual({ kind: "aborted" });
+    expect(settled.grant).toBeUndefined();
+    expect(settled.stillApproved()).toBe(false);
+    expect(f.waits.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(f.wiring.answer(answer)).toBe("unknown");
+    // 控えた受け口へ直接回答しても、交換に待ちは残っていない。
+    expect(entry.resolve(answer)).toBe("unknown");
+    await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+    expect(f.recorder.decideApproval).not.toHaveBeenCalled();
+    expect(f.recorder.invalidateApproval).not.toHaveBeenCalled();
+    expect(f.recorder.interruptForApprovalTimeout).not.toHaveBeenCalled();
+    expect(f.recorder.updateToolCall).toHaveBeenCalledExactlyOnceWith(
+      "run",
+      call,
+      { capabilityState: "awaiting_approval" },
+    );
+    expect(f.recordDetachedApprovalFailure).not.toHaveBeenCalled();
+  },
+);
+
+it("期限の直前に受けた回答は、記録が期限をまたいでも承認だけで決着し、許可を二重に作らない", async () => {
+  const f = await fixture();
+  const wait = await f.start();
+  const interactionId = await wait.opened;
+  if (!interactionId) throw new Error("承認待ちなし");
+  const answer = () =>
+    f.wiring.answer({ ...scope, interactionId, decision: "approved" });
+  const record = vi.mocked(f.recorder.decideApproval).getMockImplementation();
+  if (!record) throw new Error("記録の mock なし");
+  let finishRecord!: () => void;
+  const recording = new Promise<void>((resolve) => {
+    finishRecord = resolve;
+  });
+  vi.mocked(f.recorder.decideApproval).mockImplementationOnce(async (input) => {
+    await recording;
+    return record(input);
+  });
+  const done = vi.fn();
+  void wait.completion.then(done);
+
+  await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS - 1);
+  expect(answer()).toBe("accepted");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.recorder.decideApproval).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(2);
+  expect(done).not.toHaveBeenCalled();
+  expect(answer()).toBe("unknown");
+  expect(f.recorder.invalidateApproval).not.toHaveBeenCalled();
+
+  finishRecord();
+  const settled = await wait.completion;
+  expect(settled.result.kind).toBe("approved");
+  expect(settled.grant).toBeDefined();
+  expect(settled.stillApproved()).toBe(true);
+  expect(done).toHaveBeenCalledOnce();
+  expect(f.waits.size).toBe(0);
+  expect(answer()).toBe("unknown");
+  expect(await f.mastra.begin(...args)).toBeUndefined();
+  expect(f.recorder.decideApproval).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      interactionId,
+      detached: call,
+      decision: "approved",
+    }),
+  );
+  // 開く時の 1 回と、許可を発行した 1 回だけ。
+  expect(f.recorder.updateToolCall).toHaveBeenCalledTimes(2);
+  expect(f.recorder.updateToolCall).toHaveBeenLastCalledWith("run", call, {
+    mainOwnedProvenanceId: settled.grant?.mainOwnedProvenanceId,
+    capabilityState: "issued",
+  });
+  expect(f.recorder.invalidateApproval).not.toHaveBeenCalled();
+  expect(f.recorder.interruptForApprovalTimeout).not.toHaveBeenCalled();
+  expect(f.recordDetachedApprovalFailure).not.toHaveBeenCalled();
+});
