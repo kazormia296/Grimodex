@@ -14,6 +14,7 @@ import {
 import { slugifyRelationType } from "../relationExpansion";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { CodexEntityRelationReviewDialog } from "../CodexEntityRelationReviewDialog";
+import { CodexRelationReading } from "../CodexRelationReading";
 import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
 
 interface CodexTypedRelationsSectionProps {
@@ -76,6 +77,7 @@ export function CodexTypedRelationsSection({
     [entries, entry.projectId, entry.id],
   );
 
+  const target = targetOptions.find((option) => option.id === targetId);
   const resolveName = (id: string) =>
     entries.find((e) => e.id === id)?.name ?? id.slice(0, 8);
 
@@ -286,6 +288,13 @@ export function CodexTypedRelationsSection({
             {t("codex.relation.add")}
           </button>
         </div>
+        {target && (
+          <CodexRelationReading
+            from={direction === "outgoing" ? entry.name : target.name}
+            to={direction === "outgoing" ? target.name : entry.name}
+            label={label}
+          />
+        )}
       </form>
       <CodexEntityRelationReviewDialog
         entry={entry}

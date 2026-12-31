@@ -2710,6 +2710,7 @@
       "targetRequired": "対象エントリを選択してください",
       "directionOutgoing": "このエントリ → 対象",
       "directionIncoming": "対象 → このエントリ",
+      "reading": "{{to}}は{{from}}の{{label}}",
       "labelPlaceholder": "関係ラベル（例: 親友）",
       "labelRequired": "ラベルを入力してください",
       "duplicate": "同じ関係が既に存在します",
