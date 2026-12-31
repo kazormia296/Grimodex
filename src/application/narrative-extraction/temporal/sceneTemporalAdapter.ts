@@ -69,12 +69,21 @@ export function toChronicleLayoutScene(
     | "chronicleStartGranularity"
     | "chroniclePrecision"
   > &
+    Partial<
+      Pick<
+        SceneTemporalDomainRow,
+        "chronicleEndTime" | "chronicleEndMinute" | "chronicleEndGranularity"
+      >
+    > &
     Pick<StoryOrderDomainRow, "storyTimeOrder">,
 ): ChronicleLayoutScene {
   const date = {
     startTime: row.chronicleStartTime,
     startMinute: row.chronicleStartMinute,
     startGranularity: row.chronicleStartGranularity,
+    endTime: row.chronicleEndTime ?? null,
+    endMinute: row.chronicleEndMinute ?? null,
+    endGranularity: row.chronicleEndGranularity ?? "none",
   };
   return {
     id: row.sceneId,

@@ -4,7 +4,7 @@ import { loadSceneContents } from "@/features/tree/api";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import { listCodexMatchTargets } from "./api";
 import type { CodexMatchRow } from "./api";
-import { createCodexMatcher } from "./codexMatcher";
+import { createCodexMatcher, type CodexMatchTarget } from "./codexMatcher";
 import { rebuildMatcher, matchText } from "./rustMatcher";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { enqueueRescan } from "@/features/codex/mentionRescanQueue";
@@ -29,6 +29,8 @@ export interface CrossReferenceEntry {
   entryId: string;
   entryName: string;
   entryType: string;
+  /** 別名を検証できなかった項目の空の scenes は、登場なしを意味しない。 */
+  unavailable?: true;
   scenes: SceneMention[];
 }
 
@@ -103,11 +105,43 @@ export async function buildCrossReferenceReport(): Promise<
   return buildCrossReferenceReportForProject(getCurrentProjectId());
 }
 
+// SQL NULL は未設定。壊れた除外条件を「除外なし」として照合しない。
+function readReportAliases(raw: string | null): string[] | null {
+  if (raw === null) return [];
+  try {
+    const value: unknown = JSON.parse(raw);
+    return Array.isArray(value) &&
+      value.every((item) => typeof item === "string")
+      ? value
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function buildCrossReferenceReportForProject(
   projectId: string,
 ): Promise<CrossReferenceEntry[]> {
   const entries = await listCodexMatchTargets(projectId);
-  if (entries.length === 0) return [];
+  const targets: CodexMatchTarget[] = [];
+  const unavailable: CrossReferenceEntry[] = [];
+  for (const entry of entries) {
+    const { id, name, type } = entry;
+    const aliases = readReportAliases(entry.aliases);
+    const excludedAliases = readReportAliases(entry.excludedAliases);
+    if (aliases === null || excludedAliases === null) {
+      unavailable.push({
+        entryId: id,
+        entryName: name,
+        entryType: type,
+        unavailable: true,
+        scenes: [],
+      });
+    } else {
+      targets.push({ id, name, type, aliases, excludedAliases });
+    }
+  }
+  if (targets.length === 0) return unavailable;
 
   const scenes = await db
     .select({
@@ -119,22 +153,15 @@ export async function buildCrossReferenceReportForProject(
       and(eq(treeNodes.nodeType, "scene"), eq(treeNodes.projectId, projectId)),
     )
     .orderBy(treeNodes.sortOrder);
-  if (scenes.length === 0) return [];
+  if (scenes.length === 0) return unavailable;
 
-  const targets = entries.map((e: CodexMatchRow) => ({
-    id: e.id,
-    name: e.name,
-    type: e.type,
-    aliases: e.aliases,
-    excludedAliases: e.excludedAliases,
-  }));
   await rebuildMatcher(targets);
 
   const mentionMap = new Map<
     string,
-    { entry: CodexMatchRow; scenes: Map<string, SceneMention> }
+    { entry: CodexMatchTarget; scenes: Map<string, SceneMention> }
   >();
-  const entriesById = new Map(entries.map((entry) => [entry.id, entry]));
+  const entriesById = new Map(targets.map((entry) => [entry.id, entry]));
   const sceneContents = await loadCrossReferenceSceneContents(
     scenes.map((scene) => scene.id),
   );
@@ -192,7 +219,7 @@ export async function buildCrossReferenceReportForProject(
   }
   result.sort((a, b) => a.entryName.localeCompare(b.entryName));
 
-  for (const entry of entries) {
+  for (const entry of targets) {
     if (!mentionMap.has(entry.id)) {
       result.push({
         entryId: entry.id,
@@ -203,7 +230,7 @@ export async function buildCrossReferenceReportForProject(
     }
   }
 
-  return result;
+  return result.concat(unavailable);
 }
 
 /**

@@ -15,7 +15,10 @@ import {
   createMastraUiToolDefinitions,
   MASTRA_UI_TOOL_NAMES,
 } from "./mastraUiToolDefinitions.js";
-import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
+import {
+  createMastraWriteToolDefinitions,
+  MASTRA_AGENT_WRITE_TOOL_NAMES,
+} from "./mastraWriteToolDefinitions.js";
 import {
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -2308,4 +2311,15 @@ describe("parseMastraAgentTurnProgressPayload", () => {
       ),
     ).toMatchObject({ ok: false, issue: "progress-event" });
   });
+});
+
+it("書込みと画面の道具に関係の分類操作を含めない", () => {
+  expect(
+    JSON.stringify([
+      MASTRA_AGENT_WRITE_TOOL_NAMES,
+      MASTRA_UI_TOOL_NAMES,
+      createMastraWriteToolDefinitions(),
+      createMastraUiToolDefinitions(),
+    ]),
+  ).not.toMatch(/relation[._-]categor/iu);
 });

@@ -103,6 +103,136 @@ describe("parseKakuyomuZip", () => {
     }
   });
 
+  it("本文中の見出しと空行を数え、タイトルを上書きしない", () => {
+    const body = "【タイトル】\n\n【本文（1行）】\n末尾";
+    const result = parseKakuyomuZip(
+      makeKakuyomuZip({
+        "about.txt": FLAT_ABOUT,
+        "episode_0001.txt":
+          `【タイトル】\n話1\n\n【本文（4行）】\n${body}\n`.replace(
+            /\n/g,
+            "\r\n",
+          ),
+      }),
+    );
+    expect(result.warnings).toEqual([]);
+    expect(result.tree).toMatchObject([{ children: [{ title: "話1", body }] }]);
+  });
+
+  it("本文より前に出た【タイトル】以降も全行を残し、行数だけを警告する", () => {
+    const body = "冒頭\n【タイトル】\nEND-ONLY";
+    const result = parseKakuyomuZip(
+      makeKakuyomuZip({
+        "about.txt": FLAT_ABOUT,
+        "episode_0001.txt": `【タイトル】\n話1\n【本文（1行）】\n${body}`,
+      }),
+    );
+    expect(result.tree).toMatchObject([{ children: [{ title: "話1", body }] }]);
+    expect(result.warnings).toEqual([
+      "episode_0001.txt: 本文の行数が見出しの記載（1行）と異なります。ファイル内の3行を読み込みました。",
+    ]);
+  });
+
+  const headingWarning =
+    "episode_0001.txt: 【更新日時】から後ろは、本文に入れませんでした。続きの文が入っていないか、元のファイルで確かめてください。";
+
+  it.each(["", "\n\u3000\n"])(
+    "宣言行の直後の空行%jを飛ばした先が既知の節なら本文を終え、見出し名を知らせる",
+    (gap) => {
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（1行）】\n本文\n${gap}【更新日時】\n2026-01-01`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
+      expect(result.warnings).toEqual([headingWarning]);
+    },
+  );
+
+  it.each([1, 2, 3])(
+    "見出し直前の空行を除く1行にも含む3行にも合わない時だけ両方警告する（宣言%d行）",
+    (lines) => {
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（${lines}行）】\r\n本文\r\n\r\n\u3000\r\n【更新日時】\r\n2026-01-01`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
+      expect(result.warnings).toEqual(
+        lines === 2
+          ? [
+              "episode_0001.txt: 本文の行数が見出しの記載（2行）と異なります。ファイル内の3行を読み込みました。",
+              headingWarning,
+            ]
+          : [headingWarning],
+      );
+    },
+  );
+
+  it.each(["", "\n　\n"])(
+    "本文を終えた見出しの後ろに文がなくても警告する（末尾: %j）",
+    (tail) => {
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（1行）】\n本文\n【更新日時】${tail}`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body: "本文" }] }]);
+      expect(result.warnings).toEqual([headingWarning]);
+    },
+  );
+
+  it("再登場した本文の見出しと続きも本文に残し、行数だけを警告する", () => {
+    const body = "冒頭\n【本文（1行）】\n続き";
+    const result = parseKakuyomuZip(
+      makeKakuyomuZip({
+        "about.txt": FLAT_ABOUT,
+        "episode_0001.txt": `【本文（1行）】\n${body}`,
+      }),
+    );
+    expect(result.tree).toMatchObject([{ children: [{ body }] }]);
+    expect(result.warnings).toEqual([
+      "episode_0001.txt: 本文の行数が見出しの記載（1行）と異なります。ファイル内の3行を読み込みました。",
+    ]);
+  });
+
+  it.each([3, 5, 4])(
+    "末尾の空行を除く3行か含む5行に一致する時だけ警告しない（宣言%d行）",
+    (lines) => {
+      const body = "冒頭\n\nEND-ONLY";
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【本文（${lines}行）】\n${body}\n\n\u3000\n`,
+        }),
+      );
+      expect(result.tree).toMatchObject([{ children: [{ body }] }]);
+      expect(result.warnings).toEqual(
+        lines === 4 ? [expect.stringContaining("episode_0001.txt")] : [],
+      );
+    },
+  );
+
+  it.each([1, 2, 4])(
+    "本文が宣言の%d行と異なる場合も全行を残して警告する",
+    (lines) => {
+      const body = "冒頭\n【通知】\nEND-ONLY";
+      const result = parseKakuyomuZip(
+        makeKakuyomuZip({
+          "about.txt": FLAT_ABOUT,
+          "episode_0001.txt": `【タイトル】\n話1\n\n【本文（${lines}行）】\n${body}`,
+        }),
+      );
+      expect(result.warnings).toEqual([
+        expect.stringContaining("episode_0001.txt"),
+      ]);
+      expect(result.tree).toMatchObject([{ children: [{ body }] }]);
+    },
+  );
+
   it("parses nested chapter structure from toc", () => {
     const zip = makeKakuyomuZip({
       "about.txt": NESTED_ABOUT,
@@ -111,6 +241,11 @@ describe("parseKakuyomuZip", () => {
     });
     const result = parseKakuyomuZip(zip);
 
+    // 試験データは2話とも本文の宣言が2行、実際は1行なので、行数の警告が2件出る。
+    expect(result.warnings).toEqual([
+      expect.stringContaining("episode_0001.txt"),
+      expect.stringContaining("episode_0002.txt"),
+    ]);
     expect(result.flatStructure).toBe(false);
     expect(countFoldersInTree(result.tree)).toBe(2);
     expect(countScenesInTree(result.tree)).toBe(2);

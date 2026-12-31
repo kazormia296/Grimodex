@@ -17,7 +17,6 @@ import { invoke } from "@/lib/tauri";
 import { listNodes, loadSceneContents } from "@/features/tree/api";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import { listCodexMatchTargets } from "@/features/codex/api";
-import { getCurrentProjectId } from "@/features/project/projectStore";
 import type {
   BlockKind,
   Diagnostic,
@@ -259,9 +258,9 @@ export interface ProjectScanOptions {
   onSceneComplete?: (scene: ScannedScene) => void;
 }
 
-async function fetchCodexEntries(): Promise<LintCodexEntry[]> {
+async function fetchCodexEntries(projectId: string): Promise<LintCodexEntry[]> {
   try {
-    const rows = await listCodexMatchTargets(getCurrentProjectId());
+    const rows = await listCodexMatchTargets(projectId);
     const out: LintCodexEntry[] = [];
     for (const r of rows) {
       if (!r.name || !r.name.trim()) continue;
@@ -307,7 +306,13 @@ export async function scanProject(
     .filter((n) => n.nodeType === "scene")
     .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder));
 
-  const codexEntries = opts.includeCodex ? await fetchCodexEntries() : [];
+  if (opts.signal.aborted)
+    return { scenes: results, finished: false, fatalError };
+  const codexEntries = opts.includeCodex
+    ? await fetchCodexEntries(opts.projectId)
+    : [];
+  if (opts.signal.aborted)
+    return { scenes: results, finished: false, fatalError };
   const total = sceneNodes.length;
   let completed = 0;
   // One projection query replaces N sqlite-proxy round-trips. A batch-level

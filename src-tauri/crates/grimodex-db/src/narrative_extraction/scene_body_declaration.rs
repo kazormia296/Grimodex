@@ -568,6 +568,7 @@ pub use binding::{
     DeclareRefusal, DeclareRequest, DeclareResponse, ExpectedDeclarationOcc, RevokeRequest,
     RevokeResponse, StateComponent, StateRequest, MAX_DECLARATION_REQUEST_ID_BYTES,
 };
+pub(crate) use display::replaces_in_title;
 pub use display::{
     build_body_declaration_display, sanitize_display_title, scene_body_title_digest,
     BodyDeclarationDisplay, DisplayTitle, DISPLAY_TITLE_MAX_SCALARS,
