@@ -40,6 +40,7 @@ import { RootContextMenu } from "./RootContextMenu";
 import { ScenesToolbar } from "./ScenesToolbar";
 import { ScenesFilterBar } from "./ScenesFilterBar";
 import { DeleteConfirmDialog } from "./DeleteConfirmDialog";
+import { hasSceneDeleteContent } from "./sceneDeleteConfirmation";
 import { countBeforeConfirm, type RevealCount } from "./deleteRevealText";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
@@ -291,11 +292,10 @@ export function ScenesPanel() {
       const needsConfirm = ids.flatMap(collectAll).some((id) => {
         const node = nodeMap[id];
         if (!node || node.nodeType === "folder") return false;
-        const placedPreview = nodePreviews[id]?.placed?.trim();
-        return (
-          (liveCharCounts[id] ?? 0) > 0 ||
-          (!!placedPreview && placedPreview !== "[]") ||
-          !!node.synopsis
+        return hasSceneDeleteContent(
+          liveCharCounts[id] ?? node.charCount ?? 0,
+          node.synopsis,
+          nodePreviews[id]?.placed,
         );
       });
       if (needsConfirm) {

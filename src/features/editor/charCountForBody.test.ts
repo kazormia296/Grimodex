@@ -38,7 +38,7 @@ describe("countSceneBodyCharsForDisplay", () => {
       { type: "paragraph", content: [{ type: "text", text: "three" }] },
     ]);
     const text = getSceneBodyTextForDisplay(editor.state.doc);
-    expect(text).toBe("one two\n\nthree");
+    expect(text).toBe("one two\nthree");
     expect(text.length).toBe(countSceneBodyCharsForDisplay(editor.state.doc));
     editor.destroy();
   });
@@ -53,9 +53,9 @@ describe("countSceneBodyCharsForDisplay", () => {
       },
       { type: "paragraph", content: [{ type: "text", text: "後文" }] },
     ]);
-    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(6);
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(5);
     expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(
-      countSceneBodyChars(editor.state.doc) + 2,
+      countSceneBodyChars(editor.state.doc) + 1,
     );
     editor.destroy();
   });
@@ -83,9 +83,7 @@ describe("countSceneBodyCharsForDisplay", () => {
       attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
       content: [{ type: "text", text: "枠の文" }],
     });
-    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(
-      getDocText(editor.state.doc).length - "枠の文".length,
-    );
+    expect(countSceneBodyCharsForDisplay(editor.state.doc)).toBe(0);
     expect(getDocText(editor.state.doc).length).toBeGreaterThan(0);
     editor.destroy();
   });

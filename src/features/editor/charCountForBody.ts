@@ -36,11 +36,11 @@ export function getSceneBodyTextForDisplay(doc: PMNode): string {
   let text = "";
   let hasBlock = false;
   doc.descendants((node) => {
+    if (isSceneBeatNodeType(node.type.name)) return false;
     if (node.isBlock) {
       if (hasBlock) text += "\n";
       hasBlock = true;
     }
-    if (isSceneBeatNodeType(node.type.name)) return false;
     if (node.type.name === "ruby") {
       text += String(node.attrs.base ?? "");
       return false;
@@ -55,11 +55,11 @@ export function countSceneBodyCharsForDisplay(doc: PMNode): number {
   let count = 0;
   let hasBlock = false;
   doc.descendants((node) => {
+    if (isSceneBeatNodeType(node.type.name)) return false;
     if (node.isBlock) {
       if (hasBlock) count += 1;
       hasBlock = true;
     }
-    if (isSceneBeatNodeType(node.type.name)) return false;
     if (node.type.name === "ruby") {
       count += String(node.attrs.base ?? "").length;
       return false;
