@@ -35,7 +35,7 @@ interface Pane {
 }
 
 interface ReloadCheck {
-  (applying?: boolean): boolean;
+  (applying?: boolean | "retry"): boolean;
   cancelled?: boolean;
 }
 const panes = new Map<string, Map<string, Pane>>();
@@ -130,7 +130,8 @@ export function captureReload(
         nonce,
         check: (applying) => {
           if (!check(applying)) return false;
-          if (applying) checks.delete(pane);
+          // 再読でも保存の成功を確かめるが、次の読取り中の打鍵も同じ基点で見る。
+          if (applying === true) checks.delete(pane);
           return true;
         },
       };

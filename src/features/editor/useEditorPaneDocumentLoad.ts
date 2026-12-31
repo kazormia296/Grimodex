@@ -73,6 +73,7 @@ import {
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
 import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
+import type { LoadedEditorDocument } from "./document/types";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -534,11 +535,16 @@ export function useEditorPaneDocumentLoad({
                 : target.phase.mode === "explicit"
                   ? { mode: "explicit" as const, phaseId: target.phase.phaseId }
                   : { mode: "auto" as const, sceneId: target.phase.sceneId };
-          // 読込みが走る間は版を引き継がせない。下の置き場への反映まで同期で進む。
-          const releaseVersionHold = holdSceneVersionHandoff(nodeId);
-          // 解くのは続きの先頭で行う。finally で解くと、続きが走る前に隙間ができる。
+          const readDocument = () =>
+            loadEditorDocument(target, {
+              codex: {
+                phase: phaseContext,
+                sceneTimeIndex: phaseSceneTimeIndex,
+                resolutionMode: phaseResolutionMode,
+              },
+            });
           const stagedReload = stagedProseReloadRef.current;
-          const prepared =
+          let prepared =
             externalReloadRequested &&
             stagedReload?.nonce === externalReloadNonce &&
             stagedReload.loaded.binding.id === nodeId &&
@@ -551,21 +557,41 @@ export function useEditorPaneDocumentLoad({
           let pendingBeatReread: Promise<void> | null = null;
           // この読込みで列を採れなかった（読み直しが失敗した、配列でない）。前の基点では照合しない。
           let beatListUnread = false;
-          const beatReadStart = startUnplacedBeatRead(nodeId);
-          const loaded =
-            prepared?.loaded ??
-            (await loadEditorDocument(target, {
-              codex: {
-                phase: phaseContext,
-                sceneTimeIndex: phaseSceneTimeIndex,
-                resolutionMode: phaseResolutionMode,
-              },
-            }).catch((error: unknown) => {
-              releaseVersionHold();
-              throw error;
-            }));
-          releaseVersionHold();
-          if (isLoadStale()) return;
+          let beatReadStart;
+          let loaded: LoadedEditorDocument;
+          // 再読も含めて版の引継ぎを止め、解いてから入れ替えまで同期で進む。
+          const releaseVersionHold = holdSceneVersionHandoff(nodeId);
+          try {
+            for (let retries = 0; ; retries++) {
+              const before =
+                guard && mutationGate.captureSave()?.binding.loadedVersion;
+              beatReadStart = startUnplacedBeatRead(nodeId);
+              loaded = prepared?.loaded ?? (await readDocument());
+              if (isLoadStale()) return;
+              if (!guard) break;
+
+              // 本文・段階・独自項目を読み終えてから照合する。段階が違えば版は別々。
+              const latest = mutationGate.captureSave()?.binding;
+              if (!latest) return keepCurrent();
+              const stale =
+                before !== latest.loadedVersion ||
+                (loaded.binding.loadedVersion < latest.loadedVersion &&
+                  externalDocumentStateKey(loaded.binding) ===
+                    currentDocumentStateKey);
+              if (!guard(stale ? "retry" : true)) return keepCurrent();
+              if (!stale) break;
+              if (retries === 2) return keepCurrent();
+              prepared = null;
+            }
+          } finally {
+            releaseVersionHold();
+          }
+          if (guard) {
+            guard = undefined;
+            setIsSceneContentLoading(true);
+            beginReplacement();
+            finishExternalUpdate = beginApplyingExternalUpdate();
+          }
           attemptedKey = documentKeyFromBinding(loaded.binding);
           const nextDocumentKey = attemptedKey;
           const committedProjectId = loaded.projectId ?? loadProjectId;
@@ -581,13 +607,6 @@ export function useEditorPaneDocumentLoad({
             await previous;
             if (!isLoadStale()) retryLoad();
             return;
-          }
-          if (guard) {
-            if (!guard(true)) return keepCurrent();
-            guard = undefined;
-            setIsSceneContentLoading(true);
-            beginReplacement();
-            finishExternalUpdate = beginApplyingExternalUpdate();
           }
           sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           let loadedBinding = loaded.binding;
@@ -642,13 +661,7 @@ export function useEditorPaneDocumentLoad({
                 nodeId,
                 abandoned.signal,
                 async () => {
-                  const again = await loadEditorDocument(target, {
-                    codex: {
-                      phase: phaseContext,
-                      sceneTimeIndex: phaseSceneTimeIndex,
-                      resolutionMode: phaseResolutionMode,
-                    },
-                  });
+                  const again = await readDocument();
                   return {
                     version: again.binding.loadedVersion,
                     unplacedBeatsDoc: again.unplacedBeatsDoc,

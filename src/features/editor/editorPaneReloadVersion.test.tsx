@@ -1,0 +1,320 @@
+// @vitest-environment happy-dom
+import { paneMockState } from "./editorPaneMocks.testSupport";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
+import { getTableColumns } from "drizzle-orm";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  changeEvents,
+  codexEntries,
+  codexEntryPhases,
+  snippets,
+} from "@/db/schema";
+import {
+  pollExternalWritesForTest,
+  processExternalEventsForTest,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { persistedVersion } from "@/lib/saveOutcome";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { EditorPane } from "./EditorPane";
+import { defaultEditorDocumentServices as saves } from "./document/saveEditorDocument";
+import { saveScene } from "./editorSaveRegistry";
+import {
+  append,
+  doc,
+  installSceneStorage,
+} from "./sceneBodyDateSave.testSupport";
+import { useSceneContentStore } from "./sceneContentStore";
+import { useTabStore } from "./tabStore";
+
+vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
+  getExternalWriteProjectors: () => ({}),
+}));
+vi.mock("@/features/concurrency/externalWriteCodexFanOut", () => ({
+  fanOutCodexChanges: vi.fn(),
+}));
+
+const scene = makeNodeData({ id: "reload-version", status: "draft" });
+const { id, projectId } = scene;
+const banner = () => screen.queryByTestId("external-edit-conflict");
+const advance = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+
+function select(
+  table:
+    | typeof codexEntries
+    | typeof snippets
+    | typeof codexEntryPhases
+    | typeof changeEvents,
+  row: Record<string, unknown>,
+) {
+  const record = Object.fromEntries(
+    Object.entries(getTableColumns(table)).map(([key, column]) => [
+      column.name,
+      row[key] ?? null,
+    ]),
+  );
+  return { ok: true, value: { rows: [record] } };
+}
+
+async function open(kind: "scene" | "codex" | "snippet") {
+  // 通知番号を初期化すると再読が始まるため、画面を閉じてから解除する。
+  onTestFinished(() => {
+    stopExternalWriteFeed();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  paneMockState.editors.length = 0;
+  paneMockState.Ribbon = (
+    await vi.importActual<typeof import("./EditorPaneRibbon")>(
+      "./EditorPaneRibbon",
+    )
+  ).EditorPaneRibbon;
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path: "fixture.gdx", openRevision: 1 });
+  useProjectStore.setState({ currentProjectId: projectId });
+  useTreeStore.setState({ projectId, nodes: [scene], scenes: [scene] });
+  useSceneContentStore.getState().resetForProject();
+  useTabStore.setState(useTabStore.getInitialState());
+  const tabs = useTabStore.getState();
+  if (kind === "codex") tabs.openCodexTab(id, "__base__");
+  else if (kind === "snippet") tabs.openSnippetTab(id);
+  else tabs.openPinned(id);
+
+  const { bridge, row } = installSceneStorage(scene, "[]");
+  if (kind === "snippet") row.content = "<p>old body</p>";
+  const log: string[] = [];
+  const latency = vi.fn((_leg: string) => 0);
+  const leg = async (name: string) => {
+    const ms = latency(name);
+    if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+  };
+  let sequence = 0;
+  vi.stubGlobal("grimodex", {
+    ...bridge,
+    async invoke(command: string, args: Parameters<typeof bridge.invoke>[1]) {
+      const sql = args?.sql ?? "";
+      if (sql.includes('from "change_events"')) {
+        sequence++;
+        return select(changeEvents, {
+          id: sequence,
+          sequence,
+          projectId,
+          sessionId: "other",
+          domain: "codex",
+          entityType: "codex_entry",
+          entityId: "other-entry",
+          opType: "codex.renamePropagate",
+        });
+      }
+      if (sql.includes('from "codex_entry_phases"')) {
+        await leg("段階");
+        log.push("段階");
+        await leg("段階の応答");
+        return select(codexEntryPhases, {
+          id: "phase",
+          entryId: id,
+          version: 0,
+        });
+      }
+      if (sql.includes('from "codex_phase_detail_overrides"')) {
+        await leg("独自項目");
+        log.push("独自項目");
+        await leg("独自項目の応答");
+      }
+      if (
+        sql.includes('"content"') &&
+        /from "(tree_nodes|codex_entries|snippets)"/.test(sql)
+      ) {
+        await leg("本文");
+        log.push(`本文${row.version}`);
+        const result =
+          kind === "scene"
+            ? await bridge.invoke(command, args)
+            : select(kind === "snippet" ? snippets : codexEntries, row);
+        await leg("本文の応答");
+        return result;
+      }
+      return bridge.invoke(command, args);
+    },
+  });
+  const save = async (content: string, base: number) => {
+    await leg("保存");
+    expect(base).toBe(row.version);
+    row.content = content;
+    const version = ++row.version;
+    await leg("保存の応答");
+    log.push(`保存${version}`);
+    return persistedVersion(version);
+  };
+  vi.spyOn(saves, "updateCodexText").mockImplementation((_, data, options) =>
+    save(data.content, options.baseVersion),
+  );
+  vi.spyOn(saves, "updateSnippet").mockImplementation((_, data, options) =>
+    save(data.content, options.baseVersion),
+  );
+  vi.spyOn(saves, "persistSceneBody").mockImplementation(
+    async (_, body, options) => {
+      const contentJson = JSON.stringify(body.toJSON());
+      await save(contentJson, options.baseVersion);
+      return {
+        contentJson,
+        contentVersion: row.version,
+        contentUpdatedAt: row.updatedAt,
+        foreshadowRows: [],
+      };
+    },
+  );
+  await processExternalEventsForTest([], projectId);
+  render(
+    <EditorPane
+      nodeId={id}
+      contentType={kind}
+      groupIndex={0}
+      onFocus={() => {}}
+    />,
+  );
+  const editor = paneMockState.editors[0] as Editor;
+  await waitFor(() => expect(editor.getText()).toBe("old body"));
+  log.length = 0;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  return { editor, row, log, latency };
+}
+
+async function saveAndNotify(delay = 0) {
+  let pending!: Promise<void>;
+  await act(async () => {
+    pending = saveScene(id);
+    await vi.advanceTimersByTimeAsync(delay);
+  });
+  await act(() => pollExternalWritesForTest());
+  await advance(300);
+  await pending;
+}
+
+it.each([
+  ["場面", "scene"],
+  ["項目", "codex"],
+  ["断片", "snippet"],
+] as const)(
+  "%sの本文を読んだ後で保存が確定したら、同じ通知で読み直す",
+  async (_, kind) => {
+    const { editor, log, latency } = await open(kind);
+    append(editor, "追記");
+    latency.mockImplementation((leg) => {
+      if (leg === "保存") return 3;
+      if (leg === (kind === "codex" ? "段階" : "本文の応答")) return 5;
+      return 1;
+    });
+    await saveAndNotify();
+    expect.soft(editor.getText()).toBe("old body追記");
+    expect(banner()).toBeNull();
+    const rest = kind === "codex" ? ["段階", "独自項目"] : [];
+    expect(log).toEqual(["本文0", "保存1", ...rest, "本文1", ...rest]);
+  },
+);
+
+it("読んだ版が保存の結果と同じでも、読取り中に画面の版が進めば一組で読み直す", async () => {
+  const { editor, log, latency } = await open("codex");
+  append(editor, "追記");
+  latency.mockImplementation((leg) => (leg === "保存の応答" ? 4 : 1));
+  await saveAndNotify(2);
+  expect(log).toEqual([
+    "本文1",
+    "保存1",
+    "段階",
+    "独自項目",
+    "本文1",
+    "段階",
+    "独自項目",
+  ]);
+});
+
+it("版を照合して読み直している間の追記は帯で選べる", async () => {
+  const { editor, row, log, latency } = await open("codex");
+  append(editor, "追記");
+  await act(() => saveScene(id));
+  Object.assign(row, { version: 0, content: doc("old body") });
+  log.length = 0;
+  latency.mockReturnValue(1);
+  await act(() => pollExternalWritesForTest());
+  // 最初の三往復を終え、再読の本文が届く前に入力する。
+  await advance(6);
+  expect(log).toEqual(["本文0", "段階", "独自項目"]);
+  Object.assign(row, { version: 2, content: doc("外の文") });
+  append(editor, "続き");
+  await advance(6);
+  expect(log).toContain("本文2");
+  expect(editor.getText()).toBe("old body追記続き");
+  expect(banner()).toBeVisible();
+});
+
+it.each(["保持", "読み直し"])(
+  "古い版を二度読み直した後の帯で%sを選べる",
+  async (choice) => {
+    const { editor, row, log } = await open("codex");
+    append(editor, "追記");
+    await act(() => saveScene(id));
+    Object.assign(row, { version: 0, content: doc("old body") });
+    log.length = 0;
+    await act(() => pollExternalWritesForTest());
+    expect(log).toEqual(Array(3).fill(["本文0", "段階", "独自項目"]).flat());
+    expect(editor.getText()).toBe("old body追記");
+    expect(banner()).toBeVisible();
+    Object.assign(row, { version: 2, content: doc("外の文") });
+    append(editor, "続き");
+    const keep = choice === "保持";
+    await act(async () =>
+      fireEvent.click(
+        screen.getByTestId(
+          keep ? "external-edit-keep" : "external-edit-reload",
+        ),
+      ),
+    );
+    expect(banner()).toBeNull();
+    expect(editor.getText()).toBe(keep ? "old body追記続き" : "外の文");
+    if (keep) {
+      await act(() => saveScene(id));
+      expect(row.content).toContain("続き");
+    }
+  },
+);
+
+it.each([1, 2, 3, 4])(
+  "項目の保存と通知の間隔と往復の時間を変えても保存後の本文を表示する（第%i組）",
+  async (group) => {
+    const { editor, log, latency } = await open("codex");
+    // 同じ順を再現できるよう、片道ごとに固定の種から 1〜13 ms を選ぶ。
+    let seed = 25 + group * 20;
+    latency.mockImplementation(() => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return 1 + (seed % 13);
+    });
+    let overlaps = 0;
+    for (let i = 0; i < 20; i++) {
+      log.length = 0;
+      const before = editor.getText();
+      append(editor, "文");
+      await saveAndNotify((i * 4 + group - 1) % 24);
+      if (log.includes(`本文${i}`)) overlaps++;
+      expect(editor.getText()).toBe(before + "文");
+      expect(log).toContain(`保存${i + 1}`);
+      expect(log).toContain("独自項目");
+      expect(banner()).toBeNull();
+    }
+    expect(overlaps).toBeGreaterThan(0);
+  },
+);
