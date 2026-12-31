@@ -188,3 +188,57 @@ it("keeps an inline alias input when incoming aliases no longer fit", async () =
     expect(screen.queryByTestId("aliases-add-button")).toBeNull(),
   );
 });
+
+describe("別名が列の全体として読めない時の注意（実ヘッダー）", () => {
+  const NOTE_JA =
+    "保存されている別名を読み取れません。ここで別名を編集すると、元の内容は新しい一覧に置き換わります。";
+  const noop = () => {};
+  const header = (aliasValues: unknown[] | null) => (
+    <div style={{ width: 600 }}>
+      <CodexEntryHeader
+        entry={{ id: "entry", name: "Entry" } as CodexEntry}
+        name="Entry"
+        type="character"
+        icon={null}
+        aliases={(aliasValues ?? []).map((v) =>
+          typeof v === "string" ? v : JSON.stringify(v),
+        )}
+        aliasValues={aliasValues}
+        readings={{}}
+        showReading={false}
+        selectedTags={[]}
+        tagsLoading
+        onNameChange={noop}
+        onNameCommit={noop}
+        onPrimaryReadingCommit={noop}
+        onTypeChange={noop}
+        onIconChange={noop}
+        onAliasesChange={noop}
+        onOpenReadings={noop}
+        onTagsChange={noop}
+      />
+    </div>
+  );
+
+  it("列の全体が読めない時は注意を一字も変えずに出す", () => {
+    render(header(null));
+    const note = screen.getByTestId("aliases-unreadable-note");
+    expect(note.textContent).toBe(NOTE_JA);
+  });
+
+  it.each([
+    { label: "正常", values: ["別名"] },
+    { label: "空", values: [] },
+    { label: "一部だけ不正", values: ["別名", 1] },
+  ])("$label の列では注意を出さない", ({ values }) => {
+    render(header(values));
+    expect(screen.queryByTestId("aliases-unreadable-note")).toBeNull();
+  });
+
+  it("読めない列が読める値に変わったら注意は消える", () => {
+    const { rerender } = render(header(null));
+    expect(screen.getByTestId("aliases-unreadable-note")).toBeTruthy();
+    rerender(header([]));
+    expect(screen.queryByTestId("aliases-unreadable-note")).toBeNull();
+  });
+});

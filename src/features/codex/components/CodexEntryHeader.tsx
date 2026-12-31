@@ -245,6 +245,15 @@ export function CodexEntryHeader({
                 onChange={onAliasesChange}
               />
             )}
+            {aliasValues === null && (
+              <p
+                role="note"
+                data-testid="aliases-unreadable-note"
+                className="mt-1 text-xs text-muted-foreground"
+              >
+                {t("codex.aliasesUnreadable")}
+              </p>
+            )}
           </div>
 
           {/* Tags row — individual pills if they fit, otherwise grouped chip */}
