@@ -9,6 +9,8 @@
 //                   送信の直前の経路が測定ページで最後まで通るかを、AI の設定（provider・model。key なし）だけを入れて調べる。
 //   --mode trial|b1|b2  本測定（Anthropic へ送る）。--confirm-send yes-send-to-anthropic が無ければ始めない。
 //                   この作業（道具づくり）では実行しない。
+//                   最初の 1 件で、結果の route が mastra で、observed.mastraRoundTrips と requestsSent が同じ正の数で
+//                   ある事を確かめてから続ける（実際の Electron で往復を数えられている事の確かめ）。違えば止める。
 //
 // 本測定は外側の script（launch-measure-b.mjs）から起動する。外側の script が本物の session の env を控え、隔離した
 // launcher（dbus-run-session・local-ci-xvfb・TMPDIR）へ FIFO で 1 回渡す（--real-env-fifo。key の復号の helper にだけ使う。§17.6）。
