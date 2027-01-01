@@ -8,7 +8,7 @@ import type {
 import { parseAliases } from "@/features/codex/codexMatcher";
 import type { CodexContextEntry } from "@/features/codex/api";
 import type { NodeRefType } from "./types";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 
 export interface ResolvedLabel {
   kind: NodeRefType;
@@ -52,7 +52,7 @@ function fallbackTitle(id: string): string {
 }
 
 function stickyPlainText(sticky: MapSticky): string {
-  const fromBody = prosemirrorToText(sticky.body).trim();
+  const fromBody = prosemirrorToSceneText(sticky.body).trim();
   if (fromBody) return fromBody;
   return (sticky.previewText ?? "").trim();
 }

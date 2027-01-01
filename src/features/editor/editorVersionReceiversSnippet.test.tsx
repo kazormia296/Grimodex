@@ -178,12 +178,14 @@ function installBridge() {
   };
 }
 
-function seed() {
+const tagExample = "<p> は段落、<br> は改行";
+
+function seed(content = html("start.")) {
   const row: Row = {
     id: SNIPPET_ID,
     projectId: PROJECT_ID,
     title: "same snippet",
-    content: html("start."),
+    content,
     version: 0,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
@@ -394,6 +396,40 @@ describe("断片の中央保存が版違いで拒まれたとき", { timeout: 15
     useTabStore.setState(useTabStore.getInitialState());
   });
 
+  it.each([
+    [tagExample, tagExample],
+    ["<p>本文</p>", "本文"],
+  ])("中央で %s を開くだけなら保存も競合も起きない", async (raw, text) => {
+    seed(raw);
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, text);
+    expect(editor()!.state.doc.firstChild?.type.name).toBe("paragraph");
+    await act(async () => flushAllAutoSaves());
+    expect(h.attempts).toBe(0);
+    expect(h.row!.content).toBe(raw);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(pane.queryByTestId(banner)).toBeNull();
+  });
+
+  it("タグ例を詳細欄と中央で開き、題と本文を別々に保存しても競合せず、開き直しても文字が残る", async () => {
+    const detail = render(<Detail snippet={seed(tagExample)} />);
+    await waitEditor(() => detailEditor(detail), tagExample);
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, tagExample);
+    await saveTitle(detail, "新しい題");
+    expect(h.row!.content).toBe(tagExample);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    await type(editor()!, "追記");
+    await saveCentral(SNIPPET_ID);
+    await waitEditor(() => detailEditor(detail), tagExample + "追記");
+    expect(h.saves).toEqual([tagExample + "追記"]);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(pane.queryByTestId(banner)).toBeNull();
+    pane.unmount();
+    detail.unmount();
+    await waitEditor(openCentral().editor, tagExample + "追記");
+  });
+
   it.each(["keep", "reload"] as const)(
     "競合の帯から %s を選べる",
     async (choice) => {
@@ -584,17 +620,21 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     });
   });
 
-  it("保存先の本文が表示と同じなら、保持の後の保存はそのまま通る", async () => {
-    const editor = await central();
+  it.each([
+    [html("start."), "start."],
+    [tagExample, tagExample],
+  ])("保存先の %s が表示と同じなら保持後も保存できる", async (raw, text) => {
+    seed(raw);
+    const { editor } = openCentral();
+    await waitEditor(editor, text);
     external({ title: "外の題" });
     await conflict();
     await keepCentral();
     act(() => useExternalWriteStore.getState().shiftConflict(key));
-    await type(editor(), "追記");
-    await trySave();
-    await waitFor(() => expect(savedText()).toContain("追記"), {
-      timeout: 8_000,
-    });
+    await type(editor()!, "追記");
+    await saveCentral(SNIPPET_ID);
+    expect(savedText()).toBe(text + "追記");
+    expect(banners()).toBe(0);
     expect(h.row!.title).toBe("外の題");
   });
 

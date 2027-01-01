@@ -33,10 +33,12 @@ function stateWithParagraph(
 }
 
 describe("reorderUnits", () => {
-  it("splitCharacters produces one unit per code unit", () => {
-    expect(splitCharacters("AB", 0, 2)).toEqual([
+  it("splitCharacters は書記素ごとに分け、UTF-16 の位置を隙間なく返す", () => {
+    expect(splitCharacters("A𠮷か\u3099B")).toEqual([
       { from: 0, to: 1, surface: "A" },
-      { from: 1, to: 2, surface: "B" },
+      { from: 1, to: 3, surface: "𠮷" },
+      { from: 3, to: 5, surface: "か\u3099" },
+      { from: 5, to: 6, surface: "B" },
     ]);
   });
 

@@ -10,7 +10,10 @@ import {
   type PlotPhaseType,
 } from "../db/schema.js";
 import { cmpKeys } from "../features/tree/fractionalIndex.js";
-import { prosemirrorToText } from "../lib/prosemirror.js";
+import {
+  prosemirrorToSceneText,
+  prosemirrorToText,
+} from "../lib/prosemirror.js";
 import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
@@ -205,7 +208,7 @@ export async function getThreadScenes(
   const hiddenIds = new Set(
     titleRows.filter(isNoteHiddenFromAi).map((r) => r.id),
   );
-  const titleById = new Map(titleRows.map((r) => [r.id, r.title]));
+  const nodeById = new Map(titleRows.map((r) => [r.id, r]));
 
   // 1 シーンが複数 phase マーカーを持ち得るので nodeId で dedup（最初＝最も早い
   // phase を採用）。list_plot_threads の distinct scene 数と一貫させ、同一シーンが
@@ -232,10 +235,15 @@ export async function getThreadScenes(
     capped.map((l) => l.nodeId),
   );
   for (const l of capped) {
-    const text = prosemirrorToText(contentMap.get(l.nodeId) ?? "");
+    const node = nodeById.get(l.nodeId);
+    const raw = contentMap.get(l.nodeId) ?? "";
+    const text =
+      node?.nodeType === "scene"
+        ? prosemirrorToSceneText(raw)
+        : prosemirrorToText(raw);
     scenes.push({
       id: l.nodeId,
-      title: titleById.get(l.nodeId) ?? "",
+      title: node?.title ?? "",
       phaseType: normalizePhase(l.phaseType),
       note: l.note ?? "",
       excerpt: text.slice(0, THREAD_EXCERPT_MAX_CHARS),

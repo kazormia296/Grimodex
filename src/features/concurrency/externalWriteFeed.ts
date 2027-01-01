@@ -298,7 +298,7 @@ export function notifyOpenDocuments(
   event: ChangeEventRow,
   inlineAiPending: boolean,
   isAuthoritative: () => boolean,
-  reloaded?: Set<string>,
+  reloaded?: Map<string, "reload" | "compare">,
 ) {
   const openOnly = targetsOpenDocumentsOnly(event);
   if (!openOnly && !isCodexEntryTarget(event.entityType)) return false;
@@ -374,7 +374,7 @@ async function fanOut(
     (e) => e.sceneId != null && (e.domain === "editor" || isSceneRestore(e)),
   );
   const inlineAiPending = isInlineAiPending();
-  const reloaded = new Set<string>();
+  const reloaded = new Map<string, "reload" | "compare">();
   for (const ev of editorEvents) {
     if (!isAuthoritative()) return;
     const key = treeDocumentKey(ev.sceneId!);

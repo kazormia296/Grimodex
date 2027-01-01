@@ -49,6 +49,7 @@ vi.mock("./mapApi", () => ({
 
 import { MapHeader } from "./MapHeader";
 import { useMapStore } from "./mapStore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 function board(id: string, title: string): MapBoard {
   // 本コンポーネントが読むのは id / title のみ
@@ -75,7 +76,8 @@ beforeEach(() => {
   listBoards.mockResolvedValue(BOARDS);
   renameBoard.mockResolvedValue(undefined);
   createBoard.mockResolvedValue(board("b3", "新ボード"));
-  deleteBoard.mockResolvedValue(undefined);
+  useGlobalHistoryStore.getState().clear();
+  deleteBoard.mockResolvedValue({ undo: vi.fn(), redo: vi.fn() });
   act(() => {
     useMapStore.getState().setActiveBoardId("b1");
   });
@@ -158,8 +160,18 @@ describe("MapHeader board 編集 popover", () => {
     expect(renameBoard).toHaveBeenCalledWith("b2", "ボードB改");
   });
 
-  it("Delete キーで削除確認が開き deleteBoard が呼ばれる (flow)", async () => {
+  it("Delete キーで削除確認が開き、履歴から同じボードに戻せる", async () => {
     const user = setupUser();
+    const undo = vi.fn(async () => {
+      listBoards.mockResolvedValue(BOARDS);
+    });
+    const redo = vi.fn(async () => {
+      listBoards.mockResolvedValue([BOARDS[0]]);
+    });
+    deleteBoard.mockImplementationOnce(async () => {
+      listBoards.mockResolvedValue([BOARDS[0]]);
+      return { undo, redo };
+    });
     render(<MapHeader />);
     await openBoardMenu(user);
 
@@ -173,5 +185,17 @@ describe("MapHeader board 編集 popover", () => {
     await user.click(screen.getByRole("button", { name: "削除" }));
 
     expect(deleteBoard).toHaveBeenCalledWith("b2");
+    const history = useGlobalHistoryStore.getState;
+    expect(history().past.at(-1)).toMatchObject({
+      kind: "map",
+      label: "ボードを削除",
+    });
+    await act(() => history().undo());
+    expect(undo).toHaveBeenCalledOnce();
+    expect(useMapStore.getState().activeBoardId).toBe("b2");
+    await act(() => history().redo());
+    expect(redo).toHaveBeenCalledOnce();
+    expect(useMapStore.getState().activeBoardId).toBe("b1");
+    expect(deleteBoard).toHaveBeenCalledOnce();
   });
 });

@@ -40,7 +40,7 @@ vi.mock("@/features/chat/chatApi", () => ({
   generateSynopsisFromContent: mockGenerate,
 }));
 vi.mock("@/lib/prosemirror", () => ({
-  prosemirrorToText: (raw: unknown) => (raw === "" ? "" : "本文テキスト"),
+  prosemirrorToSceneText: (raw: unknown) => (raw === "" ? "" : "本文テキスト"),
 }));
 vi.mock("i18next", () => ({ default: { t: (k: string) => k } }));
 

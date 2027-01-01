@@ -241,8 +241,10 @@ describe("断片の本文を打って戻した時の保存", () => {
       },
     },
   ]);
+  const tagExample = "<p> は段落、<br> は改行";
   const forms = [
     ["平文", "甲\r\n乙"],
+    ["平文のタグ例", tagExample],
     ["HTML", "<p>甲</p>"],
     ["AI", markCodexContentAsAi(doc(), { chatMessageId: "msg-1" })],
     ["MCP", mcpBody],
@@ -289,6 +291,47 @@ describe("断片の本文を打って戻した時の保存", () => {
     expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
     await runDebounce();
   }
+
+  it("平文のタグ例を開いて閉じるだけなら保存しない", async () => {
+    const detail = openBody(tagExample);
+    const shown = detail.editor.state.doc.textContent;
+    await runDebounce();
+    detail.unmount();
+    await runDebounce();
+
+    expect(detail.onSave).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(row.content).toBe(tagExample);
+    expect(shown).toBe(tagExample);
+  });
+
+  it.each([
+    tagExample,
+    "<blockquote> の中に <p>引用</p>",
+    "<p> と </p> で囲む",
+  ])("平文に追記して保存し、開き直してもタグ例が残る: %s", async (raw) => {
+    const detail = typeInBody(raw);
+    await runDebounce();
+    expect(write).toHaveBeenCalledOnce();
+    expect(row.content).toMatch(/^<p>&lt;/);
+    detail.unmount();
+    const reopened = openBody(row.content);
+    expect(reopened.editor.state.doc.textContent).toBe(raw + "追");
+  });
+
+  it("保存 HTML は本文だけを表示し、追記を保存してから消すと元の HTML に戻る", async () => {
+    const html = "<p>本文</p>";
+    const { editor } = typeInBody(html);
+    expect(editor.state.doc.textContent).toBe("本文追");
+    await runDebounce();
+    expect(row.content).toBe("<p>本文追</p>");
+    act(() => {
+      editor.commands.undo();
+    });
+    await runDebounce();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(row.content).toBe(html);
+  });
 
   it.each(forms)("%s：保持で外の変更を上書きしない", async (_, content) => {
     const detail = typeAndUndo(content);

@@ -408,7 +408,7 @@ describe("useLicenseEditableSync lifecycle barrier", () => {
       "utf8",
     );
     expect(source).toMatch(
-      /useLicenseEditableSync\([\s\S]{0,100}?readOnly \|\| !inputProjectionReady,[\s\S]{0,80}?documentLeaseKey/,
+      /useLicenseEditableSync\([\s\S]{0,100}?readOnly \|\| !inputProjectionReady \|\| sceneLoading\.reloadHold,[\s\S]{0,80}?documentLeaseKey/,
     );
     expect(source).toMatch(
       /const loadedMountedEditor = inputProjectionReady \? mountedEditor : null/,

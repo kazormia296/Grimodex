@@ -2,7 +2,14 @@
 import { describe, it, expect } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { getDocText, RubyNode } from "./RubyNode";
+import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
+import {
+  getDocText,
+  RubyNode,
+  textBetweenWithRubyBase,
+  inheritedAuthorshipInRange,
+} from "./RubyNode";
 
 function createTestEditor(content = "") {
   return new Editor({
@@ -148,5 +155,180 @@ describe("RubyNode", () => {
     expect(hasRuby).toBe(true);
     expect(fullText).toContain("彼の名前は");
     editor.destroy();
+  });
+
+  it("textBetweenWithRubyBase は範囲の親文字を含め、ルビの外の文字はそのまま返す", () => {
+    const editor = createTestEditor("<p>新</p>");
+    editor.commands.setTextSelection(2);
+    editor.commands.setRuby("東京", "とうきょう");
+    editor.commands.insertContent("駅");
+    const end = editor.state.doc.content.size - 1;
+    expect(textBetweenWithRubyBase(editor.state.doc, 1, end)).toBe("新東京駅");
+    expect(editor.state.doc.textBetween(1, end)).toBe("新駅");
+    editor.destroy();
+  });
+
+  describe("振り直す範囲の出どころ（混在する範囲）", () => {
+    // 文字ごとに出どころを置いた段落を作る。null は印の無い文字。
+    const docWith = (parts: [string, AuthorshipSource | null][]) => {
+      const editor = new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: parts.map(([text, source]) => ({
+                type: "text",
+                text,
+                ...(source
+                  ? { marks: [{ type: "authorship", attrs: { source } }] }
+                  : {}),
+              })),
+            },
+          ],
+        },
+      });
+      return editor;
+    };
+
+    it("ai と human が混ざる範囲は、ai の印を継ぐ", () => {
+      const editor = docWith([
+        ["新", "ai"],
+        ["東", "human"],
+      ]);
+      const mark = inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東");
+      expect(mark?.attrs.source).toBe("ai");
+      editor.destroy();
+    });
+
+    it("unknown と human が混ざる範囲は、unknown の印を継ぐ", () => {
+      const editor = docWith([
+        ["新", "human"],
+        ["東", "unknown"],
+      ]);
+      const mark = inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東");
+      expect(mark?.attrs.source).toBe("unknown");
+      editor.destroy();
+    });
+
+    it("印の無い文字と human が混ざる範囲は、human の印を継ぐ", () => {
+      const editor = docWith([
+        ["新", null],
+        ["東", "human"],
+      ]);
+      const mark = inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東");
+      expect(mark?.attrs.source).toBe("human");
+      editor.destroy();
+    });
+
+    it("文字にならない改行の印は数えず、人の文字の出どころを継ぐ", () => {
+      const editor = new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "新",
+                  marks: [{ type: "authorship", attrs: { source: "human" } }],
+                },
+                {
+                  type: "hardBreak",
+                  marks: [{ type: "authorship", attrs: { source: "ai" } }],
+                },
+                {
+                  type: "text",
+                  text: "東",
+                  marks: [{ type: "authorship", attrs: { source: "human" } }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const doc = editor.state.doc;
+      const base = textBetweenWithRubyBase(doc, 1, doc.content.size - 1);
+      expect(base).toBe("新東");
+      expect(
+        inheritedAuthorshipInRange(doc, 1, doc.content.size - 1, base)?.attrs
+          .source,
+      ).toBe("human");
+      editor.destroy();
+    });
+
+    it("印の無い文字だけの範囲は null（印なし）", () => {
+      const editor = docWith([
+        ["新", null],
+        ["東", null],
+      ]);
+      expect(
+        inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東"),
+      ).toBeNull();
+      editor.destroy();
+    });
+
+    it("親文字が範囲の平文と違えば、混在の有無によらず null", () => {
+      const editor = docWith([
+        ["新", "ai"],
+        ["東", "human"],
+      ]);
+      expect(
+        inheritedAuthorshipInRange(editor.state.doc, 1, 3, "西東"),
+      ).toBeNull();
+      editor.destroy();
+    });
+
+    it("ルビを含む混在する範囲でも、ai が一つでもあれば ai の印を継ぐ", () => {
+      const editor = new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "新",
+                  marks: [{ type: "authorship", attrs: { source: "human" } }],
+                },
+                {
+                  type: "ruby",
+                  attrs: { base: "東京", annotation: "とうきょう" },
+                  marks: [{ type: "authorship", attrs: { source: "ai" } }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const doc = editor.state.doc;
+      const base = textBetweenWithRubyBase(doc, 1, doc.content.size - 1);
+      expect(base).toBe("新東京");
+      expect(
+        inheritedAuthorshipInRange(doc, 1, doc.content.size - 1, base)?.attrs
+          .source,
+      ).toBe("ai");
+      editor.destroy();
+    });
+
+    it("混在する範囲を振り直すと、結果のルビは ai の印を継ぐ", () => {
+      const editor = docWith([
+        ["新", "human"],
+        ["東", "ai"],
+      ]);
+      editor.commands.setTextSelection({ from: 1, to: 3 });
+      editor.commands.setRuby("新東", "しんとう");
+      const ruby = editor.state.doc.firstChild?.firstChild;
+      expect(ruby?.type.name).toBe("ruby");
+      expect(
+        ruby?.marks.find((m) => m.type.name === "authorship")?.attrs.source,
+      ).toBe("ai");
+      editor.destroy();
+    });
   });
 });

@@ -383,3 +383,55 @@ describe("60 文字の境界にあるサロゲートペア", () => {
     expect(items[0]).not.toMatch(/[\uD800-\uDFFF]/u);
   });
 });
+
+describe("注釈の引用（段落をまたぐ）", () => {
+  it("keeps the paragraph break in the saved quote of an annotation that crosses paragraphs", () => {
+    const underline = [mark("peAnnotation", { annotationId: "ann-1" })];
+    const para1 = {
+      type: { name: "paragraph" },
+      attrs: {},
+      isText: false,
+      textContent: "段",
+      marks: [],
+    };
+    const para2 = {
+      type: { name: "paragraph" },
+      attrs: {},
+      isText: false,
+      textContent: "落",
+      marks: [],
+    };
+    const first = {
+      type: { name: "text" },
+      attrs: {},
+      isText: true,
+      text: "段",
+      marks: underline,
+    };
+    const second = {
+      type: { name: "text" },
+      attrs: {},
+      isText: true,
+      text: "落",
+      marks: underline,
+    };
+    const doc = {
+      descendants: (
+        visit: (node: unknown, pos: number, parent: unknown) => boolean | void,
+      ) => {
+        visit(para1, 0, null);
+        visit(first, 1, para1);
+        visit(para2, 3, null);
+        visit(second, 4, para2);
+      },
+      toJSON: () => ({ type: "doc" }),
+      content: { size: 7 },
+    } as unknown as ProseMirrorNode;
+
+    const snapshot = deriveSceneBodySnapshot(doc, []);
+
+    expect(snapshot.annotationAnchors).toEqual([
+      { id: "ann-1", rangeStart: 1, rangeEnd: 5, textSnapshot: "段\n落" },
+    ]);
+  });
+});

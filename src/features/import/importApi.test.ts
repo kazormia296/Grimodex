@@ -1,3 +1,4 @@
+import { strToU8, zipSync } from "fflate";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
 vi.mock("@/features/codex/api", () => ({
@@ -77,11 +78,12 @@ import {
   importMemoNote,
   fieldValueToProseMirror,
 } from "./importApi";
-import type {
-  ParsedCodexEntry,
-  ParsedSnippet,
-  ParsedChapter,
-  ParsedChatSession,
+import {
+  parseNovelcrafterZip,
+  type ParsedCodexEntry,
+  type ParsedSnippet,
+  type ParsedChapter,
+  type ParsedChatSession,
 } from "./novelcrafterParser";
 
 const mockCreateCodexEntry = vi.mocked(createCodexEntry);
@@ -567,6 +569,23 @@ describe("importChapters", () => {
       }),
     );
     expect(mockSaveSceneContent).not.toHaveBeenCalled();
+  });
+
+  it("Novelcrafter: fenced code 内の ## の後も本文を保存する", async () => {
+    const parsed = parseNovelcrafterZip(
+      zipSync({
+        "novel.md": strToU8(
+          "# Test\nby Demo\n\n## Chapter\n### First\nSTART\n\n```\n## COMMENT\ncode\n```\n\nEND-ONLY",
+        ),
+      }),
+    );
+    expect(await importChapters(parsed.chapters)).toMatchObject({ errors: [] });
+    const scene = mockCreateNode.mock.calls.find(
+      ([node]) => node.nodeType === "scene",
+    )?.[0];
+    expect(scene?.content).toContain("START");
+    expect(scene?.content).toContain("## COMMENT");
+    expect(scene?.content).toContain("END-ONLY");
   });
 
   it("本文が空のシーンも空 body を createNode に同梱する", async () => {

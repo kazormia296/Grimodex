@@ -5,6 +5,7 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { armNotificationReload } from "@/features/editor/document/reloadGuard";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
@@ -338,17 +339,21 @@ export function notifyEditorDocument(
   documentKey: DocumentKey,
   event: ChangeEventRow,
   hold: boolean,
-  reloaded?: Set<string>,
+  reloaded?: Map<string, "reload" | "compare">,
   comparisons?: Set<string>,
 ): void {
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
+  const key = encodeDocumentKey(documentKey);
+  // 同じ poll で既に発行した印。読み直し済みの文書も、後の行で編集中なら帯へ回す。
+  const issued = reloaded?.get(key);
+  // 比べるに回した文書は、同じ poll の後の行も帯や再読の判定へ進める。
+  const compared = issued === "compare";
   const state = useEditorSessionStore.getState();
   const dirty =
     state.isDocumentDirty?.(documentKey) ??
     state.dirtyDocumentIds.has(documentKey.id);
   const extStore = useExternalWriteStore.getState();
-  const key = encodeDocumentKey(documentKey);
   if (
     comparisons &&
     dirty &&
@@ -363,11 +368,28 @@ export function notifyEditorDocument(
     !extStore.conflicts.some(({ sceneId }) => sceneId === documentKey.id) &&
     canComparePendingEdits(key, state.dirtyEditorInstances?.[key])
   ) {
-    if (!reloaded?.has(key)) comparisons.add(key);
-    reloaded?.add(key);
+    if (!issued) {
+      comparisons.add(key);
+      reloaded?.set(key, "compare");
+    }
     return;
   }
-  if (dirty || hold) {
+  // 比べる照合の後で、編集が無く保持でもない文書は、読み直しを増やさない。
+  if (compared && !dirty && !hold) return;
+  // 読み直し済みの文書は、編集も保持も無い後続の行だけを読み直しの後ろに回す。
+  if (issued === "reload" && !dirty && !hold) return;
+  if (
+    dirty ||
+    hold ||
+    compared ||
+    !armNotificationReload(
+      documentKey,
+      extStore.reloadNonce,
+      () =>
+        useEditorSessionStore.getState().isDocumentDirty?.(documentKey) ===
+        true,
+    )
+  ) {
     if (
       documentKey.kind === "codex" &&
       documentKey.draftOnly &&
@@ -391,9 +413,7 @@ export function notifyEditorDocument(
       entityId: event.entityId,
     });
   } else {
-    // 改名の元の行と宛先の行が同じ読取りに入っても、再読は一度で足りる。
-    if (reloaded?.has(key)) return;
-    reloaded?.add(key);
+    reloaded?.set(key, "reload");
     extStore.bumpReloadNonce(documentKey);
   }
 }

@@ -143,6 +143,9 @@ function fixture(changes: Record<string, unknown> = {}) {
       }),
     ),
     agentRunDiscard: vi.fn().mockResolvedValue(terminalReply("discarded")),
+    agentRunDiscardUnfinished: vi
+      .fn()
+      .mockResolvedValue(terminalReply("discarded")),
     agentRunFinishFinalizing: vi
       .fn()
       .mockResolvedValue(terminalReply("cancelled")),
@@ -2225,6 +2228,161 @@ it.each([
 
   await expect(f.invoke()).resolves.toMatchObject(value(status));
   expect(retry).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["running", null],
+  ["waiting_user", { kind: "user_question", interactionId: "q", version: 1 }],
+  ["waiting_approval", approval],
+] as const)(
+  "保存済みの他 owner の %s は回収の下限を過ぎた後、専用の入口で破棄できる",
+  async (status, pending) => {
+    setRecoveryClock();
+    const f = fixture({ ...staleRunning, status, pending });
+    f.persistence(true);
+    f.backend.agentRunRecover.mockResolvedValue("[]");
+    const result = await f.invoke();
+    assert(result?.ok);
+    expect(result.value).toMatchObject({
+      phase: "waiting_for_recovery",
+      canDiscardUnfinished: true,
+    });
+    expect(result.value).not.toHaveProperty("activityAt");
+    expect(isAgentRunResumeResponse(statusCommand, result.value)).toBe(true);
+    await expect(f.close()).resolves.toEqual(value("discarded"));
+    expect(f.backend.agentRunDiscardUnfinished).toHaveBeenCalledExactlyOnceWith(
+      {
+        runId: view.runId,
+        version: view.version,
+      },
+    );
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["未保存", {}, false],
+  ["自 owner", { ownedByCaller: true }, true],
+  ["保存中", stop, true],
+] as const)(
+  "%s の回収待ちは未完了の破棄を許さない",
+  async (_, changes, saved) => {
+    setRecoveryClock();
+    const f = fixture({ ...staleRunning, ...changes });
+    f.persistence(saved);
+    f.backend.agentRunRecover.mockResolvedValue("[]");
+    const result = await f.invoke();
+    assert(result?.ok);
+    expect(result.value).toMatchObject({ phase: "waiting_for_recovery" });
+    expect(result.value).not.toHaveProperty("canDiscardUnfinished");
+    await expect(f.close()).resolves.toMatchObject(value("conflict"));
+    expect(f.backend.agentRunDiscardUnfinished).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["下限前", { activityAt: "2026-12-03 03:00:01" }],
+  ["活動時刻不明", { activityAt: null }],
+] as const)(
+  "%s でも、保存済みの他 owner の回は作者が破棄できる（活動時刻は問わない）",
+  async (_, changes) => {
+    setRecoveryClock();
+    const f = fixture({ ...staleRunning, ...changes });
+    f.persistence(true);
+    f.backend.agentRunRecover.mockResolvedValue("[]");
+    const result = await f.invoke();
+    assert(result?.ok);
+    expect(result.value).toMatchObject({
+      phase: "waiting_for_recovery",
+      canDiscardUnfinished: true,
+    });
+    await expect(f.close()).resolves.toEqual(value("discarded"));
+    expect(f.backend.agentRunDiscardUnfinished).toHaveBeenCalledExactlyOnceWith(
+      { runId: view.runId, version: view.version },
+    );
+  },
+);
+
+it("未完了の破棄は確認後も保存を照合し、履歴削除からは呼べない", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  f.persistence(true);
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", { canDiscardUnfinished: true }),
+  );
+  await expect(
+    f.close({ ...closeRequest, historyCutMessageId: user.id }),
+  ).resolves.toEqual(value("conflict"));
+  f.persistence(false);
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscardUnfinished).not.toHaveBeenCalled();
+});
+
+it.each(["AGENT_RUN_OWNER_LOCK_BUSY", "AGENT_RUN_VERSION_OR_STATUS_MISMATCH"])(
+  "未完了の破棄で %s は競合を返す",
+  async (code) => {
+    setRecoveryClock();
+    const f = fixture(staleRunning);
+    f.persistence(true);
+    f.backend.agentRunDiscardUnfinished.mockRejectedValue(new Error(code));
+    await expect(f.close()).resolves.toMatchObject(value("conflict"));
+    expect(f.backend.agentRunDiscardUnfinished).toHaveBeenCalledOnce();
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  },
+);
+
+async function retryBeforeFloor() {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  f.backend.agentRunRecover.mockResolvedValue("[]");
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledOnce();
+  // 次に見る行は前回の回収開始の 1 分後に下限を迎える。
+  f.backend.agentRunGetRunView.mockResolvedValue(
+    JSON.stringify({
+      ...view,
+      ...staleRunning,
+      activityAt: "2026-12-03 03:01:00",
+    }),
+  );
+  return { f, retry };
+}
+
+it("回収開始の 1 分後が下限なら、下限の 1 秒後に間隔を待たず回収する", async () => {
+  const { f, retry } = await retryBeforeFloor();
+  await vi.advanceTimersByTimeAsync(61_000);
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(2);
+  expect(retry).toHaveBeenLastCalledWith({ minActivityAgeSecs: 1800 });
+});
+
+it("下限直後の回収に合流し、その開始から 5 分間は再試行しない", async () => {
+  const { f, retry } = await retryBeforeFloor();
+  await vi.advanceTimersByTimeAsync(61_000);
+  const recovery = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValueOnce(recovery.promise);
+  const first = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+  const second = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+  expect.soft(retry).toHaveBeenCalledTimes(2);
+  recovery.resolve("[]");
+  await Promise.all([first, second]);
+  expect(f.backend.agentRunGetUnfinishedForSession).toHaveBeenCalledTimes(6);
+  await vi.advanceTimersByTimeAsync(299_999);
+  await f.invoke();
+  expect(retry).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(2);
+  await f.invoke();
+  expect(retry).toHaveBeenCalledTimes(3);
+});
+
+it("前回の回収から間隔内で下限前なら回収を早めない", async () => {
+  const { f, retry } = await retryBeforeFloor();
+  await vi.advanceTimersByTimeAsync(59_999);
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledOnce();
 });
 
 it("同じ束縛の再試行を間引き、開始から 5 分で再試行できる", async () => {

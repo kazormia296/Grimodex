@@ -112,6 +112,20 @@ fn scaffold_with_scene() -> ApplyAiTreePlanPayload {
 }
 
 #[test]
+fn ai_tree_plan_undo_resolves_stage_links_after_scene_delete() -> anyhow::Result<()> {
+    let db = fixture();
+    let receipt = apply_ai_tree_plan(&db, scaffold_with_scene())?;
+    seed_pending_stage_links(&db, "ai-scene")?;
+    undo_ai_tree_plan(&db, undo_payload(&receipt, "undo-create"))?;
+    let resolved = rows(
+        &db,
+        "SELECT ref_id FROM session_work_task_links WHERE outcome = 'unknown' ORDER BY ref_id",
+    );
+    assert_eq!(json!(resolved), json!([{"ref_id":"a"}, {"ref_id":"b"}]));
+    Ok(())
+}
+
+#[test]
 fn ai_tree_plan_undo_accepts_untouched_scaffold_and_restores_moved_and_renamed_scene() {
     let db = fixture();
     let receipt = apply_ai_tree_plan(&db, scaffold_with_scene()).unwrap();

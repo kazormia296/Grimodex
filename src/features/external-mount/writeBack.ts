@@ -3,7 +3,8 @@ import i18next from "@/lib/i18n";
 import { IpcInvokeError } from "@/lib/tauri";
 import { getNode, updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
-import { pmJsonToMarkdown } from "./markdownBridge";
+import { SceneBodyRenderError } from "@/features/export/exportEngine";
+import { pmJsonToMarkdownForWrite } from "./markdownBridge";
 import * as mountApi from "./api";
 import {
   isCurrentDiskContent,
@@ -122,7 +123,13 @@ async function flushWriteBack(
       incomingMtime,
     });
   };
-  const markdown = pmJsonToMarkdown(pmJson);
+  // 描画できない本文は、file に触れる前に失敗にする（空の行で置き換えない）。
+  let markdown: string;
+  try {
+    markdown = pmJsonToMarkdownForWrite(pmJson);
+  } catch {
+    throw new SceneBodyRenderError(sceneId);
+  }
   const incomingContent = await mountApi.readExternalFile(rootId, relPath);
   // 書き込む場合は、競合の確認から書込みの開始まで await を挟まない。
   if (hasReloadConflict(sceneId)) {

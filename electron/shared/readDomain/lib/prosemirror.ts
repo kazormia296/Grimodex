@@ -1,8 +1,16 @@
-/** Convert a ProseMirror JSON content string to plain text. */
+/** 注釈位置・入力ハッシュ・検索候補の照合には従来の text ノードだけを使う。 */
 export function prosemirrorToText(content: string): string {
+  return toPlainText(content, false);
+}
+
+/** 読み取り対象が確定した場面の本文にはルビの親文字も含める。 */
+export function prosemirrorToSceneText(content: string): string {
+  return toPlainText(content, true);
+}
+
+function toPlainText(content: string, includeRubyBase: boolean): string {
   try {
-    const doc = JSON.parse(content);
-    return extractText(doc);
+    return extractText(JSON.parse(content), includeRubyBase);
   } catch {
     return content;
   }
@@ -25,14 +33,22 @@ export function tiptapContentFromDb(
   }
 }
 
-function extractText(node: {
+interface ProseMirrorNode {
   type?: string;
   text?: string;
-  content?: unknown[];
-}): string {
+  attrs?: { base?: unknown };
+  content?: ProseMirrorNode[];
+}
+
+function extractText(node: ProseMirrorNode, includeRubyBase: boolean): string {
+  if (includeRubyBase && node.type === "ruby") {
+    return typeof node.attrs?.base === "string" ? node.attrs.base : "";
+  }
   if (node.text) return node.text;
   if (!node.content) return "";
-  const parts = node.content.map((child) => extractText(child as typeof node));
+  const parts = node.content.map((child) =>
+    extractText(child, includeRubyBase),
+  );
   if (node.type === "paragraph" || node.type === "heading") {
     return parts.join("") + "\n";
   }

@@ -19,7 +19,7 @@ import {
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 
 interface Proposal {
   toastId: string;
@@ -87,7 +87,7 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
       let hidden = false;
       try {
         const rawContent = await loadSceneContent(id);
-        const content = prosemirrorToText(rawContent);
+        const content = prosemirrorToSceneText(rawContent);
         if (!content?.trim()) {
           toast.warning(i18next.t("editor.status.emptySceneWarning"));
           return;

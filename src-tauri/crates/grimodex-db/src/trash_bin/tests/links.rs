@@ -905,25 +905,134 @@ fn scene_record(before: &str) -> anyhow::Result<Database> {
     Ok(db)
 }
 
-#[test]
-fn plot_thread_plan_survives_scene_trash_and_restore_unplaced() -> anyhow::Result<()> {
-    let db = scene_record(
-        "INSERT INTO plot_threads(id,project_id,name,sort_order) VALUES ('t','default-project','T','a');
-         INSERT INTO plot_thread_plans(id,thread_id,after_node_id,note,sort_order)
-         VALUES ('p','t','s','memo','a');",
+fn trash_planned_scene() -> anyhow::Result<(Database, Value)> {
+    let db = test_db();
+    scene_sql(&db,
+        "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('s','default-project','scene');
+         INSERT INTO plot_threads(id,project_id,name,sort_order) VALUES ('t','default-project','T','a');
+         INSERT INTO plot_thread_plans(id,thread_id,after_node_id,note,sort_order,version)
+         VALUES ('p','t','s','memo','a',3);",
     )?;
-    let plans = || {
-        db.execute(
-            "SELECT id,thread_id,after_node_id,note FROM plot_thread_plans",
-            &[],
-            "all",
-        )
-    };
-    let expected = json!([{"id":"p","thread_id":"t","after_node_id":null,"note":"memo"}]);
-    assert_eq!(json!(plans()?), expected);
-    restore(&db, restore_request("item"))?;
-    assert_eq!(json!(plans()?), expected);
+    let deleted = delete_scene(&db, "s")?;
+    record(&db, "item", "scene", "s", &deleted["sceneLinkSnapshots"][0])?;
+    Ok((db, deleted))
+}
+
+fn assert_plan(db: &Database, scene: Option<&str>, note: &str, version: i64) -> anyhow::Result<()> {
+    let rows = db.execute(
+        "SELECT id,thread_id,after_node_id,note,version FROM plot_thread_plans", &[], "all",
+    )?;
+    assert_eq!(json!(rows), json!([{
+        "id":"p", "thread_id":"t", "after_node_id":scene, "note":note, "version":version
+    }]));
     Ok(())
+}
+
+#[test]
+fn plot_thread_plan_survives_scene_trash_and_restores_position() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    assert_plan(&db, None, "memo", 3)?;
+    let restored = restore(&db, restore_request("item"))?;
+    assert_ne!(restored.new_id, "s");
+    assert!(restored.skipped_links.is_empty());
+    assert_plan(&db, Some(&restored.new_id), "memo", 4)
+}
+
+#[test]
+fn plot_thread_plan_capture_precedes_set_null_without_version_change() -> anyhow::Result<()> {
+    let (db, deleted) = trash_planned_scene()?;
+    assert_plan(&db, None, "memo", 3)?;
+    assert_eq!(deleted["sceneLinkSnapshots"][0]["count"], 1);
+    let raw: String = db.with_conn(|conn| {
+        Ok(conn.query_row("SELECT rows_json FROM trash_link_snapshots", [], |r| r.get(0))?)
+    })?;
+    assert_eq!(serde_json::from_str::<Value>(&raw)?["rows"]["planPosition"],
+        json!([{"plan_id":"p", "thread_id":"t", "after_node_id":"s", "version":3}]));
+    Ok(())
+}
+
+#[test]
+fn plot_thread_plan_keeps_new_position() -> anyhow::Result<()> {
+    for version in [4, 3] {
+        let (db, _) = trash_planned_scene()?;
+        scene_sql(&db, "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('next','default-project','scene')")?;
+        db.with_conn(|conn| {
+            Ok(conn.execute("UPDATE plot_thread_plans SET after_node_id='next',version=?1", [version])?)
+        })?;
+        assert!(restore(&db, restore_request("item"))?.skipped_links.is_empty());
+        assert_plan(&db, Some("next"), "memo", version)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn plot_thread_plan_stays_unplaced_after_note_edit() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE plot_thread_plans SET note='edited', version=version+1 WHERE id='p' AND version=3",
+            [],
+        )?)
+    })?;
+    assert!(restore(&db, restore_request("item"))?.skipped_links.is_empty());
+    assert_plan(&db, None, "edited", 4)
+}
+
+#[test]
+fn plot_thread_plan_deletion_is_not_a_skipped_link() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    scene_sql(&db, "DELETE FROM plot_thread_plans WHERE id='p'")?;
+    assert!(restore(&db, restore_request("item"))?.skipped_links.is_empty());
+    assert_eq!(count(&db, "SELECT count(*) FROM plot_thread_plans")?, 0);
+    Ok(())
+}
+
+#[test]
+fn plot_thread_plan_ignores_unrelated_scene_creation() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    scene_sql(&db, "INSERT INTO tree_nodes(id,project_id,node_type) VALUES ('next','default-project','scene')")?;
+    assert_plan(&db, None, "memo", 3)
+}
+
+#[test]
+fn plot_thread_plan_undo_restores_original_position_only_once() -> anyhow::Result<()> {
+    let (db, deleted) = trash_planned_scene()?;
+    super::notices::undo_scene(&db, &deleted)?;
+    assert_plan(&db, Some("s"), "memo", 4)?;
+    assert!(restore(&db, restore_request("item"))?.skipped_links.is_empty());
+    assert_plan(&db, Some("s"), "memo", 4)
+}
+
+#[test]
+fn plot_thread_plan_legacy_snapshot_restores_scene_without_position() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    scene_sql(&db, "UPDATE trash_link_snapshots SET rows_json=json_remove(rows_json,'$.rows.planPosition')")?;
+    let restored = restore(&db, restore_request("item"))?;
+    assert!(restored.skipped_links.is_empty());
+    assert_eq!(count(&db, "SELECT count(*) FROM tree_nodes WHERE node_type='scene'")?, 1);
+    assert_plan(&db, None, "memo", 3)
+}
+
+#[test]
+fn plot_thread_plan_rejects_a_snapshot_for_another_scene() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    scene_sql(&db, "UPDATE trash_link_snapshots SET rows_json=json_set(rows_json,
+        '$.rows.planPosition[0].after_node_id','another')")?;
+    let restored = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(restored)?["skippedLinks"],
+        json!([{"kind":"plot","reason":"unreadable","count":1}]));
+    assert_plan(&db, None, "memo", 3)
+}
+
+#[test]
+fn plot_thread_plan_rejects_a_thread_from_another_project() -> anyhow::Result<()> {
+    let (db, _) = trash_planned_scene()?;
+    scene_sql(&db, "INSERT INTO projects(id,title) VALUES ('other','他');
+        UPDATE plot_threads SET project_id='other' WHERE id='t'")?;
+    let restored = restore(&db, restore_request("item"))?;
+    assert_eq!(serde_json::to_value(restored)?["skippedLinks"],
+        json!([{"kind":"plot","reason":"mismatch","count":1}]));
+    assert_plan(&db, None, "memo", 3)
 }
 
 #[test]

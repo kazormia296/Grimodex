@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from "vitest";
 import { renderPmDocToMarkdown } from "@/features/export/exportEngine";
-import { pmJsonToMarkdown, markdownToPmJson } from "./markdownBridge";
+import {
+  pmJsonToMarkdown,
+  pmJsonToMarkdownForWrite,
+  markdownToPmJson,
+} from "./markdownBridge";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 
 describe("markdownBridge", () => {
@@ -584,4 +588,35 @@ describe("renderPmDocToMarkdown GFM", () => {
     };
     expect(renderPmDocToMarkdown(JSON.stringify(doc))).toContain("- [x] done");
   });
+});
+
+describe("pmJsonToMarkdownForWrite", () => {
+  const valid = [
+    "",
+    "{}",
+    '{"type":"doc","content":[{"type":"paragraph"}]}',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"一行目"},{"type":"hardBreak"},{"type":"text","text":"二行目"}]}]}',
+  ];
+
+  it.each(valid)(
+    "描画できる本文（%s）は、表示用の変換と 1 バイトも違わない",
+    (json) => {
+      expect(pmJsonToMarkdownForWrite(json)).toBe(pmJsonToMarkdown(json));
+    },
+  );
+
+  it("描画できない本文は投げる（空の行で書き戻さない）", () => {
+    expect(() => pmJsonToMarkdownForWrite('{"type":"doc",')).toThrow();
+    expect(() =>
+      pmJsonToMarkdownForWrite('{"type":"doc","content":[null]}'),
+    ).toThrow();
+  });
+
+  it.each(['{"type":"paragraph"}', "[]", "1"])(
+    "doc でない本文（%s）は投げる（段落の形で書き戻さない）",
+    (json) => {
+      expect(() => pmJsonToMarkdownForWrite(json)).toThrow();
+    },
+  );
 });

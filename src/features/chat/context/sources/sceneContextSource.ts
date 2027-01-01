@@ -40,7 +40,7 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -317,6 +317,18 @@ function parseAliases(json: string | null | undefined): string[] | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function noteContext(
+  node: Pick<TreeNodeData, "id" | "title" | "content" | "aliases">,
+): NoteContext {
+  const aliases = parseAliases(node.aliases);
+  return {
+    id: node.id,
+    title: node.title,
+    content: prosemirrorToSceneText(node.content ?? ""),
+    ...(aliases ? { aliases } : {}),
+  };
 }
 
 function parseTags(json: string | null | undefined): string[] | undefined {
@@ -1050,15 +1062,6 @@ export async function collectSceneContext(
     .map((entry) => entry.id);
 
   const noteById = new Map(noteNodes.map((node) => [node.id, node]));
-  const noteContext = (node: TreeNodeData): NoteContext => {
-    const aliases = parseAliases(node.aliases);
-    return {
-      id: node.id,
-      title: node.title,
-      content: prosemirrorToText(node.content ?? ""),
-      ...(aliases ? { aliases } : {}),
-    };
-  };
   const mentionedNoteIds = new Set(mentionedNotes.map((entry) => entry.id));
   const notes: NoteContext[] = [
     ...mentionedNotes

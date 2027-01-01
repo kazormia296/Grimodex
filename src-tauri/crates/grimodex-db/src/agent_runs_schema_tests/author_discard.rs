@@ -13,19 +13,7 @@ fn running() -> Database {
     };
     agent_runs::start_run_with_checkpoint(&db, &run, &json!({}), "digest").unwrap();
     record_tools(&db, "r", "owner", &["tool"]);
-    age(&db);
     db
-}
-
-fn age(db: &Database) {
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE agent_runs SET activity_at=datetime('now','-1800 seconds')",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
 }
 
 fn interrupt(db: &Database) {
@@ -59,7 +47,10 @@ fn owner_lock_and_version_guard_author_discard() {
     rejected(&db, &workspace, 1, false, MISMATCH);
     drop(holder);
     agent_runs::touch_activity(&db, "r", "owner").unwrap();
-    rejected(&db, &workspace, 0, false, MISMATCH);
+    assert_eq!(
+        discard(&db, &workspace, "r", 0, false).unwrap().status,
+        "discarded"
+    );
 }
 
 #[test]
@@ -114,7 +105,6 @@ fn author_discard_closes_pending_question_and_approval() {
         } else {
             agent_runs::open_approval(&db, &approval("i", "r", "owner", 0)).unwrap();
         }
-        age(&db);
         let state = discard(&db, &temp_workspace(), "r", 1, false).unwrap();
         assert_eq!((state.status.as_str(), state.version), ("discarded", 2));
         assert_eq!(interaction_state(&db, "i").1, "cancelled");
@@ -138,7 +128,6 @@ fn author_discard_excludes_missing_interrupted_and_finalizing_runs() {
         MISMATCH
     );
     interrupt(&db);
-    age(&db);
     rejected(&db, &workspace, 1, false, MISMATCH);
     assert_eq!(
         agent_runs::discard_run(&db, "r", "owner", 1)
@@ -158,7 +147,6 @@ fn author_discard_excludes_missing_interrupted_and_finalizing_runs() {
         "reply",
     )
     .unwrap();
-    age(&db);
     rejected(&db, &workspace, 1, false, MISMATCH);
 }
 

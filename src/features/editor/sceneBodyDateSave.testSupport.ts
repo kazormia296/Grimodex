@@ -216,7 +216,9 @@ export function installSceneStorage(
         .filter(({ command }) => command === "save_scene_body_bundle")
         .map(({ payload }) => payload),
     writeCommands: () => writes.map(({ command }) => command),
-    outsideWrite(patch: Partial<typeof row>) {
+    outsideWrite(patch: Partial<typeof row>, expectedVersion = row.version) {
+      if (expectedVersion !== row.version)
+        throw new Error("stale external write rejected");
       Object.assign(row, patch);
       row.version += 1;
     },

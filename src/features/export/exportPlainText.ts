@@ -1,6 +1,7 @@
 import type { JSONContent } from "@tiptap/core";
 import { currentCodexMentionResolver } from "@/features/codex/mentionNameResolver";
 import {
+  isPlainSnippetWithBlockStart,
   isStoredHtml,
   readStoredBody,
 } from "@/features/editor/document/readStoredBody";
@@ -22,21 +23,9 @@ function createMentionText() {
 
 const inline = new Set(["text", "hardBreak", "ruby", "mention"]);
 
-/** コピー・地図 JSON では、表示と違い、開きタグだけの平文を HTML として補完しない。 */
+/** コピー・地図 JSON では、一覧表示と違い、開きタグだけの平文を HTML として補完しない。 */
 export function exportStoredSnippetText(raw: string): string {
-  if (isStoredHtml(raw)) {
-    // エディタの保存形は先頭の block が閉じ、末尾も block で終わる。hr は空要素。
-    const tag = /^<(\w+)/.exec(raw)![1];
-    if (tag !== "hr" && !raw.includes(`</${tag}>`)) return raw;
-    if (
-      !/(?:<\/(?:p|h[1-6]|blockquote|ul|ol|pre|table|div)>|<hr\b[^<>]*>)\s*$/.test(
-        raw,
-      )
-    ) {
-      return raw;
-    }
-  }
-  return exportPlainText(raw);
+  return isPlainSnippetWithBlockStart(raw) ? raw : exportPlainText(raw);
 }
 
 /** 断片の本文を平文にする（コピー・札・ドラッグ・地図）。平文は改行コードも変えず、保存 HTML と doc だけを変換する。 */

@@ -17,6 +17,12 @@ import {
   zoomFactorFromWheel,
 } from "./timelineZoom";
 import { TimelineContextMenu } from "./TimelineContextMenu";
+import {
+  PlanLaneMenu,
+  TimelinePlanShelf,
+  usePlanSelection,
+  usePlanShelves,
+} from "./TimelinePlanShelf";
 import { PlotMarkerContextMenu } from "./PlotMarkerContextMenu";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import {
@@ -212,6 +218,8 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
     const selectedPlotThreadId = useTimelineStore(
       (s) => s.selectedPlotThreadId,
     );
+    const planSelection = usePlanSelection();
+    const shelves = usePlanShelves();
     const threads = usePlotThreadStore((s) => s.threads);
     const links = usePlotThreadStore((s) => s.links);
     const branches = usePlotThreadStore((s) => s.branches);
@@ -1662,7 +1670,7 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
     // クリック選択で画面外に出ているとき）。横（シーン列）と縦（レーン）両方。
     useEffect(() => {
       if (!isActive) return;
-      if (!showThreads) return;
+      if (!showThreads || planSelection.plan) return;
       const sel = selectedPlotLinkId
         ? `[data-testid="plot-marker-${selectedPlotLinkId}"]`
         : selectedPlotThreadId
@@ -1675,7 +1683,13 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
       if (el && typeof el.scrollIntoView === "function") {
         el.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
-    }, [isActive, selectedPlotLinkId, selectedPlotThreadId, showThreads]);
+    }, [
+      isActive,
+      selectedPlotLinkId,
+      selectedPlotThreadId,
+      showThreads,
+      planSelection.plan,
+    ]);
 
     // マウスホイール（縦回転）でズーム。横スクロールしたいときは Shift+ホイール、
     // またはトラックパッドの横スワイプ（横優位の入力）をブラウザ既定の横スクロール
@@ -1879,7 +1893,10 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
       [forwardedRef],
     );
 
-    if (scenes.length === 0) {
+    if (
+      scenes.length === 0 &&
+      !(showThreads && plotHasLanes && shelves.byThread)
+    ) {
       const __emptyResult = (
         <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
           {t("timeline.noScenes", "シーンがありません")}
@@ -2253,29 +2270,38 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                   <g
                     key={lane.thread.id}
                     data-plot-lane={lane.thread.id}
+                    className="group/lane"
                     data-lane-transform-id={lane.thread.id}
                     style={threadDimStyle(lane.thread.id)}
                   >
                     {/* レーン行のヒット領域（ダブルクリックで最寄りシーンにマーカー追加） */}
-                    <rect
-                      data-testid={`plot-lane-hit-${lane.thread.id}`}
-                      x={0}
-                      y={lane.y - LANE_HEIGHT / 2}
-                      width={totalWidth}
-                      height={LANE_HEIGHT}
-                      fill="transparent"
-                      className="cursor-copy"
-                      onDoubleClick={(e) =>
-                        handleLaneDoubleClick(e, lane.thread.id)
+                    <PlanLaneMenu
+                      onAdd={
+                        shelves.byThread
+                          ? () => void shelves.add(lane.thread.id)
+                          : undefined
                       }
                     >
-                      <title>
-                        {t(
-                          "plotThread.laneHint",
-                          "ダブルクリックでマーカーを追加",
-                        )}
-                      </title>
-                    </rect>
+                      <rect
+                        data-testid={`plot-lane-hit-${lane.thread.id}`}
+                        x={0}
+                        y={lane.y - LANE_HEIGHT / 2}
+                        width={totalWidth}
+                        height={LANE_HEIGHT}
+                        fill="transparent"
+                        className="cursor-copy"
+                        onDoubleClick={(e) =>
+                          handleLaneDoubleClick(e, lane.thread.id)
+                        }
+                      >
+                        <title>
+                          {t(
+                            "plotThread.laneHint",
+                            "ダブルクリックでマーカーを追加",
+                          )}
+                        </title>
+                      </rect>
+                    </PlanLaneMenu>
                     {/* レーン背景線。選択中スレッドはスレッド色で濃く・太く強調する。 */}
                     <line
                       x1={xOf(0)}
@@ -2366,6 +2392,17 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                         pointerEvents="none"
                       />
                     )}
+                    {shelves.byThread && (
+                      <TimelinePlanShelf
+                        lane={lane}
+                        end={totalWidth}
+                        plans={shelves.byThread.get(lane.thread.id) ?? []}
+                        onAdd={() => void shelves.add(lane.thread.id)}
+                        selection={planSelection}
+                        reducedMotion={reducedMotion}
+                        isActive={isActive}
+                      />
+                    )}
                     {/* レーン見出しは下の固定ラベル列（subway と同じカプセル型）で描く。 */}
                   </g>
                 ))}
@@ -2413,6 +2450,22 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                       const cx = xOf(mk.x);
                       const fill = lane.thread.color ?? "var(--primary)";
                       const selected = selectedPlotLinkId === mk.linkId;
+                      const markerButton = {
+                        role: "button",
+                        tabIndex: 0,
+                        "aria-label": `${lane.thread.name || t("plotThread.unnamed")}: ${t("plotThread.marker")} · ${label} ${scenes[mk.x]?.title ?? ""}`,
+                        "aria-pressed": selected,
+                        onKeyDown: (event: React.KeyboardEvent<SVGElement>) => {
+                          if (
+                            !isActive ||
+                            (event.key !== "Enter" && event.key !== " ")
+                          )
+                            return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          onSelectMarker?.(mk.linkId);
+                        },
+                      };
                       const dragging =
                         markerDrag?.linkId === mk.linkId && markerDrag.moved;
                       // 選択中はスレッド色の発光で強調（filter で halo）。foreground(黒)は
@@ -2457,6 +2510,7 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                             data-testid={`plot-marker-${mk.linkId}`}
                             data-phase={mk.phaseType}
                             data-merge-target="true"
+                            {...markerButton}
                             className={markerClass}
                             style={markerStyle}
                             opacity={dragging ? 0.3 : 1}
@@ -2480,6 +2534,7 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                             key={mk.linkId}
                             data-testid={`plot-marker-${mk.linkId}`}
                             data-phase={mk.phaseType}
+                            {...markerButton}
                             className={markerClass}
                             style={markerStyle}
                             opacity={dragging ? 0.3 : 1}
@@ -2508,6 +2563,7 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                           data-testid={`plot-marker-${mk.linkId}`}
                           data-phase={mk.phaseType}
                           data-merge-target={isMergeTarget ? "true" : undefined}
+                          {...markerButton}
                           className={markerClass}
                           style={markerStyle}
                           opacity={dragging ? 0.3 : 1}

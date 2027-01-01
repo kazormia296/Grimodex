@@ -388,6 +388,10 @@ fn evidence_from_individual_links() {
         ),
         (("tool_call", Some("ui"), Some("unknown")), NO_EVIDENCE),
         (
+            ("tool_call", Some("ui"), Some("pending_answer")),
+            NO_EVIDENCE,
+        ),
+        (
             ("ai_audit_execution", Some("mutate"), Some("confirmed")),
             CONFIRMED,
         ),
@@ -480,6 +484,11 @@ fn effect_outcome_pairs() {
         (Some("future_effect"), &[]),
     ];
     for (effect, valid) in pairs {
+        assert_eq!(
+            is_valid_effect_outcome(effect, Some("pending_answer")),
+            effect == Some("ui"),
+            "{effect:?}"
+        );
         for outcome in outcomes {
             assert_eq!(
                 is_valid_effect_outcome(effect, outcome),
@@ -518,7 +527,7 @@ fn storage_strings_round_trip() {
     check_strings!(LinkOutcome,
         Pending => "pending", PendingApproval => "pending_approval", Confirmed => "confirmed",
         Rejected => "rejected", Failed => "failed", Unknown => "unknown", Proposed => "proposed",
-        Applied => "applied", Reverted => "reverted",
+        Applied => "applied", Reverted => "reverted", PendingAnswer => "pending_answer",
     );
 }
 

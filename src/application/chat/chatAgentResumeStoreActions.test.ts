@@ -544,6 +544,15 @@ it("英語の指示文が未読込なら、claim の前に止め、書込みの 
 
 it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添えず、起点と経路を固定して保存する", async () => {
   const { resume, chat } = await setup();
+  const treeIds = ["mention", "note"];
+  claim = () => ({
+    ...claimed,
+    bundle: {
+      ...claimed.bundle,
+      userMessage: { ...user, mentionedSceneIds: treeIds },
+      turn: { ...claimed.bundle.turn, mentionedSceneIds: treeIds },
+    },
+  });
   const { chatContextPreparationComposition } =
     await import("@/application/composition/chatContextPreparationComposition");
   const planner = await import("@/features/chat/context/prepareTurn");
@@ -595,7 +604,7 @@ it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添
     effectiveSceneId: "origin",
     omitUnboundedConversationContext: true,
     commandInstruction: "元の指示",
-    mentionedSceneIds: ["mention"],
+    mentionedSceneIds: treeIds,
     mentionedCodexIds: ["codex"],
   });
   expect(input.messages.map(({ id }: ChatMessage) => id)).toEqual([
@@ -633,7 +642,11 @@ it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添
       "session",
       "user",
       user.content,
-      expect.objectContaining({ id: user.id, createdAt: user.createdAt }),
+      expect.objectContaining({
+        id: user.id,
+        createdAt: user.createdAt,
+        metadata: JSON.stringify({ mentioned_scene_ids: treeIds }),
+      }),
     ],
     [
       "session",
@@ -829,6 +842,29 @@ it.each(["失敗応答", "拒否", "応答喪失"])(
       operationId: notificationRequests()[0]?.operationId,
       word: "abandoned",
     });
+  },
+);
+
+it.each(["取り消し", "会話の切り替え"])(
+  "claim 待ちに%sをした後は not_resumable が届いても通知しない",
+  async (change) => {
+    const { resume, actions, chat } = await setup();
+    const pending = deferred<unknown>();
+    claim = () => pending.promise;
+    const task = resume!();
+    await vi.waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "agent_run_resume",
+        expect.anything(),
+      ),
+    );
+    if (change === "取り消し") actions.stopGeneration();
+    else chat.setState({ activeSessionId: "other-session" });
+    pending.resolve({ status: "not_resumable" });
+    await task;
+    expect(mocks.toast).not.toHaveBeenCalled();
+    expect(events()).toEqual([]);
+    expect(mocks.send).not.toHaveBeenCalled();
   },
 );
 

@@ -79,10 +79,16 @@ export function checkDetailDocument(content: object): DetailContent {
  */
 export function readDetailContent(
   raw: string | null | undefined,
+  kind?: "snippet",
 ): DetailContent {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string" && content.type === "doc") {
     return checkDetailDocument(content);
   }
-  return { readable: true, content: readStoredBody(raw) };
+  return { readable: true, content: readStoredBody(raw, kind) };
+}
+
+/** チャットや選択範囲から保存した断片には、タグで始まる平文もある。 */
+export function readSnippetDetailContent(raw: string): DetailContent {
+  return readDetailContent(raw, "snippet");
 }

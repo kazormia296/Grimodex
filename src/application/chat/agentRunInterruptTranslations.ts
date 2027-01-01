@@ -10,6 +10,9 @@ const translations = {
       discard: "破棄",
       confirmTitle: "中断した実行の確認",
       discardTitle: "途中で止まった返答を破棄しますか？",
+      discardUnfinishedTitle: "前の回を破棄しますか？",
+      discardUnfinishedNotice:
+        "別のパソコンでまだ動いている場合、その回の書き換えや返事が後から入ることがあります。すでに行われた書き換えは取り消されません。",
       discardNotice: "すでに行った書き換えは取り消されません。",
       discardCancel: "やめる",
       discardAccept: "破棄する",
@@ -73,10 +76,13 @@ const translations = {
         "この依頼は保存されていません。先に破棄してから、新しい依頼をしてください。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
       previousRunUnverified: "前の回の状態を、まだ確かめられていません。",
+      recoveryHint:
+        "前の回は、別の画面や別のパソコンで、まだ動いているかもしれません。30 分を過ぎると、続けられるかを確かめられます。",
       checkAgainHint: "少し時間をおいてから、もう一度確かめてください。",
       checkAgain: "もう一度確かめる",
       rewriteRefused: "今回は、AI が書き換えることはできません。",
-      unreadableDiscard: "回の状態を確認できません。破棄することはできます。",
+      unreadableDiscard:
+        "前の回の状態を確認できません。破棄することはできます。",
       showRequest: "依頼文を表示",
       hideRequest: "依頼文を閉じる",
       loadingRequest: "依頼文を読み込んでいます…",
@@ -109,6 +115,9 @@ const translations = {
       discard: "Discard",
       confirmTitle: "Interrupted run",
       discardTitle: "Discard the interrupted response?",
+      discardUnfinishedTitle: "Discard the previous reply?",
+      discardUnfinishedNotice:
+        "If it is still running on another computer, its edits or reply may still arrive later. Edits already made are not undone.",
       discardNotice: "Changes already made will not be undone.",
       discardCancel: "Cancel",
       discardAccept: "Discard response",
@@ -184,6 +193,8 @@ const translations = {
         "The information needed to resume could not be verified.",
       previousRunUnverified:
         "The state of the previous reply has not been confirmed yet.",
+      recoveryHint:
+        "The previous reply may still be running in another window or on another computer. After 30 minutes, you can check whether it can be continued.",
       checkAgainHint: "Please wait a little, then check again.",
       checkAgain: "Check again",
       rewriteRefused: "The AI can't rewrite anything this time.",

@@ -235,26 +235,48 @@ describe("createReadExecutors", () => {
   });
 
   it("get_thread_scenes は AI に見せる節点だけ本文と題を読む", async () => {
+    const ruby = (base: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "ruby", attrs: { base, annotation: "よみ" } }],
+          },
+        ],
+      });
     const { ctx, readSceneBodies } = makeCtx({
+      readSceneBodies: async () =>
+        new Map([
+          ["n1", ruby("秘密の親文字")],
+          ["n2", ruby("ノートの親文字")],
+          ["n3", ruby("東京")],
+        ]),
       answers: {
         plot_threads: [["t1", "Thread", null]],
         plot_thread_scene_links: [
           ["n1", "develop", null, "a0"],
           ["n2", "develop", null, "a1"],
+          ["n3", "develop", null, "a2"],
         ],
         tree_nodes: [
           ["n1", "非公開", "note", "hidden"],
           ["n2", "手動", "note", "suppress"],
+          ["n3", "場面", "scene", null],
         ],
       },
     });
     const result = await createReadExecutors(ctx).get_thread_scenes({
       threadId: "t1",
     });
-    expect(readSceneBodies).toHaveBeenCalledWith(["n2"]);
+    expect(readSceneBodies).toHaveBeenCalledWith(["n2", "n3"]);
+    expect(JSON.stringify(result)).not.toMatch(/秘密の親文字|よみ/u);
     expect(result.content).toMatchObject({
-      sceneCount: 1,
-      scenes: [{ title: "手動" }],
+      sceneCount: 2,
+      scenes: [
+        { title: "手動", excerpt: "\n" },
+        { title: "場面", excerpt: "東京\n" },
+      ],
     });
   });
 

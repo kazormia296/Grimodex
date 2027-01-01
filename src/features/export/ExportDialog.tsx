@@ -21,7 +21,7 @@ import {
 } from "./ExportTree";
 import type { ExportTreeState } from "./ExportTree";
 import { ExportSettingsPanel } from "./ExportSettingsPanel";
-import { generateExport } from "./exportEngine";
+import { SceneBodyRenderError, generateExport } from "./exportEngine";
 import type { TateChuYokoPolicy } from "@/features/editor/tateChuYokoPolicy";
 import { currentCodexMentionResolver } from "@/features/codex/mentionNameResolver";
 import type { ExportSettings } from "./types";
@@ -54,6 +54,16 @@ import {
 } from "./exportDataService";
 import { cn } from "@/lib/utils";
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
+
+// 本文の値が空の場面は、本文を書いていない場面。それ以外は doc の JSON だけを読める。
+function isReadableBody(body: string | null | undefined): boolean {
+  if (!body || body === "{}") return true;
+  try {
+    return JSON.parse(body)?.type === "doc";
+  } catch {
+    return false;
+  }
+}
 
 // ────────────────────────────────────────────────────────────────────
 // 設定のロード/セーブ
@@ -309,6 +319,25 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     includeFullSystemPrompt,
   ]);
 
+  // 失敗の文を出す。題名が空の時は、末尾の区切りを落とす。
+  const fail = (error: string) => {
+    const message = t("export.dialog.exportFailed", { error });
+    toast.error(message.replace(/\s*[:：]\s*$/, ""));
+    return null;
+  };
+  // 出力できない場面は、最初の題名と残りの件数で知らせる
+  const failScenes = ([first, ...rest]: typeof nodes) =>
+    fail(
+      rest.length > 0
+        ? `${first.title} ${t("export.settings.validation.moreCount", { count: rest.length })}`
+        : first.title,
+    );
+  // 描画で止まった場面を、題名で知らせる（題名が引けない時は、今の失敗の文）。
+  const reportUnrenderableScene = (err: SceneBodyRenderError) => {
+    const scene = nodes.find((n) => n.id === err.sceneId);
+    return scene ? failScenes([scene]) : fail(d2aFailureText(err, String(err)));
+  };
+
   // エクスポートコンテンツを生成
   function buildContent(bodies: Record<string, string>): string {
     if (mode === "authorship") {
@@ -370,19 +399,6 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   ): Promise<Record<string, string> | null> {
     // 開示は本文の地図を使わない
     if (mode !== "text") return contentMap;
-    const fail = (error: string) => {
-      const message = t("export.dialog.exportFailed", { error });
-      // 題名が空の時は、末尾の区切りを落とす
-      toast.error(message.replace(/\s*[:：]\s*$/, ""));
-      return null;
-    };
-    // 出力できない場面は、最初の題名と残りの件数で知らせる
-    const failScenes = ([first, ...rest]: typeof nodes) =>
-      fail(
-        rest.length > 0
-          ? `${first.title} ${t("export.settings.validation.moreCount", { count: rest.length })}`
-          : first.title,
-      );
     const selected = nodes.filter(
       (n) => n.nodeType === "scene" && treeState.checkedIds.has(n.id),
     );
@@ -403,9 +419,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
       if (unsaved.length > 0) return failScenes(unsaved);
       const bodies = await loadContentMap();
       if (!run.isCurrent()) return null;
-      // 値が空の場面は本文を書いていない場面なので、key の有無で見る
-      const missing = selected.filter((n) => !Object.hasOwn(bodies, n.id));
-      return missing.length > 0 ? failScenes(missing) : bodies;
+      // 値が空の場面は通すので、読めていないかは値ではなく key の有無で見る
+      const unreadable = selected.filter(
+        (n) => !Object.hasOwn(bodies, n.id) || !isReadableBody(bodies[n.id]),
+      );
+      return unreadable.length > 0 ? failScenes(unreadable) : bodies;
     } catch (err) {
       return run.isCurrent() ? fail(d2aFailureText(err, String(err))) : null;
     } finally {
@@ -430,8 +448,12 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
       setIsCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setIsCopied(false), 1500);
-    } catch {
-      toast.error(t("export.dialog.clipboardFailed"));
+    } catch (err) {
+      if (err instanceof SceneBodyRenderError) {
+        if (run.isCurrent()) reportUnrenderableScene(err);
+      } else {
+        toast.error(t("export.dialog.clipboardFailed"));
+      }
     } finally {
       run.finish(() => setIsCopying(false));
     }
@@ -458,11 +480,15 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
         toast.success(t("export.dialog.exportComplete", { path: savedPath }));
       }
     } catch (err) {
-      toast.error(
-        t("export.dialog.exportFailed", {
-          error: d2aFailureText(err, String(err)),
-        }),
-      );
+      if (err instanceof SceneBodyRenderError) {
+        if (run.isCurrent()) reportUnrenderableScene(err);
+      } else {
+        toast.error(
+          t("export.dialog.exportFailed", {
+            error: d2aFailureText(err, String(err)),
+          }),
+        );
+      }
     } finally {
       run.finish(() => setIsExporting(false));
     }

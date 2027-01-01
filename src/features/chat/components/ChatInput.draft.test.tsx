@@ -26,7 +26,8 @@ import {
 } from "../chatInputDraftStorage";
 import { resetChatInputDraftPurgesForTests } from "../chatInputDraftPurge";
 import { CHAT_INPUT_DRAFT_DEBOUNCE_MS } from "./useChatInputDraftPersistence";
-import { ChatInput } from "./ChatInput";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { ChatInput, restoreSceneMentionChips } from "./ChatInput";
 import * as drafts from "../chatInputDraftStorage";
 import {
   returnQueuedInput,
@@ -155,6 +156,94 @@ describe("ChatInput の書きかけの保存", () => {
     }
   });
 
+  it.each(["Enter", "ボタン"])(
+    "%s で場面とノートを同じ ID 列に入れ、人物の seed と分ける",
+    async (trigger) => {
+      const onSend = vi.fn(async () => true);
+      const { editor } = renderInput(onSend);
+      act(() => {
+        editor().commands.insertContent([
+          {
+            type: "mention",
+            attrs: { id: "scene-a", label: "場面", kind: "scene" },
+          },
+          {
+            type: "mention",
+            attrs: { id: "note-a", label: "資料", kind: "scene" },
+          },
+          {
+            type: "mention",
+            attrs: { id: "person", label: "人物", kind: "codex" },
+          },
+          { type: "text", text: "を確認" },
+        ]);
+      });
+      await act(async () => {
+        if (trigger === "Enter") editor().commands.keyboardShortcut("Enter");
+        else fireEvent.click(screen.getByTestId("chat-send"));
+      });
+      expect(onSend).toHaveBeenCalledWith(
+        expect.stringContaining("を確認"),
+        expect.objectContaining({
+          mentionedSceneIds: ["scene-a", "note-a"],
+          mentionedCodexIds: ["person"],
+        }),
+      );
+    },
+  );
+
+  it("送った Markdown と ID を編集で戻すと、場面・ノートを再送できる", async () => {
+    const onSend = vi.fn<React.ComponentProps<typeof ChatInput>["onSend"]>(
+      async () => true,
+    );
+    const { editor } = renderInput(onSend);
+    const { scenes, nodes } = useTreeStore.getState();
+    useTreeStore.setState({
+      scenes: [{ id: "scene-a", title: "場面", sortOrder: "a0" }],
+      nodes: [
+        {
+          id: "note-a",
+          title: "資料",
+          nodeType: "note",
+        } as (typeof nodes)[number],
+      ],
+    });
+    try {
+      act(() => {
+        editor().commands.insertContent([
+          {
+            type: "mention",
+            attrs: { id: "scene-a", label: "場面", kind: "scene" },
+          },
+          { type: "text", text: "と" },
+          {
+            type: "mention",
+            attrs: { id: "note-a", label: "資料", kind: "scene" },
+          },
+          { type: "text", text: "を確認。特に" },
+          {
+            type: "mention",
+            attrs: { id: "note-a", label: "資料", kind: "scene" },
+          },
+        ]);
+      });
+      await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+      const [markdown, options] = onSend.mock.calls[0];
+      act(() => {
+        editor().commands.setContent(markdown);
+        restoreSceneMentionChips(editor(), options?.mentionedSceneIds ?? []);
+      });
+      await act(async () => fireEvent.click(screen.getByTestId("chat-send")));
+      expect(onSend.mock.calls[1]?.[1]?.mentionedSceneIds).toEqual([
+        "scene-a",
+        "note-a",
+        "note-a",
+      ]);
+    } finally {
+      useTreeStore.setState({ scenes, nodes });
+    }
+  });
+
   it("順番待ちに入れられないメンションは Enter とボタンの後も欄に残る", async () => {
     useChatStore.setState({ isStreaming: true });
     const onSend = vi.fn(async () => true);
@@ -165,6 +254,10 @@ describe("ChatInput の書きかけの保存", () => {
         {
           type: "mention",
           attrs: { id: "scene-a", label: "場面", kind: "scene" },
+        },
+        {
+          type: "mention",
+          attrs: { id: "note-a", label: "資料", kind: "scene" },
         },
         { type: "text", text: "の続き" },
       ]);

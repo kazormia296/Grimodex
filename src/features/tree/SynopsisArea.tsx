@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "./treeStore";
 import { loadSceneContent } from "./api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import {
   captureSynopsisOwner,
@@ -52,7 +52,7 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
       )
         throw new Error();
       const rawContent = await loadSceneContent(nodeId);
-      const content = prosemirrorToText(rawContent);
+      const content = prosemirrorToSceneText(rawContent);
       if (!content?.trim()) {
         toast.warning(t("tree.synopsis.emptySceneWarning"));
         return;
