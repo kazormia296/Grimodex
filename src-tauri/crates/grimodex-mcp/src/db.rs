@@ -490,6 +490,29 @@ pub fn codex_entry_is_base_hidden(
     .context("codex_entry_is_base_hidden query failed")
 }
 
+/// 削除済みなら再送の判定へ進める。非公開の本文は取り出さず、再送も断る。
+pub fn codex_body_for_update(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> Result<Option<(String, i64)>> {
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT CASE WHEN {CODEX_BASE_VISIBLE} THEN e.content END, e.version
+                 FROM codex_entries e WHERE e.id = ?1 AND e.project_id = ?2"
+            ),
+            params![entry_id, project_id],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((None, _)) => anyhow::bail!("Codex entry not found"),
+        Some((Some(content), version)) => Ok(Some((content, version))),
+        None => Ok(None),
+    }
+}
+
 pub fn get_codex_entry_full(
     conn: &Connection,
     project_id: &str,

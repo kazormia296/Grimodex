@@ -1654,32 +1654,56 @@ fn stamp_mcp_body(
     spans: &mut [AuthorshipSpanInput],
     now: &str,
 ) -> anyhow::Result<()> {
-    let (Some(content), Some(span)) = (
-        content.as_mut(),
-        spans
-            .iter_mut()
-            .find(|span| span.source == "ai" && span.model.as_deref() == Some(LANE_CONTENT_MODEL)),
-    ) else {
+    let Some(content) = content else {
         return Ok(());
     };
+    let mut ranges = spans
+        .iter_mut()
+        .filter(|s| s.source == "ai" && s.model.as_deref() == Some(LANE_CONTENT_MODEL))
+        .map(|s| {
+            s.timestamp = Some(now.to_owned());
+            s.from_pos..s.to_pos
+        })
+        .peekable();
+    if ranges.peek().is_none() {
+        return Ok(());
+    }
     let mut doc: Value = serde_json::from_str(content)?;
+    stamp_mcp_ranges(&mut doc, ranges, now);
+    *content = doc.to_string();
+    Ok(())
+}
+
+fn stamp_mcp_ranges(
+    doc: &mut Value,
+    mut ranges: std::iter::Peekable<impl Iterator<Item = std::ops::Range<i64>>>,
+    now: &str,
+) {
     let marks = json!([{"type": "authorship", "attrs": {
         "source": "ai", "model": null, "timestamp": now,
         "chatMessageId": null, "traceId": null,
     }}]);
-    // MCP's Markdown converter stores literal Markdown in paragraph text nodes.
-    for paragraph in doc["content"].as_array_mut().into_iter().flatten() {
-        if paragraph["type"] == "paragraph" {
-            for node in paragraph["content"].as_array_mut().into_iter().flatten() {
+    // Spans cover whole new paragraphs. Reused blocks still advance the UTF-16 cursor.
+    let mut pos = 0;
+    for block in doc["content"].as_array_mut().into_iter().flatten() {
+        let start = pos;
+        pos += grimodex_core::pm_text::walk_pm_text_len(block);
+        while ranges.peek().is_some_and(|range| range.end <= start) {
+            ranges.next();
+        }
+        if pos > start
+            && block["type"] == "paragraph"
+            && ranges
+                .peek()
+                .is_some_and(|range| range.start <= start && pos <= range.end)
+        {
+            for node in block["content"].as_array_mut().into_iter().flatten() {
                 if node["type"] == "text" {
                     node["marks"] = marks.clone();
                 }
             }
         }
     }
-    *content = doc.to_string();
-    span.timestamp = Some(now.to_owned());
-    Ok(())
 }
 
 fn codex_create_request_hash(
@@ -4601,7 +4625,111 @@ pub fn agent_codex_update_with_request_impl(
     agent_codex_update_internal(
         db,
         payload,
-        request_id,
+        request_id.map(|id| CodexUpdateRequest { id, body: None }),
+        tags,
+        None,
+        false,
+        SummaryWriter::Ai,
+    )
+}
+
+/// Keep the version-dependent edit separate from the plain payload used for retries.
+pub enum McpCodexBodyRequest {
+    Missing,
+    Current {
+        version: i64,
+        edit: grimodex_core::codex_body::BodyEdit,
+    },
+}
+
+/// 印の無い本文の文字を、AI か不明の行が 1 文字でも覆うか。
+/// 要約の行は、位置が本文ではなく要約を指すので見ない。
+fn row_covers_unmarked_text(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+    unmarked: &[std::ops::Range<i64>],
+) -> anyhow::Result<bool> {
+    if unmarked.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT from_pos, to_pos FROM authorship_spans
+         WHERE codex_entry_id = ?1 AND phase_id IS NULL AND detail_value_id IS NULL
+           AND model IS NOT ?2 AND source IN ('ai', 'unknown') AND from_pos < to_pos",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![entry_id, LANE_SUMMARY_MODEL])?;
+    while let Some(row) = rows.next()? {
+        let (from, to): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let i = unmarked.partition_point(|range| range.end <= from);
+        if unmarked.get(i).is_some_and(|range| range.start < to) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn apply_mcp_body_edit(
+    payload: &mut AgentCodexUpdatePayload,
+    mut edit: grimodex_core::codex_body::BodyEdit,
+    now: &str,
+) {
+    stamp_mcp_ranges(&mut edit.doc, edit.new_text.into_iter().peekable(), now);
+    let spans = payload.authorship_spans.get_or_insert_default();
+    spans.retain(|s| s.model.as_deref() != Some(LANE_CONTENT_MODEL));
+    let lanes = payload.authorship_span_lanes.get_or_insert_default();
+    lanes.truncate(spans.len());
+    // As in mainOwnedCodexAuthorship, emit only AI spans and let lane_model select the DB lane.
+    grimodex_core::codex_body::visit_authorship(&edit.doc, &mut 0, &mut |range, attrs| {
+        if attrs["source"] != "ai" {
+            return;
+        }
+        let model = attrs["model"].as_str().unwrap_or(LANE_CONTENT_MODEL);
+        let timestamp = attrs["timestamp"].as_str().unwrap_or(now);
+        let chat = attrs["chatMessageId"].as_str();
+        let trace = attrs["traceId"].as_str();
+        if let Some(last) = spans.last_mut().filter(|s| {
+            s.to_pos == range.start
+                && s.model.as_deref() == Some(model)
+                && s.timestamp.as_deref() == Some(timestamp)
+                && s.chat_msg_id.as_deref() == chat
+                && s.trace_id.as_deref() == trace
+        }) {
+            last.to_pos = range.end;
+            return;
+        }
+        spans.push(AuthorshipSpanInput {
+            from_pos: range.start,
+            to_pos: range.end,
+            source: "ai".into(),
+            model: Some(model.into()),
+            timestamp: Some(timestamp.into()),
+            chat_msg_id: chat.map(str::to_owned),
+            trace_id: trace.map(str::to_owned),
+        });
+        lanes.push(Some("content".into()));
+    });
+    payload.content = Some(edit.doc.to_string());
+}
+
+struct CodexUpdateRequest<'a> {
+    id: &'a str,
+    body: Option<McpCodexBodyRequest>,
+}
+
+pub fn mcp_codex_update_impl(
+    db: &Database,
+    payload: AgentCodexUpdatePayload,
+    request_id: &str,
+    tags: Option<&[String]>,
+    body: Option<McpCodexBodyRequest>,
+) -> anyhow::Result<Value> {
+    agent_codex_update_internal(
+        db,
+        payload,
+        Some(CodexUpdateRequest {
+            id: request_id,
+            body,
+        }),
         tags,
         None,
         false,
@@ -4666,7 +4794,7 @@ pub fn renderer_codex_update_wire_impl(
 fn agent_codex_update_internal(
     db: &Database,
     mut payload: AgentCodexUpdatePayload,
-    legacy_request_id: Option<&str>,
+    legacy_request: Option<CodexUpdateRequest<'_>>,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
@@ -4675,7 +4803,8 @@ fn agent_codex_update_internal(
     let request_id = renderer_context
         .as_ref()
         .map(|context| context.request_id.as_str())
-        .or(legacy_request_id);
+        .or_else(|| legacy_request.as_ref().map(|r| r.id));
+    let body = legacy_request.and_then(|r| r.body);
     let request_hash = match renderer_context.as_ref() {
         Some(context) => Some(renderer_codex_request_hash(
             "renderer_agent_codex_update",
@@ -4706,14 +4835,6 @@ fn agent_codex_update_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
-    if payload.surface.as_deref() == Some("mcp")
-        && payload.content.is_some()
-        && payload.authorship_span_lanes.is_some()
-    {
-        // An empty replacement still clears the old content spans.
-        let spans = payload.authorship_spans.get_or_insert_with(Vec::new);
-        stamp_mcp_body(&mut payload.content, spans, &now)?;
-    }
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     db.with_conn_mut(|conn| {
@@ -4731,6 +4852,35 @@ fn agent_codex_update_internal(
                         request.conflict_marker,
                     )?;
                     return serde_json::from_value(existing).map_err(Into::into);
+                }
+            }
+            if payload.surface.as_deref() == Some("mcp")
+                && payload.content.is_some()
+                && payload.authorship_span_lanes.is_some()
+            {
+                let reuse = match body {
+                    Some(McpCodexBodyRequest::Missing) => anyhow::bail!("Codex entry not found"),
+                    Some(McpCodexBodyRequest::Current { version, edit }) => {
+                        // Check the alignment version as well as the version checked by the patch.
+                        if version != payload.base_version {
+                            anyhow::bail!(CodexUpdateVersionConflict {
+                                entry_id: payload.entry_id.clone(),
+                                expected: payload.base_version,
+                                actual: version,
+                            });
+                        }
+                        let covered =
+                            row_covers_unmarked_text(conn, &payload.entry_id, &edit.old_unmarked)?;
+                        (!covered).then_some(edit)
+                    }
+                    None => None,
+                };
+                if let Some(edit) = reuse {
+                    apply_mcp_body_edit(&mut payload, edit, &now);
+                } else {
+                    // Row-only attribution requires a full replacement, not shifted spans.
+                    let spans = payload.authorship_spans.get_or_insert_default();
+                    stamp_mcp_body(&mut payload.content, spans, &now)?;
                 }
             }
             validate_renderer_replay_lineage_in_tx(
