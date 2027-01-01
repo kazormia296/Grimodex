@@ -80,7 +80,7 @@ fn missing_effect_replays_only_the_same_request() {
 }
 
 #[test]
-fn missing_cause_rejects_changed_effect_fresh_and_blank_requests() {
+fn missing_cause_rejects_changed_fresh_blank_and_other_tools_requests() {
     let w = Work::new();
     let mut c = w.start();
     let cause = event(&mut c, "cause");
@@ -91,6 +91,9 @@ fn missing_cause_rejects_changed_effect_fresh_and_blank_requests() {
     assert_not_found(c.call("add_event_relation", args("add", &cause, &other)));
     assert_not_found(c.call("add_event_relation", args("fresh", &cause, &effect)));
     assert_not_found(c.call("add_event_relation", args("  ", &cause, &effect)));
+    // ほかの道具が先に使った番号（出来事の作成と削除）。
+    assert_not_found(c.call("add_event_relation", args("cause", &cause, &effect)));
+    assert_not_found(c.call("add_event_relation", args("delete", &cause, &effect)));
 }
 
 #[test]
@@ -149,4 +152,79 @@ fn manual_relation_is_not_replayed_after_delete() {
     )
     .unwrap();
     assert_not_found(c.call("add_event_relation", args("add", &cause, &effect)));
+}
+
+#[test]
+fn another_work_cannot_replay_the_request_after_delete() {
+    let w = Work::new();
+    w.db()
+        .execute_batch(
+            "INSERT INTO projects(id,title,ai_policy)
+             SELECT 'p2','p2',ai_policy FROM projects WHERE id = 'p1'",
+        )
+        .unwrap();
+    let mut c = w.start();
+    let cause = event(&mut c, "cause");
+    let effect = event(&mut c, "effect");
+    let add = args("add", &cause, &effect);
+    c.ok("add_event_relation", add.clone());
+    delete(&mut c, &cause);
+    let mut other = w.start_project("p2");
+    assert_not_found(other.call("add_event_relation", add));
+}
+
+#[test]
+fn undoing_a_deleted_event_restores_its_scene_link_and_relation() {
+    let w = Work::new();
+    w.db()
+        .execute(
+            "INSERT INTO tree_nodes(id,project_id,node_type,title,content)
+             VALUES('s1','p1','scene','One','{\"type\":\"doc\",\"content\":[]}')",
+            [],
+        )
+        .unwrap();
+    let mut c = w.start();
+    let cause = event(&mut c, "cause");
+    let effect = event(&mut c, "effect");
+    c.ok(
+        "stamp_scene_event",
+        json!({"request_id":"stamp","event_id":cause["id"],"scene_id":"s1"}),
+    );
+    c.ok("add_event_relation", args("add", &cause, &effect));
+    let links = || {
+        let db = w.db();
+        let rows = |sql: &str| -> Vec<Vec<String>> {
+            db.prepare(sql)
+                .unwrap()
+                .query_map([], |r| {
+                    (0..r.as_ref().column_count()).map(|i| r.get(i)).collect()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        (
+            rows("SELECT scene_id,event_id,incarnation_token,kind FROM scene_events"),
+            rows("SELECT project_id,cause_event_id,effect_event_id FROM event_relations"),
+        )
+    };
+    let before = links();
+    assert_eq!((before.0.len(), before.1.len()), (1, 1));
+    let deleted = c.ok(
+        "delete_event",
+        json!({"request_id":"delete","event_id":cause["id"],"base_version":cause["version"]}),
+    );
+    assert_eq!(links(), (vec![], vec![]));
+    agent_writes::agent_undo_journal_impl(
+        &grimodex_db::Database::new(&w.0.join("grimodex.db")).unwrap(),
+        serde_json::from_value(json!({
+            "requestId":"undo-1", "projectId":"p1", "sessionId":"probe-session",
+            "journalId":deleted["undoJournalId"], "direction":"undo", "authorityRoute":"history-replay",
+            "origin":"undo", "caller":"undo-redo-command",
+            "controls":["original-transaction","journal-lineage","typed-writer","occ","change-event","change-feed"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(links(), before);
 }
