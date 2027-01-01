@@ -484,6 +484,111 @@ by Author
       );
     });
 
+    it("フェンス内の章・場面見出しを本文に残し、閉じた後は再び分割する", () => {
+      const body = [
+        "  ~~~~md",
+        "### Not a scene",
+        "~~~",
+        "```",
+        "~~~~ text",
+        "## Not a chapter",
+        "  ~~~~~  ",
+        "END",
+      ].join("\n");
+      const novel = `## Act\n### First\n${body}\n### Second\nNext\n## Act 2`;
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "First", body },
+            { title: "Second", body: "Next" },
+          ],
+        },
+        { title: "Act 2", scenes: [] },
+      ]);
+      expect(parsed.skippedBodyLines).toBe(0);
+    });
+
+    it("~~~ だけの行は場面の区切りのまま、後ろの章と場面を飲み込まない", () => {
+      const novel =
+        "## Act\n### A\n本文\n~~~\n### B\n本文2\n~~~\n## Act 2\n### C\nNext";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "A", body: "本文\n~~~" },
+            { title: "B", body: "本文2\n~~~" },
+          ],
+        },
+        { title: "Act 2", scenes: [{ title: "C", body: "Next" }] },
+      ]);
+    });
+
+    it("飾りの区切り行 ~~~ ◇ ~~~ は場面の区切りのまま、後ろの場面を飲み込まない", () => {
+      const novel = "## Act\n### S1\n~~~ ◇ ~~~\na\n### S2\nb\n~~~";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "S1", body: "~~~ ◇ ~~~\na" },
+            { title: "S2", body: "b\n~~~" },
+          ],
+        },
+      ]);
+    });
+
+    it("章の直後や最初の場面の前の言語名付きの ~~~ は、フェンスとして開かない", () => {
+      const novel =
+        "# T\n~~~markdown\n## Act 1\n### S1\n本文\n~~~\n## Act 2\n### Second\nNext";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        { title: "Act 1", scenes: [{ title: "S1", body: "本文\n~~~" }] },
+        { title: "Act 2", scenes: [{ title: "Second", body: "Next" }] },
+      ]);
+    });
+
+    it("バッククォートの囲みの中の見出しは本文に残り、閉じた後は再び分割する", () => {
+      const novel =
+        "## Act\n### A\n```md\n## X\n### Y\n```\nAfter\n## Act 2\n### B\nNext";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [{ title: "A", body: "```md\n## X\n### Y\n```\nAfter" }],
+        },
+        { title: "Act 2", scenes: [{ title: "B", body: "Next" }] },
+      ]);
+    });
+
+    it("閉じないフェンスがあっても、後ろの章と場面の見出しは区切りとして残す", () => {
+      const novel =
+        "## Act\n### First\n```\ncode\n### Still a scene?\nBODY\n## Act 2\n### Second\nNext";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "First", body: "```\ncode" },
+            { title: "Still a scene?", body: "BODY" },
+          ],
+        },
+        {
+          title: "Act 2",
+          scenes: [{ title: "Second", body: "Next" }],
+        },
+      ]);
+    });
+
+    it("章見出しから最初の場面までに読み飛ばす本文だけを数える", () => {
+      const novel =
+        "# Title\nby Author\n## Act\n\nIntro\n### Scene\nBody\n## Act 2\n  \nOutro";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.skippedBodyLines).toBe(2);
+    });
+
     it("returns empty array when novel.md is missing", () => {
       const { chapters } = parseNovelcrafterZip(makeZip({}));
       expect(chapters).toEqual([]);
