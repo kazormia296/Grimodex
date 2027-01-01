@@ -36,7 +36,12 @@ it("開いている窓の上に出て押せ、Escape は確認だけを閉じる
   act(() => {
     decision = confirmStopActiveTurn("switch", "project_switch");
   });
-  const accept = await screen.findByTestId("chat-stop-confirm-accept");
+  // 初回は確認の画面を遅延読み込みするので、負荷が高いと 1 秒を超える。
+  const accept = await screen.findByTestId(
+    "chat-stop-confirm-accept",
+    {},
+    { timeout: 10_000 },
+  );
   await waitFor(() => {
     const box = accept.getBoundingClientRect();
     const hit = document.elementFromPoint(
