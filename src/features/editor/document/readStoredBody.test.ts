@@ -19,6 +19,7 @@ import {
   expectedShape,
   lineShape,
 } from "@/test-utils/detailNotationFixture";
+import { showsStoredBody } from "../showsStoredBody";
 import { loadEditorDocument } from "./loadEditorDocument";
 import { isStoredHtml, readStoredBody } from "./readStoredBody";
 import {
@@ -95,6 +96,15 @@ async function save(loaded: LoadedEditorDocument): Promise<string> {
 }
 
 describe.each(KINDS)("中央の %s の読込み", (kind) => {
+  it("タグ例は断片だけ平文として読み、表示と保存先を同じ読みで照合する", async () => {
+    const raw = "<p> は段落、<br> は改行";
+    const { loaded } = await open(kind, raw);
+    expect(central.state.doc.textContent).toBe(
+      kind === "snippet" ? raw : " は段落、 は改行",
+    );
+    expect(showsStoredBody(central, raw, loaded.binding.kind)).toBe(true);
+  });
+
   it.each(PLAIN_BODIES)(
     "平文: $name は行ごとの段落で開き、保存して開き直しても同じ",
     async ({ raw, lines }) => {

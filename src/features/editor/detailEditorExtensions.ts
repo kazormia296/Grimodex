@@ -11,11 +11,7 @@
 import { getSchema, type Extensions, type JSONContent } from "@tiptap/core";
 import type { Schema } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
-import {
-  isPlainSnippetWithBlockStart,
-  plainTextDocument,
-  readStoredBody,
-} from "@/features/editor/document/readStoredBody";
+import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { tiptapContentFromDb } from "@/lib/prosemirror";
 
 export const DETAIL_REMOVED_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -83,17 +79,16 @@ export function checkDetailDocument(content: object): DetailContent {
  */
 export function readDetailContent(
   raw: string | null | undefined,
+  kind?: "snippet",
 ): DetailContent {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string" && content.type === "doc") {
     return checkDetailDocument(content);
   }
-  return { readable: true, content: readStoredBody(raw) };
+  return { readable: true, content: readStoredBody(raw, kind) };
 }
 
 /** チャットや選択範囲から保存した断片には、タグで始まる平文もある。 */
 export function readSnippetDetailContent(raw: string): DetailContent {
-  return isPlainSnippetWithBlockStart(raw)
-    ? { readable: true, content: plainTextDocument(raw) }
-    : readDetailContent(raw);
+  return readDetailContent(raw, "snippet");
 }
