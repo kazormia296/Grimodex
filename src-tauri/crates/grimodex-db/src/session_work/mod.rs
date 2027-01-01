@@ -95,6 +95,7 @@ string_enum!(ToolEffect {
 string_enum!(LinkOutcome {
     Pending => "pending",
     PendingApproval => "pending_approval",
+    PendingAnswer => "pending_answer",
     Confirmed => "confirmed",
     Rejected => "rejected",
     Failed => "failed",

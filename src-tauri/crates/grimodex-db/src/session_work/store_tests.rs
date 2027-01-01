@@ -558,6 +558,65 @@ fn stale_stage_links_scope_plans_by_project_and_chat_and_staging_by_project() {
 }
 
 #[test]
+fn pending_answer_is_only_recorded_for_ui() {
+    let db = fixture();
+    add(&db, &["t"]);
+    let pending = Outcome::PendingAnswer;
+    for effect in [
+        Effect::Read,
+        Effect::Mutate,
+        Effect::Destructive,
+        Effect::Stage,
+    ] {
+        assert!(matches!(
+            record(&db, "t", "question", effect, pending),
+            Err(Error::InvalidInput)
+        ));
+    }
+    record(&db, "t", "question", Effect::Ui, pending).unwrap();
+    assert_eq!(
+        active(&db).tasks[0].links[0].outcome,
+        Some(StoredLinkValue::Known(pending))
+    );
+}
+
+#[test]
+fn resolves_pending_answers_once_in_their_project_and_chat() {
+    let db = fixture();
+    add(&db, &["t"]);
+    let ask = |id| record(&db, "t", id, Effect::Ui, Outcome::PendingAnswer);
+    let resolve = |project, chat, id| {
+        write::immediate(&db, |tx| {
+            SessionPlan::main_resolve_pending_answer_links(tx, project, chat, id)
+        })
+    };
+    ask("a").unwrap();
+    ask("b").unwrap();
+    record(&db, "t", "other", Effect::Ui, Outcome::Pending).unwrap();
+    assert!(matches!(
+        resolve(PROJECT, CHAT, Some("")),
+        Err(Error::InvalidInput)
+    ));
+    assert_eq!(resolve(OTHER_PROJECT, CHAT, Some("a")).unwrap(), 0);
+    assert_eq!(resolve(PROJECT, OTHER_CHAT, Some("a")).unwrap(), 0);
+    assert_eq!(resolve(PROJECT, CHAT, Some("a")).unwrap(), 2);
+    assert_eq!(resolve(PROJECT, CHAT, Some("b")).unwrap(), 0);
+    assert_eq!(ask("a").unwrap(), LinkRecord::Unchanged);
+    ask("c").unwrap();
+    assert_eq!(resolve(PROJECT, CHAT, None).unwrap(), 1);
+    let plan = active(&db);
+    for (id, expected) in [
+        ("a", Outcome::Confirmed),
+        ("b", Outcome::Failed),
+        ("c", Outcome::Failed),
+        ("other", Outcome::Pending),
+    ] {
+        let link = plan.tasks[0].links.iter().find(|l| l.ref_id == id).unwrap();
+        assert_eq!(link.outcome, Some(StoredLinkValue::Known(expected)), "{id}");
+    }
+}
+
+#[test]
 fn resolves_only_stale_approval_links_in_the_same_chat_once() {
     let db = fixture();
     add(&db, &["t"]);

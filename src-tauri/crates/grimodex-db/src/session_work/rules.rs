@@ -167,6 +167,9 @@ pub fn is_valid_effect_outcome(effect: Option<&str>, outcome: Option<&str>) -> b
     use LinkOutcome::*;
     use ToolEffect::*;
 
+    if outcome == Some(PendingAnswer.as_str()) {
+        return effect == Some(Ui.as_str());
+    }
     let effect = match effect {
         None | Some("") => return true,
         Some(value) => ToolEffect::parse(value),
