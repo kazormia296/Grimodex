@@ -1046,6 +1046,33 @@ it("HTML のノートの予算が名前の途中で切れても、送信前に�
   expect(sent[0].text).not.toMatch(/@海|空>|境界外|保存した旧名/);
 });
 
+it.each([
+  ["今の場面", 5],
+  ["常時のノート", 5],
+  ["今の場面", ["ab", "cd"]],
+])(
+  "本文の言及：%sで文字列でない text の後ろにある名前も照合して消す（%j）",
+  async (source, text) => {
+    people = [person("suppress")];
+    const body = JSON.parse(mentionBody("が出航する。"));
+    body.content[0].content.unshift({ type: "text", text });
+    const content = JSON.stringify(body);
+    if (source === "今の場面")
+      vi.mocked(loadSceneContent).mockResolvedValueOnce(content);
+    else {
+      saved = { ...note("always"), content };
+      useTreeStore.setState({ nodes: [scene, saved] });
+    }
+    const prepared = await dispatch(request(), undefined, () => {
+      people = [person("hidden")];
+    });
+    expect(prepared.prompt).toContain(`${text}@リノカが出航する。`);
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(sent[0].text).toContain(`${text}が出航する。`);
+    expect(sent[0].text).not.toContain("リノカ");
+  },
+);
+
 it("本文の言及：途中で読めない場面が先にあっても、次の場面の除外した名前だけを消す", async () => {
   people = [person("suppress")];
   const broken = JSON.parse(mentionBody("", "あ".repeat(16)));
