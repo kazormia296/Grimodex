@@ -1525,8 +1525,8 @@ test("recovery closes a fresh Mastra approval with full arguments after owner ex
   assert.deepEqual(rows, [
     {
       approvalStatus: "cancelled",
-      request: "",
-      resolution: "",
+      request: "Create this Codex entry?",
+      resolution: null,
       capabilityState: "not_issued",
       entries: 0,
       claimReceipts: 0,

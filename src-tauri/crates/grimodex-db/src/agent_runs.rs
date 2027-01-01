@@ -2684,20 +2684,25 @@ fn close_unresumable_approvals(
                 AND (?2 IS NULL OR r.run_id=?2)",
         )?;
         let rows = stmt.query_map(params![owner, run_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+            // 台帳は生のバイト列で読む。文字列でない値は、下で中身が壊れたものとして扱う。
+            // 読込そのものの失敗は、ここの ? で取引ごと失敗させる。
+            let ledger = match row.get_ref(2)? {
+                rusqlite::types::ValueRef::Text(bytes) => Some(bytes.to_vec()),
+                _ => None,
+            };
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, ledger))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (interaction_id, tool_call_id, ledger) in pending {
-        // 台帳を読めない・項目が無い・引数が null の行は、再開できないものとして空にする。
-        let has_args = serde_json::from_str::<Vec<LedgerEntry>>(&ledger).is_ok_and(|ledger| {
-            latest_tool_call(&ledger, &tool_call_id, true)
-                .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))
-                .is_ok_and(|entry| !entry.canonical_args.is_null())
+        // 台帳の中身が壊れている（文字列でない・UTF-8 でない・JSON として読めない・項目が無い・
+        // 引数が null）行は、再開できないものとして空にする。
+        let has_args = ledger.is_some_and(|bytes| {
+            serde_json::from_slice::<Vec<LedgerEntry>>(&bytes).is_ok_and(|entries| {
+                latest_tool_call(&entries, &tool_call_id, true)
+                    .or_else(|_| latest_tool_call(&entries, &tool_call_id, false))
+                    .is_ok_and(|entry| !entry.canonical_args.is_null())
+            })
         });
         let changed = if has_args {
             tx.execute(

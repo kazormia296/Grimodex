@@ -203,7 +203,7 @@ fn 全文の無い承認待ちは回収で閉じて空になる() {
 }
 
 #[test]
-fn 承認待ちは閉じ_引数の無い行だけ空にする() {
+fn 承認待ちは閉じて引数の無い行だけ空にする() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["args", "missing", "broken", "question"]);
     waiting(&db, "args", json!({"eventId":"event"}), true);
@@ -702,4 +702,27 @@ fn 終了中の回は承認待ちの例外では回収しない() {
     assert!(recovered.is_empty());
     assert_eq!((runs(&db), interactions(&db)), before);
     assert_eq!(run_state(&db, "r").0, "finalizing");
+}
+
+#[test]
+fn 台帳の中身が壊れていれば回収は止めず空にして閉じる() {
+    // 文字列でない値と、UTF-8 でない文字列。どちらも json_valid を通る形にしてある。
+    for corrupt in [
+        "UPDATE agent_runs SET tool_call_ledger=CAST(tool_call_ledger AS BLOB) WHERE run_id='r'",
+        r#"UPDATE agent_runs SET tool_call_ledger=CAST(CAST('[{"toolCallId":"tool","x":"' AS BLOB) || X'FF' || CAST('"}]' AS BLOB) AS TEXT) WHERE run_id='r'"#,
+    ] {
+        let db = current_schema_memory().expect("schema");
+        seed(&db, &["r"]);
+        waiting(&db, "r", json!({"eventId":"event"}), true);
+        db.with_conn(|conn| {
+            conn.execute_batch(corrupt)?;
+            Ok(())
+        })
+        .expect("corrupt ledger");
+
+        assert_eq!(recover(&db).len(), 1);
+
+        assert_interrupted_by_shutdown(&db, "r");
+        assert_closed(&db, "r");
+    }
 }
