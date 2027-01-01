@@ -74,6 +74,7 @@ import {
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
 } from "@/runtime/workspaceIdentity";
 import {
   hasExternalEditConflictForCenterTab,
@@ -1651,15 +1652,18 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }
     if (ids.length > 1) {
       // 1 つでも本文を読めなければ、どれも消さない。1 つだけの時は deleteNode が確かめる。
-      const stickies = createOwnerStickyMemory(startProjectId);
+      const revision = getWorkspaceBindingRevision();
       const failure = await findDeleteReadFailure(get().nodes, ids, {
-        loadRestoreSnapshot: async (id) => {
-          await stickies.capture(id, treeStickyKeys(id));
-          return api.loadTreeNodeRestoreSnapshot(id);
-        },
+        checkRows: api.checkTreeNodeRestoreRows,
+        loadRestoreSnapshot: api.loadTreeNodeRestoreSnapshot,
         loadSceneContent: api.loadSceneContent,
       });
-      if (get().projectId !== startProjectId) return false;
+      // 読む間に作品か作業場が変わっていたら、別の作品を消さず、知らせも出さない。
+      if (
+        get().projectId !== startProjectId ||
+        getWorkspaceBindingRevision() !== revision
+      )
+        return false;
       if (failure) {
         toast.error(i18next.t("tree.errors.deleteFailed"), {
           description: String(failure.error),

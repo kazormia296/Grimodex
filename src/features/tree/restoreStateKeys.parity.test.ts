@@ -81,7 +81,8 @@ describe("restoreState key set", () => {
     // The function body only (up to its closing brace at column 0), not the
     // code after it, which also names some of these keys.
     const body = text.slice(start, text.indexOf("\n}\n", start));
-    const select = block(body, /\.select\(\{/, "})");
+    expect(body).toContain(".select(RESTORE_ROW_COLUMNS)");
+    const select = block(text, /const RESTORE_ROW_COLUMNS = \{/, "};");
     for (const key of main) {
       expect(
         select.includes(`${key}: treeNodes.${key},`),

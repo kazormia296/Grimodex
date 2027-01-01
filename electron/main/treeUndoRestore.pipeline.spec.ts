@@ -2220,8 +2220,14 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     // 場面を、同じ親の最後の鍵の後ろ（重ならない鍵）に置く。seed の行と鍵が重なると、
     //  取り消しで鍵が振り直され、この試験の前提（取り消し後も同じ行）が崩れる。
     const keyed = await openSqliteInChildProcess(w.dbPath);
-    const last = (await keyed.prepare("SELECT MAX(sort_order) AS k FROM tree_nodes WHERE project_id = ? AND parent_id IS NULL AND id <> ?").get(w.projectId, scene)) as { k: string | null } | undefined;
-    await keyed.prepare("UPDATE tree_nodes SET sort_order = ? WHERE id = ?").run(`${last?.k ?? "a0"}V`, scene);
+    const last = (await keyed
+      .prepare(
+        "SELECT MAX(sort_order) AS k FROM tree_nodes WHERE project_id = ? AND parent_id IS NULL AND id <> ?",
+      )
+      .get(w.projectId, scene)) as { k: string | null } | undefined;
+    await keyed
+      .prepare("UPDATE tree_nodes SET sort_order = ? WHERE id = ?")
+      .run(`${last?.k ?? "a0"}V`, scene);
     await keyed.close();
     const before = withoutToken(await row(w, scene));
     const history = await deleteInTree(w, scene);
@@ -2707,6 +2713,99 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     const history = await deleteInTree(w, id);
     await history.undo();
     expect((await row(w, id)).unplaced_beats_doc).toBe(beats);
+  });
+
+  it("読めないメモを含むまとめての削除は何も消さず、読めるようになれば削除して元のまま取り消せる", async () => {
+    const { w } = await prepare();
+    const api = await treeApi();
+    const [folder, scene, note] = ["read-folder", "read-scene", "read-note"];
+    const node = { projectId: w.projectId, sortOrder: "d3" };
+    await api.createNode({
+      ...node,
+      id: folder,
+      nodeType: "folder",
+      title: "章",
+    });
+    await api.createNode({
+      ...node,
+      id: scene,
+      nodeType: "scene",
+      title: "場面",
+      content: doc("場面の本文"),
+    });
+    await api.createNode({
+      ...node,
+      id: note,
+      parentId: folder,
+      nodeType: "note",
+      title: "メモ",
+      content: doc("メモの本文"),
+    });
+    await api.updateNode(note, { contextMode: "hidden" });
+    const before = withoutToken(await row(w, note));
+    // 取り消しの控えに使う列の読みだけを、メモを含む時に失敗させる。
+    const bridge = (
+      globalThis as unknown as {
+        window: {
+          grimodex: {
+            invoke(
+              cmd: string,
+              args?: Record<string, unknown>,
+            ): Promise<Envelope>;
+          };
+        };
+      }
+    ).window.grimodex;
+    const invoke = bridge.invoke;
+    let refused = 0;
+    const refuseNoteRead: typeof invoke = async (cmd, args) => {
+      const request = JSON.stringify(args ?? {});
+      if (
+        cmd === "db_execute" &&
+        request.includes("placed_beat_preview") &&
+        request.includes(note)
+      ) {
+        refused++;
+        throw new Error("read failed");
+      }
+      return invoke(cmd, args);
+    };
+    const ids = [folder, note, scene];
+    const present = async () =>
+      (
+        await w.rows(
+          "SELECT id FROM tree_nodes WHERE id IN (?, ?, ?) ORDER BY id",
+          ids,
+        )
+      ).map((found) => found.id);
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    useGlobalHistoryStore.getState().clear();
+
+    bridge.invoke = refuseNoteRead;
+    try {
+      expect(await tree.deleteNodes([scene, folder])).toBe(false);
+      expect(await tree.deleteNode(folder)).toBe(false);
+    } finally {
+      bridge.invoke = invoke;
+    }
+    // まとめ読み、1 件ずつの読み、章だけの削除の読み。
+    expect(refused).toBe(3);
+    expect(await present()).toEqual(ids);
+    expect(useGlobalHistoryStore.getState().past).toEqual([]);
+
+    expect(await tree.deleteNodes([scene, folder])).toBe(true);
+    expect(await present()).toEqual([]);
+    await useGlobalHistoryStore.getState().undo();
+    expect(withoutToken(await row(w, note))).toEqual(before);
+    expect(before).toMatchObject({
+      context_mode: "hidden",
+      content: doc("メモの本文"),
+    });
   });
 
   it("本文が空の場面をゴミ箱から未配置ビートとプレビュー付きで復元する", async () => {

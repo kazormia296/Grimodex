@@ -170,11 +170,19 @@ describe("deleteTreeSubtree", () => {
     expect(tree.restorePersisted).toHaveBeenCalledTimes(1);
   });
 
-  it("保管行の控えを読めない時は削除を始めない", async () => {
+  it.each([
+    ["行が無い", () => Promise.resolve(null)],
+    ["行も本文も読めない", () => Promise.reject(new Error("read"))],
+  ])("保管行の控えが%s時は削除を始めない", async (_name, read) => {
     const tree = ports([]);
     tree.archivedScene = { ...node("s", null), archivedAt: "2026-01-01" };
-    tree.loadRestoreSnapshot = vi.fn().mockResolvedValue(null);
+    tree.loadRestoreSnapshot = read;
+    vi.mocked(tree.loadSceneContent).mockImplementation(async () => {
+      await read();
+      return "";
+    });
     await expect(deleteTreeSubtree("s", tree)).resolves.toBe(false);
+    expect(tree.notifyDeleteFailure).not.toHaveBeenCalled();
     expect(tree.deletePersisted).not.toHaveBeenCalled();
     expect(tree.history).toHaveLength(0);
   });

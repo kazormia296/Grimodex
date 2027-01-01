@@ -195,17 +195,31 @@ export async function findDeleteReadFailure(
   nodes: readonly TreeNodeData[],
   rootIds: readonly string[],
   reads: {
+    checkRows(ids: readonly string[]): Promise<unknown>;
     loadRestoreSnapshot(id: string): Promise<unknown>;
     loadSceneContent(id: string): Promise<unknown>;
   },
 ): Promise<{ error: unknown } | null> {
-  const targets = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
-  for (const node of nodes) {
-    if (!targets.has(node.id) || node.archivedAt) continue;
-    if (node.nodeType === "folder") continue;
+  const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
+  const targets = nodes.filter(
+    (node) =>
+      ids.has(node.id) && !node.archivedAt && node.nodeType !== "folder",
+  );
+  try {
+    await reads.checkRows(targets.map((node) => node.id));
+    return null;
+  } catch {
+    // どの項目かと、場面の本文だけは読めるかを、下で 1 件ずつ調べる。
+  }
+  for (const node of targets) {
     try {
       await reads.loadRestoreSnapshot(node.id);
     } catch (error) {
+      debugLog.warn(
+        "tree",
+        "undo snapshot unreadable",
+        `${node.id}: ${rootCause(error)}`,
+      );
       if (node.nodeType !== "scene") return { error };
       try {
         await reads.loadSceneContent(node.id);

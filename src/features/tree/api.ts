@@ -541,6 +541,31 @@ export interface TreeNodeRestoreSnapshot {
   chronicleUnreadable?: true;
 }
 
+const RESTORE_ROW_COLUMNS = {
+  content: treeNodes.content,
+  sourceUri: treeNodes.sourceUri,
+  sourceMtime: treeNodes.sourceMtime,
+  intent: treeNodes.intent,
+  storyTimeOrder: treeNodes.storyTimeOrder,
+  storyTimeLabel: treeNodes.storyTimeLabel,
+  povCharacterId: treeNodes.povCharacterId,
+  locationId: treeNodes.locationId,
+  contextMode: treeNodes.contextMode,
+  aliases: treeNodes.aliases,
+  excludedAliases: treeNodes.excludedAliases,
+  unplacedBeatsDoc: treeNodes.unplacedBeatsDoc,
+  unplacedBeatPreview: treeNodes.unplacedBeatPreview,
+  placedBeatPreview: treeNodes.placedBeatPreview,
+  createdAt: treeNodes.createdAt,
+  chronicleStartTime: treeNodes.chronicleStartTime,
+  chronicleStartMinute: treeNodes.chronicleStartMinute,
+  chronicleStartGranularity: treeNodes.chronicleStartGranularity,
+  chronicleEndTime: treeNodes.chronicleEndTime,
+  chronicleEndMinute: treeNodes.chronicleEndMinute,
+  chronicleEndGranularity: treeNodes.chronicleEndGranularity,
+  chroniclePrecision: treeNodes.chroniclePrecision,
+};
+
 /**
  * Read the row an Undo of a delete must put back, from the database (not from
  * the Tree store: a note's `content` there is the value loaded at open time,
@@ -552,30 +577,7 @@ export async function loadTreeNodeRestoreSnapshot(
 ): Promise<TreeNodeRestoreSnapshot | null> {
   await awaitPendingSceneContentWrite(nodeId);
   const rows = await db
-    .select({
-      content: treeNodes.content,
-      sourceUri: treeNodes.sourceUri,
-      sourceMtime: treeNodes.sourceMtime,
-      intent: treeNodes.intent,
-      storyTimeOrder: treeNodes.storyTimeOrder,
-      storyTimeLabel: treeNodes.storyTimeLabel,
-      povCharacterId: treeNodes.povCharacterId,
-      locationId: treeNodes.locationId,
-      contextMode: treeNodes.contextMode,
-      aliases: treeNodes.aliases,
-      excludedAliases: treeNodes.excludedAliases,
-      unplacedBeatsDoc: treeNodes.unplacedBeatsDoc,
-      unplacedBeatPreview: treeNodes.unplacedBeatPreview,
-      placedBeatPreview: treeNodes.placedBeatPreview,
-      createdAt: treeNodes.createdAt,
-      chronicleStartTime: treeNodes.chronicleStartTime,
-      chronicleStartMinute: treeNodes.chronicleStartMinute,
-      chronicleStartGranularity: treeNodes.chronicleStartGranularity,
-      chronicleEndTime: treeNodes.chronicleEndTime,
-      chronicleEndMinute: treeNodes.chronicleEndMinute,
-      chronicleEndGranularity: treeNodes.chronicleEndGranularity,
-      chroniclePrecision: treeNodes.chroniclePrecision,
-    })
+    .select(RESTORE_ROW_COLUMNS)
     .from(treeNodes)
     .where(eq(treeNodes.id, nodeId));
   const row = rows[0];
@@ -642,6 +644,23 @@ export async function loadTreeNodeRestoreSnapshot(
     restoreState,
     ...(chronicleUnreadable ? { chronicleUnreadable: true } : {}),
   };
+}
+
+/**
+ * まとめての削除の前に、取り消しの控えに使う列を全部の行で読めるかだけを確かめる。
+ * 読めない行が 1 つでもあれば throw する。どの行かは呼ぶ側が 1 件ずつ調べる。
+ */
+export async function checkTreeNodeRestoreRows(
+  nodeIds: readonly string[],
+): Promise<void> {
+  await Promise.all(nodeIds.map((id) => awaitPendingSceneContentWrite(id)));
+  const CHUNK = 500;
+  for (let i = 0; i < nodeIds.length; i += CHUNK) {
+    await db
+      .select(RESTORE_ROW_COLUMNS)
+      .from(treeNodes)
+      .where(inArray(treeNodes.id, nodeIds.slice(i, i + CHUNK)));
+  }
 }
 
 /**
