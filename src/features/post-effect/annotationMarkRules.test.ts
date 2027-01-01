@@ -131,6 +131,7 @@ describe("ドラッグ：動かす・コピーする（ProseMirror の drop と�
 
   it("コピーのドラッグ（修飾キー付き、copy）は、貼り付けと同じく同じ id の印を落とす", () => {
     const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
     const slice = editor.state.doc.slice(3, 5);
     dropSlice(editor, slice, editor.state.doc.content.size - 1, false);
     expect(editor.getText()).toBe("朝に会う。会う");
@@ -314,6 +315,7 @@ describe("再点検の指摘：入れ子の読み手、自動リンク、隣の�
 
   it("URL と空白を含む貼り付け（自動リンクが後から変更を足す）でも、貼った側の同じ id の印は残らない", () => {
     const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
     const copied = editor.state.doc.slice(3, 5).content;
     const tail = editor.state.schema.text(" https://a.example ");
     const pos = editor.state.doc.content.size - 1;
@@ -331,6 +333,7 @@ describe("再点検の指摘：入れ子の読み手、自動リンク、隣の�
 
   it("元の文の直後に同じ語を貼っても、貼った側の印だけを外し、元の印は残る", () => {
     const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
     const copied = editor.state.doc.slice(3, 5).content;
     const tr = editor.state.tr.replaceWith(5, 5, copied);
     tr.setMeta("uiEvent", "paste");
@@ -342,6 +345,7 @@ describe("再点検の指摘：入れ子の読み手、自動リンク、隣の�
 
   it("語の中に印の付いた文字を貼ると、打鍵と同じく印は貼った文字まで続き、適用は断る", () => {
     const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
     const schema = editor.state.schema;
     const injected = schema.text("X", [
       schema.marks.peAnnotation!.create(attrs("a1")),
@@ -370,6 +374,7 @@ describe("再点検の指摘：入れ子の読み手、自動リンク、隣の�
 describe("再点検 2 回目：切って同じ場所に戻す、入れ子の写し", () => {
   it("印の中の「う」を切って同じ場所に貼り戻しても、印と引用は朝に会う全体のまま", () => {
     const editor = makeEditor([marked("朝に会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 1, 5, "朝に会う")]);
     const copied = editor.state.doc.slice(4, 5).content;
     editor.view.dispatch(editor.state.tr.delete(4, 5));
     const tr = editor.state.tr.replaceWith(4, 4, copied);
@@ -383,6 +388,7 @@ describe("再点検 2 回目：切って同じ場所に戻す、入れ子の写�
 
   it("印の中の「に会」を切って同じ場所に貼り戻しても、印は朝に会う全体のまま", () => {
     const editor = makeEditor([marked("朝に会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 1, 5, "朝に会う")]);
     const copied = editor.state.doc.slice(2, 4).content;
     editor.view.dispatch(editor.state.tr.delete(2, 4));
     const tr = editor.state.tr.replaceWith(2, 2, copied);
@@ -411,9 +417,26 @@ describe("再点検 2 回目：切って同じ場所に戻す、入れ子の写�
       tr.setMeta("uiEvent", "paste");
       tr.setMeta("paste", true);
       editor.view.dispatch(tr);
+      applyAnnotationsToEditor(editor, [list[first], list[second]]);
       expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "朝に会う" }]);
       expect(runsOf(editor, "a2")).toEqual([{ from: 3, text: "会う" }]);
       editor.destroy();
     },
   );
+});
+
+describe("再点検 3 回目：同じ字が何度も出る引用の切り戻し", () => {
+  it("「夏の日の夢」の二つ目の「の」を切って同じ場所に貼り戻しても、印は一続きのまま", () => {
+    const editor = makeEditor([marked("夏の日の夢"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 1, 6, "夏の日の夢")]);
+    const copied = editor.state.doc.slice(4, 5).content;
+    editor.view.dispatch(editor.state.tr.delete(4, 5));
+    const tr = editor.state.tr.replaceWith(4, 4, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(editor.getText()).toBe("夏の日の夢。");
+    expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "夏の日の夢" }]);
+    editor.destroy();
+  });
 });

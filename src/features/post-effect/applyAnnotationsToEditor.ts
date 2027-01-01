@@ -23,7 +23,7 @@ export interface ApplyAnnotationsOptions {
   listComplete?: boolean;
 }
 
-const EMPTY_IDS: ReadonlySet<string> = new Set<string>();
+const EMPTY_IDS: ReadonlyMap<string, string> = new Map<string, string>();
 
 function addAnnotationMark(
   tr: Transaction,
@@ -90,7 +90,7 @@ export function applyAnnotationsToEditor(
       }
 
       // 2)〜4) 開いた注釈。
-      const seen: string[] = [];
+      const seen: Array<{ id: string; quote: string }> = [];
       for (const ann of annotations) {
         if (ann.status !== "open") continue;
         const spans = markSpansOf(tr.doc, ann.id);
@@ -105,13 +105,13 @@ export function applyAnnotationsToEditor(
             removeAnnotationMarks(tr, ann.id);
             addAnnotationMark(tr, markType, target, ann);
           }
-          seen.push(ann.id);
+          seen.push({ id: ann.id, quote: ann.textSnapshot ?? "" });
           continue;
         }
         const target = placementSpanFor(tr.doc, ann, placed.has(ann.id));
         if (target) {
           addAnnotationMark(tr, markType, target, ann);
-          seen.push(ann.id);
+          seen.push({ id: ann.id, quote: ann.textSnapshot ?? "" });
         }
       }
       if (seen.length > 0 || closed.size > 0) {

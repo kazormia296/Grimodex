@@ -98,6 +98,7 @@ describe("注釈の印を正本にする作り直し：4 章の操作", () => {
 
   it("赤：コピーして貼った側に下線が出ず、元の側は適用できる", () => {
     const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [ann("open", 3, 5, "会う")]);
     const end = editor.state.doc.content.size - 1;
     editor.commands.setTextSelection(end);
     editor.view.pasteHTML(ANN_HTML);
