@@ -136,6 +136,7 @@ import type {
   MastraAgentTurnStartResult,
   MastraAgentTurnQuestionPayload,
   MastraAgentTurnQuestionToolName,
+  MastraAgentTurnScreenRequestName,
   MastraAgentTurnUiToolResult,
 } from "../shared/mastraAgentTurnWire.js";
 import {
@@ -768,7 +769,10 @@ async function acceptReplyRow(
 }
 
 async function startAdapterPendingUiTool(
-  toolName: Exclude<MastraAgentTurnQuestionToolName, typeof RESERVE_REPLY_ROW>,
+  toolName: Exclude<
+    MastraAgentTurnQuestionToolName,
+    MastraAgentTurnScreenRequestName
+  >,
   args: Readonly<Record<string, unknown>>,
   loop: Partial<MastraAgentTurnStartRequest["loop"]> = {},
   toolContext: Record<string, unknown> = {},
