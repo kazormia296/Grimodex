@@ -30,6 +30,11 @@ it("区切り線で始まり区切り線で終わる保存 HTML は本文だけ�
   expect(exportStoredSnippetText("<hr><p>一<br>二</p><hr>")).toBe("一\n二");
 });
 
+it("末尾が文字の強調の閉じタグでも、平文のタグ例は残す", () => {
+  const memo = "<p> の閉じは </p>、強調は <em>x</em>";
+  expect(exportStoredSnippetText(memo)).toBe(memo);
+});
+
 it.each([
   "段落には <p> を使う",
   "<p> は段落、<br> は改行",

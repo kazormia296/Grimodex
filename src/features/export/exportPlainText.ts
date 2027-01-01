@@ -28,7 +28,13 @@ export function exportStoredSnippetText(raw: string): string {
     // エディタの保存形は先頭の block が閉じ、末尾も block で終わる。hr は空要素。
     const tag = /^<(\w+)/.exec(raw)![1];
     if (tag !== "hr" && !raw.includes(`</${tag}>`)) return raw;
-    if (!/(?:<\/\w+>|<hr\b[^<>]*>)\s*$/.test(raw)) return raw;
+    if (
+      !/(?:<\/(?:p|h[1-6]|blockquote|ul|ol|pre|table|div)>|<hr\b[^<>]*>)\s*$/.test(
+        raw,
+      )
+    ) {
+      return raw;
+    }
   }
   return exportPlainText(raw);
 }
