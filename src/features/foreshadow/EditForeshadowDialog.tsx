@@ -155,16 +155,21 @@ export function EditForeshadowDialog({
       const workspace = captureWorkspaceWriteScope(item.projectId);
 
       const hasPatch = Object.keys(patch).length > 0;
-      const written = hasPatch
-        ? await update(item.id, patch, item.projectId)
-        : undefined;
-      // 切替の後は一覧に項目が無く、題名は保存されない。黙って閉じず、入力を残す。
-      if (hasPatch && written === undefined) {
+      // 一覧に項目が無い時、store は何もせず戻る。ここで知らせ、入力を残す。
+      // 書込みの失敗は store が知らせるので、ここでは重ねて出さない。
+      const listed = useForeshadowStore
+        .getState()
+        .items.some((row) => row.id === item.id);
+      if (hasPatch && !listed) {
         toast.error(
           t("foreshadow.store.updateFailed", "伏線の更新に失敗しました"),
         );
         return;
       }
+      const written = hasPatch
+        ? await update(item.id, patch, item.projectId)
+        : undefined;
+      if (hasPatch && written === undefined) return;
       // 書いた行の版から始める。行が無い時は、一覧の版か開いた項目の版。
       let version =
         written?.version ??

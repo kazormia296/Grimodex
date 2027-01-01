@@ -195,7 +195,7 @@ describe("EditForeshadowDialog", () => {
   it("一覧に項目が無く題名が保存されないときは、更新の失敗を出して入力を残す", async () => {
     const onClose = vi.fn();
     const item = makeItem({ title: "旧タイトル" });
-    mockUpdate.mockResolvedValueOnce(undefined);
+    mockGetForeshadowState.mockReturnValue({ items: [] });
     render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
     fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
       target: { value: "新タイトル" },
@@ -204,11 +204,39 @@ describe("EditForeshadowDialog", () => {
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith("伏線の更新に失敗しました"),
     );
+    expect(mockUpdate).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     expect(
       (screen.getByTestId("edit-foreshadow-title-input") as HTMLInputElement)
         .value,
     ).toBe("新タイトル");
+  });
+
+  it("題名の保存が返ったときは閉じ、失敗の知らせは store に任せて重ねて出さない", async () => {
+    const onClose = vi.fn();
+    const item = makeItem({ title: "旧タイトル" });
+    mockUpdate.mockResolvedValueOnce(makeItem({ version: 2 }));
+    render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
+    fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+      target: { value: "新タイトル" },
+    });
+    fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("保存の書込みが失敗したときは、store の知らせだけにして入力を残す", async () => {
+    const onClose = vi.fn();
+    const item = makeItem({ title: "旧タイトル" });
+    mockUpdate.mockResolvedValueOnce(undefined);
+    render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
+    fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+      target: { value: "新タイトル" },
+    });
+    fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+    expect(toastError).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("secret チェックを表示しない", () => {
