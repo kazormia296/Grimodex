@@ -669,6 +669,18 @@ describe("Mastra memory adapters against the real Native addon", () => {
       },
       ["a", "b", "c", "f"],
     );
+    // 期間の両端は、c と e の保存の時刻。
+    const start = new Date(createdAt.getTime() + 3000);
+    const end = new Date(createdAt.getTime() + 5000);
+    for (const [dateRange, ids] of [
+      [{ start }, ["c", "d", "e", "f"]],
+      // 要約の後の読みは、最後の発言の 1 ミリ秒後から始める。
+      [{ start: new Date(start.getTime() + 1) }, ["d", "e", "f"]],
+      [{ end }, ["a", "b", "c", "d", "e"]],
+      [{ start, end }, ["c", "d", "e"]],
+      [{ start, end, startExclusive: true, endExclusive: true }, ["d"]],
+    ] as const)
+      await compare({ filter: { dateRange } }, [...ids]);
     // An include can add neighbours only from a thread named in the request.
     const foreign = await native.listMessages({
       threadId,

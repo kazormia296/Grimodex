@@ -4564,8 +4564,8 @@ pub fn tree_node_create_wire_with_authority(
                         context.authority_route == "history-replay"
                     });
                 Some(if author_undo {
-                    crate::trash_bin::links::undo(
-                        &tx, &payload.project_id, "scene", &payload.id, &journal_id, Some(receipt),
+                    crate::trash_bin::links::undo_scene(
+                        &tx, &payload.project_id, &payload.id, &journal_id, receipt,
                     )?
                 } else {
                     crate::trash_bin::links::skipped_scene_links(

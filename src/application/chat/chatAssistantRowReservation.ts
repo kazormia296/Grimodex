@@ -2,6 +2,10 @@ import type * as chatApi from "@/features/chat/chatApi";
 import { classifyStreamEnd } from "../../../electron/shared/chatStreamEnd";
 import { cliFailureText } from "@/features/chat/cliFailureText";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import {
+  parseHandoffMetaComment,
+  summariesToSend,
+} from "@/features/chat/conversationHistory";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
@@ -13,11 +17,26 @@ import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 
 export { parseMetadataRecord } from "./chatMessageMetadata";
 
+function markersToSend<
+  T extends Pick<ChatMessage, "content"> & { metadata?: string | null },
+>(messages: readonly T[]): ReadonlySet<T> {
+  const markers = messages
+    .filter((row) => "summary_id" in parseMetadataRecord(row.metadata))
+    .map((row) => ({
+      row,
+      summary: row.content,
+      generation: parseHandoffMetaComment(row.content).generation ?? 1,
+    }))
+    .sort((a, b) => a.generation - b.generation);
+  return new Set(summariesToSend(markers).map(({ row }) => row));
+}
+
 /**
  * 本文のない assistant と、直前に user のない失敗・停止・置換しなかった再生成の
- * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は通し、
- * 交互には数えない。印の無い既存の行は位置で落とさない。要約は live store から列を
- * 作り直すので、`maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
+ * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は
+ * 交互に数えない。マーカーは、`summariesToSend` が選ぶ物だけを通す。印の無い
+ * 既存の行は位置で落とさない。要約は live store から列を作り直すので、
+ * `maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
  */
 export function sendableHistory<
   T extends Pick<ChatMessage, "role" | "content"> & {
@@ -26,10 +45,15 @@ export function sendableHistory<
 >(messages: readonly T[]): T[] {
   const sendable: T[] = [];
   let previousRole: ChatMessage["role"] | null = null;
+  const markers = markersToSend(messages);
   for (const message of messages) {
     const metadata = parseMetadataRecord(message.metadata);
-    if (message.role === "system" || "summary_id" in metadata) {
+    if (message.role === "system") {
       sendable.push(message);
+      continue;
+    }
+    if ("summary_id" in metadata) {
+      if (markers.has(message)) sendable.push(message);
       continue;
     }
     // 欄へ返した文は、表示用の仮行ではなく次の送信からだけ渡す。

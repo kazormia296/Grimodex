@@ -5,7 +5,7 @@ import * as annotationApi from "@/features/post-effect/api";
 import { useAnnotationStore } from "@/features/post-effect/annotationStore";
 import { applyAnnotationsToEditor } from "@/features/post-effect/applyAnnotationsToEditor";
 import {
-  clampMarkRange,
+  markRangeIn,
   prepareAuthorshipFallback,
   resolveAnchorLoads,
   type ResolvedAnchorLoads,
@@ -118,7 +118,7 @@ export function applySceneSidecars(
             for (const { from, to, markName, attrs } of foreshadowMarks) {
               const markType = schema.marks[markName];
               if (!markType) continue;
-              const range = clampMarkRange(from, to, tr.doc.content.size);
+              const range = markRangeIn(tr.doc, from, to);
               if (range)
                 tr.addMark(range.from, range.to, markType.create(attrs));
             }

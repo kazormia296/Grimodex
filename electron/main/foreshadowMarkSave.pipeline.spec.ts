@@ -115,6 +115,24 @@ interface RendererModules {
       baseVersion: number,
       projectId: string,
     ): Promise<unknown>;
+    setSetupStrength(
+      setupId: string,
+      strength: "strong",
+      baseVersion: number,
+    ): Promise<Row>;
+  };
+  "@/features/foreshadow/foreshadowStore": {
+    useForeshadowStore: {
+      getState(): {
+        load(projectId: string): Promise<void>;
+        loadSetups(foreshadowId: string): Promise<void>;
+        removeSetup(setupId: string, foreshadowId: string): Promise<void>;
+        setupsByForeshadowId: Record<
+          string,
+          { id: string; isOrphan: boolean }[]
+        >;
+      };
+    };
   };
   "@/features/tree/api": {
     createNode(data: {
@@ -415,6 +433,55 @@ it("印の付いた文を消して保存できる（版の控えが無い形）"
   await save(binding, doc({ text: "残る", marks: setup("kept", 0) }));
 
   expect(await setupRows("removed")).toEqual([{ from_pos: 3, is_orphan: 1 }]);
+});
+
+it("最後の設置を消した後に取り消すと、古い一覧の「破棄」は行を消さない", async () => {
+  await foreshadow("stale-list");
+  const marked = () =>
+    doc({ text: "設置", marks: setup("stale-list") }, { text: "の文" });
+  const unmarked = () => doc({ text: "の文" });
+  const stored = () =>
+    rows(
+      "SELECT strength, is_orphan FROM foreshadow_setups WHERE id = 'setup-stale-list'",
+    );
+  const { useForeshadowStore } = await renderer(
+    "@/features/foreshadow/foreshadowStore",
+  );
+  const list = async () => {
+    await useForeshadowStore.getState().load(PROJECT);
+    await useForeshadowStore.getState().loadSetups("stale-list");
+  };
+  const shown = () =>
+    useForeshadowStore
+      .getState()
+      .setupsByForeshadowId["stale-list"]!.map((row) => row.isOrphan);
+  const discard = () =>
+    useForeshadowStore.getState().removeSetup("setup-stale-list", "stale-list");
+
+  let binding = await save(await scene("scene-stale-list"), marked());
+  const [{ version }] = await rows<{ version: number }>(
+    "SELECT version FROM foreshadows WHERE id = 'stale-list'",
+  );
+  const api = await renderer("@/features/foreshadow/api");
+  await api.setSetupStrength("setup-stale-list", "strong", version);
+
+  binding = await save(binding, unmarked());
+  expect(await stored()).toEqual([{ strength: "strong", is_orphan: 1 }]);
+  await list();
+  expect(shown()).toEqual([true]);
+
+  // 取り消して保存しても、開いている一覧は「孤立」のまま。
+  binding = await save(binding, marked());
+  await discard();
+  expect(await stored()).toEqual([{ strength: "strong", is_orphan: 0 }]);
+  expect(shown()).toEqual([false]);
+
+  // 本当に孤立した設置は破棄できる。
+  await save(binding, unmarked());
+  await list();
+  await discard();
+  expect(await stored()).toEqual([]);
+  expect(shown()).toEqual([]);
 });
 
 it("移した回収は、移す前の場面の残りの印では戻らない", async () => {

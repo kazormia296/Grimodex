@@ -238,7 +238,7 @@ export {
   removeTurnRows,
   markFailedReply,
   mentionedScenesMetadata,
-  replaceReplyRow,
+  replaceReplyInView,
   retryOptions,
   settleReplyRow,
   userRowApi,

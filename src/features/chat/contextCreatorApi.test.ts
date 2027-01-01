@@ -71,6 +71,14 @@ import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "./store";
 import type { AiModel } from "./types";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { roleSettingKey, ROLE_PROVIDERS_KEY } from "./modelRouting";
+import { useWorkspaceStore } from "@/features/workspace/store";
+
+beforeEach(() => {
+  useWorkspaceStore.setState({
+    activeWorkspacePath: "/workspace",
+    workspaceSwitchInProgress: false,
+  });
+});
 
 function loopResult(finalText: string): AgentLoopResult {
   return {

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import type { Project } from "./api";
 import { GENRE_VALUES } from "./genreOptions";
+import { confirmBeforeProjectCreate } from "./projectCreateConfirm";
 import { listCodexTypes, type CodexType } from "@/features/codex/typeApi";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { cn } from "@/lib/utils";
@@ -122,6 +123,7 @@ export function CreateProjectDialog({
     if (!canSave) return;
     setIsSaving(true);
     try {
+      await confirmBeforeProjectCreate();
       await onCreate({
         title: title.trim(),
         genre,
@@ -134,7 +136,8 @@ export function CreateProjectDialog({
       });
       onClose();
     } catch {
-      // onCreate 側でトースト表示済み。ダイアログは開いたまま再入力を待つ。
+      // 中断を断った時は知らせない。失敗は onCreate 側でトースト表示済み。
+      // どちらもダイアログは開いたまま再入力を待つ。
     } finally {
       setIsSaving(false);
     }

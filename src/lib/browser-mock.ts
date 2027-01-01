@@ -22938,7 +22938,12 @@ export async function createBrowserMock(
     const action = requiredBrowserString(command, payload, "action");
     const baseVersion = requiredBrowserBaseVersion(command, payload);
     browserForeshadowMutationIdentity(payload, command);
-    if (action !== "delete" && action !== "reanchor" && action !== "reinsert") {
+    if (
+      action !== "delete" &&
+      action !== "discard" &&
+      action !== "reanchor" &&
+      action !== "reinsert"
+    ) {
       return { setupId: null, foreshadow: null };
     }
     const root = queryOne(
@@ -22946,7 +22951,7 @@ export async function createBrowserMock(
       [setupId],
     );
     const foreshadowId = root ? String(root.foreshadow_id) : null;
-    if (action === "delete") {
+    if (action === "delete" || action === "discard") {
       return runBrowserForeshadowChildWrite<Record<string, unknown>>({
         command,
         operation: "foreshadow.orphan.resolve",
@@ -22956,7 +22961,7 @@ export async function createBrowserMock(
         conflictMarker: "FORESHADOW_ORPHAN_RESOLVE_IDEMPOTENCY_CONFLICT",
         mutate: () => {
           const current = queryOne(
-            "SELECT foreshadow_id FROM foreshadow_setups WHERE id = ?",
+            "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE id = ?",
             [setupId],
           );
           if (!current) {
@@ -22968,6 +22973,11 @@ export async function createBrowserMock(
                 `/setups/${browserForeshadowJsonPointerSegment(setupId)}`,
               ],
             };
+          }
+          if (action === "discard" && Number(current.is_orphan) === 0) {
+            throw new Error(
+              "FORESHADOW_SETUP_NOT_ORPHANED: the setup is in the body",
+            );
           }
           db.run("DELETE FROM foreshadow_setups WHERE id = ?", [setupId]);
           const changed = db.getRowsModified() === 1;
