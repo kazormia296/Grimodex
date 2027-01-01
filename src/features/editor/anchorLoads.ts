@@ -59,6 +59,16 @@ export function clampMarkRange(
   return clampedFrom < clampedTo ? { from: clampedFrom, to: clampedTo } : null;
 }
 
+/** 位置が、2 単位で 1 字の文字（サロゲートの組）の間か。 */
+function splitsCharacter(doc: Node, pos: number): boolean {
+  if (pos <= 0) return false;
+  const { nodeBefore, nodeAfter } = doc.resolve(pos);
+  return (
+    /[\ud800-\udbff]$/.test(nodeBefore?.text ?? "") &&
+    /^[\udc00-\udfff]/.test(nodeAfter?.text ?? "")
+  );
+}
+
 // 本文に作者の印がない場面だけ、保存済みの行を読み込む。
 export function prepareAuthorshipFallback(doc: Node, spans: SpansValue) {
   const type = doc.type.schema.marks.authorship;
@@ -68,7 +78,13 @@ export function prepareAuthorshipFallback(doc: Node, spans: SpansValue) {
   return (tr: Transaction) => {
     for (const { from, to, attrs } of spansToMarkData(spans)) {
       const range = clampMarkRange(from, to, tr.doc.content.size);
-      if (range) tr.addMark(range.from, range.to, type.create(attrs));
+      if (!range) continue;
+      // 字の途中で印を分けると、本文の字が割れて保存される。その字を含む側へ広げる。
+      tr.addMark(
+        range.from - (splitsCharacter(tr.doc, range.from) ? 1 : 0),
+        range.to + (splitsCharacter(tr.doc, range.to) ? 1 : 0),
+        type.create(attrs),
+      );
     }
   };
 }
