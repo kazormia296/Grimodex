@@ -120,7 +120,12 @@ interface SentMessage {
   content?: unknown;
   isError?: boolean;
 }
-const script: { steps: Step[]; sent: SentMessage[] } = { steps: [], sent: [] };
+const script: {
+  steps: Step[];
+  sent: SentMessage[];
+  /** 書き込みが今の版を読む直前に、1 回だけ挟む。 */
+  beforeVersion?: () => Promise<unknown>;
+} = { steps: [], sent: [] };
 let serial = 0;
 /** 承認を始めた回数を見る。 */
 let begin: { mockClear(): void };
@@ -146,6 +151,12 @@ beforeAll(async () => {
   // AI の設定と応答だけを差し替える。
   const replies: Record<string, unknown> = {
     getAiSettings: async () => '{"provider":"anthropic"}',
+    eventGetVersion: async (projectId: string, eventId: string) => {
+      const before = script.beforeVersion;
+      script.beforeVersion = undefined;
+      await before?.();
+      return native.eventGetVersion!(projectId, eventId);
+    },
     sendAgentMessage: async (args: { messages: SentMessage[] }) => {
       script.sent = args.messages;
       const step = script.steps.shift();
@@ -251,7 +262,7 @@ beforeAll(async () => {
   // 画面の道具の判定が、保存した方針を読むようにする。
   const { useProjectStore } = await renderer("@/features/project/projectStore");
   await useProjectStore.getState().refreshProjects();
-}, 60_000);
+});
 
 afterAll(async () => {
   try {
@@ -511,6 +522,32 @@ describe.each([
     });
   });
 
+  it("書いた後の読みは、同じ応答の中でも新しい内容になり、次の変更の根拠になる", async () => {
+    const id = await aiEvent();
+    const replies = await run([
+      [detail(id)],
+      [list, update(id, { note: "AI2" }), detail(id)],
+      [update(id, { note: "AI3" })],
+      [list, update(id, { title: "題2" }), list],
+      [update(id, { title: "題3" })],
+    ]);
+    for (const reply of replies) succeeded(reply);
+    expect(replies[3]).toContain("AI2");
+    expect(replies[7]).toContain("題2");
+    expect(await event(id)).toMatchObject({ title: "題3", note: "AI3" });
+  });
+
+  it("前後に空白の付いた ID でも、読んで変えられる", async () => {
+    const id = await aiEvent();
+    const spaced = ` ${id} `;
+    const replies = await run([
+      [detail(spaced)],
+      [update(spaced, { note: "AI2" }), setParticipants(spaced)],
+    ]);
+    for (const reply of replies) succeeded(reply);
+    expect(await event(id)).toMatchObject({ note: "AI2" });
+  });
+
   it("読んだ後に別の会話の AI が変えた出来事は、読み直すまで書かない", async () => {
     const id = await aiEvent();
     const replies = await run([
@@ -653,4 +690,24 @@ describe.each([
     }[];
     expect(rows.filter((row) => row.title === title)).toEqual([]);
   });
+});
+
+it("Mastra の回：作者の変更と重なって断られた書き込みの後の読みは、作者の変更を含む", async () => {
+  const id = await aiEvent();
+  const replies = await mastra([
+    [detail(id)],
+    {
+      before: () => {
+        script.beforeVersion = async () =>
+          (await chronicle()).updateEvent(id, PROJECT, { title: "作者の題" });
+      },
+      calls: [detail(id), update(id, { note: "AI2" }), detail(id)],
+    },
+  ]);
+  expect(replies[1]).not.toContain("作者の題");
+  expect(replies[2]).toMatch(/^Error:/);
+  expect(replies[3]).toContain("作者の題");
+  const saved = await event(id);
+  expect(saved).toMatchObject({ title: "作者の題" });
+  expect(saved).not.toMatchObject({ note: "AI2" });
 });

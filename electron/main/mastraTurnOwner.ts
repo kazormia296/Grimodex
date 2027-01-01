@@ -140,6 +140,7 @@ import {
 import { createAgentToolLoop } from "../shared/agentEventReads.js";
 import {
   assertEventDetailRead,
+  eventIdOf,
   eventWriteFailure,
   eventWriteVersion,
   linkedCodexIds,
@@ -3261,12 +3262,14 @@ export function createMastraTurnOwner(
             if (!resolved) throw new Error("Entry not found");
           }
           if (writesReadEvent(name)) {
+            const eventId = eventIdOf(normalized);
+            normalized.eventId = eventId;
             if (typeof backend.eventGetVersion !== "function") {
               throw new Error("MASTRA_AGENT_EVENT_VERSION_UNAVAILABLE");
             }
             const rawVersion = await backend.eventGetVersion(
               turn.projectId,
-              String(normalized.eventId ?? ""),
+              eventId,
             );
             const version: unknown = JSON.parse(rawVersion);
             if (typeof version !== "number" || !Number.isSafeInteger(version)) {
@@ -3353,7 +3356,14 @@ export function createMastraTurnOwner(
           }
         };
         // 承認待ちや拒否の処理では作品の書込みを止めない。
-        return grant ? runProjectWrite(turn, dispatchWrite) : dispatchWrite();
+        try {
+          return await (grant
+            ? runProjectWrite(turn, dispatchWrite)
+            : dispatchWrite());
+        } finally {
+          // 成否によらず、この後の読みは今の保存値から作る。
+          turnReadBindings?.clear();
+        }
       };
       const writeToolBindings = writeToolNames.map((name) => {
         const definition = writeTools?.get(name);

@@ -238,7 +238,7 @@ export function eventUpdateVersion(
 
 /**
  * 出来事の詳細の読みを AI に案内する文。全部の欄が渡らなかった詳細は、同じ読みを勧めない。
- * id は AI が渡した値のまま。
+ * id は AI が渡した値から、前後の空白を除いた物。
  */
 export function readEventDetailFirstText(
   eventId: string,

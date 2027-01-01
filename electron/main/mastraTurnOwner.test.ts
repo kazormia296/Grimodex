@@ -12311,16 +12311,22 @@ describe("MP-5 main-owned question holds", () => {
       { eventId: "event-1", codexEntryIds: ["entry-1"] },
     ],
   ] as const)(
-    "%s は、結ぶ項目の公開を確かめられない時に書かない",
+    "%s は、結ぶ項目の公開を確かめられない時と、AI に隠した時に書かない",
     async (name, method, input) => {
-      const { writer, bind, outcome, queries } = await runCodexUpdate(
-        codexFixture("error"),
-        { name, method, input },
-      );
-      expect(queries[0]?.sql).toContain("context_mode");
-      expect(outcome).toBe("Error: MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
-      expect(bind).not.toHaveBeenCalled();
-      expect(writer).not.toHaveBeenCalled();
+      for (const [read, text] of [
+        [codexFixture("error"), "MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE"],
+        [codexFixture("hidden"), "Entry not found"],
+      ] as const) {
+        const { writer, bind, outcome, queries } = await runCodexUpdate(read, {
+          name,
+          method,
+          input,
+        });
+        expect(queries[0]?.sql).toContain("context_mode");
+        expect(outcome).toBe(`Error: ${text}`);
+        expect(bind).not.toHaveBeenCalled();
+        expect(writer).not.toHaveBeenCalled();
+      }
     },
   );
 
@@ -12511,7 +12517,7 @@ describe("MP-5 main-owned question holds", () => {
         expect(payload).toMatchObject({
           eventId: "event-1",
           title: "Arrival",
-          baseVersion: 3,
+          baseVersion: 2,
         });
       },
     },
@@ -12524,14 +12530,14 @@ describe("MP-5 main-owned question holds", () => {
           eventId: "event-1",
           primaryCodexId: "",
           locationCodexId: "",
-          baseVersion: 3,
+          baseVersion: 2,
         });
       },
     },
   ] as const)(
     "normalizes $name before capability binding and Native dispatch",
     async ({ name, input, method, check }) => {
-      readEvents.set("event-1", 3);
+      readEvents.set("event-1", 2);
       onTestFinished(() => readEvents.clear());
       const writer = vi.fn(async (_payload: unknown) =>
         JSON.stringify({

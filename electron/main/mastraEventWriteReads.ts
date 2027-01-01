@@ -22,7 +22,9 @@ const EVENT_VERSION_TOOLS = new Set<MastraAgentWriteToolName>([
 export const writesReadEvent = (name: MastraAgentWriteToolName): boolean =>
   EVENT_VERSION_TOOLS.has(name);
 
-const eventIdOf = (input: WriteInput): string => String(input.eventId ?? "");
+/** 読みの道具と同じく、前後の空白を除く。 */
+export const eventIdOf = (input: WriteInput): string =>
+  String(input.eventId ?? "").trim();
 
 /**
  * 出来事の書き込みに使う版。全部の欄を AI に渡した版が要る書き込みで、まだ渡していなければ

@@ -14,7 +14,7 @@ vi.mock("./shellCommands.js", () => ({
   registerShellBridgeHandlers: vi.fn(),
 }));
 
-// e1 の詳細を AI が読んだ後の回にする。読みの確認は mastraEventReads の試験で見る。
+// e1 の詳細を AI が読んだ後の回にする。読みの確認は agentEventReads.pipeline.spec.ts で見る。
 vi.mock("../shared/agentEventReads.js", async (original) => {
   const actual =
     await original<typeof import("../shared/agentEventReads.js")>();
