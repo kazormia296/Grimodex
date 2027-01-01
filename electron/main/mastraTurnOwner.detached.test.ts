@@ -21,6 +21,15 @@ vi.mock("./shellCommands.js", () => ({
   registerShellBridgeHandlers: vi.fn(),
 }));
 
+/** e1 の詳細を AI が読んだ後の回にする。 */
+const readEvents = vi.hoisted(() => new Map([["e1", 1]]));
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
+
 afterEach(() => vi.useRealTimers());
 const pending =
   "この書き換えは作者の承認待ちで、まだ実行されていません。同じ書き換えをもう一度出してはいけません。この結果に依らない手順を先に進めてください。結果は後で知らせます。";
@@ -81,7 +90,10 @@ const written = {
 
 function setup(
   calls: (
-    | NonNullable<Parameters<typeof fixture>[0]>[number]
+    | Exclude<
+        NonNullable<Parameters<typeof fixture>[0]>[number],
+        readonly unknown[]
+      >
     | { id: string; name: "get_session_plan"; input: object }
   )[] = [remove],
   settings: {
@@ -543,7 +555,7 @@ it.each(["failure", "overflow"])(
   },
 );
 
-for (const second of [{ ...remove, id: "second" }, tree, ask]) {
+for (const second of [{ ...relation, id: "second" }, tree, ask]) {
   it.each([false, true])(
     `同じ応答の ${second.name} は決着後だけ開く: 停止 %s`,
     async (stop) => {
@@ -592,6 +604,89 @@ for (const second of [{ ...remove, id: "second" }, tree, ask]) {
     },
   );
 }
+
+it("同じ出来事の二つ目の削除は、先の削除が済んだら承認を頼まずに断る", async () => {
+  const h = setup([remove, { ...remove, id: "second" }]);
+  const turn = h.start();
+  await h.opened();
+  expect(h.answer()).toBe("accepted");
+  await expect(turn).resolves.toMatchObject({
+    loopResult: {
+      stoppedReason: "completed",
+      toolCallRecords: [
+        written,
+        { resultSummary: expect.stringContaining("get_event_detail") },
+      ],
+    },
+  });
+  expect(h.begin).toHaveBeenCalledOnce();
+  expect(h.open).toHaveBeenCalledOnce();
+  expect(h.writer).toHaveBeenCalledOnce();
+});
+
+it("詳細を読んでいない出来事の削除は、切り出さず、承認も頼まない", async () => {
+  readEvents.delete("e1");
+  onTestFinished(() => void readEvents.set("e1", 1));
+  const h = setup();
+  await expect(h.start()).resolves.toMatchObject({
+    loopResult: {
+      stoppedReason: "completed",
+      toolCallRecords: [
+        { resultSummary: expect.stringContaining("get_event_detail") },
+      ],
+    },
+  });
+  expect(h.begin).not.toHaveBeenCalled();
+  expect(h.links).not.toHaveBeenCalled();
+  h.notIssued();
+});
+
+it.each(["approved", "failed"])(
+  "切り出した書込みの後の読みは、今の保存値から作る: %s",
+  async (why) => {
+    const clear = vi.fn();
+    const h = setup(
+      [remove, { id: "read", name: "get_event_detail", input: {} }],
+      {
+        options: {
+          loadReadBindings: async () =>
+            ({
+              createTurnReadBindings: async () => ({
+                bindings: [
+                  {
+                    name: "get_event_detail",
+                    description: "read",
+                    readOnly: true,
+                    execute: async () => ({
+                      text: "{}",
+                      summary: "read",
+                      tokensUsed: 1,
+                    }),
+                  },
+                ],
+                clear,
+              }),
+            }) as never,
+        },
+      },
+    );
+    if (why === "failed")
+      h.writer.mockRejectedValueOnce(
+        new Error("event 'e1' version conflict: expected 1, found 2"),
+      );
+    const turn = h.start();
+    await h.opened();
+    await h.loopEnd;
+    const before = clear.mock.calls.length;
+    expect(h.answer()).toBe("accepted");
+    await turn;
+    expect(h.writer).toHaveBeenCalledOnce();
+    expect(clear).toHaveBeenCalledTimes(before + 1);
+    expect(clear.mock.invocationCallOrder.at(-1)).toBeGreaterThan(
+      h.writer.mock.invocationCallOrder[0]!,
+    );
+  },
+);
 
 it.each(["changed", "ttl"])(
   "先行の同じ対象への書込みの後に照合する: %s",
