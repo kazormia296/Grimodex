@@ -264,7 +264,7 @@ function respond(
   current:
     | AgentRunInterruptedStatus
     | {
-        status: "unavailable" | "mastra_active";
+        status: "none" | "unavailable" | "mastra_active";
         runId?: string;
         version?: number;
       } = run,
@@ -1336,7 +1336,7 @@ it("依頼の削除に失敗し、入力欄も元の内容にできない時で�
   await expect(
     deleteMessage(row.id, {
       isCurrent: () => true,
-      canEdit: () => true,
+      canEdit: async () => true,
       stageDraft: () => ({
         apply: vi.fn(),
         rollback: () => {
