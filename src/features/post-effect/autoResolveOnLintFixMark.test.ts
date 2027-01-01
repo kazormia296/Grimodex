@@ -164,7 +164,7 @@ describe("Lint Fix の自動クローズは本文の印に従う", () => {
     editor.destroy();
   });
 
-  it("同じ印が二区間あるときは、印で決めず保存位置と探索で見る（適用と同じ扱い）", () => {
+  it("同じ印が二区間あり、引用が二か所あるときは、どちらの直しでも閉じない", () => {
     const mark = {
       type: "peAnnotation",
       attrs: {
@@ -193,9 +193,9 @@ describe("Lint Fix の自動クローズは本文の印に従う", () => {
       },
     });
     expect(markSpansOf(editor.state.doc, "a1")).toHaveLength(2);
-    expect(closedBy(editor, [typo("a1", FIRST.from, FIRST.to)], FIRST)).toEqual(
-      ["a1"],
-    );
+    const a1 = typo("a1", FIRST.from, FIRST.to);
+    expect(closedBy(editor, [a1], FIRST)).toEqual([]);
+    expect(closedBy(editor, [a1], SECOND)).toEqual([]);
     editor.destroy();
   });
 
@@ -228,11 +228,20 @@ describe("Lint Fix の自動クローズは本文の印に従う", () => {
     editor.destroy();
   });
 
-  it("印の無い注釈は、従来どおり保存位置で見る", () => {
+  it("印の無い注釈で、引用が一か所だけなら、従来どおり閉じる", () => {
+    const editor = editorWith("前置き。" + QUOTE + "。");
+    const a1 = typo("a1", 5, 13);
+    // 印を付けない（未配置）。引用は本文に一か所だけ。
+    expect(closedBy(editor, [a1], { from: 5, to: 13 })).toEqual(["a1"]);
+    editor.destroy();
+  });
+
+  it("印の無い注釈で、同じ引用が二か所あるときは、どちらの直しでも閉じない", () => {
     const editor = editorWith(TEXT);
     const a1 = typo("a1", FIRST.from, FIRST.to);
-    // 印を付けない（二か所・未配置に当たる）。
-    expect(closedBy(editor, [a1], FIRST)).toEqual(["a1"]);
+    // 印を付けない（未配置）。引用は本文に二か所ある。
+    expect(closedBy(editor, [a1], FIRST)).toEqual([]);
+    expect(closedBy(editor, [a1], SECOND)).toEqual([]);
     editor.destroy();
   });
 });
