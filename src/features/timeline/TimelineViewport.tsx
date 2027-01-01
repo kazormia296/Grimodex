@@ -2270,6 +2270,7 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                   <g
                     key={lane.thread.id}
                     data-plot-lane={lane.thread.id}
+                    className="group/lane"
                     data-lane-transform-id={lane.thread.id}
                     style={threadDimStyle(lane.thread.id)}
                   >
@@ -2389,6 +2390,17 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                         r={NODE_R_SINGLE}
                         fill={lane.thread.color ?? "var(--primary)"}
                         pointerEvents="none"
+                      />
+                    )}
+                    {shelves.byThread && (
+                      <TimelinePlanShelf
+                        lane={lane}
+                        end={totalWidth}
+                        plans={shelves.byThread.get(lane.thread.id) ?? []}
+                        onAdd={() => void shelves.add(lane.thread.id)}
+                        selection={planSelection}
+                        reducedMotion={reducedMotion}
+                        isActive={isActive}
                       />
                     )}
                     {/* レーン見出しは下の固定ラベル列（subway と同じカプセル型）で描く。 */}
@@ -2724,25 +2736,6 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
                   })()}
                 </g>
               )}
-              {showThreads &&
-                shelves.byThread &&
-                laneModel.lanes.map((lane) => (
-                  <g
-                    key={lane.thread.id}
-                    data-lane-transform-id={lane.thread.id}
-                    style={threadDimStyle(lane.thread.id)}
-                  >
-                    <TimelinePlanShelf
-                      lane={lane}
-                      end={totalWidth}
-                      plans={shelves.byThread?.get(lane.thread.id) ?? []}
-                      onAdd={() => void shelves.add(lane.thread.id)}
-                      selection={planSelection}
-                      reducedMotion={reducedMotion}
-                      isActive={isActive}
-                    />
-                  </g>
-                ))}
             </svg>
           </div>
           <div

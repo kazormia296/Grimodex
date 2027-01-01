@@ -102,7 +102,10 @@ export default {
 export const EmptyAndThree: StoryObj<typeof ShelfExample> = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(canvas.getByText("予定はまだありません")).toBeVisible();
+    await expect(
+      canvas.getAllByRole("button", { name: "予定を追加" }),
+    ).toHaveLength(2);
+    await expect(canvas.queryByText("予定の棚")).toBeNull();
     await expect(
       canvas.getAllByRole("button", { name: /予定.*案/ }),
     ).toHaveLength(3);

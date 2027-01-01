@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import {
+  _resetQuiescenceParticipantsForTests,
+  flushQuiescenceParticipants,
+} from "@/application/lifecycle/quiescenceParticipants";
+import * as plotApi from "@/features/plot-threads/api";
 import {
   act,
   fireEvent,
@@ -194,10 +201,134 @@ describe("TimelinePanel inspector repro (Phase B)", () => {
   const firstPlan = () =>
     screen.getByRole("button", { name: /復讐の糸.*予定.*未定.*案0/ });
 
-  it("筋ごとに空の棚と3件の予定（位置付きも含む）を表示し、未定のメモと段階を直せる", async () => {
+  describe("予定のメモの保存", () => {
+    beforeEach(() => {
+      vi.mocked(toast.error).mockClear();
+      usePlotThreadStore.setState({
+        activeProjectId: getCurrentProjectId(),
+        updatePlan: usePlotThreadStore.getInitialState().updatePlan,
+      });
+      vi.spyOn(plotApi, "updatePlotThreadPlan").mockImplementation(
+        async (_, plan, version) => ({
+          ...usePlotThreadStore.getState().plans[0],
+          ...plan,
+          version: version + 1,
+        }),
+      );
+      render(<TimelinePanel />);
+      fireEvent.click(firstPlan());
+      fireEvent.change(screen.getByLabelText("メモ"), {
+        target: { value: "最後の一文" },
+      });
+    });
+    afterEach(() => {
+      _resetQuiescenceParticipantsForTests();
+      vi.restoreAllMocks();
+    });
+
+    it.each(["project-load", "window-close"] as const)(
+      "%s の直前に未 blur のメモを書き終える",
+      async (reason) => {
+        const lease = acquireQuiescenceLease(reason);
+        try {
+          await act(() => flushQuiescenceParticipants());
+          expect(usePlotThreadStore.getState().plans[0].note).toBe(
+            "最後の一文",
+          );
+          if (reason === "project-load") {
+            act(() => usePlotThreadStore.getState().resetForProject("other"));
+            await flushQuiescenceParticipants();
+          }
+          expect(plotApi.updatePlotThreadPlan).toHaveBeenCalledExactlyOnceWith(
+            getCurrentProjectId(),
+            expect.objectContaining({ id: "p1", note: "最後の一文" }),
+            0,
+          );
+        } finally {
+          lease.release();
+        }
+      },
+    );
+
+    it("保存失敗を通知して欄に文を残し、再試行できる", async () => {
+      vi.mocked(plotApi.updatePlotThreadPlan).mockRejectedValueOnce(
+        new Error("refused"),
+      );
+      const lease = acquireQuiescenceLease("window-close");
+      try {
+        await expect(flushQuiescenceParticipants()).rejects.toThrow();
+        expect(toast.error).toHaveBeenCalledWith("予定の保存に失敗しました");
+        expect(screen.getByLabelText("メモ")).toHaveValue("最後の一文");
+        await act(() => flushQuiescenceParticipants());
+        expect(usePlotThreadStore.getState().plans[0].note).toBe("最後の一文");
+      } finally {
+        lease.release();
+      }
+    });
+
+    it("保存待ちの間に作品が替わったら同じ ID の予定にも書かない", async () => {
+      fireEvent.blur(screen.getByLabelText("メモ"));
+      act(() => usePlotThreadStore.setState({ activeProjectId: "other" }));
+      await expect(flushQuiescenceParticipants()).rejects.toThrow();
+      expect(plotApi.updatePlotThreadPlan).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith("予定の保存に失敗しました");
+    });
+
+    it("別の予定を選んだ直後に保存しても前の予定だけを書き換える", async () => {
+      fireEvent.click(screen.getByRole("button", { name: /予定.*案1/ }));
+      const lease = acquireQuiescenceLease("project-load");
+      try {
+        await act(() => flushQuiescenceParticipants());
+        expect(usePlotThreadStore.getState().plans.map((p) => p.note)).toEqual([
+          "最後の一文",
+          "案1",
+          "案2",
+        ]);
+        expect(screen.getByLabelText("メモ")).toHaveValue("案1");
+      } finally {
+        lease.release();
+      }
+    });
+  });
+
+  it("予定の選択中も Splitter の左右キーは幅だけを変える", () => {
+    render(<TimelinePanel />);
+    fireEvent.click(firstPlan());
+    const splitter = screen.getByRole("separator");
+    const width = useTimelineStore.getState().inspectorWidth;
+    splitter.focus();
+    fireEvent.keyDown(splitter, { key: "ArrowRight" });
+    expect(useTimelineStore.getState().inspectorWidth).toBeLessThan(width);
+    expect(firstPlan()).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+    expect(useTimelineStore.getState().inspectorWidth).toBe(width);
+    expect(firstPlan()).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("インスペクタ内のボタンでは予定を移動せず、棚のボタンでは移動する", () => {
+    render(<TimelinePanel />);
+    fireEvent.click(firstPlan());
+    const remove = screen.getByRole("button", { name: "予定を削除" });
+    remove.focus();
+    fireEvent.keyDown(remove, { key: "ArrowRight" });
+    expect(firstPlan()).toHaveAttribute("aria-pressed", "true");
+    firstPlan().focus();
+    fireEvent.keyDown(firstPlan(), { key: "ArrowRight" });
+    expect(screen.getByRole("button", { name: /予定.*案1/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("筋ごとに追加ボタンと3件の予定（位置付きも含む）を表示し、未定のメモと段階を直せる", async () => {
     useTimelineStore.setState({ inspectorOpen: false });
     render(<TimelinePanel />);
-    expect(screen.getAllByText("予定はまだありません")).toHaveLength(3);
+    expect(screen.queryAllByText("予定はまだありません")).toHaveLength(0);
+    expect(screen.queryByText("予定の棚")).toBeNull();
+    expect(screen.getAllByTitle("予定を追加")).toHaveLength(4);
+    expect(
+      screen.getByRole("group", { name: /復讐の糸.*予定の棚/ }),
+    ).toBeTruthy();
     expect(
       screen.getAllByRole("button", { name: /復讐の糸.*予定.*案/ }),
     ).toHaveLength(3);
@@ -214,7 +345,11 @@ describe("TimelinePanel inspector repro (Phase B)", () => {
     fireEvent.blur(note);
     const { updatePlan } = usePlotThreadStore.getState();
     await waitFor(() =>
-      expect(updatePlan).toHaveBeenCalledWith("p1", { note: "追記" }),
+      expect(updatePlan).toHaveBeenCalledWith(
+        "p1",
+        { note: "追記" },
+        { preexistingDraft: false },
+      ),
     );
     fireEvent.change(phase, { target: { value: "turn" } });
     await waitFor(() =>
@@ -335,7 +470,7 @@ describe("TimelinePanel inspector repro (Phase B)", () => {
     act(() => usePlotThreadStore.setState({ plansReadable: false }));
     expect(screen.queryByText("予定の削除")).toBeNull();
     expect(screen.queryByText("予定を削除")).toBeNull();
-    expect(screen.queryByText("予定の棚")).toBeNull();
+    expect(screen.queryByRole("group", { name: /予定の棚/ })).toBeNull();
     expect(screen.queryByLabelText("メモ")).toBeNull();
     expect(screen.queryByLabelText("段階")).toBeNull();
     fireEvent.contextMenu(screen.getByTestId("plot-lane-hit-t1"));

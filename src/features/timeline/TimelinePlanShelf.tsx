@@ -11,7 +11,10 @@ import {
 } from "@/components/ui/context-menu";
 import type { PlotThreadPlan } from "@/db/schema";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
-import type { PlotLane } from "@/features/plot-threads/plotThreadLaneModel";
+import {
+  LANE_HEIGHT,
+  type PlotLane,
+} from "@/features/plot-threads/plotThreadLaneModel";
 import { generateKeyBetween } from "@/features/tree/fractionalIndex";
 import { useTimelineStore } from "./timelineStore";
 
@@ -147,7 +150,8 @@ export function TimelinePlanShelf({
   );
   const name = thread.name || t("plotThread.unnamed");
   const color = thread.color ?? "var(--primary)";
-  const width = Math.min(244, end);
+  const width = Math.min(244, end, plans.length ? 24 * plans.length + 36 : 24);
+  const height = 16;
 
   useEffect(() => {
     if (isActive && selected)
@@ -161,6 +165,9 @@ export function TimelinePlanShelf({
     const panel = ref.current?.closest<HTMLElement>(
       '[data-testid="timeline-panel"]',
     );
+    const viewport = ref.current?.closest(
+      '[data-testid="timeline-scroll-container"]',
+    );
     // パネルの通常の Delete（筋の削除）より先に、予定の操作だけを受け取る。
     function onKey(event: KeyboardEvent) {
       if (
@@ -168,8 +175,13 @@ export function TimelinePlanShelf({
         event.metaKey ||
         event.altKey ||
         event.isComposing ||
-        (event.target instanceof HTMLElement &&
-          event.target.matches("input,textarea,select,[contenteditable=true]"))
+        event.defaultPrevented ||
+        (event.target !== panel &&
+          event.target !== viewport &&
+          !(
+            event.target instanceof HTMLButtonElement &&
+            ref.current?.contains(event.target)
+          ))
       )
         return;
       if (!selected) {
@@ -197,7 +209,13 @@ export function TimelinePlanShelf({
   }, [isActive, atEnd, lane.markers, plans, selected, selection]);
 
   return (
-    <foreignObject x={end - width} y={lane.y + 14} width={width} height={28}>
+    <foreignObject
+      x={end - width}
+      y={lane.y + LANE_HEIGHT / 2 - height}
+      width={width}
+      height={height}
+      pointerEvents="none"
+    >
       <div
         ref={ref}
         role="group"
@@ -206,56 +224,58 @@ export function TimelinePlanShelf({
           if (event.key === "Enter" || event.key === " ")
             event.stopPropagation();
         }}
-        className="flex h-full items-center gap-1 rounded-md border border-border bg-card px-1 text-[11px] text-muted-foreground"
+        className={
+          plans.length
+            ? "flex h-full items-center gap-1 rounded-md bg-card px-1 ring-1 ring-inset ring-border"
+            : "h-full"
+        }
       >
-        <span className="shrink-0">{t("plotThread.planShelf")}</span>
-        <div className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none]">
-          {!plans.length && (
-            <span className="truncate">{t("plotThread.planShelfEmpty")}</span>
-          )}
-          {plans.map((plan, i) => {
-            const phase = plan.phaseType
-              ? t(`plotThread.phaseType.${plan.phaseType}`)
-              : t("plotThread.phaseUndecided");
-            const label =
-              `${name}: ${t("plotThread.plan")} ${i + 1} · ${phase} ${plan.note}`.trim();
-            const active = plan === selected;
-            return (
-              <button
-                key={plan.id}
-                type="button"
-                aria-label={label}
-                title={label}
-                aria-pressed={active}
-                onClick={() => selection.select(plan)}
-                className="flex size-6 shrink-0 items-center justify-center rounded hover:bg-accent focus-visible:outline-offset-[-2px] aria-pressed:ring-2 aria-pressed:ring-inset aria-pressed:ring-foreground"
-              >
-                <Diamond
-                  aria-hidden
-                  size={16}
-                  color={color}
-                  strokeWidth={active ? 3 : 2}
-                  style={{
-                    filter: active
-                      ? `drop-shadow(0 0 5px ${color})`
-                      : undefined,
-                  }}
-                  className={
-                    !reducedMotion && !previous.current.has(plan.id)
-                      ? "plot-marker-in"
-                      : undefined
-                  }
-                />
-              </button>
-            );
-          })}
-        </div>
+        {plans.length > 0 && (
+          <div className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none]">
+            {plans.map((plan, i) => {
+              const phase = plan.phaseType
+                ? t(`plotThread.phaseType.${plan.phaseType}`)
+                : t("plotThread.phaseUndecided");
+              const label =
+                `${name}: ${t("plotThread.plan")} ${i + 1} · ${phase} ${plan.note}`.trim();
+              const active = plan === selected;
+              return (
+                <button
+                  key={plan.id}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  aria-pressed={active}
+                  onClick={() => selection.select(plan)}
+                  className="pointer-events-auto flex h-4 w-6 shrink-0 items-center justify-center rounded hover:bg-accent focus-visible:outline-offset-[-2px] aria-pressed:ring-2 aria-pressed:ring-inset aria-pressed:ring-foreground"
+                >
+                  <Diamond
+                    aria-hidden
+                    size={14}
+                    color={color}
+                    strokeWidth={active ? 3 : 2}
+                    style={{
+                      filter: active
+                        ? `drop-shadow(0 0 5px ${color})`
+                        : undefined,
+                    }}
+                    className={
+                      !reducedMotion && !previous.current.has(plan.id)
+                        ? "plot-marker-in"
+                        : undefined
+                    }
+                  />
+                </button>
+              );
+            })}
+          </div>
+        )}
         <button
           type="button"
           onClick={onAdd}
           aria-label={t("plotThread.addPlan")}
           title={t("plotThread.addPlan")}
-          className="flex size-6 shrink-0 items-center justify-center rounded text-foreground hover:bg-accent"
+          className={`pointer-events-auto flex h-4 w-6 shrink-0 items-center justify-center rounded hover:bg-accent focus-visible:outline-offset-[-2px] ${plans.length ? "text-foreground" : "text-muted-foreground/60 group-hover/lane:text-foreground focus:text-foreground"}`}
         >
           <Plus size={14} />
         </button>

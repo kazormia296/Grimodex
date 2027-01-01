@@ -13,6 +13,7 @@ import { PlotBranchEditor } from "./PlotBranchEditor";
 import { PlotMarkerDeleteConfirmDialog } from "./PlotMarkerDeleteConfirmDialog";
 import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import {
   useLatestValueDraftController,
   type LatestValueDraftPersistContext,
@@ -221,13 +222,14 @@ export function PlotMarkerInspector({
   const { plan, confirming, confirm } = usePlanSelection();
   const item = link ?? plan;
   // updatePlan は保存開始時の行を基にする。メモの blur と段階変更を直列にする。
+  const project = usePlotThreadStore((s) => s.activeProjectId);
   const pending = useRef(Promise.resolve());
   const writePlan = (write: () => Promise<void>) => {
-    const project = usePlotThreadStore.getState().activeProjectId;
     const result = pending.current.then(() => {
       const state = usePlotThreadStore.getState();
-      if (state.activeProjectId === project && state.plansReadable)
-        return write();
+      if (state.activeProjectId !== project || !state.plansReadable)
+        throw new Error("Plot plan is unavailable");
+      return write();
     });
     pending.current = result.catch(() => {
       toast.error(t("plotThread.planSaveFailed"));
@@ -351,7 +353,9 @@ export function PlotMarkerInspector({
                   {t("plotThread.note", "メモ")}
                 </span>
                 <NoteEditor
-                  key={`${plan ? "plan" : "marker"}:${item.id}`}
+                  key={
+                    plan ? `plan:${project}:${plan.id}` : `marker:${item.id}`
+                  }
                   participantId={
                     plan
                       ? `plot-plan-note:${plan.id}`
@@ -364,10 +368,21 @@ export function PlotMarkerInspector({
                       : t("plotThread.notePlaceholder", "このマーカーのメモ")
                   }
                   onCommit={(next, context) => {
-                    if (plan)
+                    if (plan) {
+                      // blur・選択替えで列に入れた直後に切替が始まる場合もある。
+                      const admitted = canScheduleQuiescenceMutation(context);
                       return writePlan(() =>
-                        updatePlan(plan.id, { note: next }),
+                        updatePlan(
+                          plan.id,
+                          { note: next },
+                          {
+                            preexistingDraft:
+                              context.preexistingDraft ||
+                              (admitted && !canScheduleQuiescenceMutation()),
+                          },
+                        ),
                       );
+                    }
                     if (!link) return;
                     if (context.preexistingDraft) {
                       return updateMarker(

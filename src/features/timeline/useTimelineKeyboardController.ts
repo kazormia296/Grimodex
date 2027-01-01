@@ -60,13 +60,14 @@ export function useTimelineKeyboardController({
     function handlePlainKeyDown(e: KeyboardEvent) {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.shiftKey && e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
-      if (!containerRef.current?.contains(document.activeElement)) return;
-      const active = document.activeElement as HTMLElement | null;
+      const active = document.activeElement;
+      if (e.defaultPrevented || !containerRef.current?.contains(active)) return;
       if (
-        active &&
-        (active.tagName === "INPUT" ||
-          active.tagName === "TEXTAREA" ||
-          active.isContentEditable)
+        active !== containerRef.current &&
+        active !== viewportRef.current &&
+        !active?.matches(
+          '[data-testid^="plot-marker-"][role="button"], [data-plot-lane] button',
+        )
       )
         return;
 
@@ -311,6 +312,7 @@ export function useTimelineKeyboardController({
     return () => document.removeEventListener("keydown", handlePlainKeyDown);
   }, [
     containerRef,
+    viewportRef,
     nodes,
     scenes,
     clearSelection,
