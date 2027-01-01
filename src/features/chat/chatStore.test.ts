@@ -3336,7 +3336,10 @@ describe("useChatStore", () => {
 
     describe("送信の準備を待つ間に始めた削除", () => {
       /** 準備を待たせたまま送り、`start` で削除を始めてから、準備を進める。 */
-      async function sendAround<T>(start: () => T) {
+      async function sendAround<T>(
+        start: () => T,
+        send = () => chat().sendMessage("Aの追加"),
+      ) {
         const preparing = deferred<void>();
         const gate = deferred<void>();
         onTestFinished(() => {
@@ -3345,7 +3348,7 @@ describe("useChatStore", () => {
         });
         vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
         void enqueueSessionMutation(() => preparing.promise);
-        const sending = chat().sendMessage("Aの追加");
+        const sending = send();
         const deletion = start();
         expect(chatApi.deleteMessages).toHaveBeenCalledOnce();
         return { preparing, gate, sending, deletion };
@@ -3459,9 +3462,18 @@ describe("useChatStore", () => {
         "資料の検索",
         "モデル",
         "作業場の開き直し",
+        "伏線の焦点",
       ])(
         "削除を待つ間に%sが変わったら、送信も行の追加もしない",
         async (change) => {
+          if (change === "伏線の焦点") {
+            useChatStore.setState({
+              threadFocusOverride: { threadId: "thread", title: "伏線" },
+            });
+            onTestFinished(() =>
+              useChatStore.setState({ threadFocusOverride: null }),
+            );
+          }
           const { preparing, gate, sending, deletion } = await sendAround(() =>
             chat().deleteMessage("A3"),
           );
@@ -3474,6 +3486,8 @@ describe("useChatStore", () => {
             useChatStore.setState({ agentMode: !chat().agentMode });
           else if (change === "資料の検索")
             useChatStore.setState({ ragEnabled: !chat().ragEnabled });
+          else if (change === "伏線の焦点")
+            useChatStore.setState({ threadFocusOverride: null });
           else if (change === "作業場の開き直し")
             setCurrentImeWorkspaceIdentity({
               path: "/workspace/chat-store-test",
@@ -3499,19 +3513,21 @@ describe("useChatStore", () => {
       );
 
       it("作り直す返答が消えたら、送信も行の追加もしない", async () => {
-        const preparing = deferred<void>();
-        const gate = deferred<void>();
-        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
-        void enqueueSessionMutation(() => preparing.promise);
-        const regeneration = chat().regenerate("A3");
-        const deletion = chat().deleteMessage("A2");
+        const { preparing, gate, sending, deletion } = await sendAround(
+          () => chat().deleteMessage("A3"),
+          () =>
+            chat().sendMessage("Aの別の依頼", undefined, {
+              _replaceAssistantMessageId: "A3",
+              _sourceUserMessage: historyA[2],
+            }),
+        );
         preparing.resolve();
         await new Promise((resolve) => setTimeout(resolve, 20));
         gate.resolve();
-        await Promise.all([deletion, regeneration]);
+        await Promise.all([deletion, sending]);
         expect(mockSendChatMessageStream).not.toHaveBeenCalled();
         expect(mockAddMessage).not.toHaveBeenCalled();
-        expect(chat().messages).toEqual(historyA.slice(0, 2));
+        expect(chat().messages).toEqual(historyA.slice(0, 3));
       });
 
       it("編集の削除に失敗したら、送信も行の追加もしない", async () => {
