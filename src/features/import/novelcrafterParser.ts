@@ -30,7 +30,7 @@ export interface ParsedCodexEntry {
   content: string;
   /** Raw key-value fields from entry.md frontmatter, imported as custom detail values */
   fields?: Record<string, string>;
-  contextMode: "always" | "mentioned" | "hidden";
+  contextMode: "always" | "mentioned" | "suppress" | "hidden";
   /** JSON-serialised {name,color}[] for TagCacheItem compatibility */
   tagsCache: string;
   /** Raw image bytes for thumbnail (thumbnail.jpg), if present */
@@ -346,9 +346,10 @@ function parseFrontmatter(md: string): {
 
 function resolveContextMode(
   attrs: NcAttributes,
-): "always" | "mentioned" | "hidden" {
+): ParsedCodexEntry["contextMode"] {
   if (attrs.alwaysIncludeInContext) return "always";
   if (attrs.doNotTrack) return "hidden";
+  if (attrs.noAutoInclude === true) return "suppress";
   return "mentioned";
 }
 
@@ -364,7 +365,7 @@ interface NcAttributes {
   tags: string[];
   alwaysIncludeInContext: boolean;
   doNotTrack: boolean;
-  noAutoInclude: boolean;
+  noAutoInclude?: boolean;
 }
 
 interface NcMetadata {
