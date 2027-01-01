@@ -836,6 +836,25 @@ function recoveryFloorAt(activityAt: unknown) {
     : NaN;
 }
 
+// 持ち主が別で承認待ちの回。承認の閉鎖は活動時刻の下限に依らず、読み直しで確かめる。
+function pendingApproval(view: RunView) {
+  return view.waitingFor === "approval" && !view.ownedByCaller;
+}
+
+// 承認を閉じられなかった回は、続きを出さない。作者の破棄は残す（表示は既存の文言）。
+function withheldResume(status: Status): Status {
+  if (status.status !== "found" || !status.resumable) return status;
+  return {
+    ...status,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    waitingFor: null,
+    reason: null,
+    ...(status.originRoute ? { contentAvailable: false } : {}),
+  };
+}
+
 // 作者の破棄は活動時刻を問わない。回収の下限（30 分）は回収待ちの続けるだけに使う。
 function canDiscardUnfinished(reader: Reader, row: RunView) {
   return (
@@ -964,7 +983,7 @@ export async function readInterruptedStatus(
         };
       }
       const floorAt = recoveryFloorAt(activityAt);
-      const approval = view.waitingFor === "approval" && !view.ownedByCaller;
+      const approval = pendingApproval(view);
       // 承認の閉鎖が確かめられなければ、回収前の候補には戻さない。
       if (!approval) {
         before = await projectStatus(reader, request, view, checks);
@@ -978,12 +997,15 @@ export async function readInterruptedStatus(
         .waitBeforeDeadline(recovery)
         .catch(() => undefined);
       reader.checkCurrent();
-      if (result?.kind !== "done") return before ?? unavailable();
-      if (
-        result.ownerFailures > 0 &&
-        !result.results.some(({ runId }) => runId === view.runId)
-      )
-        return before ?? unavailable();
+      // 承認の回は、閉じられたかを下の読み直しで確かめる。
+      if (!approval) {
+        if (result?.kind !== "done") return before ?? unavailable();
+        if (
+          result.ownerFailures > 0 &&
+          !result.results.some(({ runId }) => runId === view.runId)
+        )
+          return before ?? unavailable();
+      }
     } catch (error) {
       const retry = recoveryRetries.get(lifecycle);
       // 共有に届く前に回収が書き込むと、最初の読みで版の照合に失敗する。
@@ -1000,17 +1022,14 @@ export async function readInterruptedStatus(
 
     try {
       const refreshed = await discoverRun(reader, request);
-      if (
-        refreshed?.view.status === "interrupted" &&
-        !refreshed.view.ownedByCaller &&
-        refreshed.view.waitingFor === "approval"
-      )
-        return unavailable();
       const after = refreshed
         ? await projectStatus(reader, request, refreshed.view, checks)
         : ({ status: "none" } as const);
       reader.check();
-      return after;
+      // 承認の閉鎖が残った回は、続きと次の承認を出さず、作者の破棄だけ残す。
+      return refreshed && pendingApproval(refreshed.view)
+        ? withheldResume(after)
+        : after;
     } catch (error) {
       reader.checkCurrent();
       if (

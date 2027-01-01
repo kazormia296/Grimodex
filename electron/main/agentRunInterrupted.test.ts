@@ -2422,56 +2422,77 @@ it.each(["running", "waiting_approval", "interrupted"])(
   },
 );
 
-it.each(["例外", "owner 失敗", "期限超過"])(
-  "承認の閉鎖が失敗したら以前の候補を返さない（%s）",
+it.each(["例外", "owner 失敗", "ほかの窓の lock"])(
+  "承認の閉鎖が失敗しても、続きは出さず破棄だけ残す（%s）",
   async (failure) => {
     setRecoveryClock();
     const f = fixture({ pending: approval });
-    const pending = deferred<string>();
     if (failure === "例外")
       f.backend.agentRunRecover.mockRejectedValue(new Error());
     else if (failure === "owner 失敗")
       f.backend.agentRunRecover.mockResolvedValue('[{"outcome":"failed"}]');
-    else f.backend.agentRunRecover.mockReturnValue(pending.promise);
+    else f.backend.agentRunRecover.mockResolvedValue("[]");
     const read = f.invoke();
     await vi.advanceTimersByTimeAsync(1001);
-    await expect(read).resolves.toMatchObject(value("unavailable"));
-    expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
-    pending.resolve("[]");
+    await expect(read).resolves.toMatchObject(
+      value("found", {
+        runStatus: "interrupted",
+        phase: "not_resumable",
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
   },
 );
 
-it("保存済みの返答がある回は、承認を閉じて読み直しても続きから再開を出さない", async () => {
+it("承認の閉鎖が期限を超えたら、今の読みは unavailable のまま（master と同じ）", async () => {
   setRecoveryClock();
-  const f = fixture({
-    status: "running",
-    pending: approval,
-    activityAt: "2026-12-03 03:29:59",
-  });
-  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
-    JSON.stringify({
-      userMessageComplete: true,
-      assistantMessageComplete: true,
-      assistantContentPresent: true,
-      assistantPartial: false,
-    }),
-  );
-  f.backend.agentRunRecover.mockImplementation(async () => completeRecovery(f));
-  await expect(f.invoke()).resolves.toMatchObject(
-    value("found", {
-      runStatus: "interrupted",
-      waitingFor: null,
-      phase: "saved_pending_discard",
-      savedPendingDiscard: true,
-      resumable: false,
-      resumeKind: null,
-    }),
-  );
-  // 閉じた後の版（3）で読み直した回に対して、続きの候補は破棄だけになる。
-  await expect(
-    f.invoke(contentCommand, { ...target, expectedVersion: 3 }),
-  ).resolves.toMatchObject(value("found", { next: "discard" }));
+  const f = fixture({ pending: approval });
+  const pending = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValue(pending.promise);
+  const read = f.invoke();
+  await vi.advanceTimersByTimeAsync(1001);
+  await expect(read).resolves.toMatchObject(value("unavailable"));
+  expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+  pending.resolve("[]");
 });
+
+it.each(["running", "interrupted"])(
+  "保存済みの返答がある回は、承認を閉じて読み直しても続きから再開を出さない（開始 %s）",
+  async (status) => {
+    setRecoveryClock();
+    const f = fixture({
+      status,
+      pending: approval,
+      activityAt: "2026-12-03 03:29:59",
+    });
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: true,
+        assistantContentPresent: true,
+        assistantPartial: false,
+      }),
+    );
+    f.backend.agentRunRecover.mockImplementation(async () =>
+      completeRecovery(f),
+    );
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        runStatus: "interrupted",
+        waitingFor: null,
+        phase: "saved_pending_discard",
+        savedPendingDiscard: true,
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
+    // 閉じた後の版（3）で読み直した回に対して、続きの候補は破棄だけになる。
+    await expect(
+      f.invoke(contentCommand, { ...target, expectedVersion: 3 }),
+    ).resolves.toMatchObject(value("found", { next: "discard" }));
+  },
+);
 
 it("同じ束縛の再試行を間引き、開始から 5 分で再試行できる", async () => {
   setRecoveryClock();
