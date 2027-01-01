@@ -209,6 +209,50 @@ describe("update_foreshadow の返事", () => {
     expect(result.summary).toBe("Updated foreshadow 'f1'");
   });
 
+  const ownerChanges: Array<[string, () => void]> = [
+    ["作品", () => void (h.projectId = "p2")],
+    [
+      "作業場の開き直し",
+      () =>
+        setCurrentWorkspaceIdentity({ path: WORKSPACE_PATH, openRevision: 2 }),
+    ],
+  ];
+
+  it.each(ownerChanges)(
+    "更新前の照合の間に変わったら書き込まない：%s",
+    async (_name, change) => {
+      const placement = await h.placement();
+      h.placement.mockClear().mockImplementationOnce(async () => {
+        change();
+        return placement;
+      });
+      const result = await update("f1", 1);
+      expect(h.placement).toHaveBeenCalledOnce();
+      expect(result.error).toBe("foreshadow not found in project");
+      expect(result.content).toBeNull();
+      expect(h.invoke).not.toHaveBeenCalled();
+      expect(h.items).toStrictEqual([storedRow]);
+    },
+  );
+
+  it.each(ownerChanges)(
+    "更新後の照合の間に変わったら、確定 ID と入力した欄だけを返す：%s",
+    async (_name, change) => {
+      const placement = await h.placement();
+      h.placement
+        .mockClear()
+        .mockResolvedValueOnce(placement)
+        .mockImplementationOnce(async () => {
+          change();
+          return placement;
+        });
+      const result = await update("f1", 1);
+      expect(h.placement).toHaveBeenCalledTimes(2);
+      expect(h.invoke).toHaveBeenCalledOnce();
+      expect(result.content).toStrictEqual({ id: "f1", payoffConfirmed: true });
+    },
+  );
+
   it("題の入力が無く読みが失敗しても、返事は入力と確定した ID だけで成功の形になる", async () => {
     h.getForeshadow.mockRejectedValueOnce(new Error("read failed"));
 
