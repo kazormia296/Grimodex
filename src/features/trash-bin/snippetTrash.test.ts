@@ -359,7 +359,7 @@ it("ルビだけの JSON の断片は、ごみ箱に残り、本文がそのま�
   const [data] = enqueue.mock.calls[0];
   expect(data.previewMeta).toMatchObject({ bodyPreview: "漢字" });
   expect((data.payload as SnippetPayload).body).toBe(content);
-  // エディタへ落とす経路は親文字を拾わない（残る制限。ごみ箱の保存は正しい）。
+  // エディタへ落とす経路は、親文字と読みをルビとして入れ直す（editorInsert.test.ts で確かめる）。
 });
 
 describe("戻した文字は、断片の source を保つ", () => {
