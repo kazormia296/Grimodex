@@ -24,6 +24,9 @@ import {
 export function useProjectSettings() {
   const [project, setProject] = useState<Project | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  const [titleUnsaved, setTitleUnsaved] = useState(false);
+  const titleAtFocus = useRef("");
   // まだ保存が確定していない AI 使用方針の変更。表示は保存値の上に重ねる。
   const [unsavedPolicy, setUnsavedPolicy] = useState<AiPolicyChange | null>(
     null,
@@ -50,6 +53,8 @@ export function useProjectSettings() {
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
+    setTitleDraft(null);
+    setTitleUnsaved(false);
     setUnsavedPolicy(null);
     policyOperation.current += 1;
     readPolicy(currentProjectId).then((p) => {
@@ -96,6 +101,25 @@ export function useProjectSettings() {
       onPersist?: () => void,
     ) => {
       if (!canScheduleQuiescenceMutation()) return;
+      if (field === "title") {
+        // 空欄も下書きとして表示し、保存が確定した時だけ project.title を進める。
+        setTitleDraft(value ?? "");
+        if (!value) return;
+        scheduleProjectMetadataWrite({
+          projectId: currentProjectId,
+          field,
+          value,
+          onPersist: () => {
+            setProject((prev) =>
+              prev?.id === currentProjectId ? { ...prev, title: value } : prev,
+            );
+            setTitleUnsaved(false);
+            onPersist?.();
+          },
+          onFailure: () => setTitleUnsaved(true),
+        });
+        return;
+      }
       const apply = () => {
         const previousValue = project?.[field] ?? null;
         setProject((prev) => (prev ? { ...prev, [field]: value } : prev));
@@ -209,5 +233,19 @@ export function useProjectSettings() {
     [project, unsavedPolicy],
   );
 
-  return { project: shownProject, isLoading, updateField, updateAiPolicy };
+  return {
+    project: shownProject,
+    isLoading,
+    updateField,
+    updateAiPolicy,
+    titleDraft: titleDraft ?? project?.title ?? "",
+    titleUnsaved,
+    onTitleFocus() {
+      // 編集途中の題が先に保存されても、空欄から戻す先は変えない。
+      titleAtFocus.current = project?.title ?? "";
+    },
+    onTitleBlur() {
+      if (titleDraft === "") updateField("title", titleAtFocus.current);
+    },
+  };
 }
