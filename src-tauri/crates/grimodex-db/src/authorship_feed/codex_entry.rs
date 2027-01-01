@@ -377,7 +377,8 @@ mod tests {
     #[test]
     fn summary_null_is_skipped_and_content_still_projected() -> Result<()> {
         let db = fixture_with_summary(None)?;
-        apply(&db, (BODY, MARKED), ("", SUMMARY), &["/content"], 1)
+        apply(&db, (BODY, MARKED), ("", SUMMARY), &["/content"], 1)?;
+        assert_next_update(&db)
     }
 
     #[test]
