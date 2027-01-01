@@ -775,6 +775,8 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 合格条件：入口で旗が閉じている／受付を閉じている場合は Native の呼出しが 0 件で、回収の途中で旗が閉じると以後の呼出しが無い。`ownedByCaller` が偽の行だけに読み手が呼ばれ、証拠が一覧の版つきで 1 回の `agentRunRecover` に渡る。読み手が無い形では、証拠が空の `finalizingEvidence` で `agentRunRecover` が 1 回呼ばれる。読み手の例外・真偽でない値・欠けた真偽・null・状態無しの各形では、その Run の証拠だけが省かれ、他の Run の証拠は残り、`agentRunRecover` は 1 回呼ばれる（`{false,false}` は渡らない）。一覧・状態の読み・読み手・`agentRunRecover` の各段で workspace が変わると `workspace_changed` で、以後の呼出しが無い。回収の途中で切替が始まると、`agentRunInterrupt` は一覧の読みの後で、回収は `skipped(quiescing)`、状態の読みと `agentRunRecover` は呼ばれない。例外は、先頭が既知の符号ならその符号、未知の符号・他の文字列が先頭なら `AGENT_RUN_RECOVERY_FAILED` で、path が結果にも log にも出ない。4 種の結果と owner の失敗数が集計される。回収の最中の別の Run の `start` は、暫定の挙動として受け付けられ、live の Run の行と対応は変わらない。
 - **検証と範囲**：偽の backend の試験（`agentRunRecorder.test.ts`・`agentRunRecorder.exchange.test.ts`）が通る。偽の backend の `agentRunRecover` は Native の規則（証拠の突合せ・下限・owner の lock）を写さず、試験が確かめるのは recorder が渡す引数と結果の集計まで。実 Native を通す確認は、実 `.node` の pipeline spec（CI で動く）で後続の PR に足す。Rust・N-API・schema・IPC は変えない。製品の呼び手の配線・旗を開ける許可・起動量の測定は本節の外。
 
+- **実装済み（#1337、`electron/main/agentRunRecorder.ts`）**：(a) の再通知の照合は `startFingerprint` と `operation.ready` の共有（`start`）。(b) の `chatMessageId` の照合は `recordResponse` の中（違えば `failed`）。回収の入口は `recoverWorkspace`（`track(scope, recover(...))` で drain に登録し、`recover` の各 await の後に `recoverySkip` で確かめる）。
+
 ### DR-A3-28 4c の main 側：開始・終端の通知の route、切替の受け入れ判定と lease の配線、自分の owner の回収、recording の factory（2026-12-02）
 
 要件と合格条件の形で書く（DR-A3-23・24・26 の補足。schema・保存の範囲・外部への送信は変えない）。記録の旗と通知の旗はどちらも閉じたまま。製品の `index.ts` は `{ enabled: false }` を渡し続け、本 DR の時点では renderer に `agent_run_notify` の呼び手は無い（4c の renderer 側は DR-A3-29）。製品の挙動は変わらない。
@@ -1001,6 +1003,7 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - 設計第 2 版の Q9 改訂案は送信・再生成を開始と同じ tx で置換する案 B としたが、問 78-2(b) に従い保存 → 破棄 → 入口の操作に改める。
   - **Q10 `ask_user` の再表示（確認済み、問 78-2(c)）。** checkpoint に質問を持たせる。PR 5 の最初の merge の条件にはしない。
   - **Q11 語なしの出口。** 画面が回を手放す場合は「中断」として記録し、「続ける／破棄」を選べる。挙動は問 78-2(d) で確認済み。5-1h(b) の技術判断として共有語表に `abandoned` を加え、main の `closed` 分岐で `renderer_lost`／`interrupted` に写す。Native の理由語は共用する。
+  - **Q11 の実装（#1412）**：画面が回を手放す出口は `abandoned`（中断）。語の表は `electron/shared/agentRunStopReason.ts`、renderer の `settleAbandoned` は `src/application/chat/chatAssistantRowReservation.ts`。
   - **Q12 legacy の台帳の settle（確認済み、問 78-2(e)）。** 旗を開ける前の必須とする。
   - **Q14 PR 5 の画面の範囲（確認済み、問 78-2(g)）。** 会話一覧の「中断」印、作品全体の一括破棄、mobile の帯、回収待ちの注記は PR 5 に含めない。
   - **Q16 再開後の provider 失敗（確認済み、問 78-3(a)）。** `interrupted` に戻し、依頼文を失わないよう checkpoint を保持する。
@@ -1163,6 +1166,8 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
    - この起動で作った owner の id の集合（`electron/native/grimodex-node/src/agent_runs.rs` の `PROCESS_OWNER_IDS`）に入った id は外さない。同じ起動の中で閉じた作業場の行は、開き直しても次の起動まで残る。
    - 行が残っても、回は生きていると扱わない。回収で中断になり、開き直した作業場では `ownedByCaller` が false になる。試験は `electron/native/grimodex-node/test/agent-runs.test.mjs` の「an approval opened in this process survives workspace switches until the next process」（1620 行）と、`src-tauri/crates/grimodex-db/src/agent_runs_schema_tests/approval_recovery.rs` の `同じ起動で中断した回の承認待ちは次の起動まで残る`（359 行）。
    - owner の取得が途中で失敗した id は、どの行にも書かれない。`WorkspaceOwner::acquire` は id を集合へ入れた後で `try_lock_owner(path, &id)?` を呼び、失敗はそこで返る（`electron/native/grimodex-node/src/agent_runs.rs` の 58〜63 行）。id を持つ `WorkspaceOwner` は lock の後にしか作られず（64 行）、行の owner はその `id` から書く。`try_lock_owner` は lock の file だけを開き、DB に触れない（`src-tauri/crates/grimodex-db/src/agent_runs.rs` の 2792 行）。失敗した id は集合に残るが、どの行にも無いので回収の対象に現れない。この点はコードの読みによる（専用の試験は無い）。
+
+4. **起点の発言が Native の上限（256 KiB、UTF-8 の byte 数）を超える回**は、起点と段ごとの計数を `checkpoint` に入れず、再開の対象にしない（`checkpoint` に `format`・`origin`・`counts` が無い形の検査）。生成と段の控えは続ける。試験は `electron/main/mastraMemorySaveOrder.pipeline.spec.ts` の「起点の発言の大きさ」の表（「上限超えで道具を呼ばない」の行）。
 
 **大きさで断った承認の呼び出しの印**。記憶を使う Mastra の回で、引数が 1 件の上限を超えて実行前に断った承認の呼び出しは、会話の道具の記録と記憶の部品の引数を `{"reason":"request_too_large","digest":"…"}` にする。`digest` は元の引数の照合値（正規形の SHA-256、小文字 hex 64 桁）。印として扱うのは、承認の 3 道具・失敗の状態・この鍵の形（キーはこの 2 つだけ）・照合値の形がそろう時だけ。監査の記録は応答の全文を残す。
 
