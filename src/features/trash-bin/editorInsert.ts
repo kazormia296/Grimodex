@@ -7,9 +7,10 @@
  * 断片は contentSource を、ほかの構造アイテムは human を付ける。
  */
 import type { Editor, JSONContent } from "@tiptap/core";
-import type { Transaction } from "@tiptap/pm/state";
+import { closeHistory } from "@tiptap/pm/history";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { tiptapContentFromDb } from "@/lib/prosemirror";
 import { snippetBodyText } from "./snippetBodyText";
 import type {
   CodexEntryPayload,
@@ -99,6 +100,117 @@ function structureItemSource(item: TrashItemData): AuthorshipSource {
     : "human";
 }
 
+function containsRuby(node: JSONContent): boolean {
+  return (
+    node.type === "ruby" || (node.content ?? []).some((c) => containsRuby(c))
+  );
+}
+
+/** 挿入先の schema が置けるもの（ルビ・改行）。 */
+interface RubyInsertOptions {
+  allowRuby: boolean;
+  allowHardBreak: boolean;
+  /** 行として読む型か（schema の textblock。ビートなど inline を持つ型も含む）。 */
+  isTextblock: (type: string) => boolean;
+}
+
+/** 行の中の要素を挿入用の content にする。ルビは読みを残せる時だけルビにし、他は文字に落とす。 */
+function inlineRubyContent(
+  node: JSONContent,
+  source: AuthorshipSource,
+  opts: RubyInsertOptions,
+): JSONContent[] {
+  if (node.type === "ruby") {
+    const base = String(node.attrs?.base ?? "");
+    const annotation = String(node.attrs?.annotation ?? "");
+    if (!base) return [];
+    if (opts.allowRuby && annotation) {
+      return [
+        {
+          type: "ruby",
+          attrs: { base, annotation },
+          marks: authoredContent(base, source).marks,
+        },
+      ];
+    }
+    return [authoredContent(base, source)];
+  }
+  if (node.type === "text") {
+    return node.text ? [authoredContent(node.text, source)] : [];
+  }
+  if (node.type === "hardBreak") {
+    return opts.allowHardBreak
+      ? [{ type: "hardBreak" }]
+      : [authoredContent("\n", source)];
+  }
+  return (node.content ?? []).flatMap((c) =>
+    inlineRubyContent(c, source, opts),
+  );
+}
+
+/** 段落・見出し・コードブロックを 1 行ずつに分ける。リストや引用は中の段落ごとに行になる。 */
+function textblockLines(
+  node: JSONContent,
+  source: AuthorshipSource,
+  opts: RubyInsertOptions,
+): JSONContent[][] {
+  if (opts.isTextblock(node.type ?? "")) {
+    return [
+      (node.content ?? []).flatMap((c) => inlineRubyContent(c, source, opts)),
+    ];
+  }
+  return (node.content ?? []).flatMap((c) => textblockLines(c, source, opts));
+}
+
+/**
+ * ルビのある断片の本文（ProseMirror の doc JSON）を、読みを残した挿入用の content にする。
+ * ルビの無い本文・doc でない本文は null を返し、従来の文字列の経路を使う。
+ */
+function snippetRubyInsert(
+  raw: string | null | undefined,
+  source: AuthorshipSource,
+  place: { inCode: boolean; opts: RubyInsertOptions },
+): { content: JSONContent[]; expected: string } | null {
+  const doc = tiptapContentFromDb(raw);
+  if (typeof doc === "string" || doc.type !== "doc") return null;
+  const root = doc as JSONContent;
+  if (!containsRuby(root)) return null;
+  // 欠けの基準は、変換の前の本文（文字とルビの親文字のすべて）から取る。
+  const expected = allParentText(root);
+  const lines = (root.content ?? []).flatMap((block) =>
+    textblockLines(block, source, place.opts),
+  );
+  if (!expected) return null;
+  // ルビがあるのに行を作れない時（挿入先に無い型だけの本文など）は、旧い文字の経路へ落とさない。
+  // 空の内容を返すと、置いた後の確かめで 0 になり、本文も行も変わらない。
+  if (lines.length === 0) return { content: [], expected };
+  if (place.inCode) {
+    // コードブロックは 1 つの文字列として入れる（段落に割れない）。改行は "\n" の文字。
+    const text = lines
+      .map((line) => line.map((c) => contentText(c)).join(""))
+      .join("\n");
+    if (!text) return { content: [], expected };
+    return { content: [authoredContent(text, source)], expected };
+  }
+  if (lines.length === 1) return { content: lines[0], expected };
+  return {
+    content: lines.map((line) => ({ type: "paragraph", content: line })),
+    expected,
+  };
+}
+
+/** 本文のすべての文字とルビの親文字を、順に集める（構造は見ない）。 */
+function allParentText(node: JSONContent): string {
+  if (node.type === "ruby") return String(node.attrs?.base ?? "");
+  if (node.type === "text") return node.text ?? "";
+  return (node.content ?? []).map(allParentText).join("");
+}
+
+/** 挿入用の content の、文字数を数える元になる文字（ルビは親文字、改行は 0）。 */
+function contentText(c: JSONContent): string {
+  return c.type === "ruby" ? String(c.attrs?.base ?? "") : (c.text ?? "");
+}
+
 /**
  * 構造アイテム → 挿入用テキスト。各 subKind の payload からプレーンテキストを抽出。
  */
@@ -135,6 +247,71 @@ function structureItemToText(item: TrashItemData): string {
   }
 }
 
+/** 挿入する content の親文字（ルビは親文字、改行は除く）。 */
+function plainOfContent(node: JSONContent): string {
+  if (node.type === "ruby") return String(node.attrs?.base ?? "");
+  if (node.type === "text") return node.text ?? "";
+  return (node.content ?? []).map(plainOfContent).join("");
+}
+
+/** 挿入先の schema に無い印は外す（文字は残す）。 */
+function schemaSafe(node: JSONContent, editor: Editor): JSONContent {
+  return {
+    ...node,
+    marks: node.marks?.filter((m) => !!editor.schema.marks[m.type]),
+    content: node.content?.map((n) => schemaSafe(n, editor)),
+  };
+}
+
+/**
+ * 挿入内容を本文へ入れる。親文字（改行を除く文字）が 1 文字も欠けずに入った時だけ入れ、
+ * 入れた文字数を返す。欠けた時・断られた時・schema に合わない時は 0 を返し、本文は変えない。
+ * 1 回の置き換えなので、取り消しは 1 回で戻る。
+ */
+function placeInsertContent(
+  editor: Editor,
+  content: JSONContent[],
+  expectedText: string,
+): number {
+  const expected = expectedText.replace(/\n/g, "");
+  if (!expected) return 0;
+  const schemaContent = content.map((node) => schemaSafe(node, editor));
+  editor.commands.focus();
+  const from = editor.state.selection.from;
+  const before = editor.state.doc;
+  const parentOnly = (leaf: { type: { name: string }; attrs: Record<string, unknown> }) =>
+    leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "";
+  // 取り消しを使わない。置く前の tr で親文字を確かめ、欠けるなら送らずに 0 を返す。
+  // 欠けた変更は本文にも履歴にも残らない（直前の作者の編集は触らない）。
+  try {
+    editor
+      .chain()
+      .command(({ tr }) => {
+        tr.setMeta("programmaticInsert", true);
+        tr.setMeta("trashBin.skip", true); // 再キャプチャ防止
+        // 直前の入力と同じ履歴の段にまとめない（取り消し 1 回で今回の分だけ戻る）。
+        closeHistory(tr);
+        return true;
+      })
+      .insertContent(schemaContent)
+      .command(({ tr }) => {
+        // 段落の区切りは数えない。拡張が後から足す変更は、ここでは含まれない。
+        const got = tr.doc
+          .textBetween(from, tr.selection.to, "", parentOnly)
+          .replace(/\n/g, "");
+        if (got === expected) return true;
+        tr.setMeta("preventDispatch", true);
+        return false;
+      })
+      .run();
+  } catch {
+    // 置く前の失敗は本文を変えていない。置いた後の例外は、下で本文の変化を見て決める。
+  }
+  // 成否は本文が変わったかで決める。送った後に別の購読者が例外を投げても、変わった本文は数える。
+  if (editor.state.doc === before) return 0;
+  return [...expected].length;
+}
+
 /**
  * Trash item をエディタにテキスト挿入する。
  * - text-fragment: spans を authorship mark つきで挿入
@@ -149,43 +326,24 @@ export function insertTrashItemIntoEditor(
   editor: Editor,
   item: TrashItemData,
 ): number {
-  const insert = (content: JSONContent[], length: number) => {
-    // TipTap の run() は ProseMirror に拒否された transaction でも true を返し、
-    // 拒否された transaction は通知されない。送ったものが適用されたかを通知で
-    // 確かめる（同じ内容への置き換えは本文が変わらないので、本文では比べない）。
-    let sent: Transaction | null = null;
-    let applied = false;
-    const onTransaction = ({ transaction }: { transaction: Transaction }) => {
-      if (transaction === sent) applied = true;
-    };
-    editor.on("transaction", onTransaction);
-    const ran = editor
-      .chain()
-      .focus()
-      .command(({ tr }) => {
-        sent = tr;
-        tr.setMeta("programmaticInsert", true);
-        tr.setMeta("trashBin.skip", true); // 再キャプチャ防止
-        return true;
-      })
-      .insertContent(content)
-      .run();
-    editor.off("transaction", onTransaction);
-    if (!ran || !applied) return 0;
-    return length;
-  };
-  const lengthOf = (texts: string[]) =>
-    texts.reduce((n, text) => n + [...text].length, 0);
-  // ルビは親文字の文字数で数える（読みは本文の文字数に入れない）。
-  const contentText = (c: InsertContent) =>
-    c.type === "ruby" ? String(c.attrs?.base ?? "") : (c.text ?? "");
+  const insert = (content: JSONContent[], expectedText: string) =>
+    placeInsertContent(editor, content, expectedText);
   const insertInline = (content: InsertContent[]) =>
-    insert(content, lengthOf(content.map(contentText)));
+    insert(content, content.map(plainOfContent).join(""));
+  // ルビを置けるのは、挿入先の schema に ruby があり、コードブロックの外にいる時だけ。
+  // 置けない所では親文字だけで入れる（読みは捨てるが、親文字は消さない）。
+  const inCode = editor.state.selection.$from.parent.type.spec.code === true;
+  const allowRuby = !inCode && !!editor.schema.nodes.ruby;
+  // 改行は、コードブロックの外で、挿入先に hardBreak がある時だけ置く（コードでは "\n" の文字）。
+  const allowHardBreak = !inCode && !!editor.schema.nodes.hardBreak;
+  const isTextblock = (type: string) =>
+    type === "paragraph" ||
+    type === "heading" ||
+    type === "codeBlock" ||
+    !!editor.schema.nodes[type]?.isTextblock;
   if (item.kind === "text-fragment") {
     const payload = item.payload as TextFragmentPayload;
-    // コードブロックの中にはルビを入れられない。入れると本文が段落に割れるので、親文字だけで入れる。
-    const inCode = editor.state.selection.$from.parent.type.spec.code === true;
-    const content = spansToContent(payload.spans ?? [], !inCode);
+    const content = spansToContent(payload.spans ?? [], allowRuby);
     if (content.length === 0) {
       // spans が空 (純テキスト保持のみ) → previewText を fallback で挿入
       const text = payload.text ?? item.previewText;
@@ -196,9 +354,21 @@ export function insertTrashItemIntoEditor(
   }
 
   // 構造アイテム → テキスト化
+  const source = structureItemSource(item);
+  if (item.subKind === "snippet") {
+    // ルビのある断片は、読みを残してルビとして入れ直す（ルビを置けない所では親文字だけ）。
+    const rich = snippetRubyInsert(
+      (item.payload as SnippetPayload).body,
+      source,
+      {
+        inCode,
+        opts: { allowRuby, allowHardBreak, isTextblock },
+      },
+    );
+    if (rich) return insert(rich.content, rich.expected);
+  }
   const text = structureItemToText(item);
   if (!text) return 0;
-  const source = structureItemSource(item);
   if (item.subKind === "snippet" && text.includes("\n")) {
     const lines = text.split("\n");
     return insert(
@@ -206,7 +376,7 @@ export function insertTrashItemIntoEditor(
         type: "paragraph",
         content: line ? [authoredContent(line, source)] : [],
       })),
-      lengthOf(lines),
+      text,
     );
   }
   return insertInline([authoredContent(text, source)]);

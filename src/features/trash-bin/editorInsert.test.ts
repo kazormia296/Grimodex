@@ -25,6 +25,23 @@ function authorshipSources(editor: Editor): string[] {
   return sources;
 }
 
+function makeSnippetItem(body: string): TrashItemData {
+  return {
+    id: "snippet-1",
+    projectId: "p",
+    kind: "structure-item",
+    subKind: "snippet",
+    originSceneId: null,
+    originCodexId: null,
+    previewText: "漢字",
+    previewMeta: null,
+    payload: { body, contentSource: "human" },
+    charCount: 2,
+    isInteresting: false,
+    deletedAt: new Date().toISOString(),
+  } as unknown as TrashItemData;
+}
+
 function makeTextFragmentItem(
   spans: Array<{
     text: string;
@@ -123,6 +140,181 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
       if (node.type.name === "ruby") rubyCount += 1;
     });
     expect(rubyCount).toBe(0);
+  });
+
+  it("ルビだけの断片は、親文字と読みの両方がルビで入る（ドロップ・ボタンの両方の経路）", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    const rubies: unknown[] = [];
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubies.push(node.attrs);
+    });
+    expect(rubies).toEqual([{ base: "漢字", annotation: "かんじ" }]);
+  });
+
+  it("コードブロックに入れ直す時は、読みを捨てて親文字を残す（ブロックは割らない）", () => {
+    editor.destroy();
+    editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark, RubyNode],
+      content: "<pre><code>abcd</code></pre>",
+    });
+    editor.commands.setTextSelection(3);
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    let rubyCount = 0;
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubyCount += 1;
+    });
+    expect(rubyCount).toBe(0);
+    expect(editor.getJSON().content?.[0]).toMatchObject({
+      type: "codeBlock",
+      content: [{ type: "text", text: "ab漢字cd" }],
+    });
+  });
+
+  it("ruby を持たない schema（ファイル連携など）では、親文字を消さずに文字で入る", () => {
+    editor.destroy();
+    editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark],
+      content: "<p>ABCD</p>",
+    });
+    editor.commands.setTextSelection(3);
+    const fragment = makeTextFragmentItem([
+      { text: "前", source: "human" },
+      { text: "山田", source: "ai", ruby: "やまだ" },
+    ]);
+    expect(insertTrashItemIntoEditor(editor, fragment)).toBeGreaterThan(0);
+    expect(editor.getText()).toContain("山田");
+    const snippet = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, snippet)).toBeGreaterThan(0);
+    expect(editor.getText()).toContain("漢字");
+  });
+
+  it("複数段落の断片をコードブロックに入れても、ブロックは割らず 1 つの文字列で入る", () => {
+    editor.destroy();
+    editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark, RubyNode],
+      content: "<pre><code>abcd</code></pre>",
+    });
+    editor.commands.setTextSelection(3);
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"}]},{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    const first = editor.getJSON().content?.[0];
+    expect(first?.type).toBe("codeBlock");
+    const firstText = (first?.content?.[0] as { text?: string } | undefined)
+      ?.text;
+    expect(firstText).toContain("前\n漢字");
+    let rubyCount = 0;
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "ruby") rubyCount += 1;
+    });
+    expect(rubyCount).toBe(0);
+  });
+
+  it("リストの項目は、ルビがあっても項目ごとの段落になり、くっつかない", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"一","annotation":"いち"}}]}]},{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"二"}]}]}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    const paragraphs: string[] = [];
+    editor.state.doc.descendants((node) => {
+      // ルビは atom で textContent に入らないので、親文字で読む。
+      if (node.type.name === "paragraph")
+        paragraphs.push(
+          node.textBetween(0, node.content.size, "", (leaf) =>
+            leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "",
+          ),
+        );
+    });
+    expect(paragraphs.filter(Boolean)).toEqual(["一", "二"]);
+  });
+
+  it("ruby の無い schema では、コードブロックとリストでも親文字が欠けずに入る", () => {
+    editor.destroy();
+    editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark],
+      content: "<pre><code>abcd</code></pre>",
+    });
+    editor.commands.setTextSelection(3);
+    const code = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"前","annotation":"まえ"}}]},{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, code)).toBeGreaterThan(0);
+    expect(editor.getText()).toContain("前\n漢字");
+    editor.destroy();
+    editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark],
+      content: "<p></p>",
+    });
+    const list = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"一","annotation":"いち"}}]}]},{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"二"}]}]}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, list)).toBeGreaterThan(0);
+    expect(editor.getText()).toContain("一");
+    expect(editor.getText()).toContain("二");
+  });
+
+  it("挿入を別の拡張が断ったら 0 を返し、本文は変えない（ゴミ箱の行は残る）", () => {
+    editor.registerPlugin(
+      new Plugin({ filterTransaction: (tr) => !tr.docChanged }),
+    );
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
+    expect(editor.getText()).toBe("");
+  });
+
+  it("入れられない型を含む断片は、親文字を欠かさず、0 を返して本文を変えない", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]},{"type":"sceneBeat","content":[{"type":"text","text":"ビート文"}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
+    expect(editor.getText()).toBe("");
+  });
+
+  it("欠けて失敗した挿入は、直前の作者の編集と本文を変えない", () => {
+    editor.commands.insertContent("直前");
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]},{"type":"sceneBeat","content":[{"type":"text","text":"ビート文"}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
+    expect(editor.getText()).toBe("直前");
+  });
+
+  it("挿入先に無い型（ビート）だけにルビがある断片は、旧い経路へ落ちず 0 を返す", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"sceneBeat","attrs":{"id":"q"},"content":[{"type":"text","text":"彼は"},{"type":"ruby","attrs":{"base":"山田","annotation":"よみ"}},{"type":"text","text":"だ"}]}]}',
+    );
+    editor.commands.insertContent("本文");
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
+    expect(editor.getText()).toBe("本文");
+  });
+
+  it("ルビの断片の挿入は、取り消し 1 回で元に戻る", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
+    );
+    const rubyCount = () => {
+      let n = 0;
+      editor.state.doc.descendants((node) => {
+        if (node.type.name === "ruby") n += 1;
+      });
+      return n;
+    };
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    expect(rubyCount()).toBe(1);
+    editor.commands.undo();
+    expect(rubyCount()).toBe(0);
+    expect(editor.getText()).toBe("");
   });
 
   it("読みの無い旧い記録は、今どおり親文字だけの本文で入る", () => {
