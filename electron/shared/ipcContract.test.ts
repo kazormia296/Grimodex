@@ -11789,6 +11789,52 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it.each(["delete", "discard", "reanchor", "reinsert"])(
+    "foreshadow_resolve_orphan は action %s を native へ渡す",
+    async (action) => {
+      const { backend, calls } = fakeBackend();
+      const payload = {
+        ...mutationIdentity("foreshadow-orphan-action"),
+        setupId: "su1",
+        baseVersion: 0,
+        action,
+      };
+      const env = await dispatchInvoke(
+        "foreshadow_resolve_orphan",
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(true);
+      expect(calls).toEqual([
+        { method: "foreshadowResolveOrphan", args: [payload] },
+      ]);
+    },
+  );
+
+  it.each([undefined, "", "Discard", "remove"])(
+    "foreshadow_resolve_orphan は知らない action（%s）を断る",
+    async (action) => {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "foreshadow_resolve_orphan",
+        {
+          payload: {
+            ...mutationIdentity("foreshadow-orphan-action"),
+            setupId: "su1",
+            baseVersion: 0,
+            action,
+          },
+        },
+        { backend, shell: noShell },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("action"),
+      });
+      expect(calls).toEqual([]);
+    },
+  );
+
   it("foreshadow_save_anchors_for_scene: sceneId+setups+payoffs+docContentSize(number) を写像", async () => {
     const { backend, calls } = fakeBackend();
     const setups = [

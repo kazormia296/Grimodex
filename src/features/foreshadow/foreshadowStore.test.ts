@@ -97,6 +97,7 @@ vi.mock("./api", () => ({
   deleteForeshadow: vi.fn(),
   listSetups: vi.fn(),
   deleteSetup: vi.fn(),
+  discardOrphanSetup: vi.fn(),
   reanchorOrphanSetup: vi.fn(),
   reinsertOrphanSetup: vi.fn(),
   proposePastSetups: vi.fn(),
@@ -151,6 +152,7 @@ import {
   deleteForeshadow,
   listSetups,
   deleteSetup,
+  discardOrphanSetup,
   reanchorOrphanSetup,
   reinsertOrphanSetup,
   proposePastSetups,
@@ -169,6 +171,7 @@ const mockCreateForeshadow = vi.mocked(createForeshadow);
 const mockDeleteForeshadow = vi.mocked(deleteForeshadow);
 const mockListSetups = vi.mocked(listSetups);
 const mockDeleteSetup = vi.mocked(deleteSetup);
+const mockDiscardOrphanSetup = vi.mocked(discardOrphanSetup);
 const mockReanchorOrphanSetup = vi.mocked(reanchorOrphanSetup);
 const mockReinsertOrphanSetup = vi.mocked(reinsertOrphanSetup);
 const mockProposePastSetups = vi.mocked(proposePastSetups);
@@ -897,7 +900,9 @@ describe("foreshadowStore", () => {
     it("removes the setup row from setupsByForeshadowId", async () => {
       const s1 = makeSetup({ id: "s-1", foreshadowId: "f-1" });
       const s2 = makeSetup({ id: "s-2", foreshadowId: "f-1" });
-      mockDeleteSetup.mockResolvedValue(makeRow({ id: "f-1", version: 1 }));
+      mockDiscardOrphanSetup.mockResolvedValue(
+        makeRow({ id: "f-1", version: 1 }),
+      );
       useForeshadowStore.setState({
         items: [{ ...makeRow({ id: "f-1" }), label: "seeded", setupCount: 2 }],
         setupsByForeshadowId: { "f-1": [s1, s2] },
@@ -908,13 +913,16 @@ describe("foreshadowStore", () => {
       expect(useForeshadowStore.getState().setupsByForeshadowId["f-1"]).toEqual(
         [s2],
       );
-      expect(mockDeleteSetup).toHaveBeenCalledWith("s-1", 0);
+      expect(mockDiscardOrphanSetup).toHaveBeenCalledWith("s-1", 0);
+      expect(mockDeleteSetup).not.toHaveBeenCalled();
     });
 
     it("keeps other foreshadow entries untouched", async () => {
       const sa = makeSetup({ id: "s-a", foreshadowId: "f-a" });
       const sb = makeSetup({ id: "s-b", foreshadowId: "f-b" });
-      mockDeleteSetup.mockResolvedValue(makeRow({ id: "f-b", version: 1 }));
+      mockDiscardOrphanSetup.mockResolvedValue(
+        makeRow({ id: "f-b", version: 1 }),
+      );
       useForeshadowStore.setState({
         items: [{ ...makeRow({ id: "f-b" }), label: "seeded", setupCount: 1 }],
         setupsByForeshadowId: { "f-a": [sa], "f-b": [sb] },
@@ -927,18 +935,55 @@ describe("foreshadowStore", () => {
       );
     });
 
-    it("keeps state unchanged on API failure", async () => {
-      const s1 = makeSetup({ id: "s-1", foreshadowId: "f-1" });
-      mockDeleteSetup.mockRejectedValue(new Error("DB error"));
+    it("saves the open scene first, so an unsaved undo is seen", async () => {
+      const order: string[] = [];
+      mockSaveScene.mockImplementationOnce(async (sceneId) => {
+        order.push("save " + sceneId);
+      });
+      mockDiscardOrphanSetup.mockImplementation(async () => {
+        order.push("discard");
+        return makeRow({ id: "f-1", version: 1 });
+      });
       useForeshadowStore.setState({
         items: [{ ...makeRow({ id: "f-1" }), label: "seeded", setupCount: 1 }],
-        setupsByForeshadowId: { "f-1": [s1] },
+        setupsByForeshadowId: {
+          "f-1": [
+            makeSetup({ id: "s-1", foreshadowId: "f-1", sceneId: "scene-1" }),
+          ],
+        },
       });
 
       await useForeshadowStore.getState().removeSetup("s-1", "f-1");
 
+      expect(order).toEqual(["save scene-1", "discard"]);
+    });
+
+    it("shows the setup as it is stored when the discard is refused", async () => {
+      const { toast } = await import("sonner");
+      const shown = makeSetup({
+        id: "s-1",
+        foreshadowId: "f-1",
+        isOrphan: true,
+      });
+      const stored = makeSetup({
+        id: "s-1",
+        foreshadowId: "f-1",
+        isOrphan: false,
+      });
+      mockDiscardOrphanSetup.mockRejectedValue(
+        new Error("FORESHADOW_SETUP_NOT_ORPHANED"),
+      );
+      mockListSetups.mockResolvedValue([stored]);
+      useForeshadowStore.setState({
+        items: [{ ...makeRow({ id: "f-1" }), label: "seeded", setupCount: 1 }],
+        setupsByForeshadowId: { "f-1": [shown] },
+      });
+
+      await useForeshadowStore.getState().removeSetup("s-1", "f-1");
+
+      expect(toast.error).toHaveBeenCalled();
       expect(useForeshadowStore.getState().setupsByForeshadowId["f-1"]).toEqual(
-        [s1],
+        [stored],
       );
     });
   });
