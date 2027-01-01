@@ -13939,6 +13939,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     // Option<String> — reinsert 時のみ new_id、その他 null（parseWire で復元）。
     run: async (b, a) => {
       const payload = requireRecord(a, "payload", "foreshadow_resolve_orphan");
+      const action = requireString(
+        payload,
+        "action",
+        "foreshadow_resolve_orphan",
+      );
+      if (!["delete", "discard", "reanchor", "reinsert"].includes(action)) {
+        throw new Error(
+          "invalid args `action` for command `foreshadow_resolve_orphan`: expected delete, discard, reanchor or reinsert",
+        );
+      }
       requireForeshadowBaseVersion(payload, "foreshadow_resolve_orphan");
       requireForeshadowMutationIdentity(payload, "foreshadow_resolve_orphan");
       requireForeshadowRendererAuthority(payload, "foreshadow_resolve_orphan", [

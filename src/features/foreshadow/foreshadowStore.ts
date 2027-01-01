@@ -9,6 +9,7 @@ import {
   updateForeshadow,
   listSetups,
   deleteSetup,
+  discardOrphanSetup,
   reanchorOrphanSetup,
   reinsertOrphanSetup,
   updateSetup,
@@ -635,7 +636,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
   removeSetup: async (setupId, foreshadowId) => {
     try {
-      const row = await deleteSetup(
+      // 取り消しで付き直した印が未保存なら、先に保存して native に見せる。
+      const setup = get().setupsByForeshadowId[foreshadowId]?.find(
+        (row) => row.id === setupId,
+      );
+      if (setup) await saveScene(setup.sceneId);
+      const row = await discardOrphanSetup(
         setupId,
         loadedForeshadowVersion(foreshadowId),
       );
@@ -657,6 +663,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         ),
       );
       debugLog.error("ForeshadowStore", "removeSetup failed", errorDetail(e));
+      await get().loadSetups(foreshadowId);
     }
   },
 
