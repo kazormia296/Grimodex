@@ -568,8 +568,9 @@ pub(crate) const RESTORE_COPY_PREFIX: &str = "grimodex-pre-restore-";
 /// 通常の復元は 1 回で 2 本（gzip の控えと必須の退避）を作るので、直近の 1 回分にあたる。
 const KEPT_RESTORE_COPIES: usize = 2;
 
-/// 日時が今よりこれを超えて先の物は、時計が進んでいた間に書いた物とみなす。
-const FUTURE_TOLERANCE_MS: i64 = 24 * 60 * 60 * 1000;
+/// 日時が今よりこれを超えて先の物は、時計が進んでいた間に書いた物とみなす。名前の日時は UTC なので
+/// 時差の分は要らず、書いてから掃除までの間に時計が少し戻された時の分だけを見る。
+const FUTURE_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 
 /// 日時名のバックアップの、並べる鍵（ミリ秒の時刻）。自動の世代
 /// （`grimodex-{日時}.db[.gz]`）と復元前の退避（`grimodex-pre-restore-{日時}.db[.gz]`）
@@ -610,7 +611,7 @@ fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
 /// - 自動の世代と復元前の退避を混ぜた並びの、新しい `keep` 本（今書いた `just_written` を先頭に置く）
 /// - 復元前の退避の、新しい `KEPT_RESTORE_COPIES` 本
 ///
-/// 残す数は最大で `keep + KEPT_RESTORE_COPIES`。日時が `now_ms` より 24 時間を超えて先の物は
+/// 残す数は最大で `keep + KEPT_RESTORE_COPIES`。日時が `now_ms` より 5 分を超えて先の物は
 /// いちばん古い側に並べるので、時計が直った後は 1 回に 1 本ずつ今の世代と入れ替わる。
 fn expired_backups(
     names: impl IntoIterator<Item = String>,
@@ -1692,24 +1693,48 @@ mod tests {
     }
 
     #[test]
-    fn only_stamps_more_than_a_day_ahead_are_ordered_as_the_oldest() {
+    fn only_stamps_more_than_five_minutes_ahead_are_ordered_as_the_oldest() {
         let just_written = "grimodex-20260110-000000000.db.gz";
         let past = "grimodex-20260101-000000000.db.gz";
-        let a_day_ahead = "grimodex-20260111-000000000.db.gz";
-        let beyond_a_day = "grimodex-20260111-000000001.db.gz";
+        let five_minutes_ahead = "grimodex-20260110-000500000.db.gz";
+        let further_ahead = "grimodex-20260110-000500001.db.gz";
         assert_eq!(
-            kept_on_january_tenth(&[just_written, past, a_day_ahead], 2, just_written),
-            [just_written, a_day_ahead]
+            kept_on_january_tenth(&[just_written, past, five_minutes_ahead], 2, just_written),
+            [just_written, five_minutes_ahead]
         );
         assert_eq!(
-            kept_on_january_tenth(&[just_written, past, beyond_a_day], 2, just_written),
+            kept_on_january_tenth(&[just_written, past, further_ahead], 2, just_written),
             [past, just_written]
         );
-        // 今書いた世代は、24 時間以内の先の日時の物があっても先頭に置く。
+        // 今書いた世代は、5 分以内の先の日時の物があっても先頭に置く。
         assert_eq!(
-            kept_on_january_tenth(&[just_written, a_day_ahead], 1, just_written),
+            kept_on_january_tenth(&[just_written, five_minutes_ahead], 1, just_written),
             [just_written]
         );
+    }
+
+    #[test]
+    fn restore_copies_from_a_fast_clock_do_not_take_the_place_of_the_latest_ones() {
+        // 時計が 9 時間進んでいた間の復元の退避と、時計が直った後の復元の退避が並ぶ。
+        let just_written = "grimodex-20260110-000000000.db.gz";
+        let latest = [
+            "grimodex-pre-restore-20260109-230000000.db.gz",
+            "grimodex-pre-restore-20260109-230000001.db",
+        ];
+        let names = [
+            just_written,
+            latest[0],
+            latest[1],
+            "grimodex-pre-restore-20260110-080000000.db.gz",
+            "grimodex-pre-restore-20260110-080000001.db",
+        ];
+        for keep in 1..=3 {
+            assert_eq!(
+                kept_on_january_tenth(&names, keep, just_written),
+                [just_written, latest[0], latest[1]],
+                "keep={keep}"
+            );
+        }
     }
 
     #[test]
@@ -1881,17 +1906,16 @@ mod tests {
             interval_min: 0,
             max_backups: 2,
         };
-        for future_left in [1, 0] {
+        for future_left in [&FUTURE_GENERATIONS[1..2], &[]] {
             maybe_auto_backup(&dir, &db, config);
             let left = backup_names(&dir.join("backups"));
             assert_eq!(left.len(), 2, "{left:?}");
-            assert_eq!(
-                left.iter()
-                    .filter(|name| FUTURE_GENERATIONS.contains(&name.as_str()))
-                    .count(),
-                future_left,
-                "{left:?}"
-            );
+            let future: Vec<&str> = left
+                .iter()
+                .map(String::as_str)
+                .filter(|name| FUTURE_GENERATIONS.contains(name))
+                .collect();
+            assert_eq!(future, future_left, "{left:?}");
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
         let _ = std::fs::remove_dir_all(dir);
