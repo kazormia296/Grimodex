@@ -21,9 +21,33 @@ import {
   type ProjectMetadataField,
 } from "./projectMetadataWriteQueue";
 
+/** 作品の集まりに id を入れる（on）か外す（!on）。変わらない時は同じ集まりを返す。 */
+function withId(
+  ids: ReadonlySet<string>,
+  id: string,
+  on: boolean,
+): ReadonlySet<string> {
+  if (ids.has(id) === on) return ids;
+  const next = new Set(ids);
+  if (on) next.add(id);
+  else next.delete(id);
+  return next;
+}
+
 export function useProjectSettings() {
   const [project, setProject] = useState<Project | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  // 保存できなかった題の作品の集まり。別の作品の遅い知らせで、今の作品の表示を変えない。
+  const [titleUnsavedIds, setTitleUnsavedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  // 焦点が入った時の作品と題。空のまま離れた（画面を閉じた）時に戻す先。
+  const titleAtFocus = useRef<{ projectId: string; title: string } | null>(
+    null,
+  );
+  // 画面を閉じる時は入力欄が blur なしに消えるので、今の下書きを ref でも持つ（null は下書きなし）。
+  const titleDraftRef = useRef<string | null>(null);
   // まだ保存が確定していない AI 使用方針の変更。表示は保存値の上に重ねる。
   const [unsavedPolicy, setUnsavedPolicy] = useState<AiPolicyChange | null>(
     null,
@@ -50,6 +74,9 @@ export function useProjectSettings() {
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
+    setTitleDraft(null);
+    titleDraftRef.current = null;
+    setTitleUnsavedIds((prev) => withId(prev, currentProjectId, false));
     setUnsavedPolicy(null);
     policyOperation.current += 1;
     readPolicy(currentProjectId).then((p) => {
@@ -88,6 +115,42 @@ export function useProjectSettings() {
     [currentProjectId],
   );
 
+  // 題の保存の予約。確定したら表示を進め、失敗したらその作品の「未保存」を出す。
+  const saveTitle = useCallback(
+    (projectId: string, value: string, onPersist?: () => void) =>
+      scheduleProjectMetadataWrite({
+        projectId,
+        field: "title",
+        value,
+        onPersist: () => {
+          setProject((prev) =>
+            prev?.id === projectId ? { ...prev, title: value } : prev,
+          );
+          setTitleUnsavedIds((prev) => withId(prev, projectId, false));
+          onPersist?.();
+        },
+        onFailure: () =>
+          setTitleUnsavedIds((prev) => withId(prev, projectId, true)),
+      }),
+    [],
+  );
+
+  // 空のまま離れた時、または画面を閉じた時に、焦点が入った時の題を予約する。
+  // blur と後始末の両方から呼ばれるので、一度戻したら二度目は何もしない。
+  const settleEmptyTitle = useCallback(() => {
+    const focus = titleAtFocus.current;
+    if (!focus?.title || titleDraftRef.current !== "") return;
+    // 静止中は予約できないので、戻し先は残す（後で閉じる時にもう一度試す）。
+    if (!canScheduleQuiescenceMutation()) return;
+    titleAtFocus.current = null;
+    titleDraftRef.current = focus.title;
+    setTitleDraft(focus.title);
+    saveTitle(focus.projectId, focus.title);
+  }, [saveTitle]);
+
+  // 画面を閉じると入力欄は blur を出さずに消えるので、後始末でも戻す。
+  useEffect(() => () => settleEmptyTitle(), [settleEmptyTitle]);
+
   const updateField = useCallback(
     (
       field: ProjectMetadataField,
@@ -96,6 +159,14 @@ export function useProjectSettings() {
       onPersist?: () => void,
     ) => {
       if (!canScheduleQuiescenceMutation()) return;
+      if (field === "title") {
+        // 空欄も下書きとして表示し、保存が確定した時だけ project.title を進める。
+        setTitleDraft(value ?? "");
+        titleDraftRef.current = value ?? "";
+        if (!value) return;
+        saveTitle(currentProjectId, value, onPersist);
+        return;
+      }
       const apply = () => {
         const previousValue = project?.[field] ?? null;
         setProject((prev) => (prev ? { ...prev, [field]: value } : prev));
@@ -158,7 +229,7 @@ export function useProjectSettings() {
         },
       );
     },
-    [currentProjectId, project],
+    [currentProjectId, project, saveTitle],
   );
 
   const updateAiPolicy = useCallback(
@@ -209,5 +280,22 @@ export function useProjectSettings() {
     [project, unsavedPolicy],
   );
 
-  return { project: shownProject, isLoading, updateField, updateAiPolicy };
+  return {
+    project: shownProject,
+    isLoading,
+    updateField,
+    updateAiPolicy,
+    titleDraft: titleDraft ?? project?.title ?? "",
+    titleUnsaved: titleUnsavedIds.has(currentProjectId),
+    onTitleFocus() {
+      // 編集途中の題が先に保存されても、空欄から戻す先は変えない。
+      titleAtFocus.current = {
+        projectId: currentProjectId,
+        title: project?.title ?? "",
+      };
+    },
+    onTitleBlur() {
+      settleEmptyTitle();
+    },
+  };
 }
