@@ -10,17 +10,20 @@ import type { CodexDetailDefinition } from "./detailApi";
 vi.mock("./detailApi", () => ({
   listDefinitionsByType: vi.fn(),
   listValuesByDefinitionIds: vi.fn(),
+  listPhaseOverrideValuesByDefinitionIds: vi.fn(async () => []),
   deleteDefinition: vi.fn(),
 }));
 
 import {
   listDefinitionsByType,
   listValuesByDefinitionIds,
+  listPhaseOverrideValuesByDefinitionIds,
   deleteDefinition,
 } from "./detailApi";
 
 const mockListDefs = vi.mocked(listDefinitionsByType);
 const mockListValues = vi.mocked(listValuesByDefinitionIds);
+const mockListOverrides = vi.mocked(listPhaseOverrideValuesByDefinitionIds);
 const mockDelete = vi.mocked(deleteDefinition);
 
 const makeDefinition = (
@@ -120,6 +123,25 @@ describe("listEmptyDetailFields", () => {
 
     expect(result.map((d) => d.id)).toEqual(["def-b", "def-c"]);
     expect(mockListValues).toHaveBeenCalledWith(["def-a", "def-b", "def-c"]);
+  });
+
+  it("keeps a field whose only value is a non-empty stage override", async () => {
+    const defA = makeDefinition("def-a", "外見");
+    const defB = makeDefinition("def-b", "性格");
+    mockListDefs.mockResolvedValue([defA, defB]);
+    mockListValues.mockResolvedValue([
+      { definitionId: "def-a", value: EMPTY_DOC },
+    ]);
+    mockListOverrides.mockResolvedValue([
+      { definitionId: "def-a", value: FILLED_DOC },
+      { definitionId: "def-b", value: EMPTY_DOC },
+    ]);
+
+    const result = await listEmptyDetailFields("proj-1", "character");
+
+    // def-a は基本の値が空でも、段階の上書きに値があるので未入力に数えない
+    expect(result.map((d) => d.id)).toEqual(["def-b"]);
+    expect(mockListOverrides).toHaveBeenCalledWith(["def-a", "def-b"]);
   });
 
   it("keeps a definition used by any entry even if another entry is empty", async () => {
