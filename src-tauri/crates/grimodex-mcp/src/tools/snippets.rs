@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::convert::body_to_markdown;
 use crate::db;
+use crate::mention_names::MentionNames;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
 use crate::tools::mention_spans::{read_tag, strip_mentions};
@@ -112,8 +113,18 @@ pub(crate) fn snippet_mention_secrets(raw: &str) -> Vec<String> {
     strip_mentions(raw).secrets
 }
 
-pub(crate) fn snippet_html_text(html: &str) -> String {
-    let stripped = strip_mentions(html).html;
+/// 名前を引かない版。製品では `snippet_text` が使う形と同じ。
+#[cfg(test)]
+fn snippet_html_text(html: &str) -> String {
+    snippet_html_text_named(html, None)
+}
+
+/// 保存された HTML を平文にする。`names` がある時は、言及を今の名前に替えてから平文にする。
+pub(crate) fn snippet_html_text_named(html: &str, names: Option<&MentionNames>) -> String {
+    let stripped = match names {
+        Some(names) => names.resolve_html(html),
+        None => strip_mentions(html).html,
+    };
     let mut raw = stripped.as_str();
     let mut text = String::new();
     let mut skip_until = None;
@@ -227,13 +238,21 @@ pub(crate) fn snippet_html_text(html: &str) -> String {
 }
 
 pub(crate) fn snippet_text(raw: String) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+    snippet_text_named(raw, None)
+}
+
+/// 断片の本文を AI に渡す平文にする。`names` がある時は、言及を今の名前に替える。
+pub(crate) fn snippet_text_named(raw: String, names: Option<&MentionNames>) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
         if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
+            if let Some(names) = names {
+                names.resolve_doc(&mut v);
+            }
             return body_to_markdown(&v);
         }
     }
     if is_stored_html(&raw) {
-        snippet_html_text(&raw)
+        snippet_html_text_named(&raw, names)
     } else {
         raw
     }
@@ -250,6 +269,9 @@ pub async fn list_snippets(
     let raw = db::list_snippets(&conn, &server.project_id(), params.tag.as_deref(), limit)
         .map_err(internal_err)?;
 
+    // 言及の名前は、この一覧の本文の全部から id を集めて、一度にまとめて引く。
+    let texts: Vec<&str> = raw.iter().map(|s| s.content.as_str()).collect();
+    let names = MentionNames::load(&conn, &server.project_id(), &texts);
     drop(conn);
 
     let results: Vec<SnippetResult> = raw
@@ -257,7 +279,7 @@ pub async fn list_snippets(
         .map(|s| SnippetResult {
             id: s.id,
             title: s.title,
-            content: snippet_text(s.content),
+            content: snippet_text_named(s.content, Some(&names)),
             tags_cache: s.tags_cache,
             scene_id: s.scene_id,
             usage_count: s.usage_count,
