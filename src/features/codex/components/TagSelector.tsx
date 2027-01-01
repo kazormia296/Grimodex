@@ -257,6 +257,8 @@ export function TagSelector({
         color: newColor,
       });
     } catch (err) {
+      // 切替をまたいで読み直しが取り消されたときは、行は元の作品に残っているので失敗として通知しない。
+      if (!isCurrent()) return;
       toast.error(t("codex.tag.createFailed"), {
         description: d2aFailureText(err, String(err)),
       });
