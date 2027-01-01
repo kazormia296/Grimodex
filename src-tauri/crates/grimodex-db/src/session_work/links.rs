@@ -168,6 +168,30 @@ pub fn main_resolve_stale_stage_links(
 }
 
 impl SessionPlan {
+    /// 次の回の開始時に同じ会話の回答待ちを閉じ、申告された質問だけを回答済みにする。
+    pub fn main_resolve_pending_answer_links(
+        conn: &Connection,
+        project_id: &str,
+        chat_session_id: &str,
+        answered_question_id: Option<&str>,
+    ) -> Result<usize> {
+        if let Some(id) = answered_question_id {
+            validate_id(id)?;
+        }
+        Ok(conn.execute(
+            "UPDATE session_work_task_links
+             SET outcome = CASE WHEN ref_id = ?3 THEN 'confirmed' ELSE 'failed' END,
+                 updated_at = datetime('now')
+             WHERE kind = 'tool_call' AND effect = 'ui' AND outcome = 'pending_answer'
+               AND task_id IN (
+                   SELECT t.task_id FROM session_work_tasks t
+                   JOIN session_work_plans p USING (plan_id, project_id)
+                   WHERE p.project_id = ?1 AND p.chat_session_id = ?2
+               )",
+            params![project_id, chat_session_id, answered_question_id],
+        )?)
+    }
+
     /// 回の回収後、呼び手の取引内で同じ会話の古い承認待ちだけを閉じる。
     /// 承認が pending のまま中断した回も、承認自体は変えずに結び付きを failed で閉じる。
     /// Mastra の再開対応までは、再開可能な回には結び付きを作らない。
@@ -339,7 +363,9 @@ fn update_outcome(
     stored: Option<&str>,
     outcome: Option<LinkOutcome>,
 ) -> Result<bool> {
-    use LinkOutcome::{Applied, Confirmed, Failed, Pending, PendingApproval, Proposed, Rejected};
+    use LinkOutcome::{
+        Applied, Confirmed, Failed, Pending, PendingAnswer, PendingApproval, Proposed, Rejected,
+    };
 
     let next = outcome.map(LinkOutcome::as_str);
     if outcome.is_none() || stored == next {
@@ -349,7 +375,10 @@ fn update_outcome(
         stored.and_then(LinkOutcome::parse),
         Some(Confirmed | Rejected | Failed | Applied | LinkOutcome::Reverted)
     ) {
-        if matches!(outcome, Some(Pending | PendingApproval | Proposed)) {
+        if matches!(
+            outcome,
+            Some(Pending | PendingAnswer | PendingApproval | Proposed)
+        ) {
             return Ok(false);
         }
         return Err(SessionWorkError::Conflict);
