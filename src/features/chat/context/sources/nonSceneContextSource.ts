@@ -602,10 +602,6 @@ export async function collectNonSceneContext(
   deps: NonSceneContextSourceDeps,
 ): Promise<NonSceneContextCollection> {
   const diagnostics: ContextDiagnostic[] = [];
-  const mentionedScenes = await deps.loadMentionedScenes(
-    request.projectId,
-    request.mentionedSceneIds,
-  );
   const allNodes = [...request.sourceSnapshot.treeNodes];
   const foreignNode = allNodes.find(
     (node) => node.projectId !== request.projectId,
@@ -688,6 +684,11 @@ export async function collectNonSceneContext(
       resolvedIndexContexts.resolvedById,
       resolvedIndexContexts.phasesByEntry,
     );
+  // 項目の会話の照合は最新、本文の名前は今の場面が基準なので、ID は混ぜない。
+  const mentionedScenes = await deps.loadMentionedScenes(
+    request.projectId,
+    request.mentionedSceneIds,
+  );
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);

@@ -481,6 +481,7 @@ type BodyNames = (
 function createBodyNames(
   input: ChatContextPreparationInput,
   treeNodes: readonly TreeNodeData[],
+  usedIds?: Set<string>,
 ): BodyNames {
   const { projectId, effectiveSceneId, activeSceneId } = input;
   const sceneId = (effectiveSceneId ?? activeSceneId).trim() || null;
@@ -502,12 +503,14 @@ function createBodyNames(
       )
       .catch(() => new Map<string, string>());
     const names = await visible;
-    return new Map(
-      ids.flatMap((id) => {
-        const name = names.get(id);
-        return name ? [[id, name] as const] : [];
-      }),
-    );
+    const selected = new Map<string, string>();
+    for (const id of ids) {
+      const name = names.get(id);
+      if (!name) continue;
+      selected.set(id, name);
+      usedIds?.add(id);
+    }
+    return selected;
   };
 }
 
@@ -795,7 +798,8 @@ async function prepareCapturedScene(
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
-  const bodyNames = createBodyNames(input, screenNodes);
+  const bodyMentionIds = new Set<string>();
+  const bodyNames = createBodyNames(input, screenNodes, bodyMentionIds);
   const screenNode = screenNodes.find((node) => node.id === sceneId);
   const { sceneIds, noteIds } = splitTreeMentions(
     input.mentionedSceneIds,
@@ -899,31 +903,32 @@ async function prepareCapturedScene(
             );
           return rendered;
         },
-        collectRequiredSceneContext: async (sourceRequest) => {
-          const context = await collectSceneContext(
+        collectRequiredSceneContext: (sourceRequest) =>
+          collectSceneContext(
             sourceRequest,
-            input.omitUnboundedConversationContext
-              ? {
-                  ...sourceDeps,
-                  listSummaries: async () => [],
-                  fetchChatRecall: async () => [],
-                }
-              : sourceDeps,
+            {
+              ...sourceDeps,
+              ...(input.omitUnboundedConversationContext && {
+                listSummaries: async () => [],
+                fetchChatRecall: async () => [],
+              }),
+              completeSceneBodies: async (context) => {
+                // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
+                if (currentNoteMentioned)
+                  context.promptInput.scene = excludedSceneContext("");
+                await fillSelectedNoteBodies(
+                  context,
+                  sourceRequest,
+                  noteIds,
+                  readNote,
+                  hiddenNotes,
+                  bodyNames,
+                );
+                return bodyMentionIds;
+              },
+            },
             AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
-          );
-          // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
-          if (currentNoteMentioned)
-            context.promptInput.scene = excludedSceneContext("");
-          await fillSelectedNoteBodies(
-            context,
-            sourceRequest,
-            noteIds,
-            readNote,
-            hiddenNotes,
-            bodyNames,
-          );
-          return context;
-        },
+          ),
       }),
     },
     {

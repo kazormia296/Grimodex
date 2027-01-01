@@ -124,6 +124,10 @@ import {
 
 export interface SceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
+  /** 選択したノートの本文を埋め、場面とノートの本文に出した項目の ID を返す。 */
+  completeSceneBodies?: (
+    context: RequiredSceneContext,
+  ) => Promise<ReadonlySet<string>>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexEntriesByIds: (
     projectId: string,
@@ -1725,6 +1729,24 @@ export async function collectSceneContext(
   const recalledMessages: RecalledMessageForPromotion[] = episodicRecall.map(
     (message) => ({ messageId: message.messageId, text: message.text }),
   );
+  const context: RequiredSceneContext = {
+    scene: sceneWithSemanticLinks,
+    project,
+    promptInput,
+    detectedEntries,
+    alwaysEntries,
+    stableCodexIds: [...new Set(stableCodexIds)],
+    projectOutline: project?.outline?.trim() ? project.outline : undefined,
+    chapterOutlines,
+    recalledMessages,
+    diagnostics,
+  };
+  if (deps.completeSceneBodies) {
+    const bodyMentionIds = await deps.completeSceneBodies(context);
+    for (const id of bodyMentionIds) {
+      if (!reads.has(id)) reads.set(id, new Set());
+    }
+  }
   // 本文の一致や意味リンクは、作者が今回選んだ @ とは区別する。
   const explicitIds = new Set([
     ...explicitPinnedIds,
@@ -1739,16 +1761,5 @@ export async function collectSceneContext(
     deps,
     explicitIds,
   );
-  return {
-    scene: sceneWithSemanticLinks,
-    project,
-    promptInput,
-    detectedEntries,
-    alwaysEntries,
-    stableCodexIds: [...new Set(stableCodexIds)],
-    projectOutline: project?.outline?.trim() ? project.outline : undefined,
-    chapterOutlines,
-    recalledMessages,
-    diagnostics,
-  };
+  return context;
 }
