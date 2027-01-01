@@ -12764,6 +12764,34 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
     })
 }
 
+const EVENT_RELATION_CONFLICT: &str = "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT";
+
+/// 原因か結果が消えた後、同じ MCP 要求の保存済みの結果だけを返す。
+pub fn agent_event_relation_replay(
+    db: &Database,
+    payload: &AgentEventRelationPayload,
+    add: bool,
+) -> anyhow::Result<Option<Value>> {
+    if payload.surface.as_deref() != Some("mcp") || payload.request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let request_hash = event_relation_request_hash(payload, add)?;
+    db.with_conn(|conn| {
+        match existing_request_result(
+            conn,
+            &payload.request_id,
+            &request_hash,
+            EVENT_RELATION_CONFLICT,
+            payload.surface.as_deref(),
+        ) {
+            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
+            Ok(None) => Ok(None),
+            Err(error) if error.to_string().contains(EVENT_RELATION_CONFLICT) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+}
+
 pub fn agent_event_relation_mutate_impl(
     db: &Database,
     payload: AgentEventRelationPayload,
@@ -12802,7 +12830,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
                 conn,
                 &payload.request_id,
                 &request_hash,
-                "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+                EVENT_RELATION_CONFLICT,
                 payload.surface.as_deref(),
             )?;
             if payload.cause_event_id == payload.effect_event_id {
