@@ -14,60 +14,15 @@ import {
 import {
   PANEL_COMMANDS,
   getMergedBindings,
-  getStoredOverrides,
   matchesBinding,
 } from "@/features/settings/keybindings";
 import { handleEditorTabSwitchKeydown } from "@/features/editor/tabSwitchKeybinding";
+import { overlayCommandForKey } from "@/features/editor/overlayKeybinding";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { historyFailureMessage } from "@/features/history/historyFailureMessage";
 import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
 import { isMac } from "@/lib/platform";
-
-/** overlay の開閉以外で、後段（パネル・設定・分割）が扱う命令の id。 */
-const LATER_STEP_COMMAND_IDS: ReadonlySet<string> = new Set([
-  ...PANEL_COMMANDS.map((c) => c.id),
-  "openSettings",
-  "splitVertical",
-  "splitHorizontal",
-]);
-
-const OVERLAY_COMMAND_IDS = [
-  "toggleLeftOverlay",
-  "toggleRightOverlay",
-] as const;
-type OverlayCommandId = (typeof OVERLAY_COMMAND_IDS)[number];
-
-/**
- * 今の入力に一致し、開閉できる overlay を選ぶ。同じキーに複数一致する時は、
- * 保存された割り当てを既定より優先する。開閉できない overlay は候補に入れない。
- */
-function pickOverlayCommand(
-  event: KeyboardEvent,
-  merged: Record<string, string>,
-  ctx: CommandContext,
-  mac: boolean,
-): OverlayCommandId | null {
-  const stored = getStoredOverrides();
-  const candidates = OVERLAY_COMMAND_IDS.filter(
-    (id) =>
-      matchesBinding(event, merged[id] ?? "", mac) &&
-      isAppCommandAvailable(id, ctx),
-  );
-  return (
-    candidates.find((id) => Object.hasOwn(stored, id)) ?? candidates[0] ?? null
-  );
-}
-
-/** 保存された割り当てのうち、後段の命令が今の入力に一致するものがあるか。 */
-function hasStoredLaterStepMatch(event: KeyboardEvent, mac: boolean): boolean {
-  const stored = getStoredOverrides();
-  return Object.keys(stored).some(
-    (id) =>
-      LATER_STEP_COMMAND_IDS.has(id) &&
-      matchesBinding(event, stored[id] ?? "", mac),
-  );
-}
 
 interface GlobalCommandHostProps {
   phoneWorkspace: boolean;
@@ -107,22 +62,11 @@ export function GlobalCommandHost({
 
       // オーバーレイの開閉。layout を変えない（揮発の状態だけ）ので、
       // 静止待ちの guard より前に処理する。phone 幅と空の overlay では何もしない。
-      const overlayCommandId = pickOverlayCommand(event, merged, ctx, mac);
+      const overlayCommandId = overlayCommandForKey(event, merged, ctx, mac);
       if (overlayCommandId !== null) {
-        // 保存された割り当てが無い overlay の既定キーは、同じキーに保存された後段の命令に譲る。
-        // overlay へ保存された割り当ては、同じキーでも overlay が勝つ。
-        // 開閉できない（空・phone）時は何もせず、残りの照合へ進む。
-        const overlayAssigned = Object.hasOwn(
-          getStoredOverrides(),
-          overlayCommandId,
-        );
-        const yieldsToStored =
-          !overlayAssigned && hasStoredLaterStepMatch(event, mac);
-        if (!yieldsToStored && isAppCommandAvailable(overlayCommandId, ctx)) {
-          event.preventDefault();
-          runAppCommand(overlayCommandId, ctx);
-          return;
-        }
+        event.preventDefault();
+        runAppCommand(overlayCommandId, ctx);
+        return;
       }
 
       if (!canScheduleQuiescenceMutation()) return;
