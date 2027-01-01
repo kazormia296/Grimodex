@@ -464,9 +464,11 @@ it("非正規の概要を複製すると写しだけが正規形になり AI の
   expect(await read(id)).toEqual(source);
 });
 
-it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
-  const id = await createCodex("改行と出典");
-  const entry = codex().entries.find((row) => row.id === id)!;
+async function expectMarkedSummaryAfterCRLF(
+  entry: { id: string; version: number },
+  save: (value: string, stored: boolean) => Promise<void>,
+) {
+  const { id } = entry;
   const marked = JSON.parse(markedSummary());
   marked.content = ["甲", "乙"].map((text) => ({
     type: "paragraph",
@@ -477,13 +479,7 @@ it("store の updateText に CRLF の平文を渡しても LF の概要の AI �
   try {
     for (const [i, value] of [summary, "甲\r\n乙"].entries()) {
       invoke.mockClear();
-      expect(
-        await codex().updateText(
-          id,
-          { summary: value },
-          i === 0 ? { summaryForm: "stored" } : undefined,
-        ),
-      ).toMatchObject({ persisted: true });
+      await save(value, i === 0);
       const updates = invoke.mock.calls.filter(
         ([cmd]) => cmd === "codex_update",
       );
@@ -504,6 +500,50 @@ it("store の updateText に CRLF の平文を渡しても LF の概要の AI �
     }
   } finally {
     invoke.mockRestore();
+  }
+}
+
+it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
+  const id = await createCodex("改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  await expectMarkedSummaryAfterCRLF(entry, async (value, stored) => {
+    expect(
+      await codex().updateText(
+        id,
+        { summary: value },
+        stored ? { summaryForm: "stored" } : undefined,
+      ),
+    ).toMatchObject({ persisted: true });
+  });
+});
+
+it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の印を保つ", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { CodexDetailContent } = await renderer(
+    "@/features/codex/components/CodexDetailContent",
+  );
+  const tabs = await renderer("@/features/codex/components/DetailsTab");
+  const id = await createCodex("詳細欄の改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  // 入力だけを差し替え、保存形式と版の選択は詳細欄に任せる。
+  let change: (value: string) => void;
+  const tab = vi.spyOn(tabs, "DetailsTab").mockImplementation((props) => {
+    change = (props as { onSummaryChange: typeof change }).onSummaryChange;
+    return null;
+  });
+  const view = render(
+    createElement(CodexDetailContent, { entry, onDelete: vi.fn() }),
+  );
+  try {
+    await expectMarkedSummaryAfterCRLF(entry, async (value) => {
+      act(() => change(value));
+      await act(async () => flushAllAutoSaves());
+    });
+  } finally {
+    view.unmount();
+    tab.mockRestore();
   }
 });
 

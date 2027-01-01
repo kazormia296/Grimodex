@@ -15,6 +15,7 @@
 
 use anyhow::Result;
 use grimodex_core::summary_document::summary_for_ai;
+use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use rusqlite::{Connection, OptionalExtension};
@@ -26,6 +27,7 @@ use crate::db::{
     self, OpenForeshadowSummary, SceneTimelineNeighbors, TreeFilter, TreeNode,
     CODEX_VISIBLE_WITHOUT_SCENE,
 };
+use crate::mention_names::MentionNames;
 use crate::server::{internal_err, GrimodexServer};
 
 /// Hard caps so a large project cannot balloon the payload (same philosophy
@@ -234,19 +236,11 @@ pub(crate) fn build_writing_context(
     }))
 }
 
-/// Scene body as Markdown (ProseMirror JSON → Markdown, plain-text fallback) —
-/// same conversion read_scene uses. Missing content degrades to "".
+/// Scene body as Markdown with mentions as current names — same conversion
+/// read_scene uses. Missing content degrades to "".
 fn load_scene_markdown(conn: &Connection, project_id: &str, scene_id: &str) -> String {
-    match db::get_scene_content(conn, project_id, scene_id) {
-        Ok(raw) => {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                prosemirror_to_markdown(&v)
-            } else {
-                raw
-            }
-        }
-        Err(_) => String::new(),
-    }
+    let raw = db::get_scene_content(conn, project_id, scene_id).unwrap_or_default();
+    MentionNames::load(conn, project_id, &[raw.as_str()]).body_markdown(raw)
 }
 
 /// Ancestor folder outlines (= non-empty synopsis), outermost first. Mirrors
@@ -339,14 +333,14 @@ fn collect_scene_foreshadows(
     // list_open_foreshadows uses for setup counting. A foreshadow planted
     // multiple times in one scene still yields ONE context entry (the
     // earliest setup's kind wins), otherwise it spams the payload.
-    let mut setup_stmt = conn.prepare(
+    let mut setup_stmt = conn.prepare(&format!(
         "SELECT f.id, f.title, f.intent, f.load_bearing, s.kind
          FROM foreshadow_setups s
          JOIN foreshadows f ON f.id = s.foreshadow_id
          WHERE s.scene_id = ?1 AND f.project_id = ?2
-           AND f.abandoned = 0 AND s.is_orphan = 0
-         ORDER BY s.created_at",
-    )?;
+           AND f.abandoned = 0 AND s.is_orphan = 0 AND {FORESHADOW_VISIBLE_TO_AI}
+         ORDER BY s.created_at"
+    ))?;
     let setups = setup_stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
         Ok(SceneForeshadowRef {
             foreshadow_id: row.get(0)?,
@@ -365,12 +359,12 @@ fn collect_scene_foreshadows(
         }
     }
 
-    let mut payoff_stmt = conn.prepare(
+    let mut payoff_stmt = conn.prepare(&format!(
         "SELECT id, title, intent, load_bearing
-         FROM foreshadows
+         FROM foreshadows f
          WHERE payoff_scene_id = ?1 AND project_id = ?2
-           AND abandoned = 0",
-    )?;
+           AND abandoned = 0 AND {FORESHADOW_VISIBLE_TO_AI}"
+    ))?;
     let payoffs = payoff_stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
         Ok(SceneForeshadowRef {
             foreshadow_id: row.get(0)?,
@@ -420,7 +414,7 @@ fn collect_codex_layer(
     // content (PM JSON 全文) はここでは意図的に SELECT しない — summary 空の
     // **選抜行** のフォールバック (200 字) にしか使われないのに、project 内
     // 全エントリ分を毎回 String にマテリアライズするとコーパスサイズに比例
-    // した無駄な読み出しになる。必要になった行だけ to_context_entry が
+    // した無駄な読み出しになる。必要になった行だけ with_summaries が
     // PK 指定で個別に引く。
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.name, e.type, e.aliases, e.excluded_aliases, e.summary, e.context_mode
@@ -473,14 +467,26 @@ fn collect_codex_layer(
     let always_dropped = always.len().saturating_sub(MAX_ALWAYS_CODEX);
     always.truncate(MAX_ALWAYS_CODEX);
 
-    let mentioned = mentioned
-        .into_iter()
-        .map(|(row, aliases)| to_context_entry(conn, row, aliases))
-        .collect::<Result<Vec<_>>>()?;
-    let always = always
-        .into_iter()
-        .map(|(row, aliases)| to_context_entry(conn, row, aliases))
-        .collect::<Result<Vec<_>>>()?;
+    let mentioned = with_summaries(conn, mentioned)?;
+    let always = with_summaries(conn, always)?;
+    // 要約の代わりに使う本文の言及の名前は、選んだ項目の全部の分をまとめて引く。
+    let bodies: Vec<&str> = mentioned
+        .iter()
+        .chain(&always)
+        .filter_map(|entry| match &entry.summary {
+            EntrySummary::Body(body) => Some(body.as_str()),
+            EntrySummary::Text(_) => None,
+        })
+        .collect();
+    let names = MentionNames::load(conn, project_id, &bodies);
+    let finish = |entries: Vec<SelectedEntry>| {
+        entries
+            .into_iter()
+            .map(|entry| to_context_entry(entry, &names))
+            .collect()
+    };
+    let mentioned = finish(mentioned);
+    let always = finish(always);
 
     Ok(CodexContextLayer {
         mentioned,
@@ -490,42 +496,74 @@ fn collect_codex_layer(
     })
 }
 
-fn to_context_entry(
-    conn: &Connection,
+/// 選んだ項目と、その要約の元。
+struct SelectedEntry {
     row: CodexScanRow,
     aliases: Vec<String>,
-) -> Result<CodexContextEntry> {
-    let plain_summary = summary_for_ai(row.summary.as_deref());
-    let summary = match plain_summary.text.as_deref().map(str::trim) {
-        _ if plain_summary.unreadable => String::new(),
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => {
-            // Fall back to a content prefix so an entry without a summary
-            // still carries usable context. content の読み出しはこの分岐
-            // (選抜行 × summary 空) に限定する。スキャンと別クエリなので
-            // 行が消えている可能性に optional で備える (空フォールバック)。
-            let content: Option<String> = conn
-                .query_row(
-                    "SELECT content FROM codex_entries WHERE id = ?1",
-                    rusqlite::params![row.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let text = content
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                .map(|v| prosemirror_to_markdown(&v))
-                .unwrap_or_default();
-            text.trim().chars().take(CONTENT_FALLBACK_CHARS).collect()
-        }
+    summary: EntrySummary,
+    summary_unreadable: bool,
+}
+
+enum EntrySummary {
+    Text(String),
+    /// 要約が空の時に代わりに使う本文（doc JSON）。
+    Body(String),
+}
+
+fn with_summaries(
+    conn: &Connection,
+    rows: Vec<(CodexScanRow, Vec<String>)>,
+) -> Result<Vec<SelectedEntry>> {
+    rows.into_iter()
+        .map(|(row, aliases)| {
+            let plain = summary_for_ai(row.summary.as_deref());
+            let summary = match plain.text.as_deref().map(str::trim) {
+                _ if plain.unreadable => EntrySummary::Text(String::new()),
+                Some(s) if !s.is_empty() => EntrySummary::Text(s.to_string()),
+                _ => {
+                    // Fall back to a content prefix so an entry without a summary
+                    // still carries usable context. content の読み出しはこの分岐
+                    // (選抜行 × summary 空) に限定する。スキャンと別クエリなので
+                    // 行が消えている可能性に optional で備える (空フォールバック)。
+                    let content: Option<String> = conn
+                        .query_row(
+                            "SELECT content FROM codex_entries WHERE id = ?1",
+                            rusqlite::params![row.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    EntrySummary::Body(content.unwrap_or_default())
+                }
+            };
+            Ok(SelectedEntry {
+                row,
+                aliases,
+                summary,
+                summary_unreadable: plain.unreadable,
+            })
+        })
+        .collect()
+}
+
+fn to_context_entry(entry: SelectedEntry, names: &MentionNames) -> CodexContextEntry {
+    let summary = match entry.summary {
+        EntrySummary::Text(text) => text,
+        EntrySummary::Body(body) => serde_json::from_str::<serde_json::Value>(&body)
+            .map(|mut doc| {
+                names.resolve_doc(&mut doc);
+                let text = prosemirror_to_markdown(&doc);
+                text.trim().chars().take(CONTENT_FALLBACK_CHARS).collect()
+            })
+            .unwrap_or_default(),
     };
-    Ok(CodexContextEntry {
-        id: row.id,
-        name: row.name,
-        type_slug: row.type_slug,
+    CodexContextEntry {
+        id: entry.row.id,
+        name: entry.row.name,
+        type_slug: entry.row.type_slug,
         summary,
-        summary_unreadable: plain_summary.unreadable,
-        aliases,
-    })
+        summary_unreadable: entry.summary_unreadable,
+        aliases: entry.aliases,
+    }
 }
 
 pub async fn get_writing_context(
@@ -660,6 +698,95 @@ mod tests {
             &pm_doc("アリスは森を歩いた。"),
         );
         conn
+    }
+
+    // ---------------- mentions ----------------
+
+    fn mention_doc(before: &str, id: &str, after: &str) -> String {
+        serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":before},
+            {"type":"mention","attrs":{"id":id,"label":"旧名"}},
+            {"type":"text","text":after}
+        ]}]})
+        .to_string()
+    }
+
+    #[test]
+    fn scene_body_mention_reads_as_the_current_name_and_selects_the_entry() {
+        let conn = basic_world();
+        seed_codex(
+            &conn,
+            "shown",
+            "p1",
+            "白銀の騎士",
+            None,
+            None,
+            None,
+            "",
+            "mentioned",
+        );
+        seed_codex(&conn, "hid", "p1", "黒幕", None, None, None, "", "hidden");
+        for (id, expected, selected) in [
+            ("shown", "前@白銀の騎士後", vec!["shown"]),
+            ("hid", "前後", vec![]),
+        ] {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ?1 WHERE id = 's1'",
+                [mention_doc("前", id, "後")],
+            )
+            .unwrap();
+            let ctx = build_writing_context(&conn, "p1", "s1").unwrap().unwrap();
+            assert_eq!(ctx.scene.content, expected);
+            let ids: Vec<&str> = ctx.codex.mentioned.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, selected);
+        }
+    }
+
+    #[test]
+    fn mentions_in_entry_bodies_are_named_in_one_lookup() {
+        let conn = basic_world();
+        seed_codex(&conn, "knight", "p1", "白銀の騎士", None, None, None, "", "mentioned");
+        let body = mention_doc("前", "knight", "後");
+        for owner in ["one", "two", "アリス", "森を"] {
+            seed_codex(&conn, owner, "p1", owner, None, None, None, &body, "always");
+        }
+        let before = crate::mention_names::QUERIES.with(std::cell::Cell::get);
+        let ctx = build_writing_context(&conn, "p1", "s1").unwrap().unwrap();
+        let after = crate::mention_names::QUERIES.with(std::cell::Cell::get);
+        assert_eq!((ctx.codex.mentioned.len(), ctx.codex.always.len()), (2, 2));
+        assert_eq!(after - before, 1);
+    }
+
+    #[test]
+    fn a_body_used_in_place_of_a_summary_reads_mentions_as_current_names() {
+        let conn = basic_world();
+        seed_codex(
+            &conn,
+            "knight",
+            "p1",
+            "白銀の騎士",
+            None,
+            None,
+            None,
+            "",
+            "mentioned",
+        );
+        seed_codex(&conn, "hid", "p1", "黒幕", None, None, None, "", "hidden");
+        // 本文に名前が出る「アリス」は「登場」の側、ほかは常に渡す側。
+        for (owner, target) in [("one", "knight"), ("two", "hid"), ("アリス", "knight")] {
+            let body = mention_doc("前", target, "後");
+            seed_codex(&conn, owner, "p1", owner, None, None, None, &body, "always");
+        }
+        let ctx = build_writing_context(&conn, "p1", "s1").unwrap().unwrap();
+        let summaries: Vec<&str> = ctx
+            .codex
+            .always
+            .iter()
+            .map(|e| e.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["前@白銀の騎士後", "前後"]);
+        assert_eq!(ctx.codex.mentioned[0].id, "アリス");
+        assert_eq!(ctx.codex.mentioned[0].summary, "前@白銀の騎士後");
     }
 
     // ---------------- not-found / scoping ----------------

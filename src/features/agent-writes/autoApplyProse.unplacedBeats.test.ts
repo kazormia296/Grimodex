@@ -23,6 +23,29 @@ const h = vi.hoisted(() => ({
   saveFailure: null as string | null,
   proposalStatus: "proposed",
   commands: [] as string[],
+  codexName: "太郎",
+}));
+
+vi.mock(
+  "@/../electron/shared/readDomain/core/chronicleReaders",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/../electron/shared/readDomain/core/chronicleReaders")
+    >()),
+    readCodexNames: async () => ({
+      rows: [{ id: "taro", name: h.codexName }],
+      names: new Map([["taro", h.codexName]]),
+    }),
+  }),
+);
+vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
+  ...(await original<
+    typeof import("@/features/codex/context/codexHiddenFromAi")
+  >()),
+  resolveCodexForAi: async ({ entryIds }: { entryIds: readonly string[] }) => ({
+    hidden: new Set(),
+    texts: new Map(entryIds.map((id) => [id, { released: false }])),
+  }),
 }));
 
 vi.mock("@/features/tree/api", async (importOriginal) => ({
@@ -102,6 +125,7 @@ beforeEach(() => {
   h.saveFailure = null;
   h.proposalStatus = "proposed";
   h.commands = [];
+  h.codexName = "太郎";
   h.row = {
     content: HELLO_DOC,
     unplacedBeatsDoc: beatsDoc("db-beat"),
@@ -410,6 +434,51 @@ describe("自動反映は、読んだ版を条件に書く", () => {
     expect(h.saves).toBe(1);
   });
 
+  it.each([
+    ["言及を含む錨は、当て直しでも今の名前で探す", "太郎", true],
+    ["当て直しの前に改名された項目の錨では、書かない", "次郎", false],
+  ])("%s", async (_name, nextName, applied) => {
+    const body = (last: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "mention", attrs: { id: "taro", label: "旧名" } },
+              { type: "text", text: "が笑った。" },
+            ],
+          },
+          { type: "paragraph", content: [{ type: "text", text: last }] },
+        ],
+      });
+    h.row.content = body("Hello");
+    // 名前は読みの後に引くので、1 回目の書込みが拒まれた時に改名する。
+    const invoke = window.grimodex!.invoke;
+    let first = true;
+    window.grimodex!.invoke = (async (command: string, args: never) => {
+      if (command === "agent_apply_prose_stage" && first) {
+        first = false;
+        h.row.content = body("Grid");
+        h.row.version += 1;
+        h.codexName = nextName;
+      }
+      return invoke(command as never, args);
+    }) as typeof invoke;
+
+    await expect(
+      apply({ mode: "insert", anchorText: "@太郎が笑った" }),
+    ).resolves.toEqual(
+      applied
+        ? { applied: true }
+        : { applied: false, reason: "anchor-not-found" },
+    );
+
+    expect(texts()).toEqual(
+      applied ? ["が笑った。", "World", "Grid"] : ["が笑った。", "Grid"],
+    );
+  });
+
   it("食い違いが続く時は、3 回で諦めて何も上書きしない", async () => {
     let n = 0;
     writeAfterRead(() => {
@@ -448,6 +517,33 @@ describe("自動反映は、読んだ版を条件に書く", () => {
 
     expect(h.saves).toBe(1);
     expect(h.row.content).toBe(HELLO_DOC);
+  });
+
+  it("当て直しの読みの間に権限が失効したら、錨が無くても失効を理由にする", async () => {
+    let authoritative = true;
+    writeAfterRead(() => {
+      h.row.content = paragraphs("Changed");
+    });
+    const load = h.loadSceneFull.getMockImplementation()!;
+    let reads = 0;
+    h.loadSceneFull.mockImplementation(async () => {
+      const read = await load();
+      if ((reads += 1) === 2) authoritative = false;
+      return read;
+    });
+    await expect(
+      autoApplyProseProposal(
+        {
+          stagingId: "stage-1",
+          sceneId: "scene-1",
+          text: "World",
+          mode: "insert",
+          anchorText: "Hello",
+        } as PendingProseProposal,
+        () => authoritative,
+      ),
+    ).resolves.toEqual({ applied: false, reason: "authority-changed" });
+    expect(texts()).toEqual(["Changed"]);
   });
 
   it("当て直しの前の保存が失敗したら、何も書かずに投げる", async () => {

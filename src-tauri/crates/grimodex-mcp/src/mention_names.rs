@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Value};
 
+use crate::convert::prosemirror_to_markdown;
 use crate::db::{CODEX_BASE_VISIBLE, NODE_AI_VISIBLE};
 use crate::tools::mention_spans::strip_mentions_with;
 use crate::tools::snippets::is_stored_html;
@@ -69,6 +70,18 @@ impl MentionNames {
             next.push(child);
         }
         *children = next;
+    }
+
+    /// 保存された本文（doc JSON）を、言及を今の名前にした Markdown にする。
+    /// doc JSON でない本文は、そのまま返す。
+    pub(crate) fn body_markdown(&self, raw: String) -> String {
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(mut doc) => {
+                self.resolve_doc(&mut doc);
+                prosemirror_to_markdown(&doc)
+            }
+            Err(_) => raw,
+        }
     }
 
     /// 保存された HTML の言及を「@今の名前」に替える（替えられない物は空）。
@@ -130,6 +143,12 @@ fn collect_doc_refs(node: &Value, refs: &RefCell<HashSet<(String, bool)>>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 名前を引いた問い合わせの数（まとめて引いていることを試験で確かめる）。
+    pub(crate) static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 場面・ノートは tree_nodes、項目は codex_entries から引く。
 fn load_chunk(
     conn: &Connection,
@@ -146,6 +165,8 @@ fn load_chunk(
     if ids.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    QUERIES.with(|count| count.set(count.get() + 1));
     let marks = placeholders(ids.len());
     let sql = if scene {
         format!(

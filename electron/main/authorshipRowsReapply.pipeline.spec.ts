@@ -631,6 +631,62 @@ it("行だけの場面で伏線を挿入し、取消し・やり直しで作者�
   expect(await spanValues(id)).toEqual(after);
 });
 
+it.each([
+  [
+    "末尾",
+    {},
+    "丁野甲乙追加",
+    [
+      { fromPos: 3, toPos: 4, source: "ai", timestamp },
+      { fromPos: 4, toPos: 5, source: "unknown", timestamp },
+      { fromPos: 7, toPos: 9, source: "ai" },
+    ],
+  ],
+  [
+    "錨の前",
+    { mode: "insert", anchorText: "丁野", anchorPosition: "before" },
+    "追加丁野甲乙",
+    [
+      { fromPos: 1, toPos: 3, source: "ai" },
+      { fromPos: 7, toPos: 8, source: "ai", timestamp },
+      { fromPos: 8, toPos: 9, source: "unknown", timestamp },
+    ],
+  ],
+])(
+  "行だけの場面の%sに本文提案を自動で入れ、元の行を残す",
+  async (_place, anchor, text, rows) => {
+    const { loadProposedProseById } = await renderer(
+      "@/features/agent-writes/prose",
+    );
+    const { autoApplyProseProposal } = await renderer(
+      "@/features/agent-writes/autoApplyProse",
+    );
+    const { id } = await rowsOnly();
+    const { stagingId } = JSON.parse(
+      await backend!.agentProposeSceneBody({
+        projectId,
+        sessionId,
+        sceneId: id,
+        proposedContent: "追加",
+        mode: "append",
+        sourceSurface: "in-app-agent",
+      }),
+    );
+    const scope = { projectId, sceneId: id };
+    const proposal = await loadProposedProseById(stagingId, scope);
+
+    expect(await autoApplyProseProposal({ ...proposal, ...anchor })).toEqual({
+      applied: true,
+    });
+
+    expect(await loadProposedProseById(stagingId, scope)).toBeNull();
+    const saved = docOf((await readRow(id)).content);
+    expect(saved.textContent).toBe(text);
+    expect(await spanValues(id)).toMatchObject(rows);
+    expect(chars((await openScene(id)).state.doc)).toEqual(chars(saved));
+  },
+);
+
 it("行だけの場面を改名すると行を維持し、印入りの本文 patch で行を作り直す", async () => {
   const { updateNode } = await renderer("@/features/tree/api");
   const { id } = await rowsOnly();
