@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
 import type { IterationCompleteContext } from "@mastra/core/agent";
 import {
   MASTRA_APPROVAL_TOOLS,
   mastraApprovalArgsTooLarge,
   type MastraRefusedApprovalArgs,
 } from "../agentApprovalProtectedTools.js";
-import { canonical, sameJsonValue } from "./agentLanguageModel.js";
+import { mastraToolArgsDigest } from "../agentArgsDigest.js";
+import { sameJsonValue } from "./agentLanguageModel.js";
 import type { AgentWireBlock } from "./agentWire.js";
 import {
   durableReadTools,
@@ -19,10 +19,6 @@ import type {
 } from "./napiMemoryBackend.js";
 
 type ToolResult = string | { type: "error-text"; value: string };
-
-export function mastraToolArgsDigest(input: unknown) {
-  return createHash("sha256").update(canonical(input)).digest("hex");
-}
 
 // 履歴の置換対象とは別に、版の欠けの後も保存物を書き換えない道具だけを許す。
 const allowedAfterMissingExposure = new Set([

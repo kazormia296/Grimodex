@@ -158,7 +158,7 @@ import type {
   BackgroundMemorySelection,
 } from "../shared/mastraBackgroundConsent.js";
 import { getAuthorMemorySettings } from "./mastra/authorMemorySettings.js";
-import { mastraToolArgsDigest } from "./mastra/durableMemorySteps.js";
+import { mastraToolArgsDigest } from "./agentArgsDigest.js";
 import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_STATUSES } from "../shared/agentRunTypes.js";
