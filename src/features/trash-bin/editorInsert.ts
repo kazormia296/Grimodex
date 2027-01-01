@@ -148,7 +148,7 @@ function inlineRubyContent(
   );
 }
 
-/** 段落・見出し・コードブロックを 1 行ずつに分ける。リストや引用は中の段落ごとに行になる。 */
+/** 段落・見出し・コードブロックを行にする。リストや引用は、中の段落ごとに行になる。 */
 function textblockLines(
   node: JSONContent,
   source: AuthorshipSource,
@@ -163,8 +163,8 @@ function textblockLines(
 }
 
 /**
- * ルビのある断片の本文（ProseMirror の doc JSON）を、読みを残した挿入用の content にする。
- * ルビの無い本文・doc でない本文は null を返し、従来の文字列の経路を使う。
+ * ルビを含む doc JSON を、読みを残した挿入用の content に変える。
+ * ルビを含まない本文や doc 以外は null を返し、文字列の経路を使う。
  */
 function snippetRubyInsert(
   raw: string | null | undefined,
@@ -175,17 +175,16 @@ function snippetRubyInsert(
   if (typeof doc === "string" || doc.type !== "doc") return null;
   const root = doc as JSONContent;
   if (!containsRuby(root)) return null;
-  // 欠けの基準は、変換の前の本文（文字とルビの親文字のすべて）から取る。
+  // 欠けの基準は、変換の前の文字（通常の文字とルビの親文字）から取る。
   const expected = allParentText(root);
   const lines = (root.content ?? []).flatMap((block) =>
     textblockLines(block, source, place.opts),
   );
   if (!expected) return null;
-  // ルビがあるのに行を作れない時（挿入先に無い型だけの本文など）は、旧い文字の経路へ落とさない。
-  // 空の内容を返すと、置いた後の確かめで 0 になり、本文も行も変わらない。
+  // 行を作れない時は文字列の経路へ戻さず、空の内容で返す。置いた後の確かめが 0 にする。
   if (lines.length === 0) return { content: [], expected };
   if (place.inCode) {
-    // コードブロックは 1 つの文字列として入れる（段落に割れない）。改行は "\n" の文字。
+    // コードブロックは 1 つの文字列として入れる。改行は "\n" の文字にする。
     const text = lines
       .map((line) => line.map((c) => contentText(c)).join(""))
       .join("\n");
