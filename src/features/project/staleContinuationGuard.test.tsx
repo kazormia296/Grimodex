@@ -11,7 +11,13 @@
  * 書込みが transport に届かずに終わるため、ここでは再現できない。その守りは各
  * store の試験が模した切替で見る。
  */
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/application/composition/runtimeStoreComposition";
@@ -148,11 +154,15 @@ const settle = () =>
 /**
  * 本物の切替を始め、flush の後の最初の IPC で止めた間に `start` を呼ぶ。
  * `isTarget` の書込みは DB まで通して応答だけを保留し、切替が終わってから返す。
+ * `fails` の時は DB へ通さず、切替が終わってから失敗を返す。`afterSwitch` は
+ * 応答を返す前に、切替先で呼ぶ。
  */
 async function switchWhileWriting(options: {
   b: string;
   isTarget: (cmd: string, args: Record<string, unknown> | undefined) => boolean;
   start: () => unknown;
+  fails?: boolean;
+  afterSwitch?: () => unknown;
 }) {
   const windowRead = deferred();
   const windowReached = deferred();
@@ -163,6 +173,11 @@ async function switchWhileWriting(options: {
   transport.hook = async (cmd, args, forward) => {
     if (held && !targeted && options.isTarget(cmd, args)) {
       targeted = true;
+      if (options.fails) {
+        written.resolve();
+        await response.promise;
+        throw new Error("書込みの失敗");
+      }
       const result = await forward();
       written.resolve();
       await response.promise;
@@ -198,6 +213,9 @@ async function switchWhileWriting(options: {
     await switching;
   });
   expect(useProjectStore.getState().currentProjectId).toBe(options.b);
+  await act(async () => {
+    await options.afterSwitch?.();
+  });
   await act(async () => {
     response.resolve();
     await pending;
@@ -296,6 +314,151 @@ describe("伏線: 切替の窓で始まった続き", () => {
       expect(failure).toBeUndefined();
       expect(listedForeshadows()).toEqual([b]);
     }
+    expect(toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("伏線: 切替の窓で始まった更新と削除", () => {
+  const updateIn = (projectId: string) =>
+    useForeshadowStore
+      .getState()
+      .update(`${projectId}-fs`, { title: "改題" }, projectId);
+  const removeIn = (projectId: string) =>
+    useForeshadowStore.getState().remove(`${projectId}-fs`);
+
+  it("対照: 切替なしの更新と削除は一覧と全体の Undo に入る", async () => {
+    const { a } = await openA();
+    await useForeshadowStore.getState().load(a);
+    await updateIn(a);
+    expect(useForeshadowStore.getState().items[0]?.title).toBe("改題");
+    await removeIn(a);
+    expect(listedForeshadows()).toEqual([]);
+    expect(history()).toEqual(["foreshadow", "foreshadow"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("更新は切替後の一覧と全体の Undo に入らず、元の作品の DB に残る", async () => {
+    const { a, b } = await openA();
+    await useForeshadowStore.getState().load(a);
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "foreshadow_update",
+      start: () => updateIn(a),
+    });
+
+    expect(listedForeshadows()).toEqual([b]);
+    expect(history()).toEqual([]);
+    expect(await foreshadowTitles(a)).toEqual([{ title: "改題" }]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("削除は切替後の全体の Undo に入らず、元の作品の DB に反映される", async () => {
+    const { a, b } = await openA();
+    await useForeshadowStore.getState().load(a);
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "foreshadow_delete",
+      start: () => removeIn(a),
+    });
+
+    expect(listedForeshadows()).toEqual([b]);
+    expect(history()).toEqual([]);
+    expect(await foreshadowTitles(a)).toEqual([]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { operation: "更新", cmd: "foreshadow_update", start: updateIn },
+    { operation: "削除", cmd: "foreshadow_delete", start: removeIn },
+  ])(
+    "$operationの失敗が切替後に返っても、切替先に通知を出さない",
+    async ({ cmd, start }) => {
+      const { a, b } = await openA();
+      await useForeshadowStore.getState().load(a);
+      await switchWhileWriting({
+        b,
+        isTarget: (name) => name === cmd,
+        start: () => start(a),
+        fails: true,
+      });
+
+      expect(history()).toEqual([]);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("タグ: 切替の窓で始まった付与", () => {
+  async function openTagList(a: string, onTagsChange: () => void) {
+    await run(
+      "INSERT INTO codex_tags (id, project_id, name) VALUES (?, ?, ?)",
+      [`${a}-tag`, a, `${a}-tag`],
+    );
+    const user = userEvent.setup();
+    render(
+      <TagSelector
+        entityKind="codex"
+        entryId={`${a}-codex`}
+        entryType="character"
+        selectedTags={[]}
+        onTagsChange={onTagsChange}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "+ タグを追加" }));
+    await screen.findByText(`${a}-tag`);
+    return user;
+  }
+
+  const links = (projectId: string) =>
+    rows("SELECT tag_id FROM codex_entry_tags WHERE entry_id = ?", [
+      `${projectId}-codex`,
+    ]);
+
+  it("対照: 切替なしの付与は全体の Undo に入る", async () => {
+    const { a } = await openA();
+    const user = await openTagList(a, vi.fn());
+    await user.click(screen.getByText(`${a}-tag`));
+    await settle();
+
+    expect(history()).toEqual(["tags"]);
+    expect(await links(a)).toHaveLength(1);
+  });
+
+  it("付与の応答が切替の後に返っても、切替先の全体の Undo に段が増えず、元からあった段を取り消せる", async () => {
+    const { a, b } = await openA();
+    const onTagsChange = vi.fn();
+    const user = await openTagList(a, onTagsChange);
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "entity_tags_set",
+      start: () => user.click(screen.getByText(`${a}-tag`)),
+      afterSwitch: () => createForeshadowIn(b),
+    });
+
+    expect(history()).toEqual(["foreshadow"]);
+    // 切替の前の先回りの表示の 1 回だけ。
+    expect(onTagsChange).toHaveBeenCalledTimes(1);
+    expect(await links(a)).toHaveLength(1);
+    await act(() => useGlobalHistoryStore.getState().undo());
+    expect(await foreshadowTitles(b)).toHaveLength(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("付与の失敗が切替後に返っても、画面を戻さず通知も出さない", async () => {
+    const { a, b } = await openA();
+    const onTagsChange = vi.fn();
+    const user = await openTagList(a, onTagsChange);
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "entity_tags_set",
+      start: () => user.click(screen.getByText(`${a}-tag`)),
+      fails: true,
+    });
+
+    expect(history()).toEqual([]);
+    expect(onTagsChange).toHaveBeenCalledTimes(1);
     expect(toastError).not.toHaveBeenCalled();
   });
 });
@@ -428,5 +591,52 @@ describe("地図の板: 切替の窓で始まった作成", () => {
         [a, "窓の板"],
       ),
     ).toHaveLength(1);
+  });
+
+  async function duplicateButton(a: string) {
+    useMapStore.getState().setActiveBoardId(`${a}-board`);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    render(<MapHeader />);
+    await screen.findByText(`${a} の板`);
+    await user.click(screen.getByTitle("ボードを切り替え"));
+    const button = await screen.findByRole("button", {
+      name: `「${a} の板」を複製`,
+    });
+    return () => fireEvent.click(button);
+  }
+
+  const copiedBoards = (projectId: string) =>
+    rows(
+      "SELECT id FROM map_boards WHERE project_id = ? AND id NOT IN (?, ?)",
+      [projectId, `${projectId}-board`, `${projectId}-main-board`],
+    );
+
+  it("対照: 切替なしの複製は複製した板が選択中になる", async () => {
+    const { a } = await openA();
+    const duplicate = await duplicateButton(a);
+    await duplicate();
+    await settle();
+
+    const copies = await copiedBoards(a);
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toEqual({ id: useMapStore.getState().activeBoardId });
+  });
+
+  it("複製した板は切替後の選択中の板にならず、元の作品の DB に残る", async () => {
+    const { a, b } = await openA();
+    const duplicate = await duplicateButton(a);
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "map_write_bundle",
+      start: duplicate,
+    });
+
+    const copies = await copiedBoards(a);
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).not.toEqual({
+      id: useMapStore.getState().activeBoardId,
+    });
+    expect(toastError).not.toHaveBeenCalled();
   });
 });

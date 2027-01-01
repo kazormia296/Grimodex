@@ -438,6 +438,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 
   update: async (id, patch, projectId) => {
+    const isCurrent = foreshadowScope(projectId);
     const item = get().items.find((i) => i.id === id);
     if (!item) {
       debugLog.error("ForeshadowStore", `update target not loaded: ${id}`);
@@ -464,8 +465,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       setForeshadowHistoryVersion(updated);
       if (body) await writePayoffBody(body, updated);
 
-      await get().load(projectId);
+      // load は読み込みの世代を進めるので、切替後は呼ばない。
+      if (isCurrent()) await get().load(projectId, { isCurrent });
     } catch (e) {
+      if (!isCurrent()) return;
       toast.error(
         i18next.t("foreshadow.store.updateFailed", "伏線の更新に失敗しました"),
       );
@@ -473,7 +476,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
-    if (useGlobalHistoryStore.getState().isReplaying) return;
+    if (!isCurrent() || useGlobalHistoryStore.getState().isReplaying) return;
     const mutationMetadata = getNativeMutationMetadata(updated);
     const originalTransactionId = mutationMetadata?.maintenanceTransactionId;
     const undoJournalId = mutationMetadata?.undoJournalId;
@@ -546,6 +549,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       debugLog.error("ForeshadowStore", `delete target not loaded: ${id}`);
       return;
     }
+    const isCurrent = foreshadowScope(before.projectId);
     let deleteReceipt: Awaited<ReturnType<typeof deleteForeshadow>>;
     try {
       deleteReceipt = await deleteForeshadow(
@@ -559,6 +563,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       set((s) => ({ items: s.items.filter((i) => i.id !== id) }));
     } catch (e) {
+      if (!isCurrent()) return;
       toast.error(
         i18next.t("foreshadow.store.deleteFailed", "伏線の削除に失敗しました"),
       );
@@ -566,7 +571,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
-    if (useGlobalHistoryStore.getState().isReplaying) return;
+    if (!isCurrent() || useGlobalHistoryStore.getState().isReplaying) return;
 
     // Trash 連携: foreshadow の削除をゴミ箱にキャプチャ。
     // setup 行は CASCADE で消えるが復元時には再生できないため payload には含めない。

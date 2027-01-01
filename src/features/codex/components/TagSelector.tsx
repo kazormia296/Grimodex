@@ -201,18 +201,26 @@ export function TagSelector({
     optimistic: CodexTag[],
     label: string,
   ) => {
+    // 作品の切替をまたいだ続きは、画面と全体の履歴に入れない（DB の行は残す）。
+    // 書き先（applyEntityTagChange）と同じく、呼んだ時点の作品を捕まえる。
+    const authority = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
     const before = selectedTags;
     onTagsChange(optimistic, { saved: false });
     let applied: AppliedEntityTagChange;
     try {
       applied = await applyChange(entryId, change);
     } catch (err) {
+      if (!isCurrentMutationAuthority(authority)) return;
       await showSaved(before);
       toast.error(t("codex.tag.saveFailed"), {
         description: d2aFailureText(err, String(err)),
       });
       return;
     }
+    if (!isCurrentMutationAuthority(authority)) return;
     showApplied(applied);
     if (applied.added.length + applied.removed.length > 0) {
       pushTagAssociation(applied, label);
