@@ -911,6 +911,7 @@ fn write_scene_body_bundle(
                             payoff.foreshadow_id,
                             current_version
                         );
+                        crate::foreshadow::drop_legacy_payoff_row(conn, &payoff.foreshadow_id)?;
                         changed_roots.insert(payoff.foreshadow_id.clone());
                     }
                     touched_roots.insert(payoff.foreshadow_id.clone());
@@ -936,6 +937,7 @@ fn write_scene_body_bundle(
                         params![foreshadow_id, payload.project_id, payload.scene_id],
                     )?;
                     if cleared == 1 {
+                        crate::foreshadow::drop_legacy_payoff_row(conn, &foreshadow_id)?;
                         changed_roots.insert(foreshadow_id.clone());
                         touched_roots.insert(foreshadow_id);
                     }
@@ -2044,6 +2046,80 @@ mod tests {
         assert_eq!(restored["payoff_scene_id"], "s1");
         assert_eq!(restored["payoff_from_pos"], 6);
         assert_eq!(restored["payoff_to_pos"], 9);
+    }
+
+    fn insert_legacy_payoff_row(
+        db: &Database,
+        foreshadow_id: &str,
+        scene_id: &str,
+        from: i64,
+        to: i64,
+    ) {
+        db.execute(
+            "INSERT INTO foreshadow_payoffs (id, foreshadow_id, scene_id, from_pos, to_pos, role,
+                confirmed, is_primary, attribution, is_orphan, semantic_key, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'unspecified', 0, 1, 'human', 0, ?, 0, 0)",
+            &[
+                Value::String(format!("legacy-payoff:{foreshadow_id}")),
+                Value::String(foreshadow_id.to_string()),
+                Value::String(scene_id.to_string()),
+                Value::Number(from.into()),
+                Value::Number(to.into()),
+                Value::String(format!("{foreshadow_id}|{scene_id}|{from}|{to}")),
+            ],
+            "insert a migrated legacy payoff row",
+        )
+        .expect("insert a migrated legacy payoff row");
+    }
+
+    fn legacy_payoff_row_exists(db: &Database, foreshadow_id: &str) -> bool {
+        !db.execute(
+            "SELECT id FROM foreshadow_payoffs WHERE id = ?",
+            &[Value::String(format!("legacy-payoff:{foreshadow_id}"))],
+            "load the legacy payoff row",
+        )
+        .expect("load the legacy payoff row")
+        .is_empty()
+    }
+
+    #[test]
+    fn moving_the_payoff_in_the_body_drops_its_legacy_row() {
+        let db = test_db();
+        place_payoff_here(&db);
+        store_body_with_payoff_mark(&db, "f2");
+        insert_legacy_payoff_row(&db, "f2", "s1", 6, 9);
+
+        let mut moved = payload();
+        moved.foreshadow_payoffs = vec![SceneForeshadowPayoffInput {
+            foreshadow_id: "f2".into(),
+            base_version: Some(0),
+            from_pos: 7,
+            to_pos: 10,
+        }];
+        save_scene_body_bundle(&db, moved).expect("save the moved payoff");
+        let row = payoff_row(&db);
+        assert_eq!(row["payoff_from_pos"], 7);
+        assert!(
+            !legacy_payoff_row_exists(&db, "f2"),
+            "the moved payoff drops its legacy row"
+        );
+    }
+
+    #[test]
+    fn clearing_the_payoff_mark_drops_its_legacy_row() {
+        let db = test_db();
+        place_payoff_here(&db);
+        store_body_with_payoff_mark(&db, "f2");
+        insert_legacy_payoff_row(&db, "f2", "s1", 6, 9);
+
+        let mut without_mark = payload();
+        without_mark.foreshadow_payoffs.clear();
+        save_scene_body_bundle(&db, without_mark).expect("save without the mark");
+        assert!(payoff_row(&db)["payoff_from_pos"].is_null());
+        assert!(
+            !legacy_payoff_row_exists(&db, "f2"),
+            "the cleared payoff drops its legacy row"
+        );
     }
 
     #[test]
