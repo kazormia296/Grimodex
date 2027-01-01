@@ -148,6 +148,66 @@ fn ai_context_keeps_scene_mentions() {
 }
 
 #[test]
+fn only_scene_mentions_keep_their_text_in_ai_context() {
+    let result = candidates(
+        &[json!([
+            {"type":"text","text":"京都から"},
+            {"type":"mention","attrs":{"kind":null,"label":"北","id":"a"}},
+            {"type":"mention","attrs":{"kind":null,"id":"b"}},
+            {"type":"mention","attrs":{"kind":"","label":"南","id":"c"}},
+            {"type":"mention","attrs":{"kind":"","id":"d"}},
+            {"type":"mention","attrs":{"kind":"other","label":"東","id":"e"}},
+            {"type":"mention","attrs":{"kind":"other","id":"f"}},
+            {"type":"mention","attrs":{"kind":"scene","label":"朝"}},
+            {"type":"mention","attrs":{"kind":"scene","id":"夕"}}
+        ])],
+        1,
+    );
+    assert_eq!(
+        for_ai(&result, "京都")["context"],
+        format!("京都から{}@朝@夕", "　".repeat(6))
+    );
+}
+
+#[test]
+fn candidate_fields_match_two_independent_whole_text_extractions() {
+    let prose = "東京から、京都へ。\n\n「大阪！？\t神戸た\u{3099}」🌸　奈良。";
+    let actual = candidates(
+        &[
+            json!([
+                {"type":"mention","attrs":{"kind":"codex","label":"札幌"}},
+                {"type":"text","text":"は晴れ。"},
+                {"type":"text","text":prose}
+            ]),
+            json!([{"type":"text","text":prose}]),
+        ],
+        1,
+    );
+    let plain = |prefix: &str| {
+        candidates(
+            &[
+                json!([{"type":"text","text":format!("{prefix}は晴れ。{prose}")}]),
+                json!([{"type":"text","text":prose}]),
+            ],
+            1,
+        )
+    };
+    let mut expected = plain("@札幌");
+    let ai = plain("　");
+    assert!(!ai.is_empty());
+    for candidate in &mut expected {
+        candidate.for_ai = ai
+            .iter()
+            .find(|c| c.surface == candidate.surface)
+            .and_then(|c| c.for_ai.clone());
+    }
+    assert_eq!(
+        serde_json::to_value(actual).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}
+
+#[test]
 fn ai_matches_display_for_plain_prose() {
     let result = candidates(&[json!([{"type":"text","text":"京都は晴れ。"}])], 1);
     let c = &result[0];

@@ -163,7 +163,12 @@ export async function judgeCandidates(
   const prompt = getPromptCatalog(
     lang,
   ).codexJudgment.buildCandidateJudgmentPrompt({
-    candidates: sendableCandidates,
+    candidates: sendableCandidates.map((c) => ({
+      surface: c.surface,
+      lemma: c.lemma,
+      count: c.count,
+      context: c.context,
+    })),
     existingEntries: sendableEntries.slice(0, MAX_ENTRIES).map((e) => ({
       id: e.id,
       name: e.name ?? "",

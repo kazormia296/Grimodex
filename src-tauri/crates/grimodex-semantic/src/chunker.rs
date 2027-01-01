@@ -156,7 +156,7 @@ fn extract_inline_text(node: &Value, buf: &mut String, for_ai: bool) {
             }
         }
         // 文は続けたまま、前後の語を区切る。
-        "mention" if for_ai && matches!(attr("kind"), None | Some("codex")) => buf.push('\u{3000}'),
+        "mention" if for_ai && attr("kind") != Some("scene") => buf.push('\u{3000}'),
         "mention" => {
             buf.push('@');
             push_normalized(
