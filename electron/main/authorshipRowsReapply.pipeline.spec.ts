@@ -99,7 +99,11 @@ let route: (
   command: string,
   args: Record<string, unknown>,
 ) => Promise<Envelope>;
-let history: () => { clear(): void; undo(): Promise<void> };
+let history: () => {
+  clear(): void;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+};
 let trash: () => { resetForProject(id: string): void };
 let schema: Editor["schema"];
 let referenceId: string;
@@ -267,8 +271,13 @@ async function readRow(id: string) {
 
 async function spans(id: string) {
   const { loadAuthorshipSpans } = await renderer("@/features/attribution/api");
-  const rows: { id: string; fromPos: number; nodeId: string }[] =
-    await loadAuthorshipSpans(id);
+  const rows: {
+    id: string;
+    nodeId: string;
+    fromPos: number;
+    toPos: number;
+    source: string;
+  }[] = await loadAuthorshipSpans(id);
   return rows.sort((a, b) => a.fromPos - b.fromPos);
 }
 
@@ -277,14 +286,16 @@ async function writeRows(id: string, doc: PMNode) {
   await saveAuthorshipSpans(id, doc);
 }
 
+async function spanValues(id: string) {
+  return (await spans(id)).map(({ id: _id, nodeId: _nodeId, ...row }) => row);
+}
+
 // 別の場面に製品の extractDbSpans 経由で書き、所有者と行 ID 以外を比較する。
 async function expectBodyAndRows(id: string, expected: PMNode) {
   const actual = docOf((await readRow(id)).content);
   expect(chars(actual)).toEqual(chars(expected));
   await writeRows(referenceId, expected);
-  const values = async (nodeId: string) =>
-    (await spans(nodeId)).map(({ id: _id, nodeId: _nodeId, ...row }) => row);
-  expect(await values(id)).toEqual(await values(referenceId));
+  expect(await spanValues(id)).toEqual(await spanValues(referenceId));
 }
 
 async function createScene(content: string) {
@@ -373,6 +384,8 @@ it.each([false, true])("版を復元して開き直す（印あり=%s）", async
     docOf(docJson(para(mk("追記", "ai"), mk("本文", "unknown")))),
   );
   const cur = await readRow(id);
+  const before = await spans(id);
+  expect(before).toHaveLength(2);
   await restoreSceneRevisionNative({
     entityType: "scene",
     entityId: id,
@@ -386,8 +399,17 @@ it.each([false, true])("版を復元して開き直す（印あり=%s）", async
     charCount: authorshipTotal(countJsonOrPlain(content)),
     placedBeatPreview: null,
   });
-  await expectBodyAndRows(id, docOf(content));
-  await roundTrip(id, docOf(content));
+  if (marked) {
+    await expectBodyAndRows(id, docOf(content));
+    await roundTrip(id, docOf(content));
+  } else {
+    expect((await readRow(id)).content).toBe(content);
+    expect(await spans(id)).toEqual(before);
+    await roundTrip(
+      id,
+      docOf(docJson(para(mk("甲乙", "ai"), mk("丙丁", "unknown")))),
+    );
+  }
 });
 
 async function rename(id: string, oldName: string, newName: string) {
@@ -544,16 +566,81 @@ it("行だけの場面を開いて保存し AI と不明の印を読む", async 
   await roundTrip(id, expected);
 });
 
-it("行だけの場面を開かずに改名し本文 patch を当てても行を維持する", async () => {
+it("行だけの場面で伏線を挿入し、取消し・やり直しで作者の範囲を戻す", async () => {
+  const { useForeshadowStore } = await renderer(
+    "@/features/foreshadow/foreshadowStore",
+  );
+  const { useEditorStore } = await renderer("@/features/editor/editorStore");
+  const { useTreeStore } = await renderer("@/features/tree/treeStore");
+  const { onSceneVersionHandoff } = await renderer(
+    "@/features/editor/sceneVersionHandoff",
+  );
+  const { id, expected } = await rowsOnly();
+  const before = await spanValues(id);
+  const editor = await openScene(id);
+  expect(chars(editor.state.doc)).toEqual(chars(expected));
+  editor.commands.setTextSelection(1);
+  const { id: foreshadowId } = await useForeshadowStore.getState().create({
+    projectId,
+    title: "伏線",
+    intent: null,
+    loadBearing: null,
+  });
+  useForeshadowStore.setState({
+    proposeResults: {
+      [foreshadowId]: [
+        {
+          sceneId: id,
+          kind: "inserted_new",
+          suggestedText: "追加",
+          predictedStrength: "subtle",
+          rationale: "予兆",
+        },
+      ],
+    },
+  });
+  const { version } = await readRow(id);
+  const stop = onSceneVersionHandoff(id, vi.fn(), () => ({
+    editor,
+    version,
+    dirty: false,
+  }));
+  const previousScene = useTreeStore.getState().activeSceneId;
+  useTreeStore.getState().setActiveScene(id);
+  useEditorStore.getState().setEditor(editor);
+  try {
+    await useForeshadowStore.getState().adoptInsertedNewSetup(foreshadowId, 0);
+  } finally {
+    stop();
+    useEditorStore.getState().setEditor(null);
+    useTreeStore.getState().setActiveScene(previousScene);
+  }
+  const inserted = docOf((await readRow(id)).content);
+  expect(inserted.textContent).toBe("追加丁野甲乙");
+  const after = await spanValues(id);
+  expect.soft(after).toMatchObject([
+    { fromPos: 1, toPos: 3, source: "ai" },
+    { fromPos: 5, toPos: 6, source: "ai" },
+    { fromPos: 6, toPos: 7, source: "unknown" },
+  ]);
+  await history().undo();
+  await expectBodyAndRows(id, expected);
+  expect(await spanValues(id)).toEqual(before);
+  await history().redo();
+  await expectBodyAndRows(id, inserted);
+  expect(await spanValues(id)).toEqual(after);
+});
+
+it("行だけの場面を改名すると行を維持し、印入りの本文 patch で行を作り直す", async () => {
   const { updateNode } = await renderer("@/features/tree/api");
   const { id } = await rowsOnly();
   const before = await spans(id);
   await rename(id, "丁野", "丁野四郎");
   expect((await readRow(id)).content).toContain("丁野四郎");
   expect(await spans(id)).toEqual(before);
-  await updateNode(id, { content: rich("差替え") });
-  expect((await readRow(id)).content).toContain("差替え");
-  expect(await spans(id)).toEqual(before);
+  const content = rich("差替え");
+  await updateNode(id, { content });
+  await expectBodyAndRows(id, docOf(content));
 });
 
 it("作品の取込み直後の行を本文と照合する", async () => {

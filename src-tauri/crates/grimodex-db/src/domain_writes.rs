@@ -11632,6 +11632,32 @@ mod tests {
     }
 
     #[test]
+    fn scene_authorship_unmarked_patch_preserves_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        let before = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"甲乙"}]}]}"#;
+        db.execute(
+            "UPDATE tree_nodes SET content = ?1 WHERE id = 'moved'",
+            &[json!(before)],
+            "run",
+        )?;
+        db.execute(
+            "INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source)
+             VALUES ('original', 'moved', 1, 3, 'ai')",
+            &[],
+            "run",
+        )?;
+        let spans = "SELECT * FROM authorship_spans WHERE node_id = 'moved'";
+        let original = db.execute(spans, &[], "all")?;
+        assert_eq!(original.len(), 1);
+        let after = before.replace("甲乙", "丙丁戊");
+        let patch = serde_json::Map::from_iter([("content".into(), json!(after))]);
+        let saved = tree_node_patch(&db, tree_patch_payload("moved", patch, Some(0), "patch"))?;
+        assert_eq!(saved["content"], after);
+        assert_eq!(db.execute(spans, &[], "all")?, original);
+        Ok(())
+    }
+
+    #[test]
     fn scene_authorship_rename_rolls_back_body_and_rows() -> anyhow::Result<()> {
         let db = fixture();
         let content = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}"#;
