@@ -44,6 +44,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { registerChatContextPreparation } from "./chatContextPreparation";
+import { bindChatSendSources } from "@/features/chat/chatSendContext";
 import * as capture from "@/features/timelapse/captureChat";
 import type { MastraTurnExecutionContext } from "./chatTurnMastraEngine";
 import { M4_READ_TOOL_NAMES } from "@/../electron/shared/agentReadToolDefinitions";
@@ -2747,6 +2748,102 @@ describe("Mastra の道具だけの返答の保存", () => {
           ["assistant", "answer"],
         ]);
       }
+    },
+  );
+
+  it.each(["Agent", "Agent オフ", "直接の送信"])(
+    "%s：送る前に外した資料は、送る文にも送信文の控えにも入れない",
+    async (mode) => {
+      const agentMode = mode === "Agent";
+      mastraMocks.agentOffOpen = mode === "Agent オフ";
+      useChatStore.setState({
+        agentMode,
+        refreshContextLayers:
+          useChatStore.getInitialState().refreshContextLayers,
+      });
+      const announce = vi.fn();
+      const system = (text: string) => ({
+        prompt: text,
+        cacheSegments: [text],
+        volatileTail: "",
+      });
+      const unregister = registerChatContextPreparation({
+        ...chatContextPreparationComposition,
+        prepare: async () =>
+          bindChatSendSources(
+            {
+              ...system("土台と控え"),
+              privacy: "private" as const,
+              totalTokens: 1,
+              layers: [],
+              contextPlan: {} as never,
+              detectedEntries: [],
+              alwaysEntries: [],
+              fullyInjectedIds: [],
+              stableContextIds: [],
+              recalledMessages: [],
+              scopeAnchor: null,
+              projectOutline: undefined,
+              chapterOutlines: [],
+              authority: { chronicleRevision: 0 },
+            },
+            {
+              projectId: session.projectId,
+              codexIds: [],
+              notes: {
+                ids: ["note"],
+                effectiveSceneId: session.nodeId,
+                inputPinnedEntryIds: [],
+                mentionedSceneIds: [],
+                mentionedCodexIds: [],
+              },
+              without: ({ notes }) => system(`土台（${[...notes]} 無し）`),
+              announce,
+            },
+          ),
+      });
+      onTestFinished(() => {
+        mastraMocks.agentOffOpen = false;
+        unregister();
+      });
+      vi.spyOn(tree, "listNodes").mockRejectedValue(new Error("read failed"));
+      const saved = vi
+        .spyOn(chatApi, "saveMessagePrompt")
+        .mockResolvedValue(undefined);
+      respond({ finalText: "answer", toolCallRecords: [] });
+      const direct = vi
+        .spyOn(chatApi, "sendChatMessageStream")
+        .mockImplementation(async (_, _thinking, stream, context) => {
+          const omitted = {
+            codex: new Set<string>(),
+            notes: new Set(["note"]),
+          };
+          context.onRebuilt?.(context.sendSources!.without(omitted), "sent");
+          stream.onTextDelta("answer");
+          stream.onDone({ stopReason: "end_turn" });
+          return () => {};
+        });
+      await send();
+      expect(lastReply().content).toBe("answer");
+      if (mode === "直接の送信") {
+        expect(direct).toHaveBeenCalledOnce();
+        expect(mastraMocks.start).not.toHaveBeenCalled();
+        expect(saved.mock.calls.map(([, row]) => row.systemPrompt)).toEqual([
+          "土台（note 無し）",
+        ]);
+        return;
+      }
+      expect(direct).not.toHaveBeenCalled();
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      const [request] = mastraMocks.start.mock.calls[0]!;
+      expect(request.messages[0].content).toContain("土台（note 無し）");
+      expect(request.loop.fallbackSystem).toBe(request.messages[0].content);
+      expect(JSON.stringify(request)).not.toContain("土台と控え");
+      expect(saved.mock.calls.map(([, row]) => row.systemPrompt)).toEqual([
+        request.messages[0].content,
+      ]);
+      expect(announce).toHaveBeenCalledOnce();
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
     },
   );
 
