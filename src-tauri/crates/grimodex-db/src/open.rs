@@ -592,6 +592,41 @@ fn dated_backup_key(name: &str) -> Option<i64> {
     (time.format(format).to_string() == stamp).then(|| time.and_utc().timestamp_millis())
 }
 
+/// 復元前の退避の名前に入れる日時（ミリ秒の時刻）。今と、既にある退避のいちばん新しい日時の次の、
+/// 遅い方にする。時計がずれていても作った順と名前の順が一致するので、掃除は名前だけで直近の復元の
+/// 分を選べる。日時を読めない名前は見ない。フォルダを読めない時は今を使う。
+pub(crate) fn next_restore_copy_time(dir: &Path) -> i64 {
+    let names = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned());
+    restore_copy_time_after(names, chrono::Utc::now().timestamp_millis())
+}
+
+fn restore_copy_time_after(names: impl IntoIterator<Item = String>, now_ms: i64) -> i64 {
+    names
+        .into_iter()
+        .filter(|name| name.starts_with(RESTORE_COPY_PREFIX))
+        .filter_map(|name| match name.strip_suffix(".forensic") {
+            // 壊れた DB の退避はフォルダ。掃除の対象ではないが、同じ日時を使わないように数える。
+            Some(stem) => dated_backup_key(&format!("{stem}.db")),
+            None => dated_backup_key(&name),
+        })
+        .map(|key| key + 1)
+        .filter(|next| restore_copy_stamp(*next).is_some())
+        .max()
+        .map_or(now_ms, |next| next.max(now_ms))
+}
+
+/// 名前に入れる日時の書き方。桁に収まらない時刻は `None`。
+pub(crate) fn restore_copy_stamp(time_ms: i64) -> Option<String> {
+    let stamp = chrono::DateTime::from_timestamp_millis(time_ms)?
+        .format(AUTO_BACKUP_TIMESTAMP)
+        .to_string();
+    (stamp.len() == 18).then_some(stamp)
+}
+
 /// 日時名の控え（自動の世代と復元前の退避）のうち最新の物の経過秒。日時の取り出せない名前は数えない。
 /// 更新日時が今より先の物も数えない（数えると経過が出せず、開くたびに控えを作ってしまう）。
 fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
@@ -609,9 +644,10 @@ fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
 /// 掃除で消す名前を、名前の中の日時だけで決める（起動をまたいでも同じ結果になる）。
 /// 次のどちらかに入る物を残し、日時の取り出せない名前には触れない。
 /// - 自動の世代と復元前の退避を混ぜた並びの、新しい `keep` 本（今書いた `just_written` を先頭に置く）
-/// - 復元前の退避の、新しい `KEPT_RESTORE_COPIES` 本
+/// - 復元前の退避の、名前の日時が新しい `KEPT_RESTORE_COPIES` 本（作った順と一致する。
+///   `next_restore_copy_time` を参照）
 ///
-/// 残す数は最大で `keep + KEPT_RESTORE_COPIES`。日時が `now_ms` より 5 分を超えて先の物は
+/// 残す数は最大で `keep + KEPT_RESTORE_COPIES`。混ぜた並びでは、日時が `now_ms` より 5 分を超えて先の物は
 /// いちばん古い側に並べるので、時計が直った後は 1 回に 1 本ずつ今の世代と入れ替わる。
 fn expired_backups(
     names: impl IntoIterator<Item = String>,
@@ -629,17 +665,21 @@ fn expired_backups(
         })
         .collect();
     dated.sort_unstable();
-    let mut restore_copies = 0;
+    let mut copies: Vec<_> = dated
+        .iter()
+        .filter(|(_, _, _, name)| name.starts_with(RESTORE_COPY_PREFIX))
+        .map(|(_, _, key, name)| (*key, name.clone()))
+        .collect();
+    copies.sort_unstable();
+    let latest_copies = copies.split_off(copies.len().saturating_sub(KEPT_RESTORE_COPIES));
     dated
         .into_iter()
         .rev()
         .enumerate()
-        .filter_map(|(index, (_, _, _, name))| {
-            let is_restore_copy = name.starts_with(RESTORE_COPY_PREFIX);
-            restore_copies += usize::from(is_restore_copy);
-            let kept = index < keep || (is_restore_copy && restore_copies <= KEPT_RESTORE_COPIES);
-            (!kept).then_some(name)
+        .filter(|(index, (_, _, _, name))| {
+            *index >= keep && !latest_copies.iter().any(|(_, copy)| copy == name)
         })
+        .map(|(_, (_, _, _, name))| name)
         .collect()
 }
 
@@ -1714,26 +1754,86 @@ mod tests {
     }
 
     #[test]
-    fn restore_copies_from_a_fast_clock_do_not_take_the_place_of_the_latest_ones() {
-        // 時計が 9 時間進んでいた間の復元の退避と、時計が直った後の復元の退避が並ぶ。
-        let just_written = "grimodex-20260110-000000000.db.gz";
-        let latest = [
-            "grimodex-pre-restore-20260109-230000000.db.gz",
-            "grimodex-pre-restore-20260109-230000001.db",
-        ];
-        let names = [
-            just_written,
-            latest[0],
-            latest[1],
-            "grimodex-pre-restore-20260110-080000000.db.gz",
-            "grimodex-pre-restore-20260110-080000001.db",
-        ];
-        for keep in 1..=3 {
-            assert_eq!(
-                kept_on_january_tenth(&names, keep, just_written),
-                [just_written, latest[0], latest[1]],
-                "keep={keep}"
-            );
+    fn restore_copies_are_named_after_every_earlier_one() {
+        let now = dated_backup_key("grimodex-20260110-000000.db").expect("now");
+        let stamp = |names: &[&str]| {
+            restore_copy_stamp(restore_copy_time_after(
+                names.iter().map(|name| name.to_string()),
+                now,
+            ))
+            .expect("stamp")
+        };
+        assert_eq!(stamp(&[]), "20260110-000000000");
+        for (newest, next) in [
+            ("20260109-000000000.db", "20260110-000000000"),
+            ("20260110-000000000.db", "20260110-000000001"),
+            ("20260110-090000999.db.gz", "20260110-090001000"),
+            ("20990101-000000000.forensic", "20990101-000000001"),
+        ] {
+            let newest = format!("{RESTORE_COPY_PREFIX}{newest}");
+            let earlier = "grimodex-pre-restore-20260101-000000000.db";
+            assert_eq!(stamp(&[&newest, earlier]), next, "{newest}");
+        }
+        // 自動の世代と、日時を読めない・次の日時が桁に収まらない名前は見ない。
+        assert_eq!(
+            stamp(&[
+                "grimodex-20260110-090000000.db.gz",
+                "grimodex-pre-restore-fixture.db",
+                "grimodex-pre-restore-2026.db.gz",
+                "grimodex-pre-restore-20261399-000000000.db",
+                "grimodex-pre-restore-20260110-090000000.db.tmp",
+                "grimodex-pre-restore-99991231-235959999.db",
+                "grimodex-pre-restore-.forensic",
+            ]),
+            "20260110-000000000"
+        );
+    }
+
+    #[test]
+    fn the_latest_restore_copies_are_kept_whatever_the_clock_says() {
+        // 復元と掃除の時の時計を、2026-01-10 からの時間で並べる。最後の復元の退避 2 本が残る。
+        const HOUR: i64 = 60 * 60 * 1000;
+        let base = dated_backup_key("grimodex-20260110-000000.db").expect("base");
+        for (case, restores, sweep) in [
+            ("時計が正しい", [-5, -2], 1),
+            ("進んだ間に復元し、直って復元", [9, 0], 1),
+            ("進んだ間に復元し、直って復元、日時を過ぎて掃除", [9, 0], 24),
+            ("前の復元の後、進んだ間に復元し、直って掃除", [-168, 9], 1),
+            (
+                "前の復元の後、過去の日時で復元し、直って掃除",
+                [-168, -200_000],
+                1,
+            ),
+        ] {
+            for keep in [1, 4, 10] {
+                let now = base + sweep * HOUR;
+                let mut names: Vec<String> = (1..=8)
+                    .map(|day| format!("grimodex-2026010{day}-120000000.db.gz"))
+                    .collect();
+                for hours in restores {
+                    for suffix in [".db.gz", ".db"] {
+                        let time = restore_copy_time_after(names.clone(), base + hours * HOUR);
+                        let stamp = restore_copy_stamp(time).expect("stamp");
+                        names.push(format!("{RESTORE_COPY_PREFIX}{stamp}{suffix}"));
+                    }
+                }
+                let latest = names[names.len() - 2..].to_vec();
+                let just_written = format!(
+                    "grimodex-{}.db.gz",
+                    restore_copy_stamp(now).expect("just written")
+                );
+                names.push(just_written.clone());
+
+                let expired = expired_backups(names.clone(), keep, &just_written, now);
+                let case = format!("{case}、保持 {keep}：{expired:?}");
+                assert!(!expired.contains(&just_written), "{case}");
+                assert!(latest.iter().all(|name| !expired.contains(name)), "{case}");
+                let kept = names.len() - expired.len();
+                assert!(
+                    (keep..=keep + KEPT_RESTORE_COPIES).contains(&kept),
+                    "{case}"
+                );
+            }
         }
     }
 

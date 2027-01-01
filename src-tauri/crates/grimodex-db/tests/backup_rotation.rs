@@ -95,6 +95,36 @@ fn restore_copies_outlive_every_later_automatic_backup() -> anyhow::Result<()> {
 }
 
 #[test]
+fn restores_after_a_far_future_copy_keep_the_copies_of_the_last_one() -> anyhow::Result<()> {
+    // 保持 1 本。先の日時が大きくずれた退避が 1 本ある作品で、3 回続けて復元する。
+    let fixture = Fixture::new(1)?;
+    let far_future = format!("{PRE_RESTORE}20990101-000000000.db.gz");
+    fs::copy(
+        fixture.dir().join(BACKUP_A),
+        fixture.dir().join(&far_future),
+    )?;
+    let state = fixture.open()?;
+    let mut latest = Vec::new();
+    for round in 0..3 {
+        let id = format!("draft-{round}");
+        add_project(&state, &id)?;
+        let before = fixture.restore_copies()?;
+        restore_backup_core(&state, BACKUP_A, || {})?;
+        latest = fixture.restore_copies()?.split_off(before.len());
+        assert_eq!(latest.len(), 2, "{latest:?}");
+        assert!(latest.iter().all(|name| !before.contains(name)));
+        for name in &latest {
+            assert!(fixture.holds_project(name, &id)?, "{name}");
+        }
+    }
+    shutdown_workspace_storage(&state)?;
+
+    fixture.reopen_after_the_interval()?;
+    assert_eq!(fixture.restore_copies()?, latest);
+    Ok(())
+}
+
+#[test]
 fn work_before_two_restores_in_a_row_is_still_kept() -> anyhow::Result<()> {
     // 書きかけの作業 → A を復元 → 違ったので B を復元 → 掃除。既定の保持 10 本なら、
     // 作業の全体を持つ 1 回目の退避も残る。
