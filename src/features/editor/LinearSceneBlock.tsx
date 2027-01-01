@@ -106,10 +106,8 @@ import { useTateChuYoko } from "@/features/editor/useTateChuYoko";
 import { useShowInvisibles } from "@/features/editor/useShowInvisibles";
 import { useCodexCompletion } from "@/features/editor/codexCompletion/useCodexCompletion";
 import { handleZenEscapeKeyDown } from "@/features/editor/zenEscape";
-import {
-  loadAuthorshipSpans,
-  spansToMarkData,
-} from "@/features/attribution/api";
+import { loadAuthorshipSpans } from "@/features/attribution/api";
+import { prepareAuthorshipFallback } from "./anchorLoads";
 import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import {
   useCurrentProject,
@@ -1412,36 +1410,20 @@ function MountedSceneBlock({
       // a successfully loaded body permanently read-only.
       try {
         const spans = await loadAuthorshipSpans(sceneId);
-        if (!cancelled && spans.length > 0) {
-          const markData = spansToMarkData(spans);
-          const authorshipType = editor!.schema.marks["authorship"];
-          if (authorshipType) {
-            const finishExternalUpdate = beginApplyingExternalUpdate();
-            try {
-              runProgrammaticProjectionUpdate(() => {
-                editor!
-                  .chain()
-                  .command(({ tr }) => {
-                    tr.setMeta("programmaticInsert", true);
-                    for (const { from, to, attrs } of markData) {
-                      const docSize = tr.doc.content.size;
-                      const clampedFrom = Math.min(from, docSize);
-                      const clampedTo = Math.min(to, docSize);
-                      if (clampedFrom < clampedTo) {
-                        tr.addMark(
-                          clampedFrom,
-                          clampedTo,
-                          authorshipType.create(attrs),
-                        );
-                      }
-                    }
-                    return true;
-                  })
-                  .run();
+        const applyAuthorship =
+          !cancelled && prepareAuthorshipFallback(editor!.state.doc, spans);
+        if (applyAuthorship) {
+          const finishExternalUpdate = beginApplyingExternalUpdate();
+          try {
+            runProgrammaticProjectionUpdate(() => {
+              editor!.commands.command(({ tr }) => {
+                tr.setMeta("programmaticInsert", true);
+                applyAuthorship(tr);
+                return true;
               });
-            } finally {
-              finishExternalUpdate();
-            }
+            });
+          } finally {
+            finishExternalUpdate();
           }
         }
       } catch (error) {
