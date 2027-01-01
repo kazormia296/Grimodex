@@ -21,9 +21,8 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
-/// 題だけの編集でも残った位置は消えるので、回収先そのものの変更だけを見る。
-/// 印の後（`mark` がある）は、空にした時も付け替えた時も、作者の選択として戻さない。
-/// 印が無い時は、空にした履歴だけを見る。
+/// 題だけの編集でも残った位置は消えるので、作者が回収先そのものを空にした履歴だけを見る。
+/// 付け替えは経路によって履歴が残らないので、`payoff_moved_away` で見る。
 pub(super) fn payoff_released(
     conn: &Connection,
     project: &str,
@@ -36,9 +35,31 @@ pub(super) fn payoff_released(
           WHERE j.project_id=?1 AND j.entity_kind='foreshadow' AND j.entity_id=?2
             AND j.surface='manual' AND j.op_kind='update'
             AND (?3 IS NULL OR j.rowid > COALESCE((SELECT rowid FROM undo_journal WHERE project_id=?1 AND id=?3), 0))
-            AND (?3 IS NOT NULL OR CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END)
+            AND CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END
             AND EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value='/payoff/sceneId'))",
         params![project, foreshadow, mark],
+        |r| r.get(0),
+    )
+}
+
+/// 場面の削除の後に回収先が別の場面へ移り、その場面も消えてまだ戻っていないか。
+/// 移った先の控えは、本文の印・画面・AI のどの経路で移しても同じ伏線の行を持つ。
+pub(super) fn payoff_moved_away(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    foreshadow: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trash_link_snapshots s
+           JOIN json_each(CASE WHEN json_valid(s.rows_json) THEN s.rows_json END,
+                          '$.rows.payoffScene') AS r
+          WHERE s.project_id=?1 AND s.kind='scene' AND s.original_id<>?2
+            AND s.rowid > (SELECT MAX(rowid) FROM trash_link_snapshots
+                            WHERE project_id=?1 AND kind='scene' AND original_id=?2)
+            AND NOT EXISTS(SELECT 1 FROM tree_nodes WHERE id=s.original_id)
+            AND CASE WHEN r.type='object' THEN r.value->>'foreshadow_id'=?3 END)",
+        [project, scene, foreshadow],
         |r| r.get(0),
     )
 }

@@ -380,12 +380,18 @@ impl Owner<'_> {
         )
     }
 
-    /// 作者が削除後に外した回収先や固定を復元しない。
+    /// 作者が削除後に外した・付け替えた回収先や、外した固定を復元しない。
     fn released(&self, name: &str, row: &Value) -> anyhow::Result<bool> {
         if self.kind == "scene"
             && (name == "payoffScene" || (name == "payoffs" && row["is_primary"] == 1))
         {
-            if let (Some(mark), Some(id)) = (self.journal_mark, key(row, "foreshadow_id")) {
+            let Some(id) = key(row, "foreshadow_id") else {
+                return Ok(false);
+            };
+            if history::payoff_moved_away(self.conn, self.project, self.original, id)? {
+                return Ok(true);
+            }
+            if let Some(mark) = self.journal_mark {
                 return Ok(history::payoff_released(self.conn, self.project, id, mark)?);
             }
         }
