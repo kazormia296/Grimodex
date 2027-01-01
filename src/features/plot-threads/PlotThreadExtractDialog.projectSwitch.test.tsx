@@ -226,6 +226,18 @@ it("本文の読み込みが切替後に失敗しても通知しない", async (
   expectNoResult();
 });
 
+it("作業場の切替の途中で本文の読み込みが失敗しても通知しない", async () => {
+  const load = pause(undefined);
+  vi.mocked(tree.loadSceneContents).mockImplementationOnce(async () => {
+    await load.pending;
+    throw new Error();
+  });
+  await analyze();
+  act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress: true }));
+  await load.finish();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
 it("応答待ちで作品が替わっても監査と使用量は A に付き、候補は出ない", async () => {
   const reply = pause(response);
   vi.mocked(chat.sendChatMessageWithThinking).mockReturnValueOnce(
@@ -381,9 +393,44 @@ describe("窓の部品が外れた後", () => {
   });
 });
 
-it.each([false, true])(
-  "取り込みが投げた時、切り替えていなければ知らせる: 切替 %s",
-  async (switched) => {
+it("切替の途中で全部入ったら、成功を知らせて窓を閉じる", async () => {
+  const link = pause(undefined);
+  const create = vi.mocked(api.createPlotThreadLink).getMockImplementation()!;
+  vi.mocked(api.createPlotThreadLink).mockImplementationOnce(
+    async (...args) => {
+      await link.pending;
+      return create(...args);
+    },
+  );
+  await analyze();
+  await importCandidates();
+  act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress: true }));
+  await link.finish();
+  expect(toast.success).toHaveBeenCalledOnce();
+  expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+});
+
+it("全部入った後に別の作業場へ替わっていたら、知らせず、窓も閉じない", async () => {
+  const write = pause(undefined);
+  const { importPlotThreads } = usePlotThreadStore.getState();
+  onTestFinished(() => usePlotThreadStore.setState({ importPlotThreads }));
+  usePlotThreadStore.setState({
+    importPlotThreads: async () => {
+      await write.pending;
+      return { createdThreads: [], skipped: [], failed: [], aborted: false };
+    },
+  } as never);
+  await analyze();
+  await importCandidates();
+  switchToB("作業場");
+  await write.finish();
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(onOpenChange).not.toHaveBeenCalled();
+});
+
+it.each(["窓あり", "窓なし", "切替の途中", "切替"])(
+  "取り込みが投げた時、切り替えていなければ知らせる: %s",
+  async (after) => {
     const write = pause(undefined);
     const { importPlotThreads } = usePlotThreadStore.getState();
     onTestFinished(() => usePlotThreadStore.setState({ importPlotThreads }));
@@ -395,10 +442,15 @@ it.each([false, true])(
     });
     await analyze();
     await importCandidates();
-    if (switched) switchToB("作業場");
+    if (after === "切替") switchToB("作業場");
+    if (after === "切替の途中")
+      act(() =>
+        useWorkspaceStore.setState({ workspaceSwitchInProgress: true }),
+      );
+    if (after === "窓なし") cleanup();
     await write.finish();
     expect(vi.mocked(toast.error).mock.calls).toEqual(
-      switched ? [] : [["取り込みを完了できませんでした"]],
+      after === "切替" ? [] : [["取り込みを完了できませんでした"]],
     );
   },
 );

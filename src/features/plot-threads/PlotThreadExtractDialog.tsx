@@ -65,7 +65,17 @@ export function PlotThreadExtractDialog(props: PlotThreadExtractDialogProps) {
   );
 }
 
+/** 始めた時の作品と作業場が開いているか。切替の途中でも、替わる前なら真。 */
 function isSameDestination(operation: AiOperationAuthority) {
+  return (
+    getCurrentProjectId() === operation.projectId &&
+    useWorkspaceStore.getState().activeWorkspacePath ===
+      operation.expectedWorkspacePath
+  );
+}
+
+/** 送信と書込みを続けてよいか。切替の途中は続けない。 */
+function canContinue(operation: AiOperationAuthority) {
   try {
     assertAiOperationAuthorityCurrent(operation, getCurrentProjectId());
     return true;
@@ -89,7 +99,7 @@ function ExtractionDialog({
   }, []);
 
   const isCurrent = (operation: AiOperationAuthority) =>
-    mounted.current && isSameDestination(operation);
+    mounted.current && canContinue(operation);
 
   const nodes = useTreeStore((s) => s.nodes);
   const threads = usePlotThreadStore((s) => s.threads);
@@ -165,7 +175,7 @@ function ExtractionDialog({
     } catch {
       if (
         operation
-          ? !isSameDestination(operation)
+          ? !canContinue(operation)
           : useWorkspaceStore.getState().workspaceSwitchInProgress
       )
         return;
@@ -216,7 +226,8 @@ function ExtractionDialog({
       }
       const result = await importPlotThreads(projectId, prepared.proposals);
       // 知らせは窓を閉じた後も出す。窓を変えるのは、この窓が残っている時だけ。
-      const visible = isCurrent(operation);
+      const sameDestination = isSameDestination(operation);
+      const visible = mounted.current && sameDestination;
       if (visible) setImportResult(result);
       const complete =
         !result.aborted &&
@@ -224,7 +235,7 @@ function ExtractionDialog({
         result.failed.length === 0;
       if (complete) {
         preparedImportRef.current = null;
-        if (!isSameDestination(operation)) return;
+        if (!sameDestination) return;
         toast.success(
           t(
             "plotThread.extract.imported",
