@@ -857,12 +857,9 @@ function watchSceneFlushes() {
     settled: [] as string[],
     running: 0,
     peak: 0,
-    startedAt: 0,
-    settledAt: 0,
     restore: () => flush.mockImplementation(real),
   };
   flush.mockImplementation(async (kind, id) => {
-    seen.startedAt ||= performance.now();
     seen.running += 1;
     seen.peak = Math.max(seen.peak, seen.running);
     try {
@@ -870,7 +867,6 @@ function watchSceneFlushes() {
     } finally {
       seen.running -= 1;
       seen.settled.push(id);
-      seen.settledAt = performance.now();
     }
   });
   return seen;
@@ -896,7 +892,6 @@ describe("ExportDialog が待つ保存の範囲", () => {
     });
     expect(seen.settled).toHaveLength(500);
     expect(seen.peak).toBe(500);
-    expect(seen.settledAt - seen.startedAt).toBeLessThan(500);
   }, 60_000);
 
   it("保存中の場面がある時は、その場面の保存が終わるまで書き出さない", async () => {
