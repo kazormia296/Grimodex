@@ -158,7 +158,10 @@ export async function proposePlotThreads(
   const ov = resolveRoleSendOverride("plot_thread_propose");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
-    aiAuditContextForOperation(operation, "plot_thread_propose"),
+    {
+      ...aiAuditContextForOperation(operation, "plot_thread_propose"),
+      pathId: "plot_thread_propose",
+    },
     undefined,
     undefined,
     ov.apiVariant,

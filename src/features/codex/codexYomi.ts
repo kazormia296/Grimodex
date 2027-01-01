@@ -177,7 +177,10 @@ export async function inferReadings(
   const ov = resolveRoleSendOverride("codex_yomi");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
-    aiAuditContextForOperation(operation, "codex_yomi"),
+    {
+      ...aiAuditContextForOperation(operation, "codex_yomi"),
+      pathId: "codex_yomi",
+    },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
     ov.apiVariant, // apiVariant（横断割り当て時のみ）
