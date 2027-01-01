@@ -55,6 +55,16 @@ import {
 import { cn } from "@/lib/utils";
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
 
+// 本文の値が空の場面は、本文を書いていない場面。それ以外は doc の JSON だけを読める。
+function isReadableBody(body: string | null | undefined): boolean {
+  if (!body || body === "{}") return true;
+  try {
+    return JSON.parse(body)?.type === "doc";
+  } catch {
+    return false;
+  }
+}
+
 // ────────────────────────────────────────────────────────────────────
 // 設定のロード/セーブ
 // ────────────────────────────────────────────────────────────────────
@@ -403,9 +413,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
       if (unsaved.length > 0) return failScenes(unsaved);
       const bodies = await loadContentMap();
       if (!run.isCurrent()) return null;
-      // 値が空の場面は本文を書いていない場面なので、key の有無で見る
-      const missing = selected.filter((n) => !Object.hasOwn(bodies, n.id));
-      return missing.length > 0 ? failScenes(missing) : bodies;
+      // 値が空の場面は通すので、読めていないかは値ではなく key の有無で見る
+      const unreadable = selected.filter(
+        (n) => !Object.hasOwn(bodies, n.id) || !isReadableBody(bodies[n.id]),
+      );
+      return unreadable.length > 0 ? failScenes(unreadable) : bodies;
     } catch (err) {
       return run.isCurrent() ? fail(d2aFailureText(err, String(err))) : null;
     } finally {
