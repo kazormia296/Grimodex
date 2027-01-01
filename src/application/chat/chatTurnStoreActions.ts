@@ -63,6 +63,7 @@ import {
   streamAssistantMetadata,
   sendableHistory,
   continuationReasonAfterTurn,
+  agentEndMetadata,
   endedNormallyAfterTurn,
   settleReplyInStore,
   parseMetadataRecord,
@@ -1228,9 +1229,8 @@ export function createChatTurnStoreActions(
             ? agentLoopResult.stoppedReason !== "aborted"
             : undefined;
 
-          // 上限の後に普通に答え終わった回は、作り直しの元の返事を置き換える（master と同じ）。
           const completedNormally = endedNormallyAfterTurn(
-            { stoppedReason: agentLoopResult.stoppedReason, outputTruncated },
+            agentLoopResult,
             sendControl,
           );
           // 続行の釦は、作り直しで元の返事が残る回には出さない（本文の有無によらず判定は同じ）。
@@ -1275,7 +1275,7 @@ export function createChatTurnStoreActions(
             (sendConditionLost && agentLoopResult.stoppedReason === "aborted")
               ? { stopped: true }
               : {}),
-            ...(outputTruncated ? { output_truncated: true } : {}),
+            ...agentEndMetadata(agentLoopResult, !!preflight.regeneration),
             ...(finalThinkingBlocks.length > 0
               ? { thinking_blocks: finalThinkingBlocks }
               : {}),

@@ -4073,6 +4073,62 @@ describe("Mastra の道具だけの返答の保存", () => {
     },
   );
 
+  it.each([
+    ["refusal", "completed"],
+    ["max_tokens", "completed"],
+    ["content_filter", "completed"],
+    ["tool_use", "limit_calls"],
+  ] as const)(
+    "書き込みが済んでいても、普通に答え終わらない再生成（%s）は旧返答を残し、次の送信に入れない",
+    async (stopReason, stoppedReason) => {
+      const write = {
+        name: "update_event",
+        params: { id: "e" },
+        resultSummary: "Updated event e",
+        tokensUsed: 1,
+      };
+      useChatStore.setState({ messages: [user, original] });
+      respond({}, () => ({
+        kind: "completed",
+        turnId: "00000000-0000-4000-8000-000000000001",
+        executionId: "00000000-0000-4000-8000-000000000002",
+        response: { blocks: [], stopReason },
+        loopResult: {
+          ...loop,
+          finalText: "途中の本文",
+          toolCallRecords: [write],
+          stoppedReason,
+          usage: {
+            totalTokens: 1,
+            tokensIn: null,
+            tokensOut: null,
+            cost: null,
+          },
+        },
+      }));
+      await useChatStore.getState().regenerate(original.id);
+      expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+      expect(
+        useChatStore.getState().messages.map(({ content }) => content),
+      ).toEqual([user.content, original.content, "途中の本文"]);
+      expect(JSON.parse(savedAssistants()[0]![3]!.metadata!)).toEqual({
+        tool_calls: [write],
+        ...(stopReason === "max_tokens"
+          ? { output_truncated: true }
+          : { stop_reason: "other" }),
+      });
+      respond({ finalText: "次の返事" });
+      await useChatStore.getState().sendMessage("次の質問");
+      const request = mastraMocks.start.mock.calls.at(-1)![0];
+      const history: { role: string; content: string }[] = request.messages;
+      expect(
+        history
+          .filter((message) => message.role !== "system")
+          .map((message) => message.content),
+      ).toEqual([user.content, original.content, "次の質問"]);
+    },
+  );
+
   it.each(["", "new reply"])(
     "再生成した本文が「%s」のとき、本文がある場合だけ旧返答を消す",
     async (finalText) => {

@@ -10293,32 +10293,38 @@ describe("useChatStore", () => {
         rows.set(msg2.id, { role: "assistant", content: msg2.content });
         useChatStore.setState({ messages: [msg1, msg2] });
         let calls = 0;
-        // 道具の呼び出しが上限に達するまで、道具を呼び続ける。上限の後の一回は、普通に答える。
-        // 念のため 40 回目以降は普通に答えて止める。
-        mockSendAgentMessage.mockImplementation(async () => {
+        let limitNotices = 0;
+        const { callLimitMessage } = getAgentControlPrompts("ja");
+        // 上限の知らせが届くまで道具を呼び続け、届いたら普通に答える。
+        mockSendAgentMessage.mockImplementation(async (messages) => {
           calls += 1;
-          const blocks =
-            calls <= 40
-              ? [
-                  { type: "text", content: "上限の本文" },
-                  {
-                    type: "tool_use",
-                    id: `tu-${calls}`,
-                    name: "unknown_probe_tool",
-                    input: {},
-                  },
-                ]
-              : [{ type: "text", content: "上限の本文" }];
+          const limited = JSON.stringify(messages).includes(
+            JSON.stringify(callLimitMessage),
+          );
+          if (limited) limitNotices += 1;
           return {
-            blocks,
-            stopReason: calls <= 40 ? "tool_use" : "end_turn",
+            blocks: [
+              { type: "text", content: "上限の本文" },
+              ...(limited
+                ? []
+                : [
+                    {
+                      type: "tool_use",
+                      id: `tu-${calls}`,
+                      name: "unknown_probe_tool",
+                      input: {},
+                    },
+                  ]),
+            ],
+            stopReason: limited ? "end_turn" : "tool_use",
           } as never;
         });
         onTestFinished(() => {
           mockSendAgentMessage.mockReset();
         });
         await useChatStore.getState().regenerate(msg2.id);
-        expect(calls).toBeLessThan(41);
+        expect(calls).toBeGreaterThan(1);
+        expect(limitNotices).toBe(1);
         expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
         const shown = useChatStore
           .getState()
@@ -10327,6 +10333,133 @@ describe("useChatStore", () => {
         expect(shown.some((content) => content.includes("上限の本文"))).toBe(
           true,
         );
+      });
+
+      it.each([
+        ["断り", "refusal"],
+        ["長さの上限", "max_tokens"],
+        ["内容の制限", "content_filter"],
+        ["途中の中断", "pause_turn"],
+        ["上限の後の道具の呼び出し", "tool_use"],
+      ])(
+        "普通に答え終わらない作り直し（%s）は、元の返事を残して直後に並べ、次の送信に入れない",
+        async (_, stopReason) => {
+          const { rows } = setupAgentTurn();
+          onTestFinished(() => {
+            mockSendAgentMessage.mockReset();
+          });
+          const user2: ChatMessage = {
+            ...msg1,
+            id: "msg-3",
+            content: "二つ目の質問",
+            createdAt: "2025-01-01T00:00:02.000Z",
+          };
+          const reply2: ChatMessage = {
+            ...msg2,
+            id: "msg-4",
+            content: "二つ目の返事",
+            createdAt: "2025-01-01T00:00:03.000Z",
+          };
+          const seed = [msg1, msg2, user2, reply2];
+          for (const { id, role, content } of seed)
+            rows.set(id, { role, content });
+          useChatStore.setState({ messages: seed, agentContinuation: null });
+          let calls = 0;
+          mockSendAgentMessage.mockImplementation(async () => {
+            calls += 1;
+            return {
+              blocks: [
+                { type: "text", content: "途中の本文" },
+                ...(stopReason === "tool_use"
+                  ? [
+                      {
+                        type: "tool_use",
+                        id: `tu-${calls}`,
+                        name: "unknown_probe_tool",
+                        input: {},
+                      },
+                    ]
+                  : []),
+              ],
+              stopReason,
+            } as never;
+          });
+          await useChatStore.getState().regenerate(msg2.id);
+
+          expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+          const shown = useChatStore.getState().messages;
+          const partial = shown[2]!;
+          expect(partial.content).toContain("途中の本文");
+          expect(shown.map(({ id }) => id)).toEqual([
+            msg1.id,
+            msg2.id,
+            partial.id,
+            user2.id,
+            reply2.id,
+          ]);
+          expect(reloadedMessages(seed).map(({ id }) => id)).toEqual(
+            shown.map(({ id }) => id),
+          );
+          expect(JSON.parse(partial.metadata!)).toMatchObject(
+            stopReason === "max_tokens"
+              ? { output_truncated: true }
+              : { stop_reason: "other" },
+          );
+          expect(useChatStore.getState().agentContinuation).toBeNull();
+
+          useChatStore.setState({ messages: reloadedMessages(seed) });
+          mockSendAgentMessage.mockReset().mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "次の返事" }],
+            stopReason: "end_turn",
+          } as never);
+          await useChatStore.getState().sendMessage("次の質問");
+          const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+            role: string;
+            content: unknown;
+          }[];
+          expect(
+            sent
+              .filter((message) => message.role !== "system")
+              .map((message) => message.content),
+          ).toEqual([
+            msg1.content,
+            msg2.content,
+            user2.content,
+            reply2.content,
+            "次の質問",
+          ]);
+        },
+      );
+
+      it("出典に使う書き込みが済んだ作り直しは、断りで終わっても新しい返事に置き換える", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockAgentCreateSnippet.mockResolvedValueOnce({ id: "s", title: "t" });
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", {}))
+          .mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "断りの本文" }],
+            stopReason: "refusal",
+          } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        expect(
+          sent
+            .filter((message) => message.role !== "system")
+            .map((message) => message.content),
+        ).toEqual([msg1.content, "断りの本文", "次の質問"]);
       });
 
       it("作り直しでない途中の返事を続行するときは、途中の返事を今と同じく送る", async () => {
