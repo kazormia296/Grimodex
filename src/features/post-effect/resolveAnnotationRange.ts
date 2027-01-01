@@ -169,6 +169,31 @@ export function resolveAnnotationRange(
  * 範囲を置換してよいか。段落をまたぐ範囲（改行をまたぐ）と、ルビを含む範囲は、置換すると
  * 段落が合わさる・ルビが消えるので断る。下線は出してよい（場所は決まっている）。
  */
+/**
+ * 引用の一致を全部返す（印を付ける場所が一つかを見るため）。探し方は resolveAnnotationRange の (2) と同じ。
+ */
+export function allAnnotationOccurrences(
+  doc: ProseMirrorNode,
+  textSnapshot: string,
+): ResolvedRange[] {
+  if (!textSnapshot) return [];
+  const { flat, segments } = buildFlatDoc(doc);
+  let needle = textSnapshot;
+  let occurrences = findAllOccurrences(flat, needle);
+  const stripped = textSnapshot.replace(/\n/g, "");
+  if (occurrences.length === 0 && stripped !== textSnapshot && stripped) {
+    needle = stripped;
+    occurrences = findAllOccurrences(flat, needle);
+  }
+  const out: ResolvedRange[] = [];
+  for (const idx of occurrences) {
+    const from = flatIndexToPm(segments, idx, "start");
+    const to = flatIndexToPm(segments, idx + needle.length, "end");
+    if (from != null && to != null && from < to) out.push({ from, to });
+  }
+  return out;
+}
+
 export function replaceableBetween(
   doc: ProseMirrorNode,
   from: number,

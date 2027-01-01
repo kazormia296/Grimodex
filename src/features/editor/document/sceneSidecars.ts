@@ -150,7 +150,9 @@ export function applySceneSidecars(
       .getState()
       .setAnnotations(sceneId, sidecars.annotations.annotations);
     if (!isCancelled()) {
-      applyAnnotationsToEditor(editor, sidecars.annotations.annotations);
+      applyAnnotationsToEditor(editor, sidecars.annotations.annotations, {
+        listComplete: true,
+      });
     }
   }
   return "applied";
