@@ -27,18 +27,26 @@ function offsetUnits(units: ReorderUnit[], offset: number): ReorderUnit[] {
   }));
 }
 
-/** flat テキスト上の 1 文字ずつ unit。 */
+const graphemeSegmenter = new Intl.Segmenter(undefined, {
+  granularity: "grapheme",
+});
+
+/**
+ * 書記素ごとに分け、flat 位置は PM と同じ UTF-16 単位で返す。
+ * [from, to) の端で書記素が切れるときは範囲で切り、取りこぼさず連続して被覆する。
+ */
 export function splitCharacters(
   text: string,
   from = 0,
   to = text.length,
 ): ReorderUnit[] {
   const units: ReorderUnit[] = [];
-  const end = Math.min(to, text.length);
-  for (let i = Math.max(0, from); i < end; i++) {
-    const ch = text[i];
-    if (ch == null) continue;
-    units.push({ from: i, to: i + 1, surface: ch });
+  for (const { index, segment } of graphemeSegmenter.segment(text)) {
+    const start = Math.max(index, from);
+    const end = Math.min(index + segment.length, to);
+    if (start < end) {
+      units.push({ from: start, to: end, surface: text.slice(start, end) });
+    }
   }
   return units;
 }
@@ -88,9 +96,6 @@ function segmentRegionAbsolute(
   fullBunsetsu: ReorderUnit[] | null | undefined,
 ): ReorderUnit[] {
   if (regionFrom >= regionTo) return [];
-  if (granularity === "character") {
-    return splitCharacters(text, regionFrom, regionTo);
-  }
   if (granularity === "phrase" && isEnglishLanguage(language)) {
     const slice = text.slice(regionFrom, regionTo);
     return offsetUnits(splitPhrasesEn(slice), regionFrom);
@@ -135,6 +140,23 @@ export function buildReorderUnits(
     return atomSafeUnits.length > 1 ? atomSafeUnits : null;
   };
 
+  if (granularity === "character") {
+    const units = splitCharacters(text);
+    if (selectionRange) {
+      const { from, to } = selectionRange;
+      const first = units.findIndex((u) => u.from === from);
+      const last = units.findIndex((u) => u.to === to);
+      // 選択端が書記素の途中なら、文字を割ったり選択外を動かしたりしない。
+      if (first < 0 || last < 0) return null;
+      units.splice(first, last - first + 1, {
+        from,
+        to,
+        surface: text.slice(from, to),
+      });
+    }
+    return finalize(units);
+  }
+
   const bunsetsu =
     granularity === "bunsetsu" && isJapanese(language)
       ? (bunsetsuOverride ?? getCachedBunsetsuUnits(state, language))
@@ -147,9 +169,6 @@ export function buildReorderUnits(
   }
 
   if (!selectionRange) {
-    if (granularity === "character") {
-      return finalize(splitCharacters(text));
-    }
     if (granularity === "phrase" && isEnglishLanguage(language)) {
       return finalize(splitPhrasesEn(text));
     }
