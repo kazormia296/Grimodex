@@ -433,6 +433,13 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
+    // 状態照会を経ない再開でも、旧 owner の回答待ちを引き継がない。
+    if (
+      command === resume &&
+      !view.ownedByCaller &&
+      view.waitingFor === "approval"
+    )
+      return unavailable();
     return {
       view,
       raw: row,
@@ -882,16 +889,19 @@ function retryRecovery(
   lifecycle: AgentRunLifecycle,
   reader: Reader,
   floorAt: number,
+  approval: boolean,
 ) {
   const { binding } = reader;
   const previous = recoveryRetries.get(lifecycle);
   const now = performance.now();
   const startedWall = Date.now();
-  if (!(floorAt <= startedWall)) return;
+  // 承認の閉鎖は活動時刻の下限に依らない（下限は、承認のない回収だけに使う）。
+  if (!approval && !(floorAt <= startedWall)) return;
   if (previous?.binding === binding) {
     if (previous.pending) return previous.pending;
     // 前回の開始後にこの回が下限を迎えた場合だけ、間隔を待たない。
     if (
+      !approval &&
       previous.startedWall >= floorAt &&
       now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS
     )
@@ -954,22 +964,26 @@ export async function readInterruptedStatus(
         };
       }
       const floorAt = recoveryFloorAt(activityAt);
-      before = await projectStatus(reader, request, view, checks);
-      reader.check();
-      if (view.ownedByCaller || view.status === "interrupted") return before;
+      const approval = view.waitingFor === "approval" && !view.ownedByCaller;
+      // 承認の閉鎖が確かめられなければ、回収前の候補には戻さない。
+      if (!approval) {
+        before = await projectStatus(reader, request, view, checks);
+        reader.check();
+        if (view.ownedByCaller || view.status === "interrupted") return before;
+      }
 
-      const recovery = retryRecovery(lifecycle, reader, floorAt);
-      if (!recovery) return before;
+      const recovery = retryRecovery(lifecycle, reader, floorAt, approval);
+      if (!recovery) return before ?? unavailable();
       const result = await reader
         .waitBeforeDeadline(recovery)
         .catch(() => undefined);
       reader.checkCurrent();
-      if (result?.kind !== "done") return before;
+      if (result?.kind !== "done") return before ?? unavailable();
       if (
         result.ownerFailures > 0 &&
         !result.results.some(({ runId }) => runId === view.runId)
       )
-        return before;
+        return before ?? unavailable();
     } catch (error) {
       const retry = recoveryRetries.get(lifecycle);
       // 共有に届く前に回収が書き込むと、最初の読みで版の照合に失敗する。
@@ -986,6 +1000,12 @@ export async function readInterruptedStatus(
 
     try {
       const refreshed = await discoverRun(reader, request);
+      if (
+        refreshed?.view.status === "interrupted" &&
+        !refreshed.view.ownedByCaller &&
+        refreshed.view.waitingFor === "approval"
+      )
+        return unavailable();
       const after = refreshed
         ? await projectStatus(reader, request, refreshed.view, checks)
         : ({ status: "none" } as const);

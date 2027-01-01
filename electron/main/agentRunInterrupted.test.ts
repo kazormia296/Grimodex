@@ -271,6 +271,7 @@ it.each([null, approval])("駆動中は mastra_active（%j）", async (pending) 
   await expect(f.close()).resolves.toEqual(value("conflict"));
   expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
   expect(f.backend.agentRunReadTurnPersistence).not.toHaveBeenCalled();
+  expect(f.backend.agentRunRecover).not.toHaveBeenCalled();
 });
 
 it("行の内容が読めない同じ会話の回には Native の参照を添える", async () => {
@@ -699,8 +700,8 @@ it.each([
     null,
   ],
   [
-    "承認 pending",
-    { pending: { kind: "approval", interactionId: "approval", version: 1 } },
+    "自 owner の承認 pending",
+    { pending: approval, ownedByCaller: true },
     {},
     "not_resumable",
     true,
@@ -710,15 +711,6 @@ it.each([
   [
     "他 owner の非終端",
     { status: "running", interruptReason: null },
-    {},
-    "waiting_for_recovery",
-    false,
-    false,
-    null,
-  ],
-  [
-    "他 owner の running で承認待ち",
-    { status: "running", interruptReason: null, pending: approval },
     {},
     "waiting_for_recovery",
     false,
@@ -760,6 +752,25 @@ it.each([
     expect(f.backend.agentRunRecover).not.toHaveBeenCalled();
   },
 );
+
+it("他 owner が lock を保持中なら承認待ちのまま回収を待つ", async () => {
+  const f = fixture({
+    status: "running",
+    interruptReason: null,
+    pending: approval,
+  });
+  f.backend.agentRunRecover.mockResolvedValue(
+    '[{"outcome":"recovered","results":[]}]',
+  );
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", {
+      phase: "waiting_for_recovery",
+      waitingFor: "approval",
+      resumable: false,
+    }),
+  );
+  expect(f.backend.agentRunRecover).toHaveBeenCalledOnce();
+});
 
 const responseToolUse = { id: "tool" };
 
@@ -2384,6 +2395,51 @@ it("前回の回収から間隔内で下限前なら回収を早めない", asyn
   await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
   expect(retry).toHaveBeenCalledOnce();
 });
+
+it.each(["running", "waiting_approval", "interrupted"])(
+  "直前まで活動していた旧 owner の承認待ちを閉じて読み直す（%s）",
+  async (status) => {
+    setRecoveryClock();
+    const f = fixture({
+      status,
+      pending: approval,
+      activityAt: "2026-12-03 03:29:59",
+    });
+    f.backend.agentRunRecover.mockImplementation(async () =>
+      completeRecovery(f),
+    );
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        version: 3,
+        runStatus: "interrupted",
+        waitingFor: null,
+      }),
+    );
+    expect(f.backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+      minActivityAgeSecs: 1800,
+      finalizingEvidence: [],
+    });
+  },
+);
+
+it.each(["例外", "owner 失敗", "期限超過"])(
+  "承認の閉鎖が失敗したら以前の候補を返さない（%s）",
+  async (failure) => {
+    setRecoveryClock();
+    const f = fixture({ pending: approval });
+    const pending = deferred<string>();
+    if (failure === "例外")
+      f.backend.agentRunRecover.mockRejectedValue(new Error());
+    else if (failure === "owner 失敗")
+      f.backend.agentRunRecover.mockResolvedValue('[{"outcome":"failed"}]');
+    else f.backend.agentRunRecover.mockReturnValue(pending.promise);
+    const read = f.invoke();
+    await vi.advanceTimersByTimeAsync(1001);
+    await expect(read).resolves.toMatchObject(value("unavailable"));
+    expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+    pending.resolve("[]");
+  },
+);
 
 it("同じ束縛の再試行を間引き、開始から 5 分で再試行できる", async () => {
   setRecoveryClock();
