@@ -504,6 +504,26 @@ describe("snippetStore", () => {
       expect(useSnippetStore.getState().entries).toEqual([]);
     });
 
+    // 窓の中の本物の切替では Timelapse の門が断片の作成を断るため、現在の作品の
+    // 差し替えで模す。
+    it("保存の応答の前に作品が替わったら、一覧と全体の Undo に入らない", async () => {
+      const write = deferred<snippetApi.SnippetWriteResult>();
+      mockCreateSnippet.mockReturnValueOnce(write.promise);
+      publishCurrentProjectId("default-project");
+      try {
+        const created = useSnippetStore.getState().create(data);
+        publishCurrentProjectId("other-project");
+        write.resolve(fakeWriteSnippet(data));
+        await created;
+      } finally {
+        publishCurrentProjectId(null);
+      }
+
+      expect(useSnippetStore.getState().entries).toEqual([]);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
     it("確定後の読み直しが失敗した作成も、取り消しとやり直しは確定した行の id と作品で実行される", async () => {
       const row = fakeSnippet({ ...data, id: committed.id });
       mockCreateSnippet.mockResolvedValueOnce(committed);

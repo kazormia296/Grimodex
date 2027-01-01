@@ -158,6 +158,7 @@ import type {
   BackgroundMemorySelection,
 } from "../shared/mastraBackgroundConsent.js";
 import { getAuthorMemorySettings } from "./mastra/authorMemorySettings.js";
+import { mastraToolArgsDigest } from "./agentArgsDigest.js";
 import { isBoundedId } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "../shared/agentRunLimits.js";
 import { AGENT_RUN_STATUSES } from "../shared/agentRunTypes.js";
@@ -171,7 +172,11 @@ import type {
 } from "./agentRunRecorder.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
-import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
+import {
+  MASTRA_APPROVAL_TOOLS,
+  mastraApprovalArgsTooLarge,
+  type MastraRefusedApprovalArgs,
+} from "./agentApprovalProtectedTools.js";
 import {
   createMastraApproval,
   mastraApprovalText,
@@ -565,6 +570,7 @@ interface Turn {
   deferredWriteGrants?: Map<string, () => void>;
   approval?: ReturnType<typeof createMastraApproval>;
   readOnlyContinuation?: boolean;
+  memoryEnabled?: boolean;
   memorySaveFailed: boolean;
   memorySaved?: boolean;
   registryKey?: RegistryKey;
@@ -1640,6 +1646,7 @@ export function createMastraTurnOwner(
             ),
             args.auditContext.executionId,
             args.model ?? null,
+            turn.memoryEnabled,
           )
           .catch(() => undefined);
         assertActionLive(turn);
@@ -2540,6 +2547,8 @@ export function createMastraTurnOwner(
     let cost: number | null = null;
     const toolCallRecords: MastraAgentTurnToolCallRecord[] = [];
     const toolCallRecordIndexes = new Map<string, number>();
+    // 同じ ID が後の応答で再利用されるので、この応答の拒否だけを段と共有する。
+    const refusedApprovalArgs = new Map<string, MastraRefusedApprovalArgs>();
     const recordedIds = new Set<string>();
     // Reused IDs and Stop recoveries must not crowd out completed first uses.
     const deferrable: boolean[] = [];
@@ -3208,6 +3217,19 @@ export function createMastraTurnOwner(
             { toolCallId }: { toolCallId: string },
           ) => {
             assertActionLive(turn);
+            if (turn.memoryEnabled && mastraApprovalArgsTooLarge(name, args)) {
+              const reason = "request_too_large";
+              refusedApprovalArgs.set(toolCallId, {
+                reason,
+                digest: mastraToolArgsDigest(args),
+              });
+              throw new Error(
+                mastraApprovalText(request.loop.language, {
+                  kind: "refused",
+                  reason,
+                }),
+              );
+            }
             const executionId = turn.handle?.executionId;
             // 委譲は窓の先頭で承認を取り、許可を得てから作品の書込み順を待つ。
             if (
@@ -3489,6 +3511,7 @@ export function createMastraTurnOwner(
           return preparedRequest;
         },
         observeResponse: (response) => {
+          refusedApprovalArgs.clear();
           if (loopState.limitMessageInserted) limitReplyReceived = true;
           if (response.stopReason === "tool_use") turnReadBindings?.clear();
           const responseText = response.blocks
@@ -3602,6 +3625,7 @@ export function createMastraTurnOwner(
             if (record && record.name === toolName) {
               toolCallRecords[recordIndex] = {
                 ...record,
+                params: refusedApprovalArgs.get(toolCallId) ?? record.params,
                 resultSummary:
                   turn.recordingRefused && summary === MASTRA_WRITE_REFUSED
                     ? MASTRA_WRITE_REFUSED_SUMMARY
@@ -3667,6 +3691,7 @@ export function createMastraTurnOwner(
               settings.workingMemory ||
               settings.observationalMemory ||
               settings.semanticRecall;
+            turn.memoryEnabled = memoryEnabled;
             const summary = settings.observationalMemory
               ? await admittedMemorySummary(
                   turn,
@@ -3722,6 +3747,7 @@ export function createMastraTurnOwner(
               ...runtimeInput,
               memory: {
                 backend: scopedBackend,
+                refusedApprovalArgs,
                 isLimitResponse: () => loopState.limitMessageInserted,
                 onMissingExposure: () => {
                   turn.missingExposure = true;

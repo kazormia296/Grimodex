@@ -45,7 +45,7 @@
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "0804f984eba803f490f6ceefd24d6f84cfe7042cdd712e2a127570ac12f86f71"
+      "sha256": "cd18229a4cd7d829b78eeb7bf774750edfce17bf0e96791047e5abc5dc52d6bb"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "2136e8d2dbc792a5c2780c8cecb510828953ec9d6349d25bfcb03683995d5156"
+      "sha256": "ba3c4bc1b5bf2909c43b37e43cc9895bc320ca042f22949c9284decb88640d00"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",

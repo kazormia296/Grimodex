@@ -20,6 +20,7 @@ import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
 import type { ModelMessage } from "ai";
 import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
+import type { MastraRefusedApprovalArgs } from "../agentApprovalProtectedTools.js";
 
 import {
   type AgentSendGuard,
@@ -165,6 +166,10 @@ export interface MastraAgentTurnInput {
       readonly assistantMessageId: string;
       readonly getCounts?: (nextSend: number | null) => MemoryStepCounts;
     };
+    readonly refusedApprovalArgs?: ReadonlyMap<
+      string,
+      MastraRefusedApprovalArgs
+    >;
     readonly onMissingExposure?: () => void;
     readonly isLimitResponse?: () => boolean;
     readonly authorWorkingMemoryEnabled?: boolean;
@@ -644,6 +649,7 @@ function createRuntime(
           providerIdsBySdkId,
           memory.durableRun.getCounts,
           memory.onMissingExposure,
+          memory.refusedApprovalArgs,
         );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);

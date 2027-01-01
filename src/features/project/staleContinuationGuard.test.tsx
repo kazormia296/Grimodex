@@ -1,0 +1,432 @@
+// @vitest-environment happy-dom
+/**
+ * 作品の切替の窓（静止の flush の後・commit の前）に始まった作成・取り消し・
+ * やり直しの続きは、切替後の作品の一覧と全体の Undo に入らない。DB の行は元の
+ * 作品に残り、失敗の通知も出さない。
+ *
+ * 切替は本物の `loadProject` を通す。差し替えるのは transport（BrowserMock の
+ * invoke）だけで、store・lifecycle・静止の処理は本物。
+ *
+ * この窓で始めた断片の作成は Timelapse の門が断り、undo journal を使う再生も
+ * 書込みが transport に届かずに終わるため、ここでは再現できない。その守りは各
+ * store の試験が模した切替で見る。
+ */
+import { act, cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@/application/composition/runtimeStoreComposition";
+import {
+  useProjectStore,
+  _resetProjectBackgroundMutationsForTests,
+} from "./projectStore";
+import { resetProjectLoadGateForTests } from "./projectLoadGate";
+import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import { resetIpcQueueForTests } from "@/lib/ipcQueue";
+import { invoke } from "@/lib/tauri";
+import { TagSelector } from "@/features/codex/components/TagSelector";
+import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
+import { MapHeader } from "@/features/map/MapHeader";
+import { useMapStore } from "@/features/map/mapStore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+
+const transport = vi.hoisted(() => ({
+  hook: null as
+    | null
+    | ((
+        cmd: string,
+        args: Record<string, unknown> | undefined,
+        run: () => Promise<unknown>,
+      ) => Promise<unknown>),
+}));
+const toastError = vi.hoisted(() => vi.fn());
+
+vi.mock("@/lib/browser-mock", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/browser-mock")>();
+  return {
+    ...actual,
+    createBrowserMock: async (
+      options: Parameters<typeof actual.createBrowserMock>[0],
+    ) => {
+      const mock = await actual.createBrowserMock(options);
+      const real = mock.invoke.bind(mock) as (
+        cmd: string,
+        args?: Record<string, unknown>,
+      ) => Promise<unknown>;
+      mock.invoke = ((cmd: string, args?: Record<string, unknown>) =>
+        transport.hook
+          ? transport.hook(cmd, args, () => real(cmd, args))
+          : real(cmd, args)) as typeof mock.invoke;
+      return mock;
+    },
+  };
+});
+
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), {
+    error: toastError,
+    success: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+    loading: vi.fn(),
+    message: vi.fn(),
+    dismiss: vi.fn(),
+    custom: vi.fn(),
+    promise: vi.fn(),
+  }),
+}));
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+let flushDone = false;
+const realMark = performance.mark.bind(performance);
+vi.spyOn(performance, "mark").mockImplementation((name, options) => {
+  if (name === "grimodex.quiescence.complete") flushDone = true;
+  return realMark(name, options);
+});
+
+async function run(sql: string, params: unknown[]): Promise<void> {
+  await invoke("db_execute", { sql, params, method: "run" });
+}
+
+async function rows(sql: string, params: unknown[]): Promise<unknown[]> {
+  const result = await invoke<{ rows: unknown[] }>("db_execute", {
+    sql,
+    params,
+    method: "all",
+  });
+  return result.rows;
+}
+
+async function seedProject(id: string): Promise<void> {
+  const now = new Date().toISOString();
+  await run(
+    "INSERT INTO projects (id, title, language, created_at, updated_at) VALUES (?, ?, 'ja', ?, ?)",
+    [id, `作品 ${id}`, now, now],
+  );
+  await run(
+    "INSERT OR IGNORE INTO codex_types (id, project_id, slug, label) VALUES (?, ?, 'character', '人物')",
+    [`${id}-type`, id],
+  );
+  await run(
+    "INSERT INTO codex_entries (id, project_id, type, name, summary) VALUES (?, ?, 'character', '人物', '')",
+    [`${id}-codex`, id],
+  );
+  const ms = Date.now();
+  await run(
+    "INSERT INTO foreshadows (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    [`${id}-fs`, id, `${id} の伏線`, ms, ms],
+  );
+  await run(
+    "INSERT INTO map_boards (id, project_id, title, sort_order, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+    [`${id}-board`, id, `${id} の板`, now, now],
+  );
+}
+
+let serial = 0;
+
+/** 作品 A・B を作り、A を開く。 */
+async function openA() {
+  serial += 1;
+  const a = `proj-a-${serial}`;
+  const b = `proj-b-${serial}`;
+  await seedProject(a);
+  await seedProject(b);
+  await useProjectStore.getState().loadProject(a);
+  flushDone = false;
+  return { a, b };
+}
+
+const settle = () =>
+  act(() => new Promise<void>((resolve) => setTimeout(resolve, 200)));
+
+/**
+ * 本物の切替を始め、flush の後の最初の IPC で止めた間に `start` を呼ぶ。
+ * `isTarget` の書込みは DB まで通して応答だけを保留し、切替が終わってから返す。
+ */
+async function switchWhileWriting(options: {
+  b: string;
+  isTarget: (cmd: string, args: Record<string, unknown> | undefined) => boolean;
+  start: () => unknown;
+}) {
+  const windowRead = deferred();
+  const windowReached = deferred();
+  const written = deferred();
+  const response = deferred();
+  let held = false;
+  let targeted = false;
+  transport.hook = async (cmd, args, forward) => {
+    if (held && !targeted && options.isTarget(cmd, args)) {
+      targeted = true;
+      const result = await forward();
+      written.resolve();
+      await response.promise;
+      return result;
+    }
+    if (flushDone && !held) {
+      held = true;
+      windowReached.resolve();
+      await windowRead.promise;
+    }
+    return forward();
+  };
+
+  const switching = useProjectStore.getState().loadProject(options.b);
+  await windowReached.promise;
+  expect(useProjectStore.getState().currentProjectId).not.toBe(options.b);
+  let pending: unknown;
+  await act(async () => {
+    pending = options.start();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      written.promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("対象の書込みが transport に届かない")),
+          3_000,
+        );
+      }),
+    ]).finally(() => clearTimeout(timer));
+  });
+  await act(async () => {
+    windowRead.resolve();
+    await switching;
+  });
+  expect(useProjectStore.getState().currentProjectId).toBe(options.b);
+  await act(async () => {
+    response.resolve();
+    await pending;
+  });
+  await settle();
+  transport.hook = null;
+}
+
+const history = () =>
+  useGlobalHistoryStore.getState().past.map((command) => command.kind);
+
+const listedForeshadows = () =>
+  useForeshadowStore.getState().items.map((item) => item.projectId);
+
+const createForeshadowIn = (projectId: string) =>
+  useForeshadowStore.getState().create({
+    projectId,
+    title: `窓の伏線 ${projectId}`,
+    intent: null,
+    loadBearing: null,
+  });
+
+const foreshadowTitles = async (projectId: string) =>
+  rows("SELECT title FROM foreshadows WHERE project_id = ? ORDER BY title", [
+    projectId,
+  ]);
+
+beforeEach(() => {
+  transport.hook = null;
+  toastError.mockClear();
+  _resetQuiescenceLeasesForTests();
+  resetIpcQueueForTests();
+  resetProjectLoadGateForTests();
+  _resetProjectBackgroundMutationsForTests();
+  useProjectStore.setState({ currentProjectId: null });
+  useForeshadowStore.getState().resetForProject();
+  useGlobalHistoryStore.getState().clear();
+  flushDone = false;
+});
+
+afterEach(() => {
+  cleanup();
+  transport.hook = null;
+});
+
+describe("伏線: 切替の窓で始まった続き", () => {
+  it("対照: 切替なしの作成は一覧と全体の Undo に入り、取り消し・やり直しが一覧に反映される", async () => {
+    const { a } = await openA();
+    await createForeshadowIn(a);
+    expect(listedForeshadows()).toEqual([a, a]);
+    expect(history()).toEqual(["foreshadow"]);
+
+    await useGlobalHistoryStore.getState().undo();
+    expect(listedForeshadows()).toEqual([a]);
+    await useGlobalHistoryStore.getState().redo();
+    expect(listedForeshadows()).toEqual([a, a]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("作成の行は切替後の一覧と全体の Undo に入らず、元の作品の DB に残る", async () => {
+    const { a, b } = await openA();
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "foreshadow_create",
+      start: () => createForeshadowIn(a),
+    });
+
+    expect(listedForeshadows()).toEqual([b]);
+    expect(history()).toEqual([]);
+    expect(await foreshadowTitles(a)).toHaveLength(2);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("更新の取り消しとやり直しの続きは、切替後の一覧を前の作品の一覧に置き換えない", async () => {
+    for (const direction of ["undo", "redo"] as const) {
+      useGlobalHistoryStore.getState().clear();
+      const { a, b } = await openA();
+      await useForeshadowStore.getState().load(a);
+      await useForeshadowStore
+        .getState()
+        .update(`${a}-fs`, { title: "改題" }, a);
+      if (direction === "redo") await useGlobalHistoryStore.getState().undo();
+      const { past, future } = useGlobalHistoryStore.getState();
+      const command = direction === "undo" ? past.at(-1)! : future[0]!;
+      let failure: unknown;
+
+      await switchWhileWriting({
+        b,
+        isTarget: (cmd) => cmd === "foreshadow_update",
+        start: () =>
+          command[direction]().catch((error: unknown) => {
+            failure = error;
+          }),
+      });
+
+      expect(failure).toBeUndefined();
+      expect(listedForeshadows()).toEqual([b]);
+    }
+    expect(toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("タグ: 切替の窓で始まった作成", () => {
+  async function openSelector(a: string, onTagsChange: () => void) {
+    const user = userEvent.setup();
+    render(
+      <TagSelector
+        entityKind="codex"
+        entryId={`${a}-codex`}
+        entryType="character"
+        selectedTags={[]}
+        onTagsChange={onTagsChange}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "+ タグを追加" }));
+    await user.click(screen.getByRole("button", { name: "+ 新規作成" }));
+    return user;
+  }
+
+  const definedTags = (projectId: string) =>
+    rows("SELECT name FROM codex_tags WHERE project_id = ?", [projectId]);
+
+  it("対照: 切替なしの作成は一覧と全体の Undo に入る", async () => {
+    const { a } = await openA();
+    const onTagsChange = vi.fn();
+    const user = await openSelector(a, onTagsChange);
+    await user.type(screen.getByPlaceholderText("タグ名"), "a-tag{Enter}");
+    await settle();
+
+    expect(screen.getByText("a-tag")).toBeInTheDocument();
+    expect(history()).toEqual(["tags"]);
+    expect(onTagsChange).toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("作ったタグは切替後の一覧と全体の Undo に入らず、元の作品の DB に残る", async () => {
+    const { a, b } = await openA();
+    const onTagsChange = vi.fn();
+    const user = await openSelector(a, onTagsChange);
+    await user.type(screen.getByPlaceholderText("タグ名"), "a-tag");
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "codex_mutate",
+      start: () => user.keyboard("{Enter}"),
+    });
+
+    expect(screen.queryByText("a-tag")).not.toBeInTheDocument();
+    expect(history()).toEqual([]);
+    expect(onTagsChange).not.toHaveBeenCalled();
+    expect(await definedTags(a)).toHaveLength(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("作成の取り消し段のやり直しの続きは、切替後の一覧に前の作品のタグを足さない", async () => {
+    const { a, b } = await openA();
+    const user = await openSelector(a, vi.fn());
+    await user.type(screen.getByPlaceholderText("タグ名"), "a-tag{Enter}");
+    await settle();
+    await act(() => useGlobalHistoryStore.getState().undo());
+    expect(screen.queryByText("a-tag")).not.toBeInTheDocument();
+    const command = useGlobalHistoryStore.getState().future[0]!;
+    let failure: unknown;
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "codex_mutate",
+      start: () =>
+        command.redo().catch((error: unknown) => {
+          failure = error;
+        }),
+    });
+
+    expect(failure).toBeUndefined();
+    expect(screen.queryByText("a-tag")).not.toBeInTheDocument();
+    expect(await definedTags(a)).toHaveLength(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("地図の板: 切替の窓で始まった作成", () => {
+  async function openCreateForm(a: string) {
+    useMapStore.getState().setActiveBoardId(`${a}-board`);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    render(<MapHeader />);
+    await screen.findByText(`${a} の板`);
+    await user.click(screen.getByTitle("ボードを切り替え"));
+    await user.click(
+      await screen.findByRole("menuitem", { name: /新規ボード/ }),
+    );
+    await user.type(await screen.findByRole("textbox"), "窓の板");
+    return user;
+  }
+
+  async function listedBoards(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByTitle("ボードを切り替え"));
+    return (await screen.findAllByRole("menuitem"))
+      .map((row) => row.textContent ?? "")
+      .filter((title) => !title.includes("新規ボード"));
+  }
+
+  it("対照: 切替なしの作成は板の一覧に入る", async () => {
+    const { a } = await openA();
+    const user = await openCreateForm(a);
+    await user.keyboard("{Enter}");
+    await settle();
+
+    expect(await listedBoards(user)).toContain("窓の板");
+  });
+
+  it("作った板は切替後の一覧に出ず、元の作品の DB に残る", async () => {
+    const { a, b } = await openA();
+    const user = await openCreateForm(a);
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd, args) =>
+        cmd === "db_execute" &&
+        /insert into "map_boards"/i.test(String(args?.sql)),
+      start: () => user.keyboard("{Enter}"),
+    });
+
+    // ここで板を選び直すと一覧を読み直して混入が消えるので、そのまま開く。
+    expect(await listedBoards(user)).toEqual(["Main", `${b} の板`]);
+    expect(
+      await rows(
+        "SELECT title FROM map_boards WHERE project_id = ? AND title = ?",
+        [a, "窓の板"],
+      ),
+    ).toHaveLength(1);
+  });
+});

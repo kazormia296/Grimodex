@@ -14,12 +14,16 @@ import { toast } from "sonner";
 import type { NarrativeProposalDecision } from "@/features/narrative-extraction/runtime/types";
 import { getWorkspaceBindingRevision } from "@/runtime/workspaceIdentity";
 import {
+  beginBulkEntityDecision,
   beginEntityDecision,
+  finishBulkEntityDecision,
   finishEntityDecision,
+  getEntityReviewGeneration,
   hasUnsavedEntityText,
-  useBulkEntityDecision,
+  startBulkEntityApproval,
+  useEntityDecisions,
   useEntityTextEdits,
-  usePendingEntityDecisions,
+  waitForEntitySaves,
   type EntityTextEdit,
 } from "./entityReviewEdits";
 import {
@@ -37,7 +41,6 @@ import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import {
   registerRelationDraftFlusher,
-  relationEditWaitPolicy,
   trackDecisionForApply,
   type RelationDraftFlush,
 } from "./relationEditQueue";
@@ -110,24 +113,6 @@ function currentRevision(proposalId: string) {
     ?.revisionId;
 }
 
-let reviewGeneration = 0;
-useCodexStructureExtractionStore.subscribe(({ projection }, previous) => {
-  const before = previous.projection;
-  if (
-    projection?.runId !== before?.runId ||
-    projection?.proposalSetId !== before?.proposalSetId ||
-    projection?.projectId !== before?.projectId ||
-    projection?.workspacePath !== before?.workspacePath ||
-    projection?.openRevision !== before?.openRevision ||
-    projection?.folderId !== before?.folderId
-  ) {
-    reviewGeneration++;
-    useBulkEntityDecision.setState(null, true);
-    usePendingEntityDecisions.setState(new Map(), true);
-    useEntityTextEdits.setState(new Map(), true);
-  }
-});
-
 function updateTextEdit(key: string, edit: EntityTextEdit | null) {
   const edits = new Map(useEntityTextEdits.getState());
   if (edit) edits.set(key, edit);
@@ -146,21 +131,9 @@ async function settleEntityTextSaves(proposalId?: string) {
         edits.get(`summary:${proposalId}`),
       ]
     : [...edits.values()];
-  const saves = inputs.map((input) => input && textSaves.get(input));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const limit = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(
-      () => resolve("timeout"),
-      relationEditWaitPolicy.limitMs,
-    );
-  });
-  try {
-    const result = await Promise.race([Promise.all(saves), limit]);
-    if (result === "timeout") return result;
-    return result.includes(false) ? "failed" : "saved";
-  } finally {
-    clearTimeout(timer);
-  }
+  return waitForEntitySaves(
+    inputs.map((input) => input && textSaves.get(input)),
+  );
 }
 
 /** blur と適用で同じ入力を二度送らず、保存中に打ち直した分は残す。 */
@@ -192,7 +165,9 @@ function useEntityTextDraft(
       () => {
         if (useEntityTextEdits.getState().get(key) === saving) {
           // 押した時の入力（未送信か保存中）の保存で進んだ版だけを承認する。
-          const approval = usePendingEntityDecisions.getState().get(proposalId);
+          const approval = useEntityDecisions
+            .getState()
+            .pending.get(proposalId);
           const input = approval?.inputs.get(key);
           if (approval && (input === edit || input === saving)) {
             approval.revisionId = currentRevision(proposalId) ?? null;
@@ -313,13 +288,12 @@ export function CodexEntityProposalReview({
     [proposals],
   );
 
-  const bulk = useBulkEntityDecision();
-  const pending = usePendingEntityDecisions();
+  const { bulk, pending } = useEntityDecisions();
   // disabled が描画される前に届いた操作も、詳細欄の入口で止める。
   const guardInput = (event: SyntheticEvent) => {
     if (
       selected &&
-      usePendingEntityDecisions.getState().has(selected.proposalId)
+      useEntityDecisions.getState().pending.has(selected.proposalId)
     ) {
       event.preventDefault();
       event.stopPropagation();
@@ -372,7 +346,7 @@ export function CodexEntityProposalReview({
   };
 
   const captureApprovalScope = () => {
-    const generation = reviewGeneration;
+    const generation = getEntityReviewGeneration();
     const workspace = getWorkspaceBindingRevision();
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -382,7 +356,7 @@ export function CodexEntityProposalReview({
       isCurrent: () =>
         !isApplying() &&
         isCurrentMutationAuthority(authority) &&
-        generation === reviewGeneration &&
+        generation === getEntityReviewGeneration() &&
         workspace === getWorkspaceBindingRevision(),
       failed: () => {
         // 別の作業場には前の承認の通知を出さない。
@@ -622,25 +596,21 @@ export function CodexEntityProposalReview({
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
               disabled={applying || !!bulk || !canBulkApprove}
               onClick={() => {
-                if (
-                  isApplying() ||
-                  useBulkEntityDecision.getState() ||
-                  pending !== usePendingEntityDecisions.getState()
-                ) {
-                  return;
-                }
-                const batch = {
-                  ids: new Set(safeProposals.map((item) => item.proposalId)),
-                  pending: new Set(pending.keys()),
-                };
-                useBulkEntityDecision.setState(batch, true);
+                if (isApplying()) return;
+                const batch = beginBulkEntityDecision(
+                  new Set(safeProposals.map((item) => item.proposalId)),
+                  pending,
+                  needsSave(),
+                );
+                if (!batch) return;
                 const approve = async () => {
                   if (
-                    needsSave() &&
+                    batch.preparing &&
                     !(await saveBeforeApproval(captureApprovalScope()))
                   ) {
                     return;
                   }
+                  if (!startBulkEntityApproval(batch)) return;
                   return bulkApproveSafeCodexStructureProposals({
                     readEntries,
                   });
@@ -714,11 +684,7 @@ export function CodexEntityProposalReview({
                       ),
                     );
                   })
-                  .finally(() => {
-                    if (useBulkEntityDecision.getState() === batch) {
-                      useBulkEntityDecision.setState(null, true);
-                    }
-                  });
+                  .finally(() => finishBulkEntityDecision(batch));
               }}
               data-testid="codex-bulk-approve-safe"
             >
