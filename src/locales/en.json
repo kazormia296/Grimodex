@@ -2600,6 +2600,7 @@
       "judging": "Evaluating…",
       "judgeFailed": "AI evaluation failed",
       "judgeNoResult": "AI returned no valid evaluation results. Check the model settings and try again.",
+      "judgeNothingToEvaluate": "There are no candidates to evaluate with AI",
       "acceptAlias": "Register as an alias of \"{{name}}\"",
       "acceptNew": "Create as a new entry instead",
       "aliasHint": "alias of \"{{name}}\"?",

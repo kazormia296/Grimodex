@@ -100,11 +100,16 @@ type EntryLike = { id: string; name: string | null; aliases: string | null };
 export async function judgeCandidates(
   candidates: ReadonlyArray<CodexCandidate>,
   entries: ReadonlyArray<EntryLike>,
+  options?: { onNoSendableCandidates?: () => void },
 ): Promise<Map<string, CandidateJudgment>> {
   const result = new Map<string, CandidateJudgment>();
   // 分析系 LLM は analysis policy で gate (伏線/校閲と同じ)。
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return result;
-  if (!candidates.some((c) => c.forAi)) return result;
+  if (candidates.length === 0) return result;
+  if (!candidates.some((c) => c.forAi)) {
+    options?.onNoSendableCandidates?.();
+    return result;
+  }
 
   // projectId は同期的な入口で固定し、以後の await をまたいで使い回す（途中で project が
   // 切り替わっても、旧 project の候補を新 project の id で送らない）。
@@ -155,7 +160,10 @@ export async function judgeCandidates(
     displayKeys.set(candidateKey(forAi.surface), candidateKey(surface));
     if (sendableCandidates.length === MAX_CANDIDATES) break;
   }
-  if (sendableCandidates.length === 0) return result;
+  if (sendableCandidates.length === 0) {
+    options?.onNoSendableCandidates?.();
+    return result;
+  }
 
   const knownIds = new Set(sendableEntries.map((e) => e.id));
   // LLM が入力に無い surface を返した場合 (hallucination) を弾く照合先。

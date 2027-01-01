@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const mockSend = vi.hoisted(() => vi.fn());
 const mockBlock = vi.hoisted(() => vi.fn(() => false));
+const mockUnlicensed = vi.hoisted(() => vi.fn(() => false));
 const mockHidden = vi.hoisted(() => vi.fn());
 
 vi.mock("@/features/chat/chatApi", () => ({
@@ -10,6 +11,9 @@ vi.mock("@/features/chat/chatApi", () => ({
 }));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: mockBlock,
+}));
+vi.mock("@/features/license/gate", () => ({
+  blockIfUnlicensed: mockUnlicensed,
 }));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
@@ -86,11 +90,45 @@ describe("judgeCandidates — 英語の指示文", () => {
 });
 
 describe("judgeCandidates", () => {
+  const onNoSendableCandidates = vi.fn();
+  const options = { onNoSendableCandidates };
+
   beforeEach(() => {
+    onNoSendableCandidates.mockClear();
     mockSend.mockReset();
     mockBlock.mockReturnValue(false);
     mockHidden.mockReset();
     mockHidden.mockResolvedValue(new Set<string>());
+  });
+
+  it.each([
+    {
+      label: "全候補の forAi が null",
+      candidates: [{ ...cand("橋"), forAi: null }],
+    },
+    { label: "対象外の項目と同じ名前だけ", candidates: [cand("港")] },
+  ])("$label なら送信せず、引数なしで一度通知する", async ({ candidates }) => {
+    mockHidden.mockResolvedValue(new Set(["e1"]));
+    const result = await judgeCandidates(
+      candidates,
+      [{ id: "e1", name: "港", aliases: null }],
+      options,
+    );
+    expect(result).toEqual(new Map());
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(onNoSendableCandidates.mock.calls).toEqual([[]]);
+  });
+
+  it("ライセンス制限時は候補なしを通知しない", async () => {
+    mockUnlicensed.mockReturnValueOnce(true);
+    const result = await judgeCandidates(
+      [{ ...cand("港"), forAi: null }],
+      [],
+      options,
+    );
+    expect(result).toEqual(new Map());
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
   });
 
   it("言及がない本文の依頼文は UTF-8 のバイト列が一致する", async () => {
@@ -129,7 +167,9 @@ describe("judgeCandidates", () => {
         },
       ],
       [],
+      options,
     );
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
     const prompt = mockSend.mock.calls[0][0][0].content as string;
     expect(prompt).toContain(
       "- surface=京都 (出現1回)\n  文脈: 京都は　と　の間だ。",
@@ -244,13 +284,15 @@ describe("judgeCandidates", () => {
 
   it("policy off なら AI を呼ばず空", async () => {
     mockBlock.mockReturnValue(true);
-    const m = await judgeCandidates([cand("円明")], []);
+    const m = await judgeCandidates([cand("円明")], [], options);
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
     expect(m.size).toBe(0);
     expect(mockSend).not.toHaveBeenCalled();
   });
 
   it("候補ゼロなら AI を呼ばない", async () => {
-    const m = await judgeCandidates([], []);
+    const m = await judgeCandidates([], [], options);
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
     expect(m.size).toBe(0);
     expect(mockSend).not.toHaveBeenCalled();
   });
@@ -261,17 +303,21 @@ describe("judgeCandidates", () => {
       inputTokens: 0,
       outputTokens: 0,
     });
-    await expect(judgeCandidates([cand("円明")], [])).rejects.toMatchObject({
+    await expect(
+      judgeCandidates([cand("円明")], [], options),
+    ).rejects.toMatchObject({
       code: "CODEX_JUDGMENT_NO_VALID_RESULT",
     });
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
   });
 
   it("transport 失敗を空 Map にせず呼び出し元へ伝える", async () => {
     mockSend.mockRejectedValue(new Error("transport unavailable"));
 
-    await expect(judgeCandidates([cand("円明")], [])).rejects.toThrow(
+    await expect(judgeCandidates([cand("円明")], [], options)).rejects.toThrow(
       "transport unavailable",
     );
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
   });
 
   it("hidden の判定に失敗したら AI を呼ばず reject する（fail-closed）", async () => {
@@ -282,8 +328,10 @@ describe("judgeCandidates", () => {
       judgeCandidates(
         [cand("円明")],
         [{ id: "e1", name: "首都", aliases: null }],
+        options,
       ),
     ).rejects.toMatchObject({ code: "CODEX_JUDGMENT_HIDDEN_CHECK_FAILED" });
+    expect(onNoSendableCandidates).not.toHaveBeenCalled();
     expect(mockSend).not.toHaveBeenCalled();
   });
 
