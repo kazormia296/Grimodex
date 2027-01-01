@@ -1,5 +1,7 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
+import { isElectron } from "@/lib/shell";
+import { readAiVisibleForeshadowIds } from "@/../electron/shared/readDomain/core/foreshadowTools";
 import {
   getNode,
   loadSceneContent,
@@ -806,7 +808,20 @@ const READ_PORTS: Pick<
   // foreshadow の ports は wire を返すだけ（組み立ては core）。arrow の中で読むことで試験の mock が効く。
   native: {
     fts: (args) => invoke("fts_search", args),
-    foreshadowOpen: (args) => readOpenForeshadowWire(args.projectId),
+    foreshadowOpen: async ({ projectId }) => {
+      const wire = await readOpenForeshadowWire(projectId);
+      if (isElectron()) return wire;
+      // ブラウザーの Drizzle 分岐は Native の一覧と違い、仕掛けの場所で絞っていない。
+      const visible = await readAiVisibleForeshadowIds(db, projectId);
+      const { foreshadows, setups } = wire as {
+        foreshadows: { id: string }[];
+        setups: unknown[];
+      };
+      return {
+        foreshadows: foreshadows.filter((f) => visible.has(f.id)),
+        setups,
+      };
+    },
     foreshadowListWithLabels: (args) =>
       readForeshadowListWithLabelsWire(args.projectId),
   },
@@ -1320,6 +1335,7 @@ async function updateForeshadowTool(
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   if (Object.hasOwn(params, "secret")) {
     return {
@@ -1359,8 +1375,15 @@ async function updateForeshadowTool(
     };
   }
   try {
-    if (!requestId) {
+    if (!requestId || !owner) {
       throw new Error("update_foreshadow request identity is missing");
+    }
+    const isVisible = () =>
+      readAiVisibleForeshadowIds(db, owner.projectId, id)
+        .then((ids) => ids.has(id))
+        .catch(() => false);
+    if (!(await isVisible()) || !isCurrentToolOwner(owner)) {
+      throw new Error("foreshadow not found in project");
     }
     const input = {
       requestId,
@@ -1389,20 +1412,27 @@ async function updateForeshadowTool(
       input,
       ...foreshadowOptions(authorization, context),
     );
-    // 読み直しが得られない更新では、題や欄が無いことがある。無い欄は返さず、summary は ID で言い表す。
+    // 読み直し中に除外された場合も、確定した更新は入力の欄だけで返す。
+    const state =
+      item.id === id &&
+      isCurrentToolOwner(owner) &&
+      (await isVisible()) &&
+      isCurrentToolOwner(owner)
+        ? item
+        : input;
     const content = {
       id: item.id,
-      ...(item.title !== undefined ? { title: item.title } : {}),
-      ...(item.payoffConfirmed !== undefined
-        ? { payoffConfirmed: item.payoffConfirmed }
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(state.payoffConfirmed !== undefined
+        ? { payoffConfirmed: state.payoffConfirmed }
         : {}),
-      ...(item.abandoned !== undefined ? { abandoned: item.abandoned } : {}),
+      ...(state.abandoned !== undefined ? { abandoned: state.abandoned } : {}),
     };
     const json = JSON.stringify(content);
     return {
       name: "update_foreshadow",
       content,
-      summary: `Updated foreshadow '${item.title ?? item.id}'`,
+      summary: `Updated foreshadow '${input.title ?? item.id}'`,
       tokensUsed: countTokens(json),
     };
   } catch (e) {
@@ -1618,7 +1648,9 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
-      mutationAuthority && codexProjectId === mutationAuthority.projectId
+      mutationAuthority &&
+        (name === "update_foreshadow" ||
+          codexProjectId === mutationAuthority.projectId)
         ? mutationAuthority
         : undefined,
     );

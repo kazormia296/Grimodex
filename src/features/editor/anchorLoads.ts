@@ -59,6 +59,34 @@ export function clampMarkRange(
   return clampedFrom < clampedTo ? { from: clampedFrom, to: clampedTo } : null;
 }
 
+/** 位置が、2 単位で 1 字の文字（サロゲートの組）の間か。 */
+function splitsCharacter(doc: Node, pos: number): boolean {
+  if (pos <= 0) return false;
+  const { nodeBefore, nodeAfter } = doc.resolve(pos);
+  return (
+    /[\ud800-\udbff]$/.test(nodeBefore?.text ?? "") &&
+    /^[\udc00-\udfff]/.test(nodeAfter?.text ?? "")
+  );
+}
+
+/**
+ * 保存済みの範囲を、今の本文に印を付ける範囲に直す。本文の長さで切り詰め、空なら null。
+ * 字の途中で印を分けると本文の字が割れて保存されるので、端はその字を含む側へ広げる。
+ */
+export function markRangeIn(
+  doc: Node,
+  from: number,
+  to: number,
+): { from: number; to: number } | null {
+  const range = clampMarkRange(from, to, doc.content.size);
+  return (
+    range && {
+      from: range.from - (splitsCharacter(doc, range.from) ? 1 : 0),
+      to: range.to + (splitsCharacter(doc, range.to) ? 1 : 0),
+    }
+  );
+}
+
 // 本文に作者の印がない場面だけ、保存済みの行を読み込む。
 export function prepareAuthorshipFallback(doc: Node, spans: SpansValue) {
   const type = doc.type.schema.marks.authorship;
@@ -67,7 +95,7 @@ export function prepareAuthorshipFallback(doc: Node, spans: SpansValue) {
   }
   return (tr: Transaction) => {
     for (const { from, to, attrs } of spansToMarkData(spans)) {
-      const range = clampMarkRange(from, to, tr.doc.content.size);
+      const range = markRangeIn(tr.doc, from, to);
       if (range) tr.addMark(range.from, range.to, type.create(attrs));
     }
   };

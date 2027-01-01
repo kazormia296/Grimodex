@@ -237,6 +237,7 @@ async function createPhaseWrite(
     /** Only the scan import passes this (see `runScanStagingMutation`). */
     scanStagingImport?: boolean;
     replay?: PhaseReplay;
+    storedSummaryForm?: boolean;
   } = {},
 ): Promise<CodexEntryPhase> {
   let projectId = await resolveEntryProjectId(data.entryId);
@@ -284,6 +285,10 @@ async function createPhaseWrite(
           anchorNodeId: data.anchorNodeId ?? null,
           label: data.label,
           summaryOverride: data.summaryOverride ?? null,
+          ...(options.storedSummaryForm &&
+          typeof data.summaryOverride === "string"
+            ? { summaryForm: "stored" }
+            : {}),
           contentOverride: data.contentOverride ?? null,
           contextModeOverride: data.contextModeOverride ?? null,
           version: data.version ?? 0,
@@ -342,11 +347,7 @@ class PhaseEntryUnverifiedMarker {
 export function updatePhase(
   id: string,
   data: UpdatePhaseData,
-  opts: {
-    baseVersion: number;
-    preexistingDraft?: boolean;
-    replay?: PhaseReplay;
-  },
+  opts: Parameters<typeof updatePhaseWrite>[3],
 ): Promise<CodexEntryPhase | undefined> {
   const token: StageWriteToken = {};
   return trackStageWrite(token, updatePhaseWrite(token, id, data, opts));
@@ -371,6 +372,7 @@ async function updatePhaseWrite(
     baseVersion: number;
     preexistingDraft?: boolean;
     replay?: PhaseReplay;
+    storedSummaryForm?: boolean;
   },
 ): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
@@ -420,6 +422,10 @@ async function updatePhaseWrite(
               : {}),
             ...(data.summaryOverride !== undefined
               ? { summaryOverride: data.summaryOverride }
+              : {}),
+            ...(opts.storedSummaryForm &&
+            typeof data.summaryOverride === "string"
+              ? { summaryForm: "stored" }
               : {}),
             ...(data.contentOverride !== undefined
               ? { contentOverride: data.contentOverride }

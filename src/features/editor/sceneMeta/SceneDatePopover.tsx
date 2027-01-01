@@ -1,11 +1,13 @@
 import { Suspense, lazy, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import {
   EVENT_PRECISIONS,
   type EventGranularity,
   type EventPrecision,
 } from "@/db/schema";
 import { cn } from "@/lib/utils";
+import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import {
   useTreeStore,
   type TreeNodeData,
@@ -76,6 +78,16 @@ export function SceneDatePopover({
   const lang = i18n.language?.startsWith("en") ? "en" : "ja";
   const precision = (node.chroniclePrecision ?? "exact") as EventPrecision;
 
+  const saveDate = async (patch: ChronicleDatePatch) => {
+    try {
+      await updateChronicleDate(node.id, patch);
+    } catch (error) {
+      if (!notifyIfWorkspaceQuarantined(error)) {
+        toast.error(t("mobileWorkspace.surfaces.codex.saveFailed"));
+      }
+    }
+  };
+
   return (
     <AnchoredPopoverShell
       open={open}
@@ -100,9 +112,7 @@ export function SceneDatePopover({
             endGranularity={
               (node.chronicleEndGranularity ?? "none") as EventGranularity
             }
-            onPatch={(p) =>
-              void updateChronicleDate(node.id, toChroniclePatch(p))
-            }
+            onPatch={(p) => void saveDate(toChroniclePatch(p))}
             lang={lang}
           />
         </Suspense>
@@ -122,9 +132,7 @@ export function SceneDatePopover({
               type="button"
               role="radio"
               aria-checked={p === precision}
-              onClick={() =>
-                void updateChronicleDate(node.id, { chroniclePrecision: p })
-              }
+              onClick={() => void saveDate({ chroniclePrecision: p })}
               className={cn(
                 "rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors",
                 p === precision

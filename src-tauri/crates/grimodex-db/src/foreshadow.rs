@@ -1720,15 +1720,39 @@ pub fn list_with_labels(
     })
 }
 
+/// 外側の `foreshadows` は `f`。除外・参照切れの仕掛けがなければ、仕掛けなしも含めて表示する。
+/// ある場合は、同じ作品の有効な仕掛けが別にあるときだけ表示する。
+pub const FORESHADOW_VISIBLE_TO_AI: &str = "\
+(NOT EXISTS (
+    SELECT 1 FROM foreshadow_setups vs
+    WHERE vs.foreshadow_id = f.id
+      AND NOT EXISTS (
+        SELECT 1 FROM tree_nodes vn
+        WHERE vn.id = vs.scene_id
+          AND (vn.node_type <> 'note'
+               OR COALESCE(vn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))))
+  OR EXISTS (
+    SELECT 1 FROM foreshadow_setups vs
+    JOIN tree_nodes vn ON vn.id = vs.scene_id
+    WHERE vs.foreshadow_id = f.id
+      AND vs.is_orphan = 0
+      AND vn.project_id = f.project_id
+      AND vn.archived_at IS NULL
+      AND (vn.node_type <> 'note'
+           OR COALESCE(vn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))))";
+
 /// Open (unresolved) foreshadows + setup label rows in one DB lock acquisition.
 pub fn list_open_for_context(
     db: &Database,
     project_id: String,
 ) -> anyhow::Result<ForeshadowListWithLabelsResponse> {
     let foreshadow_rows = db.execute(
-        "SELECT id, title, intent, load_bearing, version, payoff_confirmed, abandoned, updated_at \
-         FROM foreshadows \
-         WHERE project_id = ? AND payoff_confirmed = 0 AND abandoned = 0",
+        &format!(
+            "SELECT id, title, intent, load_bearing, version, payoff_confirmed, abandoned, updated_at \
+             FROM foreshadows f \
+             WHERE project_id = ? AND payoff_confirmed = 0 AND abandoned = 0 \
+               AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         &[Value::String(project_id)],
         "all",
     )?;
@@ -1792,17 +1816,21 @@ pub fn get_scene_context(
     scene_id: String,
 ) -> anyhow::Result<ForeshadowSceneContextResponse> {
     let setup_rows = db.execute(
-        "SELECT DISTINCT f.title AS title, f.intent AS intent \
-         FROM foreshadow_setups fs \
-         INNER JOIN foreshadows f ON fs.foreshadow_id = f.id \
-         WHERE fs.scene_id = ? AND f.abandoned = 0",
+        &format!(
+            "SELECT DISTINCT f.title AS title, f.intent AS intent \
+             FROM foreshadow_setups fs \
+             INNER JOIN foreshadows f ON fs.foreshadow_id = f.id \
+             WHERE fs.scene_id = ? AND f.abandoned = 0 AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         &[Value::String(scene_id.clone())],
         "all",
     )?;
     let payoff_rows = db.execute(
-        "SELECT f.id AS id, f.title AS title, f.intent AS intent \
-         FROM foreshadows f \
-         WHERE f.payoff_scene_id = ? AND f.abandoned = 0",
+        &format!(
+            "SELECT f.id AS id, f.title AS title, f.intent AS intent \
+             FROM foreshadows f \
+             WHERE f.payoff_scene_id = ? AND f.abandoned = 0 AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         &[Value::String(scene_id.clone())],
         "all",
     )?;
@@ -3682,6 +3710,7 @@ pub fn load_anchors_for_scene(
 mod tests {
     use super::*;
 
+    mod ai_visibility;
     mod legacy_payoff_clear;
     mod note_compatibility;
     mod undo_adjacent;

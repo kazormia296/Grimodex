@@ -52,6 +52,7 @@ import {
   createTurnView,
   removeTurnRows,
   createDraftStream,
+  rebuiltSystemRecorder,
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
@@ -1064,6 +1065,7 @@ export function createChatTurnStoreActions(
                   questionSceneId,
                   updateAssistant: update,
                   messages: agentMsgs,
+                  sendSources: prepared?.sendSources,
                   systemCacheSegments: systemCacheSegmentsForAgent ?? null,
                   systemVolatileTail: systemVolatileTailForAgent ?? null,
                   fullyInjectedIds,
@@ -1077,11 +1079,12 @@ export function createChatTurnStoreActions(
                     agentControl.userQuestionLimitMessage,
                   fallbackSystem: systemPromptForAgent,
                   dismissNote: agentControl.userDismissMessage,
-                  onSendAccepted: () => {
+                  onSendAccepted: (rebuilt) => {
                     if (queueTurn?.current?.() === false)
                       return void turnCoordinator.abort(sendControl);
                     markTransportStarted();
-                    sentSystemPromptForAgent = systemPromptForAgent;
+                    sentSystemPromptForAgent =
+                      rebuilt?.prompt ?? systemPromptForAgent;
                     captureTurn.notifyAccepted(options?._onAccepted);
                   },
                   onResponseText: (text) => {
@@ -1875,6 +1878,11 @@ export function createChatTurnStoreActions(
             sendControl,
           );
 
+          const sendCheck = rebuiltSystemRecorder(
+            prepared?.sendSources,
+            systemCacheSegments,
+            (text) => (sentSystemPrompt = text),
+          );
           const beginStream = () => {
             assertTurnAuthority();
             captureTurn.notifyAccepted(options?._onAccepted);
@@ -1896,6 +1904,7 @@ export function createChatTurnStoreActions(
                 messages: systemPrompt
                   ? apiPayload
                   : [{ role: "system", content: "" }, ...apiPayload],
+                ...sendCheck,
                 fallbackSystem: systemPrompt,
                 systemCacheSegments: systemCacheSegments ?? null,
                 systemVolatileTail: systemVolatileTail ?? null,
@@ -1979,16 +1988,7 @@ export function createChatTurnStoreActions(
                     projectId: turnProjectId,
                     pathId: "chat_stream_non_agent",
                     operationId: sendTurnId,
-                    ...(prepared?.sendSources && {
-                      sendSources: prepared.sendSources,
-                      onRebuilt: (next) => {
-                        sentSystemPrompt =
-                          systemCacheSegments && next.cacheSegments
-                            ? next.cacheSegments.join("") +
-                              (next.volatileTail ?? "")
-                            : next.prompt;
-                      },
-                    }),
+                    ...sendCheck,
                   },
                   systemCacheSegments,
                   chatApiVariant,
