@@ -30,6 +30,11 @@ export interface TrashSpan {
   chatMessageId: string | null;
   traceId: string | null;
   timestamp: string | null;
+  /**
+   * ルビの親文字の span にだけ付く読み（ルビの annotation）。
+   * 古い版の記録には無い。読みの無い span には欄を書かない。
+   */
+  ruby?: string;
 }
 
 export interface TextFragmentPayload {

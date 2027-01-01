@@ -2,6 +2,7 @@ import type { CodexDetailDefinition } from "./detailApi";
 import {
   listDefinitionsByType,
   listValuesByDefinitionIds,
+  listPhaseOverrideValuesByDefinitionIds,
   deleteDefinition,
 } from "./detailApi";
 import { extractPlainText } from "./prosemirrorTextExtractor";
@@ -42,9 +43,14 @@ async function partitionEmptyDefinitions(
 ): Promise<{ empty: CodexDetailDefinition[]; total: number }> {
   const definitions = await listDefinitionsByType(projectId, typeSlug);
   if (definitions.length === 0) return { empty: [], total: 0 };
-  const values = await listValuesByDefinitionIds(definitions.map((d) => d.id));
+  const ids = definitions.map((d) => d.id);
+  const [values, overrides] = await Promise.all([
+    listValuesByDefinitionIds(ids),
+    listPhaseOverrideValuesByDefinitionIds(ids),
+  ]);
+  // 段階の上書きに値がある欄も、未入力に数えない（基本の値が空でも消さない）。
   const usedIds = new Set(
-    values
+    [...values, ...overrides]
       .filter((v) => !isDetailValueEmpty(v.value))
       .map((v) => v.definitionId),
   );
