@@ -67,7 +67,7 @@ fn kinds(rows: &[(Value, i64, i64)]) -> Vec<&str> {
     kinds
 }
 
-fn mutate_codex(db: &Database, operation: &str, extra: Value) -> anyhow::Result<Value> {
+pub(super) fn mutate_codex(db: &Database, operation: &str, extra: Value) -> anyhow::Result<Value> {
     let id = uuid::Uuid::new_v4().to_string();
     let mut fields = json!({
         "operation": operation, "projectId": PROJECT, "requestId": id, "eventUid": id,
@@ -478,7 +478,7 @@ fn 伏線の紐づけの復元は伏線の履歴の中身によらず全部戻�
     Ok(())
 }
 
-fn replay(db: &Database, edit: &Value, direction: &str) -> anyhow::Result<()> {
+pub(super) fn replay(db: &Database, edit: &Value, direction: &str) -> anyhow::Result<()> {
     crate::agent_writes::agent_undo_journal_wire_impl(
         db,
         serde_json::from_value(json!({
@@ -962,6 +962,180 @@ fn undo_entry_after(
         serde_json::from_value(recreate.clone())?,
         authority(&recreate)?,
     )
+}
+
+#[test]
+fn codex_undo_references_参照と参加を戻し子を二度付けない() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    run(&db, "INSERT INTO tree_nodes(id,project_id,node_type,pov_character_id) VALUES('s','default-project','scene','x');
+        INSERT INTO event_participants VALUES('e','x','参加');
+        UPDATE codex_entries SET parent_id='x' WHERE id='y';")?;
+    db.with_conn(|conn| {
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            PROJECT,
+            "s",
+            "2026-12-25T00:00:00Z",
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )
+    })?;
+    let undone = undo_entry_after(&db, "lore", |_| Ok(()))?;
+    let check = |result: &Value, cycle: i64| -> anyhow::Result<()> {
+        assert_eq!(result["skippedLinks"], json!([]));
+        check_event(&db, "出来事", "x")?;
+        assert_eq!(participants(&db)?, "x");
+        assert_eq!(one::<String>(&db, "SELECT pov_character_id FROM tree_nodes WHERE id='s'")?, "x");
+        assert_eq!(one::<i64>(&db, "SELECT version FROM codex_entries WHERE id='y' AND parent_id='x'")?, cycle);
+        assert_eq!(one::<i64>(&db, "SELECT count(*) FROM narrative_change_events
+            WHERE object_key_json->>'entryId'='y' AND mutation_kind='update'")?, cycle * 2);
+        Ok(())
+    };
+    let original: String = one(&db, "SELECT id FROM narrative_change_transactions WHERE source_domain='entry.delete' AND cause_kind='forward'")?;
+    let replay = |direction: &str| json!({
+        "requestId":direction,"eventUid":direction,"projectId":PROJECT,"sessionId":"session",
+        "surface":"manual","origin":direction,"authorityRoute":"history-replay","caller":"history-controller",
+        "controls":["original-transaction","journal-lineage","typed-writer","occ","change-event","change-feed"],
+        "originalTransactionId":original,"undoJournalId":undone["undoJournalId"],"entryId":"x"
+    });
+    let mut remove = replay("redo");
+    remove["baseVersion"] = undone["version"].clone();
+    remove["collectLinks"] = json!(true);
+    check(&undone, 1)?;
+    let redo = crate::agent_writes::renderer_codex_delete_wire_impl(
+        &db, serde_json::from_value(remove.clone())?, serde_json::from_value(remove)?,
+    )?;
+    let mut create = replay("undo");
+    create["linkReceiptId"] = redo["linkSnapshot"]["receiptId"].clone();
+    create["typeSlug"] = json!("lore");
+    create["name"] = json!("項目");
+    create["authorshipSpans"] = json!([]);
+    let again = crate::agent_writes::renderer_codex_create_wire_impl(
+        &db, serde_json::from_value(create.clone())?, serde_json::from_value(create)?,
+    )?;
+    check(&again, 2)?;
+    Ok(())
+}
+
+#[test]
+fn codex_undo_作者が移した子と主役には書かず空の場所だけを戻す() -> anyhow::Result<()> {
+    let db = event_with_references()?;
+    run(&db, "INSERT INTO codex_entries(id,project_id,type,parent_id)
+        VALUES('child','default-project','lore','x')")?;
+    let undone = undo_entry_after(&db, "lore", |_| {
+        crate::agent_writes::agent_codex_update_impl(&db, serde_json::from_value(json!({
+            "projectId":PROJECT,"sessionId":"session","surface":"manual","entryId":"child",
+            "baseVersion":0,"parentId":"y"
+        }))?)?;
+        crate::agent_writes::agent_event_update_impl(&db, serde_json::from_value(json!({
+            "projectId":PROJECT,"sessionId":"session","surface":"manual","eventId":"e",
+            "baseVersion":0,"primaryCodexId":"y"
+        }))?)?;
+        Ok(())
+    })?;
+    assert_eq!(one::<String>(&db, "SELECT parent_id FROM codex_entries WHERE id='child'")?, "y");
+    assert_eq!(one::<String>(&db, "SELECT primary_codex_id FROM events WHERE id='e'")?, "y");
+    assert_eq!(one::<String>(&db, "SELECT location_codex_id FROM events WHERE id='e'")?, "x");
+    let skipped = undone["skippedLinks"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 2);
+    for kind in ["childEntry", "eventPrimary"] {
+        assert!(skipped.iter().any(|r| r["kind"] == kind && r["count"] == 1));
+    }
+    Ok(())
+}
+
+fn patch_pov(db: &Database, pov: Value, undo: Option<&Value>) -> anyhow::Result<Value> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let base: i64 = one(db, "SELECT version FROM tree_nodes WHERE id='s'")?;
+    crate::domain_writes::tree_node_patch(
+        db,
+        serde_json::from_value(json!({
+            "projectId":PROJECT,"sessionId":"session","requestId":id,"eventUid":id,"nodeId":"s",
+            "patch":{"povCharacterId":pov},"baseVersion":base,"bumpVersion":true,
+            "updatedAt":"2026-12-26T00:00:00Z","origin":if undo.is_some() {"undo"} else {"human"},
+            "originalTransactionId":undo.map(|edit| &edit["__writeReceipt"]["maintenanceTransactionId"]),
+            "undoJournalId":undo.map(|edit| &edit["__writeReceipt"]["undoJournalId"])
+        }))?,
+    )
+}
+
+/// 削除の後に子・主役・視点を別の項目へ付け替え、その付け替えも取り消してから削除を取り消す。
+/// `redone` では付け替えをやり直し、付け替え先を消して欄を空にする。
+fn undo_entry_after_moves(redone: bool) -> anyhow::Result<(Database, Value)> {
+    let db = event_with_references()?;
+    run(&db, "INSERT INTO codex_entries(id,project_id,type,parent_id)
+            VALUES('child','default-project','lore','x');
+        INSERT INTO tree_nodes(id,project_id,node_type,pov_character_id) VALUES('s','default-project','scene','x');")?;
+    db.with_conn(|conn| {
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            PROJECT,
+            "s",
+            "2026-12-25T00:00:00Z",
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )
+    })?;
+    let undone = undo_entry_after(&db, "lore", |_| {
+        let child = crate::agent_writes::agent_codex_update_impl(&db, serde_json::from_value(json!({
+            "projectId":PROJECT,"sessionId":"session","surface":"manual","entryId":"child",
+            "baseVersion":one::<i64>(&db, "SELECT version FROM codex_entries WHERE id='child'")?,
+            "parentId":"y"
+        }))?)?;
+        let event = crate::agent_writes::agent_event_update_impl(&db, serde_json::from_value(json!({
+            "projectId":PROJECT,"sessionId":"session","surface":"manual","eventId":"e",
+            "baseVersion":one::<i64>(&db, "SELECT version FROM events WHERE id='e'")?,
+            "primaryCodexId":"y"
+        }))?)?;
+        let scene = patch_pov(&db, json!("y"), None)?;
+        if !redone {
+            patch_pov(&db, Value::Null, Some(&scene))?;
+        }
+        for edit in [&event, &child] {
+            replay(&db, edit, "undo")?;
+            if redone {
+                replay(&db, edit, "redo")?;
+            }
+        }
+        if redone {
+            let base: i64 = one(&db, "SELECT version FROM codex_entries WHERE id='y'")?;
+            crate::agent_writes::agent_codex_delete_impl(&db, serde_json::from_value(json!({
+                "projectId":PROJECT,"sessionId":"session","surface":"manual","entryId":"y",
+                "baseVersion":base
+            }))?)?;
+        }
+        Ok(())
+    })?;
+    Ok((db, undone))
+}
+
+const MOVED: [&str; 3] = [
+    "SELECT parent_id FROM codex_entries WHERE id='child'",
+    "SELECT primary_codex_id FROM events WHERE id='e'",
+    "SELECT pov_character_id FROM tree_nodes WHERE id='s'",
+];
+
+#[test]
+fn codex_undo_付け替えも取り消した後は元の子と主役と視点に戻す() -> anyhow::Result<()> {
+    let (db, undone) = undo_entry_after_moves(false)?;
+    for sql in MOVED {
+        assert_eq!(one::<Option<String>>(&db, sql)?.as_deref(), Some("x"), "{sql}");
+    }
+    assert_eq!(undone["skippedLinks"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn codex_undo_付け替え先が消えた子と主役と視点には元の値を書かない() -> anyhow::Result<()> {
+    let (db, undone) = undo_entry_after_moves(true)?;
+    for sql in MOVED {
+        assert_eq!(one::<Option<String>>(&db, sql)?, None, "{sql}");
+    }
+    assert_eq!(one::<String>(&db, "SELECT location_codex_id FROM events WHERE id='e'")?, "x");
+    let skipped = undone["skippedLinks"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    for kind in ["childEntry", "eventPrimary", "povCharacter"] {
+        assert!(skipped.iter().any(|r| r["kind"] == kind && r["reason"] == "notRestored" && r["count"] == 1));
+    }
+    Ok(())
 }
 
 #[test]

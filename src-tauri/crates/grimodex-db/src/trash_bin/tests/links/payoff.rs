@@ -30,7 +30,7 @@ fn request(db: &Database, id: &str) -> anyhow::Result<Value> {
     }))
 }
 
-fn edit(db: &Database, id: &str, fields: Value) -> anyhow::Result<()> {
+pub(super) fn edit(db: &Database, id: &str, fields: Value) -> anyhow::Result<()> {
     let context = request(db, id)?;
     let mut patch = context.clone();
     for (name, value) in fields.as_object().unwrap() {
