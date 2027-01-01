@@ -501,6 +501,9 @@ fn live_safety_artifact(
             // Include those checks on our private output before publication.
             verify_sqlite_with_flags(&pending.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             pending.publish(&logical)?;
+            if let Some(name) = logical.file_name().and_then(|n| n.to_str()) {
+                crate::open::note_restore_copy(workspace, name);
+            }
             Ok(LiveSafetyArtifact::LogicalDb { path: logical })
         }
         Err(error)
@@ -618,6 +621,8 @@ pub fn install_staged_workspace_db(
     if !options.publish_workspace_authority && options.on_reopened.is_some() {
         return Err(anyhow::anyhow!("restore install callback requires publish").into());
     }
+    // この復元で作る退避だけを、次の自動バックアップの掃除で守る。
+    crate::open::begin_restore_copies(ws_path);
 
     let db_path = ws_path.join("grimodex.db");
     let backups_dir = ws_path.join("backups");
@@ -766,6 +771,8 @@ pub fn install_staged_workspace_db(
             let safety = backups_dir.join(format!("grimodex-{timestamp}.db.gz"));
             if let Err(error) = old.authority.db().backup_to(&safety) {
                 tracing::warn!("restore: pre-restore safety backup failed (continuing): {error}");
+            } else if let Some(name) = safety.file_name().and_then(|n| n.to_str()) {
+                crate::open::note_restore_copy(ws_path, name);
             }
         }
 

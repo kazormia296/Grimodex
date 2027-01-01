@@ -559,26 +559,65 @@ fn is_backup_file(name: &str) -> bool {
     crate::backup_restore::parse_backup_file_name(name).is_some()
 }
 
-/// Auto-backup maintenance candidate. Content-addressed restore aliases are
-/// durable restore artifacts and must not participate in age or rotation.
-fn is_auto_backup_file(name: &str) -> bool {
-    crate::backup_restore::parse_backup_file_name(name)
-        .is_some_and(|(_, expected_digest)| expected_digest.is_none())
+const AUTO_BACKUP_TIMESTAMP: &str = "%Y%m%d-%H%M%S%3f";
+
+/// 直近の復元で作った退避の名前（ワークスペースごと）。次の自動バックアップの掃除で
+/// 取り出して空にし、作ったばかりの物は日時に関わらずその回では消さない。
+static RESTORE_COPIES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<String>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// 復元の始まりに、前の復元の退避の記録を消す（今回の復元の物だけを残すため）。
+pub(crate) fn begin_restore_copies(workspace: &Path) {
+    if let Ok(mut map) = RESTORE_COPIES.lock() {
+        map.remove(workspace);
+    }
 }
 
-#[cfg(test)]
+/// 復元で作った退避の名前を記録する。
+pub(crate) fn note_restore_copy(workspace: &Path, name: &str) {
+    if let Ok(mut map) = RESTORE_COPIES.lock() {
+        map.entry(workspace.to_path_buf())
+            .or_default()
+            .push(name.to_string());
+    }
+}
+
+fn take_restore_copies(workspace: &Path) -> Vec<String> {
+    RESTORE_COPIES
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(workspace))
+        .unwrap_or_default()
+}
+
+/// 日時名のバックアップの、並べる鍵（ミリ秒の時刻）。自動の世代
+/// （`grimodex-{日時}.db[.gz]`）と復元前の退避（`grimodex-pre-restore-{日時}.db[.gz]`）
+/// を対象にする。日時は秒（15 桁）かミリ秒（18 桁）で、書き方が一つに決まるものだけ。
+/// 日時の取り出せない名前（手で置いた物、内容のアドレス付きの復元用の物）は対象外。
 fn dated_backup_key(name: &str) -> Option<i64> {
-    let _ = name;
-    None
+    let name = name.strip_suffix(".gz").unwrap_or(name);
+    let stamp = name
+        .strip_prefix("grimodex-pre-restore-")
+        .or_else(|| name.strip_prefix("grimodex-"))?
+        .strip_suffix(".db")?;
+    let format = match stamp.len() {
+        15 => "%Y%m%d-%H%M%S", // 秒の精度（旧形式）
+        18 => AUTO_BACKUP_TIMESTAMP,
+        _ => return None,
+    };
+    // chrono は桁が詰まった書き方も受けるので、書き直して一致を確かめる。
+    let time = chrono::NaiveDateTime::parse_from_str(stamp, format).ok()?;
+    (time.format(format).to_string() == stamp).then(|| time.and_utc().timestamp_millis())
 }
 
-/// Age (seconds) of the most recent backup in `dir`, if any.
+/// Age (seconds) of the most recent dated backup in `dir`, if any. 自動の世代と
+/// 復元前の退避の両方を数える（間隔は今までどおり）。
 fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
     let mut newest: Option<std::time::SystemTime> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !is_auto_backup_file(&name) {
+        if dated_backup_key(&name).is_none() {
             continue;
         }
         if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
@@ -591,28 +630,32 @@ fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// Keep the newest `keep` backups (timestamped names sort chronologically),
-/// deleting older ones.
-fn rotate_backups(dir: &Path, keep: usize, _protected: &[String]) {
+/// 日時の新しい順に `keep` 本を残し、古い物から消す。自動の世代と復元前の退避は
+/// 同じ並びで数える。`protected` は作ったばかりの世代（今回の自動の世代と、直近の
+/// 復元で作った退避）で、日時に関わらず残す（その分、残る数が `keep` を超えることがある）。
+fn rotate_backups(dir: &Path, keep: usize, protected: &[String]) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<PathBuf> = entries
+    let mut files: Vec<(i64, String, PathBuf)> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(is_auto_backup_file)
-                .unwrap_or(false)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let key = dated_backup_key(&name)?;
+            Some((key, name, e.path()))
         })
         .collect();
+    // 同じ時刻は名前の順で決める（結果が毎回同じになるように）。
     files.sort();
-    if files.len() > keep {
-        for old in &files[..files.len() - keep] {
-            if let Err(e) = std::fs::remove_file(old) {
-                tracing::warn!("auto-backup: cannot remove old backup {old:?}: {e}");
-            }
+    let mut kept = 0usize;
+    for (_, name, path) in files.iter().rev() {
+        if kept < keep || protected.contains(name) {
+            kept += 1;
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(path) {
+            tracing::warn!("auto-backup: cannot remove old backup {path:?}: {e}");
         }
     }
 }
@@ -621,6 +664,8 @@ fn rotate_backups(dir: &Path, keep: usize, _protected: &[String]) {
 /// newest backup is older than the configured interval, write a `VACUUM INTO`
 /// snapshot to `<ws>/backups/` and rotate to `maxBackups`.
 fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
+    // 直近の復元の退避は、間隔の判定より前に取り出す（次の掃除で一度だけ守る）。
+    let mut protected = take_restore_copies(ws_path);
     if !config.enabled {
         return;
     }
@@ -638,9 +683,10 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
     // `%3f` = ミリ秒。同一秒に複数バックアップ（連続復元の安全退避や、safety が
     // auto-backup と同秒）を書くと backup_to の rename が既存を上書きして世代を 1 つ失う
     // ため、サブ秒のエントロピを足して衝突を避ける（敵対レビュー minor）。
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+    let ts = chrono::Utc::now().format(AUTO_BACKUP_TIMESTAMP);
     // gzip 圧縮バックアップ（Phase 2）。
-    let dest = dir.join(format!("grimodex-{ts}.db.gz"));
+    let dest_name = format!("grimodex-{ts}.db.gz");
+    let dest = dir.join(&dest_name);
     match db.quick_check() {
         Ok(Some(report)) => {
             tracing::error!("auto-backup: quick_check reported corruption ({report}); backing up anyway for recovery");
@@ -652,7 +698,8 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
         tracing::warn!("auto-backup: VACUUM INTO failed: {e}");
         return;
     }
-    rotate_backups(&dir, config.max_backups, &[]);
+    protected.push(dest_name);
+    rotate_backups(&dir, config.max_backups, &protected);
 }
 
 /// Run backup and log pruning after the workspace authority has been swapped.
@@ -1662,10 +1709,12 @@ mod tests {
             "grimodex-c2zc-restore-fixture--sha256-{}.backup.db",
             "b".repeat(64)
         );
+        let safety = "grimodex-pre-restore-20260101-000300123.db";
         for name in [
             "grimodex-20260101-000000.db",
             "grimodex-20260101-000100.db.gz",
             "grimodex-20260101-000200.db",
+            safety,
             &alias,
         ] {
             std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
@@ -1674,8 +1723,9 @@ mod tests {
         rotate_backups(&dir, 2, &[]);
 
         assert!(!dir.join("grimodex-20260101-000000.db").exists());
-        assert!(dir.join("grimodex-20260101-000100.db.gz").exists());
+        assert!(!dir.join("grimodex-20260101-000100.db.gz").exists());
         assert!(dir.join("grimodex-20260101-000200.db").exists());
+        assert!(dir.join(safety).exists());
         assert!(dir.join(alias).exists());
 
         let _ = std::fs::remove_dir_all(dir);
