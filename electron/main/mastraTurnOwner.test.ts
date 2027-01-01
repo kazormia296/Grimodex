@@ -153,6 +153,10 @@ import {
 import * as turnEvents from "./mastraAgentTurnEvents.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
+import {
+  createRecordingAudit,
+  summaryMemoryFixture,
+} from "./mastra/agentModel.testSupport.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
@@ -169,6 +173,7 @@ import type {
   MastraSummaryRoleInput,
 } from "./mastra/agentRuntime.js";
 import type {
+  AgentRoute,
   AgentAuditRequest,
   AgentWireArgs,
   AgentWireResponse,
@@ -5647,10 +5652,44 @@ describe("M4 read bindings (T-b)", () => {
         tools: ["get_scene"],
         loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
       });
-      type SavedMessage = { content: { parts: { type: string }[] } };
-      let history: SavedMessage[] = [];
+      type SavedMessage = {
+        id: string;
+        content: { parts: { type: string }[] };
+      };
+      const history: SavedMessage[] = [];
       const steps = memoryStepMocks(request.chatMessageId);
+      // 保存した行を次の回に送るのは、要約が働く回。
+      const {
+        provider,
+        model,
+        endpointId,
+        apiVariant,
+        expectedOllamaEndpoint,
+      } = request.route;
+      const summaryRoute: AgentRoute = {
+        provider,
+        model,
+        endpointId,
+        apiVariant,
+        expectedOllamaEndpoint,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        webSearch: null,
+      };
+      const { summary, backend: observations } = summaryMemoryFixture({
+        route: summaryRoute,
+        audit: createRecordingAudit({
+          expectedWorkspacePath: "/fixture",
+          projectId: request.projectId,
+          operationId: request.turnId,
+          parentExecutionId: null,
+          pathId: "summary",
+        }),
+      });
       const memoryOwner = new MemoryRuntimeOwner({
+        ...observations,
         memoryResourceRead: async () => '{"id":"resource"}',
         memoryThreadRead: async () =>
           JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
@@ -5667,7 +5706,11 @@ describe("M4 read bindings (T-b)", () => {
         }: {
           messages: SavedMessage[];
         }) => {
-          history = messages;
+          for (const row of messages) {
+            const index = history.findIndex(({ id }) => id === row.id);
+            if (index < 0) history.push(row);
+            else history[index] = row;
+          }
           return JSON.stringify({ messages });
         },
         ...steps,
@@ -5701,6 +5744,7 @@ describe("M4 read bindings (T-b)", () => {
             await import("./mastra/agentRuntime.js");
           await createMastraAgentRuntime().runTurn({
             ...input,
+            memory: input.memory && { ...input.memory, summary },
             bindings: input.bindings?.map((binding) => ({
               ...binding,
               execute,

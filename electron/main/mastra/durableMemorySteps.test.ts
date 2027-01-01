@@ -7,6 +7,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   createRecordingAudit,
   loadMastraForTest,
+  summaryMemoryFixture,
   type NetworkGuard,
 } from "./agentModel.testSupport.js";
 import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
@@ -76,7 +77,32 @@ function durableTurnFixture({
       total: history.length,
     }),
   );
+  const audit = createRecordingAudit({
+    expectedWorkspacePath: "/fixture",
+    projectId: "project",
+    operationId: "turn",
+    parentExecutionId: null,
+    pathId: "step",
+  });
+  const route = {
+    provider: "anthropic" as const,
+    model: "fixture",
+    apiVariant: null,
+    endpointId: null,
+    expectedOllamaEndpoint: null,
+    thinking: null,
+    effort: null,
+    reasoningEnabled: null,
+    reasoningEffort: null,
+    webSearch: null,
+  };
+  // 保存した行を送るのは、要約が働く回。
+  const { summary, backend: observations } = summaryMemoryFixture({
+    route,
+    audit,
+  });
   const owner = new MemoryRuntimeOwner({
+    ...observations,
     memoryStepOpen,
     memoryStepFill,
     memoryStepClose,
@@ -98,13 +124,6 @@ function durableTurnFixture({
   const controller = new AbortController();
   const observeResponse = vi.fn();
   const onToolResult = vi.fn();
-  const audit = createRecordingAudit({
-    expectedWorkspacePath: "/fixture",
-    projectId: "project",
-    operationId: "turn",
-    parentExecutionId: null,
-    pathId: "step",
-  });
   const run = (
     send: AgentSend,
     bindings: MastraAgentToolBinding[] = [
@@ -127,19 +146,9 @@ function durableTurnFixture({
                   assistantMessageId: "assistant",
                 }
               : undefined,
+            summary: history.length ? summary : undefined,
           },
-          route: {
-            provider: "anthropic",
-            model: "fixture",
-            apiVariant: null,
-            endpointId: null,
-            expectedOllamaEndpoint: null,
-            thinking: null,
-            effort: null,
-            reasoningEnabled: null,
-            reasoningEffort: null,
-            webSearch: null,
-          },
+          route,
           instructions: "system",
           messages: [{ role: "user", content: "read the scene" }],
           systemCacheSegments: null,
@@ -200,6 +209,16 @@ function twoCalls(secondId = "X") {
     .mockResolvedValueOnce(response("A"))
     .mockResolvedValueOnce(response("B", secondId))
     .mockResolvedValue(finished);
+}
+type SavedRow = Pick<MastraDBMessage, "id" | "content">;
+/** 要約が働く回は段ごとにも保存する。同じ ID は後の保存が正。 */
+function storedRows(write: {
+  mock: { calls: [{ operation: string; messages: SavedRow[] }][] };
+}) {
+  const rows = new Map<string, SavedRow>();
+  for (const [{ messages }] of write.mock.calls)
+    for (const row of messages) rows.set(row.id, row);
+  return [...rows.values()];
 }
 function pairs(messages: AgentWireMessage[]) {
   return messages.filter(
@@ -392,14 +411,20 @@ it.each([
         step.calls.map((call) => call.toolCallId),
       ),
     ).toEqual(durable ? [["X"]] : []);
-    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-    const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+    const messages = storedRows(memoryMessageWrite);
     expect(
-      JSON.stringify([audit.events, send.mock.calls, messages]),
+      JSON.stringify([
+        audit.events,
+        send.mock.calls,
+        memoryMessageWrite.mock.calls,
+      ]),
     ).not.toContain("u2c_");
     const next = durableTurnFixture({
       durable,
-      history: [...history, ...messages],
+      history: [
+        ...history.filter(({ id }) => !messages.some((row) => row.id === id)),
+        ...messages,
+      ],
     });
     const replay = vi.fn<AgentSend>().mockResolvedValue(finished);
     await next.run(replay);
@@ -437,7 +462,10 @@ it("writes back past and live X unchanged on save, update and byId update", asyn
     });
   try {
     await run(oneCall("B"));
-    const writes = memoryMessageWrite.mock.calls.map(([payload]) => payload);
+    // 差し込んだ最初の保存と、続く 2 回の更新を見る。
+    const writes = memoryMessageWrite.mock.calls
+      .slice(0, 3)
+      .map(([payload]) => payload);
     expect(writes.map(({ operation }) => operation)).toEqual([
       "save",
       "update",
@@ -480,7 +508,7 @@ it("keeps non-overlapping history and live IDs unchanged", async () => {
     { role: "tool_result", toolUseId: "Y", content: "R1", isError: false },
     ...expectedPair("B", "scene text"),
   ]);
-  expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+  expect(storedRows(memoryMessageWrite)).not.toEqual([]);
   expect(
     JSON.stringify([
       send.mock.calls,
@@ -524,8 +552,7 @@ it.each([false, true])(
     const send = oneCall("new");
     await run(send);
     expect(send).toHaveBeenCalledTimes(2);
-    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-    const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+    const messages = storedRows(memoryMessageWrite);
     const calls = messages.flatMap(({ content }) =>
       content.parts.flatMap((part) =>
         part.type === "tool-invocation" ? [part.toolInvocation] : [],
@@ -561,9 +588,9 @@ it("keeps an unfinished past call separate from a live result even when omitted 
     { id: "new" },
     expect.objectContaining({ toolCallId: "u2c_live" }),
   );
-  expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-  const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
-  const merged = messages.find(({ id }) => id === past.id)!;
+  const merged = storedRows(memoryMessageWrite).find(
+    ({ id }) => id === past.id,
+  )!;
   const calls = merged.content.parts.flatMap((part) =>
     part.type === "tool-invocation" ? [part.toolInvocation] : [],
   );
@@ -593,9 +620,9 @@ it.each(["past-id", "u2c_l2_0"])(
     execute.mockResolvedValueOnce({ text: "RA", tokensUsed: 2, summary: "" });
     execute.mockResolvedValueOnce({ text: "RB", tokensUsed: 2, summary: "" });
     await run(twoCalls());
-    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-    const [payload] = memoryMessageWrite.mock.calls[0]!;
-    const merged = payload.messages.find(({ id }) => id === past.id);
+    const merged = storedRows(memoryMessageWrite).find(
+      ({ id }) => id === past.id,
+    );
     expect(merged).toBeDefined();
     const { parts } = merged!.content;
     expect(parts.slice(0, past.content.parts.length)).toMatchObject(
@@ -610,7 +637,7 @@ it.each(["past-id", "u2c_l2_0"])(
       { toolCallId: "X", args: { id: "A" }, result: "RA" },
       { toolCallId: "X", args: { id: "B" }, result: "RB" },
     ]);
-    expect(JSON.stringify(payload)).not.toContain(
+    expect(JSON.stringify(memoryMessageWrite.mock.calls)).not.toContain(
       pastId === "past-id" ? "u2c_" : "u2c_l2_0_",
     );
   },

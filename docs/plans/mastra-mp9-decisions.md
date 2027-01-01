@@ -10,7 +10,7 @@
 
 - R-2 の基準値。実 Mastra と一時 DB で、`generate` の tool 1・2 往復と `stream` の 2 往復を測った。各 tool の結果本文は次のモデル呼び出しに届いた。どの呼び出しの直前も、別の adapter で同じ thread を読み戻すと 0 行で、`saveMessages` も 0 回だった。完了時に 1 回の保存で user と assistant が 1 行ずつ残り、両方の ID が SDK の保存要求と一致した。各 tool の呼び出し ID、引数、結果の SHA-256 は同じ assistant 行に残った。[Native 結合試験](../../electron/main/mastraMemory.pipeline.spec.ts)
 - DR-MP9-9 の段ごとの保存は、次のモデル呼び出しに入る前に、確定した tool の呼び出しと結果本文を DB から読み戻せれば合格とする。SDK の終端保存だけではこの条件を満たさない。R-2 は通常履歴の保存を測る。A3 の Run と段の対応は、第 7 節の DR-MP9-10 で扱う。
-- Mastra が履歴を持ち、renderer は新規 user message を渡す案。既存保存との二重化を避ける（`docs/plans/mastra-migration-plan.md:481-484`）。
+- Mastra が履歴を持ち、renderer は新規 user message を渡す案。既存保存との二重化を避ける（`docs/plans/mastra-migration-plan.md:481-484`）。送る履歴をどちらから取るかは、DR-MP9-4 の 2027-01-02 の追記で回ごとに決める。
 - 要約・過去会話・pin は system／context で渡し、cache の volatile tail に置く案（`docs/plans/mastra-migration-plan.md:482`）。
 - MP-7 案の表は全て closed。`mastra_message_parts`、`mastra_thread_metadata`、`mastra_resources`、`mastra_observational_memory`、`mastra_memory_vectors`（`docs/plans/mastra-migration-plan.md:428-431`）。
 - 2026-11-27 の回答で、要約は OM、過去会話は Mastra 検索、pin と prompt の控えは Mastra、二重 embedding は直ちに Mastra に寄せる方針。DR-MP9-2（目的欄）は取り下げ済み。
@@ -21,6 +21,7 @@
   - 旗 M を開ける前の必須項目（未解決）。次の 4 点を解く。(1) 画面の予約 ID と DB の返答 ID の不一致を解消する。出典と削除に影響し得るため、必須とする。(2) 作者の行が省かれた回の扱いを決める。作者の行を本体が保存する形と、画面が存在を確かめて保存する形のどちらも、この単位では未実装。(3) 失敗・停止の経路で、画面が作者の行を確認なしに追加しないこと（ID の衝突で返答が保存できなくなり得る）。(4) 再生成・自動再送で、既存行の ID をモデルに渡す経路の入力順を確かめる。加えて、作者の行に付く指定シーン等の控えが本体の保存で失われない扱いを決める。これらは全寄せの作業で画面側の保存を通らなくする時に、まとめて解く見込み。
 - **DR-MP9-3 検証。** M を閉じたまま入口 journey から最小の 2 turn 保存・再読込を試し、legacy の挙動を維持する。M は開かない。
 - **DR-MP9-4 要約。** M turn の要約は Mastra OM（`mastra_observational_memory`）に移し、観察・反映（reflection）で thread の記憶を更新する。OM の設定は MP-8 adapter の provider／model 設定に合わせ、現行の窓・予算制約内で扱う。同じ会話の旧要約を重ねて注入せず、作者向けの要約表示も OM の内容を元にする。M turn では要約の旧保存・読込を止め、記録先が Mastra に変わる。legacy は MP-14 まで従来どおり。
+  - **2027-01-02 追記（適用する回）。** 旧要約の読込を止めるのは、OM の要約が働く回（作者の設定が入で、観察か反映の送信が回の始めに認められた回）だけとする。Agent を使い、OM の要約が働かない回は、記憶の無い回と同じ範囲（画面の会話の履歴と旧要約）を送る。本体は今回の発言と返答だけを保存し、保存済みの行を送る履歴には使わない。画面の履歴は、記憶の無い回と同じく、画面が選んだ会話のものとして受け取る。要約が働く回で旧要約の読込を止める実装は別の単位とし、旗 M を開ける前に済ませる。
 - **DR-MP9-5 関連する過去会話。** M turn は Mastra semantic recall を使い、現行 chatRecall と同じ対象範囲の別会話だけを検索する（現在の thread や対象外の会話へ範囲を広げない）。検索結果は system／context の volatile tail に渡す。作者からは自動参照が続くが、検索元と選ばれる結果が変わる。M turn は旧検索と `chat_message_chunks` を読まず、Mastra memory vectors を使う。legacy の索引・検索は MP-14 まで残す。
 - **DR-MP9-6 pin。** M turn の pin は、作者が pin した内容を出典 ID 付きの resource として Mastra memory（`mastra_resources`）へ写し、作者指定であることと元の参照を保つ。AI が抽出した記憶と混ぜず、context に同じ内容を旧 pin 経路から重ねて渡さない。作者には pin が引き続き会話に反映される想定だが、追加・解除の反映方法と表示元は第 7 節で確認する。M turn の pin 保存・読込は Mastra に移し、legacy は MP-14 まで現行保存を続ける。
 - **DR-MP9-7 prompt の控え。** M turn で実際に送った確定 prompt は `mastra_message_parts` の独立した記録として当該 message／turn に結び付けて保存し、過去メッセージから見返す控えにする。作者には送信時の内容を確認できる状態を保つ想定だが、画面の表示元は第 7 節で確認する。M turn の `chat_message_prompts` 保存・読込は Mastra に移し、legacy は MP-14 まで現行保存を続ける。
