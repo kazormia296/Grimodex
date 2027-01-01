@@ -133,6 +133,7 @@ import {
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartResult,
+  RESERVE_REPLY_ROW,
 } from "../shared/mastraAgentTurnWire.js";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
@@ -727,8 +728,30 @@ async function startPendingUiQuestion(
   };
 }
 
+/** 画面の代わりに、出典に使う返答の行の依頼へ「用意できた」と答える。 */
+async function acceptReplyRow(
+  h: Harness,
+  context: MastraTurnInvokeContext,
+): Promise<void> {
+  await flush();
+  const { requestId, toolCallId, toolName } = questionDeliveries.at(
+    -1,
+  )![2] as MastraAgentTurnQuestionPayload;
+  expect(toolName).toBe(RESERVE_REPLY_ROW);
+  await h.owner.answer(context, {
+    requestId,
+    result: {
+      toolCallId,
+      name: toolName,
+      content: null,
+      summary: "",
+      tokensUsed: 0,
+    },
+  });
+}
+
 async function startAdapterPendingUiTool(
-  toolName: MastraAgentTurnQuestionToolName,
+  toolName: Exclude<MastraAgentTurnQuestionToolName, typeof RESERVE_REPLY_ROW>,
   args: Readonly<Record<string, unknown>>,
   loop: Partial<MastraAgentTurnStartRequest["loop"]> = {},
   toolContext: Record<string, unknown> = {},
@@ -12487,10 +12510,12 @@ describe("MP-5 main-owned question holds", () => {
             (candidate) => candidate.name === name,
           );
           if (!binding) throw new Error("write binding missing");
-          await binding.execute(input, {
+          const executing = binding.execute(input, {
             toolCallId: `call-${name}`,
             signal: turn.signal,
           });
+          if (name === "create_codex_entry") await acceptReplyRow(h, context);
+          await executing;
         },
       });
       const { context } = h.newContext();
@@ -12508,6 +12533,63 @@ describe("MP-5 main-owned question holds", () => {
       });
     },
   );
+
+  it("同時に始めた 2 つの作成は、返答の行の依頼を 1 回だけ出す", async () => {
+    const calls = ["a", "b"].map((id) => ({
+      id,
+      name: "create_snippet" as const,
+      input: { title: id, content: "本文" },
+    }));
+    const writer = vi.fn(async (payload: unknown) =>
+      JSON.stringify({
+        entityId: (payload as { toolCallId: string }).toolCallId,
+        version: 1,
+        changeEventUid: "write-event",
+        undoJournalId: "write-undo",
+      }),
+    );
+    const h = harness({
+      responses: [
+        {
+          blocks: calls.map((call) => ({ type: "tool_use", ...call })),
+          stopReason: "tool_use",
+        },
+      ],
+      nativeWriterMethods: { agentSnippetCreate: writer } as never,
+      readDbExecute: codexFixture("mentioned"),
+      issueWriteCapabilities: (senderId, args, result, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as never,
+          result,
+          backend,
+          identity as never,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: vi.fn(() => true),
+      runTurn: async (turn) => {
+        await sendPreparedRequest(turn, auditRequestFor(turn), 0);
+        const executing = calls.map(({ id, name, input }) =>
+          turn
+            .bindings!.find((binding) => binding.name === name)!
+            .execute(input, { toolCallId: id, signal: turn.signal }),
+        );
+        await acceptReplyRow(h, context);
+        await Promise.all(executing);
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["create_snippet"] }),
+    );
+    expect(questionDeliveries).toHaveLength(1);
+    expect(writer.mock.calls).toMatchObject([
+      [{ toolCallId: "a" }],
+      [{ toolCallId: "b" }],
+    ]);
+  });
 });
 
 describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
