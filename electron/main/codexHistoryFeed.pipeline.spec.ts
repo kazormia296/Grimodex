@@ -644,6 +644,99 @@ it("詳細の文字欄を編集して保存し、開き直しても書式と AI 
   }
 });
 
+it("名前の一括変更は、詳細の文書の文字だけを置き換え、書式と印を保って取り消せる", async () => {
+  const { createDefinition, upsertValue } = await renderer(
+    "@/features/codex/detailApi",
+  );
+  const { prepareRenamePropagation, applyRenamePropagation } = await renderer(
+    "@/features/codex/rename/renameEngine",
+  );
+  // 文書の JSON の key・属性の値と同じ語を名前にする。
+  const oldName = "authorship";
+  const newName = 'Ann "The\\Ace"';
+  const entryId = await createCodex(newName);
+  const ownerId = await createCodex("詳細の持ち主");
+  const mark = {
+    type: "authorship",
+    attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+  };
+  const text = (value: string, ...marks: object[]) => ({
+    type: "text",
+    text: value,
+    ...(marks.length > 0 ? { marks } : {}),
+  });
+  const document = (first: object[], last: string) => ({
+    type: "doc",
+    content: [
+      { type: "paragraph", content: first },
+      { type: "paragraph", content: [text(last)] },
+    ],
+  });
+  const values = {
+    // 名前の途中から太字と印が始まる。
+    "def-rename-doc": JSON.stringify(
+      document(
+        [
+          text("友人は "),
+          text("author"),
+          text("ship", { type: "bold" }, mark),
+          text(" です", mark),
+        ],
+        "authorship と呼ぶ",
+      ),
+    ),
+    "def-rename-plain": "相手は authorship です",
+  };
+  for (const [definitionId, value] of Object.entries(values)) {
+    await createDefinition({
+      id: definitionId,
+      projectId,
+      typeSlug: "character",
+      name: definitionId,
+    });
+    await upsertValue(ownerId, definitionId, value, { raw: true });
+  }
+  const saved = async (definitionId: string) =>
+    (
+      await query<{ value: string }>(
+        "SELECT value FROM codex_detail_values WHERE entry_id = ? AND definition_id = ?",
+        [ownerId, definitionId],
+      )
+    )[0]!.value;
+
+  const args = { projectId, entryId, oldName, newName };
+  const { occurrences } = await prepareRenamePropagation(args);
+  const selected = occurrences.filter(
+    (occurrence: { source: { refId: string } }) =>
+      occurrence.source.refId === ownerId,
+  );
+  expect(
+    selected.map((occurrence: Record<string, string>) => [
+      occurrence.before,
+      occurrence.hit,
+      occurrence.after,
+    ]),
+  ).toEqual([
+    ["友人は ", oldName, " です\nauthorship と呼ぶ"],
+    ["友人は authorship です\n", oldName, " と呼ぶ"],
+    ["相手は ", oldName, " です"],
+  ]);
+  expect((await applyRenamePropagation({ ...args, selected })).applied).toBe(3);
+
+  expect(JSON.parse(await saved("def-rename-doc"))).toMatchObject(
+    document(
+      [text("友人は "), text(`${newName} です`, mark)],
+      `${newName} と呼ぶ`,
+    ),
+  );
+  expect(await saved("def-rename-plain")).toBe(`相手は ${newName} です`);
+
+  await history().undo();
+  for (const [definitionId, value] of Object.entries(values)) {
+    expect(await saved(definitionId)).toBe(value);
+  }
+});
+
 it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
   const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
     "@/features/codex/components/summaryDraft",

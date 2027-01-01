@@ -48,6 +48,7 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
+import { isDetailDocument } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
@@ -235,13 +236,29 @@ export async function gatherRenameSources(
     .where(eq(codexDetailDefinitions.projectId, projectId));
   for (const r of detailRows) {
     if (r.fieldType !== "text" || !r.value) continue;
-    sources.push({
-      kind: "codex-detail",
+    const source = {
+      kind: "codex-detail" as const,
       refId: r.entryId,
       baseVersion: r.version,
       refLabel: r.fieldName,
       detailDefinitionId: r.definitionId,
-      text: r.value,
+    };
+    if (!isDetailDocument(r.value)) {
+      sources.push({ ...source, text: r.value });
+      continue;
+    }
+    // 文書は文字だけを探す。JSON の key や属性の値は名前ではない。
+    const flat = flattenJson(
+      r.value,
+      schema,
+      `codex-detail ${r.entryId}/${r.definitionId}`,
+    );
+    if (!flat) continue;
+    sources.push({
+      ...source,
+      text: flat.text,
+      isRubyByOffset: flat.isRubyByOffset,
+      rawContent: r.value,
     });
   }
 

@@ -613,6 +613,38 @@ describe("applyRenamePropagation の後の通知", () => {
     expect(h.notify).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["文書", pmDoc("Alice met"), pmDoc('Ann "A\\B" met')],
+    ["旧い平文", undefined, 'Ann "A\\B" met'],
+  ])(
+    "codex-detail の%sは、引用符を含む名前でも壊さずに書き換える",
+    async (_name, rawContent, expected) => {
+      const source = {
+        kind: "codex-detail" as const,
+        refId: "e1",
+        detailDefinitionId: "def-1",
+      };
+      await applyRenamePropagation({
+        projectId: PROJECT_ID,
+        entryId: "e1",
+        oldName: "Alice",
+        newName: 'Ann "A\\B"',
+        selected: [
+          occurrence(
+            rawContent === undefined ? source : { ...source, rawContent },
+          ),
+        ],
+      });
+      const { updates } = h.invoke.mock.calls.find(
+        ([command]) => command === "codex_rename_apply",
+      )![1].payload;
+      expect(updates).toHaveLength(1);
+      const { value } = updates[0];
+      if (rawContent === undefined) expect(value).toBe(expected);
+      else expect(JSON.parse(value)).toMatchObject(JSON.parse(expected));
+    },
+  );
+
   it("codex-relation-label だけを書いた時も通知しない", async () => {
     await apply([occurrence({ kind: "codex-relation-label", refId: "r1" })]);
     expect(h.notify).not.toHaveBeenCalled();
