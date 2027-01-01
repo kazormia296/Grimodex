@@ -150,4 +150,27 @@ describe("resolveAnnotationRange", () => {
       }),
     ).toEqual({ from: 2, to: 6 });
   });
+
+  it("段落の間に空の段落があっても、保存の改行（一つ）と合い、保存位置をそのまま返す", () => {
+    // 前に同じ文字列の段落がある。保存位置が合うなら、それを使う（近い方の一致に流れない）。
+    const doc = makeDoc("x", "はい", "", "う", "はいう");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 4,
+        rangeEnd: 11,
+        textSnapshot: "はい\nう",
+      }),
+    ).toEqual({ from: 4, to: 11 });
+  });
+
+  it("本文の中の改行を含む引用は、改行のまま探して見つける", () => {
+    const doc = makeDoc("x\ny");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 0,
+        rangeEnd: 0,
+        textSnapshot: "x\ny",
+      }),
+    ).toEqual({ from: 1, to: 4 });
+  });
 });

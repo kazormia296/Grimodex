@@ -119,10 +119,10 @@ export function resolveAnnotationRange(
     textSnapshot
   ) {
     try {
-      // 段落の境は改行で保存する（新しい記録）。改行を入れる前の記録は改行なし（旧い記録）。どちらも受ける。
+      // 段落の境は保存で改行を一つ入れるが、照合は空の段落の分も改行を数えるので、段落の境の改行は数えずに比べる。
+      // 本文の中の改行（コードブロックなど）は、引用にそのまま残っているので、その形も受ける。
       const plain = doc.textBetween(rangeStart, rangeEnd, "", "");
-      const withBreak = doc.textBetween(rangeStart, rangeEnd, "\n", "");
-      if (plain === textSnapshot || withBreak === textSnapshot) {
+      if (plain === textSnapshot || plain === textSnapshot.replace(/\n/g, "")) {
         return { from: rangeStart, to: rangeEnd };
       }
     } catch {
@@ -132,10 +132,17 @@ export function resolveAnnotationRange(
 
   // (2) Search the flat doc text for textSnapshot.
   // 平文には段落の境が無いので、保存の改行は除いて探す。
-  const needle = (textSnapshot ?? "").replace(/\n/g, "");
-  if (!needle) return null;
+  if (!textSnapshot) return null;
   const { flat, segments } = buildFlatDoc(doc);
-  const occurrences = findAllOccurrences(flat, needle);
+  // 本文の中の改行は、平文にもそのまま残っている。見つからない時だけ、保存の段落の境の改行を除いて探す。
+  let needle = textSnapshot;
+  let occurrences = findAllOccurrences(flat, needle);
+  const stripped = textSnapshot.replace(/\n/g, "");
+  if (occurrences.length === 0 && stripped !== textSnapshot && stripped) {
+    needle = stripped;
+    occurrences = findAllOccurrences(flat, needle);
+  }
+  if (!needle) return null;
   if (occurrences.length === 0) return null;
 
   // Pick the occurrence closest to the (approximate) hint. When hint is
