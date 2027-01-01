@@ -202,16 +202,53 @@ fn gzip_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
 }
 
 /// 控えの中身を OS に書き切らせてから、名前を変える・古い世代を消す。失敗は呼び手まで返す
-/// （書き切れていない控えが、良い世代を押し出さないため）。
+/// （書き切れていない控えが、良い世代を押し出さないため）。ただし、この場所がファイルの同期に
+/// 対応していない時（`is_unsupported_sync_error`）だけは、同期なしで控えを残す。
 fn sync_backup_file(file: &std::fs::File) -> anyhow::Result<()> {
     #[cfg(test)]
     {
+        if SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.replace(false)) {
+            return finish_backup_sync(Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        }
         if SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false)) {
             anyhow::bail!("injected backup sync failure");
         }
     }
-    file.sync_all()?;
-    Ok(())
+    finish_backup_sync(file.sync_all())
+}
+
+/// 同期の結果を呼び手の形にする。対応していない場所では警告を 1 行出して続け、それ以外の
+/// 失敗（書けない・空きが無い・I/O の失敗）は文脈を付けて返す。
+fn finish_backup_sync(result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if is_unsupported_sync_error(&e) => {
+            tracing::warn!(
+                "backup: this location does not support file sync; keeping the copy without it: {e}"
+            );
+            Ok(())
+        }
+        Err(e) => Err(anyhow::Error::new(e).context("backup file sync failed")),
+    }
+}
+
+/// ファイルの同期そのものに対応していない場所のエラー（ErrorKind::Unsupported、unix の
+/// EINVAL・ENOTSUP・ENOSYS）。空きの不足や I/O の失敗はここに入らない。
+fn is_unsupported_sync_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            e.raw_os_error(),
+            Some(code) if code == libc::EINVAL || code == libc::ENOTSUP || code == libc::ENOSYS
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// 非 gz の控え（`.db`）の中身を同期する。
@@ -234,6 +271,9 @@ fn sync_parent_dir(path: &Path) {
 thread_local! {
     /// 試験だけ：次の控えの同期を 1 回失敗させる（電源断や書けない場所の代わり）。
     pub(crate) static SYNC_FAILURE_INJECTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// 試験だけ：次の控えの同期を、対応していない場所の失敗として 1 回返す。
+    pub(crate) static SYNC_UNSUPPORTED_INJECTION: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 

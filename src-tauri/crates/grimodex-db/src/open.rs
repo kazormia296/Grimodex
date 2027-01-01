@@ -643,7 +643,7 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
         Ok(None) => {}
     }
     if let Err(e) = db.backup_to(&dest) {
-        tracing::warn!("auto-backup: VACUUM INTO failed: {e}");
+        tracing::warn!("auto-backup: copy failed (VACUUM INTO or file sync): {e:#}");
         return;
     }
     rotate_backups(&dir, config.max_backups);
@@ -1598,6 +1598,45 @@ mod tests {
             backup_names(&backups),
             before,
             "a copy whose sync failed must neither be added nor remove an older generation"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unsupported_copy_sync_keeps_the_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-backup-sync-unsupported-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).expect("mkdir");
+        for name in [
+            "grimodex-20200101-000000000.db.gz",
+            "grimodex-20200101-000100000.db.gz",
+        ] {
+            std::fs::write(backups.join(name), name.as_bytes()).expect("write older generation");
+        }
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+
+        // 対応していない場所の同期の失敗は、控えを同期なしで残す（続ける）。掃除は通常どおり行う。
+        crate::SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.set(true));
+        maybe_auto_backup(
+            &dir,
+            &db,
+            AutoBackupConfig {
+                enabled: true,
+                interval_min: 0,
+                max_backups: 1,
+            },
+        );
+        let still_armed = crate::SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.replace(false));
+        assert!(!still_armed, "the backup must reach its sync step");
+
+        let names = backup_names(&backups);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            !names[0].starts_with("grimodex-20200101") && names[0].ends_with(".db.gz"),
+            "the kept copy must be the new generation under its final name: {names:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
