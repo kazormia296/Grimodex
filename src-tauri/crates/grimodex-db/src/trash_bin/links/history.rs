@@ -21,6 +21,48 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// 題だけの編集でも残った位置は消えるので、作者が回収先そのものを空にした履歴だけを見る。
+/// 付け替えは経路によって履歴が残らないので、`payoff_moved_away` で見る。
+pub(super) fn payoff_released(
+    conn: &Connection,
+    project: &str,
+    foreshadow: &str,
+    mark: Option<&str>,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM undo_journal j
+           JOIN narrative_change_events e ON e.project_id=j.project_id AND e.canonical_change_event_uid=j.change_event_uid
+          WHERE j.project_id=?1 AND j.entity_kind='foreshadow' AND j.entity_id=?2
+            AND j.surface='manual' AND j.op_kind='update'
+            AND (?3 IS NULL OR j.rowid > COALESCE((SELECT rowid FROM undo_journal WHERE project_id=?1 AND id=?3), 0))
+            AND CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END
+            AND EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value='/payoff/sceneId'))",
+        params![project, foreshadow, mark],
+        |r| r.get(0),
+    )
+}
+
+/// 場面の削除の後に回収先が別の場面へ移り、その場面も消えてまだ戻っていないか。
+/// 移った先の控えは、本文の印・画面・AI のどの経路で移しても同じ伏線の行を持つ。
+pub(super) fn payoff_moved_away(
+    conn: &Connection,
+    project: &str,
+    (scene, receipt): (&str, &str),
+    foreshadow: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trash_link_snapshots s
+           JOIN json_each(CASE WHEN json_valid(s.rows_json) THEN s.rows_json END,
+                          '$.rows.payoffScene') AS r
+          WHERE s.project_id=?1 AND s.kind='scene' AND s.original_id<>?2
+            AND s.rowid > (SELECT rowid FROM trash_link_snapshots WHERE receipt_id=?4)
+            AND NOT EXISTS(SELECT 1 FROM tree_nodes WHERE id=s.original_id)
+            AND CASE WHEN r.type='object' THEN r.value->>'foreshadow_id'=?3 END)",
+        [project, scene, foreshadow, receipt],
+        |r| r.get(0),
+    )
+}
+
 /// `ids` は元の番号と戻した番号。`mark` が無い控えでは、削除の後を見分けて埋めることはしない。
 /// `survives` は原本が残っている場合。原本の名指しは替えず、戻した番号を足すだけにする。
 /// 読めない行は、その行の取り消しがもともとできないので飛ばす。

@@ -1,5 +1,7 @@
 use super::*;
 
+mod payoff;
+
 fn count(db: &Database, sql: &str) -> anyhow::Result<i64> {
     db.with_conn(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
 }

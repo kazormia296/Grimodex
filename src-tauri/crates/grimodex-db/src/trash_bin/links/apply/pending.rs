@@ -141,6 +141,30 @@ impl Owner<'_> {
         })
     }
 
+    /// 同じ削除で消えた相手の場面がまだ戻っておらず、その控えも同じ組を持つか。
+    pub(super) fn support_peer_awaits_undo(&self, row: &Value) -> anyhow::Result<bool> {
+        let (Some(setup), Some(payoff)) = (key(row, "setup_id"), key(row, "payoff_id")) else {
+            return Ok(false);
+        };
+        if self.kind != "scene" {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM trash_link_snapshots a JOIN trash_link_snapshots b
+                  USING(project_id,kind,journal_id)
+                JOIN json_each(CASE WHEN json_valid(b.rows_json) THEN b.rows_json END,
+                               '$.rows.payoffSupport') AS r
+                WHERE a.project_id=?1 AND a.kind='scene' AND a.original_id=?2 AND b.original_id<>?2
+                  AND NOT EXISTS(SELECT 1 FROM tree_nodes WHERE id=b.original_id)
+                  AND CASE WHEN r.type='object' THEN
+                    r.value->>'setup_id'=?3 AND r.value->>'payoff_id'=?4 END
+            )",
+            [self.project, self.original, setup, payoff],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(super) fn connect(
         &self,
         name: &str,
@@ -275,6 +299,7 @@ pub(super) fn resume(owner: &Owner<'_>, outcome: &mut Outcome) -> anyhow::Result
             original: &p.original,
             id: &p.id,
             journal_mark: None,
+            receipt: None,
         };
         let mut keep = false;
         let reason = if let Some((kind, field)) = prior.target(&p.name, &p.row) {

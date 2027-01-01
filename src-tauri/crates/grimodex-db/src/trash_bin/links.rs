@@ -26,7 +26,7 @@ const VERSION_BYTES: usize = 2 * 1024 * 1024;
 
 const SCENE_DIRECT: [&str; 2] = ["label", "scenePin"];
 const NEW_LINKS: &[&str] = &[
-    "setups", "payoffs", "payoffScene", "payoffSupport", "sceneEvent", "plot", "plotBranch",
+    "sceneEvent", "plot", "plotBranch",
     "plotStart", "plotEnd", "phaseAnchor", "snippetScene", "povCharacter", "location",
     "eventPrimary", "eventLocation", "childEntry",
 ];
@@ -42,6 +42,9 @@ fn notice_kind(name: &str) -> &str {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     rows: BTreeMap<String, Vec<Value>>,
+    /// 段階 ID → 定義 ID → 値と欄の型。壊れた値は紐づけ全体ではなく個別に見送る。
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    phase_values: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     versions_over_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -55,6 +58,15 @@ struct Snapshot {
     /// 控えを作った時の最後の履歴。これより後の履歴は、削除の後の編集。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     journal_mark: Option<String>,
+}
+
+// 位置を持たない旧控えも読む。型の壊れた行は控え全体でなくその一件だけを見送る。
+#[derive(Deserialize)]
+pub(super) struct PayoffRange {
+    #[serde(default, alias = "payoffFromPos")]
+    pub payoff_from_pos: Option<i64>,
+    #[serde(default, alias = "payoffToPos")]
+    pub payoff_to_pos: Option<i64>,
 }
 
 #[derive(Default)]
@@ -230,6 +242,7 @@ pub(crate) fn capture(
     let mut snapshot = Snapshot::default();
     match kind {
         "codex-entry" => {
+            snapshot.phase_values = super::phases::capture_values(conn, project, original)?;
             for (name, query) in [
                 ("childEntry", "SELECT id AS entry_id,parent_id FROM codex_entries WHERE parent_id=?1"),
                 ("povCharacter", "SELECT id AS scene_id,pov_character_id FROM tree_nodes WHERE pov_character_id=?1"),
@@ -284,7 +297,8 @@ pub(crate) fn capture(
                     JOIN foreshadow_setups s ON s.id=l.setup_id AND s.foreshadow_id=l.foreshadow_id
                     JOIN foreshadow_payoffs p ON p.id=l.payoff_id AND p.foreshadow_id=l.foreshadow_id
                     WHERE s.scene_id=?1 OR p.scene_id=?1"),
-                ("payoffScene", "SELECT id AS foreshadow_id,payoff_scene_id FROM foreshadows WHERE payoff_scene_id=?1"),
+                ("payoffScene", "SELECT id AS foreshadow_id,payoff_scene_id,payoff_from_pos,payoff_to_pos
+                    FROM foreshadows WHERE payoff_scene_id=?1"),
                 ("plot", "SELECT * FROM plot_thread_scene_links WHERE node_id=?1"),
                 ("plotBranch", "SELECT * FROM plot_thread_branches WHERE at_node_id=?1"),
                 ("plotStart", "SELECT id AS thread_id,start_node_id FROM plot_threads WHERE start_node_id=?1"),
@@ -642,7 +656,7 @@ pub(crate) fn undo(
             ..Outcome::default()
         }
     } else {
-        apply::write(conn, project, kind, original, original, &raw, false)?
+        apply::write(conn, project, kind, original, original, (receipt, &raw), false)?
     };
     if unbound {
         conn.execute(
@@ -703,14 +717,14 @@ pub(super) fn restore(
     let scene = (kind == "scene").then(|| remember(false)).transpose()?;
     let outcome = row
         .as_ref()
-        .map(|(_, raw)| {
+        .map(|(receipt, raw)| {
             apply::write(
                 conn,
                 project,
                 kind,
                 original,
                 scene.as_deref().unwrap_or(new_id),
-                raw,
+                (receipt, raw),
                 withhold_sessions,
             )
         })

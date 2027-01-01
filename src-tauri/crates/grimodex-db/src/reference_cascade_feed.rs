@@ -40,11 +40,13 @@ impl Target {
     }
 }
 
-const ASSOCIATION_PATHS: [&str; 8] = [
+const ASSOCIATION_PATHS: [&str; 10] = [
     "/participants",
     "/sceneIds",
     "/relations",
     "/payoffSceneId",
+    "/payoffFromPos",
+    "/payoffToPos",
     "/setups",
     "/payoffs",
     "/supportEdges",
@@ -338,6 +340,8 @@ pub(crate) fn collect_for_link_restore(
             &[
                 ("/codexEntryIds", "/codexEntryIds"),
                 ("/payoffSceneId", "/payoffSceneId"),
+                ("/payoffFromPos", "/payoffFromPos"),
+                ("/payoffToPos", "/payoffToPos"),
                 ("/setups", "/setups"),
                 ("/payoffs", "/payoffs"),
                 ("/supportEdges", "/supportEdges"),

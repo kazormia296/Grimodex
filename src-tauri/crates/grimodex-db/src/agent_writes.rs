@@ -3899,6 +3899,41 @@ fn has_added_cascade_rows<'a>(
     })
 }
 
+// 取消しで未結合の控えは消える。やり直しで再び控える値は、同じ履歴が戻したままの段階に限る。
+fn has_unsaved_phase_values(
+    conn: &rusqlite::Connection,
+    row: &grimodex_core::undo_journal::UndoJournalRow,
+    current: &CodexDeleteCascadeSnapshot,
+    links_saved: bool,
+) -> anyhow::Result<bool> {
+    for phase in &current.phase_feed {
+        if phase["detailOverrides"].as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        if !links_saved {
+            return Ok(true);
+        }
+        let key = json!({"kind":"codex-phase", "phaseId":phase["id"]});
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+        let unchanged = conn.prepare_cached(
+            "SELECT 1 FROM narrative_change_object_heads h
+               JOIN narrative_change_events e ON e.id=h.event_id AND e.project_id=h.project_id
+               JOIN narrative_change_transactions t ON t.id=e.transaction_id AND t.project_id=e.project_id
+              WHERE h.project_id=?1 AND h.object_identity=?2 AND h.after_digest=?3
+                AND e.mutation_kind='restore' AND t.cause_kind='undo' AND t.undo_journal_id=?4",
+        )?.exists(rusqlite::params![
+            row.project_id,
+            identity,
+            narrative_snapshot_digest(phase)?,
+            row.id
+        ])?;
+        if !unchanged {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_codex_history_content_preserved_in_tx(
     conn: &rusqlite::Connection,
     row: &grimodex_core::undo_journal::UndoJournalRow,
@@ -3924,10 +3959,7 @@ fn ensure_codex_history_content_preserved_in_tx(
     let entry_id = &row.entity_id;
     // やり直しでは同じ取引で控えた紐づけだけを許可する。
     let has_unrestored_content: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM codex_phase_detail_overrides
-                         JOIN codex_entry_phases phase ON phase.id = phase_id
-                        WHERE phase.entry_id = ?1)
-             OR (?2 AND EXISTS(SELECT 1 FROM editor_stickies
+        "SELECT (?2 AND EXISTS(SELECT 1 FROM editor_stickies
                                WHERE codex_entry_id = ?1 OR phase_id IN
                                  (SELECT id FROM codex_entry_phases WHERE entry_id = ?1)))
              OR EXISTS(SELECT 1 FROM tree_nodes WHERE location_id = ?1)
@@ -4051,6 +4083,7 @@ fn ensure_codex_history_content_preserved_in_tx(
                 ],
             ) || has_added_cascade_rows(&current.tags, &saved.tags, "tagId", &[])
                 || has_added_cascade_rows(&current.children, &saved.children, "id", &[])
+                || has_unsaved_phase_values(conn, row, current, links_saved)?
         }
     };
     anyhow::ensure!(

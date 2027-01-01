@@ -473,6 +473,27 @@ pub(crate) fn restore_foreshadow_scene_link(
             pos(payoff.from_pos),
             pos(payoff.to_pos)
         );
+        // 主の回収行は、場面の回収位置と同じ判定で文書に収まるかを確かめてから入れる。
+        if payoff.is_primary != 0 {
+            let project: Option<String> = conn
+                .query_row(
+                    "SELECT project_id FROM foreshadows WHERE id=?1",
+                    [&payoff.foreshadow_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(project) = project {
+                if !crate::foreshadow::payoff_fits_document(
+                    conn,
+                    &project,
+                    scene,
+                    payoff.from_pos,
+                    payoff.to_pos,
+                )? {
+                    return Ok(Some("notRestored"));
+                }
+            }
+        }
         if taken("foreshadow_payoffs",&payoff.id,&payoff.semantic_key)? || (payoff.is_primary != 0 && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM foreshadow_payoffs WHERE foreshadow_id=?1 AND is_primary<>0)
              OR EXISTS(SELECT 1 FROM foreshadows WHERE id=?1 AND payoff_scene_id<>?2)", [&payoff.foreshadow_id,scene], |r| r.get::<_,bool>(0))?) {

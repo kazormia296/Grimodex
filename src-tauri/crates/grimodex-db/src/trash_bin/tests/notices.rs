@@ -822,6 +822,37 @@ fn 章の二つの場面を結ぶ線は取り消しで一度だけ戻り保留�
 }
 
 #[test]
+fn 章の取り消しで別の場面にある仕込みと回収の組は途中で数えず最後に結ぶ() -> anyhow::Result<()> {
+    for record in [false, true] {
+        for order in [["a", "b"], ["b", "a"]] {
+            let db = test_db();
+            run(&db, CHAPTER_MAP)?;
+            run(&db, "INSERT INTO foreshadows(id,project_id,title,created_at,updated_at)
+                  VALUES('f','default-project','F',0,0);
+                INSERT INTO foreshadow_setups(id,foreshadow_id,scene_id,from_pos,to_pos,kind,semantic_key,created_at,updated_at)
+                  VALUES('u','f','a',1,3,'designated_existing','f|a|1|3',4,5);
+                INSERT INTO foreshadow_payoffs(id,foreshadow_id,scene_id,semantic_key,created_at,updated_at)
+                  VALUES('p','f','b','f|b||',6,7);
+                INSERT INTO foreshadow_setup_payoff_links VALUES('f','u','p','unspecified','説明',8);")?;
+            let deleted = stage_tree(&db, "chapter", record)?;
+            assert_eq!(scalar(&db, "SELECT count(*) FROM foreshadow_setup_payoff_links")?, 0);
+            undo_node(&db, &deleted, "chapter", "folder", None, "a0")?;
+            for (at, id) in order.into_iter().enumerate() {
+                let undone = undo_node(&db, &deleted, id, "scene", Some("chapter"), "a0")?;
+                assert_eq!(undone["skippedLinks"], json!([]), "{id}");
+                assert_eq!(
+                    scalar(&db, "SELECT count(*) FROM foreshadow_setup_payoff_links
+                      WHERE setup_id='u' AND payoff_id='p' AND explanation='説明'")?,
+                    at as i64
+                );
+            }
+            assert_eq!(scalar(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn 章の取り消し後に片方を再削除して復元しても線は一本() -> anyhow::Result<()> {
     let db = test_db();
     undo_chapter(&db, true)?;
