@@ -839,6 +839,8 @@ export async function deleteCodexEntry(
         },
       });
       notifyCodexAnchorDeletedIfRegistered(id);
+      // 重なっていた長い名前が無くなると、短い名前が新しく当たる場面がある。
+      scheduleMentionBackfill(projectId);
       scheduleImeExportRefresh(projectId);
       const phases = result.deletedPhases;
       return {

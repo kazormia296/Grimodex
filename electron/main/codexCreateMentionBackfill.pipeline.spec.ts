@@ -580,6 +580,9 @@ it.each([
   ["AI の改名のやり直し", RENAMED],
   ["外部の道具の改名", RENAMED],
   ["外部の道具の作成", [ALICE, ...OTHERS, "scene-2/chloe"]],
+  ["地図の付箋からの作成", [ALICE, ...OTHERS, "scene-2/created"]],
+  ["地図の枠からの作成", [ALICE, ...OTHERS, "scene-2/created"]],
+  ["重なる長い名前の項目の削除", [ALICE, ...OTHERS, "scene-2/short"]],
 ])(
   "%s の後、ほかの項目だけが出ていた場面の言及も揃う",
   async (route, expected) => {
@@ -590,6 +593,7 @@ it.each([
       "@/store/globalHistoryStore",
     );
     const rename = { name: "クロエ" };
+    let created = "";
     if (route === "手動の改名")
       await updateCodexEntry(projectId, "alice", rename);
     else if (route === "手動の別名の追加")
@@ -607,7 +611,41 @@ it.each([
         workspace,
         `INSERT INTO codex_entries (id, project_id, type, name) VALUES ('chloe', '${projectId}', 'character', 'クロエ')`,
       );
-    else if (route === "本文ごとの改名") {
+    else if (route.startsWith("地図の")) {
+      const map = await renderer("@/features/map/mapApi");
+      const { id: boardId } = await map.createBoard(projectId, "地図");
+      const at = { boardId, x: 0, y: 0, title: "クロエ" };
+      const { sticky, position } = await map.createSticky(at);
+      const options = { projectId, codexType: "character" };
+      if (route === "地図の付箋からの作成") {
+        const { newEntityId } = await map.promoteSticky(
+          sticky.id,
+          position.id,
+          "codex",
+          options,
+        );
+        created = newEntityId;
+      } else {
+        const frame = await map.createFrame({ ...at, width: 400, height: 400 });
+        created = (await map.promoteFrame(frame.id, boardId, options))
+          .newEntityId;
+      }
+    } else if (route === "重なる長い名前の項目の削除") {
+      const { createCodexEntry, deleteCodexEntry } = await renderer(
+        "@/features/codex/api",
+      );
+      const type = "character";
+      await withoutReservation(async () => {
+        for (const [id, name] of [
+          ["long", "クロエを呼ぶ"],
+          ["short", "クロエ"],
+        ])
+          await createCodexEntry({ projectId, id, type, name });
+      });
+      await fill();
+      await settled([ALICE, ...OTHERS, "scene-2/long"]);
+      await deleteCodexEntry(projectId, "long");
+    } else if (route === "本文ごとの改名") {
       const { prepareRenamePropagation, applyRenamePropagation } =
         await renderer("@/features/codex/rename/renameEngine");
       const names = { oldName: "アリス", newName: "クロエ" };
@@ -637,7 +675,9 @@ it.each([
         }
       }
     }
-    await settled(expected);
+    await settled(
+      expected.map((row) => row.replace("created", created || "created")),
+    );
   },
 );
 

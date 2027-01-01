@@ -52,6 +52,7 @@ import { computeDocDiff, type BodyDiff } from "@/features/timelapse/bodyDiff";
 import { invoke } from "@/lib/tauri";
 import i18next from "@/lib/i18n";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
 import {
   createCanonicalHistoryWriteLease,
@@ -1174,6 +1175,7 @@ export async function promoteSticky(
     },
   });
   if (targetType === "codex") {
+    scheduleMentionBackfill(options.projectId);
     scheduleImeExportRefresh(options.projectId);
   }
 
@@ -1886,6 +1888,7 @@ export async function promoteFrame(
       updatedAt: now,
     },
   });
+  scheduleMentionBackfill(options.projectId);
   scheduleImeExportRefresh(options.projectId);
 
   return { newEntityId: codexId };
