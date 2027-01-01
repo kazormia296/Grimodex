@@ -82,6 +82,7 @@
 | [codex-judgment-hidden-decisions.md](codex-judgment-hidden-decisions.md) | 候補画面の「AI で評価」が hidden の Codex の id・名前・別名を送る件の直し（DR-CJH-1〜10。base が hidden またはどれかの Phase で hidden の項目を送信の直前に除く〔広く隠す側〕、判定の失敗は送らず reject〔fail-closed〕、窓は除いた後に数える、ADR 013 の追記） | #998 の先例・ADR 013 の J2（Codex の hidden は「どの経路でも AI に渡さない」）。送る範囲を狭める直しで、NIR-1 の委任に依らない |
 | [m3-decisions.md](m3-decisions.md) | M3（Living Codex Core）の前倒しの docs 1 本目（DR-M3-1〜21。ロードマップの同期、ERM-0 草稿の改訂、P0-B の設計草稿、ERM の writer の検査の限界、候補画面の hidden の件の引き渡し） | ユーザーの確認 contracts `71e45bb4`（M3 の委任。NIR-1 の事前委任の外） |
 | [restore-insert-perf-decisions.md](restore-insert-perf-decisions.md) | スナップショットの復元で、挿入した行ごとの所有の検査（信頼境界）を「まとめて 1 回で評価する形」に変えて、大きい作品の書き込み停止を短くする（DR-RIP-1〜9。拒む行・理由・エラー文言・先後を変えない、守りの試験を先に足す、閾値は置かない、複合キーの既存の穴は直さず記録だけ、変更履歴の退避・戻しは別 PR） | ユーザーの確認 126・134（2026-11-23。contracts の commit は PR 本文に記す）。**NIR-1 の委任の外**（記録は、mutation の前の判断と、守りの試験・変異の結果）。枝 `claude/restore-insert-scope-batch` |
+| [graph-related-scenes-decisions.md](graph-related-scenes-decisions.md) | 確認済みの関係をたどって出す場面の、起点・着き方・別の一覧（GRS-01〜08。新しい形の要求、起点の順、リンクと名前での着き方、最大 3 件の一覧、時間と行の枠、公開の前の条件） | 確認済みの範囲と技術判断の記録（実装の前の記録） |
 
 復元した7本は、2026-10-14 の worktree の片付けで、gitignore の対象（`.ralph/`）の置き場所ごと消えたものである。PROVENANCE.md に、ファイルごとの最終版の根拠、確からしさ、PR 本文との差を書いた。PR 本文との差は、decisions 文書が最後に書かれた後の修正か、PR の側の書き足しによるもので、復元の誤りではない。
 
