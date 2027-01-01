@@ -73,7 +73,9 @@ html[lang="ja"] #lang-ja, html[lang="en"] #lang-en { background: var(--sumi); co
 .sheet { --c: clamp(22px, min(2.1vw, 3.5vh), 38px); position: relative; background: var(--kami); box-shadow: 14px 14px 0 var(--shu-deep); padding: calc(var(--c) * 0.9); overflow: hidden; }
 .ms { font-family: var(--book); font-weight: 500; }
 .ms.j:not(.grid) { writing-mode: vertical-rl; height: calc(var(--c) * 20); font-size: calc(var(--c) * 0.72); text-indent: 1em; }
-.grid.j { overflow-x: auto; margin-right: calc(var(--c) * -0.5); padding-right: calc(var(--c) * 0.5); display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: calc(var(--c) * 0.3); }
+/* 狭い画面では指で横へ送れる。スクロールバーは出さない。右と下の余白は、ルビとぶら下げの句読点を切らないため。 */
+.grid.j::-webkit-scrollbar { display: none; }
+.grid.j { overflow: auto hidden; scrollbar-width: none; margin: 0 calc(var(--c) * -0.5) calc(var(--c) * -0.5) 0; padding: 0 calc(var(--c) * 0.5) calc(var(--c) * 0.5) 0; display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: calc(var(--c) * 0.3); }
 .col { flex: none; display: grid; grid-template-rows: repeat(20, var(--c)); width: var(--c); border: 1px solid var(--shu-deep); border-bottom: 0; }
 .fold { flex: none; width: calc(var(--c) * 0.8); position: relative; }
 .fold::before, .fold::after { content: ""; position: absolute; inset-inline: 15%; height: calc(var(--c) * 0.7); background: var(--shu-deep); }
