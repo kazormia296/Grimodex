@@ -12,10 +12,10 @@
   function buildGrid(ms) {
     const cells = [];
     for (const p of $("p", ms)) {
-      cells.push(null);
+      if (!p.textContent.trim().startsWith("「")) cells.push(null); // 会話の行は字下げしない
       for (const span of $("[data-o]", p)) {
         const o = span.dataset.o;
-        const parts = span.textContent.split(/([一-龠々]+)（([ぁ-ん]+)）/);
+        const parts = span.textContent.split(/([一-龠々]+)（([ぁ-んァ-ヶー]+)）/);
         for (let i = 0; i < parts.length; i += 3) {
           for (const c of parts[i]) {
             const last = cells[cells.length - 1];
@@ -69,8 +69,13 @@
     k.addEventListener("click", () => {
       const on = k.getAttribute("aria-pressed") !== "true";
       for (const b of keys) b.setAttribute("aria-pressed", String(on && b === k));
-      if (on) sheet.dataset.only = k.dataset.k;
-      else delete sheet.dataset.only;
+      if (on) {
+        sheet.dataset.only = k.dataset.k;
+        // 狭い画面では、絞り込んだ文字が見える列まで送る。
+        const grid = $(".grid", sheet).find((el) => el.scrollWidth > el.clientWidth);
+        const hit = grid?.querySelector(`[data-o="${k.dataset.k}"]`);
+        if (hit) grid.scrollBy({ left: hit.getBoundingClientRect().right - grid.getBoundingClientRect().right, behavior: "instant" });
+      } else delete sheet.dataset.only;
     });
 
   // ---- 言語 ----

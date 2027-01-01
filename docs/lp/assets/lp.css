@@ -30,7 +30,7 @@ a:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
 h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
-h1, h2, .sign { font: 400 1em/1.25 var(--disp); text-wrap: balance; }
+h1, h2 { font: 400 1em/1.25 var(--disp); text-wrap: balance; }
 html[lang="ja"] h1, html[lang="ja"] h2 { word-break: keep-all; overflow-wrap: anywhere; }
 h1 { font-size: clamp(38px, 5vw, 76px); line-height: 1.2; }
 h2 { font-size: clamp(30px, 3.7vw, 54px); max-width: 21em; }
@@ -48,7 +48,7 @@ p, li, dd { text-wrap: pretty; }
 
 /* 見出しの帯 */
 .top { display: flex; align-items: center; gap: 12px 32px; padding-block: 18px; }
-.logo { flex: none; padding-block: 8px; }
+.logo { flex: none; display: inline-block; padding-block: 8px; }
 .logo img { width: 150px; }
 .top nav { display: flex; gap: 4px 26px; margin-left: auto; font-weight: 700; font-size: 15px; }
 .top nav a { flex: none; padding-block: 10px; text-decoration: none; }
@@ -73,7 +73,7 @@ html[lang="ja"] #lang-ja, html[lang="en"] #lang-en { background: var(--sumi); co
 .sheet { --c: clamp(22px, min(2.1vw, 3.5vh), 38px); position: relative; background: var(--kami); box-shadow: 14px 14px 0 var(--shu-deep); padding: calc(var(--c) * 0.9); overflow: hidden; }
 .ms { font-family: var(--book); font-weight: 500; }
 .ms.j:not(.grid) { writing-mode: vertical-rl; height: calc(var(--c) * 20); font-size: calc(var(--c) * 0.72); text-indent: 1em; }
-.grid.j { display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: calc(var(--c) * 0.3); }
+.grid.j { overflow-x: auto; margin-right: calc(var(--c) * -0.5); padding-right: calc(var(--c) * 0.5); display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: calc(var(--c) * 0.3); }
 .col { flex: none; display: grid; grid-template-rows: repeat(20, var(--c)); width: var(--c); border: 1px solid var(--shu-deep); border-bottom: 0; }
 .fold { flex: none; width: calc(var(--c) * 0.8); position: relative; }
 .fold::before, .fold::after { content: ""; position: absolute; inset-inline: 15%; height: calc(var(--c) * 0.7); background: var(--shu-deep); }
@@ -124,8 +124,7 @@ html[lang="ja"] #lang-ja, html[lang="en"] #lang-en { background: var(--sumi); co
 .sumi h3 { margin-top: clamp(56px, 7vw, 104px); font: 400 clamp(25px, 2.5vw, 36px) / 1.35 var(--disp); }
 .flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px clamp(20px, 2.5vw, 40px); margin-top: 28px; }
 .crop { overflow: hidden; aspect-ratio: 7 / 5; background: #f4f4f4; }
-.crop.zoom img { width: 165%; height: auto; max-width: none; }
-.crop:not(.zoom) img { width: 100%; height: 100%; object-fit: cover; object-position: 0 0; }
+.crop img { width: 100%; height: 100%; object-fit: cover; object-position: 0 0; }
 .flow b { margin-top: 18px; }
 .flow p { font-size: 16px; line-height: 1.7; }
 
@@ -137,13 +136,15 @@ html[lang="ja"] #lang-ja, html[lang="en"] #lang-en { background: var(--sumi); co
 .tabs button[aria-selected="true"] { background: var(--shu); }
 .panes article > p { font-size: clamp(18px, 1.5vw, 22px); line-height: 1.6; margin-bottom: 20px; }
 .panes .crop { aspect-ratio: 16 / 10; border: 1.5px solid var(--sumi); }
+.panes .crop.full { aspect-ratio: 16 / 9; }
 html:not(.js) .panes article + article { margin-top: 56px; }
 
 /* 5. 組版 */
 .set { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 48px clamp(32px, 7vw, 120px); align-items: center; }
 .page { writing-mode: vertical-rl; height: max-content; padding: clamp(40px, 4.5vw, 72px) clamp(20px, 2.6vw, 40px); background: #fff; box-shadow: 14px 14px 0 var(--shu-deep); font: 500 clamp(27px, 3.1vw, 46px) / 2.1 var(--book); }
 .page p { text-indent: 1em; }
-.page p:nth-child(2) { text-indent: 0; padding-top: 1em; }
+.page .cont { text-indent: 0; }
+.page .src { text-indent: 0; text-align: end; font-size: 15px; }
 .page em { font-style: normal; text-emphasis: filled sesame; -webkit-text-emphasis: filled sesame; }
 .page rt { font-size: 0.42em; }
 .plain { margin-top: 32px; }
@@ -163,20 +164,15 @@ html[lang="ja"] .big, html[lang="ja"] .sumi h3 { word-break: keep-all; overflow-
 
 /* 7. 入手 */
 #download .two { align-items: start; margin-top: clamp(28px, 4vw, 52px); }
-.two .price { margin-top: 0; font-size: 19px; }
-.price strong { display: block; font: 400 clamp(58px, 7.4vw, 112px) / 1.1 var(--disp); color: var(--shu); font-variant-numeric: lining-nums; }
-.ticks { margin-block: 20px; }
-.ticks li { padding-block: 12px; border-top: 1px solid #fff4; line-height: 1.65; }
 table { width: 100%; border-collapse: collapse; line-height: 1.5; }
 th, td { text-align: left; padding: 14px 14px 14px 0; border-bottom: 1px solid #fff4; vertical-align: top; }
 thead th { font-size: 14px; font-weight: 400; padding-block: 6px; border-color: #fff; }
 small { font-weight: 400; font-size: 14px; display: block; }
 table + p { margin-top: 32px; }
-.caution { margin-top: clamp(40px, 5vw, 64px); max-width: 56em; }
+.caution { margin-top: 32px; max-width: 36em; }
 .sumi .caution h3 { margin: 0 0 6px; font: 700 18px/1.5 var(--text); }
 
 footer { padding-block: clamp(48px, 6vw, 88px) 36px; }
-.sign { font-size: clamp(24px, 3.2vw, 46px); line-height: 1.35; word-break: keep-all; overflow-wrap: anywhere; }
 footer nav { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-block: 32px 24px; font-weight: 700; }
 footer nav a { padding-block: 10px; }
 
@@ -197,7 +193,7 @@ footer nav a { padding-block: 10px; }
   .flow { grid-template-columns: minmax(0, 1fr); }
   .tabs { flex-direction: row; overflow-x: auto; margin-inline: calc(max(5vw, 18px) * -1); padding-inline: max(5vw, 18px); border: 0; gap: 8px; margin-bottom: 20px; }
   .tabs button { flex: none; min-height: 48px; padding: 8px 16px; font-size: 18px; border: 1.5px solid var(--sumi); }
-  .panes .crop { aspect-ratio: 7 / 6; }
+  .panes .crop:not(.full) { aspect-ratio: 7 / 6; }
   .page { order: 2; justify-self: center; }
   .via dl { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 20px; }
 }
