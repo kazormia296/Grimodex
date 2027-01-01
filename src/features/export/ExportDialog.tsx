@@ -1,9 +1,8 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
-import { flushAutoSavesForKind } from "@/hooks/useAutoSave";
 import {
-  RETIRED_SAVE_OP_TYPE,
-  useExternalWriteStore,
-} from "@/features/concurrency/externalWriteStore";
+  flushAutoSavesForEntity,
+  hasPendingOrFailedAutoSaveForEntity,
+} from "@/hooks/useAutoSave";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { X, ClipboardCopy, Check, Download } from "lucide-react";
@@ -11,7 +10,10 @@ import { toast } from "sonner";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { getProject } from "@/features/project/api";
-import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentProjectId,
+  useCurrentProjectId,
+} from "@/features/project/projectStore";
 import {
   ExportTree,
   buildInitialTreeState,
@@ -77,6 +79,7 @@ interface Props {
 export function ExportDialog({ open, onClose, modeRequest }: Props) {
   const { t } = useTranslation();
   const phoneWorkspace = useWorkspaceViewportProfile() === "phone";
+  const currentProjectId = useCurrentProjectId();
   const nodes = useTreeStore((s) => s.nodes);
   const expandedIds = useTreeStore((s) => s.expandedIds);
   const settingsStore = useSettingsStore();
@@ -137,6 +140,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
       outputSessionRef.current += 1;
     };
   }, [open]);
+
+  // 開いている間に作品が切り替わったら閉じる
+  useEffect(() => {
+    if (open && getCurrentProjectId() !== openedProjectIdRef.current) onClose();
+  }, [open, currentProjectId, onClose]);
 
   // ダイアログが開いた時に状態を初期化
   useEffect(() => {
@@ -355,19 +363,6 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     };
   }
 
-  // 保存の失敗の内部の文は出さない。外部の変更との競合がある時は、帯と同じ文を出す。
-  function saveFailureReason(): string {
-    const conflict = useExternalWriteStore
-      .getState()
-      .conflicts.find((c) => (c.documentKey?.kind ?? "tree") === "tree");
-    if (!conflict) return "";
-    return t(
-      conflict.opType === RETIRED_SAVE_OP_TYPE
-        ? "externalWrite.retiredSaveBody"
-        : "externalWrite.conflictBody",
-    );
-  }
-
   // 出力する本文は、押した時に保存を済ませてから読み直す。開いた時の contentMap は
   // プレビュー用。出力しない時は null を返し、今の操作の場合は理由も知らせる。
   async function loadOutputBodies(
@@ -377,33 +372,40 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     if (mode !== "text") return contentMap;
     const fail = (error: string) => {
       const message = t("export.dialog.exportFailed", { error });
-      // 理由が無い時は、末尾の区切りを落とす
+      // 題名が空の時は、末尾の区切りを落とす
       toast.error(message.replace(/\s*[:：]\s*$/, ""));
       return null;
     };
+    // 出力できない場面は、最初の題名と残りの件数で知らせる
+    const failScenes = ([first, ...rest]: typeof nodes) =>
+      fail(
+        rest.length > 0
+          ? `${first.title} ${t("export.settings.validation.moreCount", { count: rest.length })}`
+          : first.title,
+      );
+    const selected = nodes.filter(
+      (n) => n.nodeType === "scene" && treeState.checkedIds.has(n.id),
+    );
     setIsLoadingBodies(true);
     try {
-      try {
-        await flushAutoSavesForKind("tree");
-      } catch {
-        return run.isCurrent() ? fail(saveFailureReason()) : null;
-      }
+      // 待つのは選んだ場面の保存だけ。ほかの文書の保存の失敗では止めない。
+      const flushed = await Promise.allSettled(
+        selected.map((n) => flushAutoSavesForEntity("tree", n.id)),
+      );
       if (!run.isCurrent()) return null;
+      // 鍵を読めない保存欄はどの呼び出しでも流れるので、その場面に未保存が
+      // 残る時だけ失敗に数える。
+      const unsaved = selected.filter(
+        (n, i) =>
+          flushed[i]?.status === "rejected" &&
+          hasPendingOrFailedAutoSaveForEntity("tree", n.id),
+      );
+      if (unsaved.length > 0) return failScenes(unsaved);
       const bodies = await loadContentMap();
       if (!run.isCurrent()) return null;
       // 値が空の場面は本文を書いていない場面なので、key の有無で見る
-      const [missing, ...rest] = nodes.filter(
-        (n) =>
-          n.nodeType === "scene" &&
-          treeState.checkedIds.has(n.id) &&
-          !Object.hasOwn(bodies, n.id),
-      );
-      if (!missing) return bodies;
-      return fail(
-        rest.length > 0
-          ? `${missing.title} ${t("export.settings.validation.moreCount", { count: rest.length })}`
-          : missing.title,
-      );
+      const missing = selected.filter((n) => !Object.hasOwn(bodies, n.id));
+      return missing.length > 0 ? failScenes(missing) : bodies;
     } catch (err) {
       return run.isCurrent() ? fail(d2aFailureText(err, String(err))) : null;
     } finally {

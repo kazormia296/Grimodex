@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { useState, useSyncExternalStore } from "react";
 import {
   act,
   render,
@@ -7,12 +8,17 @@ import {
   screen,
   fireEvent,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { toast } from "sonner";
 import { ExportDialog } from "./ExportDialog";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
-import { discardAllAutoSaves, useAutoSave } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAutoSavesForEntity,
+  useAutoSave,
+} from "@/hooks/useAutoSave";
 import {
   RETIRED_SAVE_OP_TYPE,
   useExternalWriteStore,
@@ -22,10 +28,10 @@ import {
 // mocks
 // ---------------------------------------------------------------------------
 
-const { selectRows, saveTextFile, currentProjectId } = vi.hoisted(() => ({
+const { selectRows, saveTextFile, project } = vi.hoisted(() => ({
   selectRows: vi.fn(),
   saveTextFile: vi.fn(),
-  currentProjectId: vi.fn(() => "project-1"),
+  project: { id: "project-1", listeners: new Set<() => void>() },
 }));
 
 vi.mock("react-i18next", () => ({
@@ -37,6 +43,15 @@ vi.mock("react-i18next", () => ({
     },
   }),
 }));
+
+// 呼び方を確かめられるように包むだけで、中身は本物を呼ぶ
+vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAutoSave")>();
+  return {
+    ...actual,
+    flushAutoSavesForEntity: vi.fn(actual.flushAutoSavesForEntity),
+  };
+});
 
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -124,7 +139,15 @@ vi.mock("@/features/project/api", () => ({
 }));
 
 vi.mock("@/features/project/projectStore", () => ({
-  getCurrentProjectId: currentProjectId,
+  getCurrentProjectId: () => project.id,
+  useCurrentProjectId: () =>
+    useSyncExternalStore(
+      (listener) => {
+        project.listeners.add(listener);
+        return () => project.listeners.delete(listener);
+      },
+      () => project.id,
+    ),
 }));
 
 vi.mock("@/lib/exportFile", () => ({
@@ -183,15 +206,17 @@ function deferred<T>() {
 }
 
 /** 保存を待っている本文の欄を 1 つ置く。 */
-function pendingSceneSave(saveFn: () => Promise<void>) {
+function pendingSceneSave(
+  saveFn: () => Promise<void>,
+  id = "scene-1",
+  documentKey = () => ({
+    kind: "tree" as const,
+    id,
+    storage: "database" as const,
+  }),
+) {
   const { result } = renderHook(() =>
-    useAutoSave(saveFn, 60_000, {
-      documentKey: () => ({
-        kind: "tree",
-        id: "scene-1",
-        storage: "database",
-      }),
-    }),
+    useAutoSave(saveFn, 60_000, { documentKey }),
   );
   act(() => result.current.schedule());
   return result;
@@ -209,7 +234,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
-  currentProjectId.mockReturnValue("project-1");
+  project.id = "project-1";
   selectRows.mockReset();
   selectRows.mockImplementation(async () => [sceneRow("{}")]);
   saveTextFile.mockReset();
@@ -561,7 +586,9 @@ describe("ExportDialog の出力する本文", () => {
     fireEvent.click(exportButton());
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("export.dialog.exportFailed"),
+      expect(toast.error).toHaveBeenCalledWith(
+        "export.dialog.exportFailed: 第一話",
+      ),
     );
     expect(saveTextFile).not.toHaveBeenCalled();
   });
@@ -596,6 +623,19 @@ function expectNoOutput() {
 
 const ACTIONS = { 書き出し: exportButton, コピー: copyButton };
 type Action = keyof typeof ACTIONS;
+
+function switchProject(id: string) {
+  act(() => {
+    project.id = id;
+    project.listeners.forEach((listener) => listener());
+  });
+}
+
+/** 製品と同じく、閉じる要求で画面を外す。 */
+function DialogHost() {
+  const [shown, setShown] = useState(true);
+  return shown ? <ExportDialog open onClose={() => setShown(false)} /> : null;
+}
 
 describe("ExportDialog を閉じた後と作品を切り替えた後", () => {
   it.each<[Action, "外す" | "閉じる"]>([
@@ -663,6 +703,22 @@ describe("ExportDialog を閉じた後と作品を切り替えた後", () => {
   );
 
   it.each<Action>(["書き出し", "コピー"])(
+    "%sの読込み中に作品が切り替わると、ダイアログを閉じて出力しない",
+    async (action) => {
+      const gates = holdSelects();
+      render(<DialogHost />);
+      fireEvent.click(ACTIONS[action]());
+      await waitFor(() => expect(gates).toHaveLength(2));
+
+      switchProject("project-2");
+      expect(screen.queryByTestId("export-dialog")).toBeNull();
+      await answer(gates[1], "本文");
+
+      expectNoOutput();
+    },
+  );
+
+  it.each<Action>(["書き出し", "コピー"])(
     "%sの読込み中に作品が切り替わると、出力しない",
     async (action) => {
       const gates = holdSelects();
@@ -670,7 +726,7 @@ describe("ExportDialog を閉じた後と作品を切り替えた後", () => {
       fireEvent.click(ACTIONS[action]());
       await waitFor(() => expect(gates).toHaveLength(2));
 
-      currentProjectId.mockReturnValue("project-2");
+      switchProject("project-2");
       await answer(gates[1], "本文");
 
       expectNoOutput();
@@ -679,6 +735,23 @@ describe("ExportDialog を閉じた後と作品を切り替えた後", () => {
 });
 
 describe("ExportDialog の二度押しと失敗の文", () => {
+  it.each<Action>(["書き出し", "コピー"])(
+    "%sが成功した後に同じ画面でもう一度押すと、2 回目も出力する",
+    async (action) => {
+      saveTextFile.mockResolvedValue("out.txt");
+      const output = action === "書き出し" ? saveTextFile : clipboardWriteText;
+      render(<ExportDialog open onClose={vi.fn()} />);
+      const button = ACTIONS[action]();
+
+      fireEvent.click(button);
+      await waitFor(() => expect(output).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+
+      await waitFor(() => expect(output).toHaveBeenCalledTimes(2));
+    },
+  );
+
   it.each<Action>(["書き出し", "コピー"])(
     "%sを同じ描画の中で二度押し、もう一方も押した時は、一度だけ出力する",
     async (action) => {
@@ -701,12 +774,9 @@ describe("ExportDialog の二度押しと失敗の文", () => {
     },
   );
 
-  it.each([
-    ["mcp.write", "externalWrite.conflictBody"],
-    [RETIRED_SAVE_OP_TYPE, "externalWrite.retiredSaveBody"],
-  ])(
-    "競合(%s)で保存を止めている時は、競合の知らせの文を出す",
-    async (opType, message) => {
+  it.each(["mcp.write", RETIRED_SAVE_OP_TYPE])(
+    "競合(%s)で保存を止めている時も、場面の題名だけを知らせる",
+    async (opType) => {
       render(<ExportDialog open onClose={vi.fn()} />);
       const save = pendingSceneSave(async () => {});
       act(() => {
@@ -732,7 +802,7 @@ describe("ExportDialog の二度押しと失敗の文", () => {
 
       await waitFor(() =>
         expect(toast.error).toHaveBeenCalledWith(
-          `export.dialog.exportFailed: ${message}`,
+          "export.dialog.exportFailed: 第一話",
         ),
       );
       expect(saveTextFile).not.toHaveBeenCalled();
@@ -760,5 +830,160 @@ describe("ExportDialog の二度押しと失敗の文", () => {
       ),
     );
     expect(saveTextFile).not.toHaveBeenCalled();
+  });
+});
+
+/** 場面を足し、読込みはすべての場面の行を返す。 */
+function addScenes(count: number) {
+  for (let i = 0; i < count; i += 1) {
+    const n = NODES.length + 1;
+    NODES.push({
+      id: `scene-${n}`,
+      parentId: null,
+      nodeType: "scene",
+      sortOrder: `a${String(n).padStart(4, "0")}`,
+      title: n === 2 ? "第二話" : `場面 ${n}`,
+    } as unknown as TreeNodeData);
+  }
+  const rows = NODES.map((node) => ({ id: node.id, content: "{}" }));
+  selectRows.mockImplementation(async () => rows);
+}
+
+/** 場面ごとの保存の確かめの呼び出しを記録する。 */
+function watchSceneFlushes() {
+  const flush = vi.mocked(flushAutoSavesForEntity);
+  const real = flush.getMockImplementation()!;
+  const seen = {
+    settled: [] as string[],
+    running: 0,
+    peak: 0,
+    startedAt: 0,
+    settledAt: 0,
+    restore: () => flush.mockImplementation(real),
+  };
+  flush.mockImplementation(async (kind, id) => {
+    seen.startedAt ||= performance.now();
+    seen.running += 1;
+    seen.peak = Math.max(seen.peak, seen.running);
+    try {
+      await real(kind, id);
+    } finally {
+      seen.running -= 1;
+      seen.settled.push(id);
+      seen.settledAt = performance.now();
+    }
+  });
+  return seen;
+}
+
+describe("ExportDialog が待つ保存の範囲", () => {
+  let seen: ReturnType<typeof watchSceneFlushes>;
+  beforeEach(() => {
+    seen = watchSceneFlushes();
+  });
+  afterEach(() => {
+    seen.restore();
+  });
+
+  it("500 場面で保存待ちが無ければ、並行に確かめてすぐ返る", async () => {
+    addScenes(499);
+    render(<ExportDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() => expect(saveTextFile).toHaveBeenCalledTimes(1), {
+      timeout: 20_000,
+    });
+    expect(seen.settled).toHaveLength(500);
+    expect(seen.peak).toBe(500);
+    expect(seen.settledAt - seen.startedAt).toBeLessThan(500);
+  }, 60_000);
+
+  it("保存中の場面がある時は、その場面の保存が終わるまで書き出さない", async () => {
+    addScenes(1);
+    const gate = deferred<void>();
+    render(<ExportDialog open onClose={vi.fn()} />);
+    pendingSceneSave(() => gate.promise, "scene-2");
+
+    fireEvent.click(exportButton());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(seen.settled).toEqual(["scene-1"]);
+    expect(selectRows).toHaveBeenCalledTimes(1);
+    expect(saveTextFile).not.toHaveBeenCalled();
+
+    await act(async () => gate.resolve());
+
+    await waitFor(() => expect(saveTextFile).toHaveBeenCalledTimes(1));
+  });
+
+  it("選んだ場面の保存に失敗した時は、その場面の題名を知らせる", async () => {
+    addScenes(1);
+    render(<ExportDialog open onClose={vi.fn()} />);
+    pendingSceneSave(async () => {
+      throw new Error("write failed");
+    }, "scene-2");
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "export.dialog.exportFailed: 第二話",
+      ),
+    );
+    expect(saveTextFile).not.toHaveBeenCalled();
+  });
+
+  it("保存に失敗した場面が複数ある時は、最初の題名と残りの件数を知らせる", async () => {
+    addScenes(1);
+    render(<ExportDialog open onClose={vi.fn()} />);
+    for (const id of ["scene-1", "scene-2"]) {
+      pendingSceneSave(async () => {
+        throw new Error("write failed");
+      }, id);
+    }
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "export.dialog.exportFailed: 第一話 export.settings.validation.moreCount(1)",
+      ),
+    );
+    expect(saveTextFile).not.toHaveBeenCalled();
+  });
+
+  it("選んでいない場面の保存の失敗では、書き出しを止めない", async () => {
+    addScenes(1);
+    render(<ExportDialog open onClose={vi.fn()} />);
+    const save = vi.fn(async () => {
+      throw new Error("write failed");
+    });
+    pendingSceneSave(save, "scene-2");
+    fireEvent.click(
+      within(screen.getByText("第二話").parentElement!).getByRole("checkbox"),
+    );
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() => expect(saveTextFile).toHaveBeenCalledTimes(1));
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("鍵を読めない保存欄の失敗は、選んだ場面の失敗に数えない", async () => {
+    render(<ExportDialog open onClose={vi.fn()} />);
+    const save = vi.fn(async () => {
+      throw new Error("write failed");
+    });
+    pendingSceneSave(save, "scene-1", () => {
+      throw new Error("key unavailable");
+    });
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() => expect(saveTextFile).toHaveBeenCalledTimes(1));
+    expect(save).toHaveBeenCalled();
   });
 });
