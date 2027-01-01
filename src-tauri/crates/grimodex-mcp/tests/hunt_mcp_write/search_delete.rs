@@ -163,6 +163,24 @@ fn non_ascii_case_difference_still_matches() {
 }
 
 #[test]
+fn search_sends_one_text_block_when_not_truncated() {
+    let w = Work::new();
+    let mut c = w.start();
+    c.ok(
+        "create_codex_entry",
+        json!({"request_id":"new","type_slug":"character","name":"Probe","content":"普通の文"}),
+    );
+    let reply = c.request(
+        "tools/call",
+        json!({"name":"search_project","arguments":{"scope":"codex","query":"Probe"}}),
+    );
+    let blocks = reply["result"]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1, "{reply}");
+    let hits: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{hits}");
+}
+
+#[test]
 fn tag_match_lists_each_entry_once() {
     let w = Work::new();
     let mut c = w.start();

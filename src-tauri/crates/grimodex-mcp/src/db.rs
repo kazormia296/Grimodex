@@ -845,6 +845,7 @@ fn read_codex_like_page(
     project_id: &str,
     like_pattern: &str,
     offset: i64,
+    rows: i64,
 ) -> Result<Vec<CodexCandidate>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.name, COALESCE(e.summary, ''), COALESCE(e.content, ''),
@@ -855,7 +856,7 @@ fn read_codex_like_page(
          ORDER BY e.rowid LIMIT ?3 OFFSET ?4"
     ))?;
     let rows = stmt.query_map(
-        params![project_id, like_pattern, CODEX_SEARCH_PAGE, offset],
+        params![project_id, like_pattern, rows, offset],
         |row| {
             Ok(CodexCandidate {
                 id: row.get(0)?,
@@ -876,6 +877,7 @@ fn read_codex_fts_page(
     match_expr: &str,
     patterns: &[String],
     offset: i64,
+    rows: i64,
 ) -> Result<Vec<CodexCandidate>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.name, COALESCE(e.summary, ''), COALESCE(e.content, ''),
@@ -887,7 +889,7 @@ fn read_codex_fts_page(
          ORDER BY rank, e.rowid LIMIT ?3 OFFSET ?4"
     ))?;
     let rows = stmt.query_map(
-        params![match_expr, project_id, CODEX_SEARCH_PAGE, offset],
+        params![match_expr, project_id, rows, offset],
         |row| {
             let name: String = row.get(1)?;
             let aliases: String = row.get(4)?;
@@ -942,8 +944,21 @@ fn codex_visible_text(content: &str) -> String {
     }
 }
 
+/// 作品の候補を読む区切り（一回に読む行）と、全体で読む上限。
+#[derive(Clone, Copy)]
+struct CodexScan {
+    page: i64,
+    cap: i64,
+}
+
+const CODEX_SCAN: CodexScan = CodexScan {
+    page: CODEX_SEARCH_PAGE,
+    cap: CODEX_SEARCH_SCAN_CAP,
+};
+
 /// 候補を区切って読み進め、名前・別名・概要・タグで当たった物と、
 /// AI が読む本文で当たった物だけを残す。保存の形式の語（キーや属性）だけで当たった物は外す。
+/// 上限で読み切れず、続きの候補が残った時だけ、英語の知らせ（1 文）を返す。
 fn search_codex_hits(
     conn: &Connection,
     project_id: &str,
@@ -951,9 +966,10 @@ fn search_codex_hits(
     match_expr: &str,
     use_like: bool,
     limit: i64,
-) -> Result<Vec<SearchResult>> {
+    scan: CodexScan,
+) -> Result<(Vec<SearchResult>, Option<String>)> {
     if limit <= 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     // 当て直す語は、索引が使った語と同じ並びにする：LIKE は全体、索引は 3 文字以上の各語。
     // 索引（trigram）は Unicode の大小を畳むので、索引の経路は小文字に揃えて比べる。LIKE は ASCII だけなので今のまま。
@@ -969,9 +985,9 @@ fn search_codex_hits(
     let mut offset = 0i64;
     loop {
         let page = if use_like {
-            read_codex_like_page(conn, project_id, &like_pattern, offset)?
+            read_codex_like_page(conn, project_id, &like_pattern, offset, scan.page)?
         } else {
-            read_codex_fts_page(conn, project_id, match_expr, &patterns, offset)?
+            read_codex_fts_page(conn, project_id, match_expr, &patterns, offset, scan.page)?
         };
         let read = page.len() as i64;
         for row in page {
@@ -996,30 +1012,83 @@ fn search_codex_hits(
                     summary_unreadable: summary.unreadable,
                 });
                 if results.len() as i64 >= limit {
-                    return Ok(results);
+                    return Ok((results, None));
                 }
             }
         }
         offset += read;
-        if read < CODEX_SEARCH_PAGE {
-            return Ok(results);
+        if read < scan.page {
+            return Ok((results, None));
         }
-        if offset >= CODEX_SEARCH_SCAN_CAP {
+        if offset >= scan.cap {
+            // 上限まで読んだ。続きの候補が無ければ（ちょうど上限の件数）知らせない。
+            let more = if use_like {
+                read_codex_like_page(conn, project_id, &like_pattern, offset, 1)?
+            } else {
+                read_codex_fts_page(conn, project_id, match_expr, &patterns, offset, 1)?
+            };
+            if more.is_empty() {
+                return Ok((results, None));
+            }
+            let returned = results.len();
             tracing::warn!(
                 scanned = offset,
+                returned,
                 "codex search reached the scan cap; results may be incomplete"
             );
-            return Ok(results);
+            let notice = format!(
+                "Search stopped at the scan limit after reading {offset} codex entries and returned {returned} codex match(es); \
+                 later matches may be missing, so retry with one longer, more distinctive word."
+            );
+            return Ok((results, Some(notice)));
         }
     }
 }
 
+/// 検索の結果と、作品の検索が上限で打ち切った時だけの知らせ。
+pub fn search_fts_with_notice(
+    conn: &Connection,
+    project_id: &str,
+    query: &str,
+    scope: &str,
+    limit: u32,
+) -> Result<(Vec<SearchResult>, Option<String>)> {
+    search_fts_scan(conn, project_id, query, scope, limit, CODEX_SCAN)
+}
+
+/// 作品の読み進めの上限を呼び手が決める版（小さい上限の試験に使う）。
+fn search_fts_scan(
+    conn: &Connection,
+    project_id: &str,
+    query: &str,
+    scope: &str,
+    limit: u32,
+    scan: CodexScan,
+) -> Result<(Vec<SearchResult>, Option<String>)> {
+    let mut notice = None;
+    let results = search_fts_inner(conn, project_id, query, scope, limit, &mut notice, scan)?;
+    Ok((results, notice))
+}
+
+#[cfg(test)]
 pub fn search_fts(
     conn: &Connection,
     project_id: &str,
     query: &str,
     scope: &str,
     limit: u32,
+) -> Result<Vec<SearchResult>> {
+    search_fts_with_notice(conn, project_id, query, scope, limit).map(|(results, _)| results)
+}
+
+fn search_fts_inner(
+    conn: &Connection,
+    project_id: &str,
+    query: &str,
+    scope: &str,
+    limit: u32,
+    notice: &mut Option<String>,
+    scan: CodexScan,
 ) -> Result<Vec<SearchResult>> {
     grimodex_db::fts::register_summary_plain(conn)?;
     let mut results: Vec<SearchResult> = Vec::new();
@@ -1089,8 +1158,19 @@ pub fn search_fts(
         let conn = snapshot.as_deref().unwrap_or(conn);
         let codex_use_like =
             use_like || grimodex_db::codex_fts::codex_fts_pending(conn).unwrap_or(true);
-        let hits = search_codex_hits(conn, project_id, query, &match_expr, codex_use_like, lim)?;
+        let (hits, codex_notice) = search_codex_hits(
+            conn,
+            project_id,
+            query,
+            &match_expr,
+            codex_use_like,
+            lim,
+            scan,
+        )?;
         results.extend(hits);
+        if codex_notice.is_some() {
+            *notice = codex_notice;
+        }
         if let Some(snapshot) = snapshot {
             snapshot.commit()?;
         }
@@ -7815,6 +7895,95 @@ pub(crate) mod tests {
     #[test]
     fn mcp_codex_rank_ties_trigram() {
         assert_mcp_codex_tie_order("trigram", "studies");
+    }
+
+    #[test]
+    fn codex_search_notice_only_when_candidates_remain_past_the_scan_cap() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'a', 'p1', 'character', 'synthetic studies'),
+                (84, 'b', 'p1', 'character', 'synthetic studies'),
+                (126, 'c', 'p1', 'character', 'synthetic studies');",
+        )
+        .unwrap();
+        grimodex_db::fts::register_summary_plain(&conn).unwrap();
+        let scan = |cap| CodexScan { page: 1, cap };
+        let run = |cap| {
+            search_codex_hits(&conn, "p1", "studies", "", true, 10, scan(cap)).unwrap()
+        };
+        let (hits, notice) = run(2);
+        assert_eq!(hits.len(), 2);
+        let notice = notice.expect("a candidate remains past the cap");
+        assert!(notice.contains("reading 2 codex entries"), "{notice}");
+        assert!(notice.contains("returned 2 codex match(es)"), "{notice}");
+        let (hits, notice) = run(3);
+        assert_eq!(hits.len(), 3);
+        assert!(notice.is_none(), "ending exactly at the cap is complete");
+        let (hits, notice) = run(10);
+        assert_eq!(hits.len(), 3);
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn codex_search_notice_follows_the_same_rule_on_the_index_path() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'a', 'p1', 'character', 'synthetic studies'),
+                (84, 'b', 'p1', 'character', 'synthetic studies'),
+                (126, 'c', 'p1', 'character', 'synthetic studies');
+             CREATE VIRTUAL TABLE codex_fts USING fts5(
+                 name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram'
+             );
+             INSERT INTO codex_fts(name, aliases, summary, tags_cache, content, entry_id)
+             SELECT name, aliases, summary, tags_cache, content, id FROM codex_entries;",
+        )
+        .unwrap();
+        grimodex_db::fts::register_summary_plain(&conn).unwrap();
+        let run = |cap| {
+            search_codex_hits(
+                &conn,
+                "p1",
+                "studies",
+                &to_fts_match("studies"),
+                false,
+                10,
+                CodexScan { page: 1, cap },
+            )
+            .unwrap()
+        };
+        let (hits, notice) = run(2);
+        assert_eq!(hits.len(), 2);
+        let notice = notice.expect("a candidate remains past the cap");
+        assert!(notice.contains("reading 2 codex entries"), "{notice}");
+        assert!(notice.contains("returned 2 codex match(es)"), "{notice}");
+        let (hits, notice) = run(3);
+        assert_eq!(hits.len(), 3);
+        assert!(notice.is_none(), "ending exactly at the cap is complete");
+    }
+
+    #[test]
+    fn codex_search_sends_no_notice_when_the_limit_is_met_first() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        conn.execute_batch(
+            "INSERT INTO codex_entries(rowid, id, project_id, type, name) VALUES
+                (42, 'a', 'p1', 'character', 'synthetic studies'),
+                (84, 'b', 'p1', 'character', 'synthetic studies'),
+                (126, 'c', 'p1', 'character', 'synthetic studies');",
+        )
+        .unwrap();
+        grimodex_db::fts::register_summary_plain(&conn).unwrap();
+        let scan = CodexScan { page: 1, cap: 2 };
+        let (hits, notice) = search_fts_scan(&conn, "p1", "studies", "codex", 2, scan).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(notice.is_none(), "the limit was met before the cap");
+        let (hits, notice) = search_fts_scan(&conn, "p1", "studies", "codex", 10, scan).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(notice.unwrap().contains("returned 2 codex match(es)"));
     }
 
     #[test]
