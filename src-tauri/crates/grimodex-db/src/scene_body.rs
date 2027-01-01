@@ -95,23 +95,23 @@ fn had_payoff_mark(content_json: &str, foreshadow_id: &str) -> bool {
     serde_json::from_str::<Value>(content_json).is_ok_and(|doc| walk(&doc, foreshadow_id))
 }
 
-/// Foreshadow ids whose payoff mark the stored body carries.
-fn payoff_mark_ids(content_json: &str) -> HashSet<String> {
-    fn walk(node: &Value, ids: &mut HashSet<String>) {
+/// The `id_attr` of every mark of one kind that the stored body carries.
+fn mark_ids(content_json: &str, mark_type: &str, id_attr: &str) -> HashSet<String> {
+    fn walk(node: &Value, mark_type: &str, id_attr: &str, ids: &mut HashSet<String>) {
         for mark in node["marks"].as_array().into_iter().flatten() {
-            if mark["type"] == "foreshadowPayoff" {
-                if let Some(id) = mark["attrs"]["foreshadowId"].as_str() {
+            if mark["type"] == mark_type {
+                if let Some(id) = mark["attrs"][id_attr].as_str() {
                     ids.insert(id.to_string());
                 }
             }
         }
         for child in node["content"].as_array().into_iter().flatten() {
-            walk(child, ids);
+            walk(child, mark_type, id_attr, ids);
         }
     }
     let mut ids = HashSet::new();
     if let Ok(doc) = serde_json::from_str::<Value>(content_json) {
-        walk(&doc, &mut ids);
+        walk(&doc, mark_type, id_attr, &mut ids);
     }
     ids
 }
@@ -1021,7 +1021,7 @@ fn write_scene_body_bundle(
                 // the mark on whatever text now sits at the old range.
                 for foreshadow_id in stored_content
                     .as_deref()
-                    .map(payoff_mark_ids)
+                    .map(|content| mark_ids(content, "foreshadowPayoff", "foreshadowId"))
                     .unwrap_or_default()
                 {
                     if marked_payoffs.contains(&foreshadow_id) {
@@ -1042,8 +1042,16 @@ fn write_scene_body_bundle(
                         touched_roots.insert(foreshadow_id);
                     }
                 }
-                // A deleted setup cannot make a non-empty document authoritative for orphaning.
-                if !valid_setup_ids.is_empty() || payload.doc_content_size <= 2 {
+                // A body that has text but no setup mark at all may never have
+                // received its marks, so it only speaks for the setups whose mark
+                // the stored body carried: this save removed those.
+                let speaks_for_all = !valid_setup_ids.is_empty() || payload.doc_content_size <= 2;
+                let removed_setups = stored_content
+                    .as_deref()
+                    .filter(|content| !speaks_for_all && content.contains("foreshadowSetup"))
+                    .map(|content| mark_ids(content, "foreshadowSetup", "setupId"))
+                    .unwrap_or_default();
+                if speaks_for_all || !removed_setups.is_empty() {
                     let valid: HashSet<&str> = valid_setup_ids
                         .iter()
                         .map(String::as_str)
@@ -1064,7 +1072,10 @@ fn write_scene_body_bundle(
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     drop(statement);
                     for (id, foreshadow_id, is_orphan) in existing {
-                        if !valid.contains(id.as_str()) && is_orphan != 1 {
+                        if !valid.contains(id.as_str())
+                            && is_orphan != 1
+                            && (speaks_for_all || removed_setups.contains(&id))
+                        {
                             let changed = conn.execute(
                                 "UPDATE foreshadow_setups
                                     SET is_orphan = 1, updated_at = ?1

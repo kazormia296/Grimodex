@@ -193,6 +193,15 @@ describe("Browser Foreshadow aggregate OCC", () => {
         },
       }),
     ).rejects.toThrow("FORESHADOW_VERSION_MISMATCH");
+    await expect(
+      mock.invoke("foreshadow_resolve_orphan", {
+        payload: {
+          setupId: "child-setup",
+          action: "discard",
+          baseVersion: 1,
+        },
+      }),
+    ).rejects.toThrow("FORESHADOW_SETUP_NOT_ORPHANED");
 
     expect(
       await query(
