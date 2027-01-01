@@ -1,5 +1,6 @@
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { Mapping, StepMap } from "@tiptap/pm/transform";
+import { clipPreview } from "./placedBeatPreview";
 
 const SCENE_BEAT_NODE_NAME = "sceneBeat";
 const MAX_PREVIEW_BEATS = 8;
@@ -46,11 +47,13 @@ export interface SceneBeatIndexUpdate {
 }
 
 function normalizePreview(text: string): string {
-  return text
-    .trim()
-    .replace(/[\n\r\t]+/g, " ")
-    .trim()
-    .slice(0, MAX_PREVIEW_CHARS);
+  return clipPreview(
+    text
+      .trim()
+      .replace(/[\n\r\t]+/g, " ")
+      .trim(),
+    MAX_PREVIEW_CHARS,
+  );
 }
 
 function snapshotSceneBeat(
