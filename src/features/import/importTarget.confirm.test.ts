@@ -3,6 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => ({
   createNewProject: vi.fn(),
   blockIfUnlicensed: vi.fn(() => false),
+  guardInlineAiBeforeLeave: vi.fn(() => false),
+}));
+vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
+  guardInlineAiBeforeLeave: h.guardInlineAiBeforeLeave,
 }));
 vi.mock("@/features/project/projectStore", () => ({
   useProjectStore: {
@@ -25,6 +29,7 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
   beforeEach(() => {
     vi.clearAllMocks();
     h.blockIfUnlicensed.mockReturnValue(false);
+    h.guardInlineAiBeforeLeave.mockReturnValue(false);
     registerActiveTurnStopper({ isActive: () => true, stop });
   });
   afterEach(() => {
@@ -73,6 +78,20 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
     expect(useChatStopConfirmStore.getState().request).toBeNull();
     expect(stop).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    "提案の差分が未確定なら、応答を止めず作品も作らない（応答中: %s）",
+    async (active) => {
+      registerActiveTurnStopper({ isActive: () => active, stop });
+      h.guardInlineAiBeforeLeave.mockReturnValue(true);
+      await expect(
+        prepareImportTarget("newProject", { title: "A" }),
+      ).rejects.toBeInstanceOf(ProjectCreateDeclinedError);
+      expect(useChatStopConfirmStore.getState().request).toBeNull();
+      expect(stop).not.toHaveBeenCalled();
+      expect(h.createNewProject).not.toHaveBeenCalled();
+    },
+  );
 
   it("書込みが制限されている時は、応答を止める確認を出さない", async () => {
     h.blockIfUnlicensed.mockReturnValue(true);

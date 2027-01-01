@@ -25,7 +25,7 @@ it("開いている窓の上に出て押せ、Escape は確認だけを閉じる
       <AnimatedOverlay
         open
         onClose={closeBelow}
-        className="h-[80vh] w-[80vw] bg-background"
+        className="w-full max-w-md rounded-lg p-6"
       >
         <input aria-label="下の入力" defaultValue="Volume 2" />
       </AnimatedOverlay>

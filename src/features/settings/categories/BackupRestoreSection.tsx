@@ -98,13 +98,15 @@ export function BackupRestoreSection() {
       setConfirmFile(null);
       return;
     }
+    // 確認の窓が出る前の二度押しで、同じ答えから二つの復元を始めない。
+    setRestoringFile(b.fileName);
     // 生成中の応答があれば、復元の静止に入る前に中断を確認する（断れば何も始めない）。
     const stopDecision = confirmStopActiveTurn("restore", "workspace_switch");
     if (stopDecision !== true && !canProceedAfterChatStop(await stopDecision)) {
+      setRestoringFile(null);
       setConfirmFile(null);
       return;
     }
-    setRestoringFile(b.fileName);
     try {
       await restoreBackupWithWorkspaceAuthority(b.fileName);
       toast.success(t("settings.data.restoreSuccess"));

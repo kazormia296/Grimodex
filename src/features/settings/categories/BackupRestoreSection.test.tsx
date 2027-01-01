@@ -429,6 +429,8 @@ describe("BackupRestoreSection", () => {
         screen.getByRole("button", { name: "全体を置換して復元" }),
       );
       const request = useChatStopConfirmStore.getState().request;
+      // 確認の窓が出る前の二度押しは、同じ答えを二重に待たない。
+      fireEvent.click(screen.getByTestId("backup-restore-backup.db"));
       expect(
         apiMock.restoreBackupWithWorkspaceAuthority,
       ).not.toHaveBeenCalled();

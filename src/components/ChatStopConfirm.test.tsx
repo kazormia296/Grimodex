@@ -7,14 +7,13 @@ import {
   screen,
   fireEvent,
 } from "@testing-library/react";
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import {
   canProceedAfterChatStop,
   confirmStopActiveTurn,
   useChatStopConfirmStore,
 } from "@/application/lifecycle/chatStopConfirm";
-import { CHAT_STOP_CONFIRM_TRANSLATIONS } from "@/application/lifecycle/chatStopConfirmTranslations";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { ChatStopConfirmHost } from "./ChatStopConfirmHost";
 
@@ -30,9 +29,10 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     registerActiveTurnStopper({ isActive: () => active, stop });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     useChatStopConfirmStore.getState().request?.answer(false);
     cleanup();
+    await i18n.changeLanguage("ja");
   });
 
   it("生成中でなければ、確認を出さずに同期で通す", () => {
@@ -113,27 +113,30 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     expect(stop).toHaveBeenCalledOnce();
   });
 
-  it("復元の確認は、応答が残らないことを伝える", async () => {
+  it.each([
+    [
+      "ja",
+      "中断して復元しますか？復元後の作品には、この応答は残りません。",
+      "中断して復元",
+    ],
+    [
+      "en",
+      "Stop it and restore? This response will not be in the restored project.",
+      "Stop and restore",
+    ],
+  ])("復元の確認は、応答が残らないことを伝える: %s", async (lng, text, ok) => {
+    await i18n.changeLanguage(lng);
     render(<ChatStopConfirmHost />);
     let decision!: ReturnType<typeof confirmStopActiveTurn>;
     act(() => {
       decision = confirmStopActiveTurn("restore", "workspace_switch");
     });
-    fireEvent.click(
-      await screen.findByRole(
-        "button",
-        { name: "中断して復元" },
-        { timeout: 5_000 },
-      ),
-    );
+    expect(
+      await screen.findByText(text, {}, { timeout: 5_000 }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: ok }));
     expect(canProceedAfterChatStop(await decision)).toBe(true);
     expect(stop).toHaveBeenCalledExactlyOnceWith("workspace_switch");
-    expect(CHAT_STOP_CONFIRM_TRANSLATIONS.ja.chatStop.restoreDescription).toBe(
-      "中断して復元しますか？復元後の作品には、この応答は残りません。",
-    );
-    expect(CHAT_STOP_CONFIRM_TRANSLATIONS.en.chatStop.restoreDescription).toBe(
-      "Stop it and restore? This response will not be in the restored project.",
-    );
   });
 
   it("Escape は確認だけを閉じ、下の窓へ届かない", async () => {
