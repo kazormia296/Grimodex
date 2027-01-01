@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { RubyNode } from "@/features/editor/RubyNode";
 import { useAnnotationStore } from "./annotationStore";
 import { applyTypoFixAndResolve } from "./typoFix";
 import type { PostEffectAnnotation } from "./types";
@@ -164,5 +165,83 @@ describe("applyTypoFixAndResolve", () => {
       ann("a1", "シュミレーション", "シミュレーション", 0, 8),
     );
     expect(result.applied).toBe(false);
+  });
+
+  it("ルビをまたぐ一致は適用せず、本文もルビも変えない（A1）", async () => {
+    const editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark, RubyNode],
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "春の" },
+              { type: "ruby", attrs: { base: "海", annotation: "うみ" } },
+              { type: "text", text: "の色" },
+            ],
+          },
+        ],
+      },
+    });
+    const before = editor.getJSON();
+    const result = await applyTypoFixAndResolve(
+      editor,
+      ann("a1", "のの", "の", 3, 5),
+    );
+    expect(result.applied).toBe(false);
+    expect(editor.getJSON()).toEqual(before);
+    editor.destroy();
+  });
+
+  it("同じ語が二つあるとき、保存位置（バイト）にぴったり合う方だけを直す（A2）", async () => {
+    const editor = makeEditor("\u3000𠮷田に合う。靴が合う。");
+    const result = await applyTypoFixAndResolve(
+      editor,
+      ann("a1", "合う", "会う", 13, 15),
+    );
+    expect(result.applied).toBe(true);
+    expect(editor.getText()).toBe("\u3000𠮷田に会う。靴が合う。");
+    editor.destroy();
+  });
+
+  it("置換した文字だけ ai の印になり、前後の人の印は変わらない", async () => {
+    const editor = new Editor({
+      extensions: [StarterKit, AuthorshipMark],
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "前",
+                marks: [{ type: "authorship", attrs: { source: "human" } }],
+              },
+              { type: "text", text: "シュミレーション" },
+              { type: "text", text: "後" },
+            ],
+          },
+        ],
+      },
+    });
+    const result = await applyTypoFixAndResolve(
+      editor,
+      ann("a1", "シュミレーション", "シミュレーション", 3, 27),
+    );
+    expect(result.applied).toBe(true);
+    const spans: [string, string | null][] = [];
+    editor.state.doc.descendants((node) => {
+      if (!node.isText) return;
+      const m = node.marks.find((mk) => mk.type.name === "authorship");
+      spans.push([node.text ?? "", (m?.attrs.source as string) ?? null]);
+    });
+    expect(spans).toEqual([
+      ["前", "human"],
+      ["シミュレーション", "ai"],
+      ["後", null],
+    ]);
+    editor.destroy();
   });
 });

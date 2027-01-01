@@ -5,67 +5,99 @@ export interface ResolvedRange {
   to: number;
 }
 
-interface TextSegment {
-  startInFlat: number;
-  pmPos: number;
-  length: number;
+/**
+ * 平文（prosemirrorToText と同じ文字列）と、平文の各単位（UTF-16）の PM 位置。
+ * 段落の区切りの改行は PM 位置を持たず -1 になる。ルビなどの原子は平文に入らない。
+ */
+export interface RawText {
+  text: string;
+  pmAt: number[];
 }
 
-interface FlatDoc {
-  flat: string;
-  segments: TextSegment[];
-}
-
-function buildFlatDoc(doc: ProseMirrorNode): FlatDoc {
-  const segments: TextSegment[] = [];
-  let flat = "";
-  doc.descendants((node, pos) => {
-    if (node.isText && node.text) {
-      segments.push({
-        startInFlat: flat.length,
-        pmPos: pos,
-        length: node.text.length,
-      });
-      flat += node.text;
-    }
-  });
-  return { flat, segments };
-}
-
-function flatIndexToPm(
-  segments: TextSegment[],
-  flatIdx: number,
-  prefer: "start" | "end",
-): number | null {
-  // For "start": prefer the next segment when on a boundary (flatIdx is the
-  // first char of a span, so we want the leading edge inside that segment).
-  // For "end": prefer the current segment so the trailing edge sits at the
-  // very end of the matched text, not the leading edge of the next segment
-  // (which would be one paragraph break away in PM-space).
-  for (const seg of segments) {
-    const start = seg.startInFlat;
-    const end = seg.startInFlat + seg.length;
-    if (prefer === "start") {
-      if (flatIdx >= start && flatIdx < end) {
-        return seg.pmPos + (flatIdx - start);
+/** 送られる本文（prosemirrorToText）と同じ平文を、PM 位置つきで作る。 */
+export function buildRawText(doc: ProseMirrorNode): RawText {
+  let text = "";
+  const pmAt: number[] = [];
+  const visit = (node: ProseMirrorNode, contentStart: number): void => {
+    // 原子（ルビなど）と中身の無い段落は平文に何も出さない（改行も出さない）。
+    if (node.isLeaf || node.childCount === 0) return;
+    node.forEach((child, offset) => {
+      const at = contentStart + offset;
+      if (child.isText) {
+        const t = child.text ?? "";
+        for (let i = 0; i < t.length; i++) {
+          text += t[i];
+          pmAt.push(at + i);
+        }
+        return;
       }
+      visit(child, at + 1);
+      if (
+        child.childCount > 0 &&
+        (child.type.name === "paragraph" || child.type.name === "heading")
+      ) {
+        text += "\n";
+        pmAt.push(-1);
+      }
+    });
+  };
+  visit(doc, 0);
+  return { text, pmAt };
+}
+
+/** Rust の空白（Unicode の White_Space）。 */
+const WHITESPACE = /\p{White_Space}/u;
+
+export interface NormalizedText {
+  /** 空白を一つの半角空白にまとめ、前後を落とした文字列（UTF-16 単位）。 */
+  text: string;
+  /** text の各単位が平文のどの単位から来たか。末尾に平文の長さの番兵を持つ。 */
+  map: number[];
+}
+
+/**
+ * Rust の `normalize_ws_indexed`（src-tauri/crates/grimodex-post-effect/src/lib.rs:2059-2090）と
+ * 同じ規則で空白を正規化し、正規化後の位置を平文の位置へ戻す写像を作る。
+ */
+export function normalizeWithMap(raw: string): NormalizedText {
+  let text = "";
+  const map: number[] = [];
+  let prevWord = false;
+  let pendingSpace = -1;
+  for (let i = 0; i < raw.length; ) {
+    const ch = String.fromCodePoint(raw.codePointAt(i)!);
+    if (WHITESPACE.test(ch)) {
+      if (prevWord) pendingSpace = i;
+      prevWord = false;
     } else {
-      if (flatIdx > start && flatIdx <= end) {
-        return seg.pmPos + (flatIdx - start);
+      if (pendingSpace >= 0 && text.length > 0) {
+        map.push(pendingSpace);
+        text += " ";
       }
+      pendingSpace = -1;
+      for (let u = 0; u < ch.length; u++) map.push(i);
+      text += ch;
+      prevWord = true;
     }
+    i += ch.length;
   }
-  // Edge cases: empty doc, or flatIdx at the very start/end of all segments.
-  if (segments.length === 0) return null;
-  if (prefer === "start") {
-    const last = segments[segments.length - 1]!;
-    if (flatIdx === last.startInFlat + last.length)
-      return last.pmPos + last.length;
-  } else {
-    const first = segments[0]!;
-    if (flatIdx === first.startInFlat) return first.pmPos;
+  map.push(raw.length);
+  return { text, map };
+}
+
+/**
+ * UTF-8 のバイト位置を、平文の UTF-16 単位の位置へ換算する。
+ * 文字の境界に当たらなければ -1。Rust の保存位置（バイト）を比べるためのもの。
+ */
+function byteOffsetToUnit(text: string, bytes: number): number {
+  let b = 0;
+  for (let i = 0; i < text.length; ) {
+    if (b === bytes) return i;
+    const cp = text.codePointAt(i)!;
+    b += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    i += cp > 0xffff ? 2 : 1;
   }
-  return null;
+  return b === bytes ? text.length : -1;
 }
 
 /** 範囲に、テキストでない行内の原子（ルビなど）が一つでも入るか。 */
@@ -83,33 +115,19 @@ function spansInlineAtom(
 }
 
 /**
- * Find every occurrence of `needle` in `haystack`. Returns flat-string indices.
- */
-function findAllOccurrences(haystack: string, needle: string): number[] {
-  const out: number[] = [];
-  if (!needle) return out;
-  let from = 0;
-  while (from <= haystack.length - needle.length) {
-    const i = haystack.indexOf(needle, from);
-    if (i === -1) break;
-    out.push(i);
-    from = i + 1;
-  }
-  return out;
-}
-
-/**
  * Resolve an annotation's true PM range in the editor doc.
  *
  * Priority:
  * 1. If `rangeStart`/`rangeEnd` already point at a PM range whose text equals
  *    `textSnapshot`, use as-is. This is the happy path after a save-roundtrip
  *    through `extractAnnotationMarks` (which writes PM positions).
- * 2. Otherwise search the doc for `textSnapshot` and pick the occurrence
- *    closest to `rangeStart` (treated as a rough char-position hint — the
- *    Rust backend writes a byte offset into the whitespace-normalized
- *    plain text, so the hint is approximate but useful for disambiguating
- *    multiple matches).
+ * 2. Otherwise search the plain text (the same text the AI saw, with
+ *    whitespace normalized as Rust does) for `textSnapshot`. A match is
+ *    kept only if it does not cross a paragraph break or an inline atom
+ *    (ruby). `rangeStart` is the Rust UTF-8 byte offset into the plain text;
+ *    if a kept match starts exactly there, it is chosen. Otherwise it is
+ *    chosen only when it is the sole match. Several matches without an exact
+ *    hit are not resolved (null), so the fix is not applied to a wrong place.
  * 3. If `textSnapshot` is empty or unmatched, return null (orphan).
  */
 export function resolveAnnotationRange(
@@ -142,33 +160,44 @@ export function resolveAnnotationRange(
     }
   }
 
-  // (2) Search the flat doc text for textSnapshot.
+  // (2) Search the normalized plain text for the normalized snapshot.
   if (!textSnapshot) return null;
-  const { flat, segments } = buildFlatDoc(doc);
-  // ルビ（平文に入らない行内の原子）をまたぐ一致は、置換でルビを消すので選ばない。
-  const occurrences = findAllOccurrences(flat, textSnapshot).filter((idx) => {
-    const from = flatIndexToPm(segments, idx, "start");
-    const to = flatIndexToPm(segments, idx + textSnapshot.length, "end");
-    return from != null && to != null && !spansInlineAtom(doc, from, to);
-  });
-  if (occurrences.length === 0) return null;
+  const needle = normalizeWithMap(textSnapshot).text;
+  if (!needle) return null;
+  const raw = buildRawText(doc);
+  const norm = normalizeWithMap(raw.text);
 
-  // Pick the occurrence closest to the (approximate) hint. When hint is
-  // missing or all distances tie, return the first occurrence.
-  const hint = rangeStart ?? 0;
-  let bestFlatIdx = occurrences[0]!;
-  let bestDist = Math.abs(bestFlatIdx - hint);
-  for (let i = 1; i < occurrences.length; i++) {
-    const idx = occurrences[i]!;
-    const d = Math.abs(idx - hint);
-    if (d < bestDist) {
-      bestDist = d;
-      bestFlatIdx = idx;
-    }
+  const candidates: { from: number; to: number; rawStart: number }[] = [];
+  for (
+    let k = norm.text.indexOf(needle);
+    k !== -1;
+    k = norm.text.indexOf(needle, k + needle.length)
+  ) {
+    const rawStart = norm.map[k]!;
+    // 番兵は次の文字の位置なので、段落の末尾の改行まで含む。一致の最後の文字で切る。
+    let rawEnd = norm.map[k + needle.length]!;
+    while (rawEnd > rawStart && WHITESPACE.test(raw.text[rawEnd - 1]!))
+      rawEnd--;
+    // 段落をまたぐ一致は、置換で段落の区切りを壊すので選ばない。
+    if (raw.pmAt.slice(rawStart, rawEnd).includes(-1)) continue;
+    const from = raw.pmAt[rawStart]!;
+    const to = raw.pmAt[rawEnd - 1]! + 1;
+    // ルビをまたぐ一致は、置換でルビを消すので選ばない。
+    if (spansInlineAtom(doc, from, to)) continue;
+    candidates.push({ from, to, rawStart });
   }
 
-  const from = flatIndexToPm(segments, bestFlatIdx, "start");
-  const to = flatIndexToPm(segments, bestFlatIdx + textSnapshot.length, "end");
-  if (from == null || to == null || from >= to) return null;
-  return { from, to };
+  // 保存位置（バイト）を平文の単位へ換算し、そこにぴったり一致があれば選ぶ。
+  const hint =
+    rangeStart != null && rangeStart >= 0
+      ? byteOffsetToUnit(raw.text, rangeStart)
+      : -1;
+  const exact = candidates.find((c) => c.rawStart === hint);
+  if (exact) return { from: exact.from, to: exact.to };
+  // ぴったり無くて、候補が一つだけならそれを選ぶ。複数なら適用しない（近さでは選ばない）。
+  if (candidates.length === 1) {
+    const only = candidates[0]!;
+    return { from: only.from, to: only.to };
+  }
+  return null;
 }

@@ -1,7 +1,12 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from "vitest";
 import { Schema } from "@tiptap/pm/model";
-import { resolveAnnotationRange } from "./resolveAnnotationRange";
+import { prosemirrorToText } from "@/lib/prosemirror";
+import {
+  buildRawText,
+  normalizeWithMap,
+  resolveAnnotationRange,
+} from "./resolveAnnotationRange";
 
 const schema = new Schema({
   nodes: {
@@ -172,5 +177,119 @@ describe("resolveAnnotationRange（ルビをまたぐ引用）", () => {
     });
     // PM: 0=<p>, 1=春, 2=の, 3=ルビ, 4=の, 5=色
     expect(r).toEqual({ from: 4, to: 6 });
+  });
+});
+
+describe("resolveAnnotationRange（保存位置の換算と選び方）", () => {
+  it("保存位置（UTF-8 バイト）を平文の単位に換算し、ぴったり合う一致を選ぶ（A2）", () => {
+    // 平文「\u3000𠮷田に合う。靴が合う。」。「合う」は二つ。13 バイトは一つ目の「合」。
+    const doc = makeDoc("\u3000𠮷田に合う。靴が合う。");
+    const r = resolveAnnotationRange(doc, {
+      rangeStart: 13,
+      rangeEnd: 15,
+      textSnapshot: "合う",
+    });
+    // PM: 0=<p>, 1=\u3000, 2-3=𠮷, 4=田, 5=に, 6=合, 7=う
+    expect(r).toEqual({ from: 6, to: 8 });
+  });
+
+  it("ぴったり合う位置が無く、候補が複数なら適用しない（近い物は選ばない）", () => {
+    const doc = makeDoc("甲乙甲乙");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 100,
+        rangeEnd: 101,
+        textSnapshot: "甲",
+      }),
+    ).toBeNull();
+  });
+
+  it("保存位置が無く、候補が複数なら適用しない", () => {
+    const doc = makeDoc("甲乙甲乙");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: null,
+        rangeEnd: null,
+        textSnapshot: "甲",
+      }),
+    ).toBeNull();
+  });
+
+  it("ぴったり合う位置が無くても、候補が一つならそれを選ぶ", () => {
+    const doc = makeDoc("甲乙丙");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 100,
+        rangeEnd: 101,
+        textSnapshot: "丙",
+      }),
+    ).toEqual({ from: 3, to: 4 });
+  });
+
+  it("二段落目の一致は、段落の区切りを含む平文の位置で換算する", () => {
+    // 平文「甲乙\n甲丙\n」。二つ目の「甲」は平文の 3 単位目、保存位置は 7 バイト。
+    const doc = makeDoc("甲乙", "甲丙");
+    const r = resolveAnnotationRange(doc, {
+      rangeStart: 7,
+      rangeEnd: 10,
+      textSnapshot: "甲",
+    });
+    // PM: 0=<p>, 1=甲, 2=乙, 3=</p>, 4=<p>, 5=甲
+    expect(r).toEqual({ from: 5, to: 6 });
+  });
+});
+
+const rubyDoc = () =>
+  rubySchema.node("doc", null, [
+    rubySchema.node("paragraph", null, [
+      rubySchema.text("春の"),
+      rubySchema.node("ruby", { base: "海", annotation: "うみ" }),
+      rubySchema.text("の色"),
+    ]),
+  ]);
+
+describe("正規化と平文（Rust の normalize_ws_indexed と同じ規則）", () => {
+  // 期待値は src-tauri/crates/grimodex-post-effect/src/lib.rs:2059-2090 の関数を
+  // そのまま rustc で走らせた結果（文字ごとの UTF-16 位置の組）から取った。
+  it("全角空白は半角空白一つにまとめ、元の全角空白の位置を写す", () => {
+    const n = normalizeWithMap("甲\u3000乙");
+    expect(n.text).toBe("甲 乙");
+    expect(n.map).toEqual([0, 1, 2, 3]);
+  });
+
+  it("空の段落は平文に改行を入れず、段落の区切りは空白として写す", () => {
+    const raw = buildRawText(makeDoc("甲", "", "乙")).text;
+    expect(raw).toBe("甲\n乙\n");
+    const n = normalizeWithMap(raw);
+    expect(n.text).toBe("甲 乙");
+    expect(n.map).toEqual([0, 1, 2, 4]);
+  });
+
+  it("絵文字（サロゲート対）は二単位とも先頭の位置を写す", () => {
+    const n = normalizeWithMap("🙂甲");
+    expect(n.text).toBe("🙂甲");
+    expect(n.map).toEqual([0, 0, 2, 3]);
+  });
+
+  it("結合文字は落とさず、基底の文字と同じ位置を保つ", () => {
+    const n = normalizeWithMap("か\u3099甲");
+    expect(n.text).toBe("か\u3099甲");
+    expect(n.map).toEqual([0, 1, 2, 3]);
+  });
+
+  it("ルビの親文字は平文に入らず、改行は末尾の空白として落ちる", () => {
+    const raw = buildRawText(rubyDoc()).text;
+    expect(raw).toBe("春のの色\n");
+    const n = normalizeWithMap(raw);
+    expect(n.text).toBe("春のの色");
+    expect(n.map).toEqual([0, 1, 2, 3, 5]);
+  });
+
+  it("平文は prosemirrorToText と同じ（段落・空の段落・ルビ）", () => {
+    for (const doc of [makeDoc("甲", "", "乙"), rubyDoc()]) {
+      expect(buildRawText(doc).text).toBe(
+        prosemirrorToText(JSON.stringify(doc.toJSON())),
+      );
+    }
   });
 });
