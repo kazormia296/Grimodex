@@ -70,6 +70,16 @@ impl WorkspaceOwner {
         Ok(owner)
     }
 
+    fn takeover_owner(&self, db: &Database, run_id: &str) -> anyhow::Result<String> {
+        let previous = row_owner(db, run_id)?;
+        // 閉鎖できなかった承認を、再開や置き換えで引き継がない。
+        anyhow::ensure!(
+            previous == self.id || db_runs::get_pending_approval(db, run_id)?.is_none(),
+            "AGENT_RUN_UNFINISHED_SESSION_EXISTS"
+        );
+        Ok(previous)
+    }
+
     fn lock_foreign_owner(&self, id: &str) -> anyhow::Result<Option<File>> {
         if id == self.id {
             return Ok(None);
@@ -929,7 +939,7 @@ impl Backend {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_start_superseding(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: SupersedingPayload| {
-            let old_owner = row_owner(db, &input.old_run_id)?;
+            let old_owner = owner.takeover_owner(db, &input.old_run_id)?;
             let result = db_runs::start_superseding_run(
                 db,
                 &input.old_run_id,
@@ -1073,7 +1083,7 @@ impl Backend {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_claim(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: ClaimPayload| {
-            let old_owner = row_owner(db, &input.run_id)?;
+            let old_owner = owner.takeover_owner(db, &input.run_id)?;
             let gate = match &input.gate {
                 ClaimGatePayload::Allowed {} => ResumeGate::Allowed,
                 ClaimGatePayload::Blocked { detail } => ResumeGate::Blocked(*detail),
@@ -1377,17 +1387,8 @@ impl Backend {
             let mut recovered = Vec::new();
             for old_owner in db_runs::list_owners_to_recover(db)? {
                 if old_owner != owner.id {
-                    // この process の owner の承認待ちは、次の起動まで残す。
-                    let recover = if PROCESS_OWNER_IDS
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
-                        .contains(&old_owner)
-                    {
-                        db_runs::recover_owner
-                    } else {
-                        db_runs::recover_other_process_owner
-                    };
-                    let result = recover(
+                    // 同じ process の旧 owner も、別の窓が lock を保持していれば回収できない。
+                    let result = db_runs::recover_other_process_owner(
                         db,
                         &owner.path,
                         &old_owner,

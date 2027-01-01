@@ -283,7 +283,7 @@ fn detached_pending_follows_execution_across_reused_call_ids() {
 }
 
 #[test]
-fn detached_interruption_keeps_the_original_execution_but_stops_decisions() {
+fn detached_renderer_loss_keeps_the_original_execution_but_stops_decisions() {
     let db = setup(RunRoute::Mastra);
     open_detached_approval(&db, &approval("a", "r", "owner", 0)).unwrap();
     append(&db, "after", CapabilityState::NotIssued).unwrap();
@@ -294,7 +294,7 @@ fn detached_interruption_keeps_the_original_execution_but_stops_decisions() {
         "owner",
         ActiveStatus::Running,
         1,
-        InterruptReason::AppShutdown,
+        InterruptReason::RendererLost,
     )
     .unwrap();
     let interrupted = DetachedApproval {
