@@ -39,7 +39,7 @@ it("応答待ちに作品が切り替わっても使用量は開始時の作品�
   vi.spyOn(contextBuilder, "ensureTokenizer").mockResolvedValue(undefined);
   vi.spyOn(contextBuilder, "countTokens").mockReturnValue(2);
   vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
-  vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(1);
+  vi.spyOn(chatApi, "listMessages").mockResolvedValue(messages);
   vi.spyOn(chatApi, "sendChatMessageWithThinking").mockImplementation(
     async () => {
       useTreeStore.setState({ projectId: "p2" });
