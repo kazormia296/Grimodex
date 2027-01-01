@@ -994,7 +994,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   writeContext: undoWrite.acquire(),
                   baseVersion: captured.version,
                 },
-              ).catch(rethrowDeleteError);
+              ).catch(async (error: unknown) => {
+                // 応答が失われても画面を DB に合わせる。
+                await get().loadEntries({ afterWrite: () => true });
+                return rethrowDeleteError(error);
+              });
               recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {
                 stickies.rememberDeleted(
@@ -1039,7 +1043,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
               {
                 writeContext: redoWrite.acquire(),
               },
-            );
+            ).catch(async (error: unknown) => {
+              await get().loadEntries({ afterWrite: () => true });
+              throw error;
+            });
             recordWrite(captured.id);
             await stickies.restore(captured.id);
             redoWrite.committed();
@@ -1731,7 +1738,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 sourceChatMessageId: captured.sourceChatMessageId ?? undefined,
               },
               { writeContext: undoWrite.acquire(), linkReceiptId },
-            );
+            ).catch(async (error: unknown) => {
+              await get().loadEntries({ afterWrite: () => true });
+              throw error;
+            });
             recordWrite(captured.id);
             // 作成が済んでから、保留中のゴミ箱の記録を外す。
             cancelPendingTrash(trashTempId);
@@ -1759,7 +1769,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                   writeContext: redoWrite.acquire(),
                   collectLinks: true,
                 },
-              ).catch(rethrowDeleteError);
+              ).catch(async (error: unknown) => {
+                await get().loadEntries({ afterWrite: () => true });
+                return rethrowDeleteError(error);
+              });
               linkReceiptId = deleted?.linkSnapshot?.receiptId;
               recordDeletion(captured.id, authority, deleted);
               if (deleted?.deletedStickies) {

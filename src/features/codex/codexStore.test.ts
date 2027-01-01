@@ -2781,4 +2781,56 @@ describe("codexStore", () => {
       expect(findCodexUpdateEvent()).toBeFalsy();
     });
   });
+
+  describe("履歴の取消し・やり直しで書込みの応答が失われた時", () => {
+    it("作成の取消しで削除が済んでいたら、画面から項目を外す", async () => {
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await useCodexStore.getState().create({
+        type: "character",
+        name: mockEntry.name,
+      });
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toContain(
+        mockEntry.id,
+      );
+
+      // DB では削除済みだが、応答は失われた。読み直しは空を返す。
+      mockDeleteCodexEntry.mockRejectedValueOnce(new Error("lost response"));
+      mockListCodexEntries.mockResolvedValue([]);
+      await useGlobalHistoryStore
+        .getState()
+        .undo()
+        .catch(() => undefined);
+
+      expect(useCodexStore.getState().entries.map((e) => e.id)).not.toContain(
+        mockEntry.id,
+      );
+    });
+
+    it("項目の削除の取消しで作成が済んでいたら、画面に項目を出す", async () => {
+      useCodexStore.setState({
+        entries: [mockEntry],
+        selectedEntry: mockEntry,
+        completionTargets: [],
+      });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+      await useCodexStore.getState().remove(mockEntry.id);
+      expect(useCodexStore.getState().entries.map((e) => e.id)).not.toContain(
+        mockEntry.id,
+      );
+
+      // DB では復元済みだが、応答は失われた。読み直しは項目を返す。
+      mockCreateCodexEntry.mockRejectedValueOnce(new Error("lost response"));
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await useGlobalHistoryStore
+        .getState()
+        .undo()
+        .catch(() => undefined);
+
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toContain(
+        mockEntry.id,
+      );
+    });
+  });
 });
