@@ -228,20 +228,21 @@ pub(crate) fn rebuild_scene_authorship_in_tx(
     now: &str,
     write: SceneWrite<'_>,
 ) -> anyhow::Result<()> {
-    if let SceneWrite::Edit(before) = write {
-        // 改名と本文 patch では、行だけの場面を移行までそのまま扱う。
-        if !scene_doc(before).as_ref().is_some_and(has_authorship)
-            && conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM authorship_spans WHERE node_id = ?1)",
-                [node_id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Ok(());
+    let doc = scene_doc(content);
+    let after_has = doc.as_ref().is_some_and(has_authorship);
+    // 改名・本文 patch は前後とも印がないとき、復元は版に印がないときだけ行を残す。
+    let keep_rows = match write {
+        SceneWrite::Create => false,
+        SceneWrite::Restore => !after_has,
+        SceneWrite::Edit(before) => {
+            !after_has && !scene_doc(before).as_ref().is_some_and(has_authorship)
         }
+    };
+    if keep_rows {
+        return Ok(());
     }
     let mut spans = Vec::new();
-    if let Some(doc) = scene_doc(content) {
+    if let Some(doc) = doc {
         collect_scene_spans(&doc, 0, now, &mut spans);
     }
     write_scene_spans(conn, node_id, &spans, !matches!(write, SceneWrite::Create))
