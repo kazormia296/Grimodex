@@ -623,6 +623,85 @@ it("Agent オフも作品の記憶を初回に作り、想起と既存文脈を�
   );
 });
 
+it("Agent の回は、要約が働かない時に画面の履歴を送り、今回だけを保存する", async () => {
+  const f = await fixture();
+  const row = (text: string, at: number) =>
+    f.native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES (?,?,'user',?,?)",
+      [
+        randomUUID(),
+        f.request.chatSessionId,
+        text,
+        new Date(1000 * at).toISOString(),
+      ],
+      "run",
+    );
+  await row("画面の履歴にある行", 1);
+  await row("画面の履歴に無い行", 2);
+  const request = {
+    ...f.request,
+    messages: [
+      f.request.messages[0]!,
+      { role: "user" as const, content: "画面の履歴にある行" },
+      { role: "assistant" as const, content: "返事" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(f.send.mock.calls[0]![0].messages).toEqual(request.messages);
+  expect(f.read).not.toHaveBeenCalledWith(
+    expect.objectContaining({ operation: "turnHistory" }),
+  );
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as {
+    events: {
+      eventType: string;
+      payload: { request?: { messages?: unknown } };
+    }[];
+  };
+  expect(
+    events
+      .filter(({ eventType }) => eventType === "request.prepared")
+      .map(({ payload }) => payload.request?.messages),
+  ).toEqual([request.messages]);
+  const saved = f.writes.flatMap(({ messages }) => messages ?? []);
+  expect(saved.map(({ role }) => role)).toEqual(["user", "assistant"]);
+  expect(
+    await f.db
+      .prepare("SELECT content FROM chat_messages WHERE session_id=?")
+      .all(request.chatSessionId),
+  ).toHaveLength(4);
+});
+
+it("要約が働かない回は、画面の履歴を含めて枠を数え、超える時は送らない", async () => {
+  const f = await fixture();
+  const request = {
+    ...f.request,
+    messages: [
+      f.request.messages[0]!,
+      {
+        role: "user" as const,
+        content: "長".repeat(f.request.loop.contextWindow),
+      },
+      { role: "assistant" as const, content: "返事" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  expect(await f.generate(request)).toMatchObject({
+    status: "context-window-exceeded",
+  });
+  expect(f.send).not.toHaveBeenCalled();
+});
+
 it.each([
   "complete",
   "tool",
@@ -806,6 +885,8 @@ it("要約を作った会話の次の回は、要約と、要約の後の発言�
       chatMessageId: `reply-${round}`,
       messages: [
         f.request.messages[0]!,
+        { role: "user" as const, content: "画面の履歴の発言" },
+        { role: "assistant" as const, content: "画面の履歴の返答" },
         { role: "user" as const, content: `question-${round}` },
       ],
       loop: { ...f.request.loop, contextWindow: 500_000 },
@@ -1360,6 +1441,8 @@ it("大きさで断った ID を次の応答が承認の引数に使い、作者
   ).toEqual(inputs);
   await f.finish(request, f.context, "completed", result);
 
+  // 保存した行を次の回に送るのは、要約が働く回。
+  await allowSummary(f);
   const next = {
     ...request,
     turnId: randomUUID(),

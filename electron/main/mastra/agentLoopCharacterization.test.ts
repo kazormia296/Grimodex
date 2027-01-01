@@ -4,10 +4,15 @@ vi.mock("../../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/features/chat/agent/toolTurnCache.js")>()),
-  beginAgentToolTurn: () => undefined,
-}));
+vi.mock(
+  "../../../src/features/chat/agent/toolTurnCache.js",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("../../../src/features/chat/agent/toolTurnCache.js")
+    >()),
+    beginAgentToolTurn: () => undefined,
+  }),
+);
 
 import type { AiAuditEventInput } from "../../shared/aiAuditEvents.js";
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
@@ -31,7 +36,10 @@ import {
   type MastraAgentTurnInput,
 } from "./agentRuntime.js";
 import { createMastraAgentTools } from "./agentToolAdapter.js";
-import { loadMastraForTest } from "./agentModel.testSupport.js";
+import {
+  loadMastraForTest,
+  summaryMemoryFixture,
+} from "./agentModel.testSupport.js";
 import {
   restoreDurableMastraHistory,
   type SavedMastraStep,
@@ -1495,7 +1503,13 @@ describe("T-a runtime tool adapter", () => {
 
   it("同じ会話の記憶は前の質問を含み、指示文に添えた関係の道は含まない", async () => {
     const history = new Map<string, { id: string }>();
+    // 保存した行を次の回に送るのは、要約が働く回。
+    const { summary, backend: observations } = summaryMemoryFixture({
+      route: ROUTE,
+      audit: auditHarness().audit,
+    });
     const memoryOwner = new MemoryRuntimeOwner({
+      ...observations,
       memoryResourceRead: async () => '{"id":"resource"}',
       memoryThreadRead: async () =>
         '{"id":"thread","resourceId":"resource","title":"test"}',
@@ -1534,6 +1548,7 @@ describe("T-a runtime tool adapter", () => {
                   backend,
                   projectId: "project",
                   chatSessionId: "thread",
+                  summary,
                 },
               },
             ),
