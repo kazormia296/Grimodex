@@ -1,3 +1,5 @@
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import {
   AiVisibilityUnconfirmedError,
@@ -12,7 +14,11 @@ import {
 import type { CodexSummarySources } from "@/features/codex/context/codexSummaryLines";
 import { listNodes } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { isNoteExclusionPending } from "@/features/tree/noteAiVisibility";
+import {
+  isExcludedNoteNode,
+  isNoteExclusionPending,
+  type NoteSelection,
+} from "@/features/tree/noteAiVisibility";
 
 export interface OmittedSources {
   codex: Set<string>;
@@ -27,10 +33,26 @@ export interface SendSources<T> {
     snapshot: Awaited<ReturnType<typeof readChatCodexVisibility>>,
   ) => ReadonlySet<string>;
   codexIds: readonly string[];
-  noteIds?: readonly string[];
+  explicitCodexIds?: ReadonlySet<string>;
+  notes?: NoteSelection & { ids: readonly string[] };
   summaries?: CodexSummarySources;
   current?: () => boolean;
   without: (omitted: OmittedSources) => T;
+  announce: (omitted: OmittedSources) => void;
+}
+
+export function announceSendExclusions(
+  { codex, notes }: OmittedSources,
+  focusId?: string,
+) {
+  toast.warning(
+    focusId && codex.has(focusId)
+      ? i18next.t("chat.context.layer.FOCUS")
+      : i18next.t("chat.context.decisionSummary", {
+          count: codex.size + notes.size,
+        }),
+    { description: i18next.t("chat.context.decisionExcluded") },
+  );
 }
 
 export async function checkSendExclusions<T>(
@@ -39,12 +61,16 @@ export async function checkSendExclusions<T>(
 ) {
   const { projectId, sceneId, summaries, current } = sources;
   const ids = sources.codexIds.filter((id) => !omitted.codex.has(id));
-  const notes = sources.noteIds?.filter((id) => !omitted.notes.has(id)) ?? [];
+  const notes = sources.notes?.ids.filter((id) => !omitted.notes.has(id)) ?? [];
   const stamp = ids.length ? codexSettingsStamp(ids) : undefined;
   const unchanged = () =>
     (!current || current()) &&
     (stamp === undefined ||
-      !shouldBlockCodexSend(stamp, codexSettingsStamp(ids)));
+      !shouldBlockCodexSend(
+        stamp,
+        codexSettingsStamp(ids),
+        sources.explicitCodexIds,
+      ));
   if (stamp === null || (current && !current()))
     throw new AiVisibilityUnconfirmedError();
   const [codex, rows] = await Promise.all([
@@ -61,6 +87,7 @@ export async function checkSendExclusions<T>(
   } else {
     for (const id of codex) omitted.codex.add(id);
   }
+  if (!sources.notes || !notes.length) return unchanged;
   const saved = new Map(rows.map((row) => [row.id, row]));
   const blockedOnScreen = () => {
     const hidden = new Set(
@@ -77,12 +104,11 @@ export async function checkSendExclusions<T>(
       row?.projectId !== projectId ||
       row.nodeType !== "note" ||
       row.archivedAt != null ||
-      isNoteHiddenFromAi(row)
+      isExcludedNoteNode(row, sources.notes)
     )
       omitted.notes.add(id);
   }
-  if (notes.length) for (const id of blockedOnScreen()) omitted.notes.add(id);
+  for (const id of blockedOnScreen()) omitted.notes.add(id);
   return () =>
-    unchanged() &&
-    (!notes.length || blockedOnScreen().every((id) => omitted.notes.has(id)));
+    unchanged() && blockedOnScreen().every((id) => omitted.notes.has(id));
 }

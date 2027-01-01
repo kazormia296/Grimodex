@@ -242,6 +242,7 @@ describe("エージェント送信のコールバック", () => {
       projectId: deps.turnProjectId,
       codexIds: ["person"],
       without: () => system,
+      announce: vi.fn(),
     };
     sendAgentMessage.mockImplementationOnce(async (_, _tools, context) => {
       expect(context.sendSources).toBe(sendSources);

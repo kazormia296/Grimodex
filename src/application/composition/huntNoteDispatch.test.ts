@@ -28,7 +28,8 @@ import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { getSceneForeshadowContext } from "@/features/foreshadow/api";
-import { loadSceneContent } from "@/features/tree/api";
+import { listNodes, loadSceneContent } from "@/features/tree/api";
+import { useTabStore } from "@/features/editor/tabStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -61,7 +62,9 @@ let saved = note("hidden");
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original()),
   getNode: async (id: string) => (id === "note" ? saved : scene),
-  listNodes: async () => [scene, saved].map(({ content: _, ...row }) => row),
+  listNodes: vi.fn(async () =>
+    [scene, saved].map(({ content: _, ...row }) => row),
+  ),
   listNoteContents: async () => new Map([["note", saved.content]]),
   loadSceneContent: vi.fn(async (id: string) =>
     id === "note" ? saved.content : doc("場面の文章"),
@@ -126,6 +129,16 @@ function person(contextMode: string) {
 let people: ReturnType<typeof person>[] = [];
 let phases: CodexEntryPhase[] = [];
 vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
+vi.mock("@/features/chat/chatApi", async (original) => ({
+  ...(await original()),
+  getSessionForProject: async () => ({ id: "session" }),
+  listPinnedCodexEntries: async () => [
+    { id: "person", pinSource: "manual", withChildren: true },
+  ],
+  listPinnedSnippetEntries: async () => [],
+  listPinnedStickyEntries: async () => [],
+  listSummaries: async () => [],
+}));
 let relations: {
   fromCodexId: string;
   toCodexId: string;
@@ -218,6 +231,7 @@ const sent: {
   command: string;
   mode: string | null | undefined;
   text: string;
+  cacheSegments?: string[] | null;
   executionId: string;
 }[] = [];
 beforeAll(async () => {
@@ -271,6 +285,7 @@ beforeAll(async () => {
           command,
           mode: saved.contextMode,
           text,
+          cacheSegments: args.systemCacheSegments,
           executionId: args.auditContext.executionId,
         });
         if (command === "send_chat_message_stream")
@@ -298,6 +313,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   sent.length = 0;
   usePlotThreadStore.setState({ threads: [], links: [] });
+  useTabStore.setState({ tabs: [], activeTabId: null, activeGroupIndex: 0 });
   publishCurrentProjectId(projectId);
   people = [];
   phases = [];
@@ -430,9 +446,13 @@ for (const mode of ["chat", "agent"] as const) {
       entries: people as never,
       completionTargets: people,
     });
-    const result = await text({ ...request(), mode });
-    expect(result).toContain(summary);
-    expect(result).toContain(old);
+    const prepared = await dispatch({ ...request(), mode });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain(prepared.prompt);
+    expect(sent[0].cacheSegments).toEqual(prepared.cacheSegments ?? null);
+    expect(sent[0].text).toContain(summary);
+    expect(sent[0].text).toContain(old);
+    expect(toast.warning).not.toHaveBeenCalled();
     expect(checkSendExclusions).toHaveBeenCalledTimes(2);
     const [first, last] =
       vi.mocked(checkSendExclusions).mock.invocationCallOrder;
@@ -513,8 +533,41 @@ for (const mode of ["chat", "agent"] as const) {
     );
     expect(second).not.toContain(old);
     expect(second).toContain(summary);
+    expect(toast.warning).not.toHaveBeenCalled();
   });
 }
+it("準備後と監査中の除外を合わせ、最後の照合後に一度だけ知らせる", async () => {
+  load("always");
+  people = [person("always")];
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden")];
+  });
+  const result = await text(request(), undefined, () => {
+    saved = note("hidden");
+  });
+  expect(result).not.toContain(old);
+  expect(result).not.toContain(summary);
+  await expectRebuilt(summary);
+  expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("chat.context.decisionSummary", { count: 2 }),
+    { description: i18next.t("chat.context.decisionExcluded") },
+  );
+  expect(vi.mocked(toast.warning).mock.invocationCallOrder[0]).toBeGreaterThan(
+    vi.mocked(checkSendExclusions).mock.invocationCallOrder.at(-1)!,
+  );
+});
+
+it("照合でノート一覧を読めなければノートを外し、送信時に知らせる", async () => {
+  load("always");
+  const prepared = await dispatch(request(), undefined, () => {
+    vi.mocked(listNodes).mockRejectedValueOnce(new Error("read failed"));
+  });
+  expect(prepared.prompt).toContain(old);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).not.toContain(old);
+  expect(toast.warning).toHaveBeenCalledOnce();
+});
+
 it("取消の追記中に別の項目が除外されたら次の要求を作らない", async () => {
   load("always");
   people = [person("always")];
@@ -603,6 +656,137 @@ const codexRequest = (): ChatContextPreparationInput => ({
   chatScope: "codex",
   scopeAnchorId: "person",
 });
+
+for (const mode of ["suppress", "hidden"] as const) {
+  it.each([
+    ["自動", {}, false],
+    ["@", { mentionedSceneIds: ["note"] }, true],
+    ["固定", { inputPinnedEntryIds: ["note"] }, true],
+    ["項目の @", { mentionedCodexIds: ["note"] }, true],
+  ] as const)(
+    `ノート: %s で準備した後に ${mode}`,
+    async (_, selection, explicit) => {
+      load("always");
+      const prepared = await dispatch(
+        { ...request(), ...selection },
+        undefined,
+        () => {
+          saved = note(mode);
+        },
+      );
+      expect(prepared.prompt).toContain(old);
+      expect(sent).toHaveLength(1);
+      const keep = explicit && mode === "suppress";
+      expect(sent[0].text.includes(old)).toBe(keep);
+      expect(toast.warning).toHaveBeenCalledTimes(keep ? 0 : 1);
+    },
+  );
+
+  it.each([
+    ["自動", request(), false],
+    ["名前の自動検出", { ...request(), outgoingUserMessage: "リノカ" }, false],
+    ["@", { ...request(), mentionedCodexIds: ["person"] }, true],
+    ["入力欄の固定", { ...request(), inputPinnedEntryIds: ["person"] }, true],
+    [
+      "作品の @",
+      {
+        ...request(),
+        chatScope: "project",
+        effectiveSceneId: null,
+        mentionedCodexIds: ["person"],
+      },
+      true,
+    ],
+    ["主題", codexRequest(), true],
+    ["タブ", request(), true],
+  ] as const)(
+    `Codex: %s で準備した後に ${mode}`,
+    async (kind, input, explicit) => {
+      people = [person("always")];
+      if (kind === "タブ") {
+        useTabStore.setState({
+          activeTabId: "person",
+          tabs: [{ nodeId: "person", contentType: "codex", isPreview: false }],
+        });
+      }
+      const prepared = await dispatch(input, undefined, () => {
+        people = [person(mode)];
+      });
+      expect(prepared.prompt).toContain(summary);
+      expect(sent).toHaveLength(1);
+      const keep = explicit && mode === "suppress";
+      expect(sent[0].text.includes(summary)).toBe(keep);
+      expect(toast.warning).toHaveBeenCalledTimes(keep ? 0 : 1);
+    },
+  );
+
+  it.each(["scene", "project"] as const)(
+    `Codex: %s で固定した親の直接の子を準備後に ${mode}`,
+    async (chatScope) => {
+      const child = {
+        ...person("mentioned"),
+        id: "child",
+        parentId: "person",
+        name: "子の名前",
+        summary: "CHILD_SUMMARY",
+      };
+      people = [person("mentioned"), child];
+      const prepared = await dispatch(
+        {
+          ...request(),
+          chatScope,
+          effectiveSceneId: chatScope === "scene" ? "scene" : null,
+          sessionId: "session",
+        },
+        undefined,
+        () => {
+          people = [
+            person(mode === "hidden" ? "mentioned" : mode),
+            { ...child, contextMode: mode },
+          ];
+        },
+      );
+      expect(prepared.prompt).toContain(child.summary);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain(summary);
+      expect(sent[0].text.includes(child.summary)).toBe(mode === "suppress");
+    },
+  );
+}
+
+it.each(["suppress", "hidden", "mentioned"])(
+  "監査中に固定した項目を %s に変更した時の送信判定",
+  async (contextMode) => {
+    people = [person("always")];
+    useCodexStore.setState({
+      entries: people as never,
+      completionTargets: people,
+    });
+    vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+      await useCodexStore
+        .getState()
+        .update("person", { contextMode }, { baseVersion: 7 });
+    });
+    const send = dispatch({ ...request(), sessionId: "session" });
+    if (contextMode === "mentioned") {
+      await expect(send).rejects.toMatchObject({
+        aiVisibilityUnconfirmed: true,
+      });
+      expect(sent).toHaveLength(0);
+      expect(toast.warning).not.toHaveBeenCalled();
+      return;
+    }
+    await send;
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text.includes(summary)).toBe(contextMode === "suppress");
+    expect(cancelAiAuditExecution).toHaveBeenCalledTimes(
+      contextMode === "hidden" ? 1 : 0,
+    );
+    expect(toast.warning).toHaveBeenCalledTimes(
+      contextMode === "hidden" ? 1 : 0,
+    );
+  },
+);
 
 for (const anchor of ["latest", "scene"] as const) {
   it.each(["段階なし", "基本は非公開で後から公開", "最後の段階は非公開"])(

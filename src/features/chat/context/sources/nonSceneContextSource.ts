@@ -1397,7 +1397,19 @@ export async function collectNonSceneContext(
     };
   }
 
-  await recheckCodexContextModes(request, reads, temporalAnchor, deps);
+  const explicitIds = new Set([
+    ...selectionReasonById.keys(),
+    ...manualDirectChildIds,
+  ]);
+  if (focusSubject?.kind === "codex") explicitIds.add(focusSubject.entry.id);
+  if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
+  await recheckCodexContextModes(
+    request,
+    reads,
+    temporalAnchor,
+    deps,
+    explicitIds,
+  );
   return {
     promptInput: {
       approvedCodexRanker,

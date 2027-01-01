@@ -1725,7 +1725,20 @@ export async function collectSceneContext(
   const recalledMessages: RecalledMessageForPromotion[] = episodicRecall.map(
     (message) => ({ messageId: message.messageId, text: message.text }),
   );
-  await recheckCodexContextModes(request, reads, temporalAnchor, deps);
+  // 本文の一致や意味リンクは、作者が今回選んだ @ とは区別する。
+  const explicitIds = new Set([
+    ...explicitPinnedIds,
+    ...request.mentionedCodexIds,
+    ...request.inputPinnedEntryIds,
+  ]);
+  if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
+  await recheckCodexContextModes(
+    request,
+    reads,
+    temporalAnchor,
+    deps,
+    explicitIds,
+  );
   return {
     scene: sceneWithSemanticLinks,
     project,

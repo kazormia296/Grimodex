@@ -46,6 +46,7 @@ export async function checkedSend<T, R>(
             // 除外以外で公開条件が狭まった場合は従来どおり送信を止める。
             if (!allow()) throw new AiVisibilityUnconfirmedError();
             allow = atDispatch;
+            if (before) sources.announce(omitted);
             return true;
           } catch {
             unconfirmed = true;

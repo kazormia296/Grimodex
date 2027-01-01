@@ -192,10 +192,19 @@ function readStamp(stamp: string | null): SettingsStamp | null {
   }
 }
 
-function blocksExposure(before: Exposures | null, now: Exposures | null) {
+const manualOnly = exposures("suppress");
+
+function blocksExposure(
+  before: Exposures | null,
+  now: Exposures | null,
+  explicit: boolean,
+) {
   if (before === null || now === null) return before !== now;
   // 正本の「隠す」判定と同じく explicit-pin で見分け、秘匿の解除も従来どおり止める。
   if ((before[pin] === "excluded") !== (now[pin] === "excluded")) return true;
+  // 明示した項目を「手動のみ」に変えても、今回の選択は取り消されない。
+  if (explicit && now.every((level, i) => level === manualOnly[i]))
+    return false;
   return before.some((level, i) => exposureRank[now[i]] < exposureRank[level]);
 }
 
@@ -203,6 +212,7 @@ function blocksExposure(before: Exposures | null, now: Exposures | null) {
 export function shouldBlockCodexSend(
   before: string | null,
   now: string | null,
+  explicitIds?: ReadonlySet<string>,
 ): boolean {
   const pressed = readStamp(before);
   if (!pressed) return true;
@@ -219,9 +229,10 @@ export function shouldBlockCodexSend(
     return true;
   return entries.some(([id, mode, phases], i) => {
     const [currentId, currentMode, currentPhases] = currentEntries[i];
+    const explicit = explicitIds?.has(id) ?? false;
     if (
       id !== currentId ||
-      blocksExposure(mode, currentMode) ||
+      blocksExposure(mode, currentMode, explicit) ||
       phases.length !== currentPhases.length
     )
       return true;
@@ -230,7 +241,7 @@ export function shouldBlockCodexSend(
       return (
         phaseId !== currentPhaseId ||
         anchor !== currentAnchor ||
-        blocksExposure(override, currentOverride)
+        blocksExposure(override, currentOverride, explicit)
       );
     });
   });

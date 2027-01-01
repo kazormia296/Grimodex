@@ -12,8 +12,7 @@ import {
 } from "@/features/chat/chatSendContext";
 import type { TurnContextRequest } from "@/features/chat/context/prepareTurn";
 import type { ChatContextPlan } from "@/features/chat/context/types";
-import { toast } from "sonner";
-import i18next from "@/lib/i18n";
+import { announceSendExclusions } from "@/features/ai-context/sendExclusion";
 import {
   chatCodexChecks,
   CodexContextReadError,
@@ -31,6 +30,7 @@ const reference = (detail: { value: string; [detailReference]?: string }) =>
 export function chatSendSources(
   request: TurnContextRequest,
   nodes: readonly TreeNodeData[],
+  mentionedNoteIds: ReadonlySet<string>,
   savedTitles: ReadonlyMap<string, string>,
   current: () => boolean,
   input: BuildSystemPromptInput,
@@ -96,14 +96,25 @@ export function chatSendSources(
         noteIds.add(marker.nodeId);
   }
   if (!codexIds.size && !noteIds.size) return;
-  const checkChatCodex = chatCodexChecks.get(request);
-  if (codexIds.size && !checkChatCodex) throw new CodexContextReadError();
+  const codexCheck = chatCodexChecks.get(request);
+  if (codexIds.size && !codexCheck) throw new CodexContextReadError();
   return {
     projectId,
-    checkChatCodex,
+    ...codexCheck,
     current,
     codexIds: [...codexIds],
-    noteIds: [...noteIds],
+    notes: {
+      ids: [...noteIds],
+      effectiveSceneId: sceneId,
+      inputPinnedEntryIds: request.inputPinnedEntryIds,
+      mentionedSceneIds: [...mentionedNoteIds],
+      mentionedCodexIds: request.mentionedCodexIds,
+    },
+    announce: (omitted) =>
+      announceSendExclusions(
+        omitted,
+        focus?.kind === "codex" ? focus.entry.id : undefined,
+      ),
     without({ codex, notes }) {
       const keep = ({ id }: CodexContext) =>
         selectedCodex(id) && !codex.has(id);
@@ -126,7 +137,7 @@ export function chatSendSources(
       const hiddenTitles = new Set([...notes].map((id) => savedTitles.get(id)));
       const hideScene = sceneId !== null && notes.has(sceneId);
       const foreshadow = input.sceneForeshadow;
-      const rebuilt = render({
+      return render({
         ...input,
         scene: hideScene
           ? { id: "", title: "", content: "" }
@@ -191,15 +202,6 @@ export function chatSendSources(
                 ),
               },
       });
-      toast.warning(
-        focus?.kind === "codex" && codex.has(focus.entry.id)
-          ? i18next.t("chat.context.layer.FOCUS")
-          : i18next.t("chat.context.decisionSummary", {
-              count: codex.size + notes.size,
-            }),
-        { description: i18next.t("chat.context.decisionExcluded") },
-      );
-      return rebuilt;
     },
   };
 }

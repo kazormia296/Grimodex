@@ -165,7 +165,10 @@ type VisibilitySnapshot = TemporalResolution & {
 // 送信時も準備と同じ起点と、実際に文脈に使った段階を照合する。
 export const chatCodexChecks = new WeakMap<
   TurnContextRequest,
-  (snapshot: VisibilitySnapshot) => Set<string>
+  {
+    explicitCodexIds: ReadonlySet<string>;
+    checkChatCodex: (snapshot: VisibilitySnapshot) => Set<string>;
+  }
 >();
 
 export function recheckCodexContextModes(
@@ -173,6 +176,7 @@ export function recheckCodexContextModes(
   reads: ReadonlyMap<string, ReadonlySet<string>>,
   anchor: TemporalAnchor,
   deps: CodexContextReadDeps,
+  explicitIds: ReadonlySet<string>,
 ): Promise<void> {
   const { projectId } = request;
   const check = (snapshot: VisibilitySnapshot) => {
@@ -212,13 +216,17 @@ export function recheckCodexContextModes(
     });
     if (prepared.excluded.size) throw new CodexContextReadError();
     if (request.purpose === "send") {
-      chatCodexChecks.set(request, (snapshot) => {
-        if (snapshot.entries.some(({ id }) => !reads.has(id)))
-          throw new CodexContextReadError();
-        const { excluded, manualOnly } = check(snapshot);
-        for (const id of manualOnly)
-          if (!prepared.manualOnly.has(id)) excluded.add(id);
-        return excluded;
+      chatCodexChecks.set(request, {
+        explicitCodexIds: explicitIds,
+        checkChatCodex(snapshot) {
+          if (snapshot.entries.some(({ id }) => !reads.has(id)))
+            throw new CodexContextReadError();
+          const { excluded, manualOnly } = check(snapshot);
+          for (const id of manualOnly)
+            if (!prepared.manualOnly.has(id) && !explicitIds.has(id))
+              excluded.add(id);
+          return excluded;
+        },
       });
     }
   });

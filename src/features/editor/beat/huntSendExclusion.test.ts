@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import * as audit from "@/features/ai-audit/api";
 import { checkSendExclusions } from "@/features/ai-context/sendExclusion";
@@ -236,6 +238,7 @@ for (const [label, run] of [
   it(`${label}: 公開中は概要が届く`, async () => {
     await run();
     expect(sent[0]).toContain(marker);
+    expect(toast.warning).not.toHaveBeenCalled();
     expect(checkSendExclusions).toHaveBeenCalledTimes(2);
     const [first, last] =
       vi.mocked(checkSendExclusions).mock.invocationCallOrder;
@@ -279,5 +282,11 @@ for (const [label, run] of [
       "hidden",
     );
     expect(sent.join("\n")).not.toContain(marker);
+    expect(toast.warning).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(toast.warning).mock.invocationCallOrder[0],
+    ).toBeGreaterThan(
+      vi.mocked(checkSendExclusions).mock.invocationCallOrder.at(-1)!,
+    );
   });
 }

@@ -110,6 +110,7 @@ import {
   canExposeResolvedCodexIdentity,
   isNoteHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
+import { isExcludedNoteNode } from "@/features/tree/noteAiVisibility";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import {
@@ -328,22 +329,6 @@ function splitTreeMentions(
     }
   }
   return { sceneIds, noteIds };
-}
-
-/** 場面の会話で開いたこと自体は「手動のみ」の指定に数えない。 */
-function isExcludedNoteNode(
-  node: { id: string; nodeType: string; contextMode?: string | null },
-  input: ChatContextPreparationInput,
-): boolean {
-  if (isNoteHiddenFromAi(node)) return true;
-  return (
-    node.nodeType === "note" &&
-    node.contextMode === "suppress" &&
-    input.effectiveSceneId !== null &&
-    !input.inputPinnedEntryIds.includes(node.id) &&
-    !input.mentionedSceneIds.includes(node.id) &&
-    !input.mentionedCodexIds.includes(node.id)
-  );
 }
 
 /** AI に渡さないノートの ID と、その題。題は伏線の仕掛け先の照合に使う。 */
@@ -849,6 +834,7 @@ async function prepareCapturedScene(
             sendSources = chatSendSources(
               request,
               screenNodes,
+              noteIds,
               hiddenNotes.savedTitles,
               captured.source.noteScopeCurrent,
               args,
@@ -956,6 +942,7 @@ async function prepareCapturedNonScene(
             sendSources = chatSendSources(
               request,
               treeNodes,
+              noteIds,
               hiddenNotes.savedTitles,
               captured.noteScopeCurrent,
               args,

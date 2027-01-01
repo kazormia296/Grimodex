@@ -1,6 +1,9 @@
 import type { CodexSummarySources } from "@/features/codex/context/codexSummaryLines";
 
-import type { SendSources } from "@/features/ai-context/sendExclusion";
+import {
+  announceSendExclusions,
+  type SendSources,
+} from "@/features/ai-context/sendExclusion";
 import type { InlineAiContext } from "./inlineAiTypes";
 
 export type InlineMessages = { role: string; content: string }[];
@@ -37,6 +40,7 @@ export function bindInlineSendSources(
       summaries: codex,
       codexIds,
       without: (omitted) => without(omitted.codex),
+      announce: announceSendExclusions,
     },
   });
 }
