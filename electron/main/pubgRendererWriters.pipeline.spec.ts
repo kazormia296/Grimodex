@@ -869,6 +869,59 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     }
   });
 
+  it.each([
+    ["作成の直後に作品を切り替えた", "switch"],
+    ["続きの書込みと取り消しが断られた", "denied"],
+  ])("%s時も、取り込んだ AI への渡し方の設定を保つ", async (_name, how) => {
+    const { projectId, rig, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { importCodexEntries } = await renderer(
+      "@/features/import/importApi",
+    );
+    const id = `mode-${how}`;
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    installRendererBridge(rig, async (cmd) => {
+      if (how === "switch") {
+        if (cmd === "codex_create") publishCurrentProjectId("mode-other");
+      } else if (cmd === "codex_update" || cmd === "codex_delete") {
+        throw new Error("denied");
+      }
+    });
+    try {
+      const result = importCodexEntries(destination, [
+        {
+          id,
+          ncId: id,
+          type: "character",
+          name: id,
+          aliases: [],
+          summary: "summary",
+          content: "{}",
+          contextMode: "hidden",
+          tagsCache: "[]",
+        },
+      ]);
+      if (how === "switch")
+        await expect(result).rejects.toMatchObject({
+          name: "ImportDestinationChangedError",
+        });
+      else await expect(result).resolves.toMatchObject({ imported: 0 });
+      expect(
+        await rows(
+          "SELECT project_id, context_mode FROM codex_entries WHERE id = ?",
+          [id],
+        ),
+      ).toEqual([{ project_id: projectId, context_mode: "hidden" }]);
+    } finally {
+      publishCurrentProjectId(projectId);
+      installRendererBridge(rig);
+    }
+  });
+
   it("別作品を表示した時の各書込みの受付を実際の保存先で確かめる", async () => {
     const { projectId, rows, rig } = await workspace();
     const { publishCurrentProjectId } = await renderer(
