@@ -24,6 +24,7 @@ const h = vi.hoisted(() => ({
     projectId: "project-1",
     version: h.state.sceneVersion,
   })),
+  loadAuthorshipSpans: vi.fn(async () => []),
   saveScene: vi.fn(async (_id: string) => {}),
   persistSceneBody: vi.fn(
     async (
@@ -72,6 +73,9 @@ vi.mock("@/lib/shell", async (importOriginal) => ({
 
 vi.mock("@/features/tree/api", () => ({
   loadSceneFull: h.loadSceneFull,
+}));
+vi.mock("@/features/attribution/api", () => ({
+  loadAuthorshipSpans: h.loadAuthorshipSpans,
 }));
 vi.mock("@/features/editor/editorSaveRegistry", () => ({
   saveScene: h.saveScene,
@@ -452,6 +456,29 @@ describe("autoApplyProseProposal — authority", () => {
       reason: "authority-changed",
     });
     expect(h.loadSceneFull).not.toHaveBeenCalled();
+    expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
+    expect(h.persistSceneBody).not.toHaveBeenCalled();
+  });
+
+  it("作者の行を読めなければブラウザーでも確定・保存しない", async () => {
+    const error = new Error("span read failed");
+    h.loadAuthorshipSpans.mockRejectedValueOnce(error);
+
+    await expect(autoApplyProseProposal(proposal())).rejects.toBe(error);
+    expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
+    expect(h.persistSceneBody).not.toHaveBeenCalled();
+  });
+
+  it("作者の行を読む間に権限が失効したら確定・保存しない", async () => {
+    let authoritative = true;
+    h.loadAuthorshipSpans.mockImplementationOnce(async () => {
+      authoritative = false;
+      return [];
+    });
+
+    await expect(
+      autoApplyProseProposal(proposal(), () => authoritative),
+    ).resolves.toEqual({ applied: false, reason: "authority-changed" });
     expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
     expect(h.persistSceneBody).not.toHaveBeenCalled();
   });

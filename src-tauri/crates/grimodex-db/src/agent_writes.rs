@@ -4022,9 +4022,11 @@ fn ensure_codex_history_content_preserved_in_tx(
         "SELECT (?2 AND EXISTS(SELECT 1 FROM editor_stickies
                                WHERE codex_entry_id = ?1 OR phase_id IN
                                  (SELECT id FROM codex_entry_phases WHERE entry_id = ?1)))
-             OR EXISTS(SELECT 1 FROM tree_nodes WHERE location_id = ?1)
+             OR EXISTS(SELECT 1 FROM tree_nodes WHERE location_id = ?1
+                         AND (NOT ?3 OR project_id <> ?4 OR node_type <> 'scene'))
              OR EXISTS(SELECT 1 FROM map_node_positions WHERE codex_entry_id = ?1)
-             OR EXISTS(SELECT 1 FROM events WHERE primary_codex_id = ?1 OR location_codex_id = ?1)
+             OR EXISTS(SELECT 1 FROM events WHERE (primary_codex_id = ?1 OR location_codex_id = ?1)
+                         AND (NOT ?3 OR project_id <> ?4))
              OR (NOT ?3 AND (
                  EXISTS(SELECT 1 FROM scene_codex_pins WHERE entry_id = ?1)
                  OR EXISTS(SELECT 1 FROM codex_quick_pins WHERE entry_id = ?1)
@@ -4033,7 +4035,7 @@ fn ensure_codex_history_content_preserved_in_tx(
                  OR EXISTS(SELECT 1 FROM chat_session_pinned_codex
                             WHERE codex_entry_id = ?1 AND pin_source = 'manual')
                  OR EXISTS(SELECT 1 FROM chat_sessions WHERE codex_anchor_id = ?1)))",
-        rusqlite::params![entry_id, undo_create, links_saved && !undo_create],
+        rusqlite::params![entry_id, undo_create, links_saved && !undo_create, row.project_id],
         |result| result.get(0),
     )?;
     let added = if has_unrestored_content {
@@ -4190,17 +4192,31 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         return Ok(None);
     };
     let mut cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(cascade_value.clone())?;
-    let child_before = cascade
-        .children
-        .iter()
-        .map(|child| {
-            let child_id = child
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Codex child restore snapshot has no id"))?;
-            collect_codex_entry_snapshot(conn, child_id)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut child_before = Vec::new();
+    let deletion = if link_receipt_id.is_some() && !cascade.children.is_empty() {
+        crate::trash_bin::links::history::deletion_sequence(conn, &payload.project_id, journal_id)?
+    } else {
+        None
+    };
+    for child in std::mem::take(&mut cascade.children) {
+        let child_id = child
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Codex child restore snapshot has no id"))?;
+        // 今回の削除で外れたままの子だけを更新と台帳に渡す。残りは控えの照合で数える。
+        if let Some(after) = deletion {
+            if !crate::trash_bin::links::history::detached_child(
+                conn,
+                &payload.project_id,
+                after,
+                child_id,
+            )? {
+                continue;
+            }
+        }
+        child_before.push(collect_codex_entry_snapshot(conn, child_id)?);
+        cascade.children.push(child);
+    }
     let replay_version = journal
         .base_version
         .checked_add(1)
