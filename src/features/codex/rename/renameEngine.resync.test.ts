@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   invoke: vi.fn(),
   notify: vi.fn(),
   scheduleSceneIndex: vi.fn(),
+  scheduleMentionBackfill: vi.fn(),
   currentProjectId: "project-1",
 }));
 
@@ -50,6 +51,9 @@ vi.mock("@/features/project/projectStore", async (importOriginal) => ({
 }));
 
 vi.mock("../mentionRescanQueue", () => ({ enqueueRescan: vi.fn() }));
+vi.mock("../mentionBackfill", () => ({
+  scheduleMentionBackfill: h.scheduleMentionBackfill,
+}));
 vi.mock("@/features/semantic-search/scheduler", async (original) => ({
   ...(await original<typeof import("@/features/semantic-search/scheduler")>()),
   scheduleSceneIndex: h.scheduleSceneIndex,
@@ -152,6 +156,7 @@ beforeEach(() => {
   h.invoke.mockReset();
   h.notify.mockReset();
   h.scheduleSceneIndex.mockClear();
+  h.scheduleMentionBackfill.mockClear();
   h.notify.mockReturnValue("reload");
   h.currentProjectId = PROJECT_ID;
   h.invoke.mockResolvedValue({
@@ -611,6 +616,22 @@ describe("applyRenamePropagation の後の通知", () => {
       expect.anything(),
     );
     expect(h.notify).not.toHaveBeenCalled();
+  });
+
+  it("codex-detail だけを書いた時も、適用・取り消し・やり直しのたびに言及の補いを 1 回予約する", async () => {
+    await apply([
+      occurrence({
+        kind: "codex-detail",
+        refId: "e1",
+        detailDefinitionId: "def-1",
+      }),
+    ]);
+    expect(h.scheduleMentionBackfill.mock.calls).toEqual([[PROJECT_ID]]);
+    for (const replay of ["undo", "redo"] as const) {
+      h.scheduleMentionBackfill.mockClear();
+      await useGlobalHistoryStore.getState()[replay]();
+      expect(h.scheduleMentionBackfill.mock.calls).toEqual([[PROJECT_ID]]);
+    }
   });
 
   it.each([
