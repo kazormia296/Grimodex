@@ -895,6 +895,42 @@ describe("TimelinePanel – arrow key navigation (#3)", () => {
     expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s1"]);
   });
 
+  it("道具の釦に焦点がある時も左右キーで場面が移る", () => {
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    const { getByTestId } = render(<TimelinePanel />);
+    const button = getByTestId("timeline-panel").querySelector("button");
+    expect(button).not.toBeNull();
+    act(() => {
+      button!.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s2"]);
+  });
+
+  it("幅の Splitter（role=separator）に焦点がある時は左右キーで場面が移らない", () => {
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    const { getByTestId } = render(<TimelinePanel />);
+    const panel = getByTestId("timeline-panel");
+    const separator = document.createElement("div");
+    separator.setAttribute("role", "separator");
+    separator.tabIndex = 0;
+    panel.appendChild(separator);
+    act(() => {
+      separator.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s1"]);
+    separator.remove();
+  });
+
   it("ArrowRight with no selection selects first scene", () => {
     const { getByTestId } = render(<TimelinePanel />);
     act(() => {
