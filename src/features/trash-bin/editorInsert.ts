@@ -73,26 +73,28 @@ function spansToContent(
     });
 }
 
+/** 作者の印（authorship）の mark。文字と言及の両方に付ける。 */
+function authorshipMark(source: AuthorshipSource): {
+  type: string;
+  attrs: Record<string, unknown>;
+} {
+  return {
+    type: "authorship",
+    attrs: {
+      source,
+      timestamp: null,
+      model: null,
+      chatMessageId: null,
+      traceId: null,
+    },
+  };
+}
+
 function authoredContent(
   text: string,
   source: AuthorshipSource = "human",
 ): InsertContent {
-  return {
-    type: "text",
-    text,
-    marks: [
-      {
-        type: "authorship",
-        attrs: {
-          source,
-          timestamp: null,
-          model: null,
-          chatMessageId: null,
-          traceId: null,
-        },
-      },
-    ],
-  };
+  return { type: "text", text, marks: [authorshipMark(source)] };
 }
 
 /** source を持たない項目と知らない値は human。 */
@@ -147,6 +149,8 @@ interface RubyInsertOptions {
   allowHardBreak: boolean;
   /** 言及の文字（名前の表を使う）。 */
   mentionText: (attrs: Record<string, unknown>) => string;
+  /** 挿入先に言及の node を置けるか（schema に mention があり、コードの外）。 */
+  mentionNode: boolean;
   /** 行として読む型か（schema の textblock。ビートなど inline を持つ型も含む）。 */
   isTextblock: (type: string) => boolean;
 }
@@ -158,6 +162,22 @@ function inlineRubyContent(
   opts: RubyInsertOptions,
 ): JSONContent[] {
   if (node.type === "mention") {
+    // codex の言及は、置ける所では言及のまま（id・label・role も元のまま）入れる。
+    // 作者の印は文字と同じく付ける。
+    if (
+      opts.mentionNode &&
+      isCodexMentionAttrs(node.attrs ?? undefined) &&
+      node.attrs?.id != null
+    ) {
+      return [
+        {
+          type: "mention",
+          attrs: { ...node.attrs },
+          marks: [authorshipMark(source)],
+        },
+      ];
+    }
+    // 置けない所（コードブロック、言及の無い挿入先）と、codex 以外の言及は文字にする。
     const text = opts.mentionText(node.attrs ?? {});
     return text ? [authoredContent(text, source)] : [];
   }
@@ -395,6 +415,7 @@ export function insertTrashItemIntoEditor(
   // ルビを置けるのは、挿入先の schema に ruby があり、コードブロックの外にいる時だけ。
   // 置けない所では親文字だけで入れる（読みは捨てるが、親文字は消さない）。
   const inCode = editor.state.selection.$from.parent.type.spec.code === true;
+  const mentionNode = !inCode && !!editor.schema.nodes.mention;
   const allowRuby = !inCode && !!editor.schema.nodes.ruby;
   // 改行は、コードブロックの外で、挿入先に hardBreak がある時だけ置く（コードでは "\n" の文字）。
   const allowHardBreak = !inCode && !!editor.schema.nodes.hardBreak;
@@ -431,6 +452,7 @@ export function insertTrashItemIntoEditor(
           allowHardBreak,
           isTextblock,
           mentionText,
+          mentionNode,
         },
       },
       html,

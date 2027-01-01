@@ -137,10 +137,13 @@ export async function dispatchDrop(
       };
     }
     // 言及の文字は今の名前を使う（作品の全件が読み込まれている時だけ。無ければ保存された label）。
+    // AI に見せない（hidden）項目は、文字に落ちる時に名前を使わない（label を使う）。
     const codex = useCodexStore.getState();
     const names = new Map(
       codex.completionTargetsProjectId === getCurrentProjectId()
-        ? codex.completionTargets.map((row) => [row.id, row.name] as const)
+        ? codex.completionTargets
+            .filter((row) => row.contextMode !== "hidden")
+            .map((row) => [row.id, row.name] as const)
         : [],
     );
     const inserted = insertTrashItemIntoEditor(editor, item, names);

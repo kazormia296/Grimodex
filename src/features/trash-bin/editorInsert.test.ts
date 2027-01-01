@@ -5,6 +5,8 @@ import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { RubyNode } from "@/features/editor/RubyNode";
 import { insertTrashItemIntoEditor } from "./editorInsert";
+import { createCodexMentionNodeExtension } from "@/features/codex/CodexMentionExtension";
+import { sceneTextWithCodexMentions } from "@/features/codex/context/codexMentionText";
 import { Plugin } from "@tiptap/pm/state";
 import type { TrashItemData } from "./types";
 
@@ -31,6 +33,35 @@ function parentText(editor: Editor): string {
   return doc.textBetween(0, doc.content.size, "", (leaf) =>
     leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "",
   );
+}
+
+/** 言及の node を持つ挿入先（場面のエディタと同じく mention を登録する）。 */
+function createMentionEditor(content = "<p></p>"): Editor {
+  return new Editor({
+    extensions: [
+      StarterKit,
+      AuthorshipMark,
+      RubyNode,
+      createCodexMentionNodeExtension(),
+    ],
+    content,
+  });
+}
+
+function mentionNodes(
+  editor: Editor,
+): { id: unknown; label: unknown; marks: string[] }[] {
+  const out: { id: unknown; label: unknown; marks: string[] }[] = [];
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === "mention") {
+      out.push({
+        id: node.attrs.id,
+        label: node.attrs.label,
+        marks: node.marks.map((m) => m.type.name),
+      });
+    }
+  });
+  return out;
 }
 
 function makeSnippetItem(body: string): TrashItemData {
@@ -384,6 +415,108 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
       insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
     ).toBe(5);
     expect(parentText(editor)).toBe("前@次郎後");
+  });
+
+  describe("言及を node のまま入れる（挿入先に mention がある時）", () => {
+    const doc = (content: string) =>
+      `{"type":"doc","content":[{"type":"paragraph","content":[${content}]}]}`;
+    const codex = (id: string, label: string) =>
+      `{"type":"mention","attrs":{"id":"${id}","label":"${label}","kind":"codex"}}`;
+    const text = (t: string) => `{"type":"text","text":"${t}"}`;
+
+    it("codex の言及は node のまま入り、id・label を保ち、名前の表の名前で数える", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("c1", "太郎")},${text("後")}`),
+      );
+      expect(
+        insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+      ).toBe(5);
+      expect(mentionNodes(editor)).toEqual([
+        { id: "c1", label: "太郎", marks: ["authorship"] },
+      ]);
+      expect(parentText(editor)).toBe("前後");
+    });
+
+    it("隠した項目（名前の表に無い）の言及は node のまま入り、AI 用の文字に名前も label も出ない", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("h1", "謎の男")},${text("後")}`),
+      );
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(6);
+      expect(mentionNodes(editor)).toHaveLength(1);
+      const aiText = sceneTextWithCodexMentions(editor.state.doc, new Map());
+      expect(aiText).toBe("前後");
+      expect(aiText).not.toContain("謎の男");
+    });
+
+    it("言及を入れた後の取り消しは 1 回で言及ごと戻る", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(doc(`${text("前")},${codex("c1", "太郎")}`));
+      insertTrashItemIntoEditor(editor, item, new Map());
+      expect(mentionNodes(editor)).toHaveLength(1);
+      editor.commands.undo();
+      expect(mentionNodes(editor)).toHaveLength(0);
+      expect(parentText(editor)).toBe("");
+    });
+
+    it("挿入が断られた時は 0 を返し、言及も本文も変えない", () => {
+      const editor = createMentionEditor("<p>直前</p>");
+      editor.registerPlugin(
+        new Plugin({ filterTransaction: (tr) => !tr.docChanged }),
+      );
+      const item = makeSnippetItem(doc(`${text("前")},${codex("c1", "太郎")}`));
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(0);
+      expect(mentionNodes(editor)).toHaveLength(0);
+      expect(parentText(editor)).toBe("直前");
+    });
+
+    it("コードブロックの中では言及を文字にする（名前の表に無ければ label）", () => {
+      const editor = createMentionEditor("<pre><code>x</code></pre>");
+      editor.commands.setTextSelection(2);
+      const item = makeSnippetItem(doc(`${text("前")},${codex("c1", "太郎")}`));
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(4);
+      expect(mentionNodes(editor)).toHaveLength(0);
+      expect(parentText(editor)).toContain("前@太郎");
+    });
+
+    it("codex 以外の言及（kind が scene）は node にせず、label の文字で入る", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(
+        doc(
+          `${text("前")},{"type":"mention","attrs":{"id":"s1","label":"場面","kind":"scene"}},${text("後")}`,
+        ),
+      );
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(5);
+      expect(mentionNodes(editor)).toHaveLength(0);
+      expect(parentText(editor)).toBe("前@場面後");
+    });
+
+    it("保存された HTML の断片の言及も node のまま入り、今の名前で数える", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(
+        '<p>前<span data-type="mention" data-id="c1" data-label="太郎">@太郎</span>後</p>',
+      );
+      expect(
+        insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+      ).toBe(5);
+      expect(mentionNodes(editor)).toHaveLength(1);
+      expect(parentText(editor)).toBe("前後");
+    });
+
+    it("名前の表に無い id（削除済み）の言及を含む場面は、保存して読み直しても壊れない", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("gone", "太郎")}`),
+      );
+      insertTrashItemIntoEditor(editor, item, new Map());
+      const saved = editor.getJSON();
+      const reread = createMentionEditor();
+      reread.commands.setContent(saved);
+      expect(mentionNodes(reread)).toEqual([
+        { id: "gone", label: "太郎", marks: ["authorship"] },
+      ]);
+    });
   });
 
   it("ルビの断片の挿入は、取り消し 1 回で元に戻る", () => {
