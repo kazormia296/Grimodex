@@ -525,7 +525,7 @@ async function indexedWorkspace(route: string, byAgent: boolean) {
       projectId,
       nodeType: "scene",
       title: id,
-      sortOrder: id,
+      sortOrder: `a${index}`,
       content: JSON.stringify({
         type: "doc",
         content: [
@@ -864,6 +864,44 @@ it.each(
     await settled([`${restored}/seed`, `${other}/seed`]);
   },
 );
+
+it("原稿の取り込みの後、入れた場面を 1 回ずつ照合する", async () => {
+  const { settled } = await indexedWorkspace("原稿の取り込み", false);
+  const { importChapters } = await renderer("@/features/import/importApi");
+  const schedule = vi.spyOn(
+    await renderer("@/features/codex/mentionBackfill"),
+    "scheduleMentionBackfill",
+  );
+  const scan = vi.spyOn(
+    await renderer("@/features/editor/beat/bodyMentionApi"),
+    "upsertSceneBodyMentions",
+  );
+  const added = ["new-1", "new-2", "new-3"];
+  try {
+    const { errors, sceneIds } = await importChapters([
+      {
+        id: "chapter",
+        title: "章",
+        scenes: added.map((id) => ({
+          id,
+          title: id,
+          body: "アリスと別人が来た。",
+        })),
+      },
+    ]);
+    expect({ errors, sceneIds }).toEqual({ errors: [], sceneIds: added });
+    await settled([
+      ALICE,
+      ...OTHERS,
+      ...added.flatMap((id) => [`${id}/alice`, `${id}/seed`]),
+    ]);
+    expect(schedule.mock.calls).toEqual([[projectId]]);
+    expect(scan.mock.calls.map(([id]) => id).sort()).toEqual(added);
+  } finally {
+    schedule.mockRestore();
+    scan.mockRestore();
+  }
+});
 
 /** 人が承認した抽出の書込みを 1 件、画面と同じ口で確定する。 */
 async function commitExtraction(

@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import i18next, { changeUiLanguage } from "@/lib/i18n";
 import { IpcInvokeError } from "@/lib/tauri";
 import { ReloadConflictDialog } from "./components/ReloadConflictDialog";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import type { TreeNodeLite } from "@/features/tree/api";
 
 const {
@@ -138,6 +139,10 @@ vi.mock("@/features/chat/chatStore", () => ({
   useChatStore: {
     getState: () => mockChatState,
   },
+}));
+
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: vi.fn(),
 }));
 
 vi.mock("@/features/editor/persistSceneBody", () => ({
@@ -3859,6 +3864,31 @@ describe("外部フォルダの照合", () => {
   afterEach(() => {
     vi.useRealTimers();
     _resetWriteBackTimers();
+  });
+
+  it.each([
+    { title: "新しい場面を全部作り終えた後", failAt: "", created: 3 },
+    { title: "作成が途中で止まった後も", failAt: "d.md", created: 2 },
+  ])("$title、言及の照合を 1 回だけ予約する", async ({ failAt, created }) => {
+    const schedule = vi.mocked(scheduleMentionBackfill);
+    mockRegisterMount.mockResolvedValue(
+      scanFiles("a.md", "b.md", "c.md", "d.md", "e.md"),
+    );
+    mockCreateNode.mockImplementation(async (params) => {
+      expect(schedule).not.toHaveBeenCalled();
+      if (failAt && params.sourceUri === buildSourceUri(root.id, failAt))
+        throw new Error("DB");
+      return node(params);
+    });
+    await initializeExternalMounts({ projectId: "p1" });
+    expect(mockCreateNode).toHaveBeenCalledTimes(created);
+    expect(schedule.mock.calls).toEqual([["p1"]]);
+  });
+
+  it("新しい場面が無い照合では、言及の照合を予約しない", async () => {
+    await initializeExternalMounts({ projectId: "p1" });
+    expect(mockCreateNode).not.toHaveBeenCalled();
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
   });
 
   it("30 日を過ぎた保管分を維持し、同じ場面を再表示して再び保管する", async () => {
