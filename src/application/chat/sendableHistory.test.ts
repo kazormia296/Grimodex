@@ -62,4 +62,54 @@ describe("sendableHistory の返却行と再生成", () => {
       );
     },
   );
+
+  const later = { role: "user", content: "次の質問" } as const;
+  const silent = { role: "assistant", content: "" } as const;
+  const kept = {
+    role: "assistant",
+    content: "途中",
+    metadata: JSON.stringify({ output_truncated: true }),
+  } as const;
+
+  it("空の返答の後の途中の返答は、見える返答がそれだけなので、user への返答として送る", () => {
+    expect(sendableHistory([user, silent, kept, later])).toEqual([
+      user,
+      kept,
+      later,
+    ]);
+  });
+
+  it("本文のある元の返答の後の途中の返答は送らない", () => {
+    expect(sendableHistory([user, original, kept, later])).toEqual([
+      user,
+      original,
+      later,
+    ]);
+  });
+
+  it.each([
+    {
+      name: "道具だけの返答の後の普通の返答は、今までどおり送る",
+      reply: original,
+    },
+    {
+      name: "道具だけの返答の後の途中の返答も、今までどおり送る",
+      reply: kept,
+    },
+  ])("$name", ({ reply }) => {
+    const toolsOnly = {
+      role: "assistant",
+      content: "",
+      metadata: JSON.stringify({ tool_calls: [{ name: "probe" }] }),
+    } as const;
+    expect(sendableHistory([user, toolsOnly, reply, later])).toEqual([
+      user,
+      reply,
+      later,
+    ]);
+  });
+
+  it("元の返答を消した後の途中の返答は、直前の user への返答として送る", () => {
+    expect(sendableHistory([user, kept, later])).toEqual([user, kept, later]);
+  });
 });

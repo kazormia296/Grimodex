@@ -16,6 +16,7 @@ import { matchesRetryTarget } from "./chatRateLimitRetry";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatContextTurnSeed, ChatState } from "./chatStoreTypes";
 import {
+  keptReplyCreatedAt,
   mentionedScenesMetadata,
   replacementCreatedAt,
   type SourceUserRow,
@@ -159,6 +160,11 @@ export interface ChatTurnPreflightResult {
   readonly capturedMessages: ChatMessage[];
   readonly initialMessages: ChatMessage[];
   readonly replacementAssistantMessageId: string | null;
+  /**
+   * 作り直しの回の情報（作り直しでなければ null）。`keptCreatedAt` は、元の返答の後ろに
+   * 行がある時の、残す返答の時刻。無ければ null（残す返答は仕上げの時刻にする）。
+   */
+  readonly regeneration: { readonly keptCreatedAt: string | null } | null;
   readonly preflightAuthority: AgentPreflightAuthority;
   readonly agentModeForThisSend: boolean;
   readonly turnAgentToolsSnapshot: AgentToolDefinition[];
@@ -674,19 +680,28 @@ export function createChatTurnPreflight(
           createdAt: source?.createdAt ?? userCreatedAt,
           ...(metadata ? { metadata } : {}),
         };
+        // 元の返答の後ろに行があるか（予約の時の並び）で、残す返答の時刻を 1 回だけ決める。
+        const replacementTime = replacementCreatedAt(
+          capturedMessages,
+          replacementAssistantMessageId,
+        );
         const assistantMsg: ChatMessage = {
           id: runtime.randomUuid(),
           sessionId,
           role: "assistant",
           content: "",
-          createdAt:
-            replacementCreatedAt(
-              capturedMessages,
-              replacementAssistantMessageId,
-            ) ?? assistantCreatedAt,
+          createdAt: replacementTime ?? assistantCreatedAt,
         };
 
         return Object.freeze({
+          regeneration: replacementAssistantMessageId
+            ? {
+                keptCreatedAt: keptReplyCreatedAt(
+                  capturedMessages,
+                  replacementAssistantMessageId,
+                ),
+              }
+            : null,
           turnWorkspaceIdentity,
           activeSceneId,
           activeSessionId,
