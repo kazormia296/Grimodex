@@ -135,13 +135,13 @@ export function captureReload(
       return !blocked;
     };
     if (!check()) return false;
-    // 通知番号を配る前に全画面を止める。描画待ちでは DOM にだけ打鍵が入る。
+    // 通知番号を配る前に全画面を止める。止めの間に DOM へ入った打鍵は、この判定では本文に入らない。
     if (checks.size) {
       flushSync(() => {
         for (const pane of checks.keys()) pane.setLoading?.(true);
       });
     }
-    // 止めた後で未保存になった（打鍵が取り込まれた）なら、読み直さず帯に回す。
+    // 止めた後に保存前の編集が増えていた（store か画面の印が立った）なら、読み直さず帯に回す。
     if (choice === "notify" && dirtyNow?.()) {
       flushSync(() => {
         for (const pane of checks.keys()) pane.setLoading?.(false);

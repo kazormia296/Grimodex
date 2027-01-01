@@ -11,7 +11,11 @@ import {
   processExternalEventsForTest,
   stopExternalWriteFeed,
 } from "./externalWriteFeed";
-import { registerDetailTarget } from "./externalWriteFeedRead";
+import {
+  type ChangeEventRow,
+  notifyEditorDocument,
+  registerDetailTarget,
+} from "./externalWriteFeedRead";
 import {
   registerExternalWriteTarget,
   useExternalWriteStore,
@@ -213,4 +217,31 @@ it("項目の更新はその本文と詳細値の下書きだけに届く", asyn
   close.push(registerExternalWriteTarget(dirty, () => true));
   await deliver("codex", "entry.update", "codex_entry", entry.id);
   expectDelivery([entry, draft], [dirty]);
+});
+
+it("同じ読み取りで読み直した文書は、後の行の時点で編集中なら帯で作者に選ばせる", () => {
+  const row = (sequence: number): ChangeEventRow => ({
+    id: sequence,
+    eventUid: `uid-${sequence}`,
+    projectId: "p",
+    sessionId: "other",
+    sequence,
+    domain: "tree",
+    opType: "doc.step",
+    entityType: "scene",
+    entityId: scene.id,
+    sceneId: scene.id,
+    payload: "{}",
+    timestamp: 1,
+    prevHash: "0",
+    hash: "1",
+  });
+  const reloaded = new Map<string, "reload" | "compare">();
+  notifyEditorDocument(scene, row(1), false, reloaded);
+  expect(reloaded.get(encodeDocumentKey(scene))).toBe("reload");
+  useEditorSessionStore.getState().setDocumentDirty(scene, true);
+  notifyEditorDocument(scene, row(2), false, reloaded);
+  expect(
+    useExternalWriteStore.getState().conflicts.map((c) => c.documentKey),
+  ).toEqual([scene]);
 });

@@ -345,9 +345,8 @@ export function notifyEditorDocument(
   // 「保持」の途中で先に届けた行は、poll が追いついた時に二度届けない。
   if (wasDeliveredDuringKeep(documentKey, event.sequence)) return;
   const key = encodeDocumentKey(documentKey);
-  // 同じ poll で既に発行した印。読み直しを発行した文書だけを早く返す。
+  // 同じ poll で既に発行した印。読み直し済みの文書も、後の行で編集中なら帯へ回す。
   const issued = reloaded?.get(key);
-  if (issued === "reload") return;
   // 比べるに回した文書は、同じ poll の後の行も帯や再読の判定へ進める。
   const compared = issued === "compare";
   const state = useEditorSessionStore.getState();
@@ -377,6 +376,8 @@ export function notifyEditorDocument(
   }
   // 比べる照合の後で、編集が無く保持でもない文書は、読み直しを増やさない。
   if (compared && !dirty && !hold) return;
+  // 読み直し済みの文書は、編集も保持も無い後続の行だけを読み直しの後ろに回す。
+  if (issued === "reload" && !dirty && !hold) return;
   if (
     dirty ||
     hold ||

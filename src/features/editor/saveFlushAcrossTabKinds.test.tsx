@@ -823,7 +823,7 @@ async function withBeats() {
 
 const beatField = () => editorIn(screen.getByTestId("beats-unplaced-list"));
 
-it("保存の応答待ちに通知が届き、読取り中に配置前のビートへ打っても、帯が出て選ぶまで保存も読み直しもしない", async () => {
+it("保存の応答待ちに通知が届き、配置前のビートへ打っても、帯が出て選ぶまで保存も読み直しもしない", async () => {
   const view = await withBeats();
   fireEvent.click(screen.getByTestId("beats-add-button"));
   append(beatField(), "最初");
@@ -1042,7 +1042,25 @@ it("分割の左で読み直すを選ぶと両側で反映まで入力を止め�
   expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
 });
 
-it.each(sources)(
+it("帯の読み直す：保存の後で打って同じ本文にしたら、帯なしで読み直す", async () => {
+  const view = await tabs("database");
+  const { storage, editor } = view;
+  await flush();
+  act(() => editor.view.dispatch(closeHistory(editor.state.tr)));
+  append(editor, "仮");
+  act(() => {
+    editor.commands.undo();
+  });
+  expect(editor.getText()).toBe(latest);
+  storage.outsideWrite({ content: doc("外の文") });
+  await requestReload("帯の読み直す", view);
+  await waitFor(() => expect(editor.getText()).toBe("外の文"));
+  expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+  expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
+  expect(storage.bodyWrites()).toHaveLength(1);
+});
+
+it.each(sources.filter((source) => source !== "帯の読み直す"))(
   "%s：保存の後で打って同じ本文に戻しても、未保存の印が残るので帯で作者に選ばせる",
   async (source) => {
     const view = await tabs("database");
