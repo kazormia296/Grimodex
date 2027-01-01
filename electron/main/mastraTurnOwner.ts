@@ -3574,6 +3574,8 @@ export function createMastraTurnOwner(
             assertLive(turn);
             return nativeWriteOutput(name, content);
           } finally {
+            // 結び付けの記録を待つ間の読みにも、書込みの前の値を返さない。
+            turnReadBindings?.clear();
             try {
               if (settleNative)
                 await settleNative(

@@ -1701,6 +1701,8 @@ it.each([
       title: "Event",
       startTime: 0,
     });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const refused = decision === "refused";
     const send = native.agentEventDelete!.bind(native);
     const remove = vi.spyOn(native, "agentEventDelete");

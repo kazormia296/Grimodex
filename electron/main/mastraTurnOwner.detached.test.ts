@@ -307,6 +307,7 @@ function setup(
   return {
     ...h,
     start,
+    startAs: (ids: Parameters<typeof h.start>[1]) => h.start({}, ids),
     opened,
     answer,
     open,
@@ -624,6 +625,63 @@ it("同じ出来事の二つ目の削除は、先の削除が済んだら承認�
   expect(h.writer).toHaveBeenCalledOnce();
 });
 
+it("先の削除が却下されたら、同じ出来事の二つ目の削除は承認を頼む", async () => {
+  const h = setup([remove, { ...remove, id: "second" }]);
+  const turn = h.start();
+  await h.opened();
+  expect(h.answer("rejected")).toBe("accepted");
+  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
+  expect(h.answer("approved", 1)).toBe("accepted");
+  await expect(turn).resolves.toMatchObject({
+    loopResult: { toolCallRecords: [{}, { ...written }] },
+  });
+  expect(h.writer).toHaveBeenCalledOnce();
+});
+
+it("切り出さない承認の書込みも、別の回が始めた書込みの後に並ぶ", async () => {
+  const h = setup([remove], { omit: "flag", allowUpdate: true });
+  const first = deferred<string>();
+  const updateWriter = vi.fn(() => first.promise);
+  h.backend.agentEventUpdate = updateWriter;
+  const respond = (call: object) =>
+    JSON.stringify({
+      blocks: [{ type: "tool_use", ...call }],
+      stopReason: "tool_use",
+    });
+  h.model.mockReset();
+  h.model
+    .mockResolvedValueOnce(respond(update))
+    .mockResolvedValueOnce(respond(remove))
+    .mockResolvedValue(
+      JSON.stringify({
+        blocks: [{ type: "text", content: "done" }],
+        stopReason: "end_turn",
+      }),
+    );
+  const other = h.startAs({
+    turnId: "00000000-0000-4000-8000-00000000000b",
+    chatSessionId: "other",
+    chatMessageId: "other-message",
+    userMessageId: "other-user",
+  });
+  await vi.waitFor(() => expect(updateWriter).toHaveBeenCalledOnce());
+  const turn = h.start();
+  await h.opened(false);
+  expect(h.answer()).toBe("accepted");
+  await vi.waitFor(() =>
+    expect(h.recorder.updateToolCall).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ capabilityState: "issued" }),
+    ),
+  );
+  await tick();
+  expect(h.writer).not.toHaveBeenCalled();
+  first.resolve(JSON.stringify({ entityId: "e1", undoJournalId: "update" }));
+  await Promise.all([other, turn]);
+  expect(h.writer).toHaveBeenCalledOnce();
+});
+
 it("詳細を読んでいない出来事の削除は、切り出さず、承認も頼まない", async () => {
   readEvents.delete("e1");
   onTestFinished(() => void readEvents.set("e1", 1));
@@ -674,17 +732,22 @@ it.each(["approved", "failed"])(
       h.writer.mockRejectedValueOnce(
         new Error("event 'e1' version conflict: expected 1, found 2"),
       );
+    const recorded = deferred<string>();
+    h.links
+      .mockResolvedValueOnce('"recorded"')
+      .mockReturnValueOnce(recorded.promise);
     const turn = h.start();
     await h.opened();
     await h.loopEnd;
-    const before = clear.mock.calls.length;
     expect(h.answer()).toBe("accepted");
-    await turn;
+    await vi.waitFor(() => expect(h.links).toHaveBeenCalledTimes(2));
+    // 結び付けの記録を待つ間も、書込みの前の控えは残っていない。
     expect(h.writer).toHaveBeenCalledOnce();
-    expect(clear).toHaveBeenCalledTimes(before + 1);
     expect(clear.mock.invocationCallOrder.at(-1)).toBeGreaterThan(
       h.writer.mock.invocationCallOrder[0]!,
     );
+    recorded.resolve('"recorded"');
+    await turn;
   },
 );
 
