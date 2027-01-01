@@ -6,12 +6,11 @@ import { blockIfUnlicensed } from "@/features/license/gate";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { getProject } from "@/features/project/api";
-import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
 import {
   aiAuditContextForOperation,
-  captureAiOperationAuthority,
+  type AiOperationAuthority,
 } from "@/features/ai-audit/projectScope";
 
 export interface ProposeThreadsRequest {
@@ -111,6 +110,7 @@ export function isNewPlotThreadExtractionPipelinePreferred(): boolean {
  */
 export async function proposePlotThreads(
   req: ProposeThreadsRequest,
+  operation: AiOperationAuthority,
 ): Promise<PlotThreadProposal[]> {
   if (isNewPlotThreadExtractionPipelinePreferred()) return [];
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return [];
@@ -119,10 +119,6 @@ export async function proposePlotThreads(
   if (nonEmpty.length === 0) return [];
   const allowedSceneIds = new Set(nonEmpty.map((s) => s.sceneId));
 
-  const operation = captureAiOperationAuthority(
-    useTreeStore.getState().projectId,
-    "plot_thread_propose",
-  );
   let lang = "ja";
   try {
     const project = await getProject(operation.projectId);
