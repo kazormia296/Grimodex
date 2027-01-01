@@ -28451,12 +28451,12 @@ export async function createBrowserMock(
       )
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity '${granularity}' is invalid`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity '${granularity}' is invalid`,
       );
     }
     if (granularity === "none" && (day !== null || minute !== null)) {
       throw new Error(
-        `${command}: ${endpoint}Granularity none requires no day or minute`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity none requires no day or minute`,
       );
     }
     if (
@@ -28464,7 +28464,7 @@ export async function createBrowserMock(
       (day === null || minute !== null)
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity ${granularity} requires a day and no minute`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity ${granularity} requires a day and no minute`,
       );
     }
     if (
@@ -28472,7 +28472,7 @@ export async function createBrowserMock(
       (day === null || minute === null || minute < 0 || minute >= 24 * 60)
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity time requires a day and minute in range`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity time requires a day and minute in range`,
       );
     }
   }
@@ -28586,14 +28586,18 @@ export async function createBrowserMock(
       endGranularity,
     );
     if (endGranularity !== "none" && startGranularity === "none") {
-      throw new Error(`${command}: end endpoint requires a start endpoint`);
+      throw new Error(
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: end endpoint requires a start endpoint`,
+      );
     }
     if (startTime !== null && endTime !== null) {
       const startAbsolute =
         BigInt(startTime) * 1440n + BigInt(startMinute ?? 0);
       const endAbsolute = BigInt(endTime) * 1440n + BigInt(endMinute ?? 0);
       if (endAbsolute < startAbsolute) {
-        throw new Error(`${command}: end timestamp must not precede start`);
+        throw new Error(
+          `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: end timestamp must not precede start`,
+        );
       }
     }
 

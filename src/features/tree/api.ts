@@ -11,8 +11,13 @@ import {
   awaitPendingSceneWriteStrict,
   serializeSceneWrite,
 } from "@/features/tree/pendingSceneWrites";
-import { debugLog } from "@/lib/debugLog";
+import { debugLog, rootCause } from "@/lib/debugLog";
 import { invoke } from "@/lib/tauri";
+import {
+  SCENE_DATE_COLUMNS,
+  sameSceneDateColumn,
+  type SceneDateColumns,
+} from "./sceneDateColumns";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -106,6 +111,32 @@ type TreeNodeExpectedFields = Partial<
   Record<"title" | "synopsis" | "intent", string | null>
 >;
 
+/** 取り消し・やり直しの間に、同じ場面の日付が別の所で変わっていた。 */
+function sceneDateHistoryConflict(id: string, reason: string): Error {
+  // 本文の衝突ではないので、帯と読み直しを出さない。
+  return Object.assign(
+    new Error(
+      `TREE_NODE_VERSION_MISMATCH: node '${id}' version conflict; ${reason}`,
+    ),
+    { historyConflictSurfaceSkipped: true },
+  );
+}
+
+function assertSceneDateUnchanged(
+  current: TreeNode,
+  expected: SceneDateColumns,
+): void {
+  const changed = SCENE_DATE_COLUMNS.find(
+    (key) => key in expected && !sameSceneDateColumn(current, expected, key),
+  );
+  if (changed) {
+    throw sceneDateHistoryConflict(
+      current.id,
+      `expected field '${changed}' differs`,
+    );
+  }
+}
+
 type SceneBeatsTarget = {
   liveSceneFileBacked: boolean;
   sceneIncarnationId: string;
@@ -114,6 +145,8 @@ type SceneBeatsTarget = {
 export interface TreeNodeUpdateOptions {
   writeContext?: CanonicalWriteContext;
   expectedFields?: TreeNodeExpectedFields;
+  /** 日付の取り消し・やり直しで、書く前の保存済みの値がこれと違えば版の衝突として止める。 */
+  expectedSceneDate?: SceneDateColumns;
   /** Permit only a draft that was queued before lifecycle quiescence. */
   preexistingDraft?: boolean;
 }
@@ -862,6 +895,10 @@ export function updateNode(
           key: K,
           fallback: T,
         ): T => (data[key] === undefined ? fallback : (data[key] as T));
+        const expectedSceneDate = options.expectedSceneDate;
+        if (expectedSceneDate) {
+          assertSceneDateUnchanged(current, expectedSceneDate);
+        }
         const temporalResult = await updateTemporalScene(
           current.projectId,
           id,
@@ -905,7 +942,19 @@ export function updateNode(
             baseVersion: current.version,
           },
           { writeContext: options.writeContext },
-        );
+        ).catch((error: unknown) => {
+          const message = rootCause(error);
+          // 照合の後に別の書き込みが入った時と、戻す欄だけでは別の所で変わった欄と
+          // 組にならない時。どちらも、操作の後の変更が原因。
+          if (
+            expectedSceneDate &&
+            (message.includes("NEX_TEMPORAL_SCENE_VERSION_MISMATCH") ||
+              message.includes("NEX_TEMPORAL_CHRONICLE_INVALID"))
+          ) {
+            throw sceneDateHistoryConflict(id, message);
+          }
+          throw error;
+        });
         // この書込みは本文もビートも変えず、版だけを進める。開いている画面へ引き継がないと、
         // 後の Grid のビートの引き継ぎが届かず、本文の保存が拒まれ続ける。
         // 版とビートの列は、照合した版と同じ 1 回の読み（current）の値。
