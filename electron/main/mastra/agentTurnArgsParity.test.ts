@@ -19,7 +19,18 @@ import type {
 } from "./agentWire.js";
 
 // Electron の試験には renderer の @ alias がない。chatApi の保存・監査は使わない。
-const invoke = vi.hoisted(() => vi.fn());
+const { invoke, auditApi, checkSendExclusions, allowSend } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  auditApi: {
+    beginAiAuditExecution: async (input: unknown) => input,
+    markAiAuditDispatched: vi.fn(),
+    completeAiAuditExecution: vi.fn(),
+    failAiAuditExecution: vi.fn(),
+    cancelAiAuditExecution: vi.fn(),
+  },
+  checkSendExclusions: vi.fn(),
+  allowSend: vi.fn(() => true),
+}));
 vi.mock("@/lib/tauri", () => ({ invoke }));
 vi.mock("@/db/client", () => ({}));
 vi.mock("@/db/schema", () => ({}));
@@ -33,24 +44,47 @@ vi.mock("../../../src/features/chat/chatHistoryApi", () => ({}));
 vi.mock("../../../src/features/chat/chatContentGeneration", () => ({}));
 vi.mock("@/runtime/runtimeDocumentTarget", () => ({}));
 vi.mock("../../../src/features/ai-audit/projectScope", () => ({}));
+// 送信前の照合と最後の送信は本物を通す。DB と画面の状態を読む所だけを「除外なし」にする。
+vi.mock("../../../src/features/ai-context/sendExclusion", () => ({
+  checkSendExclusions,
+}));
+vi.mock("@/features/ai-context/checkedSend", () =>
+  vi.importActual("../../../src/features/ai-context/checkedSend"),
+);
+vi.mock("@/features/ai-audit/api", () => auditApi);
+vi.mock("@/features/ai-audit/transportContext", () =>
+  vi.importActual("../../../src/features/ai-audit/transportContext"),
+);
+vi.mock("@/features/ai-audit/orderedStreamAudit", () => ({}));
+vi.mock("@/features/codex/context/codexExclusionCheck", () => ({
+  AiVisibilityUnconfirmedError: class extends Error {},
+}));
+vi.mock("@/lib/debugLog", () => ({ debugLog: { warn: vi.fn() } }));
+vi.mock("@/../electron/shared/agentToolFailure", () =>
+  vi.importActual("../../shared/agentToolFailure.js"),
+);
+vi.mock("@/../electron/shared/aiRequestStop", () =>
+  vi.importActual("../../shared/aiRequestStop.js"),
+);
+vi.mock("../../../src/features/chat/singleShotTransport", () => ({
+  resolveChatAuditRoute: vi.fn(),
+  chatAuditRouteCoverage: vi.fn(),
+}));
 vi.mock("../../../src/features/chat/lazyTransportApi", () => ({
   loadAiAuditRuntime: async () => ({
     ...(await vi.importActual(
       "../../../src/features/ai-audit/transportContext",
     )),
+    ...auditApi,
     resolveChatAuditRoute: vi.fn(),
     auditRequestFromChatArgs: vi.fn(),
     chatAuditRouteCoverage: vi.fn(),
-    beginAiAuditExecution: async (input: unknown) => input,
     beforeIpcDispatchDetails: vi.fn(),
-    markAiAuditDispatched: vi.fn(),
-    completeAiAuditExecution: vi.fn(),
+    ...(await vi.importActual("../../../src/features/ai-context/checkedSend")),
+    ...(await vi.importActual(
+      "../../../src/features/chat/chatStreamTransport",
+    )),
   }),
-  runStoppableAgentSend: (
-    _signal: unknown,
-    _audit: unknown,
-    send: () => unknown,
-  ) => send(),
 }));
 vi.mock("../../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
@@ -186,8 +220,22 @@ describe("Agent の回：旧 loop と Mastra の Native 第 1 引数", () => {
           getAiSettings: async () => JSON.stringify(settings),
           sendAgentMessage: legacy.sendAgentMessage,
         };
+        checkSendExclusions.mockReset().mockResolvedValue(allowSend);
+        allowSend.mockClear();
+        const sendSources = {
+          projectId: transport.projectId,
+          codexIds: [],
+          without: vi.fn(),
+          announce: vi.fn(),
+        };
         invoke.mockImplementation(
-          async (command: string, args: Record<string, unknown>) => {
+          async (
+            command: string,
+            args: Record<string, unknown>,
+            guard?: { allow(): boolean; cancelledValue: unknown },
+          ) => {
+            // 本物の invoke と同じく、送る直前に許可を読む。
+            if (guard && !guard.allow()) return guard.cancelledValue;
             const result = await dispatchInvoke(command, args, {
               backend: backend as NapiBackendLike,
               shell: {},
@@ -209,7 +257,11 @@ describe("Agent の回：旧 loop と Mastra の Native 第 1 引数", () => {
             sendAgentMessage(
               messages,
               definitions,
-              { ...transport, executionId: `exec-${legacy.calls.length}` },
+              {
+                ...transport,
+                executionId: `exec-${legacy.calls.length}`,
+                sendSources,
+              },
               undefined,
               undefined,
               apiVariant,
@@ -237,6 +289,11 @@ describe("Agent の回：旧 loop と Mastra の Native 第 1 引数", () => {
           },
         });
         expect(legacy.calls).toHaveLength(script.length);
+        // 送信ごとに、組み立ての前と送る直前の 2 回照合し、許可を読んでから送る。
+        expect(checkSendExclusions).toHaveBeenCalledTimes(script.length * 2);
+        expect(allowSend).toHaveBeenCalledTimes(script.length * 2);
+        expect(sendSources.without).not.toHaveBeenCalled();
+        expect(sendSources.announce).not.toHaveBeenCalled();
         expect(JSON.parse(legacy.calls[0])).toMatchObject(route);
 
         await runtime.runTurn({

@@ -1,5 +1,6 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
+import { childLines, detailReference } from "../../chatSendContext";
 import type { CodexContextEntry, CodexEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -258,12 +259,12 @@ function buildChildrenCtxForEntry(
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
   exposure?: InjectionExposureEvidence,
   focusMark?: (mark: string) => void,
-): string | undefined {
+) {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
   const budget = computeChildrenTokenBudget(preset, l4Budget);
   if (budget <= 0) return undefined;
-  const lines: string[] = [];
+  const lines = new Map<string, string>();
   let usedTokens = 0;
   const childIds =
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
@@ -287,14 +288,16 @@ function buildChildrenCtxForEntry(
     if (resolvedSummary.summaryUnreadable && includeSummary)
       focusMark?.(summary);
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
-    lines.push(line);
+    lines.set(descendant.id, line);
     usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     if (exposure && focusMark) exposure.focusChildren = childIds;
     else exposure?.children.set(entry.id, childIds);
   }
-  return lines.join("\n") || undefined;
+  return lines.size
+    ? { childrenContext: [...lines.values()].join("\n"), [childLines]: lines }
+    : undefined;
 }
 
 async function enrichWithCustomDetails<T extends CodexContext>(
@@ -328,7 +331,13 @@ async function enrichWithCustomDetails<T extends CodexContext>(
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
     }
-    values.push({ fieldName: detail.fieldName, value });
+    values.push({
+      fieldName: detail.fieldName,
+      value,
+      ...(detail.fieldType === "codex_reference" && {
+        [detailReference]: effectiveValue,
+      }),
+    });
     byEntryId.set(detail.entryId, values);
   }
   return entries.map((entry) => {
@@ -459,7 +468,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     withChildren: false,
     ...(aliases ? { aliases } : {}),
     ...(tags ? { tags } : {}),
-    ...(childrenContext ? { childrenContext } : {}),
+    ...childrenContext,
     ...(activePhase ? { phaseLabel: activePhase.label } : {}),
   };
   selectedPinned = (
@@ -1125,7 +1134,7 @@ export async function collectNonSceneContext(
       children: withChildren ? children : undefined,
       ...(aliases ? { aliases } : {}),
       ...(tags ? { tags } : {}),
-      ...(childrenContext ? { childrenContext } : {}),
+      ...childrenContext,
       ...(activePhase ? { phaseLabel: activePhase.label } : {}),
     };
   };
@@ -1266,7 +1275,7 @@ export async function collectNonSceneContext(
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
-    return childrenContext ? { ...context, childrenContext } : context;
+    return childrenContext ? { ...context, ...childrenContext } : context;
   });
   const globalCodexEntries = await enrichWithCustomDetails(
     globalWithChildren,
@@ -1388,11 +1397,18 @@ export async function collectNonSceneContext(
     };
   }
 
+  const explicitIds = new Set([
+    ...selectionReasonById.keys(),
+    ...manualDirectChildIds,
+  ]);
+  if (focusSubject?.kind === "codex") explicitIds.add(focusSubject.entry.id);
+  if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
   await recheckCodexContextModes(
-    request.projectId,
+    request,
     reads,
     temporalAnchor,
     deps,
+    explicitIds,
   );
   return {
     promptInput: {

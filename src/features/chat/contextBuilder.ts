@@ -357,7 +357,7 @@ export interface BuildSystemPromptInput {
     /** 現在シーンがこの糸で踏む段階ラベル (局所化済・複数可)。 */
     currentPhases: string[];
     /** 同じ糸の他シーン (局所化済タイトル＋段階ラベル)。 */
-    markers: Array<{ title: string; phaseLabel: string }>;
+    markers: Array<{ nodeId?: string; title: string; phaseLabel: string }>;
   }>;
   /**
    * 作中年表 (Chronicle) スナップショット: 現在シーンの作中時刻における派生状態

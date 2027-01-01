@@ -1,4 +1,5 @@
-import { invoke } from "@/lib/tauri";
+import { replaceChatSystem, type ChatSendContext } from "./chatSendContext";
+import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import { db } from "@/db/client";
 import {
   chatSessions,
@@ -48,10 +49,8 @@ import {
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
 import type { SingleShotAuditContext } from "./singleShotTransport";
-import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import {
   abortChatStream,
-  runStoppableAgentSend,
   loadAiAuditRuntime,
   loadSingleShotTransport,
   sendChatMessageStream,
@@ -168,7 +167,7 @@ export type { ChatMessageResult };
 export async function sendAgentMessage(
   messages: AgentMessagePayload[],
   tools: AgentToolDefinition[],
-  auditContext: AiAuditTransportContext,
+  { sendSources, onRebuilt, ...auditContext }: ChatSendContext,
   thinkingParams?: ThinkingParams,
   systemCacheSegments?: string[],
   apiVariant?: string | null,
@@ -207,44 +206,45 @@ export async function sendAgentMessage(
     ...(resolvedToolProtocol != null ? { resolvedToolProtocol } : {}),
     ...(chatMessageId ? { chatMessageId } : {}),
   };
-  const route = auditRuntime.resolveChatAuditRoute(args);
-  const audit = await auditRuntime.beginAiAuditExecution({
-    ...auditContext,
-    request: auditRuntime.auditRequestFromChatArgs(args, route),
-    ...auditRuntime.chatAuditRouteCoverage(route),
-  });
-  args.auditContext = auditRuntime.nativeAiAuditContext(audit);
-  const command = "send_agent_message";
-  await auditRuntime.markAiAuditDispatched(
-    audit,
-    auditRuntime.beforeIpcDispatchDetails(command),
-  );
-  const cancelledValue = Symbol("send-authority-lost");
-  type Result = AgentLLMResponse | typeof cancelledValue;
-  const response = await runStoppableAgentSend(signal, audit, () =>
-    allowDispatch
-      ? invoke<Result>(command, args, { allow: allowDispatch, cancelledValue })
-      : invoke<AgentLLMResponse>(command, args),
-  );
-  if (response === cancelledValue) {
-    await auditRuntime.cancelAiAuditExecution(audit, {
-      reason: "send-authority-lost",
-      metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
-    });
-    throw new Error("send-authority-lost");
-  }
-  await auditRuntime.completeAiAuditExecution(audit, {
-    response: response as unknown as AiAuditJsonObject,
-    usage: {
-      inputTokens: response.inputTokens ?? null,
-      outputTokens: response.outputTokens ?? null,
-      cacheReadTokens: response.cacheReadTokens ?? null,
-      cacheWriteTokens: response.cacheWriteTokens ?? null,
-      cost: response.cost ?? null,
-      stopReason: response.stopReason,
+  return auditRuntime.checkedSend(
+    sendSources,
+    auditContext,
+    async (context, attempt) => {
+      const request = replaceChatSystem(args, messages, attempt?.replacement);
+      const route = auditRuntime.resolveChatAuditRoute(request);
+      const audit = await auditRuntime.beginAiAuditExecution({
+        ...context,
+        request: auditRuntime.auditRequestFromChatArgs(request, route),
+        ...auditRuntime.chatAuditRouteCoverage(route),
+      });
+      request.auditContext = auditRuntime.nativeAiAuditContext(audit);
+      await auditRuntime.markAiAuditDispatched(
+        audit,
+        auditRuntime.beforeIpcDispatchDetails("send_agent_message"),
+      );
+      const response = await auditRuntime.sendAgentRequest(
+        request,
+        audit,
+        signal,
+        allowDispatch,
+        attempt,
+        onRebuilt,
+      );
+      if (typeof response === "symbol") return response;
+      await auditRuntime.completeAiAuditExecution(audit, {
+        response: response as unknown as AiAuditJsonObject,
+        usage: {
+          inputTokens: response.inputTokens ?? null,
+          outputTokens: response.outputTokens ?? null,
+          cacheReadTokens: response.cacheReadTokens ?? null,
+          cacheWriteTokens: response.cacheWriteTokens ?? null,
+          cost: response.cost ?? null,
+          stopReason: response.stopReason,
+        },
+      });
+      return response;
     },
-  });
-  return response;
+  );
 }
 
 /**

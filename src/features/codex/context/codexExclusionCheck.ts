@@ -192,10 +192,19 @@ function readStamp(stamp: string | null): SettingsStamp | null {
   }
 }
 
-function blocksExposure(before: Exposures | null, now: Exposures | null) {
+const manualOnly = exposures("suppress");
+
+function blocksExposure(
+  before: Exposures | null,
+  now: Exposures | null,
+  explicit: boolean,
+) {
   if (before === null || now === null) return before !== now;
   // 正本の「隠す」判定と同じく explicit-pin で見分け、秘匿の解除も従来どおり止める。
   if ((before[pin] === "excluded") !== (now[pin] === "excluded")) return true;
+  // 明示した項目を「手動のみ」に変えても、今回の選択は取り消されない。
+  if (explicit && now.every((level, i) => level === manualOnly[i]))
+    return false;
   return before.some((level, i) => exposureRank[now[i]] < exposureRank[level]);
 }
 
@@ -203,6 +212,7 @@ function blocksExposure(before: Exposures | null, now: Exposures | null) {
 export function shouldBlockCodexSend(
   before: string | null,
   now: string | null,
+  explicitIds?: ReadonlySet<string>,
 ): boolean {
   const pressed = readStamp(before);
   if (!pressed) return true;
@@ -219,9 +229,10 @@ export function shouldBlockCodexSend(
     return true;
   return entries.some(([id, mode, phases], i) => {
     const [currentId, currentMode, currentPhases] = currentEntries[i];
+    const explicit = explicitIds?.has(id) ?? false;
     if (
       id !== currentId ||
-      blocksExposure(mode, currentMode) ||
+      blocksExposure(mode, currentMode, explicit) ||
       phases.length !== currentPhases.length
     )
       return true;
@@ -230,31 +241,37 @@ export function shouldBlockCodexSend(
       return (
         phaseId !== currentPhaseId ||
         anchor !== currentAnchor ||
-        blocksExposure(override, currentOverride)
+        blocksExposure(override, currentOverride, explicit)
       );
     });
   });
 }
 
-export async function confirmCodexSummaries({
-  summaries,
-  released,
-  mentionIds = [],
-  lang,
-  projectId,
-  sceneId,
-}: CodexSummarySources) {
+export async function confirmCodexSummaries(sources: CodexSummarySources) {
+  const { summaries, mentionIds = [], projectId, sceneId } = sources;
   // 要約の項目と、名前を出した言及の項目をまとめて確かめる。
   const ids = [...new Set([...summaries.keys(), ...mentionIds])];
   const before = codexSettingsStamp(ids);
   const now = await visibleCodexForAi(ids, { projectId, sceneId });
-  const visible = new Set(now.ids);
+  assertSummarySources(sources, now);
   const canSend = () => !shouldBlockCodexSend(before, codexSettingsStamp(ids));
+  if (!canSend()) throw new AiVisibilityUnconfirmedError();
+  return canSend;
+}
+
+export function assertSummarySources(
+  { summaries, mentionIds = [], released, lang }: CodexSummarySources,
+  now: Awaited<ReturnType<typeof visibleCodexForAi>>,
+  omitted?: ReadonlySet<string>,
+) {
+  const visible = new Set(now.ids);
+  const ids = [...new Set([...summaries.keys(), ...mentionIds])];
   // 文の出所（Phase で解除された文か、基本の要約か）が記録と同じ時だけ送る。
   // 出所の記録が無い時は、すべて解除された文として照合する。
   const releasedIds = released ?? new Set(summaries.keys());
   const named = new Set(mentionIds);
   const allowed = ids.every((id) => {
+    if (omitted?.has(id)) return true;
     if (!visible.has(id)) return false;
     // 名前だけを出す言及は、見せてよいことを確かめれば足りる（送る文の出所はない）。
     if (!summaries.has(id) && named.has(id)) return true;
@@ -268,6 +285,5 @@ export async function confirmCodexSummaries({
         ) === summaries.get(id)
       : !releasedIds.has(id);
   });
-  if (!allowed || !canSend()) throw new AiVisibilityUnconfirmedError();
-  return canSend;
+  if (!allowed) throw new AiVisibilityUnconfirmedError();
 }
