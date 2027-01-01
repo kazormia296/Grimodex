@@ -443,21 +443,19 @@ it.each([
     routes.map((route) => [outcome, route]),
   ),
   ...updates.map((route) => ["対象なし", route]),
-  ...deletions.slice(1).map((route) => ["行なし", route]),
   ["設定値の拒否", "null"],
   ["設定値の拒否", "不明な値"],
 ])("保存が%sで終わったら、元の設定で判定する（%s）", async (outcome, route) => {
   const start = await prepare(route);
   const undo = history().canUndo;
   const replay = undo || history().canRedo;
-  if (outcome === "行なし") db.clear();
   const hold = pause(write, outcome);
   const done = start();
   await hold.entered;
   const during = blocked();
   hold.open();
-  if (replay && (outcome === "失敗" || outcome === "行なし")) {
-    await expect(done).rejects.toBe(outcome === "失敗" ? failure : absent);
+  if (replay && outcome === "失敗") {
+    await expect(done).rejects.toBe(failure);
   } else if (replay) await expect(done).resolves.toBeUndefined();
   else if (route === "削除") await expect(done).resolves.toBe(false);
   else await expect(done).resolves.toMatchObject({ persisted: false });
@@ -466,6 +464,22 @@ it.each([
   );
   expect([during, blocked()]).toEqual([true, false]);
 });
+
+it.each(["削除のやり直し", "作成の取り消し"])(
+  "保存が行なしで終わったら、一覧に無い項目として判定する（%s）",
+  async (route) => {
+    const start = await prepare(route);
+    db.clear();
+    const hold = pause();
+    const done = start();
+    await hold.entered;
+    const during = blocked();
+    hold.open();
+    await expect(done).rejects.toBe(absent);
+    expect(store().completionTargets).toEqual([]);
+    expect([during, blocked()]).toEqual([true, true]);
+  },
+);
 
 it("対象なしで終わった後は、一覧に無い項目として判定する", async () => {
   db.clear();
