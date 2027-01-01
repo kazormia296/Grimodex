@@ -7,6 +7,8 @@ import {
 import { isStoredBodyHtml } from "./storedBodyHtml.js";
 import { htmlText } from "./storedHtmlText.js";
 
+export { tiptapContentFromDb } from "./tiptapContent.js";
+
 /** doc の注釈位置・入力ハッシュ・検索候補の照合には従来の text ノードだけを使う。 */
 export function prosemirrorToText(content: string): string {
   return toPlainText(content, false);
@@ -90,23 +92,6 @@ export function prosemirrorToSavedQueryText(content: string): string {
     return extractText(JSON.parse(content), false);
   } catch {
     return content;
-  }
-}
-
-/**
- * DB に保存された本文を TipTap `content` / `setContent` 向けに変換する。
- * シーン・スニペット・Codex は ProseMirror JSON 文字列。`{` で始まらない場合は HTML 等のレガシー文字列としてそのまま渡す。
- */
-export function tiptapContentFromDb(
-  raw: string | null | undefined,
-): string | Record<string, unknown> {
-  if (raw == null || raw === "" || raw === "{}") return "";
-  const t = raw.trim();
-  if (!t.startsWith("{")) return raw;
-  try {
-    return JSON.parse(t) as Record<string, unknown>;
-  } catch {
-    return raw;
   }
 }
 

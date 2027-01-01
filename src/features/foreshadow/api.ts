@@ -50,7 +50,6 @@ import {
   type OpenForeshadowForContext,
   type SetupLabelInput,
 } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 
 export { normalizeForeshadowRow } from "./normalizeForeshadowRow";
@@ -741,10 +740,13 @@ export async function getSceneForeshadowContext(
   let sceneExcerptFallback: string | null = null;
   const needsFallback = dedupedSetupRows.some((r) => !r.notes?.trim());
   if (needsFallback) {
-    const sceneRows = await db
-      .select({ content: treeNodes.content })
-      .from(treeNodes)
-      .where(eq(treeNodes.id, sceneId));
+    const [sceneRows, { prosemirrorToSceneText }] = await Promise.all([
+      db
+        .select({ content: treeNodes.content })
+        .from(treeNodes)
+        .where(eq(treeNodes.id, sceneId)),
+      import("@/lib/prosemirror"),
+    ]);
     const raw = sceneRows[0]?.content;
     if (raw) {
       const plain = prosemirrorToSceneText(raw).trim();

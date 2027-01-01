@@ -38,7 +38,6 @@ import {
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
-import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
 import {
   insertForeshadowText,
   prepareForeshadowBody,
@@ -982,10 +981,14 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
       if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
       const selectedSceneNodes = sceneNodes.slice(0, 30);
-      const sceneContents = await loadSceneContents([
-        ...selectedSceneNodes.map((scene) => scene.id),
-        foreshadow.payoffSceneId,
-      ]);
+      const [sceneContents, { prosemirrorToSceneText, prosemirrorToText }] =
+        await Promise.all([
+          loadSceneContents([
+            ...selectedSceneNodes.map((scene) => scene.id),
+            foreshadow.payoffSceneId,
+          ]),
+          import("@/lib/prosemirror"),
+        ]);
       const pastScenes = selectedSceneNodes.map((scene, idx) => {
         const bodyText = prosemirrorToText(sceneContents.get(scene.id) ?? "");
         return {
@@ -1349,9 +1352,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         .filter((n) => n.parentId === chapterId)
         .sort((a, b) => (a.sortOrder < b.sortOrder ? -1 : 1));
 
-      const sceneContents = await loadSceneContents(
-        sceneNodes.map((scene) => scene.id),
-      );
+      const [sceneContents, { prosemirrorToSceneText }] = await Promise.all([
+        loadSceneContents(sceneNodes.map((scene) => scene.id)),
+        import("@/lib/prosemirror"),
+      ]);
       const scenes = sceneNodes.map((scene, orderIndex) => ({
         sceneId: scene.id,
         title: scene.title,

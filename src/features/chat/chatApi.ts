@@ -34,7 +34,6 @@ import {
   recordChatMessagesDeleteFrom,
 } from "@/features/timelapse/captureChat";
 import type { CodexEntry } from "@/features/codex/api";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import type { LayerBreakdown } from "./contextBuilder";
 import { scheduleChatIndex } from "@/features/semantic-search/scheduler";
 import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload";
@@ -916,10 +915,10 @@ export async function listPinnedStickyEntries(
     .filter((id): id is string => id !== null);
   if (ids.length === 0) return [];
 
-  const entries = await db
-    .select()
-    .from(mapStickies)
-    .where(inArray(mapStickies.id, ids));
+  const [entries, { prosemirrorToSceneText }] = await Promise.all([
+    db.select().from(mapStickies).where(inArray(mapStickies.id, ids)),
+    import("@/lib/prosemirror"),
+  ]);
   const entryMap = new Map(entries.map((e) => [e.id, e]));
 
   return ids
