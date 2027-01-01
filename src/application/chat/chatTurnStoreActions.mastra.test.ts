@@ -2821,6 +2821,7 @@ describe("Mastra の道具だけの返答の保存", () => {
         .mockImplementation(async (_, _thinking, stream, context) => {
           const omitted = {
             codex: new Set<string>(),
+            manualOnly: new Set<string>(),
             notes: new Set(["note"]),
           };
           context.onRebuilt?.(context.sendSources!.without(omitted), "sent");
