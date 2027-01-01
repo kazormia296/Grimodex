@@ -86,6 +86,7 @@ import {
   adoptAllForBranch,
   createSticky,
   getSticky,
+  listStickyAuthorshipSpans,
   listUserEdges,
   type MapDeletion,
   createFrame,
@@ -497,6 +498,7 @@ export function MapCanvas() {
       );
       // The existing trash entry is separate from the opaque Native undo capture.
       let capturedSticky;
+      let capturedSpans: Awaited<ReturnType<typeof listStickyAuthorshipSpans>>;
       const capturedPos = findPosByNodeId(
         positionsRef.current,
         `sticky:${stickyId}`,
@@ -520,6 +522,8 @@ export function MapCanvas() {
         capturedSticky =
           (await getSticky(stickyId)) ??
           stickiesRef.current.find((s) => s.id === stickyId);
+        // 削除で行と span は消えるので、控えに入れる印は削除の前に読む。
+        capturedSpans = await listStickyAuthorshipSpans(stickyId);
         if (!isCurrentMutationAuthority(authority)) return;
         deletion = await deleteSticky(stickyId, boardId);
       } catch (err) {
@@ -548,6 +552,11 @@ export function MapCanvas() {
           sticky: capturedSticky,
           position: capturedPos,
           tempId,
+          authorship: {
+            aiDerived: capturedSticky.aiDerived ?? 0,
+            aiBranchId: capturedSticky.aiBranchId ?? null,
+            spans: capturedSpans,
+          },
         });
       }
       pushMapDeletionHistory({

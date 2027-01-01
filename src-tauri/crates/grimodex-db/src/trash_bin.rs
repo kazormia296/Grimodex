@@ -878,6 +878,128 @@ fn restore_snippet_in_tx(
     })
 }
 
+fn map_ai_branch_on_board(
+    conn: &rusqlite::Connection,
+    branch_id: &str,
+    board_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM map_ai_branches WHERE id = ?1 AND board_id = ?2)",
+        params![branch_id, board_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
+/// 本文の印（authorship mark）から、付箋単位の span の行を作る。古い控えの復元に使う。
+/// AI と不明の印だけを、同じ印が続く範囲ごとに 1 行にする。人の文字は数えない。
+/// 文字の位置は、本文の text の連結の先頭からの UTF-16 の長さ（保存時の String.length と同じ数え方）。
+/// 本文が読めない時は、行を作らない（戻すことは止めない）。
+fn body_authorship_rows(body: &str) -> Vec<Value> {
+    fn walk(node: &Value, offset: &mut i64, segments: &mut Vec<(i64, i64, Value)>) {
+        if node.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = node.get("text").and_then(Value::as_str) {
+                let len = i64::try_from(text.encode_utf16().count()).unwrap_or(i64::MAX);
+                let mark = node
+                    .get("marks")
+                    .and_then(Value::as_array)
+                    .and_then(|marks| {
+                        marks
+                            .iter()
+                            .find(|m| m.get("type").and_then(Value::as_str) == Some("authorship"))
+                    })
+                    .and_then(|m| m.get("attrs").cloned());
+                if let Some(attrs) = mark {
+                    let source = attrs.get("source").and_then(Value::as_str).unwrap_or("");
+                    if matches!(source, "ai" | "unknown") {
+                        segments.push((*offset, *offset + len, attrs));
+                    }
+                }
+                *offset += len;
+            }
+        }
+        if let Some(children) = node.get("content").and_then(Value::as_array) {
+            for child in children {
+                walk(child, offset, segments);
+            }
+        }
+    }
+    let Ok(doc) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut offset = 0;
+    let mut segments = Vec::new();
+    walk(&doc, &mut offset, &mut segments);
+    // 同じ印が続く範囲（位置が隣り合い、印の中身が同じ）は 1 行にまとめる。
+    let mut rows: Vec<(i64, i64, Value)> = Vec::new();
+    for (from, to, attrs) in segments {
+        match rows.last_mut() {
+            Some((_, last_to, last_attrs)) if *last_to == from && *last_attrs == attrs => {
+                *last_to = to;
+            }
+            _ => rows.push((from, to, attrs)),
+        }
+    }
+    rows.into_iter()
+        .map(|(from, to, attrs)| {
+            json!({
+                "source": attrs.get("source").cloned().unwrap_or(Value::Null),
+                "fromPos": from,
+                "toPos": to,
+                "model": attrs.get("model").cloned().unwrap_or(Value::Null),
+                "timestamp": attrs.get("timestamp").cloned().unwrap_or(Value::Null),
+                "chatMsgId": null,
+                "traceId": null,
+            })
+        })
+        .collect()
+}
+
+/// 付箋の span を戻す。控えに `authorshipSpans` の鍵があれば、その行をそのまま戻す。
+/// 鍵が無い古い控えは、本文の AI・不明の印から行を作る（印が無ければ行は作らず、人として戻す）。
+fn restore_map_sticky_authorship(
+    conn: &rusqlite::Connection,
+    sticky_id: &str,
+    payload: &Value,
+) -> anyhow::Result<()> {
+    let rows: Vec<Value> = match payload.get("authorshipSpans") {
+        Some(Value::Array(rows)) => rows.clone(),
+        Some(_) => anyhow::bail!("Trash restore authorshipSpans must be an array"),
+        None => body_authorship_rows(payload.get("body").and_then(Value::as_str).unwrap_or("")),
+    };
+    for (index, row) in rows.iter().enumerate() {
+        let source = required_string(row, "source")?;
+        anyhow::ensure!(
+            matches!(source, "human" | "ai" | "unknown"),
+            "Trash restore authorship source is invalid"
+        );
+        let from_pos = row
+            .get("fromPos")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("Trash restore authorship fromPos is required"))?;
+        let to_pos = row
+            .get("toPos")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("Trash restore authorship toPos is required"))?;
+        conn.execute(
+            "INSERT INTO authorship_spans
+                 (id, sticky_id, from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                format!("{sticky_id}:authorship:{index}"),
+                sticky_id,
+                from_pos,
+                to_pos,
+                source,
+                optional_string(row, "model"),
+                optional_string(row, "timestamp"),
+                optional_string(row, "chatMsgId"),
+                optional_string(row, "traceId"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn restore_map_sticky_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -938,6 +1060,23 @@ fn restore_map_sticky_in_tx(
             optional_i64(payload, "zIndex").unwrap_or(0),
         ],
     )?;
+    // AI の印（控えの付箋の ai_derived・所属と、付箋単位の span）を、同じ取引で戻す。
+    // 所属の枝が今の板に無ければ所属だけ外し、印は残す。
+    let ai_derived = match payload.get("aiDerived").and_then(Value::as_i64) {
+        Some(flag) => i64::from(flag != 0),
+        None => i64::from(body_authorship_rows(payload.get("body").and_then(Value::as_str).unwrap_or(""))
+            .iter()
+            .any(|row| row.get("source").and_then(Value::as_str) == Some("ai"))),
+    };
+    let ai_branch_id = match payload.get("aiBranchId").and_then(Value::as_str) {
+        Some(branch) if map_ai_branch_on_board(conn, branch, board_id)? => Some(branch),
+        _ => None,
+    };
+    conn.execute(
+        "UPDATE map_stickies SET ai_derived = ?2, ai_branch_id = ?3 WHERE id = ?1",
+        params![new_id, ai_derived, ai_branch_id],
+    )?;
+    restore_map_sticky_authorship(conn, &new_id, payload)?;
     let snapshot = Database::execute_with_conn(
         conn,
         "SELECT s.*, p.x, p.y, p.pinned, p.z_index
