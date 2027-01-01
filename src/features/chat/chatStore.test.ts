@@ -10298,6 +10298,7 @@ describe("useChatStore", () => {
         // 上限の知らせが届くまで道具を呼び続け、届いたら普通に答える。
         mockSendAgentMessage.mockImplementation(async (messages) => {
           calls += 1;
+          if (calls > 40) throw new Error("上限の知らせが届かない");
           const limited = JSON.stringify(messages).includes(
             JSON.stringify(callLimitMessage),
           );
@@ -10367,6 +10368,7 @@ describe("useChatStore", () => {
           let calls = 0;
           mockSendAgentMessage.mockImplementation(async () => {
             calls += 1;
+            if (calls > 40) throw new Error("上限で止まらない");
             return {
               blocks: [
                 { type: "text", content: "途中の本文" },
@@ -10428,6 +10430,52 @@ describe("useChatStore", () => {
             reply2.content,
             "次の質問",
           ]);
+        },
+      );
+
+      it.each([
+        ["断り", "refusal", null],
+        ["内容の制限", "content_filter", null],
+        ["途中の中断", "pause_turn", null],
+        ["上限の後の道具の呼び出し", "tool_use", "limit"],
+      ])(
+        "作り直しでない回が普通に答え終わらない時（%s）は、終わり方の印を付けず、続行の釦も変えない",
+        async (_, stopReason, continuation) => {
+          setupAgentTurn();
+          useChatStore.setState({ agentContinuation: null });
+          onTestFinished(() => {
+            mockSendAgentMessage.mockReset();
+          });
+          let calls = 0;
+          mockSendAgentMessage.mockImplementation(async () => {
+            calls += 1;
+            if (calls > 40) throw new Error("上限で止まらない");
+            return {
+              blocks: [
+                { type: "text", content: "途中の本文" },
+                ...(stopReason === "tool_use"
+                  ? [
+                      {
+                        type: "tool_use",
+                        id: `tu-${calls}`,
+                        name: "unknown_probe_tool",
+                        input: {},
+                      },
+                    ]
+                  : []),
+              ],
+              stopReason,
+            } as never;
+          });
+          await useChatStore.getState().sendMessage("質問");
+          const { messages, agentContinuation } = useChatStore.getState();
+          const reply = messages.at(-1)!;
+          expect(reply.role).toBe("assistant");
+          expect(reply.content).toContain("途中の本文");
+          expect(JSON.parse(reply.metadata ?? "{}")).not.toHaveProperty(
+            "stop_reason",
+          );
+          expect(agentContinuation?.reason ?? null).toBe(continuation);
         },
       );
 
