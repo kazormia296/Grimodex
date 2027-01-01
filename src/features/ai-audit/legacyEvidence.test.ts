@@ -956,6 +956,94 @@ describe("legacy AI evidence collection", () => {
     expect(await exportTrash(true)).toEqual(baseline);
   });
 
+  it("文字屑の span から読みだけを外し、親文字・出典と読みの無い行は変えない", () => {
+    const row = {
+      kind: "text-fragment",
+      subKind: "text-fragment",
+      payload: JSON.stringify({
+        text: "山田前",
+        spans: [
+          { text: "山田", source: "ai", model: null, ruby: "やまだ" },
+          { text: "前", source: "human", model: null },
+        ],
+      }),
+    };
+    expect(
+      JSON.parse(
+        withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row }).row
+          .payload as string,
+      ),
+    ).toEqual({
+      text: "山田前",
+      spans: [
+        { text: "山田", source: "ai", model: null },
+        { text: "前", source: "human", model: null },
+      ],
+    });
+    const plain = {
+      ...row,
+      payload: JSON.stringify({
+        text: "前",
+        spans: [{ text: "前", source: "human", model: null }],
+      }),
+    };
+    expect(
+      withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row: plain })
+        .row,
+    ).toEqual(plain);
+  });
+
+  it("spans の端の形（配列でない・オブジェクトでない要素）は触らず、ルビの欄だけを外す", () => {
+    const withOddSpans = (spans: unknown) => ({
+      kind: "text-fragment",
+      subKind: "text-fragment",
+      payload: JSON.stringify({
+        text: "山田",
+        spans,
+      }),
+    });
+    // spans が配列でなければ、行は従来どおり（同じ参照）。
+    const notArray = withOddSpans("山田");
+    expect(
+      withoutTrashRestoreOnlyFields({
+        scopeProjectId: "project-1",
+        row: notArray,
+      }).row,
+    ).toEqual(notArray);
+    // 配列の中の null・文字列・配列は残し、オブジェクトの ruby だけ外す。
+    const mixed = withOddSpans([
+      null,
+      "前",
+      [1, 2],
+      { text: "山田", source: "ai", ruby: "やまだ" },
+    ]);
+    expect(
+      JSON.parse(
+        withoutTrashRestoreOnlyFields({
+          scopeProjectId: "project-1",
+          row: mixed,
+        }).row.payload as string,
+      ),
+    ).toEqual({
+      text: "山田",
+      spans: [null, "前", [1, 2], { text: "山田", source: "ai" }],
+    });
+  });
+
+  it("text-fragment 以外の行は、span に ruby の欄があっても変えない", () => {
+    const row = {
+      kind: "scene",
+      subKind: "scene",
+      payload: JSON.stringify({
+        text: "山田",
+        spans: [{ text: "山田", source: "ai", ruby: "やまだ" }],
+      }),
+    };
+    expect(
+      withoutTrashRestoreOnlyFields({ scopeProjectId: "project-1", row }).row,
+    ).toEqual(row);
+  });
+
   it("復元用の欄を除く処理は伏線の intent を保つ", () => {
     const row = {
       subKind: "foreshadow",
