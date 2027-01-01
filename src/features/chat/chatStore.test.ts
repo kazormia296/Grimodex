@@ -45,7 +45,7 @@ import {
   getCurrentImeWorkspaceIdentity,
   setCurrentImeWorkspaceIdentity,
 } from "@/features/ime/workspaceScope";
-import type { ChatMessage, ChatSession } from "./chatTypes";
+import type { ChatMessage, ChatSession, ChatSummary } from "./chatTypes";
 import type { AiModel } from "./types";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
@@ -8616,6 +8616,7 @@ describe("useChatStore", () => {
         agentMode: false,
         ragEnabled: false,
       });
+      mockListMessages.mockResolvedValue(history);
       vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
         responseReservation: 1,
         l1: 1,
@@ -11122,6 +11123,7 @@ describe("useChatStore", () => {
           agentMode: false,
           ragEnabled: false,
         });
+        mockListMessages.mockResolvedValue(useChatStore.getState().messages);
         vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
           responseReservation: 1,
           l1: 1,
@@ -11312,6 +11314,126 @@ describe("useChatStore", () => {
         // 残り行は要約の対象外のまま、マーカーの後ろに並ぶ。
         expect(markerIndex).toBeLessThan(ids.indexOf("left-failed"));
         expect(markerIndex).toBeLessThan(ids.indexOf("left-empty"));
+      });
+
+      it("会話を開いたまま続けても、次の要約は保存済みの行だけから作る", async () => {
+        const saved = new Set<string>();
+        const rowsFrom = (name: string) =>
+          Array.from({ length: 5 }, (_, index) => [
+            makeMessage(
+              "user",
+              `${name}-user-${index}`,
+              `${name}-user-${index}`,
+            ),
+            makeMessage(
+              "assistant",
+              `${name}-assistant-${index}`,
+              `${name}-assistant-${index}`,
+            ),
+          ]).flat();
+        // 途中で失敗した返答は、DB に無いまま一覧に並ぶ。
+        const unsaved = [
+          makeMessage("user", "unsaved-user", "unsaved-user"),
+          makeMessage("assistant", "unsaved-assistant", "unsaved-assistant"),
+        ];
+        const summaries: ChatSummary[] = [];
+        vi.mocked(chatApi.listSummaries).mockImplementation(async () => [
+          ...summaries,
+        ]);
+        // DB と同じく、保存されていない行を元にした要約は残らない。
+        vi.mocked(chatApi.addSummary).mockImplementation(
+          async (sessionId, summary, sourceMessageIds) => {
+            if (!sourceMessageIds.every((id) => saved.has(id)))
+              throw new Error("FOREIGN KEY constraint failed");
+            const generation = summaries.length + 1;
+            const row: ChatSummary = {
+              id: String(generation),
+              sessionId,
+              summary,
+              sourceMessageIds,
+              tokenCount: 1,
+              generation,
+              sourceMsgCount: sourceMessageIds.length,
+              lastMsgId: sourceMessageIds.at(-1)!,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            };
+            summaries.push(row);
+            return row;
+          },
+        );
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+          vi.mocked(chatApi.addSummary).mockReset();
+        });
+        async function continueWith(name: string) {
+          const shown =
+            name === "past" ? null : useChatStore.getState().messages;
+          setupSummarizationTurn();
+          if (shown)
+            useChatStore.setState({
+              messages: [...shown, ...unsaved, ...rowsFrom(name)],
+            });
+          const rows = useChatStore
+            .getState()
+            .messages.filter(({ id }) => !/^(summary|unsaved)-/.test(id));
+          for (const { id } of rows) saved.add(id);
+          mockListMessages.mockResolvedValue(rows);
+          await useChatStore.getState().sendMessage(`${name} の質問`);
+        }
+        await continueWith("past");
+        await continueWith("later");
+        expect(
+          summaries.map(({ sourceMessageIds }) => sourceMessageIds),
+        ).toEqual([
+          expect.arrayContaining(["past-assistant-0"]),
+          expect.arrayContaining(["later-assistant-0"]),
+        ]);
+        expect(
+          useChatStore
+            .getState()
+            .messages.find(({ id }) => id === "unsaved-assistant")
+            ?.isSummarized,
+        ).toBeFalsy();
+        const calls = vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls;
+        expect(calls).toHaveLength(2);
+        // 前の要約は、行としてではなく、保存済みの要約として 1 回だけ渡す。
+        expect(
+          JSON.stringify(calls[1]![0]).split("SUMMARY-MARKER-TEXT"),
+        ).toHaveLength(2);
+      });
+
+      it.each(["元にできる保存済みの行が無い", "保存済みの行を読めない"])(
+        "%s時は要約を頼まず、そのまま送る",
+        async (name) => {
+          setupSummarizationTurn();
+          if (name.startsWith("元")) mockListMessages.mockResolvedValue([]);
+          else mockListMessages.mockRejectedValue(new Error("read failed"));
+          onTestFinished(() => {
+            vi.mocked(chatApi.sendChatMessageWithThinking).mockReset();
+          });
+          await useChatStore.getState().sendMessage("新しい質問");
+          expect(chatApi.sendChatMessageWithThinking).not.toHaveBeenCalled();
+          expect(chatApi.addSummary).not.toHaveBeenCalled();
+          const sent = mockSendChatMessageStream.mock.calls.at(-1)![0];
+          expect(
+            sent.filter(({ content }) => content.startsWith("past-assistant-")),
+          ).toHaveLength(5);
+          expect(sent.at(-1)?.content).toBe("新しい質問");
+        },
+      );
+
+      it("作り直しの回で要約しても、置き換える元の返答を送らない", async () => {
+        setupSummarizationTurn();
+        await useChatStore.getState().regenerate("past-assistant-4");
+        expect(chatApi.addSummary).toHaveBeenCalledOnce();
+        const contents = mockSendChatMessageStream.mock.calls
+          .at(-1)![0]
+          .map(({ content }) => content);
+        expect(
+          contents.filter((content) => content.includes("SUMMARY-MARKER-TEXT")),
+        ).toHaveLength(1);
+        expect(contents.at(-1)).toBe("past-user-4");
+        expect(contents).not.toContain("past-assistant-4");
       });
 
       it("does not regenerate from an earlier turn's user when the assistant row has no user before it", async () => {
@@ -13805,6 +13927,7 @@ describe("useChatStore", () => {
         makeMessage("user", `user-${index}`, `user-${index}`),
         makeMessage("assistant", `assistant-${index}`, `assistant-${index}`),
       ]).flat();
+      mockListMessages.mockResolvedValue(history);
       vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
         responseReservation: 1,
         l1: 1,

@@ -1,4 +1,7 @@
-import { sendableHistory } from "./chatAssistantRowReservation";
+import {
+  parseMetadataRecord,
+  sendableHistory,
+} from "./chatAssistantRowReservation";
 import { finalizeChatTurnPayload } from "./chatTurnPayload";
 import { getChatApiVariant } from "./chatTurnRouting";
 import type { ChatState } from "./chatStoreTypes";
@@ -42,7 +45,10 @@ export async function maybeRunSummarization(
 
   // 要約の入力は送信と同じ絞り（失敗・停止した turn が残した行を除く）を通す。
   // 戻り値は絞る前の列のまま返し、呼び出し側が送信の前に同じ絞りを掛ける。
-  const eligibleMessages = sendableHistory(messages);
+  // 一覧に足した要約の印は DB に無い行なので、次の要約の元にしない。前の要約は summaries から渡す。
+  const eligibleMessages = sendableHistory(messages).filter(
+    (message) => !("summary_id" in parseMetadataRecord(message.metadata)),
+  );
   const summaryTexts = summaries.map((s) => s.summary);
   const l5Used = computeL5UsedTokens(eligibleMessages, summaryTexts, l5Budget);
   const maxGen =
@@ -59,10 +65,16 @@ export async function maybeRunSummarization(
     return messages;
   }
 
-  const candidates = selectSummarizationCandidates(eligibleMessages, l5Budget);
-  if (candidates.length === 0) return messages;
+  const selected = selectSummarizationCandidates(eligibleMessages, l5Budget);
+  if (selected.length === 0) return messages;
 
   try {
+    // 途中で失敗した返答のように DB に無い行は、要約の元として保存できない。要約を頼む前に外す。
+    const savedIds = new Set(
+      (await chatApi.listMessages(sessionId)).map((message) => message.id),
+    );
+    const candidates = selected.filter((message) => savedIds.has(message.id));
+    if (candidates.length === 0) return messages;
     const generation = await chatApi.getSummaryGeneration(sessionId);
     if (!isAuthorized()) return messages;
     const previousSummary = getPreviousSummaryText(summaries);
@@ -189,7 +201,12 @@ export async function maybeRunSummarization(
       };
     });
 
-    return resultMessages;
+    // 画面の一覧には、作り直しで置き換える元の返答のように、この回で送らない行も並ぶ。
+    const sentIds = new Set(messages.map((message) => message.id));
+    return resultMessages.filter(
+      (message) =>
+        sentIds.has(message.id) || message.id === `summary-${chatSummary.id}`,
+    );
   } catch (e) {
     debugLog.error("ChatStore", "summarization", errorDetail(e));
     return messages;
