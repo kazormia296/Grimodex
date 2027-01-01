@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { useMapStore } from "./mapStore";
+import { pushMapDeletionHistory } from "./mapUndoGuard";
 import type { MapMode, ColorByAxis, VisualTheme } from "./types";
 import type { AutoArrangeType } from "./layouts/autoArrange";
 import type { MapBoard } from "@/db/schema";
@@ -158,12 +160,40 @@ export function MapHeader() {
   }
 
   async function commitBoardDelete(id: string) {
-    await deleteBoard(id);
-    const remaining = await reloadBoards();
-    if (activeBoardId === id) {
-      setActiveBoardId(remaining[0]?.id ?? null);
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const refresh = async (restored: boolean) => {
+      if (!isCurrentMutationAuthority(authority)) return;
+      const all = await listBoards(projectId);
+      if (!isCurrentMutationAuthority(authority)) return;
+      setBoards(all);
+      if (restored) setActiveBoardId(id);
+      else if (useMapStore.getState().activeBoardId === id)
+        setActiveBoardId(all[0]?.id ?? null);
+    };
+    try {
+      const deletion = await deleteBoard(id);
+      if (!isCurrentMutationAuthority(authority)) return;
+      pushMapDeletionHistory({
+        kind: "map",
+        label: t("map.board.deleteTitle"),
+        async undo() {
+          await deletion.undo();
+          await refresh(true).catch(console.error);
+        },
+        async redo() {
+          await deletion.redo();
+          await refresh(false).catch(console.error);
+        },
+      });
+      setEditingBoard(null);
+      await refresh(false).catch(console.error);
+    } catch (error) {
+      if (
+        isCurrentMutationAuthority(authority) &&
+        !(error instanceof Error && "historyNoticeHandled" in error)
+      )
+        toast.error(t("trashBin.deleteFailed"));
     }
-    setEditingBoard(null);
   }
 
   return (
