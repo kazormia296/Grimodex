@@ -208,8 +208,9 @@ export async function findDeleteReadFailure(
   try {
     await reads.checkRows(targets.map((node) => node.id));
     return null;
-  } catch {
+  } catch (error) {
     // どの項目かと、場面の本文だけは読めるかを、下で 1 件ずつ調べる。
+    debugLog.warn("tree", "undo snapshots unreadable", rootCause(error));
   }
   for (const node of targets) {
     try {

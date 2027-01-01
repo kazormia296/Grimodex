@@ -1279,8 +1279,14 @@ describe("treeStore deleteNodes over a selection", () => {
         async () => {
           if (changed === "作品") useTreeStore.setState({ projectId: "next" });
           else revision.mockReturnValue(2);
+          throw new Error("read");
         },
       );
+      const body = vi.mocked(api.loadSceneContent);
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValueOnce(
+        new Error("read"),
+      );
+      body.mockRejectedValueOnce(new Error("read"));
       try {
         await expect(
           useTreeStore.getState().deleteNodes(["A", "B"]),

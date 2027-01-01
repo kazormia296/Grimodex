@@ -541,7 +541,8 @@ export interface TreeNodeRestoreSnapshot {
   chronicleUnreadable?: true;
 }
 
-const RESTORE_ROW_COLUMNS = {
+/** 取り消しの控えに使う列。schema の mock に備え、呼び出し時に組み立てる。 */
+const restoreRowColumns = () => ({
   content: treeNodes.content,
   sourceUri: treeNodes.sourceUri,
   sourceMtime: treeNodes.sourceMtime,
@@ -564,7 +565,7 @@ const RESTORE_ROW_COLUMNS = {
   chronicleEndMinute: treeNodes.chronicleEndMinute,
   chronicleEndGranularity: treeNodes.chronicleEndGranularity,
   chroniclePrecision: treeNodes.chroniclePrecision,
-};
+});
 
 /**
  * Read the row an Undo of a delete must put back, from the database (not from
@@ -577,7 +578,7 @@ export async function loadTreeNodeRestoreSnapshot(
 ): Promise<TreeNodeRestoreSnapshot | null> {
   await awaitPendingSceneContentWrite(nodeId);
   const rows = await db
-    .select(RESTORE_ROW_COLUMNS)
+    .select(restoreRowColumns())
     .from(treeNodes)
     .where(eq(treeNodes.id, nodeId));
   const row = rows[0];
@@ -657,7 +658,7 @@ export async function checkTreeNodeRestoreRows(
   const CHUNK = 500;
   for (let i = 0; i < nodeIds.length; i += CHUNK) {
     await db
-      .select(RESTORE_ROW_COLUMNS)
+      .select(restoreRowColumns())
       .from(treeNodes)
       .where(inArray(treeNodes.id, nodeIds.slice(i, i + CHUNK)));
   }

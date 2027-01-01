@@ -2742,7 +2742,11 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
       content: doc("メモの本文"),
     });
     await api.updateNode(note, { contextMode: "hidden" });
-    const before = withoutToken(await row(w, note));
+    const rows = async () =>
+      Promise.all(
+        [folder, scene, note].map(async (id) => withoutToken(await row(w, id))),
+      );
+    const before = await rows();
     // 取り消しの控えに使う列の読みだけを、メモを含む時に失敗させる。
     const bridge = (
       globalThis as unknown as {
@@ -2801,8 +2805,9 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     expect(await tree.deleteNodes([scene, folder])).toBe(true);
     expect(await present()).toEqual([]);
     await useGlobalHistoryStore.getState().undo();
-    expect(withoutToken(await row(w, note))).toEqual(before);
-    expect(before).toMatchObject({
+    await useGlobalHistoryStore.getState().undo();
+    expect(await rows()).toEqual(before);
+    expect(before[2]).toMatchObject({
       context_mode: "hidden",
       content: doc("メモの本文"),
     });

@@ -81,8 +81,12 @@ describe("restoreState key set", () => {
     // The function body only (up to its closing brace at column 0), not the
     // code after it, which also names some of these keys.
     const body = text.slice(start, text.indexOf("\n}\n", start));
-    expect(body).toContain(".select(RESTORE_ROW_COLUMNS)");
-    const select = block(text, /const RESTORE_ROW_COLUMNS = \{/, "};");
+    // 1 件の読みと、まとめての削除の前の読みが、同じ列を使う。
+    const columns = ".select(restoreRowColumns())";
+    expect(body).toContain(columns);
+    const check = text.indexOf("async function checkTreeNodeRestoreRows");
+    expect(text.slice(check, text.indexOf("\n}\n", check))).toContain(columns);
+    const select = block(text, /const restoreRowColumns = \(\) => \(\{/, "});");
     for (const key of main) {
       expect(
         select.includes(`${key}: treeNodes.${key},`),
