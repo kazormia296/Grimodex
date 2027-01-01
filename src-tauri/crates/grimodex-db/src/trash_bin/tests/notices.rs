@@ -339,8 +339,8 @@ fn 項目の参照は空の欄に復元し件数に含めない() -> anyhow::Res
 }
 
 #[test]
-fn 伏線の持ち物は削除の履歴の件数で知らせる() -> anyhow::Result<()> {
-    for (setups, journal) in [(2, true), (0, true), (0, false)] {
+fn 伏線の仕込みを削除の履歴から戻し場面がない分だけ知らせる() -> anyhow::Result<()> {
+    for (setups, journal, missing) in [(2, true, false), (0, true, false), (0, false, false), (1, true, true)] {
         let db = test_db();
         run(
             &db,
@@ -378,9 +378,23 @@ fn 伏線の持ち物は削除の履歴の件数で知らせる() -> anyhow::Res
                 json!({"originalId":"f","projectId":PROJECT,"title":"伏線","intent":"狙い"}),
             ),
         )?;
+        if missing {
+            run(&db, "DELETE FROM tree_nodes WHERE id='s'")?;
+        }
         let result = restore(&db, restore_request("item"))?;
-        let expected: &[(&str, usize)] = if setups > 0 { &[("setups", 2)] } else { &[] };
-        assert_eq!(not_saved(&result), rows(expected), "{setups} {journal}");
+        if missing {
+            assert_eq!(json!(result.skipped_links), json!([{"kind":"setups","reason":"missing","count":1}]));
+        } else if setups == 2 {
+            let rows = db.execute("SELECT id,scene_id,from_pos,to_pos FROM foreshadow_setups WHERE foreshadow_id=?1 ORDER BY id",
+                &[json!(result.new_id)], "all")?;
+            assert_eq!(json!(rows), json!([
+                {"id":"u0","scene_id":"s","from_pos":0,"to_pos":1},
+                {"id":"u1","scene_id":"s","from_pos":1,"to_pos":2}
+            ]));
+            assert!(result.skipped_links.is_empty());
+        } else {
+            assert_eq!(not_saved(&result), rows(&[]), "{setups} {journal}");
+        }
         let broken: &[&str] = if journal { &[] } else { &["linksNotSaved"] };
         assert_eq!(result.broken_links, broken, "{setups} {journal}");
     }
