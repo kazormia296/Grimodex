@@ -6,6 +6,10 @@ import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
 import {
+  isSummaryUnconfirmed,
+  markSummaryUnconfirmed,
+} from "./summaryConfirmation";
+import {
   attachWrittenVersion,
   returnedWrittenVersionOf,
   writtenVersionOf,
@@ -508,6 +512,9 @@ function unverifiedRow(
   if (baseVersion === before.version && typeof error.version === "number") {
     row.version = error.version;
   }
+  if (patch.summaryOverride !== undefined || isSummaryUnconfirmed(before)) {
+    markSummaryUnconfirmed(row);
+  }
   const withVersion = attachWrittenVersion(row, error.version);
   return attachNativeMutationMetadata(
     withVersion,
@@ -866,6 +873,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         originalTransactionId,
         id,
         before: { ...before },
+        beforeSummaryUnconfirmed: isSummaryUnconfirmed(before),
         undoPatch,
         redoPatch,
         projectEpoch: epoch,
@@ -906,6 +914,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async undo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
+          if (
+            cap.beforeSummaryUnconfirmed &&
+            "summaryOverride" in cap.undoPatch
+          ) {
+            throw new PhaseVersionConflictError(cap.id);
+          }
           const finish = mayHideEntryInScene(
             findStoredPhase(get().phasesByEntry, cap.id),
             cap.undoPatch,
@@ -1107,6 +1121,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         originalTransactionId: maintenanceTransactionId,
         stickies,
         phase: { ...beforePhase },
+        beforeSummaryUnconfirmed: isSummaryUnconfirmed(beforePhase),
         overrides: beforeOverrides.map((ov) => ({ ...ov })),
         projectEpoch: epoch,
         redoDeleteVersion: null as number | null,
@@ -1123,6 +1138,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         async undo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
+          if (cap.beforeSummaryUnconfirmed) {
+            throw new PhaseVersionConflictError(cap.phase.id);
+          }
           const finish = beginPhaseCreationExclusion(cap.phase.entryId);
           try {
             const deletedVersion =

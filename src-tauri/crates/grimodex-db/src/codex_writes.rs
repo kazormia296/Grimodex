@@ -1356,9 +1356,9 @@ fn phase_summary_for_storage(
         return Ok(None);
     };
     let origin = match (payload.origin, payload.operation.as_str()) {
-        (NarrativeChangeOrigin::Human, _) | (NarrativeChangeOrigin::Import, "phase.create") => {
-            SummaryOrigin::Text
-        }
+        // 取り消し・やり直しは保存時のバイト列をそのまま戻す。
+        (NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo, _) => return Ok(Some(summary)),
+        (NarrativeChangeOrigin::Human | NarrativeChangeOrigin::Import, _) => SummaryOrigin::Text,
         (NarrativeChangeOrigin::Restore, "phase.create") => {
             // 項目の復元と同じく、読める非正規の文書も作成時に整える。
             anyhow::ensure!(
@@ -1367,8 +1367,12 @@ fn phase_summary_for_storage(
             );
             SummaryOrigin::Unmarked
         }
-        // 取り消し・やり直しは保存時のバイト列をそのまま戻す。
-        _ => return Ok(Some(summary)),
+        (
+            NarrativeChangeOrigin::AiApply
+            | NarrativeChangeOrigin::Restore
+            | NarrativeChangeOrigin::Migration,
+            _,
+        ) => anyhow::bail!("summaryOverride is not accepted from this origin"),
     };
     Ok(Some(normalize_summary_for_storage(
         &summary,
