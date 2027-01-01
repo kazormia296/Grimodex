@@ -312,10 +312,10 @@ class MastraTurnAborted extends Error {
   }
 }
 
-/** A stop the user asked for, before the dispatch. */
+/** A stop the user asked for. */
 class MastraTurnCancelled extends Error {
   constructor() {
-    super("MASTRA_AGENT_TURN_CANCELLED: the turn was stopped before dispatch");
+    super("MASTRA_AGENT_TURN_CANCELLED: the turn was stopped by the user");
     this.name = "MastraTurnCancelled";
   }
 }
@@ -600,6 +600,8 @@ interface Turn {
   stopStream?: () => void;
   /** 停止の後に届いた応答の実行 ID。監査にだけ残し、回には渡さない。 */
   stoppedResponse?: string;
+  /** Native へ渡した最後の送信の実行 ID。停止の監査で、送信の前と途中を分ける。 */
+  sentExecutionId?: string;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
   policyDamage?: MastraAiPolicyDamaged;
@@ -1292,7 +1294,12 @@ export function createMastraTurnOwner(
       },
       async fail(handle, error) {
         if (error instanceof MastraTurnCancelled) {
-          await inner.cancel(handle, { reason: "user-stop" });
+          await inner.cancel(handle, {
+            reason:
+              turn.sentExecutionId === handle.executionId
+                ? "user-stop-during-send"
+                : "user-stop",
+          });
         } else if (error instanceof MastraTurnAborted) {
           await inner.ambiguous(handle, { cause: error.cause2 });
         } else {
@@ -1568,6 +1575,15 @@ export function createMastraTurnOwner(
     sameResponseDone: Set<string> | undefined,
     onDelta?: (delta: string) => void,
   ): AgentSend => {
+    /** 停止に数えるのは、Native が停止の印だけを返した失敗。ほかの失敗は、そのまま伝える。 */
+    const assertNotStopMark = (error: unknown): void => {
+      if (
+        turn.userStop &&
+        error instanceof Error &&
+        error.message === AI_REQUEST_STOPPED_BY_USER
+      )
+        assertActionLive(turn);
+    };
     const receive = async (args: AgentWireArgs): Promise<AgentWireResponse> => {
       assertActionLive(turn);
       // Native does not take the caller identity here: a legacy permit, and the
@@ -1587,6 +1603,7 @@ export function createMastraTurnOwner(
           throw new Error("MASTRA_AGENT_TURN_FAILED");
         const stop = new AbortController();
         turn.stopStream = () => stop.abort();
+        turn.sentExecutionId = executionId;
         try {
           const response = await trackNativeSend(turn, () =>
             sendMastraChatStream(
@@ -1608,7 +1625,7 @@ export function createMastraTurnOwner(
             assertActionLive(turn);
           return response;
         } catch (error) {
-          if (turn.userStop) assertActionLive(turn);
+          assertNotStopMark(error);
           throw error;
         } finally {
           turn.stopStream = undefined;
@@ -1622,19 +1639,14 @@ export function createMastraTurnOwner(
         turn.stopStream = undefined;
         void backend.abortChatStream(executionId).catch(() => undefined);
       };
+      turn.sentExecutionId = executionId;
       try {
         const raw = await trackNativeSend(turn, () =>
           send.call(backend, nativeArgs, settings, apiKey),
         );
         return JSON.parse(raw) as AgentWireResponse;
       } catch (error) {
-        // 停止に数えるのは、Native が停止の印だけを返した失敗。ほかの失敗は、そのまま伝える。
-        if (
-          turn.userStop &&
-          error instanceof Error &&
-          error.message === AI_REQUEST_STOPPED_BY_USER
-        )
-          assertActionLive(turn);
+        assertNotStopMark(error);
         throw error;
       } finally {
         turn.stopStream = undefined;

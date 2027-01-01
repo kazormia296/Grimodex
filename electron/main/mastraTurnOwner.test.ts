@@ -3408,6 +3408,39 @@ describe("reply text progress", () => {
     },
   );
 
+  it.each([
+    [
+      "停止の印",
+      AI_REQUEST_STOPPED_BY_USER,
+      "execution.cancelled",
+      /MASTRA_AGENT_TURN_CANCELLED/,
+    ],
+    ["別の失敗", "provider 500", "execution.failed", /^provider 500$/],
+  ] as const)(
+    "Agent オフの停止の後に届いた失敗も、届いた物で監査に残す：%s",
+    async (_, failure, terminal, message) => {
+      const settled = deferred<void>();
+      const send = vi.fn(() => settled.promise);
+      const h = harness({
+        nativeMemoryMethods: { sendChatMessageStream: send },
+      });
+      const { context } = h.newContext();
+      const turn = h.owner.start(context, {
+        ...startRequest(TURN_A),
+        agentOff: true,
+      });
+      turn.catch(() => undefined);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      h.owner.cancel(context, { turnId: TURN_A });
+      settled.reject(new Error(failure));
+      await expect(turn).rejects.toThrow(message);
+      expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+        terminal,
+      ]);
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
+
   it("sends each response's text once, before its tools run, and the pieces add up to the final text", async () => {
     const h = harness({
       runTurn: driveOwnerLoop,
@@ -6739,6 +6772,12 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
       /^provider 500$/,
     ],
     [
+      "停止の印に別の知らせが付いた失敗",
+      new Error(`${AI_REQUEST_STOPPED_BY_USER}; egress closed`),
+      "execution.failed",
+      /; egress closed$/,
+    ],
+    [
       "成功の応答",
       RESPONSE,
       "execution.succeeded",
@@ -6773,11 +6812,50 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
       expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
         terminal,
       ]);
+      if (terminal === "execution.cancelled")
+        expect(h.terminalsOf()[0]!.payload).toMatchObject({
+          reason: "main agent turn stopped by the user during the send",
+        });
       expect(issue).not.toHaveBeenCalled();
       expect(h.sends).toHaveLength(1);
       expect(h.owner.slotsInUse()).toBe(0);
     },
   );
+
+  it("送信が片付いた後の停止は、その送信の中止を頼まない", async () => {
+    const abortChatStream = vi.fn(async () => true);
+    const sent = deferred<void>();
+    const next = deferred<void>();
+    const h = harness({
+      nativeMemoryMethods: { abortChatStream },
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        sent.resolve();
+        await next.promise;
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    await sent.promise;
+    h.owner.cancel(context, { turnId: TURN_A });
+    next.resolve();
+    expect(completed(await started).loopResult?.stoppedReason).toBe("aborted");
+    expect(abortChatStream).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("送信を切る口が無い時は、回を始めない", async () => {
+    const h = harness({ nativeMemoryMethods: { abortChatStream: undefined } });
+    const { context } = h.newContext();
+    expect(await h.owner.start(context, startRequest(TURN_A))).toMatchObject({
+      status: "refused",
+      reason: "unsupported",
+    });
+    expect(h.sends).toEqual([]);
+    expect(h.appended).toEqual([]);
+  });
 
   it("停止していない回に届いた停止の印は、失敗として伝える", async () => {
     const h = harness({
