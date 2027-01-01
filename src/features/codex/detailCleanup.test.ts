@@ -92,6 +92,52 @@ describe("detailValueToPlainText", () => {
     expect(detailValueToPlainText("{}")).toBe("");
   });
 
+  it("太字や作者の印で分かれた文字の間に空白を入れず、段落・箇条・改行は空白で区切る", () => {
+    const paragraph = (...content: object[]) => ({
+      type: "paragraph",
+      content,
+    });
+    const text = (value: string, ...marks: string[]) => ({
+      type: "text",
+      text: value,
+      marks: marks.map((type) => ({ type })),
+    });
+    const document = JSON.stringify({
+      type: "doc",
+      content: [
+        paragraph(
+          text("彼は"),
+          text("強い", "bold"),
+          text("剣", "authorship"),
+          text("士", "italic", "authorship"),
+          { type: "hardBreak" },
+          text("と"),
+          { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+          text("で呼ばれる"),
+        ),
+        {
+          type: "bulletList",
+          content: ["甲", "乙"].map((value) => ({
+            type: "listItem",
+            content: [paragraph(text(value))],
+          })),
+        },
+        paragraph(text(" 次の\n段落 ")),
+      ],
+    });
+    expect(detailValueToPlainText(document)).toBe(
+      "彼は強い剣士 と東京で呼ばれる 甲 乙 次の 段落",
+    );
+  });
+
+  it("JSON に見える平文は、文書でなければ値のまま返す", () => {
+    for (const value of ["[1]", '{"a":1}', '["甲","乙"]']) {
+      expect(detailValueToPlainText(value)).toBe(value);
+      expect(isDetailValueEmpty(value)).toBe(false);
+    }
+    expect(detailValueToPlainText("[]")).toBe("");
+  });
+
   it("passes raw strings (dropdown values, reference ids) through unchanged", () => {
     expect(detailValueToPlainText("主人公")).toBe("主人公");
     expect(detailValueToPlainText("entry-abc-123")).toBe("entry-abc-123");
