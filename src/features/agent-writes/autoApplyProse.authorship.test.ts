@@ -12,6 +12,10 @@ const h = vi.hoisted(() => ({
   loadSceneFull: vi.fn(),
   loadAuthorshipSpans: vi.fn(),
   accept: vi.fn(),
+  readCodexNames: vi.fn(async () => ({
+    rows: [{ id: "taro", name: "太郎" }],
+    names: new Map([["taro", "太郎"]]),
+  })),
 }));
 vi.mock("@/features/tree/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/tree/api")>()),
@@ -20,6 +24,24 @@ vi.mock("@/features/tree/api", async (importOriginal) => ({
 vi.mock("@/features/attribution/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/attribution/api")>()),
   loadAuthorshipSpans: h.loadAuthorshipSpans,
+}));
+vi.mock(
+  "@/../electron/shared/readDomain/core/chronicleReaders",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/../electron/shared/readDomain/core/chronicleReaders")
+    >()),
+    readCodexNames: h.readCodexNames,
+  }),
+);
+vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
+  ...(await original<
+    typeof import("@/features/codex/context/codexHiddenFromAi")
+  >()),
+  resolveCodexForAi: async ({ entryIds }: { entryIds: readonly string[] }) => ({
+    hidden: new Set(),
+    texts: new Map(entryIds.map((id) => [id, { released: false }])),
+  }),
 }));
 vi.mock("./prose", () => ({ agentAcceptProseStage: h.accept }));
 vi.mock("@/features/timelapse/bodyWriteMode", () => ({
@@ -144,6 +166,57 @@ describe("本文提案の自動反映と作者の行", () => {
       { ...human, fromPos: 8, toPos: 10 },
       { ...ai, fromPos: 10, toPos: 13 },
     ]);
+  });
+
+  it("今の名前で決まる錨の後に入れても、前の行は動かさず後の行だけをずらす", async () => {
+    const paragraph = (...content: object[]) => ({
+      type: "paragraph",
+      content,
+    });
+    const text = (value: string) => ({ type: "text", text: value });
+    scene.content = JSON.stringify({
+      type: "doc",
+      content: [
+        paragraph(text("朝。")),
+        paragraph(
+          text("前"),
+          { type: "mention", attrs: { id: "taro", label: "旧名" } },
+          text("が笑った。"),
+        ),
+        paragraph(text("夜。")),
+      ],
+    });
+    h.loadAuthorshipSpans.mockResolvedValue([
+      human,
+      { ...ai, fromPos: 14, toPos: 16 },
+    ]);
+
+    await expect(
+      apply({ mode: "insert", anchorText: "前@太郎が笑った" }),
+    ).resolves.toEqual({ applied: true });
+
+    const saved = schema.nodeFromJSON(JSON.parse(scene.content));
+    expect(saved.content.content.map((node) => node.textContent)).toEqual([
+      "朝。",
+      "前が笑った。",
+      "World",
+      "夜。",
+    ]);
+    expect(saved.child(1).child(1).attrs).toMatchObject({ label: "旧名" });
+    expect(writes[0].authorshipSpans).toEqual([
+      human,
+      expect.objectContaining({ fromPos: 14, toPos: 19, source: "ai" }),
+      { ...ai, fromPos: 21, toPos: 23 },
+    ]);
+    // 本文と版、名前、作者の行の順に読む。
+    const [body, names, spans] = [
+      h.loadSceneFull,
+      h.readCodexNames,
+      h.loadAuthorshipSpans,
+    ].map((read) => read.mock.invocationCallOrder);
+    expect([body.length, names.length, spans.length]).toEqual([1, 1, 1]);
+    expect(body[0]).toBeLessThan(names[0]);
+    expect(names[0]).toBeLessThan(spans[0]);
   });
 
   it("行を読めなければ保存も確定もせず例外を返す", async () => {
