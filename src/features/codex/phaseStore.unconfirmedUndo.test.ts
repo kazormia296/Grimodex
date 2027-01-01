@@ -61,7 +61,7 @@ beforeEach(() => {
       row.label = payload.label ?? row.label;
       if (payload.summaryOverride !== undefined) {
         row.summaryOverride =
-          payload.origin === "human" && payload.summaryOverride !== null
+          payload.origin === "human" && payload.summaryOverride
             ? summaryDocFromPlain(payload.summaryOverride)
             : payload.summaryOverride;
       }
@@ -168,15 +168,27 @@ it("削除時の概要が未確認なら Undo で段階を作り直さない", a
   await expectRefusedUndo();
 });
 
-it("概要を外した後に読み直せなくても、削除の Undo は段階を戻す", async () => {
-  await update({ summaryOverride: "最初" });
-  await writeWithoutReadback({ summaryOverride: null });
-  await store().deletePhase(initial.id);
-  await history().undo();
-  expect(creates()).toEqual([
-    expect.objectContaining({ origin: "undo", summaryOverride: null }),
-  ]);
-  expect(store().phasesByEntry.entry).toHaveLength(1);
+it.each([
+  ["外した", null],
+  ["空にした", ""],
+])(
+  "概要を%s後に読み直せなくても、削除の Undo は段階を戻す",
+  async (_, summaryOverride) => {
+    await update({ summaryOverride: "最初" });
+    await writeWithoutReadback({ summaryOverride });
+    await store().deletePhase(initial.id);
+    await history().undo();
+    expect(creates()).toEqual([
+      expect.objectContaining({ origin: "undo", summaryOverride }),
+    ]);
+    expect(store().phasesByEntry.entry).toHaveLength(1);
+  },
+);
+
+it("未確認の概要を外した更新の Undo は、外す前の概要を送らずに断る", async () => {
+  await writeWithoutReadback();
+  await update({ summaryOverride: null });
+  await expectRefusedUndo();
 });
 
 it.each(["undo", "redo"] as const)(
