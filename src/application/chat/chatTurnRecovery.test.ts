@@ -168,6 +168,7 @@ function setupAgentRunRecovery(
   const debugLog = { error: vi.fn(), warn: vi.fn() };
   const assistantRow = {
     reserved: true,
+    keptCreatedAt: vi.fn(() => "2026-12-31T00:00:00.000Z"),
     before: vi.fn(),
     observeText: vi.fn(),
     persist: vi.fn(async () => {

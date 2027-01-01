@@ -639,7 +639,7 @@ const msg1: ChatMessage = {
   sessionId: "session-1",
   role: "user",
   content: "こんにちは",
-  createdAt: "2025-01-01T00:00:00Z",
+  createdAt: "2025-01-01T00:00:00.000Z",
 };
 
 const msg2: ChatMessage = {
@@ -647,7 +647,7 @@ const msg2: ChatMessage = {
   sessionId: "session-1",
   role: "assistant",
   content: "こんにちは！お手伝いします。",
-  createdAt: "2025-01-01T00:00:01Z",
+  createdAt: "2025-01-01T00:00:01.000Z",
 };
 
 function configurePlainCaptureTurn(baseUrl = "http://127.0.0.1:12345/v1") {
@@ -6772,6 +6772,210 @@ describe("useChatStore", () => {
       expect(durableAssistantTime).toBe(assistantAttemptTimes[0]);
     });
 
+    it("途中で切れた作り直しは、後ろに行がある元の返事の直後に並び、次の送信の履歴に入らない", async () => {
+      const msg3: ChatMessage = {
+        id: "msg-3",
+        sessionId: "session-1",
+        role: "user",
+        content: "question 2",
+        createdAt: "2025-01-01T00:00:02Z",
+      };
+      const savedRows: Array<{
+        id: string;
+        role: string;
+        content: string;
+        createdAt: string;
+      }> = [];
+      const sentHistories: string[] = [];
+      let transportCalls = 0;
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          const id = extra?.id ?? crypto.randomUUID();
+          savedRows.push({ id, role, content, createdAt });
+          return {
+            id,
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (messages, _params, callbacks: StreamCallbacks) => {
+          transportCalls += 1;
+          sentHistories.push(JSON.stringify(messages));
+          if (transportCalls === 1) {
+            callbacks.onTextDelta("partial answer");
+            callbacks.onDone({ stopReason: "max_tokens" });
+          } else {
+            callbacks.onTextDelta("answer 3");
+            callbacks.onDone({ stopReason: "end_turn" });
+          }
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1, msg2, msg3],
+      });
+
+      await useChatStore.getState().regenerate(msg2.id);
+
+      const partial = useChatStore
+        .getState()
+        .messages.find((message) => message.content === "partial answer");
+      expect(partial).toBeDefined();
+      expect(Date.parse(partial!.createdAt)).toBeGreaterThan(
+        Date.parse(msg2.createdAt),
+      );
+      expect(Date.parse(partial!.createdAt)).toBeLessThan(
+        Date.parse(msg3.createdAt),
+      );
+      expect(
+        useChatStore.getState().messages.map((message) => message.content),
+      ).toEqual([msg1.content, msg2.content, "partial answer", msg3.content]);
+
+      const stored = [
+        msg1,
+        msg2,
+        msg3,
+        ...savedRows.filter(
+          (row) => row.role === "assistant" && row.content === "partial answer",
+        ),
+      ].sort((a, b) =>
+        a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0,
+      );
+      expect(stored.map((row) => row.content)).toEqual([
+        msg1.content,
+        msg2.content,
+        "partial answer",
+        msg3.content,
+      ]);
+
+      await useChatStore.getState().sendMessage("question 3");
+      expect(sentHistories[1]).not.toContain("partial answer");
+    });
+
+    it("後ろの行との差が 1ms 以下で真ん中が取れない途中の返事は、同じ時刻になっても送信の履歴に入らない", async () => {
+      const msg3: ChatMessage = {
+        id: "msg-3",
+        sessionId: "session-1",
+        role: "user",
+        content: "question 2",
+        createdAt: "2025-01-01T00:00:01.001Z",
+      };
+      const sentHistories: string[] = [];
+      let transportCalls = 0;
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          return {
+            id: extra?.id ?? crypto.randomUUID(),
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (messages, _params, callbacks: StreamCallbacks) => {
+          transportCalls += 1;
+          sentHistories.push(JSON.stringify(messages));
+          if (transportCalls === 3) {
+            callbacks.onTextDelta("answer 3");
+            callbacks.onDone({ stopReason: "end_turn" });
+          } else {
+            callbacks.onTextDelta(`partial ${transportCalls}`);
+            callbacks.onDone({ stopReason: "max_tokens" });
+          }
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1, msg2, msg3],
+      });
+
+      await useChatStore.getState().regenerate(msg2.id);
+      await useChatStore.getState().regenerate(msg2.id);
+      await useChatStore.getState().sendMessage("question 3");
+
+      expect(transportCalls).toBe(3);
+      const last = sentHistories.at(-1) ?? "";
+      expect(last).toContain("question 3");
+      expect(last).not.toContain("partial 1");
+      expect(last).not.toContain("partial 2");
+    });
+
+    it("途中で切れた作り直しは、後ろに行が無い元の返事なら、並びの最後に残る", async () => {
+      const savedRows: Array<{
+        role: string;
+        content: string;
+        createdAt: string;
+      }> = [];
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          savedRows.push({ role, content, createdAt });
+          return {
+            id: extra?.id ?? crypto.randomUUID(),
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (_messages, _params, callbacks: StreamCallbacks) => {
+          callbacks.onTextDelta("partial answer");
+          callbacks.onDone({ stopReason: "max_tokens" });
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1, msg2],
+      });
+
+      await useChatStore.getState().regenerate(msg2.id);
+
+      const messages = useChatStore.getState().messages;
+      expect(messages.map((message) => message.content)).toEqual([
+        msg1.content,
+        msg2.content,
+        "partial answer",
+      ]);
+      const partial = messages[2]!;
+      expect(partial.createdAt > msg2.createdAt).toBe(true);
+      expect(
+        savedRows.some(
+          (row) => row.role === "assistant" && row.content === "partial answer",
+        ),
+      ).toBe(true);
+    });
+
     it("retries an older completed turn before accepting the next send", async () => {
       let assistantPersistenceAvailable = false;
       let transportCalls = 0;
@@ -9936,21 +10140,21 @@ describe("useChatStore", () => {
         ).toContain(msg2.content);
       });
 
-      it("途中で切れた作り直しは並びの最後に入り、元の返事を作り直すと元の位置に入る。読み直した並びと画面は同じで、読み直した後の次の送信は途中の返事を送らない", async () => {
+      it("途中で切れた作り直しは、後ろに行があれば元の返事の直後に入り、元の返事を作り直すと元の位置に入る。読み直した並びと画面は同じで、読み直した後の次の送信は途中の返事を送らない", async () => {
         const { rows } = setupAgentTurn();
         const user2: ChatMessage = {
           id: "msg-3",
           sessionId: "session-1",
           role: "user",
           content: "二つ目の質問",
-          createdAt: "2025-01-01T00:00:02Z",
+          createdAt: "2025-01-01T00:00:02.000Z",
         };
         const reply2: ChatMessage = {
           id: "msg-4",
           sessionId: "session-1",
           role: "assistant",
           content: "二つ目の返事",
-          createdAt: "2025-01-01T00:00:03Z",
+          createdAt: "2025-01-01T00:00:03.000Z",
         };
         const seed = [msg1, msg2, user2, reply2];
         for (const message of seed)
@@ -9966,7 +10170,7 @@ describe("useChatStore", () => {
             reloadedMessages(seed).map((message) => message.content),
           );
 
-        // 元の返事を作り直すと途中で切れる。2 回続けても、途中の返事は両方とも最後に入る。
+        // 元の返事を作り直すと途中で切れる。後ろに行があるので、途中の返事は元の返事の直後に入る（2 回続けても同じ）。
         for (const partialText of ["途中の本文", "途中の本文 2"]) {
           mockSendAgentMessage.mockResolvedValueOnce({
             blocks: [{ type: "text", content: partialText }],
@@ -9978,10 +10182,10 @@ describe("useChatStore", () => {
         expect(shownContents()).toEqual([
           msg1.content,
           msg2.content,
-          user2.content,
-          reply2.content,
           "途中の本文",
           "途中の本文 2",
+          user2.content,
+          reply2.content,
         ]);
         expectReloadSameAsScreen();
 
@@ -9995,10 +10199,10 @@ describe("useChatStore", () => {
         expect(shownContents()).toEqual([
           msg1.content,
           "新しい回答",
-          user2.content,
-          reply2.content,
           "途中の本文",
           "途中の本文 2",
+          user2.content,
+          reply2.content,
         ]);
         expectReloadSameAsScreen();
 
@@ -10024,6 +10228,63 @@ describe("useChatStore", () => {
           reply2.content,
           "次の質問",
         ]);
+      });
+
+      it("停止した作り直しは、後ろに行があれば元の返事の直後に入り、読み直した並びも同じになる", async () => {
+        const { rows } = setupAgentTurn();
+        const user2: ChatMessage = {
+          ...msg1,
+          id: "msg-3",
+          content: "二つ目の質問",
+          createdAt: "2025-01-01T00:00:02.000Z",
+        };
+        const reply2: ChatMessage = {
+          ...msg2,
+          id: "msg-4",
+          content: "二つ目の返事",
+          createdAt: "2025-01-01T00:00:03.000Z",
+        };
+        const seed = [msg1, msg2, user2, reply2];
+        for (const { id, role, content } of seed)
+          rows.set(id, { role, content });
+        useChatStore.setState({ messages: seed });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [
+            { type: "text", content: "途中の本文" },
+            {
+              type: "tool_use",
+              id: "tu-stop",
+              name: "unknown_probe_tool",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        } as never);
+        mockSendAgentMessage.mockImplementationOnce(async () => {
+          await vi.waitFor(() => {
+            const { messages, streamingDraft } = useChatStore.getState();
+            expect(
+              [...messages, streamingDraft].map((item) => item?.content),
+            ).toContain("途中の本文");
+          });
+          useChatStore.getState().stopGeneration();
+          throw new Error("AI_REQUEST_STOPPED_BY_USER");
+        });
+        await useChatStore.getState().regenerate(msg2.id);
+
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        const shown = useChatStore.getState().messages;
+        expect(shown.map(({ content }) => content)).toEqual([
+          msg1.content,
+          msg2.content,
+          "途中の本文",
+          user2.content,
+          reply2.content,
+        ]);
+        expect(shown[2]!.createdAt).toBe("2025-01-01T00:00:01.500Z");
+        expect(reloadedMessages(seed).map(({ id }) => id)).toEqual(
+          shown.map(({ id }) => id),
+        );
       });
 
       it("旧い経路で上限（呼び出し回数）に達した作り直しも、普通に答え終わったら元の返事を置き換える", async () => {

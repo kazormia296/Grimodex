@@ -753,7 +753,7 @@ export function createChatTurnStoreActions(
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
           onAbandoned: () =>
             agentRun?.abandoned(sendControl.stopCause, mastraReturned),
-          regeneratesReply: !!preflight.replacementAssistantMessageId,
+          regeneratesReply: preflight.regeneration,
           settleStored: (replyId, createdAt) =>
             settleReplyInStore(set, replyId, createdAt),
           debugLog,

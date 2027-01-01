@@ -206,12 +206,16 @@ export function persistNormalStreamReply(input: NormalStreamSaveInput) {
           ...(chatMetadata ? { metadata: chatMetadata } : {}),
         }
       : undefined;
-  // 時刻は保存の再試行で変えないよう、再試行の外で一度だけ決める（作り直しの元の返答を残す回だけ並びの最後）。
+  // 時刻は保存の再試行で変えないよう、再試行の外で一度だけ決める（作り直しの元の返答を残す回だけ、予約の時の並びで決めた時刻）。
   const { replacesOriginal, settles, createdAt } = normalStreamReplyTime({
     regenerates: !!preflight.replacementAssistantMessageId,
     normalEnd: classifyStreamEnd(info.stopReason) === "normal",
     hasBody: Boolean(lastMsg.content),
     createdAt: assistantMsg.createdAt,
+    // 記憶を保存した回は、main が行を保存して時刻も決めるので、仕上げの時刻にする。
+    keptCreatedAt: memorySaved
+      ? null
+      : (preflight.regeneration?.keptCreatedAt ?? null),
   });
   const persistToDb = createRetryableCompletedTurnPersistence({
     persistUser: async () => {
@@ -306,14 +310,16 @@ export function persistNormalStreamReply(input: NormalStreamSaveInput) {
 }
 
 /**
- * 通常の保存の置き換えと時刻。作り直しの元の返答を残す回は並びの最後の時刻にし、
- * 店の行も移す（時刻は保存の再試行で変えないよう、呼び手が再試行の外で一度だけ使う）。
+ * 通常の保存の置き換えと時刻。作り直しの元の返答を残す回は、元の返答の後ろに行があれば
+ * 後ろの行との間の時刻（予約の時の並びで決めた値）、無ければ仕上げの時刻にし、店の行も移す
+ * （時刻は保存の再試行で変えないよう、呼び手が再試行の外で一度だけ使う）。
  */
 export function normalStreamReplyTime(turn: {
   regenerates: boolean;
   normalEnd: boolean;
   hasBody: boolean;
   createdAt: string;
+  keptCreatedAt: string | null;
 }): { replacesOriginal: boolean; settles: boolean; createdAt: string } {
   const replacesOriginal = replacesOriginalReply({
     reserved: false,
@@ -324,11 +330,13 @@ export function normalStreamReplyTime(turn: {
   return {
     replacesOriginal,
     settles,
-    createdAt: settles ? new Date().toISOString() : turn.createdAt,
+    createdAt: settles
+      ? (turn.keptCreatedAt ?? new Date().toISOString())
+      : turn.createdAt,
   };
 }
 
-/** 店の行を、返答の新しい時刻に合わせて並びの最後へ移す。 */
+/** 店の行を、返答の新しい時刻に合わせて時刻の順の位置へ移す。 */
 export function settleReplyInStore(
   set: ChatStoreSet,
   replyId: string,

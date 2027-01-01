@@ -68,6 +68,11 @@ export interface AssistantRowReservation {
   ): Promise<ToolResult | null>;
   /** 行を作った後か（作れたか分からないときも true。完了時は UPSERT で書く）。 */
   readonly reserved: boolean;
+  /**
+   * 残す返答（置き換えない途中・停止の返答）の時刻。元の返答の後ろに行があれば予約の時の
+   * 並びで決めた時刻、無ければ呼ばれた時刻（仕上げの時刻）。
+   */
+  keptCreatedAt(): string;
   /** 本文の断片を控える（turn が current でなくなり store から消えた後の確定に使う）。 */
   observeText(text: string): void;
   /** 完了・停止時の保存。行を作っていれば更新し、無ければ INSERT する。 */
@@ -125,10 +130,11 @@ export function createAssistantRowReservation(deps: {
   writeGuards: readonly (() => boolean)[];
   onAbandoned?: () => Promise<void> | undefined;
   /**
-   * 作り直しの回か（元の返答を残す可能性がある回）。作り直しでない回は、置き換えない返答も
-   * 元の時刻のまま保存する（並びの最後に居る行の時刻を、画面の読込みの並べ替えに合わせるため）。
+   * 作り直しの回の情報（元の返答を残す可能性がある回。作り直しでない回は null）。
+   * `keptCreatedAt` は、元の返答の後ろに行がある時の、残す返答の時刻（予約の時の並びで決めた値）。
+   * null なら、残す返答は仕上げの時刻にする（並びの最後に居る行の時刻を、読込みの並べ替えに合わせる）。
    */
-  regeneratesReply?: boolean;
+  regeneratesReply?: { keptCreatedAt: string | null } | null;
   /** 置き換えない返答の時刻を、店の行にも移す（`persist` の `settledAt`）。 */
   settleStored?: (replyId: string, createdAt: string) => void;
   debugLog: { warn: (scope: string, what: string, detail: string) => void };
@@ -143,6 +149,8 @@ export function createAssistantRowReservation(deps: {
   let observedText = "";
   let abandonmentNotification: Promise<void | undefined> | undefined;
   const { message } = deps;
+  const keptCreatedAt = (): string =>
+    deps.regeneratesReply?.keptCreatedAt ?? new Date().toISOString();
   const write = (
     sessionId: string,
     content: string,
@@ -171,7 +179,7 @@ export function createAssistantRowReservation(deps: {
       !reserved &&
       settledAt !== undefined &&
       deps.resume === undefined &&
-      deps.regeneratesReply === true;
+      Boolean(deps.regeneratesReply);
     const saved = await write(
       sessionId,
       content,
@@ -205,7 +213,7 @@ export function createAssistantRowReservation(deps: {
         // 作り直しの予約の無い失敗の行は、置き換えない返答として仕上げの時刻にする（予約の行は時刻を変えない）。
         ...(reserved || !deps.regeneratesReply
           ? {}
-          : { settledAt: new Date().toISOString() }),
+          : { settledAt: keptCreatedAt() }),
       });
     } catch (persistError) {
       deps.debugLog.warn(
@@ -219,6 +227,7 @@ export function createAssistantRowReservation(deps: {
     get reserved() {
       return reserved;
     },
+    keptCreatedAt,
     persist,
     async before(name, toolCallId, authorized) {
       const sessionId = deps.getSessionId();

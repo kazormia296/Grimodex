@@ -668,7 +668,9 @@ export function createTurnRecovery(input: {
       hasBody: Boolean(latestAssistant.content),
       approvalTimedOut,
     });
-    const settledAt = replacesOriginal ? undefined : new Date().toISOString();
+    const settledAt = replacesOriginal
+      ? undefined
+      : args.assistantRow.keptCreatedAt();
     const retry = createRetryableCompletedTurnPersistence({
       persistUser: async () => {
         if (!sessionId) return;
@@ -802,11 +804,11 @@ export function createTurnRecovery(input: {
         hasBody:
           Boolean(turn.lastMessage?.content) || Boolean(turn.hasToolCalls),
       });
-      // 作り直しの元の返答を残す行（途中で切れた・停止した）は、並びの最後の時刻にする。
+      // 作り直しの元の返答を残す行（途中で切れた・停止した）は、予約の時の並びで決めた時刻にする。
       // 作り直しでない回は予約の側で元の時刻のまま保存する（regeneratesReply）。
       const settledAt = replacesAssistant
         ? undefined
-        : new Date().toISOString();
+        : turn.assistantRow.keptCreatedAt();
       const savesAssistant =
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&

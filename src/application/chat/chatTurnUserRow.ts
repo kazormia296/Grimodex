@@ -206,8 +206,14 @@ export function replaceReplyRow(
   });
 }
 
+/** 要約のマーカーか。要約した時刻を持って途中に入る画面だけの行なので、時刻の比較に使わない。 */
+function isSummaryMarker(row: ChatMessage): boolean {
+  return "summary_id" in parseMetadataRecord(row.metadata);
+}
+
 /**
- * 置き換えない返答（途中で切れた・停止した）の時刻を仕上げの時刻にし、並びの最後へ移す。
+ * 置き換えない返答（途中で切れた・停止した）の時刻を決めた値にし、時刻の順の位置へ移す。
+ * 時刻がより新しい最初の行の前（同じ時刻の行の後ろ）、無ければ並びの最後に入れる。
  * 画面の並びを、読み直した後の並び（createdAt 順）と同じにするため。
  */
 export function settleReplyRow(
@@ -217,7 +223,14 @@ export function settleReplyRow(
 ): ChatMessage[] {
   const row = rows.find((item) => item.id === replyId);
   if (!row) return [...rows];
-  return [...rows.filter((item) => item.id !== replyId), { ...row, createdAt }];
+  const rest = rows.filter((item) => item.id !== replyId);
+  const at = Date.parse(createdAt);
+  // 失敗した行は、古い時刻を持って末尾に並ぶ場合がある。配列の並びでなく時刻で探す。
+  const later = rest.findIndex(
+    (item) => Date.parse(item.createdAt) > at && !isSummaryMarker(item),
+  );
+  const index = later === -1 ? rest.length : later;
+  return [...rest.slice(0, index), { ...row, createdAt }, ...rest.slice(index)];
 }
 
 /**
@@ -235,4 +248,37 @@ export function replacementCreatedAt(
   if (index === rows.length - 1) return null;
   const at = Date.parse(rows[index]!.createdAt);
   return Number.isFinite(at) ? new Date(at + 1).toISOString() : null;
+}
+
+/**
+ * 残す返答（途中で切れた・停止した）の createdAt。元の返答の後ろで最初の、アシスタント
+ * 以外の行（後ろの行。作者の発言など）と、その手前で最も新しい時刻の行との真ん中
+ * （ミリ秒で切り捨て）。2 個目の途中の返答は、1 個目と後ろの行の真ん中になる。
+ * 手前の行は、後ろの行より前に並ぶ行のうち最も新しい時刻の行とする（失敗した行は
+ * 古い時刻を持って並ぶ場合があり、配列の直前の行とは限らない。要約のマーカーは除く）。
+ * 真ん中が取れない（差が 1ms 以下）時は、後ろの行の 1ms 前にする。
+ * 後ろの行が無い、または手前の行より新しくない時は null（仕上げの時刻）。
+ */
+export function keptReplyCreatedAt(
+  rows: readonly ChatMessage[],
+  replacedId: string,
+): string | null {
+  const index = rows.findIndex((row) => row.id === replacedId);
+  if (index === -1) return null;
+  const anchor = rows.findIndex(
+    (row, i) => i > index && row.role !== "assistant",
+  );
+  if (anchor === -1) return null;
+  const before = Math.max(
+    ...rows
+      .slice(0, anchor)
+      .filter((row) => !isSummaryMarker(row))
+      .map((row) => Date.parse(row.createdAt)),
+  );
+  const after = Date.parse(rows[anchor]!.createdAt);
+  if (!Number.isFinite(before) || !Number.isFinite(after) || after <= before)
+    return null;
+  const middle = Math.floor((before + after) / 2);
+  const at = middle > before && middle < after ? middle : after - 1;
+  return new Date(at).toISOString();
 }
