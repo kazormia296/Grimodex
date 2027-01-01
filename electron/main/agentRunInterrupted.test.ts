@@ -2441,6 +2441,38 @@ it.each(["例外", "owner 失敗", "期限超過"])(
   },
 );
 
+it("保存済みの返答がある回は、承認を閉じて読み直しても続きから再開を出さない", async () => {
+  setRecoveryClock();
+  const f = fixture({
+    status: "running",
+    pending: approval,
+    activityAt: "2026-12-03 03:29:59",
+  });
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: true,
+      assistantMessageComplete: true,
+      assistantContentPresent: true,
+      assistantPartial: false,
+    }),
+  );
+  f.backend.agentRunRecover.mockImplementation(async () => completeRecovery(f));
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", {
+      runStatus: "interrupted",
+      waitingFor: null,
+      phase: "saved_pending_discard",
+      savedPendingDiscard: true,
+      resumable: false,
+      resumeKind: null,
+    }),
+  );
+  // 閉じた後の版（3）で読み直した回に対して、続きの候補は破棄だけになる。
+  await expect(
+    f.invoke(contentCommand, { ...target, expectedVersion: 3 }),
+  ).resolves.toMatchObject(value("found", { next: "discard" }));
+});
+
 it("同じ束縛の再試行を間引き、開始から 5 分で再試行できる", async () => {
   setRecoveryClock();
   const f = fixture(staleRunning);
