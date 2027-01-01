@@ -1855,6 +1855,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn backup_workspace(label: &str, names: &[&str]) -> (PathBuf, Database) {
+        let dir = std::env::temp_dir().join(format!("grimodex-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("backups")).expect("mkdir");
+        for name in names {
+            std::fs::write(dir.join("backups").join(name), name.as_bytes()).expect("write backup");
+        }
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
+        (dir, db)
+    }
+
+    const FUTURE_GENERATIONS: [&str; 3] = [
+        "grimodex-29900101-000000000.db.gz",
+        "grimodex-29910101-000000000.db.gz",
+        "grimodex-pre-restore-29920101-000000000.db",
+    ];
+
+    #[test]
+    fn future_dated_generations_are_replaced_one_backup_at_a_time() {
+        // 時計が進んでいた間の世代が保持数を埋めていても、今の世代が 1 回に 1 本ずつ入れ替わる。
+        let (dir, db) = backup_workspace("future-names", &FUTURE_GENERATIONS[..2]);
+        let config = AutoBackupConfig {
+            enabled: true,
+            interval_min: 0,
+            max_backups: 2,
+        };
+        for future_left in [1, 0] {
+            maybe_auto_backup(&dir, &db, config);
+            let left = backup_names(&dir.join("backups"));
+            assert_eq!(left.len(), 2, "{left:?}");
+            assert_eq!(
+                left.iter()
+                    .filter(|name| FUTURE_GENERATIONS.contains(&name.as_str()))
+                    .count(),
+                future_left,
+                "{left:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn future_modified_times_do_not_repeat_the_backup_on_every_open() {
+        // 1 回目は作り、2 回目は今書いた控えで間隔が効く。
+        let (dir, db) = backup_workspace("future-mtime", &FUTURE_GENERATIONS);
+        let backups = dir.join("backups");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(864_000);
+        for name in FUTURE_GENERATIONS {
+            std::fs::File::options()
+                .write(true)
+                .open(backups.join(name))
+                .and_then(|file| file.set_modified(future))
+                .expect("set a future modified time");
+        }
+        let config = AutoBackupConfig {
+            enabled: true,
+            interval_min: 60,
+            max_backups: 10,
+        };
+        for _ in 0..2 {
+            maybe_auto_backup(&dir, &db, config);
+            let left = backup_names(&backups);
+            assert_eq!(left.len(), FUTURE_GENERATIONS.len() + 1, "{left:?}");
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn only_the_unsupported_sync_errors_are_let_through() {
         assert!(crate::is_unsupported_sync_error(&std::io::Error::from(
