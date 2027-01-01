@@ -409,19 +409,27 @@ pub async fn update_codex_entry(
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let current = {
             let conn = server.conn.lock().map_err(internal_err)?;
-            db::get_codex_entry_full(&conn, &project_id, &params.entry_id).map_err(internal_err)?
+            db::codex_body_for_update(&conn, &project_id, &params.entry_id).map_err(internal_err)?
         };
         let md = sanitize::strip_control_chars(md);
-        let doc = serde_json::from_str::<serde_json::Value>(&current.content)
-            .ok()
-            .filter(|doc| doc["type"] == "doc")
-            .unwrap_or_else(|| serde_json::json!({"type":"doc"}));
-        let edit = grimodex_core::codex_body::edit_body(doc, &md);
-        let request = grimodex_db::agent_writes::McpCodexBodyRequest {
-            version: current.summary.version,
-            plain: grimodex_core::codex_body::plain_doc(&md).to_string(),
+        use grimodex_db::agent_writes::McpCodexBodyRequest;
+        let request = if let Some((content, version)) = current {
+            let doc = serde_json::from_str::<serde_json::Value>(&content)
+                .ok()
+                .filter(|doc| doc["type"] == "doc")
+                .unwrap_or_else(|| serde_json::json!({"type":"doc"}));
+            McpCodexBodyRequest::Current {
+                version,
+                edit: grimodex_core::codex_body::edit_body(doc, &md),
+            }
+        } else {
+            McpCodexBodyRequest::Missing
         };
-        (Some(edit), Some(request))
+        // 再送の照合と全文置換には、保存済みの節に依存しない元の要求を渡す。
+        (
+            Some(grimodex_core::codex_body::plain_doc(&md)),
+            Some(request),
+        )
     } else {
         let conn = server.conn.lock().map_err(internal_err)?;
         if db::codex_entry_is_base_hidden(&conn, &project_id, &params.entry_id)
@@ -448,11 +456,12 @@ pub async fn update_codex_entry(
             lanes.push(Some("summary".to_string()));
         }
     }
-    if let Some(edit) = &content_pm {
-        for range in &edit.new_text {
+    if let Some(doc) = &content_pm {
+        let len = grimodex_core::pm_text::walk_pm_text_len(doc);
+        if len > 0 {
             spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
-                from_pos: range.start,
-                to_pos: range.end,
+                from_pos: 0,
+                to_pos: len,
                 source: "ai".to_string(),
                 model: Some(grimodex_core::writes::LANE_CONTENT_MODEL.to_string()),
                 timestamp: None,
@@ -473,7 +482,7 @@ pub async fn update_codex_entry(
             type_slug: None,
             name,
             summary,
-            content: content_pm.map(|edit| edit.doc.to_string()),
+            content: content_pm.map(|doc| doc.to_string()),
             timelapse_doc_step_coverage: None,
             aliases: aliases_str,
             excluded_aliases: None,
