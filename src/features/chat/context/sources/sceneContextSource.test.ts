@@ -316,6 +316,10 @@ describe("collectSceneContext", () => {
       ).promptInput.conversationSummary;
     expect(await collect([])).toBe("2 世代目の要約");
     expect(await collect(["summary-2"])).toBeUndefined();
+    // 途中で切れた要約だけが履歴に並ぶ時は、引き継がれていない前の要約を渡す。
+    summaries[1]!.summary =
+      "<!-- gen=2 source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n切れた要約";
+    expect(await collect(["summary-2"])).toBe("1 世代目の要約");
   });
 
   it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(

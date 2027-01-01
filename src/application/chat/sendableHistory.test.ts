@@ -14,6 +14,8 @@ describe("sendableHistory の返却行と再生成", () => {
     content: "要約",
     metadata: JSON.stringify({ summary_id: "summary" }),
   } as const;
+  const header = (generation: number) =>
+    `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b -->`;
 
   it.each([
     { missing_terminal: true },
@@ -63,14 +65,14 @@ describe("sendableHistory の返却行と再生成", () => {
     },
   );
 
-  it("要約の印は最新の 1 つだけ送り、並びが前後しても時刻で選ぶ", () => {
-    const marker = (content: string, createdAt: string) => ({
+  it("要約の印は最新の世代だけ送り、並びや時刻が前後しても世代で選ぶ", () => {
+    const marker = (generation: number, createdAt: string) => ({
       ...summary,
-      content,
+      content: `${header(generation)}\n\n要約`,
       createdAt,
     });
-    const older = marker("前の要約", "2026-01-01T00:00:00.000Z");
-    const newest = marker("最新の要約", "2026-01-02T00:00:00.000Z");
+    const older = marker(1, "2026-01-02T00:00:00.000Z");
+    const newest = marker(2, "2026-01-01T00:00:00.000Z");
     expect(sendableHistory([user, older, original, newest])).toEqual([
       user,
       original,

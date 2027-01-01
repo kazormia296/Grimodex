@@ -79,8 +79,9 @@ export async function maybeRunSummarization(
     );
     const candidates = selected.filter((message) => savedIds.has(message.id));
     if (candidates.length === 0) return messages;
-    const generation = await chatApi.getSummaryGeneration(sessionId);
     if (!isAuthorized()) return messages;
+    // 依頼に渡す要約の次の世代にする。間に別の窓で作られた要約は、入力に含まない。
+    const generation = maxGen + 1;
     const previousSummary = getPreviousSummaryText(summaries);
     const candidateIds = candidates.map((m) => m.id);
     const lastMsgId = candidateIds[candidateIds.length - 1]!;

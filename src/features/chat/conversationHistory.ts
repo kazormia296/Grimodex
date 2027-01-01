@@ -106,16 +106,23 @@ export function classifyMessagesForL5(
 export const summaryMarkerId = (summaryId: string): string =>
   `summary-${summaryId}`;
 
+const isCutSummary = (summary: string): boolean =>
+  /^<!-- gen=[^>]* cut=1 -->/.test(summary);
+
 /**
- * 送信に並べる要約。世代 2 以上の要約は直前の要約を入力に含むので、続きのある要約は外す。
- * 世代 1 の要約は前の要約を含まないので、その前の要約も並べる。
+ * 送信に並べる要約（世代の順の列から選ぶ）。次の世代の要約は、並べていた要約を入力に含むので、
+ * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えない。
+ * 同じ世代の要約は互いを含まないので、どちらも並べる。
  */
-export function summariesToSend<T extends Pick<ChatSummary, "generation">>(
-  summaries: readonly T[],
-): T[] {
-  return summaries.filter(
-    (_, index) => (summaries[index + 1]?.generation ?? 1) <= 1,
-  );
+export function summariesToSend<
+  T extends Pick<ChatSummary, "generation" | "summary">,
+>(summaries: readonly T[]): T[] {
+  return summaries.filter(({ generation }, index) => {
+    const next = summaries
+      .slice(index + 1)
+      .find(({ summary }) => !isCutSummary(summary));
+    return !next || next.generation <= generation;
+  });
 }
 
 export function computeL5UsedTokens(
@@ -166,8 +173,10 @@ export function buildHandoffMetaComment(opts: {
   sourceMsgCount: number;
   lastMsgId: string;
   generatedAt: string;
+  /** 出力が途中で切れた要約か。 */
+  cut?: boolean;
 }): string {
-  return `<!-- gen=${opts.generation} source_msg_count=${opts.sourceMsgCount} last_msg_id=${opts.lastMsgId} generated_at=${opts.generatedAt} -->`;
+  return `<!-- gen=${opts.generation} source_msg_count=${opts.sourceMsgCount} last_msg_id=${opts.lastMsgId} generated_at=${opts.generatedAt}${opts.cut ? " cut=1" : ""} -->`;
 }
 
 export function parseHandoffMetaComment(summary: string): {

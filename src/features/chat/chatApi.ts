@@ -22,7 +22,6 @@ import {
   gte,
   and,
   or,
-  max,
 } from "drizzle-orm";
 import type {
   ChatSession,
@@ -1123,7 +1122,7 @@ export async function listSummaries(sessionId: string): Promise<ChatSummary[]> {
     .select()
     .from(chatSummaries)
     .where(eq(chatSummaries.sessionId, sessionId))
-    .orderBy(chatSummaries.createdAt);
+    .orderBy(chatSummaries.generation, chatSummaries.createdAt);
   if (rows.length === 0) return [];
 
   const summaryIds = rows.map((r) => r.id);
@@ -1156,15 +1155,6 @@ export async function listSummaries(sessionId: string): Promise<ChatSummary[]> {
 }
 
 /** Returns the next generation number for a new summary (max + 1, or 1). */
-export async function getSummaryGeneration(sessionId: string): Promise<number> {
-  const rows = await db
-    .select({ maxGen: max(chatSummaries.generation) })
-    .from(chatSummaries)
-    .where(eq(chatSummaries.sessionId, sessionId));
-  const current = rows[0]?.maxGen ?? 0;
-  return (current ?? 0) + 1;
-}
-
 export async function addSummary(
   sessionId: string,
   summary: string,

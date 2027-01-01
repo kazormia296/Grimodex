@@ -140,7 +140,6 @@ vi.mock("./chatApi", () => ({
   clearProjectChatHistory: vi.fn(),
   listMessages: vi.fn(),
   listSummaries: vi.fn(() => Promise.resolve([])),
-  getSummaryGeneration: vi.fn(() => Promise.resolve(1)),
   addSummary: vi.fn(() =>
     Promise.resolve({
       id: "summary-1",
@@ -8185,6 +8184,59 @@ describe("useChatStore", () => {
         persistedRead.resolve(manualSession);
         useAiSettingsStore.setState({ settings: null });
       }
+    });
+
+    it("要約の印が 2 つある会話でも、App Server の履歴の版を進める", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      onTestFinished(() => useAiSettingsStore.setState({ settings: null }));
+      const marker = (generation: number): ChatMessage => ({
+        ...makeMessage(
+          "assistant",
+          `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b -->\n\n要約`,
+          `summary-${generation}`,
+        ),
+        metadata: JSON.stringify({ summary_id: String(generation) }),
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [
+          marker(1),
+          marker(2),
+          makeMessage("user", "前の質問", "prev-user"),
+          makeMessage("assistant", "前の回答", "prev-assistant"),
+        ],
+        agentMode: false,
+        ragEnabled: false,
+      });
+      mockSendCodexAppTurn.mockImplementation(async (_payload, callbacks) => {
+        callbacks.onTurnStarted?.({ threadId: "thread", turnId: "turn" });
+        callbacks.onTextDelta("返答");
+        callbacks.onDone({ stopReason: "completed" });
+        return () => {};
+      });
+      for (const question of ["質問 1", "質問 2"])
+        await useChatStore.getState().sendMessage(question);
+      expect(mockAdvanceCodexHistoryRevision).toHaveBeenCalledTimes(2);
+      const payloads = mockSendCodexAppTurn.mock.calls.map(
+        ([payload]) => payload,
+      );
+      expect(payloads[0]?.bootstrapHistory?.split("<!-- gen=")).toHaveLength(2);
+      expect(payloads[1]?.historyRevision).toBe(
+        mockAdvanceCodexHistoryRevision.mock.calls[0]?.[0].nextHistoryRevision,
+      );
     });
 
     it("keeps the current user message out of App Server bootstrap after summarization", async () => {

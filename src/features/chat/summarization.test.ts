@@ -106,6 +106,9 @@ describe("summariesToSend", () => {
     // 世代を付ける前の要約はどれも 1 で、前の要約を含まない。
     { generations: [1, 1, 1], kept: [0, 1, 2] },
     { generations: [1, 1, 2, 3], kept: [0, 3] },
+    // 同じ要約から別々に作った同じ世代は、互いを含まない。
+    { generations: [1, 2, 2], kept: [1, 2] },
+    { generations: [1, 2, 2, 3], kept: [1, 3] },
   ])(
     "世代 $generations のうち、ほかの要約に含まれない物だけを並べる",
     ({ generations, kept }) => {
