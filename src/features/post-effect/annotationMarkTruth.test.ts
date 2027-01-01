@@ -10,10 +10,8 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { AnnotationMark } from "./AnnotationMark";
 import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
-import {
-  replaceableBetween,
-  resolveAnnotationRange,
-} from "./resolveAnnotationRange";
+import { replaceableBetween } from "./resolveAnnotationRange";
+import { appliedSpanFor } from "./annotationSpans";
 import type { PostEffectAnnotation } from "./types";
 
 const markAttrs = {
@@ -63,7 +61,7 @@ function ann(
 
 /** 適用の経路と同じ判定：場所を解決し、置換してよいかを見る。 */
 function applicable(doc: ProseMirrorNode, a: PostEffectAnnotation) {
-  const r = resolveAnnotationRange(doc, a);
+  const r = appliedSpanFor(doc, a.id, a.textSnapshot);
   return r !== null && replaceableBetween(doc, r.from, r.to) ? r : null;
 }
 

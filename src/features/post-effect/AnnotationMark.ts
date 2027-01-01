@@ -1,11 +1,7 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
-import {
-  Fragment,
-  Slice,
-  type Node as ProseMirrorNode,
-} from "@tiptap/pm/model";
 import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { ReplaceStep } from "@tiptap/pm/transform";
+import { markedInlineNodes, removeAnnotationMarks } from "./annotationSpans";
 
 /**
  * 一度付けた注釈 id の集合。位置は持たない（位置は文書の印が持つ）。
@@ -15,23 +11,6 @@ export const peAnnotationIdsKey = new PluginKey<ReadonlySet<string>>(
   "peAnnotationIds",
 );
 
-/** 指定した id の印を node から外す（テキストの印だけを見る）。 */
-function dropAnnotationMarks(
-  node: ProseMirrorNode,
-  ids: ReadonlySet<string>,
-): ProseMirrorNode {
-  if (node.isText) {
-    const marks = node.marks.filter(
-      (m) => !(m.type.name === "peAnnotation" && ids.has(m.attrs.annotationId)),
-    );
-    return marks.length === node.marks.length ? node : node.mark(marks);
-  }
-  if (node.isLeaf) return node;
-  const children: ProseMirrorNode[] = [];
-  node.forEach((child) => children.push(dropAnnotationMarks(child, ids)));
-  return node.copy(Fragment.fromArray(children));
-}
-
 /** 文書の全部を置き換える変更か（setContent、相手の画面からの更新）。 */
 function replacesWholeDoc(tr: Transaction, oldSize: number): boolean {
   return tr.steps.some(
@@ -40,9 +19,27 @@ function replacesWholeDoc(tr: Transaction, oldSize: number): boolean {
   );
 }
 
+/** 変換後の文書で、挿入された範囲（変換の後の位置）。 */
+function insertedRangesOf(
+  tr: Transaction,
+): Array<{ from: number; to: number }> {
+  const out: Array<{ from: number; to: number }> = [];
+  tr.mapping.maps.forEach((map, i) => {
+    map.forEach((_oldStart, _oldEnd, newStart, newEnd) => {
+      if (newEnd <= newStart) return;
+      const rest = tr.mapping.slice(i + 1);
+      out.push({ from: rest.map(newStart, 1), to: rest.map(newEnd, -1) });
+    });
+  });
+  return out;
+}
+
 export const AnnotationMark = Mark.create({
   name: "peAnnotation",
   inclusive: false,
+  // 同じ文字に、別の注釈の印を重ねられる（入れ子）。既定は同じ型の印を排他にして、
+  // 内側の注釈が外側の印を割ってしまうため、排他をなくす。
+  excludes: "",
 
   addAttributes() {
     return {
@@ -104,33 +101,37 @@ export const AnnotationMark = Mark.create({
           },
         },
       }),
+      // 貼り付け・ドロップで挿入された印のうち、同じ id の印が挿入の外（元の文）に既にあるものを落とす。
+      // 移動（ドラッグで動かす）は、元の文を同じ変更で消すので、元が無く、印ごと移る。
+      // 移動かコピーかは ProseMirror がドロップの時に決めるので、ここでは結果だけを見る。
       new Plugin({
         key: new PluginKey("peAnnotationPasteDedupe"),
-        props: {
-          // 貼る側の印のうち、同じ id の印が文書に既にあるものを落とす。
-          // 切り取り→貼り付けは元が無いので、印ごと移る。
-          // ドラッグで動かす（move）は、元の文を同じ操作で消すので、印ごと移る。
-          transformPasted(slice, view) {
-            if (view.dragging?.move) return slice;
-            const present = new Set<string>();
-            view.state.doc.descendants((node) => {
-              for (const m of node.marks) {
-                if (m.type.name === "peAnnotation" && m.attrs.annotationId) {
-                  present.add(m.attrs.annotationId);
-                }
-              }
-            });
-            if (present.size === 0) return slice;
-            const nodes: ProseMirrorNode[] = [];
-            slice.content.forEach((node) =>
-              nodes.push(dropAnnotationMarks(node, present)),
+        appendTransaction(transactions, _oldState, newState) {
+          if (transactions.length !== 1) return null;
+          const tr = transactions[0]!;
+          const ui = tr.getMeta("uiEvent");
+          if (!tr.docChanged || (ui !== "drop" && ui !== "paste")) return null;
+          const inserted = insertedRangesOf(tr);
+          if (inserted.length === 0) return null;
+          const overlaps = (hit: { from: number; to: number }) =>
+            inserted.some((r) => hit.from < r.to && r.from < hit.to);
+          const insertedIds = new Set<string>();
+          for (const hit of markedInlineNodes(newState.doc)) {
+            if (!overlaps(hit)) continue;
+            const id = hit.mark.attrs.annotationId as string | null;
+            if (id) insertedIds.add(id);
+          }
+          const next = newState.tr;
+          let changed = false;
+          for (const id of insertedIds) {
+            const outside = markedInlineNodes(newState.doc, id).some(
+              (hit) => !overlaps(hit),
             );
-            return new Slice(
-              Fragment.fromArray(nodes),
-              slice.openStart,
-              slice.openEnd,
-            );
-          },
+            if (!outside) continue;
+            for (const r of inserted) removeAnnotationMarks(next, id, r);
+            changed = true;
+          }
+          return changed ? next : null;
         },
       }),
     ];

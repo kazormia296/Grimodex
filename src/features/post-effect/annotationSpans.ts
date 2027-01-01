@@ -1,4 +1,5 @@
 import type { Mark, Node as ProseMirrorNode } from "@tiptap/pm/model";
+import type { Transaction } from "@tiptap/pm/state";
 import {
   allAnnotationOccurrences,
   type ResolvedRange,
@@ -7,8 +8,9 @@ import {
 /** 注釈の印の mark 名（AnnotationMark.ts と同じ）。 */
 export const ANNOTATION_MARK = "peAnnotation";
 
-function isMarkOf(mark: Mark, id: string): boolean {
-  return mark.type.name === ANNOTATION_MARK && mark.attrs.annotationId === id;
+function annotationIdOf(mark: Mark): string | null {
+  if (mark.type.name !== ANNOTATION_MARK) return null;
+  return (mark.attrs.annotationId as string | null) ?? null;
 }
 
 /** 文書にある注釈の印の id。 */
@@ -16,9 +18,8 @@ export function markIdsIn(doc: ProseMirrorNode): Set<string> {
   const ids = new Set<string>();
   doc.descendants((node) => {
     for (const mark of node.marks) {
-      if (mark.type.name === ANNOTATION_MARK && mark.attrs.annotationId) {
-        ids.add(mark.attrs.annotationId as string);
-      }
+      const id = annotationIdOf(mark);
+      if (id) ids.add(id);
     }
     return true;
   });
@@ -26,23 +27,65 @@ export function markIdsIn(doc: ProseMirrorNode): Set<string> {
 }
 
 /**
- * id の印の連続した範囲。隣り合う文字の印は一つにまとめる。
- * 段落の境をまたぐ印は、段落ごとに別の範囲になる（隣接しない）。
+ * 印の付いた inline の節（文字、ルビなどの atom）。id を渡すとその id だけ。
+ * ルビは atom で、文字ではないので、印が付くと節として数える。
  */
-export function markSpansOf(doc: ProseMirrorNode, id: string): ResolvedRange[] {
-  const spans: ResolvedRange[] = [];
+export function markedInlineNodes(
+  doc: ProseMirrorNode,
+  id?: string,
+): Array<{ from: number; to: number; mark: Mark }> {
+  const out: Array<{ from: number; to: number; mark: Mark }> = [];
   doc.descendants((node, pos) => {
-    if (!node.isText) return true;
-    if (!node.marks.some((mark) => isMarkOf(mark, id))) return false;
-    const last = spans[spans.length - 1];
-    if (last && last.to === pos) {
-      last.to = pos + node.nodeSize;
-    } else {
-      spans.push({ from: pos, to: pos + node.nodeSize });
+    if (!node.isInline) return true;
+    for (const mark of node.marks) {
+      const markId = annotationIdOf(mark);
+      if (markId && (id === undefined || markId === id)) {
+        out.push({ from: pos, to: pos + node.nodeSize, mark });
+        break;
+      }
     }
     return false;
   });
+  return out;
+}
+
+/**
+ * id の印の範囲。隣り合う印は一つにまとめる。段落の境・強制改行・ルビは、
+ * 文字を挟まなければ同じ範囲に入る（段落をまたぐ引用は一つの範囲）。
+ * 印の付いていない文字を挟むと、別の範囲になる（離れた二か所）。
+ */
+export function markSpansOf(doc: ProseMirrorNode, id: string): ResolvedRange[] {
+  const spans: ResolvedRange[] = [];
+  for (const item of markedInlineNodes(doc, id)) {
+    const last = spans[spans.length - 1];
+    if (last && plainBetween(doc, last.to, item.from) === "") {
+      last.to = item.to;
+    } else {
+      spans.push({ from: item.from, to: item.to });
+    }
+  }
   return spans;
+}
+
+/** id の印を外す（範囲を渡すとその中だけ）。 */
+export function removeAnnotationMarks(
+  tr: Transaction,
+  id: string,
+  range?: ResolvedRange,
+): void {
+  const hits: Array<{ from: number; to: number; mark: Mark }> = [];
+  for (const hit of markedInlineNodes(tr.doc, id)) {
+    if (!range) {
+      hits.push(hit);
+    } else if (hit.from < range.to && range.from < hit.to) {
+      hits.push({
+        from: Math.max(hit.from, range.from),
+        to: Math.min(hit.to, range.to),
+        mark: hit.mark,
+      });
+    }
+  }
+  for (const hit of hits) tr.removeMark(hit.from, hit.to, hit.mark);
 }
 
 export function plainBetween(
@@ -67,7 +110,8 @@ export function sameQuote(plain: string, quote: string): boolean {
 
 /**
  * 印が付いていない注釈の場所。保存位置が引用と一致すればそこ。
- * 一致しない時は、探してよい（searchAllowed）場合だけ、引用の一致が一つのときにそこ。
+ * 一度付けた id（inSet）は、引用が文書に一つだけの時だけ保存位置へ戻す（二か所の元を再び付けない）。
+ * 初めての id は、保存位置が一致しなければ、引用の一致が一つの時にそこ。
  */
 export function placementSpanFor(
   doc: ProseMirrorNode,
@@ -76,7 +120,7 @@ export function placementSpanFor(
     rangeEnd: number | null;
     textSnapshot: string | null;
   },
-  searchAllowed: boolean,
+  inSet: boolean,
 ): ResolvedRange | null {
   const quote = ann.textSnapshot;
   if (!quote) return null;
@@ -89,9 +133,10 @@ export function placementSpanFor(
     rangeEnd <= doc.content.size &&
     sameQuote(plainBetween(doc, rangeStart, rangeEnd), quote)
   ) {
+    if (inSet && allAnnotationOccurrences(doc, quote).length !== 1) return null;
     return { from: rangeStart, to: rangeEnd };
   }
-  if (!searchAllowed) return null;
+  if (inSet) return null;
   const occurrences = allAnnotationOccurrences(doc, quote);
   return occurrences.length === 1 ? occurrences[0]! : null;
 }
