@@ -80,7 +80,7 @@ export async function runSummarization(
     tokensOut: result.outputTokens,
   });
   // 注釈は下で付け直す。モデルが書いた注釈は、前の要約の写しの事がある。
-  const body = summaryBody(stripToolProtocol(result.text));
+  const body = summaryBody(result.text);
   if (!body) throw new Error("summarization returned no text");
   const meta = buildHandoffMetaComment({
     generation: opts.generation,
@@ -100,14 +100,19 @@ export function estimateSummaryTokenCount(summaryText: string): number {
 
 /**
  * 次の要約の入力に入れる、今までの要約。送信に並べている要約を全部渡す。道具の記法は、
- * 閉じていない物が後ろの要約まで消さないように、1 つずつ除く。
+ * 閉じていない物が後ろの要約まで消さないように、1 つずつ除き、除けない書きかけは全角にする。
  */
 export function getPreviousSummaryText(
   summaries: ChatSummary[],
 ): string | undefined {
   return (
     summariesToSend(summaries)
-      .map(({ summary }) => stripToolProtocol(summary))
+      .map(({ summary }) =>
+        stripToolProtocol(summary).replace(
+          /<(?=\/?tool_(?:call|response))/gi,
+          "＜",
+        ),
+      )
       .join("\n\n") || undefined
   );
 }

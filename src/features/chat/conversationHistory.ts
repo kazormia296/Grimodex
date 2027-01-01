@@ -5,6 +5,7 @@ import type {
 } from "./chatTypes";
 import { parseChatMessageMetadata } from "./chatTypes";
 import { countTokens } from "./contextBuilder";
+import { stripToolProtocol } from "./toolProtocol";
 
 export const TIER2_SUB_BUDGET_RATIO = 0.4;
 export const PREVENTIVE_TURN_THRESHOLD = 4;
@@ -109,15 +110,17 @@ export const summaryMarkerId = (summaryId: string): string =>
 const isCutSummary = (summary: string): boolean =>
   /^<!-- gen=[^>]* cut=1 -->/.test(summary);
 
-/** 要約の本文。先頭に並んだ注釈は全部外す。 */
+/** 要約の本文。道具の記法と、先頭に並んだ注釈は全部外す。 */
 export const summaryBody = (summary: string): string =>
-  summary.replace(/^(?:\s*<!-- gen=[^>]*-->)+/, "").trim();
+  stripToolProtocol(summary)
+    .replace(/^(?:\s*<!-- gen=[^>]*-->)+/, "")
+    .trim();
 
 /**
  * 送信に並べる要約（世代の順の列から選ぶ）。次の世代の要約は、並べていた要約を入力に含むので、
  * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えない。
- * 本文の無い要約は何も引き継がないので、その前の要約も並べる。同じ世代の要約は互いを含まず、
- * 後の世代がどれを入力にしたかも分からないので、どちらも外さない。
+ * 本文の無い要約は何も引き継がないので、その前の要約も並べる。同じ世代の要約は互いを含まない。
+ * 後の世代がある時は、その並びの最後の 1 つだけを引き継がれたと数える。
  */
 export function summariesToSend<
   T extends Pick<ChatSummary, "generation" | "summary">,
