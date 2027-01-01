@@ -41,10 +41,33 @@ function hasMastraFailureCode(message: string): boolean {
   );
 }
 
+/**
+ * 入力の全体が AI の上限を超えたと明言する文だけを当てる。単独の「too long」
+ * や出力の上限、道具の引数の長さ、429・401 の判定（再試行に使う分類）は当てない。
+ * 分類（classifyError）は変えず、表示の文だけをこの関数で決める。
+ */
+export function isContextWindowOverflow(message: string): boolean {
+  return (
+    /\bAI_CONTEXT_WINDOW_EXCEEDED\b/.test(message) ||
+    /\bcontext_length_exceeded\b/i.test(message) ||
+    /\bcontext window exceeded\b/i.test(message)
+  );
+}
+
 export function chatFailure(error: unknown, mastra = false) {
   const { kind, msg } = turnFailure(error);
   if (kind === "context") return { msg, fixed: null, kind };
   const fixed = cliFailureText(msg);
+  // Ollama の割当の診断（不明・小さすぎる）は、原因と対処の文をそのまま出すため、上限超過の文に置き換えない。
+  const ollamaDiagnostic =
+    /OLLAMA_CONTEXT_WINDOW_(?:UNKNOWN|TOO_SMALL)|OllamaContextWindow(?:Unknown|TooSmall)|Ollama context allocation is unknown|Ollama (?:effective|model maximum) context window is/.test(
+      msg,
+    );
+  if (!fixed && !ollamaDiagnostic && isContextWindowOverflow(msg)) {
+    // 入力の全体が上限を超えたと明言する失敗は、経路によらず同じ文を出し、生のエラー文は画面にも保存にも入れない。
+    const text = i18next.t("chat.contextLimitExceeded");
+    return { msg: text, fixed: text, kind: null };
+  }
   if (
     mastra &&
     !fixed &&

@@ -143,8 +143,12 @@ it.each([damaged, valid])(
     await h.send();
     expect(start).toHaveBeenCalledOnce();
     expect(useChatStore.getState().contextWindowUsage?.overflowTokens).toBe(1);
-    expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
-    expect(h.toastError).toHaveBeenCalledWith(i18next.t("common.error"));
+    expect(useChatStore.getState().error).toBe(
+      i18next.t("chat.contextLimitExceeded"),
+    );
+    expect(h.toastError).toHaveBeenCalledWith(
+      i18next.t("chat.contextLimitExceeded"),
+    );
     expect(h.toastError).not.toHaveBeenCalledWith(notice);
     expect(h.summarize).toHaveBeenCalledTimes(policy === damaged ? 0 : 1);
     expect(h.fallback).not.toHaveBeenCalled();
