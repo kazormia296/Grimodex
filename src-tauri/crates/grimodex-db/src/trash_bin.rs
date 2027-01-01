@@ -11,6 +11,7 @@
 
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
@@ -979,15 +980,16 @@ fn restore_foreshadow_in_tx(
     }
     let new_id = restore_id("foreshadow", item_id);
     let mut broken_links = Vec::new();
-    let payoff_scene_id = match optional_string(payload, "payoffSceneRef") {
-        Some(scene_id) if phases::scene_exists(conn, project_id, &scene_id)? => {
-            Some(scene_id)
-        }
-        Some(_) => {
+    let (scene, from, to) = match (payload.get("payoffSceneRef"), links::PayoffRange::deserialize(payload)) {
+        (Some(Value::String(id)), Ok(range)) if crate::foreshadow::payoff_fits_document(
+            conn, project_id, id, range.payoff_from_pos, range.payoff_to_pos,
+        )? => (Some(id), range.payoff_from_pos, range.payoff_to_pos),
+        (None | Some(Value::Null), _) => (None, None, None),
+        _ => {
+            // 対応する場面の写しや保留は、紐づけの復元で位置と一緒に扱う。
             broken_links.push("payoffScene".to_string());
-            None
+            (None, None, None)
         }
-        None => None,
     };
     let now = Utc::now().timestamp_millis();
     conn.execute(
@@ -1003,9 +1005,9 @@ fn restore_foreshadow_in_tx(
             required_string(payload, "title")?,
             optional_string(payload, "intent"),
             optional_string(payload, "notes"),
-            payoff_scene_id,
-            optional_i64(payload, "payoffFromPos"),
-            optional_i64(payload, "payoffToPos"),
+            scene,
+            from,
+            to,
             optional_bool(payload, "payoffConfirmed", false),
             optional_bool(payload, "abandoned", false),
             optional_bool(payload, "secret", false),

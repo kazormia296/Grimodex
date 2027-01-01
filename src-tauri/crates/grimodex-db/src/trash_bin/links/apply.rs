@@ -369,8 +369,15 @@ impl Owner<'_> {
         )
     }
 
-    /// 原本が残っていて、作者が原本からこの固定（会話の固定・起点、ピン）を外していれば true。
+    /// 作者が削除後に外した回収先や固定を復元しない。
     fn released(&self, name: &str, row: &Value) -> anyhow::Result<bool> {
+        if self.kind == "scene"
+            && (name == "payoffScene" || (name == "payoffs" && row["is_primary"] == 1))
+        {
+            if let (Some(mark), Some(id)) = (self.journal_mark, key(row, "foreshadow_id")) {
+                return Ok(history::payoff_released(self.conn, self.project, id, mark)?);
+            }
+        }
         let (table, prefix) = match self.kind {
             "codex-entry" => ("codex_entries", "codex"),
             "snippet" => ("snippets", "snippet"),
@@ -527,35 +534,59 @@ impl Owner<'_> {
                     &mut outcome.events,
                 );
             }
-            "payoffScene" if self.kind == "foreshadow" && row["foreshadow_id"] == self.original => {
-                let Some(scene) = key(row, "payoff_scene_id") else {
+            "payoffScene" => {
+                let (Some(root), Some(target), Ok(range)) = (
+                    key(row, "foreshadow_id"),
+                    key(row, "payoff_scene_id"),
+                    PayoffRange::deserialize(row),
+                ) else {
                     return invalid;
                 };
-                crate::foreshadow::restore_payoff_scene_in_tx(conn, project, id, scene)?
+                let (foreshadow, scene) = match self.kind {
+                    "scene" if target == self.original => (root, id),
+                    "foreshadow" if root == self.original => {
+                        // 保留を待つ間に、復元した伏線から作者が外した場合。
+                        if history::payoff_released(conn, project, id, None)? {
+                            return Ok(Some(NOT_RESTORED));
+                        }
+                        (id, target)
+                    }
+                    _ => return invalid,
+                };
+                if let Some(reason) = self.peer("foreshadows", foreshadow)? {
+                    return Ok(Some(reason));
+                }
+                let legacy = row.get("payoff_from_pos").is_none() && row.get("payoff_to_pos").is_none();
+                let (from, to) = if legacy {
+                    // 旧控えには番号しかなく、削除時の範囲が伏線側に残っていることがある。
+                    let (_, from, to, _) = crate::foreshadow::parent_payoff_values(conn, foreshadow)?;
+                    (from, to)
+                } else {
+                    (range.payoff_from_pos, range.payoff_to_pos)
+                };
+                if !crate::foreshadow::payoff_fits_document(conn, project, scene, from, to)? {
+                    return Ok(Some(NOT_RESTORED));
+                }
+                crate::foreshadow::restore_payoff_scene_in_tx(
+                    conn, project, foreshadow, scene, from, to,
+                )?
             }
-            "setups" | "payoffs" | "payoffScene" | "payoffSupport" if self.kind == "scene" => {
+            "setups" | "payoffs" | "payoffSupport" if self.kind == "scene" => {
                 let Some(foreshadow) = key(row, "foreshadow_id") else {
                     return invalid;
                 };
                 if let Some(reason) = self.peer("foreshadows", foreshadow)? {
                     return Ok(Some(reason));
                 }
-                if name == "payoffScene" {
-                    if row["payoff_scene_id"] != self.original {
-                        return invalid;
-                    }
-                    crate::foreshadow::restore_payoff_scene_in_tx(conn, project, foreshadow, id)?
-                } else {
-                    if name != "payoffSupport" && row["scene_id"] != self.original {
-                        return invalid;
-                    }
-                    return crate::narrative_extraction::restore_foreshadow_scene_link(
-                        conn,
-                        name,
-                        writer_row(row),
-                        id,
-                    );
+                if name != "payoffSupport" && row["scene_id"] != self.original {
+                    return invalid;
                 }
+                return crate::narrative_extraction::restore_foreshadow_scene_link(
+                    conn,
+                    name,
+                    writer_row(row),
+                    id,
+                );
             }
             "sceneEvent" if self.kind == "scene" && row["scene_id"] == self.original => {
                 // 種類の無い古い控えは「未分類」で戻す。知らない値は拒む。
@@ -1040,7 +1071,8 @@ pub(in crate::trash_bin) fn finish(
         "foreshadow" => fields.push((
             "payoffScene",
             "payoffScene",
-            json!({"foreshadow_id":original,"payoff_scene_id":payload["payoffSceneRef"]}),
+            json!({"foreshadow_id":original,"payoff_scene_id":payload["payoffSceneRef"],
+                "payoff_from_pos":payload["payoffFromPos"],"payoff_to_pos":payload["payoffToPos"]}),
         )),
         "snippet" => fields.push((
             "scene",
@@ -1059,7 +1091,9 @@ pub(in crate::trash_bin) fn finish(
         let Some(peer) = key(&row, field) else {
             continue;
         };
-        if matches!(owner.resolve(peer_kind, peer)?, Resolution::Skip(MISSING)) {
+        if name != "payoffScene"
+            && matches!(owner.resolve(peer_kind, peer)?, Resolution::Skip(MISSING))
+        {
             continue;
         }
         if name == "phaseAnchor" && owner.peer("tree_nodes", peer)?.is_none() {

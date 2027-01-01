@@ -21,6 +21,26 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// 題だけの編集でも残った位置は消えるので、作者が回収先そのものを空にした履歴だけを見る。
+pub(super) fn payoff_released(
+    conn: &Connection,
+    project: &str,
+    foreshadow: &str,
+    mark: Option<&str>,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM undo_journal j
+           JOIN narrative_change_events e ON e.project_id=j.project_id AND e.canonical_change_event_uid=j.change_event_uid
+          WHERE j.project_id=?1 AND j.entity_kind='foreshadow' AND j.entity_id=?2
+            AND j.surface='manual' AND j.op_kind='update'
+            AND (?3 IS NULL OR j.rowid > (SELECT rowid FROM undo_journal WHERE project_id=?1 AND id=?3))
+            AND CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END
+            AND EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value='/payoff/sceneId'))",
+        params![project, foreshadow, mark],
+        |r| r.get(0),
+    )
+}
+
 /// `ids` は元の番号と戻した番号。`mark` が無い控えでは、削除の後を見分けて埋めることはしない。
 /// `survives` は原本が残っている場合。原本の名指しは替えず、戻した番号を足すだけにする。
 /// 読めない行は、その行の取り消しがもともとできないので飛ばす。
