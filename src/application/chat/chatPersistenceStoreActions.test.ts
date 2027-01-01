@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { createChatPersistenceStoreActions } from "./chatPersistenceStoreActions";
 import type { ChatState } from "./chatStoreTypes";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 
 // CW (DR-DA2B-R2): a user row and the non-system rows after it leave in one
 // typed `chat_messages_delete` call (all-or-nothing), for the delete and for
@@ -75,6 +79,74 @@ describe("chat message deletion through the CW writer", () => {
     await actions.deleteMessage("a1");
     expect(deleteMessages.mock.calls).toEqual([[["a1"]]]);
   });
+
+  it.each(["a2", "u2"])("%s の削除中に追加・更新した行を残す", async (id) => {
+    const { actions, state } = setup();
+    const deletion = actions.deleteMessage(id);
+    const updated = { ...state().messages[0], content: "変更後" };
+    const added = message("u3", "user");
+    state().messages = [updated, ...state().messages.slice(1), added];
+    await deletion;
+    expect(state().messages).toEqual([
+      updated,
+      message("a1", "assistant"),
+      ...(id === "a2" ? [message("u2", "user"), message("sys", "system")] : []),
+      added,
+    ]);
+  });
+
+  it("依頼からの削除対象に別会話の行があれば書き込まない", async () => {
+    const { actions, deleteMessages, state } = setup();
+    const mixed = [
+      ...state().messages,
+      { ...message("other", "assistant"), sessionId: "s2" },
+    ];
+    state().messages = mixed;
+    await actions.deleteMessage("u2");
+    expect(actions.editUserMessage("u2")).toEqual({ content: "" });
+    expect(deleteMessages).not.toHaveBeenCalled();
+    expect(state().messages).toBe(mixed);
+  });
+
+  it.each(["作品の切替", "作業場の開き直し"])(
+    "%s 後の同じ ID の行を消さない",
+    async (change) => {
+      const previous = getCurrentWorkspaceIdentity();
+      try {
+        setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+        const { actions, state } = setup();
+        state().activeProjectId = "p1";
+        const deletion = actions.deleteMessage("a2");
+        if (change === "作品の切替") state().activeProjectId = "p2";
+        else
+          setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 2 });
+        const current = [message("a2", "assistant")];
+        state().messages = current;
+        await deletion;
+        expect(state().messages).toBe(current);
+      } finally {
+        setCurrentWorkspaceIdentity(previous);
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "編集の削除完了は切替後の行を変更しない（成功=%s）",
+    async (ok) => {
+      const { actions, state } = setup(
+        vi.fn(async () => {
+          if (!ok) throw new Error("delete failed");
+        }),
+      );
+      state().activeProjectId = "p1";
+      actions.editUserMessage("u2");
+      state().activeProjectId = "p2";
+      const current = [message("a2", "assistant")];
+      state().messages = current;
+      await Promise.resolve();
+      expect(state().messages).toBe(current);
+    },
+  );
 
   it("edit-and-resend deletes the tail in one call and reports a failure", async () => {
     const failing = vi.fn(async () => {
