@@ -62,7 +62,7 @@ function UiUndoControl({ undoId }: { undoId: string }) {
 export function ToolCallBlock({ record }: ToolCallBlockProps) {
   const [expanded, setExpanded] = useState(false);
   const { params } = record;
-  // 大きさで断った呼び出しの印は、引数の無い呼び出しと同じに見せる。
+  // 大きさで断った呼び出しの印は、引数を出さない。
   const refused = isMastraRefusedApprovalRecord(record);
   const paramEntries =
     !refused && params && typeof params === "object" && !Array.isArray(params)

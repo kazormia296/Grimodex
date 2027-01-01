@@ -1322,6 +1322,12 @@ it("大きさで断った承認の呼び出しも、監査の応答には引数�
     { type: "tool_use", id: "large", input: treePlan(synopsis) },
   ]);
   await f.finish(request, f.context, "completed", result);
+  const partRows = await f.db
+    .prepare("SELECT parts_json FROM mastra_message_parts")
+    .all();
+  const saved = partRows.map((r) => String(r.parts_json)).join("\n");
+  expect(saved).toContain('"reason":"request_too_large"');
+  expect(saved.includes(synopsis)).toBe(false);
 }, 60_000);
 
 // 起点を控えない回でも、承認の道具は答えの通りに一度だけ決着し、同じ回の続きが動く。
