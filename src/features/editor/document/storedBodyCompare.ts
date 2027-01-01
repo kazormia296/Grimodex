@@ -62,10 +62,13 @@ const isBlankParagraph = (node: JSONContent): boolean =>
  * 保存された本文か、欄の下書き（doc の JSON）を、比べられる文字列にする。
  * 空の本文は `""`。同じ文の 2 つは同じ文字列になる。
  */
-export function canonicalStoredBody(raw: string | null | undefined): string {
+export function canonicalStoredBody(
+  raw: string | null | undefined,
+  kind?: "snippet",
+): string {
   // 送る前の欄の空（`{}`）は空の本文。
   if (raw === "{}") return "";
-  const read = readStoredBody(raw);
+  const read = readStoredBody(raw, kind);
   if (read === "") return "";
   const doc = schemaDoc(read);
   // 壊れた doc（content が配列でない）は、比べられないので空と区別して生の文字で残す。

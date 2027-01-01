@@ -1456,7 +1456,7 @@ export function useEditorPaneSave({
       if (
         !isDirtyRef.current &&
         shown &&
-        !showsStoredBody(shown, storedRow.content)
+        !showsStoredBody(shown, storedRow.content, persistedBinding.kind)
       ) {
         markStaleBody(stateKey, instance, "body");
         return;
