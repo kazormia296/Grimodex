@@ -201,6 +201,13 @@ fn gzip_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 試験だけ：次の控えの同期を 1 回失敗させる（電源断や書けない場所の代わり）。
+    pub(crate) static SYNC_FAILURE_INJECTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// gzip の `src` を解凍して `dst` に書く（ストリーミング・一定メモリ）。
 /// バックアップ復元（Phase 2）で `.db.gz` を平文 `.db` に展開するのに使う。
 pub fn gunzip_file(src: &Path, dst: &Path) -> anyhow::Result<()> {

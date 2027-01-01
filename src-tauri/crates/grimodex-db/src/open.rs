@@ -1553,6 +1553,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn backup_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read backups")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn failed_copy_sync_keeps_every_older_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-backup-sync-rotate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).expect("mkdir");
+        for name in [
+            "grimodex-20200101-000000000.db.gz",
+            "grimodex-20200101-000100000.db.gz",
+        ] {
+            std::fs::write(backups.join(name), name.as_bytes()).expect("write older generation");
+        }
+        let before = backup_names(&backups);
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+
+        // keep=1 なら、成功した控えの後には古い世代を消す。同期が失敗した控えは掃除に届いてはならない。
+        crate::SYNC_FAILURE_INJECTION.with(|flag| flag.set(true));
+        maybe_auto_backup(
+            &dir,
+            &db,
+            AutoBackupConfig {
+                enabled: true,
+                interval_min: 0,
+                max_backups: 1,
+            },
+        );
+        let still_armed = crate::SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false));
+        assert!(!still_armed, "the backup must reach its sync step");
+
+        assert_eq!(
+            backup_names(&backups),
+            before,
+            "a copy whose sync failed must neither be added nor remove an older generation"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_copy_sync_leaves_no_renamed_copy_for_plain_or_gzip() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-backup-sync-copy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+
+        for dest_name in ["copy.db", "copy.db.gz"] {
+            crate::SYNC_FAILURE_INJECTION.with(|flag| flag.set(true));
+            let result = db.backup_to(&dir.join(dest_name));
+            let still_armed = crate::SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false));
+            assert!(
+                !still_armed,
+                "{dest_name}: the copy must reach its sync step"
+            );
+            assert!(
+                result.is_err(),
+                "{dest_name}: a failed sync must be returned"
+            );
+            assert!(
+                !backup_names(&dir)
+                    .iter()
+                    .any(|name| name.starts_with("copy")),
+                "{dest_name}: no renamed copy or staging file may remain"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn auto_backup_config_prefers_global_preferences_over_legacy_workspace_values() {
         let db = Database::new(Path::new(":memory:")).expect("open settings fixture");
