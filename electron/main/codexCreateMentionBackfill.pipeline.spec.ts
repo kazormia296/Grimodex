@@ -392,6 +392,10 @@ it.each(["手動", "AI", "取り込み", "復元"])(
       "@/features/editor/editorSessionStore",
     );
     const { setDocumentDirty } = useEditorSessionStore.getState();
+    const scan = vi.spyOn(
+      await renderer("@/features/editor/beat/bodyMentionApi"),
+      "upsertSceneBodyMentions",
+    );
     setDocumentDirty(scenes[0], true);
     let ids: string[];
     let before: Map<string, string[]>;
@@ -409,6 +413,10 @@ it.each(["手動", "AI", "取り込み", "復元"])(
       },
       { timeout: 10_000 },
     );
+    // 何件作っても、走査は場面ごとに 1 回。
+    const scanned = scan.mock.calls.map(([sceneId]) => sceneId).sort();
+    scan.mockRestore();
+    expect(scanned).toEqual(scenes);
     expect(new Set(commands)).toEqual(
       new Set(["db_execute", "codex_rebuild_matcher", "codex_match_text"]),
     );

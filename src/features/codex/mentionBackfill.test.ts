@@ -5,7 +5,7 @@ import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { codexEntries } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
-import { createCodexEntry } from "./api";
+import { createCodexEntry, updateCodexEntry } from "./api";
 import { scheduleEditorAnalysisTask } from "@/lib/editorAnalysisScheduler";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -207,6 +207,39 @@ it.each(["作成", "open", "明示"])(
     expect(scan.mock.calls.map((call) => call[2])).toEqual([[alice], entries]);
   },
 );
+
+it("走査の途中で改名が続いても、最後の呼び名で全場面を 1 回だけ照合し直す", async () => {
+  const names = ["アリ", "アリサ", "アリシア", "アリシアン"];
+  const entry = { ...alice, projectId: project, version: 1 };
+  vi.mocked(invoke).mockResolvedValue({ version: 2 });
+  fixtures.readEntry.mockImplementation(async () => [{ ...entry }]);
+  const first = deferred();
+  scan.mockReturnValueOnce(first.promise);
+  const run = start();
+  await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce(), WAIT_OPTIONS);
+
+  vi.useFakeTimers();
+  for (const name of names) {
+    entry.name = name;
+    loadEntries.mockResolvedValue([{ ...alice, name }]);
+    await updateCodexEntry(project, alice.id, { name });
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(2000);
+  }
+  // 前の呼び名の走査は止まり、予約の前には全場面を読み直さない。
+  const before = [project, JSON.stringify([alice])];
+  expect(readMissing.mock.calls).toEqual([before]);
+  await vi.advanceTimersByTimeAsync(500);
+  await drainFakeTimers();
+  vi.useRealTimers();
+  await run;
+  await vi.waitFor(
+    () => expect(recordedIds().at(-1)).toHaveLength(3),
+    WAIT_OPTIONS,
+  );
+  const last = JSON.stringify([{ ...alice, name: names.at(-1) }]);
+  expect(readMissing.mock.calls).toEqual([before, [project, last]]);
+});
 
 it("3巡目の途中の作成も、上限に達した補いの後で拾う", async () => {
   makeScenes(1);

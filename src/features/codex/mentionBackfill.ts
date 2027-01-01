@@ -148,6 +148,8 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
   for (let pass = 0; pass < MAX_MATCHER_PASSES; pass++) {
     const generation = await waitForExplicitRescan(owner);
     if (generation === undefined) return;
+    // 走査の途中で続いた書込みの分は、最後の書込みの後の予約が 1 回で補う。
+    if (pass && reservation) return;
     const isCurrent = () =>
       stillOwnsRescan(owner) && explicitRescanState().generation === generation;
     const assertCanWrite = () => {
