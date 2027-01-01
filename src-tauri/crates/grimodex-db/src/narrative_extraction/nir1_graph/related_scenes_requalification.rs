@@ -66,6 +66,8 @@ use crate::narrative_maintenance_connection::ParticipantSqlOperationBudget;
 use crate::nir1_generation::{classify_store_error, error_chain_contains, Nir1StoreFailure};
 use crate::state::ActiveWorkspaceSnapshot;
 
+#[path = "related_scenes_seed.rs"]
+mod related_scenes_seed;
 #[cfg(test)]
 mod tests;
 
@@ -360,6 +362,7 @@ hide_contents!(
 /// and the Graph-only answer.
 #[derive(Debug)]
 pub struct QualifiedGraphForRelatedScenes {
+    pub seed: Option<(GraphPathEntity, &'static str)>,
     pub attachments: Vec<GraphPathAttachment>,
     pub graph_only: GraphOnlySceneDisclosure,
     /// The Graph-only row's path and click means: `Some` exactly when
@@ -379,6 +382,7 @@ pub enum GraphRequalification {
 /// Everything the requalification needs. The projection lends its identity,
 /// tokens and associations; its text is never read.
 pub struct GraphRequalificationInput<'a> {
+    pub expected_seed: Option<(&'a str, &'a str)>,
     pub project_id: &'a str,
     pub query_scene_id: &'a str,
     pub projection: &'a Nir1GraphProjection,
@@ -980,6 +984,7 @@ pub fn requalify_graph_for_related_scenes(
     };
 
     let mut result = QualifiedGraphForRelatedScenes {
+        seed: None,
         attachments,
         graph_only: GraphOnlySceneDisclosure::NotAppended(NotAppended),
         graph_only_row: None,

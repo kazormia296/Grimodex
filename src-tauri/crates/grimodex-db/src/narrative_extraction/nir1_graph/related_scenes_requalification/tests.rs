@@ -126,12 +126,22 @@ struct World {
 
 impl World {
     fn new() -> Result<Self> {
+        Self::with_relation("directed", true)
+    }
+
+    fn with_relation(direction: &str, approved: bool) -> Result<Self> {
         TEST_NOW.with(|now| now.set(None));
         TEST_TEXT_LIMIT.with(|limit| limit.set(None));
         EVALUATED.with(|log| log.borrow_mut().clear());
         let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
+        if direction != "directed" {
+            db.with_conn(|conn| {
+                conn.execute("UPDATE codex_relations SET directionality=?1", [direction])?;
+                Ok(())
+            })?;
+        }
         // The Scenes are made before the Revisions: adding a Scene changes the
         // project's Scope authority, which the Revisions are bound to.
         for (index, scene) in SCENES.iter().enumerate() {
@@ -142,11 +152,12 @@ impl World {
         for index in 0..2 {
             let run_id = format!("req-run-{index}");
             create_typed_run(&db, &run_id)?;
-            let created = create_nir1_entity_relation_revision(
-                &db,
-                request_for_run(&db, &run_id, &format!("req-proposal-{index}")),
-            )?;
-            approve_typed_revision(&db, &run_id, &created)?;
+            let mut request = request_for_run(&db, &run_id, &format!("req-proposal-{index}"));
+            request.bundle.relations[0].directionality = direction.into();
+            let created = create_nir1_entity_relation_revision(&db, request)?;
+            if approved {
+                approve_typed_revision(&db, &run_id, &created)?;
+            }
             revisions.push(created["revisionId"].as_str().unwrap().to_owned());
         }
         // B's seal at GENERATION, and the seed Entity pinned to the query Scene.
@@ -360,6 +371,7 @@ fn set(scenes: &[&str]) -> BTreeSet<String> {
 }
 
 struct Call<'a> {
+    expected_seed: Option<(&'a str, &'a str)>,
     world: &'a World,
     projection: &'a Nir1GraphProjection,
     displayed: BTreeSet<String>,
@@ -370,6 +382,7 @@ struct Call<'a> {
 impl<'a> Call<'a> {
     fn new(world: &'a World, projection: &'a Nir1GraphProjection, displayed: &[&str]) -> Self {
         Self {
+            expected_seed: None,
             world,
             projection,
             displayed: set(displayed),
@@ -396,6 +409,7 @@ impl<'a> Call<'a> {
         let workspace = self.world.workspace();
         let query = self.world.query();
         let input = GraphRequalificationInput {
+            expected_seed: self.expected_seed,
             project_id: PROJECT,
             query_scene_id: QUERY,
             projection: self.projection,
@@ -412,6 +426,308 @@ impl<'a> Call<'a> {
 
     fn run(&self) -> GraphRequalification {
         self.run_with(transaction_budget(), &mut || Ok(())).unwrap()
+    }
+}
+
+mod related_scenes_seed_tests {
+    use super::related_scenes_seed::{BEGIN, CANDIDATES, RECHECK, ROWS};
+    use super::*;
+    use crate::narrative_extraction::nir1_capacity::project_read_probe::{recording, Read};
+    use crate::narrative_extraction::nir1_graph::SCENE_BODY_READ_MAX_BYTES;
+
+    impl World {
+        fn unpin(&self) {
+            self.execute("DELETE FROM scene_codex_pins WHERE scene_id='a3-future'");
+        }
+
+        fn scene(&self, pov: Option<&str>, actors: &[&str], links: &[&str], text: &str) {
+            let mut content = vec![json!({"type":"sceneBeat","attrs":{"id":"beat"},"content":
+                actors.iter().map(|id|json!({"type":"mention","attrs":{"id":id,"role":"actor"}})).collect::<Vec<_>>()})];
+            content.push(json!({"type":"paragraph","content":[{"type":"text","text":text}]}));
+            content.extend(links.iter().map(|id| {
+                json!({"type":"text","text":"link","marks":[
+                {"type":"codexSemanticLink","attrs":{"entryId":id}}]})
+            }));
+            self.db().with_conn(|conn| {
+                conn.execute("UPDATE tree_nodes SET pov_character_id=?1,content=?2 WHERE id=?3",
+                    params![pov,json!({"type":"doc","content":content}).to_string(),QUERY])?;
+                for (source, ids) in [("beat",actors),("semantic",links)] {
+                    for id in ids {
+                        conn.execute("INSERT OR IGNORE INTO scene_codex_mentions VALUES (?1,?2,?3,'actor')",params![QUERY,id,source])?;
+                    }
+                }
+                Ok(())
+            }).unwrap();
+        }
+
+        fn choose(&self) -> Option<(String, &'static str)> {
+            self.db()
+                .with_read_transaction(|conn| {
+                    let before = conn.total_changes();
+                    let seed = GraphRequalificationInput::select_seed(
+                        conn,
+                        PROJECT,
+                        QUERY,
+                        now(),
+                        &mut || Ok(()),
+                    )?;
+                    assert_eq!(conn.total_changes(), before);
+                    Ok(seed)
+                })
+                .unwrap()
+        }
+
+        fn count(&self) -> u64 {
+            self.db()
+                .with_conn(|conn| Ok(conn.total_changes()))
+                .unwrap()
+        }
+    }
+
+    fn automatic() -> World {
+        let world = World::new().unwrap();
+        world.unpin();
+        TEST_NOW.set(Some(Instant::now()));
+        world
+    }
+
+    #[test]
+    fn current_roles_rank_before_links_and_break_ties_by_id() {
+        let w = World::with_relation("symmetric", true).unwrap();
+        w.unpin();
+        TEST_NOW.set(Some(Instant::now()));
+        let both = &[REACHED, SEED];
+        for (pov, actors, links, id, stage) in [
+            (Some(REACHED), &both[..], &both[..], REACHED, "pov"),
+            (None, &[REACHED][..], &both[..], REACHED, "beat-actor"),
+            (None, &both[..], &both[..], SEED, "beat-actor"),
+            (None, &[][..], &both[..], SEED, "link"),
+        ] {
+            w.scene(pov, actors, links, "scene");
+            assert_eq!(w.choose(), Some((id.into(), stage)));
+        }
+    }
+
+    #[test]
+    fn skip_incoming_and_missing_relations_and_read_the_query_once() {
+        let w = automatic();
+        w.execute("INSERT INTO codex_entries(id,project_id) VALUES ('empty','default-project')");
+        w.scene(Some(REACHED), &["empty"], &[SEED], "scene");
+        let (seed, reads) = recording(|| w.choose());
+        assert_eq!(seed, Some((SEED.into(), "link")));
+        assert_eq!(reads.get(&Read::QueryScene), Some(&1));
+        w.db()
+            .with_read_transaction(|conn| {
+                assert_eq!(
+                    read_nir1_graph_seed_in_tx(conn, PROJECT, QUERY)?,
+                    Nir1GraphSeedRead::NoPin
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unapproved_relations_are_not_evidence() {
+        let w = World::with_relation("directed", false).unwrap();
+        w.unpin();
+        w.scene(Some(SEED), &[], &[], "scene");
+        assert_eq!(w.choose(), None);
+    }
+
+    #[test]
+    fn long_body_keeps_only_disclosed_viewpoint() {
+        let w = automatic();
+        let text = "x".repeat(SCENE_BODY_READ_MAX_BYTES + 1);
+        w.scene(None, &[SEED], &[SEED], &text);
+        assert_eq!(w.choose(), None);
+        w.scene(Some(SEED), &[SEED], &[SEED], &text);
+        assert_eq!(w.choose(), Some((SEED.into(), "pov")));
+        w.execute("UPDATE codex_entries SET context_mode='hidden' WHERE id='nir1-bob'");
+        assert_eq!(w.choose(), None);
+    }
+
+    #[test]
+    fn saved_marks_must_back_the_index_and_names_do_not_count() {
+        let w = automatic();
+        w.scene(None, &[SEED], &[SEED], "Alice");
+        w.scene(None, &[], &[], "Alice");
+        w.execute(
+            "INSERT INTO scene_codex_mentions VALUES ('a3-future','nir1-alice','body','mentioned')",
+        );
+        assert_eq!(w.choose(), None);
+        w.execute(r#"UPDATE tree_nodes SET content='{"type":"doc","content":[{"type":"sceneBeat","attrs":{"id":""},"content":[{"type":"mention","attrs":{"id":"nir1-alice","role":"actor"}}]}]}' WHERE id='a3-future'"#);
+        assert_eq!(w.choose(), None);
+        w.execute("UPDATE tree_nodes SET content='not json' WHERE id='a3-future'");
+        assert_eq!(w.choose(), None);
+    }
+
+    #[test]
+    fn only_visible_distinct_entries_count_towards_the_candidate_limit() {
+        let w = automatic();
+        let ids = (0..=CANDIDATES)
+            .map(|i| format!("early-{i}"))
+            .collect::<Vec<_>>();
+        for id in &ids {
+            w.execute(&format!(
+                "INSERT INTO codex_entries(id,project_id) VALUES ('{id}','default-project')"
+            ));
+        }
+        w.execute("UPDATE codex_entries SET context_mode='hidden' WHERE id='early-0'");
+        let entries = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        w.scene(Some(entries[1]), &entries[..CANDIDATES], &[SEED], "scene");
+        assert_eq!(w.choose(), Some((SEED.into(), "link")));
+        w.scene(Some(entries[1]), &entries, &[SEED], "scene");
+        assert_eq!(w.choose(), None);
+    }
+
+    #[test]
+    fn first_pin_never_falls_back_and_excluded_entries_stay_out() {
+        let w = World::new().unwrap();
+        TEST_NOW.set(Some(Instant::now()));
+        w.scene(Some(SEED), &[], &[], "scene");
+        w.execute(
+            "INSERT INTO codex_entries(id,project_id) VALUES ('first','default-project');
+            INSERT INTO scene_codex_pins VALUES ('a3-future','first','2001-01-01')",
+        );
+        assert_eq!(w.choose(), Some(("first".into(), "pin")));
+        for mode in ["hidden", "suppress"] {
+            w.execute(&format!(
+                "UPDATE codex_entries SET context_mode='{mode}' WHERE id='first'"
+            ));
+            assert_eq!(w.choose(), None);
+            w.execute(&format!("UPDATE codex_entries SET context_mode='always' WHERE id='first';
+              INSERT INTO codex_entry_phases(id,entry_id,anchor_node_id,context_mode_override) VALUES ('phase','first','a3-source','{mode}')"));
+            assert_eq!(w.choose(), None);
+            w.execute("DELETE FROM codex_entry_phases WHERE id='phase'");
+            assert_eq!(w.choose(), Some(("first".into(), "pin")));
+        }
+        w.unpin();
+        for mode in ["hidden", "suppress"] {
+            w.execute(&format!(
+                "UPDATE codex_entries SET context_mode='{mode}' WHERE id='nir1-alice'"
+            ));
+            assert_eq!(w.choose(), None);
+            w.execute("UPDATE codex_entries SET context_mode='mentioned' WHERE id='nir1-alice'");
+            assert_eq!(w.choose(), Some((SEED.into(), "pov")));
+        }
+    }
+
+    #[test]
+    fn recheck_compares_both_stage_and_id_and_visibility() {
+        let w = automatic();
+        w.scene(None, &[], &[SEED], "scene");
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &[]);
+        call.expected_seed = Some((SEED, "link"));
+        assert_eq!(w.choose(), Some((SEED.into(), "link")));
+        w.scene(Some(SEED), &[], &[SEED], "scene");
+        assert_eq!(dropped(call.run()), GraphRequalificationDrop::SeedChanged);
+        w.execute("INSERT INTO scene_codex_pins VALUES ('a3-future','nir1-bob','2001-01-01')");
+        call.expected_seed = Some((SEED, "pin"));
+        assert_eq!(dropped(call.run()), GraphRequalificationDrop::SeedChanged);
+        w.unpin();
+        w.scene(None, &[], &[SEED], "scene");
+        call.expected_seed = Some((SEED, "link"));
+        w.execute("UPDATE codex_entries SET context_mode='suppress' WHERE id='nir1-alice'");
+        assert_eq!(dropped(call.run()), GraphRequalificationDrop::SeedChanged);
+    }
+
+    #[test]
+    fn automatic_projection_is_list_only_on_each_use() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &["g1"]);
+        call.expected_seed = Some((SEED, "pov"));
+        let before = w.count();
+        for _ in 0..2 {
+            let out = qualified(call.run());
+            assert!(out.attachments.is_empty());
+            assert!(out.graph_only_row.is_none());
+            assert_eq!(list_ids(&out), ["g2", "g3", "g4"]);
+            let (entity, stage) = out.seed.unwrap();
+            assert_eq!(
+                (entity.entity_id.as_str(), entity.label.as_str(), stage),
+                (SEED, "Alice", "pov")
+            );
+        }
+        assert_eq!(w.count(), before);
+    }
+
+    #[test]
+    fn pin_keeps_paths_row_and_list() {
+        let w = World::new().unwrap();
+        TEST_NOW.set(Some(Instant::now()));
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &["g1"]);
+        let old = qualified(call.run());
+        call.expected_seed = Some((SEED, "pin"));
+        let current = qualified(call.run());
+        assert_eq!(current.attachments, old.attachments);
+        assert!(!current.attachments.is_empty());
+        assert_eq!(row_of(&current).path, row_of(&old).path);
+        assert_eq!(list_ids(&current), list_ids(&old));
+        assert_eq!(current.seed.unwrap().1, "pin");
+    }
+
+    #[test]
+    fn other_index_kinds_also_spend_the_row_budget() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        w.execute(&format!("WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<{ROWS})
+            INSERT INTO narrative_dependency_edges(rowid,id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+            SELECT i+100000,'decoy'||i,'default-project','other','key'||i,'codex:nir1-alice','now' FROM r;
+            UPDATE narrative_dependency_edges SET rowid=rowid+200000 WHERE consumer_kind='proposal-revision' AND source_object_identity='codex:nir1-alice'"));
+        assert_eq!(w.choose(), None);
+        w.execute("DELETE FROM narrative_dependency_edges WHERE id='decoy1'");
+        assert_eq!(w.choose(), Some((SEED.into(), "pov")));
+    }
+
+    #[test]
+    fn deadlines_and_cancellation_are_distinct() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        let start = now();
+        w.db()
+            .with_read_transaction(|conn| {
+                TEST_NOW.set(Some(start + BEGIN));
+                assert_eq!(
+                    GraphRequalificationInput::select_seed(
+                        conn,
+                        PROJECT,
+                        QUERY,
+                        start,
+                        &mut || Ok(())
+                    )?,
+                    None
+                );
+                assert!(GraphRequalificationInput::select_seed(
+                    conn,
+                    PROJECT,
+                    QUERY,
+                    start,
+                    &mut || anyhow::bail!("cancel")
+                )
+                .is_err());
+                Ok(())
+            })
+            .unwrap();
+        TEST_NOW.set(Some(start));
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &[]);
+        call.expected_seed = Some((SEED, "pov"));
+        let mut checks = 0;
+        let result = call
+            .run_with(transaction_budget(), &mut || {
+                checks += 1;
+                if checks == 2 {
+                    TEST_NOW.set(Some(start + RECHECK));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(dropped(result), GraphRequalificationDrop::SeedChanged);
     }
 }
 

@@ -334,6 +334,7 @@ pub(super) fn requalify_in_workspace(
             ));
             let budget = GraphOnlyBudget::standard(Some(graph_only_deadline));
             let input = GraphRequalificationInput {
+                expected_seed: None,
                 project_id: request.project_id,
                 query_scene_id: request.query_scene_id,
                 projection: request.projection,

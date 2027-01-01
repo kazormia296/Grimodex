@@ -1889,6 +1889,87 @@ fn raw_scene_ids_accept_eight_and_reject_nine() {
 }
 
 #[test]
+fn extended_begin_accepts_only_the_closed_form_without_a_seed() {
+    let mut request = json!({"ownerKey":"owner","expectedWorkspacePath":"workspace","projectId":"p","currentSceneId":"s","query":"q","graphForm":"extended"});
+    assert!(serde_json::from_value::<BeginRequest>(request.clone()).is_ok());
+    for invalid in [Value::Null, json!("other"), json!(1)] {
+        request["graphForm"] = invalid;
+        assert!(serde_json::from_value::<BeginRequest>(request.clone()).is_err());
+    }
+    request["graphForm"] = json!("extended");
+    request["graphSeedEntityId"] = json!("entry");
+    assert!(serde_json::from_value::<BeginRequest>(request).is_err());
+}
+
+#[test]
+fn extended_gate_precedes_every_seed_read_and_closes_existing_results() {
+    for mode in ["closed", "restricted", "barrier", "reserved", "unavailable"] {
+        let leases = Leases {
+            fixture: Fixture::with(mode != "closed", false),
+            registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+        };
+        let fixture = &leases.fixture;
+        let state = &fixture.state;
+        let (_, lease) = leases.idle(OWNER);
+        let prior = GraphState::default();
+        prior.extended_seed.set((SEED.into(), "pov")).expect("seed");
+        match mode {
+            "restricted" | "barrier" => {
+                activate(fixture);
+                if mode == "barrier" {
+                    state
+                        .profile_egress
+                        .begin_startup_barrier()
+                        .expect("barrier");
+                }
+            }
+            "reserved" => state.profile_egress.mark_activation_reserved(
+                grimodex_db::profile_lease::try_acquire_exclusive(&fixture.root).expect("lease"),
+            ),
+            "unavailable" => state.profile_egress.mark_unavailable(
+                crate::profile_egress::ProfileEgressUnavailable::ActivationFailed,
+            ),
+            _ => (),
+        }
+        lock_inner(&prior.inner).caller_epoch = state.profile_egress.status().caller_epoch;
+        let mut reads = 0;
+        let wire = begin_extended(state, Some(&lease), PROJECT, SCENE, || {
+            reads += 1;
+            Ok(Some((SEED.into(), "pov")))
+        })
+        .expect("begin");
+        assert_eq!(reads, 0, "{mode}");
+        assert_eq!(
+            wire.to_string(),
+            r#"{"status":"unavailable","reason":"not-requested"}"#
+        );
+        assert!(graph_gate_reason(state, &prior).is_some(), "{mode}");
+    }
+}
+
+#[test]
+fn cache_hit_keeps_the_new_operations_stage_and_no_name() {
+    let leases = Leases {
+        fixture: Fixture::with(true, false),
+        registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+    };
+    cache_one_unrestricted_result(&leases.fixture);
+    let (_, lease) = leases.idle(OWNER);
+    let wire = begin_extended(&leases.fixture.state, Some(&lease), PROJECT, SCENE, || {
+        Ok(Some((SEED.into(), "link")))
+    })
+    .expect("begin");
+    assert_eq!(wire.to_string(), r#"{"status":"pending"}"#);
+    let graph = &lease.data.graph;
+    assert!(matches!(
+        lock_inner(&graph.inner).slot,
+        GraphSlot::Cached(..)
+    ));
+    assert_eq!(graph.extended_seed.get(), Some(&(SEED.into(), "link")));
+    graph.cancel();
+}
+
+#[test]
 fn the_seed_of_a_begin_request_is_optional_and_not_unknown() {
     let with: BeginRequest = serde_json::from_value(json!({
         "ownerKey": "o", "expectedWorkspacePath": "/w", "projectId": "p",

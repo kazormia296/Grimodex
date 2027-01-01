@@ -306,6 +306,66 @@ describe("router: the identity reaches Native as a trailing argument only", () =
     return { invoke: mocks.handlers.get(IPC.invoke)!, gate };
   }
 
+  const begin = {
+    expectedWorkspacePath: "/workspace",
+    projectId: "p",
+    currentSceneId: "s",
+    query: "q",
+  };
+  const ready = {
+    status: "raw-ready",
+    denseHits: [{ sceneId: "raw" }],
+    snapshot: { queryBinding: "fixed", originalSnapshotUsable: true, supportedProfile: true },
+    ir: { status: "pending", operationTicket: "fixed" },
+    ruleScenes: [],
+    timing: { clock: "native-monotonic", firstSnapshotElapsedMs: 1, rawReadyElapsedMs: 2 },
+    repairSceneIds: ["repair"],
+  };
+  const absent = { status: "unavailable", reason: "not-requested" };
+
+  it("keeps the original request and response bytes with and without an explicit seed", async () => {
+    for (const seeded of [false, true]) {
+      const request = seeded ? { ...begin, graphSeedEntityId: "entry" } : begin;
+      const response = JSON.stringify(seeded ? { ...ready, graph: { status: "pending" } } : ready);
+      const relatedScenesBegin = vi.fn().mockResolvedValue(response);
+      const { invoke } = await routerWith(false, { relatedScenesBegin });
+      const result = await invoke(event(), "related_scenes_begin", request);
+      expect(Object.keys(relatedScenesBegin.mock.calls[0][0])).toEqual(["ownerKey", ...Object.keys(request)]);
+      expect(result.ok && JSON.stringify(result.value)).toBe(response);
+    }
+  });
+
+  it("passes the extended form only when unrestricted and keeps identical no-seed bytes", async () => {
+    const native = JSON.stringify({ ...ready, graph: absent });
+    for (const state of ["unrestricted", "restricted", "activating", "unavailable", "unknown"]) {
+      const relatedScenesBegin = vi.fn(async (request: Record<string, unknown>) =>
+        request.graphForm ? native : JSON.stringify(ready),
+      );
+      const { invoke, gate } = await routerWith(state === "restricted", { relatedScenesBegin });
+      if (state === "restricted") gate.issueCallerIdentity(11);
+      if (state !== "unrestricted" && state !== "restricted") {
+        vi.spyOn(gate, "statusView").mockReturnValue({ state } as ReturnType<typeof gate.statusView>);
+      }
+      const result = await invoke(event(), "related_scenes_begin", { ...begin, graphForm: "extended" });
+      const request = relatedScenesBegin.mock.calls[0][0];
+      expect(Object.keys(request)).toEqual(["ownerKey", ...Object.keys(begin), ...(state === "unrestricted" ? ["graphForm"] : [])]);
+      expect(request.graphForm).toBe(state === "unrestricted" ? "extended" : undefined);
+      expect(result.ok && JSON.stringify(result.value)).toBe(native);
+    }
+  });
+
+  it("refuses unknown and conflicting forms before any profile fallback", async () => {
+    for (const restricted of [false, true]) {
+      const relatedScenesBegin = vi.fn().mockResolvedValue(JSON.stringify(ready));
+      const { invoke, gate } = await routerWith(restricted, { relatedScenesBegin });
+      if (restricted) gate.issueCallerIdentity(11);
+      for (const extra of [{ graphForm: "other" }, { graphForm: null }, { graphForm: "extended", graphSeedEntityId: "id" }]) {
+        expect((await invoke(event(), "related_scenes_begin", { ...begin, ...extra })).ok).toBe(false);
+      }
+      expect(relatedScenesBegin).not.toHaveBeenCalled();
+    }
+  });
+
   it("sends the Main-issued identity, never the renderer's, outside the request", async () => {
     const relatedScenesBegin = vi.fn(
       async (..._args: unknown[]) => '{"status":"raw-ready"}',

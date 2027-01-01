@@ -48,6 +48,7 @@ const REQUEST_ID_UTF16_MAX: usize = 200;
 
 #[derive(Default)]
 pub(super) struct GraphState {
+    pub(super) extended_seed: std::sync::OnceLock<(String, &'static str)>,
     inner: Mutex<GraphInner>,
 }
 
@@ -560,6 +561,16 @@ impl GraphContinueRequest {
 }
 
 // ---- the entry ------------------------------------------------------------
+
+pub(super) fn begin_extended<T: LeaseEnd>(
+    _state: &Arc<AppState>,
+    _lease: Option<&LeaseOf<T>>,
+    _project: &str,
+    _scene: &str,
+    _read: impl FnOnce() -> Result<Option<(String, &'static str)>>,
+) -> Result<Value> {
+    Ok(graph_unavailable(GraphUnavailable::NotRequested))
+}
 
 /// The operation's `graph` field for a `begin` that carried a seed (D1, D6).
 /// Starts a query only when an IR operation exists: the merge helper never
