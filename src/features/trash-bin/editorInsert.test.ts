@@ -25,6 +25,14 @@ function authorshipSources(editor: Editor): string[] {
   return sources;
 }
 
+/** ルビは親文字だけにして、本文の文字を順に並べる（段落の区切りは数えない）。 */
+function parentText(editor: Editor): string {
+  const doc = editor.state.doc;
+  return doc.textBetween(0, doc.content.size, "", (leaf) =>
+    leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "",
+  );
+}
+
 function makeSnippetItem(body: string): TrashItemData {
   return {
     id: "snippet-1",
@@ -273,30 +281,45 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     expect(editor.getText()).toBe("");
   });
 
-  it("入れられない型を含む断片は、親文字を欠かさず、0 を返して本文を変えない", () => {
+  it("段落のルビと、挿入先に無い型（ビート）の文が混じる断片は、1 文字も欠けず、取り消し 1 回で外れる", () => {
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]},{"type":"sceneBeat","content":[{"type":"text","text":"ビート文"}]}]}',
     );
-    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
-    expect(editor.getText()).toBe("");
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(6);
+    expect(parentText(editor)).toBe("漢字ビート文");
+    editor.commands.undo();
+    expect(parentText(editor)).toBe("");
   });
 
-  it("欠けて失敗した挿入は、直前の作者の編集と本文を変えない", () => {
+  it("段落の文と、挿入先に無い型（ビート）のルビが混じる断片は、行の順を保ち、取り消し 1 回で挿入の分だけ外れる", () => {
     editor.commands.insertContent("直前");
     const item = makeSnippetItem(
-      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]},{"type":"sceneBeat","content":[{"type":"text","text":"ビート文"}]}]}',
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"甲"}]},{"type":"sceneBeat","content":[{"type":"ruby","attrs":{"base":"乙","annotation":"おつ"}},{"type":"text","text":"丙"}]}]}',
     );
-    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
-    expect(editor.getText()).toBe("直前");
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(3);
+    expect(parentText(editor)).toBe("直前甲乙丙");
+    editor.commands.undo();
+    expect(parentText(editor)).toBe("直前");
   });
 
-  it("挿入先に無い型（ビート）だけにルビがある断片は、旧い経路へ落ちず 0 を返す", () => {
+  it("挿入先に無い型（ビート）だけにルビがある断片は、親文字と文を欠かさず入り、取り消し 1 回で外れる", () => {
+    editor.commands.insertContent("本文");
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"sceneBeat","attrs":{"id":"q"},"content":[{"type":"text","text":"彼は"},{"type":"ruby","attrs":{"base":"山田","annotation":"よみ"}},{"type":"text","text":"だ"}]}]}',
     );
-    editor.commands.insertContent("本文");
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(5);
+    expect(parentText(editor)).toBe("本文彼は山田だ");
+    editor.commands.undo();
+    expect(parentText(editor)).toBe("本文");
+  });
+
+  it("置いた後の確かめで親文字の欠けが見つかると、0 を返して本文と直前の編集を変えない", () => {
+    editor.commands.insertContent("直前");
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"乙","annotation":"おつ"}}]},{"type":"text","text":"直下"}]}',
+    );
     expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
-    expect(editor.getText()).toBe("本文");
+    expect(parentText(editor)).toBe("直前");
   });
 
   it("ルビの断片の挿入は、取り消し 1 回で元に戻る", () => {

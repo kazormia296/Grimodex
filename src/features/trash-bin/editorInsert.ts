@@ -154,7 +154,11 @@ function textblockLines(
   source: AuthorshipSource,
   opts: RubyInsertOptions,
 ): JSONContent[][] {
-  if (opts.isTextblock(node.type ?? "")) {
+  // 挿入先に無い型（ビートなど）でも、直下に文字かルビを持つ node は 1 行として扱う。
+  const holdsInline = (node.content ?? []).some(
+    (c) => c.type === "text" || c.type === "ruby",
+  );
+  if (opts.isTextblock(node.type ?? "") || holdsInline) {
     return [
       (node.content ?? []).flatMap((c) => inlineRubyContent(c, source, opts)),
     ];
