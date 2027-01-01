@@ -355,3 +355,25 @@ fn delete_of_a_missing_event_with_a_new_request_is_not_found() {
     assert_eq!(err["code"], -32602);
     assert_eq!(err["message"], "event not found");
 }
+
+#[test]
+fn retry_of_a_restored_event_returns_the_stored_result() {
+    let w = Work::new();
+    let mut a = w.start();
+    let e = new_event(&mut a, "new");
+    let id = e["id"].as_str().unwrap().to_string();
+    let args = json!({"request_id":"del","event_id":id,"base_version":e["version"]});
+    // 削除の前に行を控え、削除の後に同じ行を戻す（在る出来事への同じ番号の再送）。
+    let conn = w.db();
+    conn.execute(
+        "CREATE TEMP TABLE kept_event AS SELECT * FROM events WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    let first = a.ok("delete_event", args.clone());
+    conn.execute("INSERT INTO events SELECT * FROM kept_event", [])
+        .unwrap();
+    assert!(!a.ok("get_event_detail", json!({"event_id":id})).is_null());
+    let retry = a.call("delete_event", args);
+    assert_eq!(retry, Ok(first));
+}
