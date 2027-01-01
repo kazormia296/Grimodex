@@ -82,6 +82,18 @@ function toPlainText(
 }
 
 /**
+ * 関連場面の検索の文に使う本文。Native は保存した本文から同じ文を作り直して照合する
+ * （`saved_related_scene_query`）ので、JSON でない本文は変換しない。
+ */
+export function prosemirrorToSavedQueryText(content: string): string {
+  try {
+    return extractText(JSON.parse(content), false);
+  } catch {
+    return content;
+  }
+}
+
+/**
  * DB に保存された本文を TipTap `content` / `setContent` 向けに変換する。
  * シーン・スニペット・Codex は ProseMirror JSON 文字列。`{` で始まらない場合は HTML 等のレガシー文字列としてそのまま渡す。
  */
