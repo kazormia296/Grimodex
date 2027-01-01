@@ -126,9 +126,9 @@ fn restores_after_a_far_future_copy_keep_the_copies_of_the_last_one() -> anyhow:
 
 #[test]
 fn work_before_two_restores_in_a_row_is_still_kept() -> anyhow::Result<()> {
-    // 書きかけの作業 → A を復元 → 違ったので B を復元 → 掃除。既定の保持 10 本なら、
-    // 作業の全体を持つ 1 回目の退避も残る。
-    let fixture = Fixture::new(10)?;
+    // 書きかけの作業 → A を復元 → 違ったので B を復元 → 掃除。保持 5 本なら、古い A と B が外れ、
+    // 作業の全体を持つ 1 回目の退避は残る。
+    let fixture = Fixture::new(5)?;
     let state = fixture.open()?;
     add_project(&state, "draft")?;
     restore_backup_core(&state, BACKUP_A, || {})?;
@@ -140,6 +140,7 @@ fn work_before_two_restores_in_a_row_is_still_kept() -> anyhow::Result<()> {
 
     fixture.reopen_after_the_interval()?;
     let kept = fixture.names();
+    assert_eq!(kept.len(), 5, "{kept:?}");
     assert!(!first.is_empty());
     for name in &first {
         assert!(kept.contains(name), "{name} / {kept:?}");

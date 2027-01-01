@@ -592,9 +592,12 @@ fn dated_backup_key(name: &str) -> Option<i64> {
     (time.format(format).to_string() == stamp).then(|| time.and_utc().timestamp_millis())
 }
 
+/// 9999-12-31 00:00:00 UTC。この日の名前の次は、日時を名前の桁に書けなくなる。
+const LAST_NAMED_DAY_MS: i64 = 253_402_214_400_000;
+
 /// 復元前の退避の名前に入れる日時（ミリ秒の時刻）。今と、既にある退避のいちばん新しい日時の次の、
 /// 遅い方にする。時計がずれていても作った順と名前の順が一致するので、掃除は名前だけで直近の復元の
-/// 分を選べる。日時を読めない名前は見ない。フォルダを読めない時は今を使う。
+/// 分を選べる。日時を読めない名前と、次の日時を書けない日の名前は見ない。フォルダを読めない時は今を使う。
 pub(crate) fn next_restore_copy_time(dir: &Path) -> i64 {
     let names = std::fs::read_dir(dir)
         .into_iter()
@@ -613,10 +616,9 @@ fn restore_copy_time_after(names: impl IntoIterator<Item = String>, now_ms: i64)
             Some(stem) => dated_backup_key(&format!("{stem}.db")),
             None => dated_backup_key(&name),
         })
-        .map(|key| key + 1)
-        .filter(|next| restore_copy_stamp(*next).is_some())
+        .filter(|key| *key < LAST_NAMED_DAY_MS)
         .max()
-        .map_or(now_ms, |next| next.max(now_ms))
+        .map_or(now_ms, |newest| now_ms.max(newest + 1))
 }
 
 /// 名前に入れる日時の書き方。桁に収まらない時刻は `None`。
@@ -719,9 +721,8 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
         tracing::warn!("auto-backup: cannot create backups dir: {e}");
         return;
     }
-    // `%3f` = ミリ秒。同一秒に複数バックアップ（連続復元の安全退避や、safety が
-    // auto-backup と同秒）を書くと backup_to の rename が既存を上書きして世代を 1 つ失う
-    // ため、サブ秒のエントロピを足して衝突を避ける（敵対レビュー minor）。
+    // `%3f` = ミリ秒。同じ名前に書くと、backup_to の rename が前の世代を置き換えるので、
+    // 秒より細かい日時で分ける。
     let ts = chrono::Utc::now().format(AUTO_BACKUP_TIMESTAMP);
     // gzip 圧縮バックアップ（Phase 2）。
     let dest_name = format!("grimodex-{ts}.db.gz");
@@ -1782,6 +1783,7 @@ mod tests {
                 "grimodex-pre-restore-2026.db.gz",
                 "grimodex-pre-restore-20261399-000000000.db",
                 "grimodex-pre-restore-20260110-090000000.db.tmp",
+                "grimodex-pre-restore-99991231-000000000.db",
                 "grimodex-pre-restore-99991231-235959999.db",
                 "grimodex-pre-restore-.forensic",
             ]),
