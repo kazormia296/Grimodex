@@ -90,6 +90,22 @@ fn assert_closed(db: &Database, id: &str) {
     );
 }
 
+/// 引数の全文がある承認は、状態と版だけ変え、request・resolution・target_basis は残す。
+fn assert_cancelled_keeping(
+    db: &Database,
+    id: &str,
+    before: &(String, i64, String, Option<String>, Option<String>),
+) {
+    let after = payload(db, id);
+    assert_eq!(after.0, "cancelled");
+    assert_eq!(after.1, before.1 + 1);
+    assert!(!before.2.is_empty());
+    assert_eq!(
+        (after.2, after.3, after.4),
+        (before.2.clone(), before.3.clone(), before.4.clone())
+    );
+}
+
 fn rows(db: &Database, sql: &str) -> Vec<Vec<SqlValue>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(sql)?;
@@ -187,7 +203,7 @@ fn 全文の無い承認待ちは回収で閉じて空になる() {
 }
 
 #[test]
-fn 全文や台帳の状態を問わず承認待ちだけを閉じる() {
+fn 承認待ちは閉じ_引数の無い行だけ空にする() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["args", "missing", "broken", "question"]);
     waiting(&db, "args", json!({"eventId":"event"}), true);
@@ -224,6 +240,7 @@ fn 全文や台帳の状態を問わず承認待ちだけを閉じる() {
     })
     .expect("prepare ledgers");
     let question = payload(&db, "question");
+    let args = payload(&db, "args");
 
     let recovered = recover(&db);
 
@@ -232,7 +249,8 @@ fn 全文や台帳の状態を問わず承認待ちだけを閉じる() {
         .iter()
         .all(|result| result.outcome == RecoveryOutcome::Interrupted));
     assert_eq!(payload(&db, "question"), question);
-    for id in ["args", "missing", "broken"] {
+    assert_cancelled_keeping(&db, "args", &args);
+    for id in ["missing", "broken"] {
         assert_closed(&db, id);
     }
 }
@@ -297,12 +315,13 @@ fn 決定済みの承認の行は回収で変わらない() {
     let before = ids.map(|id| payload(&db, id));
     let ledgers = "SELECT run_id,tool_call_ledger FROM agent_runs ORDER BY run_id";
     let ledger_before = rows(&db, ledgers);
+    let pending_before = payload(&db, "pending");
 
     recover(&db);
 
     assert_eq!(ids.map(|id| payload(&db, id)), before);
     assert_eq!(rows(&db, ledgers), ledger_before);
-    assert_closed(&db, "pending");
+    assert_cancelled_keeping(&db, "pending", &pending_before);
     let read = agent_runs::read_run_interactions(
         &db,
         serde_json::from_value(json!({
@@ -371,8 +390,9 @@ fn 終了時も実行中の台帳と承認済みの行に触らない() {
         )
     };
     let before = preserved();
+    let next_before = payload(&db, "next");
     interrupt(&db, "r", InterruptReason::AppShutdown);
-    assert_closed(&db, "next");
+    assert_cancelled_keeping(&db, "next", &next_before);
     assert_eq!(preserved(), before);
 }
 
@@ -449,14 +469,15 @@ fn 直後の再起動は解放された持ち主の承認待ちだけを回収�
     let restart =
         || agent_runs::recover_other_process_owner(&db, &workspace, "dead", 1800, &[]).unwrap();
     let before = (runs(&db), interactions(&db));
+    let detached_before = payload(&db, "detached");
     assert!(restart().is_empty());
     assert_eq!((runs(&db), interactions(&db)), before);
     drop(lease);
     assert_eq!(restart().len(), 2);
-    for id in ["detached", "waiting"] {
-        assert_interrupted_by_shutdown(&db, id);
-        assert_closed(&db, id);
-    }
+    assert_interrupted_by_shutdown(&db, "detached");
+    assert_cancelled_keeping(&db, "detached", &detached_before);
+    assert_interrupted_by_shutdown(&db, "waiting");
+    assert_closed(&db, "waiting");
     assert_eq!(run_state(&db, "fresh").0, "running");
 }
 
@@ -474,8 +495,9 @@ fn 終了で切り出しを閉じた後は別接続の回答を拒む() {
     let pending = agent_runs::get_pending_approval(&answering, "r")
         .unwrap()
         .unwrap();
+    let r_before = payload(&db, "r");
     interrupt(&db, "r", InterruptReason::AppShutdown);
-    assert_closed(&db, "r");
+    assert_cancelled_keeping(&db, "r", &r_before);
     assert_eq!(payload(&db, "other").0, "pending");
     let before = (runs(&db), interactions(&db));
     let late = DetachedApproval {
@@ -638,4 +660,46 @@ fn 回収の対象の列挙は索引を使う() {
         Ok(())
     })
     .expect("explain");
+}
+
+#[test]
+fn 中断した回の破棄は残った承認待ちを同じ取引で閉じる() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!({}), true);
+    interrupt(&db, "r", InterruptReason::RendererLost);
+    assert_eq!(payload(&db, "r").0, "pending");
+    let (_, version, _) = run_state(&db, "r");
+
+    let state = agent_runs::discard_run(&db, "r", "dead", version).expect("discard");
+
+    assert_eq!(state.status, "discarded");
+    assert_closed(&db, "r");
+}
+
+#[test]
+fn 終了中の回は承認待ちの例外では回収しない() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!({}), true);
+    let (_, version, _) = run_state(&db, "r");
+    agent_runs::begin_finalizing(
+        &db,
+        "r",
+        "dead",
+        ActiveStatus::WaitingApproval,
+        version,
+        TerminalOutcome::Completed,
+        "assistant",
+    )
+    .expect("begin finalizing");
+    let before = (runs(&db), interactions(&db));
+
+    let recovered =
+        agent_runs::recover_other_process_owner(&db, &temp_workspace(), "dead", 1800, &[])
+            .expect("recover");
+
+    assert!(recovered.is_empty());
+    assert_eq!((runs(&db), interactions(&db)), before);
+    assert_eq!(run_state(&db, "r").0, "finalizing");
 }

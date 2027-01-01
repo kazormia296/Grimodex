@@ -2668,6 +2668,8 @@ pub fn recover_finalizing(
 }
 
 /// 終了時は中断した一回だけ、旧 owner の回収時は中断済みの回も含めて閉じる。
+/// 承認は状態だけ cancelled にし、request と target_basis は終端まで残す。引数の全文が
+/// 台帳に無く再開できない行だけは、中断と同じく空にする。
 fn close_unresumable_approvals(
     tx: &Transaction<'_>,
     owner: &str,
@@ -2675,22 +2677,42 @@ fn close_unresumable_approvals(
 ) -> Result<()> {
     let pending = {
         let mut stmt = tx.prepare(
-            "SELECT i.interaction_id
+            "SELECT i.interaction_id,i.tool_call_id,r.tool_call_ledger
                FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
               WHERE i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
                 AND r.status='interrupted' AND r.execution_owner=?1
                 AND (?2 IS NULL OR r.run_id=?2)",
         )?;
-        let rows = stmt.query_map(params![owner, run_id], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![owner, run_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for interaction_id in pending {
-        let changed = tx.execute(
-            "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL,
-                    version=version+1,status='cancelled'
-              WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
-            [interaction_id],
-        )?;
+    for (interaction_id, tool_call_id, ledger) in pending {
+        // 台帳を読めない・項目が無い・引数が null の行は、再開できないものとして空にする。
+        let has_args = serde_json::from_str::<Vec<LedgerEntry>>(&ledger).is_ok_and(|ledger| {
+            latest_tool_call(&ledger, &tool_call_id, true)
+                .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))
+                .is_ok_and(|entry| !entry.canonical_args.is_null())
+        });
+        let changed = if has_args {
+            tx.execute(
+                "UPDATE agent_run_interactions SET version=version+1,status='cancelled'
+                  WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
+                [&interaction_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL,
+                        version=version+1,status='cancelled'
+                  WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
+                [&interaction_id],
+            )?
+        };
         ensure!(changed == 1, "AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
     }
     Ok(())
@@ -2750,7 +2772,7 @@ fn recover_locked_owner(
                 "SELECT run_id,version,status,COALESCE(finalizing_target_status='cancelled',0)
                    FROM agent_runs WHERE execution_owner=?1 AND status IN
                     ('running','waiting_user','waiting_approval','finalizing')
-                    AND (unixepoch(activity_at)<=unixepoch('now')-?2 OR (?3 AND EXISTS (
+                    AND (unixepoch(activity_at)<=unixepoch('now')-?2 OR (?3 AND agent_runs.status!='finalizing' AND EXISTS (
                         SELECT 1 FROM agent_run_interactions i WHERE i.run_id=agent_runs.run_id
                           AND i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
                     )))
