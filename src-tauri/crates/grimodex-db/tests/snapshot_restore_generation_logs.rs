@@ -217,3 +217,114 @@ fn only_body_restores_deleted_scene_logs_without_replacing_live_traces() -> anyh
     assert_eq!(logs()?, vec![("beat".into(), "B".into()), free]);
     Ok(())
 }
+
+#[test]
+fn note_linked_generation_logs_come_back_with_their_note() -> anyhow::Result<()> {
+    let db = fixture()?;
+    db.lock()?.execute_batch(
+        "INSERT INTO tree_nodes(id, project_id, node_type, title) VALUES ('n','p','note','N');
+         INSERT INTO generation_logs(id, project_id, scene_node_id, kind, instruction, prompt_full, trace_id)
+         VALUES ('ng','p','n','inline-ai','NI','NP','nt');",
+    )?;
+    support::snapshot(&db, "p", "snap");
+    db.lock()?.execute("DELETE FROM tree_nodes WHERE id = 'n'", [])?;
+    let preview =
+        project_snapshot_restore_context(&db, "p".into(), "snap".into(), vec![RestoreScope::Body])?;
+    assert!(preview.loss_notices.is_empty(), "{:?}", preview.loss_notices);
+    support::restore(&db, "p", "session", "body", "snap", vec![RestoreScope::Body])?;
+    let prompt: String = db.lock()?.query_row(
+        "SELECT prompt_full FROM generation_logs WHERE id = 'ng' AND scene_node_id = 'n'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(prompt, "NP");
+    Ok(())
+}
+
+#[test]
+fn generation_log_without_an_id_is_skipped_and_counted() -> anyhow::Result<()> {
+    let db = fixture()?;
+    db.lock()?.execute_batch(
+        "INSERT INTO generation_logs(id, project_id, scene_node_id, kind, instruction, prompt_full, trace_id)
+         VALUES (NULL,'p','s','beat','NI','NP','nullid');",
+    )?;
+    support::snapshot(&db, "p", "snap");
+    let preview =
+        project_snapshot_restore_context(&db, "p".into(), "snap".into(), vec![RestoreScope::Body])?;
+    assert_eq!(
+        preview.loss_notices,
+        vec![LossNotice {
+            kind: "scene_generation_links".into(),
+            count: 1
+        }]
+    );
+    support::restore(&db, "p", "session", "body", "snap", vec![RestoreScope::Body])?;
+    let left: i64 = db.lock()?.query_row(
+        "SELECT COUNT(*) FROM generation_logs WHERE trace_id = 'nullid'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(left, 0);
+    Ok(())
+}
+
+#[test]
+fn generation_log_whose_trace_belongs_to_another_project_is_skipped_and_counted(
+) -> anyhow::Result<()> {
+    let db = fixture()?;
+    db.lock()?.execute_batch(
+        "INSERT INTO generation_logs(id, project_id, scene_node_id, kind, instruction, prompt_full, trace_id)
+         VALUES ('beat','p','s','beat','BI','B','u');",
+    )?;
+    support::snapshot(&db, "p", "snap");
+    let preview =
+        project_snapshot_restore_context(&db, "p".into(), "snap".into(), vec![RestoreScope::Body])?;
+    assert_eq!(
+        preview.loss_notices,
+        vec![LossNotice {
+            kind: "scene_generation_links".into(),
+            count: 1
+        }]
+    );
+    support::restore(&db, "p", "session", "body", "snap", vec![RestoreScope::Body])?;
+    let conn = db.lock()?;
+    let control: String = conn.query_row(
+        "SELECT prompt_full FROM generation_logs WHERE project_id = 'other' AND id = 'control'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(control, "C");
+    let beat: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM generation_logs WHERE project_id = 'p' AND id = 'beat'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(beat, 0);
+    Ok(())
+}
+
+#[test]
+fn failed_restore_after_the_logs_rolls_back_everything() -> anyhow::Result<()> {
+    let db = fixture()?;
+    support::snapshot(&db, "p", "snap");
+    // 版の生成ログの種類を、表が受け付けない値にする。行の挿入はこの後の段で失敗する。
+    db.lock()?.execute_batch(
+        "UPDATE project_snapshot_aux SET payload_json = replace(payload_json, '\"kind\":\"inline-ai\"', '\"kind\":\"bogus\"')
+          WHERE snapshot_id = 'snap' AND scope = 'generation_logs';
+         UPDATE tree_nodes SET title = 'current' WHERE id = 's';",
+    )?;
+    let err = support::restore(&db, "p", "session", "body", "snap", vec![RestoreScope::Body])
+        .expect_err("a log the table rejects must fail the restore");
+    assert!(format!("{err:#}").contains("CHECK constraint"), "{err:#}");
+    let conn = db.lock()?;
+    let title: String =
+        conn.query_row("SELECT title FROM tree_nodes WHERE id = 's'", [], |r| r.get(0))?;
+    assert_eq!(title, "current");
+    let logs: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM generation_logs WHERE project_id = 'p'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(logs, 1);
+    Ok(())
+}

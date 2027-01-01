@@ -2032,22 +2032,21 @@ fn resolve_native_rows(
         return Ok(notices);
     }
 
-    let scenes: HashSet<&str> = inserts
+    // 版の中の親（シーン・ノート・フォルダ）。生成ログは、シーンにもノートにも付くので、
+    // 種類を問わず本文の項目を親として認める。
+    let parents: HashSet<&str> = inserts
         .iter()
-        .filter(|insert| {
-            insert.table == SnapshotRestoreTable::TreeNodes
-                && insert.row.get("node_type").and_then(Value::as_str) == Some("scene")
-        })
+        .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
         .filter_map(|insert| insert.row.get("id").and_then(Value::as_str))
         .collect();
-    // 場面なしの記録は tree_nodes の削除で消えない。現在の ID と trace を優先する。
-    let (live_ids, live_traces): (HashSet<String>, HashSet<String>) = conn
-        .prepare(
-            "SELECT id, trace_id FROM generation_logs
-              WHERE project_id = ?1 AND scene_node_id IS NULL",
-        )?
-        .query_map([shape.project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?;
+    // 今ある行と ID・trace_id が衝突する物は入れられない（INSERT が復元全体を止めるため）。
+    // この作品の場面付きの行は、本文の削除で一緒に消えるので、衝突の相手にしない。
+    let mut collides = conn.prepare(
+        "SELECT 1 FROM generation_logs
+          WHERE (id = ?1 OR trace_id = ?2)
+            AND NOT (project_id = ?3 AND scene_node_id IS NOT NULL)
+          LIMIT 1",
+    )?;
     let table = SnapshotRestoreTable::GenerationLogs;
     let mut rows = Vec::new();
     let mut dropped = 0;
@@ -2056,10 +2055,13 @@ fn resolve_native_rows(
             continue;
         };
         validate_insert_project(shape.project_id, table, &row)?;
-        if !scenes.contains(scene_id.as_str())
-            || live_ids.contains(required_snapshot_row_id(&row, "id", table)?)
-            || live_traces.contains(required_snapshot_row_id(&row, "trace_id", table)?)
-        {
+        let Some(id) = nullable_row_id(&row, "id", table.as_str())? else {
+            dropped += 1;
+            continue;
+        };
+        let trace_id = required_snapshot_row_id(&row, "trace_id", table)?;
+        let taken = collides.exists(params![id, trace_id, shape.project_id])?;
+        if !parents.contains(scene_id.as_str()) || taken {
             dropped += 1;
         } else {
             rows.push(row);
