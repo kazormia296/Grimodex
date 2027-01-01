@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use rusqlite::Connection;
 
-use crate::convert::prosemirror_to_markdown;
 use crate::db::{self, TreeFilter, TreeNode};
+use crate::mention_names::MentionNames;
 use crate::server::{internal_err, GrimodexServer};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -42,28 +42,29 @@ struct SceneResult {
     content: String,
 }
 
-fn load_scene(conn: &Connection, node: &TreeNode) -> SceneResult {
-    let content = match db::get_scene_content(conn, &node.project_id, &node.id) {
-        Ok(raw) => {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                prosemirror_to_markdown(&v)
-            } else {
-                raw // plain text fallback
-            }
-        }
-        Err(_) => String::new(),
-    };
-    SceneResult {
-        id: node.id.clone(),
-        title: node.title.clone(),
-        synopsis: node.synopsis.clone(),
-        status: node.status.clone(),
-        parent_id: node.parent_id.clone(),
-        sort_order: node.sort_order.clone(),
-        created_at: node.created_at.clone(),
-        updated_at: node.updated_at.clone(),
-        content,
-    }
+/// 場面の本文を、言及を今の名前にした Markdown で読む。名前は全部の場面の分をまとめて引く。
+fn load_scenes(conn: &Connection, project_id: &str, nodes: &[TreeNode]) -> Vec<SceneResult> {
+    let bodies: Vec<String> = nodes
+        .iter()
+        .map(|node| db::get_scene_content(conn, &node.project_id, &node.id).unwrap_or_default())
+        .collect();
+    let texts: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let names = MentionNames::load(conn, project_id, &texts);
+    nodes
+        .iter()
+        .zip(bodies)
+        .map(|(node, body)| SceneResult {
+            id: node.id.clone(),
+            title: node.title.clone(),
+            synopsis: node.synopsis.clone(),
+            status: node.status.clone(),
+            parent_id: node.parent_id.clone(),
+            sort_order: node.sort_order.clone(),
+            created_at: node.created_at.clone(),
+            updated_at: node.updated_at.clone(),
+            content: names.body_markdown(body),
+        })
+        .collect()
 }
 
 pub async fn read_scene(
@@ -83,7 +84,7 @@ pub async fn read_scene(
         ));
     };
 
-    let results: Vec<SceneResult> = nodes.iter().map(|n| load_scene(&conn, n)).collect();
+    let results = load_scenes(&conn, &server.project_id(), &nodes);
     drop(conn);
 
     let json = serde_json::to_string_pretty(&results).map_err(internal_err)?;
@@ -117,7 +118,7 @@ pub async fn read_scenes_batch(
         all
     };
 
-    let results: Vec<SceneResult> = nodes.iter().map(|n| load_scene(&conn, n)).collect();
+    let results = load_scenes(&conn, &server.project_id(), &nodes);
     drop(conn);
 
     let json = serde_json::to_string_pretty(&results).map_err(internal_err)?;
@@ -136,7 +137,8 @@ pub struct ProposeSceneBodyParams {
     /// anchor_text to be applied headlessly).
     pub mode: Option<String>,
     /// For mode="insert": a UNIQUE substring of an existing block in the scene
-    /// (read it via read_scene). The prose is inserted before/after the block
+    /// (read it via read_scene). Copy it exactly as read, including names and
+    /// any "@" before them. The prose is inserted before/after the block
     /// containing it. If it matches zero or multiple blocks, the proposal is
     /// left for manual review instead of guessing. Without it, an "insert"
     /// proposal can only be placed by a human in the app (no headless cursor).
@@ -461,6 +463,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(scene_bodies(batch), ["前@今の名後", "前@今の場面後"]);
+    }
+
+    #[tokio::test]
+    async fn many_mentions_across_scenes_are_named_in_one_lookup() {
+        let server = make_writable_server(None);
+        seed_mention_targets(&server);
+        let ids: Vec<String> = {
+            let conn = server.conn.lock().unwrap();
+            let doc = mention_doc(&[("shown", "codex"); 200]);
+            (0..50)
+                .map(|n| {
+                    let id = format!("many{n}");
+                    conn.execute(
+                        "INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+                         VALUES (?1, 'p1', 'scene', ?1, ?2)",
+                        [id.as_str(), doc.as_str()],
+                    )
+                    .unwrap();
+                    id
+                })
+                .collect()
+        };
+        let before = crate::mention_names::QUERIES.with(std::cell::Cell::get);
+        let result = read_scenes_batch(
+            &server,
+            ReadScenesBatchParams {
+                scene_ids: Some(ids),
+                parent_id: None,
+                status: None,
+            },
+        )
+        .await
+        .unwrap();
+        let after = crate::mention_names::QUERIES.with(std::cell::Cell::get);
+        assert_eq!(after - before, 1);
+        let expected = format!("前{}後", "@今の名".repeat(200));
+        assert_eq!(scene_bodies(result), vec![expected; 50]);
     }
 
     #[tokio::test]
