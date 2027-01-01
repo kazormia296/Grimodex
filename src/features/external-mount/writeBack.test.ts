@@ -37,14 +37,25 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleSceneIndex: vi.fn(),
 }));
 
-vi.mock("./markdownBridge", () => ({
-  pmJsonToMarkdown: (json: string) => {
+vi.mock("./markdownBridge", () => {
+  // 実際の変換と同じ形：表示用の読みは描画できない本文を空の行にし、書き戻しの読みは投げる。
+  const toMarkdown = (json: string) => {
     const doc = JSON.parse(json) as {
       content?: Array<{ content?: Array<{ text?: string }> }>;
     };
     return doc.content?.[0]?.content?.[0]?.text ?? "";
-  },
-}));
+  };
+  return {
+    pmJsonToMarkdown: (json: string) => {
+      try {
+        return toMarkdown(json);
+      } catch {
+        return "\n";
+      }
+    },
+    pmJsonToMarkdownForWrite: (json: string) => toMarkdown(json),
+  };
+});
 
 import {
   forgetDiskContents,
@@ -503,5 +514,52 @@ describe("writeBack mute", () => {
     );
     expect(hasPendingWriteBack("scene-target")).toBe(false);
     expect(hasPendingWriteBack("scene-outside")).toBe(true);
+  });
+});
+
+describe("描画できない本文の書き戻し", () => {
+  const sceneId = "scene-broken";
+  const uri = "external-root://root-1/chapter/02.md";
+  const docJson = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  beforeEach(() => {
+    forgetDiskContents();
+    mockReadExternalFile.mockReset().mockResolvedValue("原文");
+    mockWriteExternalFile.mockReset().mockResolvedValue(undefined);
+    mockUpdateNode.mockReset().mockResolvedValue(undefined);
+    useExternalRootStore.setState({ mutedWrites: [], conflicts: [] });
+    _resetWriteBackTimers();
+  });
+
+  afterEach(() => {
+    _resetWriteBackTimers();
+  });
+
+  it("描画できない本文の場面は、file に触れず、書き戻しを失敗として残す", async () => {
+    scheduleWriteBack(sceneId, uri, '{"type":"doc",');
+
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+
+    expect(mockReadExternalFile).not.toHaveBeenCalled();
+    expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    expect(hasPendingWriteBack(sceneId)).toBe(true);
+  });
+
+  it("描画できる本文は、書き戻す本文をそのまま書く", async () => {
+    mockReadExternalFile.mockResolvedValue("本文");
+    scheduleWriteBack(sceneId, uri, docJson("本文"));
+
+    await flushAllWriteBacksStrict();
+
+    expect(mockWriteExternalFile).toHaveBeenCalledWith(
+      "root-1",
+      "chapter/02.md",
+      "本文",
+      "本文",
+    );
   });
 });

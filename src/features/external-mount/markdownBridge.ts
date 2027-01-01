@@ -1,5 +1,8 @@
 import { Editor } from "@tiptap/core";
-import { renderPmDocToMarkdown } from "@/features/export/exportEngine";
+import {
+  renderPmDocToArchiveMarkdown,
+  renderPmDocToMarkdown,
+} from "@/features/export/exportEngine";
 import {
   getFileBackedEditorExtensions,
   isStrictLineBreaks,
@@ -18,6 +21,19 @@ export function pmJsonToMarkdown(
 ): string {
   const json = typeof content === "string" ? content : JSON.stringify(content);
   return renderPmDocToMarkdown(json, {
+    strictLineBreaks: isStrictLineBreaks(),
+  });
+}
+
+/**
+ * 外部ファイルへの書き込み用の変換。描画できる本文は {@link pmJsonToMarkdown} と同じ文字を返し、
+ * 描画できない本文は投げる（空の行で書き込まない）。
+ */
+export function pmJsonToMarkdownForWrite(
+  content: string | Record<string, unknown>,
+): string {
+  const json = typeof content === "string" ? content : JSON.stringify(content);
+  return renderPmDocToArchiveMarkdown(json, {
     strictLineBreaks: isStrictLineBreaks(),
   });
 }
