@@ -351,6 +351,9 @@ export async function resumeAgentRun(
     });
     if (claim === "error") return await closeBeforeAck();
     if (claim === "unavailable") return "resume_unknown";
+    // 表示中の会話で、再開できないと確定した時だけ知らせる（取り消し・会話の切り替えは知らせない）。
+    if (claim === "not_resumable" && !shouldAbortTurn() && isSessionVisible())
+      toast.error(i18next.t("agentRunInterrupt.resumeFailed"));
     if (typeof claim !== "object" || claim.status !== "claimed") return;
     if (
       shouldAbortTurn() ||
