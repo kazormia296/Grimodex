@@ -643,7 +643,7 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
         Ok(None) => {}
     }
     if let Err(e) = db.backup_to(&dest) {
-        tracing::warn!("auto-backup: VACUUM INTO failed: {e}");
+        tracing::warn!("auto-backup: copy failed (VACUUM INTO or file sync): {e:#}");
         return;
     }
     rotate_backups(&dir, config.max_backups);
@@ -1550,6 +1550,156 @@ mod tests {
         assert!(dir.join("grimodex-20260101-000200.db").exists());
         assert!(dir.join(alias).exists());
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn backup_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read backups")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn failed_copy_sync_keeps_every_older_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-backup-sync-rotate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).expect("mkdir");
+        for name in [
+            "grimodex-20200101-000000000.db.gz",
+            "grimodex-20200101-000100000.db.gz",
+        ] {
+            std::fs::write(backups.join(name), name.as_bytes()).expect("write older generation");
+        }
+        let before = backup_names(&backups);
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
+
+        // keep=1 なら、成功した控えの後には古い世代を消す。同期が失敗した控えは掃除に届いてはならない。
+        crate::SYNC_FAILURE_INJECTION.with(|flag| flag.set(true));
+        maybe_auto_backup(
+            &dir,
+            &db,
+            AutoBackupConfig {
+                enabled: true,
+                interval_min: 0,
+                max_backups: 1,
+            },
+        );
+        let still_armed = crate::SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false));
+        assert!(!still_armed, "the backup must reach its sync step");
+
+        assert_eq!(
+            backup_names(&backups),
+            before,
+            "a copy whose sync failed must neither be added nor remove an older generation"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_the_unsupported_sync_errors_are_let_through() {
+        assert!(crate::is_unsupported_sync_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(!crate::is_unsupported_sync_error(&std::io::Error::other(
+            "other"
+        )));
+        #[cfg(unix)]
+        {
+            for code in [libc::EINVAL, libc::ENOTSUP, libc::ENOSYS] {
+                assert!(
+                    crate::is_unsupported_sync_error(&std::io::Error::from_raw_os_error(code)),
+                    "{code}"
+                );
+            }
+            for code in [libc::ENOSPC, libc::EIO] {
+                assert!(
+                    !crate::is_unsupported_sync_error(&std::io::Error::from_raw_os_error(code)),
+                    "{code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_copy_sync_keeps_the_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-backup-sync-unsupported-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).expect("mkdir");
+        for name in [
+            "grimodex-20200101-000000000.db.gz",
+            "grimodex-20200101-000100000.db.gz",
+        ] {
+            std::fs::write(backups.join(name), name.as_bytes()).expect("write older generation");
+        }
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
+
+        // 対応していない場所の同期の失敗は、控えを同期なしで残す（続ける）。掃除は通常どおり行う。
+        crate::SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.set(true));
+        maybe_auto_backup(
+            &dir,
+            &db,
+            AutoBackupConfig {
+                enabled: true,
+                interval_min: 0,
+                max_backups: 1,
+            },
+        );
+        let still_armed = crate::SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.replace(false));
+        assert!(!still_armed, "the backup must reach its sync step");
+
+        let names = backup_names(&backups);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            !names[0].starts_with("grimodex-20200101") && names[0].ends_with(".db.gz"),
+            "the kept copy must be the new generation under its final name: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_copy_sync_leaves_no_renamed_copy_for_plain_or_gzip() {
+        let dir = std::env::temp_dir().join(format!(
+            "grimodex-backup-sync-copy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
+
+        for dest_name in ["copy.db", "copy.db.gz"] {
+            crate::SYNC_FAILURE_INJECTION.with(|flag| flag.set(true));
+            let result = db.backup_to(&dir.join(dest_name));
+            let still_armed = crate::SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false));
+            assert!(
+                !still_armed,
+                "{dest_name}: the copy must reach its sync step"
+            );
+            let Err(error) = result else {
+                panic!("{dest_name}: a failed sync must be returned");
+            };
+            assert!(
+                format!("{error:#}").contains("backup file sync failed"),
+                "{dest_name}: {error:#}"
+            );
+            assert!(
+                !backup_names(&dir)
+                    .iter()
+                    .any(|name| name.starts_with("copy")),
+                "{dest_name}: no renamed copy or staging file may remain"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
