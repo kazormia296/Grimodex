@@ -9,6 +9,7 @@ use crate::convert::{body_to_markdown, prosemirror_to_markdown};
 use crate::db::{self, CodexEntryFull, CodexFilter};
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
+use crate::tools::snippets::{is_stored_html, snippet_html_text};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListCodexParams {
@@ -65,16 +66,23 @@ pub async fn get_codex_entry(
         ));
     };
 
-    // Convert ProseMirror JSON content/notes to Markdown
+    // 本文・注記・フェーズ・詳細値を、AI に渡す平文（Markdown）にする。
     let entries: Vec<serde_json::Value> = entries
         .into_iter()
         .map(|mut e| {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&e.content) {
-                e.content = body_to_markdown(&v);
-            }
+            // 本文の列（本文・注記・フェーズ）は、オブジェクトなら master と同じ変換を通す。
+            e.content = codex_body_text(&e.content, body_to_markdown);
             if let Some(notes) = &e.notes {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(notes) {
-                    e.notes = Some(prosemirror_to_markdown(&v));
+                e.notes = Some(codex_body_text(notes, prosemirror_to_markdown));
+            }
+            for phase in &mut e.phases {
+                if let Some(text) = &phase.content_override {
+                    phase.content_override = Some(codex_body_text(text, body_to_markdown));
+                }
+            }
+            for detail in &mut e.detail_values {
+                if let Some(text) = &detail.value {
+                    detail.value = Some(codex_value_text(text));
                 }
             }
             serde_json::to_value(e).unwrap_or(serde_json::Value::Null)
@@ -85,6 +93,38 @@ pub async fn get_codex_entry(
     Ok(CallToolResult::success(vec![
         rmcp::model::ContentBlock::text(json),
     ]))
+}
+
+/// 詳細値を AI に渡す平文にする。doc は「オブジェクトで type が doc」の時だけ Markdown にし、
+/// ほかは平文化（保存された HTML）か生のまま返す。
+fn codex_value_text(raw: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
+            return body_to_markdown(&v);
+        }
+    }
+    plain_or_raw(raw)
+}
+
+/// 本文の列（本文・注記・フェーズ）を AI に渡す平文にする。JSON のオブジェクトは、
+/// 渡された変換（master と同じ）を通す。それ以外は plain_or_raw と同じ。
+fn codex_body_text(raw: &str, to_markdown: fn(&serde_json::Value) -> String) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.is_object() {
+            return to_markdown(&v);
+        }
+    }
+    plain_or_raw(raw)
+}
+
+/// 保存された HTML は平文にし、末尾の改行を 1 つ落とす。それ以外は生のまま。
+fn plain_or_raw(raw: &str) -> String {
+    if is_stored_html(raw) {
+        let text = snippet_html_text(raw);
+        text.strip_suffix('\n').map(str::to_string).unwrap_or(text)
+    } else {
+        raw.to_string()
+    }
 }
 
 // ─── Chat executor parity read tools ─────────────────────────────────────────
@@ -1378,11 +1418,6 @@ mod tests {
         };
         assert_eq!(keys(&hidden), keys(&none));
     }
-}
-
-/// 保存値を AI に渡す平文にする（②で実装する。①は空の形）。
-fn codex_value_text(raw: &str) -> String {
-    raw.to_string()
 }
 
 #[cfg(test)]
