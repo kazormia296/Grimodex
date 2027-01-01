@@ -41,24 +41,6 @@ export interface ResolvedAnchorLoads {
   errors: AnchorLoadError[];
 }
 
-/**
- * マーク range を現在の doc サイズへクランプする純関数。
- *
- * シーンロード時に永続化された anchor の from/to は、本文が縮んだ後だと doc 末尾を
- * 超えうる(stale 適用)。`Math.min(_, docSize)` で両端を丸め、丸めた結果が空/反転
- * (`from >= to`) なら `null` を返して呼び出し側が `addMark` を skip できるようにする。
- * 帰属マークと伏線マークの両ブランチで同一ロジックを共有する。
- */
-export function clampMarkRange(
-  from: number,
-  to: number,
-  docSize: number,
-): { from: number; to: number } | null {
-  const clampedFrom = Math.min(from, docSize);
-  const clampedTo = Math.min(to, docSize);
-  return clampedFrom < clampedTo ? { from: clampedFrom, to: clampedTo } : null;
-}
-
 /** 位置が、2 単位で 1 字の文字（サロゲートの組）の間か。 */
 function splitsCharacter(doc: Node, pos: number): boolean {
   if (pos <= 0) return false;
@@ -78,13 +60,13 @@ export function markRangeIn(
   from: number,
   to: number,
 ): { from: number; to: number } | null {
-  const range = clampMarkRange(from, to, doc.content.size);
-  return (
-    range && {
-      from: range.from - (splitsCharacter(doc, range.from) ? 1 : 0),
-      to: range.to + (splitsCharacter(doc, range.to) ? 1 : 0),
-    }
-  );
+  const start = Math.min(from, doc.content.size);
+  const end = Math.min(to, doc.content.size);
+  if (!(start < end)) return null;
+  return {
+    from: start - (splitsCharacter(doc, start) ? 1 : 0),
+    to: end + (splitsCharacter(doc, end) ? 1 : 0),
+  };
 }
 
 // 本文に作者の印がない場面だけ、保存済みの行を読み込む。
