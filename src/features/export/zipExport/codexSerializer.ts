@@ -1,6 +1,6 @@
 import {
   renderCodexNotesMarkdown,
-  renderPmDocToArchiveMarkdown,
+  renderStoredPmBodyForArchive,
 } from "../exportEngine";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
@@ -89,7 +89,7 @@ export function serializeCodexEntries(
   };
 
   for (const [i, entry] of entries.entries()) {
-    const body = renderPmDocToArchiveMarkdown(entry.content, markdownOptions);
+    const body = renderStoredPmBodyForArchive(entry.content, markdownOptions);
     const notes = renderCodexNotesMarkdown(entry.notes ?? "", markdownOptions);
     const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 

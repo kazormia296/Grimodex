@@ -982,3 +982,105 @@ describe("ExportDialog が待つ保存の範囲", () => {
     expect(save).toHaveBeenCalled();
   });
 });
+
+describe("ExportDialog の読めない本文", () => {
+  it.each([
+    ["途中で切れた JSON", '{"type":"doc",'],
+    ["doc でない JSON", '{"type":"paragraph"}'],
+    ["null だけの JSON", "null"],
+  ])("本文が%sの場面は、題名を知らせて保存先を開かない", async (_, content) => {
+    selectRows.mockImplementation(async () => [sceneRow(content)]);
+    render(<ExportDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "export.dialog.exportFailed: 第一話",
+      ),
+    );
+    expect(saveTextFile).not.toHaveBeenCalled();
+  });
+
+  it("コピーでも、読めない本文の場面がある時は何も写さない", async () => {
+    selectRows.mockImplementation(async () => [sceneRow("{")]);
+    render(<ExportDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(copyButton());
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "export.dialog.exportFailed: 第一話",
+      ),
+    );
+    expect(clipboardWriteText).not.toHaveBeenCalled();
+  });
+
+  it("空の段落だけの本文の場面は書き出せる", async () => {
+    selectRows.mockImplementation(async () => [
+      sceneRow('{"type":"doc","content":[{"type":"paragraph"}]}'),
+    ]);
+    render(<ExportDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() => expect(saveTextFile).toHaveBeenCalledTimes(1));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["文字列の content", '{"type":"doc","content":"あ"}'],
+    ["object の content", '{"type":"doc","content":{"type":"paragraph"}}'],
+    ["content の要素が null", '{"type":"doc","content":[null]}'],
+    [
+      "段落の中の要素が null",
+      '{"type":"doc","content":[{"type":"paragraph","content":[null]}]}',
+    ],
+  ])(
+    "本文が描画できない（%s）場面は、描画で止めて題名を知らせ、保存先を開かない",
+    async (_, content) => {
+      selectRows.mockImplementation(async () => [sceneRow(content)]);
+      render(<ExportDialog open onClose={vi.fn()} />);
+
+      fireEvent.click(exportButton());
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          "export.dialog.exportFailed: 第一話",
+        ),
+      );
+      expect(saveTextFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("コピーでも、描画できない本文の場面は何も写さず、題名を知らせる", async () => {
+    selectRows.mockImplementation(async () => [
+      sceneRow('{"type":"doc","content":[null]}'),
+    ]);
+    render(<ExportDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(copyButton());
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "export.dialog.exportFailed: 第一話",
+      ),
+    );
+    expect(clipboardWriteText).not.toHaveBeenCalled();
+  });
+
+  it("text の無い text node の場面は書き出せ、ほかの文字を含む", async () => {
+    selectRows.mockImplementation(async () => [
+      sceneRow(
+        '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"あ"},{"type":"text"}]}]}',
+      ),
+    ]);
+    render(<ExportDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(exportButton());
+
+    await waitFor(() => expect(saveTextFile).toHaveBeenCalledTimes(1));
+    expect(saveTextFile.mock.calls[0]?.[2]).toContain("あ");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+});
