@@ -1,3 +1,4 @@
+import type { MentionSendText } from "../mentionSendText";
 import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import {
   parseRawChronicleEventObservationIdList,
@@ -18,6 +19,7 @@ import type {
 import {
   captureEvidenceSpanCatalogBinding,
   createEvidenceSpanCatalogSelectionResolver,
+  EvidenceSpanReferenceError,
 } from "@/features/narrative-extraction/evidence/spanCatalog";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import {
@@ -139,22 +141,79 @@ function assertBindingWindow(
   return bound;
 }
 
-function renderBoundWindow(window: EvidenceSpanCatalogWindowBinding): string {
-  return window.segments
-    .map((segment) =>
-      JSON.stringify({
-        kind: segment.kind,
-        text: segment.text,
-        ...(segment.evidenceRef ? { evidenceRef: segment.evidenceRef } : {}),
-      }),
-    )
-    .join("\n");
+type Segment = EvidenceSpanCatalogWindowBinding["segments"][number];
+
+export interface CitationPresentation {
+  readonly texts: ReadonlyMap<Segment, string>;
+  readonly omitted: ReadonlySet<string>;
+  readonly empty: boolean;
+  readonly resolve: EvidenceSpanCatalogSelectionResolver;
 }
 
-function bindingAliases(
+export async function prepareCitationPresentation(
   binding: EvidenceSpanCatalogBinding,
-): readonly string[] {
-  return binding.aliases.map((alias) => alias.alias);
+  sendText: MentionSendText,
+  resolve: EvidenceSpanCatalogSelectionResolver,
+): Promise<CitationPresentation> {
+  const segments: Segment[] = [];
+  const parts = binding.windows.flatMap((window) => {
+    assertBindingWindow(
+      {
+        windowId: window.windowId,
+        sourceRef: window.sourceView.ref,
+        text: window.text,
+      },
+      binding,
+    );
+    let offset = 0;
+    return window.segments.map((segment) => {
+      segments.push(segment);
+      const part = {
+        sourceRef: window.sourceView.ref,
+        text: segment.text,
+        offset,
+      };
+      offset += segment.text.length;
+      return part;
+    });
+  });
+  const values = await sendText(parts);
+  const texts = new Map<Segment, string>();
+  const omitted = new Set<string>();
+  segments.forEach((segment, index) => {
+    const text = values[index]!;
+    texts.set(segment, text);
+    if (segment.evidenceRef && segment.text.trim() && !text.trim())
+      omitted.add(segment.evidenceRef);
+  });
+  return {
+    texts,
+    omitted,
+    empty:
+      segments.some((s) => s.text.trim()) &&
+      values.every((text) => !text.trim()),
+    resolve: async (refs) => {
+      const unknown = refs.find((ref) => omitted.has(ref));
+      if (unknown) {
+        throw new EvidenceSpanReferenceError(
+          "EVIDENCE_SPAN_REFERENCE_UNKNOWN",
+          `Unknown or foreign evidence reference ${unknown}`,
+          unknown,
+        );
+      }
+      return resolve(refs);
+    },
+  };
+}
+
+function displaySegment(segment: Segment, presentation?: CitationPresentation) {
+  return {
+    kind: segment.kind,
+    text: presentation ? presentation.texts.get(segment)! : segment.text,
+    ...(segment.evidenceRef && !presentation?.omitted.has(segment.evidenceRef)
+      ? { evidenceRef: segment.evidenceRef }
+      : {}),
+  };
 }
 
 /**
@@ -187,6 +246,7 @@ export async function validateCitationIdBinding(
 function buildCitationIdObservationPromptArtifactFromCapturedBinding(
   windows: readonly CitationIdWindowInput[],
   capturedBinding: EvidenceSpanCatalogBinding,
+  presentation?: CitationPresentation,
 ): ChroniclePromptArtifact {
   const inputWindowIds = windows.map((window) => {
     if (typeof window.windowId !== "string" || window.windowId.length === 0) {
@@ -225,7 +285,9 @@ function buildCitationIdObservationPromptArtifactFromCapturedBinding(
     })),
     modelInputs: boundWindows.map((window) => ({
       contextId: `observation-citation-window:${window.windowId}`,
-      value: renderBoundWindow(window),
+      value: window.segments
+        .map((segment) => JSON.stringify(displaySegment(segment, presentation)))
+        .join("\n"),
     })),
   });
 }
@@ -238,10 +300,12 @@ function buildCitationIdObservationPromptArtifactFromCapturedBinding(
 export function buildCitationIdObservationPromptArtifactFromCaptured(
   windows: readonly CitationIdWindowInput[],
   capturedBinding: EvidenceSpanCatalogBinding,
+  presentation?: CitationPresentation,
 ): ChroniclePromptArtifact {
   return buildCitationIdObservationPromptArtifactFromCapturedBinding(
     windows,
     capturedBinding,
+    presentation,
   );
 }
 
@@ -261,6 +325,7 @@ export async function buildCitationIdObservationPromptArtifact(
 }
 
 function buildCitationIdRepairPromptArtifactFromCapturedBinding(input: {
+  readonly presentation?: CitationPresentation;
   readonly expectedShape: string;
   readonly brokenText: string;
   readonly binding: EvidenceSpanCatalogBinding;
@@ -306,20 +371,20 @@ function buildCitationIdRepairPromptArtifactFromCapturedBinding(input: {
       },
       {
         contextId: "structured-repair-citation:allowed-ids",
-        value: JSON.stringify(bindingAliases(input.binding)),
+        value: JSON.stringify(
+          input.binding.aliases
+            .map((a) => a.alias)
+            .filter((id) => !input.presentation?.omitted.has(id)),
+        ),
       },
       {
         contextId: "structured-repair-citation:visible-windows",
         value: JSON.stringify(
           input.binding.windows.map((window) => ({
             windowId: window.windowId,
-            segments: window.segments.map((segment) => ({
-              kind: segment.kind,
-              text: segment.text,
-              ...(segment.evidenceRef
-                ? { evidenceRef: segment.evidenceRef }
-                : {}),
-            })),
+            segments: window.segments.map((segment) =>
+              displaySegment(segment, input.presentation),
+            ),
           })),
         ),
       },
@@ -333,6 +398,7 @@ function buildCitationIdRepairPromptArtifactFromCapturedBinding(input: {
 
 /** Build repair input from the task's already-captured binding. */
 export function buildCitationIdRepairPromptArtifactFromCaptured(input: {
+  readonly presentation?: CitationPresentation;
   readonly expectedShape: string;
   readonly brokenText: string;
   readonly binding: EvidenceSpanCatalogBinding;

@@ -18,6 +18,7 @@ import {
 import { sha256Digest } from "@/features/narrative-extraction/source/digest";
 import {
   extractionReply,
+  observationReply,
   mention,
   sceneBody,
 } from "./mentionExtraction.testSupport";
@@ -48,6 +49,18 @@ vi.mock("@/features/codex/api", async (original) => ({
   listCodexEntriesForContextByIds: readEntries,
 }));
 
+const visible = vi.hoisted(() => vi.fn());
+const skip = vi.hoisted(() => vi.fn());
+const begin = vi.hoisted(() => vi.fn().mockResolvedValue({}));
+vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  visibleCodexForAi: visible,
+}));
+vi.mock("@/features/ai-audit/api", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  beginAiAuditExecution: begin,
+  skipAiAuditExecution: skip,
+}));
 const claimMock = vi.hoisted(() => vi.fn());
 const finishMock = vi.hoisted(() => vi.fn());
 const failMock = vi.hoisted(() => vi.fn());
@@ -912,6 +925,230 @@ describe("runChronicleExtractionCoordinator citation-ID lane", () => {
     );
     expect(prompts()).toHaveLength(3);
     for (const prompt of prompts()) expect(prompt).toContain("@塔の鐘が鳴る。");
+  });
+
+  describe("言及の送信", () => {
+    const body = sceneBody([mention("楓"), "の鐘が鳴る。"]);
+    beforeEach(() => {
+      readEntries.mockResolvedValue([{ id: "item-maple", name: "梓" }]);
+      visible.mockReset().mockResolvedValue({ ids: ["item-maple"] });
+    });
+
+    function checkAll(expected: string) {
+      expect(prompts()).toHaveLength(3);
+      for (const prompt of prompts()) {
+        expect(prompt).toContain(expected);
+        expect(prompt).not.toMatch(/楓|item-maple/u);
+      }
+    }
+    it("名前を引けない言及は空文字で送る", async () => {
+      visible.mockResolvedValue({ ids: [] });
+      await extract(await sceneSnapshot(body));
+      checkAll("の鐘が鳴る。");
+      expect(prompts().join("")).not.toContain("梓");
+    });
+    it("言及は今の名前で送る", async () => {
+      await extract(await sceneSnapshot(body));
+      checkAll("@梓の鐘が鳴る。");
+      expect(readEntries).toHaveBeenCalledTimes(5);
+      for (const args of readEntries.mock.calls)
+        expect(args).toEqual(["project-a", ["item-maple"]]);
+    });
+    it("保存した写しから再開して言及を判定する", async () => {
+      const snapshot = await sceneSnapshot(body, prose("夕方。"));
+      send.mockRejectedValueOnce(new Error("中断"));
+      await expect(extract(snapshot)).rejects.toThrow("中断");
+      const prefix = captureDurablePrefix(
+        createRunMock.mock.calls[0]![0],
+        "run-bell",
+      );
+      installResumeMocks(
+        prefix,
+        "run-bell",
+        artifactsForTaskKinds(prefix, SNAPSHOT_AND_WINDOW_PLAN_COMPLETED),
+        SNAPSHOT_AND_WINDOW_PLAN_COMPLETED,
+      );
+      readEntries.mockResolvedValue([{ id: "item-maple", name: "榊" }]);
+      await runChronicleExtractionCoordinator(
+        {
+          ...request("run-bell", true),
+          specDigest: coordinatorContractDigest(prefix),
+        },
+        { useAi: true, createId: createIdFactory("resume") },
+      );
+      expect(prompts().filter((p) => p.includes("@榊の鐘"))).toHaveLength(3);
+      expect(prompts().join("")).not.toMatch(/楓|梓/u);
+    });
+    it("修復と次の窓と統合で判定を更新する", async () => {
+      send.mockImplementationOnce(async () => {
+        visible.mockResolvedValue({ ids: [] });
+        return { text: "{}" };
+      });
+      await extract(await sceneSnapshot(body, body));
+      expect(prompts()[0]).toContain("@梓");
+      expect(prompts().slice(1).join("")).not.toMatch(/楓|梓/u);
+      expect(visible.mock.calls.map(([, o]) => o.sceneId).slice(0, 7)).toEqual([
+        "scene-one",
+        "scene-two",
+        "scene-one",
+        "scene-one",
+        "scene-two",
+        "scene-two",
+        "scene-one",
+      ]);
+    });
+    it("一場面で対象外なら段全体で空文字にする", async () => {
+      visible.mockImplementation(async (_, { sceneId }) => ({
+        ids: sceneId === "scene-two" ? [] : ["item-maple"],
+      }));
+      await extract(await sceneSnapshot(body, prose("朝。")));
+      expect(prompts().join("")).not.toMatch(/楓|梓/u);
+    });
+    it.each(["版", "本文", "行なし"])(
+      "一致しない場面だけ言及を空文字にする（%s）",
+      async (mode) => {
+        const first = sceneBody([
+          mention("森", "scene"),
+          mention("楓"),
+          "へ。",
+        ]);
+        const snapshot = await sceneSnapshot(first, body);
+        readScenes.mockResolvedValue([
+          ...(mode === "行なし"
+            ? []
+            : [
+                {
+                  nodeId: "scene-one",
+                  version: mode === "版" ? 2 : 1,
+                  content: mode === "本文" ? body : first,
+                },
+              ]),
+          { nodeId: "scene-two", version: 1, content: body },
+        ]);
+        await extract(snapshot);
+        expect(prompts()[0]).toContain('"text":"へ。"');
+        expect(prompts().join("")).not.toMatch(/森|楓/u);
+        expect(prompts().filter((p) => p.includes("@梓の鐘"))).toHaveLength(3);
+      },
+    );
+    it.each(["判定", "場面", "項目"])(
+      "%sの読み取りが失敗しても抽出を終える",
+      async (mode) => {
+        const snapshot = await sceneSnapshot(body);
+        (mode === "判定"
+          ? visible
+          : mode === "場面"
+            ? readScenes
+            : readEntries
+        ).mockRejectedValue(new Error("読み取り失敗"));
+        await extract(snapshot);
+        checkAll("の鐘が鳴る。");
+        expect(prompts().join("")).not.toContain("梓");
+      },
+    );
+    it("言及だけの文が空になれば ID を付けず、選択は修復でも断る", async () => {
+      visible.mockResolvedValue({ ids: [] });
+      let first = "";
+      send.mockImplementation(async (messages) => {
+        const id = messages
+          .at(-1)
+          .content.match(/"evidenceRef":"([^"]+)"/u)?.[1];
+        if (!id) throw new Error("文の ID がありません");
+        first = id.replace(/-\d+$/u, "-001");
+        return { text: observationReply(first) };
+      });
+      await expect(
+        extract(
+          await sceneSnapshot(sceneBody([mention("楓")], ["鐘が鳴る。"])),
+        ),
+      ).rejects.toThrow(/CITATION_ID/u);
+      expect(prompts()).toHaveLength(2);
+      expect(prompts()[0]).not.toContain(first);
+      expect(
+        prompts()[1]!.split("structured-repair-citation:broken-response")[0],
+      ).not.toContain(first);
+      expect(prompts()[1]).toContain('"text":""}');
+    });
+    it("修復の直前に窓が空になったら送らずに進む", async () => {
+      send.mockImplementationOnce(async () => {
+        visible.mockResolvedValue({ ids: [] });
+        return { text: "{}" };
+      });
+      const result = await extract(
+        await sceneSnapshot(sceneBody([mention("楓")])),
+      );
+      expect(result.proposals).toHaveLength(0);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(skip).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          reason: "narrative-observation-preflight-empty",
+        }),
+      );
+    });
+    it("修復と統合の直前に読み直した名前を使う", async () => {
+      readEntries.mockImplementation(async () => [
+        { id: "item-maple", name: ["梓", "榊", "桂"][send.mock.calls.length] },
+      ]);
+      await extract(await sceneSnapshot(body));
+      expect(prompts().map((p) => p.match(/@[梓榊桂]/u)?.[0])).toEqual([
+        "@梓",
+        "@榊",
+        "@桂",
+      ]);
+    });
+    it.each([false, true])(
+      "空になった窓は 0 件で進む（次の窓あり: %s）",
+      async (more) => {
+        visible.mockResolvedValue({ ids: [] });
+        const result = await extract(
+          await sceneSnapshot(
+            sceneBody([mention("楓")]),
+            ...(more ? [prose("鐘が鳴る。")] : []),
+          ),
+        );
+        expect(send).toHaveBeenCalledTimes(more ? 3 : 0);
+        expect(result.proposals).toHaveLength(more ? 1 : 0);
+        expect(skip).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            reason: "narrative-observation-preflight-empty",
+          }),
+        );
+        expect(begin.mock.calls[0]![0].request.messages[0].content).toContain(
+          '"text":""}',
+        );
+        expect(
+          finishPayloads()
+            .flatMap((p) => p.chronicleStageReceipts ?? [])
+            .filter((r) => r.terminalStatus === "skipped"),
+        ).toHaveLength(1);
+      },
+    );
+    it("文の境界をまたぐ言及は先頭側に一度だけ書く", async () => {
+      await extract(
+        await sceneSnapshot(
+          sceneBody([mention("楓。葉", "codex"), "の鐘が鳴る。"]),
+        ),
+      );
+      for (const p of prompts()) {
+        expect(p.match(/@梓/gu)).toHaveLength(1);
+        expect(p).not.toMatch(/楓|葉/u);
+      }
+    });
+    it("旧方式の本文でも言及を今の名前で送る", async () => {
+      const snapshot = await sceneSnapshot(body);
+      send.mockResolvedValue({ text: '{"observations":[]}' });
+      await runChronicleExtractionCoordinator(
+        {
+          ...request("legacy"),
+          sceneIds: ["scene-one"],
+          evidenceMode: "legacy-v1",
+        },
+        { useAi: true, buildSnapshot: snapshotBuild(snapshot) },
+      );
+      expect(prompts()[0]).toContain("@梓の鐘が鳴る。");
+    });
   });
 
   it("defaults AI runs to citation-ID, binds exactly one window, and persists the companion", async () => {

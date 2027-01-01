@@ -1,3 +1,4 @@
+import type { MentionSendText } from "../mentionSendText";
 import { sendChatMessageWithThinking } from "@/features/chat/chatApi";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -27,6 +28,7 @@ import {
   CITATION_ID_OBSERVATION_EVIDENCE_MODE,
   LEGACY_OBSERVATION_EVIDENCE_MODE,
   materializeCitationIdObservations,
+  prepareCitationPresentation,
   type CitationIdObservationSelection,
   type ObservationEvidenceMode,
   buildCitationIdObservationPromptArtifactFromCaptured,
@@ -90,6 +92,7 @@ export type ObservationExtractionSend = (
 >;
 
 export interface RunObservationExtractionTaskInput {
+  readonly mentionSendText?: MentionSendText;
   readonly windows: readonly ObservationExtractionWindowInput[];
   /**
    * The quote protocol remains the compatibility default for direct callers.
@@ -171,27 +174,6 @@ function citationIdBinding(
     );
   }
   return input.evidenceSpanCatalogBinding as EvidenceSpanCatalogBinding;
-}
-
-async function buildObservationPromptArtifactForInput(
-  input: RunObservationExtractionTaskInput,
-  capturedBinding?: EvidenceSpanCatalogBinding,
-): Promise<ChroniclePromptArtifact> {
-  if (
-    observationEvidenceMode(input) === CITATION_ID_OBSERVATION_EVIDENCE_MODE &&
-    input.windows.length > 0
-  ) {
-    if (!capturedBinding) {
-      throw new TypeError(
-        "Citation-ID observation prompt requires a captured EvidenceSpanCatalogBinding",
-      );
-    }
-    return buildCitationIdObservationPromptArtifactFromCaptured(
-      input.windows,
-      capturedBinding,
-    );
-  }
-  return buildObservationPromptArtifact(input.windows);
 }
 
 async function recordObservationStageAudit(
@@ -325,6 +307,7 @@ async function observationParseStatusForInput(
   input: RunObservationExtractionTaskInput,
   responseText: string,
   binding?: EvidenceSpanCatalogBinding,
+  resolver?: EvidenceSpanCatalogSelectionResolver,
 ): Promise<"parsed" | "invalid"> {
   if (
     observationEvidenceMode(input) === CITATION_ID_OBSERVATION_EVIDENCE_MODE
@@ -332,6 +315,7 @@ async function observationParseStatusForInput(
     return citationIdObservationParseStatus(
       responseText,
       binding ?? citationIdBinding(input),
+      resolver,
     );
   }
   return observationParseStatus(responseText);
@@ -415,25 +399,49 @@ export async function runObservationExtractionTask(
 
   const isCitationId =
     observationEvidenceMode(input) === CITATION_ID_OBSERVATION_EVIDENCE_MODE;
-  const emptyInput = input.windows.length === 0;
-  let capturedCitationBinding: EvidenceSpanCatalogBinding | undefined;
-  let citationSelectionResolver:
-    | EvidenceSpanCatalogSelectionResolver
-    | undefined;
-  if (isCitationId && !emptyInput) {
-    capturedCitationBinding = await validateCitationIdBinding(
-      citationIdBinding(input),
-    );
-    citationSelectionResolver =
-      await createEvidenceSpanCatalogSelectionResolver(capturedCitationBinding);
-  }
+  const capturedCitationBinding =
+    isCitationId && input.windows.length
+      ? await validateCitationIdBinding(citationIdBinding(input))
+      : undefined;
+  const resolve = capturedCitationBinding
+    ? await createEvidenceSpanCatalogSelectionResolver(capturedCitationBinding)
+    : undefined;
+  const prepare = () =>
+    capturedCitationBinding && input.mentionSendText && resolve
+      ? prepareCitationPresentation(
+          capturedCitationBinding,
+          input.mentionSendText,
+          resolve,
+        )
+      : undefined;
+  const presentation = await prepare();
+  const citationSelectionResolver = presentation?.resolve ?? resolve;
+  const legacyTexts =
+    !isCitationId && input.mentionSendText
+      ? await input.mentionSendText(
+          input.windows.map((w) => ({ ...w, offset: 0 })),
+        )
+      : undefined;
+  const promptArtifact = capturedCitationBinding
+    ? buildCitationIdObservationPromptArtifactFromCaptured(
+        input.windows,
+        capturedCitationBinding,
+        presentation,
+      )
+    : buildObservationPromptArtifact(
+        legacyTexts
+          ? input.windows.map((w, i) => ({ ...w, text: legacyTexts[i]! }))
+          : input.windows,
+      );
+  const emptyInput =
+    input.windows.length === 0 ||
+    presentation?.empty ||
+    (legacyTexts &&
+      input.windows.some((w) => w.text.trim()) &&
+      legacyTexts.every((text) => !text.trim()));
   const blocked = blockNarrativeAiTask();
   if (blocked || emptyInput) {
     if (input.stageExecution) {
-      const promptArtifact = await buildObservationPromptArtifactForInput(
-        input,
-        capturedCitationBinding,
-      );
       const promptDigests = await buildChroniclePromptDigests(promptArtifact);
       await emitChronicleStageAuditSkippedReceipt({
         stageExecution: input.stageExecution,
@@ -452,10 +460,6 @@ export async function runObservationExtractionTask(
 
   const allowedSourceRefs = new Set(
     input.windows.map((window) => window.sourceRef),
-  );
-  const promptArtifact = await buildObservationPromptArtifactForInput(
-    input,
-    capturedCitationBinding,
   );
   const prompt = promptArtifact.messages[0].content;
   const promptDigests = await buildChroniclePromptDigests(promptArtifact);
@@ -503,6 +507,7 @@ export async function runObservationExtractionTask(
             input,
             responseText,
             capturedCitationBinding,
+            citationSelectionResolver,
           );
           const citationAudit = await citationAuditForResponse(
             input,
@@ -718,7 +723,10 @@ export async function runObservationExtractionTask(
     await input.onStageReceipt?.(receipt);
   };
 
+  const repairPresentation = await prepare();
+  const repairResolver = repairPresentation?.resolve ?? resolve;
   const repaired = await runStructuredRepairTask({
+    citationPresentation: repairPresentation,
     brokenText: response.text,
     expectedShape: isCitationId
       ? CITATION_ID_OBSERVATION_EXPECTED_SHAPE
@@ -738,7 +746,7 @@ export async function runObservationExtractionTask(
                 citationIdObservationParseStatus(
                   candidate,
                   capturedCitationBinding!,
-                  citationSelectionResolver,
+                  repairResolver,
                 )
             : observationParseStatus,
         }
@@ -773,7 +781,7 @@ export async function runObservationExtractionTask(
         firstCitationAudit,
       );
     }
-    if (isCitationId) {
+    if (isCitationId && !repairPresentation?.empty) {
       throw new Error(
         "NEX_CHRONICLE_CITATION_ID_REPAIR_FAILED: repaired response was not accepted",
       );
@@ -793,7 +801,7 @@ export async function runObservationExtractionTask(
         repaired,
         capturedCitationBinding!,
         input.createId,
-        citationSelectionResolver,
+        repairResolver,
       );
       parsed = {
         observations: materialized.observations,
@@ -814,7 +822,7 @@ export async function runObservationExtractionTask(
     input,
     repaired,
     capturedCitationBinding,
-    citationSelectionResolver,
+    repairResolver,
     parsed?.selections,
   );
   if (isCitationId && childResponseDigest === undefined) {

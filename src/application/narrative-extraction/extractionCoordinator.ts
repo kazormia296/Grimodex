@@ -4,6 +4,7 @@ import {
   type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { resolveEvidenceReference } from "@/features/narrative-extraction/evidence/resolveEvidence";
+import { createMentionSendText } from "./mentionSendText";
 import type { ResolvedEvidenceAnchor } from "@/features/narrative-extraction/evidence/types";
 import type { EventHypothesis } from "@/features/narrative-extraction/ir/inferences/eventHypothesis";
 import type { RawChronicleEventObservation } from "@/features/narrative-extraction/ir/observations/eventOccurrence";
@@ -1396,6 +1397,11 @@ async function executeTask(
             catalogWindowInputs,
           );
         }
+        const mentionSendText = await createMentionSendText(
+          request.projectId,
+          snapshotPayload.snapshot,
+          snapshotPayload.sourceViews,
+        );
         for (const window of windowPayload.windows) {
           const view = sourceByRef.get(window.sourceRef);
           if (!view) {
@@ -1429,6 +1435,7 @@ async function executeTask(
             );
           }
           const batch = await observe({
+            mentionSendText,
             windows: [
               {
                 windowId: window.windowId,
@@ -1585,6 +1592,20 @@ async function executeTask(
       const terminalOutputs: ChronicleSynthesisTerminalOutput[] = [];
       if (deps.useAi) {
         const synthesize = deps.synthesizeWithAi ?? runEventSynthesisTask;
+        const source =
+          await loadCoordinatorInlineArtifact<SnapshotArtifactPayload>(
+            runId,
+            request.authority,
+            CHRONICLE_EXTRACT_ARTIFACT_KINDS.snapshot,
+            request.resume === true,
+          );
+        if (!source) throw new Error("Missing snapshot artifact");
+        const mentionSendText = await createMentionSendText(
+          request.projectId,
+          source.snapshot,
+          source.evidence?.catalog?.entries.map((entry) => entry.sourceView) ??
+            source.sourceViews,
+        );
         const observationById = new Map(
           mergedPayload.observations.map(
             (observation) => [observation.localId, observation] as const,
@@ -1599,6 +1620,7 @@ async function executeTask(
                 observation !== undefined,
             );
           const batch = await synthesize({
+            mentionSendText,
             clusterRef: cluster.clusterRef,
             observations: clusterObservations,
             projectId: request.projectId,
