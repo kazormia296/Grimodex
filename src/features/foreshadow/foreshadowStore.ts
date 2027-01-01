@@ -17,6 +17,7 @@ import {
   proposePastSetups,
   createForeshadowSetup,
   auditChapter as auditChapterApi,
+  readAiVisibleForeshadowIds,
   detectRelatedCodex,
   type SceneForeshadowInfo,
 } from "./api";
@@ -25,8 +26,15 @@ import {
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
 import { loadSceneContents } from "@/features/tree/api";
-import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  blockHiddenNote,
+  isNoteExclusionPending,
+} from "@/features/tree/noteAiVisibility";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import {
+  getCurrentProjectId,
+  getProjectRevision,
+} from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
@@ -1321,6 +1329,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
   auditChapter: async (chapterId) => {
     if (get().auditingChapterIds.has(chapterId)) return;
+    const projectId = getCurrentProjectId();
+    const revision = getProjectRevision();
+    const isCurrent = foreshadowScope(projectId);
 
     set((s) => ({
       auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
@@ -1353,17 +1364,31 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         { sceneIds: scenes.map((s) => s.sceneId) },
       );
 
-      const { items } = get();
-      const candidates = await auditChapterApi({
-        chapterId,
-        scenes,
-        existingForeshadows: items.map((f) => ({
-          id: f.id,
-          title: f.title,
-          intent: f.intent,
-        })),
-        relatedCodex,
-      });
+      // 仕掛けの判定は保存値に任せ、判定中・依頼文の準備中に始まった除外は送出時にも止める。
+      const hiddenBeforeRead = new Set(
+        listTreeNodes()
+          .filter(isNoteHiddenFromAi)
+          .map((n) => n.id),
+      );
+      const canSend = () =>
+        isCurrent() &&
+        getProjectRevision() === revision &&
+        !listTreeNodes().some(
+          (n) =>
+            n.nodeType === "note" &&
+            (isNoteExclusionPending(n.id) ||
+              (!hiddenBeforeRead.has(n.id) && isNoteHiddenFromAi(n))),
+        );
+      if (!canSend()) return;
+      const visible = await readAiVisibleForeshadowIds(projectId);
+      if (!canSend()) return;
+      const existingForeshadows = get()
+        .items.filter((f) => f.projectId === projectId && visible.has(f.id))
+        .map(({ id, title, intent }) => ({ id, title, intent }));
+      const candidates = await auditChapterApi(
+        { chapterId, scenes, existingForeshadows, relatedCodex },
+        canSend,
+      );
 
       set((s) => ({
         auditResults: { ...s.auditResults, [chapterId]: candidates },
