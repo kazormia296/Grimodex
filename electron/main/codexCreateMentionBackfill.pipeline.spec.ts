@@ -153,7 +153,10 @@ async function snapshotTables(workspace: string) {
   }
 }
 
-async function createByAgent(name: string) {
+async function writeByAgent(
+  toolName: "create_codex_entry" | "update_codex_entry",
+  input: Record<string, string>,
+): Promise<string> {
   const { updateProject } = await renderer("@/features/project/api");
   await updateProject(projectId, {
     aiPolicy: JSON.stringify({
@@ -178,10 +181,8 @@ async function createByAgent(name: string) {
   });
   const { issueAgentAuthorityCapabilitiesForSender, agentAuthorityRequestId } =
     await import("./ipc.js");
-  const toolName = "create_codex_entry";
-  const toolCallId = "create-character";
-  const executionId = "create-turn";
-  const input = { type: "character", name };
+  const toolCallId = `${toolName}-call`;
+  const executionId = `${toolName}-turn`;
   const response = (await issueAgentAuthorityCapabilitiesForSender(
     sender.id,
     {
@@ -194,30 +195,40 @@ async function createByAgent(name: string) {
     gate.issueCallerIdentity(sender.id),
   )) as AgentWireResponse;
   const grant = response.agentAuthorityCapabilities?.[toolCallId];
-  if (!grant?.expectedEntityId) throw new Error("作成の許可がありません");
+  if (!grant) throw new Error("書込みの許可がありません");
   const requestId = agentAuthorityRequestId({
     toolName,
     projectId,
     executionId,
     toolCallId,
   });
-  const { agentCreateCodexEntry } = await renderer(
+  const { agentCreateCodexEntry, agentUpdateCodexEntry } = await renderer(
     "@/features/agent-writes/codex",
   );
-  const result = await agentCreateCodexEntry(
-    { ...input, requestId },
+  const writeOpts = {
+    projectId,
     chatMessageId,
-    {
-      projectId,
-      chatMessageId,
-      toolCallId,
-      executionId,
-      agentAuthorityCapability: grant.capability,
-      mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
-    },
-  );
-  expect(result.id).toBe(grant.expectedEntityId);
-  return [result.id];
+    toolCallId,
+    executionId,
+    agentAuthorityCapability: grant.capability,
+    mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+  };
+  const { id: entryId, ...fields } = input;
+  const result =
+    toolName === "create_codex_entry"
+      ? await agentCreateCodexEntry(
+          { ...input, requestId },
+          chatMessageId,
+          writeOpts,
+        )
+      : await agentUpdateCodexEntry(
+          { ...fields, entryId, requestId },
+          chatMessageId,
+          { writeOpts },
+        );
+  // 許可が項目の id を決めるのは、作成の時だけ。
+  expect(result.id).toBe(input.id ?? grant.expectedEntityId);
+  return result.id;
 }
 
 async function restoreFromTrash(
@@ -248,7 +259,10 @@ async function restoreFromTrash(
 
 async function create(route: string): Promise<string[]> {
   const entry = { id: "alice", name: "アリス", type: "character" };
-  if (route === "AI") return createByAgent(entry.name);
+  if (route === "AI") {
+    const input = { type: entry.type, name: entry.name };
+    return [await writeByAgent("create_codex_entry", input)];
+  }
   if (route === "取り込み") {
     const { importCodexEntries } = await renderer(
       "@/features/import/importApi",
@@ -291,7 +305,7 @@ it("スニペットの復元では言及の再走査を予約しない", async (
     "opened",
   );
   const backfill = await renderer("@/features/codex/mentionBackfill");
-  const schedule = vi.spyOn(backfill, "scheduleMentionBackfillAfterCreate");
+  const schedule = vi.spyOn(backfill, "scheduleMentionBackfill");
   try {
     await restoreFromTrash("snippet", { title: "メモ", body: "{}" });
     expect(schedule).not.toHaveBeenCalled();
@@ -424,5 +438,188 @@ it.each(["手動", "AI", "取り込み", "復元"])(
         JSON.stringify(before.get(key)) !== JSON.stringify(after.get(key)),
     );
     expect(changed).toEqual(["grimodex_write_clock", "scene_codex_mentions"]);
+  },
+);
+
+/** アプリの外から、項目の行を直接変える。 */
+async function writeOutside(workspace: string, sql: string) {
+  const db = await openSqliteInChildProcess(
+    path.join(workspace, "grimodex.db"),
+    { requestTimeoutMs: 15_000 },
+  );
+  try {
+    await db.exec(sql);
+  } finally {
+    await db.close();
+  }
+  const { fanOutCodexChanges } = await renderer(
+    "@/features/concurrency/externalWriteCodexFanOut",
+  );
+  await fanOutCodexChanges(
+    projectId,
+    () => true,
+    () => {},
+  );
+}
+
+const ALICE = "scene-1/alice";
+const OTHERS = ["scene-1/seed", "scene-2/seed"];
+const RENAMED = [...OTHERS, "scene-2/alice"];
+
+it.each([
+  ["手動の改名", RENAMED],
+  ["手動の別名の追加", [ALICE, ...RENAMED]],
+  ["続けて二度の手動の改名", RENAMED],
+  ["本文ごとの改名", [ALICE, ...RENAMED]],
+  ["AI の改名", RENAMED],
+  ["AI の改名の取り消し", [ALICE, ...OTHERS]],
+  ["AI の改名のやり直し", RENAMED],
+  ["外部の道具の改名", RENAMED],
+  ["外部の道具の作成", [ALICE, ...OTHERS, "scene-2/chloe"]],
+])(
+  "%s の後、ほかの項目だけが出ていた場面の言及も揃う",
+  async (route, expected) => {
+    const { useWorkspaceStore } = await renderer("@/features/workspace/store");
+    const workspace = path.join(root, route);
+    expect(await useWorkspaceStore.getState().openWorkspace(workspace)).toBe(
+      "opened",
+    );
+    const { getCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { createCodexEntry, updateCodexEntry, listCodexMatchTargets } =
+      await renderer("@/features/codex/api");
+    const { createNode } = await renderer("@/features/tree/api");
+    const { ensureMentionBackfillOnOpen } = await renderer(
+      "@/features/codex/mentionBackfill",
+    );
+    const { isBodyMentionIndexReady } = await renderer(
+      "@/features/codex/bodyMentionIndexState",
+    );
+    const { listAllSceneCodexMentionsForProject } = await renderer(
+      "@/features/codex/sceneCodexPinsApi",
+    );
+    const { useCodexStore } = await renderer("@/features/codex/codexStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const texts = ["アリスと別人が来た。", "別人がクロエを呼ぶ。"];
+    for (const [index, id] of scenes.entries()) {
+      await createNode({
+        id,
+        projectId,
+        nodeType: "scene",
+        title: id,
+        sortOrder: id,
+        content: JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [{ type: "text", text: texts[index] }],
+            },
+          ],
+        }),
+      });
+    }
+    const backfill = await renderer("@/features/codex/mentionBackfill");
+    // 準備の段の予約が後から走ると、確かめたい段の予約が無くても揃ってしまう。
+    const withoutReservation = async <T>(
+      work: () => Promise<T>,
+    ): Promise<T> => {
+      const schedule = vi
+        .spyOn(backfill, "scheduleMentionBackfill")
+        .mockImplementation(() => {});
+      try {
+        return await work();
+      } finally {
+        schedule.mockRestore();
+      }
+    };
+    const alice = await withoutReservation(async () => {
+      const type = "character";
+      await createCodexEntry({ projectId, id: "seed", type, name: "別人" });
+      // AI が変えられるのは、AI が作った名前だけ。
+      if (route.startsWith("AI"))
+        return writeByAgent("create_codex_entry", { type, name: "アリス" });
+      await createCodexEntry({ projectId, id: "alice", type, name: "アリス" });
+      return "alice";
+    });
+    const fill = () =>
+      ensureMentionBackfillOnOpen(projectId, getCurrentWorkspaceIdentity());
+    await fill();
+    await useCodexStore.getState().loadEntries();
+
+    const mentions = async (): Promise<string[]> =>
+      (await listAllSceneCodexMentionsForProject(projectId))
+        .map(
+          (row: { sceneId: string; codexEntryId: string }) =>
+            `${row.sceneId}/${row.codexEntryId === alice ? "alice" : row.codexEntryId}`,
+        )
+        .sort();
+    const settled = (rows: string[]) =>
+      vi.waitFor(
+        async () => {
+          expect(await mentions()).toEqual([...rows].sort());
+          expect(
+            await isBodyMentionIndexReady(
+              projectId,
+              await listCodexMatchTargets(projectId),
+            ),
+          ).toBe(true);
+        },
+        { timeout: 10_000, interval: 100 },
+      );
+    await settled([ALICE, ...OTHERS]);
+
+    const rename = { name: "クロエ" };
+    if (route === "手動の改名")
+      await updateCodexEntry(projectId, "alice", rename);
+    else if (route === "手動の別名の追加")
+      await updateCodexEntry(projectId, "alice", { aliases: '["クロエ"]' });
+    else if (route === "続けて二度の手動の改名") {
+      await updateCodexEntry(projectId, "alice", { name: "ダイアナ" });
+      await updateCodexEntry(projectId, "alice", rename);
+    } else if (route === "外部の道具の改名")
+      await writeOutside(
+        workspace,
+        "UPDATE codex_entries SET name = 'クロエ', version = version + 1 WHERE id = 'alice'",
+      );
+    else if (route === "外部の道具の作成")
+      await writeOutside(
+        workspace,
+        `INSERT INTO codex_entries (id, project_id, type, name) VALUES ('chloe', '${projectId}', 'character', 'クロエ')`,
+      );
+    else if (route === "本文ごとの改名") {
+      const { prepareRenamePropagation, applyRenamePropagation } =
+        await renderer("@/features/codex/rename/renameEngine");
+      const names = { oldName: "アリス", newName: "クロエ" };
+      const target = { projectId, entryId: alice, ...names };
+      await withoutReservation(() =>
+        updateCodexEntry(projectId, alice, rename),
+      );
+      await fill();
+      await settled(RENAMED);
+      const { occurrences } = await prepareRenamePropagation(target);
+      await applyRenamePropagation({ ...target, selected: occurrences });
+    } else {
+      const renameByAgent = () =>
+        writeByAgent("update_codex_entry", { id: alice, ...rename });
+      const { undo, redo } = useGlobalHistoryStore.getState();
+      if (route === "AI の改名") await renameByAgent();
+      else {
+        await withoutReservation(renameByAgent);
+        await fill();
+        await settled(RENAMED);
+        if (route === "AI の改名の取り消し") await undo();
+        else {
+          await withoutReservation(undo);
+          await fill();
+          await settled([ALICE, ...OTHERS]);
+          await redo();
+        }
+      }
+    }
+    await settled(expected);
   },
 );

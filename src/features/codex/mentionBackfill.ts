@@ -42,8 +42,12 @@ const failedScenes = new Set<string>();
 let running: ReturnType<typeof startOwnedRescan> | undefined;
 let reservation: AbortController | undefined;
 
-/** 走査中も予約は別に持ち、最後の項目読取りに間に合わなかった分を補う。 */
-export function scheduleMentionBackfillAfterCreate(projectId: string): void {
+/**
+ * 項目の名前か別名が変わり得る書込みの後に、走査の足りない場面を補う予約。
+ * 呼び名の組が同じなら本文は読まないので、呼ぶ側で変わったかを確かめなくてよい。
+ * 走査中も予約は別に持ち、最後の項目読取りに間に合わなかった分を補う。
+ */
+export function scheduleMentionBackfill(projectId: string): void {
   const workspace = getCurrentWorkspaceIdentity();
   if (!workspace || projectId !== getCurrentProjectId()) return;
   reservation?.abort();
@@ -243,7 +247,7 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
   }
 }
 
-/** 主窓の入力準備後、または項目を作成した窓で、開いている作品の不足分を補う。 */
+/** 主窓の入力準備後、または項目を書いた窓で、開いている作品の不足分を補う。 */
 export function ensureMentionBackfillOnOpen(
   projectId: string,
   workspace: WorkspaceIdentity,

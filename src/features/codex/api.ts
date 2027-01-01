@@ -17,7 +17,7 @@ import {
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
-import { scheduleMentionBackfillAfterCreate } from "./mentionBackfill";
+import { scheduleMentionBackfill } from "./mentionBackfill";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
 import { CodexEntryWriteUnverifiedError } from "./entryExclusion";
@@ -377,7 +377,7 @@ export async function createCodexEntry(
         ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
-    scheduleMentionBackfillAfterCreate(data.projectId);
+    scheduleMentionBackfill(data.projectId);
     const created = await getCodexEntry(data.projectId, result.entityId);
     if (!created)
       throw new Error(`Codex entry ${result.entityId} was not created`);
@@ -658,6 +658,9 @@ async function projectCodexEntryUpdate(
     data.excludedAliases !== undefined
   ) {
     followUp(() => void enqueueRescan(id));
+    // 上の走査は、この項目が出ている場面だけを急いで直す。新しい呼び名が
+    // ほかの場面に出る分と、走査中に続いた変更の分は、予約で補う。
+    followUp(() => scheduleMentionBackfill(projectId));
   }
 
   // 埋め込み対象 (name/aliases/summary/content) または索引に保存する種別の更新で再索引する。

@@ -17,7 +17,7 @@ import {
 import { listCodexMatchTargets } from "./codexMatchTargets";
 import {
   ensureMentionBackfillOnOpen,
-  scheduleMentionBackfillAfterCreate as schedule,
+  scheduleMentionBackfill as schedule,
 } from "./mentionBackfill";
 import { enqueueRescan, useRescanStore } from "./mentionRescanQueue";
 

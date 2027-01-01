@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { _resetTimelapseGenesisBarriersForTests } from "@/features/timelapse/genesisBarrier";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
@@ -105,7 +105,7 @@ vi.mock("./authorshipSpans", () => ({
 vi.mock("./undoJournal", () => ({ applyUndoJournal: mockApplyUndoJournal }));
 vi.mock("@/features/codex/api", () => ({ getCodexEntry: readEntry }));
 vi.mock("@/features/codex/mentionBackfill", () => ({
-  scheduleMentionBackfillAfterCreate: vi.fn(),
+  scheduleMentionBackfill: vi.fn(),
 }));
 vi.mock("@/features/chat/agent/codexEntryReadContext", () => ({
   canResolveCodexEntry: mockCanResolve,
@@ -434,8 +434,8 @@ describe("Native Codex write projection", () => {
         () => currentTurn,
       );
       expect(mockInvoke).not.toHaveBeenCalled();
-      expect(scheduleMentionBackfillAfterCreate).toHaveBeenCalledTimes(
-        tool === "create_codex_entry" ? 1 : 0,
+      expect(scheduleMentionBackfill).toHaveBeenCalledExactlyOnceWith(
+        "project-1",
       );
       expect(mockScheduleCodexIndex).toHaveBeenCalledWith("out-of-view");
       expect(mockScheduleImeExportRefresh).toHaveBeenCalledTimes(
@@ -496,7 +496,7 @@ describe("Native Codex write projection", () => {
         workspaceOpenRevision: 2,
       },
     );
-    expect(scheduleMentionBackfillAfterCreate).not.toHaveBeenCalled();
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
   });
 
   it("古い turn の作成完了では補いを予約しない", async () => {
@@ -508,7 +508,7 @@ describe("Native Codex write projection", () => {
       true,
       () => false,
     );
-    expect(scheduleMentionBackfillAfterCreate).not.toHaveBeenCalled();
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
   });
 
   it("keeps the confirmed undo journal when reloading fails", async () => {
@@ -524,9 +524,7 @@ describe("Native Codex write projection", () => {
         () => true,
       ),
     ).rejects.toBe(error);
-    expect(scheduleMentionBackfillAfterCreate).toHaveBeenCalledWith(
-      "project-1",
-    );
+    expect(scheduleMentionBackfill).toHaveBeenCalledWith("project-1");
     expect(history.push).toHaveBeenCalledWith(
       expect.objectContaining({ operationId: "journal" }),
     );
