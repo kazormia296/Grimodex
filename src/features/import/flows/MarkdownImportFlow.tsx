@@ -41,6 +41,10 @@ import {
 } from "../importShared";
 
 import type { MarkdownImportMode } from "../importTypes";
+import {
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
 import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
@@ -273,8 +277,9 @@ export function MarkdownImportFlow({
     setPhase("importing");
     setErrors([]);
 
+    let destination: ImportDestination;
     try {
-      await prepareImportTarget(importTarget, {
+      destination = await prepareImportTarget(importTarget, {
         title: parsed.projectTitle,
       });
     } catch (error) {
@@ -289,19 +294,23 @@ export function MarkdownImportFlow({
     try {
       if (importTarget === "currentProject" && applyMetadata) {
         try {
-          await importProjectMetadata({ title: parsed.projectTitle });
+          await importProjectMetadata(destination, {
+            title: parsed.projectTitle,
+          });
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           allErrors.push(String(err));
         }
       }
 
       const importResult =
         parsed.chapters.length > 0
-          ? await importChapters(parsed.chapters, setProgress)
-          : await importTree(parsed.tree, setProgress);
+          ? await importChapters(destination, parsed.chapters, setProgress)
+          : await importTree(destination, parsed.tree, setProgress);
 
       allErrors.push(...importResult.errors);
       await applyScopeDefaultAfterImport(
+        destination,
         applyScopeDefault,
         importResult.sceneIds,
       );

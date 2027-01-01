@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({ createNewProject: vi.fn() }));
-vi.mock("@/features/project/projectStore", () => ({
+vi.mock("@/features/project/projectStore", async () => ({
+  ...(await import("@/application/project/currentProjectAuthority")),
+  getCurrentProjectLanguage: () => "ja",
   useProjectStore: {
     getState: () => ({ createNewProject: h.createNewProject }),
   },

@@ -13,6 +13,7 @@ import {
   parseMarkdownZip,
 } from "./markdownParser";
 
+const destination = { projectId: "p", language: "ja", workspace: null };
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "p",
 }));
@@ -48,7 +49,7 @@ it("Markdown ZIP: 表に続くコードブロックの # 行も保存する", as
       ),
     }),
   );
-  expect(await importTree(parsed.tree)).toMatchObject({
+  expect(await importTree(destination, parsed.tree)).toMatchObject({
     errors: [],
     imported: 1,
   });
@@ -65,9 +66,9 @@ it("Markdown ZIP: 表に続くコードブロックの # 行も保存する", as
 it("作品名に続く空見出しから Untitled フォルダを書き込まない", async () => {
   const { chapters } = parseMarkdownSingle("# T\n#  \n## C\n### S\nB");
   vi.mocked(createNode).mockClear();
-  expect((await importTree(chaptersToImportedNodes(chapters))).errors).toEqual(
-    [],
-  );
+  expect(
+    (await importTree(destination, chaptersToImportedNodes(chapters))).errors,
+  ).toEqual([]);
   expect(
     vi
       .mocked(createNode)
@@ -127,7 +128,7 @@ it.each([
     expect(body.filter((line) => line.trim())).toEqual(lines);
 
     vi.mocked(createNode).mockClear();
-    expect((await importTree(roots)).errors).toEqual([]);
+    expect((await importTree(destination, roots)).errors).toEqual([]);
     const saved = vi
       .mocked(createNode)
       .mock.calls.map(([node]) => node.content);

@@ -36,6 +36,10 @@ import {
   useImportBusyChange,
   useImportFailureReset,
 } from "../importShared";
+import {
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
 import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
@@ -144,8 +148,11 @@ export function NovelImportFlow({
     setErrors([]);
     const allErrors: string[] = [];
 
+    let destination: ImportDestination;
     try {
-      await prepareImportTarget(importTarget, { title: plan.projectTitle });
+      destination = await prepareImportTarget(importTarget, {
+        title: plan.projectTitle,
+      });
     } catch (error) {
       if (!(error instanceof ProjectCreateDeclinedError)) {
         toast.error(t("project.create.failed"));
@@ -158,7 +165,7 @@ export function NovelImportFlow({
       if (plan.memory || plan.footnote) {
         try {
           if (importTarget === "newProject") {
-            await importProjectMetadata({
+            await importProjectMetadata(destination, {
               outline: plan.memory || undefined,
               aiInstructions: plan.footnote || undefined,
             });
@@ -167,11 +174,13 @@ export function NovelImportFlow({
               .filter(Boolean)
               .join("\n\n");
             await importMemoNote(
+              destination,
               t("import.novel.memoNoteTitle", { title: plan.projectTitle }),
               memoBody,
             );
           }
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           allErrors.push(String(err));
         }
       }
@@ -183,6 +192,7 @@ export function NovelImportFlow({
           entryTypes,
         );
         const { imported, errors: codexErrors } = await importCodexEntries(
+          destination,
           entries,
           setProgress,
         );
@@ -196,10 +206,14 @@ export function NovelImportFlow({
           imported,
           errors: treeErrors,
           sceneIds,
-        } = await importTree([plan.scene], setProgress);
+        } = await importTree(destination, [plan.scene], setProgress);
         sceneCount = imported;
         allErrors.push(...treeErrors);
-        await applyScopeDefaultAfterImport(applyScopeDefault, sceneIds);
+        await applyScopeDefaultAfterImport(
+          destination,
+          applyScopeDefault,
+          sceneIds,
+        );
       }
 
       setErrors(allErrors);

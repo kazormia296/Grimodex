@@ -1,4 +1,8 @@
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  captureImportDestination,
+  type ImportDestination,
+} from "./importDestination";
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
 import { confirmBeforeProjectCreate } from "@/features/project/projectCreateConfirm";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -36,8 +40,8 @@ export interface PrepareImportTargetMeta {
 export async function prepareImportTarget(
   target: ImportTarget,
   meta: PrepareImportTargetMeta,
-): Promise<void> {
-  if (target === "currentProject") return;
+): Promise<ImportDestination> {
+  if (target === "currentProject") return captureImportDestination();
 
   await confirmBeforeProjectCreate();
   const title = meta.title.trim();
@@ -51,4 +55,5 @@ export async function prepareImportTarget(
   if (getCurrentProjectId() !== created.id) {
     throw new Error("The created project did not become the current project");
   }
+  return captureImportDestination();
 }

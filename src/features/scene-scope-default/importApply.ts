@@ -6,7 +6,10 @@
  */
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
-import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  assertImportDestinationCurrent,
+  type ImportDestination,
+} from "@/features/import/importDestination";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import {
   applyScopeDefaultToScenes,
@@ -25,16 +28,18 @@ export type ScopeDefaultImportChoice =
   | { expectedVersion: number };
 
 export async function applyScopeDefaultAfterImport(
+  destination: ImportDestination,
   choice: ScopeDefaultImportChoice,
   sceneIds: readonly string[],
 ): Promise<ScopeApplyResult | null> {
   if (!choice || sceneIds.length === 0) return null;
+  assertImportDestinationCurrent(destination);
   const workspacePath = useWorkspaceStore.getState().activeWorkspacePath;
   if (!workspacePath) return null;
   try {
     const result = await applyScopeDefaultToScenes({
       workspacePath,
-      projectId: getCurrentProjectId(),
+      projectId: destination.projectId,
       sceneIds,
       target: "unknown",
       expectedVersion: choice.expectedVersion,

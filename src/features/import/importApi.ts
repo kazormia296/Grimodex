@@ -26,10 +26,13 @@ import {
   createCodexType,
 } from "@/features/codex/typeApi";
 import { createNode, listNodes, updateNode } from "@/features/tree/api";
+import { isSameWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
-  getCurrentProjectId,
-  getCurrentProjectLanguage,
-} from "@/features/project/projectStore";
+  assertImportDestinationCurrent,
+  assertImportWorkspaceCurrent,
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "./importDestination";
 import {
   rebaselineEntitiesAtTail,
   rebaselineScenesAtTail,
@@ -189,13 +192,37 @@ async function resolveSceneContent(scene: SceneContentSource): Promise<string> {
   return "{}";
 }
 
-export async function importProjectMetadata(meta: {
-  title?: string;
-  outline?: string;
-  genre?: string;
-  aiInstructions?: string;
-}): Promise<void> {
-  const projectId = getCurrentProjectId();
+/** 中断時も同じ DB なら、書けた本文を編集記録の末尾につなぐ。 */
+async function withImportBaseline(
+  destination: ImportDestination,
+  write: () => Promise<void>,
+  rebaseline: () => Promise<void>,
+): Promise<void> {
+  try {
+    await write();
+    assertImportDestinationCurrent(destination);
+  } catch (error) {
+    if (isSameWorkspaceIdentity(destination.workspace)) {
+      try {
+        await rebaseline();
+      } catch {
+        // 基準の付け直しの失敗で中断の理由を隠さない。
+      }
+    }
+    throw error;
+  }
+  await rebaseline();
+}
+
+export async function importProjectMetadata(
+  destination: ImportDestination,
+  meta: {
+    title?: string;
+    outline?: string;
+    genre?: string;
+    aiInstructions?: string;
+  },
+): Promise<void> {
   const patch: {
     title?: string;
     outline?: string;
@@ -207,7 +234,9 @@ export async function importProjectMetadata(meta: {
   if (meta.genre) patch.genre = meta.genre;
   if (meta.aiInstructions) patch.aiInstructions = meta.aiInstructions;
   if (Object.keys(patch).length === 0) return;
-  await updateProject(projectId, patch);
+  assertImportDestinationCurrent(destination);
+  await updateProject(destination.projectId, patch);
+  assertImportDestinationCurrent(destination);
 }
 
 /**
@@ -218,10 +247,11 @@ export async function importProjectMetadata(meta: {
  * よう contextMode は suppress にする。
  */
 export async function importMemoNote(
+  destination: ImportDestination,
   title: string,
   body: string,
 ): Promise<void> {
-  const allRoots = (await listNodes(getCurrentProjectId(), null)).slice();
+  const allRoots = (await listNodes(destination.projectId, null)).slice();
   allRoots.sort((a, b) =>
     a.sortOrder < b.sortOrder ? -1 : a.sortOrder > b.sortOrder ? 1 : 0,
   );
@@ -231,22 +261,26 @@ export async function importMemoNote(
     1,
   )[0]!;
 
+  const content = fieldValueToProseMirror(body);
+  assertImportDestinationCurrent(destination);
   const node = await createNode(
     {
       id: crypto.randomUUID(),
-      projectId: getCurrentProjectId(),
+      projectId: destination.projectId,
       nodeType: "note",
       title,
       sortOrder,
-      content: fieldValueToProseMirror(body),
+      content,
     },
     { writeContext: createCanonicalWriteContext("import") },
   );
+  assertImportWorkspaceCurrent(destination);
   await updateNode(
     node.id,
     { contextMode: "suppress" },
     { writeContext: createCanonicalWriteContext("import") },
   );
+  assertImportDestinationCurrent(destination);
 }
 
 /**
@@ -256,6 +290,7 @@ export async function importMemoNote(
  * Pass tagOptions to override entry types based on tag mappings.
  */
 export async function importCodexEntries(
+  destination: ImportDestination,
   entries: ParsedCodexEntry[],
   onProgress?: (p: ImportProgress) => void,
   tagOptions?: TagImportOptions,
@@ -266,14 +301,15 @@ export async function importCodexEntries(
   const sorted = topoSortEntries(entries);
 
   // ── Phase 0: ensure builtin types exist ───────────────────────────────────
-  await ensureBuiltinTypes(getCurrentProjectId(), getCurrentProjectLanguage(), {
+  assertImportDestinationCurrent(destination);
+  await ensureBuiltinTypes(destination.projectId, destination.language, {
     origin: "import",
   });
 
   // ── Phase 0.5: resolve tag→type mappings ─────────────────────────────────
   const tagNameToTypeSlug = new Map<string, string>();
   if (tagOptions && tagOptions.tagTypeMap.size > 0) {
-    const allTypes = await listCodexTypes(getCurrentProjectId());
+    const allTypes = await listCodexTypes(destination.projectId);
     const existingSlugSet = new Set(allTypes.map((t) => t.slug));
     const createdSlugs = new Set(existingSlugSet);
 
@@ -287,9 +323,10 @@ export async function importCodexEntries(
         if (createdSlugs.has(slug)) {
           tagNameToTypeSlug.set(tagName, slug);
         } else {
+          assertImportDestinationCurrent(destination);
           const newType = await createCodexType(
             {
-              projectId: getCurrentProjectId(),
+              projectId: destination.projectId,
               slug,
               label: tagName,
             },
@@ -326,14 +363,15 @@ export async function importCodexEntries(
     }
   }
   // Load existing tags and create any that are missing
-  const existingTags = await listCodexTags(getCurrentProjectId());
+  const existingTags = await listCodexTags(destination.projectId);
   const tagNameToId = new Map(existingTags.map((t) => [t.name, t.id]));
   for (const name of allTagNames) {
     if (!tagNameToId.has(name)) {
+      assertImportDestinationCurrent(destination);
       const tag = await createCodexTag(
         {
           id: crypto.randomUUID(),
-          projectId: getCurrentProjectId(),
+          projectId: destination.projectId,
           name,
         },
         { writeContext: createCanonicalWriteContext("import") },
@@ -349,7 +387,7 @@ export async function importCodexEntries(
     sorted.map((e) => resolvedTypeMap.get(e.id) ?? e.type),
   );
   for (const typeSlug of typeSlugSet) {
-    const defs = await listDefinitionsByType(getCurrentProjectId(), typeSlug);
+    const defs = await listDefinitionsByType(destination.projectId, typeSlug);
     typeDefMap.set(typeSlug, new Map(defs.map((d) => [d.name, d.id])));
   }
   // Track next sort order per type (starting after any existing definitions)
@@ -365,10 +403,11 @@ export async function importCodexEntries(
     for (const fieldName of Object.keys(entry.fields)) {
       if (!defMap.has(fieldName)) {
         const sortOrder = typeNextSortOrder.get(effectiveType) ?? 0;
+        assertImportDestinationCurrent(destination);
         const def = await createDefinition(
           {
             id: crypto.randomUUID(),
-            projectId: getCurrentProjectId(),
+            projectId: destination.projectId,
             typeSlug: effectiveType,
             name: fieldName,
             fieldType: "text",
@@ -385,114 +424,135 @@ export async function importCodexEntries(
 
   // ── Phase 3: insert entries ───────────────────────────────────────────────
   const createdCodexIds: string[] = [];
-  for (let i = 0; i < sorted.length; i++) {
-    const e = sorted[i];
-    onProgress?.({ total: sorted.length, done: i, currentName: e.name });
+  await withImportBaseline(
+    destination,
+    async () => {
+      for (let i = 0; i < sorted.length; i++) {
+        const e = sorted[i];
+        onProgress?.({ total: sorted.length, done: i, currentName: e.name });
 
-    try {
-      let icon: string | undefined;
-      if (e.thumbnail) {
         try {
-          const file = new File(
-            [e.thumbnail as Uint8Array<ArrayBuffer>],
-            "thumbnail.jpg",
-            { type: "image/jpeg" },
-          );
-          icon = await resizeAndConvertToWebP(file);
-        } catch {
-          // thumbnail conversion is best-effort
-        }
-      }
-
-      const effectiveType = resolvedTypeMap.get(e.id) ?? e.type;
-
-      await createCodexEntry(
-        {
-          id: e.id,
-          projectId: getCurrentProjectId(),
-          type: effectiveType,
-          name: e.name,
-          aliases: JSON.stringify(e.aliases),
-          parentId: e.parentId,
-        },
-        { writeContext: createCanonicalWriteContext("import") },
-      );
-
-      try {
-        await updateCodexEntry(
-          getCurrentProjectId(),
-          e.id,
-          {
-            content: fieldValueToProseMirror(e.summary),
-            icon: icon ?? null,
-            contextMode: e.contextMode,
-            // tagsCache is set authoritatively by setEntryTags below
-          },
-          { writeContext: createCanonicalWriteContext("import") },
-        );
-
-        // Set real tag associations (also updates tagsCache on the entry)
-        const tagNames = (
-          JSON.parse(e.tagsCache) as { name: string; color: string | null }[]
-        )
-          .map((t) => t.name)
-          .filter((n): n is string => Boolean(n));
-        const tagIds = tagNames
-          .map((name) => tagNameToId.get(name))
-          .filter((id): id is string => id !== undefined);
-        await setEntryTags(e.id, tagIds, {
-          projectId: getCurrentProjectId(),
-          writeContext: createCanonicalWriteContext("import"),
-        });
-
-        // Upsert custom detail values
-        if (e.fields) {
-          const defMap = typeDefMap.get(effectiveType)!;
-          for (const [fieldName, value] of Object.entries(e.fields)) {
-            const defId = defMap.get(fieldName);
-            if (defId) {
-              await upsertValue(e.id, defId, fieldValueToProseMirror(value), {
-                writeContext: createCanonicalWriteContext("import"),
-              });
+          let icon: string | undefined;
+          if (e.thumbnail) {
+            try {
+              const file = new File(
+                [e.thumbnail as Uint8Array<ArrayBuffer>],
+                "thumbnail.jpg",
+                { type: "image/jpeg" },
+              );
+              icon = await resizeAndConvertToWebP(file);
+            } catch (error) {
+              rethrowIfDestinationChanged(destination, error);
+              // thumbnail conversion is best-effort
             }
           }
+
+          const effectiveType = resolvedTypeMap.get(e.id) ?? e.type;
+
+          assertImportDestinationCurrent(destination);
+          await createCodexEntry(
+            {
+              id: e.id,
+              projectId: destination.projectId,
+              type: effectiveType,
+              name: e.name,
+              aliases: JSON.stringify(e.aliases),
+              parentId: e.parentId,
+            },
+            { writeContext: createCanonicalWriteContext("import") },
+          );
+
+          try {
+            assertImportWorkspaceCurrent(destination);
+            await updateCodexEntry(
+              destination.projectId,
+              e.id,
+              {
+                content: fieldValueToProseMirror(e.summary),
+                icon: icon ?? null,
+                contextMode: e.contextMode,
+                // tagsCache is set authoritatively by setEntryTags below
+              },
+              { writeContext: createCanonicalWriteContext("import") },
+            );
+
+            // Set real tag associations (also updates tagsCache on the entry)
+            const tagNames = (
+              JSON.parse(e.tagsCache) as {
+                name: string;
+                color: string | null;
+              }[]
+            )
+              .map((t) => t.name)
+              .filter((n): n is string => Boolean(n));
+            const tagIds = tagNames
+              .map((name) => tagNameToId.get(name))
+              .filter((id): id is string => id !== undefined);
+            assertImportWorkspaceCurrent(destination);
+            await setEntryTags(e.id, tagIds, {
+              projectId: destination.projectId,
+              writeContext: createCanonicalWriteContext("import"),
+            });
+
+            // Upsert custom detail values
+            if (e.fields) {
+              const defMap = typeDefMap.get(effectiveType)!;
+              for (const [fieldName, value] of Object.entries(e.fields)) {
+                const defId = defMap.get(fieldName);
+                if (defId) {
+                  assertImportWorkspaceCurrent(destination);
+                  await upsertValue(
+                    e.id,
+                    defId,
+                    fieldValueToProseMirror(value),
+                    {
+                      writeContext: createCanonicalWriteContext("import"),
+                    },
+                  );
+                }
+              }
+            }
+          } catch (updateErr) {
+            // Roll back the created entry to avoid leaving partial data in the DB.
+            // ON DELETE CASCADE removes codex_entry_tags and codex_detail_values.
+            try {
+              assertImportWorkspaceCurrent(destination);
+              await deleteCodexEntry(destination.projectId, e.id, {
+                writeContext: createCanonicalWriteContext("import"),
+              });
+            } catch {
+              // best-effort rollback
+            }
+            throw updateErr;
+          }
+
+          createdCodexIds.push(e.id);
+          imported++;
+        } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
+          errors.push(`${e.name}: ${String(err)}`);
         }
-      } catch (updateErr) {
-        // Roll back the created entry to avoid leaving partial data in the DB.
-        // ON DELETE CASCADE removes codex_entry_tags and codex_detail_values.
-        try {
-          await deleteCodexEntry(getCurrentProjectId(), e.id, {
-            writeContext: createCanonicalWriteContext("import"),
-          });
-        } catch {
-          // best-effort rollback
-        }
-        throw updateErr;
       }
 
-      createdCodexIds.push(e.id);
-      imported++;
-    } catch (err) {
-      errors.push(`${e.name}: ${String(err)}`);
-    }
-  }
-
-  onProgress?.({
-    total: sorted.length,
-    done: sorted.length,
-    currentName: "",
-  });
-
-  // Timelapse: imported codex bodies are written out of band (no doc.step), so a
-  // later center-tab edit would replay from an empty seed and throw. Re-anchor
-  // each imported entry's baseline at the current chain tail (no-op when
-  // recording is off). Import is past-genesis, so a tail anchor is correct.
-  if (createdCodexIds.length > 0) {
-    await rebaselineEntitiesAtTail(
-      getCurrentProjectId(),
-      createdCodexIds.map((id) => ({ kind: "codex" as const, id })),
-    );
-  }
+      onProgress?.({
+        total: sorted.length,
+        done: sorted.length,
+        currentName: "",
+      });
+    },
+    async () => {
+      // Timelapse: imported codex bodies are written out of band (no doc.step), so a
+      // later center-tab edit would replay from an empty seed and throw. Re-anchor
+      // each imported entry's baseline at the current chain tail (no-op when
+      // recording is off). Import is past-genesis, so a tail anchor is correct.
+      if (createdCodexIds.length > 0) {
+        await rebaselineEntitiesAtTail(
+          destination.projectId,
+          createdCodexIds.map((id) => ({ kind: "codex" as const, id })),
+        );
+      }
+    },
+  );
 
   return { imported, errors };
 }
@@ -501,6 +561,7 @@ export async function importCodexEntries(
  * Insert all parsed snippets into the DB.
  */
 export async function importSnippets(
+  destination: ImportDestination,
   snippets: ParsedSnippet[],
   onProgress?: (p: ImportProgress) => void,
 ): Promise<{ imported: number; errors: string[] }> {
@@ -508,42 +569,50 @@ export async function importSnippets(
   const errors: string[] = [];
   const createdSnippetIds: string[] = [];
 
-  for (let i = 0; i < snippets.length; i++) {
-    const s = snippets[i];
-    onProgress?.({ total: snippets.length, done: i, currentName: s.title });
+  await withImportBaseline(
+    destination,
+    async () => {
+      for (let i = 0; i < snippets.length; i++) {
+        const s = snippets[i];
+        onProgress?.({ total: snippets.length, done: i, currentName: s.title });
 
-    try {
-      await createSnippet(
-        {
-          id: s.id,
-          projectId: getCurrentProjectId(),
-          title: s.title,
-          content: s.content,
-          contentSource: "human",
-        },
-        { writeContext: createCanonicalWriteContext("import") },
-      );
-      createdSnippetIds.push(s.id);
-      imported++;
-    } catch (err) {
-      errors.push(`${s.title}: ${String(err)}`);
-    }
-  }
+        try {
+          assertImportDestinationCurrent(destination);
+          await createSnippet(
+            {
+              id: s.id,
+              projectId: destination.projectId,
+              title: s.title,
+              content: s.content,
+              contentSource: "human",
+            },
+            { writeContext: createCanonicalWriteContext("import") },
+          );
+          createdSnippetIds.push(s.id);
+          imported++;
+        } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
+          errors.push(`${s.title}: ${String(err)}`);
+        }
+      }
 
-  onProgress?.({
-    total: snippets.length,
-    done: snippets.length,
-    currentName: "",
-  });
-
-  // Timelapse: same out-of-band body concern as imported codex — anchor each
-  // imported snippet's baseline at the tail so a later center-tab edit replays.
-  if (createdSnippetIds.length > 0) {
-    await rebaselineEntitiesAtTail(
-      getCurrentProjectId(),
-      createdSnippetIds.map((id) => ({ kind: "snippet" as const, id })),
-    );
-  }
+      onProgress?.({
+        total: snippets.length,
+        done: snippets.length,
+        currentName: "",
+      });
+    },
+    async () => {
+      // Timelapse: same out-of-band body concern as imported codex — anchor each
+      // imported snippet's baseline at the tail so a later center-tab edit replays.
+      if (createdSnippetIds.length > 0) {
+        await rebaselineEntitiesAtTail(
+          destination.projectId,
+          createdSnippetIds.map((id) => ({ kind: "snippet" as const, id })),
+        );
+      }
+    },
+  );
 
   return { imported, errors };
 }
@@ -563,6 +632,7 @@ export interface ImportTreeResult {
  * Insert a recursive folder/scene tree, appended after existing top-level nodes.
  */
 export async function importTree(
+  destination: ImportDestination,
   roots: ImportedNode[],
   onProgress?: (p: ImportProgress) => void,
 ): Promise<ImportTreeResult> {
@@ -581,7 +651,7 @@ export async function importTree(
     return { imported: 0, errors, sceneIds: [] };
   }
 
-  const allRoots = (await listNodes(getCurrentProjectId(), null)).slice();
+  const allRoots = (await listNodes(destination.projectId, null)).slice();
   allRoots.sort((a, b) =>
     a.sortOrder < b.sortOrder ? -1 : a.sortOrder > b.sortOrder ? 1 : 0,
   );
@@ -607,10 +677,11 @@ export async function importTree(
                   return key;
                 })()
               : keys[i]!;
+          assertImportDestinationCurrent(destination);
           await createNode(
             {
               id: node.id,
-              projectId: getCurrentProjectId(),
+              projectId: destination.projectId,
               parentId: parentId ?? undefined,
               nodeType: "folder",
               title: node.title || "Untitled",
@@ -622,6 +693,7 @@ export async function importTree(
           done++;
           await insertNodes(node.children, node.id);
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           errors.push(`${node.title}: ${String(err)}`);
           done += countTreeNodes(node.children);
         }
@@ -637,10 +709,11 @@ export async function importTree(
                 })()
               : keys[i]!;
           const content = await resolveSceneContent(node);
+          assertImportDestinationCurrent(destination);
           await createNode(
             {
               id: node.id,
-              projectId: getCurrentProjectId(),
+              projectId: destination.projectId,
               parentId: parentId ?? undefined,
               nodeType: "scene",
               title: node.title || "Untitled",
@@ -652,6 +725,7 @@ export async function importTree(
           createdSceneIds.push(node.id);
           imported++;
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           errors.push(`${node.title}: ${String(err)}`);
         }
         done++;
@@ -660,13 +734,15 @@ export async function importTree(
     }
   }
 
-  await insertNodes(roots, null);
-
-  if (imported > 0) {
-    // Import always targets the currently-loaded project (past-genesis), so a
-    // tail-anchored rebaseline is correct here.
-    await rebaselineScenesAtTail(getCurrentProjectId(), createdSceneIds);
-  }
+  await withImportBaseline(
+    destination,
+    () => insertNodes(roots, null),
+    async () => {
+      if (imported > 0) {
+        await rebaselineScenesAtTail(destination.projectId, createdSceneIds);
+      }
+    },
+  );
 
   onProgress?.({ total, done: total, currentName: "" });
   return { imported, errors, sceneIds: createdSceneIds };
@@ -686,10 +762,11 @@ function countTreeNodes(nodes: ImportedNode[]): number {
  * existing top-level nodes.
  */
 export async function importChapters(
+  destination: ImportDestination,
   chapters: ParsedChapter[],
   onProgress?: (p: ImportProgress) => void,
 ): Promise<ImportTreeResult> {
-  return importTree(chaptersToImportedNodes(chapters), onProgress);
+  return importTree(destination, chaptersToImportedNodes(chapters), onProgress);
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -712,6 +789,7 @@ export async function importChapters(
  * narrow window, recorded in DR-DA2B-R7). Unrestricted, nothing changes.
  */
 export async function importChatSessionsBatch(
+  destination: ImportDestination,
   sessionsToImport: ParsedChatSession[],
   onProgress?: (p: ImportProgress) => void,
 ): Promise<{ imported: number; errors: string[]; notImported: number }> {
@@ -729,9 +807,10 @@ export async function importChatSessionsBatch(
 
     try {
       const sessionCreated = s.createdAt;
+      assertImportDestinationCurrent(destination);
       await db.insert(chatSessions).values({
         id: s.id,
-        projectId: getCurrentProjectId(),
+        projectId: destination.projectId,
         nodeId: null,
         title: s.title || "Imported chat",
         titleManual: s.titleFromFrontmatter ? 1 : 0,
@@ -759,10 +838,12 @@ export async function importChatSessionsBatch(
       // Stay well under SQLite's bound-variable limit (5 cols × 100 = 500).
       const CHUNK = 100;
       for (let off = 0; off < rows.length; off += CHUNK) {
+        assertImportWorkspaceCurrent(destination);
         await db.insert(chatMessages).values(rows.slice(off, off + CHUNK));
       }
       imported++;
     } catch (err) {
+      rethrowIfDestinationChanged(destination, err);
       if (isD2aEgressDenied(err)) {
         notImported = sessionsToImport.length - i;
         break;
@@ -776,5 +857,6 @@ export async function importChatSessionsBatch(
     done: sessionsToImport.length,
     currentName: "",
   });
+  assertImportDestinationCurrent(destination);
   return { imported, errors, notImported };
 }

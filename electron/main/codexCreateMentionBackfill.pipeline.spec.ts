@@ -264,7 +264,12 @@ async function create(route: string): Promise<string[]> {
         tagsCache: "[]",
       }),
     );
-    expect(await importCodexEntries(entries)).toEqual({
+    const { captureImportDestination } = await renderer(
+      "@/features/import/importDestination",
+    );
+    expect(
+      await importCodexEntries(captureImportDestination(), entries),
+    ).toEqual({
       imported: 2,
       errors: [],
     });

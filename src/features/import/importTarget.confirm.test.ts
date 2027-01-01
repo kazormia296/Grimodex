@@ -8,7 +8,9 @@ const h = vi.hoisted(() => ({
 vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
   guardInlineAiBeforeLeave: h.guardInlineAiBeforeLeave,
 }));
-vi.mock("@/features/project/projectStore", () => ({
+vi.mock("@/features/project/projectStore", async () => ({
+  ...(await import("@/application/project/currentProjectAuthority")),
+  getCurrentProjectLanguage: () => "ja",
   useProjectStore: {
     getState: () => ({ createNewProject: h.createNewProject }),
   },
@@ -85,6 +87,16 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
     await expect(
       prepareImportTarget("newProject", { title: "A" }),
     ).rejects.toThrow("did not become the current project");
+  });
+
+  it("今の作品への取り込みは最初の await より前の作品を返す", async () => {
+    const prepared = prepareImportTarget("currentProject", { title: "A" });
+    publishCurrentProjectId("after");
+    await expect(prepared).resolves.toEqual({
+      projectId: "before",
+      language: "ja",
+      workspace: null,
+    });
   });
 
   it("今の作品への取り込みでは確認しない", async () => {

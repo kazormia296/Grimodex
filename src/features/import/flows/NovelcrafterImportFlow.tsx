@@ -42,6 +42,7 @@ import {
   useImportBusyChange,
   useImportFailureReset,
 } from "../importShared";
+import type { ImportDestination } from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
 import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import { chatImportNotice } from "../chatImportNotice";
@@ -185,8 +186,9 @@ export function NovelcrafterImportFlow({
       setPhase("importing");
       setErrors([]);
 
+      let destination: ImportDestination;
       try {
-        await prepareImportTarget(importTarget, {
+        destination = await prepareImportTarget(importTarget, {
           title: parsed.projectTitle,
         });
       } catch (error) {
@@ -204,26 +206,35 @@ export function NovelcrafterImportFlow({
       try {
         const { imported: codexImported, errors: codexErrors } =
           await importCodexEntries(
+            destination,
             parsed.codexEntries,
             setProgress,
             tagOptions,
           );
         allErrors.push(...codexErrors);
         const { imported: snippetsImported, errors: snippetErrors } =
-          await importSnippets(parsed.snippets, setProgress);
+          await importSnippets(destination, parsed.snippets, setProgress);
         allErrors.push(...snippetErrors);
         const {
           imported: chaptersImported,
           errors: chapterErrors,
           sceneIds: importedSceneIds,
-        } = await importChapters(parsed.chapters, setProgress);
+        } = await importChapters(destination, parsed.chapters, setProgress);
         allErrors.push(...chapterErrors);
-        await applyScopeDefaultAfterImport(applyScopeDefault, importedSceneIds);
+        await applyScopeDefaultAfterImport(
+          destination,
+          applyScopeDefault,
+          importedSceneIds,
+        );
         const {
           imported: chatsImported,
           errors: chatErrors,
           notImported: chatsNotImported,
-        } = await importChatSessionsBatch(parsed.chatSessions, setProgress);
+        } = await importChatSessionsBatch(
+          destination,
+          parsed.chatSessions,
+          setProgress,
+        );
         allErrors.push(...chatErrors);
         // Not dropped silently (K3/2 "chat の書込みの入口" 9; DR-DA2B-R7).
         if (chatsNotImported > 0) {

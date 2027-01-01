@@ -27,6 +27,10 @@ import {
   useImportBusyChange,
   useImportFailureReset,
 } from "../importShared";
+import {
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
 import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
@@ -122,8 +126,9 @@ export function KakuyomuImportFlow({
     setErrors([]);
     const allErrors: string[] = [];
 
+    let destination: ImportDestination;
     try {
-      await prepareImportTarget(importTarget, {
+      destination = await prepareImportTarget(importTarget, {
         title: parsed.metadata.title || parsed.projectTitle,
         genre: parsed.metadata.genre,
       });
@@ -140,14 +145,14 @@ export function KakuyomuImportFlow({
         importTarget === "newProject" || applyMetadata;
 
       if (shouldApplyMetadata) {
-        const project = await getProject(getCurrentProjectId());
+        const project = await getProject(destination.projectId);
         const outline = resolveOutline(
           project?.outline,
           parsed.metadata.outline,
           importTarget === "newProject" ? "overwrite" : outlineMode,
         );
         try {
-          await importProjectMetadata({
+          await importProjectMetadata(destination, {
             title:
               importTarget === "newProject" ? undefined : parsed.metadata.title,
             genre:
@@ -155,6 +160,7 @@ export function KakuyomuImportFlow({
             outline,
           });
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           allErrors.push(String(err));
         }
       }
@@ -163,9 +169,13 @@ export function KakuyomuImportFlow({
         imported,
         errors: treeErrors,
         sceneIds,
-      } = await importTree(parsed.tree, setProgress);
+      } = await importTree(destination, parsed.tree, setProgress);
       allErrors.push(...treeErrors);
-      await applyScopeDefaultAfterImport(applyScopeDefault, sceneIds);
+      await applyScopeDefaultAfterImport(
+        destination,
+        applyScopeDefault,
+        sceneIds,
+      );
       setErrors(allErrors);
       await reloadTree(getCurrentProjectId());
       const message = t("import.kakuyomu.success", {
