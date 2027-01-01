@@ -59,6 +59,7 @@ import { useCodexReadingRegistrationPrompt } from "@/features/editor/useCodexRea
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
 import { RubyToolbarGlyph } from "./RubyToolbarGlyph";
+import { textBetweenWithRubyBase } from "./RubyNode";
 
 const LayersPopover = lazy(() =>
   import("./LayersPopover").then((module) => ({
@@ -148,6 +149,17 @@ interface ToolbarProps {
   reorderOpen?: boolean;
   onToggleReorder?: () => void;
   reorderDisabled?: boolean;
+}
+
+/**
+ * 選択が空か、ルビ 1 個ちょうどか。ルビが隣り合うだけの範囲は既存ルビの編集に入らない
+ * （入ると最後のルビの属性だけで置き換え、前のルビの親文字が消える）。
+ */
+function isSingleRubyOrCaret(editor: Editor): boolean {
+  const { from, to, empty } = editor.state.selection;
+  if (empty) return true;
+  const node = editor.state.doc.nodeAt(from);
+  return node?.type.name === "ruby" && to - from === node.nodeSize;
 }
 
 /**
@@ -513,14 +525,14 @@ export function Toolbar({
 
   function openRuby() {
     if (!editor) return;
-    if (editor.isActive("ruby")) {
+    if (editor.isActive("ruby") && isSingleRubyOrCaret(editor)) {
       const attrs = editor.getAttributes("ruby");
       setRubyBase((attrs.base as string) ?? "");
       setRubyAnnotation((attrs.annotation as string) ?? "");
       setRubyFocusAnnotation(false);
     } else {
       const { from, to } = editor.state.selection;
-      const selected = editor.state.doc.textBetween(from, to);
+      const selected = textBetweenWithRubyBase(editor.state.doc, from, to);
       const autoRubySurface = getAutoRubySurface(editor);
       const codexReading = autoRubySurface
         ? resolveReadingForSurface(
