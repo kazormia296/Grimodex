@@ -2885,6 +2885,95 @@ pub(crate) mod tests {
         assert_eq!(phase_replay_state(&db).0[0].2.as_deref(), Some(""));
     }
 
+    fn assert_summary_form_rejected(db: &Database, payload: AgentCodexMutationPayload) {
+        let before = phase_replay_state(db);
+        let error = agent_codex_mutate_impl(db, payload).expect_err("invalid summary form");
+        assert!(error.to_string().contains("summaryForm"), "{error}");
+        assert_eq!(phase_replay_state(db), before);
+    }
+
+    #[test]
+    fn summary_form_is_limited_to_redo_of_phase_creation_and_update() {
+        use NarrativeChangeOrigin::{AiApply, Human, Redo, Undo};
+
+        let db = test_db();
+        create_phase(&db, "phase", json!({"summaryOverride": "Before"}));
+        let update = json!({"phaseId": "phase", "baseVersion": 0, "summaryOverride": "After"});
+        for origin in [Human, AiApply] {
+            let mut payload = mutation("p1", "phase.update", update.clone());
+            payload.origin = origin;
+            payload.fields.insert("summaryForm".into(), json!("stored"));
+            assert_summary_form_rejected(&db, payload);
+        }
+        let root = forward_id(&db, "p1", "phase.update", update);
+        for (operation, origin) in [("phase.update", Undo), ("phase.aggregate", Redo)] {
+            let fields = json!({
+                "phaseId": "phase", "baseVersion": 1,
+                "summaryOverride": "Before", "summaryForm": "stored",
+            });
+            let replay = typed_replay(mutation("p1", operation, fields), origin, &root);
+            assert_summary_form_rejected(&db, replay);
+        }
+        let (db, mut delete) = phase_replay_on_valid_state("phase.delete", Redo);
+        delete
+            .fields
+            .insert("summaryOverride".into(), json!("Before"));
+        delete.fields.insert("summaryForm".into(), json!("stored"));
+        assert_summary_form_rejected(&db, delete);
+    }
+
+    #[test]
+    fn summary_form_requires_stored_and_a_string_including_empty() {
+        for operation in ["phase.create", "phase.update"] {
+            let (db, redo, _) = phase_summary_redo(operation, "");
+            for form in [json!("text"), json!(""), json!(1), Value::Null] {
+                let mut invalid = redo.clone();
+                invalid.fields.insert("summaryForm".into(), form);
+                assert_summary_form_rejected(&db, invalid);
+            }
+            let mut invalid = redo.clone();
+            invalid.fields.insert("summaryOverride".into(), Value::Null);
+            assert_summary_form_rejected(&db, invalid.clone());
+            invalid.fields.remove("summaryOverride");
+            assert_summary_form_rejected(&db, invalid);
+            agent_codex_mutate_impl(&db, redo).expect("redo empty summary");
+            assert_eq!(phase_replay_state(&db).0[0].2.as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn summary_form_preserves_marked_document_bytes_and_retry_result() {
+        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [{
+            "type": "text", "text": "概要", "marks": [{"type": "authorship", "attrs": {
+                "source": "ai", "timestamp": "2026-01-01T00:00:00Z",
+            }}],
+        }]}]});
+        for raw in [
+            doc.to_string(),
+            serde_json::to_string_pretty(&doc).expect("formatted document"),
+        ] {
+            for operation in ["phase.create", "phase.update"] {
+                let (db, mut redo, _) = phase_summary_redo(operation, &raw);
+                // 前進の JSON は文字だが、履歴の保存値は印つき文書のまま戻す。
+                redo.fields.insert("summaryOverride".into(), json!(raw));
+                let result = agent_codex_mutate_impl(&db, redo.clone()).expect("redo summary");
+                let after = phase_replay_state(&db);
+                assert_eq!(after.0[0].2.as_deref(), Some(raw.as_str()));
+                let retry = agent_codex_mutate_impl(&db, redo.clone()).expect("retry redo");
+                assert_eq!(retry, result);
+                assert_eq!(phase_replay_state(&db), after);
+
+                let mut changed = redo;
+                changed.fields.remove("summaryForm");
+                let error = agent_codex_mutate_impl(&db, changed).expect_err("different payload");
+                assert!(error
+                    .to_string()
+                    .contains("CODEX_MUTATION_REQUEST_CONFLICT"));
+                assert_eq!(phase_replay_state(&db), after);
+            }
+        }
+    }
+
     fn detail_patch(version: i64, details: &Value) -> Value {
         json!({"phaseId": "phase", "baseVersion": version, "detailOverrides": details})
     }
