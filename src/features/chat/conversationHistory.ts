@@ -109,10 +109,15 @@ export const summaryMarkerId = (summaryId: string): string =>
 const isCutSummary = (summary: string): boolean =>
   /^<!-- gen=[^>]* cut=1 -->/.test(summary);
 
+/** 要約の本文。先頭に並んだ注釈は全部外す。 */
+export const summaryBody = (summary: string): string =>
+  summary.replace(/^(?:\s*<!-- gen=[^>]*-->)+/, "").trim();
+
 /**
  * 送信に並べる要約（世代の順の列から選ぶ）。次の世代の要約は、並べていた要約を入力に含むので、
  * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えない。
- * 同じ世代の要約は互いを含まないので、どちらも並べる。
+ * 本文の無い要約は何も引き継がないので、その前の要約も並べる。同じ世代の要約は互いを含まず、
+ * 後の世代がどれを入力にしたかも分からないので、どちらも外さない。
  */
 export function summariesToSend<
   T extends Pick<ChatSummary, "generation" | "summary">,
@@ -121,7 +126,7 @@ export function summariesToSend<
     const next = summaries
       .slice(index + 1)
       .find(({ summary }) => !isCutSummary(summary));
-    return !next || next.generation <= generation;
+    return !next || next.generation <= generation || !summaryBody(next.summary);
   });
 }
 

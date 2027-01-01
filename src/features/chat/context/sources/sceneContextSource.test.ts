@@ -295,6 +295,7 @@ describe("collectSceneContext", () => {
       sessionId: "session-1",
       summary: `${generation} 世代目の要約`,
       sourceMessageIds: [],
+      sourceMsgCount: 1,
       generation,
       createdAt: `2026-01-0${generation}T00:00:00.000Z`,
     }));

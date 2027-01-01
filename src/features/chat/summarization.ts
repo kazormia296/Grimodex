@@ -7,6 +7,7 @@ import { countTokens } from "./contextBuilder";
 import {
   buildHandoffMetaComment,
   summariesToSend,
+  summaryBody,
 } from "./conversationHistory";
 import { stripToolProtocol } from "./toolProtocol";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -79,9 +80,7 @@ export async function runSummarization(
     tokensOut: result.outputTokens,
   });
   // 注釈は下で付け直す。モデルが書いた注釈は、前の要約の写しの事がある。
-  const body = stripToolProtocol(result.text)
-    .trim()
-    .replace(/^<!-- gen=[^>]*-->\s*/, "");
+  const body = summaryBody(stripToolProtocol(result.text));
   if (!body) throw new Error("summarization returned no text");
   const meta = buildHandoffMetaComment({
     generation: opts.generation,
@@ -99,13 +98,16 @@ export function estimateSummaryTokenCount(summaryText: string): number {
   return countTokens(summaryText);
 }
 
-/** 次の要約の入力に入れる、今までの要約。送信に並べている要約を全部渡す。 */
+/**
+ * 次の要約の入力に入れる、今までの要約。送信に並べている要約を全部渡す。道具の記法は、
+ * 閉じていない物が後ろの要約まで消さないように、1 つずつ除く。
+ */
 export function getPreviousSummaryText(
   summaries: ChatSummary[],
 ): string | undefined {
   return (
     summariesToSend(summaries)
-      .map(({ summary }) => summary)
+      .map(({ summary }) => stripToolProtocol(summary))
       .join("\n\n") || undefined
   );
 }

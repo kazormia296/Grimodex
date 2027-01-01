@@ -93,6 +93,7 @@ const savedSummary = (
   sessionId: "session",
   summary,
   sourceMessageIds: [id],
+  sourceMsgCount: 1,
   generation,
   createdAt: "2026-01-01T00:00:00.000Z",
 });
@@ -127,6 +128,7 @@ describe("maybeRunSummarization", () => {
     "",
     "  \n",
     "<!-- gen=1 source_msg_count=1 last_msg_id=a generated_at=b -->",
+    "<!-- gen=2 source_msg_count=1 last_msg_id=b generated_at=c -->\n\n<!-- gen=1 source_msg_count=1 last_msg_id=a generated_at=b -->\n",
     '<tool_call>{"name":"probe"}</tool_call>',
   ])("本文の無い要約は保存せず、元の返答を送る（%j）", async (content) => {
     const chat = conversation();
@@ -137,6 +139,14 @@ describe("maybeRunSummarization", () => {
     expect(chat.mark).not.toHaveBeenCalled();
     expect(sent.some(({ isSummarized }) => isSummarized)).toBe(false);
     expect(chat.sentSummaries()).toEqual([]);
+  });
+
+  it("終わり方が分からない要約は、切れた要約として扱わない", async () => {
+    const chat = conversation([savedSummary("1", 1, "前の要約")]);
+    chat.reply("次の要約", "tool_use");
+    await chat.run();
+    expect(chat.sentSummaries()).toEqual(["次の要約"]);
+    expect(chat.add.mock.calls[0]![1]).not.toContain("cut=1");
   });
 
   it("長さは、送信に並べる要約だけで数える", async () => {

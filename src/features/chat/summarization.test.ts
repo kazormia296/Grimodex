@@ -95,6 +95,7 @@ describe("summariesToSend", () => {
     sessionId: "s",
     summary: `要約 ${id}`,
     sourceMessageIds: [id],
+    sourceMsgCount: 1,
     generation,
     createdAt: "",
   });
@@ -118,6 +119,42 @@ describe("summariesToSend", () => {
       expect(summariesToSend(rows)).toEqual(kept.map((index) => rows[index]));
     },
   );
+
+  const meta = (generation: number, cut = "") =>
+    `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b${cut} -->`;
+  it.each([
+    { name: "最後が切れた", rows: ["全文", "切れ"], kept: [0, 1] },
+    { name: "切れた後に全文", rows: ["全文", "切れ", "全文"], kept: [2] },
+    { name: "最後が空", rows: ["全文", "空"], kept: [0, 1] },
+    { name: "空の後に全文", rows: ["全文", "空", "全文"], kept: [0, 2] },
+    { name: "切れた後が空", rows: ["全文", "切れ", "空"], kept: [0, 1, 2] },
+  ])("$nameの時も、引き継がれていない要約を並べる", ({ rows, kept }) => {
+    const text = {
+      全文: (generation: number) => `${meta(generation)}\n\n本文`,
+      切れ: (generation: number) => `${meta(generation, " cut=1")}\n\n途中`,
+      空: (generation: number) => `${meta(generation)}\n\n`,
+    };
+    const summaries = rows.map((kind, index) => ({
+      ...row(String(index), index + 1),
+      summary: text[kind as keyof typeof text](index + 1),
+    }));
+    expect(summariesToSend(summaries)).toEqual(
+      kept.map((index) => summaries[index]),
+    );
+  });
+
+  it("閉じていない道具の記法があっても、後ろの要約を次の依頼に残す", async () => {
+    const prompt = await createSummarizationPrompt([msg("user", "続き")], {
+      generation: 2,
+      previousSummary: getPreviousSummaryText([
+        { ...row("0", 1), summary: '先の要約\n<tool_call>{"name":"probe"}' },
+        row("1", 1),
+      ]),
+    });
+    expect(prompt).toContain("先の要約");
+    expect(prompt).not.toContain("<tool_call>");
+    expect(prompt).toContain("要約 1");
+  });
 
   it.each(["ja", "en"])(
     "次の世代の依頼（%s）は、並べなくなる直前の要約の全文を含む",
