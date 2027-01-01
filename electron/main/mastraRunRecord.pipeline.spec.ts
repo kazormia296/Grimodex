@@ -1425,7 +1425,38 @@ it("読みの実行後も台帳は pending のままで、回を完了すると�
   ]);
 });
 
-it.each(["件数", "合計", "引数"])(
+it("承認の引数が大きくても同じ応答の読みを記録し、次の応答の書込みを実行する", async () => {
+  const large = {
+    ...call("delete_event"),
+    input: { eventId: "x".repeat(AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES) },
+  };
+  const list = { ...call("list_chapters"), input: {} };
+  const f = await fixture(
+    true,
+    [response(list, large), response(write)],
+    true,
+    undefined,
+    [],
+  );
+  await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+    key: "workingMemory",
+    value: true,
+  });
+  f.steps.expected = true;
+  const writer = vi.spyOn(f.native, "agentForeshadowCreate");
+  expect(
+    await f.run({ ...f.request, tools: [list.name, write.name, large.name] }),
+  ).toMatchObject({ ok: true, value: { status: "completed" } });
+  expect(writer).toHaveBeenCalledOnce();
+  await expect(f.record!.mock.results[0]!.value).resolves.toBe("recorded");
+  expect(ledger((await f.runs())[0]!)).toMatchObject([
+    { name: list.name, canonicalArgs: null },
+    { name: large.name, canonicalArgs: null, argsDigest: expect.any(String) },
+    { name: write.name, canonicalArgs: null },
+  ]);
+});
+
+it.each(["件数", "合計"])(
   "台帳の上限（%s）を超えた応答はまとめて拒み、次の応答の書込みを実行しない",
   async (limit) => {
     const read = call("get_scene");
@@ -1434,33 +1465,13 @@ it.each(["件数", "合計", "引数"])(
         ? Array.from({ length: AGENT_RUN_LEDGER_MAX_ENTRIES }, (_, i) =>
             call(read.name, `read-${i}`),
           )
-        : limit === "合計"
-          ? [call(read.name, "x".repeat(AGENT_RUN_LEDGER_MAX_BYTES))]
-          : [
-              // 1 件の引数の上限は、全文を台帳に残す道具にだけ掛かる。
-              {
-                ...call("delete_event"),
-                input: {
-                  marker: "x".repeat(AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES),
-                },
-              },
-            ];
+        : [call(read.name, "x".repeat(AGENT_RUN_LEDGER_MAX_BYTES))];
     const list = { ...call("list_chapters"), input: {} };
-    const retains = limit === "引数";
     const f = await fixture(
       true,
       [response(list, ...calls), response(write)],
       true,
-      undefined,
-      retains ? [] : undefined,
     );
-    if (retains) {
-      await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
-        key: "workingMemory",
-        value: true,
-      });
-      f.steps.expected = true;
-    }
     const before = await f.rows("foreshadows");
     const writer = vi.spyOn(f.native, "agentForeshadowCreate");
     await f.run({ ...f.request, tools: [list.name, write.name] });

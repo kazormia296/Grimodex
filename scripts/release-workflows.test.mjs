@@ -771,7 +771,7 @@ describe("release workflow boundary", () => {
     assert.deepEqual(ignored, []);
     assert.deepEqual(
       shared.filter((pkg) => pkg.name === "zbus").map((pkg) => pkg.version),
-      ["5.19.2"],
+      ["5.19.3"],
     );
     // Only the legacy shell reaches zbus, so the sidecars built from the same
     // lock cannot pull it in without failing here.

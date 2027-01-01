@@ -3078,8 +3078,11 @@ describe("AgentRun recorder", () => {
     { name: "get_scene", mastraMemoryEnabled: false },
     { name: "get_scene", mastraMemoryEnabled: true },
     { name: "delete_event", mastraMemoryEnabled: false },
+    { name: "delete_event", mastraMemoryEnabled: true },
+    { name: "remove_event_relation", mastraMemoryEnabled: true },
+    { name: "apply_ai_tree_plan", mastraMemoryEnabled: true },
   ])(
-    "全文を残さない道具は、引数が台帳の上限を超えても書込みを断らない（%j）",
+    "Mastra は台帳の上限を超えた引数の全文を省いて記録を続ける（%j）",
     async ({ name, mastraMemoryEnabled }) => {
       const { backend, recorder } = fixture();
       await recorder.start({ ...turn, route: "mastra", mastraMemoryEnabled });
