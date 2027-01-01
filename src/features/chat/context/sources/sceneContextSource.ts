@@ -46,7 +46,7 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
+import { mentionIdsInDocs, prosemirrorToSceneText } from "@/lib/prosemirror";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -327,12 +327,13 @@ function parseAliases(json: string | null | undefined): string[] | undefined {
 
 export function noteContext(
   node: Pick<TreeNodeData, "id" | "title" | "content" | "aliases">,
+  names: ReadonlyMap<string, string>,
 ): NoteContext {
   const aliases = parseAliases(node.aliases);
   return {
     id: node.id,
     title: node.title,
-    content: prosemirrorToSceneText(node.content ?? ""),
+    content: prosemirrorToSceneText(node.content ?? "", names),
     ...(aliases ? { aliases } : {}),
   };
 }
@@ -1077,14 +1078,11 @@ export async function collectSceneContext(
 
   const noteById = new Map(noteNodes.map((node) => [node.id, node]));
   const mentionedNoteIds = new Set(mentionedNotes.map((entry) => entry.id));
-  const notes: NoteContext[] = [
+  const selectedNotes = [
     ...mentionedNotes
       .map((entry) => noteById.get(entry.id))
-      .filter((node): node is TreeNodeData => node !== undefined)
-      .map(noteContext),
-    ...alwaysNotes
-      .filter((node) => !mentionedNoteIds.has(node.id))
-      .map(noteContext),
+      .filter((node): node is TreeNodeData => node !== undefined),
+    ...alwaysNotes.filter((node) => !mentionedNoteIds.has(node.id)),
   ];
 
   const currentScene = allNodes.find((node) => node.id === scene.id);
@@ -1482,6 +1480,7 @@ export async function collectSceneContext(
   const sceneLabels = sceneLabelRows.map((label) => label.name);
   const names = await visibleMentionNames(
     [
+      ...mentionIdsInDocs(selectedNotes.map((node) => node.content ?? "")),
       ...snippets.flatMap((s) => readSnippetMentionIdsForAi(s.content)),
       ...readSnippetMentionIdsForAi(activeSnippet?.content),
       ...[
@@ -1494,6 +1493,7 @@ export async function collectSceneContext(
     request.projectId,
     [scene.id],
   );
+  const notes = selectedNotes.map((node) => noteContext(node, names));
   const pinnedSnippets: PinnedSnippetContext[] = snippets.map((snippet) => ({
     id: snippet.id,
     title: snippet.title,

@@ -17,7 +17,10 @@ import { releasedCodexResolution } from "@/../electron/shared/readDomain/feature
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { markEnd, markStart } from "@/lib/perfLog";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
+import { mentionIdsInDocs, prosemirrorToSceneText } from "@/lib/prosemirror";
+import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
+import { db } from "@/db/client";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import {
   type ChatContextPreparationInput,
   type ChatContextPreparationPort,
@@ -470,6 +473,44 @@ interface SceneContextLoad {
 
 type ReadNote = (id: string) => Promise<TreeNode | undefined>;
 
+type BodyNames = (
+  bodies: Iterable<string>,
+) => Promise<ReadonlyMap<string, string>>;
+
+/** 今の場面の本文から自動選択するノートなど、後で確定する本文にも同じ判定を使う。 */
+function createBodyNames(
+  input: ChatContextPreparationInput,
+  treeNodes: readonly TreeNodeData[],
+): BodyNames {
+  const { projectId, effectiveSceneId, activeSceneId } = input;
+  const sceneId = (effectiveSceneId ?? activeSceneId).trim() || null;
+  const multipleSources =
+    input.mentionedSceneIds.length > 0 ||
+    (effectiveSceneId && treeNodes.some((node) => node.nodeType === "note"));
+  let visible: Promise<Map<string, string>> | undefined;
+  return async (bodies) => {
+    const ids = mentionIdsInDocs(bodies);
+    if (!ids.length) return new Map();
+    visible ??= readCodexNames(db, projectId)
+      .then(({ rows }) =>
+        visibleMentionNames(
+          multipleSources ? rows.map(({ id }) => id) : ids,
+          rows,
+          projectId,
+          [sceneId],
+        ),
+      )
+      .catch(() => new Map<string, string>());
+    const names = await visible;
+    return new Map(
+      ids.flatMap((id) => {
+        const name = names.get(id);
+        return name ? [[id, name] as const] : [];
+      }),
+    );
+  };
+}
+
 /** 木の本文は作品を開いた時点の値。選んだノートだけ、保存後の行で除外も確かめ直す。 */
 async function readSavedNote(
   id: string,
@@ -512,6 +553,7 @@ async function fetchSceneContext(
   input: ChatContextPreparationInput,
   screenNode: TreeNodeData | undefined,
   readNote: ReadNote,
+  bodyNames: BodyNames,
 ): Promise<SceneContextLoad | null> {
   let node: Awaited<ReturnType<typeof getNode>>;
   try {
@@ -550,7 +592,10 @@ async function fetchSceneContext(
       title: node.title,
       synopsis: node.synopsis ?? undefined,
       intent: node.intent ?? undefined,
-      content: prosemirrorToSceneText(content ?? ""),
+      content: prosemirrorToSceneText(
+        content ?? "",
+        await bodyNames([content ?? ""]),
+      ),
       contentJson: content ?? "",
       storyTimeLabel: node.storyTimeLabel ?? null,
     },
@@ -677,6 +722,7 @@ async function fillSelectedNoteBodies(
   mentioned: ReadonlySet<string>,
   readNote: ReadNote,
   hidden: HiddenNotes,
+  bodyNames: BodyNames,
 ) {
   const { promptInput } = context;
   const { unavailable } = hidden;
@@ -692,22 +738,30 @@ async function fillSelectedNoteBodies(
       if (hidden.ids.has(id)) return;
       const note = automatic.get(id);
       if (note && id === scene?.id && !mentioned.has(id)) {
-        return { ...note, content: scene.content };
+        return { note, content: scene.content };
       }
       const row = await readNote(id);
       if (!row) {
         unavailable.add(id);
         return;
       }
-      if (note && !mentioned.has(id)) {
-        return { ...note, content: prosemirrorToSceneText(row.content) };
-      }
+      if (note && !mentioned.has(id)) return { row, note };
       if (row.contextMode === "always") always.add(id);
       else always.delete(id);
-      return noteContext(row);
+      return { row };
     }),
   );
-  promptInput.noteEntries = notes.filter((note) => note !== undefined);
+  const names = await bodyNames(
+    notes.flatMap((item) => (item?.row ? [item.row.content] : [])),
+  );
+  promptInput.noteEntries = notes
+    .filter((item) => item !== undefined)
+    .map(({ note, row, content }) => {
+      if (!row) return { ...note, content };
+      return note
+        ? { ...note, content: prosemirrorToSceneText(row.content, names) }
+        : noteContext(row, names);
+    });
   promptInput.alwaysNoteIds = [...always];
   if (context.stableCodexIds) {
     context.stableCodexIds = context.stableCodexIds.filter(
@@ -741,6 +795,7 @@ async function prepareCapturedScene(
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
+  const bodyNames = createBodyNames(input, screenNodes);
   const screenNode = screenNodes.find((node) => node.id === sceneId);
   const { sceneIds, noteIds } = splitTreeMentions(
     input.mentionedSceneIds,
@@ -756,7 +811,7 @@ async function prepareCapturedScene(
     visibility,
     currentNoteMentioned
       ? { scene: excludedSceneContext(sceneId), excluded: false }
-      : fetchSceneContext(sceneId, input, screenNode, readNote),
+      : fetchSceneContext(sceneId, input, screenNode, readNote, bodyNames),
     fetchRequiredProjectContext(input.projectId),
   ]);
   const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
@@ -774,6 +829,7 @@ async function prepareCapturedScene(
     currentNoteMentioned || sceneLoad.excluded || hiddenNoteIds.has(sceneId);
   const scene = sceneExcluded ? excludedSceneContext(sceneId) : sceneLoad.scene;
   const sourceDeps = createProductionSceneSourceDeps({
+    bodyNames,
     projectId: captured.source.projectId,
     sceneId,
     excludedSceneId: sceneExcluded ? sceneId : null,
@@ -864,6 +920,7 @@ async function prepareCapturedScene(
             noteIds,
             readNote,
             hiddenNotes,
+            bodyNames,
           );
           return context;
         },
@@ -889,6 +946,7 @@ async function prepareCapturedNonScene(
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
   const { treeNodes } = captured.sourceSnapshot;
+  const bodyNames = createBodyNames(input, treeNodes);
   const { sceneIds, noteIds } = splitTreeMentions(
     input.mentionedSceneIds,
     treeNodes,
@@ -954,6 +1012,7 @@ async function prepareCapturedNonScene(
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
+          bodyNames,
           AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
         ),
         collectContext: async (sourceRequest, deps) => {
@@ -965,6 +1024,7 @@ async function prepareCapturedNonScene(
               noteIds,
               (id) => readSavedNote(id, input, captured.noteScopeCurrent),
               hiddenNotes,
+              bodyNames,
             );
           }
           return context;
@@ -986,6 +1046,7 @@ async function loadMentionedScenes(
   ids: readonly string[],
   currentSceneId: string | null,
   treeNodes: readonly TreeNodeData[],
+  bodyNames: BodyNames,
 ): Promise<Array<{ id: string; title: string; content: string }>> {
   if (ids.length === 0) return [];
   const nodesById = new Map(treeNodes.map((node) => [node.id, node]));
@@ -1002,8 +1063,12 @@ async function loadMentionedScenes(
   const contents = await loadSceneContents(
     candidates.map((candidate) => candidate.id),
   ).catch(() => new Map<string, string>());
+  const names = await bodyNames(contents.values());
   return candidates.flatMap((candidate) => {
-    const content = prosemirrorToSceneText(contents.get(candidate.id) ?? "");
+    const content = prosemirrorToSceneText(
+      contents.get(candidate.id) ?? "",
+      names,
+    );
     return content ? [{ ...candidate, content }] : [];
   });
 }
@@ -1129,6 +1194,7 @@ function appendProjectGroupedParts(
 }
 
 async function buildAggregatedScene(input: {
+  bodyNames: BodyNames;
   projectId: string;
   anchorId: string;
   anchorTitle: string;
@@ -1237,10 +1303,11 @@ async function buildAggregatedScene(input: {
       );
       return new Map<string, string>();
     });
+    const names = await input.bodyNames(rawBodies.values());
     const bodyBySceneId = new Map(
       descendants.map((scene) => [
         scene.id,
-        prosemirrorToSceneText(rawBodies.get(scene.id) ?? ""),
+        prosemirrorToSceneText(rawBodies.get(scene.id) ?? "", names),
       ]),
     );
     const parts = isProjectGrouped
@@ -1678,6 +1745,7 @@ function captureTreeNodes(
 }
 
 function createProductionSceneSourceDeps(input: {
+  bodyNames: BodyNames;
   projectId: string;
   sceneId: string;
   /** 今の場面が「AI から除外」のノートなら、その ID。それ以外は null。 */
@@ -1741,7 +1809,12 @@ function createProductionSceneSourceDeps(input: {
     fetchChatRecall,
     loadMentionedScenes: (projectId, ids, currentSceneId) =>
       projectId === input.projectId
-        ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
+        ? loadMentionedScenes(
+            [...ids],
+            currentSceneId,
+            input.treeNodes,
+            input.bodyNames,
+          )
         : Promise.resolve([]),
     listCodexRelations,
     loadMapBoardMarkdown: (request, entries, visibility, exposure) =>
@@ -1827,6 +1900,7 @@ function captureSceneContext(
 function createProductionNonSceneSourceDeps(
   request: NonSceneTurnContextRequest,
   temporalResolution: CapturedNonSceneContext["temporalResolution"],
+  bodyNames: BodyNames,
   exposure?: InjectionExposureEvidence,
 ): NonSceneContextSourceDeps {
   return createNonSceneContextSourceDeps({
@@ -1857,15 +1931,17 @@ function createProductionNonSceneSourceDeps(
         [...ids],
         null,
         request.sourceSnapshot.treeNodes,
+        bodyNames,
       );
     },
     getSnippet,
     buildAggregatedScene: (input) =>
-      buildAggregatedScene(
-        AGENT_RUN_NOTIFY_ENABLED && exposure
-          ? { ...input, projectId: request.projectId, exposure }
-          : { ...input, projectId: request.projectId },
-      ),
+      buildAggregatedScene({
+        ...input,
+        projectId: request.projectId,
+        bodyNames,
+        ...(AGENT_RUN_NOTIFY_ENABLED && exposure ? { exposure } : {}),
+      }),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,
