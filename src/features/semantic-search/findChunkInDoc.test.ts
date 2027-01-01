@@ -24,6 +24,17 @@ describe("findChunkInDoc", () => {
     expect(selected).toBe(head);
   });
 
+  it("cuts the prefix at a grapheme boundary when a combining mark crosses the 60-unit limit", () => {
+    // 60 UTF-16 単位目が結合濁点（か + U+3099）の途中に当たる。「か」の前（書記素の境界）で切る。
+    const head = "あ".repeat(59);
+    const line = head + "か\u3099" + "…";
+    const doc = makeDoc(`<p>${line}</p>`);
+    const range = findChunkInDoc(doc, line);
+    expect(range).not.toBeNull();
+    const selected = doc.textBetween(range!.from, range!.to, "");
+    expect(selected).toBe(head);
+  });
+
   it("finds a chunk that exists as a single text node", () => {
     const doc = makeDoc("<p>雨が窓を激しく叩いていた。</p>");
     const range = findChunkInDoc(doc, "雨が窓を激しく叩いていた。");
