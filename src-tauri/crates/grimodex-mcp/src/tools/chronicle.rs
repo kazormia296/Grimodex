@@ -59,6 +59,13 @@ fn ensure_event_visible_for_write(
     server: &GrimodexServer,
     event_id: &str,
 ) -> Result<(), ErrorData> {
+    if !event_visible_for_write(server, event_id)? {
+        return Err(ErrorData::invalid_params("event not found", None));
+    }
+    Ok(())
+}
+
+fn event_visible_for_write(server: &GrimodexServer, event_id: &str) -> Result<bool, ErrorData> {
     let conn = server.conn.lock().map_err(internal_err)?;
     let visible: bool = conn
         .query_row(
@@ -70,10 +77,7 @@ fn ensure_event_visible_for_write(
             |row| row.get(0),
         )
         .map_err(internal_err)?;
-    if !visible {
-        return Err(ErrorData::invalid_params("event not found", None));
-    }
-    Ok(())
+    Ok(visible)
 }
 
 fn valid_kind(kind: &str) -> bool {
@@ -1127,8 +1131,31 @@ pub async fn delete_event(
             None,
         ));
     }
-    ensure_event_visible_for_write(server, &event_id)?;
     let request_id = params.request_id.trim();
+    let payload = grimodex_db::agent_writes::AgentEventIdPayload {
+        project_id: server.project_id(),
+        session_id: server.session_id.clone(),
+        surface: Some("mcp".to_string()),
+        event_id: event_id.clone(),
+        base_version: params.base_version,
+        expected: None,
+    };
+    // 出来事が在れば、同じ要求の照合は writer に任せる。
+    // 消えた後だけ、保存された結果で返す（同じ要求の再送は、消えた後でも同じ結果）。
+    if !event_visible_for_write(server, &event_id)? {
+        if !request_id.is_empty() {
+            if let Some(replayed) = grimodex_db::agent_writes::agent_event_delete_replay(
+                &server.conn,
+                &payload,
+                request_id,
+            )
+            .map_err(internal_err)?
+            {
+                return ok_json(&replayed);
+            }
+        }
+        return Err(ErrorData::invalid_params("event not found", None));
+    }
     if request_id.is_empty() {
         return Err(ErrorData::invalid_params(
             "request_id must not be empty",
@@ -1137,14 +1164,7 @@ pub async fn delete_event(
     }
     let outcome = grimodex_db::agent_writes::agent_event_delete_with_request_impl(
         &server.conn,
-        grimodex_db::agent_writes::AgentEventIdPayload {
-            project_id: server.project_id(),
-            session_id: server.session_id.clone(),
-            surface: Some("mcp".to_string()),
-            event_id,
-            base_version: params.base_version,
-            expected: None,
-        },
+        payload,
         Some(request_id),
     )
     .map_err(internal_err)?;

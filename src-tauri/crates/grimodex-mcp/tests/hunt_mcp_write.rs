@@ -1,6 +1,8 @@
 //! 合成した作品を使い、通常の stdio 入口から MCP の更新を確認する。
 #[path = "hunt_mcp_write/cases.rs"]
 mod cases;
+#[path = "hunt_mcp_write/search_delete.rs"]
+mod search_delete;
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -33,13 +35,17 @@ impl Work {
         Connection::open(self.0.join("grimodex.db")).unwrap()
     }
     fn start(&self) -> Client {
+        self.start_project("p1")
+    }
+
+    fn start_project(&self, project: &str) -> Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_grimodex-mcp"))
             .env_clear()
             .env("HOME", &self.0)
             .env("TMPDIR", &self.0)
             .arg("--workspace")
             .arg(&self.0)
-            .args(["--project", "p1"])
+            .args(["--project", project])
             .arg("--profile-egress-file")
             .arg(self.0.join("profile-egress.json"))
             .arg("--license-file")
