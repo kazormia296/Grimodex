@@ -720,7 +720,7 @@ const savedSummary = `{ "type": "doc", "content": [
   { "type": "paragraph", "content": [{ "type": "text", "text": "Alice の友人", "marks": [{ "type": "authorship", "attrs": { "source": "unknown" } }] }] }
 ] }`;
 const renamedSummary =
-  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby"},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby"},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
 
 async function openRename(s: Setup, count: number) {
   await commitName(s, NEW);
@@ -741,7 +741,7 @@ it.each(["読み取り専用", "編集可能"])(
     const editable = mode === "編集可能";
     const numbers = (value: string) =>
       editable
-        ? value.replace("9007199254740993", "5").replace("1.0", "1")
+        ? value.replaceAll("9007199254740993", "5").replaceAll("1.0", "1")
         : value;
     const saved = numbers(savedSummary);
     const renamed = numbers(renamedSummary);
