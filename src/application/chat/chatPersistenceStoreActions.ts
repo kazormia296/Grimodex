@@ -19,7 +19,9 @@ import {
 } from "./agentRunInterruptionEntry";
 import {
   editDeletionSettled,
+  noteDeletedDuringLoad,
   trackEditDeletion,
+  withRowsRemoved,
 } from "./chatPendingEditDeletion";
 import {
   currentSessionSelectionGeneration,
@@ -67,34 +69,6 @@ interface ChatPersistenceRuntime {
   ) => string[] | undefined;
 }
 
-/** 削除できた行を一覧から外す。待つ間の読込みで一覧に入った分も含める。 */
-function withRowsRemoved(
-  current: ChatMessage[],
-  deletedIds: ReadonlySet<string>,
-): ChatMessage[] {
-  if (deletedIds.size === 0) return current;
-  const kept = current.filter((row) => !deletedIds.has(row.id));
-  return kept.length === current.length ? current : kept;
-}
-
-// selectSession は直列。読込みが終わるまでは、空の一覧から外せなかった ID も持つ。
-const loadingDeletions = new WeakMap<
-  ChatStoreActionPorts["get"],
-  { isCurrent: () => boolean; ids: Set<string> }
->();
-
-export function trackDeletionsDuringLoad(
-  get: ChatStoreActionPorts["get"],
-  isCurrent: () => boolean,
-) {
-  const ids = new Set<string>();
-  loadingDeletions.set(get, { isCurrent, ids });
-  return {
-    apply: (messages: ChatMessage[]) => withRowsRemoved(messages, ids),
-    release: () => loadingDeletions.delete(get),
-  };
-}
-
 /** 一覧から外した行のうち、今の一覧に無いものを元の位置へ出す。 */
 function withRowsShownAgain(
   current: ChatMessage[],
@@ -134,10 +108,7 @@ export function createChatPersistenceStoreActions(
         current.activeSessionId !== authority.sessionId
       )
         return;
-      const load = loadingDeletions.get(get);
-      if (load?.isCurrent()) {
-        for (const id of ids) load.ids.add(id);
-      }
+      noteDeletedDuringLoad(get, ids);
       const messages = withRowsRemoved(current.messages, ids);
       if (messages !== current.messages) set({ messages });
     };
@@ -270,6 +241,34 @@ export function createChatPersistenceStoreActions(
       if (index === -1) return;
       const message = messages[index];
       const { authority, remove } = captureDeletion();
+      // 次の送信は、この削除を待つ。消せなかった行は一覧に見えているので、編集でなければ
+      // そのまま送れる。
+      // 履歴の確認の中で消す時は、確認が閉じるまで待たせる（`closed`）。閉じる前の送信は断られる。
+      const finishDeletion = (
+        deleting: Promise<unknown>,
+        cutIds: ReadonlySet<string>,
+        closed?: Promise<void>,
+      ): Promise<void> => {
+        const deletion = (async () => {
+          await deleting;
+          remove(cutIds);
+        })();
+        if (activeSessionId)
+          trackEditDeletion(
+            get,
+            activeSessionId,
+            deletion
+              .then(
+                () => true,
+                () => !edit,
+              )
+              .then(async (ready) => {
+                await closed;
+                return ready;
+              }),
+          );
+        return deletion;
+      };
       if (AGENT_RUN_NOTIFY_ENABLED && message.role === "user") {
         if (!activeSessionId || !authority.workspace || !authority.projectId)
           return;
@@ -294,6 +293,10 @@ export function createChatPersistenceStoreActions(
         }
         let draft: ReturnType<NonNullable<typeof edit>["stageDraft"]>;
         let deleted = false;
+        let closeCut!: () => void;
+        const cutClosed = new Promise<void>((resolve) => {
+          closeCut = resolve;
+        });
         const prepareDraft = () => {
           if (!edit) return true;
           try {
@@ -334,9 +337,13 @@ export function createChatPersistenceStoreActions(
               draft?.apply();
               if (!targetIsCurrent()) return;
               try {
-                await repository.deleteMessages(
-                  toDelete.map(({ id }) => id),
-                  scope,
+                await finishDeletion(
+                  repository.deleteMessages(
+                    toDelete.map(({ id }) => id),
+                    scope,
+                  ),
+                  cutIds,
+                  cutClosed,
                 );
                 deleted = true;
               } catch (error) {
@@ -344,13 +351,13 @@ export function createChatPersistenceStoreActions(
                 runtime.reportError("deleteMessage", error);
                 return;
               }
-              remove(cutIds);
             },
           });
         } catch (error) {
           runtime.notifyDeleteFailure();
           runtime.reportError("deleteMessage", error);
         } finally {
+          closeCut();
           if (!deleted) draft?.rollback();
         }
         return;
@@ -374,9 +381,11 @@ export function createChatPersistenceStoreActions(
             message.role === "user"
               ? cut.filter(({ role }) => role !== "system")
               : cut;
-          await repository.deleteMessages(toDelete.map(({ id }) => id));
-        }
-        remove(cutIds);
+          await finishDeletion(
+            repository.deleteMessages(toDelete.map(({ id }) => id)),
+            cutIds,
+          );
+        } else remove(cutIds);
       } catch (error) {
         runtime.notifyDeleteFailure();
         runtime.reportError("deleteMessage", error);
