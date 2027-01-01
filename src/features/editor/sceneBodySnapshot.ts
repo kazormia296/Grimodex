@@ -145,7 +145,12 @@ export function deriveSceneBodySnapshot(
   const foreshadowBaseVersions: Record<string, number> = {};
   const annotationById = new Map<
     string,
-    { rangeStart: number; rangeEnd: number; texts: string[] }
+    {
+      rangeStart: number;
+      rangeEnd: number;
+      texts: string[];
+      lastParent: ProseMirrorNode | null;
+    }
   >();
   const beatMentionByKey = new Map<string, SceneBeatMentionInput>();
   const beatPovOverrides = new Set<string>();
@@ -280,13 +285,25 @@ export function deriveSceneBodySnapshot(
       if (id) {
         const current = annotationById.get(id);
         if (current) {
+          // 段落が変わる所に改行を入れる（平文と同じ書き方）。段落の境をまたぐ引用を「段落」と書き換えない。
+          const previousParent = current.lastParent;
+          if (
+            previousParent &&
+            parent !== previousParent &&
+            (previousParent.type.name === "paragraph" ||
+              previousParent.type.name === "heading")
+          ) {
+            current.texts.push("\n");
+          }
           current.rangeEnd = toPos;
           current.texts.push(text);
+          current.lastParent = parent ?? null;
         } else {
           annotationById.set(id, {
             rangeStart: pos,
             rangeEnd: toPos,
             texts: [text],
+            lastParent: parent ?? null,
           });
         }
       }

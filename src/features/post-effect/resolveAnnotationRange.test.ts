@@ -117,4 +117,37 @@ describe("resolveAnnotationRange", () => {
     });
     expect(r).toEqual({ from: 2, to: 6 });
   });
+
+  it("段落をまたぐ改行入りの引用は、保存位置が合えばその位置を返す", () => {
+    const doc = makeDoc("ab", "cd");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 2,
+        rangeEnd: 6,
+        textSnapshot: "b\nc",
+      }),
+    ).toEqual({ from: 2, to: 6 });
+  });
+
+  it("段落をまたぐ改行入りの引用は、保存位置が合わなくても改行を除いて探し、同じ場所を返す", () => {
+    const doc = makeDoc("ab", "cd");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 0,
+        rangeEnd: 0,
+        textSnapshot: "b\nc",
+      }),
+    ).toEqual({ from: 2, to: 6 });
+  });
+
+  it("改行を入れる前の旧い記録（改行なし）の段落またぎも、保存位置が合えばその位置を返す", () => {
+    const doc = makeDoc("ab", "cd");
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 2,
+        rangeEnd: 6,
+        textSnapshot: "bc",
+      }),
+    ).toEqual({ from: 2, to: 6 });
+  });
 });

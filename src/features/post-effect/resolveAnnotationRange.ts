@@ -119,8 +119,10 @@ export function resolveAnnotationRange(
     textSnapshot
   ) {
     try {
-      const here = doc.textBetween(rangeStart, rangeEnd, "", "");
-      if (here === textSnapshot) {
+      // 段落の境は改行で保存する（新しい記録）。改行を入れる前の記録は改行なし（旧い記録）。どちらも受ける。
+      const plain = doc.textBetween(rangeStart, rangeEnd, "", "");
+      const withBreak = doc.textBetween(rangeStart, rangeEnd, "\n", "");
+      if (plain === textSnapshot || withBreak === textSnapshot) {
         return { from: rangeStart, to: rangeEnd };
       }
     } catch {
@@ -129,9 +131,11 @@ export function resolveAnnotationRange(
   }
 
   // (2) Search the flat doc text for textSnapshot.
-  if (!textSnapshot) return null;
+  // 平文には段落の境が無いので、保存の改行は除いて探す。
+  const needle = (textSnapshot ?? "").replace(/\n/g, "");
+  if (!needle) return null;
   const { flat, segments } = buildFlatDoc(doc);
-  const occurrences = findAllOccurrences(flat, textSnapshot);
+  const occurrences = findAllOccurrences(flat, needle);
   if (occurrences.length === 0) return null;
 
   // Pick the occurrence closest to the (approximate) hint. When hint is
@@ -149,7 +153,25 @@ export function resolveAnnotationRange(
   }
 
   const from = flatIndexToPm(segments, bestFlatIdx, "start");
-  const to = flatIndexToPm(segments, bestFlatIdx + textSnapshot.length, "end");
+  const to = flatIndexToPm(segments, bestFlatIdx + needle.length, "end");
   if (from == null || to == null || from >= to) return null;
   return { from, to };
+}
+
+/**
+ * 範囲を置換してよいか。段落をまたぐ範囲（改行をまたぐ）と、ルビを含む範囲は、置換すると
+ * 段落が合わさる・ルビが消えるので断る。下線は出してよい（場所は決まっている）。
+ */
+export function replaceableBetween(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+): boolean {
+  if (!doc.resolve(from).sameParent(doc.resolve(to))) return false;
+  let replaceable = true;
+  doc.nodesBetween(from, to, (node) => {
+    if (node.isInline && node.type.name === "ruby") replaceable = false;
+    return replaceable;
+  });
+  return replaceable;
 }
