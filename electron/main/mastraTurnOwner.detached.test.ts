@@ -824,7 +824,11 @@ it("確定の結び付けに失敗しても成功済みの結果を失わない"
 });
 
 it.each([
-  [remove, "NEX_FIELD_AUTHORITY_DENIED: locked", "failed"],
+  [
+    remove,
+    "NEX_FIELD_AUTHORITY_DENIED: '/title' on event 'e1' is human-owned or locked",
+    "failed",
+  ],
   [
     remove,
     "EVENT_AUTHOR_REVEAL_DELETE_DENIED: author reveal scene is set",
@@ -838,7 +842,11 @@ it.each([
     "failed",
   ],
   [remove, "event 'e1' not found in project 'test-project'", "failed"],
-  [relation, "NEX_FIELD_AUTHORITY_DENIED: locked", "failed"],
+  [
+    relation,
+    "NEX_FIELD_AUTHORITY_DENIED: '/title' on event 'e1' is human-owned or locked",
+    "failed",
+  ],
   [relation, "self-loop event relation forbidden", "failed"],
   [
     relation,
@@ -846,7 +854,11 @@ it.each([
     "failed",
   ],
   [remove, "unknown", "unknown"],
-  [remove, "lost result: NEX_FIELD_AUTHORITY_DENIED: locked", "unknown"],
+  [
+    remove,
+    "lost result: NEX_FIELD_AUTHORITY_DENIED: '/title' on event 'e1' is human-owned or locked",
+    "unknown",
+  ],
   [remove, "event version conflict: unknown", "unknown"],
   [remove, "event version conflict: relations, relations", "unknown"],
   [
@@ -922,6 +934,39 @@ it("委譲中に承認しても受付から60秒で決着し、後続は委譲�
   expect(write).toHaveBeenCalledOnce();
   expect(h.writer).not.toHaveBeenCalled();
 });
+
+it.each([
+  [59_999, "confirmed", 1],
+  [60_000, "failed", 0],
+])(
+  "順番が来た時の期限を、タイマーの前に見る: +%i",
+  async (wait, outcome, deletes) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const h = setup([remove, update]);
+    const previous = deferred<string>();
+    const write = vi.fn(() => previous.promise);
+    h.backend.agentEventUpdate = write;
+    const turn = h.start();
+    await h.opened();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(h.answer()).toBe("accepted");
+    await tick();
+    vi.setSystemTime(Date.now() + wait);
+    previous.resolve(
+      JSON.stringify({ entityId: "e1", undoJournalId: "update" }),
+    );
+    await turn;
+    expect(h.outcomes()).toEqual(["pending_approval", outcome]);
+    const issued = vi
+      .mocked(h.recorder.updateToolCall)
+      .mock.calls.filter(([, , row]) => row.capabilityState === "issued");
+    expect(issued).toHaveLength(deletes);
+    // 先行の更新も、許可を 1 回使う。
+    expect(h.bindWriteCapability).toHaveBeenCalledTimes(1 + deletes);
+    expect(h.writer).toHaveBeenCalledTimes(deletes);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it.each(["policy", "approval-and-policy", "approval"])(
   "本文提案の拒否回答を受け取り、提案の結び付きを閉じる: %s",

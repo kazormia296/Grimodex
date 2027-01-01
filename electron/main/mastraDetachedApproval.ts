@@ -36,7 +36,10 @@ export type ApprovalLinkOutcome =
   | "failed"
   | "unknown";
 
-/** Native の取引内で断る符号・版検査の形式だけを認める。冪等性の衝突は前回の結果が分からない。 */
+/**
+ * Native の取引内で断る符号・版検査の形式だけを認める。冪等性の衝突は前回の結果が分からない。
+ * 最初の 1 回の送信にだけ使う。再開・再送の結果には使わない。
+ */
 export function detachedNativeFailure(
   command: string,
   error: unknown,
@@ -45,7 +48,7 @@ export function detachedNativeFailure(
   const message = error.message;
   if (command === "agent_event_delete") {
     if (
-      /^(?:agent_event_delete: )?(?:NEX_FIELD_AUTHORITY_DENIED|EVENT_AUTHOR_REVEAL_DELETE_DENIED)(?::|$)/.test(
+      /^(?:NEX_FIELD_AUTHORITY_DENIED|EVENT_AUTHOR_REVEAL_DELETE_DENIED)(?::|$)/.test(
         message,
       ) ||
       /^event '[^']+' version conflict: expected -?\d+(?:, found -?\d+)?$/.test(
@@ -59,9 +62,7 @@ export function detachedNativeFailure(
       return "failed";
   } else if (command === "agent_event_relation_remove") {
     if (
-      /^(?:agent_event_relation_remove: )?NEX_FIELD_AUTHORITY_DENIED(?::|$)/.test(
-        message,
-      ) ||
+      /^NEX_FIELD_AUTHORITY_DENIED(?::|$)/.test(message) ||
       /^event relation version conflict: expected cause\/effect versions -?\d+\/-?\d+, related (?:true|false); found -?\d+\/-?\d+, related (?:true|false)$/.test(
         message,
       ) ||

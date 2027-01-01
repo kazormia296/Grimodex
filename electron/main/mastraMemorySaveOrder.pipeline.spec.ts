@@ -1646,7 +1646,13 @@ it.each([
   60_000,
 );
 
-it.each(["approved", "read-then-approved", "expired", "stopped"] as const)(
+it.each([
+  "approved",
+  "read-then-approved",
+  "refused",
+  "expired",
+  "stopped",
+] as const)(
   "切り出した承認を待つ間に段と返事を保存し、決着後に回を閉じる: %s",
   async (decision) => {
     const f = await fixture(true, false, true);
@@ -1695,7 +1701,20 @@ it.each(["approved", "read-then-approved", "expired", "stopped"] as const)(
       title: "Event",
       startTime: 0,
     });
+    const refused = decision === "refused";
+    const send = native.agentEventDelete!.bind(native);
     const remove = vi.spyOn(native, "agentEventDelete");
+    if (refused) {
+      // 最後の照合の後、Native が書く前に、作者が題名を自分の物にする。
+      remove.mockImplementationOnce(async (...args) => {
+        await db
+          .prepare(
+            "UPDATE narrative_field_authority SET owner_kind='human' WHERE entity_id=? AND field_path='/title'",
+          )
+          .run(eventId);
+        return send(...args);
+      });
+    }
     const generation = vi.spyOn(f.memoryOwner, "withTurn");
     f.send.mockResolvedValueOnce(
       JSON.stringify({
@@ -1795,7 +1814,8 @@ it.each(["approved", "read-then-approved", "expired", "stopped"] as const)(
     expect(await link()).toEqual({ outcome: "pending_approval" });
     expect(remove).not.toHaveBeenCalled();
     const stopped = decision === "stopped";
-    const approved = decision === "approved" || readNext;
+    const approved = decision === "approved" || readNext || refused;
+    const deleted = approved && !refused;
     if (stopped) {
       expect(f.owner.cancel(context, { turnId: request.turnId })).toMatchObject(
         { found: true },
@@ -1833,12 +1853,12 @@ it.each(["approved", "read-then-approved", "expired", "stopped"] as const)(
       status: approved ? "resolved" : stopped ? "cancelled" : "expired",
     });
     expect(await link()).toEqual({
-      outcome: approved ? "confirmed" : "failed",
+      outcome: deleted ? "confirmed" : "failed",
     });
     expect(remove).toHaveBeenCalledTimes(approved ? 1 : 0);
     expect(
       await db.prepare("SELECT id FROM events WHERE id=?").all(eventId),
-    ).toHaveLength(approved ? 0 : 1);
+    ).toHaveLength(deleted ? 0 : 1);
     if (stopped) {
       const next = {
         ...request,
