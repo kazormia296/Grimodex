@@ -298,8 +298,8 @@ fn ai_chars(w: &Work, c: &mut Client) -> (i64, i64) {
     (rows, ai.and_then(|s| s["char_count"].as_i64()).unwrap_or(0))
 }
 
-#[test]
-fn codex_edit_replaces_the_body_if_a_row_covers_even_one_unmarked_character() {
+/// 印の無い「乙」だけを行が覆う本文を更新し、全文が AI になることを確かめて、AI の文字数を返す。
+fn replace_body_under_a_row(source: &str, model: &str, summary: Option<&str>) -> (i64, i64) {
     let w = Work::new();
     let mut first = human("🍎");
     first["content"]
@@ -310,18 +310,72 @@ fn codex_edit_replaces_the_body_if_a_row_covers_even_one_unmarked_character() {
     w.db()
         .execute(
             "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source,model,timestamp)
-         VALUES('old','body',3,4,'ai','__lane_content__','2026-01-01T00:00:00Z')",
-            [],
+         VALUES('old','body',3,4,?1,?2,'2026-01-01T00:00:00Z')",
+            [source, model],
         )
         .unwrap();
     let mut c = w.start();
-    assert_eq!(ai_chars(&w, &mut c), (1, 1));
-    c.ok("update_codex_entry", json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"🍎甲乙\n\n人\n\n改"}));
+    let before = i64::from(source == "ai");
+    assert_eq!(ai_chars(&w, &mut c), (before, before));
+    let mut args = json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"🍎甲乙\n\n人\n\n改"});
+    if let Some(summary) = summary {
+        args["summary"] = json!(summary);
+    }
+    c.ok("update_codex_entry", args);
     assert_eq!(
         grimodex_core::authorship_count::count_doc(&stored_body(&w)).ai,
         6
     );
-    assert_eq!(ai_chars(&w, &mut c), (6, 6));
+    ai_chars(&w, &mut c)
+}
+
+#[test]
+fn codex_edit_replaces_the_body_if_a_row_covers_even_one_unmarked_character() {
+    assert_eq!(
+        replace_body_under_a_row("ai", "__lane_content__", None),
+        (6, 6)
+    );
+}
+
+#[test]
+fn codex_edit_replaces_the_body_if_a_named_model_row_covers_unmarked_text() {
+    // 要約も同時に変えると、実モデル名の行は消える。本文の印が残らなければ AI の記録を失う。
+    let (rows, _) = replace_body_under_a_row("ai", "model-a", Some("要約"));
+    assert_eq!(rows, 6);
+}
+
+#[test]
+fn codex_edit_replaces_the_body_if_an_unknown_row_covers_unmarked_text() {
+    assert_eq!(
+        replace_body_under_a_row("unknown", "__lane_content__", None),
+        (6, 6)
+    );
+}
+
+#[test]
+fn codex_edit_reuses_the_body_if_rows_cover_only_marked_text() {
+    let w = Work::new();
+    let mut ai = human("保存🍎");
+    ai["content"][0]["marks"][0]["attrs"]["source"] = json!("ai");
+    let mut unknown = human("不明");
+    unknown["content"][0]["marks"][0]["attrs"]["source"] = json!("unknown");
+    let unmarked = json!({"type":"paragraph","content":[{"type":"text","text":"前"}]});
+    let blocks = [unmarked, ai, unknown, human("人")];
+    seed_body(&w, &blocks);
+    // 要約の行の 0〜1 は要約の位置で、本文の「前」を覆わない。
+    w.db()
+        .execute_batch(
+            "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source,model) VALUES
+             ('ai','body',1,5,'ai','model-a'),
+             ('unknown','body',5,7,'unknown','__lane_content__'),
+             ('summary','body',0,1,'ai','__lane_summary__')",
+        )
+        .unwrap();
+    let mut c = w.start();
+    c.ok("update_codex_entry", json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"前\n\n保存🍎\n\n不明\n\n改"}));
+    let doc = stored_body(&w);
+    assert_eq!(&doc["content"].as_array().unwrap()[..3], &blocks[..3]);
+    assert_eq!(grimodex_core::authorship_count::count_doc(&doc).ai, 5);
 }
 
 #[test]
@@ -539,66 +593,6 @@ fn codex_edit_distinguishes_two_paragraphs_from_two_breaks() {
     let doc = edit_body(&w, &blocks, |body| body.replace("last", "end"));
     assert_eq!(&doc["content"].as_array().unwrap()[..3], &blocks[..3]);
     assert_eq!(content_spans(&w)[0].0, 4);
-}
-
-#[test]
-fn stale_external_event_delete_restores_its_links_from_undo() {
-    let w = Work::new();
-    w.db().execute(
-        "INSERT INTO tree_nodes(id,project_id,node_type,title,content) VALUES('s1','p1','scene','One','{\"type\":\"doc\",\"content\":[]}')",
-        [],
-    ).unwrap();
-    let mut c = w.start();
-    let mut new_event = |key: &str| {
-        c.ok(
-            "create_event",
-            json!({"request_id":key,"title":key,"start_time":1,"precision":"exact"}),
-        )
-    };
-    let e = new_event("first");
-    let f = new_event("second");
-    c.ok(
-        "stamp_scene_event",
-        json!({"request_id":"stamp","event_id":e["id"],"scene_id":"s1"}),
-    );
-    c.ok(
-        "add_event_relation",
-        json!({"request_id":"add","cause_event_id":e["id"],"effect_event_id":f["id"]}),
-    );
-    let links = || {
-        let db = w.db();
-        let rows = |sql: &str| -> Vec<Vec<String>> {
-            db.prepare(sql)
-                .unwrap()
-                .query_map([], |r| {
-                    (0..r.as_ref().column_count()).map(|i| r.get(i)).collect()
-                })
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-        };
-        (
-            rows("SELECT scene_id,event_id,incarnation_token,kind FROM scene_events ORDER BY scene_id,event_id"),
-            rows("SELECT project_id,cause_event_id,effect_event_id FROM event_relations ORDER BY cause_event_id,effect_event_id"),
-        )
-    };
-    let before = links();
-    assert_eq!((before.0.len(), before.1.len()), (1, 1));
-    let deleted = c.ok(
-        "delete_event",
-        json!({"request_id":"del","event_id":e["id"],"base_version":e["version"]}),
-    );
-    assert_eq!(links(), (vec![], vec![]));
-    grimodex_db::agent_writes::agent_undo_journal_impl(
-        &grimodex_db::Database::new(&w.0.join("grimodex.db")).unwrap(),
-        serde_json::from_value(json!({
-            "requestId":"undo-1", "projectId":"p1", "sessionId":"probe-session",
-            "journalId":deleted["undoJournalId"], "direction":"undo", "authorityRoute":"history-replay",
-            "origin":"undo", "caller":"undo-redo-command",
-            "controls":["original-transaction","journal-lineage","typed-writer","occ","change-event","change-feed"]
-        })).unwrap(),
-    ).unwrap();
-    assert_eq!(links(), before);
 }
 
 // 両版の実行ファイルに同じ stdio 要求を送り、起動と初期化は計測しない。

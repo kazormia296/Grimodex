@@ -4609,7 +4609,9 @@ pub enum McpCodexBodyRequest {
     },
 }
 
-fn has_row_only_ai(
+/// 印の無い本文の文字を、AI か不明の行が 1 文字でも覆うか。
+/// 要約の行は、位置が本文ではなく要約を指すので見ない。
+fn row_covers_unmarked_text(
     conn: &rusqlite::Connection,
     entry_id: &str,
     unmarked: &[std::ops::Range<i64>],
@@ -4620,9 +4622,9 @@ fn has_row_only_ai(
     let mut stmt = conn.prepare(
         "SELECT from_pos, to_pos FROM authorship_spans
          WHERE codex_entry_id = ?1 AND phase_id IS NULL AND detail_value_id IS NULL
-           AND model = ?2 AND source = 'ai' AND from_pos < to_pos",
+           AND model IS NOT ?2 AND source IN ('ai', 'unknown') AND from_pos < to_pos",
     )?;
-    let mut rows = stmt.query(rusqlite::params![entry_id, LANE_CONTENT_MODEL])?;
+    let mut rows = stmt.query(rusqlite::params![entry_id, LANE_SUMMARY_MODEL])?;
     while let Some(row) = rows.next()? {
         let (from, to): (i64, i64) = (row.get(0)?, row.get(1)?);
         let i = unmarked.partition_point(|range| range.end <= from);
@@ -4834,7 +4836,9 @@ fn agent_codex_update_internal(
                                 actual: version,
                             });
                         }
-                        (!has_row_only_ai(conn, &payload.entry_id, &edit.old_unmarked)?).then_some(edit)
+                        let covered =
+                            row_covers_unmarked_text(conn, &payload.entry_id, &edit.old_unmarked)?;
+                        (!covered).then_some(edit)
                     }
                     None => None,
                 };
