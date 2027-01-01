@@ -65,7 +65,7 @@ describe("resolveAnnotationRange", () => {
     expect(r).toEqual({ from: 5, to: 6 });
   });
 
-  it("picks the occurrence closest to the rangeStart hint when there are duplicates", () => {
+  it("picks the occurrence at the stored position when there are duplicates", () => {
     // <p>foo bar foo bar foo</p>: text spans 19 chars.
     const doc = makeDoc("foo bar foo bar foo");
     // Hint near the second "foo" (index 8 in flat string).
@@ -133,6 +133,12 @@ const rubySchema = new Schema({
       toDOM: () => ["p", 0],
     },
     text: { group: "inline" },
+    // 改行を出さないブロック（sceneBeat の形）。次の段落と平文の上で地続きになる。
+    note: {
+      group: "block",
+      content: "inline*",
+      toDOM: () => ["div", 0],
+    },
     ruby: {
       group: "inline",
       inline: true,
@@ -291,5 +297,53 @@ describe("正規化と平文（Rust の normalize_ws_indexed と同じ規則）"
         prosemirrorToText(JSON.stringify(doc.toJSON())),
       );
     }
+  });
+});
+
+describe("resolveAnnotationRange（使えない一致と、唯一性の数え方）", () => {
+  const twoParagraphs = () =>
+    rubySchema.node("doc", null, [
+      rubySchema.node("paragraph", null, [
+        rubySchema.text("春の"),
+        rubySchema.node("ruby", { base: "海", annotation: "うみ" }),
+        rubySchema.text("の色"),
+      ]),
+      rubySchema.node("paragraph", null, [
+        rubySchema.text("とはいうものの、寒い。"),
+      ]),
+    ]);
+
+  it("保存位置に合う一致がルビをまたぐなら、別の段落の一致へは移らない", () => {
+    // 平文「春のの色」の「のの」は、保存位置 3 バイトでルビをまたぐ。別段落の「ものの」は使えるが、
+    // 保存位置に合うのはルビをまたぐ方なので、適用しない（null）。
+    const r = resolveAnnotationRange(twoParagraphs(), {
+      rangeStart: 3,
+      rangeEnd: 5,
+      textSnapshot: "のの",
+    });
+    expect(r).toBeNull();
+  });
+
+  it("保存位置に合う一致が無く一致が二つ、片方がルビをまたぐなら適用しない", () => {
+    const r = resolveAnnotationRange(twoParagraphs(), {
+      rangeStart: 6,
+      rangeEnd: 8,
+      textSnapshot: "のの",
+    });
+    expect(r).toBeNull();
+  });
+
+  it("改行を出さないブロックの境をまたぐ一致は使わない", () => {
+    // 平文は「海へ行くくもり空の下。」。「くく」は、note の「行く」と段落の「くも」をまたぐ。
+    const doc = rubySchema.node("doc", null, [
+      rubySchema.node("note", null, [rubySchema.text("海へ行く")]),
+      rubySchema.node("paragraph", null, [rubySchema.text("くもり空の下。")]),
+    ]);
+    const r = resolveAnnotationRange(doc, {
+      rangeStart: 9,
+      rangeEnd: 11,
+      textSnapshot: "くく",
+    });
+    expect(r).toBeNull();
   });
 });

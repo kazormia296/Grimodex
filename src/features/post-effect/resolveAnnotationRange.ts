@@ -122,12 +122,14 @@ function spansInlineAtom(
  *    `textSnapshot`, use as-is. This is the happy path after a save-roundtrip
  *    through `extractAnnotationMarks` (which writes PM positions).
  * 2. Otherwise search the plain text (the same text the AI saw, with
- *    whitespace normalized as Rust does) for `textSnapshot`. A match is
- *    kept only if it does not cross a paragraph break or an inline atom
- *    (ruby). `rangeStart` is the Rust UTF-8 byte offset into the plain text;
- *    if a kept match starts exactly there, it is chosen. Otherwise it is
- *    chosen only when it is the sole match. Several matches without an exact
- *    hit are not resolved (null), so the fix is not applied to a wrong place.
+ *    whitespace normalized as Rust does) for `textSnapshot`. Every match
+ *    counts. `rangeStart` is the Rust UTF-8 byte offset into the plain text:
+ *    if a match starts exactly there, that match decides (null when it is
+ *    not usable). Otherwise the sole match decides (null when it is not
+ *    usable). Several matches without an exact hit are not resolved (null),
+ *    so the fix is not applied to a wrong place. A match is usable only when
+ *    it stays inside one parent block and crosses no paragraph break or
+ *    inline atom (ruby).
  * 3. If `textSnapshot` is empty or unmatched, return null (orphan).
  */
 export function resolveAnnotationRange(
@@ -167,7 +169,13 @@ export function resolveAnnotationRange(
   const raw = buildRawText(doc);
   const norm = normalizeWithMap(raw.text);
 
-  const candidates: { from: number; to: number; rawStart: number }[] = [];
+  // 平文の一致は、使えるかに関係なく全部数える（唯一かどうか、保存位置に合うかは全体で決める）。
+  const matches: {
+    rawStart: number;
+    from: number;
+    to: number;
+    usable: boolean;
+  }[] = [];
   for (
     let k = norm.text.indexOf(needle);
     k !== -1;
@@ -178,13 +186,15 @@ export function resolveAnnotationRange(
     let rawEnd = norm.map[k + needle.length]!;
     while (rawEnd > rawStart && WHITESPACE.test(raw.text[rawEnd - 1]!))
       rawEnd--;
-    // 段落をまたぐ一致は、置換で段落の区切りを壊すので選ばない。
-    if (raw.pmAt.slice(rawStart, rawEnd).includes(-1)) continue;
     const from = raw.pmAt[rawStart]!;
     const to = raw.pmAt[rawEnd - 1]! + 1;
-    // ルビをまたぐ一致は、置換でルビを消すので選ばない。
-    if (spansInlineAtom(doc, from, to)) continue;
-    candidates.push({ from, to, rawStart });
+    // 段落の区切りや行内の原子（ルビなど）をまたぐ一致は、置換で壊すので使わない。
+    // 改行を出さないブロック（sceneBeat など）の境も、同じ親に収まらないので使わない。
+    const usable =
+      !raw.pmAt.slice(rawStart, rawEnd).includes(-1) &&
+      doc.resolve(from).sameParent(doc.resolve(to)) &&
+      !spansInlineAtom(doc, from, to);
+    matches.push({ rawStart, from, to, usable });
   }
 
   // 保存位置（バイト）を平文の単位へ換算し、そこにぴったり一致があれば選ぶ。
@@ -192,12 +202,11 @@ export function resolveAnnotationRange(
     rangeStart != null && rangeStart >= 0
       ? byteOffsetToUnit(raw.text, rangeStart)
       : -1;
-  const exact = candidates.find((c) => c.rawStart === hint);
-  if (exact) return { from: exact.from, to: exact.to };
-  // ぴったり無くて、候補が一つだけならそれを選ぶ。複数なら適用しない（近さでは選ばない）。
-  if (candidates.length === 1) {
-    const only = candidates[0]!;
-    return { from: only.from, to: only.to };
-  }
-  return null;
+  // ぴったり一致があれば、それが使えるかで決める（使えなければ適用しない。別の一致には移らない）。
+  // ぴったり無くて、一致が全体で一つだけならそれを見る。複数なら適用しない（近さでは選ばない）。
+  const chosen =
+    matches.find((m) => m.rawStart === hint) ??
+    (matches.length === 1 ? matches[0] : undefined);
+  if (!chosen || !chosen.usable) return null;
+  return { from: chosen.from, to: chosen.to };
 }

@@ -16,7 +16,8 @@ import { isLiveReaderAnnotation } from "./liveReaderAnnotation";
  * which do NOT line up with ProseMirror positions (especially for Japanese, where
  * 1 char = 3 bytes and paragraph boundaries add PM positions). So we resolve each
  * annotation's true PM range from `textSnapshot` via `resolveAnnotationRange`,
- * treating the stored range as an approximate hint when there are multiple matches.
+ * using the stored range only to pick the exact match when there are several;
+ * without one usable match the annotation gets no underline.
  */
 export function applyAnnotationsToEditor(
   editor: Editor | null,
