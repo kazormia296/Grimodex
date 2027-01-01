@@ -4,6 +4,8 @@
 //! transmit SQL. This module owns the fixed table set, FK-safe ordering,
 //! transaction boundaries, and project/board ownership checks.
 
+mod capture;
+
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -196,6 +198,10 @@ pub struct MapWritePayload {
     pub sticky_position_ids: Vec<String>,
     #[serde(default)]
     pub sticky_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub position_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured: Option<String>,
     pub codex_id: Option<String>,
     pub frame_id: Option<String>,
     pub content: Option<String>,
@@ -1392,6 +1398,7 @@ fn capture_map_feed_state(
     let project_id = required(&payload.project_id, "projectId")?;
     let mut state = MapFeedState::default();
     match payload.kind.as_str() {
+        "delete-capture" | "restore-capture" => {}
         "create-board" => {
             let board = payload
                 .board
@@ -1542,6 +1549,18 @@ fn map_feed_events(
     after: &MapFeedState,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     let events = match payload.kind.as_str() {
+        "delete-capture" | "restore-capture" => vec![map_feed_event(
+            map_component_key("board", required(&payload.board_id, "boardId")?),
+            "association",
+            match (&before.target_entity, &after.target_entity) {
+                (None, _) => "restore",
+                (_, None) => "delete",
+                _ => "update",
+            },
+            before.target_entity.as_ref(),
+            after.target_entity.as_ref(),
+            vec!["/".to_string()],
+        )?],
         "create-board" => {
             let board = payload
                 .board
@@ -1678,6 +1697,9 @@ fn map_feed_events(
 
 fn map_root_entity(payload: &MapWritePayload) -> anyhow::Result<(&'static str, &str)> {
     match payload.kind.as_str() {
+        "delete-capture" | "restore-capture" => {
+            Ok(("map_board", required(&payload.board_id, "boardId")?))
+        }
         "create-board" => Ok((
             "map_board",
             &payload
@@ -1757,8 +1779,12 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
                     .ok_or_else(|| anyhow::anyhow!("undoJournalId is required"))?,
             )?;
         }
-        let before_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let mut before_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let mut capture_result = None;
         match payload.kind.as_str() {
+            "delete-capture" | "restore-capture" => {
+                capture_result = Some(capture::apply(&tx, &payload)?)
+            }
             "create-board" => create_board_bundle(&tx, &payload)?,
             "create-ai-branch" => create_or_restore_ai_branch(&tx, &payload, false)?,
             "restore-ai-branch" => create_or_restore_ai_branch(&tx, &payload, true)?,
@@ -1770,7 +1796,18 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
             }
             _ => anyhow::bail!("unsupported map write kind '{}'", payload.kind),
         }
-        let after_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let mut after_feed_state = capture_map_feed_state(&tx, &payload)?;
+        if let Some(result) = &capture_result {
+            let (present, absent) = if payload.kind == "delete-capture" {
+                (&mut before_feed_state, &mut after_feed_state)
+            } else {
+                (&mut after_feed_state, &mut before_feed_state)
+            };
+            present.target_entity = Some(json!(result.digest));
+            if !result.whole_board {
+                absent.target_entity = Some(json!([]));
+            }
+        }
         let operation = format!("map.{}", payload.kind.replace('-', "."));
         let timestamp = chrono::Utc::now().timestamp_millis();
         let occurred_at = chrono::DateTime::from_timestamp_millis(timestamp)
@@ -1839,12 +1876,21 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
                 events,
             },
         )?;
-        let response = json!({
+        let mut response = json!({
             "changeEventUid": payload.event_uid,
             "maintenanceTransactionId": append.narrative.transaction_id,
             "undoJournalId": undo_journal_id,
         });
+        if let Some(result) = &capture_result {
+            response["skippedCount"] = json!(result.skipped);
+            response["missingEdgeCount"] = json!(result.missing_edges);
+            response["branchFailed"] = json!(result.branch_failed);
+        }
         insert_idempotent_response(&tx, &idempotency_request, &project_id, &response)?;
+        // The idempotency ledger must stay content-free.
+        if let Some(encoded) = capture_result.and_then(|result| result.captured) {
+            response["captured"] = Value::String(encoded);
+        }
         let creates_entry = payload.kind == "extract-frame-to-codex"
             || (payload.kind == "promote-sticky"
                 && payload.target_type.as_deref() == Some("codex"));
@@ -1858,6 +1904,9 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
         Ok(response)
     })
 }
+
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1901,7 +1950,7 @@ mod tests {
         .expect("digest canonical relation snapshot")
     }
 
-    fn fixture() -> Database {
+    pub(super) fn fixture() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(
@@ -1959,6 +2008,8 @@ mod tests {
             span_ids: vec![],
             sticky_position_ids: vec![],
             sticky_ids: vec![],
+            position_ids: vec![],
+            captured: None,
             codex_id: None,
             frame_id: None,
             content: None,
