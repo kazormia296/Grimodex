@@ -50,8 +50,19 @@ function makeSearchPrefix(chunkText: string): string {
   const firstNl = chunkText.indexOf("\n");
   const line = firstNl >= 0 ? chunkText.slice(0, firstNl) : chunkText;
   const trimmed = line.trim();
-  if (trimmed.length < MIN_PREFIX_CHARS) return "";
-  return trimmed.slice(0, MAX_PREFIX_CHARS);
+  // 60 単位で切ると、補助漢字（サロゲートペア）や結合文字の途中で切れる。書記素の境界まで戻す。
+  const cut = graphemeCutAtOrBefore(trimmed, MAX_PREFIX_CHARS);
+  if (cut < MIN_PREFIX_CHARS) return "";
+  return trimmed.slice(0, cut);
+}
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** `limit` 単位以内で、書記素の境界にある最も後ろの位置。 */
+function graphemeCutAtOrBefore(text: string, limit: number): number {
+  if (text.length <= limit) return text.length;
+  const segment = graphemes.segment(text).containing(limit);
+  return segment ? segment.index : text.length;
 }
 
 interface FlattenResult {

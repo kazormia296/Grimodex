@@ -603,6 +603,23 @@ describe("SnippetPanel", () => {
     expect(setData).toHaveBeenCalledWith("text/plain", "一行目\n二行目");
   });
 
+  it("ドラッグの text/plain は平文のタグ例を残し、独自の形式は今のまま", () => {
+    const html = "<p> の閉じは </p>、強調は <em>x</em>";
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content: html })],
+    });
+    render(<SnippetPanel />);
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    screen.getByTestId("snippet-item-snippet-1").dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith("text/plain", html);
+    expect(setData).toHaveBeenCalledWith(
+      "application/x-grimodex-snippet",
+      expect.stringContaining(`"content":"${html}"`),
+    );
+  });
+
   it("sets dataTransfer on drag start", () => {
     useSnippetStore.setState({
       entries: [fakeSnippet({ id: "snippet-1", content: "ドラッグ内容" })],

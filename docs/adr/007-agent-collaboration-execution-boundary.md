@@ -56,7 +56,7 @@ Task / AgentRun
 
 未承認のWorkspace OperationはCanonical mutationではなく、Canonical Change Feedへ
 記録しない。全文CRDT共同編集は、実際の複数人共同編集またはoffline multi-device要件が
-発生するまで明示的にDeferredとする。
+発生するまで明示的にDeferredとする。理由と範囲は[ADR 016](016-single-writer-authority.md)を参照する。
 
 ### 2. WorkTask、AgentRun、Workspace、Evidenceを別authorityとして扱う
 

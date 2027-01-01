@@ -97,6 +97,7 @@ describe("migrateAppSettingsToScopedStores", () => {
   it("migrates project keys to project_settings", async () => {
     const { setSetting, getProjectSetting } = await import("./api");
     await setSetting("export.format", "docx");
+    await setSetting("export.paragraphIndent", "fullwidth-space");
     await setSetting("editor.targetCharCount", "40000");
 
     const { migrateAppSettingsToScopedStores } = await import("./migration");
@@ -108,6 +109,10 @@ describe("migrateAppSettingsToScopedStores", () => {
     expect(
       await getProjectSetting("default-project", "editor.targetCharCount"),
     ).toBe("40000");
+    // 旧共通の字下げは既定の作品の指定とも限らない。
+    expect(
+      await getProjectSetting("default-project", "export.paragraphIndent"),
+    ).toBeNull();
     // Global keys should not leak into project_settings
     expect(
       await getProjectSetting("default-project", "editor.fontFamily"),

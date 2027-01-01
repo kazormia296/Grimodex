@@ -49,6 +49,7 @@ import {
 import { isElectron } from "@/lib/tauri";
 import { fetchChatRecall } from "@/features/chat/chatRecall";
 import { planChatContext } from "@/features/chat/context/chatContextPlanner";
+import type { RequiredSceneContext } from "@/features/chat/context/contextPlannerDeps";
 import { createDefaultContextPlannerDeps } from "@/features/chat/context/defaultContextPlannerDeps";
 import {
   createNonSceneContextPlannerDeps,
@@ -83,8 +84,12 @@ import {
   loadSceneContent,
   loadSceneContents,
   loadScenesFull,
+  type TreeNode,
 } from "@/features/tree/api";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { awaitPendingSceneWriteStrict } from "@/features/tree/pendingSceneWrites";
+import { saveDocumentsForEntity } from "@/features/editor/editorSaveRegistry";
+import { flushAutoSavesForEntity } from "@/hooks/useAutoSave";
 import {
   listCodexContextMetadata,
   listCodexContextSnapshot,
@@ -169,13 +174,17 @@ import {
   useRelationPathAttachmentStore,
 } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
-import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getWorkspaceBindingRevision,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 
 const PLOT_THREAD_MAX_MARKERS = 24;
 
 /** 送る前に採った、場面の組み立ての入力（同期の値だけ）。 */
 interface CapturedSceneSource {
   projectId: string;
+  noteScopeCurrent: () => boolean;
   sceneId: string;
   treeNodes: TreeNodeData[];
   temporalResolution: CapturedNonSceneContext["temporalResolution"];
@@ -314,6 +323,7 @@ function isHiddenNoteNode(node: {
 interface HiddenNotes {
   ids: Set<string>;
   titles: Set<string>;
+  unavailable: Set<string>;
 }
 
 /**
@@ -327,7 +337,11 @@ async function resolveHiddenNoteIds(
   screenNodes: readonly TreeNodeData[],
 ): Promise<HiddenNotes> {
   const notes = screenNodes.filter((node) => node.nodeType === "note");
-  const result: HiddenNotes = { ids: new Set(), titles: new Set() };
+  const result: HiddenNotes = {
+    ids: new Set(),
+    titles: new Set(),
+    unavailable: new Set(),
+  };
   if (notes.length === 0) return result;
   let savedById: Map<
     string,
@@ -348,6 +362,9 @@ async function resolveHiddenNoteIds(
       isHiddenNoteNode(node);
     if (!excluded) continue;
     result.ids.add(node.id);
+    if (saved?.nodeType !== "note" && !isHiddenNoteNode(node)) {
+      result.unavailable.add(node.id);
+    }
     const title = saved ? saved.title : node.title;
     if (title) result.titles.add(title);
   }
@@ -398,6 +415,40 @@ interface SceneContextLoad {
   excluded: boolean;
 }
 
+type ReadNote = (id: string) => Promise<TreeNode | undefined>;
+
+/** 木の本文は作品を開いた時点の値。選んだノートだけ、保存後の行で除外も確かめ直す。 */
+async function readSavedNote(
+  id: string,
+  input: ChatContextPreparationInput,
+  current: () => boolean,
+) {
+  try {
+    if (input.purpose === "send") {
+      if (!current()) return;
+      await saveDocumentsForEntity("tree", id);
+      if (!current()) return;
+      await flushAutoSavesForEntity("tree", id);
+    }
+    await awaitPendingSceneWriteStrict(id);
+    if (!current()) return;
+    const row = await getNode(id);
+    if (
+      current() &&
+      row?.id === id &&
+      row.projectId === input.projectId &&
+      row.nodeType === "note" &&
+      row.archivedAt == null &&
+      !isHiddenNoteNode(row)
+    ) {
+      return row;
+    }
+  } catch {
+    // 保存できなかった時も、最後に読めた本文には戻らない。
+    return undefined;
+  }
+}
+
 /**
  * 今の場面の中身を、保存の値で読む。除外のノートは中身を読まず、空の場面を返す。
  * 保存が読めない・無い時、画面で既知のノートは除外として空で返す。それ以外は
@@ -407,10 +458,14 @@ async function fetchSceneContext(
   sceneId: string,
   expectedProjectId: string,
   screenNode: TreeNodeData | undefined,
+  readNote: ReadNote,
 ): Promise<SceneContextLoad | null> {
   let node: Awaited<ReturnType<typeof getNode>>;
   try {
-    node = await getNode(sceneId);
+    node =
+      screenNode?.nodeType === "note"
+        ? await readNote(sceneId)
+        : await getNode(sceneId);
   } catch {
     node = undefined;
   }
@@ -430,6 +485,9 @@ async function fetchSceneContext(
   try {
     content = await loadSceneContent(sceneId);
   } catch {
+    if (screenNode?.nodeType === "note") {
+      return { scene: excludedSceneContext(sceneId), excluded: true };
+    }
     return null;
   }
   return {
@@ -558,6 +616,47 @@ function preparedNonSceneResult(
   };
 }
 
+/** 言及・常時の重複と会話ごとの除外を解決した後、予算を計算する前に本文を入れる。 */
+async function fillSelectedNoteBodies(
+  context: RequiredSceneContext,
+  request: SceneTurnContextRequest,
+  readNote: ReadNote,
+  unavailable: Set<string>,
+) {
+  const { promptInput } = context;
+  const notes = promptInput.noteEntries ?? [];
+  if (!notes.length && !unavailable.size) return context;
+  const bodies = await Promise.all(
+    notes.map(async ({ id }) => {
+      if (id === request.sceneId) return request.sourceSnapshot.scene.content;
+      const row = await readNote(id);
+      return row && prosemirrorToText(row.content);
+    }),
+  );
+  promptInput.noteEntries = notes.flatMap((note, index) => {
+    const content = bodies[index];
+    if (content !== undefined) return [{ ...note, content }];
+    unavailable.add(note.id);
+    return [];
+  });
+  if (!unavailable.size) return context;
+  const excluded = new Set(request.excludedAutoEntryIds);
+  for (const id of unavailable) {
+    if (id !== request.sceneId && excluded.has(id)) continue;
+    (promptInput.contextDecisions ??= []).push({
+      key: `note:${id}`,
+      status: "unavailable",
+      reason: "missing-source",
+      tokensBefore: 0,
+      tokensAfter: 0,
+    });
+  }
+  context.stableCodexIds = context.stableCodexIds.filter(
+    (id) => !unavailable.has(id),
+  );
+  return context;
+}
+
 async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
@@ -569,17 +668,28 @@ async function prepareCapturedScene(
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
+  const screenNode = screenNodes.find((node) => node.id === sceneId);
+  const visibility = resolveHiddenNoteIds(input.projectId, screenNodes);
+  const readNote = async (id: string) => {
+    if ((await visibility).ids.has(id)) return;
+    return readSavedNote(id, input, captured.source.noteScopeCurrent);
+  };
   const [hiddenNotes, sceneLoad, project] = await Promise.all([
-    resolveHiddenNoteIds(input.projectId, screenNodes),
-    fetchSceneContext(
-      sceneId,
-      input.projectId,
-      screenNodes.find((node) => node.id === sceneId),
-    ),
+    visibility,
+    fetchSceneContext(sceneId, input.projectId, screenNode, readNote),
     fetchRequiredProjectContext(input.projectId),
   ]);
   const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
   if (!sceneLoad) throw new Error("required scene context is unavailable");
+  if (
+    sceneLoad.excluded &&
+    screenNode?.nodeType === "note" &&
+    !hiddenNoteIds.has(sceneId)
+  ) {
+    hiddenNoteIds.add(sceneId);
+    hiddenNoteTitles.add(screenNode.title);
+    hiddenNotes.unavailable.add(sceneId);
+  }
   const sceneExcluded = sceneLoad.excluded || hiddenNoteIds.has(sceneId);
   const scene = sceneExcluded ? excludedSceneContext(sceneId) : sceneLoad.scene;
   const sourceDeps = createProductionSceneSourceDeps({
@@ -637,8 +747,8 @@ async function prepareCapturedScene(
     {
       scene: createDefaultContextPlannerDeps({
         renderPrompt,
-        collectRequiredSceneContext: (sourceRequest) =>
-          collectSceneContext(
+        collectRequiredSceneContext: async (sourceRequest) => {
+          const context = await collectSceneContext(
             sourceRequest,
             input.omitUnboundedConversationContext
               ? {
@@ -648,7 +758,14 @@ async function prepareCapturedScene(
                 }
               : sourceDeps,
             AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
-          ),
+          );
+          return fillSelectedNoteBodies(
+            context,
+            sourceRequest,
+            readNote,
+            hiddenNotes.unavailable,
+          );
+        },
       }),
     },
     {
@@ -1415,11 +1532,11 @@ function captureTreeNodes(
         node.projectId === projectId ||
         (normalizeMissingProjectId && !node.projectId),
     )
-    .map((node) =>
-      normalizeMissingProjectId && !node.projectId
-        ? { ...node, projectId }
-        : { ...node },
-    );
+    .map((node) => ({
+      ...node,
+      projectId,
+      ...(node.nodeType === "note" ? { content: "" } : {}),
+    }));
 }
 
 function createProductionSceneSourceDeps(input: {
@@ -1534,6 +1651,8 @@ function captureSceneContext(
   const sceneId = input.effectiveSceneId;
   if (!sceneId) throw new Error("scene context authority mismatch");
   const treeNodes = captureTreeNodes(input.projectId, false);
+  const projectRevision = getProjectRevision();
+  const workspaceRevision = getWorkspaceBindingRevision();
   const temporalResolution = cloneTemporalResolution();
   const plotThreads = capturePlotThreadMemberships(sceneId);
   const unplacedBeats = useUnplacedBeatsStore
@@ -1551,6 +1670,9 @@ function captureSceneContext(
     },
     source: {
       projectId: input.projectId,
+      noteScopeCurrent: () =>
+        getProjectRevision() === projectRevision &&
+        getWorkspaceBindingRevision() === workspaceRevision,
       sceneId,
       treeNodes,
       temporalResolution,
