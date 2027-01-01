@@ -14,19 +14,14 @@ vi.mock("./shellCommands.js", () => ({
   registerShellBridgeHandlers: vi.fn(),
 }));
 
-// e1 の詳細を AI が読んだ後の回にする。読みの確認は agentEventReads.pipeline.spec.ts で見る。
-vi.mock("../shared/agentEventReads.js", async (original) => {
-  const actual =
-    await original<typeof import("../shared/agentEventReads.js")>();
-  return {
-    ...actual,
-    createAgentToolLoop: () => {
-      const loop = actual.createAgentToolLoop();
-      loop.noteWritten("e1", 1);
-      return loop;
-    },
-  };
-});
+/** e1 の詳細を AI が読んだ後の回にする。 */
+const readEvents = vi.hoisted(() => new Map([["e1", 1]]));
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 
 afterEach(() => vi.useRealTimers());
 const tools = [

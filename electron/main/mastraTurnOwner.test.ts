@@ -22,18 +22,12 @@ import {
 const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
 /** AI が詳細を読んだ事にする出来事とその版。 */
 const readEvents = vi.hoisted(() => new Map<string, number>());
-vi.mock("../shared/agentEventReads.js", async (original) => {
-  const actual =
-    await original<typeof import("../shared/agentEventReads.js")>();
-  return {
-    ...actual,
-    createAgentToolLoop: () => {
-      const loop = actual.createAgentToolLoop();
-      for (const [id, version] of readEvents) loop.noteWritten(id, version);
-      return loop;
-    },
-  };
-});
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 
 vi.mock("./agentWriteTicket.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./agentWriteTicket.js")>();

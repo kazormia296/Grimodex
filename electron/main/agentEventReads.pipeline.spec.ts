@@ -626,6 +626,17 @@ describe.each([
     expect(await event(String(gone.input.eventId))).toBeNull();
   });
 
+  it("読まずに頼んだ削除は、案内に従って詳細を読めば、同じ回の中で進む", async () => {
+    const id = await aiEvent();
+    begin.mockClear();
+    const replies = await run([[remove(id)], [detail(id)], [remove(id)]]);
+    expect(replies[0]).toBe(readFirst(id));
+    expect(replies[1]).toContain(id);
+    succeeded(replies[2]);
+    expect(begin).toHaveBeenCalledTimes(asksAuthor ? 1 : 0);
+    expect(await event(id)).toBeNull();
+  });
+
   it("読んだ後に別の会話の AI が変えた出来事の削除は、作者が今の内容を見て承認した時だけ消す", async () => {
     const id = await aiEvent();
     begin.mockClear();

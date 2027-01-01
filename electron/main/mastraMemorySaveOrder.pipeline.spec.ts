@@ -51,6 +51,14 @@ import { createProfileEgressGate } from "./profileEgress.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const windows = vi.hoisted(() => vi.fn((): unknown[] => []));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("electron", () => ({
   BrowserWindow: { getAllWindows: windows },
   dialog: {},
@@ -1362,6 +1370,8 @@ it.each([
       title: "Event",
       startTime: 0,
     });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const rows = (sql: string) => f.db.prepare(sql).all();
     const undoEntries = async () =>
       (await rows("SELECT * FROM undo_journal")).length;
