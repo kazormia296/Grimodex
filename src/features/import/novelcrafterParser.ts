@@ -406,7 +406,22 @@ function parseNovelBody(
 
   const text = strFromU8(novelMd).replace(/\r\n/g, "\n");
   const lines = text.split("\n");
+  const fenced = splitNovelBody(lines, true);
+  // 閉じないフェンスは、後ろの章と場面の見出しをすべて本文に飲み込むので、
+  // フェンスが無い物として数え直す（見出しは今までどおり区切りになる）。
+  const result = fenced.fenceOpenAtEnd ? splitNovelBody(lines, false) : fenced;
+  return {
+    chapters: result.chapters,
+    skippedBodyLines: result.skippedBodyLines,
+  };
+}
 
+function splitNovelBody(
+  lines: string[],
+  useFences: boolean,
+): Pick<ParseResult, "chapters" | "skippedBodyLines"> & {
+  fenceOpenAtEnd: boolean;
+} {
   const chapters: ParsedChapter[] = [];
   let currentChapter: ParsedChapter | null = null;
   let currentScene: ParsedScene | null = null;
@@ -423,7 +438,7 @@ function parseNovelBody(
 
   for (const line of lines) {
     // Only a bare run of the same marker, at least as long, closes a fence.
-    const delimiter = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    const delimiter = useFences ? /^ {0,3}(`{3,}|~{3,})/.exec(line) : null;
     if (delimiter) {
       const marker = delimiter[1];
       const rest = line.slice(delimiter[0].length);
@@ -473,7 +488,7 @@ function parseNovelBody(
 
   flushScene();
 
-  return { chapters, skippedBodyLines };
+  return { chapters, skippedBodyLines, fenceOpenAtEnd: fence !== "" };
 }
 
 // ─────────────────────────────────────────────────────────────────

@@ -510,6 +510,25 @@ by Author
       expect(parsed.skippedBodyLines).toBe(0);
     });
 
+    it("閉じないフェンスがあっても、後ろの章と場面の見出しは区切りとして残す", () => {
+      const novel =
+        "## Act\n### First\n```\ncode\n### Still a scene?\nBODY\n## Act 2\n### Second\nNext";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "First", body: "```\ncode" },
+            { title: "Still a scene?", body: "BODY" },
+          ],
+        },
+        {
+          title: "Act 2",
+          scenes: [{ title: "Second", body: "Next" }],
+        },
+      ]);
+    });
+
     it("章見出しから最初の場面までに読み飛ばす本文だけを数える", () => {
       const novel =
         "# Title\nby Author\n## Act\n\nIntro\n### Scene\nBody\n## Act 2\n  \nOutro";
