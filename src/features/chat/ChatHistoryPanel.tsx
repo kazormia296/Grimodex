@@ -52,6 +52,7 @@ export function ChatHistoryPanel() {
   const {
     sessions,
     isLoading,
+    loadFailed,
     searchQuery,
     searchResults,
     isSearchMode,
@@ -213,9 +214,12 @@ export function ChatHistoryPanel() {
       <PanelHeader
         panelId="chat-history"
         actions={
-          <span className="text-[10px] text-muted-foreground">
-            {isSearchMode ? `${totalHits} hits` : `${totalCount} sessions`}
-          </span>
+          // 読めていない時は、0 件という数を出さない。
+          (isSearchMode || !loadFailed || sessions.length > 0) && (
+            <span className="text-[10px] text-muted-foreground">
+              {isSearchMode ? `${totalHits} hits` : `${totalCount} sessions`}
+            </span>
+          )
         }
       />
 
@@ -385,7 +389,15 @@ export function ChatHistoryPanel() {
         {/* Normal grouped list */}
         {!isSearchMode && (
           <>
-            {filteredSessions.length === 0 && !isLoading && (
+            {loadFailed && (
+              <p
+                role="alert"
+                className="py-4 text-center text-xs text-destructive"
+              >
+                {t("chat.loadSessionsFailed")}
+              </p>
+            )}
+            {filteredSessions.length === 0 && !isLoading && !loadFailed && (
               <p className="py-8 text-center text-xs text-muted-foreground">
                 {t("chat.noSessions")}
               </p>
