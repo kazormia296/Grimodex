@@ -104,7 +104,7 @@ export async function judgeCandidates(
   const result = new Map<string, CandidateJudgment>();
   // 分析系 LLM は analysis policy で gate (伏線/校閲と同じ)。
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return result;
-  if (candidates.length === 0) return result;
+  if (!candidates.some((c) => c.forAi)) return result;
 
   // projectId は同期的な入口で固定し、以後の await をまたいで使い回す（途中で project が
   // 切り替わっても、旧 project の候補を新 project の id で送らない）。
@@ -140,30 +140,30 @@ export async function judgeCandidates(
     throw new CandidateJudgmentHiddenCheckFailedError();
   }
 
-  // 候補そのもの（surface・lemma）が hidden の名前・別名と同じなら、その候補も送らない
-  // （呼び側が hidden を除いた entries を渡しても、entries に含まれる hidden とは照合できる）。
   const hiddenKeys = knownNameSet(hiddenEntries);
-  const sendableCandidates = candidates.filter(
-    (c) =>
-      !hiddenKeys.has(candidateKey(c.surface)) &&
-      !hiddenKeys.has(candidateKey(c.lemma)),
-  );
+  const sendableCandidates = [];
+  const displayKeys = new Map<string, string>();
+  for (const { surface, lemma, forAi } of candidates) {
+    if (!forAi) continue;
+    if (
+      [surface, lemma, forAi.surface, forAi.lemma].some((name) =>
+        hiddenKeys.has(candidateKey(name)),
+      )
+    )
+      continue;
+    sendableCandidates.push(forAi);
+    displayKeys.set(candidateKey(forAi.surface), candidateKey(surface));
+    if (sendableCandidates.length === MAX_CANDIDATES) break;
+  }
   if (sendableCandidates.length === 0) return result;
 
   const knownIds = new Set(sendableEntries.map((e) => e.id));
   // LLM が入力に無い surface を返した場合 (hallucination) を弾く照合先。
-  const validSurfaces = new Set(
-    sendableCandidates.map((c) => candidateKey(c.surface)),
-  );
+  const validSurfaces = new Set(displayKeys.keys());
   const prompt = getPromptCatalog(
     lang,
   ).codexJudgment.buildCandidateJudgmentPrompt({
-    candidates: sendableCandidates.slice(0, MAX_CANDIDATES).map((c) => ({
-      surface: c.surface,
-      lemma: c.lemma,
-      count: c.count,
-      context: c.context,
-    })),
+    candidates: sendableCandidates,
     existingEntries: sendableEntries.slice(0, MAX_ENTRIES).map((e) => ({
       id: e.id,
       name: e.name ?? "",
@@ -198,8 +198,12 @@ export async function judgeCandidates(
   });
 
   const parsed = parseJudgmentResponse(response.text, validSurfaces, knownIds);
-  if (parsed.size === 0) throw new CandidateJudgmentNoValidResultError();
-  return parsed;
+  for (const [key, judgment] of parsed) {
+    const displayKey = displayKeys.get(key);
+    if (displayKey) result.set(displayKey, judgment);
+  }
+  if (result.size === 0) throw new CandidateJudgmentNoValidResultError();
+  return result;
 }
 
 /**

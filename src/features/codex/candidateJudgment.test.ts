@@ -57,6 +57,7 @@ function cand(surface: string): CodexCandidate {
     count: 2,
     firstSceneId: "s1",
     context: "ctx",
+    forAi: { surface, lemma: surface, count: 2, context: "ctx" },
   };
 }
 
@@ -106,6 +107,86 @@ describe("judgeCandidates", () => {
     expect(createHash("sha256").update(prompt, "utf8").digest("hex")).toBe(
       "4c9060b46dc7ee61fe6db36b84bc8da015c875218b1494275d54d88918588e11",
     );
+  });
+
+  it("地の文での初出と回数を使い、言及だけの候補は判定しない", async () => {
+    aiReturns([
+      { surface: "京都", suggestedType: "location" },
+      { surface: "大阪", suggestedType: "location" },
+    ]);
+    const result = await judgeCandidates(
+      [
+        { ...cand("大阪"), forAi: null },
+        {
+          ...cand("京都"),
+          context: "京都は@大阪と@c2の間だ。",
+          forAi: {
+            surface: "京都",
+            lemma: "キョウト",
+            count: 1,
+            context: "京都は　と　の間だ。",
+          },
+        },
+      ],
+      [],
+    );
+    const prompt = mockSend.mock.calls[0][0][0].content as string;
+    expect(prompt).toContain(
+      "- surface=京都 (出現1回)\n  文脈: 京都は　と　の間だ。",
+    );
+    expect(prompt).not.toMatch(/大阪|c2/);
+    expect([...result.keys()]).toEqual(["京都"]);
+  });
+
+  it.each([null, undefined])(
+    "forAi が %s だけなら送信しない",
+    async (forAi) => {
+      const candidate = { ...cand("京都"), forAi: null };
+      if (forAi === undefined) Reflect.deleteProperty(candidate, "forAi");
+      aiReturns([{ surface: "京都", suggestedType: "location" }]);
+      expect(await judgeCandidates([candidate], [])).toEqual(new Map());
+      expect(mockSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["surface", "lemma"])(
+    "評価用の %s だけが対象外の別名と一致しても送信しない",
+    async (field) => {
+      mockHidden.mockResolvedValue(new Set(["e1"]));
+      aiReturns([{ surface: "京都", suggestedType: "location" }]);
+      const candidate = cand("京都");
+      const forAi = { ...candidate, [field]: "古都" };
+      const result = await judgeCandidates(
+        [{ ...candidate, forAi }],
+        [{ id: "e1", name: "都", aliases: '["古都"]' }],
+      );
+      expect(result.size).toBe(0);
+      expect(mockSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("対象を絞った後の先頭50語だけを照合し、画面のキーで返す", async () => {
+    aiReturns(
+      ["東の都", "東京", "町48", "町49"].map((surface) => ({
+        surface,
+        suggestedType: "location",
+        summary: surface,
+      })),
+    );
+    const result = await judgeCandidates(
+      [
+        { ...cand("大阪"), forAi: null },
+        { ...cand("東京"), forAi: cand("東の都").forAi },
+        ...Array.from({ length: 50 }, (_, i) => cand(`町${i}`)),
+      ],
+      [],
+    );
+    const prompt = mockSend.mock.calls[0][0][0].content as string;
+    expect(prompt).toContain("surface=東の都");
+    expect(prompt).toContain("surface=町48");
+    expect(prompt).not.toMatch(/東京|町49/);
+    expect([...result.keys()]).toEqual(["東京", "町48"]);
+    expect(result.get("東京")?.summary).toBe("東の都");
   });
 
   it("種別を正規化採用し、不正種別は捨て、未知 aliasOfId は null に倒す", async () => {

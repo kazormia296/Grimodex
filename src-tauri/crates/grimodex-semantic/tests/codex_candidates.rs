@@ -71,3 +71,88 @@ fn semantic_paragraphs_keep_mentions_ruby_and_images() {
         ["@京都から@東口@朝橋\u{fffc}"]
     );
 }
+
+fn for_ai(result: &[CodexCandidate], surface: &str) -> Value {
+    let candidate = result.iter().find(|c| c.surface == surface).unwrap();
+    serde_json::to_value(candidate)
+        .unwrap()
+        .get("forAi")
+        .expect("forAi is present even when null")
+        .clone()
+}
+
+#[test]
+fn ai_context_spans_codex_mentions_with_and_without_labels() {
+    let result = candidates(
+        &[json!([
+            {"type":"text","text":"京都は"},
+            {"type":"mention","attrs":{"kind":"codex","label":"大阪","id":"c1"}},
+            {"type":"text","text":"と"},
+            {"type":"mention","attrs":{"id":"c2"}},
+            {"type":"text","text":"の間だ。"}
+        ])],
+        1,
+    );
+    assert_eq!(for_ai(&result, "京都")["context"], "京都は　と　の間だ。");
+}
+
+#[test]
+fn mention_only_candidate_is_display_only() {
+    let result = candidates(&[json!([{"type":"mention","attrs":{"label":"京都"}}])], 1);
+    assert_eq!(for_ai(&result, "京都"), Value::Null);
+}
+
+#[test]
+fn ai_uses_the_first_prose_occurrence_even_below_display_minimum() {
+    let result = candidates(
+        &[
+            json!([{"type":"mention","attrs":{"label":"京都"}}]),
+            json!([{"type":"text","text":"京都は晴れ。"}]),
+        ],
+        2,
+    );
+    assert_eq!(result[0].count, 2);
+    assert_eq!(result[0].first_scene_id, "s0");
+    assert_eq!(
+        for_ai(&result, "京都"),
+        json!({"surface":"京都","lemma":"キョウト","count":1,"context":"京都は晴れ。"})
+    );
+}
+
+#[test]
+fn codex_mention_separates_adjacent_words_in_one_sentence() {
+    let result = candidates(
+        &[json!([
+            {"type":"text","text":"東京から東"},
+            {"type":"mention","attrs":{"kind":"codex","label":"の"}},
+            {"type":"text","text":"京へ。"}
+        ])],
+        1,
+    );
+    let ai = for_ai(&result, "東京");
+    assert_eq!(ai["count"], 1);
+    assert_eq!(ai["context"], "東京から東　京へ。");
+}
+
+#[test]
+fn ai_context_keeps_scene_mentions() {
+    let result = candidates(
+        &[json!([
+            {"type":"mention","attrs":{"kind":"codex","id":"c"}},
+            {"type":"text","text":"京都の"},
+            {"type":"mention","attrs":{"kind":"scene","label":"朝"}}
+        ])],
+        1,
+    );
+    assert_eq!(for_ai(&result, "京都")["context"], "京都の@朝");
+}
+
+#[test]
+fn ai_matches_display_for_plain_prose() {
+    let result = candidates(&[json!([{"type":"text","text":"京都は晴れ。"}])], 1);
+    let c = &result[0];
+    assert_eq!(
+        for_ai(&result, "京都"),
+        json!({"surface":c.surface,"lemma":c.lemma,"count":c.count,"context":c.context})
+    );
+}
