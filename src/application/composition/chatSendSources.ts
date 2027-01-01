@@ -129,7 +129,6 @@ export function chatSendSources(
   return {
     projectId,
     explicitCodexIds,
-    hasBodyMentions: names.size > 0,
     checkChatCodex:
       codexCheck &&
       ((snapshot, manualOnly) => {

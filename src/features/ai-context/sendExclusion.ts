@@ -35,7 +35,6 @@ export interface SendSources<T> {
     manualOnly: Set<string>,
   ) => ReadonlySet<string>;
   codexIds: readonly string[];
-  hasBodyMentions?: boolean;
   explicitCodexIds?: ReadonlySet<string>;
   notes?: NoteSelection & { ids: readonly string[] };
   summaries?: CodexSummarySources;

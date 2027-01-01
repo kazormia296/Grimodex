@@ -44,18 +44,13 @@ export async function checkedSend<T, R>(
       const before = revision();
       if (pass && previous !== before) throw new AiVisibilityUnconfirmedError();
       const rebuild = count() > 0;
-      const rebuiltNames =
-        rebuild && (sources.hasBodyMentions || omitted.manualOnly.size > 0);
       attempt = {
         replacement: rebuild ? sources.without(omitted) : undefined,
         async confirm(audit) {
           pending = audit;
           try {
             const atDispatch = await check();
-            if (revision() !== before) {
-              unconfirmed = rebuiltNames;
-              return false;
-            }
+            if (revision() !== before) return false;
             // 除外以外で公開条件が狭まった場合は従来どおり送信を止める。
             if (!allow()) throw new AiVisibilityUnconfirmedError();
             allow = atDispatch;

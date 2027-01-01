@@ -669,7 +669,6 @@ export function createMastraTurnAttempt(
         let checked = base;
         let allowSources = () => true;
         // 監査は Main が持つので、送らずに組み直しても、画面で閉じる要求は無い。
-        let rebuiltForAdmission = false;
         const confirmSources = async (sources: ChatSendSources) => {
           const before = omittedCount();
           const hidden = omitted.codex.size;
@@ -683,9 +682,6 @@ export function createMastraTurnAttempt(
             if (!allowSources())
               throw new dependencies.AiVisibilityUnconfirmedError();
           } else {
-            if (rebuiltForAdmission)
-              throw new dependencies.AiVisibilityUnconfirmedError();
-            rebuiltForAdmission = true;
             const system = sources.without(omitted);
             rebuilt = system;
             checked = {
@@ -736,9 +732,6 @@ export function createMastraTurnAttempt(
             )
               break;
             dispatched = false;
-            // 本文の名前を組み直した回は、空き待ちでも二度目を許さない。
-            if (!sources?.hasBodyMentions && !omitted.manualOnly.size)
-              rebuiltForAdmission = false;
             await waitForAdmissionRetry(context.signal);
             if (context.signal.aborted) {
               outcome = { kind: "cancelled-before-dispatch" };

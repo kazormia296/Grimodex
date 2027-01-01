@@ -68,9 +68,14 @@ export function sceneBodySections(
       const total = current.content.length + mentioned.content.length;
       let cut = 0;
       if (kept !== l3) {
-        const prefix = kept.match(s.trimMarkers.l3.bodyHeaderRegex)?.[1];
+        const { bodyHeaderRegex } = s.trimMarkers.l3;
+        const prefix = kept.match(bodyHeaderRegex)?.[1];
         const tail = prefix ? kept.length - prefix.length : 0;
         cut = Math.max(0, total + tabLength - tail);
+        // 見出しと同じ行が本文の中にあると、その行までの本文も残る。
+        // 残った範囲を 1 か所に決められないので、本文の全部を照合の対象にする。
+        const head = l3.match(bodyHeaderRegex)?.[1].length ?? 0;
+        if (prefix && head > l3.length - tabLength - total) cut = 0;
       }
       const tailOf = (body: Body, start: number) =>
         start > 0 ? bodyRange(body, start, body.content.length) : body;
