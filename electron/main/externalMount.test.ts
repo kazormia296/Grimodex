@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -362,6 +363,8 @@ describe("buildHandlers", () => {
     ).toBeNull();
   });
 
+  const mtimeOf = (file: string) => statSync(file).mtime.toISOString();
+
   async function writeFixture(initial = "alpha") {
     const { manager } = build();
     const dir = withFiles("expected");
@@ -396,7 +399,8 @@ describe("buildHandlers", () => {
 
   it("expectedContent 省略時は従来どおり書き込む", async () => {
     const { file, write } = await writeFixture();
-    await expect(write({})).resolves.toEqual({ ok: true, value: null });
+    const result = await write({});
+    expect(result).toEqual({ ok: true, value: mtimeOf(file) });
     expect(readFileSync(file, "utf8")).toBe("local");
   });
 
@@ -407,7 +411,7 @@ describe("buildHandlers", () => {
       write({ expectedContent, content: "first" }),
       write({ expectedContent, content: "second" }),
     ]);
-    expect(results).toContainEqual({ ok: true, value: null });
+    expect(results).toContainEqual({ ok: true, value: mtimeOf(file) });
     expect(results).toContainEqual({
       ok: false,
       error: "EXTERNAL_MOUNT_WRITE_CONFLICT",

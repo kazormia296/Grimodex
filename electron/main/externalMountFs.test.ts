@@ -19,6 +19,7 @@ import {
   symlinkSync,
   statSync,
   writeFileSync,
+  utimesSync,
 } from "node:fs";
 import { rename as fsRename } from "node:fs/promises";
 import os from "node:os";
@@ -357,9 +358,11 @@ describe("atomicWriteText / readTextFile / fileMtimeIso", () => {
     });
     const following = atomicWriteText(file, "recovered");
     await expect(failing).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(following).resolves.toBeUndefined();
+    await expect(following).resolves.toEqual(expect.any(String));
     expect(readFileSync(file, "utf8")).toBe("recovered");
-    await expect(atomicWriteText(file, "again")).resolves.toBeUndefined();
+    await expect(atomicWriteText(file, "again")).resolves.toEqual(
+      expect.any(String),
+    );
     expect(readFileSync(file, "utf8")).toBe("again");
     expect(tmpFiles(dir)).toEqual([]);
     expect(pendingAtomicWriteTargetCount()).toBe(0);
@@ -433,6 +436,37 @@ describe("atomicWriteText / readTextFile / fileMtimeIso", () => {
     ftruncateSync(fd, MAX_TEXT_FILE_BYTES + 1);
     closeSync(fd);
     await expect(readTextFile(file)).rejects.toThrow(/file too large to read/);
+  });
+
+  it("書いた file の mtime を返す", async () => {
+    const dir = tempDir("atomic-mtime");
+    const file = path.join(dir, "m.md");
+    writeFileSync(file, "before");
+    const old = new Date("2020-01-02T03:04:05.678Z");
+    utimesSync(file, old, old);
+    const written = await atomicWriteText(file, "after");
+    expect(written).not.toBe(old.toISOString());
+    expect(written).toBe(await fileMtimeIso(file));
+  });
+
+  it("置き換えた直後に外が書いても、自分が書いた file の mtime を返す", async () => {
+    const dir = tempDir("atomic-mtime-outside");
+    const file = path.join(dir, "m.md");
+    writeFileSync(file, "before");
+    const outside = new Date("2030-01-02T03:04:05.678Z");
+    let own = "";
+    const written = await atomicWriteText(file, "after", {
+      renameDeps: {
+        rename: async (from, to) => {
+          await fsRename(from, to);
+          own = await fileMtimeIso(to);
+          writeFileSync(to, "outside");
+          utimesSync(to, outside, outside);
+        },
+      },
+    });
+    expect(written).toBe(own);
+    expect(await fileMtimeIso(file)).toBe(outside.toISOString());
   });
 
   it("mtime を ISO 文字列で返す", async () => {

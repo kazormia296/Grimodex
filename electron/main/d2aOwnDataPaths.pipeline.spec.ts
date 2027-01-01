@@ -246,7 +246,7 @@ async function exerciseMount(
       relPath: "note.md",
     }),
   );
-  ok(
+  const written = ok<string>(
     await rig.route("external_mount_write_file", {
       rootId: "root-1",
       relPath: "note.md",
@@ -262,6 +262,14 @@ async function exerciseMount(
   );
   expect(typeof after).toBe("string");
   expect(after >= before).toBe(true);
+  // the write reports the mtime that the next read and the next scan see.
+  expect(written).toBe(after);
+  const rescanned = ok<Scan>(
+    await rig.route("external_mount_scan", { rootId: "root-1" }),
+  );
+  expect(
+    rescanned.files.find((file) => file.relPath === "note.md")?.mtime,
+  ).toBe(written);
 
   // conflict: an outside edit moves the mtime; the FE re-reads the file and
   // then writes its resolution back.

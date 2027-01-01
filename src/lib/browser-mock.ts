@@ -29999,8 +29999,9 @@ export async function createBrowserMock(
       case "external_mount_register":
         return { dirs: [], files: [] } as T;
       case "external_mount_unregister":
-      case "external_mount_write_file":
         return undefined as T;
+      case "external_mount_write_file":
+        return new Date().toISOString() as T;
       case "external_mount_read_file":
         return "" as T;
       case "external_mount_scan":

@@ -421,12 +421,13 @@ async function syncParentDirectory(parent: string): Promise<void> {
  * Rust `atomic_write_text` と同様、tmp の symlink 追従と名前競合を防ぐ。
  * main process 内の同一 target への書込は開始順に直列化し、最後に開始した
  * 書込の内容が残る。Windows の一時的な rename 失敗は `renameWithRetry` で吸収する。
+ * 書いた file の mtime を `fileMtimeIso` と同じ形で返す。
  */
 export function atomicWriteText(
   absPath: string,
   content: string,
   options: AtomicWriteTextOptions = {},
-): Promise<void> {
+): Promise<string> {
   return runSerializedByTarget(absPath, () =>
     atomicWriteTextUnserialized(absPath, content, options),
   );
@@ -436,7 +437,7 @@ async function atomicWriteTextUnserialized(
   absPath: string,
   content: string,
   options: AtomicWriteTextOptions,
-): Promise<void> {
+): Promise<string> {
   const parent = path.dirname(absPath);
   await mkdir(parent, { recursive: true });
   const normalized = content.replace(/\r\n/g, "\n");
@@ -467,8 +468,11 @@ async function atomicWriteTextUnserialized(
     await fh.sync();
     await fh.close();
     fh = null;
+    // rename は mtime を変えない。置き換えた後に読むと、外の書込みの mtime を返しうる。
+    const mtime = await fileMtimeIso(tmpPath);
     await renameWithRetry(tmpPath, absPath, options.renameDeps);
     await syncParentDirectory(parent);
+    return mtime;
   } finally {
     await fh?.close().catch(() => undefined);
     // Do not remove a path we failed to create: it may be an attacker-owned
