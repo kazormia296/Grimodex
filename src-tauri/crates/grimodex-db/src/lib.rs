@@ -197,8 +197,37 @@ fn gzip_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::new(6));
     let mut reader = std::io::BufReader::new(input);
     std::io::copy(&mut reader, &mut encoder)?;
-    encoder.finish()?;
+    let output = encoder.finish()?;
+    sync_backup_file(&output)
+}
+
+/// 控えの中身を OS に書き切らせてから、名前を変える・古い世代を消す。失敗は呼び手まで返す
+/// （書き切れていない控えが、良い世代を押し出さないため）。
+fn sync_backup_file(file: &std::fs::File) -> anyhow::Result<()> {
+    #[cfg(test)]
+    {
+        if SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false)) {
+            anyhow::bail!("injected backup sync failure");
+        }
+    }
+    file.sync_all()?;
     Ok(())
+}
+
+/// 非 gz の控え（`.db`）の中身を同期する。
+fn sync_backup_path(path: &Path) -> anyhow::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    sync_backup_file(&file)
+}
+
+/// 名前の変更を親フォルダにも書き切らせる。開けない場所（Windows など）では無視する（best-effort）。
+fn sync_parent_dir(path: &Path) {
+    let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return;
+    };
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
 }
 
 #[cfg(test)]
@@ -890,8 +919,11 @@ impl Database {
                 gzip_file(&sqlite_tmp, &gz_tmp)?;
                 std::fs::remove_file(&sqlite_tmp)?;
                 fs_replace::rename_replace_with_retry(&gz_tmp, dest)?;
+                sync_parent_dir(dest);
             } else {
+                sync_backup_path(&sqlite_tmp)?;
                 fs_replace::rename_replace_with_retry(&sqlite_tmp, dest)?;
+                sync_parent_dir(dest);
             }
             Ok(())
         })();
