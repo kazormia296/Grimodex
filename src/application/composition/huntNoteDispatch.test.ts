@@ -1,0 +1,855 @@
+// @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { ensureTokenizer } from "@/features/chat/contextBuilder";
+import { codexPhaseRead } from "@/features/chat/context/sources/codexPhaseRead.testSupport";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import {
+  prepareChatContext,
+  registerChatContextPreparation,
+  type ChatContextPreparationInput,
+} from "@/application/chat/chatContextPreparation";
+import {
+  sendChatMessageStream,
+  sendAgentMessage,
+} from "@/features/chat/chatApi";
+import {
+  beginAiAuditExecution,
+  cancelAiAuditExecution,
+  markAiAuditDispatched,
+} from "@/features/ai-audit/api";
+import { beginNoteExclusion } from "@/features/editor/inlineAi/inlineAiPhaseBody";
+import { useAiSettingsStore } from "@/features/chat/store";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { getSceneForeshadowContext } from "@/features/foreshadow/api";
+import { loadSceneContent } from "@/features/tree/api";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { persistSceneBody } from "@/features/editor/persistSceneBody";
+import { chatContextPreparationComposition as chat } from "./chatContextPreparationComposition";
+
+const restorePreparation = registerChatContextPreparation(chat);
+
+const projectId = "fixture";
+const old = "NOTE_OLD_PRIVATE_819";
+const fresh = "NOTE_REPLACEMENT_572";
+const doc = (text: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+const scene = makeNodeData({ id: "scene", nodeType: "scene", projectId });
+function note(mode: string) {
+  return makeNodeData({
+    id: "note",
+    title: "控え",
+    projectId,
+    nodeType: "note",
+    contextMode: mode,
+    content: doc(old),
+  });
+}
+let saved = note("hidden");
+vi.mock("@/features/tree/api", async (original) => ({
+  ...(await original()),
+  getNode: async (id: string) => (id === "note" ? saved : scene),
+  listNodes: async () => [scene, saved].map(({ content: _, ...row }) => row),
+  listNoteContents: async () => new Map([["note", saved.content]]),
+  loadSceneContent: vi.fn(async (id: string) =>
+    id === "note" ? saved.content : doc("場面の文章"),
+  ),
+  loadSceneContents: async () => new Map([["note", saved.content]]),
+  updateNode: async (_id: string, patch: object) =>
+    (saved = { ...saved, ...patch }),
+}));
+vi.mock("@/features/editor/sceneBodyBundleApi", () => ({
+  saveSceneBodyBundle: async (payload: {
+    contentJson: string;
+    updatedAt: string;
+  }) => {
+    saved = { ...saved, content: payload.contentJson };
+    return {
+      contentVersion: 2,
+      contentUpdatedAt: payload.updatedAt,
+      dbTransactionCount: 1,
+      foreshadowRows: [],
+    };
+  },
+}));
+vi.mock("@/features/timelapse/bodyWriteMode", async (original) => ({
+  ...(await original()),
+  runOrdinaryTimelapseBodyReplacement: async (
+    _: unknown,
+    c: { commit: () => Promise<unknown> },
+  ) => c.commit(),
+}));
+vi.mock("@/lib/editorAnalysisScheduler", async (original) => ({
+  ...(await original()),
+  scheduleEditorAnalysisTask: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/scheduler", () => ({
+  scheduleSceneIndex: vi.fn(),
+}));
+vi.mock("@/features/project/contextAtoms", async (original) => ({
+  ...(await original()),
+  fetchProjectContext: async () => ({ title: "作品", language: "ja" }),
+}));
+const summary = "CODEX_ONLY_647";
+function person(contextMode: string) {
+  return {
+    id: "person",
+    name: "リノカ",
+    projectId,
+    type: "character",
+    parentId: null as string | null,
+    aliases: null,
+    excludedAliases: null,
+    summary,
+    content: doc("公開設定の対照"),
+    tagsCache: null,
+    contextMode,
+    childrenBudget: "compact",
+    sourceChatMessageId: null,
+    version: 7,
+    createdAt: "",
+    updatedAt: "",
+  };
+}
+let people: ReturnType<typeof person>[] = [];
+let phases: CodexEntryPhase[] = [];
+vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
+let relations: {
+  fromCodexId: string;
+  toCodexId: string;
+  relationType: string;
+}[] = [];
+vi.mock("@/db/client", () => ({
+  db: { select: () => ({ from: () => ({ where: async () => people }) }) },
+}));
+vi.mock("@/features/ai-context/sendExclusion", { spy: true });
+import { checkSendExclusions } from "@/features/ai-context/sendExclusion";
+vi.mock("@/features/codex/api", async (original) => ({
+  ...(await original<typeof import("@/features/codex/api")>()),
+  listCodexContextMetadata: async () => people,
+  listCodexContextSnapshot: async () => ({ entries: people, phases }),
+  listCodexEntriesForContextByIds: async (_projectId: string, ids: string[]) =>
+    people.filter((p) => ids.includes(p.id)),
+  updateCodexEntry: async (_projectId: string, id: string, patch: object) => {
+    people = people.map((p) =>
+      p.id === id ? { ...p, ...patch, version: p.version + 1 } : p,
+    );
+    return {
+      ...people[0],
+      __writeReceipt: {
+        undoJournalId: "fixture",
+        maintenanceTransactionId: "tx",
+      },
+    };
+  },
+}));
+vi.mock("@/features/codex/phaseApi", async (original) => ({
+  ...(await original()),
+  listPhasesByEntryIds: async (ids: string[]) =>
+    phases.filter(({ entryId }) => ids.includes(entryId)),
+  listDetailOverridesByPhaseIds: async () => [],
+}));
+vi.mock("@/features/codex/detailApi", async (original) => ({
+  ...(await original()),
+  listRawDetailValuesByEntryIds: async () => [],
+  listContextDetailsByEntryIds: async () => [],
+}));
+vi.mock("@/features/codex/rustMatcher", async (original) => ({
+  ...(await original()),
+  findMentionedEntriesAsync: async (text: string, rows: { name: string }[]) =>
+    rows.filter((r) => text.includes(r.name)),
+}));
+vi.mock("@/features/codex/codexRelationApi", async (original) => ({
+  ...(await original()),
+  listCodexRelations: async () => relations,
+}));
+vi.mock("@/features/labels/labelApi", async (original) => ({
+  ...(await original()),
+  listNodeLabels: async () => [],
+}));
+vi.mock("@/features/foreshadow/api", async (original) => ({
+  ...(await original()),
+  getSceneForeshadowContext: vi.fn(async () => ({ setups: [], payoffs: [] })),
+  listOpenForeshadowsForContext: async () => [],
+}));
+vi.mock("@/features/chronicle/api", async (original) => ({
+  ...(await original()),
+  getProjectCalendar: async () => null,
+  listEvents: async () => [],
+  listEventParticipantsForProject: async () => [],
+  listEventRelations: async () => [],
+  listSceneEventsForProject: async () => [],
+}));
+vi.mock("@/features/chat/semanticRecall", async (original) => ({
+  ...(await original()),
+  fetchSemanticRecall: async () => [],
+}));
+
+vi.mock("@/features/chat/chatRecall", async (original) => ({
+  ...(await original()),
+  fetchChatRecall: async () => [],
+}));
+vi.mock("@/features/ai-audit/api", () => ({
+  snapshotAiAuditWorkspacePath: () => "fixture.gdx",
+  beginAiAuditExecution: vi.fn(async (args) => ({
+    ...args,
+    executionId: args.executionId ?? crypto.randomUUID(),
+    startedAt: 1,
+  })),
+  markAiAuditDispatched: vi.fn(),
+  recordAiAuditPartials: vi.fn(),
+  completeAiAuditExecution: vi.fn(),
+  cancelAiAuditExecution: vi.fn(),
+  failAiAuditExecution: vi.fn(),
+}));
+const sent: {
+  command: string;
+  mode: string | null | undefined;
+  text: string;
+  executionId: string;
+}[] = [];
+beforeAll(async () => {
+  const wasm = readFileSync("node_modules/tiktoken/lite/tiktoken_bg.wasm");
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(new Uint8Array(wasm), {
+        headers: { "Content-Type": "application/wasm" },
+      }),
+  );
+  vi.spyOn(WebAssembly, "instantiateStreaming").mockImplementation(
+    async (source, imports) =>
+      WebAssembly.instantiate(await (await source).arrayBuffer(), imports),
+  );
+  await ensureTokenizer();
+  useAiSettingsStore.setState({
+    settings: {
+      ...DEFAULT_AI_SETTINGS,
+      provider: "openrouter",
+      model: "gpt-5.6",
+    },
+  });
+  const listeners = new Map<string, (payload: unknown) => void>();
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    listen(event: string, handler: (payload: unknown) => void) {
+      listeners.set(event, handler);
+      return () => listeners.delete(event);
+    },
+    async invoke(
+      command: string,
+      args: {
+        streamId: string;
+        auditContext: { executionId: string };
+        messages: { content: string }[];
+        systemCacheSegments?: string[];
+        systemVolatileTail?: string;
+      },
+    ) {
+      if (
+        command === "send_chat_message_stream" ||
+        command === "send_agent_message"
+      ) {
+        const text = [
+          ...args.messages.map((m) => m.content),
+          ...(args.systemCacheSegments ?? []),
+          args.systemVolatileTail,
+        ].join("\n");
+        sent.push({
+          command,
+          mode: saved.contextMode,
+          text,
+          executionId: args.auditContext.executionId,
+        });
+        if (command === "send_chat_message_stream")
+          listeners.get("chat:stream-error")?.({
+            streamId: args.streamId,
+            message: "fixture-stop",
+          });
+      }
+      return { ok: true, value: {} };
+    },
+  });
+});
+afterAll(() => {
+  restorePreparation();
+  publishCurrentProjectId(null);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+function load(mode: string) {
+  saved = note(mode);
+  useTreeStore.setState({ projectId, nodes: [scene, { ...saved }] });
+  usePhaseStore.getState().recomputeSceneOrder([scene]);
+}
+beforeEach(() => {
+  vi.clearAllMocks();
+  sent.length = 0;
+  usePlotThreadStore.setState({ threads: [], links: [] });
+  publishCurrentProjectId(projectId);
+  people = [];
+  phases = [];
+  relations = [];
+  useCodexStore.setState({ entries: [], completionTargets: [] });
+  load("hidden");
+});
+function request(id = "scene"): ChatContextPreparationInput {
+  return {
+    requestId: "test",
+    purpose: "send",
+    privacy: "private",
+    projectId,
+    activeProjectId: projectId,
+    sessionId: null,
+    effectiveSceneId: id,
+    activeSceneId: id,
+    chatScope: "scene",
+    scopeAnchorId: null,
+    threadFocus: null,
+    mode: "chat",
+    agentToolsAvailable: false,
+    route: null,
+    budget: { contextWindow: 16384, deliveryMode: "cache" },
+    messages: [],
+    outgoingUserMessage: "続きを考えて",
+    mentionedSceneIds: [],
+    mentionedCodexIds: [],
+    inputPinnedEntryIds: [],
+    excludedAutoEntryIds: [],
+    sessionStableCodexIds: [],
+    sessionStableContextInitialized: false,
+    includeBodies: true,
+    includeMapBoard: false,
+    mapBoardId: null,
+    trackRecallPromote: false,
+    allowSceneRecallSeedFallback: false,
+  };
+}
+async function dispatch(
+  input: ChatContextPreparationInput,
+  snapshot?: ReturnType<NonNullable<typeof chat.capture>>,
+  beforeSend?: () => void,
+) {
+  const p = await prepareChatContext(input, snapshot);
+  beforeSend?.();
+  const messages = [
+    { role: "system" as const, content: p.prompt },
+    { role: "user" as const, content: input.outgoingUserMessage },
+  ];
+  if (input.mode === "agent") {
+    await sendAgentMessage(
+      messages,
+      [],
+      {
+        projectId,
+        operationId: "agent",
+        pathId: "chat_agent_main",
+        sendSources: p.sendSources,
+      },
+      undefined,
+      p.cacheSegments,
+      null,
+      null,
+      p.volatileTail,
+    );
+  } else {
+    await sendChatMessageStream(
+      messages,
+      undefined,
+      {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      },
+      {
+        projectId,
+        operationId: "chat",
+        pathId: "chat_stream_non_agent",
+        sendSources: p.sendSources,
+      },
+      p.cacheSegments,
+      null,
+      p.volatileTail,
+    );
+  }
+  return p;
+}
+async function text(...args: Parameters<typeof dispatch>) {
+  await dispatch(...args);
+  expect(sent).toHaveLength(1);
+  return sent[0].text;
+}
+async function expectRebuilt(marker: string) {
+  const starts = vi.mocked(beginAiAuditExecution).mock;
+  expect(starts.calls).toHaveLength(2);
+  const [first, last] = await Promise.all(
+    starts.results.map(({ value }) => value),
+  );
+  expect(first.executionId).not.toBe(last.executionId);
+  expect(cancelAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
+    first,
+    expect.objectContaining({
+      metadata: expect.objectContaining({ providerDispatched: false }),
+    }),
+  );
+  expect(
+    vi.mocked(cancelAiAuditExecution).mock.invocationCallOrder[0],
+  ).toBeLessThan(starts.invocationCallOrder[1]);
+  expect(sent[0].executionId).toBe(last.executionId);
+  expect(JSON.stringify(starts.calls[0][0].request)).toContain(marker);
+  expect(JSON.stringify(starts.calls[1][0].request)).not.toContain(marker);
+}
+it("送信準備より前から除外中の Codex は初回送信に含めない", async () => {
+  people = [person("hidden")];
+  useCodexStore.setState({
+    entries: people as never,
+    completionTargets: people,
+  });
+  expect(
+    await text({ ...request(), inputPinnedEntryIds: ["person"] }),
+  ).not.toContain(summary);
+});
+for (const mode of ["chat", "agent"] as const) {
+  it(`${mode}: 除外しない場合も監査前と送出前に同じ照合を通る`, async () => {
+    load("always");
+    people = [person("always")];
+    useCodexStore.setState({
+      entries: people as never,
+      completionTargets: people,
+    });
+    const result = await text({ ...request(), mode });
+    expect(result).toContain(summary);
+    expect(result).toContain(old);
+    expect(checkSendExclusions).toHaveBeenCalledTimes(2);
+    const [first, last] =
+      vi.mocked(checkSendExclusions).mock.invocationCallOrder;
+    expect(first).toBeLessThan(
+      vi.mocked(beginAiAuditExecution).mock.invocationCallOrder[0],
+    );
+    expect(last).toBeGreaterThan(
+      vi.mocked(markAiAuditDispatched).mock.invocationCallOrder[0],
+    );
+  });
+  it(`${mode}: 監査の待ちで AI から除外した Codex の概要を初回送信に残さない`, async () => {
+    people = [person("always")];
+    useCodexStore.setState({
+      entries: people as never,
+      completionTargets: people,
+    });
+    vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+      await useCodexStore
+        .getState()
+        .update("person", { contextMode: "hidden" }, { baseVersion: 7 });
+    });
+    const result = await text({
+      ...request(),
+      mode,
+      agentToolsAvailable: mode === "agent",
+    });
+    expect(people[0].contextMode).toBe("hidden");
+    expect(useCodexStore.getState().completionTargets[0].contextMode).toBe(
+      "hidden",
+    );
+    expect(result).not.toContain(summary);
+    await expectRebuilt(summary);
+  });
+  it(`${mode}: 監査の待ちで AI から除外したノートを初回送信に残さない`, async () => {
+    load("always");
+    vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+      const finish = beginNoteExclusion("note");
+      try {
+        await useTreeStore
+          .getState()
+          .patchNode("note", { contextMode: "hidden" });
+      } finally {
+        finish();
+      }
+    });
+    const result = await text({
+      ...request(),
+      mode,
+      agentToolsAvailable: mode === "agent",
+    });
+    expect(sent[0].mode).toBe("hidden");
+    expect(useTreeStore.getState().nodes[1].contextMode).toBe("hidden");
+    expect(result).not.toContain(old);
+    await expectRebuilt(old);
+  });
+  it(`${mode}: 作り直した要求でも除外が変われば送らずに止まる`, async () => {
+    load("always");
+    people = [person("always")];
+    useCodexStore.setState({
+      entries: people as never,
+      completionTargets: people,
+    });
+    vi.mocked(markAiAuditDispatched)
+      .mockImplementationOnce(async () => {
+        saved = note("hidden");
+      })
+      .mockImplementationOnce(async () => {
+        people = [person("hidden")];
+      });
+    await expect(dispatch({ ...request(), mode })).rejects.toMatchObject({
+      aiVisibilityUnconfirmed: true,
+    });
+    expect(sent).toHaveLength(0);
+    expect(beginAiAuditExecution).toHaveBeenCalledTimes(2);
+    expect(cancelAiAuditExecution).toHaveBeenCalledTimes(2);
+    const second = JSON.stringify(
+      vi.mocked(beginAiAuditExecution).mock.calls[1][0].request,
+    );
+    expect(second).not.toContain(old);
+    expect(second).toContain(summary);
+  });
+}
+it("取消の追記中に別の項目が除外されたら次の要求を作らない", async () => {
+  load("always");
+  people = [person("always")];
+  useCodexStore.setState({
+    entries: people as never,
+    completionTargets: people,
+  });
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    saved = note("hidden");
+  });
+  vi.mocked(cancelAiAuditExecution).mockImplementationOnce(async () => {
+    people = [person("hidden")];
+  });
+  await expect(dispatch(request())).rejects.toMatchObject({
+    aiVisibilityUnconfirmed: true,
+  });
+  expect(sent).toHaveLength(0);
+  expect(beginAiAuditExecution).toHaveBeenCalledOnce();
+});
+
+it("取消の追記が失敗したら次の要求を作らない", async () => {
+  load("always");
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    saved = note("hidden");
+  });
+  vi.mocked(cancelAiAuditExecution).mockRejectedValueOnce(
+    new Error("cancel failed"),
+  );
+  await expect(dispatch(request())).rejects.toThrow("cancel failed");
+  expect(sent).toHaveLength(0);
+  expect(beginAiAuditExecution).toHaveBeenCalledOnce();
+});
+
+it("親に付けた子の名前も ID で照合し、その子だけ外す", async () => {
+  const child = {
+    ...person("mentioned"),
+    id: "child",
+    parentId: "person",
+    name: "子の名前",
+    summary: "CHILD_SUMMARY",
+  };
+  people = [person("always"), child];
+  useCodexStore.setState({
+    entries: people as never,
+    completionTargets: people,
+  });
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [people[0], { ...child, contextMode: "hidden" }];
+  });
+  const result = await text(request());
+  expect(result).toContain(summary);
+  expect(result).not.toContain(child.name);
+  await expectRebuilt(child.name);
+});
+
+it("予定ビートにだけ出る視点を監査中に除外したら、指示は残して名前を外す", async () => {
+  people = [person("mentioned")];
+  useCodexStore.setState({
+    entries: people as never,
+    completionTargets: people,
+  });
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(
+    JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "sceneBeat",
+          attrs: { id: "b1", beatType: "free", pov: "person" },
+          content: [{ type: "text", text: "港へ戻る" }],
+        },
+      ],
+    }),
+  );
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden")];
+  });
+  const result = await text(request());
+  expect(result).toContain("港へ戻る");
+  expect(result).not.toContain(people[0].name);
+  await expectRebuilt(people[0].name);
+});
+
+const codexRequest = (): ChatContextPreparationInput => ({
+  ...request(),
+  effectiveSceneId: null,
+  chatScope: "codex",
+  scopeAnchorId: "person",
+});
+
+for (const anchor of ["latest", "scene"] as const) {
+  it.each(["段階なし", "基本は非公開で後から公開", "最後の段階は非公開"])(
+    `${anchor}: %s のままなら準備した項目をどちらの照合でも外さない`,
+    async (kind) => {
+      const early = makeNodeData({ id: "early", projectId, sortOrder: "Zz" });
+      useTreeStore.setState({ nodes: [early, scene] });
+      usePhaseStore.getState().recomputeSceneOrder([early, scene]);
+      const released = kind === "基本は非公開で後から公開";
+      const { phase } = codexPhaseRead(
+        projectId,
+        released ? scene.id : early.id,
+      );
+      people = [person(released ? "hidden" : "always")];
+      if (kind !== "段階なし") phases = [{ ...phase, entryId: "person" }];
+      if (kind === "最後の段階は非公開")
+        phases.push({
+          ...phases[0],
+          id: "last",
+          anchorNodeId: scene.id,
+          contextModeOverride: "hidden",
+          summaryOverride: "非公開の概要",
+        });
+      const prepared = await dispatch(
+        anchor === "latest"
+          ? { ...codexRequest(), activeSceneId: early.id }
+          : request(),
+      );
+      expect(prepared.prompt).toContain(
+        phases.length ? phase.summaryOverride : summary,
+      );
+      expect(prepared.prompt).not.toContain("非公開の概要");
+      if (anchor === "latest") expect(prepared.scopeAnchor?.id).toBe("person");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain(prepared.prompt);
+      expect(checkSendExclusions).toHaveBeenCalledTimes(2);
+      for (const [sources, omitted] of vi.mocked(checkSendExclusions).mock
+        .calls) {
+        expect(sources.codexIds).toContain("person");
+        expect(omitted.codex.size).toBe(0);
+      }
+      expect(cancelAiAuditExecution).not.toHaveBeenCalled();
+      expect(toast.warning).not.toHaveBeenCalled();
+    },
+  );
+}
+
+it.each(["chat", "agent"] as const)(
+  "%s: 準備後に主題を隠したら監査前に外して一度だけ知らせる",
+  async (mode) => {
+    people = [person("always")];
+    const prepared = await dispatch(
+      { ...codexRequest(), mode },
+      undefined,
+      () => {
+        people = [person("hidden")];
+      },
+    );
+    expect(prepared.prompt).toContain(summary);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).not.toContain(summary);
+    expect(beginAiAuditExecution).toHaveBeenCalledOnce();
+    expect(cancelAiAuditExecution).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("chat.context.layer.FOCUS"),
+      { description: i18next.t("chat.context.decisionExcluded") },
+    );
+  },
+);
+
+it("主題に使った段階を準備後に隠したら基本が公開でも外す", async () => {
+  const { phase } = codexPhaseRead(projectId, scene.id);
+  people = [person("always")];
+  phases = [{ ...phase, entryId: "person" }];
+  const prepared = await dispatch(codexRequest(), undefined, () => {
+    phases = [{ ...phases[0], contextModeOverride: "hidden" }];
+  });
+  expect(prepared.prompt).toContain(phase.summaryOverride);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).not.toContain(phase.summaryOverride);
+  expect(toast.warning).toHaveBeenCalledOnce();
+});
+
+it("場面への自動注入を準備後に手動のみに変えたら外して知らせる", async () => {
+  people = [person("always")];
+  const prepared = await dispatch(request(), undefined, () => {
+    people = [person("suppress")];
+  });
+  expect(prepared.prompt).toContain(summary);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).not.toContain(summary);
+  expect(toast.warning).toHaveBeenCalledOnce();
+});
+
+it("手動のみの主題を明示して開いたままなら照合で外さない", async () => {
+  people = [person("suppress")];
+  expect(await text(codexRequest())).toContain(summary);
+  expect(toast.warning).not.toHaveBeenCalled();
+});
+
+it.each(["行なし", "別の作品"])(
+  "照合で主題の保存行を確認できなければ監査も送信も始めない（%s）",
+  async (reason) => {
+    people = [person("always")];
+    await expect(
+      dispatch(codexRequest(), undefined, () => {
+        people =
+          reason === "行なし" ? [] : [{ ...people[0], projectId: "other" }];
+      }),
+    ).rejects.toMatchObject({ aiVisibilityUnconfirmed: true });
+    expect(beginAiAuditExecution).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  },
+);
+
+it("Codex を開いた会話でも、監査中に除外された項目は送らない", async () => {
+  people = [person("always")];
+  useCodexStore.setState({
+    entries: people as never,
+    completionTargets: people,
+  });
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden")];
+  });
+  const result = await text(codexRequest());
+  expect(result).not.toContain(summary);
+  await expectRebuilt(summary);
+  expect(toast.warning).toHaveBeenCalledOnce();
+});
+
+it("関係をたどった行に除外した起点の名前を残さない", async () => {
+  const related = {
+    ...person("mentioned"),
+    id: "other",
+    name: "航海士",
+    summary: "",
+  };
+  people = [person("always"), related];
+  relations = [
+    { fromCodexId: "person", toCodexId: "other", relationType: "friend" },
+  ];
+  useCodexStore.setState({
+    entries: people as never,
+    completionTargets: people,
+  });
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden"), related];
+  });
+  const result = await text(request());
+  expect(
+    JSON.stringify(vi.mocked(beginAiAuditExecution).mock.calls[0][0].request),
+  ).toContain(related.name);
+  expect(result).not.toContain(people[0].name);
+  await expectRebuilt(people[0].name);
+});
+
+it("開いているノートを監査中に除外したら題も本文も送らない", async () => {
+  load("always");
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    saved = note("hidden");
+  });
+  const result = await text(request("note"));
+  expect(result).not.toContain(old);
+  expect(result).not.toContain(saved.title);
+  await expectRebuilt(old);
+});
+
+it("今のノートの本文は除外を確かめた行から取り、別に読み直さない", async () => {
+  load("always");
+  expect(await text(request("note"))).toContain(old);
+  expect(loadSceneContent).not.toHaveBeenCalledWith("note");
+});
+
+for (const source of ["筋", "伏線"]) {
+  it(`${source}: 準備途中に除外したノートの題を送らない`, async () => {
+    load("mentioned");
+    if (source === "筋") {
+      usePlotThreadStore.setState({
+        threads: [{ id: "thread", name: "航海の筋", sortOrder: "a0" }] as never,
+        links: [
+          { threadId: "thread", nodeId: "scene", phaseType: "develop" },
+          { threadId: "thread", nodeId: "note", phaseType: "turn" },
+        ] as never,
+      });
+    }
+    const foreshadow = {
+      setups: [],
+      payoffs:
+        source === "筋"
+          ? []
+          : [{ title: "回収の題", intent: null, setupSceneTitle: saved.title }],
+    };
+    vi.mocked(getSceneForeshadowContext).mockResolvedValueOnce(foreshadow);
+    expect(await text(request())).toContain(saved.title);
+    sent.length = 0;
+    vi.mocked(getSceneForeshadowContext).mockImplementationOnce(async () => {
+      saved = note("hidden");
+      return foreshadow;
+    });
+    const result = await text(request());
+    expect(result).toContain(source === "筋" ? "航海の筋" : "回収の題");
+    expect(result).not.toContain(saved.title);
+    expect(beginAiAuditExecution).toHaveBeenCalledTimes(2);
+    expect(
+      JSON.stringify(vi.mocked(beginAiAuditExecution).mock.calls[1][0].request),
+    ).not.toContain(saved.title);
+    expect(cancelAiAuditExecution).not.toHaveBeenCalled();
+  });
+}
+
+it("除外したノートのままなら開いていても新規に送らない", async () => {
+  expect(await text(request("note"))).not.toContain(old);
+});
+it("手動のみのノートを開くだけでは、その本文を今のシーンとして送らない", async () => {
+  load("suppress");
+  expect(await text(request("note"))).not.toContain(old);
+});
+for (const mode of ["hidden", "suppress"] as const) {
+  it(`常時の送信準備中に ${mode} に変えたら保存値で外す`, async () => {
+    load("always");
+    const input = request();
+    const snapshot = chat.capture!(input);
+    await useTreeStore.getState().patchNode("note", { contextMode: mode });
+    expect(saved.contextMode).toBe(mode);
+    expect(await text(input, snapshot)).not.toContain(old);
+  });
+}
+it("除外中に本文を差し替えて保存した後、常時に戻すと新しい本文だけが入る", async () => {
+  const editor = new Editor({
+    extensions: [StarterKit],
+    content: `<p>${fresh}</p>`,
+  });
+  try {
+    await persistSceneBody("note", editor.state.doc, {
+      baseVersion: 1,
+      unplacedBeatsDoc: "[]",
+      writer: "editor-autosave",
+    });
+  } finally {
+    editor.destroy();
+  }
+  expect(saved.contextMode).toBe("hidden");
+  expect(saved.content).toContain(fresh);
+  expect(saved.content).not.toContain(old);
+  await useTreeStore.getState().patchNode("note", { contextMode: "always" });
+  expect(saved.contextMode).toBe("always");
+  const result = await text(request());
+  expect.soft(result).not.toContain(old);
+  expect(result).toContain(fresh);
+});

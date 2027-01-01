@@ -235,6 +235,34 @@ afterEach(() => {
 });
 
 describe("エージェント送信のコールバック", () => {
+  it("初回の要求を作り直したら、次の回は送った文と実行 ID を引き継ぐ", async () => {
+    const { deps, sendAgentMessage, response } = setup();
+    const system = { prompt: "除外後", cacheSegments: ["残した資料"] };
+    const sendSources = {
+      projectId: deps.turnProjectId,
+      codexIds: ["person"],
+      without: () => system,
+    };
+    sendAgentMessage.mockImplementationOnce(async (_, _tools, context) => {
+      expect(context.sendSources).toBe(sendSources);
+      context.onRebuilt?.(system, "replacement");
+      return response;
+    });
+    const send = createAgentSendToLLM({
+      ...deps,
+      turnRoute: null,
+      sendSources,
+    });
+    const messages = [{ role: "system" as const, content: "除外前" }, ...msgs];
+    await send(messages, tools);
+    await send(messages, tools);
+    const [next, , context, , cache, , , tail] = sendAgentMessage.mock.calls[1];
+    expect(next[0].content).toBe(system.prompt);
+    expect(cache).toEqual(system.cacheSegments);
+    expect(tail).toBeUndefined();
+    expect(context.sendSources).toBeUndefined();
+    expect(context.parentExecutionId).toBe("replacement");
+  });
   it("受付・送信開始・実行開始を順に行い、確定した引数を元の位置で送信する", async () => {
     const {
       calls,

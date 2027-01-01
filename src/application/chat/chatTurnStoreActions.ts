@@ -272,7 +272,6 @@ export function createChatTurnStoreActions(
         turnProjectId,
         preparationSeed,
         preparationSnapshot,
-        sessionId,
         userMsg,
         assistantMsg,
         aiSettingsEarly,
@@ -1120,6 +1119,7 @@ export function createChatTurnStoreActions(
                   sendTurnId,
                   assistantMessageId: assistantMsg.id,
                   agentThinkingParams,
+                  sendSources: prepared?.sendSources,
                   systemCacheSegmentsForAgent,
                   agentApiVariant,
                   webSearchConfig,
@@ -1472,10 +1472,6 @@ export function createChatTurnStoreActions(
 
         let systemCacheSegments: string[] | undefined;
         let systemVolatileTail: string | undefined;
-        // 過去メッセージのプロンプト確認用: このターンで実際に送った system
-        // プロンプトを退避し、persist 時に userMsg.id へひも付けて保存する。
-        // 空 = この経路では system メッセージを送らなかった (スナップショット不要)。
-        let sentSystemPrompt = "";
         let sentContextLayers: LayerBreakdown[] = [];
         let sentContextTokenCount: number | null = null;
 
@@ -1508,16 +1504,10 @@ export function createChatTurnStoreActions(
           ...layer,
         }));
         sentContextTokenCount = prepared?.totalTokens ?? null;
-        if (systemPrompt) {
-          messagesForApi.unshift({
-            id: "system",
-            sessionId,
-            role: "system",
-            content: systemPrompt,
-            createdAt: new Date().toISOString(),
-          });
-          sentSystemPrompt = systemPrompt;
-        }
+        // 過去メッセージのプロンプト確認用: このターンで実際に送った system
+        // プロンプトを退避し、persist 時に userMsg.id へひも付けて保存する。
+        // 空 = この経路では system メッセージを送らなかった (スナップショット不要)。
+        let sentSystemPrompt = systemPrompt;
         const chatThinkingParams =
           turnRoute?.thinking ??
           buildThinkingParams(
@@ -1535,9 +1525,9 @@ export function createChatTurnStoreActions(
           content:
             m.role === "assistant" ? stripToolProtocol(m.content) : m.content,
         }));
-        // `prepared` is the context that is actually finalized and sent. The
-        // live `contextPlan` is only a UI projection and can intentionally be
-        // stale when authority changed during preparation.
+        if (systemPrompt)
+          apiPayload.unshift({ role: "system", content: systemPrompt });
+        // 画面の contextPlan は準備中の変更で古くなるため、この回の値を使う。
         const chatContextPlanDigest = prepared?.contextPlan?.digest ?? null;
         const turnTransport =
           turnRoute?.transport ??
@@ -2056,6 +2046,16 @@ export function createChatTurnStoreActions(
                     projectId: turnProjectId,
                     pathId: "chat_stream_non_agent",
                     operationId: sendTurnId,
+                    ...(prepared?.sendSources && {
+                      sendSources: prepared.sendSources,
+                      onRebuilt: (next) => {
+                        sentSystemPrompt =
+                          systemCacheSegments && next.cacheSegments
+                            ? next.cacheSegments.join("") +
+                              (next.volatileTail ?? "")
+                            : next.prompt;
+                      },
+                    }),
                   },
                   systemCacheSegments,
                   chatApiVariant,
