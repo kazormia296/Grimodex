@@ -330,13 +330,12 @@ interface HiddenNotes {
   ids: Set<string>;
   titles: Set<string>;
   unavailable: Set<string>;
+  restoredNodes: Map<string, TreeNodeData>;
 }
 
 /**
- * 送る前に保存の扱いを 1 回読み、AI に渡さないノートの ID と題を返す。画面の木の
- * 値も見て、どちらかが除外なら除外とする。保存の一覧が読めない時、または保存に
- * 無いノートは、除外として扱う。題は保存の行の題を使い、保存の行が無い時だけ
- * 画面の題で代える。
+ * hidden は画面と保存のどちらでも除外する。場面の「手動のみ」は書込みを待って
+ * 保存一覧で決め、書込み失敗・一覧の読取失敗・行の欠落時はそのノートを外す。
  */
 async function resolveHiddenNoteIds(
   input: ChatContextPreparationInput,
@@ -347,8 +346,21 @@ async function resolveHiddenNoteIds(
     ids: new Set(),
     titles: new Set(),
     unavailable: new Set(),
+    restoredNodes: new Map(),
   };
   if (notes.length === 0) return result;
+  if (input.effectiveSceneId !== null) {
+    await Promise.all(
+      notes.map(async (node) => {
+        if (isNoteHiddenFromAi(node)) return;
+        try {
+          await awaitPendingSceneWriteStrict(node.id);
+        } catch {
+          result.unavailable.add(node.id);
+        }
+      }),
+    );
+  }
   let savedById: Map<string, TreeNodeLite> | null;
   try {
     const rows = await listNodes(input.projectId);
@@ -358,12 +370,26 @@ async function resolveHiddenNoteIds(
   }
   for (const node of notes) {
     const saved = savedById?.get(node.id);
-    const excludedOnScreen = isExcludedNoteNode(node, input);
-    const excluded =
-      excludedOnScreen ||
-      saved?.nodeType !== "note" ||
-      isExcludedNoteNode(saved, input);
-    if (!excluded) continue;
+    const excludedOnScreen = isNoteHiddenFromAi(node);
+    if (
+      !excludedOnScreen &&
+      !result.unavailable.has(node.id) &&
+      saved?.nodeType === "note" &&
+      !isExcludedNoteNode(saved, input)
+    ) {
+      // 常時・言及の候補選びにも、古い「手動のみ」を引き継がない。
+      if (
+        input.effectiveSceneId !== null &&
+        node.contextMode === "suppress" &&
+        saved.contextMode !== "suppress"
+      ) {
+        result.restoredNodes.set(node.id, {
+          ...node,
+          contextMode: saved.contextMode,
+        });
+      }
+      continue;
+    }
     result.ids.add(node.id);
     if (saved?.nodeType !== "note" && !excludedOnScreen) {
       result.unavailable.add(node.id);
@@ -380,11 +406,11 @@ async function resolveHiddenNoteIds(
  */
 function redactHiddenNoteNodes(
   treeNodes: readonly TreeNodeData[],
-  hiddenNoteIds: ReadonlySet<string>,
+  { ids, restoredNodes }: HiddenNotes,
 ): TreeNodeData[] {
-  if (hiddenNoteIds.size === 0) return [...treeNodes];
+  if (!ids.size && !restoredNodes.size) return [...treeNodes];
   return treeNodes.map((node) =>
-    hiddenNoteIds.has(node.id)
+    ids.has(node.id)
       ? {
           ...node,
           title: "",
@@ -397,7 +423,7 @@ function redactHiddenNoteNodes(
           charCount: 0,
           contextMode: "hidden",
         }
-      : node,
+      : (restoredNodes.get(node.id) ?? node),
   );
 }
 
@@ -483,7 +509,7 @@ async function fetchSceneContext(
   }
   if (
     isExcludedNoteNode(node, input) ||
-    (screenNode && isExcludedNoteNode(screenNode, input))
+    (screenNode && isNoteHiddenFromAi(screenNode))
   ) {
     return { scene: excludedSceneContext(sceneId), excluded: true };
   }
@@ -702,7 +728,7 @@ async function prepareCapturedScene(
     projectId: captured.source.projectId,
     sceneId,
     excludedSceneId: sceneExcluded ? sceneId : null,
-    treeNodes: redactHiddenNoteNodes(screenNodes, hiddenNoteIds),
+    treeNodes: redactHiddenNoteNodes(screenNodes, hiddenNotes),
     temporalResolution: captured.source.temporalResolution,
     plotThreads: captured.source.plotThreads,
     hiddenNoteIds,
@@ -790,7 +816,7 @@ async function prepareCapturedNonScene(
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
-  const { ids: hiddenNoteIds } = await resolveHiddenNoteIds(
+  const hiddenNotes = await resolveHiddenNoteIds(
     input,
     captured.sourceSnapshot.treeNodes,
   );
@@ -826,7 +852,7 @@ async function prepareCapturedNonScene(
       ...captured.sourceSnapshot,
       treeNodes: redactHiddenNoteNodes(
         captured.sourceSnapshot.treeNodes,
-        hiddenNoteIds,
+        hiddenNotes,
       ),
     },
   });

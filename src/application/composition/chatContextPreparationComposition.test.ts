@@ -62,6 +62,7 @@ import {
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { serializeSceneWrite } from "@/features/tree/pendingSceneWrites";
 
 const m = vi.hoisted(() => ({
   getProjectCalendar: vi.fn(),
@@ -274,6 +275,10 @@ function setChronicleRows(events: EventRow[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  m.snapshot.mockReset().mockImplementation(async () => ({
+    entries: await m.entries(),
+    phases: await m.phases(),
+  }));
   setChronicleRows([event()]);
   m.listCodexIdsHiddenFromAi.mockResolvedValue(new Set());
 });
@@ -690,10 +695,6 @@ describe("最初の送信に採択された Codex の露出", () => {
     m.treeNode.mockResolvedValue(scene);
     m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
     m.scenesFull.mockResolvedValue(new Map());
-    m.snapshot.mockReset().mockImplementation(async () => ({
-      entries: await m.entries(),
-      phases: await m.phases(),
-    }));
     for (const mock of [
       m.listNodes,
       m.entries,
@@ -3266,6 +3267,51 @@ describe("ノートの AI コンテキスト設定", () => {
       for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
     },
   );
+
+  it.each(["note", scene.id])(
+    "手動のみから常時への保存を待ち、%s からの送信に本文を入れる",
+    async (id) => {
+      const screen = note("note", "suppress");
+      const openBody = id === screen.id ? TEXT.body : "原稿。";
+      seedTree([screen], [screen], openBody);
+      const write = serializeSceneWrite("note", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        seedTree([screen], [note("note", "always")], openBody);
+      });
+      const [result] = await Promise.all([
+        prepare({ effectiveSceneId: id, activeSceneId: id }),
+        write,
+      ]);
+      expect(systemText(result)).toContain(TEXT.body);
+    },
+  );
+
+  it.each(["suppress", "always"])(
+    "手動のみから常時への保存が失敗したら、保存値が %s でもノートを入れない",
+    async (savedMode) => {
+      seedTree(
+        [note("note", "suppress")],
+        [note("note", savedMode)],
+        TEXT.body,
+      );
+      const write = serializeSceneWrite("note", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        throw new Error("save failed");
+      });
+      const [result] = await Promise.all([
+        prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+        expect(write).rejects.toThrow("save failed"),
+      ]);
+      const text = systemText(result);
+      expect(text).not.toContain(TEXT.body);
+      expect(text).not.toContain(TEXT.title);
+    },
+  );
+
+  it("画面が手動のみでも、保存済みの常時のノートは入る（対照）", async () => {
+    seedTree([note("note", "suppress")], [note("note", "always")]);
+    expect(systemText(await prepare())).toContain(TEXT.body);
+  });
 
   it("開いているノートが除外でなければ、中身と未配置ビートを送る（対照）", async () => {
     seedTree(
