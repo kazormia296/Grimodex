@@ -1492,6 +1492,57 @@ mod tests {
         })
     }
 
+    fn scene_authorship_rows(
+        conn: &rusqlite::Connection,
+    ) -> anyhow::Result<Vec<(String, i64, i64, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, from_pos, to_pos, source FROM authorship_spans
+             WHERE node_id = 's1' ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[test]
+    fn scene_authorship_edit_from_unreadable_body_keeps_rows_when_result_is_unmarked(
+    ) -> anyhow::Result<()> {
+        let marked = json!({"type":"doc", "content":[{"type":"paragraph", "content":[
+            {"type":"text", "text":"甲", "marks":[
+                {"type":"authorship", "attrs":{"source":"ai", "model":"m"}}
+            ]}
+        ]}]})
+        .to_string();
+        let unmarked = json!({"type":"doc", "content":[{"type":"paragraph", "content":[
+            {"type":"text", "text":"甲乙"}
+        ]}]})
+        .to_string();
+        let db = test_db();
+        db.with_conn(|conn| {
+            rebuild_scene_authorship_in_tx(conn, "s1", &marked, "now", SceneWrite::Restore)?;
+            let before = scene_authorship_rows(conn)?;
+            assert_eq!(before.len(), 1);
+            // 編集の前の本文は doc として読めない。後の本文に印が無いので、行は残る。
+            rebuild_scene_authorship_in_tx(
+                conn,
+                "s1",
+                &unmarked,
+                "later",
+                SceneWrite::Edit("読めない本文"),
+            )?;
+            assert_eq!(scene_authorship_rows(conn)?, before);
+            Ok(())
+        })
+    }
+
     pub(super) fn test_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current schema fixture");
         db.execute(
