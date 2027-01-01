@@ -3369,8 +3369,6 @@ describe("再走査の本文の取り込み", () => {
     await failThenDiscard(body("typed"), "old\n");
     mockLoadSceneContent.mockResolvedValue(body("typed"));
     mockReadExternalFile.mockResolvedValue("external\n");
-    // 失敗した書込みが残した監視の除外（1.5 秒）を外し、通知の処理を見る。
-    useExternalRootStore.setState({ mutedWrites: [] });
     mockWriteExternalFile.mockClear();
     await handleFileEvent({
       rootId,
@@ -3394,7 +3392,6 @@ describe("再走査の本文の取り込み", () => {
     await failThenDiscard(body("typed"), "old\n");
     mockLoadSceneContent.mockResolvedValue(body("old"));
     mockReadExternalFile.mockResolvedValue("old\n");
-    useExternalRootStore.setState({ mutedWrites: [] });
     await handleFileEvent({
       rootId,
       relPath: "chapter/01.md",

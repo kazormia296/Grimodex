@@ -162,7 +162,12 @@ async function flushWriteBack(
     await enqueueConflict(incomingContent);
     throw new Error("External write-back is waiting for the reload conflict");
   }
-  useExternalRootStore.getState().mutePath(rootId, relPath);
+  // この書込みの除外を置く前に、直前の書込みの除外（その通知を待つもの）を覚えておく。
+  const mutes = useExternalRootStore.getState();
+  const previousMute = mutes.mutedWrites.find(
+    (m) => m.rootId === rootId && m.relPath === relPath,
+  );
+  mutes.mutePath(rootId, relPath);
   rememberDiskContent(sceneId, sourceUri, markdown, true);
   try {
     await mountApi.writeExternalFile(
@@ -172,7 +177,14 @@ async function flushWriteBack(
       incomingContent,
     );
   } catch (error) {
-    if (!isWriteConflict(error)) throw error;
+    if (!isWriteConflict(error)) {
+      // この書込みの通知は来ないので、除外はこの書込みの前の期限に合わせる。前の除外が無ければ外す。
+      const remaining = previousMute ? previousMute.until - Date.now() : 0;
+      useExternalRootStore
+        .getState()
+        .mutePath(rootId, relPath, Math.max(0, remaining));
+      throw error;
+    }
     // 書けなかった本文を控えから外し、次の監視通知も受け付ける。
     rememberDiskContent(sceneId, sourceUri, incomingContent);
     useExternalRootStore.getState().mutePath(rootId, relPath, 0);

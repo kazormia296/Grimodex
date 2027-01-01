@@ -291,6 +291,43 @@ describe("writeBack mute", () => {
     ).toBe(true);
   });
 
+  it("書けなかった後は監視の除外を外し、次の外の変更の通知を受け付ける", async () => {
+    rememberDiskContent(sceneId, uri, "old\n");
+    mockReadExternalFile.mockResolvedValue("old\n");
+    mockWriteExternalFile.mockRejectedValueOnce(
+      new Error("EACCES: permission denied"),
+    );
+    save("local");
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+    expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+    expect(
+      useExternalRootStore.getState().isMuted("root-1", "chapter/01.md"),
+    ).toBe(false);
+  });
+
+  it("直前の書込みの通知を待つ除外は、次の書込みが書けなかった後も期限まで保つ", async () => {
+    rememberDiskContent(sceneId, uri, "old");
+    mockReadExternalFile
+      .mockResolvedValueOnce("old")
+      .mockResolvedValueOnce("first");
+    save("first");
+    await flushAllWriteBacksStrict();
+    await vi.advanceTimersByTimeAsync(300);
+    mockWriteExternalFile.mockRejectedValueOnce(
+      new Error("EACCES: permission denied"),
+    );
+    save("second");
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+    expect(mockWriteExternalFile).toHaveBeenCalledTimes(2);
+    expect(
+      useExternalRootStore.getState().isMuted("root-1", "chapter/01.md"),
+    ).toBe(true);
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(
+      useExternalRootStore.getState().isMuted("root-1", "chapter/01.md"),
+    ).toBe(false);
+  });
+
   it("保管中の場面は file へ書かずに終え、待ちを残さない", async () => {
     mockGetNode.mockResolvedValueOnce({
       archivedAt: "2026-05-24T12:00:00.000Z",
