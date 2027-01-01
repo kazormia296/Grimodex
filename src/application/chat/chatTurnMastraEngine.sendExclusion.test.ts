@@ -7,7 +7,14 @@ import {
   it,
   vi,
 } from "vitest";
+import { readFileSync } from "node:fs";
 import { toast } from "sonner";
+import { chatSourcesForSend } from "@/features/chat/chatSendContext";
+import { codexPhaseRead } from "@/features/chat/context/sources/codexPhaseRead.testSupport";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { makeNodeData } from "@/test-utils/nodeFixture";
+import { chatContextPreparationComposition } from "../composition/chatContextPreparationComposition";
 import { _pendingAiAuditExecutionCountForTests } from "@/features/ai-audit/executionRegistry";
 import {
   announceSendExclusions,
@@ -28,12 +35,33 @@ const mocks = vi.hoisted(() => ({
   cancel: vi.fn(),
   listen: vi.fn(),
   readCodex: vi.fn(),
+  entries: vi.fn(),
+  contents: vi.fn(),
 }));
 vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
 vi.mock("@/features/ai-context/sendExclusion", { spy: true });
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
   listNodes: vi.fn(),
+  loadSceneContents: mocks.contents,
+}));
+vi.mock("@/features/project/contextAtoms", async (original) => ({
+  ...(await original()),
+  fetchProjectContext: async () => ({ title: "作品", language: "ja" }),
+}));
+vi.mock("@/features/codex/api", async (original) => ({
+  ...(await original()),
+  listCodexContextMetadata: mocks.entries,
+  listCodexContextSnapshot: async () => ({
+    entries: await mocks.entries(),
+    phases: [],
+  }),
+  listCodexEntriesForContextByIds: mocks.entries,
+}));
+vi.mock("@/features/codex/detailApi", async (original) => ({
+  ...(await original()),
+  listRawDetailValuesByEntryIds: async () => [],
+  listContextDetailsByEntryIds: async () => [],
 }));
 vi.mock("@/db/client", () => ({
   db: { select: () => ({ from: () => ({ where: mocks.readCodex }) }) },
@@ -63,7 +91,10 @@ const check = vi.mocked(checkSendExclusions);
 const allowed = () => true;
 const changed = () => false;
 const completed = { kind: "completed", response: { blocks: [] } };
-const promptWithout = ({ codex, notes }: OmittedSources) =>
+const promptWithout = ({
+  codex,
+  notes,
+}: Pick<OmittedSources, "codex" | "notes">) =>
   ["土台", ...[...codex, ...notes].map((id) => `${id} 無し`)].join("／");
 const without = vi.fn((omitted: OmittedSources) => ({
   prompt: promptWithout(omitted),
@@ -242,6 +273,7 @@ it.each([
     expect(context.onSendAccepted).toHaveBeenNthCalledWith(1, system);
     expect(announce).toHaveBeenCalledExactlyOnceWith({
       codex: new Set("codex" in ids ? [ids.codex] : []),
+      manualOnly: new Set(),
       notes: new Set("notes" in ids ? [ids.notes] : []),
     });
   },
@@ -269,6 +301,20 @@ it("列で待つ間に除外が変われば、その要求を送らずに 1 回�
   expect(sent().map(({ loop }) => loop.fallbackSystem)).toEqual([
     "土台／リノカ／控え",
     "土台／person 無し",
+  ]);
+  expect(announce).toHaveBeenCalledOnce();
+});
+
+it("最初の照合と、列で待つ間の別々の除外を合わせて送る", async () => {
+  check.mockImplementationOnce(async (_sources, omitted) => {
+    omitted.codex.add("person");
+    return changed;
+  });
+  excludeNext({ notes: "note" });
+  await expect(run().outcome).resolves.toMatchObject({ kind: "completed" });
+  expect(sent().map(({ loop }) => loop.fallbackSystem)).toEqual([
+    "土台／person 無し",
+    "土台／person 無し／note 無し",
   ]);
   expect(announce).toHaveBeenCalledOnce();
 });
@@ -421,6 +467,124 @@ describe.each([
       await expect(outcome).resolves.toMatchObject({ kind: "completed" });
       expect(mocks.readCodex).toHaveBeenCalledOnce();
       expect(sent().map(({ loop }) => loop.fallbackSystem)).toEqual([system]);
+    },
+  );
+
+  it.each(["hidden", "suppress", "suppress → hidden"])(
+    "本文の言及：準備後に %s にした項目を受付まで照合する",
+    async (change) => {
+      const entry = {
+        ...codexPhaseRead("project", "scene").entry,
+        ...person,
+        name: "リノカ",
+        summary: "航路の案内役",
+      };
+      mocks.entries.mockResolvedValue([entry]);
+      mocks.readCodex.mockResolvedValue([entry]);
+      useTreeStore.setState({
+        nodes: [
+          makeNodeData({
+            id: "scene",
+            projectId: "project",
+            nodeType: "scene",
+          }),
+        ],
+      });
+      mocks.contents.mockResolvedValue(
+        new Map([
+          [
+            "scene",
+            JSON.stringify({
+              type: "doc",
+              content: [
+                {
+                  type: "paragraph",
+                  content: [
+                    { type: "mention", attrs: { id: person.id } },
+                    { type: "text", text: "が出航。" },
+                  ],
+                },
+              ],
+            }),
+          ],
+        ]),
+      );
+      const wasm = readFileSync("node_modules/tiktoken/lite/tiktoken_bg.wasm");
+      vi.stubGlobal(
+        "fetch",
+        async () =>
+          new Response(new Uint8Array(wasm), {
+            headers: { "Content-Type": "application/wasm" },
+          }),
+      );
+      const prepared = await chatContextPreparationComposition
+        .prepare({
+          requestId: "test",
+          purpose: "send",
+          privacy: "private",
+          projectId: "project",
+          sessionId: null,
+          effectiveSceneId: null,
+          activeSceneId: "scene",
+          activeProjectId: "project",
+          chatScope: "project",
+          scopeAnchorId: null,
+          threadFocus: null,
+          mode: "agent",
+          agentToolsAvailable: false,
+          route: null,
+          budget: { contextWindow: 16384, deliveryMode: "cache" },
+          messages: [],
+          outgoingUserMessage: "",
+          mentionedSceneIds: ["scene"],
+          mentionedCodexIds: [],
+          inputPinnedEntryIds: [],
+          excludedAutoEntryIds: [],
+          sessionStableCodexIds: [],
+          sessionStableContextInitialized: false,
+          includeBodies: false,
+          includeMapBoard: false,
+          mapBoardId: null,
+          trackRecallPromote: false,
+          allowSceneRecallSeedFallback: false,
+        })
+        .finally(() => vi.unstubAllGlobals());
+      expect(prepared.prompt).toContain("@リノカが出航。");
+      expect(prepared.prompt).toContain(entry.summary);
+      const contextMode = change === "hidden" ? "hidden" : "suppress";
+      mocks.readCodex.mockResolvedValue([{ ...entry, contextMode }]);
+      if (change === "suppress → hidden") {
+        mocks.start.mockImplementationOnce(async (request, dispatch) => {
+          const hidden = { ...entry, contextMode: "hidden" };
+          mocks.readCodex.mockResolvedValue([hidden]);
+          useCodexStore.setState({ completionTargets: [hidden] });
+          return accept(request, dispatch);
+        });
+      }
+      const { context, outcome } = run({
+        ...mode,
+        sendSources: chatSourcesForSend(prepared),
+        messages: [{ role: "system", content: prepared.prompt }],
+        fallbackSystem: prepared.prompt,
+        systemCacheSegments: prepared.cacheSegments ?? null,
+        systemVolatileTail: prepared.volatileTail ?? null,
+      });
+      await expect(outcome)
+        .resolves.toMatchObject({ kind: "completed" })
+        .finally(() => useCodexStore.setState({ completionTargets: [] }));
+      expect(sent()).toHaveLength(change === "suppress → hidden" ? 2 : 1);
+      const request = sent().at(-1);
+      expect(request.fullyInjectedIds).toEqual(["friend"]);
+      expect(request.messages[0].content).toContain("が出航。");
+      expect(request.loop.fallbackSystem).toBe(request.messages[0].content);
+      expect(JSON.stringify(request)).not.toContain(entry.summary);
+      expect(JSON.stringify(request).includes("リノカ")).toBe(
+        change === "suppress",
+      );
+      expect(toast.warning).toHaveBeenCalledOnce();
+      expect(context.onSendAccepted).toHaveBeenCalledWith(
+        expect.objectContaining({ prompt: request.messages[0].content }),
+      );
     },
   );
 

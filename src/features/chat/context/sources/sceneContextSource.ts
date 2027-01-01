@@ -46,7 +46,8 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
+import { mentionIdsInDocs } from "@/lib/prosemirror";
+import { documentBody } from "../chatBodySources";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -125,6 +126,10 @@ import {
 
 export interface SceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
+  /** 選択したノートの本文を埋め、場面とノートの本文に出した項目の ID を返す。 */
+  completeSceneBodies?: (
+    context: RequiredSceneContext,
+  ) => Promise<ReadonlySet<string>>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexEntriesByIds: (
     projectId: string,
@@ -328,14 +333,18 @@ function parseAliases(json: string | null | undefined): string[] | undefined {
 
 export function noteContext(
   node: Pick<TreeNodeData, "id" | "title" | "content" | "aliases">,
+  names: ReadonlyMap<string, string>,
 ): NoteContext {
   const aliases = parseAliases(node.aliases);
-  return {
-    id: node.id,
-    title: node.title,
-    content: prosemirrorToSceneText(node.content ?? ""),
-    ...(aliases ? { aliases } : {}),
-  };
+  return documentBody(
+    {
+      id: node.id,
+      title: node.title,
+      ...(aliases ? { aliases } : {}),
+    },
+    node.content ?? "",
+    names,
+  );
 }
 
 function parseTags(json: string | null | undefined): string[] | undefined {
@@ -1078,14 +1087,11 @@ export async function collectSceneContext(
 
   const noteById = new Map(noteNodes.map((node) => [node.id, node]));
   const mentionedNoteIds = new Set(mentionedNotes.map((entry) => entry.id));
-  const notes: NoteContext[] = [
+  const selectedNotes = [
     ...mentionedNotes
       .map((entry) => noteById.get(entry.id))
-      .filter((node): node is TreeNodeData => node !== undefined)
-      .map(noteContext),
-    ...alwaysNotes
-      .filter((node) => !mentionedNoteIds.has(node.id))
-      .map(noteContext),
+      .filter((node): node is TreeNodeData => node !== undefined),
+    ...alwaysNotes.filter((node) => !mentionedNoteIds.has(node.id)),
   ];
 
   const currentScene = allNodes.find((node) => node.id === scene.id);
@@ -1485,6 +1491,7 @@ export async function collectSceneContext(
   const sceneLabels = sceneLabelRows.map((label) => label.name);
   const names = await visibleMentionNames(
     [
+      ...mentionIdsInDocs(selectedNotes.map((node) => node.content ?? "")),
       ...snippets.flatMap((s) => readSnippetMentionIdsForAi(s.content)),
       ...readSnippetMentionIdsForAi(activeSnippet?.content),
       ...[
@@ -1497,6 +1504,7 @@ export async function collectSceneContext(
     request.projectId,
     [scene.id],
   );
+  const notes = selectedNotes.map((node) => noteContext(node, names));
   const pinnedSnippets: PinnedSnippetContext[] = snippets.map((snippet) => ({
     id: snippet.id,
     title: snippet.title,
@@ -1728,6 +1736,24 @@ export async function collectSceneContext(
   const recalledMessages: RecalledMessageForPromotion[] = episodicRecall.map(
     (message) => ({ messageId: message.messageId, text: message.text }),
   );
+  const context: RequiredSceneContext = {
+    scene: sceneWithSemanticLinks,
+    project,
+    promptInput,
+    detectedEntries,
+    alwaysEntries,
+    stableCodexIds: [...new Set(stableCodexIds)],
+    projectOutline: project?.outline?.trim() ? project.outline : undefined,
+    chapterOutlines,
+    recalledMessages,
+    diagnostics,
+  };
+  if (deps.completeSceneBodies) {
+    const bodyMentionIds = await deps.completeSceneBodies(context);
+    for (const id of bodyMentionIds) {
+      if (!reads.has(id)) reads.set(id, new Set());
+    }
+  }
   // 本文の一致や意味リンクは、作者が今回選んだ @ とは区別する。
   const explicitIds = new Set([
     ...explicitPinnedIds,
@@ -1742,16 +1768,5 @@ export async function collectSceneContext(
     deps,
     explicitIds,
   );
-  return {
-    scene: sceneWithSemanticLinks,
-    project,
-    promptInput,
-    detectedEntries,
-    alwaysEntries,
-    stableCodexIds: [...new Set(stableCodexIds)],
-    projectOutline: project?.outline?.trim() ? project.outline : undefined,
-    chapterOutlines,
-    recalledMessages,
-    diagnostics,
-  };
+  return context;
 }

@@ -31,6 +31,55 @@ describe("tiptapContentFromDb", () => {
   });
 });
 
+describe("prosemirrorToSceneText", () => {
+  it("名前を渡したときだけ、項目の言及を今の名前で読み、親文字と改行を保つ", () => {
+    const mention = (id: string, kind?: string) => ({
+      type: "mention",
+      attrs: { id, kind, label: "旧名" },
+    });
+    const raw = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "heading", content: [mention("a")] },
+        {
+          type: "paragraph",
+          content: [
+            mention("b", "codex"),
+            mention("missing"),
+            mention("a", "scene"),
+            mention("b", "note"),
+            { type: "text", text: "は" },
+            { type: "ruby", attrs: { base: "港", annotation: "みなと" } },
+          ],
+        },
+      ],
+    });
+    const names = new Map([
+      ["a", "東岸"],
+      ["b", "紺"],
+    ]);
+    expect(prosemirrorToSceneText(raw)).toBe("\nは港\n");
+    expect(prosemirrorToSceneText(raw, names)).toBe("@東岸\n@紺は港\n");
+    expect(prosemirrorToText(raw)).toBe("\nは\n");
+  });
+
+  it("言及の隣に壊れた節があっても、名前表を使う経路は保存 JSON を返さない", () => {
+    const raw = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "mention", attrs: { id: "hidden", label: "旧名" } },
+        null,
+      ],
+    });
+    expect(prosemirrorToSceneText(raw)).toBe(raw);
+    expect(prosemirrorToSceneText(raw, new Map())).toBe("");
+    expect(prosemirrorToSceneText(raw.slice(0, -1), new Map())).toBe("");
+    expect(prosemirrorToSceneText("旧形式の平文", new Map())).toBe(
+      "旧形式の平文",
+    );
+  });
+});
+
 describe("prosemirrorToText", () => {
   it("場面の読み取りだけに親文字を入れ、注釈位置と照合に使う本文は変えない", () => {
     const raw = JSON.stringify({
