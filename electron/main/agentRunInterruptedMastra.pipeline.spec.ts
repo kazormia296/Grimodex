@@ -10,6 +10,7 @@ import {
   isAgentRunResumeResponse,
 } from "../shared/agentRunResumeWire.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { deferred } from "../test-fixtures/deferred.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
@@ -154,6 +155,14 @@ async function fixture() {
     native,
     db,
     recorder,
+    shutdown: recording.shutdown,
+    async reopen() {
+      recorder.forgetAll();
+      await native.openWorkspace(path.join(root, "other"));
+      await native.agentRunListOwned!({});
+      const reopened = await native.openWorkspace(expectedWorkspacePath);
+      profile.observeWorkspaceOpenResult?.(reopened, expectedWorkspacePath);
+    },
     first,
     turn,
     scope,
@@ -165,6 +174,223 @@ async function fixture() {
     blocked,
   };
 }
+
+async function openDetached(
+  f: Awaited<ReturnType<typeof fixture>>,
+  runId: string,
+) {
+  const tool = {
+    executionId: randomUUID(),
+    toolCallId: "call",
+    argsDigest: "digest",
+  };
+  const name = "create_codex_entry";
+  await f.recorder.appendToolCalls(runId, [
+    {
+      ...tool,
+      name,
+      canonicalArgs: { name: "場所" },
+      chatMessageId: f.first.assistantMessageId,
+      model: f.first.modelId,
+      mainOwnedProvenanceId: "",
+      capabilityState: "awaiting_approval",
+      executionState: "pending",
+    },
+  ]);
+  return f.recorder.openApproval({
+    ...tool,
+    runId,
+    expectedVersion: 0,
+    detached: true,
+    interactionId: randomUUID(),
+    toolName: name,
+    request: "確認",
+    targetBasis: null,
+  });
+}
+
+it.each(["終了", "作品切替", "中断前に終了"])(
+  "%s の直後に承認を開き直さず破棄して次の送信と承認を開始できる",
+  async (mode) => {
+    const f = await fixture();
+    const { recorder, scope, invoke } = f;
+    const target = { ...f.target, expectedVersion: 2 };
+    await openDetached(f, target.runId);
+    await recorder.recoverWorkspace({ minActivityAgeSecs: 1800 });
+    expect(await invoke(interruptedStatus, scope)).toMatchObject(
+      result("mastra_active"),
+    );
+    expect((await f.related())[1]).toMatchObject([{ status: "pending" }]);
+    if (mode === "終了") {
+      await f.shutdown();
+      expect((await f.related())[1]).toMatchObject([{ status: "cancelled" }]);
+    } else if (mode === "作品切替") {
+      await recorder.interruptForSwitch("workspace_switched");
+    }
+    await f.reopen();
+    expect(await invoke(interruptedStatus, scope)).toMatchObject(
+      result("found", {
+        runStatus: "interrupted",
+        waitingFor: null,
+        resumable: false,
+      }),
+    );
+    expect(
+      await invoke(resume, {
+        ...target,
+        requestId: randomUUID(),
+        operationId: randomUUID(),
+      }),
+    ).toEqual(result("not_resumable"));
+    // 引数のある承認は、閉じても依頼文と結果は残す（終端の破棄で空になる）。
+    expect((await f.related())[1]).toMatchObject([
+      {
+        status: "cancelled",
+        version: 1,
+        request: "確認",
+        resolution: null,
+        target_basis: null,
+      },
+    ]);
+    expect(await invoke(interruptedContent, target)).toMatchObject(
+      result("found", { next: "discard" }),
+    );
+    expect(await f.close({ expectedVersion: 2 })).toEqual(result("discarded"));
+    expect((await f.related())[1]).toMatchObject([
+      {
+        status: "cancelled",
+        version: 1,
+        request: "",
+        resolution: "",
+        target_basis: null,
+      },
+    ]);
+    const next = await recorder.start(f.turn());
+    if (next.kind !== "recorded") throw new Error("次の送信を開始できません");
+    expect(await openDetached(f, next.runId)).toMatchObject({
+      status: "running",
+      version: 1,
+    });
+  },
+);
+
+it("終了は別の読取を待つ前に切り出した承認を閉じる", async () => {
+  const f = await fixture();
+  await openDetached(f, f.target.runId);
+  const { promise, resolve } = deferred<string>();
+  vi.spyOn(f.native, "agentRunListFinalizing").mockReturnValueOnce(promise);
+  const read = f.recorder.recoverWorkspace({ minActivityAgeSecs: 1800 });
+  const shutdown = f.shutdown();
+  try {
+    await vi.waitFor(async () =>
+      expect((await f.related())[1]).toMatchObject([{ status: "cancelled" }]),
+    );
+  } finally {
+    resolve("[]");
+    await Promise.all([read, shutdown]);
+  }
+});
+
+it("終了時に承認の閉鎖が失敗しても他の回は中断し、残った待ちは次の起動で閉じる", async () => {
+  const f = await fixture();
+  await openDetached(f, f.target.runId);
+  const other = await f.recorder.start(f.turn("other"));
+  if (other.kind !== "recorded") throw new Error("別の回を開始できません");
+  await f.db
+    .exec(`CREATE TRIGGER refuse_close BEFORE UPDATE ON agent_run_interactions
+    WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'refused'); END`);
+  await f.shutdown();
+  expect(await f.runs()).toMatchObject([
+    { run_id: f.target.runId, status: "running", version: 1 },
+    { run_id: other.runId, status: "interrupted" },
+  ]);
+  await f.db.exec("DROP TRIGGER refuse_close");
+  await f.reopen();
+  expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
+    result("found", { waitingFor: null, runStatus: "interrupted" }),
+  );
+});
+
+it("終了期限を過ぎて読取が終わっても新しい中断を書かない", async () => {
+  const f = await fixture();
+  const pending = deferred<string>();
+  vi.spyOn(f.native, "agentRunListFinalizing").mockReturnValueOnce(
+    pending.promise,
+  );
+  const interrupt = vi.spyOn(f.native, "agentRunInterrupt");
+  const read = f.recorder.recoverWorkspace({ minActivityAgeSecs: 1800 });
+  vi.useFakeTimers();
+  try {
+    const shutdown = f.shutdown();
+    await vi.advanceTimersByTimeAsync(5000);
+    await shutdown;
+  } finally {
+    vi.useRealTimers();
+    pending.resolve("[]");
+    await read;
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(interrupt).not.toHaveBeenCalled();
+});
+
+it("閉鎖の失敗なら旧 owner の承認を再開せず次の送信も拒む", async () => {
+  const f = await fixture();
+  await openDetached(f, f.target.runId);
+  await f.recorder.interruptForSwitch("workspace_switched");
+  await f.reopen();
+  await f.db
+    .exec(`CREATE TRIGGER refuse_close BEFORE UPDATE ON agent_run_interactions
+    WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'refused'); END`);
+  // 閉じられない承認は、続きも次の承認も出さず、作者の破棄だけ残す。
+  expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
+    result("found", {
+      runStatus: "interrupted",
+      phase: "not_resumable",
+      resumable: false,
+      resumeKind: null,
+    }),
+  );
+  expect(
+    await f.invoke(resume, {
+      ...f.target,
+      expectedVersion: 2,
+      requestId: randomUUID(),
+      operationId: randomUUID(),
+    }),
+  ).toMatchObject(result("unavailable"));
+  await f.blocked();
+  expect((await f.related())[1]).toMatchObject([
+    { status: "pending", version: 0 },
+  ]);
+  await f.db.exec("DROP TRIGGER refuse_close");
+  // 回収が成功するまでは、置き換えによる開始にも進ませない。
+  await expect(
+    f.recorder.start({ ...f.turn(), supersede: f.target.runId }),
+  ).resolves.toMatchObject({ kind: "unrecorded" });
+  expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
+    result("found", { waitingFor: null }),
+  );
+});
+
+it("閉鎖が残った中断の回は、続きを出さず、作者の破棄で承認ごと閉じる", async () => {
+  const f = await fixture();
+  await openDetached(f, f.target.runId);
+  await f.recorder.interruptForSwitch("workspace_switched");
+  await f.reopen();
+  await f.db
+    .exec(`CREATE TRIGGER refuse_close BEFORE UPDATE ON agent_run_interactions
+    WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'refused'); END`);
+  expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
+    result("found", {
+      runStatus: "interrupted",
+      resumable: false,
+      resumeKind: null,
+    }),
+  );
+  await f.db.exec("DROP TRIGGER refuse_close");
+  expect(await f.close({ expectedVersion: 2 })).toEqual(result("discarded"));
+  expect((await f.related())[1]).toMatchObject([{ status: "cancelled" }]);
+});
 
 it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わらない", async () => {
   const f = await fixture();

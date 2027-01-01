@@ -357,6 +357,7 @@ interface TrackedRun {
   dirty: boolean;
   /** run の状態の再読は、承認の書込みの成否の根拠にならない。 */
   detachedApprovalFailed?: true;
+  detachedApprovalPending?: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
   resumeAck?: ResumeAck;
@@ -823,9 +824,11 @@ export function createAgentRunRecorder({
     runId: string,
     expectedVersion: number,
     write: DetachedWrite,
+    opening = false,
   ): Promise<T> {
     return fromPort(runId, (scope, run) =>
       mutate(run, async () => {
+        if (opening) run.detachedApprovalPending = true;
         const state = await native<T>(scope, write, undefined, runId);
         if (
           state.status !== "running" ||
@@ -833,6 +836,7 @@ export function createAgentRunRecorder({
           state.version !== expectedVersion + 1
         )
           throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+        run.detachedApprovalPending = opening;
         return save(run, state);
       }).catch((error: unknown) => {
         run.detachedApprovalFailed = true;
@@ -1257,9 +1261,29 @@ export function createAgentRunRecorder({
     return interruptKnown(scope, reason, senderId);
   }
 
-  async function quiesce(scope: Workspace) {
+  async function quiesce(scope: Workspace, reason?: InterruptReason) {
     scope.quiescing = true;
     heartbeat?.stop();
+    if (reason === "app_shutdown") {
+      // 同じ回の先行書込みだけを待ち、他の回の処理で終了期限を使い切る前に閉じる。
+      // 一件の失敗で他の回の終了を打ち切らず、未確定の回は interruptKnown で再照合する。
+      await Promise.allSettled(
+        [...scope.runs.values()]
+          .filter(
+            (run) =>
+              run.detachedApprovalPending && run.state.status === "running",
+          )
+          .map((run) =>
+            scheduleRun(
+              scope,
+              run,
+              "transition",
+              () => interruptRun(scope, run, reason),
+              enqueue,
+            ),
+          ),
+      );
+    }
     while (scope.pending.size > 0) {
       await Promise.allSettled(scope.pending);
     }
@@ -1267,7 +1291,7 @@ export function createAgentRunRecorder({
 
   function interruptForSwitch(scope: Workspace, reason: InterruptReason) {
     releaseApprovalWaits(() => approvalRuns?.closeAll());
-    scope.switching ??= quiesce(scope)
+    scope.switching ??= quiesce(scope, reason)
       .then(() => {
         if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
         return isEnabled() ? interruptKnown(scope, reason) : [];
@@ -2406,8 +2430,11 @@ export function createAgentRunRecorder({
       if (detached) {
         return writeDetachedApproval<
           AgentRunState & { interactionVersion: number }
-        >(input.runId, input.expectedVersion, () =>
-          backend.agentRunOpenDetachedApproval?.(input),
+        >(
+          input.runId,
+          input.expectedVersion,
+          () => backend.agentRunOpenDetachedApproval?.(input),
+          true,
         );
       }
       return fromPort(
