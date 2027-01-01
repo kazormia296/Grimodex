@@ -319,6 +319,18 @@ function parseAliases(json: string | null | undefined): string[] | undefined {
   }
 }
 
+export function noteContext(
+  node: Pick<TreeNodeData, "id" | "title" | "content" | "aliases">,
+): NoteContext {
+  const aliases = parseAliases(node.aliases);
+  return {
+    id: node.id,
+    title: node.title,
+    content: prosemirrorToSceneText(node.content ?? ""),
+    ...(aliases ? { aliases } : {}),
+  };
+}
+
 function parseTags(json: string | null | undefined): string[] | undefined {
   if (!json) return undefined;
   try {
@@ -1050,15 +1062,6 @@ export async function collectSceneContext(
     .map((entry) => entry.id);
 
   const noteById = new Map(noteNodes.map((node) => [node.id, node]));
-  const noteContext = (node: TreeNodeData): NoteContext => {
-    const aliases = parseAliases(node.aliases);
-    return {
-      id: node.id,
-      title: node.title,
-      content: prosemirrorToSceneText(node.content ?? ""),
-      ...(aliases ? { aliases } : {}),
-    };
-  };
   const mentionedNoteIds = new Set(mentionedNotes.map((entry) => entry.id));
   const notes: NoteContext[] = [
     ...mentionedNotes

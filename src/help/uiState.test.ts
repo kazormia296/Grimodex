@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getUiStateTool } from "@/features/chat/agent/appHelpTools";
+import * as treeApi from "@/features/tree/api";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { buildDefaultLayoutState } from "@/features/layout/layoutStateUtils";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
@@ -61,6 +63,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   document.body.innerHTML = "";
   window.history.replaceState({}, "", "/");
 });
@@ -97,10 +100,37 @@ describe("readUiState — allowlist", () => {
         activeSceneId: "n",
       });
       expect(readUiState().activeScene).toEqual(
-        contextMode === "hidden" || contextMode === "unknown"
+        contextMode === "hidden" ||
+          contextMode === "unknown" ||
+          contextMode === "suppress"
           ? null
           : { id: "n", title: "題" },
       );
+    },
+  );
+
+  it.each([
+    ["suppress", "always", false],
+    ["always", "suppress", false],
+    ["always", "always", true],
+  ] as const)(
+    "get_ui_state は画面が %s、保存が %s のノートの題を制限する",
+    async (contextMode, savedMode, visible) => {
+      const node = {
+        ...sceneNode("n", "資料の題"),
+        nodeType: "note",
+        contextMode,
+      } as const;
+      useTreeStore.setState({ nodes: [node], activeSceneId: node.id });
+      vi.spyOn(treeApi, "getNode").mockResolvedValue({
+        ...node,
+        contextMode: savedMode,
+      } as treeApi.TreeNode);
+      const result = await getUiStateTool();
+      expect(result.content).toMatchObject({
+        activeScene: visible ? { id: node.id, title: node.title } : null,
+      });
+      if (!visible) expect(JSON.stringify(result)).not.toContain(node.title);
     },
   );
 

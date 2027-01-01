@@ -260,11 +260,8 @@ export function generateNovelExport(input: GenerateNovelExportInput): string {
       const tags = [entry.name, ...entry.aliases]
         .map(sanitizeCharBookTag)
         .filter((t) => t.length > 0);
-      const descLines = pmDocToNovelLines(entry.contentJson, ctx);
-      const desc =
-        descLines.length > 0
-          ? descLines.join("\n")
-          : summaryPlain(entry.summary);
+      const content = pmDocToNovelLines(entry.contentJson, ctx).join("\n");
+      const desc = content.trim() ? content : summaryPlain(entry.summary);
       return { tags, content: wrapCharBookBrackets(sanitizeNovelText(desc)) };
     })
     .filter((e) => e.tags.length > 0);

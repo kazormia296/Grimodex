@@ -304,6 +304,17 @@ export function NovelcrafterImportFlow({
               {t("import.chats")}: {parsed.chatSessions.length}
             </li>
           </ul>
+          {parsed.skippedBodyLines > 0 && (
+            <p
+              role="status"
+              className="mt-2 text-amber-600 dark:text-amber-400"
+            >
+              novel.md:{" "}
+              {t("lint.termDict.importSkippedRows", {
+                count: parsed.skippedBodyLines,
+              })}
+            </p>
+          )}
         </div>
       )}
 

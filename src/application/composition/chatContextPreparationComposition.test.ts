@@ -62,6 +62,7 @@ import {
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { serializeSceneWrite } from "@/features/tree/pendingSceneWrites";
 
 const m = vi.hoisted(() => ({
   getProjectCalendar: vi.fn(),
@@ -275,6 +276,10 @@ function setChronicleRows(events: EventRow[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  m.snapshot.mockReset().mockImplementation(async () => ({
+    entries: await m.entries(),
+    phases: await m.phases(),
+  }));
   setChronicleRows([event()]);
   m.listCodexIdsHiddenFromAi.mockResolvedValue(new Set());
 });
@@ -691,10 +696,6 @@ describe("最初の送信に採択された Codex の露出", () => {
     m.treeNode.mockResolvedValue(scene);
     m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
     m.scenesFull.mockResolvedValue(new Map());
-    m.snapshot.mockReset().mockImplementation(async () => ({
-      entries: await m.entries(),
-      phases: await m.phases(),
-    }));
     for (const mock of [
       m.listNodes,
       m.entries,
@@ -3282,8 +3283,9 @@ describe("ノートの AI コンテキスト設定", () => {
   it.each([
     ["画面は言及、保存は除外", "mentioned", "hidden"],
     ["画面は除外、保存は言及", "hidden", "mentioned"],
+    ["画面と保存が手動のみ", "suppress", "suppress"],
   ] as const)(
-    "開いているノートは、%s なら題・要旨・意図・時期・本文・未配置ビートを送らない",
+    "開いているノートは、%s なら題・要旨・意図・別名・時期・本文・未配置ビートを送らない",
     async (_label, screenMode, savedMode) => {
       seedTree(
         [note("note", screenMode)],
@@ -3301,6 +3303,136 @@ describe("ノートの AI コンテキスト設定", () => {
       for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
     },
   );
+
+  it.each(["note", scene.id])(
+    "手動のみから常時への保存を待ち、%s からの送信に本文を入れる",
+    async (id) => {
+      const screen = note("note", "suppress");
+      const openBody = id === screen.id ? TEXT.body : "原稿。";
+      seedTree([screen], [screen], openBody);
+      const write = serializeSceneWrite("note", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        seedTree([screen], [note("note", "always")], openBody);
+      });
+      const [result] = await Promise.all([
+        prepare({ effectiveSceneId: id, activeSceneId: id }),
+        write,
+      ]);
+      expect(systemText(result)).toContain(TEXT.body);
+    },
+  );
+
+  it.each(["suppress", "always"])(
+    "手動のみから常時への保存が失敗したら、保存値が %s でもノートを入れない",
+    async (savedMode) => {
+      seedTree(
+        [note("note", "suppress")],
+        [note("note", savedMode)],
+        TEXT.body,
+      );
+      const write = serializeSceneWrite("note", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        throw new Error("save failed");
+      });
+      const [result] = await Promise.all([
+        prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+        expect(write).rejects.toThrow("save failed"),
+      ]);
+      const text = systemText(result);
+      expect(text).not.toContain(TEXT.body);
+      expect(text).not.toContain(TEXT.title);
+    },
+  );
+
+  it.each(["scene", "project"] as const)(
+    "%s の @ 指定は同じ作品の木から種類を引き、場面の読み・現在地・要約・監査の記録にノートを混ぜない",
+    async (chatScope) => {
+      const manual = note("manual", "suppress", { sortOrder: "a0" });
+      const foreign = note("foreign", "mentioned", { projectId: "project-2" });
+      const changed = note("changed", "mentioned");
+      seedTree(
+        [manual, foreign, changed],
+        [manual, foreign, { ...changed, contextMode: "hidden" }],
+      );
+      setChronicleRows([event()]);
+      const turn = vi.spyOn(planner, "prepareTurn");
+      m.treeNode.mockClear();
+      try {
+        const result = await prepare({
+          chatScope,
+          effectiveSceneId: chatScope === "scene" ? scene.id : null,
+          mentionedSceneIds: [
+            "manual",
+            "missing",
+            "foreign",
+            "changed",
+            folder.id,
+            earlier.id,
+            "manual",
+          ],
+        });
+        expect(turn.mock.calls[0][0]).toMatchObject({
+          mentionedSceneIds: [earlier.id],
+          mentionedCodexIds: [],
+          ...(chatScope === "scene"
+            ? { sceneId: scene.id }
+            : { activeSceneId: scene.id }),
+        });
+        if (chatScope === "scene") {
+          expect(m.listCodexIdsHiddenFromAi).toHaveBeenCalledWith({
+            projectId: scene.projectId,
+            sceneId: scene.id,
+            entryIds: expect.not.arrayContaining([manual.id]),
+          });
+        }
+        expect(m.treeNode.mock.calls.map(([id]) => id)).toEqual(
+          chatScope === "scene" ? [scene.id, manual.id] : [manual.id],
+        );
+        expect(result.prompt.split(TEXT.body)).toHaveLength(2);
+        expect(result.prompt).toContain(`- **${manual.title}** (Note)`);
+        expect(result.prompt).toContain(TEXT.alias);
+        expect(result.prompt).not.toContain(TEXT.synopsis);
+        expect(result.prompt).not.toContain(`### シーン: ${manual.title}`);
+        expect(
+          result.contextPlan.items.filter(
+            (item) => item.provenance.sourceId === manual.id,
+          ),
+        ).toMatchObject([
+          {
+            key: "note:manual",
+            kind: "note",
+            provenance: { sourceType: "note-mentioned" },
+          },
+        ]);
+      } finally {
+        turn.mockRestore();
+      }
+    },
+  );
+
+  it.each(["suppress", "mentioned", "always"])(
+    "開いている %s のノート自身を @ 指定しても、場面の見出しや本文を重ねない",
+    async (mode) => {
+      const current = note("current", mode);
+      seedTree([current], [current], TEXT.body);
+      const result = await prepare({
+        activeSceneId: current.id,
+        effectiveSceneId: current.id,
+        mentionedSceneIds: [current.id],
+      });
+      expect(result.prompt.match(/<note>.*?<\/note>/s)?.[0]).toContain(
+        TEXT.body,
+      );
+      expect(result.prompt.split(TEXT.body)).toHaveLength(2);
+      expect(result.prompt).not.toContain("## 現在のシーン");
+      expect(result.prompt).not.toContain(TEXT.synopsis);
+    },
+  );
+
+  it("画面が手動のみでも、保存済みの常時のノートは入る（対照）", async () => {
+    seedTree([note("note", "suppress")], [note("note", "always")]);
+    expect(systemText(await prepare())).toContain(TEXT.body);
+  });
 
   it("開いているノートが除外でなければ、中身と未配置ビートを送る（対照）", async () => {
     seedTree(
