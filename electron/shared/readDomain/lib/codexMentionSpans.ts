@@ -337,7 +337,8 @@ export function replaceMentionSpansInHtml(
   mentionText: (id: string | null, htmlOffset: number) => string,
   options?: {
     dropSemanticLinks?: boolean;
-    escapeTextLt?: boolean;
+    /** 読めない `<` を文字として残す。`before-letter` はコメントや閉じタグを文字にしない。 */
+    escapeTextLt?: boolean | "before-letter";
     dropSceneMentions?: boolean;
   },
   onHidden?: (value: string) => void,
@@ -356,7 +357,9 @@ export function replaceMentionSpansInHtml(
     const rejected = !!tag && isRejectedSpan(html, i, tag);
     if (!tag || rejected) {
       if (!isBrokenSpan(html, i)) {
-        if (options?.escapeTextLt) replace(i, i + 1, "&lt;");
+        const escape = options?.escapeTextLt;
+        if (escape === true || (escape && /[a-z]/i.test(html.charAt(i + 1))))
+          replace(i, i + 1, "&lt;");
         continue;
       }
       if (rejected || isBrokenMention(html, i)) {

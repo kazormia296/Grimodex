@@ -21,7 +21,8 @@ export function documentBody<T extends object>(
     spans.push({ id, start, end: start + 1 + names.get(id)!.length });
   });
   const body = { ...fields, content };
-  if (spans.length) sources.set(body, spans);
+  // 途中で読めなくなった本文は空になり、位置だけが残る。
+  if (content && spans.length) sources.set(body, spans);
   return body;
 }
 
