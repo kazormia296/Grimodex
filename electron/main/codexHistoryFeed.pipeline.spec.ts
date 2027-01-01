@@ -68,6 +68,8 @@ vi.mock("@/features/timelapse/recorder", () => ({
     commit: vi.fn(),
     release: vi.fn(),
   }),
+  isTimelapseReplacementFenceActiveForDocument: () => false,
+  subscribeTimelapseReplacementFence: () => () => {},
   flushStrict: vi.fn(async () => {}),
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
@@ -544,6 +546,101 @@ it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の�
   } finally {
     view.unmount();
     tab.mockRestore();
+  }
+});
+
+it("詳細の文字欄を編集して保存し、開き直しても書式と AI の印が同じで、書き直さない", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { DetailsSection } = await renderer(
+    "@/features/codex/components/DetailsSection",
+  );
+  const { createDefinition } = await renderer("@/features/codex/detailApi");
+  const id = await createCodex("詳細の書式");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  const definitionId = "def-format";
+  await createDefinition({
+    id: definitionId,
+    projectId,
+    typeSlug: "character",
+    name: "口調",
+  });
+  const saved = () =>
+    query<{ value: string; version: number }>(
+      "SELECT value, version FROM codex_detail_values WHERE entry_id = ? AND definition_id = ?",
+      [id, definitionId],
+    );
+  const save = () => act(async () => flushAllAutoSaves());
+  const open = async () => {
+    const view = render(createElement(DetailsSection, { entry }));
+    const field = await view.findByTestId(`detail-field-${definitionId}`);
+    return { view, editor: field.querySelector(".ProseMirror").editor };
+  };
+
+  const ai = {
+    type: "authorship",
+    attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+  };
+  const first = await open();
+  try {
+    act(() =>
+      first.editor.commands.setContent({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "太字", marks: [{ type: "bold" }] },
+              { type: "text", text: "生成した文", marks: [ai] },
+            ],
+          },
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "次の段落" },
+              { type: "hardBreak" },
+              { type: "text", text: "改行の後" },
+            ],
+          },
+        ],
+      }),
+    );
+    await save();
+    const created = first.editor.getJSON();
+    expect(created.content).toHaveLength(2);
+    expect(created.content[0].content).toMatchObject([
+      { text: "太字", marks: [{ type: "bold" }] },
+      { text: "生成した文", marks: [ai] },
+    ]);
+    expect(await saved()).toEqual([
+      { value: JSON.stringify(created), version: 1 },
+    ]);
+
+    act(() =>
+      first.editor.commands.insertContentAt(
+        first.editor.state.doc.content.size - 1,
+        "、追記",
+      ),
+    );
+    await save();
+  } finally {
+    first.view.unmount();
+  }
+  const edited = await saved();
+  expect(edited).toEqual([
+    { value: JSON.stringify(first.editor.getJSON()), version: 2 },
+  ]);
+  expect(edited[0].value).toContain("改行の後");
+  expect(edited[0].value).toContain("、追記");
+
+  const second = await open();
+  try {
+    expect(JSON.stringify(second.editor.getJSON())).toBe(edited[0].value);
+    await save();
+    expect(await saved()).toEqual(edited);
+  } finally {
+    second.view.unmount();
   }
 });
 
