@@ -180,11 +180,16 @@ function inspect(ref: string, source: string) {
   // 起動時の env、または既存の起動用ビルダーに渡す設定だけを通過の根拠にする。
   function isLaunchEnv(object: ts.Node) {
     const parent = object.parent;
-    if (ts.isPropertyAssignment(parent)) return text(parent.name) === "env";
+    if (ts.isPropertyAssignment(parent)) {
+      const call = parent.parent.parent;
+      return (
+        text(parent.name) === "env" &&
+        ts.isCallExpression(call) &&
+        /(?:^|\.)launch$/u.test(text(call.expression))
+      );
+    }
     if (ts.isCallExpression(parent))
       return text(parent.expression) === "electronEnv";
-    if (ts.isVariableDeclaration(parent))
-      return /env$/iu.test(text(parent.name));
     if (ts.isReturnStatement(parent)) {
       const fn = ts.findAncestor(parent, ts.isFunctionDeclaration);
       return fn?.name?.text === "buildElectronLaunchEnv";
@@ -196,6 +201,20 @@ function inspect(ref: string, source: string) {
   function rejectIndirect(from: ts.Node) {
     if (/\/(?:aiLiveHarness|agentLoop)(?:\.[jt]s)?$/u.test(text(from)))
       throw new Error(`${ref}: 送信の helper は名前を指定して import する`);
+  }
+
+  function gateBinding(name: string, local: string) {
+    if (name === "MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV")
+      strings.set(local, owner);
+    if (name === "MASTRA_AGENT_TURN_CI_NONCE_ENV") strings.set(local, nonce);
+  }
+
+  function skips(node: ts.Node): boolean {
+    return (
+      (ts.isCallExpression(node) &&
+        /\.(skip|todo)$/u.test(text(node.expression))) ||
+      !!ts.forEachChild(node, skips)
+    );
   }
 
   function visit(node: ts.Node) {
@@ -222,18 +241,27 @@ function inspect(ref: string, source: string) {
           if (item.isTypeOnly) continue;
           const name = (item.propertyName ?? item.name).text;
           imports.set(item.name.text, { name, from });
-          if (/\/mastraAgentTurnGate(?:\.js)?$/u.test(from)) {
-            if (name === "MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV")
-              strings.set(item.name.text, owner);
-            if (name === "MASTRA_AGENT_TURN_CI_NONCE_ENV")
-              strings.set(item.name.text, nonce);
-          }
+          if (/\/mastraAgentTurnGate(?:\.js)?$/u.test(from))
+            gateBinding(name, item.name.text);
         }
       }
     }
     if (ts.isVariableDeclaration(node) && node.initializer) {
       const init = node.initializer;
       if (ts.isStringLiteralLike(init)) strings.set(text(node.name), init.text);
+      // Node の測定 script は製品の TypeScript を tsImport で直接読む。
+      if (
+        ts.isObjectBindingPattern(node.name) &&
+        ts.isAwaitExpression(init) &&
+        ts.isCallExpression(init.expression) &&
+        imports.get(text(init.expression.expression))?.from === "tsx/esm/api" &&
+        init.expression.arguments[0] &&
+        posix.join(posix.dirname(ref), text(init.expression.arguments[0])) ===
+          gateRef
+      ) {
+        for (const item of node.name.elements)
+          gateBinding(text(item.propertyName ?? item.name), text(item.name));
+      }
       // Anthropic の送信関数は試験用の差し替えがなければ fetch を使う。
       if (
         ts.isBinaryExpression(init) &&
@@ -252,7 +280,9 @@ function inspect(ref: string, source: string) {
         : text(node.name);
       if (key === owner || key === nonce) {
         env.add(key);
-        if (isLaunchEnv(node.parent)) launchEnv.add(key);
+        const empty =
+          ts.isPropertyAssignment(node) && value(node.initializer) === "";
+        if (!empty && isLaunchEnv(node.parent)) launchEnv.add(key);
       }
     }
     if (
@@ -265,15 +295,7 @@ function inspect(ref: string, source: string) {
         : ts.isPropertyAccessExpression(left)
           ? left.name.text
           : undefined;
-      if (key === owner || key === nonce) {
-        env.add(key);
-        if (
-          (ts.isElementAccessExpression(left) ||
-            ts.isPropertyAccessExpression(left)) &&
-          /env$/iu.test(text(left.expression))
-        )
-          launchEnv.add(key);
-      }
+      if (key === owner || key === nonce) env.add(key);
     }
     if (ts.isCallExpression(node)) {
       const callee = node.expression.getText(file);
@@ -318,7 +340,12 @@ function inspect(ref: string, source: string) {
         (callee === "it" || callee === "test") &&
         first &&
         second &&
-        ts.isStringLiteralLike(first)
+        ts.isStringLiteralLike(first) &&
+        node.arguments.length === 2 &&
+        (ts.isArrowFunction(second) || ts.isFunctionExpression(second)) &&
+        ts.isExpressionStatement(node.parent) &&
+        node.parent.parent === file &&
+        !skips(second)
       )
         proofs.add(first.text);
     }
@@ -328,10 +355,18 @@ function inspect(ref: string, source: string) {
   return { calls, routes, env, launchEnv, proofs, helper };
 }
 
-type ScriptRow = Pick<AiEvalRoute, "sourceRef" | "route" | "via" | "proof">;
+type ScriptRow = Pick<
+  AiEvalRoute,
+  "sourceRef" | "route" | "via" | "proof" | "proofRef"
+>;
 
-function checkScript(row: ScriptRow, source: string, viaSource?: string) {
-  const { sourceRef, via, route, proof } = row;
+function checkScript(
+  row: ScriptRow,
+  source: string,
+  viaSource?: string,
+  proofSource?: string,
+) {
+  const { sourceRef, via, route, proof, proofRef } = row;
   const entry = inspect(sourceRef, source);
   const through =
     via && viaSource !== undefined ? inspect(via, viaSource) : undefined;
@@ -362,7 +397,12 @@ function checkScript(row: ScriptRow, source: string, viaSource?: string) {
       `${sourceRef}: Mastra の起動用環境変数が不足`,
     ).toBe(true);
     expect(proof?.trim()).toBeTruthy();
-    expect([...entry.proofs, ...(through?.proofs ?? [])]).toContain(proof);
+    if (proofRef) {
+      expect(proofRef).toMatch(/\.test\.(mjs|tsx?)$/u);
+      expect(inspect(proofRef, proofSource ?? "").proofs).toContain(proof);
+    } else {
+      expect([...entry.proofs, ...(through?.proofs ?? [])]).toContain(proof);
+    }
     routes.add("mastra");
   } else {
     expect(entry.env.size + (through?.env.size ?? 0)).toBe(0);
@@ -469,7 +509,7 @@ it.each(AI_EVAL_ROUTES)("$sourceRef の送信経路は $route", (row) => {
     expect(row.route).toBe("rust-direct-http");
     checkRust(source, rust[row.sourceRef as keyof typeof rust]);
   } else {
-    checkScript(row, source, via);
+    checkScript(row, source, via, row.proofRef && read(row.proofRef));
   }
 });
 
@@ -591,6 +631,48 @@ it("Mastra の起動には両方の環境変数と通過を確認する試験名
       `const labels = { ${owner}: value, ${nonce}: uuid }; ${test}`,
     ),
   ).toThrow();
+});
+
+it("起動に渡さない環境変数や空の値では Mastra と書けない", () => {
+  const row = {
+    sourceRef: "sample.live.test.ts",
+    route: "mastra",
+    proof: "Mastra を通る",
+  } as const;
+  const test = `it("${row.proof}", () => {});`;
+  const pair = `${owner}: value, ${nonce}: uuid`;
+  checkScript(row, `app.launch({ env: { ${pair} } }); ${test}`);
+  checkScript(row, `const env = electronEnv({ ${pair} }); ${test}`);
+  for (const source of [
+    `const unusedEnv = { ${pair} };`,
+    `const options = { env: { ${pair} } };`,
+    `process.env["${owner}"] = value; process.env["${nonce}"] = uuid;`,
+    `app.launch({}); const launchEnv = { ${pair} };`,
+    `app.launch({ env: { ${owner}: "", ${nonce}: "" } });`,
+  ])
+    expect(() => checkScript(row, source + test), source).toThrow();
+});
+
+it("別ファイルの通過証拠は実行する試験の宣言だけを認める", () => {
+  const row = {
+    sourceRef: "sample.mjs",
+    route: "mastra",
+    proof: "Mastra を通る",
+    proofRef: "sample.test.mjs",
+  } as const;
+  const launch = `launch({ env: { ${owner}: value, ${nonce}: uuid } });`;
+  const test = `test("${row.proof}", () => {});`;
+  checkScript(row, launch, undefined, test);
+  for (const source of [
+    `// ${test}`,
+    test.replace("test(", "test.skip("),
+    `describe.skip("suite", () => { ${test} });`,
+    `test("${row.proof}", { skip: true }, () => {});`,
+    `it("${row.proof}", (t) => { t.skip(); });`,
+    `if (false) ${test}`,
+  ]) {
+    expect(() => checkScript(row, launch + test, undefined, source)).toThrow();
+  }
 });
 
 it("製品のどちらかの門が開けば旧経路を拒み、固定評価は基準の取り直しまで許す", () => {

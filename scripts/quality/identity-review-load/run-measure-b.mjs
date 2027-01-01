@@ -811,6 +811,7 @@ export function realCellStatus(cell, value) {
     return "usage-rows-short";
   const stopped = value?.result?.stopped;
   if (stopped) return "budget-stopped";
+  if (cell.mastraRoundTrips !== sent) return "mastra-count-mismatch";
   return "ok";
 }
 
@@ -893,6 +894,7 @@ async function mainDry(options) {
       cell.status = status;
       const result = {
         schemaVersion: "identity-load-measure-b-dry/1",
+        route: "dispatch-block",
         work,
         status,
         observed: cell,
@@ -1106,6 +1108,10 @@ async function mainReal(options) {
           schemaVersion: "identity-load-measure-b/1",
           // 指標の定義の版（aggregate が版の混在を止める）。
           metricDefinitionVersion: B_METRIC_DEFINITION_VERSION,
+          route:
+            status === "ok" && cell.mastraRoundTrips > 0
+              ? "mastra"
+              : "unverified",
           work,
           level,
           status,

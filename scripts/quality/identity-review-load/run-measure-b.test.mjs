@@ -17,6 +17,8 @@ import path from "node:path";
 import { setImmediate } from "node:timers";
 import { test } from "node:test";
 import { URL } from "node:url";
+import { tsImport } from "tsx/esm/api";
+import { buildIsolatedLauncherEnv } from "./launch-measure-b.mjs";
 import { createEgressSampler } from "./egress-policy.mjs";
 import { BudgetStop, createGate } from "./ledger.mjs";
 import {
@@ -61,7 +63,7 @@ import {
   isBlockedDispatchCommand,
 } from "./dispatch-block.mjs";
 import { findKeyResidue, registerCleanup, runCleanups } from "./cleanup.mjs";
-import { assertRecordsClean } from "./aggregate.mjs";
+import { assertRecordsClean, readBCellResults } from "./aggregate.mjs";
 import { findUnsafeStrings } from "./lib.mjs";
 
 /** 宛先の観測（createEgressSampler の observation()）：違反が無く、標本・直近の tick・socket が成り立っている。 */
@@ -592,9 +594,203 @@ const OK_PROVENANCE = {
   stableAfterCell: true,
 };
 
+const gateModule = await tsImport(
+  "../../../electron/main/mastraAgentTurnGate.ts",
+  import.meta.url,
+);
+const {
+  MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV: owner,
+  MASTRA_AGENT_TURN_CI_NONCE_ENV: nonce,
+  parseMastraAgentTurnCiSeam,
+} = gateModule;
+
+function measureEnv(userData) {
+  return buildMeasureElectronEnv({ userData, plainTextRunRoot: userData });
+}
+
+test("測定 B だけが製品の起動条件を満たし、cell ごとに nonce を替える", async () => {
+  await withTmp(async (userData) => {
+    const first = measureEnv(userData);
+    const second = measureEnv(userData);
+    const dry = buildMeasureElectronEnv({ userData, blockDispatch: true });
+    const plain = buildMeasureElectronEnv({ userData });
+    for (const name of ["CI", owner, nonce]) assert.ok(!(name in plain));
+    assert.equal(new Set([first[nonce], second[nonce], dry[nonce]]).size, 3);
+    for (const env of [first, second, dry]) {
+      assert.equal(env[owner], gateModule.MASTRA_AGENT_TURN_CI_OWNER_TOKEN);
+      assert.deepEqual(
+        parseMastraAgentTurnCiSeam({
+          env,
+          isPackaged: false,
+          userDataDir: userData,
+          defaultUserDataDirs: () => [path.dirname(userData)],
+        }),
+        { active: true, nonce: env[nonce] },
+      );
+    }
+  });
+});
+
+test("main はその cell の起動値だけを許し、ほかの禁止変数を許さない", () => {
+  const expected = measureEnv(import.meta.dirname);
+  assertNoFakeAiEnv({ ...expected }, expected);
+  for (const name of gateModule.MASTRA_AGENT_TURN_CI_ENV_NAMES) {
+    for (const value of [undefined, "untrusted-marker"]) {
+      assert.throws(
+        () => assertNoFakeAiEnv({ ...expected, [name]: value }, expected),
+        (error) =>
+          /\[precheck\]/u.test(error.message) &&
+          !error.message.includes("untrusted-marker"),
+      );
+    }
+  }
+  assert.throws(
+    () => assertNoFakeAiEnv({ ...expected, DEBUG: "" }, expected),
+    /FORBIDDEN_ENV_SET/u,
+  );
+});
+
+test("集計は経路欄のない旧結果と往復数つきの結果を読める", async () => {
+  await withTmp(async (dir) => {
+    const old = { schemaVersion: "identity-load-measure-b/1", status: "ok" };
+    const current = {
+      ...old,
+      route: "mastra",
+      observed: { mastraRoundTrips: 1 },
+    };
+    assertOutputClean(current, []);
+    appendFileSync(path.join(dir, "a.json"), JSON.stringify(old));
+    appendFileSync(path.join(dir, "b.json"), JSON.stringify(current));
+    assert.deepEqual(readBCellResults(dir), [old, current]);
+  });
+});
+
+test("親に Mastra の起動変数が残れば空でも起動前に値を出さず拒む", () => {
+  for (const name of [owner, nonce]) {
+    for (const value of ["", "untrusted-marker"]) {
+      const env = { [name]: value };
+      for (const check of [
+        () => assertNoFakeAiEnv(env),
+        () => buildIsolatedLauncherEnv(env, "."),
+      ])
+        assert.throws(
+          check,
+          (error) =>
+            /\[precheck\]/u.test(error.message) &&
+            !error.message.includes("untrusted-marker"),
+        );
+    }
+  }
+});
+
+test("Codex 候補判定の送信ごとに Mastra の実往復を照合し、途中の直送も拒む", async (t) => {
+  for (const [name, value] of Object.entries({
+    MASTRA_OFFLINE: "true",
+    MASTRA_TELEMETRY_DISABLED: "1",
+  })) {
+    const original = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    });
+  }
+  const { installMastraObservation } = await import("./mastra-observation.mjs");
+  const { singleShotBackend } = await tsImport(
+    "../../../electron/main/mastraSingleShot.ts",
+    import.meta.url,
+  );
+  const runtime = await tsImport(
+    "../../../electron/main/mastra/agentRuntime.ts",
+    import.meta.url,
+  );
+  await withTmp(async (userData) => {
+    const good = measureEnv(userData);
+    for (const [launches, passed] of [
+      [[good, good], 2],
+      [[{}], 0],
+      [[{ ...good, [owner]: "wrong" }], 0],
+      [[good, { ...good, [nonce]: "wrong" }], 1],
+    ]) {
+      let invoke;
+      const ipcMain = { handle: (_, listener) => (invoke = listener) };
+      const modules = { require: () => runtime };
+      const count = installMastraObservation(
+        ipcMain,
+        path.join(userData, "main.cjs"),
+        modules,
+      );
+      const { runRoundTrip } = modules.require(
+        path.join(userData, "mastra-agent.cjs"),
+      );
+      assert.equal(count(), 0);
+      let sent = 0;
+      const wire = JSON.stringify({ blocks: [], stopReason: "end_turn" });
+      const backend = {
+        sendChatMessage: async () => {
+          sent++;
+          return wire;
+        },
+      };
+      ipcMain.handle("grim:invoke", async (_, command, env) => {
+        const launch = {
+          env,
+          isPackaged: false,
+          userDataDir: userData,
+          defaultUserDataDirs: () => [],
+        };
+        const open = gateModule.openMastraAgentTurnGate({
+          seam: parseMastraAgentTurnCiSeam(launch),
+          isPackaged: false,
+        });
+        const wrapped = singleShotBackend(backend, open, runRoundTrip);
+        return wrapped.sendChatMessage(
+          { messages: [{ role: "user", content: "fixture" }] },
+          { provider: "anthropic" },
+          FAKE_KEY,
+        );
+      });
+      for (const env of launches)
+        assert.equal(await invoke({}, "send_chat_message", env), wire);
+      assert.equal(sent, launches.length);
+      assert.equal(count(), passed);
+      if (passed < sent) {
+        await assert.rejects(
+          invoke({}, "send_chat_message", good),
+          /MASTRA_COUNT_MISMATCH/u,
+        );
+        assert.equal(sent, launches.length);
+      }
+      const cell = {
+        ipc: {
+          commandNames: ["send_chat_message"],
+          commandCounts: { send_chat_message: sent },
+        },
+        egress: OK_EGRESS,
+        buildProvenance: OK_PROVENANCE,
+        mastraRoundTrips: count(),
+      };
+      const status = (input) => realCellStatus(input, { requestsSent: sent });
+      assert.equal(
+        status(cell),
+        sent === passed ? "ok" : "mastra-count-mismatch",
+      );
+      assert.equal(
+        status({ ...cell, mastraRoundTrips: undefined }),
+        "mastra-count-mismatch",
+      );
+      assert.equal(
+        status({ ...cell, mastraRoundTrips: sent + 1 }),
+        "mastra-count-mismatch",
+      );
+    }
+  });
+});
+
 test("本測定の採用条件：許した AI command だけ・送信回数が IPC と一致", () => {
   const cell = (names, sent) => ({
     ipc: { commandNames: names, commandCounts: { send_chat_message: sent } },
+    mastraRoundTrips: sent,
     egress: OK_EGRESS,
     buildProvenance: OK_PROVENANCE,
   });
@@ -657,6 +853,7 @@ test("偽の provider での本測定の経路（B1）：key を入れ、3 要�
       realCellStatus(
         {
           ipc: { commandNames: [], commandCounts: { send_chat_message: 3 } },
+          mastraRoundTrips: 3,
           egress: OK_EGRESS,
           buildProvenance: OK_PROVENANCE,
         },
@@ -1268,6 +1465,7 @@ test("page に guard の関数が無ければ止まる（関数が無いのを s
 test("実測定の採用条件：許可リストが適用され標本があり許可リスト以外が 0、build の出所が records にあること", () => {
   const base = {
     ipc: { commandNames: [], commandCounts: { send_chat_message: 1 } },
+    mastraRoundTrips: 1,
     egress: OK_EGRESS,
     buildProvenance: OK_PROVENANCE,
   };
