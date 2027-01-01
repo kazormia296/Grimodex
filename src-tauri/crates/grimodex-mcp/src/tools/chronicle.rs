@@ -1320,54 +1320,24 @@ pub async fn add_event_relation(
     server: &GrimodexServer,
     params: EventRelationParams,
 ) -> Result<CallToolResult, ErrorData> {
-    ensure_write_allowed(server)?;
-    let cause = params.cause_event_id.trim().to_string();
-    let effect = params.effect_event_id.trim().to_string();
-    if cause.is_empty() || effect.is_empty() {
-        return Err(ErrorData::invalid_params(
-            "cause_event_id and effect_event_id are required",
-            None,
-        ));
-    }
-    if cause == effect {
-        return Err(ErrorData::invalid_params(
-            "self-loop event relation forbidden",
-            None,
-        ));
-    }
-    ensure_event_visible_for_write(server, &cause)?;
-    ensure_event_visible_for_write(server, &effect)?;
-    let request_id = params.request_id.trim();
-    if request_id.is_empty() {
-        return Err(ErrorData::invalid_params(
-            "request_id must not be empty",
-            None,
-        ));
-    }
-    let outcome = grimodex_db::agent_writes::agent_event_relation_mutate_impl(
-        &server.conn,
-        grimodex_db::agent_writes::AgentEventRelationPayload {
-            request_id: request_id.to_string(),
-            project_id: server.project_id(),
-            session_id: server.session_id.clone(),
-            surface: Some("mcp".to_string()),
-            cause_event_id: cause,
-            effect_event_id: effect,
-            expected: None,
-        },
-        true,
-    )
-    .map_err(internal_err)?;
-    ok_json(&outcome)
+    mutate_event_relation(server, params, true)
 }
 
 pub async fn remove_event_relation(
     server: &GrimodexServer,
     params: EventRelationParams,
 ) -> Result<CallToolResult, ErrorData> {
+    mutate_event_relation(server, params, false)
+}
+
+fn mutate_event_relation(
+    server: &GrimodexServer,
+    params: EventRelationParams,
+    add: bool,
+) -> Result<CallToolResult, ErrorData> {
     ensure_write_allowed(server)?;
-    let cause = params.cause_event_id.trim().to_string();
-    let effect = params.effect_event_id.trim().to_string();
+    let cause = params.cause_event_id.trim();
+    let effect = params.effect_event_id.trim();
     if cause.is_empty() || effect.is_empty() {
         return Err(ErrorData::invalid_params(
             "cause_event_id and effect_event_id are required",
@@ -1380,29 +1350,37 @@ pub async fn remove_event_relation(
             None,
         ));
     }
-    ensure_event_visible_for_write(server, &cause)?;
-    ensure_event_visible_for_write(server, &effect)?;
     let request_id = params.request_id.trim();
+    let payload = grimodex_db::agent_writes::AgentEventRelationPayload {
+        request_id: request_id.to_string(),
+        project_id: server.project_id(),
+        session_id: server.session_id.clone(),
+        surface: Some("mcp".to_string()),
+        cause_event_id: cause.to_string(),
+        effect_event_id: effect.to_string(),
+        expected: None,
+    };
+    // 両方が在る時は、関係の現在の状態も含めて writer が照合する。
+    if !event_visible_for_write(server, cause)? || !event_visible_for_write(server, effect)? {
+        if !request_id.is_empty() {
+            if let Some(replayed) =
+                grimodex_db::agent_writes::agent_event_relation_replay(&server.conn, &payload, add)
+                    .map_err(internal_err)?
+            {
+                return ok_json(&replayed);
+            }
+        }
+        return Err(ErrorData::invalid_params("event not found", None));
+    }
     if request_id.is_empty() {
         return Err(ErrorData::invalid_params(
             "request_id must not be empty",
             None,
         ));
     }
-    let outcome = grimodex_db::agent_writes::agent_event_relation_mutate_impl(
-        &server.conn,
-        grimodex_db::agent_writes::AgentEventRelationPayload {
-            request_id: request_id.to_string(),
-            project_id: server.project_id(),
-            session_id: server.session_id.clone(),
-            surface: Some("mcp".to_string()),
-            cause_event_id: cause,
-            effect_event_id: effect,
-            expected: None,
-        },
-        false,
-    )
-    .map_err(internal_err)?;
+    let outcome =
+        grimodex_db::agent_writes::agent_event_relation_mutate_impl(&server.conn, payload, add)
+            .map_err(internal_err)?;
     ok_json(&outcome)
 }
 

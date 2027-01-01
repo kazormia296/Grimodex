@@ -391,6 +391,7 @@ function harness(
         NapiBackendLike,
         | "sessionWorkMain"
         | "agentForeshadowCreate"
+        | "agentForeshadowUpdate"
         | "agentCodexUpdate"
         | "agentEventCreate"
         | "agentEventUpdate"
@@ -10684,6 +10685,116 @@ describe("MP-5 main-owned question holds", () => {
     });
   }
 
+  function foreshadowPlacement(mode: string): NapiBackendLike["dbExecute"] {
+    return async (_sql, params) =>
+      readAnswer(
+        Array.isArray(params) &&
+          params[0] === PROJECT_ID &&
+          params[1] === "foreshadow-1"
+          ? [
+              {
+                id: "foreshadow-1",
+                is_orphan: 0,
+                project_id: PROJECT_ID,
+                archived_at: null,
+                node_type: "note",
+                context_mode: mode,
+              },
+            ]
+          : [],
+      );
+  }
+
+  async function runForeshadowUpdate(
+    mode: string,
+    id: string,
+    baseVersion: number,
+  ) {
+    const name = "update_foreshadow";
+    const input = { id, baseVersion, title: "Revised" };
+    const row = { title: "Original", version: 4 };
+    const writer = vi.fn(async (payload: unknown) => {
+      const patch = payload as {
+        foreshadowId: string;
+        baseVersion: number;
+        title: string;
+      };
+      if (patch.foreshadowId !== "foreshadow-1")
+        throw new Error("foreshadow not found in project");
+      if (patch.baseVersion !== row.version)
+        throw new Error(`FORESHADOW_VERSION_MISMATCH: ${row.version}`);
+      row.title = patch.title;
+      row.version++;
+      return JSON.stringify({
+        entityId: patch.foreshadowId,
+        undoJournalId: "undo",
+      });
+    });
+    const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
+    const h = foreshadowWriteHarness(
+      [
+        {
+          blocks: [{ type: "tool_use", id: "call", name, input }],
+          stopReason: "tool_use",
+        },
+      ],
+      vi.fn(),
+      {
+        nativeWriterMethods: { agentForeshadowUpdate: writer },
+        readDbExecute: foreshadowPlacement(mode),
+        bindWriteCapability: bind,
+      },
+    );
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: [name] }),
+      ),
+    );
+    return { row, writer, bind, reply: h.sends[1]?.args.messages.at(-1) };
+  }
+
+  it("update_foreshadow: 除外は版にかかわらず未発見と同じ返答で書き込まない", async () => {
+    const missing = await runForeshadowUpdate("hidden", "missing", 4);
+    expect(missing.reply).toStrictEqual({
+      role: "tool_result",
+      toolUseId: "call",
+      content: "Error: foreshadow not found in project",
+      isError: true,
+    });
+    for (const version of [4, 3]) {
+      const hidden = await runForeshadowUpdate(
+        "hidden",
+        "foreshadow-1",
+        version,
+      );
+      expect.soft(hidden.reply).toStrictEqual(missing.reply);
+      expect.soft(hidden.row).toStrictEqual({ title: "Original", version: 4 });
+      expect.soft(hidden.bind).not.toHaveBeenCalled();
+      expect.soft(hidden.writer).not.toHaveBeenCalled();
+    }
+    expect(missing.writer).not.toHaveBeenCalled();
+  });
+
+  it("update_foreshadow: 手動のみのノートの伏線は更新できる", async () => {
+    const { row, writer, reply } = await runForeshadowUpdate(
+      "suppress",
+      "foreshadow-1",
+      4,
+    );
+    expect(writer).toHaveBeenCalledOnce();
+    expect(row).toStrictEqual({ title: "Revised", version: 5 });
+    expect(reply).toStrictEqual({
+      role: "tool_result",
+      toolUseId: "call",
+      content: JSON.stringify({
+        entityId: "foreshadow-1",
+        undoJournalId: "undo",
+      }),
+      isError: false,
+    });
+  });
+
   it.each([false, true])(
     "監査・書込み結果・表示用の記録を固定する（回の記録: %s）",
     async (enabled) => {
@@ -12492,7 +12603,10 @@ describe("MP-5 main-owned question holds", () => {
           [method]: writer,
           eventGetVersion: async () => "3",
         } as never,
-        readDbExecute: codexFixture("mentioned"),
+        readDbExecute:
+          name === "update_foreshadow"
+            ? foreshadowPlacement("mentioned")
+            : codexFixture("mentioned"),
         issueWriteCapabilities: (senderId, args, result, backend, identity) =>
           issueAgentAuthorityCapabilitiesForSender(
             senderId,
