@@ -1,3 +1,4 @@
+import { flushSync } from "react-dom";
 import type { Editor } from "@tiptap/core";
 import type { Node } from "@tiptap/pm/model";
 import {
@@ -34,6 +35,7 @@ interface Pane {
   gate: EditorMutationGate;
   editor: () => Editor | null;
   composing: () => boolean;
+  setLoading?: (loading: boolean) => void;
   sameBody: (doc: Node, base: SavedBody) => boolean;
   captureBeats: (chooseCurrent: boolean) => () => boolean;
   request?: { nonce: number; check: ReloadCheck };
@@ -130,6 +132,12 @@ export function captureReload(
       return !blocked;
     };
     if (!check()) return false;
+    // 通知番号を配る前に全画面を止める。描画待ちでは DOM にだけ打鍵が入る。
+    if (checks.size) {
+      flushSync(() => {
+        for (const pane of checks.keys()) pane.setLoading?.(true);
+      });
+    }
     for (const pane of checks.keys()) {
       pane.request = {
         nonce,

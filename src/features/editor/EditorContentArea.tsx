@@ -51,6 +51,7 @@ export interface EditorContentAreaProps {
   editorTitle: string;
   loadedPhaseLabel: string | null;
   titleEditing: boolean;
+  titleReadOnly?: boolean;
   titleDraft: string;
   setTitleDraft: (value: string) => void;
   handleTitleSave: () => Promise<void>;
@@ -99,6 +100,7 @@ export function EditorContentArea({
   editorTitle,
   loadedPhaseLabel,
   titleEditing,
+  titleReadOnly,
   titleDraft,
   setTitleDraft,
   handleTitleSave,
@@ -205,6 +207,7 @@ export function EditorContentArea({
                     autoFocus
                     type="text"
                     value={titleDraft}
+                    readOnly={titleReadOnly}
                     onChange={(e) => setTitleDraft(e.target.value)}
                     onBlur={() => void handleTitleSave().catch(() => {})}
                     onKeyDown={(e) => {
@@ -220,7 +223,7 @@ export function EditorContentArea({
                     className="w-full bg-transparent font-semibold text-content-foreground/60 outline-none placeholder:text-content-foreground/30"
                     style={{ fontFamily: "inherit", fontSize: "inherit" }}
                   />
-                ) : loadFailure ? (
+                ) : loadFailure || titleReadOnly ? (
                   <div className="select-none font-semibold text-content-foreground/60">
                     {editorTitle}
                   </div>

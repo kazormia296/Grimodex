@@ -27,6 +27,7 @@ import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtens
 
 interface BeatsHeaderProps {
   sceneId: string;
+  paneLoading?: boolean;
   editor: Editor | null;
   setMentionPopup: (state: CodexMentionPopupState | null) => void;
 }
@@ -49,6 +50,7 @@ const EMPTY_BEATS: UnplacedBeat[] = [];
 
 export function BeatsHeader({
   sceneId,
+  paneLoading,
   editor,
   setMentionPopup,
 }: BeatsHeaderProps) {
@@ -204,6 +206,7 @@ export function BeatsHeader({
                           mainEditor={editor}
                           setMentionPopup={setMentionPopup}
                           locked={locked}
+                          paneLoading={paneLoading}
                         />
                       </li>
                     ))}

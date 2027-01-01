@@ -69,6 +69,7 @@ export function EditorPaneViewport({
               <SceneMetaPanel
                 sceneId={sceneId}
                 editor={editor}
+                loading={contentAreaProps.isSceneContentLoading}
                 setMentionPopup={setMentionPopup}
               />
             </ResizablePanel>

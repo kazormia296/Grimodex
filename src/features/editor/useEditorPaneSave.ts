@@ -131,7 +131,10 @@ import type { LoadedEditorBinding } from "./document/types";
 import type { SplitLineage } from "./document/splitLineage";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
 import { isHandedOffFrom } from "./sceneBodySaveRetry";
-import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
+import {
+  isUnplacedBeatInputPending,
+  subscribeSceneBodyHandoff,
+} from "./useEditorPaneSceneVersionHandoff";
 import {
   clearStaleBodyMark,
   hasStaleBodyMark,
@@ -196,6 +199,7 @@ interface EditorPaneSaveOptions {
   loadedDocumentKeyRef: RefObject<DocumentKey | null>;
   loadedTimelapseDescriptorRef: RefObject<LoadedTimelapseDescriptor | null>;
   inputProjectionReadyRef: RefObject<boolean>;
+  setIsSceneContentLoading?: (loading: boolean) => void;
   inputProjectionKeyRef: RefObject<string>;
   splitLineage: SplitLineage;
   beginApplyingExternalUpdate: () => () => void;
@@ -214,6 +218,7 @@ export function useEditorPaneSave({
   loadedDocumentKeyRef,
   loadedTimelapseDescriptorRef,
   inputProjectionReadyRef,
+  setIsSceneContentLoading,
   inputProjectionKeyRef,
   splitLineage,
   beginApplyingExternalUpdate,
@@ -824,6 +829,7 @@ export function useEditorPaneSave({
     [documentSaveSession, saveLatestFn],
   );
 
+  const titleEditingRef = useRef(false);
   const stagedProseReloadRef = useRef<PreparedStagedProseReload | null>(null);
   const reloadStagedProse = useCallback(
     (reload: PreparedStagedProseReload) => {
@@ -885,6 +891,7 @@ export function useEditorPaneSave({
       {
         gate: mutationGate,
         editor: () => editorRef.current,
+        setLoading: setIsSceneContentLoading,
         sameBody(doc, base) {
           // 別の画面から届いた本文は、照合する時だけこちらの schema にそろえる。
           const comparable =
@@ -895,7 +902,8 @@ export function useEditorPaneSave({
           return areSplitInlineAiDocumentsEqual(doc, comparable);
         },
         composing: () =>
-          !!editorRef.current && isEditorComposing(editorRef.current),
+          titleEditingRef.current ||
+          (!!editorRef.current && isEditorComposing(editorRef.current)),
         captureBeats(chooseCurrent) {
           const binding = mutationGate.captureSave()?.binding;
           if (binding?.kind !== "tree" || binding.nodeType !== "scene")
@@ -913,7 +921,8 @@ export function useEditorPaneSave({
             return () => true;
           return () => {
             const now = beats();
-            if (!isDirtyRef.current || now === selected) return false;
+            if (now === selected) return isUnplacedBeatInputPending(binding.id);
+            if (!isDirtyRef.current) return false;
             // 分割の相手が先に列を読み込んだ時は、その列からの編集だけを見る。
             if (isUnplacedBeatListReplacedSince(binding.id, mark))
               return (
@@ -1355,6 +1364,7 @@ export function useEditorPaneSave({
     flush,
     runForeshadowRefresh,
     setIsDirtyRef,
+    setIsSceneContentLoading,
     splitLineage,
     cancel,
   ]);
@@ -1636,5 +1646,6 @@ export function useEditorPaneSave({
     persistStagedProse,
     reloadStagedProse,
     stagedProseReloadRef,
+    titleEditingRef,
   };
 }
