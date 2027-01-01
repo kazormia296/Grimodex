@@ -340,6 +340,108 @@ async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<
     })
 }
 
+// 単発 live と共用する fixture。インラインの IPC には上限の指定がない。
+#[tokio::test]
+async fn openrouter_single_shot_and_inline_wire() -> anyhow::Result<()> {
+    #[derive(Deserialize, serde::Serialize)]
+    struct Message {
+        role: String,
+        content: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Case {
+        models: Vec<String>,
+        messages: Vec<Message>,
+        request_max_output_tokens: Option<u32>,
+        reasoning_enabled: Option<bool>,
+        reasoning_effort: Option<String>,
+        wire: serde_json::Value,
+    }
+    struct NoEvents;
+    impl emit::StreamEmitter for NoEvents {
+        fn emit(&self, channel: &str, _: serde_json::Value) {
+            panic!("送信前にイベントを受信: {channel}");
+        }
+    }
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../../../src/features/ai-verification/openRouterWire.json"
+    ))?;
+    for case in cases {
+        let messages: Vec<_> = case
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        for model in &case.models {
+            let settings = apply_provider_override(
+                AiSettings::default(),
+                Some(model),
+                Some(AiProvider::OpenRouter),
+                None,
+            );
+            for inline in [false, true] {
+                if inline && case.request_max_output_tokens.is_some() {
+                    continue;
+                }
+                let (mode, variant) = if inline {
+                    (
+                        AiNovelistMode::Completion,
+                        inline_effective_variant(&settings, None),
+                    )
+                } else {
+                    (AiNovelistMode::Chat, None)
+                };
+                let mut params = build_chat_params(
+                    &settings,
+                    DUMMY_API_KEY,
+                    build_ai_novelist_extra_body(&settings, variant.as_deref()),
+                    should_retry_429(&settings),
+                    mode,
+                    resolve_api_variant(variant.as_deref(), &settings, model),
+                    None,
+                    None,
+                    case.reasoning_enabled,
+                    case.reasoning_effort.clone(),
+                    None,
+                    None,
+                    None,
+                );
+                params.request_max_output_tokens = case.request_max_output_tokens;
+                let observer = Arc::new(StopBeforeSendObserver::default());
+                params.http_retry_observer = Some(observer.clone());
+                let mut expected = case.wire.clone();
+                expected["model"] = serde_json::json!(model);
+                expected["messages"] = serde_json::json!(case.messages);
+                let result = if inline {
+                    expected["stream"] = serde_json::json!(true);
+                    expected["usage"] = serde_json::json!({"include":true});
+                    send_chat_stream(&params, &messages, Arc::default(), &NoEvents, "inline-ai")
+                        .await
+                } else {
+                    send_chat(&params, &messages).await.map(|_| ())
+                };
+                let error = result.expect_err("送信前に止まらなかった");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("HTTP effective request audit failed before send"),
+                    "{error:#}"
+                );
+                assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+                let prepared = observer.prepared.lock().expect("送信前の記録");
+                assert_eq!(prepared.len(), 1);
+                assert_eq!(
+                    prepared[0].body.as_ref(),
+                    Some(&expected),
+                    "{model}, inline={inline}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // 直呼びの request_prepared で確認した形。送信側の変換を使わず、キーと道具の順も固定する。
 fn direct_after_limit_body(route: Route) -> serde_json::Value {
     use serde_json::json;

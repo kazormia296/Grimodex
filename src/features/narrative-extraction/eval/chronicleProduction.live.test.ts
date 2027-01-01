@@ -6,20 +6,24 @@
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runEventSynthesisTask } from "@/application/narrative-extraction/aiTasks/runEventSynthesisTask";
 import { runObservationExtractionTask } from "@/application/narrative-extraction/aiTasks/runObservationExtractionTask";
 import {
   CITATION_ID_OBSERVATION_EVIDENCE_MODE,
-  LEGACY_OBSERVATION_EVIDENCE_MODE,
   type ObservationEvidenceMode,
 } from "@/application/narrative-extraction/aiTasks/citationIdObservation";
 import {
   liveApiKey,
+  liveModel,
   runLiveSingleShot,
-  type OpenRouterResponse,
 } from "@/features/chat/agent/aiLiveHarness";
+import {
+  chronicleLiveRun,
+  evidenceModeFromEnv,
+  loadProductionCases,
+  repoRoot,
+} from "./chronicleLive.testSupport";
 import { sha256Digest } from "@/features/narrative-extraction/source/digest";
 import {
   CITATION_ID_PRODUCTION_CHRONICLE_EVAL_VERSIONS,
@@ -29,11 +33,7 @@ import {
   prepareProductionChronicleEvalCase,
   runProductionChroniclePipeline,
 } from "./productionChronicleAdapter";
-import {
-  loadNarrativeEvalSuite,
-  narrativeEvalSuiteIdFromEnv,
-  type LoadedNarrativeEvalSuite,
-} from "./narrativeEvalSuite";
+import type { LoadedNarrativeEvalSuite } from "./narrativeEvalSuite";
 import { chronicleProductionStableReportRoot } from "./chronicleProductionReportPaths";
 import { buildProductionChronicleCapabilityReport } from "./productionChronicleCapabilities";
 import {
@@ -59,7 +59,6 @@ import {
   buildProductionChronicleSemanticDiagnostics,
   type ProductionChronicleSemanticDiagnostics,
 } from "./productionChronicleSemanticDiagnostics";
-import type { NarrativeEvalCaseV1 } from "./types";
 import type { NarrativeEvalVersions } from "./replay";
 
 vi.mock("@/features/ai-policy/policyGuard", () => ({
@@ -71,7 +70,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock("@/features/chat/modelRouting", () => ({
   resolveRoleSendOverride: () => ({
     apiVariant: undefined,
-    model: process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna",
+    model: liveModel(),
     provider: "openrouter",
     endpointId: undefined,
   }),
@@ -84,32 +83,6 @@ vi.mock("@/features/tree/treeStore", () => ({
 
 const KEY = liveApiKey();
 const describeLive = KEY ? describe : describe.skip;
-const repoRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../..",
-);
-
-function reasoningEffort(): "minimal" | "low" | "medium" | "high" {
-  const value = process.env.OPENROUTER_REASONING_EFFORT ?? "medium";
-  if (!["minimal", "low", "medium", "high"].includes(value)) {
-    throw new Error(`Unsupported OPENROUTER_REASONING_EFFORT: ${value}`);
-  }
-  return value as "minimal" | "low" | "medium" | "high";
-}
-
-/** Live runs default to the new protocol; legacy is an explicit comparison. */
-function evidenceModeFromEnv(): ObservationEvidenceMode {
-  const value =
-    process.env.NARRATIVE_EVAL_EVIDENCE_MODE ??
-    CITATION_ID_OBSERVATION_EVIDENCE_MODE;
-  if (
-    value !== CITATION_ID_OBSERVATION_EVIDENCE_MODE &&
-    value !== LEGACY_OBSERVATION_EVIDENCE_MODE
-  ) {
-    throw new Error(`Unsupported NARRATIVE_EVAL_EVIDENCE_MODE: ${value}`);
-  }
-  return value;
-}
 
 function attemptNumber(): 1 | 2 {
   const raw =
@@ -154,13 +127,6 @@ async function writeBoundReport(report: Record<string, unknown>) {
   return reportJson;
 }
 
-async function loadCases(): Promise<LoadedNarrativeEvalSuite> {
-  return loadNarrativeEvalSuite({
-    repoRoot,
-    suiteId: narrativeEvalSuiteIdFromEnv(),
-  });
-}
-
 function corpusSuiteReport(suite: LoadedNarrativeEvalSuite) {
   return {
     suiteId: suite.suiteId,
@@ -173,24 +139,6 @@ function corpusSuiteReport(suite: LoadedNarrativeEvalSuite) {
     caseFileDigest: suite.caseFileDigest,
     caseSchemaDigest: suite.caseSchemaDigest,
   };
-}
-
-function selectCases(suite: LoadedNarrativeEvalSuite): NarrativeEvalCaseV1[] {
-  const cases = [...suite.cases];
-  const requestedCaseId = process.env.NARRATIVE_EVAL_CASE_ID;
-  const selected = requestedCaseId
-    ? cases.filter((entry) => entry.id === requestedCaseId)
-    : cases;
-  if (requestedCaseId && selected.length !== 1) {
-    throw new Error(`Unknown NARRATIVE_EVAL_CASE_ID: ${requestedCaseId}`);
-  }
-  const rawLimit = process.env.NARRATIVE_EVAL_LIMIT;
-  if (!rawLimit) return selected;
-  const limit = Number(rawLimit);
-  if (!Number.isSafeInteger(limit) || limit <= 0) {
-    throw new Error("NARRATIVE_EVAL_LIMIT must be a positive integer");
-  }
-  return selected.slice(0, limit);
 }
 
 type ChronicleLiveStageId =
@@ -274,8 +222,7 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
   it(
     "runs observation through proposal planning and writes a credential-free report",
     async () => {
-      const suite = await loadCases();
-      const cases = selectCases(suite);
+      const { suite, cases } = await loadProductionCases();
       const evidenceMode = evidenceModeFromEnv();
       const attempt = attemptNumber();
       const binding = evaluationBindingFromEnv();
@@ -284,8 +231,7 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
         !process.env.NARRATIVE_EVAL_LIMIT;
       const diagnosticOnly =
         suite.diagnosticOnly || attempt === 2 || !fullCertificationRun;
-      const model = process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna";
-      const effort = reasoningEffort();
+      const { model, effort, request, header } = chronicleLiveRun(KEY);
       const startedAt = new Date().toISOString();
       const runId =
         binding.runId ??
@@ -347,28 +293,13 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
           stageId: ChronicleLiveStageId,
           invocationIndex: number,
         ) => {
-          const prompt =
-            typeof messages[0]?.content === "string" ? messages[0].content : "";
-          let raw:
-            | { response: OpenRouterResponse; elapsedMs: number }
-            | undefined;
-          const response = await runLiveSingleShot(prompt, {
-            send: {
-              apiKey: KEY,
-              model,
-              reasoning: { effort },
-              onRawExchange: (exchange) => {
-                raw = {
-                  response: exchange.response,
-                  elapsedMs: exchange.elapsedMs,
-                };
-              },
-            },
-          });
+          const dispatch = request(messages);
+          const response = await runLiveSingleShot(...dispatch.args);
+          const { raw } = dispatch;
           if (!raw?.response.model) {
             throw new Error("OpenRouter response omitted resolved model");
           }
-          const promptDigest = await sha256Digest(prompt);
+          const promptDigest = await sha256Digest(dispatch.args[0]);
           const responseDigest = await sha256Digest(response.text);
           dispatches.push({
             promptDigest,
@@ -645,6 +576,7 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
       const completedAt = new Date().toISOString();
       const report = {
         schemaVersion: 1,
+        ...header,
         runId,
         mode: "chronicle-production-live" as const,
         evidenceMode,
@@ -691,6 +623,7 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
       const reportJson = await writeBoundReport(report);
       const diagnosticsReport = {
         schemaVersion: 1,
+        ...header,
         mode: "chronicle-production-live-diagnostics" as const,
         evidenceMode,
         receiptMode: evidenceMode,
@@ -748,6 +681,7 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
       console.info(
         JSON.stringify({
           artifactRoot,
+          ...header,
           diagnosticsReport: path.join(artifactRoot, "diagnostics.json"),
           ...(stableRoot
             ? { stableReport: path.join(stableRoot, "report.json") }

@@ -1,3 +1,8 @@
+const matched = "直接（製品の依頼と同じ事を照合済み）";
+function excluded(note: string, pending = false) {
+  return { status: pending ? "照合の対象外（未）" : "照合の対象外", note };
+}
+
 export interface AiEvalRoute {
   sourceRef: string;
   via?: string;
@@ -16,6 +21,9 @@ export interface AiEvalRoute {
     | "stays-direct"
     | "retired";
   proof?: string;
+  requestMatch?: Readonly<
+    Record<string, typeof matched | ReturnType<typeof excluded>>
+  >;
   note: string;
 }
 
@@ -66,13 +74,34 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     ],
     route: "direct-http",
     followsProduct: "stays-direct",
-    note: "単発の生成品質を測る。会話とインラインも単発で送り、配信自体は測らない。",
+    requestMatch: {
+      synopsis: matched,
+      session_title: matched,
+      summarization: matched,
+      foreshadow_audit_chapter: matched,
+      plot_thread_propose: matched,
+      foreshadow_propose_past_setups: matched,
+      foreshadow_evaluate_setup_strength: matched,
+      beat_role: matched,
+      map_branch: matched,
+      "map_branch:vs-on": matched,
+      "map_branch:vs-off": matched,
+      "map_branch:vs-judge": excluded("盲検の判定は比較評価だけの依頼。"),
+      tree_scaffold: matched,
+      chat_stream_non_agent: excluded(
+        "streaming surfaces は通信試験用の直書きの文。",
+      ),
+      "inline_ai_stream:continue": matched,
+      "inline_ai_stream:rewrite": matched,
+    },
+    note: "伏線の章監査・過去の仕込み提案：題名は空で照合。会話の要約は選別済みの入力で照合（自動選別では assistant のみ）。インラインの続き・書き換えは製品のみ stream で送る。",
   },
   {
     sourceRef: "src/features/codex/candidateJudgment.live.test.ts",
     pathIds: ["codex_judgment"],
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: { codex_judgment: matched },
     note: "Codex 候補の判定と応答の解析を検証する。",
   },
   {
@@ -80,6 +109,7 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: ["codex_yomi"],
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: { codex_yomi: matched },
     note: "Codex の名前の読みの推定を検証する。",
   },
   {
@@ -87,6 +117,12 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: ["post_effect_impact_review"],
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: {
+      post_effect_impact_review: excluded(
+        "製品は校閲の送り口から 2 つの block で送る。その送り口を移し終えてから合わせる",
+        true,
+      ),
+    },
     note: "Codex の差分による本文への影響を校閲用のプロンプトで検証する。",
   },
   {
@@ -95,7 +131,8 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: ["chronicle_extract"],
     route: "direct-http",
     followsProduct: "stays-direct",
-    note: "旧一括抽出の年表を比較基準として測る。",
+    requestMatch: { chronicle_extract: matched },
+    note: "旧一括抽出の年表を比較基準として測る。live のみ実験用の effort を渡す。",
   },
   {
     sourceRef:
@@ -103,7 +140,8 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: ["narrative_observation_extract"],
     route: "direct-http",
     followsProduct: "stays-direct",
-    note: "年表の観測抽出と根拠の一致を測る。",
+    requestMatch: { narrative_observation_extract: matched },
+    note: "年表の観測抽出と根拠の一致を測る。Luna で照合。live のみ実験用の effort を渡す。Claude 等で製品が system と user に分ける場合、live は user のみ。",
   },
   {
     sourceRef:
@@ -111,7 +149,11 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: chronicleStages,
     route: "direct-http",
     followsProduct: "stays-direct",
-    note: "製品の観測抽出からイベント合成、提案作成までの品質を測る。",
+    requestMatch: {
+      narrative_observation_extract: matched,
+      narrative_event_synthesize: matched,
+    },
+    note: "観測抽出と合成を Luna で照合。live のみ実験用の effort を渡す。Claude 等で製品が system と user に分ける場合、live は user のみ。",
   },
   {
     sourceRef: "src/features/chronicle/chronicleInjectionEval.live.test.ts",
@@ -119,6 +161,7 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     noPathReason: "年表の注入を比較する合成評価に固有の登録はない。",
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: { injection: excluded("年表の注入効果を比べる合成評価。") },
     note: "年表の注入が生成結果の人物の状態に及ぼす効果を採点する。",
   },
   {
@@ -127,6 +170,7 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     noPathReason: "秘匿情報の開示時点を比較する合成評価に固有の登録はない。",
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: { secrecy: excluded("開示時点を比べる合成評価。") },
     note: "シーンの読む順による秘密の漏れを採点する。",
   },
   {
@@ -134,6 +178,9 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: ["relation_injection"],
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: {
+      relation_injection: excluded("人物関係の注入効果を比べる合成評価。"),
+    },
     note: "人物関係の注入が生成結果に及ぼす効果を採点する。",
   },
   {
@@ -144,6 +191,7 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     noPathReason: "承認済み Codex の順位比較は製品の生成面ではない。",
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: { rank: excluded("順位付けの効果を比べる合成評価。") },
     note: "承認済み Codex の順位付けの有無で回答を比較する。",
   },
   {
@@ -153,6 +201,12 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: chronicleStages,
     route: "direct-http",
     followsProduct: "stays-direct",
+    requestMatch: Object.fromEntries(
+      chronicleStages.map((id) => [
+        id,
+        excluded("キャッシュの分割条件を変える診断用の依頼。"),
+      ]),
+    ),
     note: "年表抽出でキャッシュ用の分割の有無による品質差を測る。",
   },
   {
@@ -169,6 +223,12 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: postEffects,
     route: "rust-direct-http",
     followsProduct: "must-switch",
+    requestMatch: Object.fromEntries(
+      postEffects.map((id) => [
+        id,
+        excluded("校閲用 API の試験で、単発の会話ではない。"),
+      ]),
+    ),
     note: "校閲の代表的な依頼を call_post_effect_api に送り、JSON の解析まで検証する。",
   },
   {
@@ -176,6 +236,12 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: postEffects,
     route: "rust-direct-http",
     followsProduct: "must-switch",
+    requestMatch: Object.fromEntries(
+      postEffects.map((id) => [
+        id,
+        excluded("Responses の提供元の通信仕様を測る。"),
+      ]),
+    ),
     note: "Responses の校閲用送信を検証する。同じファイルの単発・道具・検索は提供元の通信仕様を測る。",
   },
   {
@@ -183,6 +249,9 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     pathIds: ["ab_chat"],
     route: "rust-direct-http",
     followsProduct: "stays-direct",
+    requestMatch: {
+      ab_chat: excluded("A/B 会話と Fusion の提供元の通信試験。"),
+    },
     note: "A/B 会話の提供元別の応答と OpenRouter Fusion の通信を send_chat で検証する。",
   },
   {
