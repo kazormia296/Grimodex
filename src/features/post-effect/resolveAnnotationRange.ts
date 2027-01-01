@@ -197,7 +197,11 @@ export function locateAnnotation(
     rangeEnd <= doc.content.size
   ) {
     try {
-      if (doc.textBetween(rangeStart, rangeEnd, "", "") === textSnapshot) {
+      // 段落の境は保存された引用と同じく改行で表し、空白は正規化して比べる（「段\n落」と「段落」を混同しない）。
+      const here = normalizeWithMap(
+        doc.textBetween(rangeStart, rangeEnd, "\n", ""),
+      ).text;
+      if (here === normalizeWithMap(textSnapshot).text) {
         return {
           from: rangeStart,
           to: rangeEnd,

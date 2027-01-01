@@ -253,3 +253,31 @@ describe("隣の字・打ち消し・自動保存の往復", () => {
     editor.destroy();
   });
 });
+
+describe("段落をまたぐ同じ引用が二か所ある時の開き直し", () => {
+  it("reopens the second of two cross-paragraph quotes at its own place", () => {
+    // 「段\n落」が二か所ある。二つ目は二段落目の「段」と三段落目の「落」。
+    const editor = makeEditor(["前の段", "落の段", "落の後"]);
+    const anchor = {
+      id: "a2",
+      rangeStart: 8,
+      rangeEnd: 12,
+      textSnapshot: "段\n落",
+    };
+    const saved = {
+      ...typoAnn("a2", 0, "段落"),
+      ...anchor,
+    } as PostEffectAnnotation;
+    applyAnnotationsToEditor(editor, [saved]);
+
+    const marked: number[] = [];
+    editor.state.doc.descendants((node, pos) => {
+      if (node.isText && node.marks.some((m) => m.type.name === "peAnnotation"))
+        marked.push(pos);
+      return true;
+    });
+    // 二段落目の「段」は PM の 8、三段落目の「落」は PM の 11（ここでは二つの文字の位置）。
+    expect(marked[0]).toBe(8);
+    editor.destroy();
+  });
+});
