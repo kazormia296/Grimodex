@@ -67,6 +67,8 @@ export function CodexTypedRelationsSection({
   );
   const [label, setLabel] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // 送信中の二重の受付を、描画の前に止める（state は同じ描画の中では更新されない）。
+  const submittingRef = useRef(false);
   const [reviewRelationId, setReviewRelationId] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
 
@@ -105,6 +107,7 @@ export function CodexTypedRelationsSection({
   };
 
   const handleAdd = async () => {
+    if (submittingRef.current) return;
     const trimmed = label.trim();
     if (!targetId) {
       toast.error(t("codex.relation.targetRequired"));
@@ -117,6 +120,7 @@ export function CodexTypedRelationsSection({
     const relationType = slugifyRelationType(trimmed);
     const fromCodexId = direction === "outgoing" ? entry.id : targetId;
     const toCodexId = direction === "outgoing" ? targetId : entry.id;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const dup = await findCodexRelationExact(
@@ -141,6 +145,7 @@ export function CodexTypedRelationsSection({
       setTargetId("");
       await reload();
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -240,7 +245,7 @@ export function CodexTypedRelationsSection({
         className="space-y-1.5 rounded border border-dashed border-border/70 p-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!submitting) void handleAdd();
+          void handleAdd();
         }}
       >
         <SectionLabel>{t("codex.relation.addTitle")}</SectionLabel>
