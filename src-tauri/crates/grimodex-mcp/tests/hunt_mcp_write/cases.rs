@@ -362,12 +362,13 @@ fn codex_edit_reuses_the_body_if_rows_cover_only_marked_text() {
     let unmarked = json!({"type":"paragraph","content":[{"type":"text","text":"前"}]});
     let blocks = [unmarked, ai, unknown, human("人")];
     seed_body(&w, &blocks);
-    // 要約の行の 0〜1 は要約の位置で、本文の「前」を覆わない。
+    // 人の行は理由にしない。要約の行の 0〜1 は要約の位置で、本文の「前」を覆わない。
     w.db()
         .execute_batch(
             "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source,model) VALUES
              ('ai','body',1,5,'ai','model-a'),
              ('unknown','body',5,7,'unknown','__lane_content__'),
+             ('human','body',0,1,'human',NULL),
              ('summary','body',0,1,'ai','__lane_summary__')",
         )
         .unwrap();
