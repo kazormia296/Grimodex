@@ -455,3 +455,72 @@ describe("再点検 4 回目：部分の写し", () => {
     editor.destroy();
   });
 });
+
+describe("最後の点検の軽：語の中の全体の貼り付け、ルビだけの切り戻し、全体の切り取り", () => {
+  it("引用を含む文字を語の中へ貼ると、印は続き、適用は広げずに断る", () => {
+    const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
+    const copied = editor.state.doc.slice(3, 5).content;
+    const tr = editor.state.tr.replaceWith(4, 4, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 3, text: "会会うう" }]);
+    expect(
+      applicable(editor.state.doc, annOf("a1", "open", 3, 7, "会う")),
+    ).toBeNull();
+    editor.destroy();
+  });
+
+  it("ルビだけを切って同じ場所に貼り戻すと、ルビの印は残る", () => {
+    const editor = makeEditor(
+      [
+        text("朝に"),
+        {
+          type: "ruby",
+          attrs: { base: "会", annotation: "あ" },
+          marks: [{ type: "peAnnotation", attrs: attrs("a1") }],
+        },
+        marked("う"),
+      ],
+      true,
+    );
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 1, 5, "朝にう")]);
+    const before = countMarkedNodes(editor, "a1");
+    const copied = editor.state.doc.slice(3, 4).content;
+    editor.view.dispatch(editor.state.tr.delete(3, 4));
+    const tr = editor.state.tr.replaceWith(3, 3, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(countMarkedNodes(editor, "a1")).toBe(before);
+    expect(appliedSpanFor(editor.state.doc, "a1", "朝にう")).toEqual({
+      from: 1,
+      to: 5,
+    });
+    editor.destroy();
+  });
+
+  it("全体を切り取った後も、引用の記録は残り、同じ語の写しは二つ目の印を外す", () => {
+    const editor = makeEditor([marked("朝に会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 1, 5, "朝に会う")]);
+    const whole = editor.state.doc.slice(1, 5).content;
+    const schema = editor.state.schema;
+    const cut = editor.state.tr.replaceWith(
+      0,
+      editor.state.doc.content.size,
+      schema.nodes.paragraph!.create(),
+    );
+    cut.setMeta("uiEvent", "cut");
+    editor.view.dispatch(cut);
+    const first = editor.state.tr.replaceWith(1, 1, whole);
+    first.setMeta("uiEvent", "paste");
+    editor.view.dispatch(first);
+    const second = editor.state.tr.replaceWith(5, 5, whole);
+    second.setMeta("uiEvent", "paste");
+    editor.view.dispatch(second);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "朝に会う" }]);
+    editor.destroy();
+  });
+});

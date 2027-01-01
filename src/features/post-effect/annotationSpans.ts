@@ -154,7 +154,11 @@ export function appliedSpanFor(
   const spans = markSpansOf(doc, id);
   if (spans.length !== 1) return null;
   const span = spans[0]!;
-  if (sameQuote(plainBetween(doc, span.from, span.to), quote)) return span;
+  const plain = plainBetween(doc, span.from, span.to);
+  if (sameQuote(plain, quote)) return span;
+  // 印が引用以上に長い時は（文字が挿入された）、広げずに断る。広げるのは、打ち直しで短くなった時だけ。
+  if (plain.replace(/\n/g, "").length >= quote.replace(/\n/g, "").length)
+    return null;
   const overlapping = allAnnotationOccurrences(doc, quote).filter(
     (o) => o.from < span.to && span.from < o.to,
   );

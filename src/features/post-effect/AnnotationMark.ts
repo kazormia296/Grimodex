@@ -132,7 +132,8 @@ export const AnnotationMark = Mark.create({
             let next = value;
             if (
               tr.docChanged &&
-              replacesWholeDoc(tr, oldState.doc.content.size)
+              replacesWholeDoc(tr, oldState.doc.content.size) &&
+              tr.getMeta("uiEvent") === undefined
             ) {
               next = new Map<string, string>();
             }
@@ -166,6 +167,14 @@ export const AnnotationMark = Mark.create({
           for (const t of transactions) all.appendMapping(t.mapping);
           const inserted = insertedRangesOf(root, all);
           if (inserted.length === 0) return null;
+          // 文字の無い挿入（ルビだけ、強制改行だけ）は写しではない。切って戻した時に印を外さない。
+          if (
+            inserted.every(
+              (r) => plainBetween(newState.doc, r.from, r.to) === "",
+            )
+          ) {
+            return null;
+          }
           const quotes = peAnnotationIdsKey.getState(newState);
           const overlaps = (hit: { from: number; to: number }) =>
             inserted.some((r) => hit.from < r.to && r.from < hit.to);
