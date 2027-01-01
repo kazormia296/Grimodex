@@ -213,7 +213,7 @@ fn update_rechecks_exclusion_committed_by_a_second_connection() -> anyhow::Resul
 
 #[test]
 fn visible_updates_and_author_surfaces_keep_their_behavior() -> anyhow::Result<()> {
-    for surface in ["in-app-agent", "mcp", "manual", "import"] {
+    for surface in ["in-app-agent", "mcp", "unknown", "manual", "import"] {
         let (db, _) = seeded()?;
         for id in [
             "scene",
