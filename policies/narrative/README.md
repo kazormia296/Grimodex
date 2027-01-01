@@ -124,14 +124,19 @@ product project-create proof; completed scans promote only through the typed
 `scan_staging_project_publish` Electron IPC/N-API route owned by shared Rust.
 
 Map has an explicit boundary. `map_write_bundle` is the only Canonical Native
-Map aggregate writer and owns promotions that create Scene, Snippet, Codex Entry,
-or Codex Relation state. Direct Renderer CRUD for board settings, positions,
-stickies, user edges, and frames is canvas-layout state only: it is classified
-under the `renderer.generic-sql.execute` / `renderer.generic-sql.batch`
-`untrusted-generic-sql` exclusion, does not participate in narrative freshness,
-and must never create or mutate Scene, Codex, Chronicle, Plot, or Foreshadow
-artifacts. Moving a canvas card or editing a visual edge therefore does not claim
-a Narrative Change Feed mutation; promoting it into a narrative artifact does.
+Map aggregate writer. It owns promotions that create Scene, Snippet, Codex Entry,
+or Codex Relation state. It also owns the deletion of a board, of a sticky, and of
+a node position, and their restoration (`delete-capture` / `restore-capture`): a
+deletion records a `map.delete.capture` Change Event and a restoration records
+`map.restore.capture`; each restore is checked against the deletion's captured
+fingerprint and journal in the same transaction. Other Renderer writes to
+canvas-layout state (standalone user edge and frame deletion, adoption, sticky
+create and update, board settings) remain direct CRUD. They are classified under the
+`renderer.generic-sql.execute` / `renderer.generic-sql.batch`
+`untrusted-generic-sql` exclusion, do not participate in narrative freshness, and
+must never create or mutate Scene, Codex, Chronicle, Plot, or Foreshadow artifacts.
+Moving a canvas card or editing a visual edge therefore does not claim a Narrative
+Change Feed mutation; promoting it into a narrative artifact does.
 
 ## Gate status
 
