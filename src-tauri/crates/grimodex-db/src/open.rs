@@ -1579,6 +1579,7 @@ mod tests {
         }
         let before = backup_names(&backups);
         let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
 
         // keep=1 なら、成功した控えの後には古い世代を消す。同期が失敗した控えは掃除に届いてはならない。
         crate::SYNC_FAILURE_INJECTION.with(|flag| flag.set(true));
@@ -1642,6 +1643,7 @@ mod tests {
             std::fs::write(backups.join(name), name.as_bytes()).expect("write older generation");
         }
         let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
 
         // 対応していない場所の同期の失敗は、控えを同期なしで残す（続ける）。掃除は通常どおり行う。
         crate::SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.set(true));
@@ -1674,6 +1676,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let db = Database::new(&dir.join("grimodex.db")).expect("open database");
+        db.migrate().expect("migrate");
 
         for dest_name in ["copy.db", "copy.db.gz"] {
             crate::SYNC_FAILURE_INJECTION.with(|flag| flag.set(true));
