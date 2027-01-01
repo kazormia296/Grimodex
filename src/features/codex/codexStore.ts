@@ -695,10 +695,23 @@ function reflectUnverifiedWrite(
   { id, version }: CodexEntryWriteUnverifiedError,
   patch: StructuralPatch,
   owner: MutationAuthority,
+  // update の経路は、設定を運ばない更新でも従来どおり印で送信を止める（契約）。
+  markAlways = false,
 ) {
   if (!isCurrentMutationAuthority(owner)) return;
+  const state = useCodexStore.getState();
+  const held =
+    state.entries.find((row) => row.id === id) ??
+    (state.selectedEntry?.id === id ? state.selectedEntry : undefined);
+  // 手元の行の版が一つ手前と違う時は、手元の公開範囲を信じられないので、印で送信を止める。
+  const staleHeld = held !== undefined && held.version + 1 !== version;
+  // 公開の範囲（contextMode）を含む保存、update、手元の行が古い時だけ印を付ける。
+  const touchesContext =
+    markAlways ||
+    staleHeld ||
+    (patch as { contextMode?: unknown }).contextMode !== undefined;
   recordWrite(id);
-  markEntryUnverified(id);
+  if (touchesContext) markEntryUnverified(id);
   const fields = Object.fromEntries(
     Object.entries(patch).filter(([, value]) => value !== undefined),
   );
@@ -706,15 +719,30 @@ function reflectUnverifiedWrite(
     row.id === id && row.version + 1 === version
       ? { ...row, ...fields, version }
       : row;
+  // 補完・読みの一覧にも、書いた列を反映する。手元の行の版が合う時だけ（entries と同じ条件）。
+  const advanced = held !== undefined && held.version + 1 === version;
+  const targetFields = advanced
+    ? Object.fromEntries(
+        Object.entries(fields).filter(([key]) =>
+          ["name", "aliases", "excludedAliases", "readings"].includes(key),
+        ),
+      )
+    : {};
   useCodexStore.setState((state) => ({
     entries: state.entries.map(apply),
     selectedEntry: state.selectedEntry && apply(state.selectedEntry),
     // DB の列は非 null。画面の照合用の行だけ null を未確認として扱う。
-    completionTargets: state.completionTargets.map((row) =>
-      row.id === id
-        ? ({ ...row, contextMode: null } as unknown as CodexMatchRow)
-        : row,
-    ),
+    completionTargets: state.completionTargets.map((row) => {
+      if (row.id !== id) return row;
+      const next = touchesContext
+        ? ({
+            ...row,
+            ...targetFields,
+            contextMode: null,
+          } as unknown as CodexMatchRow)
+        : ({ ...row, ...targetFields } as unknown as CodexMatchRow);
+      return next;
+    }),
   }));
   debugLog.warn("CodexStore", "書込みの後の読み直しを確かめられなかった");
 }
@@ -1090,7 +1118,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           announceStructuralWrite(updated, data);
       } catch (e) {
         if (e instanceof CodexEntryWriteUnverifiedError) {
-          reflectUnverifiedWrite(e, data, owner);
+          reflectUnverifiedWrite(e, data, owner, true);
           return persistedVersion(e.version);
         }
         if (e instanceof CodexVersionConflictError) {
@@ -1169,7 +1197,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             }
           } catch (e) {
             if (e instanceof CodexEntryWriteUnverifiedError) {
-              reflectUnverifiedWrite(e, undoPatch as StructuralPatch, owner);
+              reflectUnverifiedWrite(
+                e,
+                undoPatch as StructuralPatch,
+                owner,
+                true,
+              );
             }
             throw e;
           } finally {
@@ -1203,7 +1236,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             }
           } catch (e) {
             if (e instanceof CodexEntryWriteUnverifiedError) {
-              reflectUnverifiedWrite(e, redoPatch, owner);
+              reflectUnverifiedWrite(e, redoPatch, owner, true);
             }
             throw e;
           } finally {
@@ -1263,6 +1296,15 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           if (error instanceof CodexVersionConflictError) {
             return { status: "conflict" } as const;
           }
+          if (error instanceof CodexEntryWriteUnverifiedError) {
+            return {
+              status: "unverified",
+              error,
+              seen,
+              typeChanged,
+              summaryChanged,
+            } as const;
+          }
           throw error;
         }
       });
@@ -1276,6 +1318,21 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         errorDetail(error),
       );
       return { status: "failed" };
+    }
+    if (outcome.value?.status === "unverified") {
+      // 書込みは確定済み。読み直しだけ確かめられなかったので、保存済みとして返す（公開の範囲を含む時、または手元の行が古い時だけ印を付ける）。
+      const unverified = outcome.value;
+      reflectUnverifiedWrite(unverified.error, patch, authority);
+      return {
+        status: "saved",
+        seen: {
+          version: unverified.error.version,
+          type: unverified.typeChanged ? patch.type! : unverified.seen.type,
+          summary: unverified.summaryChanged
+            ? patch.summary!
+            : unverified.seen.summary,
+        },
+      } as const;
     }
     if (outcome.value?.status) return outcome.value;
     if (!outcome.value?.updated) return { status: "failed" };
@@ -1373,6 +1430,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const projectId = getCurrentProjectId();
     const owner = captureMutationAuthority(projectId, getCurrentProjectId);
     const start = entryCount(expectedEntryId);
+    // 読み直せなかった時に、画面の行へ書いた読みを反映するための写し（書込み前は空）。
+    let readingPatch: StructuralPatch = {};
     try {
       // renderer cache は別窓/MCP更新を即時反映しないため、クリック時に DB を再読込する。
       const [freshTargets, before] = await Promise.all([
@@ -1393,6 +1452,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         [surface]: [reading],
       });
       const patch: StructuralPatch = { readings };
+      readingPatch = patch;
       const updated = await updateCodexEntry(
         projectId,
         expectedEntryId,
@@ -1474,6 +1534,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         codexEditConflictHandler(expectedEntryId);
         return false;
       }
+      if (error instanceof CodexEntryWriteUnverifiedError) {
+        // 書込みは確定済み。読み直しだけ確かめられなかったので、成功として返す（公開の範囲を含まず手元の行も古くないので印は付けず、履歴は登録しない）。
+        reflectUnverifiedWrite(error, readingPatch, owner);
+        if (isCurrentMutationAuthority(owner))
+          announceOwnWrite("codex", expectedEntryId, error.version);
+        return true;
+      }
       toast.error(i18next.t("codex.store.updateFailed"));
       debugLog.error(
         "CodexStore",
@@ -1520,6 +1587,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       }
       reflectEntryUpdate(id, start, updated, "text", owner);
     } catch (e) {
+      if (e instanceof CodexEntryWriteUnverifiedError) {
+        reflectUnverifiedWrite(e, data, owner);
+        return persistedVersion(e.version);
+      }
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         codexEditConflictHandler(id);
