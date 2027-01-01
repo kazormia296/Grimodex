@@ -32,6 +32,9 @@ const failedWrites = new Map<
   string,
   { draft: WriteBackDraft; error: unknown }
 >();
+// 作者が「破棄」で捨てた書き戻しの失敗の場面。同じ起動の中だけ覚え、次にその場面を照合した時に
+// 取り込みで本文を置き換えず、競合として知らせる。再起動で消える（メモリだけ）。
+const discardedWrites = new Set<string>();
 let draftGeneration = 0;
 const DEBOUNCE_MS = 500;
 const MAX_STRICT_DRAIN_ROUNDS = 50;
@@ -60,6 +63,23 @@ export function hasPendingWriteBack(sceneId: string): boolean {
     inFlightWrites.has(sceneId) ||
     failedWrites.has(sceneId)
   );
+}
+
+/**
+ * 「破棄」を選んだ時だけ呼ぶ。失敗した書き戻しの印だけを捨て、予約・書込み中の分と DB・file には
+ * 触れない。捨てた場面は、同じ起動の中で次に照合した時に競合として知らせる（置き換えない）。
+ */
+export function discardFailedWriteBacks(): void {
+  for (const sceneId of failedWrites.keys()) discardedWrites.add(sceneId);
+  failedWrites.clear();
+}
+
+export function hasDiscardedWriteBack(sceneId: string): boolean {
+  return discardedWrites.has(sceneId);
+}
+
+export function forgetDiscardedWriteBack(sceneId: string): void {
+  discardedWrites.delete(sceneId);
 }
 
 function hasPendingWriteBackForScenes(sceneIds: ReadonlySet<string>): boolean {
@@ -180,7 +200,10 @@ function startWriteBack(sceneId: string, draft: WriteBackDraft): Promise<void> {
   inFlightWrites.set(sceneId, write);
   void write
     .then(() => {
-      if (inFlightWrites.get(sceneId) === write) failedWrites.delete(sceneId);
+      if (inFlightWrites.get(sceneId) !== write) return;
+      failedWrites.delete(sceneId);
+      // 書けたら file と DB は揃うので、捨てた印も要らない。
+      discardedWrites.delete(sceneId);
     })
     .catch((error: unknown) => {
       if (inFlightWrites.get(sceneId) === write) {
@@ -312,6 +335,7 @@ registerQuiescenceProvider({
   id: createQuiescenceProviderId("external-file-write-back"),
   stage: "external-write-back",
   flush: flushAllWriteBacksStrict,
+  discard: discardFailedWriteBacks,
   generation: () => draftGeneration,
   recovery: () =>
     [...failedWrites.entries()].map(([sceneId, { draft }]) => ({
@@ -330,4 +354,5 @@ export function _resetWriteBackTimers(): void {
   scheduledWrites.clear();
   inFlightWrites.clear();
   failedWrites.clear();
+  discardedWrites.clear();
 }

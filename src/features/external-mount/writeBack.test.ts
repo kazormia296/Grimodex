@@ -63,11 +63,13 @@ import {
   rememberDiskContent,
 } from "./diskContentBaseline";
 import { useExternalRootStore } from "./externalRootStore";
+import { discardQuiescenceProviders } from "@/lib/quiescenceProviders";
 import {
   _resetWriteBackTimers,
   cancelWriteBack,
   flushAllWriteBacksStrict,
   flushWriteBacksForScenes,
+  hasDiscardedWriteBack,
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
@@ -563,5 +565,85 @@ describe("描画できない本文の書き戻し", () => {
       "本文",
       "本文",
     );
+  });
+});
+
+describe("「破棄」で捨てた書き戻しの印", () => {
+  const sceneId = "scene-discard";
+  const uri = "external-root://root-1/chapter/03.md";
+  const otherId = "scene-other";
+  const otherUri = "external-root://root-1/chapter/04.md";
+  const docJson = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  beforeEach(() => {
+    forgetDiskContents();
+    mockReadExternalFile.mockReset().mockResolvedValue("原文");
+    mockWriteExternalFile.mockReset().mockResolvedValue(undefined);
+    mockUpdateNode.mockReset().mockResolvedValue(undefined);
+    useExternalRootStore.setState({ mutedWrites: [], conflicts: [] });
+    _resetWriteBackTimers();
+    rememberDiskContent(sceneId, uri, "原文");
+  });
+
+  afterEach(() => {
+    _resetWriteBackTimers();
+  });
+
+  /** 書けなかった保存を作る。予約の印は残さず、失敗の印だけになる。 */
+  async function failWrite(message: string) {
+    mockWriteExternalFile.mockRejectedValueOnce(new Error(message));
+    scheduleWriteBack(sceneId, uri, docJson("新しい"));
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+    expect(hasPendingWriteBack(sceneId)).toBe(true);
+    mockWriteExternalFile.mockClear();
+    mockUpdateNode.mockClear();
+  }
+
+  it.each(["EACCES: permission denied", "ENOSPC: no space left on device"])(
+    "失敗の印だけを捨て、file・DB・ほかの予約には触れない（%s）",
+    async (message) => {
+      await failWrite(message);
+      scheduleWriteBack(otherId, otherUri, docJson("ほかの場面"));
+
+      discardQuiescenceProviders();
+
+      expect(hasPendingWriteBack(sceneId)).toBe(false);
+      expect(hasDiscardedWriteBack(sceneId)).toBe(true);
+      expect(hasPendingWriteBack(otherId)).toBe(true);
+      expect(hasDiscardedWriteBack(otherId)).toBe(false);
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+      expect(mockUpdateNode).not.toHaveBeenCalled();
+      // 捨てた場面は、もう他の場面の待ちを止めない。
+      await expect(
+        flushWriteBacksForScenes([sceneId]),
+      ).resolves.toBeUndefined();
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("捨てていない失敗の印は、今までどおり残り、捨てた扱いにならない", async () => {
+    await failWrite("EACCES: permission denied");
+    expect(hasDiscardedWriteBack(sceneId)).toBe(false);
+    // 次の照合でも書けないままなら、印が残って待ちを止める。
+    mockWriteExternalFile.mockRejectedValue(
+      new Error("EACCES: permission denied"),
+    );
+    await expect(flushWriteBacksForScenes([sceneId])).rejects.toThrow();
+  });
+
+  it("捨てた場面の次の保存が書けたら、捨てた印を消す", async () => {
+    await failWrite("EACCES: permission denied");
+    discardQuiescenceProviders();
+    expect(hasDiscardedWriteBack(sceneId)).toBe(true);
+
+    scheduleWriteBack(sceneId, uri, docJson("次の本文"));
+    await flushAllWriteBacksStrict();
+
+    expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+    expect(hasDiscardedWriteBack(sceneId)).toBe(false);
   });
 });
