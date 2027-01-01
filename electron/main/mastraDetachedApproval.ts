@@ -36,6 +36,42 @@ export type ApprovalLinkOutcome =
   | "failed"
   | "unknown";
 
+/** Native の取引内で断る符号・版検査の形式だけを認める。冪等性の衝突は前回の結果が分からない。 */
+export function detachedNativeFailure(
+  command: string,
+  error: unknown,
+): "failed" | "unknown" {
+  if (!(error instanceof Error)) return "unknown";
+  const message = error.message;
+  if (command === "agent_event_delete") {
+    if (
+      /^(?:agent_event_delete: )?(?:NEX_FIELD_AUTHORITY_DENIED|EVENT_AUTHOR_REVEAL_DELETE_DENIED)(?::|$)/.test(
+        message,
+      ) ||
+      /^event '[^']+' version conflict: expected -?\d+(?:, found -?\d+)?$/.test(
+        message,
+      ) ||
+      /^event '[^']+' not found in project '[^']+'$/.test(message) ||
+      /^event version conflict: (?:participants(?:, scene links)?(?:, relations)?|scene links(?:, relations)?|relations)$/.test(
+        message,
+      )
+    )
+      return "failed";
+  } else if (command === "agent_event_relation_remove") {
+    if (
+      /^(?:agent_event_relation_remove: )?NEX_FIELD_AUTHORITY_DENIED(?::|$)/.test(
+        message,
+      ) ||
+      /^event relation version conflict: expected cause\/effect versions -?\d+\/-?\d+, related (?:true|false); found -?\d+\/-?\d+, related (?:true|false)$/.test(
+        message,
+      ) ||
+      message === "self-loop event relation forbidden"
+    )
+      return "failed";
+  }
+  return "unknown";
+}
+
 export function approvalLink(
   work: Work,
   name: string,

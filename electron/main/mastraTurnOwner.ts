@@ -203,11 +203,11 @@ import {
 import {
   approvalLink,
   detachedApprovalTask,
+  detachedNativeFailure,
   type ApprovalLinkOutcome,
 } from "./mastraDetachedApproval.js";
-import { AGENT_APPROVAL_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { isAgentAuthorityGrantCurrent } from "./ipc.js";
-import { raceDeadline } from "./workspaceSwitchOutcome.js";
+import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 import {
   closeRegistered,
   forgetMastraRun,
@@ -1093,9 +1093,13 @@ export function createMastraTurnOwner(
     }
   };
 
-  const closeAndDrain = (turn: Turn, reason: "stopped" | "finished") => {
+  const closeApproval = (turn: Turn, reason: "stopped" | "finished") => {
     turn.approval?.close(reason);
     if (turn.detached) turn.draining = true;
+  };
+
+  const closeAndDrain = (turn: Turn, reason: "stopped" | "finished") => {
+    closeApproval(turn, reason);
     closeTurnWaits(turn, new MastraAgentLoopStopped());
     return turn.detached;
   };
@@ -1155,15 +1159,27 @@ export function createMastraTurnOwner(
   };
 
   // 後続の質問・承認は窓の列にも作品の列にも入る前に待つ。
-  async function waitForWrite(turn: Turn, previous: Promise<void>) {
+  async function waitForWrite(
+    turn: Turn,
+    previous: Promise<void>,
+    expiresAtMs?: number,
+  ) {
     if (!turn.finished && !turn.userStop && turn.forcedCause === null) {
       let wake!: () => void;
-      await new Promise<void>((resolve) => {
+      const waiting = new Promise<void>((resolve) => {
         wake = resolve;
         turn.writeWaiters.add(wake);
         void previous.then(wake);
       });
-      turn.writeWaiters.delete(wake);
+      try {
+        if (expiresAtMs === undefined) await waiting;
+        else if (
+          (await raceDeadline(waiting, expiresAtMs - Date.now())) === TIMED_OUT
+        )
+          throw new MastraAgentLoopStopped();
+      } finally {
+        turn.writeWaiters.delete(wake);
+      }
     }
     if (turn.finished) throw new Error("MASTRA_AGENT_TURN_NOT_ACTIVE");
     assertActionLive(turn);
@@ -1175,6 +1191,7 @@ export function createMastraTurnOwner(
   async function runProjectWrite<T>(
     turn: Turn,
     write: (hold: HoldWrite) => Promise<T>,
+    expiresAtMs?: number,
   ): Promise<T> {
     const key = JSON.stringify([turn.identity.workspaceId, turn.projectId]);
     const previous = projectWriteTails.get(key);
@@ -1192,9 +1209,11 @@ export function createMastraTurnOwner(
     };
     try {
       if (previous) {
-        await waitForWrite(turn, previous);
+        await waitForWrite(turn, previous, expiresAtMs);
         receipt = undefined;
       }
+      if (expiresAtMs !== undefined && Date.now() >= expiresAtMs)
+        throw new MastraAgentLoopStopped();
       return await write((done) => {
         receipt = done;
       });
@@ -1293,7 +1312,8 @@ export function createMastraTurnOwner(
     if (!projectAiChatPolicyAllows(rawPolicy)) {
       turn.userStop = true;
       turn.cancelObserved = true;
-      if (turn.detached) void closeAndDrain(turn, "stopped");
+      // 回答の再検証中なら、質問は呼び手が拒否の印を付けてから閉じる。
+      if (turn.detached) closeApproval(turn, "stopped");
       if (turn.completed === null && projectAiChatPolicyDamaged(rawPolicy))
         turn.policyDamage = new MastraAiPolicyDamaged();
       const refusal =
@@ -2448,8 +2468,8 @@ export function createMastraTurnOwner(
         return { status: "refused", reason: "no-pending" };
       }
       // If Main cannot revalidate authority, consume the answer and stop this turn.
-      stopTurn(pending.turn);
       if (removeQuestion(pending)) {
+        stopTurn(pending.turn);
         // (g2): a refusal answer that main's chat check refuses did not run, as the
         // renderer's refusal did (D51(c)). A result answer did run (the renderer ran it).
         if ("refusal" in request && isMarked(chatPolicyRefusals, error)) {
@@ -3138,7 +3158,7 @@ export function createMastraTurnOwner(
         key: string,
         tokensUsed: number,
         outcome: ApprovalLinkOutcome,
-        exchange?: DetachedSettlement,
+        result: Parameters<typeof mastraApprovalText>[1],
       ) => {
         const write = writeToolResults.get(key);
         writeToolResults.delete(key);
@@ -3158,7 +3178,7 @@ export function createMastraTurnOwner(
             ? `${call.name} completed`
             : outcome === "unknown"
               ? "MASTRA_AGENT_WRITE_RESULT_INVALID"
-              : mastraApprovalText(request.loop.language, exchange?.result),
+              : mastraApprovalText(request.loop.language, result),
         };
       };
       const executeWrite = async (
@@ -3176,6 +3196,7 @@ export function createMastraTurnOwner(
         assertEventDetailRead(name, args, eventReads);
         const approval = turn.approval;
         let exchange: DetachedSettlement | undefined;
+        let nativeFailure: ReturnType<typeof detachedNativeFailure> | undefined;
         let settlement:
           | ((outcome: ApprovalLinkOutcome) => Promise<void>)
           | undefined;
@@ -3510,8 +3531,19 @@ export function createMastraTurnOwner(
             const content = await runMastraWriteForAgent(
               command,
               request.loop.language,
-              () =>
-                spec.run(backend, { payload: bound }, { backend, shell: {} }),
+              () => {
+                const write = spec.run(
+                  backend,
+                  { payload: bound },
+                  { backend, shell: {} },
+                );
+                if (!settleNative) return write;
+                // AI 向けの固定文に変換される前に、Native 自身の断りを識別する。
+                return write.catch((error: unknown) => {
+                  nativeFailure = detachedNativeFailure(command, error);
+                  throw error;
+                });
+              },
             ).catch((error: unknown) => {
               throw eventWriteFailure(name, normalized, error, eventReads);
             });
@@ -3545,7 +3577,9 @@ export function createMastraTurnOwner(
             try {
               if (settleNative)
                 await settleNative(
-                  writeToolResults.has(key) ? "confirmed" : "unknown",
+                  writeToolResults.has(key)
+                    ? "confirmed"
+                    : (nativeFailure ?? "unknown"),
                 );
             } finally {
               finishWrite();
@@ -3568,10 +3602,9 @@ export function createMastraTurnOwner(
         }
         if (needsApproval && !turn.recordingRefused && approval) {
           const detach = (taskId: string) => {
-            const text =
-              AGENT_APPROVAL_FIXED_TEXT_LOCALES[
-                request.loop.language.startsWith("ja") ? "ja" : "en"
-              ].pending;
+            const text = mastraApprovalText(request.loop.language, {
+              kind: "pending",
+            });
             const pending = {
               text,
               summary: text,
@@ -3589,8 +3622,12 @@ export function createMastraTurnOwner(
                 {
                   detached: true,
                   // 照合は列の先頭で始め、決着まで後続に先頭を渡さない。
-                  beforeApproval: () =>
-                    runProjectWrite(turn, async (hold) => hold(done)),
+                  beforeApproval: (expiresAtMs) =>
+                    runProjectWrite(
+                      turn,
+                      async (hold) => hold(done),
+                      expiresAtMs,
+                    ),
                 },
               );
               if (!started) return;
@@ -3614,7 +3651,9 @@ export function createMastraTurnOwner(
                       key,
                       pending.tokensUsed,
                       outcome,
-                      exchange,
+                      nativeFailure === "failed"
+                        ? { kind: "executionFailed" }
+                        : exchange?.result,
                     );
                     await record(outcome).catch(linkFailed);
                   };
@@ -3657,6 +3696,7 @@ export function createMastraTurnOwner(
             trackRead(turn, candidate);
             const taskId = await candidate;
             assertActionLive(turn);
+            // 道具が並行実行されても、計画の読み取り中に開いた別の承認を追い越さない。
             if (turn.detached) await waitForWrite(turn, turn.detached);
             else if (taskId && !waitingForQuestion()) return detach(taskId);
           }

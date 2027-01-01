@@ -43,7 +43,7 @@ type Owner = Parameters<typeof createMainAgentApprovalExchange>[0] & {
 
 interface DetachedOptions {
   detached: true;
-  beforeApproval?: () => Promise<void>;
+  beforeApproval?: (expiresAtMs: number) => Promise<void>;
 }
 
 interface HeldApproval {
@@ -183,7 +183,7 @@ export function createMastraApproval(
                   }),
                 async beforeApproval(expiresAtMs) {
                   detached.expiresAtMs = expiresAtMs;
-                  await detached.beforeApproval?.();
+                  await detached.beforeApproval?.(expiresAtMs);
                 },
               },
               signal,
@@ -281,12 +281,16 @@ export function createMastraApproval(
 
 export function mastraApprovalText(
   language: string,
-  result?: AgentApprovalBeginResult | { kind: "expired" },
+  result?:
+    | AgentApprovalBeginResult
+    | { kind: "expired" | "pending" | "executionFailed" },
 ) {
   const locale = language.startsWith("ja") ? "ja" : "en";
   const gate = AGENT_APPROVAL_FIXED_TEXT_LOCALES[locale];
   const fixed = AGENT_RUN_FIXED_TEXT_LOCALES[locale];
   if (!result) return gate.notOpened;
+  if (result.kind === "pending") return gate.pending;
+  if (result.kind === "executionFailed") return fixed.executionFailed;
   if (result.kind === "rejected") return fixed.rejected;
   if (result.kind === "refused") {
     if (result.reason === "too_many_approvals")

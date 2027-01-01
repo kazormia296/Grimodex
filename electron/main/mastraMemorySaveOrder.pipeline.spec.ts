@@ -1646,7 +1646,7 @@ it.each([
   60_000,
 );
 
-it.each(["approved", "expired", "stopped"] as const)(
+it.each(["approved", "read-then-approved", "expired", "stopped"] as const)(
   "切り出した承認を待つ間に段と返事を保存し、決着後に回を閉じる: %s",
   async (decision) => {
     const f = await fixture(true, false, true);
@@ -1710,6 +1710,22 @@ it.each(["approved", "expired", "stopped"] as const)(
         stopReason: "tool_use",
       }),
     );
+    const readNext = decision === "read-then-approved";
+    if (readNext) {
+      f.send.mockResolvedValueOnce(
+        JSON.stringify({
+          blocks: [
+            {
+              type: "tool_use",
+              id: "plan",
+              name: "get_session_plan",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        }),
+      );
+    }
     const turn = f.generate(request);
     onTestFinished(async () => {
       f.owner.forceStopForProfileEgress();
@@ -1728,7 +1744,7 @@ it.each(["approved", "expired", "stopped"] as const)(
     };
     expect((await f.run())?.status).toBe("running");
     await generation.mock.results[0]!.value;
-    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.send).toHaveBeenCalledTimes(readNext ? 3 : 2);
     expect(f.owner.activeTurnCount()).toBe(1);
     expect((await f.run())?.status).toBe("running");
     await verifyWrites(f);
@@ -1740,9 +1756,29 @@ it.each(["approved", "expired", "stopped"] as const)(
         )
         .all(request.chatSessionId),
     ).toContainEqual({ content: expect.stringContaining("response") });
-    expect(
-      await db.prepare("SELECT checkpoint_step FROM agent_runs").get(),
-    ).toMatchObject({ checkpoint_step: 1 });
+    const saved = await db
+      .prepare(
+        "SELECT checkpoint_step,tool_call_ledger FROM agent_runs WHERE turn_id=?",
+      )
+      .get(request.turnId);
+    expect(saved?.checkpoint_step).toBe(readNext ? 2 : 1);
+    if (readNext) {
+      expect(JSON.parse(String(saved?.tool_call_ledger))).toMatchObject([
+        {
+          toolCallId: "delete",
+          name: "delete_event",
+          capabilityState: "awaiting_approval",
+        },
+        { toolCallId: "plan", name: "get_session_plan" },
+      ]);
+      expect(f.send.mock.calls[2]![0].messages).toContainEqual(
+        expect.objectContaining({
+          role: "tool_result",
+          toolUseId: "plan",
+          isError: false,
+        }),
+      );
+    }
     const interaction = () =>
       db
         .prepare(
@@ -1759,7 +1795,7 @@ it.each(["approved", "expired", "stopped"] as const)(
     expect(await link()).toEqual({ outcome: "pending_approval" });
     expect(remove).not.toHaveBeenCalled();
     const stopped = decision === "stopped";
-    const approved = decision === "approved";
+    const approved = decision === "approved" || readNext;
     if (stopped) {
       expect(f.owner.cancel(context, { turnId: request.turnId })).toMatchObject(
         { found: true },

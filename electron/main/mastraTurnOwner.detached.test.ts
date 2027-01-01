@@ -1,9 +1,13 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
 import { ContextWindowExceededError } from "../shared/turnPayloadFinalizer.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import { consumeAndBindAgentAuthorityCapability } from "./ipc.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
+import { forgetMastraRun } from "./mastraRunRegistry.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import type { MastraTurnOwnerOptions } from "./mastraTurnOwner.js";
 import { fixture, projectId } from "./mastraTurnOwner.stopWrite.testSupport.js";
@@ -25,6 +29,26 @@ const remove = {
   name: "delete_event",
   input: { eventId: "e1" },
 } as const;
+const relation = {
+  id: "unlink",
+  name: "remove_event_relation",
+  input: { causeEventId: "e1", effectEventId: "e2" },
+} as const;
+const body = {
+  id: "body",
+  name: "propose_scene_body",
+  input: { sceneId: "scene", text: "draft", mode: "append" },
+} as const;
+const update = {
+  id: "update",
+  name: "update_event",
+  input: { eventId: "e1", title: "changed" },
+} as const;
+const useTool = (call: typeof update) =>
+  JSON.stringify({
+    blocks: [{ type: "tool_use", ...call }],
+    stopReason: "tool_use",
+  });
 const tree = {
   id: "tree",
   name: "apply_ai_tree_plan",
@@ -64,6 +88,8 @@ function setup(
     omit?: string;
     lateResult?: boolean;
     holdLoop?: boolean;
+    allowUpdate?: boolean;
+    options?: Partial<MastraTurnOwnerOptions>;
   } = {},
 ) {
   const { approval, wiring, close, begin } = approvalFixture(false);
@@ -84,6 +110,8 @@ function setup(
   };
   const loopEnd = deferred<void>();
   const toolStarted = deferred<void>();
+  const updateStarted = deferred<void>();
+  const beforeNextSend = deferred<void>();
   const release = deferred<void>();
   let deliver = () => {};
   const { omit } = settings;
@@ -97,6 +125,7 @@ function setup(
         shutdown: async () => undefined,
       },
     }),
+    ...settings.options,
     loadRuntime: async () => {
       const runtime = await import("./mastra/agentRuntime.js");
       return {
@@ -104,7 +133,15 @@ function setup(
           async runTurn(input) {
             const result = await runtime.createMastraAgentRuntime().runTurn({
               ...input,
+              async assertSendAllowed(ctx) {
+                if (settings.lateResult && ctx.sendIndex === 1) {
+                  beforeNextSend.resolve();
+                  await release.promise;
+                }
+                await input.assertSendAllowed?.(ctx);
+              },
               onToolStart(event) {
+                if (event.toolName === update.name) updateStarted.resolve();
                 input.onToolStart?.(event);
                 toolStarted.resolve();
               },
@@ -123,7 +160,10 @@ function setup(
     },
   } satisfies Partial<MastraTurnOwnerOptions>;
   const h = fixture(
-    calls.filter((call) => call.name !== "get_session_plan"),
+    [
+      ...calls.filter((call) => call.name !== "get_session_plan"),
+      ...(settings.allowUpdate ? [update] : []),
+    ],
     "",
     overrides,
   );
@@ -132,6 +172,21 @@ function setup(
   const version = vi.fn(() => 1);
   const read = h.backend.dbExecute;
   h.backend.dbExecute = async (sql, ...rest) => {
+    if (sql.includes("relation_cause_id"))
+      return JSON.stringify({
+        __grimodexDbResultKind: "read",
+        rows: [
+          {
+            cause_id: "e1",
+            cause_version: 1,
+            effect_id: "e2",
+            effect_version: 1,
+            relation_cause_id: "e1",
+            cause_title: "cause",
+            effect_title: "effect",
+          },
+        ],
+      });
     if (!sql.includes("event_card")) return read(sql, ...rest);
     return JSON.stringify({
       __grimodexDbResultKind: "read",
@@ -187,6 +242,7 @@ function setup(
     agentEventDeleteCheckMain: () => "deletable",
     eventGetVersion: async () => "1",
     agentEventDelete: h.writer,
+    agentEventRelationRemove: h.writer,
     sessionWorkMain: work,
   });
   const model = vi.spyOn(h.backend, "sendAgentMessage");
@@ -247,6 +303,8 @@ function setup(
     work,
     loopEnd: loopEnd.promise,
     toolStarted: toolStarted.promise,
+    updateStarted: updateStarted.promise,
+    beforeNextSend: beforeNextSend.promise,
     release,
     deliver: () => deliver(),
     version,
@@ -263,11 +321,7 @@ it("承認待ち中に読み取りと本文提案が進み、loop の途中に�
   const h = setup([
     remove,
     { id: "plan", name: "get_session_plan", input: {} },
-    {
-      id: "body",
-      name: "propose_scene_body",
-      input: { sceneId: "scene", text: "draft", mode: "append" },
-    },
+    body,
   ]);
   const turn = h.start();
   await h.opened();
@@ -317,12 +371,29 @@ it("承認待ち中に読み取りと本文提案が進み、loop の途中に�
 it.each([false, true])(
   "loop 後の承認まで回を開け、遅い onToolResult でも決着を保つ: %s",
   async (lateResult) => {
-    const h = setup([remove], { lateResult, holdLoop: lateResult });
+    const h = setup([remove], { lateResult });
     const turn = h.start();
     await h.opened();
-    await h.loopEnd;
-    await tick();
-    expect(h.owner.activeTurnCount()).toBe(1);
+    if (lateResult) {
+      await h.beforeNextSend;
+      expect(h.model).toHaveBeenCalledOnce();
+      expect(h.answer()).toBe("accepted");
+      await vi.waitFor(() => expect(h.outcomes()).toContain("confirmed"));
+      h.deliver();
+      h.release.resolve();
+    } else {
+      await h.loopEnd;
+      await tick();
+      expect(h.owner.activeTurnCount()).toBe(1);
+      expect(h.answer()).toBe("accepted");
+    }
+    await expect(turn).resolves.toMatchObject({
+      loopResult: {
+        stoppedReason: "completed",
+        toolCallRecords: [{ ...written, tokensUsed: pending.length }],
+        usage: { totalTokens: pending.length },
+      },
+    });
     expect(h.model.mock.calls[1]![0]).toMatchObject({
       messages: expect.arrayContaining([
         {
@@ -332,15 +403,6 @@ it.each([false, true])(
           isError: false,
         },
       ]),
-    });
-    expect(h.answer()).toBe("accepted");
-    if (lateResult) {
-      await vi.waitFor(() => expect(h.outcomes()).toContain("confirmed"));
-      h.deliver();
-      h.release.resolve();
-    }
-    await expect(turn).resolves.toMatchObject({
-      loopResult: { stoppedReason: "completed", toolCallRecords: [written] },
     });
     expect(h.writer).toHaveBeenCalledOnce();
     expect(h.bindWriteCapability.mock.calls[0]![1]).toMatchObject({
@@ -761,13 +823,293 @@ it("確定の結び付けに失敗しても成功済みの結果を失わない"
   expect(h.outcomes()).toEqual(["pending_approval", "confirmed"]);
 });
 
-it("Native の戻りを失った時だけ unknown にする", async () => {
+it.each([
+  [remove, "NEX_FIELD_AUTHORITY_DENIED: locked", "failed"],
+  [
+    remove,
+    "EVENT_AUTHOR_REVEAL_DELETE_DENIED: author reveal scene is set",
+    "failed",
+  ],
+  [remove, "event 'e1' version conflict: expected 1, found 2", "failed"],
+  [remove, "event 'e1' version conflict: expected 1", "failed"],
+  [
+    remove,
+    "event version conflict: participants, scene links, relations",
+    "failed",
+  ],
+  [remove, "event 'e1' not found in project 'test-project'", "failed"],
+  [relation, "NEX_FIELD_AUTHORITY_DENIED: locked", "failed"],
+  [relation, "self-loop event relation forbidden", "failed"],
+  [
+    relation,
+    "event relation version conflict: expected cause/effect versions 1/1, related true; found 2/1, related false",
+    "failed",
+  ],
+  [remove, "unknown", "unknown"],
+  [remove, "lost result: NEX_FIELD_AUTHORITY_DENIED: locked", "unknown"],
+  [remove, "event version conflict: unknown", "unknown"],
+  [remove, "event version conflict: relations, relations", "unknown"],
+  [
+    relation,
+    "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT: association state changed after original request",
+    "unknown",
+  ],
+] as const)(
+  "Native の断りと結果不明を区別する: %s %s",
+  async (call, message, outcome) => {
+    const h = setup([call]);
+    h.writer.mockRejectedValueOnce(new Error(message));
+    const turn = h.start();
+    await h.opened();
+    h.answer();
+    const result = await turn;
+    expect(h.outcomes()).toEqual(["pending_approval", outcome]);
+    expect(result).toMatchObject({
+      loopResult: {
+        stoppedReason: "completed",
+        toolCallRecords: [
+          {
+            resultSummary:
+              outcome === "failed"
+                ? AGENT_RUN_FIXED_TEXT_LOCALES.ja.executionFailed
+                : "MASTRA_AGENT_WRITE_RESULT_INVALID",
+          },
+        ],
+      },
+    });
+    expect(h.writer).toHaveBeenCalledOnce();
+  },
+);
+
+it("委譲中に承認しても受付から60秒で決着し、後続は委譲の終了まで待つ", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const h = setup([remove, body], { allowUpdate: true });
+  const write = vi.fn(async () =>
+    JSON.stringify({ entityId: "e1", undoJournalId: "update" }),
+  );
+  h.backend.agentEventUpdate = write;
+  const turn = h.start();
+  const returned = vi.fn();
+  void turn.then(returned, returned);
+  await h.opened();
+  const q = await h.question;
+  await vi.advanceTimersByTimeAsync(10_001);
+  await h.loopEnd;
+  const reads = h.version.mock.calls.length;
+  expect(h.answer()).toBe("accepted");
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(returned).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await tick();
+  expect(returned).toHaveBeenCalledWith(
+    expect.objectContaining({
+      loopResult: expect.objectContaining({ stoppedReason: "completed" }),
+    }),
+  );
+  expect(h.version).toHaveBeenCalledTimes(reads);
+  expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+  h.notIssued();
+  h.model.mockResolvedValueOnce(useTool(update));
+  const following = h.start();
+  await h.updateStarted;
+  await tick();
+  expect(write).not.toHaveBeenCalled();
+  await h.owner.answer(h.context, {
+    requestId: q.requestId,
+    refusal: "authority-revoked",
+  });
+  await following;
+  expect(write).toHaveBeenCalledOnce();
+  expect(h.writer).not.toHaveBeenCalled();
+});
+
+it.each(["policy", "approval-and-policy", "approval"])(
+  "本文提案の拒否回答を受け取り、提案の結び付きを閉じる: %s",
+  async (mode) => {
+    const settle = vi.fn(async () => undefined);
+    const detached = mode !== "policy";
+    const h = setup(detached ? [remove, body] : [body], {
+      options: {
+        sessionPlanProposal: {
+          stagingIdOf: () => "s1",
+          link: async () => ({ taskId: "one" }),
+          settle,
+        },
+      },
+    });
+    const turn = h.start();
+    if (detached) await h.opened();
+    const q = await h.question;
+    const read = h.backend.dbExecute;
+    if (mode !== "approval") {
+      h.backend.dbExecute = async (sql, ...rest) =>
+        sql.includes("ai_policy")
+          ? h.policyRow(true).replace('\\"chat\\":true', '\\"chat\\":false')
+          : read(sql, ...rest);
+    }
+    const answer = await h.owner.answer(h.context, {
+      requestId: q.requestId,
+      refusal: "authority-revoked",
+    });
+    if (detached) {
+      expect(h.close).toHaveBeenCalledWith(expect.anything(), "stopped");
+      expect(h.answer()).not.toBe("accepted");
+    }
+    expect(answer).toEqual({ status: "accepted", requestId: q.requestId });
+    await expect(turn).resolves.toMatchObject({
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(settle).toHaveBeenCalledWith(
+      expect.objectContaining({ stagingId: "s1", outcome: "failed" }),
+    );
+    h.notIssued();
+  },
+);
+
+it("許可の消費から Native の書込みまで同じ出来事の更新を割り込ませない", async () => {
+  const h = setup([remove], { allowUpdate: true });
+  const bound = deferred<void>();
+  const dispatch = deferred<void>();
+  const write = vi.fn(async () =>
+    JSON.stringify({ entityId: "e1", undoJournalId: "update" }),
+  );
+  h.backend.agentEventUpdate = write;
+  h.bindWriteCapability.mockImplementationOnce(async (...args) => {
+    const result = await consumeAndBindAgentAuthorityCapability(...args);
+    bound.resolve();
+    await dispatch.promise;
+    return result;
+  });
+  h.model.mockImplementationOnce(async () => {
+    h.answer();
+    await bound.promise;
+    return useTool(update);
+  });
+  const turn = h.start();
+  try {
+    await h.updateStarted;
+    await tick();
+    expect(write).not.toHaveBeenCalled();
+    expect(h.writer).not.toHaveBeenCalled();
+  } finally {
+    dispatch.resolve();
+  }
+  await turn;
+  expect(h.writer).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledOnce();
+  expect(h.writer).toHaveBeenCalledBefore(write);
+});
+
+it("次の応答の記録を拒まれたら承認の受付を閉じる", async () => {
+  const recordResponse = vi
+    .fn()
+    .mockResolvedValueOnce("recorded")
+    .mockResolvedValueOnce("failed");
+  const recorder = {
+    start: vi.fn(async () => ({ kind: "recorded", runId: "run" })),
+    recordResponse,
+    finishWithoutMessages: vi.fn(),
+    interruptSender: vi.fn(),
+    interrupt: vi.fn(),
+  };
+  const h = setup([remove], {
+    options: {
+      runRecording: {
+        recordingState: "recording",
+        legacyRunRecording: {
+          enabled: true,
+          recorder,
+          lifecycle: { recorder },
+        },
+      } as unknown as MastraTurnOwnerOptions["runRecording"],
+    },
+  });
+  onTestFinished(() =>
+    forgetMastraRun({
+      senderId: 7,
+      operationId: "00000000-0000-4000-8000-00000000000a",
+    }),
+  );
+  const turn = h.start();
+  await h.loopEnd;
+  expect(recordResponse).toHaveBeenCalledTimes(2);
+  expect(h.answer()).not.toBe("accepted");
+  await turn;
+  expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+  h.notIssued();
+});
+
+it("loop の失敗で決着中に起こされた質問は開かない", async () => {
+  const h = setup([remove], { holdLoop: true });
+  const link = deferred<string>();
+  h.links.mockResolvedValueOnce('"recorded"').mockReturnValueOnce(link.promise);
+  const turn = h.start();
+  await h.loopEnd;
+  const asked = vi.fn();
+  void h.question.then(asked);
+  const question = h.owner.requestUiTool(
+    "00000000-0000-4000-8000-00000000000a",
+    ask.id,
+    ask.name,
+    ask.input,
+  );
+  void question.catch(() => undefined);
+  h.release.reject(new Error("failed"));
+  await tick();
+  link.resolve('"recorded"');
+  await expect(turn).rejects.toThrow();
+  await expect(question).rejects.toThrow();
+  expect(asked).not.toHaveBeenCalled();
+});
+
+it("切替は未回答を閉じた後も進行中の結び付けが終わるまで待つ", async () => {
   const h = setup();
-  h.writer.mockRejectedValueOnce(new Error("unknown"));
+  const link = deferred<string>();
+  h.links.mockReturnValueOnce(link.promise);
   const turn = h.start();
   await h.opened();
+  expect(h.links).toHaveBeenCalledOnce();
+  const switched = vi.fn();
+  const switching = h.owner.quiesceForWorkspaceSwitch().then(switched);
+  try {
+    await expect(turn).rejects.toThrow(/ABORTED/);
+    await tick();
+    expect(switched).not.toHaveBeenCalled();
+  } finally {
+    link.resolve('"recorded"');
+    await switching;
+  }
+  expect(switched).toHaveBeenCalledOnce();
+  h.notIssued();
+});
+
+it("loop 後の決着で記憶の回が無効になったら返事を返さない", async () => {
+  const resolveMastraMemoryRun = vi.fn(() => "run");
+  const h = setup([remove], {
+    options: {
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          '{"id":"chat","resourceId":"resource","title":"test"}',
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryMessageWrite: async ({ messages }: { messages: unknown[] }) =>
+          JSON.stringify({ messages }),
+      } as unknown as NativeMemoryBackend),
+      memoryRunRecorder: { resolveMastraMemoryRun },
+    },
+  });
+  h.backend.authorMemorySettingsGet = async () =>
+    JSON.stringify(DEFAULT_AUTHOR_MEMORY_SETTINGS);
+  const turn = h.start();
+  await Promise.race([h.loopEnd, turn]);
+  await tick();
+  h.failed.mockImplementation(() =>
+    resolveMastraMemoryRun.mockReturnValue("other"),
+  );
+  vi.mocked(h.recorder.decideApproval).mockRejectedValueOnce(new Error());
   h.answer();
-  await turn;
-  expect(h.outcomes()).toEqual(["pending_approval", "unknown"]);
-  expect(h.writer).toHaveBeenCalledOnce();
+  await expect(turn).rejects.toThrow(/MASTRA_MEMORY_RUN_MISMATCH/);
+  expect(h.failed).toHaveBeenCalledOnce();
+  h.notIssued();
 });
