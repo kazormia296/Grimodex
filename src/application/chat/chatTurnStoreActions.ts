@@ -126,6 +126,7 @@ import type {
   getLoadedProjectId,
 } from "@/application/project/currentProjectAuthority";
 import type { getTreeProjectId } from "@/features/tree/treeProjection";
+import type { ChatSystem } from "@/features/chat/chatSendContext";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { StreamCallbacks } from "@/features/chat/chatApi";
 import type {
@@ -1058,6 +1059,7 @@ export function createChatTurnStoreActions(
                   questionSceneId,
                   updateAssistant: update,
                   messages: agentMsgs,
+                  sendSources: prepared?.sendSources,
                   systemCacheSegments: systemCacheSegmentsForAgent ?? null,
                   systemVolatileTail: systemVolatileTailForAgent ?? null,
                   fullyInjectedIds,
@@ -1071,11 +1073,12 @@ export function createChatTurnStoreActions(
                     agentControl.userQuestionLimitMessage,
                   fallbackSystem: systemPromptForAgent,
                   dismissNote: agentControl.userDismissMessage,
-                  onSendAccepted: () => {
+                  onSendAccepted: (rebuilt) => {
                     if (queueTurn?.current?.() === false)
                       return void turnCoordinator.abort(sendControl);
                     markTransportStarted();
-                    sentSystemPromptForAgent = systemPromptForAgent;
+                    sentSystemPromptForAgent =
+                      rebuilt?.prompt ?? systemPromptForAgent;
                     captureTurn.notifyAccepted(options?._onAccepted);
                   },
                   onResponseText: (text) => {
@@ -1942,6 +1945,12 @@ export function createChatTurnStoreActions(
             sendControl,
           );
 
+          const recordRebuiltSystem = (next: ChatSystem) => {
+            sentSystemPrompt =
+              systemCacheSegments && next.cacheSegments
+                ? next.cacheSegments.join("") + (next.volatileTail ?? "")
+                : next.prompt;
+          };
           const beginStream = () => {
             assertTurnAuthority();
             captureTurn.notifyAccepted(options?._onAccepted);
@@ -1963,6 +1972,7 @@ export function createChatTurnStoreActions(
                 messages: systemPrompt
                   ? apiPayload
                   : [{ role: "system", content: "" }, ...apiPayload],
+                sendSources: prepared?.sendSources,
                 fallbackSystem: systemPrompt,
                 systemCacheSegments: systemCacheSegments ?? null,
                 systemVolatileTail: systemVolatileTail ?? null,
@@ -1972,7 +1982,10 @@ export function createChatTurnStoreActions(
                   turnRoute?.contextWindow ?? 0,
                 ),
                 stream: callbacks,
-                onSendAccepted: beginStream,
+                onSendAccepted: (rebuilt) => {
+                  if (rebuilt) recordRebuiltSystem(rebuilt);
+                  beginStream();
+                },
                 updateContextUsage: (usage) => {
                   sentContextTokenCount = usage.inputTokens;
                 },
@@ -2048,13 +2061,7 @@ export function createChatTurnStoreActions(
                     operationId: sendTurnId,
                     ...(prepared?.sendSources && {
                       sendSources: prepared.sendSources,
-                      onRebuilt: (next) => {
-                        sentSystemPrompt =
-                          systemCacheSegments && next.cacheSegments
-                            ? next.cacheSegments.join("") +
-                              (next.volatileTail ?? "")
-                            : next.prompt;
-                      },
+                      onRebuilt: recordRebuiltSystem,
                     }),
                   },
                   systemCacheSegments,
