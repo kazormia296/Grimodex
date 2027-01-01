@@ -378,13 +378,15 @@ export function notifyEditorDocument(
   // 比べる照合の後で、編集が無く保持でもない文書は、読み直しを増やさない。
   if (compared && !dirty && !hold) return;
   if (
+    dirty ||
     hold ||
     compared ||
     !armNotificationReload(
       documentKey,
-      dirty,
-      state.dirtyEditorInstances,
       extStore.reloadNonce,
+      () =>
+        useEditorSessionStore.getState().isDocumentDirty?.(documentKey) ===
+        true,
     )
   ) {
     if (

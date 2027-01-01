@@ -252,6 +252,13 @@ export function EditorPane({
   // 置くとタイピング休止ごとの stat 更新で 2200 行ペイン全体が再レンダー
   // されるため、footer が editor の update イベントを自前購読して再計算する。
   const [isSceneContentLoading, setIsSceneContentLoading] = useState(true);
+  // 再読の通知で立てる保留。本文の編集だけを止め、読込みの印と購読には渡さない。
+  const [reloadHold, setReloadHold] = useState(false);
+  // 読込みが終われば保留も解く（保留は読込みが始まるまでの間に立つ）。
+  const setSceneContentLoading = useCallback((loading: boolean) => {
+    setIsSceneContentLoading(loading);
+    if (!loading) setReloadHold(false);
+  }, []);
   const workspaceViewportProfile = useWorkspaceViewportProfile();
   const phoneWorkspace = workspaceViewportProfile === "phone";
   const zenMode = useCursorSettingsStore((s) => s.zenMode);
@@ -611,7 +618,7 @@ export function EditorPane({
     loadedDocumentKeyRef,
     loadedTimelapseDescriptorRef,
     inputProjectionReadyRef,
-    setIsSceneContentLoading,
+    setReloadHold,
     inputProjectionKeyRef,
     splitLineage,
     beginApplyingExternalUpdate,
@@ -697,7 +704,7 @@ export function EditorPane({
   const loadedFenceProjectId = inputProjectionReady ? loadedProjectId : null;
   const editorReadOnly = useLicenseEditableSync(
     editor,
-    readOnly || !inputProjectionReady,
+    readOnly || !inputProjectionReady || reloadHold,
     documentLeaseKey,
     loadedFenceProjectId,
   );
@@ -1465,7 +1472,7 @@ export function EditorPane({
     cancel,
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
-    setIsSceneContentLoading,
+    setIsSceneContentLoading: setSceneContentLoading,
     setLoadedProjection,
     setChronicleEventTitle,
   });

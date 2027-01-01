@@ -196,7 +196,7 @@ interface EditorPaneSaveOptions {
   loadedDocumentKeyRef: RefObject<DocumentKey | null>;
   loadedTimelapseDescriptorRef: RefObject<LoadedTimelapseDescriptor | null>;
   inputProjectionReadyRef: RefObject<boolean>;
-  setIsSceneContentLoading?: (loading: boolean) => void;
+  setReloadHold?: (hold: boolean) => void;
   inputProjectionKeyRef: RefObject<string>;
   splitLineage: SplitLineage;
   beginApplyingExternalUpdate: () => () => void;
@@ -215,7 +215,7 @@ export function useEditorPaneSave({
   loadedDocumentKeyRef,
   loadedTimelapseDescriptorRef,
   inputProjectionReadyRef,
-  setIsSceneContentLoading,
+  setReloadHold,
   inputProjectionKeyRef,
   splitLineage,
   beginApplyingExternalUpdate,
@@ -887,7 +887,8 @@ export function useEditorPaneSave({
       {
         gate: mutationGate,
         editor: () => editorRef.current,
-        setLoading: setIsSceneContentLoading,
+        setLoading: setReloadHold,
+        dirty: () => isDirtyRef.current,
         sameBody(doc, base) {
           // 別の画面から届いた本文は、照合する時だけこちらの schema にそろえる。
           const comparable =
@@ -1358,7 +1359,7 @@ export function useEditorPaneSave({
     flush,
     runForeshadowRefresh,
     setIsDirtyRef,
-    setIsSceneContentLoading,
+    setReloadHold,
     splitLineage,
     cancel,
   ]);

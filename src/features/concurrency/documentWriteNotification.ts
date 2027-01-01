@@ -29,11 +29,9 @@ export function notifySameRendererDocumentWrite(
 
   if (
     pending ||
-    !armNotificationReload(
-      documentKey,
-      state.isDocumentDirty(documentKey),
-      state.dirtyEditorInstances,
-      external.reloadNonce,
+    state.isDocumentDirty(documentKey) ||
+    !armNotificationReload(documentKey, external.reloadNonce, () =>
+      useEditorSessionStore.getState().isDocumentDirty(documentKey),
     )
   ) {
     external.pushConflict({

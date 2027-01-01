@@ -230,7 +230,7 @@ it.each([
   ["項目", "codex"],
   ["断片", "snippet"],
 ] as const)(
-  "%sの本文を読んだ後で保存が確定したら、同じ通知で読み直す",
+  "%sの本文を読んだ後に保存が確定しても、保存の前の編集が残る通知は帯で作者に選ばせる",
   async (_, kind) => {
     const { editor, log, latency } = await open(kind);
     append(editor, "追記");
@@ -240,27 +240,19 @@ it.each([
       return 1;
     });
     await saveAndNotify();
-    expect.soft(editor.getText()).toBe("old body追記");
-    expect(banner()).toBeNull();
-    const rest = kind === "codex" ? ["段階", "独自項目"] : [];
-    expect(log).toEqual(["本文0", "保存1", ...rest, "本文1", ...rest]);
+    expect(editor.getText()).toBe("old body追記");
+    expect(banner()).toBeVisible();
+    expect(log).toEqual(["保存1"]);
   },
 );
 
-it("読んだ版が保存の結果と同じでも、読取り中に画面の版が進めば一組で読み直す", async () => {
+it("読んだ版が保存の結果と同じでも、保存の前の編集が残る通知は帯で作者に選ばせる", async () => {
   const { editor, log, latency } = await open("codex");
   append(editor, "追記");
   latency.mockImplementation((leg) => (leg === "保存の応答" ? 4 : 1));
   await saveAndNotify(2);
-  expect(log).toEqual([
-    "本文1",
-    "保存1",
-    "段階",
-    "独自項目",
-    "本文1",
-    "段階",
-    "独自項目",
-  ]);
+  expect(banner()).toBeVisible();
+  expect(log).not.toContain("本文1");
 });
 
 it("版を照合して読み直している間も、最新の本文を反映するまで入力を止める", async () => {
@@ -450,7 +442,7 @@ it("先の通知の応答前に元の項目へ入り直したら、後で読ん�
 });
 
 it.each([1, 2, 3, 4])(
-  "項目の保存と通知の間隔と往復の時間を変えても保存後の本文を表示する（第%i組）",
+  "項目の保存と通知の間隔と往復の時間を変えても、作者の文を失わず帯か保存後の本文に進む（第%i組）",
   async (group) => {
     const { editor, log, latency } = await open("codex");
     // 同じ順を再現できるよう、片道ごとに固定の種から 1〜13 ms を選ぶ。
@@ -459,18 +451,23 @@ it.each([1, 2, 3, 4])(
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return 1 + (seed % 13);
     });
-    let overlaps = 0;
+    let bands = 0;
     for (let i = 0; i < 20; i++) {
+      // 帯が残ると保存が止まるので、前の回の帯は「保持」で外してから進める。
+      const keep = screen.queryByTestId("external-edit-keep");
+      if (keep) {
+        fireEvent.click(keep);
+        await advance(300);
+      }
       log.length = 0;
       const before = editor.getText();
       append(editor, "文");
       await saveAndNotify((i * 4 + group - 1) % 24);
-      if (log.includes(`本文${i}`)) overlaps++;
+      if (banner() !== null) bands++;
       expect(editor.getText()).toBe(before + "文");
       expect(log).toContain(`保存${i + 1}`);
-      expect(log).toContain("独自項目");
-      expect(banner()).toBeNull();
+      expect(log.includes("独自項目") || banner() !== null).toBe(true);
     }
-    expect(overlaps).toBeGreaterThan(0);
+    expect(bands).toBeGreaterThan(0);
   },
 );

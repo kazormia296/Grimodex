@@ -36,6 +36,7 @@ interface Pane {
   editor: () => Editor | null;
   composing: () => boolean;
   setLoading?: (loading: boolean) => void;
+  dirty?: () => boolean;
   sameBody: (doc: Node, base: SavedBody) => boolean;
   captureBeats: (chooseCurrent: boolean) => () => boolean;
   request?: { nonce: number; check: ReloadCheck };
@@ -66,7 +67,8 @@ export function registerReloadPane(
 export function captureReload(
   key: DocumentKey,
   dirty: ReadonlySet<string> | undefined,
-  choice?: "reload" | { gate: EditorMutationGate; doc: Node },
+  choice?: "reload" | "notify" | { gate: EditorMutationGate; doc: Node },
+  dirtyNow?: () => boolean,
 ) {
   const group = panes.get(encodeDocumentKey(key));
   // 詳細欄など、本文をここで確認できない書き手の未保存は従来どおり止める。
@@ -87,12 +89,12 @@ export function captureReload(
     const doc = editor.state.doc;
     let pending = !choice ? writing.get(gate) : undefined;
     let base =
-      choice === "reload"
+      choice === "reload" || choice === "notify"
         ? doc
-        : choice?.gate === gate
+        : typeof choice === "object" && choice.gate === gate
           ? choice.doc
           : (pending?.doc ?? saved.get(gate));
-    const beatsChanged = pane.captureBeats(!!choice);
+    const beatsChanged = pane.captureBeats(!!choice && choice !== "notify");
     if (pane.composing() || beatsChanged()) return null;
     if (!base || !pane.sameBody(doc, base)) {
       if (choice || pending || !peerWrite || !pane.sameBody(doc, peerWrite.doc))
@@ -101,6 +103,7 @@ export function captureReload(
       base = peerWrite.doc;
     }
     checks.set(pane, (applying) => {
+      if (dirtyNow?.()) return false;
       if (
         group?.get(id) !== pane ||
         pane.editor() !== editor ||
@@ -138,6 +141,13 @@ export function captureReload(
         for (const pane of checks.keys()) pane.setLoading?.(true);
       });
     }
+    // 止めた後で未保存になった（打鍵が取り込まれた）なら、読み直さず帯に回す。
+    if (choice === "notify" && dirtyNow?.()) {
+      flushSync(() => {
+        for (const pane of checks.keys()) pane.setLoading?.(false);
+      });
+      return false;
+    }
     for (const pane of checks.keys()) {
       pane.request = {
         nonce,
@@ -153,16 +163,26 @@ export function captureReload(
   };
 }
 
+/** 編集の無い文書だけ、本文を止めて読み直す。止めた後に未保存になれば false（帯）。 */
 export function armNotificationReload(
   key: DocumentKey,
-  dirty: boolean,
-  instances: Record<string, Set<string>> | undefined,
   nonces: Record<string, number>,
+  storeDirty: () => boolean,
 ) {
   const id = encodeDocumentKey(key);
-  const writers = instances?.[id];
-  if (dirty && !writers?.size) return false;
-  return captureReload(key, writers)?.((nonces[id] ?? 0) + 1) ?? false;
+  const dirtyNow = () =>
+    storeDirty() ||
+    [...(panes.get(id)?.values() ?? [])].some(
+      (pane) => pane.dirty?.() === true,
+    );
+  return (
+    captureReload(
+      key,
+      undefined,
+      "notify",
+      dirtyNow,
+    )?.((nonces[id] ?? 0) + 1) ?? false
+  );
 }
 
 /** 帯で後から保持を選んだら、先に始まった読取りは全ペインで採用しない。 */

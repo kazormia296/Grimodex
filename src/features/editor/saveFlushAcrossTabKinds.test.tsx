@@ -570,7 +570,7 @@ it.each(sources)(
 );
 
 it.each(["外部の通知", "同じ画面の AI"] as const)(
-  "%s：保存の応答待ちも通知と同時に入力を止め、停止前の追記は帯で保つ",
+  "%s：保存の応答待ちの通知は、保存の前の編集が残るため帯で作者に選ばせ、打った文を保つ",
   async (source) => {
     const view = await tabs("database");
     const { storage, editor } = view;
@@ -579,39 +579,32 @@ it.each(["外部の通知", "同じ画面の AI"] as const)(
       "save_scene_body_bundle",
       () => saveScene(id),
     );
-    // 通知番号の購読中（次の描画を待つ前）に DOM が既に閉じていること。
-    const editable: (string | null)[] = [];
-    const stop = useExternalWriteStore.subscribe((next, prev) => {
-      if (next.reloadNonce !== prev.reloadNonce)
-        editable.push(editor.view.dom.getAttribute("contenteditable"));
-    });
     try {
       storage.outsideWrite({ content: doc("外の文") });
       await requestReload(source, view);
-      expect(editable).toEqual(["false"]);
-      expect(editor.isEditable).toBe(false);
-      append(editor, "読取り中");
+      expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
       expect(editor.getText()).toBe(latest);
+      append(editor, "読取り中");
+      expect(editor.getText()).toBe(latest + "読取り中");
     } finally {
-      stop();
       await act(async () => {
         release();
         await pending;
       });
     }
-    await waitFor(() => expect(editor.getText()).toBe("外の文"));
-    expect(editor.isEditable).toBe(true);
-    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
-    append(editor, "追記");
-    storage.outsideWrite({ content: doc("次の文") });
-    await requestReload(source, view);
-    expect(editor.getText()).toBe("外の文追記");
+    await act(async () => {});
     expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    expect(editor.getText()).toBe(latest + "読取り中");
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(editor.getText()).toBe(latest + "読取り中");
   },
 );
 
-it.each(sources)(
-  "%s：保存を頼んだ後に打たなければ外の本文を読み直す",
+it.each(["外部の通知", "同じ画面の AI"] as const)(
+  "%s：保存を頼んだ後の通知は、保存の前の編集が残るため帯で作者に選ばせ、本文を入れ替えない",
   async (source) => {
     const view = await tabs("database");
     const { storage, editor } = view;
@@ -629,6 +622,12 @@ it.each(sources)(
         await pending;
       });
     }
+    await act(async () => {});
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    expect(editor.getText()).toBe(latest);
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-reload")),
+    );
     await waitFor(() => expect(editor.getText()).toBe("外の文"));
     expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
     expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
@@ -648,7 +647,7 @@ it.each([
   ["同じ場面の3行", [id, id, id]],
   ["別の場面を挟む3行", [id, "scene-b", id]],
 ] as const)(
-  "%s：保存して閉じる操作が版違いでも本文と帯を保つ",
+  "%s：保存して閉じる操作の途中の通知は、保存の前の編集が残るため帯で選ばせ、本文を保つ",
   async (_, rows) => {
     const { storage, editor, invoke, tab, saves } = await tabs("database");
     const original = invoke.getMockImplementation()!;
@@ -667,12 +666,13 @@ it.each([
       expect(storage.row.version).toBe(1);
       await act(() => feed(...rows));
       const { reloadNonce, conflicts } = useExternalWriteStore.getState();
-      expect(reloadNonce[encodeDocumentKey(key)]).toBe(1);
+      // 保存の前の編集が残るので、読み直さず帯で作者に選ばせる。
+      expect(reloadNonce[encodeDocumentKey(key)] ?? 0).toBe(0);
       if (rows.includes("scene-b"))
-        expect(reloadNonce[encodeDocumentKey(treeDocumentKey("scene-b"))]).toBe(
-          1,
-        );
-      expect(conflicts).toHaveLength(0);
+        expect(
+          reloadNonce[encodeDocumentKey(treeDocumentKey("scene-b"))] ?? 0,
+        ).toBe(1);
+      expect(conflicts.length).toBeGreaterThan(0);
       expect(editor.getText()).toBe(latest);
     } finally {
       await act(async () => release());
@@ -692,7 +692,7 @@ it.each([
   },
 );
 
-it("同じ場面の2行：保存成功なら外の本文を帯なしで表示する", async () => {
+it("同じ場面の2行：保存の応答待ちの通知は、保存の前の編集が残るため帯で選ばせ、本文を入れ替えない", async () => {
   const { storage, editor } = await tabs("database");
   const save = await holdWriteResponse(storage, "save_scene_body_bundle", () =>
     saveScene(id),
@@ -707,9 +707,9 @@ it("同じ場面の2行：保存成功なら外の本文を帯なしで表示す
       await save.pending;
     });
   }
-  await waitFor(() => expect(editor.getText()).toBe("外の文"));
-  expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
-  expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
+  await act(async () => {});
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  expect(editor.getText()).toBe(latest);
 });
 
 it("同じ場面の2行：読取りが保存の結果より先なら本文と帯を保つ", async () => {
@@ -822,6 +822,39 @@ async function withBeats() {
 }
 
 const beatField = () => editorIn(screen.getByTestId("beats-unplaced-list"));
+
+it("保存の応答待ちに通知が届き、読取り中に配置前のビートへ打っても、帯が出て選ぶまで保存も読み直しもしない", async () => {
+  const view = await withBeats();
+  fireEvent.click(screen.getByTestId("beats-add-button"));
+  append(beatField(), "最初");
+  await act(async () => {});
+  append(view.editor, "本文追記");
+  const { pending, release } = await holdWriteResponse(
+    view.storage,
+    "save_scene_body_bundle",
+    () => saveScene(id),
+  );
+  const read = holdRead(view);
+  try {
+    await act(() => feed(id));
+    // 保存の応答待ちの通知は、保存前の編集が残るので帯で作者に選ばせる。
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    expect(view.editor.getText()).toBe(latest + "本文追記");
+    append(beatField(), "追記");
+    expect(beatField().getText()).toBe("最初追記");
+  } finally {
+    await act(async () => {
+      release();
+      await pending;
+    });
+    await read.finish();
+  }
+  await act(async () => {});
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  expect(view.editor.getText()).toBe(latest + "本文追記");
+  expect(beatField().getText()).toBe("最初追記");
+  expect(docText(view.storage.row.content)).toBe("外の文");
+});
 
 it.each(["帯の読み直す"] as const)(
   "%s：読取り中に未配置ビートに打った文を保持して保存できる",
@@ -941,7 +974,7 @@ it("読取り中に保持して保存した後も分割の相手の打鍵を受�
   expect(docText(view.storage.row.content)).toBe(latest);
 });
 
-it("分割の両方が保存を頼んだ本文を表示していれば、応答待ちの通知を帯なしで反映する", async () => {
+it("分割の両方が保存を頼んだ本文でも、応答待ちの通知は保存の前の編集が残るため帯で選ばせる", async () => {
   const view = await tabs("database");
   const right = render(
     <EditorPane
@@ -960,18 +993,21 @@ it("分割の両方が保存を頼んだ本文を表示していれば、応答�
   try {
     view.storage.outsideWrite({ content: doc("外の文") });
     await act(() => feed(id));
-    expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
+    expect(
+      screen.queryAllByTestId("external-edit-conflict").length,
+    ).toBeGreaterThan(0);
   } finally {
     await act(async () => {
       release();
       await pending;
     });
   }
-  await waitFor(() => {
-    expect(view.editor.getText()).toBe("外の文");
-    expect(editorIn(right.container).getText()).toBe("外の文");
-  });
-  expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
+  await act(async () => {});
+  expect(view.editor.getText()).toBe(latest);
+  expect(editorIn(right.container).getText()).toBe(latest);
+  expect(
+    screen.queryAllByTestId("external-edit-conflict").length,
+  ).toBeGreaterThan(0);
 });
 
 it("分割の左で読み直すを選ぶと両側で反映まで入力を止める", async () => {
@@ -1007,7 +1043,7 @@ it("分割の左で読み直すを選ぶと両側で反映まで入力を止め�
 });
 
 it.each(sources)(
-  "%s：保存の後で打って同じ本文にしたら帯なしで読み直す",
+  "%s：保存の後で打って同じ本文に戻しても、未保存の印が残るので帯で作者に選ばせる",
   async (source) => {
     const view = await tabs("database");
     const { storage, editor } = view;
@@ -1020,9 +1056,9 @@ it.each(sources)(
     expect(editor.getText()).toBe(latest);
     storage.outsideWrite({ content: doc("外の文") });
     await requestReload(source, view);
-    await waitFor(() => expect(editor.getText()).toBe("外の文"));
-    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
-    expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    expect(editor.getText()).toBe(latest);
+    expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(true);
     expect(storage.bodyWrites()).toHaveLength(1);
   },
 );
