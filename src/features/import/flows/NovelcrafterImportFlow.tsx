@@ -43,6 +43,7 @@ import {
   useImportFailureReset,
 } from "../importShared";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import { chatImportNotice } from "../chatImportNotice";
 import {
   hasAllowedImportExtension,
@@ -188,7 +189,12 @@ export function NovelcrafterImportFlow({
         await prepareImportTarget(importTarget, {
           title: parsed.projectTitle,
         });
-      } catch {
+      } catch (error) {
+        if (error instanceof ProjectCreateDeclinedError) {
+          // タグの対応や衝突の選択を残したまま、押した画面へ戻す。
+          setPhase(phase);
+          return;
+        }
         toast.error(t("project.create.failed"));
         setPhase("preview");
         return;
@@ -249,6 +255,7 @@ export function NovelcrafterImportFlow({
     },
     [
       parsed,
+      phase,
       importTarget,
       t,
       reloadCodex,

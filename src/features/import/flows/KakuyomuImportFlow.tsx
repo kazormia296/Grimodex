@@ -28,6 +28,7 @@ import {
   useImportFailureReset,
 } from "../importShared";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
   hasAllowedImportExtension,
   importFileLimitViolation,
@@ -126,8 +127,10 @@ export function KakuyomuImportFlow({
         title: parsed.metadata.title || parsed.projectTitle,
         genre: parsed.metadata.genre,
       });
-    } catch {
-      toast.error(t("project.create.failed"));
+    } catch (error) {
+      if (!(error instanceof ProjectCreateDeclinedError)) {
+        toast.error(t("project.create.failed"));
+      }
       setPhase("preview");
       return;
     }

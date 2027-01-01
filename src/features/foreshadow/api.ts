@@ -968,8 +968,19 @@ interface OrphanResolveReceipt {
   foreshadow: unknown | null;
 }
 
-export async function deleteSetup(
+/** 採用の取り消し用。本文に印がある設置も消す。 */
+export function deleteSetup(id: string, baseVersion: number) {
+  return resolveSetupRemoval(id, "delete", baseVersion);
+}
+
+/** 一覧の「破棄」。保存済みの行が孤立でなければ、native が断る。 */
+export function discardOrphanSetup(id: string, baseVersion: number) {
+  return resolveSetupRemoval(id, "discard", baseVersion);
+}
+
+async function resolveSetupRemoval(
   id: string,
+  action: "delete" | "discard",
   baseVersion: number,
 ): Promise<ForeshadowRow | null> {
   const receipt = await invoke<OrphanResolveReceipt>(
@@ -978,7 +989,7 @@ export async function deleteSetup(
       payload: {
         ...foreshadowMutationIdentity(getCurrentProjectId()),
         setupId: id,
-        action: "delete",
+        action,
         baseVersion,
       },
     },

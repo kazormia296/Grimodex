@@ -41,14 +41,20 @@ vi.mock("@/features/chat/agent/askUser", () => ({
   }),
 }));
 
-import type { MastraAgentTurnQuestionPayload } from "@/../electron/shared/mastraAgentTurnWire";
+import {
+  RESERVE_REPLY_ROW,
+  type MastraAgentTurnQuestionPayload,
+} from "@/../electron/shared/mastraAgentTurnWire";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import {
   createTurnControl,
   createTurnCoordinator,
   createTurnRequest,
 } from "@/features/chat/turn/turnCoordinator";
-import { registerMastraAgentTurnResponder } from "./mastraAgentTurnResponder";
+import {
+  registerMastraAgentTurnResponder,
+  type ReserveReplyRow,
+} from "./mastraAgentTurnResponder";
 import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 
 describe("registerMastraAgentTurnResponder", () => {
@@ -573,6 +579,95 @@ describe("registerMastraAgentTurnResponder", () => {
       },
     });
     unregister();
+  });
+
+  describe("出典に使う返答の行の依頼", () => {
+    const ask = () =>
+      receive({
+        turnId: "turn-1",
+        requestId: "req-1",
+        toolCallId: "tool-1",
+        toolName: RESERVE_REPLY_ROW,
+        args: { tool: "create_snippet" },
+        deadlineAt: Date.now() + 10_000,
+      });
+    const register = (
+      reserve: ReserveReplyRow | undefined,
+      assertAuthority: () => void = () => {},
+    ) =>
+      registerMastraAgentTurnResponder(
+        "turn-1",
+        assertAuthority,
+        {} as never,
+        undefined,
+        // 別の会話を表示していても用意する。
+        () => false,
+        reserve,
+      );
+    const result = {
+      toolCallId: "tool-1",
+      name: RESERVE_REPLY_ROW,
+      content: null,
+      summary: "",
+      tokensUsed: 0,
+    };
+
+    it.each([
+      ["成功", null, {}],
+      ["失敗", { error: "row failed" }, { error: "row failed" }],
+    ] as const)("結果を返す（%s）", async (_, reserved, fields) => {
+      const reserve = vi.fn<ReserveReplyRow>(async () => reserved);
+      const unregister = await register(reserve);
+      ask();
+      // 依頼を受けた同じ処理の中で始める（回の終わりと入れ替わらない）。
+      expect(reserve).toHaveBeenCalledExactlyOnceWith(
+        "create_snippet",
+        "tool-1",
+      );
+      await vi.waitFor(() =>
+        expect(response.answer).toHaveBeenCalledExactlyOnceWith({
+          requestId: "req-1",
+          result: { ...result, ...fields },
+        }),
+      );
+      expect(response.toolExecutors.executeTool).not.toHaveBeenCalled();
+      unregister();
+    });
+
+    it("用意する物が無い送信では、失敗を返す", async () => {
+      const unregister = await register(undefined);
+      ask();
+      await vi.waitFor(() =>
+        expect(response.answer).toHaveBeenCalledExactlyOnceWith({
+          requestId: "req-1",
+          result: { ...result, error: "unavailable" },
+        }),
+      );
+      unregister();
+    });
+
+    it.each(["依頼の時", "用意した後"])(
+      "%sに回が無効なら、無効を返す",
+      async (when) => {
+        const invalid = () => {
+          throw new Error("authority changed");
+        };
+        const reserve = vi.fn<ReserveReplyRow>(async () => invalid());
+        const unregister = await register(
+          reserve,
+          when === "依頼の時" ? invalid : undefined,
+        );
+        ask();
+        await vi.waitFor(() =>
+          expect(response.answer).toHaveBeenCalledExactlyOnceWith({
+            requestId: "req-1",
+            refusal: "authority-revoked",
+          }),
+        );
+        expect(reserve).toHaveBeenCalledTimes(when === "依頼の時" ? 0 : 1);
+        unregister();
+      },
+    );
   });
 
   it("解除時は応答していない質問だけを破棄し、ほかの待ちを残す", async () => {

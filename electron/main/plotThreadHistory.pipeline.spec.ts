@@ -387,6 +387,91 @@ it("プロット線の全操作を、別の操作を挟んで取り消し・や�
   });
 });
 
+it("作者が予定を場面に結び、取り消してもう一度結べる", async () => {
+  const nodeId = "plan-scene";
+  const tree = await renderer("@/features/tree/api");
+  await tree.createNode({
+    id: nodeId,
+    projectId: PROJECT,
+    nodeType: "scene",
+    title: nodeId,
+    sortOrder: "a5",
+  });
+  const { usePlotThreadStore } = await renderer(
+    "@/features/plot-threads/plotThreadStore",
+  );
+  const plot = usePlotThreadStore.getState;
+  plot().resetForProject(PROJECT);
+  await plot().load(PROJECT);
+  await plot().addThread(PROJECT, "結ぶ筋");
+  const threadId = plot().threads.find((t) => t.name === "結ぶ筋")!.id;
+  const plan = {
+    id: "attach-plan",
+    threadId,
+    note: "予定からのメモ",
+    phaseType: null,
+    sortOrder: "a1",
+    afterNodeId: nodeId,
+  };
+  const write = (op: string, requestId: string, fields: object) =>
+    invoke<Identified>(`plot_thread_plan_${op}`, {
+      payload: {
+        projectId: PROJECT,
+        sessionId: "plan-session",
+        authoritySessionId: "plan-author",
+        origin: "human",
+        requestId,
+        eventUid: `event-${requestId}`,
+        plan,
+        ...fields,
+      },
+    });
+  const plans = async () =>
+    JSON.parse(await backend!.plotThreadPlanList(PROJECT));
+  const links = () =>
+    rows(
+      "SELECT id, node_id, note, phase_type, sort_order FROM plot_thread_scene_links WHERE thread_id = ?",
+      [threadId],
+    );
+  const checkAttached = async (id: string) => {
+    expect(await plans()).toEqual([]);
+    expect(await links()).toEqual([
+      {
+        id,
+        node_id: nodeId,
+        note: plan.note,
+        phase_type: "develop",
+        sort_order: "a1",
+      },
+    ]);
+  };
+  await write("create", "plan-create", {});
+  const input = { nodeId, baseVersion: 0 };
+  const first = await write("attach", "plan-attach", input);
+  await checkAttached(first.id);
+  await write("detach", "plan-detach", {
+    ...input,
+    attachRequestId: "plan-attach",
+  });
+  expect(await links()).toEqual([]);
+  expect(await plans()).toEqual([
+    expect.objectContaining({
+      id: plan.id,
+      thread_id: threadId,
+      note: plan.note,
+      phase_type: null,
+      sort_order: "a1",
+      after_node_id: nodeId,
+      version: 1,
+    }),
+  ]);
+  const again = await write("attach", "plan-reattach", {
+    nodeId,
+    baseVersion: 1,
+  });
+  await checkAttached(again.id);
+});
+
 it("予定の削除を取消し・やり直し・取消しし、制限中の写しからも戻す", async () => {
   const { usePlotThreadStore } = await renderer(
     "@/features/plot-threads/plotThreadStore",

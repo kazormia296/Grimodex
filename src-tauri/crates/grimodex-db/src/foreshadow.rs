@@ -2964,7 +2964,9 @@ fn resolve_orphan_with_context(
                 },
             )
         }
-        "delete" => run_atomic_foreshadow_mutation(
+        // "discard" is the list's button for an orphan. "delete" also undoes an
+        // adoption, where the setup is still in the body.
+        "delete" | "discard" => run_atomic_foreshadow_mutation(
             db,
             IdempotencyRequest {
                 domain: "foreshadow.orphan.resolve",
@@ -2974,14 +2976,14 @@ fn resolve_orphan_with_context(
             },
             &payload.project_id,
             |conn| {
-                let foreshadow_id: Option<String> = conn
+                let existing: Option<(String, i64)> = conn
                     .query_row(
-                        "SELECT foreshadow_id FROM foreshadow_setups WHERE id = ?1",
+                        "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE id = ?1",
                         params![payload.setup_id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                let Some(foreshadow_id) = foreshadow_id else {
+                let Some((foreshadow_id, is_orphan)) = existing else {
                     return Ok(serde_json::json!({ "setupId": null, "foreshadow": null }));
                 };
                 let before = load_foreshadow_row_in_tx(conn, &foreshadow_id)?;
@@ -2989,6 +2991,11 @@ fn resolve_orphan_with_context(
                     before.get("project_id").and_then(Value::as_str)
                         == Some(payload.project_id.as_str()),
                     "foreshadow orphan delete cannot cross projects"
+                );
+                // The list may be older than a save that found the mark again.
+                anyhow::ensure!(
+                    payload.action != "discard" || is_orphan != 0,
+                    "FORESHADOW_SETUP_NOT_ORPHANED: the setup is in the body"
                 );
                 let changed = conn.execute(
                     "DELETE FROM foreshadow_setups WHERE id = ?1",

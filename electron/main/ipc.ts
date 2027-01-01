@@ -236,6 +236,8 @@ const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
   "plot_thread_plan_create",
   "plot_thread_plan_update",
   "plot_thread_plan_delete",
+  "plot_thread_plan_attach",
+  "plot_thread_plan_detach",
   "plot_thread_plan_delete_snapshot",
   "plot_thread_plan_restore_snapshot",
   "agent_scene_event_set_kind",

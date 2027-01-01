@@ -39,6 +39,7 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
+import type { AssistantRowReservation } from "./chatAssistantRowReservation";
 
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
@@ -159,6 +160,8 @@ export interface MastraTurnExecutionContext {
   userQuestionRuntime: ChatUserQuestionRuntime;
   dismissNote: string;
   assertAuthority: () => void;
+  /** 出典に使う返答の行（従来の経路の道具の前の段と同じ物）。道具の無い送信では渡さない。 */
+  assistantRow?: Pick<AssistantRowReservation, "before">;
   signal: AbortSignal;
   checkRunningAuthority: () => void;
   subscribeChat: SubscribeChatState;
@@ -437,10 +440,11 @@ export function createMastraTurnAttempt(
           ? { kind: "cancelled" }
           : { kind: "fallback" };
       }
-      const route = context.route;
+      const { route, assistantRow } = context;
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
+      let rowReservation: Promise<unknown> | undefined;
       const sources = context.sendSources;
       const omitted = { codex: new Set<string>(), notes: new Set<string>() };
       const omittedCount = () => omitted.codex.size + omitted.notes.size;
@@ -479,6 +483,16 @@ export function createMastraTurnAttempt(
                 currentSceneId: context.currentSceneId,
               },
               context.isSessionVisible,
+              assistantRow &&
+                ((tool, toolCallId) => {
+                  const reservation = assistantRow.before(
+                    tool,
+                    toolCallId,
+                    true,
+                  );
+                  rowReservation = reservation.catch(() => undefined);
+                  return reservation;
+                }),
             );
         let unwatchVisibility: (() => void) | undefined;
         let sessionVisible: boolean;
@@ -841,6 +855,8 @@ export function createMastraTurnAttempt(
         throw error;
       } finally {
         release();
+        // 停止した回でも、始めた行の用意の結果を見てから保存や後始末へ進む。
+        await rowReservation;
       }
     },
 

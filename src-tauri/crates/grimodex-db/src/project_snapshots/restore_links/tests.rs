@@ -366,7 +366,7 @@ fn references_plot_thread_plans(source: &str, is_plot_threads: bool) -> bool {
                 item.starts_with(['{', '*'])
                     || matches!(
                         item.split(|c| !ident(c)).next(),
-                        Some("create" | "update" | "delete" | "list")
+                        Some("create" | "update" | "delete" | "list" | "attach" | "detach")
                     )
             })
     })
@@ -402,7 +402,7 @@ fn plot_thread_plan_writes_reject_references_and_imports() {
     ] {
         assert!(references_plot_thread_plans(&source, false), "{source}");
     }
-    for method in ["create", "update", "delete", "list"] {
+    for method in ["create", "update", "delete", "list", "attach", "detach"] {
         for source in [
             // Include reads: list returns the note too.
             format!("{module} :: {method} ();"),

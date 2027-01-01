@@ -4,6 +4,7 @@ import { EditorState } from "@tiptap/pm/state";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
+import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
@@ -143,14 +144,16 @@ export async function writePayoffBody(body: SceneBody, row: ForeshadowRow) {
     row.payoffFromPos != null &&
     row.payoffToPos != null
   ) {
-    tr.addMark(
-      row.payoffFromPos,
-      row.payoffToPos,
-      body.state.schema.marks.foreshadowPayoff!.create({
-        foreshadowId: row.id,
-        baseVersion: row.version,
-      }),
-    );
+    const range = markRangeIn(tr.doc, row.payoffFromPos, row.payoffToPos);
+    if (range)
+      tr.addMark(
+        range.from,
+        range.to,
+        body.state.schema.marks.foreshadowPayoff!.create({
+          foreshadowId: row.id,
+          baseVersion: row.version,
+        }),
+      );
   } else {
     unsetForeshadowPayoffMarksByForeshadowIds((apply) => apply(tr), [row.id]);
   }

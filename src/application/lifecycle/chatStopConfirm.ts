@@ -5,7 +5,7 @@ import {
   type ChatStopCause,
 } from "@/lib/activeTurnStopRegistry";
 
-export type ChatStopConfirmKind = "close" | "switch";
+export type ChatStopConfirmKind = "close" | "switch" | "restore";
 
 export interface ChatStopConfirmRequest {
   kind: ChatStopConfirmKind;

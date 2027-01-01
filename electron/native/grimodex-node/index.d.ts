@@ -93,6 +93,8 @@ export declare class Backend {
   plotThreadPlanCreate(payload: any): Promise<string>
   plotThreadPlanUpdate(payload: any): Promise<string>
   plotThreadPlanDelete(payload: any): Promise<string>
+  plotThreadPlanAttach(payload: any): Promise<string>
+  plotThreadPlanDetach(payload: any): Promise<string>
   plotThreadPlanDeleteSnapshot(payload: any): Promise<string>
   plotThreadPlanRestoreSnapshot(payload: any): Promise<string>
   /** workerExit resolves only on actual worker exit, not on cancellation or rejection. */

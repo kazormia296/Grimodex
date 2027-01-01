@@ -42,6 +42,7 @@ import {
 
 import type { MarkdownImportMode } from "../importTypes";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
   collectMarkdownFromDir,
   type CollectedFile,
@@ -276,8 +277,10 @@ export function MarkdownImportFlow({
       await prepareImportTarget(importTarget, {
         title: parsed.projectTitle,
       });
-    } catch {
-      toast.error(t("project.create.failed"));
+    } catch (error) {
+      if (!(error instanceof ProjectCreateDeclinedError)) {
+        toast.error(t("project.create.failed"));
+      }
       setPhase("preview");
       return;
     }
