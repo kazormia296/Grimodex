@@ -3150,6 +3150,20 @@ export function createMastraTurnOwner(
             };
           }
           const ticket = turn.writes.open();
+          if (name === "update_foreshadow") {
+            const id =
+              typeof normalized.foreshadowId === "string"
+                ? normalized.foreshadowId.trim()
+                : "";
+            const visible =
+              id &&
+              (await loadReadBindings()
+                .then((reads) => reads.canResolveForeshadow(readContext, id))
+                .catch(() => false));
+            assertActionLive(turn);
+            if (!visible) throw new Error("foreshadow not found in project");
+            normalized.foreshadowId = id;
+          }
           if (name === "update_codex_entry") {
             const entryId =
               typeof normalized.entryId === "string"

@@ -1,6 +1,8 @@
 //! 合成した作品を使い、通常の stdio 入口から MCP の更新を確認する。
 #[path = "hunt_mcp_write/cases.rs"]
 mod cases;
+#[path = "hunt_mcp_write/relation.rs"]
+mod relation;
 #[path = "hunt_mcp_write/search_delete.rs"]
 mod search_delete;
 

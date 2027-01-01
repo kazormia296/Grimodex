@@ -110,6 +110,7 @@ type Override = { definitionId: string; value: string };
 type PhaseRow = {
   id: string;
   label: string;
+  summaryOverride: string | null;
   version: number;
   __writtenVersion?: number;
 };
@@ -120,17 +121,20 @@ interface PhaseApi {
       id: string;
       entryId: string;
       label: string;
+      summaryOverride?: string | null;
       version?: number;
     },
     options?: {
+      storedSummaryForm?: boolean;
       replay?: { origin: "undo" | "redo"; originalTransactionId: string };
     },
   ): Promise<PhaseRow>;
   updatePhase(
     id: string,
-    data: { label: string },
+    data: { label: string; summaryOverride?: string | null },
     options: {
       baseVersion: number;
+      storedSummaryForm?: boolean;
       replay?: { origin: "undo" | "redo"; originalTransactionId: string };
     },
   ): Promise<PhaseRow | undefined>;
@@ -373,6 +377,7 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
       id: replayPhaseId,
       entryId,
       label: "作成時",
+      summaryOverride: "作成時の概要",
     };
     const createdPhase = await phaseApi.createPhase(replayPhase);
     const createTransactionId = await replayed(createdPhase);
@@ -386,11 +391,20 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
       expect.objectContaining({ id: replayPhaseId }),
     );
     const recreatedPhase = await phaseApi.createPhase(
-      { ...replayPhase, version: createdPhase.version + 1 },
       {
+        ...replayPhase,
+        summaryOverride: createdPhase.summaryOverride,
+        version: createdPhase.version + 1,
+      },
+      {
+        storedSummaryForm: true,
         replay: { origin: "redo", originalTransactionId: createTransactionId },
       },
     );
+    expect(replayPayloads().at(-1)).toMatchObject({
+      summaryOverride: createdPhase.summaryOverride,
+      summaryForm: "stored",
+    });
     expect(await replayed(recreatedPhase)).toEqual(expect.any(String));
     expect(await phaseApi.listPhasesByEntry(entryId)).toContainEqual(
       expect.objectContaining({ id: replayPhaseId, label: "作成時" }),
@@ -398,29 +412,35 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
 
     const updatedPhase = await phaseApi.updatePhase(
       replayPhaseId,
-      { label: "更新後" },
+      { label: "更新後", summaryOverride: "更新後の概要" },
       { baseVersion: recreatedPhase.version },
     );
     expect(updatedPhase).toBeDefined();
     const updateTransactionId = await replayed(updatedPhase!);
     const undoneUpdate = await phaseApi.updatePhase(
       replayPhaseId,
-      { label: "作成時" },
+      { label: "作成時", summaryOverride: recreatedPhase.summaryOverride },
       {
         baseVersion: updatedPhase!.version,
         replay: { origin: "undo", originalTransactionId: updateTransactionId },
       },
     );
+    expect(replayPayloads().at(-1)).not.toHaveProperty("summaryForm");
     expect(undoneUpdate?.label).toBe("作成時");
     expect(await replayed(undoneUpdate!)).toEqual(expect.any(String));
     const redoneUpdate = await phaseApi.updatePhase(
       replayPhaseId,
-      { label: "更新後" },
+      { label: "更新後", summaryOverride: updatedPhase!.summaryOverride },
       {
         baseVersion: undoneUpdate!.version,
+        storedSummaryForm: true,
         replay: { origin: "redo", originalTransactionId: updateTransactionId },
       },
     );
+    expect(replayPayloads().at(-1)).toMatchObject({
+      summaryOverride: updatedPhase!.summaryOverride,
+      summaryForm: "stored",
+    });
     expect(redoneUpdate?.label).toBe("更新後");
     expect(await replayed(redoneUpdate!)).toEqual(expect.any(String));
 
@@ -430,7 +450,11 @@ describe("段階の作り直しと独自項目の書き戻し（実 Native）", 
     expect(deleteRoot.deleted).toBe(true);
     expect(deleteRoot.maintenanceTransactionId).toEqual(expect.any(String));
     const deleteUndo = await phaseApi.createPhase(
-      { ...replayPhase, version: redoneUpdate!.version + 1 },
+      {
+        ...replayPhase,
+        summaryOverride: redoneUpdate!.summaryOverride,
+        version: redoneUpdate!.version + 1,
+      },
       {
         replay: {
           origin: "undo",
