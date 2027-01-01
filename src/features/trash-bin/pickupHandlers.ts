@@ -144,6 +144,14 @@ export async function dispatchDrop(
     const keyBefore = getEditorDocumentKey(editor);
     const docBefore = editor.state.doc;
     const names = await codexNamesForTrashInsert(item, editor);
+    // 待つ間に AI の書き込みが始まったら、待つ前と同じ返しで断る（入る前にもう一度確かめる）。
+    if (!editor.isDestroyed && isEditorLockedByInlineAiPeer(editor)) {
+      return {
+        ok: false,
+        reason: "rejected",
+        message: i18next.t("inlineAi.peerLocked"),
+      };
+    }
     if (
       editor.isDestroyed ||
       getEditorDocumentKey(editor) !== keyBefore ||

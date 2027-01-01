@@ -11,6 +11,7 @@ import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { createInlineAIDiffPlugin } from "@/features/editor/inlineAi/InlineAIDiffPlugin";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import i18next from "@/lib/i18n";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import * as visibility from "@/features/codex/context/codexHiddenFromAi";
@@ -504,6 +505,69 @@ describe("dispatchDrop の言及の名前（AI と同じ判定）", () => {
     expect(result.ok).toBe(false);
     expect(editor.getText()).toContain("別の項目");
     expect(editor.getText()).not.toContain("@新しい名");
+  });
+
+  it("名前の判定を待つ間に AI の書き込みが始まったら、待つ前と同じ返しで断る（本文は変えない）", async () => {
+    let resolveVisible:
+      | ((value: {
+          ids: string[];
+          summaries: Map<string, string | null>;
+          suppressed: Set<string>;
+        }) => void)
+      | undefined;
+    spy?.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveVisible = resolve;
+        }),
+    );
+    setCodexRows([{ id: "h1", name: "新しい名", contextMode: "always" }], "p");
+    const key = encodeDocumentKey({
+      kind: "tree",
+      id: "scene",
+      storage: "database",
+    });
+    const editor = codeEditor();
+    const owner = makeEditor();
+    editors.push(owner);
+    const unregisterTarget = registerEditorDocument(editor, () => key);
+    const unregisterOwner = registerEditorDocument(owner, () => key);
+    const before = editor.state.doc;
+    const ai = useInlineAiStore.getState();
+    try {
+      const pending = dispatchDrop(
+        makeMentionSnippet("謎の男"),
+        makeTarget("scene-editor", editor),
+        { x: 0, y: 0 },
+      );
+      await vi.waitFor(() => expect(resolveVisible).toBeDefined());
+      ai.startGeneration({
+        commandId: "test-lock-during-wait",
+        mode: "insert",
+        originalRange: null,
+        originalText: "",
+        insertPos: 1,
+        abortController: new AbortController(),
+        activeEditor: owner,
+      });
+      ai.finishGeneration("test-lock-during-wait");
+      resolveVisible?.({
+        ids: ["h1"],
+        summaries: new Map(),
+        suppressed: new Set(),
+      });
+      const result = await pending;
+      expect(result).toMatchObject({
+        ok: false,
+        reason: "rejected",
+        message: i18next.t("inlineAi.peerLocked"),
+      });
+      expect(editor.state.doc).toBe(before);
+    } finally {
+      unregisterTarget();
+      unregisterOwner();
+      ai.reset();
+    }
   });
 
   it("名前の判定を待つ間にエディタが破棄されたら、例外にせず断る", async () => {
