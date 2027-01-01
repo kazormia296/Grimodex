@@ -3,7 +3,11 @@ import {
   captureSceneDeletion,
 } from "@/features/trash-bin/captureHooks";
 import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: vi.fn(),
+}));
 vi.mock("@/features/trash-bin/restoreLinks", () => ({
   afterLinkRestore: vi.fn(),
 }));
@@ -340,6 +344,32 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
     );
   });
 
+  it("場面を入れ直した時だけ、途中で止まった取り消しの後にも言及の補いを予約する", async () => {
+    const folder = { ...baseNode, id: "chapter" };
+    const scene = {
+      ...baseNode,
+      id: "inside",
+      parentId: folder.id,
+      nodeType: "scene" as const,
+    };
+    const last = { ...scene, id: "last" };
+    vi.mocked(scheduleMentionBackfill).mockClear();
+    useTreeStore.setState({ nodes: [folder, scene, last] });
+    await useTreeStore.getState().deleteNode(folder.id);
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    const create = vi.mocked(api.createNode);
+    create
+      .mockResolvedValueOnce(undefined as never)
+      .mockRejectedValueOnce(new Error("stopped"));
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
+    create
+      .mockResolvedValueOnce(undefined as never)
+      .mockRejectedValueOnce(new Error("stopped"));
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(scheduleMentionBackfill).toHaveBeenCalledTimes(1);
+  });
+
   it("章の場面別の控えを使い、取り消しの結果をまとめて知らせる", async () => {
     const folder = { ...baseNode, id: "chapter" };
     const children = ["a", "b"].map((id) => ({
@@ -376,6 +406,7 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
       if (prefix === "redo") await command.redo();
       vi.mocked(api.createNode).mockClear();
       vi.mocked(afterLinkRestore).mockClear();
+      vi.mocked(scheduleMentionBackfill).mockClear();
       for (const node of [folder, ...children]) {
         vi.mocked(api.createNode).mockResolvedValueOnce({
           ...node,
@@ -393,6 +424,9 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
         "proj-1",
         expect.objectContaining({ skippedLinks: [skipped, skipped] }),
       );
+      expect(vi.mocked(scheduleMentionBackfill).mock.calls).toEqual([
+        ["proj-1"],
+      ]);
     }
   });
 

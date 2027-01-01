@@ -233,8 +233,8 @@ async function writeByAgent(
 }
 
 async function restoreFromTrash(
-  subKind: "codex-entry" | "snippet",
-  payload: Record<string, string | null>,
+  subKind: "codex-entry" | "scene" | "snippet",
+  payload: Record<string, unknown>,
 ): Promise<string> {
   const { createTrashItem } = await renderer("@/features/trash-bin/api");
   const { dispatchDrop } = await renderer(
@@ -250,7 +250,11 @@ async function restoreFromTrash(
     },
     { charCount: 0, isInteresting: true },
   );
-  const kind = subKind === "codex-entry" ? "codex-panel" : "snippets-panel";
+  const kind = {
+    "codex-entry": "codex-panel",
+    scene: "scenes-panel",
+    snippet: "snippets-panel",
+  }[subKind];
   const start = commands.length;
   const result = await dispatchDrop(item, { kind }, { x: 0, y: 0 }, projectId);
   expect(result).toMatchObject({ ok: true });
@@ -755,6 +759,111 @@ it.each([
   }
   await settled([ALICE, ...OTHERS]);
 });
+
+/** 場面を画面と同じ口で削除し、取り消しかゴミ箱から入れ直す。 */
+async function reinsertScene(route: string, id: string, rest: string[]) {
+  const { useTreeStore } = await renderer("@/features/tree/treeStore");
+  const { loadSceneContent } = await renderer("@/features/tree/api");
+  const { CONFIRMED_IN_EXISTING_DIALOG } = await renderer(
+    "@/features/tree/deleteConfirmGate",
+  );
+  const { useGlobalHistoryStore } = await renderer(
+    "@/store/globalHistoryStore",
+  );
+  const { listAllSceneCodexMentionsForProject } = await renderer(
+    "@/features/codex/sceneCodexPinsApi",
+  );
+  const body = await loadSceneContent(id);
+  await useTreeStore.getState().reloadTreeOrThrow(projectId);
+  expect(
+    await useTreeStore
+      .getState()
+      .deleteNode(id, { confirmed: CONFIRMED_IN_EXISTING_DIALOG }),
+  ).toBe(true);
+  expect(
+    (await listAllSceneCodexMentionsForProject(projectId)).map(
+      (row: { sceneId: string; codexEntryId: string }) =>
+        `${row.sceneId}/${row.codexEntryId}`,
+    ),
+  ).toEqual(rest);
+
+  let restored = id;
+  if (route === "削除の取り消し") await useGlobalHistoryStore.getState().undo();
+  else
+    restored = await restoreFromTrash("scene", {
+      originalId: id,
+      title: id,
+      body,
+      beats: "[]",
+      povCharacterId: null,
+      folderHintId: null,
+      folderHintName: null,
+      metadata: {},
+    });
+  expect(await loadSceneContent(restored)).toBe(body);
+  return restored;
+}
+
+const REINSERT = ["削除の取り消し", "ゴミ箱からの復元"];
+
+it.each(REINSERT)("%s で場面を入れ直した後、言及を照合する", async (route) => {
+  const { settled } = await indexedWorkspace(`場面の${route}`, false);
+  const [id, other] = scenes;
+  const restored = await reinsertScene(route, id, [`${other}/seed`]);
+  await settled([`${restored}/alice`, `${restored}/seed`, `${other}/seed`]);
+});
+
+it.each(
+  REINSERT.flatMap((route) => [
+    [route, "ゴミ箱にある項目"],
+    [route, "別の作品の項目"],
+  ]),
+)(
+  "%s で入れ直した場面の本文が%sを指す時、その項目を言及に入れない",
+  async (route, target) => {
+    const { workspace, fill, settled, withoutReservation } =
+      await indexedWorkspace(`${route}と${target}`, false);
+    const [id, other] = scenes;
+    const { saveSceneContent } = await renderer("@/features/tree/api");
+    const { useCodexStore } = await renderer("@/features/codex/codexStore");
+    const foreign = target === "別の作品の項目";
+    const entryId = foreign ? "foreign" : "alice";
+    if (foreign)
+      await withoutReservation(() =>
+        writeOutside(
+          workspace,
+          `INSERT INTO projects (id, title) VALUES ('other-project', '別の作品');
+           INSERT INTO codex_entries (id, project_id, type, name) VALUES ('${entryId}', 'other-project', 'character', 'クロエ');`,
+        ),
+      );
+    // 本文は、名前の文字と項目の id の両方で同じ項目を指す。
+    await saveSceneContent(
+      id,
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: foreign ? "クロエ" : "アリス",
+                marks: [{ type: "codexSemanticLink", attrs: { entryId } }],
+              },
+              { type: "text", text: "と別人が来た。" },
+            ],
+          },
+        ],
+      }),
+    );
+    if (!foreign) await useCodexStore.getState().remove(entryId);
+    await fill();
+    await settled([`${id}/seed`, `${other}/seed`]);
+
+    const restored = await reinsertScene(route, id, [`${other}/seed`]);
+    await settled([`${restored}/seed`, `${other}/seed`]);
+  },
+);
 
 /** 人が承認した抽出の書込みを 1 件、画面と同じ口で確定する。 */
 async function commitExtraction(
