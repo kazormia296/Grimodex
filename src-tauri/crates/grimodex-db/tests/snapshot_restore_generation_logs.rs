@@ -274,9 +274,14 @@ fn generation_log_whose_trace_belongs_to_another_project_is_skipped_and_counted(
     let db = fixture()?;
     db.lock()?.execute_batch(
         "INSERT INTO generation_logs(id, project_id, scene_node_id, kind, instruction, prompt_full, trace_id)
-         VALUES ('beat','p','s','beat','BI','B','u');",
+         VALUES ('beat','p','s','beat','BI','B','v');",
     )?;
     support::snapshot(&db, "p", "snap");
+    // 版の記録と同じ trace を、別の作品の今の行が使う形にする（trace_id は一意なので、順に変える）。
+    db.lock()?.execute_batch(
+        "DELETE FROM generation_logs WHERE project_id = 'p' AND id = 'beat';
+         UPDATE generation_logs SET trace_id = 'v' WHERE project_id = 'other' AND id = 'control';",
+    )?;
     let preview =
         project_snapshot_restore_context(&db, "p".into(), "snap".into(), vec![RestoreScope::Body])?;
     assert_eq!(
