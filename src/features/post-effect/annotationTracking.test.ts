@@ -265,7 +265,7 @@ describe("段落をまたぐ同じ引用が二か所ある時の開き直し", (
       textSnapshot: "段\n落",
     };
     const saved = {
-      ...typoAnn("a2", 0, "段落"),
+      ...typoAnn("a2", "段", "段落", 8, 12),
       ...anchor,
     } as PostEffectAnnotation;
     applyAnnotationsToEditor(editor, [saved]);
@@ -278,6 +278,25 @@ describe("段落をまたぐ同じ引用が二か所ある時の開き直し", (
     });
     // 二段落目の「段」は PM の 8、三段落目の「落」は PM の 11（ここでは二つの文字の位置）。
     expect(marked[0]).toBe(8);
+    editor.destroy();
+  });
+
+  it("reopens a cross-paragraph quote saved before the paragraph break was kept (no newline in the saved text)", () => {
+    // 改行を入れる前に保存された記録は、段落の境を改行なしで持つ。その記録も開き直しで同じ場所に付く。
+    const editor = makeEditor(["会う", "約束"]);
+    const saved = {
+      ...typoAnn("a3", "会う", "会う約束", 1, 7),
+      textSnapshot: "会う約束",
+    } as PostEffectAnnotation;
+    applyAnnotationsToEditor(editor, [saved]);
+
+    const marked: number[] = [];
+    editor.state.doc.descendants((node, pos) => {
+      if (node.isText && node.marks.some((m) => m.type.name === "peAnnotation"))
+        marked.push(pos);
+      return true;
+    });
+    expect(marked[0]).toBe(1);
     editor.destroy();
   });
 });

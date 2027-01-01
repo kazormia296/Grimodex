@@ -197,11 +197,16 @@ export function locateAnnotation(
     rangeEnd <= doc.content.size
   ) {
     try {
-      // 段落の境は保存された引用と同じく改行で表し、空白は正規化して比べる（「段\n落」と「段落」を混同しない）。
-      const here = normalizeWithMap(
+      // 段落の境は改行で表し、空白は正規化して比べる。改行を入れる前に保存された記録は改行なしで
+      // 持つので、その形（段落の境を空けて比べる）も受け付ける。
+      const want = normalizeWithMap(textSnapshot).text;
+      const withBreak = normalizeWithMap(
         doc.textBetween(rangeStart, rangeEnd, "\n", ""),
       ).text;
-      if (here === normalizeWithMap(textSnapshot).text) {
+      const plain = normalizeWithMap(
+        doc.textBetween(rangeStart, rangeEnd, "", ""),
+      ).text;
+      if (withBreak === want || plain === want) {
         return {
           from: rangeStart,
           to: rangeEnd,
