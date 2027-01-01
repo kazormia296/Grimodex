@@ -21,7 +21,12 @@ import {
 } from "./ExportTree";
 import type { ExportTreeState } from "./ExportTree";
 import { ExportSettingsPanel } from "./ExportSettingsPanel";
-import { SceneBodyRenderError, generateExport } from "./exportEngine";
+import {
+  SceneBodyRenderError,
+  generateExport,
+  isReadableBody,
+} from "./exportEngine";
+import { exportFailedText } from "./exportFailedText";
 import type { TateChuYokoPolicy } from "@/features/editor/tateChuYokoPolicy";
 import { currentCodexMentionResolver } from "@/features/codex/mentionNameResolver";
 import type { ExportSettings } from "./types";
@@ -54,16 +59,6 @@ import {
 } from "./exportDataService";
 import { cn } from "@/lib/utils";
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
-
-// 本文の値が空の場面は、本文を書いていない場面。それ以外は doc の JSON だけを読める。
-function isReadableBody(body: string | null | undefined): boolean {
-  if (!body || body === "{}") return true;
-  try {
-    return JSON.parse(body)?.type === "doc";
-  } catch {
-    return false;
-  }
-}
 
 // ────────────────────────────────────────────────────────────────────
 // 設定のロード/セーブ
@@ -319,10 +314,9 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     includeFullSystemPrompt,
   ]);
 
-  // 失敗の文を出す。題名が空の時は、末尾の区切りを落とす。
+  // 失敗の文を出す。
   const fail = (error: string) => {
-    const message = t("export.dialog.exportFailed", { error });
-    toast.error(message.replace(/\s*[:：]\s*$/, ""));
+    toast.error(exportFailedText(t, error));
     return null;
   };
   // 出力できない場面は、最初の題名と残りの件数で知らせる

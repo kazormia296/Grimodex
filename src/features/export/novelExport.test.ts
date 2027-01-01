@@ -108,10 +108,50 @@ describe("pmDocToNovelLines", () => {
     expect(lines).toEqual(["・項目1", "・項目2"]);
   });
 
-  it("空 doc / 壊れた JSON は空配列", () => {
+  it("空の本文は空配列", () => {
     expect(pmDocToNovelLines("{}")).toEqual([]);
+    expect(pmDocToNovelLines("")).toEqual([]);
     expect(pmDocToNovelLines(undefined)).toEqual([]);
-    expect(pmDocToNovelLines("not json")).toEqual([]);
+  });
+
+  it.each(["not json", "null", '{"type":"paragraph"}', "[]"])(
+    "doc の JSON でない本文は、空配列にせず投げる: %s",
+    (body) => {
+      expect(() => pmDocToNovelLines(body)).toThrow();
+    },
+  );
+});
+
+describe("generateNovelExport — 読めない本文", () => {
+  const input = {
+    title: "作品名",
+    outline: "",
+    aiInstructions: "",
+    codexEntries: [],
+    sceneIds: ["s1", "s2"],
+  };
+
+  it.each(["not json", '{"name":"x"}', '{"type":"doc","content":[null]}'])(
+    "場面の本文が読めない時は、場面の id を持つ例外で止める: %s",
+    (body) => {
+      expect(() =>
+        generateNovelExport({
+          ...input,
+          sceneDocs: [doc(para(text("一"))), body],
+        }),
+      ).toThrow(expect.objectContaining({ sceneId: "s2" }));
+    },
+  );
+
+  it("Codex の本文が JSON でない時は、概要を説明にする", () => {
+    const out = generateNovelExport({
+      ...input,
+      sceneDocs: [],
+      codexEntries: [
+        { name: "城", aliases: [], contentJson: "平文の本文", summary: "概要" },
+      ],
+    });
+    expect(out.split(NOVEL_SECTION_SEP)[4]).toContain("城<|entry|>[概要]");
   });
 });
 

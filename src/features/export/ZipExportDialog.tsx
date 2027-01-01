@@ -10,6 +10,8 @@ import {
 } from "@/features/project/projectStore";
 import { saveBinaryFile } from "@/lib/exportFile";
 import { buildArchive, defaultZipFilename } from "./zipExport/buildArchive";
+import { ArchiveBodyRenderError } from "./zipExport/bodyRenderError";
+import { exportFailedText } from "./exportFailedText";
 import { ensureSessionTasksNoticeTranslations } from "./zipExport/sessionTasksNoticeText";
 import {
   DEFAULT_ZIP_EXPORT_SETTINGS,
@@ -103,7 +105,9 @@ export function ZipExportBody({ onClose }: { onClose: () => void }) {
       }
     } catch (err) {
       toast.error(
-        t("zipExport.failed", { error: d2aFailureText(err, String(err)) }),
+        err instanceof ArchiveBodyRenderError
+          ? exportFailedText(t, err.title)
+          : t("zipExport.failed", { error: d2aFailureText(err, String(err)) }),
       );
     } finally {
       setIsExporting(false);

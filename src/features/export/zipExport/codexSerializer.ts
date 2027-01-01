@@ -1,7 +1,14 @@
 import {
   renderCodexNotesMarkdown,
+  renderPmDocToArchiveMarkdown,
   renderStoredPmBodyForArchive,
+  type ArchiveMarkdownOptions,
 } from "../exportEngine";
+import {
+  isStoredHtml,
+  readStoredBody,
+} from "@/features/editor/document/readStoredBody";
+import { renderTitledBody } from "./bodyRenderError";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { ZipExportSettings } from "./types";
@@ -47,6 +54,13 @@ function buildFrontmatter(entry: CodexEntry): string {
   return lines.join("\n");
 }
 
+/** 保存済み HTML の本文は、画面と同じ読み方で doc にしてから写す。 */
+function renderCodexBody(raw: string, options: ArchiveMarkdownOptions): string {
+  return isStoredHtml(raw)
+    ? renderPmDocToArchiveMarkdown(JSON.stringify(readStoredBody(raw)), options)
+    : renderStoredPmBodyForArchive(raw, options);
+}
+
 export interface CodexFileEntry {
   path: string;
   content: string;
@@ -89,7 +103,9 @@ export function serializeCodexEntries(
   };
 
   for (const [i, entry] of entries.entries()) {
-    const body = renderStoredPmBodyForArchive(entry.content, markdownOptions);
+    const body = renderTitledBody(entry.name, () =>
+      renderCodexBody(entry.content, markdownOptions),
+    );
     const notes = renderCodexNotesMarkdown(entry.notes ?? "", markdownOptions);
     const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 

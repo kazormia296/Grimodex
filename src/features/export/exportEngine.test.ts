@@ -1839,6 +1839,15 @@ describe("renderPmDoc - 描画できない本文", () => {
     },
   );
 
+  it.each([
+    "{主人公}は走った",
+    '{"name":"設定メモ"}',
+    "二行目まで\n{主人公}は走った",
+  ])("doc でない本文は、写しに文字をそのまま出す: %s", (body) => {
+    expect(renderArchiveBodyFromDb(body)).toBe(`${body}\n`);
+    expect(renderStoredPmBodyForArchive(body)).toBe(`${body}\n`);
+  });
+
   it("「{」で始まる平文の断片は、写しを止めない", () => {
     expect(() => renderArchiveBodyFromDb("{主人公}は走った")).not.toThrow();
   });
