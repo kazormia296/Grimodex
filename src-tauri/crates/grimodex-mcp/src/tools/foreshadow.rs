@@ -1,6 +1,7 @@
 //! Foreshadow tools: list_open_foreshadows, get_foreshadow_detail (read);
 //! create_foreshadow, update_foreshadow (write, knowledgeWrite-gated).
 
+use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use schemars;
@@ -297,11 +298,28 @@ pub async fn update_foreshadow(
             None,
         ));
     }
+    let project_id = server.project_id();
+    let visible: bool = server
+        .conn
+        .lock()
+        .map_err(internal_err)?
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM foreshadows f
+                 WHERE f.project_id = ?1 AND f.id = ?2 AND {FORESHADOW_VISIBLE_TO_AI})"
+            ),
+            [&project_id, &id],
+            |row| row.get(0),
+        )
+        .map_err(internal_err)?;
+    if !visible {
+        return Err(internal_err("foreshadow not found in project"));
+    }
     let write = grimodex_db::agent_writes::agent_foreshadow_update_with_request_impl(
         &server.conn,
         grimodex_db::agent_writes::AgentForeshadowUpdatePayload {
             request_id: request_id.to_string(),
-            project_id: server.project_id(),
+            project_id,
             session_id: server.session_id.clone(),
             foreshadow_id: id.clone(),
             base_version: params.base_version,

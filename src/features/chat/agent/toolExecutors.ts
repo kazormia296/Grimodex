@@ -1335,6 +1335,7 @@ async function updateForeshadowTool(
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   if (Object.hasOwn(params, "secret")) {
     return {
@@ -1374,8 +1375,15 @@ async function updateForeshadowTool(
     };
   }
   try {
-    if (!requestId) {
+    if (!requestId || !owner) {
       throw new Error("update_foreshadow request identity is missing");
+    }
+    const isVisible = () =>
+      readAiVisibleForeshadowIds(db, owner.projectId, id)
+        .then((ids) => ids.has(id))
+        .catch(() => false);
+    if (!(await isVisible()) || !isCurrentToolOwner(owner)) {
+      throw new Error("foreshadow not found in project");
     }
     const input = {
       requestId,
@@ -1404,14 +1412,21 @@ async function updateForeshadowTool(
       input,
       ...foreshadowOptions(authorization, context),
     );
-    // 題は入力にあるときだけ返し、更新後の読み直しで得た題を使わない。
+    // 読み直し中に除外された場合も、確定した更新は入力の欄だけで返す。
+    const state =
+      item.id === id &&
+      isCurrentToolOwner(owner) &&
+      (await isVisible()) &&
+      isCurrentToolOwner(owner)
+        ? item
+        : input;
     const content = {
       id: item.id,
       ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(item.payoffConfirmed !== undefined
-        ? { payoffConfirmed: item.payoffConfirmed }
+      ...(state.payoffConfirmed !== undefined
+        ? { payoffConfirmed: state.payoffConfirmed }
         : {}),
-      ...(item.abandoned !== undefined ? { abandoned: item.abandoned } : {}),
+      ...(state.abandoned !== undefined ? { abandoned: state.abandoned } : {}),
     };
     const json = JSON.stringify(content);
     return {
@@ -1633,7 +1648,9 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
-      mutationAuthority && codexProjectId === mutationAuthority.projectId
+      mutationAuthority &&
+        (name === "update_foreshadow" ||
+          codexProjectId === mutationAuthority.projectId)
         ? mutationAuthority
         : undefined,
     );
