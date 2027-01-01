@@ -700,11 +700,15 @@ function reflectUnverifiedWrite(
 ) {
   if (!isCurrentMutationAuthority(owner)) return;
   const state = useCodexStore.getState();
-  const held =
-    state.entries.find((row) => row.id === id) ??
-    (state.selectedEntry?.id === id ? state.selectedEntry : undefined);
-  // 手元の行の版が一つ手前と違う時は、手元の公開範囲を信じられないので、印で送信を止める。
-  const staleHeld = held !== undefined && held.version + 1 !== version;
+  const heldRows = [
+    state.entries.find((row) => row.id === id),
+    state.selectedEntry?.id === id ? state.selectedEntry : undefined,
+  ].filter((row): row is CodexEntry => row !== undefined);
+  // 手元の行が無い、または手元の行（一覧・選択）のどちらかの版が一つ手前と違う時は、
+  // 公開範囲が最新か確かめられないので、印で送信を止める。
+  const staleHeld =
+    heldRows.length === 0 ||
+    heldRows.some((row) => row.version + 1 !== version);
   // 公開の範囲（contextMode）を含む保存、update、手元の行が古い時だけ印を付ける。
   const touchesContext =
     markAlways ||
@@ -720,7 +724,7 @@ function reflectUnverifiedWrite(
       ? { ...row, ...fields, version }
       : row;
   // 補完・読みの一覧にも、書いた列を反映する。手元の行の版が合う時だけ（entries と同じ条件）。
-  const advanced = held !== undefined && held.version + 1 === version;
+  const advanced = !staleHeld;
   const targetFields = advanced
     ? Object.fromEntries(
         Object.entries(fields).filter(([key]) =>

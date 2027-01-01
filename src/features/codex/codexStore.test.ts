@@ -2271,6 +2271,59 @@ describe("codexStore", () => {
       }
     });
 
+    it("一覧に行が無く補完の一覧だけにある時、本文の確かめの失敗で印を付ける", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [],
+          selectedEntry: null,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await useCodexStore
+          .getState()
+          .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 });
+
+        expect(isEntryUnverified("codex-1")).toBe(true);
+        expect(useCodexStore.getState().completionTargets[0]?.contextMode).toBe(
+          null,
+        );
+        expect(toastSpy).not.toHaveBeenCalled();
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("一覧と選択の行のどちらかの版が合わない時、本文の確かめの失敗で印を付ける", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: { ...mockEntry, version: 5 },
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await useCodexStore
+          .getState()
+          .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 });
+
+        expect(isEntryUnverified("codex-1")).toBe(true);
+        expect(toastSpy).not.toHaveBeenCalled();
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
     it("種別と要約の保存は保存済みとして新しい版を返し、取り消しの履歴は登録しない", async () => {
       const { toast } = await import("sonner");
       const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
