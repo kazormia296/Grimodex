@@ -41,7 +41,6 @@ export function markedInlineNodes(
       const markId = annotationIdOf(mark);
       if (markId && (id === undefined || markId === id)) {
         out.push({ from: pos, to: pos + node.nodeSize, mark });
-        break;
       }
     }
     return false;

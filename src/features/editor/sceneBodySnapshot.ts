@@ -277,10 +277,10 @@ export function deriveSceneBodySnapshot(
       }
     }
 
-    const annotation = node.marks.find(
+    // 入れ子の注釈は同じ文字に複数の印が付くので、印ごとにその注釈の範囲と文字を集める。
+    for (const annotation of node.marks.filter(
       (mark) => mark.type.name === "peAnnotation",
-    );
-    if (annotation) {
+    )) {
       const id = nullableString(annotation.attrs.annotationId);
       if (id) {
         const current = annotationById.get(id);

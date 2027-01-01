@@ -5,7 +5,11 @@
  */
 import { describe, it, expect } from "vitest";
 import { Editor, type JSONContent } from "@tiptap/core";
-import type { Node as ProseMirrorNode, Slice } from "@tiptap/pm/model";
+import {
+  Fragment,
+  type Node as ProseMirrorNode,
+  type Slice,
+} from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { RubyNode } from "@/features/editor/RubyNode";
 import { AnnotationMark } from "./AnnotationMark";
@@ -13,6 +17,9 @@ import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
 import { appliedSpanFor, markedInlineNodes } from "./annotationSpans";
 import { replaceableBetween } from "./resolveAnnotationRange";
 import type { PostEffectAnnotation } from "./types";
+import { extractAnnotationMarks } from "./syncAnnotations";
+import { createAnnotationPlugin } from "./AnnotationPlugin";
+import { deriveSceneBodySnapshot } from "@/features/editor/sceneBodySnapshot";
 
 const attrs = (id: string) => ({
   annotationId: id,
@@ -272,4 +279,141 @@ describe("規則：離れた二か所・一度付けた id・段落・入れ子�
     expect(applicable(editor.state.doc, a)).toBeNull();
     editor.destroy();
   });
+});
+
+describe("再点検の指摘：入れ子の読み手、自動リンク、隣の貼り付け、開き直し", () => {
+  const nestedOrders = [
+    ["a1", "a2"],
+    ["a2", "a1"],
+  ] as const;
+
+  it.each(nestedOrders)(
+    "入れ子の注釈（順 %s→%s）は、保存の読み手と下線の両方で、両方の範囲と引用が取れる",
+    (first, second) => {
+      const list = {
+        a1: annOf("a1", "open", 1, 5, "朝に会う"),
+        a2: annOf("a2", "open", 3, 5, "会う"),
+      };
+      const editor = makeEditor([text("朝に会う。")]);
+      editor.registerPlugin(createAnnotationPlugin());
+      applyAnnotationsToEditor(editor, [list[first], list[second]]);
+      const anchors = extractAnnotationMarks("scene", editor.state.doc);
+      expect(anchors.find((x) => x.id === "a1")?.textSnapshot).toBe("朝に会う");
+      expect(anchors.find((x) => x.id === "a2")?.textSnapshot).toBe("会う");
+      const snapshot = deriveSceneBodySnapshot(editor.state.doc, []);
+      const byId = new Map(snapshot.annotationAnchors.map((x) => [x.id, x]));
+      expect(byId.get("a1")?.textSnapshot).toBe("朝に会う");
+      expect(byId.get("a2")?.textSnapshot).toBe("会う");
+      // 下線は二つの注釈のぶんだけ出る（朝に・会う）。data-pe-ann-id は同じ範囲では一つの値に上書きされる
+      // （ProseMirror の属性の合わせ方）。ホバーが読む id の扱いは別に報告する。
+      const underlined = editor.view.dom.querySelectorAll(".pe-annotation");
+      expect(underlined.length).toBe(2);
+      editor.destroy();
+    },
+  );
+
+  it("URL と空白を含む貼り付け（自動リンクが後から変更を足す）でも、貼った側の同じ id の印は残らない", () => {
+    const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    const copied = editor.state.doc.slice(3, 5).content;
+    const tail = editor.state.schema.text(" https://a.example ");
+    const pos = editor.state.doc.content.size - 1;
+    const tr = editor.state.tr.replaceWith(
+      pos,
+      pos,
+      copied.append(Fragment.from(tail)),
+    );
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 3, text: "会う" }]);
+    editor.destroy();
+  });
+
+  it("元の文の直後に同じ語を貼っても、貼った側の印だけを外し、元の印は残る", () => {
+    const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    const copied = editor.state.doc.slice(3, 5).content;
+    const tr = editor.state.tr.replaceWith(5, 5, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 3, text: "会う" }]);
+    editor.destroy();
+  });
+
+  it("語の中に印の付いた文字を貼ると、打鍵と同じく印は貼った文字まで続き、適用は断る", () => {
+    const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    const schema = editor.state.schema;
+    const injected = schema.text("X", [
+      schema.marks.peAnnotation!.create(attrs("a1")),
+    ]);
+    const tr = editor.state.tr.replaceWith(4, 4, Fragment.from(injected));
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 3, text: "会Xう" }]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 3, text: "会Xう" }]);
+    editor.destroy();
+  });
+  it("閉じた注釈を開き直すと、引用が本文に二つあっても、保存位置が合えば印が戻る", () => {
+    const editor = makeEditor([text("朝に"), marked("会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "resolved", 3, 5, "会う")]);
+    expect(runsOf(editor, "a1")).toEqual([]);
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, "会う");
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 3, 5, "会う")]);
+    expect(runsOf(editor, "a1")).toEqual([{ from: 3, text: "会う" }]);
+    editor.destroy();
+  });
+});
+
+describe("再点検 2 回目：切って同じ場所に戻す、入れ子の写し", () => {
+  it("印の中の「う」を切って同じ場所に貼り戻しても、印と引用は朝に会う全体のまま", () => {
+    const editor = makeEditor([marked("朝に会う"), text("。")]);
+    const copied = editor.state.doc.slice(4, 5).content;
+    editor.view.dispatch(editor.state.tr.delete(4, 5));
+    const tr = editor.state.tr.replaceWith(4, 4, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(editor.getText()).toBe("朝に会う。");
+    expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "朝に会う" }]);
+    editor.destroy();
+  });
+
+  it("印の中の「に会」を切って同じ場所に貼り戻しても、印は朝に会う全体のまま", () => {
+    const editor = makeEditor([marked("朝に会う"), text("。")]);
+    const copied = editor.state.doc.slice(2, 4).content;
+    editor.view.dispatch(editor.state.tr.delete(2, 4));
+    const tr = editor.state.tr.replaceWith(2, 2, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(editor.getText()).toBe("朝に会う。");
+    expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "朝に会う" }]);
+    editor.destroy();
+  });
+
+  it.each([
+    ["a1", "a2"],
+    ["a2", "a1"],
+  ] as const)(
+    "入れ子の内側の語を隣に写すと、写した側の両方の印が外れる（順 %s→%s）",
+    (first, second) => {
+      const list = {
+        a1: annOf("a1", "open", 1, 5, "朝に会う"),
+        a2: annOf("a2", "open", 3, 5, "会う"),
+      };
+      const editor = makeEditor([text("朝に会う。")]);
+      applyAnnotationsToEditor(editor, [list[first], list[second]]);
+      const copied = editor.state.doc.slice(3, 5).content;
+      const tr = editor.state.tr.replaceWith(5, 5, copied);
+      tr.setMeta("uiEvent", "paste");
+      tr.setMeta("paste", true);
+      editor.view.dispatch(tr);
+      expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "朝に会う" }]);
+      expect(runsOf(editor, "a2")).toEqual([{ from: 3, text: "会う" }]);
+      editor.destroy();
+    },
+  );
 });

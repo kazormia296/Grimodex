@@ -77,11 +77,16 @@ export function applyAnnotationsToEditor(
       const listed = new Map(annotations.map((a) => [a.id, a] as const));
 
       // 1) 閉じた注釈、一覧に無い id（一覧が完全な時だけ）の印を外す。
+      const closed = new Set<string>();
       for (const id of markIdsIn(tr.doc)) {
         const ann = listed.get(id);
         const keep = ann ? ann.status === "open" : !options.listComplete;
         if (keep) continue;
         removeAnnotationMarks(tr, id);
+        closed.add(id);
+      }
+      for (const ann of annotations) {
+        if (ann.status !== "open") closed.add(ann.id);
       }
 
       // 2)〜4) 開いた注釈。
@@ -109,7 +114,9 @@ export function applyAnnotationsToEditor(
           seen.push(ann.id);
         }
       }
-      if (seen.length > 0) tr.setMeta(peAnnotationIdsKey, { add: seen });
+      if (seen.length > 0 || closed.size > 0) {
+        tr.setMeta(peAnnotationIdsKey, { add: seen, remove: [...closed] });
+      }
       return true;
     })
     .run();

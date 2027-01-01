@@ -19,18 +19,19 @@ export function extractAnnotationMarks(
 
   doc.descendants((node, pos) => {
     if (!node.isText) return;
-    const mark = node.marks.find((m) => m.type.name === "peAnnotation");
-    if (!mark) return;
-    const id = mark.attrs.annotationId as string;
-    if (!id) return;
     const len = node.text?.length ?? 0;
     const text = node.text ?? "";
-    const existing = byId.get(id);
-    if (existing) {
-      existing.rangeEnd = pos + len;
-      existing.texts.push(text);
-    } else {
-      byId.set(id, { rangeStart: pos, rangeEnd: pos + len, texts: [text] });
+    for (const mark of node.marks) {
+      if (mark.type.name !== "peAnnotation") continue;
+      const id = mark.attrs.annotationId as string;
+      if (!id) continue;
+      const existing = byId.get(id);
+      if (existing) {
+        existing.rangeEnd = pos + len;
+        existing.texts.push(text);
+      } else {
+        byId.set(id, { rangeStart: pos, rangeEnd: pos + len, texts: [text] });
+      }
     }
   });
 

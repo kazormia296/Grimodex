@@ -1,6 +1,7 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
-import { ReplaceStep } from "@tiptap/pm/transform";
+import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
 import { markedInlineNodes, removeAnnotationMarks } from "./annotationSpans";
 
 /**
@@ -19,19 +20,54 @@ function replacesWholeDoc(tr: Transaction, oldSize: number): boolean {
   );
 }
 
-/** 変換後の文書で、挿入された範囲（変換の後の位置）。 */
+/** 根の変更で挿入された範囲を、その後の変更（まとめて all）で写した位置（変換の後の文書）。 */
 function insertedRangesOf(
-  tr: Transaction,
+  root: Transaction,
+  all: Mapping,
 ): Array<{ from: number; to: number }> {
   const out: Array<{ from: number; to: number }> = [];
-  tr.mapping.maps.forEach((map, i) => {
+  root.mapping.maps.forEach((map, i) => {
     map.forEach((_oldStart, _oldEnd, newStart, newEnd) => {
       if (newEnd <= newStart) return;
-      const rest = tr.mapping.slice(i + 1);
+      const rest = all.slice(i + 1);
       out.push({ from: rest.map(newStart, 1), to: rest.map(newEnd, -1) });
     });
   });
   return out;
+}
+
+/**
+ * 同じ id の印の文字を、挿入の範囲の中と外に分けて、文字の列にする（ルビは base の文字）。
+ * 範囲をまたぐ印は、範囲ごとに切って数える。
+ */
+function textsOfMark(
+  doc: ProseMirrorNode,
+  id: string,
+  inserted: Array<{ from: number; to: number }>,
+): { inside: string; outside: string } {
+  const text = (from: number, to: number) =>
+    from < to
+      ? doc.textBetween(from, to, "", (leaf: ProseMirrorNode) =>
+          String(leaf.attrs.base ?? ""),
+        )
+      : "";
+  let inside = "";
+  let outside = "";
+  for (const hit of markedInlineNodes(doc, id)) {
+    const cuts = inserted
+      .filter((r) => r.from < hit.to && hit.from < r.to)
+      .sort((x, y) => x.from - y.from);
+    let pos = hit.from;
+    for (const r of cuts) {
+      const from = Math.max(r.from, hit.from);
+      const to = Math.min(r.to, hit.to);
+      outside += text(pos, from);
+      inside += text(from, to);
+      pos = Math.max(pos, to);
+    }
+    outside += text(pos, hit.to);
+  }
+  return { inside, outside };
 }
 
 export const AnnotationMark = Mark.create({
@@ -92,8 +128,12 @@ export const AnnotationMark = Mark.create({
               next = new Set<string>();
             }
             const meta = tr.getMeta(peAnnotationIdsKey) as
-              | { add?: string[] }
+              | { add?: string[]; remove?: string[] }
               | undefined;
+            if (meta?.remove && meta.remove.length > 0) {
+              const gone = new Set(meta.remove);
+              next = new Set([...next].filter((id) => !gone.has(id)));
+            }
             if (meta?.add && meta.add.length > 0) {
               next = new Set([...next, ...meta.add]);
             }
@@ -101,17 +141,19 @@ export const AnnotationMark = Mark.create({
           },
         },
       }),
-      // 貼り付け・ドロップで挿入された印のうち、同じ id の印が挿入の外（元の文）に既にあるものを落とす。
-      // 移動（ドラッグで動かす）は、元の文を同じ変更で消すので、元が無く、印ごと移る。
-      // 移動かコピーかは ProseMirror がドロップの時に決めるので、ここでは結果だけを見る。
+      // 貼り付け・ドロップの後、挿入された範囲の印のうち、同じ id の文字が挿入の外にも残るものを外す。
+      // 根の変更が先頭にあり、自動リンクなど後から足された変更も、挿入の範囲を写すために含める。
+      // 移動かコピーかは ProseMirror がドロップの時に決めるので、結果だけを見る。
       new Plugin({
         key: new PluginKey("peAnnotationPasteDedupe"),
         appendTransaction(transactions, _oldState, newState) {
-          if (transactions.length !== 1) return null;
-          const tr = transactions[0]!;
-          const ui = tr.getMeta("uiEvent");
-          if (!tr.docChanged || (ui !== "drop" && ui !== "paste")) return null;
-          const inserted = insertedRangesOf(tr);
+          const root = transactions[0];
+          if (!root?.docChanged) return null;
+          const ui = root.getMeta("uiEvent");
+          if (ui !== "drop" && ui !== "paste") return null;
+          const all = new Mapping();
+          for (const t of transactions) all.appendMapping(t.mapping);
+          const inserted = insertedRangesOf(root, all);
           if (inserted.length === 0) return null;
           const overlaps = (hit: { from: number; to: number }) =>
             inserted.some((r) => hit.from < r.to && r.from < hit.to);
@@ -124,10 +166,10 @@ export const AnnotationMark = Mark.create({
           const next = newState.tr;
           let changed = false;
           for (const id of insertedIds) {
-            const outside = markedInlineNodes(newState.doc, id).some(
-              (hit) => !overlaps(hit),
-            );
-            if (!outside) continue;
+            const { inside, outside } = textsOfMark(newState.doc, id, inserted);
+            // 貼った文字が同じ id の残りの文字に含まれるときだけ写しとみなして外す。
+            // 印の文字を切って同じ場所へ戻した時は、残りに含まれないので残す。
+            if (inside === "" || !outside.includes(inside)) continue;
             for (const r of inserted) removeAnnotationMarks(next, id, r);
             changed = true;
           }
