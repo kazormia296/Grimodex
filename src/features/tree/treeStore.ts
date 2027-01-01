@@ -65,6 +65,8 @@ import {
   findDeleteReadFailure,
   type DeleteTreeSubtreePorts,
   type TreeRestoredFields,
+  pendingTextIds,
+  savePendingText,
 } from "@/application/tree/deleteTreeSubtree";
 import { requestOpenEditorDocument } from "@/application/editor/editorNavigationRegistry";
 import {
@@ -1134,6 +1136,41 @@ async function persistChronicleDate(
   });
 }
 
+const pendingTreeSaves = {
+  flushPendingAutoSaves: (id: string) => flushAutoSavesForEntity("tree", id),
+  hasPendingOrFailedAutoSave: (id: string) =>
+    hasPendingOrFailedAutoSaveForEntity("tree", id),
+};
+
+/**
+ * 打った直後の削除でも取り消しで最後の入力まで入るように、控えを読む前に保存を済ませる。
+ * 保存待ちが無ければ null。false なら削除を始めない（知らせはここで出す）。
+ */
+function saveTextBeforeDelete(
+  get: () => TreeState,
+  ids: readonly string[],
+): Promise<boolean> | null {
+  const { nodes, projectId } = get();
+  const unsaved = pendingTextIds(nodes, ids, pendingTreeSaves);
+  if (unsaved.length === 0) return null;
+  // 提案の差分が保留中なら、保存も始めずに今ある案内で止める。
+  if (guardInlineAiPending()) return Promise.resolve(false);
+  const revision = getWorkspaceBindingRevision();
+  return savePendingText(unsaved, pendingTreeSaves).then((finished) => {
+    // 待つ間に別の項目へ打たれた分も、残っていれば始めない。
+    const saved =
+      finished && pendingTextIds(nodes, ids, pendingTreeSaves).length === 0;
+    // 待つ間に作品か作業場が変わっていたら、別の作品を消さず、知らせも出さない。
+    if (
+      get().projectId !== projectId ||
+      getWorkspaceBindingRevision() !== revision
+    )
+      return false;
+    if (!saved) toast.error(i18next.t("tree.errors.deleteFailed"));
+    return saved;
+  });
+}
+
 export const useTreeStore = create<TreeState>()((set, get) => ({
   nodes: [],
   scenes: [],
@@ -1652,7 +1689,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       if (!ok || get().projectId !== startProjectId) return false;
     }
     if (ids.length > 1) {
-      // 1 つでも本文を読めなければ、どれも消さない。1 つだけの時は deleteNode が確かめる。
+      // 1 つでも入力を保存できないか本文を読めなければ、どれも消さない。1 つだけの時は
+      // deleteNode が確かめる。
+      const saved = saveTextBeforeDelete(get, ids);
+      if (saved && !(await saved)) return false;
       const revision = getWorkspaceBindingRevision();
       const failure = await findDeleteReadFailure(get().nodes, ids, {
         checkRows: api.checkTreeNodeRestoreRows,
@@ -1702,6 +1742,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       });
       if (!ok || get().projectId !== startProjectId) return false;
     }
+    const saved = saveTextBeforeDelete(get, [id]);
+    if (saved && !(await saved)) return false;
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const projectId = get().projectId;
     const stickies = createOwnerStickyMemory(projectId);
@@ -1746,10 +1788,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             version,
           }));
       },
-      flushPendingAutoSaves: (nodeId) =>
-        flushAutoSavesForEntity("tree", nodeId),
-      hasPendingOrFailedAutoSave: (nodeId) =>
-        hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
+      ...pendingTreeSaves,
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot, plannedSortOrder) => {

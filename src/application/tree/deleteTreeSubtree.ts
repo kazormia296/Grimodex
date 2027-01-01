@@ -187,6 +187,42 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
   return result;
 }
 
+type PendingSavePorts = Pick<
+  DeleteTreeSubtreePorts,
+  "flushPendingAutoSaves" | "hasPendingOrFailedAutoSave"
+>;
+
+/** 消す全部（章の中も含む）のうち、編集欄に保存待ちの入力が残る項目。 */
+export function pendingTextIds(
+  nodes: readonly TreeNodeData[],
+  rootIds: readonly string[],
+  ports: PendingSavePorts,
+): string[] {
+  const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
+  return [...ids].filter((id) => ports.hasPendingOrFailedAutoSave(id));
+}
+
+/** 編集欄に残る入力を順に書き終える。1 つでも書き終えられなければ、そこで false。 */
+export async function savePendingText(
+  ids: readonly string[],
+  ports: PendingSavePorts,
+): Promise<boolean> {
+  for (const id of ids) {
+    try {
+      await ports.flushPendingAutoSaves(id);
+    } catch (error) {
+      debugLog.warn(
+        "tree",
+        "pending text not saved",
+        `${id}: ${rootCause(error)}`,
+      );
+      return false;
+    }
+    if (ports.hasPendingOrFailedAutoSave(id)) return false;
+  }
+  return true;
+}
+
 /**
  * まとめての削除の前に、取り消しで本文まで入れ直せるかを全部の対象で確かめる。
  * 行も本文も読めない項目が 1 つでもあれば、その失敗を返す。
@@ -590,11 +626,9 @@ async function deleteTreeSubtreeWithAuthority(
       // finish before the navigation authority is taken.
       entry.retainOnVersionConflict = false;
       for (const nodeId of descendants(ports.getNodes(), id)) {
-        let saved: boolean;
+        let saved = await savePendingText([nodeId], ports);
         let stickiesChanged = false;
         try {
-          await ports.flushPendingAutoSaves(nodeId);
-          saved = !ports.hasPendingOrFailedAutoSave(nodeId);
           if (saved) stickiesChanged = await ports.hasChangedStickies(nodeId);
         } catch {
           saved = false;

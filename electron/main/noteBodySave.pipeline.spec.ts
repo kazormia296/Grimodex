@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { renderHook } from "@testing-library/react";
 import { getSchema } from "@tiptap/core";
 import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { Transform } from "@tiptap/pm/transform";
@@ -118,7 +119,12 @@ interface RendererModules {
   "@/features/tree/treeStore": {
     useTreeStore: {
       setState(state: { projectId?: string; nodes?: StoreNode[] }): void;
-      getState(): { nodes: StoreNode[] };
+      getState(): {
+        nodes: StoreNode[];
+        reloadTreeOrThrow(projectId: string): Promise<unknown>;
+        deleteNode(id: string): Promise<boolean>;
+        deleteNodes(ids: string[]): Promise<boolean>;
+      };
     };
   };
   "@/features/foreshadow/api": {
@@ -185,6 +191,23 @@ interface RendererModules {
         timelapseSteps?: readonly unknown[];
       },
     ): Promise<{ contentVersion: number }>;
+  };
+  "@/hooks/useAutoSave": {
+    useAutoSave(
+      save: () => Promise<void>,
+      delayMs: number,
+      lifecycle: {
+        documentKey(): { kind: "tree"; id: string; storage: "database" };
+      },
+    ): { schedule(): boolean; cancel(): void; status(): string };
+  };
+  "@/features/tree/deleteConfirmGate": {
+    registerDeleteConfirmGate(gate: () => Promise<boolean>): void;
+  };
+  "@/store/globalHistoryStore": {
+    useGlobalHistoryStore: {
+      getState(): { undo(): Promise<void>; clear(): void };
+    };
   };
   "@/lib/quiescenceProviders": {
     flushQuiescenceProviderStage(stage: "scoped-mutations"): Promise<void>;
@@ -641,3 +664,80 @@ it("伏線の印があるノートの版を復元した後も、保存すると�
   await saveEditor((await load(id)).binding, marked("後"));
   expect(await setups()).toEqual([{ from_pos: 2, is_orphan: 0 }]);
 });
+
+it.each(["場面", "メモ", "章", "まとめて"])(
+  "%sを、打った直後に削除して取り消すと、最後の入力まで元のままになる",
+  async (name) => {
+    const tree = await renderer("@/features/tree/api");
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useAutoSave } = await renderer("@/hooks/useAutoSave");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const { registerDeleteConfirmGate } = await renderer(
+      "@/features/tree/deleteConfirmGate",
+    );
+    registerDeleteConfirmGate(async () => true);
+    const key = { 場面: "s", メモ: "n", 章: "f", まとめて: "m" }[name]!;
+    const node = { projectId: PROJECT, title: name, sortOrder: "a5" };
+    const folder = `typed-${key}-folder`;
+    await tree.createNode({ ...node, id: folder, nodeType: "folder" });
+    const bodies = (["scene", "note"] as const).map((nodeType) => ({
+      id: `typed-${key}-${nodeType}`,
+      nodeType,
+    }));
+    for (const body of bodies) {
+      await tree.createNode({
+        ...node,
+        ...body,
+        ...(name === "章" ? { parentId: folder } : {}),
+      });
+    }
+    await useTreeStore.getState().reloadTreeOrThrow(PROJECT);
+    useGlobalHistoryStore.getState().clear();
+
+    const typed = name === "場面" ? [0] : name === "メモ" ? [1] : [0, 1];
+    const editors = typed.map((index) => {
+      const { id, nodeType } = bodies[index]!;
+      const doc = documentWithSource(`${id} の最後の入力`);
+      const save = async () => {
+        await saveEditor((await load(id, nodeType)).binding, doc);
+      };
+      const editor = renderHook(() =>
+        useAutoSave(save, 60_000, {
+          documentKey: () => ({ kind: "tree", id, storage: "database" }),
+        }),
+      );
+      return { id, editor, content: JSON.stringify(doc.toJSON()) };
+    });
+    const content = async () =>
+      (
+        await rows<{ id: string; content: string }>(
+          `SELECT id, content FROM tree_nodes WHERE id IN (${editors.map(() => "?").join()}) ORDER BY id DESC`,
+          editors.map(({ id }) => id),
+        )
+      ).map((found) => ({ id: found.id, content: found.content }));
+    try {
+      for (const { editor } of editors)
+        expect(editor.result.current.schedule()).toBe(true);
+      const store = useTreeStore.getState();
+      const roots = name === "章" ? [folder] : editors.map(({ id }) => id);
+      expect(
+        name === "まとめて"
+          ? await store.deleteNodes(roots)
+          : await store.deleteNode(roots[0]!),
+      ).toBe(true);
+      expect(await content()).toEqual([]);
+      for (let i = 0; i < roots.length; i++)
+        await useGlobalHistoryStore.getState().undo();
+      expect(await content()).toEqual(
+        editors.map(({ id, content: text }) => ({ id, content: text })),
+      );
+    } finally {
+      for (const { editor } of editors) {
+        editor.result.current.cancel();
+        editor.unmount();
+      }
+    }
+  },
+);

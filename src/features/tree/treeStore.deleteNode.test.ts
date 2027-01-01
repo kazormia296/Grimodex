@@ -12,8 +12,18 @@ vi.mock("@/features/trash-bin/restoreLinks", () => ({
   afterLinkRestore: vi.fn(),
 }));
 import { debugLog } from "@/lib/debugLog";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { toast } from "sonner";
+import * as pendingGuard from "@/features/editor/inlineAi/pendingGuard";
+import * as autoSave from "@/hooks/useAutoSave";
 import * as workspace from "@/runtime/workspaceIdentity";
 import i18next from "@/lib/i18n";
 import * as api from "./api";
@@ -1209,6 +1219,108 @@ describe("treeStore delete result", () => {
     await expect(
       useTreeStore.getState().deleteNodes(["many-a", "many-b"]),
     ).resolves.toBe(false);
+  });
+});
+
+describe("保存待ちの入力がある項目の削除", () => {
+  let unsaved: Set<string>;
+  const flush = vi.spyOn(autoSave, "flushAutoSavesForEntity");
+  const pending = vi.spyOn(autoSave, "hasPendingOrFailedAutoSaveForEntity");
+  const guard = vi.spyOn(pendingGuard, "guardInlineAiPending");
+  const revision = vi.spyOn(workspace, "getWorkspaceBindingRevision");
+
+  beforeEach(() => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+      ],
+    });
+    unsaved = new Set(["A", "INNER"]);
+    pending.mockImplementation((_kind, id) => unsaved.has(id));
+    flush.mockImplementation(async (_kind, id) => void unsaved.delete(id));
+    guard.mockReturnValue(false);
+    revision.mockReturnValue(1);
+  });
+  afterEach(() => {
+    for (const spy of [flush, pending, guard, revision]) spy.mockReset();
+  });
+  afterAll(() => {
+    for (const spy of [flush, pending, guard, revision]) spy.mockRestore();
+  });
+
+  const remove = {
+    章: () => useTreeStore.getState().deleteNode("F"),
+    まとめて: () => useTreeStore.getState().deleteNodes(["A", "F"]),
+  };
+  const both = ["章", "まとめて"] as const;
+
+  it.each(both)("%s：中の入力まで保存してから読み、削除する", async (kind) => {
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockImplementation(async () => {
+      expect(unsaved.has("INNER")).toBe(false);
+      return null;
+    });
+    vi.mocked(api.checkTreeNodeRestoreRows).mockImplementationOnce(async () =>
+      expect([...unsaved]).toEqual([]),
+    );
+    await expect(remove[kind]()).resolves.toBe(true);
+    expect(flush.mock.calls).toEqual(
+      (kind === "章" ? ["INNER"] : ["A", "INNER"]).map((id) => ["tree", id]),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each(both)(
+    "%s：1 つでも保存できなければ何も削除せず、1 回だけ知らせる",
+    async (kind) => {
+      flush.mockImplementation(async (_kind, id) => {
+        if (id === "INNER") throw new Error("save");
+        unsaved.delete(id);
+      });
+      await expect(remove[kind]()).resolves.toBe(false);
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed")],
+      ]);
+    },
+  );
+
+  it("保存を待つ間に、選んだ別の項目へ打たれた時は削除しない", async () => {
+    flush.mockImplementation(async (_kind, id) => {
+      unsaved.delete(id);
+      if (id === "INNER") unsaved.add("A");
+    });
+    await expect(remove.まとめて()).resolves.toBe(false);
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it.each(["作品", "作業場"])(
+    "保存を待つ間に%sが変わったら、削除も知らせもしない",
+    async (changed) => {
+      flush.mockImplementation(async () => {
+        if (changed === "作品") useTreeStore.setState({ projectId: "next" });
+        else revision.mockReturnValue(2);
+        throw new Error("save");
+      });
+      await expect(remove.章()).resolves.toBe(false);
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(both)("%s：AI の提案が保留中なら保存も始めない", async (kind) => {
+    guard.mockReturnValue(true);
+    await expect(remove[kind]()).resolves.toBe(false);
+    expect(flush).not.toHaveBeenCalled();
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each(both)("%s：保存待ちが無ければ保存を呼ばない", async (kind) => {
+    unsaved.clear();
+    await expect(remove[kind]()).resolves.toBe(true);
+    expect(flush).not.toHaveBeenCalled();
   });
 });
 
