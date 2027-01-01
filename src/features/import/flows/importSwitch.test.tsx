@@ -21,7 +21,10 @@ const h = vi.hoisted(() => ({
   write: vi.fn(),
 }));
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, options?: { title?: string }) =>
+      options?.title ? `${key}:${options.title}` : key,
+  }),
 }));
 vi.mock("sonner", () => ({ toast: { error: h.error, success: h.success } }));
 vi.mock("@/features/license/gate", () => ({ blockIfUnlicensed: () => false }));
@@ -29,7 +32,10 @@ vi.mock("@/features/project/projectStore", async () => ({
   ...(await import("@/application/project/currentProjectAuthority")),
   getCurrentProjectLanguage: () => "ja",
   useProjectStore: {
-    getState: () => ({ createNewProject: h.createNewProject }),
+    getState: () => ({
+      createNewProject: h.createNewProject,
+      projects: [{ id: "A", title: "作品A" }],
+    }),
   },
 }));
 vi.mock("@/features/project/api", () => ({
@@ -110,7 +116,7 @@ const novelcrafter = () =>
     ),
   });
 
-it.each([
+const flows = [
   [
     "カクヨム",
     KakuyomuImportFlow,
@@ -121,9 +127,11 @@ it.each([
         "episode_0002.txt": "【本文（1行）】\nTwo",
       }),
     "currentProject",
+    // 作品名も取り込むので、知らせる名前は新しい方。
+    "Test",
   ],
-  ["Markdown", MarkdownImportFlow, markdown, "currentProject"],
-  ["Markdown (新規)", MarkdownImportFlow, markdown, "newProject"],
+  ["Markdown", MarkdownImportFlow, markdown, "currentProject", "作品A"],
+  ["Markdown (新規)", MarkdownImportFlow, markdown, "newProject", "新しい作品"],
   [
     "novel",
     NovelImportFlow,
@@ -133,15 +141,24 @@ it.each([
         "a.novel",
       ),
     "currentProject",
+    "作品A",
   ],
-  ["Novelcrafter", NovelcrafterImportFlow, novelcrafter, "currentProject"],
-] as const)(
-  "%s: 作品を切り替えると次の書込みに進まず失敗を知らせる",
-  async (_name, Flow, file, importTarget) => {
+  [
+    "Novelcrafter",
+    NovelcrafterImportFlow,
+    novelcrafter,
+    "currentProject",
+    "作品A",
+  ],
+] as const;
+
+it.each(flows)(
+  "%s: 作品を切り替えると次の書込みに進まず、どの作品に入ったかを知らせる",
+  async (_name, Flow, file, importTarget, title) => {
     publishCurrentProjectId(importTarget === "newProject" ? "before" : "A");
     h.createNewProject.mockImplementation(async () => {
       publishCurrentProjectId("A");
-      return { id: "A" };
+      return { id: "A", title: "新しい作品" };
     });
     const writes: string[] = [];
     h.write.mockImplementation(async (row) => {
@@ -169,9 +186,41 @@ it.each([
     fireEvent.click(button);
     await screen.findByRole("button", { name: "import.close" });
     expect(writes).toEqual(["A"]);
-    expect(h.error).toHaveBeenCalledExactlyOnceWith("import.failed");
+    const message = `import.stoppedBySwitch:${title}`;
+    expect(h.error).toHaveBeenCalledExactlyOnceWith(message);
+    expect(screen.getByText(message)).toBeInTheDocument();
     expect(h.success).not.toHaveBeenCalled();
     expect(onFailedChange).toHaveBeenLastCalledWith(true);
     expect(screen.getByText("import.errorTitle")).toBeInTheDocument();
+  },
+);
+
+it.each(flows.filter(([name]) => name !== "Markdown (新規)"))(
+  "%s: 新しい作品へ切り替わらなければ、空の作品が残った事を知らせる",
+  async (_name, Flow, file) => {
+    publishCurrentProjectId("before");
+    h.createNewProject.mockResolvedValue({ id: "A", title: "新しい作品" });
+    const { container } = render(
+      <Flow
+        importTarget="newProject"
+        onClose={vi.fn()}
+        markdownMode="single"
+        onMarkdownModeChange={vi.fn()}
+      />,
+    );
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [file()] },
+    });
+    const button = await screen.findByRole("button", {
+      name: "import.importButton",
+    });
+    await act(async () => {});
+    fireEvent.click(button);
+    await vi.waitFor(() =>
+      expect(h.error).toHaveBeenCalledExactlyOnceWith(
+        "import.createdNotOpened:新しい作品",
+      ),
+    );
+    expect(h.write).not.toHaveBeenCalled();
   },
 );

@@ -236,6 +236,7 @@ export async function importProjectMetadata(
   if (Object.keys(patch).length === 0) return;
   assertImportDestinationCurrent(destination);
   await updateProject(destination.projectId, patch);
+  if (patch.title) destination.title = patch.title;
   assertImportDestinationCurrent(destination);
 }
 

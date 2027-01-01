@@ -12,7 +12,10 @@ vi.mock("@/features/project/projectStore", async () => ({
   ...(await import("@/application/project/currentProjectAuthority")),
   getCurrentProjectLanguage: () => "ja",
   useProjectStore: {
-    getState: () => ({ createNewProject: h.createNewProject }),
+    getState: () => ({
+      createNewProject: h.createNewProject,
+      projects: [{ id: "before", title: "前の作品" }],
+    }),
   },
 }));
 vi.mock("@/features/license/gate", () => ({
@@ -34,7 +37,7 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
     publishCurrentProjectId("before");
     h.createNewProject.mockImplementation(async () => {
       publishCurrentProjectId("created");
-      return { id: "created" };
+      return { id: "created", title: "A" };
     });
     h.blockIfUnlicensed.mockReturnValue(false);
     h.guardInlineAiBeforeLeave.mockReturnValue(false);
@@ -83,10 +86,13 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
 
   it("作品ができても切り替わらなければ、取り込みへ進まない", async () => {
     registerActiveTurnStopper({ isActive: () => false, stop });
-    h.createNewProject.mockResolvedValue({ id: "created" });
+    h.createNewProject.mockResolvedValue({ id: "created", title: "A" });
     await expect(
       prepareImportTarget("newProject", { title: "A" }),
-    ).rejects.toThrow("did not become the current project");
+    ).rejects.toMatchObject({
+      name: "ImportProjectNotOpenedError",
+      title: "A",
+    });
   });
 
   it("今の作品への取り込みは最初の await より前の作品を返す", async () => {
@@ -96,6 +102,7 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
       projectId: "before",
       language: "ja",
       workspace: null,
+      title: "前の作品",
     });
   });
 

@@ -35,6 +35,9 @@ const h = vi.hoisted(() => ({
 vi.mock("@/features/project/projectStore", async () => ({
   ...(await import("@/application/project/currentProjectAuthority")),
   getCurrentProjectLanguage: () => "en",
+  useProjectStore: {
+    getState: () => ({ projects: [{ id: "A", title: "作品A" }] }),
+  },
 }));
 vi.mock("@/features/project/api", () => ({ updateProject: h.metadata }));
 vi.mock("@/features/codex/api", () => ({

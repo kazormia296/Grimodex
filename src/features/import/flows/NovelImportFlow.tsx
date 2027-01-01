@@ -37,6 +37,8 @@ import {
   useImportFailureReset,
 } from "../importShared";
 import {
+  importPrepareFailedMessage,
+  importStoppedMessage,
   rethrowIfDestinationChanged,
   type ImportDestination,
 } from "../importDestination";
@@ -155,7 +157,7 @@ export function NovelImportFlow({
       });
     } catch (error) {
       if (!(error instanceof ProjectCreateDeclinedError)) {
-        toast.error(t("project.create.failed"));
+        toast.error(importPrepareFailedMessage(t, error));
       }
       setPhase("preview");
       return;
@@ -224,9 +226,10 @@ export function NovelImportFlow({
         t("import.novel.success", { scenes: sceneCount, entries: entryCount }),
       );
     } catch (error) {
-      setErrors([...allErrors, String(error)]);
+      const stopped = importStoppedMessage(t, error, destination);
+      setErrors([...allErrors, stopped ?? String(error)]);
       setProgress(null);
-      toast.error(t("import.failed"));
+      toast.error(stopped ?? t("import.failed"));
       onFailedChange?.(true);
       setPhase("failed");
     }

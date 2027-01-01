@@ -42,7 +42,11 @@ import {
   useImportBusyChange,
   useImportFailureReset,
 } from "../importShared";
-import type { ImportDestination } from "../importDestination";
+import {
+  importPrepareFailedMessage,
+  importStoppedMessage,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
 import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import { chatImportNotice } from "../chatImportNotice";
@@ -197,7 +201,7 @@ export function NovelcrafterImportFlow({
           setPhase(phase);
           return;
         }
-        toast.error(t("project.create.failed"));
+        toast.error(importPrepareFailedMessage(t, error));
         setPhase("preview");
         return;
       }
@@ -257,9 +261,10 @@ export function NovelcrafterImportFlow({
           }),
         );
       } catch (error) {
-        setErrors([...allErrors, String(error)]);
+        const stopped = importStoppedMessage(t, error, destination);
+        setErrors([...allErrors, stopped ?? String(error)]);
         setProgress(null);
-        toast.error(t("import.failed"));
+        toast.error(stopped ?? t("import.failed"));
         onFailedChange?.(true);
         setPhase("failed");
       }

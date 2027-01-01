@@ -28,6 +28,8 @@ import {
   useImportFailureReset,
 } from "../importShared";
 import {
+  importPrepareFailedMessage,
+  importStoppedMessage,
   rethrowIfDestinationChanged,
   type ImportDestination,
 } from "../importDestination";
@@ -134,7 +136,7 @@ export function KakuyomuImportFlow({
       });
     } catch (error) {
       if (!(error instanceof ProjectCreateDeclinedError)) {
-        toast.error(t("project.create.failed"));
+        toast.error(importPrepareFailedMessage(t, error));
       }
       setPhase("preview");
       return;
@@ -187,9 +189,10 @@ export function KakuyomuImportFlow({
       setPhase("done");
       toast.success(message);
     } catch (error) {
-      setErrors([...allErrors, String(error)]);
+      const stopped = importStoppedMessage(t, error, destination);
+      setErrors([...allErrors, stopped ?? String(error)]);
       setProgress(null);
-      toast.error(t("import.failed"));
+      toast.error(stopped ?? t("import.failed"));
       onFailedChange?.(true);
       setPhase("failed");
     }

@@ -1,6 +1,7 @@
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   captureImportDestination,
+  ImportProjectNotOpenedError,
   type ImportDestination,
 } from "./importDestination";
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
@@ -53,7 +54,7 @@ export async function prepareImportTarget(
   // 作品はできても、切替だけ断られることがある。取り込みは今の作品へ書くので、
   // 切り替わっていなければ、ほかの作品に混ぜずに止める。
   if (getCurrentProjectId() !== created.id) {
-    throw new Error("The created project did not become the current project");
+    throw new ImportProjectNotOpenedError(created.title);
   }
-  return captureImportDestination();
+  return captureImportDestination(created.title);
 }
