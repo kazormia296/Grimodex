@@ -118,3 +118,59 @@ describe("resolveAnnotationRange", () => {
     expect(r).toEqual({ from: 2, to: 6 });
   });
 });
+
+const rubySchema = new Schema({
+  nodes: {
+    doc: { content: "block+" },
+    paragraph: {
+      group: "block",
+      content: "inline*",
+      toDOM: () => ["p", 0],
+    },
+    text: { group: "inline" },
+    ruby: {
+      group: "inline",
+      inline: true,
+      atom: true,
+      attrs: { base: { default: "" }, annotation: { default: "" } },
+      toDOM: () => ["ruby", 0],
+    },
+  },
+});
+
+describe("resolveAnnotationRange（ルビをまたぐ引用）", () => {
+  it("ルビの親文字をまたいで一致する引用は選ばない（A1）", () => {
+    // 平文は「春のの色」（ルビの親文字「海」は平文に入らない）。「のの」はルビをまたぐので、
+    // 置換するとルビが消える。適用しない（null）。
+    const doc = rubySchema.node("doc", null, [
+      rubySchema.node("paragraph", null, [
+        rubySchema.text("春の"),
+        rubySchema.node("ruby", { base: "海", annotation: "うみ" }),
+        rubySchema.text("の色"),
+      ]),
+    ]);
+    const r = resolveAnnotationRange(doc, {
+      rangeStart: 3,
+      rangeEnd: 5,
+      textSnapshot: "のの",
+    });
+    expect(r).toBeNull();
+  });
+
+  it("ルビをまたがない同じ平文の引用は、そのまま選ぶ", () => {
+    const doc = rubySchema.node("doc", null, [
+      rubySchema.node("paragraph", null, [
+        rubySchema.text("春の"),
+        rubySchema.node("ruby", { base: "海", annotation: "うみ" }),
+        rubySchema.text("の色"),
+      ]),
+    ]);
+    const r = resolveAnnotationRange(doc, {
+      rangeStart: 6,
+      rangeEnd: 8,
+      textSnapshot: "の色",
+    });
+    // PM: 0=<p>, 1=春, 2=の, 3=ルビ, 4=の, 5=色
+    expect(r).toEqual({ from: 4, to: 6 });
+  });
+});

@@ -68,6 +68,20 @@ function flatIndexToPm(
   return null;
 }
 
+/** 範囲に、テキストでない行内の原子（ルビなど）が一つでも入るか。 */
+function spansInlineAtom(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+): boolean {
+  let found = false;
+  doc.nodesBetween(from, to, (node) => {
+    if (node.isInline && !node.isText) found = true;
+    return !found;
+  });
+  return found;
+}
+
 /**
  * Find every occurrence of `needle` in `haystack`. Returns flat-string indices.
  */
@@ -131,7 +145,12 @@ export function resolveAnnotationRange(
   // (2) Search the flat doc text for textSnapshot.
   if (!textSnapshot) return null;
   const { flat, segments } = buildFlatDoc(doc);
-  const occurrences = findAllOccurrences(flat, textSnapshot);
+  // ルビ（平文に入らない行内の原子）をまたぐ一致は、置換でルビを消すので選ばない。
+  const occurrences = findAllOccurrences(flat, textSnapshot).filter((idx) => {
+    const from = flatIndexToPm(segments, idx, "start");
+    const to = flatIndexToPm(segments, idx + textSnapshot.length, "end");
+    return from != null && to != null && !spansInlineAtom(doc, from, to);
+  });
   if (occurrences.length === 0) return null;
 
   // Pick the occurrence closest to the (approximate) hint. When hint is
