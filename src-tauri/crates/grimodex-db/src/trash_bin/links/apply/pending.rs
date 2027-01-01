@@ -155,7 +155,9 @@ impl Owner<'_> {
             return Ok(Some(UNREADABLE));
         };
         let undo_edge = name == "mapEdge" && self.id == self.original;
-        if undo_edge && self.map_peer_awaits_undo(kind, peer)? {
+        // 仕込みと回収の組も、線と同じく「同じ取り消しの中で相手の場面を待つ」場合は数えない。
+        let support_edge = name == "payoffSupport" && self.id == self.original;
+        if (undo_edge || support_edge) && self.map_peer_awaits_undo(kind, peer)? {
             return Ok(None);
         }
         let id = match self.resolve(kind, peer)? {

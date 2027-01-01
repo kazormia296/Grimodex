@@ -46,12 +46,16 @@ fn edit(db: &Database, id: &str, fields: Value) -> anyhow::Result<()> {
 }
 
 fn trash_scene(db: &Database, body: &str) -> anyhow::Result<()> {
-    let deleted = delete_scene(db, "s")?;
+    trash_scene_as(db, "s", "item", body)
+}
+
+fn trash_scene_as(db: &Database, id: &str, item: &str, body: &str) -> anyhow::Result<()> {
+    let deleted = delete_scene(db, id)?;
     let mut payload = structure_payload(
-        "item",
+        item,
         "scene",
         json!({
-            "originalId":"s", "title":"S", "metadata":{"sortOrder":"a0"}, "body":body
+            "originalId":id, "title":"S", "metadata":{"sortOrder":"a0"}, "body":body
         }),
     );
     payload.link_receipt_id = from_value(deleted["sceneLinkSnapshots"][0]["receiptId"].clone())?;
@@ -219,6 +223,30 @@ fn 削除後に作者が付け替えた回収先も明示的に外した回収�
         one_skipped(&restore(&db, restore_request("item"))?);
         assert_eq!(payoff(&db)?, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn 付け替え先も消えた後に元の場面を先に戻しても回収位置は書かず付け替え先の復元で結ぶ() -> anyhow::Result<()> {
+    let db = fixture("scene")?;
+    scene_sql(
+        &db,
+        "INSERT INTO tree_nodes(id,project_id,node_type,content)
+        SELECT 'other',project_id,node_type,content FROM tree_nodes WHERE id='s'",
+    )?;
+    trash_scene(&db, BODY)?;
+    edit(
+        &db,
+        "replace",
+        json!({"payoffSceneId":"other","payoffFromPos":2,"payoffToPos":4}),
+    )?;
+    trash_scene_as(&db, "other", "item-other", BODY)?;
+    let before = payoff(&db)?;
+    one_skipped(&restore(&db, restore_request("item"))?);
+    assert_eq!(payoff(&db)?, before);
+    let other = restore(&db, restore_request("item-other"))?;
+    assert!(other.skipped_links.is_empty());
+    assert_eq!(payoff(&db)?, json!([other.new_id, 2, 4]));
     Ok(())
 }
 

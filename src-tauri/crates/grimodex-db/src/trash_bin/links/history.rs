@@ -21,7 +21,9 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
-/// 題だけの編集でも残った位置は消えるので、作者が回収先そのものを空にした履歴だけを見る。
+/// 題だけの編集でも残った位置は消えるので、回収先そのものの変更だけを見る。
+/// 印の後（`mark` がある）は、空にした時も付け替えた時も、作者の選択として戻さない。
+/// 印が無い時は、空にした履歴だけを見る。
 pub(super) fn payoff_released(
     conn: &Connection,
     project: &str,
@@ -34,7 +36,7 @@ pub(super) fn payoff_released(
           WHERE j.project_id=?1 AND j.entity_kind='foreshadow' AND j.entity_id=?2
             AND j.surface='manual' AND j.op_kind='update'
             AND (?3 IS NULL OR j.rowid > COALESCE((SELECT rowid FROM undo_journal WHERE project_id=?1 AND id=?3), 0))
-            AND CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END
+            AND (?3 IS NOT NULL OR CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END)
             AND EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value='/payoff/sceneId'))",
         params![project, foreshadow, mark],
         |r| r.get(0),
