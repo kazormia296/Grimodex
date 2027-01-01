@@ -1,4 +1,6 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { rootCause } from "@/lib/debugLog";
+import { flushAutoSavesForKind } from "@/hooks/useAutoSave";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { X, ClipboardCopy, Check, Download } from "lucide-react";
@@ -86,6 +88,9 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   const [userPresets, setUserPresets] = useState<UserExportPreset[]>([]);
   const [isCopied, setIsCopied] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [isCopying, setIsCopying] = useState(false);
+  // 出力する本文を読んでいる間。
+  const [isLoadingBodies, setIsLoadingBodies] = useState(false);
   const [projectTitle, setProjectTitle] = useState("Untitled Project");
   const [projectLanguage, setProjectLanguage] = useState("ja");
   // テキスト出力 / AI 使用開示 / タイムラプス動画 / 本の書き出し の切り替え。
@@ -275,7 +280,7 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   ]);
 
   // エクスポートコンテンツを生成
-  function buildContent(): string {
+  function buildContent(bodies: Record<string, string>): string {
     if (mode === "authorship") {
       if (!authorshipReport) return "";
       switch (exportSettings.format) {
@@ -295,7 +300,7 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     }
     return generateExport({
       nodes,
-      contentMap,
+      contentMap: bodies,
       checkedIds: treeState.checkedIds,
       settings: exportSettings,
       projectTitle,
@@ -309,18 +314,59 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     });
   }
 
+  // 出力する本文は、押した時に保存を済ませてから読み直す。開いた時の contentMap は
+  // プレビュー用。出力できない時は理由を知らせて null を返す。
+  async function loadOutputBodies(): Promise<Record<string, string> | null> {
+    // 開示は本文の地図を使わない
+    if (mode !== "text") return contentMap;
+    const fail = (error: string) => {
+      toast.error(t("export.dialog.exportFailed", { error }));
+      return null;
+    };
+    setIsLoadingBodies(true);
+    try {
+      try {
+        await flushAutoSavesForKind("tree");
+      } catch (err) {
+        return fail(t("autoSave.failed", { reason: rootCause(err) }));
+      }
+      const bodies = await loadContentMap();
+      // 値が空の場面は本文を書いていない場面なので、key の有無で見る
+      const missing = nodes.filter(
+        (n) =>
+          n.nodeType === "scene" &&
+          treeState.checkedIds.has(n.id) &&
+          !Object.hasOwn(bodies, n.id),
+      );
+      if (missing.length > 0) {
+        return fail(missing.map((n) => n.title).join(", "));
+      }
+      return bodies;
+    } catch (err) {
+      return fail(d2aFailureText(err, String(err)));
+    } finally {
+      setIsLoadingBodies(false);
+    }
+  }
+
   // コピーボタン
   async function handleCopy() {
     if (mode === "text" && sceneCount === 0) return;
     if (mode === "authorship" && !authorshipReport) return;
+    if (isExporting || isCopying) return;
+    setIsCopying(true);
     try {
-      const text = buildContent();
+      const bodies = await loadOutputBodies();
+      if (!bodies) return;
+      const text = buildContent(bodies);
       await navigator.clipboard.writeText(text);
       setIsCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setIsCopied(false), 1500);
     } catch {
       toast.error(t("export.dialog.clipboardFailed"));
+    } finally {
+      setIsCopying(false);
     }
   }
 
@@ -328,10 +374,12 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   async function handleExport() {
     if (mode === "text" && sceneCount === 0) return;
     if (mode === "authorship" && !authorshipReport) return;
-    if (isExporting) return;
+    if (isExporting || isCopying) return;
     setIsExporting(true);
     try {
-      const content = buildContent();
+      const bodies = await loadOutputBodies();
+      if (!bodies) return;
+      const content = buildContent(bodies);
       const savedPath = await saveFile(
         content,
         exportSettings.format,
@@ -527,15 +575,23 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
             onClick={handleCopy}
             disabled={
               mode === "text"
-                ? sceneCount === 0
-                : !authorshipReport || isLoadingAuthorship
+                ? sceneCount === 0 || isExporting || isCopying
+                : !authorshipReport ||
+                  isLoadingAuthorship ||
+                  isExporting ||
+                  isCopying
             }
             className={cn(
               "flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-40",
               phoneWorkspace && "min-h-11 flex-1 justify-center",
             )}
           >
-            {isCopied ? (
+            {isCopying && isLoadingBodies ? (
+              <>
+                <ClipboardCopy className="h-3.5 w-3.5" />
+                {t("common.loadingContent")}
+              </>
+            ) : isCopied ? (
               <>
                 <Check className="h-3.5 w-3.5 text-green-500" />
                 {t("export.dialog.copied")}
@@ -553,8 +609,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
             onClick={handleExport}
             disabled={
               mode === "text"
-                ? sceneCount === 0 || isExporting
-                : !authorshipReport || isLoadingAuthorship || isExporting
+                ? sceneCount === 0 || isExporting || isCopying
+                : !authorshipReport ||
+                  isLoadingAuthorship ||
+                  isExporting ||
+                  isCopying
             }
             className={cn(
               "flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-40",
@@ -563,7 +622,9 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
           >
             <Download className="h-3.5 w-3.5" />
             {isExporting
-              ? t("export.dialog.saving")
+              ? isLoadingBodies
+                ? t("common.loadingContent")
+                : t("export.dialog.saving")
               : t("export.dialog.export")}
           </button>
         </div>
