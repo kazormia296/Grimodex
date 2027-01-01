@@ -122,6 +122,9 @@ pub(super) fn write(
             .is_some()
             .then_some(journal_mark.as_deref()),
     };
+    if kind == "codex-entry" && id == original {
+        owner.undo_phase_values(&snapshot.phase_values, &mut outcome)?;
+    }
     // 「元に戻す」は元の番号で戻すので、控えない分の件数はゴミ箱の復元でだけ知らせる。
     if id != original {
         for link in &snapshot.discarded {
@@ -422,6 +425,35 @@ impl Owner<'_> {
         Ok(self
             .conn
             .query_row(&sql, [self.original, self.project, peer], |r| r.get(0))?)
+    }
+
+    fn undo_phase_values(&self, values: &Value, outcome: &mut Outcome) -> anyhow::Result<()> {
+        let Some(phases) = values.as_object() else {
+            if !values.is_null() {
+                outcome.skip("detail", UNREADABLE, 1);
+            }
+            return Ok(());
+        };
+        for (phase, details) in phases {
+            let Some(details) = details.as_object() else {
+                outcome.skip("detail", UNREADABLE, 1);
+                continue;
+            };
+            for (definition, row) in details {
+                if let Some(reason) = crate::trash_bin::phases::restore_value_in_tx(
+                    self.conn,
+                    self.project,
+                    self.id,
+                    phase,
+                    definition,
+                    row.get("value"),
+                    Some(row),
+                )? {
+                    outcome.skip("detail", reason, 1);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn peer(&self, table: &str, id: &str) -> anyhow::Result<Skip> {

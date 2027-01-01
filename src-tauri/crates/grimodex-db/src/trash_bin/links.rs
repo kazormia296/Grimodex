@@ -42,6 +42,9 @@ fn notice_kind(name: &str) -> &str {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     rows: BTreeMap<String, Vec<Value>>,
+    /// 段階 ID → 定義 ID → 値と欄の型。壊れた値は紐づけ全体ではなく個別に見送る。
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    phase_values: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     versions_over_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -239,6 +242,7 @@ pub(crate) fn capture(
     let mut snapshot = Snapshot::default();
     match kind {
         "codex-entry" => {
+            snapshot.phase_values = super::phases::capture_values(conn, project, original)?;
             for (name, query) in [
                 ("childEntry", "SELECT id AS entry_id,parent_id FROM codex_entries WHERE parent_id=?1"),
                 ("povCharacter", "SELECT id AS scene_id,pov_character_id FROM tree_nodes WHERE pov_character_id=?1"),
