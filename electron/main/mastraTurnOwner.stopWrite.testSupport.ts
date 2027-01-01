@@ -149,6 +149,7 @@ export function fixture(
       }
       return policyRow(true);
     },
+    abortChatStream: async () => true,
     sendAgentMessage: async () => {
       const blocks = [calls[sends++] ?? []].flat();
       return JSON.stringify(

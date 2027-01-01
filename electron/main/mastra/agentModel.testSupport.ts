@@ -160,11 +160,10 @@ export function installNetworkGuard(): NetworkGuard {
     throw blocked("tls.connect");
   }) as typeof tls.connect);
   for (const fn of ["lookup", "resolve", "resolve4", "resolve6"] as const) {
+    const original = dns[fn] as (...args: unknown[]) => unknown;
     patch(dns, fn, ((host: string, ...rest: unknown[]) => {
-      if (record(`dns.${fn}`, String(host))) {
-        const original = dns[fn] as (...args: unknown[]) => unknown;
+      if (record(`dns.${fn}`, String(host)))
         return original.call(dns, host, ...rest);
-      }
       const callback = rest.find((value) => typeof value === "function") as
         | ((error: Error) => void)
         | undefined;

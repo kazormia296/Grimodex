@@ -56,6 +56,9 @@ const response = (index: number) => ({
   stopReason: "tool_use",
 });
 
+/** 停止と行き違いに届く応答の使用量。 */
+const lateUsage = { inputTokens: 3, outputTokens: 2 };
+
 type Phase = "first" | "policy" | "begin" | "dispatched" | "native";
 
 function setup(
@@ -106,8 +109,11 @@ function setup(
   const send = h.backend.sendAgentMessage!;
   const replies: unknown[] = [];
   h.backend.sendAgentMessage = async (...args) => {
-    const raw = await send(...args);
-    if (phase === "native" && h.sends() === 2) await hold();
+    let raw = await send(...args);
+    if (phase === "native" && h.sends() === 2) {
+      await hold();
+      raw = JSON.stringify({ ...JSON.parse(raw), ...lateUsage });
+    }
     replies.push(JSON.parse(raw));
     return raw;
   };
@@ -234,13 +240,20 @@ it.each([
             "execution.started",
             "request.prepared",
             ...(phase === "begin" ? [] : ["request.dispatched"]),
-            "execution.cancelled",
+            // 停止と行き違いに届いた応答は、使った量を監査に残す。
+            ...(phase === "native"
+              ? ["response.completed", "execution.succeeded"]
+              : ["execution.cancelled"]),
           ].map((type) => [b, type])),
     ]);
+    if (phase === "native")
+      expect(h.events.at(-1)!.payload).toMatchObject({ usage: lateUsage });
     expect(h.owner.slotsInUse()).toBe(0);
     expect(h.sends()).toBe(phase === "native" ? 2 : 1);
     expect(h.replies).toEqual(
-      phase === "native" ? [response(0), response(1)] : [response(0)],
+      phase === "native"
+        ? [response(0), { ...response(1), ...lateUsage }]
+        : [response(0)],
     );
     // B never reaches the issuer, so it cannot even queue a deferred grant.
     expect(h.issueWriteCapabilities.mock.calls.map(([, , raw]) => raw)).toEqual(

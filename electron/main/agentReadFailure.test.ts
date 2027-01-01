@@ -412,6 +412,7 @@ async function turn(
         return JSON.stringify({ insertedCount: batch.length });
       },
       getAiSettings: async () => JSON.stringify({ provider: "anthropic" }),
+      abortChatStream: async () => true,
       sendAgentMessage: send,
       dbExecute: async (sql: string) => {
         if (sql.includes("ai_policy"))
