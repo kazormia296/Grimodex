@@ -57,8 +57,6 @@ export function useBeginUnplacedBeatLoad() {
     let retrying = false;
     // 列を読み直している間は解かない（W10r-1）。
     let rereading = false;
-    // 列を読み直したか。読み直しの間に打った字を残していれば、未保存の印を付け直す。
-    let reread = false;
     let onUnsaved: (() => void) | undefined;
     // 読込みの本体が終わったか（finish の後）。読み直しが先に終わっても、本体が終わるまでは解かない。
     let loadDone = false;
@@ -84,9 +82,11 @@ export function useBeginUnplacedBeatLoad() {
     // 本文の確定と列の読み直しのうち、後に終わった方で一度だけ判定する。
     const checkUnsaved = () => {
       if (cancelled || retrying || rereading || !onUnsaved) return;
+      // 読込みの間に打った字が置き場にあれば、未保存の印を付け直す。Grid の書込みの途中は、置き場が
+      // 基点より先に進むので数えない。
       if (
         hasUnsavedUnreadableBeats(sceneId) ||
-        (reread && hasUnsavedBeatEdits(sceneId))
+        (!isGridBeatMutationRunning(sceneId) && hasUnsavedBeatEdits(sceneId))
       )
         onUnsaved();
     };
@@ -102,7 +102,6 @@ export function useBeginUnplacedBeatLoad() {
       // 列を読み直し始める。読み直しが済むまで、読込みの保留を解かない（W10r-1）。
       reread() {
         rereading = true;
-        reread = true;
         hold(true);
       },
       finish: () => {
@@ -342,6 +341,29 @@ export function isUnplacedBeatReadStale(
   if (now === start.doc) return false;
   const read = readBeatDoc(unplacedBeatsDoc);
   return read === undefined || now !== read;
+}
+
+/**
+ * 読んだ列をそのまま置き場に入れず、列の読み直し（rereadUnplacedBeatList）で照合するか。読んでいる間に
+ * 置き場が変わった時と、読む前から未保存の編集がある時。保持した下書きが同じ列を持つ時（draftBeats）は、
+ * 字は下書きが持つので照合しない。作者が「再読み込み」か破棄を選んだ列は、照合しても読んだ列を採るので、
+ * 二度読まない。
+ */
+export function needsBeatCollation(
+  sceneId: string,
+  start: UnplacedBeatReadStart,
+  unplacedBeatsDoc: string | null | undefined,
+  draftBeats: readonly UnplacedBeat[] | undefined,
+): boolean {
+  if (isUnplacedBeatReadStale(sceneId, start, unplacedBeatsDoc)) return true;
+  if (!hasUnsavedBeatEdits(sceneId) || isBeatDiscardAllowed(sceneId)) {
+    return false;
+  }
+  return (
+    !draftBeats ||
+    beatDocOfList(draftBeats) !==
+      beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
+  );
 }
 
 /** この場面の Grid の書込みが全部終わるまで待つ。中断されたら、その時点で戻る。 */

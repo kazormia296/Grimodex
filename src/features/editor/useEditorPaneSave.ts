@@ -76,6 +76,7 @@ import {
   unplacedBeatListMark,
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
+import { allowBeatDiscardOnClose } from "@/features/editor/beat/discardBeatEdits";
 import {
   announcePersistedBinding,
   registerLoadingSurface,
@@ -1420,6 +1421,7 @@ export function useEditorPaneSave({
         .getState()
         .setDocumentDirty(activeLoadedDocumentKey, false, instanceId);
       useExternalWriteStore.getState().shiftConflict(activeLoadedDocumentKey);
+      allowBeatDiscardOnClose(activeLoadedDocumentKey);
     };
     registerDiscardHandler(
       activeLoadedDocumentKey,

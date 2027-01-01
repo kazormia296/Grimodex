@@ -12,7 +12,7 @@ import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForesh
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
   beatsBeforeTyping,
-  isUnplacedBeatReadStale,
+  needsBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -660,14 +660,15 @@ export function useEditorPaneDocumentLoad({
               }),
             );
             if (
-              isUnplacedBeatReadStale(
+              needsBeatCollation(
                 nodeId,
                 beatReadStart,
                 loaded.unplacedBeatsDoc,
+                draft?.base.beats?.list,
               )
             ) {
-              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+              // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+              // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
               // 本文と版は、この読込みのものをそのまま使う。
               beatLoad?.reread();
               // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。

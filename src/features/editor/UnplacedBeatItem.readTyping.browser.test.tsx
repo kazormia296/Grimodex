@@ -76,7 +76,13 @@ async function invoke(
   if (command === "db_execute") {
     if (holdReads && /^\s*select/i.test(args.sql ?? "")) {
       await new Promise<void>((resolve) => {
-        held = { release: resolve };
+        const before = held;
+        held = {
+          release: () => {
+            before?.release();
+            resolve();
+          },
+        };
       });
     }
     try {
@@ -118,6 +124,19 @@ function externalBody(text: string) {
     notifySameRendererDocumentWrite(treeDocumentKey(id), {
       domain: "editor",
       opType: "doc.step",
+      entityId: id,
+    });
+  });
+}
+
+function externalBeats(text: string) {
+  db.run("UPDATE tree_nodes SET unplaced_beats_doc=?, version=version+1", [
+    beats(text),
+  ]);
+  act(() => {
+    notifySameRendererDocumentWrite(treeDocumentKey(id), {
+      domain: "tree",
+      opType: "node.update",
       entityId: id,
     });
   });
@@ -349,5 +368,25 @@ describe("読み直しの途中に打った未保存の字", () => {
     expect(field.getText()).toContain("zz");
     expect(storedText()).toContain("zz");
     expect(bandCount()).toBe(1);
+  });
+});
+
+describe("画面の読込みの途中に欄で打った字", () => {
+  it("打った後に次の外の変更が届いて読込みをやり直しても、字は欄にあり、帯が 1 本出る", async () => {
+    const { field } = await mount();
+    holdReads = true;
+    externalBeats("外のビート");
+    await waitFor(() => expect(held).not.toBeNull());
+    await act(() => userEvent.keyboard("追記"));
+    externalBeats("外のビート 2");
+    await settle();
+    await releaseRead();
+    await waitFor(() => expect(bandCount()).toBe(1));
+    await settle();
+    expect(field.getText()).toContain("seed追記");
+    expect(storedText()).toBe("seed追記");
+    const [row] = db.exec("SELECT unplaced_beats_doc FROM tree_nodes")[0]
+      .values;
+    expect(row[0]).toBe(beats("外のビート 2"));
   });
 });

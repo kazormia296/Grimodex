@@ -59,6 +59,7 @@ import {
   registerRecoveryDraftProvider,
   registerSaveHandler,
   draftScope,
+  retainedDraftFor,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterDiscardHandler,
@@ -87,8 +88,9 @@ import {
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
+import { allowBeatDiscardOnClose } from "@/features/editor/beat/discardBeatEdits";
 import {
-  isUnplacedBeatReadStale,
+  needsBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -1125,6 +1127,7 @@ function MountedSceneBlock({
         .getState()
         .setDocumentDirty(documentKey, false, instanceId);
       useExternalWriteStore.getState().shiftConflict(documentKey);
+      allowBeatDiscardOnClose(documentKey);
     };
     registerDiscardHandler(documentKey, instanceId, discard);
     return () => unregisterDiscardHandler(documentKey, instanceId, discard);
@@ -1365,10 +1368,16 @@ function MountedSceneBlock({
             : null;
         const content = full.content;
         if (
-          isUnplacedBeatReadStale(sceneId, beatReadStart, full.unplacedBeatsDoc)
+          needsBeatCollation(
+            sceneId,
+            beatReadStart,
+            full.unplacedBeatsDoc,
+            retainedDraftFor(documentKey, draftScope(currentProjectId))?.base
+              .beats?.list,
+          )
         ) {
-          // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-          // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
+          // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+          // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
           beatLoad?.reread();
           void rereadUnplacedBeatList(sceneId, abandoned.signal, () =>
             loadSceneFull(sceneId),
