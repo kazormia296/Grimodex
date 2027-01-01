@@ -544,6 +544,28 @@ it.each([
   checkStopped(await task);
 });
 
+it("apply_ai_tree_plan: 履歴の待機中に作業場が切り替わったら、送らずに失敗を返す", async () => {
+  const gate = deferred();
+  m.hold.mockImplementationOnce(async () => {
+    await gate.promise;
+    return vi.fn();
+  });
+  dispatch("apply_ai_tree_plan", async () => {});
+  const task = run("apply_ai_tree_plan");
+  await vi.waitFor(() => expect(m.hold).toHaveBeenCalledOnce());
+  setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 2 });
+  gate.release();
+  const result = await task;
+  expect(m.invoke).not.toHaveBeenCalled();
+  expect(m.push).not.toHaveBeenCalled();
+  // 受け手は error の文の有無で失敗を見分ける。
+  expect(result).toMatchObject({
+    content: null,
+    error: "agent tool mutation authority changed",
+    summary: "agent tool mutation authority changed",
+  });
+});
+
 it("update_event: 停止した書込みを静止処理が正常に待ち終える", async () => {
   const gate = deferred();
   dispatch("update_event", () => gate.promise);

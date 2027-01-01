@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
@@ -66,6 +74,11 @@ import {
   beginTimelapseGenesisBarrier,
 } from "@/features/timelapse/genesisBarrier";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  runTreePlacement,
+  setPlacementRefresh,
+} from "@/application/tree/treePlacement";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 function ipcFailure(message: string, outcome: "failed" | "unknown"): Error {
   return Object.assign(new Error(message), { outcome });
@@ -468,6 +481,77 @@ describe("applyAiTreePlan — orchestration", () => {
     expect(invoke).toHaveBeenCalledTimes(3);
     expect((invoke as Mock).mock.calls[2][1].payload.redo).toBe(true);
     expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+  });
+
+  describe.each<[string, (gate: Promise<void>) => void]>([
+    ["先行する配置", (gate) => void runTreePlacement("move", () => gate)],
+    [
+      "先行 undo",
+      (gate) => {
+        const history = useGlobalHistoryStore.getState();
+        history.push({
+          kind: "scenes",
+          label: "先行編集",
+          undo: () => gate,
+          redo: vi.fn(),
+        });
+        void history.undo();
+      },
+    ],
+    ["木の読み直し", (gate) => setPlacementRefresh(() => gate)],
+    [
+      "Timelapse",
+      (gate) => {
+        const genesis = beginTimelapseGenesisBarrier("proj-1");
+        void gate.then(() => genesis.complete());
+      },
+    ],
+  ])("%s の待ち中の切替", (_wait, hold) => {
+    beforeEach(() =>
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 }),
+    );
+    afterEach(() => {
+      setCurrentWorkspaceIdentity(null);
+      setPlacementRefresh();
+    });
+
+    it.each<[string, () => void, number]>([
+      ["切替が無ければ一度だけ送信して登録する", () => {}, 1],
+      [
+        "作品が切り替わったら送信も登録もしない",
+        () => publishCurrentProjectId("proj-2"),
+        0,
+      ],
+      [
+        "同じ作品の ID で作業場が開き直されたら送信も登録もしない",
+        () => setCurrentWorkspaceIdentity({ path: "/w", openRevision: 2 }),
+        0,
+      ],
+    ])("%s", async (_name, change, sent) => {
+      setGroupNodes();
+      let open!: () => void;
+      hold(
+        new Promise<void>((resolve) => {
+          open = resolve;
+        }),
+      );
+      // 断られた要求の予約を、ほかの試験と共有しない。
+      const own = { ...ctx(), traceId: crypto.randomUUID() };
+      const settled = Promise.allSettled([applyAiTreePlan(groupPlan, own)]);
+      try {
+        // 待ちに入るまで進めてから切り替える。
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(invoke).not.toHaveBeenCalled();
+        change();
+      } finally {
+        open();
+        await settled;
+      }
+      const [{ status }] = await settled;
+      expect(status).toBe(sent ? "fulfilled" : "rejected");
+      expect(invoke).toHaveBeenCalledTimes(sent);
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(sent);
+    });
   });
 
   it("ダイアログは初回と未確定の再送だけ専用 command を使う", async () => {
