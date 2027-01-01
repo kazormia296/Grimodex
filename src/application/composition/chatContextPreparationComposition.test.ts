@@ -82,6 +82,7 @@ const m = vi.hoisted(() => ({
   listNodes: vi.fn(),
   listAllNodes: vi.fn(),
   sceneContent: vi.fn(),
+  sceneContents: vi.fn(async () => new Map<string, string>()),
   scenesFull: vi.fn(),
   entries: vi.fn(),
   snapshot: vi.fn(),
@@ -152,7 +153,7 @@ vi.mock("@/features/tree/api", async (original) => ({
   listNodes: m.listNodes,
   listAllNodes: m.listAllNodes,
   loadSceneContent: m.sceneContent,
-  loadSceneContents: async () => new Map(),
+  loadSceneContents: m.sceneContents,
   loadScenesFull: m.scenesFull,
 }));
 vi.mock("@/features/project/contextAtoms", async (original) => ({
@@ -2375,6 +2376,40 @@ describe("最初の送信に採択された Codex の露出", () => {
       expectExposure(result, [row], false);
       expect(result.injectionExposure?.items).toMatchObject([
         { entryId: row.id, entryVersion: row.version },
+      ]);
+    },
+  );
+
+  it.each(["scene", "folder"] as const)(
+    "%s の本文で通常の名前とルビの親文字を言及として検出し、読みは拾わない",
+    async (scope) => {
+      m.entries.mockResolvedValue([
+        codex("plain", "玲奈"),
+        codex("ruby", "朱音"),
+        codex("reading", "あかね"),
+      ]);
+      const body = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "玲奈と" },
+              { type: "ruby", attrs: { base: "朱音", annotation: "あかね" } },
+            ],
+          },
+        ],
+      });
+      if (scope === "scene") m.sceneContent.mockResolvedValueOnce(body);
+      else m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, body]]));
+      const result = await prepare({
+        chatScope: scope,
+        effectiveSceneId: scope === "scene" ? scene.id : null,
+        scopeAnchorId: scope === "folder" ? folder.id : null,
+      });
+      expect(result.detectedEntries.map((entry) => entry.id).sort()).toEqual([
+        "plain",
+        "ruby",
       ]);
     },
   );

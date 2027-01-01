@@ -17,7 +17,7 @@ import { releasedCodexResolution } from "@/../electron/shared/readDomain/feature
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { markEnd, markStart } from "@/lib/perfLog";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import {
   type ChatContextPreparationInput,
   type ChatContextPreparationPort,
@@ -496,7 +496,7 @@ async function fetchSceneContext(
       title: node.title,
       synopsis: node.synopsis ?? undefined,
       intent: node.intent ?? undefined,
-      content: prosemirrorToText(content ?? ""),
+      content: prosemirrorToSceneText(content ?? ""),
       contentJson: content ?? "",
       storyTimeLabel: node.storyTimeLabel ?? null,
     },
@@ -630,7 +630,7 @@ async function fillSelectedNoteBodies(
     notes.map(async ({ id }) => {
       if (id === request.sceneId) return request.sourceSnapshot.scene.content;
       const row = await readNote(id);
-      return row && prosemirrorToText(row.content);
+      return row && prosemirrorToSceneText(row.content);
     }),
   );
   promptInput.noteEntries = notes.flatMap((note, index) => {
@@ -866,7 +866,7 @@ async function loadMentionedScenes(
     candidates.map((candidate) => candidate.id),
   ).catch(() => new Map<string, string>());
   return candidates.flatMap((candidate) => {
-    const content = prosemirrorToText(contents.get(candidate.id) ?? "");
+    const content = prosemirrorToSceneText(contents.get(candidate.id) ?? "");
     return content ? [{ ...candidate, content }] : [];
   });
 }
@@ -1103,7 +1103,7 @@ async function buildAggregatedScene(input: {
     const bodyBySceneId = new Map(
       descendants.map((scene) => [
         scene.id,
-        prosemirrorToText(rawBodies.get(scene.id) ?? ""),
+        prosemirrorToSceneText(rawBodies.get(scene.id) ?? ""),
       ]),
     );
     const parts = isProjectGrouped

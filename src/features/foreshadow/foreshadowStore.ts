@@ -29,7 +29,7 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
 import {
   insertForeshadowText,
   prepareForeshadowBody,
@@ -982,7 +982,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       });
 
       const payoffContent = sceneContents.get(foreshadow.payoffSceneId) ?? "";
-      const payoffText = prosemirrorToText(payoffContent);
+      const payoffText = prosemirrorToSceneText(payoffContent);
 
       // hidden の判定は回収の場面（payoffSceneId）の Phase 解決後で行う。
       const relatedCodex = await detectRelatedCodex(
@@ -1336,7 +1336,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       const scenes = sceneNodes.map((scene, orderIndex) => ({
         sceneId: scene.id,
         title: scene.title,
-        bodyText: prosemirrorToText(sceneContents.get(scene.id) ?? ""),
+        bodyText: prosemirrorToSceneText(sceneContents.get(scene.id) ?? ""),
         orderIndex,
       }));
 

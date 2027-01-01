@@ -57,6 +57,39 @@ describe("prosemirrorToText", () => {
     expect(prosemirrorToSceneText(raw)).toBe("𠮷田\n次\n");
   });
 
+  const text = { type: "text", text: "本文" };
+  const paragraph = { type: "paragraph", content: [text] };
+  it.each([
+    ["段落のみ", [paragraph]],
+    ["見出し", [{ type: "heading", content: [text] }]],
+    [
+      "ハードブレイク",
+      [{ type: "paragraph", content: [text, { type: "hardBreak" }, text] }],
+    ],
+    ["複数段落", [paragraph, paragraph]],
+    ["空の doc", []],
+  ])("ルビの無い文書では改行も含めて一致する：%s", (_, content) => {
+    const raw = JSON.stringify({ type: "doc", content });
+    expect(prosemirrorToSceneText(raw)).toBe(prosemirrorToText(raw));
+  });
+
+  it("前後の文字にルビの親文字だけをつなぐ", () => {
+    const raw = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "新" },
+            { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+            { type: "text", text: "駅" },
+          ],
+        },
+      ],
+    });
+    expect(prosemirrorToSceneText(raw)).toBe("新東京駅\n");
+  });
+
   it("extracts text from ProseMirror JSON string", () => {
     const raw = JSON.stringify({
       type: "doc",

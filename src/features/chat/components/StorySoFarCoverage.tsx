@@ -6,7 +6,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneStore } from "@/features/tree/store";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { loadSceneContents } from "@/features/tree/api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
@@ -87,7 +87,7 @@ export function StorySoFarCoverage() {
       try {
         if (!contents) throw new Error("scene batch load failed");
         const rawContent = contents.get(scene.id) ?? "";
-        const content = prosemirrorToText(rawContent);
+        const content = prosemirrorToSceneText(rawContent);
         if (content?.trim()) {
           const synopsis = await generateSynopsisFromContent(
             scene.title,
