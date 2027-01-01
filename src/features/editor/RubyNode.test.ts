@@ -8,7 +8,7 @@ import {
   getDocText,
   RubyNode,
   textBetweenWithRubyBase,
-  uniformAuthorshipInRange,
+  inheritedAuthorshipInRange,
 } from "./RubyNode";
 
 function createTestEditor(content = "") {
@@ -197,7 +197,7 @@ describe("RubyNode", () => {
         ["新", "ai"],
         ["東", "human"],
       ]);
-      const mark = uniformAuthorshipInRange(editor.state.doc, 1, 3, "新東");
+      const mark = inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東");
       expect(mark?.attrs.source).toBe("ai");
       editor.destroy();
     });
@@ -207,7 +207,7 @@ describe("RubyNode", () => {
         ["新", "human"],
         ["東", "unknown"],
       ]);
-      const mark = uniformAuthorshipInRange(editor.state.doc, 1, 3, "新東");
+      const mark = inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東");
       expect(mark?.attrs.source).toBe("unknown");
       editor.destroy();
     });
@@ -217,8 +217,46 @@ describe("RubyNode", () => {
         ["新", null],
         ["東", "human"],
       ]);
-      const mark = uniformAuthorshipInRange(editor.state.doc, 1, 3, "新東");
+      const mark = inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東");
       expect(mark?.attrs.source).toBe("human");
+      editor.destroy();
+    });
+
+    it("文字にならない改行の印は数えず、人の文字の出どころを継ぐ", () => {
+      const editor = new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "新",
+                  marks: [{ type: "authorship", attrs: { source: "human" } }],
+                },
+                {
+                  type: "hardBreak",
+                  marks: [{ type: "authorship", attrs: { source: "ai" } }],
+                },
+                {
+                  type: "text",
+                  text: "東",
+                  marks: [{ type: "authorship", attrs: { source: "human" } }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const doc = editor.state.doc;
+      const base = textBetweenWithRubyBase(doc, 1, doc.content.size - 1);
+      expect(base).toBe("新東");
+      expect(
+        inheritedAuthorshipInRange(doc, 1, doc.content.size - 1, base)?.attrs
+          .source,
+      ).toBe("human");
       editor.destroy();
     });
 
@@ -228,7 +266,7 @@ describe("RubyNode", () => {
         ["東", null],
       ]);
       expect(
-        uniformAuthorshipInRange(editor.state.doc, 1, 3, "新東"),
+        inheritedAuthorshipInRange(editor.state.doc, 1, 3, "新東"),
       ).toBeNull();
       editor.destroy();
     });
@@ -239,7 +277,7 @@ describe("RubyNode", () => {
         ["東", "human"],
       ]);
       expect(
-        uniformAuthorshipInRange(editor.state.doc, 1, 3, "西東"),
+        inheritedAuthorshipInRange(editor.state.doc, 1, 3, "西東"),
       ).toBeNull();
       editor.destroy();
     });
@@ -272,7 +310,7 @@ describe("RubyNode", () => {
       const base = textBetweenWithRubyBase(doc, 1, doc.content.size - 1);
       expect(base).toBe("新東京");
       expect(
-        uniformAuthorshipInRange(doc, 1, doc.content.size - 1, base)?.attrs
+        inheritedAuthorshipInRange(doc, 1, doc.content.size - 1, base)?.attrs
           .source,
       ).toBe("ai");
       editor.destroy();

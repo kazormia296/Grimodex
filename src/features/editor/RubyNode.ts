@@ -43,18 +43,21 @@ export function textBetweenWithRubyBase(
   from: number,
   to: number,
 ): string {
-  return doc.textBetween(from, to, undefined, (node) => {
-    if (node.type.name === "ruby") return (node.attrs.base as string) ?? "";
-    return node.type.spec.leafText?.(node) ?? "";
-  });
+  return doc.textBetween(from, to, undefined, rubyLeafText);
+}
+
+/** 葉のインライン（ルビ・改行など）が平文に出す字。ルビは親文字、改行などは空。 */
+function rubyLeafText(node: ProseMirrorNode): string {
+  if (node.type.name === "ruby") return (node.attrs.base as string) ?? "";
+  return node.type.spec.leafText?.(node) ?? "";
 }
 
 /**
- * 振り直す範囲の出どころの印（authorship）。範囲の文字（ルビを含む）の印を mergeAuthorship の
+ * 振り直す範囲の出どころの印（authorship）。範囲の字（ルビを含み、改行は含まない）の印を mergeAuthorship の
  * 規則（AI が一つでもあれば AI、次に不明、どちらも無ければ人）でまとめ、その印を返す。
  * 新しい親文字が範囲の平文と同じ時だけ返す。親文字の書き換え・印が一つも無い範囲は null。
  */
-export function uniformAuthorshipInRange(
+export function inheritedAuthorshipInRange(
   doc: ProseMirrorNode,
   from: number,
   to: number,
@@ -66,6 +69,8 @@ export function uniformAuthorshipInRange(
   const marks: (Mark | null)[] = [];
   doc.nodesBetween(from, to, (node) => {
     if (!node.isInline) return true;
+    // 平文に字を出さないインライン（改行など）の印は数えない。その印は振り直しの出どころではない。
+    if (!node.isText && rubyLeafText(node) === "") return false;
     marks.push(node.marks.find((m) => m.type === authorshipType) ?? null);
     return false;
   });
@@ -114,7 +119,12 @@ export const RubyNode = Node.create({
           const { selection, doc } = state;
           const inherited = selection.empty
             ? null
-            : uniformAuthorshipInRange(doc, selection.from, selection.to, base);
+            : inheritedAuthorshipInRange(
+                doc,
+                selection.from,
+                selection.to,
+                base,
+              );
           if (inherited) tr.setMeta("programmaticInsert", true);
           return chain()
             .insertContent({
