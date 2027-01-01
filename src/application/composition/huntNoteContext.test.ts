@@ -154,6 +154,49 @@ function openNote(save: () => Promise<void>) {
   onTestFinished(() => unregisterSaveHandler(key, save));
 }
 
+it.each(["suppress", "mentioned", "always"])(
+  "@ で選んだ %s のノートは自動検出や重複した ID があっても保存後に1回だけ読み、既存の上限で送る",
+  async (contextMode) => {
+    await useTreeStore.getState().patchNode(noteId, { contextMode });
+    const body = "文".repeat(1500);
+    const save = vi.fn(async () => {
+      await tree.saveSceneContent(noteId, doc(`${body}末`));
+    });
+    openNote(save);
+    const read = vi.spyOn(tree, "getNode");
+    const result = await useChatStore.getState().refreshContextLayers({
+      purpose: "send",
+      strict: true,
+      privacy: "private",
+      outgoingUserMessage: "@常時の資料",
+      mentionedSceneIds: [noteId, noteId],
+    });
+    expect(save).toHaveBeenCalledOnce();
+    expect(read.mock.calls.filter(([id]) => id === noteId)).toHaveLength(1);
+    expect(result?.prompt.split(`${body}…`)).toHaveLength(2);
+    expect(result?.prompt).not.toContain(`${body}末`);
+    expect(result?.prompt).not.toContain(oldBody);
+  },
+);
+
+it.each(["scene", "project"] as const)(
+  "%s の古い @ 指定は、本文保存中に AI から除外されたノートを送らない",
+  async (chatScope) => {
+    useChatStore.setState({ chatScope });
+    await useTreeStore
+      .getState()
+      .patchNode(noteId, { contextMode: "suppress" });
+    const save = vi.fn(async () => {
+      await tree.updateNode(noteId, { contextMode: "hidden" });
+    });
+    openNote(save);
+    const result = await send({ mentionedSceneIds: [noteId] });
+    expect(save).toHaveBeenCalledOnce();
+    expect(systemText(result)).not.toContain(oldBody);
+    expect(systemText(result)).not.toContain("常時の資料");
+  },
+);
+
 it("表示の更新は保存を起こさず、保存済みの本文を使う", async () => {
   await tree.saveSceneContent(noteId, doc(newBody));
   const save = vi.fn(async () => {});
