@@ -915,10 +915,12 @@ export async function listPinnedStickyEntries(
     .filter((id): id is string => id !== null);
   if (ids.length === 0) return [];
 
-  const [entries, { prosemirrorToSceneText }] = await Promise.all([
-    db.select().from(mapStickies).where(inArray(mapStickies.id, ids)),
-    import("@/lib/prosemirror"),
-  ]);
+  // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+  const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
+  const entries = await db
+    .select()
+    .from(mapStickies)
+    .where(inArray(mapStickies.id, ids));
   const entryMap = new Map(entries.map((e) => [e.id, e]));
 
   return ids

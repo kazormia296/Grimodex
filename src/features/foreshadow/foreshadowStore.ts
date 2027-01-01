@@ -981,14 +981,13 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
       if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
       const selectedSceneNodes = sceneNodes.slice(0, 30);
-      const [sceneContents, { prosemirrorToSceneText, prosemirrorToText }] =
-        await Promise.all([
-          loadSceneContents([
-            ...selectedSceneNodes.map((scene) => scene.id),
-            foreshadow.payoffSceneId,
-          ]),
-          import("@/lib/prosemirror"),
-        ]);
+      // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+      const { prosemirrorToSceneText, prosemirrorToText } =
+        await import("@/lib/prosemirror");
+      const sceneContents = await loadSceneContents([
+        ...selectedSceneNodes.map((scene) => scene.id),
+        foreshadow.payoffSceneId,
+      ]);
       const pastScenes = selectedSceneNodes.map((scene, idx) => {
         const bodyText = prosemirrorToText(sceneContents.get(scene.id) ?? "");
         return {
@@ -1352,10 +1351,11 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         .filter((n) => n.parentId === chapterId)
         .sort((a, b) => (a.sortOrder < b.sortOrder ? -1 : 1));
 
-      const [sceneContents, { prosemirrorToSceneText }] = await Promise.all([
-        loadSceneContents(sceneNodes.map((scene) => scene.id)),
-        import("@/lib/prosemirror"),
-      ]);
+      // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+      const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
+      const sceneContents = await loadSceneContents(
+        sceneNodes.map((scene) => scene.id),
+      );
       const scenes = sceneNodes.map((scene, orderIndex) => ({
         sceneId: scene.id,
         title: scene.title,

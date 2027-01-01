@@ -50,10 +50,9 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
         (owner.projectId !== node.projectId || !isCurrentSynopsisOwner(owner))
       )
         throw new Error();
-      const [rawContent, { prosemirrorToSceneText }] = await Promise.all([
-        loadSceneContent(nodeId),
-        import("@/lib/prosemirror"),
-      ]);
+      // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+      const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
+      const rawContent = await loadSceneContent(nodeId);
       const content = prosemirrorToSceneText(rawContent);
       if (!content?.trim()) {
         toast.warning(t("tree.synopsis.emptySceneWarning"));

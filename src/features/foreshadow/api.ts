@@ -740,13 +740,12 @@ export async function getSceneForeshadowContext(
   let sceneExcerptFallback: string | null = null;
   const needsFallback = dedupedSetupRows.some((r) => !r.notes?.trim());
   if (needsFallback) {
-    const [sceneRows, { prosemirrorToSceneText }] = await Promise.all([
-      db
-        .select({ content: treeNodes.content })
-        .from(treeNodes)
-        .where(eq(treeNodes.id, sceneId)),
-      import("@/lib/prosemirror"),
-    ]);
+    // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+    const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
+    const sceneRows = await db
+      .select({ content: treeNodes.content })
+      .from(treeNodes)
+      .where(eq(treeNodes.id, sceneId));
     const raw = sceneRows[0]?.content;
     if (raw) {
       const plain = prosemirrorToSceneText(raw).trim();
