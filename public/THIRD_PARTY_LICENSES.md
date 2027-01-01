@@ -20854,7 +20854,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 </details>
 
-### semver (7.7.4)
+### semver (7.8.6)
 
 - License: ISC
 - Repository: https://github.com/npm/node-semver

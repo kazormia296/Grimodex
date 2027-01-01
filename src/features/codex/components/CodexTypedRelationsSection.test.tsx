@@ -304,6 +304,57 @@ describe("CodexTypedRelationsSection", () => {
     });
   });
 
+  it("ignores a second submit while the first is still running", async () => {
+    render(<CodexTypedRelationsSection entry={self} />);
+    await screen.findByText("codex.relation.addTitle");
+    fireEvent.change(screen.getByLabelText("codex.relation.targetLabel"), {
+      target: { value: "e2" },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText("codex.relation.labelPlaceholder"),
+      { target: { value: "親友" } },
+    );
+    const form = screen
+      .getByText("codex.relation.add")
+      .closest("form") as HTMLFormElement;
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(createMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts a new add after the previous one finished", async () => {
+    render(<CodexTypedRelationsSection entry={self} />);
+    await screen.findByText("codex.relation.addTitle");
+    const form = screen
+      .getByText("codex.relation.add")
+      .closest("form") as HTMLFormElement;
+    const fill = (value: string) => {
+      fireEvent.change(screen.getByLabelText("codex.relation.targetLabel"), {
+        target: { value: "e2" },
+      });
+      fireEvent.change(
+        screen.getByPlaceholderText("codex.relation.labelPlaceholder"),
+        { target: { value } },
+      );
+    };
+
+    fill("親友");
+    fireEvent.submit(form);
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByText("codex.relation.add")).not.toBeDisabled(),
+    );
+
+    fill("師匠");
+    fireEvent.submit(form);
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(2));
+  });
+
   it("blocks exact duplicates", async () => {
     findExactMock.mockResolvedValue({ id: "dup" } as CodexRelationRow);
     render(<CodexTypedRelationsSection entry={self} />);
