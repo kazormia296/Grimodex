@@ -4021,6 +4021,37 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(original.id);
   });
 
+  it.each(["limit_calls", "limit_tokens", "limit_questions"] as const)(
+    "上限（%s）の後に普通に答え終わった再生成は、元の返事を置き換え、次の送信は新しい返事だけを使う",
+    async (stoppedReason) => {
+      const user = { ...admission.userMessage, createdAt: session.createdAt };
+      const original = {
+        ...user,
+        role: "assistant" as const,
+        id: "original",
+        content: "old reply",
+      };
+      useChatStore.setState({ messages: [user, original] });
+      respond({ finalText: "new reply", stoppedReason });
+      await useChatStore.getState().regenerate(original.id);
+      expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(
+        original.id,
+      );
+      expect(
+        useChatStore.getState().messages.map((message) => message.content),
+      ).not.toContain("old reply");
+      respond({ finalText: "次の返事" });
+      await useChatStore.getState().sendMessage("次の質問");
+      const request = mastraMocks.start.mock.calls.at(-1)![0];
+      const history: { role: string; content: string }[] = request.messages;
+      expect(
+        history
+          .filter((message) => message.role !== "system")
+          .map((message) => message.content),
+      ).toEqual([user.content, "new reply", "次の質問"]);
+    },
+  );
+
   it.each(["", "new reply"])(
     "再生成した本文が「%s」のとき、本文がある場合だけ旧返答を消す",
     async (finalText) => {

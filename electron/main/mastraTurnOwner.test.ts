@@ -672,6 +672,7 @@ async function startPendingUiQuestion(
   args: Readonly<Record<string, unknown>> = {},
   ownerOverrides: Partial<Omit<MastraTurnOwnerOptions, "loadReadBindings">> & {
     policyDbExecute?: NapiBackendLike["dbExecute"];
+    nativeWriterMethods?: Pick<NapiBackendLike, "sessionWorkMain">;
   } = {},
 ): Promise<{
   readonly h: Harness;
@@ -1819,7 +1820,7 @@ describe("Mastra の回の記録", () => {
     },
   );
 
-  it("計画の有効な回は記録開始後に一度だけ古い承認待ちを閉じ、初回送信はその完了を待つ", async () => {
+  it("計画の有効な回は記録開始後に一度だけ古い承認待ちと回答待ちを閉じ、初回送信はその完了を待つ", async () => {
     const { runRecording, recorder } = recording();
     const pending = deferred<string>();
     const sessionWorkMain = vi.fn(() => pending.promise);
@@ -1846,7 +1847,220 @@ describe("Mastra の回の記録", () => {
     pending.resolve("1");
     completed(await result);
     expect(h.sends).toHaveLength(2);
-    expect(sessionWorkMain).toHaveBeenCalledOnce();
+    expect(sessionWorkMain).toHaveBeenCalledTimes(2);
+    expect(sessionWorkMain).toHaveBeenNthCalledWith(2, {
+      op: "resolve_pending_answer_links",
+      projectId: request.projectId,
+      chatSessionId: request.chatSessionId,
+    });
+  });
+
+  function questionPlan(write = async () => '"recorded"') {
+    const scope = { projectId: PROJECT_ID, chatSessionId: `session-${TURN_A}` };
+    const sessionWorkMain = vi.fn(async (input: unknown) => {
+      const { op } = input as { op: string };
+      if (op === "proposal_candidate") return '{"taskId":"task"}';
+      if (op === "record_task_link") return write();
+      return "0";
+    });
+    return {
+      options: {
+        runRecording: recording().runRecording,
+        sessionPlanToolsOpen: true,
+        nativeWriterMethods: { sessionWorkMain },
+      },
+      sessionWorkMain,
+      expectLinks(h: Harness, ...outcomes: string[]) {
+        const { executionId } = h.sends[0]!.args.auditContext;
+        expect(sessionWorkMain.mock.calls.map(([input]) => input)).toEqual([
+          { ...scope, op: "resolve_stale_approval_links" },
+          { ...scope, op: "resolve_pending_answer_links" },
+          { ...scope, op: "proposal_candidate" },
+          ...outcomes.map((outcome) => ({
+            ...scope,
+            op: "record_task_link",
+            taskId: "task",
+            kind: "tool_call",
+            refId: `${executionId}:${UI_TOOL_CALL_ID}`,
+            effect: "ui",
+            outcome,
+          })),
+        ]);
+      },
+    };
+  }
+
+  it.each(["回答", "閉じる", "期限切れ", "停止", "拒否"])(
+    "回答待ちの質問だけを更新する: %s",
+    async (end) => {
+      vi.useFakeTimers();
+      const plan = questionPlan();
+      const { h, context, start, question } = await startPendingUiQuestion(
+        "ask_user",
+        ASK_USER_ARGS,
+        plan.options,
+      );
+      plan.expectLinks(h, "pending_answer");
+      const answer = answerForQuestion(question);
+      if (end === "期限切れ") {
+        await vi.advanceTimersByTimeAsync(
+          MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+        );
+      } else if (end === "停止") {
+        h.owner.cancel(context, { turnId: TURN_A });
+      } else {
+        const request =
+          end === "拒否"
+            ? {
+                requestId: question.requestId,
+                refusal: "authority-revoked" as const,
+              }
+            : end === "閉じる"
+              ? {
+                  ...answer,
+                  result: {
+                    ...answer.result,
+                    content: { answers: [], dismissed: true },
+                  },
+                }
+              : answer;
+        expect(await h.owner.answer(context, request)).toMatchObject({
+          status: "accepted",
+        });
+      }
+      await start;
+      expect(await h.owner.answer(context, answer)).toMatchObject({
+        status: "refused",
+      });
+      plan.expectLinks(
+        h,
+        "pending_answer",
+        end === "回答" ? "confirmed" : "failed",
+      );
+    },
+  );
+
+  it("同じ toolCallId の質問が次の応答で来ても、別の質問として記録する", async () => {
+    const plan = questionPlan();
+    const h: Harness = harness({
+      ...plan.options,
+      sendQuestion: (_senderId, question) => {
+        queueMicrotask(
+          () => void h.owner.answer(context, answerForQuestion(question)),
+        );
+        return true;
+      },
+      runTurn: async (input) => {
+        for (const sendIndex of [0, 1]) {
+          await sendPreparedRequest(input, auditRequestFor(input), sendIndex);
+          await h.owner.requestUiTool(
+            TURN_A,
+            "hermes-0",
+            "ask_user",
+            ASK_USER_ARGS,
+          );
+        }
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A));
+    await flush();
+    const [first, second] = h.sends.map(
+      ({ args }) => `${args.auditContext.executionId}:hermes-0`,
+    );
+    expect(first).not.toBe(second);
+    const links = plan.sessionWorkMain.mock.calls
+      .map(([input]) => input as { op: string; refId: string; outcome: string })
+      .filter(({ op }) => op === "record_task_link")
+      .map(({ refId, outcome }) => [refId, outcome]);
+    expect(links).toHaveLength(4);
+    expect(links).toEqual(
+      expect.arrayContaining([
+        [first, "pending_answer"],
+        [first, "confirmed"],
+        [second, "pending_answer"],
+        [second, "confirmed"],
+      ]),
+    );
+  });
+
+  it("質問の表示中に作業場を切り替えると、失敗の記録が終わるまで待つ", async () => {
+    const failing = deferred<string>();
+    const write = vi
+      .fn(() => failing.promise)
+      .mockResolvedValueOnce('"recorded"');
+    const plan = questionPlan(write);
+    const { h, start } = await startPendingUiQuestion(
+      "ask_user",
+      ASK_USER_ARGS,
+      plan.options,
+    );
+    plan.expectLinks(h, "pending_answer");
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    const switched = vi.fn();
+    void switching.then(switched);
+    try {
+      await expect(start).rejects.toThrow("ABORTED: workspace-switch");
+      await flush();
+      plan.expectLinks(h, "pending_answer", "failed");
+      expect(switched).not.toHaveBeenCalled();
+    } finally {
+      failing.resolve('"recorded"');
+      await (await switching).resume(false);
+    }
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("質問を送れなければ回答待ちを作らずその質問だけ失敗にする", async () => {
+    const plan = questionPlan();
+    const h = harness({
+      ...plan.options,
+      sendQuestion: () => false,
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await h.owner.requestUiTool(
+          TURN_A,
+          UI_TOOL_CALL_ID,
+          "ask_user",
+          ASK_USER_ARGS,
+        );
+      },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED");
+    plan.expectLinks(h, "failed");
+  });
+
+  it("回答待ちの記録が遅れて失敗しても質問を送り回答を採用する", async () => {
+    const writing = deferred<string>();
+    const plan = questionPlan(() => writing.promise);
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion("ask_user", ASK_USER_ARGS, plan.options);
+    const answer = answerForQuestion(question);
+    expect(await h.owner.answer(context, answer)).toMatchObject({
+      status: "accepted",
+    });
+    await expect(pending).resolves.toEqual(answer.result);
+    plan.expectLinks(h, "pending_answer");
+    writing.reject(new Error("private native detail"));
+    await start;
+    await flush();
+    expect(h.logs.join(" ")).not.toContain("private native detail");
+    expect(h.logs.join(" ")).toContain("QUESTION_LINK");
+  });
+
+  it("回答待ちの片付けに失敗しても初回送信を続ける", async () => {
+    const plan = questionPlan();
+    plan.sessionWorkMain
+      .mockResolvedValueOnce("0")
+      .mockRejectedValueOnce(new Error());
+    const h = harness(plan.options);
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(h.sends).toHaveLength(1);
+    expect(h.logs.join(" ")).toContain("QUESTION_LINK");
   });
 
   it("計画の片付け中の切替は Native の完了を待ち、元の回は送信しない", async () => {

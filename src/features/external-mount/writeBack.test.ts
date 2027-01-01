@@ -16,7 +16,7 @@ const {
   mockGetNode: vi.fn().mockResolvedValue(undefined),
   mockReadExternalFile: vi.fn(),
   mockGetExternalFileMtime: vi.fn(),
-  mockWriteExternalFile: vi.fn().mockResolvedValue(undefined),
+  mockWriteExternalFile: vi.fn(),
   mockSaveSceneContent: vi.fn().mockResolvedValue({ placedBeatPreview: null }),
   mockUpdateNode: vi.fn().mockResolvedValue(undefined),
 }));
@@ -80,7 +80,7 @@ describe("writeBack mute", () => {
     forgetDiskContents();
     mockReadExternalFile.mockReset().mockResolvedValue("");
     mockGetExternalFileMtime.mockReset().mockResolvedValue(mtime);
-    mockWriteExternalFile.mockReset().mockResolvedValue(undefined);
+    mockWriteExternalFile.mockReset().mockResolvedValue(writtenAt);
     mockSaveSceneContent.mockReset().mockResolvedValue({
       placedBeatPreview: null,
     });
@@ -97,6 +97,7 @@ describe("writeBack mute", () => {
   const sceneId = "scene-1";
   const uri = "external-root://root-1/chapter/01.md";
   const mtime = "2026-05-24T12:00:00.000Z";
+  const writtenAt = "2026-05-24T12:00:05.000Z";
   const save = (text: string) =>
     scheduleWriteBack(
       sceneId,
@@ -129,6 +130,15 @@ describe("writeBack mute", () => {
       expect(isKnownDiskContent(sceneId, uri, "local")).toBe(false);
     },
   );
+
+  it("書いた後は、書いた file の時刻を場面に覚える", async () => {
+    rememberDiskContent(sceneId, uri, "");
+    save("local");
+    await flushAllWriteBacksStrict();
+    expect(mockUpdateNode).toHaveBeenCalledExactlyOnceWith(sceneId, {
+      sourceMtime: writtenAt,
+    });
+  });
 
   it("改行を揃えて照合し、次の保存では前の書込みを控えにする", async () => {
     let disk = "old\r\n";

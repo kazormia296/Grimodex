@@ -6,6 +6,7 @@ import { useAnnotationStore } from "@/features/post-effect/annotationStore";
 import { applyAnnotationsToEditor } from "@/features/post-effect/applyAnnotationsToEditor";
 import {
   clampMarkRange,
+  prepareAuthorshipFallback,
   resolveAnchorLoads,
   type ResolvedAnchorLoads,
 } from "@/features/editor/anchorLoads";
@@ -96,31 +97,21 @@ export function applySceneSidecars(
   if (cancelled) return "cancelled";
 
   if (!isCancelled()) {
-    const markData =
-      sidecars.spans.length > 0
-        ? attributionApi.spansToMarkData(sidecars.spans)
-        : [];
-    const authorshipType = editor.schema.marks["authorship"];
-    const willApplyAuthorship = markData.length > 0 && !!authorshipType;
+    const applyAuthorship = prepareAuthorshipFallback(
+      editor.state.doc,
+      sidecars.spans,
+    );
     const foreshadowMarks = sidecars.foreshadowMarks;
     const willApplyForeshadow = foreshadowMarks.length > 0;
 
-    if (willApplyAuthorship || willApplyForeshadow) {
-      markStart(
-        `sceneLoad.applyAnchorMarks.${markData.length}+${foreshadowMarks.length}`,
-      );
+    if (applyAuthorship || willApplyForeshadow) {
+      const metric = `sceneLoad.applyAnchorMarks.${applyAuthorship ? sidecars.spans.length : 0}+${foreshadowMarks.length}`;
+      markStart(metric);
       editor
         .chain()
         .command(({ tr }) => {
           tr.setMeta("programmaticInsert", true);
-          if (willApplyAuthorship) {
-            for (const { from, to, attrs } of markData) {
-              const range = clampMarkRange(from, to, tr.doc.content.size);
-              if (range) {
-                tr.addMark(range.from, range.to, authorshipType!.create(attrs));
-              }
-            }
-          }
+          applyAuthorship?.(tr);
           if (willApplyForeshadow) {
             foreshadowApi.clearAllForeshadowMarks((fn) => fn(tr));
             const schema = tr.doc.type.schema;
@@ -135,9 +126,7 @@ export function applySceneSidecars(
           return true;
         })
         .run();
-      markEnd(
-        `sceneLoad.applyAnchorMarks.${markData.length}+${foreshadowMarks.length}`,
-      );
+      markEnd(metric);
     }
   }
 

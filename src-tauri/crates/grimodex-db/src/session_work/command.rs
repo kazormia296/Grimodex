@@ -28,6 +28,7 @@ enum Operation<'a> {
     ReadPlan {},
     ProposalCandidate {},
     ResolveStaleApprovalLinks {},
+    ResolvePendingAnswerLinks {},
     RecordTaskLink {
         task_id: &'a str,
         kind: &'a str,
@@ -111,6 +112,18 @@ pub fn session_work_main(db: &Database, payload: Value) -> Result<Value> {
             let count = super::write::immediate(db, |tx| {
                 super::read::require_session(tx, project_id, chat_session_id)?;
                 SessionPlan::main_resolve_stale_approval_links(tx, project_id, chat_session_id)
+            })?;
+            return Ok(json!(count));
+        }
+        Operation::ResolvePendingAnswerLinks {} => {
+            let count = super::write::immediate(db, |tx| {
+                super::read::require_session(tx, project_id, chat_session_id)?;
+                SessionPlan::main_resolve_pending_answer_links(
+                    tx,
+                    project_id,
+                    chat_session_id,
+                    None,
+                )
             })?;
             return Ok(json!(count));
         }
@@ -266,7 +279,11 @@ mod tests {
     #[test]
     fn proposal_and_cleanup_reject_invalid_or_foreign_scope_and_caller_selection() {
         let db = fixture();
-        for op in ["proposal_candidate", "resolve_stale_approval_links"] {
+        for op in [
+            "proposal_candidate",
+            "resolve_stale_approval_links",
+            "resolve_pending_answer_links",
+        ] {
             let request = json!({"op":op, "projectId":"p", "chatSessionId":"chat"});
             for (key, value) in [
                 ("projectId", json!(1)),
@@ -275,6 +292,7 @@ mod tests {
                 ("planId", json!("other")),
                 ("taskId", json!("t")),
                 ("outcome", json!("failed")),
+                ("answeredQuestionId", json!("question")),
             ] {
                 let mut input = request.clone();
                 input[key] = value;

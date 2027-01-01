@@ -169,8 +169,9 @@ async function flushWriteBack(
   );
   mutes.mutePath(rootId, relPath);
   rememberDiskContent(sceneId, sourceUri, markdown, true);
+  let sourceMtime: string;
   try {
-    await mountApi.writeExternalFile(
+    sourceMtime = await mountApi.writeExternalFile(
       rootId,
       relPath,
       markdown,
@@ -200,7 +201,7 @@ async function flushWriteBack(
   // OUT. Rewriting it after the slower disk await lets an old disk write land
   // after a newer editor save and roll the DB back. OUT therefore owns only
   // the external file plus sync metadata/index publication.
-  await updateNode(sceneId, { sourceMtime: new Date().toISOString() });
+  await updateNode(sceneId, { sourceMtime });
   scheduleCommittedSceneIndex(sceneId);
 }
 

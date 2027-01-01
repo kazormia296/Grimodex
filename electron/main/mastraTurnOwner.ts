@@ -566,6 +566,7 @@ interface Turn {
   writeDispatched: boolean;
   recordingStarted?: { runId: string; modelId: string };
   recordingRefused: boolean;
+  questionLinksEnabled?: boolean;
   missingExposure?: boolean;
   deferredWriteGrants?: Map<string, () => void>;
   approval?: ReturnType<typeof createMastraApproval>;
@@ -2052,6 +2053,68 @@ export function createMastraTurnOwner(
     });
   }
 
+  const questionLinkFailed = () =>
+    log("warn", "MASTRA_AGENT_SESSION_PLAN_QUESTION_LINK_FAILED");
+
+  async function questionWork(
+    turn: Turn,
+    operation: Record<string, unknown>,
+  ): Promise<unknown> {
+    const backend = options.backend;
+    if (
+      !backend?.sessionWorkMain ||
+      !options.profile.isIssuedCallerIdentity(turn.identity)
+    )
+      throw new Error();
+    const raw = await backend.sessionWorkMain({
+      ...operation,
+      projectId: turn.projectId,
+      chatSessionId: turn.chatSessionId,
+    });
+    return JSON.parse(raw);
+  }
+
+  async function recordQuestion(
+    turn: Turn,
+    refId: string,
+    sent: boolean,
+    result: Promise<MastraAgentTurnUiToolResult>,
+  ): Promise<void> {
+    const candidate = await questionWork(turn, { op: "proposal_candidate" });
+    if (candidate === null) return;
+    if (typeof candidate !== "object" || !("taskId" in candidate))
+      throw new Error();
+    const { taskId } = candidate;
+    if (taskId === null) return;
+    if (typeof taskId !== "string" || !taskId) throw new Error();
+    const record = async (
+      outcome: "pending_answer" | "confirmed" | "failed",
+    ) => {
+      const written = await questionWork(turn, {
+        op: "record_task_link",
+        taskId,
+        kind: "tool_call",
+        refId,
+        effect: "ui",
+        outcome,
+      });
+      if (written !== "recorded" && written !== "unchanged") throw new Error();
+    };
+    if (!sent) return record("failed");
+    // 採用された回答だけが resolve する。停止・失効・拒否は同じ質問の reject に集まる。
+    await record("pending_answer");
+    const answer = await result.catch(() => null);
+    const content = answer?.content;
+    const dismissed =
+      typeof content === "object" &&
+      content !== null &&
+      "dismissed" in content &&
+      content.dismissed === true;
+    await record(
+      answer && !answer.error && !dismissed ? "confirmed" : "failed",
+    );
+  }
+
   function deliverQuestion(
     turn: Turn,
     payload: MastraAgentTurnQuestionPayload,
@@ -2101,6 +2164,21 @@ export function createMastraTurnOwner(
     if (!sent) delegatedWrites.get(pending.requestId)?.finish();
     if (!sent && removeQuestion(pending)) {
       pending.reject(new Error("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED"));
+    }
+    const executionId = turn.handle?.executionId;
+    if (
+      toolName === "ask_user" &&
+      turn.questionLinksEnabled &&
+      !turn.recordingRefused &&
+      executionId
+    ) {
+      // toolCallId は応答をまたぐと重なるので、実行 ID と組にする（links.rs が末尾で照合する）。
+      const refId = `${executionId}:${toolCallId}`;
+      // 記録だけを直列化し、表示・回答は Native の完了を待たせない。
+      trackRead(
+        turn,
+        recordQuestion(turn, refId, sent, result).catch(questionLinkFailed),
+      );
     }
     return result;
   }
@@ -3284,7 +3362,7 @@ export function createMastraTurnOwner(
         ...sessionPlanBindings,
       ];
       let starting: Promise<void> | undefined;
-      let approvalCleanup: Promise<void> | undefined;
+      let planCleanup: Promise<void> | undefined;
       const limitReached = new Error("Agent limit response received");
       const runtimeInput: MastraAgentTurnInput = {
         agentOff: request.agentOff,
@@ -3356,16 +3434,32 @@ export function createMastraTurnOwner(
             !turn.recordingRefused &&
             (turn.recordingStarted || memoryRunId)
           ) {
-            if (!approvalCleanup) {
-              approvalCleanup = resolveStaleApprovalLinks({
+            if (!planCleanup) {
+              planCleanup = resolveStaleApprovalLinks({
                 backend,
                 projectId: turn.projectId,
                 chatSessionId: turn.chatSessionId,
+              }).then(async () => {
+                assertActionLive(turn);
+                turn.questionLinksEnabled = true;
+                try {
+                  const count = await questionWork(turn, {
+                    op: "resolve_pending_answer_links",
+                  });
+                  if (
+                    typeof count !== "number" ||
+                    !Number.isSafeInteger(count) ||
+                    count < 0
+                  )
+                    questionLinkFailed();
+                } catch {
+                  questionLinkFailed();
+                }
               });
               // 切替時は、承認の操作と同じく Native の完了まで待つ。
-              trackRead(turn, approvalCleanup);
+              trackRead(turn, planCleanup);
             }
-            await approvalCleanup;
+            await planCleanup;
             await assertTurnAuthority(turn, backend);
           }
         },

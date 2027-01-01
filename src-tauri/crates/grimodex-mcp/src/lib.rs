@@ -2,6 +2,7 @@ mod chronicle_snapshot;
 mod convert;
 mod db;
 mod license_gate;
+mod mention_names;
 mod profile_gate;
 mod profile_state;
 mod reply_lease;

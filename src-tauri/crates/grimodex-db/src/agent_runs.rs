@@ -380,7 +380,11 @@ pub fn interrupt_run(
     reason: InterruptReason,
 ) -> Result<RunState> {
     immediate(db, |tx| {
-        interrupt_in_tx(tx, run_id, owner, expected.sql(), version, reason)
+        let state = interrupt_in_tx(tx, run_id, owner, expected.sql(), version, reason)?;
+        if expected == ActiveStatus::Running && reason == InterruptReason::AppShutdown {
+            close_unresumable_approvals(tx, owner, Some(run_id))?;
+        }
+        Ok(state)
     })
 }
 
@@ -2663,46 +2667,63 @@ pub fn recover_finalizing(
     })
 }
 
-/// 引数の全文が台帳に無い承認は再開できないため、owner の中断した回に残るその承認待ちの行を閉じる。
-/// 中断の理由は問わない。決定済みの行と、台帳の項目を特定できない行は変えない。
-fn close_unresumable_approvals(tx: &Transaction<'_>, owner: &str) -> Result<()> {
+/// 終了時は中断した一回だけ、旧 owner の回収時は中断済みの回も含めて閉じる。
+/// 承認は状態だけ cancelled にし、request と target_basis は終端まで残す。引数の全文が
+/// 台帳に無く再開できない行だけは、中断と同じく空にする。
+fn close_unresumable_approvals(
+    tx: &Transaction<'_>,
+    owner: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
     let pending = {
         let mut stmt = tx.prepare(
             "SELECT i.interaction_id,i.tool_call_id,r.tool_call_ledger
                FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
               WHERE i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
-                AND r.status='interrupted' AND r.execution_owner=?1",
+                AND r.status='interrupted' AND r.execution_owner=?1
+                AND (?2 IS NULL OR r.run_id=?2)",
         )?;
-        let rows = stmt.query_map([owner], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+        let rows = stmt.query_map(params![owner, run_id], |row| {
+            // 台帳は生のバイト列で読む。文字列でない値は、下で中身が壊れたものとして扱う。
+            // 読込そのものの失敗は、ここの ? で取引ごと失敗させる。
+            let ledger = match row.get_ref(2)? {
+                rusqlite::types::ValueRef::Text(bytes) => Some(bytes.to_vec()),
+                _ => None,
+            };
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, ledger))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (interaction_id, tool_call_id, ledger) in pending {
-        // 読めない台帳は引数が無いことの根拠にせず、行を残して回収を続ける。
-        let Ok(ledger) = serde_json::from_str::<Vec<LedgerEntry>>(&ledger) else {
-            continue;
-        };
-        let unresumable = latest_tool_call(&ledger, &tool_call_id, true)
-            .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))
-            .is_ok_and(|entry| entry.canonical_args.is_null());
-        if unresumable {
+        // 台帳の中身が壊れている（文字列でない・UTF-8 でない・JSON として読めない・項目が無い・
+        // 引数が null）行は、再開できないものとして空にする。
+        let has_args = ledger.is_some_and(|bytes| {
+            serde_json::from_slice::<Vec<LedgerEntry>>(&bytes).is_ok_and(|entries| {
+                latest_tool_call(&entries, &tool_call_id, true)
+                    .or_else(|_| latest_tool_call(&entries, &tool_call_id, false))
+                    .is_ok_and(|entry| !entry.canonical_args.is_null())
+            })
+        });
+        let changed = if has_args {
+            tx.execute(
+                "UPDATE agent_run_interactions SET version=version+1,status='cancelled'
+                  WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
+                [&interaction_id],
+            )?
+        } else {
             tx.execute(
                 "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL,
                         version=version+1,status='cancelled'
-                  WHERE interaction_id=?1 AND status='pending'",
-                [interaction_id],
-            )?;
-        }
+                  WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
+                [&interaction_id],
+            )?
+        };
+        ensure!(changed == 1, "AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
     }
     Ok(())
 }
 
-/// この process で作った owner の回収。承認待ちの行は閉じない。
+/// 承認待ちを引き継ぐ場合の回収。起動・作品切替で旧 owner を回収する場合は下の関数を使う。
 /// Hold the owner's lock until the recovery transaction has committed or rolled back.
 pub fn recover_owner(
     db: &Database,
@@ -2721,9 +2742,7 @@ pub fn recover_owner(
     )
 }
 
-/// この process で作っていない owner の回収。lock を取れた時だけ、回の回収に加えて、
-/// 中断した回に残る引数の全文が無い承認待ちの行を同じ取引で閉じる。
-/// どの owner がこの process のものかは、呼び出し側の Native が決める。
+/// 起動・作品切替時の旧 owner の回収。lock を取れた時だけ、承認待ちを同じ取引で閉じる。
 pub fn recover_other_process_owner(
     db: &Database,
     workspace: &Path,
@@ -2758,20 +2777,26 @@ fn recover_locked_owner(
                 "SELECT run_id,version,status,COALESCE(finalizing_target_status='cancelled',0)
                    FROM agent_runs WHERE execution_owner=?1 AND status IN
                     ('running','waiting_user','waiting_approval','finalizing')
-                    AND unixepoch(activity_at)<=unixepoch('now')-?2
+                    AND (unixepoch(activity_at)<=unixepoch('now')-?2 OR (?3 AND agent_runs.status!='finalizing' AND EXISTS (
+                        SELECT 1 FROM agent_run_interactions i WHERE i.run_id=agent_runs.run_id
+                          AND i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
+                    )))
                   ORDER BY run_id",
             )?;
-            let rows = stmt.query_map(params![owner, min_activity_age_secs], |row| {
-                Ok((
-                    RunState {
-                        message_cleanup_incomplete: false,
-                        run_id: row.get(0)?,
-                        version: row.get(1)?,
-                        status: row.get(2)?,
-                    },
-                    row.get::<_, bool>(3)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![owner, min_activity_age_secs, close_approvals],
+                |row| {
+                    Ok((
+                        RunState {
+                            message_cleanup_incomplete: false,
+                            run_id: row.get(0)?,
+                            version: row.get(1)?,
+                            status: row.get(2)?,
+                        },
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let results = rows
@@ -2795,7 +2820,7 @@ fn recover_locked_owner(
             })
             .collect::<Result<Vec<_>>>()?;
         if close_approvals {
-            close_unresumable_approvals(tx, owner)?;
+            close_unresumable_approvals(tx, owner, None)?;
         }
         Ok(results)
     })

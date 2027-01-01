@@ -5,7 +5,7 @@ import {
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
 } from "./agentRunCheckpoint.js";
-import { ReadFailure } from "./agentRunInterrupted.js";
+import { ReadFailure, withheldResume } from "./agentRunInterrupted.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
@@ -271,6 +271,7 @@ it.each([null, approval])("駆動中は mastra_active（%j）", async (pending) 
   await expect(f.close()).resolves.toEqual(value("conflict"));
   expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
   expect(f.backend.agentRunReadTurnPersistence).not.toHaveBeenCalled();
+  expect(f.backend.agentRunRecover).not.toHaveBeenCalled();
 });
 
 it("行の内容が読めない同じ会話の回には Native の参照を添える", async () => {
@@ -699,8 +700,8 @@ it.each([
     null,
   ],
   [
-    "承認 pending",
-    { pending: { kind: "approval", interactionId: "approval", version: 1 } },
+    "自 owner の承認 pending",
+    { pending: approval, ownedByCaller: true },
     {},
     "not_resumable",
     true,
@@ -710,15 +711,6 @@ it.each([
   [
     "他 owner の非終端",
     { status: "running", interruptReason: null },
-    {},
-    "waiting_for_recovery",
-    false,
-    false,
-    null,
-  ],
-  [
-    "他 owner の running で承認待ち",
-    { status: "running", interruptReason: null, pending: approval },
     {},
     "waiting_for_recovery",
     false,
@@ -760,6 +752,25 @@ it.each([
     expect(f.backend.agentRunRecover).not.toHaveBeenCalled();
   },
 );
+
+it("他 owner が lock を保持中なら承認待ちのまま回収を待つ", async () => {
+  const f = fixture({
+    status: "running",
+    interruptReason: null,
+    pending: approval,
+  });
+  f.backend.agentRunRecover.mockResolvedValue(
+    '[{"outcome":"recovered","results":[]}]',
+  );
+  await expect(f.invoke()).resolves.toMatchObject(
+    value("found", {
+      phase: "waiting_for_recovery",
+      waitingFor: "approval",
+      resumable: false,
+    }),
+  );
+  expect(f.backend.agentRunRecover).toHaveBeenCalledOnce();
+});
 
 const responseToolUse = { id: "tool" };
 
@@ -2384,6 +2395,142 @@ it("前回の回収から間隔内で下限前なら回収を早めない", asyn
   await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
   expect(retry).toHaveBeenCalledOnce();
 });
+
+it.each(["running", "waiting_approval", "interrupted"])(
+  "直前まで活動していた旧 owner の承認待ちを閉じて読み直す（%s）",
+  async (status) => {
+    setRecoveryClock();
+    const f = fixture({
+      status,
+      pending: approval,
+      activityAt: "2026-12-03 03:29:59",
+    });
+    f.backend.agentRunRecover.mockImplementation(async () =>
+      completeRecovery(f),
+    );
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        version: 3,
+        runStatus: "interrupted",
+        waitingFor: null,
+      }),
+    );
+    expect(f.backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+      minActivityAgeSecs: 1800,
+      finalizingEvidence: [],
+    });
+  },
+);
+
+it.each(["例外", "owner 失敗", "ほかの窓の lock"])(
+  "承認の閉鎖が失敗しても、続きは出さず破棄だけ残す（%s）",
+  async (failure) => {
+    setRecoveryClock();
+    const f = fixture({ pending: approval });
+    if (failure === "例外")
+      f.backend.agentRunRecover.mockRejectedValue(new Error());
+    else if (failure === "owner 失敗")
+      f.backend.agentRunRecover.mockResolvedValue('[{"outcome":"failed"}]');
+    else f.backend.agentRunRecover.mockResolvedValue("[]");
+    const read = f.invoke();
+    await vi.advanceTimersByTimeAsync(1001);
+    await expect(read).resolves.toMatchObject(
+      value("found", {
+        runStatus: "interrupted",
+        phase: "not_resumable",
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
+  },
+);
+
+it("承認の閉鎖が期限を超えたら、今の読みは unavailable のまま（master と同じ）", async () => {
+  setRecoveryClock();
+  const f = fixture({ pending: approval });
+  const pending = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValue(pending.promise);
+  const read = f.invoke();
+  await vi.advanceTimersByTimeAsync(1001);
+  await expect(read).resolves.toMatchObject(value("unavailable"));
+  expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+  pending.resolve("[]");
+});
+
+it("承認を閉じられない回は、再開できる候補でも続きを落とし、破棄だけ残す", () => {
+  type Candidate = Parameters<typeof withheldResume>[0];
+  const resumable = {
+    status: "found",
+    runId: "run",
+    version: 2,
+    runStatus: "interrupted",
+    phase: "resumable",
+    waitingFor: "approval",
+    resumable: true,
+    resumeKind: "batch_resume",
+    contentAvailable: true,
+    savedPendingDiscard: false,
+    userMessageComplete: true,
+    reason: null,
+  } as Candidate;
+  expect(withheldResume(resumable)).toMatchObject({
+    runId: "run",
+    version: 2,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    waitingFor: null,
+    reason: null,
+    contentAvailable: true,
+  });
+  expect(
+    withheldResume({ ...resumable, originRoute: "mastra" } as Candidate),
+  ).toMatchObject({ resumable: false, contentAvailable: false });
+  const blocked = {
+    ...resumable,
+    phase: "blocked",
+    resumable: false,
+    resumeKind: null,
+  } as Candidate;
+  expect(withheldResume(blocked)).toBe(blocked);
+});
+
+it.each(["running", "interrupted"])(
+  "保存済みの返答がある回は、承認を閉じて読み直しても続きから再開を出さない（開始 %s）",
+  async (status) => {
+    setRecoveryClock();
+    const f = fixture({
+      status,
+      pending: approval,
+      activityAt: "2026-12-03 03:29:59",
+    });
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: true,
+        assistantContentPresent: true,
+        assistantPartial: false,
+      }),
+    );
+    f.backend.agentRunRecover.mockImplementation(async () =>
+      completeRecovery(f),
+    );
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        runStatus: "interrupted",
+        waitingFor: null,
+        phase: "saved_pending_discard",
+        savedPendingDiscard: true,
+        resumable: false,
+        resumeKind: null,
+      }),
+    );
+    // 閉じた後の版（3）で読み直した回に対して、続きの候補は破棄だけになる。
+    await expect(
+      f.invoke(contentCommand, { ...target, expectedVersion: 3 }),
+    ).resolves.toMatchObject(value("found", { next: "discard" }));
+  },
+);
 
 it("同じ束縛の再試行を間引き、開始から 5 分で再試行できる", async () => {
   setRecoveryClock();

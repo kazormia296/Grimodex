@@ -57,8 +57,8 @@ fn recover(db: &Database) -> Vec<RecoveryResult> {
     agent_runs::recover_other_process_owner(db, &temp_workspace(), "dead", 0, &[]).expect("recover")
 }
 
-/// 同じ起動の中の回収。
-fn recover_same_process(db: &Database) -> Vec<RecoveryResult> {
+/// 起動・作品切替と違い、承認を引き継ぐ低水準の回収。
+fn recover_preserving_approval(db: &Database) -> Vec<RecoveryResult> {
     agent_runs::recover_owner(db, &temp_workspace(), "dead", 0, &[]).expect("recover")
 }
 
@@ -87,6 +87,22 @@ fn assert_closed(db: &Database, id: &str) {
             Some(String::new()),
             None
         )
+    );
+}
+
+/// 引数の全文がある承認は、状態と版だけ変え、request・resolution・target_basis は残す。
+fn assert_cancelled_keeping(
+    db: &Database,
+    id: &str,
+    before: &(String, i64, String, Option<String>, Option<String>),
+) {
+    let after = payload(db, id);
+    assert_eq!(after.0, "cancelled");
+    assert_eq!(after.1, before.1 + 1);
+    assert!(!before.2.is_empty());
+    assert_eq!(
+        (after.2, after.3, after.4),
+        (before.2.clone(), before.3.clone(), before.4.clone())
     );
 }
 
@@ -187,7 +203,7 @@ fn 全文の無い承認待ちは回収で閉じて空になる() {
 }
 
 #[test]
-fn 全文のある承認待ちと台帳で確かめられない行は残る() {
+fn 承認待ちは閉じて引数の無い行だけ空にする() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["args", "missing", "broken", "question"]);
     waiting(&db, "args", json!({"eventId":"event"}), true);
@@ -223,7 +239,8 @@ fn 全文のある承認待ちと台帳で確かめられない行は残る() {
         Ok(())
     })
     .expect("prepare ledgers");
-    let before = interactions(&db);
+    let question = payload(&db, "question");
+    let args = payload(&db, "args");
 
     let recovered = recover(&db);
 
@@ -231,10 +248,11 @@ fn 全文のある承認待ちと台帳で確かめられない行は残る() {
     assert!(recovered
         .iter()
         .all(|result| result.outcome == RecoveryOutcome::Interrupted));
-    assert_eq!(interactions(&db), before);
-    assert!(agent_runs::get_pending_approval(&db, "args")
-        .expect("pending")
-        .is_some());
+    assert_eq!(payload(&db, "question"), question);
+    assert_cancelled_keeping(&db, "args", &args);
+    for id in ["missing", "broken"] {
+        assert_closed(&db, id);
+    }
 }
 
 #[test]
@@ -277,19 +295,33 @@ fn 決定済みの承認の行は回収で変わらない() {
             version += 2;
         }
     }
-    agent_runs::append_tool_calls(&db, "mixed", "dead", vec![entry("pending", json!(null))])
+    agent_runs::update_tool_call(
+        &db,
+        ToolCallUpdate {
+            run_id: "mixed",
+            owner: "dead",
+            execution_id: "approved",
+            tool_call_id: "tool",
+            main_owned_provenance_id: None,
+            capability_state: Some(CapabilityState::Issued),
+            execution_state: None,
+        },
+    )
+    .expect("approved and in flight");
+    agent_runs::append_tool_calls(&db, "mixed", "dead", vec![entry("pending", json!({}))])
         .expect("append");
     open_detached_approval(&db, &open("pending", "mixed", "pending", 4, &basis)).expect("open");
     let ids = ["approved", "only", "rejected"];
     let before = ids.map(|id| payload(&db, id));
     let ledgers = "SELECT run_id,tool_call_ledger FROM agent_runs ORDER BY run_id";
     let ledger_before = rows(&db, ledgers);
+    let pending_before = payload(&db, "pending");
 
     recover(&db);
 
     assert_eq!(ids.map(|id| payload(&db, id)), before);
     assert_eq!(rows(&db, ledgers), ledger_before);
-    assert_eq!(payload(&db, "pending").0, "cancelled");
+    assert_cancelled_keeping(&db, "pending", &pending_before);
     let read = agent_runs::read_run_interactions(
         &db,
         serde_json::from_value(json!({
@@ -315,6 +347,53 @@ fn 決定済みの承認の行は回収で変わらない() {
             (json!("rejected"), json!("rejected")),
         ]
     );
+}
+
+#[test]
+fn 終了時も実行中の台帳と承認済みの行に触らない() {
+    let db = current_schema_memory().unwrap();
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!({}), true);
+    let approved = DetachedApproval {
+        run_id: "r",
+        owner: "dead",
+        run_version: 1,
+        interaction_id: "r",
+        interaction_version: 0,
+        execution_id: EXECUTION_ID,
+        tool_call_id: "tool",
+    };
+    decide_detached_approval(&db, &approved, ApprovalDecision::Approved).unwrap();
+    agent_runs::update_tool_call(
+        &db,
+        ToolCallUpdate {
+            run_id: "r",
+            owner: "dead",
+            execution_id: EXECUTION_ID,
+            tool_call_id: "tool",
+            main_owned_provenance_id: None,
+            capability_state: Some(CapabilityState::Consumed),
+            execution_state: None,
+        },
+    )
+    .unwrap();
+    agent_runs::append_tool_calls(&db, "r", "dead", vec![entry("next", json!({}))]).unwrap();
+    let next = OpenApproval {
+        target_basis: None,
+        ..open("next", "r", "next", 2, &[])
+    };
+    open_detached_approval(&db, &next).unwrap();
+    let preserved = || {
+        (
+            payload(&db, "r"),
+            rows(&db, "SELECT tool_call_ledger FROM agent_runs"),
+        )
+    };
+    let before = preserved();
+    let next_before = payload(&db, "next");
+    interrupt(&db, "r", InterruptReason::AppShutdown);
+    assert_cancelled_keeping(&db, "next", &next_before);
+    assert_eq!(preserved(), before);
 }
 
 #[test]
@@ -345,7 +424,7 @@ fn 中断済みの回の承認待ちは理由を問わず次の起動で閉じ�
             interrupt(&db, "r", reason);
             let before = (runs(&db), interactions(&db));
 
-            assert!(recover_same_process(&db).is_empty());
+            assert!(recover_preserving_approval(&db).is_empty());
             assert_eq!((runs(&db), interactions(&db)), before);
 
             assert!(recover(&db).is_empty());
@@ -356,19 +435,19 @@ fn 中断済みの回の承認待ちは理由を問わず次の起動で閉じ�
 }
 
 #[test]
-fn 同じ起動で中断した回の承認待ちは次の起動まで残る() {
+fn 引き継ぎ用の回収で残った承認待ちも起動時の回収で閉じる() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["r"]);
     waiting(&db, "r", json!(null), false);
     let pending = interactions(&db);
 
     assert_eq!(
-        recover_same_process(&db)[0].outcome,
+        recover_preserving_approval(&db)[0].outcome,
         RecoveryOutcome::Interrupted
     );
     assert_interrupted_by_shutdown(&db, "r");
     assert_eq!(interactions(&db), pending);
-    assert!(recover_same_process(&db).is_empty());
+    assert!(recover_preserving_approval(&db).is_empty());
     assert_eq!(interactions(&db), pending);
     let run = runs(&db);
 
@@ -379,18 +458,87 @@ fn 同じ起動で中断した回の承認待ちは次の起動まで残る() {
 }
 
 #[test]
-fn 期限に満たず進行中のまま残る回の承認待ちは閉じない() {
+fn 直後の再起動は解放された持ち主の承認待ちだけを回収する() {
     let db = current_schema_memory().expect("schema");
-    seed(&db, &["r"]);
-    waiting(&db, "r", json!(null), true);
+    seed(&db, &["detached", "waiting", "fresh"]);
+    waiting(&db, "detached", json!({}), true);
+    waiting(&db, "waiting", json!(null), false);
+    start_mastra(&db, "fresh", "fresh");
+    let workspace = temp_workspace();
+    let lease = agent_runs::try_lock_owner(&workspace, "dead").unwrap();
+    let restart =
+        || agent_runs::recover_other_process_owner(&db, &workspace, "dead", 1800, &[]).unwrap();
     let before = (runs(&db), interactions(&db));
+    let detached_before = payload(&db, "detached");
+    assert!(restart().is_empty());
+    assert_eq!((runs(&db), interactions(&db)), before);
+    drop(lease);
+    assert_eq!(restart().len(), 2);
+    assert_interrupted_by_shutdown(&db, "detached");
+    assert_cancelled_keeping(&db, "detached", &detached_before);
+    assert_interrupted_by_shutdown(&db, "waiting");
+    assert_closed(&db, "waiting");
+    assert_eq!(run_state(&db, "fresh").0, "running");
+}
 
+#[test]
+fn 終了で切り出しを閉じた後は別接続の回答を拒む() {
+    let workspace = temp_workspace();
+    let _lease = agent_runs::try_lock_owner(&workspace, "dead").unwrap();
+    let path = workspace.join("grimodex.db");
+    let db = Database::new(&path).unwrap();
+    db.migrate().unwrap();
+    seed(&db, &["r", "other"]);
+    waiting(&db, "r", json!({}), true);
+    waiting(&db, "other", json!({}), true);
+    let answering = Database::new(&path).unwrap();
+    let pending = agent_runs::get_pending_approval(&answering, "r")
+        .unwrap()
+        .unwrap();
+    let r_before = payload(&db, "r");
+    interrupt(&db, "r", InterruptReason::AppShutdown);
+    assert_cancelled_keeping(&db, "r", &r_before);
+    assert_eq!(payload(&db, "other").0, "pending");
+    let before = (runs(&db), interactions(&db));
+    let late = DetachedApproval {
+        run_id: "r",
+        owner: "dead",
+        run_version: 1,
+        interaction_id: &pending.interaction_id,
+        interaction_version: pending.version,
+        execution_id: &pending.execution_id,
+        tool_call_id: &pending.tool_call_id,
+    };
+    assert!(decide_detached_approval(&answering, &late, ApprovalDecision::Approved).is_err());
+    assert_eq!((runs(&db), interactions(&db)), before);
+}
+
+#[test]
+fn 閉鎖失敗は中断も取り消し同じ会話の開始と承認を拒む() {
+    let db = current_schema_memory().unwrap();
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!({}), true);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_close BEFORE UPDATE ON agent_run_interactions
+             WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'refused'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let before = (runs(&db), interactions(&db));
     assert!(
-        agent_runs::recover_other_process_owner(&db, &temp_workspace(), "dead", 86_400, &[])
-            .expect("recover")
-            .is_empty()
+        agent_runs::recover_other_process_owner(&db, &temp_workspace(), "dead", 1800, &[]).is_err()
     );
-
+    assert!(agent_runs::start_run(&db, &start("next", "r", "new")).is_err());
+    let again = OpenApproval {
+        target_basis: None,
+        ..open("again", "r", EXECUTION_ID, 1, &[])
+    };
+    assert_eq!(
+        open_detached_approval(&db, &again).unwrap_err().to_string(),
+        "AGENT_RUN_PENDING_INTERACTION_EXISTS"
+    );
     assert_eq!((runs(&db), interactions(&db)), before);
 }
 
@@ -399,7 +547,8 @@ fn owner_の_lock_を持つ側がある間は承認待ちを閉じない() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["r"]);
     waiting(&db, "r", json!(null), true);
-    interrupt(&db, "r", InterruptReason::AppShutdown);
+    interrupt(&db, "r", InterruptReason::RendererLost);
+    assert_eq!(payload(&db, "r").0, "pending");
     let workspace = temp_workspace();
     let lock = agent_runs::try_lock_owner(&workspace, "dead").expect("lock");
     let before = (runs(&db), interactions(&db));
@@ -511,4 +660,72 @@ fn 回収の対象の列挙は索引を使う() {
         Ok(())
     })
     .expect("explain");
+}
+
+#[test]
+fn 中断した回の破棄は残った承認待ちを同じ取引で閉じる() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!({}), true);
+    interrupt(&db, "r", InterruptReason::RendererLost);
+    assert_eq!(payload(&db, "r").0, "pending");
+    let (_, version, _) = run_state(&db, "r");
+
+    let state = agent_runs::discard_run(&db, "r", "dead", version).expect("discard");
+
+    assert_eq!(state.status, "discarded");
+    assert_closed(&db, "r");
+}
+
+#[test]
+fn 終了中の回は承認待ちの例外では回収しない() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["r"]);
+    waiting(&db, "r", json!({}), true);
+    // 切り出した承認は回の状態を変えない。承認待ちの行が残ったまま仕上げに入る。
+    let (status, version, _) = run_state(&db, "r");
+    assert_eq!(status, "running");
+    agent_runs::begin_finalizing(
+        &db,
+        "r",
+        "dead",
+        ActiveStatus::Running,
+        version,
+        TerminalOutcome::Completed,
+        "assistant",
+    )
+    .expect("begin finalizing");
+    assert_eq!(payload(&db, "r").0, "pending");
+    let before = (runs(&db), interactions(&db));
+
+    let recovered =
+        agent_runs::recover_other_process_owner(&db, &temp_workspace(), "dead", 1800, &[])
+            .expect("recover");
+
+    assert!(recovered.is_empty());
+    assert_eq!((runs(&db), interactions(&db)), before);
+    assert_eq!(run_state(&db, "r").0, "finalizing");
+}
+
+#[test]
+fn 台帳の中身が壊れていれば回収は止めず空にして閉じる() {
+    // 文字列でない値と、UTF-8 でない文字列。どちらも json_valid を通る形にしてある。
+    for corrupt in [
+        "UPDATE agent_runs SET tool_call_ledger=CAST(tool_call_ledger AS BLOB) WHERE run_id='r'",
+        r#"UPDATE agent_runs SET tool_call_ledger=CAST(CAST('[{"toolCallId":"tool","x":"' AS BLOB) || X'FF' || CAST('"}]' AS BLOB) AS TEXT) WHERE run_id='r'"#,
+    ] {
+        let db = current_schema_memory().expect("schema");
+        seed(&db, &["r"]);
+        waiting(&db, "r", json!({"eventId":"event"}), true);
+        db.with_conn(|conn| {
+            conn.execute_batch(corrupt)?;
+            Ok(())
+        })
+        .expect("corrupt ledger");
+
+        assert_eq!(recover(&db).len(), 1);
+
+        assert_interrupted_by_shutdown(&db, "r");
+        assert_closed(&db, "r");
+    }
 }

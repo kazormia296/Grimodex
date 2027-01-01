@@ -106,9 +106,9 @@ vi.mock("@/features/editor/editorInputReady", () => ({
     ]),
   markEditorInputReady: mockMarkEditorInputReady,
 }));
-vi.mock("@/features/attribution/api", () => ({
+vi.mock("@/features/attribution/api", async (original) => ({
+  ...(await original<typeof import("@/features/attribution/api")>()),
   loadAuthorshipSpans: mockLoadAuthorshipSpans,
-  spansToMarkData: vi.fn().mockReturnValue([]),
 }));
 vi.mock("@/features/editor/useCodexHighlight", () => ({
   useCodexHighlight: vi.fn(),
@@ -460,6 +460,54 @@ beforeEach(() => {
   // グローバル単一 store / オーナーはテスト間で漏らさない。
   useInlineAiStore.getState().reset();
   useLinearEditorStore.getState().setInlineAiOwner(null);
+});
+
+describe("LinearSceneBlock: 作者の印", () => {
+  it.each([true, false])("本文の印あり=%s での読込み", async (marked) => {
+    const attrs = {
+      source: "unknown",
+      model: "m",
+      chatMessageId: "chat",
+      traceId: "trace",
+      timestamp: "2026-01-01T00:00:00Z",
+      manualOverride: true,
+      originalLength: 2,
+      toolName: "tool",
+      toolVersion: "1",
+    };
+    mockLoadSceneFull.mockResolvedValue(
+      sceneFull(
+        JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "甲",
+                  marks: marked ? [{ type: "authorship", attrs }] : [],
+                },
+                { type: "text", text: "乙" },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    mockLoadAuthorshipSpans.mockResolvedValue([
+      { fromPos: 1, toPos: 3, source: "ai" },
+    ]);
+    renderBlock({ isActive: true });
+    await waitFor(() => expect(mockMarkEditorInputReady).toHaveBeenCalled());
+    const doc = lastEditor().state.doc;
+    expect(doc.textContent).toBe("甲乙");
+    expect(doc.nodeAt(1)?.marks[0]?.attrs).toEqual(
+      marked ? attrs : expect.objectContaining({ source: "ai" }),
+    );
+    expect(doc.nodeAt(2)?.marks.length).toBe(marked ? 0 : 1);
+    expect(mockPersist).not.toHaveBeenCalled();
+  });
 });
 
 describe("LinearSceneBlock: 本文消失ガード", () => {

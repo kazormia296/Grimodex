@@ -1,4 +1,9 @@
-import type { loadAuthorshipSpans } from "@/features/attribution/api";
+import type { Node } from "@tiptap/pm/model";
+import type { Transaction } from "@tiptap/pm/state";
+import {
+  spansToMarkData,
+  type loadAuthorshipSpans,
+} from "@/features/attribution/api";
 import type { loadForeshadowAnchors } from "@/features/foreshadow/saveAnchors";
 import type { listAnnotationsForScene } from "@/features/post-effect/api";
 
@@ -52,6 +57,20 @@ export function clampMarkRange(
   const clampedFrom = Math.min(from, docSize);
   const clampedTo = Math.min(to, docSize);
   return clampedFrom < clampedTo ? { from: clampedFrom, to: clampedTo } : null;
+}
+
+// 本文に作者の印がない場面だけ、保存済みの行を読み込む。
+export function prepareAuthorshipFallback(doc: Node, spans: SpansValue) {
+  const type = doc.type.schema.marks.authorship;
+  if (!spans.length || !type || doc.rangeHasMark(0, doc.content.size, type)) {
+    return null;
+  }
+  return (tr: Transaction) => {
+    for (const { from, to, attrs } of spansToMarkData(spans)) {
+      const range = clampMarkRange(from, to, tr.doc.content.size);
+      if (range) tr.addMark(range.from, range.to, type.create(attrs));
+    }
+  };
 }
 
 export function resolveAnchorLoads(
