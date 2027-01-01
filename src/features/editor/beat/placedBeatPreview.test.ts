@@ -1,6 +1,7 @@
 import { Schema } from "@tiptap/pm/model";
 import { describe, it, expect } from "vitest";
 import {
+  clipPreview,
   extractPlacedBeatPreview,
   extractPlacedBeatPreviewFromDoc,
   extractPlacedBeatPreviewFromString,
@@ -84,6 +85,13 @@ describe("extractPlacedBeatPreviewFromString", () => {
     expect(JSON.parse(extractPlacedBeatPreviewFromString(json))).toEqual([
       "from-string",
     ]);
+  });
+});
+
+describe("長さを指定した切り方", () => {
+  it("指定した長さの境界でもサロゲートペアの直前で切る", () => {
+    expect(clipPreview(`${"あ".repeat(9)}𠮷続き`, 10)).toBe("あ".repeat(9));
+    expect(clipPreview("あ".repeat(12), 10)).toBe("あ".repeat(10));
   });
 });
 

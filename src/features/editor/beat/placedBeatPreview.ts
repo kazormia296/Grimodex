@@ -4,12 +4,12 @@ const MAX_BEATS = 8;
 const MAX_CHARS_PER_BEAT = 60;
 
 /**
- * UTF-16 で MAX_CHARS_PER_BEAT 単位まで切る。境界がサロゲートペアの途中になる時は
+ * UTF-16 で max 単位（既定は MAX_CHARS_PER_BEAT）まで切る。境界がサロゲートペアの途中になる時は
  * ペアの直前で切る（対を欠いた値は、版の復元の JSON 検証を通らない）。
  */
-function clipPreview(text: string): string {
-  const splitsPair = (text.codePointAt(MAX_CHARS_PER_BEAT - 1) ?? 0) > 0xffff;
-  return text.slice(0, MAX_CHARS_PER_BEAT - (splitsPair ? 1 : 0));
+export function clipPreview(text: string, max = MAX_CHARS_PER_BEAT): string {
+  const splitsPair = (text.codePointAt(max - 1) ?? 0) > 0xffff;
+  return text.slice(0, max - (splitsPair ? 1 : 0));
 }
 
 /**
