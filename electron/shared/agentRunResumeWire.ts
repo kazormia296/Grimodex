@@ -130,6 +130,7 @@ export type AgentRunInterruptedStatus = {
   savedPendingDiscard: boolean;
   userMessageComplete: boolean;
   canDiscardUnreadable?: true;
+  canDiscardUnfinished?: true;
   reason: InterruptedReason | null;
 };
 
@@ -341,14 +342,14 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "savedPendingDiscard",
       "userMessageComplete",
       ...(value.canDiscardUnreadable === true ? ["canDiscardUnreadable"] : []),
+      ...(value.canDiscardUnfinished === true ? ["canDiscardUnfinished"] : []),
       "reason",
     ]) &&
     isBoundedId(value.runId) &&
     isAgentRunReadVersion(value.version) &&
     isAgentRunReadWord(INTERRUPTED_RUN_STATUSES, value.runStatus) &&
     (value.originRoute === undefined ||
-      ((value.runStatus === "interrupted" ||
-        (recovery && value.waitingFor === "approval")) &&
+      ((value.runStatus === "interrupted" || recovery) &&
         !resumable &&
         value.contentAvailable === false)) &&
     isAgentRunReadWord(INTERRUPTED_PHASES, value.phase) &&
@@ -368,6 +369,12 @@ function isStatusResult(value: Record<string, unknown>): boolean {
     value.savedPendingDiscard === (value.phase === "saved_pending_discard") &&
     typeof value.contentAvailable === "boolean" &&
     typeof value.userMessageComplete === "boolean" &&
+    (value.canDiscardUnfinished === undefined ||
+      (value.canDiscardUnfinished === true &&
+        recovery &&
+        value.runStatus !== "finalizing" &&
+        value.contentAvailable === false &&
+        value.userMessageComplete)) &&
     (value.canDiscardUnreadable === undefined ||
       (value.canDiscardUnreadable === true &&
         value.runStatus === "interrupted" &&

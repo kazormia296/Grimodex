@@ -3,6 +3,7 @@ import type { AgentRunEntry } from "./agentRunInterruptionEntry";
 
 export interface AgentRunDiscardConfirmRequest {
   entry: AgentRunEntry;
+  unfinished?: boolean;
   savingStoppedTurn: boolean;
   savesRequest: boolean;
   keepsReply: boolean;

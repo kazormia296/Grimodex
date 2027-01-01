@@ -160,7 +160,7 @@ interface InterruptedRunScope {
   ): void;
   close(
     input: { runId: string; version: number } & (
-      | { status: "discarded"; discardReplyOnly?: boolean }
+      | { status: "discarded"; discardMode?: "replyOnly" | "unfinished" }
       | { status: "cancelled"; minActivityAgeSecs?: number }
     ),
   ): Promise<"discarded" | "finished">;
@@ -173,6 +173,7 @@ type Backend = RunBackend &
     NapiBackendLike,
     | "agentRunTouchActivity"
     | "agentRunDiscard"
+    | "agentRunDiscardUnfinished"
     | "agentRunWriteCheckpoint"
     | "agentRunClaim"
   > &
@@ -1738,15 +1739,19 @@ export function createAgentRunRecorder({
           assertAdmission(scope);
           const { runId, version, status } = input;
           const discard = status === "discarded";
-          const write = discard
-            ? backend.agentRunDiscard
-            : backend.agentRunFinishFinalizing;
+          const write = !discard
+            ? backend.agentRunFinishFinalizing
+            : input.discardMode === "unfinished"
+              ? backend.agentRunDiscardUnfinished
+              : backend.agentRunDiscard;
           if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
           const payload = discard
             ? {
                 runId,
                 version,
-                ...(input.discardReplyOnly ? { replyOnly: true } : {}),
+                ...(input.discardMode === "replyOnly"
+                  ? { replyOnly: true }
+                  : {}),
               }
             : input.minActivityAgeSecs === undefined
               ? { runId, version }

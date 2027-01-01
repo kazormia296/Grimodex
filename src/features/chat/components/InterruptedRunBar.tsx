@@ -24,7 +24,7 @@ interface SelectedRun {
 
 export default function InterruptedRunBar() {
   const { t } = useTranslation();
-  const interruption = useInterruptedRun();
+  const interruption = useInterruptedRun(true);
   const saving = useAgentRunInterruptionStore((state) => state.saving);
   const resume = useAgentRunInterruptionStore((state) => state.resume);
   const retrySave = useAgentRunInterruptionStore((state) => state.retrySave);
@@ -103,6 +103,7 @@ export default function InterruptedRunBar() {
   const canResume = run.phase === "resumable";
   const restrictedKey = JSON.stringify([selection.key, run.runId]);
   const waitingForSave = run.phase === "waiting_for_save_replay";
+  const waitingForRecovery = run.phase === "waiting_for_recovery";
   const expanded =
     opened?.selection === selection &&
     opened.runId === run.runId &&
@@ -110,6 +111,11 @@ export default function InterruptedRunBar() {
   let message;
   if (isResuming) {
     message = "agentRunInterrupt.resuming";
+  } else if (waitingForRecovery) {
+    message =
+      run.userMessageComplete || run.runStatus === "finalizing"
+        ? "agentRunInterrupt.recoveryHint"
+        : "agentRunInterrupt.discardUnsavedRequest";
   } else if (saving && waitingForSave) {
     message = "agentRunInterrupt.savingStoppedTurn";
   } else if (run.phase === "blocked" || run.phase === "not_resumable") {
@@ -129,7 +135,11 @@ export default function InterruptedRunBar() {
       className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
     >
       <h3 id={headingId} className="font-medium">
-        {t("agentRunInterrupt.title")}
+        {t(
+          waitingForRecovery
+            ? "agentRunInterrupt.previousRunUnverified"
+            : "agentRunInterrupt.title",
+        )}
       </h3>
       <p className="text-muted-foreground">{t(message)}</p>
       {run.phase === "not_resumable" &&
@@ -203,7 +213,7 @@ export default function InterruptedRunBar() {
           {t("agentRunInterrupt.resume")}
         </button>
       )}
-      {!waitingForSave && (
+      {!waitingForSave && (!waitingForRecovery || run.canDiscardUnfinished) && (
         <button
           type="button"
           disabled={saving || isResuming}
@@ -217,6 +227,9 @@ export default function InterruptedRunBar() {
                 typeof current === "object" &&
                 "runId" in current &&
                 "version" in current &&
+                (!waitingForRecovery ||
+                  (current.status === "found" &&
+                    current.canDiscardUnfinished === true)) &&
                 current.runId === run.runId &&
                 current.version === run.version
               );
@@ -226,7 +239,7 @@ export default function InterruptedRunBar() {
           {t("agentRunInterrupt.discard")}
         </button>
       )}
-      {run.contentAvailable && !isResuming && (
+      {!waitingForRecovery && run.contentAvailable && !isResuming && (
         <>
           <button
             type="button"

@@ -51,7 +51,12 @@ const RECOVERY_RETRY_INTERVAL_MS = 5 * 60_000;
 type Recovery = ReturnType<AgentRunLifecycle["recorder"]["recoverWorkspace"]>;
 const recoveryRetries = new WeakMap<
   AgentRunLifecycle,
-  { binding: string; startedAt: number; pending?: Recovery }
+  {
+    binding: string;
+    startedAt: number;
+    startedWall: number;
+    pending?: Recovery;
+  }
 >();
 
 const TERMINAL_REASONS = {
@@ -816,10 +821,28 @@ function canDiscardUnreadable(
   );
 }
 
+function recoveryFloorAt(activityAt: unknown) {
+  // SQLite の datetime('now') は UTC。書込み時の下限は Native が再検証する。
+  return typeof activityAt === "string"
+    ? Date.parse(activityAt.replace(" ", "T") + "Z") +
+        AGENT_RUN_TAKEOVER_STALE_SECS * 1_000
+    : NaN;
+}
+
+function canDiscardUnfinished(reader: Reader, row: RunView, floorAt: number) {
+  return (
+    isWord(["running", "waiting_user", "waiting_approval"], row.status) &&
+    !row.ownedByCaller &&
+    floorAt <= Date.now() &&
+    !reader.port.isDriving(row.runId, row.chatSessionId, row.turnId)
+  );
+}
+
 async function projectStatus(
   reader: Reader,
   request: Scope,
   row: RunView,
+  floorAt: number,
   checks?: ResumeChecks,
 ): Promise<Status> {
   const state = await classify(reader, request, row, checks);
@@ -838,6 +861,9 @@ async function projectStatus(
   return {
     status: "found",
     ...(unreadable ? { canDiscardUnreadable: true } : {}),
+    ...(userMessageComplete && canDiscardUnfinished(reader, row, floorAt)
+      ? { canDiscardUnfinished: true }
+      : {}),
     runId: row.runId,
     version: row.version,
     runStatus: row.status,
@@ -853,13 +879,24 @@ async function projectStatus(
   };
 }
 
-function retryRecovery(lifecycle: AgentRunLifecycle, reader: Reader) {
+function retryRecovery(
+  lifecycle: AgentRunLifecycle,
+  reader: Reader,
+  floorAt: number,
+) {
   const { binding } = reader;
   const previous = recoveryRetries.get(lifecycle);
   const now = performance.now();
+  const startedWall = Date.now();
+  if (!(floorAt <= startedWall)) return;
   if (previous?.binding === binding) {
     if (previous.pending) return previous.pending;
-    if (now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS) return;
+    // 前回の開始後にこの回が下限を迎えた場合だけ、間隔を待たない。
+    if (
+      previous.startedWall >= floorAt &&
+      now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS
+    )
+      return;
   }
 
   const recover = async () =>
@@ -867,7 +904,11 @@ function retryRecovery(lifecycle: AgentRunLifecycle, reader: Reader) {
       minActivityAgeSecs: AGENT_RUN_TAKEOVER_STALE_SECS,
     });
   reader.check();
-  const attempt: NonNullable<typeof previous> = { binding, startedAt: now };
+  const attempt: NonNullable<typeof previous> = {
+    binding,
+    startedAt: now,
+    startedWall,
+  };
   recoveryRetries.set(lifecycle, attempt);
   attempt.pending = recover().finally(() => {
     attempt.pending = undefined;
@@ -913,17 +954,12 @@ export async function readInterruptedStatus(
           version: view.version,
         };
       }
-      before = await projectStatus(reader, request, view, checks);
+      const floorAt = recoveryFloorAt(activityAt);
+      before = await projectStatus(reader, request, view, floorAt, checks);
       reader.check();
-      // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
-      const stale =
-        typeof activityAt === "string" &&
-        Date.parse(activityAt.replace(" ", "T") + "Z") <=
-          Date.now() - AGENT_RUN_TAKEOVER_STALE_SECS * 1_000;
-      if (view.ownedByCaller || view.status === "interrupted" || !stale)
-        return before;
+      if (view.ownedByCaller || view.status === "interrupted") return before;
 
-      const recovery = retryRecovery(lifecycle, reader);
+      const recovery = retryRecovery(lifecycle, reader, floorAt);
       if (!recovery) return before;
       const result = await reader
         .waitBeforeDeadline(recovery)
@@ -952,7 +988,13 @@ export async function readInterruptedStatus(
     try {
       const refreshed = await discoverRun(reader, request);
       const after = refreshed
-        ? await projectStatus(reader, request, refreshed.view, checks)
+        ? await projectStatus(
+            reader,
+            request,
+            refreshed.view,
+            recoveryFloorAt(refreshed.activityAt),
+            checks,
+          )
         : ({ status: "none" } as const);
       reader.check();
       return after;
@@ -1111,8 +1153,24 @@ export async function closeInterruptedAfterPreserve(
     const { runId, expectedVersion, historyCutMessageId } = request;
     const result = await reader.waitBeforeDeadline(
       reader.port.enqueueClose(runId, async (): Promise<Close> => {
-        const { view: row } = await reader.readView(runId);
-        if (row.version !== expectedVersion) return { status: "conflict" };
+        const { view: row, activityAt } = await reader.readView(runId);
+        if (row.version !== expectedVersion || row.status !== ref.status)
+          return { status: "conflict" };
+        if (canDiscardUnfinished(reader, row, recoveryFloorAt(activityAt))) {
+          if (
+            historyCutMessageId !== undefined ||
+            !(await readPersistence(reader, request, row)).userMessageComplete
+          )
+            return { status: "conflict" };
+          reader.check();
+          const status = await reader.port.close({
+            runId,
+            version: row.version,
+            status: "discarded",
+            discardMode: "unfinished",
+          });
+          return { status };
+        }
         const state = await classify(reader, request, row);
         if (state?.plan === "unavailable") {
           if (historyCutMessageId !== undefined || !state.userMessageComplete)
@@ -1141,7 +1199,7 @@ export async function closeInterruptedAfterPreserve(
             runId,
             version: row.version,
             status: "discarded",
-            discardReplyOnly: true,
+            discardMode: "replyOnly",
           });
           return status === "discarded"
             ? { status: "discarded_unreadable" }
