@@ -11735,6 +11735,66 @@ pub fn agent_event_delete_with_request_impl(
     agent_event_delete_with_request_and_authority_impl(db, payload, request_id, None, via)
 }
 
+// 出来事が消えた後は、不一致だけを「見つからない」と扱い、読み取りの失敗は返す。
+fn replay_idempotent_event(
+    db: &Database,
+    surface: Option<&str>,
+    request_id: &str,
+    domain: &str,
+    conflict_marker: &str,
+    request_hash: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<Value>> {
+    if surface != Some("mcp") || request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let request = IdempotencyRequest {
+        domain,
+        request_id: Some(request_id),
+        payload_hash: &request_hash()?,
+        conflict_marker,
+    };
+    match db.with_conn(|conn| {
+        let Some(existing) = load_idempotent_response(conn, &request)? else {
+            return Ok(None);
+        };
+        ensure_mcp_replay_surface(conn, &existing, surface, conflict_marker)?;
+        Ok(Some(existing))
+    }) {
+        Err(error) if error.to_string().contains(conflict_marker) => Ok(None),
+        result => result,
+    }
+}
+
+pub fn agent_event_update_replay(
+    db: &Database,
+    payload: &AgentEventUpdatePayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_update",
+        "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+        || event_update_request_hash(payload),
+    )
+}
+
+pub fn agent_event_participants_replay(
+    db: &Database,
+    payload: &AgentEventParticipantsPayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_participants",
+        "AGENT_EVENT_PARTICIPANTS_IDEMPOTENCY_CONFLICT",
+        || event_participants_request_hash(payload),
+    )
+}
+
 /// MCP の出来事の削除の再送を、保存された結果で返す。
 ///
 /// 出来事が無い時にだけ呼ぶ。要求の番号・作品・道具・引数の要約（ハッシュ）が全部同じで、
@@ -11745,36 +11805,14 @@ pub fn agent_event_delete_replay(
     payload: &AgentEventIdPayload,
     request_id: &str,
 ) -> anyhow::Result<Option<Value>> {
-    if payload.surface.as_deref() != Some("mcp") {
-        return Ok(None);
-    }
-    let payload_hash = event_delete_request_hash(payload)?;
-    let request = IdempotencyRequest {
-        domain: "agent_event_delete",
-        request_id: Some(request_id),
-        payload_hash: &payload_hash,
-        conflict_marker: "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
-    };
-    // 不一致は従来の断り方に任せる（None）。読み取りの失敗は握りつぶさず、writer と同じく返す。
-    let is_mismatch = |error: &anyhow::Error| error.to_string().contains(request.conflict_marker);
-    db.with_conn(|conn| {
-        let existing = match load_idempotent_response(conn, &request) {
-            Ok(Some(existing)) => existing,
-            Ok(None) => return Ok(None),
-            Err(error) if is_mismatch(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        match ensure_mcp_replay_surface(
-            conn,
-            &existing,
-            payload.surface.as_deref(),
-            request.conflict_marker,
-        ) {
-            Ok(()) => Ok(Some(existing)),
-            Err(error) if is_mismatch(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    })
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_delete",
+        "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
+        || event_delete_request_hash(payload),
+    )
 }
 
 pub fn agent_event_delete_with_authority_impl(
@@ -12965,6 +13003,41 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
     })
 }
 
+fn replay_event_journal(
+    db: &Database,
+    surface: Option<&str>,
+    request_id: &str,
+    conflict_marker: &str,
+    request_hash: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<Value>> {
+    if surface != Some("mcp") || request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let hash = request_hash()?;
+    db.with_conn(|conn| {
+        match existing_request_result(conn, request_id, &hash, conflict_marker, surface) {
+            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
+            Ok(None) => Ok(None),
+            Err(error) if error.to_string().contains(conflict_marker) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+pub fn agent_scene_event_replay(
+    db: &Database,
+    payload: &AgentSceneEventPayload,
+    link: bool,
+) -> anyhow::Result<Option<Value>> {
+    replay_event_journal(
+        db,
+        payload.surface.as_deref(),
+        &payload.request_id,
+        "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+        || scene_event_request_hash(payload, link, None),
+    )
+}
+
 const EVENT_RELATION_CONFLICT: &str = "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT";
 
 /// 原因か結果が消えた後、同じ MCP 要求の保存済みの結果だけを返す。
@@ -12973,24 +13046,13 @@ pub fn agent_event_relation_replay(
     payload: &AgentEventRelationPayload,
     add: bool,
 ) -> anyhow::Result<Option<Value>> {
-    if payload.surface.as_deref() != Some("mcp") || payload.request_id.trim().is_empty() {
-        return Ok(None);
-    }
-    let request_hash = event_relation_request_hash(payload, add)?;
-    db.with_conn(|conn| {
-        match existing_request_result(
-            conn,
-            &payload.request_id,
-            &request_hash,
-            EVENT_RELATION_CONFLICT,
-            payload.surface.as_deref(),
-        ) {
-            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
-            Ok(None) => Ok(None),
-            Err(error) if error.to_string().contains(EVENT_RELATION_CONFLICT) => Ok(None),
-            Err(error) => Err(error),
-        }
-    })
+    replay_event_journal(
+        db,
+        payload.surface.as_deref(),
+        &payload.request_id,
+        EVENT_RELATION_CONFLICT,
+        || event_relation_request_hash(payload, add),
+    )
 }
 
 pub fn agent_event_relation_mutate_impl(
