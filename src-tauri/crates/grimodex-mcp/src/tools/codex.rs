@@ -396,12 +396,40 @@ pub async fn update_codex_entry(
         None
     };
 
-    let content_pm = if let Some(md) = &params.content {
+    let project_id = server.project_id();
+    let request_id = params.request_id.trim();
+    if request_id.is_empty() {
+        return Err(ErrorData::invalid_params(
+            "request_id must not be empty",
+            None,
+        ));
+    }
+    let (content_pm, body_request) = if let Some(md) = &params.content {
         sanitize::validate_content_size(md)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        Some(sanitize::markdown_to_prosemirror(md))
+        let current = {
+            let conn = server.conn.lock().map_err(internal_err)?;
+            db::get_codex_entry_full(&conn, &project_id, &params.entry_id).map_err(internal_err)?
+        };
+        let md = sanitize::strip_control_chars(md);
+        let doc = serde_json::from_str::<serde_json::Value>(&current.content)
+            .ok()
+            .filter(|doc| doc["type"] == "doc")
+            .unwrap_or_else(|| serde_json::json!({"type":"doc"}));
+        let edit = grimodex_core::codex_body::edit_body(doc, &md);
+        let request = grimodex_db::agent_writes::McpCodexBodyRequest {
+            version: current.summary.version,
+            plain: grimodex_core::codex_body::plain_doc(&md).to_string(),
+        };
+        (Some(edit), Some(request))
     } else {
-        None
+        let conn = server.conn.lock().map_err(internal_err)?;
+        if db::codex_entry_is_base_hidden(&conn, &project_id, &params.entry_id)
+            .map_err(internal_err)?
+        {
+            return Err(internal_err("Codex entry not found"));
+        }
+        (None, None)
     };
 
     let mut spans = Vec::new();
@@ -420,12 +448,11 @@ pub async fn update_codex_entry(
             lanes.push(Some("summary".to_string()));
         }
     }
-    if let Some(ref c) = content_pm {
-        let content_text_len = grimodex_core::pm_text::pm_doc_text_len(c);
-        if content_text_len > 0 {
+    if let Some(edit) = &content_pm {
+        for range in &edit.new_text {
             spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
-                from_pos: 0,
-                to_pos: content_text_len,
+                from_pos: range.start,
+                to_pos: range.end,
                 source: "ai".to_string(),
                 model: Some(grimodex_core::writes::LANE_CONTENT_MODEL.to_string()),
                 timestamp: None,
@@ -435,29 +462,7 @@ pub async fn update_codex_entry(
             lanes.push(Some("content".to_string()));
         }
     }
-    let span_ref = if spans.is_empty() {
-        None
-    } else {
-        Some(spans.as_slice())
-    };
-
-    let request_id = params.request_id.trim();
-    if request_id.is_empty() {
-        return Err(ErrorData::invalid_params(
-            "request_id must not be empty",
-            None,
-        ));
-    }
-    let project_id = server.project_id();
-    {
-        let conn = server.conn.lock().map_err(internal_err)?;
-        if db::codex_entry_is_base_hidden(&conn, &project_id, &params.entry_id)
-            .map_err(internal_err)?
-        {
-            return Err(internal_err("Codex entry not found"));
-        }
-    }
-    let write = grimodex_db::agent_writes::agent_codex_update_with_request_impl(
+    let write = grimodex_db::agent_writes::mcp_codex_update_impl(
         &server.conn,
         grimodex_db::agent_writes::AgentCodexUpdatePayload {
             project_id,
@@ -468,7 +473,7 @@ pub async fn update_codex_entry(
             type_slug: None,
             name,
             summary,
-            content: content_pm,
+            content: content_pm.map(|edit| edit.doc.to_string()),
             timelapse_doc_step_coverage: None,
             aliases: aliases_str,
             excluded_aliases: None,
@@ -482,11 +487,12 @@ pub async fn update_codex_entry(
             model: None,
             chat_message_id: None,
             trace_id: None,
-            authorship_spans: span_ref.map(|items| items.to_vec()),
+            authorship_spans: (!spans.is_empty()).then_some(spans),
             authorship_span_lanes: Some(lanes),
         },
-        Some(request_id),
+        request_id,
         tags,
+        body_request,
     )
     .map_err(|error| {
         if error.is::<grimodex_db::agent_writes::CodexUpdateVersionConflict>() {
