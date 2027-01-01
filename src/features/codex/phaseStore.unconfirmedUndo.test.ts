@@ -61,7 +61,7 @@ beforeEach(() => {
       row.label = payload.label ?? row.label;
       if (payload.summaryOverride !== undefined) {
         row.summaryOverride =
-          payload.origin === "human"
+          payload.origin === "human" && payload.summaryOverride !== null
             ? summaryDocFromPlain(payload.summaryOverride)
             : payload.summaryOverride;
       }
@@ -81,9 +81,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function writeWithoutReadback(
-  patch: Patch = { summaryOverride: "入力" },
-) {
+/** 次の書込みの前の読みだけを通し、書込み後の読み直しを 2 回失敗させる。 */
+function failReadback() {
   const fail = vi.fn(() => {
     throw new Error("読込失敗");
   });
@@ -91,6 +90,18 @@ async function writeWithoutReadback(
     .mockImplementationOnce(() => [{ ...row }])
     .mockImplementationOnce(fail)
     .mockImplementationOnce(fail);
+  return fail;
+}
+
+const creates = () =>
+  invoke.mock.calls
+    .map(([, args]) => args?.payload)
+    .filter((payload) => payload?.operation === "phase.create");
+
+async function writeWithoutReadback(
+  patch: Patch = { summaryOverride: "入力" },
+) {
+  const fail = failReadback();
   const local = await update(patch);
   expect(fail).toHaveBeenCalledTimes(2);
   expect(local).toMatchObject({ ...patch, version: row.version });
@@ -154,6 +165,48 @@ it("削除時の概要が未確認なら Undo で段階を作り直さない", a
   await writeWithoutReadback();
   await store().deletePhase(initial.id);
   expect(store().phasesByEntry.entry).toEqual([]);
+  await expectRefusedUndo();
+});
+
+it("概要を外した後に読み直せなくても、削除の Undo は段階を戻す", async () => {
+  await update({ summaryOverride: "最初" });
+  await writeWithoutReadback({ summaryOverride: null });
+  await store().deletePhase(initial.id);
+  await history().undo();
+  expect(creates()).toEqual([
+    expect.objectContaining({ origin: "undo", summaryOverride: null }),
+  ]);
+  expect(store().phasesByEntry.entry).toHaveLength(1);
+});
+
+it.each(["undo", "redo"] as const)(
+  "%s の後に読み直せなくても、削除の Undo は送った保存済みの概要を戻す",
+  async (direction) => {
+    await update({ summaryOverride: "最初" });
+    await update({ summaryOverride: "次" });
+    if (direction === "redo") await history().undo();
+    failReadback();
+    await history()[direction]();
+    expect(isPhaseUnverified(initial.id)).toBe(true);
+    await store().deletePhase(initial.id);
+    await history().undo();
+    expect(creates()).toEqual([
+      expect.objectContaining({
+        origin: "undo",
+        summaryOverride: summaryDocFromPlain(
+          direction === "undo" ? "最初" : "次",
+        ),
+      }),
+    ]);
+  },
+);
+
+it("未確認の概要は、ラベルの Undo の後に読み直せなくても未確認のまま", async () => {
+  await writeWithoutReadback();
+  await writeWithoutReadback({ label: "変更" });
+  failReadback();
+  await history().undo();
+  await store().deletePhase(initial.id);
   await expectRefusedUndo();
 });
 
