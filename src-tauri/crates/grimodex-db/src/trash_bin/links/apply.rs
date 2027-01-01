@@ -174,6 +174,14 @@ pub(super) fn write(
                 owner.insert(name, row, index, &mut reveals, &mut outcome)?
             };
             if let Some(reason) = reason {
+                // 章の取り消しは場面を一つずつ戻す。組の行は両方の場面の控えにあり、後の場面が結ぶ。
+                if reason == MISSING
+                    && name == "payoffSupport"
+                    && id == original
+                    && owner.support_peer_awaits_undo(row)?
+                {
+                    continue;
+                }
                 outcome.skip(name, reason, 1);
             }
         }

@@ -261,6 +261,26 @@ fn 復元した文書に収まらない回収位置は場面ごと見送る() ->
 }
 
 #[test]
+fn 主の回収行も復元した文書に収まる時だけ入れる() -> anyhow::Result<()> {
+    for (body, kept) in [
+        (BODY, 1),
+        (r#"{"type":"doc","content":[{"type":"paragraph"}]}"#, 0),
+    ] {
+        let db = fixture("scene")?;
+        scene_sql(&db, "INSERT INTO foreshadow_payoffs(id,foreshadow_id,scene_id,is_primary,from_pos,to_pos,semantic_key,created_at,updated_at)
+            VALUES ('p','f','s',1,1,3,'f|s|1|3',6,7);")?;
+        trash_scene(&db, body)?;
+        let result = restore(&db, restore_request("item"))?;
+        assert_eq!(count(&db, "SELECT count(*) FROM foreshadow_payoffs")?, kept);
+        assert_eq!(result.skipped_links.is_empty(), kept == 1, "{result:?}");
+        if kept == 0 {
+            assert_eq!(payoff(&db)?[0], Value::Null);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn 位置欄のない旧控えは残った範囲を使い壊れた控えは一件だけ見送る() -> anyhow::Result<()> {
     for old in [true, false] {
         let db = fixture("scene")?;

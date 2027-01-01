@@ -141,6 +141,30 @@ impl Owner<'_> {
         })
     }
 
+    /// 同じ削除で消えた相手の場面がまだ戻っておらず、その控えも同じ組を持つか。
+    pub(super) fn support_peer_awaits_undo(&self, row: &Value) -> anyhow::Result<bool> {
+        let (Some(setup), Some(payoff)) = (key(row, "setup_id"), key(row, "payoff_id")) else {
+            return Ok(false);
+        };
+        if self.kind != "scene" {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM trash_link_snapshots a JOIN trash_link_snapshots b
+                  USING(project_id,kind,journal_id)
+                JOIN json_each(CASE WHEN json_valid(b.rows_json) THEN b.rows_json END,
+                               '$.rows.payoffSupport') AS r
+                WHERE a.project_id=?1 AND a.kind='scene' AND a.original_id=?2 AND b.original_id<>?2
+                  AND NOT EXISTS(SELECT 1 FROM tree_nodes WHERE id=b.original_id)
+                  AND CASE WHEN r.type='object' THEN
+                    r.value->>'setup_id'=?3 AND r.value->>'payoff_id'=?4 END
+            )",
+            [self.project, self.original, setup, payoff],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(super) fn connect(
         &self,
         name: &str,
@@ -155,9 +179,7 @@ impl Owner<'_> {
             return Ok(Some(UNREADABLE));
         };
         let undo_edge = name == "mapEdge" && self.id == self.original;
-        // 仕込みと回収の組も、線と同じく「同じ取り消しの中で相手の場面を待つ」場合は数えない。
-        let support_edge = name == "payoffSupport" && self.id == self.original;
-        if (undo_edge || support_edge) && self.map_peer_awaits_undo(kind, peer)? {
+        if undo_edge && self.map_peer_awaits_undo(kind, peer)? {
             return Ok(None);
         }
         let id = match self.resolve(kind, peer)? {
