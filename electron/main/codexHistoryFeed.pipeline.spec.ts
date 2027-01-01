@@ -658,7 +658,17 @@ it("名前の一括変更は、詳細の文書の文字だけを置き換え、�
   const ownerId = await createCodex("詳細の持ち主");
   const mark = {
     type: "authorship",
-    attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+    attrs: {
+      source: "ai",
+      model: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      traceId: null,
+      chatMessageId: null,
+      toolName: null,
+      toolVersion: null,
+      originalLength: null,
+      manualOverride: false,
+    },
   };
   const text = (value: string, ...marks: object[]) => ({
     type: "text",
@@ -723,7 +733,7 @@ it("名前の一括変更は、詳細の文書の文字だけを置き換え、�
   ]);
   expect((await applyRenamePropagation({ ...args, selected })).applied).toBe(3);
 
-  expect(JSON.parse(await saved("def-rename-doc"))).toMatchObject(
+  expect(JSON.parse(await saved("def-rename-doc"))).toEqual(
     document(
       [text("友人は "), text(`${newName} です`, mark)],
       `${newName} と呼ぶ`,

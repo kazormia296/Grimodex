@@ -50,12 +50,12 @@ export function detailValueToPlainText(
   { includeRuby = true }: { includeRuby?: boolean } = {},
 ): string {
   if (value == null || value.trim() === "") return "";
-  const parsed = parseObject(value);
+  const parsed = parseObject(value.trim()) as DetailNode | null;
   if (!parsed) return value;
   if (Object.keys(parsed).length === 0) return "";
   // 「[1]」や node でない object は、JSON として読めても平文。
-  if (typeof (parsed as DetailNode).type !== "string") return value;
-  return collectText(parsed as DetailNode, includeRuby)
-    .replace(/\s+/g, " ")
-    .trim();
+  if (typeof parsed.type !== "string" && !Array.isArray(parsed.content)) {
+    return value;
+  }
+  return collectText(parsed, includeRuby).replace(/\s+/g, " ").trim();
 }

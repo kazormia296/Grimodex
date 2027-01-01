@@ -24,6 +24,7 @@ import { listNodes, loadSceneContents } from "@/features/tree/api";
 import { listCodexEntriesForRename, listCodexMatchTargets } from "../api";
 import { listCodexRelations } from "../codexRelationApi";
 import { useCodexStore } from "../codexStore";
+import { getDetailTextSchema } from "../detailTextSchema";
 import { enqueueRescan } from "../mentionRescanQueue";
 import type { CodexMatchTarget } from "../codexMatcher";
 import {
@@ -98,6 +99,20 @@ function getDocSchema(): Schema {
     );
   }
   return cachedSchema;
+}
+
+/**
+ * 詳細の文書は、欄の編集器と同じ schema で組み直し、欄に無い属性を保存値に足さない。
+ * 欄の schema で読めない文書（言及など）だけ、本文の schema で読む。
+ */
+function detailSchemaFor(json: string): Schema {
+  const schema = getDetailTextSchema();
+  try {
+    ProseMirrorNode.fromJSON(schema, JSON.parse(json));
+    return schema;
+  } catch {
+    return getDocSchema();
+  }
 }
 
 /** ProseMirror content can be stored as a JSON string or an already-parsed object. */
@@ -250,7 +265,7 @@ export async function gatherRenameSources(
     // 文書は文字だけを探す。JSON の key や属性の値は名前ではない。
     const flat = flattenJson(
       r.value,
-      schema,
+      detailSchemaFor(r.value),
       `codex-detail ${r.entryId}/${r.definitionId}`,
     );
     if (!flat) continue;
@@ -428,8 +443,8 @@ export async function applyRenamePropagation(
     } else if (PM_DOC_KINDS.has(source.kind) && source.rawContent) {
       oldValue = source.rawContent;
       const doc = ProseMirrorNode.fromJSON(
-        schema,
-        JSON.parse(source.rawContent),
+        source.kind === "codex-detail" ? detailSchemaFor(oldValue) : schema,
+        JSON.parse(oldValue),
       );
       const res = applyReplacementsToDoc(doc, spans, newName);
       if (res.applied === 0) continue;

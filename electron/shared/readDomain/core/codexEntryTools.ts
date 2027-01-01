@@ -10,7 +10,10 @@ import {
   type CodexDetailValue,
 } from "../db/schema.js";
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
-import { detailValueToPlainText } from "../features/codex/detailValueText.js";
+import {
+  detailValueToPlainText,
+  isDetailDocument,
+} from "../features/codex/detailValueText.js";
 import {
   codexToolRow,
   toolSummary,
@@ -84,9 +87,10 @@ export function assembleCodexEntry(
     .filter((definition) => definition.includeInContext)
     .map((definition) => {
       recordSource("codex_detail_definition", definition);
-      // 文字欄は文書で保存される。本文と同じく、平文だけを渡す。
+      // 文字欄の値は文書で保存され、欄の型を変えても残る。本文と同じく、平文だけを渡す。
       const readable = (stored: string | null) =>
-        stored !== null && definition.fieldType === "text"
+        stored !== null &&
+        (definition.fieldType === "text" || isDetailDocument(stored))
           ? detailValueToPlainText(stored)
           : stored;
       if (text.released) {

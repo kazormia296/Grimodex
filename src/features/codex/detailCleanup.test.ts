@@ -138,6 +138,13 @@ describe("detailValueToPlainText", () => {
     expect(detailValueToPlainText("[]")).toBe("");
   });
 
+  it("前後に空白のある文書と、種類の無い node も、文字だけを返す", () => {
+    expect(detailValueToPlainText(`\u3000${FILLED_DOC}\n`)).toBe("180cm");
+    expect(
+      detailValueToPlainText('{"content":[{"type":"text","text":"甲"}]}'),
+    ).toBe("甲");
+  });
+
   it("passes raw strings (dropdown values, reference ids) through unchanged", () => {
     expect(detailValueToPlainText("主人公")).toBe("主人公");
     expect(detailValueToPlainText("entry-abc-123")).toBe("entry-abc-123");

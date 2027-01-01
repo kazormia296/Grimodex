@@ -195,11 +195,16 @@ it("詳細の文字欄は、文書の保存値でも平文だけを返し、印�
   // 段階で解決した値も同じ。
   expect(await details("e-release")).toEqual(expected);
 
-  // 選択の値は、文書に見えても変えない。
+  // 欄の型を選択に変えても値は文書のまま残るので、平文にする。選択の値は変えない。
   sqlite
     .prepare("UPDATE codex_detail_definitions SET field_type = ?")
     .run("dropdown");
-  expect(await details("e-public")).toEqual([{ field: "年齢", value: stored }]);
+  expect(await details("e-public")).toEqual(expected);
+  expect(await details("e-release")).toEqual(expected);
+  sqlite.prepare("UPDATE codex_detail_values SET value = ?").run(" 主人公 ");
+  expect(await details("e-public")).toEqual([
+    { field: "年齢", value: " 主人公 " },
+  ]);
 });
 
 it("単独サロゲートを含む文書は親と子に印を付ける", async () => {
