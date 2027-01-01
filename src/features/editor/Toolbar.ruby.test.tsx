@@ -14,6 +14,7 @@ import type { CodexMatchRow } from "@/features/codex/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { DEFAULT_SETTINGS } from "@/features/settings/types";
+import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { RubyNode } from "./RubyNode";
 import { Toolbar, type ToolbarActions } from "./Toolbar";
@@ -377,7 +378,7 @@ describe("Toolbar Codex reading ruby", () => {
 });
 
 describe("Toolbar 既存ルビを含む選択の振り直し", () => {
-  it("親文字が東京のルビを含む選択を振り直しても、東京を本文から落とさない", () => {
+  it("親文字を含む選択を振り直すと、親文字を落とさない", () => {
     const editor = new Editor({
       extensions: [StarterKit, RubyNode],
       content: "<p>新</p>",
@@ -402,30 +403,17 @@ describe("Toolbar 既存ルビを含む選択の振り直し", () => {
     editor.destroy();
   });
 
-  it("出どころの印（AI）を持つ文字を振り直しても、ルビの出どころは AI のまま", () => {
+  it("隣り合うルビだけを選んで振り直すと、前のルビの親文字を落とさない", () => {
     const editor = new Editor({
-      extensions: [StarterKit, RubyNode, AuthorshipMark],
+      extensions: [StarterKit, RubyNode],
       content: {
         type: "doc",
         content: [
           {
             type: "paragraph",
             content: [
-              {
-                type: "text",
-                text: "新",
-                marks: [{ type: "authorship", attrs: { source: "ai" } }],
-              },
-              {
-                type: "ruby",
-                attrs: { base: "東京", annotation: "とうきょう" },
-                marks: [{ type: "authorship", attrs: { source: "ai" } }],
-              },
-              {
-                type: "text",
-                text: "駅",
-                marks: [{ type: "authorship", attrs: { source: "ai" } }],
-              },
+              { type: "ruby", attrs: { base: "東", annotation: "とう" } },
+              { type: "ruby", attrs: { base: "京", annotation: "きょう" } },
             ],
           },
         ],
@@ -437,12 +425,98 @@ describe("Toolbar 既存ルビを含む選択の振り直し", () => {
     });
 
     openRuby(editor, []);
-    applyManualRuby("しんとうきょうえき");
+
+    expect(screen.getByPlaceholderText("editor.toolbar.rubyBase")).toHaveValue(
+      "東京",
+    );
+    applyManualRuby("とうきょう");
+    expect(editor.state.doc.firstChild?.childCount).toBe(1);
+    expect(editor.state.doc.firstChild?.firstChild?.attrs.base).toBe("東京");
+    editor.destroy();
+  });
+
+  it.each(["ai", "unknown"])(
+    "出どころの印（%s）が同じ文字を振り直しても、ルビの出どころは変わらない",
+    (source) => {
+      const editor = new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "新",
+                  marks: [{ type: "authorship", attrs: { source } }],
+                },
+                {
+                  type: "ruby",
+                  attrs: { base: "東京", annotation: "とうきょう" },
+                  marks: [{ type: "authorship", attrs: { source } }],
+                },
+                {
+                  type: "text",
+                  text: "駅",
+                  marks: [{ type: "authorship", attrs: { source } }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      editor.registerPlugin(createAiEditedPlugin());
+      editor.commands.setTextSelection({
+        from: 1,
+        to: editor.state.doc.content.size - 1,
+      });
+
+      openRuby(editor, []);
+      applyManualRuby("しんとうきょうえき");
+
+      const ruby = editor.state.doc.firstChild?.firstChild;
+      expect(ruby?.attrs.base).toBe("新東京駅");
+      const authorship = ruby?.marks.find((m) => m.type.name === "authorship");
+      expect(authorship?.attrs.source).toBe(source);
+      editor.destroy();
+    },
+  );
+
+  it("親文字を書き換えて振り直すと、出どころの印は継がない（人の入力）", () => {
+    const editor = new Editor({
+      extensions: [StarterKit, RubyNode, AuthorshipMark],
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "新東京駅",
+                marks: [{ type: "authorship", attrs: { source: "ai" } }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    editor.registerPlugin(createAiEditedPlugin());
+    editor.commands.setTextSelection({
+      from: 1,
+      to: editor.state.doc.content.size - 1,
+    });
+
+    openRuby(editor, []);
+    fireEvent.change(screen.getByPlaceholderText("editor.toolbar.rubyBase"), {
+      target: { value: "新京駅" },
+    });
+    applyManualRuby("しんきょうえき");
 
     const ruby = editor.state.doc.firstChild?.firstChild;
-    expect(ruby?.attrs.base).toBe("新東京駅");
-    const authorship = ruby?.marks.find((m) => m.type.name === "authorship");
-    expect(authorship?.attrs.source).toBe("ai");
+    expect(ruby?.attrs.base).toBe("新京駅");
+    expect(ruby?.marks.some((m) => m.type.name === "authorship")).toBe(false);
     editor.destroy();
   });
 });
