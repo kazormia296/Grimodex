@@ -109,7 +109,7 @@ import {
 interface ChatSendOptions {
   _onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
   overrideAgentMode?: boolean;
-  /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
+  /** @ で指定された場面・ノートの ID（送信準備で木の種類を確認する） */
   mentionedSceneIds?: string[];
   /** @ で指定された人物(codex) ID 一覧（作中年表スナップショットの人物 seed） */
   mentionedCodexIds?: string[];
@@ -158,29 +158,64 @@ export function readChatInputEditorState(editor: Editor): ChatInputEditorState {
   }
 }
 
+/** 場面・ノートは木の ID としてまとめ、年表の人物 seed とは分ける。 */
+function collectMentionIds(editor: Editor) {
+  // 編集で各チップに戻せるよう、重複は本文を選ぶ段階で除く。
+  const tree: string[] = [];
+  const codex = new Set<string>();
+  editor.state.doc.descendants((node) => {
+    if (node.type.name !== "mention") return;
+    const { id, kind } = node.attrs;
+    if (typeof id !== "string" || !id) return;
+    if (kind === "scene") tree.push(id);
+    if (kind === "codex") codex.add(id);
+  });
+  return {
+    mentionedSceneIds: tree.length ? tree : undefined,
+    mentionedCodexIds: codex.size ? [...codex] : undefined,
+  };
+}
+
 /**
  * 編集再開時の chip 再構築ヘルパー。
  *
- * tiptap-markdown は mention ノードを `@Title` の plain text として
- * シリアライズするため、`editor.setContent(markdown)` の往復で chip が
- * 消える。metadata に保存していた scene id から tree store でタイトルを
- * 引き直し、doc 内の `@Title` 出現箇所を mention ノードに置換する。
- *
- * - tree から消えた scene id は単に無視する（旧メッセージの参照保護）。
- * - 同じ Title が複数あっても最初の出現のみ置換する（同名 scene の運用は
- *   そもそも紛らわしいので、復元が完全でなくても妥協する）。
+ * metadata の場面・ノートの ID で現在の題を引く。木から消えた ID は無視する。
+ * `@Title` は最初の一致だけ、Markdown の `[mention]` は数が合う時だけ復元する。
  */
 export function restoreSceneMentionChips(
   editor: Editor,
   sceneIds: string[],
   chain?: ChainedCommands,
 ): void {
-  const scenes = useTreeStore.getState().scenes;
+  const { scenes, nodes } = useTreeStore.getState();
   const idToTitle = new Map(scenes.map((s) => [s.id, s.title]));
+  for (const node of nodes) {
+    if (node.nodeType === "note") idToTitle.set(node.id, node.title);
+  }
   const mentionType = editor.schema.nodes.mention;
   if (!mentionType) return;
 
   const restore = (chain ?? editor.chain()).command(({ tr, commands }) => {
+    // html: false の tiptap-markdown では種類も題も残らない。人物の分が混じれば推測しない。
+    const slots: number[] = [];
+    tr.doc.descendants((node, pos) => {
+      if (!node.text) return;
+      for (const match of node.text.matchAll(/\[mention\]/g))
+        slots.push(pos + match.index);
+    });
+    if (slots.length === sceneIds.length) {
+      for (let i = slots.length - 1; i >= 0; i--) {
+        const id = sceneIds[i];
+        const label = idToTitle.get(id);
+        if (!label) continue;
+        tr.replaceWith(
+          slots[i],
+          slots[i] + "[mention]".length,
+          mentionType.create({ id, label, kind: "scene", role: "mentioned" }),
+        );
+      }
+      return true;
+    }
     for (const id of sceneIds) {
       const title = idToTitle.get(id);
       if (!title) continue;
@@ -471,6 +506,7 @@ export function ChatInput({
         const cancelled = useChatStore.getState().cancelRateLimitRetry();
         const accepted = await onSend(markdown, {
           ...options,
+          ...(editor && collectMentionIds(editor)),
           commandInstruction,
           _onCliNoResponse: (sessionId, returnAs) => {
             if (!draftCapture) return false;
@@ -642,10 +678,7 @@ export function ChatInput({
           const { content, mentionedSceneIds } = editUserMessage(last.id);
           if (content) {
             editor.commands.setContent(content);
-            // tiptap-markdown は mention を `@Title` plain text にシリアライズ
-            // してしまうため、metadata に保存していた scene id から chip を
-            // 再構築する。markdown 上の `@Title` 出現箇所を mention ノードに
-            // 置換する形を取る。
+            // Markdown に残らない場面・ノートの ID を metadata から戻す。
             if (mentionedSceneIds && mentionedSceneIds.length > 0) {
               restoreSceneMentionChips(editor, mentionedSceneIds);
             }
@@ -879,35 +912,6 @@ export function ChatInput({
     [editor, incrementTemplateUsage],
   );
 
-  // 現在の doc から `@シーン名` メンションされた scene ID 群を抽出する。
-  // 送信用と preview-copy 用で同じロジックを共有して prompt が食い違わない
-  // ようにする。
-  const collectMentionedSceneIds = useCallback((): string[] | undefined => {
-    if (!editor) return undefined;
-    const sceneIdSet = new Set<string>();
-    editor.state.doc.descendants((node) => {
-      if (node.type.name !== "mention") return;
-      const kind = node.attrs.kind as string | undefined;
-      const id = node.attrs.id as string | undefined;
-      if (kind === "scene" && id) sceneIdSet.add(id);
-    });
-    return sceneIdSet.size > 0 ? Array.from(sceneIdSet) : undefined;
-  }, [editor]);
-
-  // 現在の doc から `@人物名`(codex) メンションされた codex ID 群を抽出する。
-  // collectMentionedSceneIds と対で、年表スナップショットの人物 seed に使う。
-  const collectMentionedCodexIds = useCallback((): string[] | undefined => {
-    if (!editor) return undefined;
-    const codexIdSet = new Set<string>();
-    editor.state.doc.descendants((node) => {
-      if (node.type.name !== "mention") return;
-      const kind = node.attrs.kind as string | undefined;
-      const id = node.attrs.id as string | undefined;
-      if (kind === "codex" && id) codexIdSet.add(id);
-    });
-    return codexIdSet.size > 0 ? Array.from(codexIdSet) : undefined;
-  }, [editor]);
-
   // プレビュー(ContextBar)が seed / 表示に使う入力中テキストを on-demand 提供する。
   useEffect(() => {
     registerInputDraftProvider(() => {
@@ -924,21 +928,16 @@ export function ChatInput({
       >;
       const text = editor.getText().trim();
       const markdown = markdownStorage.markdown?.getMarkdown?.() ?? text;
+      const mentions = collectMentionIds(editor);
       return {
         markdown,
-        mentionedSceneIds: collectMentionedSceneIds() ?? [],
-        mentionedCodexIds: collectMentionedCodexIds() ?? [],
+        mentionedSceneIds: mentions.mentionedSceneIds ?? [],
+        mentionedCodexIds: mentions.mentionedCodexIds ?? [],
         commandInstruction: buildPendingCommandInstruction(),
       };
     });
     return () => registerInputDraftProvider(null);
-  }, [
-    editor,
-    registerInputDraftProvider,
-    collectMentionedSceneIds,
-    collectMentionedCodexIds,
-    buildPendingCommandInstruction,
-  ]);
+  }, [editor, registerInputDraftProvider, buildPendingCommandInstruction]);
 
   const handleSendClick = async (options?: {
     overrideAgentMode?: boolean;
@@ -951,13 +950,7 @@ export function ChatInput({
       { getMarkdown?: () => string } | undefined
     >;
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
-    const mentionedSceneIds = collectMentionedSceneIds();
-    const mentionedCodexIds = collectMentionedCodexIds();
-    await submitDraft(markdown, {
-      ...options,
-      mentionedSceneIds,
-      mentionedCodexIds,
-    });
+    await submitDraft(markdown, options);
   };
 
   const handleSendWithAgent = () => {
@@ -975,12 +968,9 @@ export function ChatInput({
       const text = editor.getText().trim();
       const markdown: string =
         markdownStorage.markdown?.getMarkdown?.() ?? text;
-      const mentionedSceneIds = collectMentionedSceneIds();
-      const mentionedCodexIds = collectMentionedCodexIds();
       try {
         const prompt = await buildPromptForCopy(markdown, {
-          mentionedSceneIds,
-          mentionedCodexIds,
+          ...collectMentionIds(editor),
           commandInstruction: buildPendingCommandInstruction(),
         });
         await navigator.clipboard.writeText(prompt);
@@ -989,14 +979,7 @@ export function ChatInput({
         toast.error(t("chat.copyFailed"));
       }
     },
-    [
-      editor,
-      buildPromptForCopy,
-      collectMentionedSceneIds,
-      collectMentionedCodexIds,
-      buildPendingCommandInstruction,
-      t,
-    ],
+    [editor, buildPromptForCopy, buildPendingCommandInstruction, t],
   );
 
   // A/B 比較を起動: 現在の下書き + 文脈から buildPromptForCopy で基底プロンプトを
@@ -1015,8 +998,6 @@ export function ChatInput({
       return;
     }
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
-    const mentionedSceneIds = collectMentionedSceneIds();
-    const mentionedCodexIds = collectMentionedCodexIds();
     const projectId = getCurrentProjectId();
     const { isConversationCurrent } = captureAgentRunEntryAuthority(
       useChatStore.getState,
@@ -1025,8 +1006,7 @@ export function ChatInput({
     const commandId = pendingCommandRef.current;
     try {
       const promptOptions = {
-        mentionedSceneIds,
-        mentionedCodexIds,
+        ...collectMentionIds(editor),
         commandInstruction: buildPendingCommandInstruction(commandId),
       };
       const prompt = await buildPromptForCopy(markdown, promptOptions);
@@ -1049,8 +1029,6 @@ export function ChatInput({
     editor,
     isStreaming,
     buildPromptForCopy,
-    collectMentionedSceneIds,
-    collectMentionedCodexIds,
     buildPendingCommandInstruction,
     t,
   ]);

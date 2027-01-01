@@ -33,7 +33,13 @@ const ROLES: { value: MentionRole; label: string }[] = [
 ];
 
 function displayTypeLabel(item: MentionItem, t: (k: string) => string): string {
-  if (item.kind === "scene") return t("chat.context.mentionScene");
+  if (item.kind === "scene") {
+    return t(
+      item.typeLabel === "note"
+        ? "map.nodeType.note"
+        : "chat.context.mentionScene",
+    );
+  }
   return getTypeLabel(item.typeLabel);
 }
 

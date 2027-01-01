@@ -37,7 +37,8 @@ import { useRelationPathAttachmentStore as attachments } from "@/features/chat/r
 import * as planner from "@/features/chat/context/prepareTurn";
 import { AGENT_TOOLS } from "@/features/chat/agent/toolDefinitions";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
-import { useTreeStore } from "@/features/tree/treeStore";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import * as tree from "@/features/tree/api";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -119,7 +120,8 @@ vi.mock("./mastraAgentTurnResponder", () => ({
   registerMastraAgentTurnResponder: mastraMocks.registerQuestion,
   listenMastraAgentTurnProgress: mastraMocks.listenProgress,
 }));
-vi.mock("@/features/tree/pendingSceneWrites", () => ({
+vi.mock("@/features/tree/pendingSceneWrites", async (original) => ({
+  ...(await original<typeof import("@/features/tree/pendingSceneWrites")>()),
   awaitPendingSceneContentWrite: mastraMocks.flushSceneWrites,
 }));
 vi.mock("./shouldAbortMastraTurn", async (importOriginal) => {
@@ -2332,6 +2334,105 @@ describe("Mastra の道具だけの返答の保存", () => {
       ).toMatchObject({ pathId: "chat_stream_non_agent" });
     });
   });
+
+  it.each(["Agent", "Mastra", "通常"])(
+    "%s の送信文と控えでは @ ノートの保存本文が1回、保存済みの除外が0回になる",
+    async (path) => {
+      const { nodes } = useTreeStore.getState();
+      const { chatScope } = useChatStore.getState();
+      onTestFinished(() => {
+        useTreeStore.setState({ nodes });
+        useChatStore.setState({ chatScope });
+      });
+      const note = (id: string, contextMode: string) =>
+        ({
+          id,
+          title: `資料${id}`,
+          nodeType: "note",
+          projectId: session.projectId,
+          parentId: null,
+          sortOrder: id,
+          contextMode,
+          content: JSON.stringify({
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: `保存本文${id}` }],
+              },
+            ],
+          }),
+        }) as tree.TreeNode;
+      const saved = [
+        note("a", "suppress"),
+        note("b", "mentioned"),
+        note("c", "always"),
+        note("d", "hidden"),
+      ];
+      useTreeStore.setState({
+        nodes: saved.map(
+          (row) => ({ ...row, contextMode: "mentioned" }) as TreeNodeData,
+        ),
+      });
+      vi.spyOn(tree, "listNodes").mockResolvedValue(saved);
+      vi.spyOn(tree, "getNode").mockImplementation(async (id) =>
+        saved.find((row) => row.id === id),
+      );
+      vi.mocked(legacy.runAgentLoop).mockRestore();
+      const agent = vi.spyOn(chatApi, "sendAgentMessage").mockResolvedValue({
+        blocks: [{ type: "text", content: "応答" }],
+        stopReason: "end_turn",
+      });
+      const stream = vi
+        .spyOn(chatApi, "sendChatMessageStream")
+        .mockImplementation(async (_, _thinking, callbacks) => {
+          callbacks.onDone({ stopReason: "end_turn" });
+          return () => {};
+        });
+      const audit = vi
+        .spyOn(chatApi, "saveMessagePrompt")
+        .mockResolvedValue(undefined);
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: path === "Agent" ? "openai-compatible" : "openai",
+          model: session.model,
+        },
+      });
+      useChatStore.setState({
+        chatScope: "project",
+        agentMode: path !== "通常",
+        refreshContextLayers:
+          useChatStore.getInitialState().refreshContextLayers,
+      });
+      await useChatStore.getState().sendMessage("確認", undefined, {
+        mentionedSceneIds: ["a", "b", "c", "d", "a"],
+      });
+      const messages =
+        path === "Mastra"
+          ? mastraMocks.start.mock.calls[0]?.[0].messages
+          : path === "Agent"
+            ? agent.mock.calls[0]?.[0]
+            : stream.mock.calls[0]?.[0];
+      expect(messages?.[0]).toMatchObject({ role: "system" });
+      const prompt = messages[0].content;
+      for (const id of ["a", "b", "c"])
+        expect(prompt.split(`保存本文${id}`)).toHaveLength(2);
+      expect(prompt).not.toContain("保存本文d");
+      expect(prompt).not.toContain("資料d");
+      expect(prompt).not.toContain("### シーン: 資料");
+      expect(audit.mock.calls[0]?.[1].systemPrompt).toBe(prompt);
+
+      if (path === "Agent") {
+        // 前の発言の ID を引き継ぎ、作り直し時点の除外を使う。
+        saved[1].contextMode = "hidden";
+        await useChatStore.getState().regenerate(lastReply().id);
+        const regenerated = agent.mock.calls[1]?.[0][0].content;
+        expect(regenerated).toContain("保存本文a");
+        expect(regenerated).not.toContain("保存本文b");
+      }
+    },
+  );
 
   describe.each(["openai", "openai-compatible"] as const)(
     "関係の道（%s）",
