@@ -10733,6 +10733,76 @@ describe("useChatStore", () => {
         expect(markerIndex).toBeLessThan(ids.indexOf("left-empty"));
       });
 
+      it("会話を開いたまま続けても、次の要約は保存済みの行だけから作り、送信のたびに作り直さない", async () => {
+        const saved = new Set<string>();
+        const rowsFrom = (name: string) =>
+          Array.from({ length: 5 }, (_, index) => [
+            makeMessage(
+              "user",
+              `${name}-user-${index}`,
+              `${name}-user-${index}`,
+            ),
+            makeMessage(
+              "assistant",
+              `${name}-assistant-${index}`,
+              `${name}-assistant-${index}`,
+            ),
+          ]).flat();
+        const summaries: ChatSummary[] = [];
+        vi.mocked(chatApi.listSummaries).mockImplementation(async () => [
+          ...summaries,
+        ]);
+        // DB と同じく、保存されていない行を元にした要約は残らない。
+        vi.mocked(chatApi.addSummary).mockImplementation(
+          async (sessionId, summary, sourceMessageIds) => {
+            if (!sourceMessageIds.every((id) => saved.has(id)))
+              throw new Error("FOREIGN KEY constraint failed");
+            const generation = summaries.length + 1;
+            const row: ChatSummary = {
+              id: String(generation),
+              sessionId,
+              summary,
+              sourceMessageIds,
+              tokenCount: 1,
+              generation,
+              sourceMsgCount: sourceMessageIds.length,
+              lastMsgId: sourceMessageIds.at(-1)!,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            };
+            summaries.push(row);
+            return row;
+          },
+        );
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+          vi.mocked(chatApi.addSummary).mockReset();
+        });
+        async function continueWith(name: string) {
+          const shown =
+            name === "past" ? null : useChatStore.getState().messages;
+          setupSummarizationTurn();
+          if (shown)
+            useChatStore.setState({ messages: [...shown, ...rowsFrom(name)] });
+          for (const { id } of useChatStore.getState().messages)
+            if (!id.startsWith("summary-")) saved.add(id);
+          await useChatStore.getState().sendMessage(`${name} の質問`);
+        }
+        await continueWith("past");
+        await continueWith("later");
+        expect(
+          summaries.map(({ sourceMessageIds }) => sourceMessageIds),
+        ).toEqual([
+          expect.arrayContaining(["past-assistant-0"]),
+          expect.arrayContaining(["later-assistant-0"]),
+        ]);
+        const calls = vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls;
+        expect(calls).toHaveLength(2);
+        // 前の要約は、行としてではなく、保存済みの要約として 1 回だけ渡す。
+        expect(
+          JSON.stringify(calls[1]![0]).split("SUMMARY-MARKER-TEXT"),
+        ).toHaveLength(2);
+      });
+
       it("does not regenerate from an earlier turn's user when the assistant row has no user before it", async () => {
         setupAgentTurn();
         const sendMessage = vi.fn(async () => {});
