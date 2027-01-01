@@ -339,6 +339,21 @@ export function getMergedBindings(): Record<string, string> {
   return mergedBindingsCache;
 }
 
+let storedOverridesStoredKey: string | null = null;
+let storedOverridesCache: Record<string, string> = {};
+/**
+ * 保存された割り当てだけ（既定は含まない）。キーの押下ごとに呼ばれるので、
+ * 保存値の文字列が変わった時だけ読む。戻り値は共有されるので変更しないこと。
+ */
+export function getStoredOverrides(): Record<string, string> {
+  const stored = useSettingsStore.getState().get("keys.bindings", "{}");
+  if (stored !== storedOverridesStoredKey) {
+    storedOverridesStoredKey = stored;
+    storedOverridesCache = parseStoredOverrides(stored);
+  }
+  return storedOverridesCache;
+}
+
 /** Reactive merged bindings for display in React components. */
 export function useMergedBindings(): Record<string, string> {
   const stored = useSettingsStore((s) => s.cache["keys.bindings"] ?? "{}");

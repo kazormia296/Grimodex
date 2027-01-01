@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { compareInstantValues } from "@/lib/time";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { listSessionsWithStats, searchChatMessages } from "./chatHistoryApi";
 import type { SessionWithStats, MessageSearchHit } from "./chatHistoryApi";
 
@@ -151,6 +152,8 @@ export const groupSessionsByScene = groupSessionsByScope;
 interface ChatHistoryState {
   sessions: SessionWithStats[];
   isLoading: boolean;
+  /** 直近の一覧の読み込みが失敗した。空の履歴とは分けて示す。 */
+  loadFailed: boolean;
 
   // Search
   searchQuery: string;
@@ -189,6 +192,7 @@ function swallowSessionsLoadFailure(promise: Promise<void>): Promise<void> {
 export const useChatHistoryStore = create<ChatHistoryState>()((set, get) => ({
   sessions: [],
   isLoading: false,
+  loadFailed: false,
   searchQuery: "",
   searchResults: [],
   isSearchMode: false,
@@ -204,6 +208,7 @@ export const useChatHistoryStore = create<ChatHistoryState>()((set, get) => ({
     set({
       sessions: [],
       isLoading: false,
+      loadFailed: false,
       searchQuery: "",
       searchResults: [],
       isSearchMode: false,
@@ -221,14 +226,16 @@ export const useChatHistoryStore = create<ChatHistoryState>()((set, get) => ({
     }
     const generation = ++sessionsLoadGeneration;
     const run = (async () => {
-      set({ isLoading: true });
+      set({ isLoading: true, loadFailed: false });
       try {
         const sessions = await listSessionsWithStats(projectId);
         if (generation !== sessionsLoadGeneration) return;
         set({ sessions, isLoading: false });
       } catch (error) {
         if (generation === sessionsLoadGeneration) {
-          set({ isLoading: false });
+          // 作品の切り替えなどで取り消された読みは、失敗にしない。
+          const loadFailed = !isIpcLifecycleCancellation(error);
+          set({ isLoading: false, loadFailed });
         }
         throw error;
       }

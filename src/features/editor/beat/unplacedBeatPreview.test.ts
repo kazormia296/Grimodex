@@ -108,3 +108,17 @@ describe("extractUnplacedBeatPreview", () => {
     expect(result[0]).toBe("line1 line2 tab");
   });
 });
+
+describe("60 文字の境界にあるサロゲートペア", () => {
+  it.each([
+    ["59 字の後の補助漢字", `${"あ".repeat(59)}𠮷続き`, "あ".repeat(59)],
+    ["60 字の通常の文字", "あ".repeat(60), "あ".repeat(60)],
+  ])("未配置ビートの見出しを文字の境界で切る（%s）", (_, text, expected) => {
+    const items: string[] = JSON.parse(
+      extractUnplacedBeatPreview([beat(text)]),
+    );
+
+    expect(items).toEqual([expected]);
+    expect(items[0]).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
+});

@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const {
   mockUpdate,
@@ -10,7 +12,9 @@ const {
   mockListCodexEntries,
   mockGetForeshadowState,
   mockPublishAuthoritativeForeshadowRows,
+  toastError,
 } = vi.hoisted(() => ({
+  toastError: vi.fn(),
   mockUpdate: vi.fn().mockResolvedValue(undefined),
   mockAddCodexLink: vi.fn(),
   mockRemoveCodexLink: vi.fn(),
@@ -19,6 +23,8 @@ const {
   mockGetForeshadowState: vi.fn(),
   mockPublishAuthoritativeForeshadowRows: vi.fn(),
 }));
+
+vi.mock("sonner", () => ({ toast: { error: toastError } }));
 
 vi.mock("./api", () => ({
   addCodexLink: mockAddCodexLink,
@@ -114,6 +120,9 @@ function makeCodexEntry(id: string, name: string) {
 
 describe("EditForeshadowDialog", () => {
   beforeEach(() => {
+    publishCurrentProjectId("p-1");
+    setCurrentWorkspaceIdentity(null);
+    toastError.mockClear();
     mockUpdate.mockClear();
     mockAddCodexLink.mockClear();
     mockRemoveCodexLink.mockClear();
@@ -181,6 +190,53 @@ describe("EditForeshadowDialog", () => {
     );
     const patch = mockUpdate.mock.calls[0][1] as Record<string, unknown>;
     expect(Object.keys(patch)).toEqual(["title"]);
+  });
+
+  it("一覧に項目が無く題名が保存されないときは、更新の失敗を出して入力を残す", async () => {
+    const onClose = vi.fn();
+    const item = makeItem({ title: "旧タイトル" });
+    mockGetForeshadowState.mockReturnValue({ items: [] });
+    render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
+    fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+      target: { value: "新タイトル" },
+    });
+    fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("伏線の更新に失敗しました"),
+    );
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      (screen.getByTestId("edit-foreshadow-title-input") as HTMLInputElement)
+        .value,
+    ).toBe("新タイトル");
+  });
+
+  it("題名の保存が返ったときは閉じ、失敗の知らせは store に任せて重ねて出さない", async () => {
+    const onClose = vi.fn();
+    const item = makeItem({ title: "旧タイトル" });
+    mockUpdate.mockResolvedValueOnce(makeItem({ version: 2 }));
+    render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
+    fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+      target: { value: "新タイトル" },
+    });
+    fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("保存の書込みが失敗したときは、store の知らせだけにして入力を残す", async () => {
+    const onClose = vi.fn();
+    const item = makeItem({ title: "旧タイトル" });
+    mockUpdate.mockResolvedValueOnce(undefined);
+    render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
+    fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+      target: { value: "新タイトル" },
+    });
+    fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+    await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
+    expect(toastError).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("secret チェックを表示しない", () => {
@@ -371,6 +427,34 @@ describe("EditForeshadowDialog", () => {
   });
 
   describe("Codex リンク編集", () => {
+    it("保存の途中で Workspace が変わったら、紐づけを書かずに通知する", async () => {
+      mockListCodexEntries.mockResolvedValue([makeCodexEntry("c-4", "人物D")]);
+      mockUpdate.mockImplementationOnce(async () => {
+        setCurrentWorkspaceIdentity({ path: "/other", openRevision: 2 });
+        return makeItem({ version: 1 });
+      });
+      const onClose = vi.fn();
+      render(
+        <EditForeshadowDialog
+          open={true}
+          item={makeItem()}
+          onClose={onClose}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("edit-foreshadow-add-codex"));
+      fireEvent.click(
+        await screen.findByTestId("edit-foreshadow-codex-option-c-4"),
+      );
+      fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+        target: { value: "改題" },
+      });
+      fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(mockAddCodexLink).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
     it("open 時に既存リンクを表示する", async () => {
       const linked = makeCodexEntry("c-1", "人物A");
       mockListCodexEntriesByForeshadow.mockResolvedValue([linked]);
@@ -405,7 +489,7 @@ describe("EditForeshadowDialog", () => {
       fireEvent.click(screen.getByTestId("edit-foreshadow-unlink-codex-c-1"));
       fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
       await waitFor(() => expect(onClose).toHaveBeenCalled());
-      expect(mockRemoveCodexLink).toHaveBeenCalledWith("f-1", "c-1", 0);
+      expect(mockRemoveCodexLink).toHaveBeenCalledWith("f-1", "c-1", 0, "p-1");
       expect(mockPublishAuthoritativeForeshadowRows).toHaveBeenCalledWith([
         expect.objectContaining({ id: "f-1", version: 1 }),
       ]);
@@ -437,7 +521,7 @@ describe("EditForeshadowDialog", () => {
       fireEvent.click(screen.getByTestId("edit-foreshadow-codex-option-c-2"));
       fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
       await waitFor(() => expect(onClose).toHaveBeenCalled());
-      expect(mockAddCodexLink).toHaveBeenCalledWith("f-1", "c-2", 0);
+      expect(mockAddCodexLink).toHaveBeenCalledWith("f-1", "c-2", 0, "p-1");
       expect(mockPublishAuthoritativeForeshadowRows).toHaveBeenCalledWith([
         expect.objectContaining({ id: "f-1", version: 1 }),
       ]);
@@ -493,7 +577,7 @@ describe("EditForeshadowDialog", () => {
       fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
       await waitFor(() => expect(onClose).toHaveBeenCalled());
       expect(mockUpdate).not.toHaveBeenCalled();
-      expect(mockAddCodexLink).toHaveBeenCalledWith("f-1", "c-3", 0);
+      expect(mockAddCodexLink).toHaveBeenCalledWith("f-1", "c-3", 0, "p-1");
     });
   });
 });

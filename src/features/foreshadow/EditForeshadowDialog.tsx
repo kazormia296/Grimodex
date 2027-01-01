@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight, X } from "lucide-react";
+import { toast } from "sonner";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import {
   publishAuthoritativeForeshadowRows,
@@ -16,6 +17,11 @@ import {
 } from "./api";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  captureMutationAuthority,
+  captureWorkspaceWriteScope,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import type { CodexMatchRow } from "@/features/codex/api";
 
 type LinkedCodexEntry = { id: string; name: string };
@@ -141,23 +147,52 @@ export function EditForeshadowDialog({
         patch.payoffConfirmed = false;
       }
 
+      // 紐づけは切替の後も項目の作品へ保存し、一覧への反映は今の作品の時だけにする。
+      const authority = captureMutationAuthority(
+        item.projectId,
+        getCurrentProjectId,
+      );
+      const workspace = captureWorkspaceWriteScope(item.projectId);
+
       const hasPatch = Object.keys(patch).length > 0;
-      if (hasPatch) await update(item.id, patch, item.projectId);
-      const currentVersion = () => {
-        const current = useForeshadowStore
-          .getState()
-          .items.find((row) => row.id === item.id);
-        if (!current)
-          throw new Error("Foreshadow must be reloaded before editing links");
-        return current.version;
-      };
-      for (const id of linksToAdd) {
-        const row = await addCodexLink(item.id, id, currentVersion());
-        publishAuthoritativeForeshadowRows([row]);
+      // 一覧に項目が無い時、store は何もせず戻る。ここで知らせ、入力を残す。
+      // 書込みの失敗は store が知らせるので、ここでは重ねて出さない。
+      const listed = useForeshadowStore
+        .getState()
+        .items.some((row) => row.id === item.id);
+      if (hasPatch && !listed) {
+        toast.error(
+          t("foreshadow.store.updateFailed", "伏線の更新に失敗しました"),
+        );
+        return;
       }
-      for (const id of linksToRemove) {
-        const row = await removeCodexLink(item.id, id, currentVersion());
-        publishAuthoritativeForeshadowRows([row]);
+      const written = hasPatch
+        ? await update(item.id, patch, item.projectId)
+        : undefined;
+      if (hasPatch && written === undefined) return;
+      // 書いた行の版から始める。行が無い時は、一覧の版か開いた項目の版。
+      let version =
+        written?.version ??
+        useForeshadowStore.getState().items.find((row) => row.id === item.id)
+          ?.version ??
+        item.version;
+      const linkWrites = [
+        ...[...linksToAdd].map((id) => [addCodexLink, id] as const),
+        ...[...linksToRemove].map((id) => [removeCodexLink, id] as const),
+      ];
+      for (const [write, id] of linkWrites) {
+        // 別の Workspace には書かない。
+        if (!workspace.isCurrent()) {
+          toast.error(
+            t("foreshadow.store.updateFailed", "伏線の更新に失敗しました"),
+          );
+          return;
+        }
+        const row = await write(item.id, id, version, item.projectId);
+        version = row.version;
+        if (isCurrentMutationAuthority(authority)) {
+          publishAuthoritativeForeshadowRows([row]);
+        }
       }
       onClose();
     } finally {
