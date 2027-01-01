@@ -39,7 +39,8 @@ const ALLOWED = {
   ],
   "tools/codex.rs": [
     "agent_codex_create_with_tags_impl",
-    "agent_codex_update_with_request_impl",
+    "mcp_codex_update_impl",
+    "McpCodexBodyRequest",
     "AgentCodexCreatePayload",
     "AgentCodexUpdatePayload",
     "AuthorshipSpanInput",
