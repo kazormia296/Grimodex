@@ -59,21 +59,31 @@ export const records = writes.map(({ id, name, input }, i) => {
   };
 });
 
+interface FixtureCall {
+  id: string;
+  name: MastraAgentTurnStartRequest["tools"][number];
+  input: object;
+}
+
+/** `calls` は応答ごとの道具の呼び出し。配列の要素は 1 つの応答に並べる。 */
 export function fixture(
-  calls: {
-    id: string;
-    name: MastraAgentTurnStartRequest["tools"][number];
-    input: object;
-  }[] = writes,
+  calls: (FixtureCall | readonly FixtureCall[])[] = writes,
   secondText = "",
   overrides: Partial<
     Pick<
       MastraTurnOwnerOptions,
-      "memoryOwner" | "memoryRunRecorder" | "loadRuntime" | "approval"
+      | "memoryOwner"
+      | "memoryRunRecorder"
+      | "loadRuntime"
+      | "approval"
+      | "sendQuestion"
     >
   > = {},
   backendOverrides: Partial<
-    Pick<NapiBackendLike, "authorMemorySettingsGet">
+    Pick<
+      NapiBackendLike,
+      "authorMemorySettingsGet" | "agentCodexCreate" | "agentSnippetCreate"
+    >
   > = {},
 ) {
   const callerIdentity: MainIssuedCallerIdentity = {
@@ -138,15 +148,15 @@ export function fixture(
       return policyRow(true);
     },
     sendAgentMessage: async () => {
-      const call = calls[sends++];
+      const blocks = [calls[sends++] ?? []].flat();
       return JSON.stringify(
-        call
+        blocks.length
           ? {
               blocks: [
                 ...(sends === 2 && secondText
                   ? [{ type: "text", content: secondText }]
                   : []),
-                { type: "tool_use", ...call },
+                ...blocks.map((call) => ({ type: "tool_use", ...call })),
               ],
               stopReason: "tool_use",
             }
@@ -194,12 +204,20 @@ export function fixture(
     agentAuthorityRequestId,
     bindWriteCapability,
     sendWriteCompleted,
-    sendQuestion: (_, question) => {
+    sendQuestion: (sender, question) => {
       delivery.resolve(question);
-      return true;
+      return overrides.sendQuestion?.(sender, question) ?? true;
     },
   });
-  function start(route: Partial<MastraAgentTurnStartRequest["route"]> = {}) {
+  function start(
+    route: Partial<MastraAgentTurnStartRequest["route"]> = {},
+    ids: Partial<
+      Pick<
+        MastraAgentTurnStartRequest,
+        "turnId" | "chatSessionId" | "chatMessageId" | "userMessageId"
+      >
+    > = {},
+  ) {
     return owner.start(context, {
       turnId,
       projectId,
@@ -230,7 +248,7 @@ export function fixture(
       systemCacheSegments: null,
       systemVolatileTail: null,
       fullyInjectedIds: [],
-      tools: [...new Set(calls.map((call) => call.name))],
+      tools: [...new Set(calls.flat().map((call) => call.name))],
       loop: {
         tokenBudget: 10000,
         maxToolCalls: 10,
@@ -245,6 +263,7 @@ export function fixture(
           userQuestionLimitMessage: "questions",
         },
       },
+      ...ids,
     });
   }
   async function run() {

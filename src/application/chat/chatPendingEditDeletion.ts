@@ -1,7 +1,8 @@
 /**
- * 「編集して送る」の削除の結果待ち。編集した行は先に一覧から外れるので、次の送信は
- * 削除の成功を確かめてから始める。待ちは store ごと・会話ごとに持つ。
+ * 終わっていない削除の控え。次の送信は、削除の結果を確かめてから始める（待ちは store ごと・
+ * 会話ごと）。会話の読込み中に消えた行は、読み込んだ一覧からも外す。
  */
+import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ChatState } from "./chatStoreTypes";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
@@ -18,7 +19,7 @@ const conversationKey = (state: ChatState): string =>
     state.scopeAnchorId,
   ]);
 
-/** `deletion` は成功で true、失敗の後始末を終えてから false を返す。 */
+/** `deletion` は、次の送信を始めてよければ true、受け付けないなら false を返す。 */
 export function trackEditDeletion(
   get: Get,
   sessionId: string,
@@ -37,7 +38,7 @@ export function trackEditDeletion(
 }
 
 /**
- * いまの会話に終わっていない削除があれば、その待ちを返す。待ちは、削除が成功して
+ * いまの会話に終わっていない削除があれば、その待ちを返す。待ちは、送信を始めてよく、
  * 会話も変わっていないときだけ true になる。削除が無ければ null。
  */
 export function editDeletionSettled(get: Get): Promise<boolean> | null {
@@ -48,13 +49,47 @@ export function editDeletionSettled(get: Get): Promise<boolean> | null {
   return deletion.then((deleted) => deleted && conversationKey(get()) === at);
 }
 
-/** 削除を待つ必要がなければ、そのまま同じ順で `run` を呼ぶ。 */
+/** 待つ間に始まった削除も待つ。待つ必要がなければ、そのまま同じ順で `run` を呼ぶ。 */
 export function afterEditDeletion(
   get: Get,
   run: () => Promise<void>,
 ): Promise<void> {
   const deletion = editDeletionSettled(get);
   return deletion
-    ? deletion.then((ready) => (ready ? run() : undefined))
+    ? deletion.then((ready) =>
+        ready ? afterEditDeletion(get, run) : undefined,
+      )
     : run();
+}
+
+/** 削除できた行を一覧から外す。待つ間の読込みで一覧に入った分も含める。 */
+export function withRowsRemoved(
+  current: ChatMessage[],
+  deletedIds: ReadonlySet<string>,
+): ChatMessage[] {
+  if (deletedIds.size === 0) return current;
+  const kept = current.filter((row) => !deletedIds.has(row.id));
+  return kept.length === current.length ? current : kept;
+}
+
+// selectSession は直列。読込みが終わるまでは、空の一覧から外せなかった ID も持つ。
+const loadingDeletions = new WeakMap<
+  Get,
+  { isCurrent: () => boolean; ids: Set<string> }
+>();
+
+export function trackDeletionsDuringLoad(get: Get, isCurrent: () => boolean) {
+  const ids = new Set<string>();
+  loadingDeletions.set(get, { isCurrent, ids });
+  return {
+    apply: (messages: ChatMessage[]) => withRowsRemoved(messages, ids),
+    release: () => loadingDeletions.delete(get),
+  };
+}
+
+/** 会話の読込み中なら、消えた行の ID を控える。 */
+export function noteDeletedDuringLoad(get: Get, ids: Iterable<string>): void {
+  const load = loadingDeletions.get(get);
+  if (!load?.isCurrent()) return;
+  for (const id of ids) load.ids.add(id);
 }

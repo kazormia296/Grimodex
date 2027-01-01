@@ -5,7 +5,11 @@
 import type * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import { parseMetadataRecord } from "./chatMessageMetadata";
-import type { ChatStoreSet } from "./chatStoreActionPorts";
+import { noteDeletedDuringLoad } from "./chatPendingEditDeletion";
+import type {
+  ChatStoreActionPorts,
+  ChatStoreSet,
+} from "./chatStoreActionPorts";
 import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
 
 export function holdAgentRows(
@@ -204,6 +208,21 @@ export function replaceReplyRow(
       ? []
       : [row];
   });
+}
+
+/**
+ * 置き換えた返答を画面から外す。会話の読込み中なら、読み込んだ一覧からも外れる。
+ * `get` は store の物を渡す（回の view の `get` は読込みの控えと結びつかない）。
+ */
+export function replaceReplyInView(
+  { get, set }: Pick<ChatStoreActionPorts, "get" | "set">,
+  replacedId: string,
+  replyId: string,
+): void {
+  noteDeletedDuringLoad(get, [replacedId]);
+  set((state) => ({
+    messages: replaceReplyRow(state.messages, replacedId, replyId),
+  }));
 }
 
 /** 要約のマーカーか。要約した時刻を持って途中に入る画面だけの行なので、時刻の比較に使わない。 */
