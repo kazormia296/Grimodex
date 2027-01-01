@@ -7,11 +7,12 @@ import type { AuthorshipSource } from "./AuthorshipMark";
  * 返すのは、決まった出どころの最初の文字の印で、属性（model・chatMessageId など）を
  * そのまま全部持つ。人の印が無ければ null（印なし）。
  *
- * 入力は文字ごとの印の並び（印の無い文字は null）。
+ * 入力は文字ごとの印の並び（印の無い文字は null）。返す印は入力の印と同じ物なので、
+ * 読むだけにする（変える時は複製する）。
  */
 export function mergeAuthorship<
   T extends { readonly source: AuthorshipSource },
->(chars: readonly (T | null)[]): T | null {
+>(chars: readonly (T | null)[]): Readonly<T> | null {
   const sources = new Set(chars.map((c) => c?.source));
   const chosen: AuthorshipSource = sources.has("ai")
     ? "ai"
