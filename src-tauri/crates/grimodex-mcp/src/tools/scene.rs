@@ -386,6 +386,83 @@ mod tests {
         assert!(body.contains("原稿") && body.contains("挿絵"), "{body}");
     }
 
+    fn mention_doc(ids: &[(&str, &str)]) -> String {
+        let mut inline = vec![serde_json::json!({"type":"text","text":"前"})];
+        inline.extend(ids.iter().map(|(id, kind)| {
+            serde_json::json!({"type":"mention","attrs":{"id":id,"kind":kind,"label":"旧名"}})
+        }));
+        inline.push(serde_json::json!({"type":"text","text":"後"}));
+        serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":inline}]})
+            .to_string()
+    }
+
+    fn seed_mention_targets(server: &GrimodexServer) {
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO codex_types (id, project_id, slug, label)
+                 VALUES ('c', 'p1', 'character', 'Character');
+                 INSERT INTO codex_entries (id, project_id, name, type, context_mode) VALUES
+                    ('shown', 'p1', '今の名', 'character', 'mentioned'),
+                    ('hid', 'p1', '秘密', 'character', 'hidden');
+                 INSERT INTO tree_nodes (id, project_id, node_type, title)
+                 VALUES ('s2', 'p1', 'scene', '今の場面');",
+            )
+            .unwrap();
+    }
+
+    fn scene_bodies(result: CallToolResult) -> Vec<String> {
+        let value = serde_json::to_value(result).unwrap();
+        let scenes: Vec<serde_json::Value> =
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        scenes
+            .iter()
+            .map(|scene| scene["content"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn scene_bodies_read_mentions_as_current_names() {
+        let server = make_writable_server(None);
+        seed_mention_targets(&server);
+        {
+            let conn = server.conn.lock().unwrap();
+            for (id, doc) in [
+                ("s1", mention_doc(&[("shown", "codex"), ("hid", "codex")])),
+                ("s2", mention_doc(&[("s2", "scene"), ("gone", "codex")])),
+            ] {
+                conn.execute(
+                    "UPDATE tree_nodes SET content = ?1 WHERE id = ?2",
+                    [doc.as_str(), id],
+                )
+                .unwrap();
+            }
+        }
+        let one = read_scene(
+            &server,
+            ReadSceneParams {
+                scene_id: Some("s1".into()),
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(scene_bodies(one), ["前@今の名後"]);
+        let batch = read_scenes_batch(
+            &server,
+            ReadScenesBatchParams {
+                scene_ids: Some(vec!["s1".into(), "s2".into()]),
+                parent_id: None,
+                status: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(scene_bodies(batch), ["前@今の名後", "前@今の場面後"]);
+    }
+
     #[tokio::test]
     async fn read_scenes_batch_by_parent_id_returns_live_children_of_an_archived_folder() {
         // 行単位の規則：archived の folder の下の live の場面 s4 は読める（a-s2 は archived で出ない）。

@@ -662,6 +662,80 @@ mod tests {
         conn
     }
 
+    // ---------------- mentions ----------------
+
+    fn mention_doc(before: &str, id: &str, after: &str) -> String {
+        serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":before},
+            {"type":"mention","attrs":{"id":id,"label":"旧名"}},
+            {"type":"text","text":after}
+        ]}]})
+        .to_string()
+    }
+
+    #[test]
+    fn scene_body_mention_reads_as_the_current_name_and_selects_the_entry() {
+        let conn = basic_world();
+        seed_codex(
+            &conn,
+            "shown",
+            "p1",
+            "白銀の騎士",
+            None,
+            None,
+            None,
+            "",
+            "mentioned",
+        );
+        seed_codex(&conn, "hid", "p1", "黒幕", None, None, None, "", "hidden");
+        for (id, expected, selected) in [
+            ("shown", "前@白銀の騎士後", vec!["shown"]),
+            ("hid", "前後", vec![]),
+        ] {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ?1 WHERE id = 's1'",
+                [mention_doc("前", id, "後")],
+            )
+            .unwrap();
+            let ctx = build_writing_context(&conn, "p1", "s1").unwrap().unwrap();
+            assert_eq!(ctx.scene.content, expected);
+            let ids: Vec<&str> = ctx.codex.mentioned.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, selected);
+        }
+    }
+
+    #[test]
+    fn a_body_used_in_place_of_a_summary_reads_mentions_as_current_names() {
+        let conn = basic_world();
+        seed_codex(
+            &conn,
+            "knight",
+            "p1",
+            "白銀の騎士",
+            None,
+            None,
+            None,
+            "",
+            "mentioned",
+        );
+        seed_codex(&conn, "hid", "p1", "黒幕", None, None, None, "", "hidden");
+        // 本文に名前が出る「アリス」は「登場」の側、ほかは常に渡す側。
+        for (owner, target) in [("one", "knight"), ("two", "hid"), ("アリス", "knight")] {
+            let body = mention_doc("前", target, "後");
+            seed_codex(&conn, owner, "p1", owner, None, None, None, &body, "always");
+        }
+        let ctx = build_writing_context(&conn, "p1", "s1").unwrap().unwrap();
+        let summaries: Vec<&str> = ctx
+            .codex
+            .always
+            .iter()
+            .map(|e| e.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["前@白銀の騎士後", "前後"]);
+        assert_eq!(ctx.codex.mentioned[0].id, "アリス");
+        assert_eq!(ctx.codex.mentioned[0].summary, "前@白銀の騎士後");
+    }
+
     // ---------------- not-found / scoping ----------------
 
     #[test]
