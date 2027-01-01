@@ -14,6 +14,10 @@ import type {
   TateChuYokoExportStyle,
 } from "./types";
 import { defaultRubyStyle, defaultEmphasisDotsStyle } from "./types";
+import {
+  isPlainSnippetWithBlockStart,
+  isStoredHtml,
+} from "@/features/editor/document/readStoredBody";
 import { renderRubyText } from "./rubyFormats";
 import {
   tateChuYokoRunAllowed,
@@ -726,6 +730,16 @@ export class SceneBodyRenderError extends Error {
   }
 }
 
+/** 場面の本文が読めるか。空の値は本文を書いていない場面で、他は doc の JSON だけを読める。 */
+export function isReadableBody(body: string | null | undefined): boolean {
+  if (!body || body === "{}") return true;
+  try {
+    return JSON.parse(body)?.type === "doc";
+  } catch {
+    return false;
+  }
+}
+
 /** 読めない JSON・描画で例外になる本文は投げる。呼び手が止めるか空にするかを決める。 */
 function renderSceneContent(
   contentJson: string | undefined,
@@ -892,32 +906,28 @@ export function renderArchiveBodyFromDb(
   raw: string | null | undefined,
   options: ArchiveMarkdownOptions = {},
 ): string {
-  if (raw == null || raw === "") return "\n";
-  const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "{}") return "\n";
-
-  if (trimmed.startsWith("{")) {
-    return renderStoredPmBodyForArchive(raw, options);
+  // 画面の断片と同じ規則（先頭の空白も含めて判定する）：保存された HTML だけを HTML として読み、それ以外は文字をそのまま出す。
+  const text = raw ?? "";
+  if (isStoredHtml(text) && !isPlainSnippetWithBlockStart(text)) {
+    return htmlToPlainText(text).trimEnd() + "\n";
   }
-
-  const body = trimmed.startsWith("<") ? htmlToPlainText(raw) : raw;
-  return body.trimEnd() + "\n";
+  return renderStoredPmBodyForArchive(raw, options);
 }
 
 /**
- * 保存された「{」で始まる本文を、写し用の Markdown にする。doc の JSON は、描画できない
- * 時に投げる（写しが欠けたまま成功しない）。doc でない「{」の文字列（断片の平文など）は、
- * 描画できない時に空の行として扱い、写し全体を止めない。
+ * doc の JSON は Markdown にする。描画できない時は投げる（写しが欠けたまま成功しない）。
+ * doc でない本文（「{」で始まる平文など）は、画面の読み方と同じく平文で、文字をそのまま出す。
  */
 export function renderStoredPmBodyForArchive(
-  raw: string,
+  raw: string | null | undefined,
   options: ArchiveMarkdownOptions = {},
 ): string {
-  if (isPmDocJson(raw)) return renderPmDocToArchiveMarkdown(raw, options);
-  return (
-    renderSceneContentOrBlank(raw, archiveMarkdownContext(options)).trimEnd() +
-    "\n"
-  );
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "" || trimmed === "{}") return "\n";
+  if (isPmDocJson(trimmed)) {
+    return renderPmDocToArchiveMarkdown(trimmed, options);
+  }
+  return raw!.trimEnd() + "\n";
 }
 
 function isPmDocJson(raw: string): boolean {

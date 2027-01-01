@@ -50,4 +50,45 @@ describe("snippetSerializer", () => {
     );
     expect(file.content).toContain("PM snippet");
   });
+
+  it("keeps the text of a non-doc body that starts with a brace", () => {
+    const [file] = serializeSnippets(
+      [fakeSnippet({ content: "{主人公}は走った" })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    expect(file.content).toMatch(/---\n\{主人公\}は走った\n$/);
+  });
+
+  it.each([
+    ["<hero>こんにちは", "<hero>こんにちは\n"],
+    ["<3", "<3\n"],
+    ["a < b", "a < b\n"],
+    ["<p>タグは段落です", "<p>タグは段落です\n"],
+    ["　<p>タグ</p>", "　<p>タグ</p>\n"],
+    ["<p>a</p>の説明", "<p>a</p>の説明\n"],
+  ])("keeps the text of a plain body %j", (content, body) => {
+    const [file] = serializeSnippets(
+      [fakeSnippet({ content })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    expect(file.content.endsWith("---\n" + body)).toBe(true);
+  });
+
+  it("keeps the exported text of a saved HTML body and a doc body unchanged", () => {
+    const [html] = serializeSnippets(
+      [fakeSnippet({ content: "<p>段落</p>" })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    expect(html.content.endsWith("---\n段落\n")).toBe(true);
+    const [doc] = serializeSnippets(
+      [
+        fakeSnippet({
+          content:
+            '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"PM snippet"}]}]}',
+        }),
+      ],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    expect(doc.content.endsWith("---\nPM snippet\n")).toBe(true);
+  });
 });

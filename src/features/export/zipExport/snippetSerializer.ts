@@ -1,6 +1,7 @@
 import type { Snippet } from "@/features/snippets/api";
 import { renderArchiveBodyFromDb } from "../exportEngine";
 import type { ZipExportSettings } from "./types";
+import { renderTitledBody } from "./bodyRenderError";
 import { reservePaths, slugifyTitle } from "./slug";
 
 export function serializeSnippets(
@@ -14,10 +15,12 @@ export function serializeSnippets(
     [".md"],
   );
   return snippets.map((s, i) => {
-    const body = renderArchiveBodyFromDb(s.content, {
-      rubyStyle: settings.rubyFormatForArchive,
-      emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
-    });
+    const body = renderTitledBody(s.title, () =>
+      renderArchiveBodyFromDb(s.content, {
+        rubyStyle: settings.rubyFormatForArchive,
+        emphasisDotsStyle: settings.emphasisDotsFormatForArchive,
+      }),
+    );
     const frontmatter = [
       "---",
       `id: ${s.id}`,

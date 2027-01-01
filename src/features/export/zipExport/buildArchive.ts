@@ -22,6 +22,8 @@ import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { buildManifest } from "./manifest";
 import { buildScenePathIndex, sceneSlugById } from "./scenePathIndex";
+import { isReadableBody } from "../exportEngine";
+import { renderTitledBody } from "./bodyRenderError";
 import { serializeSceneContent } from "./sceneSerializer";
 import { reserveCodexPaths, serializeCodexEntries } from "./codexSerializer";
 import {
@@ -148,10 +150,14 @@ export async function buildArchive(
     const pathInfo = scenePathById.get(scene.id);
     if (!pathInfo) continue;
 
-    const { markdown, marks } = serializeSceneContent(
-      contentMap[scene.id],
-      settings,
-    );
+    const { markdown, marks } = renderTitledBody(scene.title, () => {
+      const content = contentMap[scene.id];
+      // 行を読めていない場面と doc でない本文は、空のファイルにしない。
+      if (!Object.hasOwn(contentMap, scene.id) || !isReadableBody(content)) {
+        throw new Error("scene body is not readable");
+      }
+      return serializeSceneContent(content, settings);
+    });
     addFile(files, pathInfo.relativePath, markdown);
 
     if (marks && marks.marks.length > 0) {
