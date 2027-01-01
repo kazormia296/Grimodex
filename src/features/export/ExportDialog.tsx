@@ -1,6 +1,9 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
-import { rootCause } from "@/lib/debugLog";
 import { flushAutoSavesForKind } from "@/hooks/useAutoSave";
+import {
+  RETIRED_SAVE_OP_TYPE,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { X, ClipboardCopy, Check, Download } from "lucide-react";
@@ -107,6 +110,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   const [isLoadingAuthorship, setIsLoadingAuthorship] = useState(false);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 出力の番号。開くたびと、閉じる（画面が外れる）時に進める。
+  const outputSessionRef = useRef(0);
+  const openedProjectIdRef = useRef<string | null>(null);
+  // 処理中の出力の番号。同じ番号の二度目は始めない。
+  const runningSessionRef = useRef<number | null>(null);
 
   // タブ指定つきの open 要求を適用する。seq の変化で発火するため、
   // ダイアログが既に開いているときの再要求でもタブが切り替わる。
@@ -115,6 +123,20 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     // intentionally keyed on seq: same-mode re-requests must re-apply
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modeRequest?.seq]);
+
+  useEffect(() => {
+    if (!open) return;
+    outputSessionRef.current += 1;
+    openedProjectIdRef.current = getCurrentProjectId();
+    // 前に開いた時の処理の表示は引き継がない
+    setIsExporting(false);
+    setIsCopying(false);
+    setIsLoadingBodies(false);
+    setIsCopied(false);
+    return () => {
+      outputSessionRef.current += 1;
+    };
+  }, [open]);
 
   // ダイアログが開いた時に状態を初期化
   useEffect(() => {
@@ -314,38 +336,78 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     });
   }
 
+  // 書き出し・コピーを 1 回始める。処理中なら null。isCurrent は、閉じる・開き直す・
+  // 作品が替わると偽になる。
+  function beginOutput() {
+    const session = outputSessionRef.current;
+    if (runningSessionRef.current === session) return null;
+    runningSessionRef.current = session;
+    const isSameSession = () => outputSessionRef.current === session;
+    return {
+      isSameSession,
+      isCurrent: () =>
+        isSameSession() && getCurrentProjectId() === openedProjectIdRef.current,
+      finish(clearBusy: () => void) {
+        if (!isSameSession()) return;
+        runningSessionRef.current = null;
+        clearBusy();
+      },
+    };
+  }
+
+  // 保存の失敗の内部の文は出さない。外部の変更との競合がある時は、帯と同じ文を出す。
+  function saveFailureReason(): string {
+    const conflict = useExternalWriteStore
+      .getState()
+      .conflicts.find((c) => (c.documentKey?.kind ?? "tree") === "tree");
+    if (!conflict) return "";
+    return t(
+      conflict.opType === RETIRED_SAVE_OP_TYPE
+        ? "externalWrite.retiredSaveBody"
+        : "externalWrite.conflictBody",
+    );
+  }
+
   // 出力する本文は、押した時に保存を済ませてから読み直す。開いた時の contentMap は
-  // プレビュー用。出力できない時は理由を知らせて null を返す。
-  async function loadOutputBodies(): Promise<Record<string, string> | null> {
+  // プレビュー用。出力しない時は null を返し、今の操作の場合は理由も知らせる。
+  async function loadOutputBodies(
+    run: NonNullable<ReturnType<typeof beginOutput>>,
+  ): Promise<Record<string, string> | null> {
     // 開示は本文の地図を使わない
     if (mode !== "text") return contentMap;
     const fail = (error: string) => {
-      toast.error(t("export.dialog.exportFailed", { error }));
+      const message = t("export.dialog.exportFailed", { error });
+      // 理由が無い時は、末尾の区切りを落とす
+      toast.error(message.replace(/\s*[:：]\s*$/, ""));
       return null;
     };
     setIsLoadingBodies(true);
     try {
       try {
         await flushAutoSavesForKind("tree");
-      } catch (err) {
-        return fail(t("autoSave.failed", { reason: rootCause(err) }));
+      } catch {
+        return run.isCurrent() ? fail(saveFailureReason()) : null;
       }
+      if (!run.isCurrent()) return null;
       const bodies = await loadContentMap();
+      if (!run.isCurrent()) return null;
       // 値が空の場面は本文を書いていない場面なので、key の有無で見る
-      const missing = nodes.filter(
+      const [missing, ...rest] = nodes.filter(
         (n) =>
           n.nodeType === "scene" &&
           treeState.checkedIds.has(n.id) &&
           !Object.hasOwn(bodies, n.id),
       );
-      if (missing.length > 0) {
-        return fail(missing.map((n) => n.title).join(", "));
-      }
-      return bodies;
+      if (!missing) return bodies;
+      return fail(
+        rest.length > 0
+          ? `${missing.title} ${t("export.settings.validation.moreCount", { count: rest.length })}`
+          : missing.title,
+      );
     } catch (err) {
-      return fail(d2aFailureText(err, String(err)));
+      return run.isCurrent() ? fail(d2aFailureText(err, String(err))) : null;
     } finally {
-      setIsLoadingBodies(false);
+      if (run.isSameSession()) setIsLoadingBodies(false);
     }
   }
 
@@ -353,20 +415,23 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   async function handleCopy() {
     if (mode === "text" && sceneCount === 0) return;
     if (mode === "authorship" && !authorshipReport) return;
-    if (isExporting || isCopying) return;
+    const run = beginOutput();
+    if (!run) return;
     setIsCopying(true);
     try {
-      const bodies = await loadOutputBodies();
-      if (!bodies) return;
+      const bodies = await loadOutputBodies(run);
+      // クリップボードに触る直前にも確かめる
+      if (!bodies || !run.isCurrent()) return;
       const text = buildContent(bodies);
       await navigator.clipboard.writeText(text);
+      if (!run.isCurrent()) return;
       setIsCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setIsCopied(false), 1500);
     } catch {
       toast.error(t("export.dialog.clipboardFailed"));
     } finally {
-      setIsCopying(false);
+      run.finish(() => setIsCopying(false));
     }
   }
 
@@ -374,11 +439,13 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   async function handleExport() {
     if (mode === "text" && sceneCount === 0) return;
     if (mode === "authorship" && !authorshipReport) return;
-    if (isExporting || isCopying) return;
+    const run = beginOutput();
+    if (!run) return;
     setIsExporting(true);
     try {
-      const bodies = await loadOutputBodies();
-      if (!bodies) return;
+      const bodies = await loadOutputBodies(run);
+      // 保存先を開く直前にも確かめる
+      if (!bodies || !run.isCurrent()) return;
       const content = buildContent(bodies);
       const savedPath = await saveFile(
         content,
@@ -395,7 +462,7 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
         }),
       );
     } finally {
-      setIsExporting(false);
+      run.finish(() => setIsExporting(false));
     }
   }
 
