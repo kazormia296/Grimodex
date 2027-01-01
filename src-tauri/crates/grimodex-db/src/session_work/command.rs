@@ -28,6 +28,7 @@ enum Operation<'a> {
     ReadPlan {},
     ProposalCandidate {},
     ResolveStaleApprovalLinks {},
+    ResolvePendingAnswerLinks {},
     RecordTaskLink {
         task_id: &'a str,
         kind: &'a str,
@@ -111,6 +112,18 @@ pub fn session_work_main(db: &Database, payload: Value) -> Result<Value> {
             let count = super::write::immediate(db, |tx| {
                 super::read::require_session(tx, project_id, chat_session_id)?;
                 SessionPlan::main_resolve_stale_approval_links(tx, project_id, chat_session_id)
+            })?;
+            return Ok(json!(count));
+        }
+        Operation::ResolvePendingAnswerLinks {} => {
+            let count = super::write::immediate(db, |tx| {
+                super::read::require_session(tx, project_id, chat_session_id)?;
+                SessionPlan::main_resolve_pending_answer_links(
+                    tx,
+                    project_id,
+                    chat_session_id,
+                    None,
+                )
             })?;
             return Ok(json!(count));
         }

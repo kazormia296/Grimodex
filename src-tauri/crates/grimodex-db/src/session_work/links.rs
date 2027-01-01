@@ -168,7 +168,7 @@ pub fn main_resolve_stale_stage_links(
 }
 
 impl SessionPlan {
-    /// 次の回の開始時に同じ会話の回答待ちを閉じ、申告された質問だけを回答済みにする。
+    /// 次の回の開始時に再開できる質問を残し、同じ会話のほかの回答待ちを閉じる。
     pub fn main_resolve_pending_answer_links(
         conn: &Connection,
         project_id: &str,
@@ -178,8 +178,9 @@ impl SessionPlan {
         if let Some(id) = answered_question_id {
             validate_id(id)?;
         }
+        // agent_runs::require_claim_target と ResumeRoutes::Released に合わせ、旧 Mastra 行も除く。
         Ok(conn.execute(
-            "UPDATE session_work_task_links
+            "UPDATE session_work_task_links AS link
              SET outcome = CASE WHEN ref_id = ?3 THEN 'confirmed' ELSE 'failed' END,
                  updated_at = datetime('now')
              WHERE kind = 'tool_call' AND effect = 'ui' AND outcome = 'pending_answer'
@@ -187,6 +188,14 @@ impl SessionPlan {
                    SELECT t.task_id FROM session_work_tasks t
                    JOIN session_work_plans p USING (plan_id, project_id)
                    WHERE p.project_id = ?1 AND p.chat_session_id = ?2
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM agent_runs r
+                   JOIN agent_run_interactions i USING (run_id, root_run_id, chat_session_id)
+                   WHERE r.project_id = ?1 AND r.chat_session_id = ?2
+                     AND r.status = 'interrupted' AND r.resumable = 1 AND r.route <> 'mastra'
+                     AND i.kind = 'user_question' AND i.status = 'pending'
+                     AND i.tool_call_id = link.ref_id
                )",
             params![project_id, chat_session_id, answered_question_id],
         )?)
