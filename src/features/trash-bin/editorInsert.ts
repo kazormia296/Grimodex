@@ -279,8 +279,10 @@ function placeInsertContent(
   editor.commands.focus();
   const from = editor.state.selection.from;
   const before = editor.state.doc;
-  const parentOnly = (leaf: { type: { name: string }; attrs: Record<string, unknown> }) =>
-    leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "";
+  const parentOnly = (leaf: {
+    type: { name: string };
+    attrs: Record<string, unknown>;
+  }) => (leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "");
   // 取り消しを使わない。置く前の tr で親文字を確かめ、欠けるなら送らずに 0 を返す。
   // 欠けた変更は本文にも履歴にも残らない（直前の作者の編集は触らない）。
   try {
