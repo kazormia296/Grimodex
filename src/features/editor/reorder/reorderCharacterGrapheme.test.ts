@@ -13,14 +13,16 @@ afterEach(() => {
   __resetReorderInteractionForTest();
 });
 
-function pressAltShiftRight(): void {
+function pressAltShift(key: "ArrowLeft" | "ArrowRight"): void {
   const event = new KeyboardEvent("keydown", {
-    key: "ArrowRight",
+    key,
     altKey: true,
     shiftKey: true,
   });
   editor.view.someProp("handleKeyDown", (fn) => fn(editor.view, event));
 }
+const pressAltShiftRight = (): void => pressAltShift("ArrowRight");
+const pressAltShiftLeft = (): void => pressAltShift("ArrowLeft");
 
 it.each(["𠮷", "か\u3099", "葛\u{E0100}"])(
   "文字単位で「甲」を %s と入れ替えても、隣の書記素を割らない",
@@ -48,4 +50,19 @@ it("選択の端が書記素の途中にあるときは、文字を割らずに�
   pressAltShiftRight();
   const { contentJson } = deriveSceneBodySnapshot(editor.state.doc, []);
   expect(editor.state.doc.textContent, contentJson).toBe("甲か\u3099乙");
+});
+
+it("段落末で文字を入れ替えたら、キャレットは書記素の途中に落ちない", () => {
+  editor = new Editor({
+    extensions: getEditorExtensions(),
+    content: "<p>甲𠮷乙</p>",
+  });
+  // 段落末（「乙」の後）にキャレットを置き、「乙」を左へ動かす。
+  editor.commands.setTextSelection(5);
+  editor.commands.setReorderGranularity("character");
+  pressAltShiftLeft();
+  const { contentJson } = deriveSceneBodySnapshot(editor.state.doc, []);
+  expect(editor.state.doc.textContent, contentJson).toBe("甲乙𠮷");
+  // 「乙」の後、つまり「𠮷」の前（PM の位置 3）にキャレットがある。
+  expect(editor.state.selection.from, contentJson).toBe(3);
 });
