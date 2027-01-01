@@ -31,7 +31,7 @@ struct SnippetResult {
     updated_at: String,
 }
 
-fn is_stored_html(raw: &str) -> bool {
+pub(crate) fn is_stored_html(raw: &str) -> bool {
     let Some((name, _)) = raw.split_once([' ', '\t', '\r', '\n', '\x0c', '/', '>']) else {
         return false;
     };
@@ -112,7 +112,7 @@ pub(crate) fn snippet_mention_secrets(raw: &str) -> Vec<String> {
     strip_mentions(raw).secrets
 }
 
-fn snippet_html_text(html: &str) -> String {
+pub(crate) fn snippet_html_text(html: &str) -> String {
     let stripped = strip_mentions(html).html;
     let mut raw = stripped.as_str();
     let mut text = String::new();
