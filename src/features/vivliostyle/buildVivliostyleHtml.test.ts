@@ -73,6 +73,18 @@ function build(
   });
 }
 
+describe("buildVivliostyleHtml — 描画できない場面", () => {
+  it("描画できない場面は空の行として組み、ほかの場面の本文を出す", () => {
+    const out = build({
+      contentMap: {
+        s1: '{"type":"doc","content":[null]}',
+        s2: pmDoc(["別シーンの本文。"]),
+      },
+    });
+    expect(out).toContain("別シーンの本文。");
+  });
+});
+
 describe("buildVivliostyleHtml — 文書シェル", () => {
   it("DOCTYPE / lang / charset / title を持つ完全な HTML を出す", () => {
     const out = build();

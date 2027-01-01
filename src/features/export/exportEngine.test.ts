@@ -1,5 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { generateExport, renderPmDocToMarkdown } from "./exportEngine";
+import {
+  SceneBodyRenderError,
+  generateExport,
+  renderArchiveBodyFromDb,
+  renderPmDocToArchiveMarkdown,
+  renderPmDocToMarkdown,
+  renderStoredPmBodyForArchive,
+} from "./exportEngine";
 import { renderRubyText } from "./rubyFormats";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { ExportSettings, RubyStyle } from "./types";
@@ -1755,5 +1762,96 @@ describe("generateExport - paragraph indentation", () => {
       settings: settings({ format: "plaintext", paragraphIndent: "css" }),
     });
     expect(result).toBe("本文\n");
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// 描画できない本文
+// ────────────────────────────────────────────────────────────────────
+
+/** 読める JSON だが、描画で例外になる形。 */
+const UNRENDERABLE_BODIES: Array<[string, string]> = [
+  ["content が文字列", '{"type":"doc","content":"あ"}'],
+  ["content が object", '{"type":"doc","content":{"type":"paragraph"}}'],
+  ["content の要素が null", '{"type":"doc","content":[null]}'],
+  [
+    "段落の中の要素が null",
+    '{"type":"doc","content":[{"type":"paragraph","content":[null]}]}',
+  ],
+];
+
+function exportOfScene(
+  body: string,
+  unrenderableBody?: "refuse" | "blank",
+): string {
+  const s1 = makeScene("s1", "シーン1");
+  return generateExport({
+    nodes: [s1],
+    contentMap: { s1: body },
+    checkedIds: new Set(["s1"]),
+    settings: settings(),
+    unrenderableBody,
+  });
+}
+
+describe("generateExport - 描画できない本文", () => {
+  it.each(UNRENDERABLE_BODIES)("%s は書き出しを止める", (_, body) => {
+    expect(() => exportOfScene(body)).toThrow(SceneBodyRenderError);
+  });
+
+  it("止めた時の例外は、場面の id を持つ", () => {
+    expect.assertions(1);
+    try {
+      exportOfScene(UNRENDERABLE_BODIES[0][1]);
+    } catch (err) {
+      expect(err).toMatchObject({ sceneId: "s1" });
+    }
+  });
+
+  it.each(UNRENDERABLE_BODIES)(
+    "%s は下見の指定（blank）では空の行として続ける",
+    (_, body) => {
+      expect(exportOfScene(body, "blank")).toBe(exportOfScene(""));
+    },
+  );
+
+  it("text の無い text node は止めず、ほかの文字を出す", () => {
+    const body = doc({
+      type: "paragraph",
+      content: [{ type: "text", text: "あ" }, { type: "text" }],
+    });
+    expect(exportOfScene(body)).toContain("あ");
+  });
+});
+
+describe("renderPmDoc - 描画できない本文", () => {
+  it.each(UNRENDERABLE_BODIES)(
+    "%s は外部ファイルの書き戻しでは空の行にする",
+    (_, body) => {
+      expect(renderPmDocToMarkdown(body)).toBe("\n");
+    },
+  );
+
+  it.each(UNRENDERABLE_BODIES)(
+    "%s は写し（アーカイブ）では止める",
+    (_, body) => {
+      expect(() => renderPmDocToArchiveMarkdown(body)).toThrow();
+    },
+  );
+
+  it("「{」で始まる平文の断片は、写しを止めない", () => {
+    expect(() => renderArchiveBodyFromDb("{主人公}は走った")).not.toThrow();
+  });
+
+  it("「{」で始まる平文の Codex 本文は、写しを止めない", () => {
+    expect(() =>
+      renderStoredPmBodyForArchive("{主人公}は走った"),
+    ).not.toThrow();
+  });
+
+  it("doc の JSON が描画できない時は、Codex の写しでも止める", () => {
+    expect(() =>
+      renderStoredPmBodyForArchive('{"type":"doc","content":[null]}'),
+    ).toThrow();
   });
 });
