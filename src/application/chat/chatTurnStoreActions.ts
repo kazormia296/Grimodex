@@ -59,9 +59,11 @@ import {
   type fetchRequiredProjectContext,
   classifyStreamEnd,
   isTruncatedStopReason,
-  agentContinuationReason,
   streamAssistantMetadata,
   sendableHistory,
+  continuationReasonAfterTurn,
+  endedNormallyAfterTurn,
+  settleReplyInStore,
   parseMetadataRecord,
   turnErrorText,
   markFailedReply,
@@ -71,6 +73,7 @@ import {
   withTurnRows,
   mentionedScenesMetadata,
   retryOptions,
+  persistNormalStreamReply,
 } from "./chatStoreSupport";
 import {
   AGENT_RUN_NOTIFY_ENABLED,
@@ -272,7 +275,6 @@ export function createChatTurnStoreActions(
         turnProjectId,
         preparationSeed,
         preparationSnapshot,
-        sessionId,
         userMsg,
         assistantMsg,
         aiSettingsEarly,
@@ -750,6 +752,9 @@ export function createChatTurnStoreActions(
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
           onAbandoned: () =>
             agentRun?.abandoned(sendControl.stopCause, mastraReturned),
+          regeneratesReply: preflight.regeneration,
+          settleStored: (replyId, createdAt) =>
+            settleReplyInStore(set, replyId, createdAt),
           debugLog,
           errorDetail,
         });
@@ -1120,6 +1125,7 @@ export function createChatTurnStoreActions(
                   sendTurnId,
                   assistantMessageId: assistantMsg.id,
                   agentThinkingParams,
+                  sendSources: prepared?.sendSources,
                   systemCacheSegmentsForAgent,
                   agentApiVariant,
                   webSearchConfig,
@@ -1219,7 +1225,18 @@ export function createChatTurnStoreActions(
             ? agentLoopResult.stoppedReason !== "aborted"
             : undefined;
 
-          const reason = agentContinuationReason(
+          // 上限の後に普通に答え終わった回は、作り直しの元の返事を置き換える（master と同じ）。
+          const completedNormally = endedNormallyAfterTurn(
+            { stoppedReason: agentLoopResult.stoppedReason, outputTruncated },
+            sendControl,
+          );
+          // 続行の釦は、作り直しで元の返事が残る回には出さない（本文の有無によらず判定は同じ）。
+          const reason = continuationReasonAfterTurn(
+            {
+              regenerates: !!preflight.replacementAssistantMessageId,
+              reserved: assistantRow.reserved,
+              completedNormally,
+            },
             {
               outputTruncated:
                 completion?.outputTruncatedForContinuation ?? outputTruncated,
@@ -1295,6 +1312,7 @@ export function createChatTurnStoreActions(
             hasMastraToolCalls:
               mastraTurnAdmitted && toolCallRecords.length > 0,
             outputTruncated,
+            completedNormally,
             commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
               recovery.finalizeAgentTurn({
@@ -1472,10 +1490,6 @@ export function createChatTurnStoreActions(
 
         let systemCacheSegments: string[] | undefined;
         let systemVolatileTail: string | undefined;
-        // 過去メッセージのプロンプト確認用: このターンで実際に送った system
-        // プロンプトを退避し、persist 時に userMsg.id へひも付けて保存する。
-        // 空 = この経路では system メッセージを送らなかった (スナップショット不要)。
-        let sentSystemPrompt = "";
         let sentContextLayers: LayerBreakdown[] = [];
         let sentContextTokenCount: number | null = null;
 
@@ -1508,16 +1522,10 @@ export function createChatTurnStoreActions(
           ...layer,
         }));
         sentContextTokenCount = prepared?.totalTokens ?? null;
-        if (systemPrompt) {
-          messagesForApi.unshift({
-            id: "system",
-            sessionId,
-            role: "system",
-            content: systemPrompt,
-            createdAt: new Date().toISOString(),
-          });
-          sentSystemPrompt = systemPrompt;
-        }
+        // 過去メッセージのプロンプト確認用: このターンで実際に送った system
+        // プロンプトを退避し、persist 時に userMsg.id へひも付けて保存する。
+        // 空 = この経路では system メッセージを送らなかった (スナップショット不要)。
+        let sentSystemPrompt = systemPrompt;
         const chatThinkingParams =
           turnRoute?.thinking ??
           buildThinkingParams(
@@ -1535,9 +1543,9 @@ export function createChatTurnStoreActions(
           content:
             m.role === "assistant" ? stripToolProtocol(m.content) : m.content,
         }));
-        // `prepared` is the context that is actually finalized and sent. The
-        // live `contextPlan` is only a UI projection and can intentionally be
-        // stale when authority changed during preparation.
+        if (systemPrompt)
+          apiPayload.unshift({ role: "system", content: systemPrompt });
+        // 画面の contextPlan は準備中の変更で古くなるため、この回の値を使う。
         const chatContextPlanDigest = prepared?.contextPlan?.digest ?? null;
         const turnTransport =
           turnRoute?.transport ??
@@ -1703,146 +1711,61 @@ export function createChatTurnStoreActions(
                   : null,
               });
 
-              const outputTruncated = isTruncatedStopReason(info.stopReason);
-              const chatMetadata = streamAssistantMetadata({
-                stopReason: info.stopReason,
-                regenerating: !!preflight.replacementAssistantMessageId,
-                thinking: thinkingAccumulator,
-                codex:
-                  sendControl.transport === "codex-app-server"
-                    ? {
-                        threadId: codexThreadId,
-                        turnId: codexTurnId,
-                        items: codexItems,
-                        warnings: codexWarnings,
-                      }
-                    : null,
-              });
-
-              finalizeStreamingDraft(chatMetadata);
-
-              const completedCodexBinding = createCompletedCodexBinding({
-                transport: sendControl.transport,
-                stopReason: info.stopReason,
-                codexHistoryRevision,
-                codexThreadId,
-                codexTurnId,
-                get,
-                priorHistoryMessages,
-                userMsg,
-                assistantMsg,
-              });
-
-              const lastMsg = get().messages.find(
-                (message) => message.id === assistantMsg.id,
-              ) ?? {
-                ...assistantMsg,
-                content: observedResponseText,
-              };
-              const userMetadata = mentionedScenesMetadata(options);
-              turnCoordinator.transition(sendControl, "persisting");
-              const recoverableAssistant =
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated) &&
-                sessionIdForPersist
-                  ? {
-                      ...lastMsg,
-                      sessionId: sessionIdForPersist,
-                      model: chatModel || null,
-                      tokensIn: info.inputTokens,
-                      tokensOut: info.outputTokens,
-                      durationMs: chatDurationMs,
-                      ...(chatMetadata ? { metadata: chatMetadata } : {}),
-                    }
-                  : undefined;
-              const persistToDb = createRetryableCompletedTurnPersistence({
-                persistUser: async () => {
-                  if (!sessionIdForPersist || memorySaved) return;
-                  await rowApi.addMessage(
-                    sessionIdForPersist,
-                    "user",
-                    content,
-                    {
-                      id: userMsg.id,
-                      createdAt: userMsg.createdAt,
-                      recordTimelapse: false,
-                      ...(userMetadata ? { metadata: userMetadata } : {}),
-                    },
-                  );
-                  // 過去メッセージのプロンプト確認用スナップショット
-                  // (fire-and-forget)。user 行が存在してから FK 付きで保存する。
-                  if (sentSystemPrompt) {
-                    void chatApi
-                      .saveMessagePrompt(userMsg.id, {
-                        systemPrompt: sentSystemPrompt,
-                        layers: sentContextLayers,
-                        totalTokens: sentContextTokenCount,
-                        model: chatModel || null,
-                        provider: turnRoute?.provider ?? null,
-                        contextWindow: turnRoute?.contextWindow ?? null,
-                      })
-                      .catch((e) =>
-                        debugLog.warn(
-                          "ChatStore",
-                          "saveMessagePrompt",
-                          errorDetail(e),
-                        ),
-                      );
-                  }
-                },
-                ...(sessionIdForPersist &&
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated)
-                  ? {
-                      persistAssistant: async () => {
-                        if (!memorySaved)
-                          await chatApi.addMessage(
-                            sessionIdForPersist,
-                            "assistant",
-                            lastMsg.content,
-                            {
-                              id: assistantMsg.id,
-                              model: chatModel || undefined,
-                              tokensIn: info.inputTokens,
-                              tokensOut: info.outputTokens,
-                              durationMs: chatDurationMs,
-                              ...(chatMetadata
-                                ? { metadata: chatMetadata }
-                                : {}),
-                              createdAt: assistantMsg.createdAt,
-                              recordTimelapse: false,
-                            },
-                          );
-                        if (classifyStreamEnd(info.stopReason) === "normal")
-                          await commitAssistantReplacement();
-                      },
-                    }
-                  : {}),
-                finalize: createNormalTurnFinalize({
-                  sessionIdForPersist,
-                  completedCodexBinding,
-                  get,
-                  set,
+              const { persistToDb, recoverableAssistant, userMetadata } =
+                persistNormalStreamReply({
+                  assistantMsg,
                   chatApi,
+                  chatDurationMs,
+                  chatModel,
+                  classifyStreamEnd,
                   codexAppApi,
-                  turnRuntime,
-                  turnProjectId,
-                  sendTurnId,
-                  titleEligibleAtTurnStart,
-                  mastraInBackground,
-                  isFirstResponse,
-                  lastMsg,
+                  codexHistoryRevision,
+                  codexItems,
+                  codexThreadId,
+                  codexTurnId,
+                  codexWarnings,
+                  commitAssistantReplacement,
                   content,
-                  titleRoute,
-                  projectCtx,
-                  isCodexAppServer,
-                  turnWorkspaceIdentity,
-                  hasManualSessionTitle,
-                  hasManualSessionTitleInStore,
+                  createCompletedCodexBinding,
+                  createNormalTurnFinalize,
+                  createRetryableCompletedTurnPersistence,
                   debugLog,
                   errorDetail,
-                }),
-              });
+                  finalizeStreamingDraft,
+                  get,
+                  hasManualSessionTitle,
+                  hasManualSessionTitleInStore,
+                  info,
+                  isCodexAppServer,
+                  isFirstResponse,
+                  isTruncatedStopReason,
+                  mastraInBackground,
+                  memorySaved,
+                  mentionedScenesMetadata,
+                  observedResponseText,
+                  options,
+                  preflight,
+                  priorHistoryMessages,
+                  projectCtx,
+                  rowApi,
+                  sendControl,
+                  sendTurnId,
+                  sentContextLayers,
+                  sentContextTokenCount,
+                  sentSystemPrompt,
+                  sessionIdForPersist,
+                  set,
+                  streamAssistantMetadata,
+                  thinkingAccumulator,
+                  titleEligibleAtTurnStart,
+                  titleRoute,
+                  turnCoordinator,
+                  turnProjectId,
+                  turnRoute,
+                  turnRuntime,
+                  turnWorkspaceIdentity,
+                  userMsg,
+                });
 
               void persistCompletedTurn({
                 retry: persistToDb,
@@ -2056,6 +1979,16 @@ export function createChatTurnStoreActions(
                     projectId: turnProjectId,
                     pathId: "chat_stream_non_agent",
                     operationId: sendTurnId,
+                    ...(prepared?.sendSources && {
+                      sendSources: prepared.sendSources,
+                      onRebuilt: (next) => {
+                        sentSystemPrompt =
+                          systemCacheSegments && next.cacheSegments
+                            ? next.cacheSegments.join("") +
+                              (next.volatileTail ?? "")
+                            : next.prompt;
+                      },
+                    }),
                   },
                   systemCacheSegments,
                   chatApiVariant,

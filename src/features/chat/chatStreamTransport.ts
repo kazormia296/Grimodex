@@ -8,6 +8,17 @@ import {
   recordAiAuditPartials,
   type AiAuditPartialInput,
 } from "@/features/ai-audit/api";
+import {
+  checkedSend,
+  notDispatched,
+  type SendAttempt,
+} from "@/features/ai-context/checkedSend";
+import { AiVisibilityUnconfirmedError } from "@/features/codex/context/codexExclusionCheck";
+import {
+  replaceChatSystem,
+  type ChatSystem,
+  type ChatSendContext,
+} from "./chatSendContext";
 import { createOrderedStreamAuditBatchQueue } from "@/features/ai-audit/orderedStreamAudit";
 import {
   auditErrorSnapshot,
@@ -18,6 +29,7 @@ import {
   profileActivationStopAuditMetadata,
 } from "@/features/ai-audit/transportContext";
 import type { AiAuditExecutionHandle } from "@/features/ai-audit/types";
+import type { AgentLLMResponse } from "./agent/agentTypes";
 import { debugLog } from "@/lib/debugLog";
 import { invoke, listen } from "@/lib/tauri";
 import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
@@ -74,7 +86,7 @@ async function openChatMessageStream(
   messages: { role: string; content: string }[],
   thinkingParams: ThinkingParams | undefined,
   callbacks: StreamCallbacks,
-  auditContext: AiAuditTransportContext,
+  { sendSources, onRebuilt, ...auditContext }: ChatSendContext,
   systemCacheSegments?: string[],
   apiVariant?: string | null,
   systemVolatileTail?: string,
@@ -112,6 +124,24 @@ async function openChatMessageStream(
     expectedOllamaEndpoint: expectedOllamaEndpoint ?? null,
     ...(requestMaxOutputTokens != null ? { requestMaxOutputTokens } : {}),
   };
+  return checkedSend(sendSources, auditContext, (context, attempt) =>
+    startAuditedChatStream(
+      replaceChatSystem(args, messages, attempt?.replacement),
+      callbacks,
+      context,
+      attempt,
+      onRebuilt,
+    ),
+  );
+}
+
+async function startAuditedChatStream(
+  args: Record<string, unknown>,
+  callbacks: StreamCallbacks,
+  auditContext: AiAuditTransportContext,
+  attempt?: SendAttempt<ChatSystem>,
+  onRebuilt?: ChatSendContext["onRebuilt"],
+) {
   const route = resolveChatAuditRoute(args);
   const routeCoverage = chatAuditRouteCoverage(route);
   const audit = await beginAiAuditExecution({
@@ -358,46 +388,78 @@ async function openChatMessageStream(
     throw error;
   }
 
+  if (attempt && !(await attempt.confirm(audit))) {
+    releaseListeners();
+    return notDispatched;
+  }
+  if (attempt?.replacement) onRebuilt?.(attempt.replacement, streamId);
   // Fire-and-forget the stream command (events arrive via listeners above)
-  invoke<void>("send_chat_message_stream", args).catch((error: unknown) => {
-    // Error is also emitted as chat:stream-error from Rust, but handle here too
-    if (transportTerminal) return;
-    transportTerminal = true;
-    const message = error instanceof Error ? error.message : String(error);
-    const notify = execution.delivery((subscriber) =>
-      subscriber.onError(message),
-    );
-    auditQueue.close(
-      async () => {
-        const abortReceipt = cancellation ? await requestAbort() : null;
-        await failAiAuditExecution(audit, {
-          error: auditErrorSnapshot(error),
-          partialResponse: { text, thinking },
-          ...(abortReceipt
-            ? {
-                metadata: {
-                  transportAbortRequested: true,
-                  abortCommandAcknowledged:
-                    abortReceipt.abortCommandAcknowledged,
-                  transportTerminationObserved:
-                    abortReceipt.transportTerminationObserved,
-                  providerAbortReceiptObserved: false,
-                  ...cancellation,
-                  auditObservationContinuedUntilTransportTerminal: true,
-                },
-              }
-            : {}),
+  const dispatch = attempt
+    ? invoke<void | typeof notDispatched>("send_chat_message_stream", args, {
+        allow: attempt.allow,
+        cancelledValue: notDispatched,
+      })
+    : invoke<void>("send_chat_message_stream", args);
+  void dispatch.then(
+    async (result) => {
+      if (result !== notDispatched || transportTerminal) return;
+      transportTerminal = true;
+      releaseListeners();
+      try {
+        await cancelAiAuditExecution(audit, {
+          reason: "context-excluded",
+          metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
         });
-      },
-      () => {
-        releaseListeners();
-        execution.finish(
-          { status: "failed", source: "transport", message },
-          notify,
-        );
-      },
-    );
-  });
+      } catch (error) {
+        reportAuditFailure(error);
+        return;
+      }
+      const { message } = new AiVisibilityUnconfirmedError();
+      execution.finish(
+        { status: "failed", source: "transport", message },
+        execution.delivery((subscriber) => subscriber.onError(message)),
+      );
+    },
+    (error: unknown) => {
+      // Error is also emitted as chat:stream-error from Rust, but handle here too
+      if (transportTerminal) return;
+      transportTerminal = true;
+      const message = error instanceof Error ? error.message : String(error);
+      const notify = execution.delivery((subscriber) =>
+        subscriber.onError(message),
+      );
+      auditQueue.close(
+        async () => {
+          const abortReceipt = cancellation ? await requestAbort() : null;
+          await failAiAuditExecution(audit, {
+            error: auditErrorSnapshot(error),
+            partialResponse: { text, thinking },
+            ...(abortReceipt
+              ? {
+                  metadata: {
+                    transportAbortRequested: true,
+                    abortCommandAcknowledged:
+                      abortReceipt.abortCommandAcknowledged,
+                    transportTerminationObserved:
+                      abortReceipt.transportTerminationObserved,
+                    providerAbortReceiptObserved: false,
+                    ...cancellation,
+                    auditObservationContinuedUntilTransportTerminal: true,
+                  },
+                }
+              : {}),
+          });
+        },
+        () => {
+          releaseListeners();
+          execution.finish(
+            { status: "failed", source: "transport", message },
+            notify,
+          );
+        },
+      );
+    },
+  );
 
   return execution;
 }
@@ -434,6 +496,55 @@ export async function abortChatStream(
       transportTerminationObserved: false,
     };
   }
+}
+
+export async function sendAgentRequest(
+  request: Record<string, unknown>,
+  audit: AiAuditExecutionHandle,
+  signal?: AbortSignal,
+  allowDispatch?: () => boolean,
+  attempt?: SendAttempt<ChatSystem>,
+  onRebuilt?: ChatSendContext["onRebuilt"],
+): Promise<AgentLLMResponse | typeof notDispatched> {
+  const command = "send_agent_message";
+  const cancelledValue = Symbol("send-authority-lost");
+  type Result = AgentLLMResponse | typeof cancelledValue | typeof notDispatched;
+  let excludedBeforeDispatch = false;
+  const response = await runStoppableAgentSend<Result>(
+    signal,
+    audit,
+    async () => {
+      if (attempt && !(await attempt.confirm(audit))) return notDispatched;
+      if (attempt?.replacement)
+        onRebuilt?.(attempt.replacement, audit.executionId);
+      return allowDispatch || attempt
+        ? invoke<Result>(command, request, {
+            allow: () => {
+              if (!(allowDispatch?.() ?? true)) return false;
+              const visible = attempt?.allow() ?? true;
+              if (!visible) excludedBeforeDispatch = true;
+              return visible;
+            },
+            cancelledValue,
+          })
+        : invoke<AgentLLMResponse>(command, request);
+    },
+  );
+  if (response === cancelledValue) {
+    if (excludedBeforeDispatch) {
+      await cancelAiAuditExecution(audit, {
+        reason: "context-excluded",
+        metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+      });
+      throw new AiVisibilityUnconfirmedError();
+    }
+    await cancelAiAuditExecution(audit, {
+      reason: "send-authority-lost",
+      metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+    });
+    throw new Error("send-authority-lost");
+  }
+  return response;
 }
 
 /**

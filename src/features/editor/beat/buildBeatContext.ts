@@ -49,6 +49,15 @@ export interface BeatGenerationContext {
    * 送信の経路は、この材料を文の先頭メッセージに付けてから送る。
    */
   codexSources: CodexSummarySources | null;
+  alternative: {
+    sources: CodexSummarySources;
+    without: (
+      ids: ReadonlySet<string>,
+    ) => Pick<
+      BeatGenerationContext,
+      "instructions" | "sceneTextSoFar" | "povName" | "codexSummaries"
+    >;
+  };
   /** Scene tree node — useBeatGeneration needs it for the pending-beats section. */
   node: TreeNode | undefined;
   codexEntries: CodexEntries;
@@ -152,23 +161,27 @@ export async function buildBeatContextForGeneration(
     if (name) names.set(id, name);
   }
   // 指示の言及は、見せてよい Codex の今の名前だけを出す（ほかは空文字）。
-  const instructions = extractBeatTextFromNode(beatNode, (attrs) =>
-    isCodexMentionAttrs(attrs)
-      ? codexMentionText(String(attrs?.id ?? ""), names)
-      : mentionToText(attrs),
-  );
+  const renderInstructions = (visibleNames: Map<string, string>) =>
+    extractBeatTextFromNode(beatNode, (attrs) =>
+      isCodexMentionAttrs(attrs)
+        ? codexMentionText(String(attrs?.id ?? ""), visibleNames)
+        : mentionToText(attrs),
+    );
+  const instructions = renderInstructions(names);
   // 名前を組み立てた後の指示が空なら（隠した言及だけの指示など）、生成も再生成も始めない。
   // 送らないので、再生成で今の生成文が置き換わることも無い。言及の無い指示は、ここまでと同じ。
   if (instructions.trim().length === 0) {
     return { ok: false, reason: "empty-instructions" };
   }
   // 場面本文（この beat より前）の言及も、同じ名前の決まりで出す。ルビは元の語だけ。
-  const sceneTextSoFar = doc.textBetween(
-    0,
-    beat.beatPos,
-    "\n",
-    codexLeafTextForAi(" ", names),
-  );
+  const renderScene = (visibleNames: Map<string, string>) =>
+    doc.textBetween(
+      0,
+      beat.beatPos,
+      "\n",
+      codexLeafTextForAi(" ", visibleNames),
+    );
+  const sceneTextSoFar = renderScene(names);
   const codexSources: CodexSummarySources | null =
     names.size > 0
       ? {
@@ -178,12 +191,13 @@ export async function buildBeatContextForGeneration(
           sceneId,
         }
       : null;
-  const codexSummaries = buildBeatCodexSummaries(
+  const summaries = new Map<string, string>();
+  const linesById = new Map<string, string>();
+  const codexSummaries = buildCodexSummaries(
     visible.ids.filter((id) => matchedIds.has(id)),
     codexEntries ?? [],
     visible.summaries,
-    visible.unreadable,
-    lang,
+    { unreadable: visible.unreadable, lang, included: summaries, linesById },
   );
 
   let povName: string | null = null;
@@ -211,6 +225,31 @@ export async function buildBeatContextForGeneration(
       lang,
       codexSummaries,
       codexSources,
+      alternative: {
+        sources: {
+          summaries,
+          projectId,
+          sceneId,
+          lang,
+          released: new Set(visible.summaries.keys()),
+          mentionIds: [
+            ...names.keys(),
+            ...(povCharId && povName ? [povCharId] : []),
+          ],
+        },
+        without(ids) {
+          const keep = new Map([...names].filter(([id]) => !ids.has(id)));
+          return {
+            instructions: renderInstructions(keep),
+            sceneTextSoFar: renderScene(keep),
+            povName: povCharId && ids.has(povCharId) ? null : povName,
+            codexSummaries: [...linesById]
+              .filter(([id]) => !ids.has(id))
+              .map(([, line]) => line)
+              .join("\n"),
+          };
+        },
+      },
       node,
       codexEntries,
     },

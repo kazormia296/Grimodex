@@ -46,8 +46,11 @@ export function createAgentRunRecording({
     }
   }
 
+  let shutdownTimedOut = false;
   const recorder = createAgentRunRecorder({
     ...recorderDeps,
+    // 期限後に先行処理が終わっても Native の終了と競合する書込みを始めない。
+    isEnabled: () => !shutdownTimedOut && recorderDeps.isEnabled(),
     logger: {
       warn(message) {
         // The recorder prefixes its error code with the Run ID.
@@ -106,8 +109,10 @@ export function createAgentRunRecording({
           ),
           shutdownDeadlineMs,
         );
-        if (result === TIMED_OUT) warn("AGENT_RUN_SHUTDOWN_TIMEOUT");
-        else if (result.length > 0) warn("AGENT_RUN_SHUTDOWN_UNSETTLED");
+        if (result === TIMED_OUT) {
+          shutdownTimedOut = true;
+          warn("AGENT_RUN_SHUTDOWN_TIMEOUT");
+        } else if (result.length > 0) warn("AGENT_RUN_SHUTDOWN_UNSETTLED");
       } catch {
         warn("AGENT_RUN_SHUTDOWN_FAILED");
       }

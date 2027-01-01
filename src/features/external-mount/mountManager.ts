@@ -68,6 +68,7 @@ import {
 import * as mountApi from "./api";
 import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
 import { markdownToPmJson, pmJsonToMarkdown } from "./markdownBridge";
+import { isStrictLineBreaks } from "./fileBackedEditorExtensions";
 import { contentHash } from "./contentHash";
 import {
   basename,
@@ -87,12 +88,13 @@ import {
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
-import { createRevision, writeRevision } from "@/features/revision/api";
+import { writeRevision } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   acceptDiskContent,
   beginDiskScan,
   forgetDiskContents,
+  hasDiskContent,
   isKnownDiskContent,
   moveDiskContent,
   rememberDiskContent,
@@ -1657,6 +1659,8 @@ async function reconcileRootFiles(
         projectId,
         isCurrent,
         knownContent,
+        false,
+        existing.sourceMtime,
       );
     } else {
       await upsertSceneFromFile(
@@ -1824,7 +1828,16 @@ async function upsertSceneFromFile(
       }
       if (unarchived.replaced) replacedTitles.push(existing.title);
     }
-    await syncFileCache(existing.id, uri, file, projectId, isCurrent);
+    await syncFileCache(
+      existing.id,
+      uri,
+      file,
+      projectId,
+      isCurrent,
+      undefined,
+      false,
+      existing.sourceMtime,
+    );
     return;
   }
 
@@ -1882,13 +1895,21 @@ function hasLocalSceneDraft(nodeId: string): boolean {
  * ディスクの Markdown が DB の本文と同じか。DB の本文を Markdown に往復させた
  * 形でも比べる（末尾の空の段落などは往復で落ちる）。
  */
-export function isSameBody(persisted: string, markdown: string): boolean {
+export function isSameBody(
+  persisted: string,
+  markdown: string,
+  strictLineBreaks = isStrictLineBreaks(),
+): boolean {
   const normalized = (md: string) =>
-    normalizePmJsonForComparison(JSON.stringify(markdownToPmJson(md)));
+    normalizePmJsonForComparison(
+      JSON.stringify(markdownToPmJson(md, strictLineBreaks)),
+    );
   const incoming = normalized(markdown);
   if (normalizePmJsonForComparison(persisted) === incoming) return true;
   try {
-    return normalized(pmJsonToMarkdown(persisted)) === incoming;
+    return (
+      normalized(pmJsonToMarkdown(persisted, strictLineBreaks)) === incoming
+    );
   } catch {
     return false;
   }
@@ -2051,6 +2072,7 @@ async function syncFileCache(
   isCurrent: MountAuthorityGuard = () => true,
   knownPersistedContent?: string,
   replaceBody = false,
+  syncedMtime: string | null = null,
 ): Promise<void> {
   // 前に取り込んだか書いた内容のままの時と、競合に答える前は、DB に何も書かない。
   // 保管中の本文と違う file は、前の内容のままでも取り込む。
@@ -2063,37 +2085,54 @@ async function syncFileCache(
     isKnownDiskContent(nodeId, uri, file.content)
   )
     return;
+  // 控えの無い最初の照合で、file が前に合わせた時のままか。
+  const fileUnchanged =
+    !replaceBody && !hasDiskContent(nodeId, uri) && syncedMtime === file.mtime;
   assertMountAuthorityCurrent(isCurrent);
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   const bodyChanged = !isSameBody(persistedContent, file.content);
   if (discarded && !bodyChanged) forgetDiscardedWriteBack(nodeId);
-  // 破棄した印があって本文が違う時は、取り込まない（下の判定を排他の後に読む形は変えない）。
-  const discardedBodyDiffers = discarded && bodyChanged;
+  const databaseBodyDiffers = bodyChanged && persistedContent !== "{}";
+  // file が前のままなら、本文の違いは DB の側の変更。ただし、改行の設定のもう一方の読み方で
+  // 同じなら、設定が替わっただけなので、今の設定で取り込み直す。
+  const onlyDatabaseChanged =
+    fileUnchanged &&
+    databaseBodyDiffers &&
+    !isSameBody(persistedContent, file.content, !isStrictLineBreaks());
+  // 破棄した印があって本文が違う時と、DB の側だけが変わった時は、取り込まず競合にする
+  // （下の判定を排他の後に読む形は変えない）。
+  let keepsDatabaseBody = (discarded && bodyChanged) || onlyDatabaseChanged;
   const markReplacement = () => {
     if (replaceBody && persistedContent !== "{}" && isCurrent()) {
       pendingReplacements.set(nodeId, uri);
     }
   };
-  // 置き換える前の本文を版の履歴に残す（強制終了の後の起動でも取り出せる）。
-  if (bodyChanged && persistedContent !== "{}") {
-    await createRevision({
-      scope: captureWorkspaceWriteScope(projectId),
-      entityType: "scene",
-      entityId: nodeId,
-      content: persistedContent,
-      snapshotType: "auto",
-    }).catch((error: unknown) => {
+  // 置き換える前の本文を版の履歴に残す（強制終了の後の起動でも取り出せる）。残せない時は
+  // 取り込まない。保管中の本文は keepArchivedBody が先に残している。
+  if (databaseBodyDiffers && !replaceBody) {
+    const kept = await writeRevision(
+      captureWorkspaceWriteScope(projectId),
+      "revision_create",
+      {
+        entityType: "scene",
+        entityId: nodeId,
+        content: persistedContent,
+        snapshotType: "auto",
+      },
+    ).catch((error: unknown) => {
       debugLog.warn("ExternalMount", "revision failed", errorDetail(error));
+      return undefined;
     });
     assertMountAuthorityCurrent(isCurrent);
+    if (!kept) keepsDatabaseBody = true;
   }
   const parsed = parseSourceUri(uri);
   if (
     bodyChanged &&
     parsed &&
-    !discardedBodyDiffers &&
+    !keepsDatabaseBody &&
     !hasLocalSceneDraft(nodeId) &&
     canScheduleQuiescenceMutation()
   ) {
@@ -2121,7 +2160,7 @@ async function syncFileCache(
   // 破棄は読みの await の間に起きうるので、印は確認の時にも読み直す（迷ったら競合にする）。
   if (
     bodyChanged &&
-    (discardedBodyDiffers ||
+    (keepsDatabaseBody ||
       hasDiscardedWriteBack(nodeId) ||
       hasLocalSceneDraft(nodeId))
   ) {
@@ -2980,6 +3019,7 @@ export async function resolveReloadConflict(
           ? await loadSceneContent(sceneId)
           : undefined;
         let latest: string;
+        let writtenMtime: string | undefined;
         let written = false;
         try {
           await cancelWriteBack(sceneId);
@@ -2990,7 +3030,7 @@ export async function resolveReloadConflict(
           latest = await mountApi.readExternalFile(rootId, relPath);
           if (latest === incomingContent) {
             useExternalRootStore.getState().mutePath(rootId, relPath);
-            await mountApi.writeExternalFile(
+            writtenMtime = await mountApi.writeExternalFile(
               rootId,
               relPath,
               incomingContent,
@@ -3020,7 +3060,7 @@ export async function resolveReloadConflict(
             rootId,
             relPath,
             incomingContent,
-            conflict.incomingMtime,
+            writtenMtime,
             getCurrentProjectId(),
             () => true,
             undefined,

@@ -213,12 +213,13 @@ async function withCodexSummaries(
   // 要約の対象は検出済みの Codex だけ。本文の言及だけの項目の要約は送らない。
   const matched = new Set(matchedCodexIds);
   const summaries = new Map<string, string>();
+  const linesById = new Map<string, string>();
   const lang = useSettingsStore.getState().projectLanguage;
   const codexSummaries = buildCodexSummaries(
     visible.ids.filter((id) => matched.has(id)),
     codexEntries,
     visible.summaries,
-    { unreadable: visible.unreadable, lang, included: summaries },
+    { unreadable: visible.unreadable, lang, included: summaries, linesById },
   );
   const released = new Set(
     [...summaries.keys()].filter((id) => visible.summaries.has(id)),
@@ -226,6 +227,7 @@ async function withCodexSummaries(
   // 言及の名前は、見せてよい項目の今の名前だけ。名前を確かめられない項目は空文字にする。
   // 再試行では最初の本文（名前を含む）をそのまま使い、言及の一覧を引き継いで公開の判定を読み直す。
   let sceneText = base.sceneText;
+  let sceneWithout = readInlineAiCodexSources(base)?.sceneWithout;
   let mentionIds = [...mention.ids];
   if (mention.render) {
     const visibleIds = new Set(visible.ids);
@@ -237,7 +239,14 @@ async function withCodexSummaries(
       const name = visibleIds.has(id) ? targetNames.get(id) : undefined;
       if (name) names.set(id, name);
     }
-    sceneText = sceneTextWithCodexMentions(mention.render.doc, names);
+    const { doc } = mention.render;
+    sceneText = sceneTextWithCodexMentions(doc, names);
+    if (names.size)
+      sceneWithout = (ids) =>
+        sceneTextWithCodexMentions(
+          doc,
+          new Map([...names].filter(([id]) => !ids.has(id))),
+        );
     mentionIds = [...names.keys()];
   }
   const context: InlineAiContext = { ...base, codexSummaries, sceneText };
@@ -246,6 +255,15 @@ async function withCodexSummaries(
     matchedCodexIds,
     summaries,
     released,
+    sceneWithout,
+    without: (ids) => ({
+      ...context,
+      sceneText: sceneWithout?.(ids) ?? sceneText,
+      codexSummaries: [...linesById]
+        .filter(([id]) => !ids.has(id))
+        .map(([, line]) => line)
+        .join("\n"),
+    }),
     // 送る文に名前を出した言及。送信の直前に、今も見せてよいままかを確かめる。
     mentionIds,
     lang,

@@ -255,7 +255,7 @@ export class ExternalMountManager {
     relPath: string,
     content: string,
     expectedContent?: string,
-  ): Promise<void> {
+  ): Promise<string> {
     const root = this.lookupCanonical(rootId);
     await this.assertPathStaysLocal(path.join(root, relPath));
     const abs = await resolveUnderRoot(root, relPath);
@@ -270,7 +270,7 @@ export class ExternalMountManager {
     };
     // 既に異なるときは一時ファイルも作らない。待ち行列や再試行中の変更は差し替え直前に拾う。
     await checkContent();
-    await atomicWriteText(abs, content, {
+    return atomicWriteText(abs, content, {
       renameDeps: {
         rename: async (from, to) => {
           await checkContent();
@@ -597,8 +597,7 @@ export class ExternalMountManager {
       external_mount_write_file: async (args: CommandArgs) => {
         const { rootId, relPath, content, expectedContent } =
           requireExternalMountWriteArgs(args);
-        await this.writeFile(rootId, relPath, content, expectedContent);
-        return null;
+        return this.writeFile(rootId, relPath, content, expectedContent);
       },
       external_mount_file_mtime: async (args: CommandArgs) =>
         this.fileMtime(

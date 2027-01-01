@@ -57,7 +57,7 @@ const {
   mockGetExternalFileMtime: vi
     .fn()
     .mockResolvedValue("2026-05-24T12:00:00.000Z"),
-  mockWriteExternalFile: vi.fn().mockResolvedValue(undefined),
+  mockWriteExternalFile: vi.fn().mockResolvedValue("2026-05-24T12:00:05.000Z"),
   mockRegisterMount: vi.fn().mockResolvedValue({ files: [], dirs: [] }),
   mockUnregisterMount: vi.fn().mockResolvedValue(undefined),
   mockScanMount: vi.fn().mockResolvedValue({ files: [], dirs: [] }),
@@ -167,10 +167,8 @@ vi.mock("sonner", () => ({
   },
 }));
 
-const mockCreateRevision = vi.fn().mockResolvedValue(null);
 const mockWriteRevision = vi.fn().mockResolvedValue({ created: true });
 vi.mock("@/features/revision/api", () => ({
-  createRevision: (params: unknown) => mockCreateRevision(params),
   writeRevision: (...args: unknown[]) => mockWriteRevision(...args),
 }));
 const mockGetProjectSetting = vi.fn().mockResolvedValue(null);
@@ -198,6 +196,7 @@ import {
   _resetRecentDeletes,
 } from "./mountManager";
 import { useExternalRootStore } from "./externalRootStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildMountFolderUri, buildSourceUri } from "./sourceUri";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
@@ -3159,10 +3158,14 @@ describe("再走査の本文の取り込み", () => {
           : { type: "paragraph" },
       ),
     });
-  const scanned = async (relPath: string, content: string) => ({
+  const scanned = async (
+    relPath: string,
+    content: string,
+    mtime = "2026-05-24T12:00:00.000Z",
+  ) => ({
     relPath,
     content,
-    mtime: "2026-05-24T12:00:00.000Z",
+    mtime,
     contentHash: await contentHash(content),
   });
   let reloaded: string[] = [];
@@ -3207,14 +3210,25 @@ describe("再走査の本文の取り込み", () => {
     vi.restoreAllMocks();
   });
 
+  const keptRevision = (content: string) => [
+    expect.objectContaining({ projectId: "p1" }),
+    "revision_create",
+    {
+      entityType: "scene",
+      entityId: "scene-existing",
+      content,
+      snapshotType: "auto",
+    },
+  ];
+
   /** DB の本文とディスクの内容を指定してマウントする（最初の走査）。 */
-  async function mount(db: string, disk: string) {
+  async function mount(db: string, disk: string, mtime?: string) {
     mockLoadSceneContents.mockResolvedValue(new Map([["scene-existing", db]]));
     mockLoadSceneContent.mockResolvedValue(db);
     mockReadExternalFile.mockResolvedValue(disk);
     mockRegisterMount.mockResolvedValue({
       dirs: [],
-      files: [await scanned("chapter/01.md", disk)],
+      files: [await scanned("chapter/01.md", disk, mtime)],
     });
     await addExternalMount("/mnt/novel", "Novel");
   }
@@ -3263,21 +3277,265 @@ describe("再走査の本文の取り込み", () => {
 
   it("取り込みで置き換える前の本文を版の履歴に残し、同じ本文なら作らない", async () => {
     await mount(body("old"), "old\n");
-    mockCreateRevision.mockClear();
+    mockWriteRevision.mockClear();
     await rescan(body("old"), "external\n");
-    expect(mockCreateRevision.mock.calls).toEqual([
-      [
-        expect.objectContaining({
-          entityType: "scene",
-          entityId: "scene-existing",
-          content: body("old"),
-          snapshotType: "auto",
-        }),
-      ],
-    ]);
-    mockCreateRevision.mockClear();
+    expect(mockWriteRevision.mock.calls).toEqual([keptRevision(body("old"))]);
+    mockWriteRevision.mockClear();
     await rescan(body("external"), "external\n");
-    expect(mockCreateRevision).not.toHaveBeenCalled();
+    expect(mockWriteRevision).not.toHaveBeenCalled();
+  });
+
+  describe("版の履歴と取り込み", () => {
+    it.each([
+      ["書けない", () => Promise.reject(new Error("busy"))],
+      ["断られた", () => Promise.resolve(undefined)],
+    ])("前の本文を版の履歴に%s時は、取り込まず競合にする", async (_, save) => {
+      await mount(body("old"), "old\n");
+      mockSaveSceneContent.mockClear();
+      mockWriteRevision.mockImplementationOnce(save);
+      await rescan(body("old"), "external\n");
+      expectScanConflict();
+    });
+
+    it("前の本文が最新の版と同じ時は、取り込む", async () => {
+      await mount(body("old"), "old\n");
+      mockSaveSceneContent.mockClear();
+      mockWriteRevision.mockResolvedValueOnce({ created: false });
+      await rescan(body("old"), "external\n");
+      expect(sceneSaves()).toHaveLength(1);
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+  });
+
+  describe("控えの無い最初の照合", () => {
+    // scanned() が返す file の時刻。
+    const fileTime = "2026-05-24T12:00:00.000Z";
+
+    const folder = node({
+      id: "mount-folder",
+      nodeType: "folder",
+      sourceUri: buildMountFolderUri(rootId),
+      parentId: null,
+    });
+    const scene = (sourceMtime: string | null) =>
+      node({
+        id: "scene-existing",
+        sourceUri: sceneUri,
+        parentId: "mount-folder",
+        sourceMtime,
+      });
+
+    /** 起動の時と同じく、控えの無い状態から照合する。 */
+    async function start(
+      db: string,
+      disk: string,
+      sourceMtime: string | null,
+      mtime = fileTime,
+    ) {
+      forgetDiskContents();
+      mockListAllNodes.mockResolvedValue([folder, scene(sourceMtime)]);
+      await mount(db, disk, mtime);
+    }
+    /** 最後に場面へ覚えた file の時刻。 */
+    const rememberedMtime = () =>
+      (
+        mockUpdateNode.mock.calls
+          .filter(([id]) => id === "scene-existing")
+          .at(-1)?.[1] as { sourceMtime: string }
+      ).sourceMtime;
+    function setStrictLineBreaks(value: boolean) {
+      useSettingsStore.setState((s) => ({
+        cache: {
+          ...s.cache,
+          "editor.markdownStrictLineBreaks": String(value),
+        },
+      }));
+    }
+    afterEach(() => setStrictLineBreaks(false));
+
+    it("file が前に合わせた時のままで本文が違えば、DB も file も書かず競合にする", async () => {
+      await start(body("typed"), "external\n", fileTime);
+      expectScanConflict();
+      expect(mockWriteRevision.mock.calls).toEqual([
+        keptRevision(body("typed")),
+      ]);
+    });
+
+    it.each([
+      ["file が後から変わった", "2026-05-24T11:59:59.999Z"],
+      ["file の時刻が前より古い", "2026-05-24T12:00:00.001Z"],
+      ["前に合わせた時刻が無い", null],
+    ])("%s時は、前の本文を版の履歴に残して取り込む", async (_, sourceMtime) => {
+      await start(body("typed"), "external\n", sourceMtime);
+      expect(sceneSaves()).toHaveLength(1);
+      expect(sceneSaves()[0][1].content).toBe(body("external"));
+      expect(mockWriteRevision.mock.calls).toEqual([
+        keptRevision(body("typed")),
+      ]);
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
+    it("file が前に合わせた時のままで本文も同じなら、本文を書かず競合にもしない", async () => {
+      await start(body("same"), "same\n", fileTime);
+      expect(sceneSaves()).toEqual([]);
+      expect(mockWriteRevision).not.toHaveBeenCalled();
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
+    it.each([
+      ["OFF から ON", false, true],
+      ["ON から OFF", true, false],
+    ])(
+      "改行の設定を %s に替えただけの場面は、競合にせず今の設定で取り込む",
+      async (_, before, after) => {
+        const disk = "一行目\n二行目\n\n- 一\n- 二\n";
+        setStrictLineBreaks(before);
+        const db = JSON.stringify(markdownToPmJson(disk));
+        setStrictLineBreaks(after);
+        await start(db, disk, fileTime);
+        expect(useExternalRootStore.getState().conflicts).toEqual([]);
+        expect(mockWriteExternalFile).not.toHaveBeenCalled();
+        expect(sceneSaves()).toHaveLength(1);
+        expect(sceneSaves()[0][1].content).toBe(
+          JSON.stringify(markdownToPmJson(disk)),
+        );
+        expect(sceneSaves()[0][1].content).not.toBe(db);
+        expect(mockWriteRevision.mock.calls).toEqual([keptRevision(db)]);
+      },
+    );
+
+    it.each([
+      ["OFF から ON", false, true],
+      ["ON から OFF", true, false],
+    ])(
+      "改行の設定を %s に替えた後でも、DB の本文が変わっていれば競合にする",
+      async (_, before, after) => {
+        setStrictLineBreaks(before);
+        const db = JSON.stringify(markdownToPmJson("一行目\n書き足した行\n"));
+        setStrictLineBreaks(after);
+        await start(db, "一行目\n二行目\n", fileTime);
+        expect(sceneSaves()).toEqual([]);
+        expect(mockWriteExternalFile).not.toHaveBeenCalled();
+        expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+      },
+    );
+
+    it("空白を改行に直した DB の本文は、もう一方の読み方でも違うので競合にする", async () => {
+      const db = JSON.stringify(markdownToPmJson("一行目\n二行目\n"));
+      await start(db, "一行目 二行目\n", fileTime);
+      expect(sceneSaves()).toEqual([]);
+      expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+    });
+
+    it("アプリが書いた file でも、改行の設定を替えただけなら競合にしない", async () => {
+      // 末尾の空の段落は file に出ないので、DB の本文とは往復の形で比べる。
+      const db = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "一行目" },
+              { type: "hardBreak" },
+              { type: "text", text: "二行目" },
+            ],
+          },
+          { type: "paragraph" },
+        ],
+      });
+      const disk = pmJsonToMarkdown(db);
+      setStrictLineBreaks(true);
+      await start(db, disk, fileTime);
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+      expect(sceneSaves()).toHaveLength(1);
+    });
+
+    it("照合の途中で見つかった場面も、file が前のままで本文が違えば競合にする", async () => {
+      let found = false;
+      mockListAllNodes.mockImplementation(async () =>
+        found ? [folder, scene(fileTime)] : [folder],
+      );
+      mockLoadSceneContents.mockImplementation(async () => {
+        found = true;
+        return new Map<string, string>();
+      });
+      mockLoadSceneContent.mockResolvedValue(body("typed"));
+      mockRegisterMount.mockResolvedValue({
+        dirs: [],
+        files: [await scanned("chapter/01.md", "external\n")],
+      });
+      await addExternalMount("/mnt/novel", "Novel");
+      expect(mockCreateNode).not.toHaveBeenCalled();
+      expectScanConflict();
+    });
+
+    it("DB に本文の無い場面は、時刻が同じでも取り込む", async () => {
+      await start("{}", "external\n", fileTime);
+      expect(sceneSaves()).toHaveLength(1);
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
+    it("控えのある再走査は、時刻が同じでも内容が変わっていれば取り込む", async () => {
+      await start(body("old"), "old\n", fileTime);
+      await rescan(body("old"), "external\n");
+      expect(sceneSaves()).toHaveLength(1);
+      expect(sceneSaves()[0][1].content).toBe(body("external"));
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
+    it("手元を残すと、DB の本文を file に書き、書いた file の時刻を覚える", async () => {
+      await start(body("typed"), "external\n", fileTime);
+      mockWriteExternalFile.mockResolvedValueOnce("2026-05-24T12:34:56.789Z");
+      await resolveReloadConflict("keep-local");
+      await flushAllWriteBacksStrict();
+      expect(mockWriteExternalFile).toHaveBeenCalledExactlyOnceWith(
+        rootId,
+        "chapter/01.md",
+        "typed\n",
+        "external\n",
+      );
+      expect(sceneSaves()).toEqual([]);
+      expect(mockUpdateNode).toHaveBeenLastCalledWith("scene-existing", {
+        sourceMtime: "2026-05-24T12:34:56.789Z",
+      });
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
+    it.each([
+      ["手元を残した", "keep-local", "typed"],
+      ["外の版を採った", "reload", "external"],
+    ] as const)(
+      "%s後の次の起動は、そのままなら何も書かず、DB だけが変わっていれば競合にする",
+      async (_, choice, text) => {
+        const writtenAt = "2026-05-24T12:34:56.789Z";
+        await start(body("typed"), "external\n", fileTime);
+        mockWriteExternalFile.mockResolvedValueOnce(writtenAt);
+        await resolveReloadConflict(choice);
+        await flushAllWriteBacksStrict();
+        const remembered = rememberedMtime();
+
+        mockSaveSceneContent.mockClear();
+        await start(body(text), `${text}\n`, remembered, writtenAt);
+        expect(sceneSaves()).toEqual([]);
+        expect(useExternalRootStore.getState().conflicts).toEqual([]);
+
+        await start(body("edited"), `${text}\n`, remembered, writtenAt);
+        expect(sceneSaves()).toEqual([]);
+        expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+      },
+    );
+
+    it("外の版を採ると、取り込んで、書いた file の時刻を覚える", async () => {
+      await start(body("typed"), "external\n", fileTime);
+      mockWriteExternalFile.mockResolvedValueOnce("2026-05-24T12:34:56.789Z");
+      await resolveReloadConflict("reload");
+      expect(sceneSaves()).toHaveLength(1);
+      expect(sceneSaves()[0][1].content).toBe(body("external"));
+      expect(mockUpdateNode).toHaveBeenLastCalledWith("scene-existing", {
+        sourceMtime: "2026-05-24T12:34:56.789Z",
+      });
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
   });
 
   it("控えが無くても、往復で落ちる末尾の空の段落だけなら書かない", async () => {
@@ -3369,8 +3627,6 @@ describe("再走査の本文の取り込み", () => {
     await failThenDiscard(body("typed"), "old\n");
     mockLoadSceneContent.mockResolvedValue(body("typed"));
     mockReadExternalFile.mockResolvedValue("external\n");
-    // 失敗した書込みが残した監視の除外（1.5 秒）を外し、通知の処理を見る。
-    useExternalRootStore.setState({ mutedWrites: [] });
     mockWriteExternalFile.mockClear();
     await handleFileEvent({
       rootId,
@@ -3394,7 +3650,6 @@ describe("再走査の本文の取り込み", () => {
     await failThenDiscard(body("typed"), "old\n");
     mockLoadSceneContent.mockResolvedValue(body("old"));
     mockReadExternalFile.mockResolvedValue("old\n");
-    useExternalRootStore.setState({ mutedWrites: [] });
     await handleFileEvent({
       rootId,
       relPath: "chapter/01.md",

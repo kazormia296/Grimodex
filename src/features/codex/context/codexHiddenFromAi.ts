@@ -16,6 +16,7 @@ import {
 import { usePhaseStore } from "../phaseStore";
 import {
   decideCodexAiVisibility,
+  isUnknownPhaseOverride,
   type CodexTextForAi,
 } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { readAiPhaseModeValue, resolveAiPhaseMode } from "./aiPhaseResolution";
@@ -36,6 +37,7 @@ type CodexAiRequest = {
   projectId?: string | null;
   /** 現在の場面。空・未指定なら base で解決する。 */
   sceneId?: string | null;
+  requireConfirmed?: boolean;
   withContent?: boolean;
   /** true なら、released の項目に Phase 解決後の詳細値（detailValues）を付ける。 */
   withDetails?: boolean;
@@ -122,6 +124,15 @@ async function resolveVisibility(
     });
   }
   for (const id of ids) if (!found.has(id)) hidden.add(id);
+  if (
+    input.requireConfirmed &&
+    (hidden.size ||
+      entries.some(
+        ({ contextMode }) =>
+          !contextMode || isUnknownPhaseOverride(contextMode),
+      ))
+  )
+    throw new TypeError();
   if (entries.length === 0) return { hidden, texts, ...emptyEvidence };
 
   const phases = await listPhasesByEntryIds(entries.map((entry) => entry.id));
@@ -131,6 +142,12 @@ async function resolveVisibility(
   }
   const { sceneTimeIndex } = phaseState;
   const resolutionMode = readAiPhaseModeValue(phaseState);
+  if (
+    input.requireConfirmed &&
+    (resolveAiPhaseMode(resolutionMode).kind !== "resolved" ||
+      phases.some((phase) => isUnknownPhaseOverride(phase.contextModeOverride)))
+  )
+    throw new TypeError();
   const decision = decideCodexAiVisibility({
     entries,
     phases,
@@ -197,20 +214,12 @@ export async function listCodexIdsHiddenFromAi(input: {
   return (await resolveCodexForAi(input)).hidden;
 }
 
-/** 対象なしの会話を再開する時だけ、場面の判定に加えて使う。 */
-export async function listResumeLatestHiddenIds({
-  entryIds,
-  projectId,
-}: {
-  entryIds: readonly string[];
-  projectId: string;
-}): Promise<Set<string>> {
-  const ids = [...new Set(entryIds)];
-  if (!ids.length) return new Set();
+async function readVisibilityRows(projectId: string, ids: string[]) {
   const { projectEpoch } = usePhaseStore.getState();
   const rows = await db
     .select({
       id: codexEntries.id,
+      projectId: codexEntries.projectId,
       summary: codexEntries.summary,
       contextMode: codexEntries.contextMode,
     })
@@ -234,7 +243,7 @@ export async function listResumeLatestHiddenIds({
   const state = usePhaseStore.getState();
   const resolution = resolveAiPhaseMode(readAiPhaseModeValue(state));
   if (state.projectEpoch !== projectEpoch || resolution.kind !== "resolved")
-    return new Set(ids);
+    return;
   if (
     !isValidSceneTimeIndex(state.sceneTimeIndex) ||
     !Array.isArray(phases) ||
@@ -244,13 +253,55 @@ export async function listResumeLatestHiddenIds({
     new Set(phases.map((phase) => phase.id)).size !== phases.length
   )
     throw new TypeError();
-  const hidden = resumeLatestHiddenIds(
-    rows.map((row) => ({ ...row, content: "" })),
+  return {
+    found,
+    entries: rows.map((row) => ({ ...row, content: "" })),
     phases,
-    state.sceneTimeIndex,
-    resolution.mode,
+    sceneTimeIndex: state.sceneTimeIndex,
+    resolutionMode: resolution.mode,
+  };
+}
+
+/** 送信する項目だけを読み直す。保存行や段階を確かめられない場合は送信を止める。 */
+export async function readChatCodexVisibility(
+  projectId: string,
+  ids: readonly string[],
+) {
+  const snapshot = await readVisibilityRows(projectId, [...new Set(ids)]);
+  if (
+    !snapshot ||
+    ids.some((id) => !snapshot.found.has(id)) ||
+    snapshot.entries.some(
+      (row) =>
+        row.projectId !== projectId || isUnknownPhaseOverride(row.contextMode),
+    ) ||
+    snapshot.phases.some((phase) =>
+      isUnknownPhaseOverride(phase.contextModeOverride),
+    )
+  )
+    throw new TypeError();
+  return snapshot;
+}
+
+/** 対象なしの会話を再開する時だけ、場面の判定に加えて使う。 */
+export async function listResumeLatestHiddenIds({
+  entryIds,
+  projectId,
+}: {
+  entryIds: readonly string[];
+  projectId: string;
+}): Promise<Set<string>> {
+  const ids = [...new Set(entryIds)];
+  if (!ids.length) return new Set();
+  const snapshot = await readVisibilityRows(projectId, ids);
+  if (!snapshot) return new Set(ids);
+  const hidden = resumeLatestHiddenIds(
+    snapshot.entries,
+    snapshot.phases,
+    snapshot.sceneTimeIndex,
+    snapshot.resolutionMode,
   );
-  for (const id of ids) if (!found.has(id)) hidden.add(id);
+  for (const id of ids) if (!snapshot.found.has(id)) hidden.add(id);
   return hidden;
 }
 
@@ -298,7 +349,10 @@ export async function dropCodexHiddenFromAi<T extends { id: string }>(
  */
 export async function visibleCodexForAi(
   ids: readonly string[],
-  options: { projectId?: string | null; sceneId?: string | null } = {},
+  options: Pick<
+    CodexAiRequest,
+    "projectId" | "sceneId" | "requireConfirmed"
+  > = {},
 ): Promise<{
   ids: string[];
   summaries: Map<string, string | null>;
@@ -330,6 +384,7 @@ export async function visibleCodexForAi(
       ...(unreadable.size > 0 && { unreadable }),
     };
   } catch (error) {
+    if (options.requireConfirmed) throw error;
     debugLog.warn(
       "codex-hidden",
       "hidden 判定に失敗したので Codex の要約を渡さない",

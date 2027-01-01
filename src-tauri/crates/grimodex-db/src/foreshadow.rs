@@ -2189,16 +2189,71 @@ fn insert_codex_link_in_tx(
     )? == 1)
 }
 
+// ProseMirror の doc.content.size。文書自身の両端は含めず、空の段落にも両端がある。
+fn payoff_document_size(content: &str) -> Option<i64> {
+    fn node_size(node: &Value) -> Option<i64> {
+        let kind = node["type"].as_str()?;
+        if kind == "text" {
+            return Some(grimodex_core::pm_text::utf16_text_len(
+                node["text"].as_str()?,
+            ));
+        }
+        let Some(children) = node.get("content") else {
+            return Some(match kind {
+                "doc" => 0,
+                "paragraph" | "heading" | "codeBlock" | "sceneBeat" => 2,
+                _ => 1,
+            });
+        };
+        let ends = if kind == "doc" { 0 } else { 2 };
+        children
+            .as_array()?
+            .iter()
+            .try_fold(ends, |size, child| Some(size + node_size(child)?))
+    }
+    let doc: Value = serde_json::from_str(content).ok()?;
+    if doc["type"] != "doc" {
+        return None;
+    }
+    node_size(&doc)
+}
+
+pub(crate) fn payoff_fits_document(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> rusqlite::Result<bool> {
+    if validate_payoff_anchor(Some(scene), from, to).is_err() {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT content FROM tree_nodes WHERE project_id=?1 AND id=?2 AND node_type IN ('scene','note')",
+        [project, scene],
+        |row| {
+            let Some(end) = to else { return Ok(true) };
+            Ok(row.get_ref(0)?.as_str().ok().and_then(payoff_document_size)
+                .is_some_and(|size| end <= size))
+        },
+    )
+    .optional()
+    .map(|fits| fits.unwrap_or(false))
+}
+
 pub(crate) fn restore_payoff_scene_in_tx(
     conn: &Connection,
     project: &str,
     foreshadow: &str,
     scene: &str,
+    from: Option<i64>,
+    to: Option<i64>,
 ) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE foreshadows SET payoff_scene_id=?1 WHERE id=?2 AND project_id=?3 AND payoff_scene_id IS NULL
+        "UPDATE foreshadows SET payoff_scene_id=?1, payoff_from_pos=?4, payoff_to_pos=?5
+          WHERE id=?2 AND project_id=?3 AND payoff_scene_id IS NULL
             AND NOT EXISTS(SELECT 1 FROM foreshadow_payoffs WHERE foreshadow_id=?2 AND is_primary<>0 AND scene_id<>?1)",
-        [scene, foreshadow, project],
+        params![scene, foreshadow, project, from, to],
     )
 }
 

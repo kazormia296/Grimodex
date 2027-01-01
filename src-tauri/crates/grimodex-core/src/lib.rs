@@ -39,6 +39,7 @@ pub mod change_events;
 pub mod chronicle_calendar;
 pub mod chronicle_order;
 pub mod chronicle_time;
+pub mod codex_body;
 pub mod codex_matching;
 // 旧範囲の診断専用。保存・起動経路には接続しない。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -65,6 +66,7 @@ pub mod narrative_scope_dependency_projection;
 pub mod nir1_local_io;
 pub mod nir1_local_send_policy;
 pub mod nir1_local_wire;
+pub mod pm_markdown;
 pub mod pm_text;
 pub mod policy;
 // C2・C3 の診断用。保存・起動経路には接続しない。

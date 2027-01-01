@@ -9,7 +9,7 @@ const MAX_NAME_LEN: usize = 255;
 const MAX_SUMMARY_LEN: usize = 2000;
 
 /// Strip NUL bytes and C0/C1 control characters (excluding tab, newline, carriage return).
-fn strip_control_chars(s: &str) -> String {
+pub(crate) fn strip_control_chars(s: &str) -> String {
     s.chars()
         .filter(|&c| c >= ' ' || c == '\t' || c == '\n' || c == '\r')
         .collect()
@@ -78,40 +78,9 @@ pub fn sanitize_freetext(s: &str) -> Result<String> {
     Ok(cleaned)
 }
 
-/// Wrap Markdown text as minimal ProseMirror JSON for storage.
-///
-/// Splits by blank lines into paragraph nodes. Grimodex's TipTap is configured
-/// with tiptap-markdown so it can re-parse this format.
+/// Strip control characters before splitting, without trimming indentation.
 pub fn markdown_to_prosemirror(md: &str) -> String {
-    // Strip NUL / C0 / C1 control chars (tab/newline/CR preserved) before
-    // splitting so codex/snippet content can't carry control characters into
-    // the stored ProseMirror doc, where they would corrupt later plain-text
-    // extraction, search tokenization, or export. name/summary/aliases are
-    // already stripped by their sanitizers; this closes the content path.
-    let md = strip_control_chars(md);
-    let mut paragraphs = Vec::new();
-    let mut text = String::new();
-    // 段落内の LF / CRLF は原文どおり残し、末尾も空行と同じように確定する。
-    for line in md.split_inclusive('\n').chain([""]) {
-        // U+3000 を含む空白だけの行は本文として残す（それ以外の空白だけの行は区切り）。
-        let blank = line.trim().is_empty() && !line.contains('\u{3000}');
-        if !blank {
-            text.push_str(line);
-        } else if !text.is_empty() {
-            let para = text.trim_end_matches(['\r', '\n']);
-            paragraphs.push(serde_json::json!({
-                "type": "paragraph",
-                "content": [{"type": "text", "text": para}]
-            }));
-            text.clear();
-        }
-    }
-
-    serde_json::json!({
-        "type": "doc",
-        "content": paragraphs
-    })
-    .to_string()
+    grimodex_core::codex_body::plain_doc(&strip_control_chars(md)).to_string()
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatState } from "./chatStoreTypes";
 import {
   parseMetadataRecord,
+  replacesOriginalReply,
   type AssistantRowReservation,
 } from "./chatAssistantRowReservation";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
@@ -214,6 +215,8 @@ export function createTurnRecovery(input: {
     hasToolCalls?: boolean;
     hasMastraToolCalls?: boolean;
     outputTruncated: boolean;
+    /** 回が最後まで正常に終わった時だけ true。再生成の元の返答を置き換えてよいかの条件。 */
+    completedNormally: boolean;
     terminalWord?: ClosingWord;
     mastraWord?: ClosingWord;
     memorySaved?: boolean;
@@ -657,6 +660,17 @@ export function createTurnRecovery(input: {
           }
         : undefined;
     args.turnCoordinator.transition(args.sendControl, "persisting");
+    // 置き換えの判定は replacesOriginalReply（途中切れ・停止・上限で同じ）。
+    // 時刻は保存の再試行で変えないよう、再試行の外で一度だけ決める。
+    const replacesOriginal = replacesOriginalReply({
+      reserved: args.assistantRow.reserved,
+      normalEnd: false,
+      hasBody: Boolean(latestAssistant.content),
+      approvalTimedOut,
+    });
+    const settledAt = replacesOriginal
+      ? undefined
+      : args.assistantRow.keptCreatedAt();
     const retry = createRetryableCompletedTurnPersistence({
       persistUser: async () => {
         if (!sessionId) return;
@@ -695,10 +709,10 @@ export function createTurnRecovery(input: {
                 {
                   model: args.getModel() || undefined,
                   metadata: persistedMetadata,
+                  ...(settledAt ? { settledAt } : {}),
                 },
               );
-              // 満了の理由だけを残すときは元の返答を保つ。
-              if (hasReplacement) await args.commitAssistantReplacement();
+              if (replacesOriginal) await args.commitAssistantReplacement();
             },
           }
         : {}),
@@ -783,16 +797,27 @@ export function createTurnRecovery(input: {
           ),
         }));
       }
-      // 書込みの記録だけで新しく作る行は、再生成前の返答を置き換えない。
-      const replacesAssistant =
-        turn.lastMessage?.content ||
-        turn.assistantRow.reserved ||
-        turn.hasToolCalls ||
-        turn.outputTruncated;
+      // 再生成の元の返答の置き換えは replacesOriginalReply で決める（書き込み tool の出典行がある回は終わり方によらず置き換える）。
+      const replacesAssistant = replacesOriginalReply({
+        reserved: turn.assistantRow.reserved,
+        normalEnd: turn.completedNormally,
+        hasBody:
+          Boolean(turn.lastMessage?.content) || Boolean(turn.hasToolCalls),
+      });
+      // 作り直しの元の返答を残す行（途中で切れた・停止した）は、予約の時の並びで決めた時刻にする。
+      // 作り直しでない回は予約の側で元の時刻のまま保存する（regeneratesReply）。
+      const settledAt = replacesAssistant
+        ? undefined
+        : turn.assistantRow.keptCreatedAt();
       const savesAssistant =
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
-        (replacesAssistant || turn.hasMastraToolCalls || writeOnly);
+        (turn.lastMessage?.content ||
+          turn.assistantRow.reserved ||
+          turn.hasToolCalls ||
+          turn.outputTruncated ||
+          turn.hasMastraToolCalls ||
+          writeOnly);
       const persistRows = shouldPersistChatTurnInRenderer(turn.memorySaved);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
@@ -835,6 +860,7 @@ export function createTurnRecovery(input: {
                     tokensIn: turn.agentTokensIn ?? undefined,
                     tokensOut: turn.agentTokensOut ?? undefined,
                     metadata,
+                    ...(settledAt ? { settledAt } : {}),
                   },
                 );
               },

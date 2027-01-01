@@ -556,6 +556,7 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
       .spyOn(mountApi, "writeExternalFile")
       .mockImplementation(async (_root, _path, text) => {
         disk = text;
+        return "2026-05-24T12:00:00.000Z";
       });
     // 書き戻し後の時刻同期だけ代役にし、日付・物語内順は本物の引き継ぎを通す。
     const update = treeApi.updateNode;

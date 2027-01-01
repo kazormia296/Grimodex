@@ -1406,7 +1406,7 @@ test("a second process cannot read or overwrite the live owner's Mastra step", a
   );
 });
 
-test("recovery retains the pending Mastra approval and rejects its decision while resume is unavailable", async (t) => {
+test("recovery closes a fresh Mastra approval with full arguments after owner exit", async (t) => {
   const root = tempRoot();
   const observer = await openWorkspace(t, root);
   const toolName = "create_codex_entry";
@@ -1434,7 +1434,7 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
   const recover = async () =>
     JSON.parse(
       await observer.agentRunRecover({
-        minActivityAgeSecs: 0,
+        minActivityAgeSecs: 1800,
         finalizingEvidence: [],
       }),
     );
@@ -1481,7 +1481,7 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
       notResumableReason: "route_unsupported",
     },
   );
-  assert.deepEqual(await readPending(), pending);
+  assert.equal(await readPending(), null);
   await assert.rejects(
     observer.agentRunClaim({
       runId,
@@ -1502,7 +1502,7 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
     /AGENT_RUN_OWNER_MISMATCH/,
   );
   assert.deepEqual(await readRun(), interrupted);
-  assert.deepEqual(await readPending(), pending);
+  assert.equal(await readPending(), null);
   const { rows } = JSON.parse(
     await observer.dbExecute(
       `SELECT i.status AS approvalStatus, i.request, i.resolution,
@@ -1524,8 +1524,8 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
   );
   assert.deepEqual(rows, [
     {
-      approvalStatus: "pending",
-      request: approval.request,
+      approvalStatus: "cancelled",
+      request: "Create this Codex entry?",
       resolution: null,
       capabilityState: "not_issued",
       entries: 0,
@@ -1617,7 +1617,7 @@ test("an approval left by an earlier process is closed only after that process r
   assert.deepEqual(await recover(), []);
 });
 
-test("an approval opened in this process survives workspace switches until the next process", async (t) => {
+test("a workspace switch closes approvals of retired owners in this process", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);
   const recover = async () =>
@@ -1642,9 +1642,9 @@ test("an approval opened in this process survives workspace switches until the n
       results: [{ runId, version: 2, outcome: "interrupted" }],
     },
   ]);
-  assert.deepEqual(await storedApproval(backend), pendingRow);
-  assert.deepEqual(await recover(), [{ outcome: "recovered", results: [] }]);
-  assert.deepEqual(await storedApproval(backend), pendingRow);
+  assert.deepEqual(await storedApproval(backend), closedRow);
+  assert.deepEqual(await recover(), []);
+  assert.deepEqual(await storedApproval(backend), closedRow);
 
   const next = spawnSync(
     process.execPath,
@@ -1663,9 +1663,7 @@ test("an approval opened in this process survives workspace switches until the n
     { encoding: "utf8", timeout: 60_000 },
   );
   assert.equal(next.status, 0, next.stderr);
-  assert.deepEqual(JSON.parse(next.stdout), [
-    { outcome: "recovered", results: [] },
-  ]);
+  assert.deepEqual(JSON.parse(next.stdout), []);
   assert.deepEqual(await storedApproval(backend), closedRow);
 });
 

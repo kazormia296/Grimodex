@@ -1150,7 +1150,10 @@ async function applyAiTreePlanTool(
       tokensUsed: countTokens(json),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    // 待つ間の切替で断った error は文を持たない。受け手は文の有無で失敗を見分ける。
+    const msg =
+      (e instanceof Error ? e.message : String(e)) ||
+      "agent tool mutation authority changed";
     return {
       name: "apply_ai_tree_plan",
       content: null,

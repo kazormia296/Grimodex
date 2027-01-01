@@ -433,6 +433,13 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
+    // 状態照会を経ない再開でも、旧 owner の回答待ちを引き継がない。
+    if (
+      command === resume &&
+      !view.ownedByCaller &&
+      view.waitingFor === "approval"
+    )
+      return unavailable();
     return {
       view,
       raw: row,
@@ -829,6 +836,30 @@ function recoveryFloorAt(activityAt: unknown) {
     : NaN;
 }
 
+// 持ち主が別で承認待ちの回。承認の閉鎖は活動時刻の下限に依らず、読み直しで確かめる。
+// 終了中の回は承認を閉じないので、下限どおりに回収を待つ（読むたびに回収を呼ばない）。
+function pendingApproval(view: RunView) {
+  return (
+    view.waitingFor === "approval" &&
+    !view.ownedByCaller &&
+    view.status !== "finalizing"
+  );
+}
+
+// 承認を閉じられなかった回は、続きを出さない。作者の破棄は残す（表示は既存の文言）。
+export function withheldResume(status: Status): Status {
+  if (status.status !== "found" || !status.resumable) return status;
+  return {
+    ...status,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    waitingFor: null,
+    reason: null,
+    ...(status.originRoute ? { contentAvailable: false } : {}),
+  };
+}
+
 // 作者の破棄は活動時刻を問わない。回収の下限（30 分）は回収待ちの続けるだけに使う。
 function canDiscardUnfinished(reader: Reader, row: RunView) {
   return (
@@ -882,16 +913,19 @@ function retryRecovery(
   lifecycle: AgentRunLifecycle,
   reader: Reader,
   floorAt: number,
+  approval: boolean,
 ) {
   const { binding } = reader;
   const previous = recoveryRetries.get(lifecycle);
   const now = performance.now();
   const startedWall = Date.now();
-  if (!(floorAt <= startedWall)) return;
+  // 承認の閉鎖は活動時刻の下限に依らない（下限は、承認のない回収だけに使う）。
+  if (!approval && !(floorAt <= startedWall)) return;
   if (previous?.binding === binding) {
     if (previous.pending) return previous.pending;
     // 前回の開始後にこの回が下限を迎えた場合だけ、間隔を待たない。
     if (
+      !approval &&
       previous.startedWall >= floorAt &&
       now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS
     )
@@ -954,22 +988,29 @@ export async function readInterruptedStatus(
         };
       }
       const floorAt = recoveryFloorAt(activityAt);
-      before = await projectStatus(reader, request, view, checks);
-      reader.check();
-      if (view.ownedByCaller || view.status === "interrupted") return before;
+      const approval = pendingApproval(view);
+      // 承認の閉鎖が確かめられなければ、回収前の候補には戻さない。
+      if (!approval) {
+        before = await projectStatus(reader, request, view, checks);
+        reader.check();
+        if (view.ownedByCaller || view.status === "interrupted") return before;
+      }
 
-      const recovery = retryRecovery(lifecycle, reader, floorAt);
-      if (!recovery) return before;
+      const recovery = retryRecovery(lifecycle, reader, floorAt, approval);
+      if (!recovery) return before ?? unavailable();
       const result = await reader
         .waitBeforeDeadline(recovery)
         .catch(() => undefined);
       reader.checkCurrent();
-      if (result?.kind !== "done") return before;
-      if (
-        result.ownerFailures > 0 &&
-        !result.results.some(({ runId }) => runId === view.runId)
-      )
-        return before;
+      // 承認の回は、閉じられたかを下の読み直しで確かめる。
+      if (!approval) {
+        if (result?.kind !== "done") return before ?? unavailable();
+        if (
+          result.ownerFailures > 0 &&
+          !result.results.some(({ runId }) => runId === view.runId)
+        )
+          return before ?? unavailable();
+      }
     } catch (error) {
       const retry = recoveryRetries.get(lifecycle);
       // 共有に届く前に回収が書き込むと、最初の読みで版の照合に失敗する。
@@ -990,7 +1031,10 @@ export async function readInterruptedStatus(
         ? await projectStatus(reader, request, refreshed.view, checks)
         : ({ status: "none" } as const);
       reader.check();
-      return after;
+      // 承認の閉鎖が残った回は、続きと次の承認を出さず、作者の破棄だけ残す。
+      return refreshed && pendingApproval(refreshed.view)
+        ? withheldResume(after)
+        : after;
     } catch (error) {
       reader.checkCurrent();
       if (

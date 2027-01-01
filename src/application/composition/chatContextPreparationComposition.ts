@@ -110,6 +110,7 @@ import {
   canExposeResolvedCodexIdentity,
   isNoteHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
+import { isExcludedNoteNode } from "@/features/tree/noteAiVisibility";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import {
@@ -177,6 +178,9 @@ import {
   getWorkspaceBindingRevision,
   isCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+
+import { bindChatSendSources } from "@/features/chat/chatSendContext";
+import { chatSendSources } from "./chatSendSources";
 
 const PLOT_THREAD_MAX_MARKERS = 24;
 
@@ -327,26 +331,11 @@ function splitTreeMentions(
   return { sceneIds, noteIds };
 }
 
-/** 場面の会話で開いたこと自体は「手動のみ」の指定に数えない。 */
-function isExcludedNoteNode(
-  node: { id: string; nodeType: string; contextMode?: string | null },
-  input: ChatContextPreparationInput,
-): boolean {
-  if (isNoteHiddenFromAi(node)) return true;
-  return (
-    node.nodeType === "note" &&
-    node.contextMode === "suppress" &&
-    input.effectiveSceneId !== null &&
-    !input.inputPinnedEntryIds.includes(node.id) &&
-    !input.mentionedSceneIds.includes(node.id) &&
-    !input.mentionedCodexIds.includes(node.id)
-  );
-}
-
 /** AI に渡さないノートの ID と、その題。題は伏線の仕掛け先の照合に使う。 */
 interface HiddenNotes {
   ids: Set<string>;
   titles: Set<string>;
+  savedTitles: Map<string, string>;
   unavailable: Set<string>;
   restoredNodes: Map<string, TreeNodeData>;
 }
@@ -363,6 +352,7 @@ async function resolveHiddenNoteIds(
   const result: HiddenNotes = {
     ids: new Set(),
     titles: new Set(),
+    savedTitles: new Map(),
     unavailable: new Set(),
     restoredNodes: new Map(),
   };
@@ -402,6 +392,7 @@ async function resolveHiddenNoteIds(
       saved.archivedAt == null &&
       !isExcludedNoteNode(saved, input)
     ) {
+      result.savedTitles.set(node.id, saved.title);
       // 常時・言及の候補選びにも、古い「手動のみ」を引き継がない。
       if (
         input.effectiveSceneId !== null &&
@@ -416,9 +407,17 @@ async function resolveHiddenNoteIds(
       continue;
     }
     result.ids.add(node.id);
-    if (saved?.nodeType !== "note" && !excludedOnScreen) {
+    if (
+      saved?.nodeType !== "note" &&
+      !excludedOnScreen &&
+      (savedById ||
+        node.contextMode === "always" ||
+        node.id === input.effectiveSceneId ||
+        input.mentionedSceneIds.includes(node.id) ||
+        input.mentionedCodexIds.includes(node.id) ||
+        input.inputPinnedEntryIds.includes(node.id))
+    )
       result.unavailable.add(node.id);
-    }
     const title = saved ? saved.title : node.title;
     if (title) result.titles.add(title);
   }
@@ -540,11 +539,9 @@ async function fetchSceneContext(
   }
   let content: Awaited<ReturnType<typeof loadSceneContent>>;
   try {
-    content = await loadSceneContent(sceneId);
+    content =
+      node.nodeType === "note" ? node.content : await loadSceneContent(sceneId);
   } catch {
-    if (screenNode?.nodeType === "note") {
-      return { scene: excludedSceneContext(sceneId), excluded: true };
-    }
     return null;
   }
   return {
@@ -826,11 +823,26 @@ async function prepareCapturedScene(
     trackRecallPromote: input.trackRecallPromote,
     sourceSnapshot: { scene, project },
   });
+  let sendSources: PreparedChatContext["sendSources"];
   const result = await prepareTurn(
     request,
     {
       scene: createDefaultContextPlannerDeps({
-        renderPrompt,
+        renderPrompt(args) {
+          const rendered = renderPrompt(args);
+          if (input.purpose === "send")
+            sendSources = chatSendSources(
+              request,
+              screenNodes,
+              noteIds,
+              hiddenNotes.savedTitles,
+              captured.source.noteScopeCurrent,
+              args,
+              renderPrompt,
+              rendered.contextPlan,
+            );
+          return rendered;
+        },
         collectRequiredSceneContext: async (sourceRequest) => {
           const context = await collectSceneContext(
             sourceRequest,
@@ -862,7 +874,10 @@ async function prepareCapturedScene(
       planNonScene: planNonSceneChatContext,
     },
   );
-  return preparedSceneResult(result, authority);
+  return bindChatSendSources(
+    preparedSceneResult(result, authority),
+    sendSources,
+  );
 }
 
 async function prepareCapturedNonScene(
@@ -915,12 +930,27 @@ async function prepareCapturedNonScene(
       ),
     },
   });
+  let sendSources: PreparedChatContext["sendSources"];
   const result = await prepareTurn(
     request,
     {
       nonScene: {
         ensureTokenizer,
-        renderPrompt,
+        renderPrompt(args) {
+          const rendered = renderPrompt(args);
+          if (input.purpose === "send")
+            sendSources = chatSendSources(
+              request,
+              treeNodes,
+              noteIds,
+              hiddenNotes.savedTitles,
+              captured.noteScopeCurrent,
+              args,
+              renderPrompt,
+              rendered.contextPlan,
+            );
+          return rendered;
+        },
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
@@ -946,7 +976,10 @@ async function prepareCapturedNonScene(
       planNonScene: planNonSceneChatContext,
     },
   );
-  return preparedNonSceneResult(result, authority);
+  return bindChatSendSources(
+    preparedNonSceneResult(result, authority),
+    sendSources,
+  );
 }
 
 async function loadMentionedScenes(
@@ -1603,6 +1636,7 @@ function buildPlotThreadScenes(
       .filter((marker) => !hiddenNoteIds.has(marker.nodeId))
       .slice(0, PLOT_THREAD_MAX_MARKERS)
       .map((marker) => ({
+        nodeId: marker.nodeId,
         title: titleById.get(marker.nodeId) ?? capture.unnamed,
         phaseLabel: marker.phaseLabel,
       })),
@@ -2372,19 +2406,14 @@ function prepareCaptured(
       try {
         const { collectInjectionExposure } =
           await import("@/features/chat/context/agentRunInjectionExposure");
-        return {
-          ...result,
-          injectionExposure: collectInjectionExposure(
-            exposure.evidence,
-            exposure.lastRender,
-          ),
-        };
+        result.injectionExposure = collectInjectionExposure(
+          exposure.evidence,
+          exposure.lastRender,
+        );
       } catch {
-        return {
-          ...result,
-          injectionExposure: { items: [], unrecorded: true },
-        };
+        result.injectionExposure = { items: [], unrecorded: true };
       }
+      return result;
     });
   }
   return prepared;

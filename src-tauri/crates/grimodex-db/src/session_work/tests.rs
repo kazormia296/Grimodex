@@ -387,6 +387,7 @@ fn evidence_from_individual_links() {
             NO_EVIDENCE,
         ),
         (("tool_call", Some("ui"), Some("unknown")), NO_EVIDENCE),
+        (("tool_call", Some("ui"), Some("failed")), NO_EVIDENCE),
         (
             ("tool_call", Some("ui"), Some("pending_answer")),
             NO_EVIDENCE,

@@ -11,6 +11,7 @@
 
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
@@ -556,7 +557,7 @@ fn restore_scene_in_tx(
             payload["excludedAliases"].as_str().unwrap_or("[]"),
         )
     };
-    conn.execute(
+    let updated_at: String = conn.query_row(
         "INSERT INTO tree_nodes (
              id, project_id, parent_id, node_type, title, synopsis, sort_order,
              story_time_order, story_time_label, pov_character_id, location_id,
@@ -565,7 +566,8 @@ fn restore_scene_in_tx(
              chronicle_start_time, chronicle_start_minute, chronicle_start_granularity,
              chronicle_end_time, chronicle_end_minute, chronicle_end_granularity, chronicle_precision
          ) VALUES (?1, ?2, ?3, 'scene', ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+         RETURNING updated_at",
         params![
             new_id,
             project_id,
@@ -593,6 +595,14 @@ fn restore_scene_in_tx(
             date.chronicle_end_granularity.as_deref().unwrap_or("none"),
             date.chronicle_precision.as_deref().unwrap_or("exact"),
         ],
+        |row| row.get(0),
+    )?;
+    crate::scene_body::rebuild_scene_authorship_in_tx(
+        conn,
+        &new_id,
+        content,
+        &updated_at,
+        crate::scene_body::SceneWrite::Create,
     )?;
     let snapshot = Database::execute_with_conn(
         conn,
@@ -607,11 +617,6 @@ fn restore_scene_in_tx(
     .next()
     .map(Value::Object)
     .ok_or_else(|| anyhow::anyhow!("restored Scene was not persisted"))?;
-    let updated_at: String = conn.query_row(
-        "SELECT updated_at FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
-        params![new_id, project_id],
-        |row| row.get(0),
-    )?;
     crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
         conn,
         project_id,
@@ -1118,15 +1123,16 @@ fn restore_foreshadow_in_tx(
     }
     let new_id = restore_id("foreshadow", item_id);
     let mut broken_links = Vec::new();
-    let payoff_scene_id = match optional_string(payload, "payoffSceneRef") {
-        Some(scene_id) if phases::scene_exists(conn, project_id, &scene_id)? => {
-            Some(scene_id)
-        }
-        Some(_) => {
+    let (scene, from, to) = match (payload.get("payoffSceneRef"), links::PayoffRange::deserialize(payload)) {
+        (Some(Value::String(id)), Ok(range)) if crate::foreshadow::payoff_fits_document(
+            conn, project_id, id, range.payoff_from_pos, range.payoff_to_pos,
+        )? => (Some(id), range.payoff_from_pos, range.payoff_to_pos),
+        (None | Some(Value::Null), _) => (None, None, None),
+        _ => {
+            // 対応する場面の写しや保留は、紐づけの復元で位置と一緒に扱う。
             broken_links.push("payoffScene".to_string());
-            None
+            (None, None, None)
         }
-        None => None,
     };
     let now = Utc::now().timestamp_millis();
     conn.execute(
@@ -1142,9 +1148,9 @@ fn restore_foreshadow_in_tx(
             required_string(payload, "title")?,
             optional_string(payload, "intent"),
             optional_string(payload, "notes"),
-            payoff_scene_id,
-            optional_i64(payload, "payoffFromPos"),
-            optional_i64(payload, "payoffToPos"),
+            scene,
+            from,
+            to,
             optional_bool(payload, "payoffConfirmed", false),
             optional_bool(payload, "abandoned", false),
             optional_bool(payload, "secret", false),

@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { AnnotationMark } from "./AnnotationMark";
+import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
 import { useAnnotationStore } from "./annotationStore";
 import { applyTypoFixAndResolve } from "./typoFix";
 import type { PostEffectAnnotation } from "./types";
@@ -14,7 +16,7 @@ vi.mock("./api", () => ({
 
 function makeEditor(text: string): Editor {
   const editor = new Editor({
-    extensions: [StarterKit, AuthorshipMark],
+    extensions: [StarterKit, AuthorshipMark, AnnotationMark],
     content: {
       type: "doc",
       content: [{ type: "paragraph", content: [{ type: "text", text }] }],
@@ -77,6 +79,10 @@ describe("applyTypoFixAndResolve", () => {
 
   it("replaces text and marks annotation as resolved", async () => {
     const editor = makeEditor("シュミレーションを実行");
+    // 範囲は文書の印から読むので、先に印を付ける（シーン読み込みと同じ経路）。
+    applyAnnotationsToEditor(editor, [
+      ann("a1", "シュミレーション", "シミュレーション", 0, 8),
+    ]);
     useAnnotationStore
       .getState()
       .setAnnotations("s1", [
@@ -97,6 +103,9 @@ describe("applyTypoFixAndResolve", () => {
 
   it("置換テキストに source='ai' の authorship mark を付与する", async () => {
     const editor = makeEditor("シュミレーションを実行");
+    applyAnnotationsToEditor(editor, [
+      ann("a1", "シュミレーション", "シミュレーション", 0, 8),
+    ]);
     useAnnotationStore
       .getState()
       .setAnnotations("s1", [

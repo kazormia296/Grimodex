@@ -8,6 +8,10 @@ import type { AgentLoopOptions } from "@/features/chat/agent/agentLoop";
 import type { WebSearchConfig } from "@/features/chat/agent/agentTypes";
 import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
 import type * as chatApi from "@/features/chat/chatApi";
+import type {
+  ChatSendSources,
+  ChatSystem,
+} from "@/features/chat/chatSendContext";
 import type { RolePathModel } from "@/features/chat/modelRouting";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { AgentRunCancelledBeforeTransport } from "./agentRunTerminalWord";
@@ -30,6 +34,7 @@ interface AgentSendToLLMDeps {
   sendTurnId: string;
   assistantMessageId: string;
   agentThinkingParams: ThinkingParams;
+  sendSources?: ChatSendSources;
   systemCacheSegmentsForAgent: string[] | undefined;
   agentApiVariant: string | null | undefined;
   webSearchConfig: WebSearchConfig | null;
@@ -69,15 +74,18 @@ export function createAgentSendToLLM(
     sendTurnId,
     assistantMessageId,
     agentThinkingParams,
-    systemCacheSegmentsForAgent,
     agentApiVariant,
     webSearchConfig,
-    systemVolatileTailForAgent,
     currentProvider,
     chatApi,
     startAgentRun,
   } = deps;
+  let { sendSources, systemCacheSegmentsForAgent, systemVolatileTailForAgent } =
+    deps;
+  let rebuilt: ChatSystem | undefined;
   return async (msgs, tools) => {
+    if (rebuilt && msgs[0]?.role === "system")
+      msgs = [{ role: "system", content: rebuilt.prompt }, ...msgs.slice(1)];
     deps.assertTurnAuthority();
     await deps.retirePriorCapture();
     if (deps.cancelBeforeTransport()) {
@@ -87,7 +95,7 @@ export function createAgentSendToLLM(
     const finalized = turnRoute
       ? finalizeChatTurnPayload({
           route: turnRoute,
-          fallbackSystemPrompt: deps.getSystemPrompt(),
+          fallbackSystemPrompt: rebuilt?.prompt ?? deps.getSystemPrompt(),
           cacheSegments: systemCacheSegmentsForAgent,
           volatileTail: systemVolatileTailForAgent,
           messages: msgs,
@@ -104,7 +112,7 @@ export function createAgentSendToLLM(
     deps.assertTurnAuthority();
     deps.transitionToAgentRunning();
     deps.markTransportStarted();
-    const executionId = crypto.randomUUID();
+    let executionId: string = crypto.randomUUID();
     const overrides = {
       model:
         turnRoute?.model ??
@@ -134,6 +142,16 @@ export function createAgentSendToLLM(
         executionId,
         parentExecutionId: deps.getParentAuditExecutionId(),
         chatMessageId: assistantMessageId,
+        ...(sendSources && {
+          sendSources,
+          onRebuilt: (system, id) => {
+            rebuilt = system;
+            systemCacheSegmentsForAgent = system.cacheSegments;
+            systemVolatileTailForAgent = system.volatileTail;
+            executionId = id;
+            deps.setSentSystemPrompt(system.prompt);
+          },
+        }),
       },
       agentThinkingParams,
       finalized
@@ -154,6 +172,7 @@ export function createAgentSendToLLM(
       turnRoute?.resolvedOllamaEndpoint ?? null,
       deps.getSignal(),
     );
+    sendSources = undefined;
     deps.setParentAuditExecutionId(executionId);
     deps.setParentInputTokenDrift(
       accumulateInputTokenDrift(
