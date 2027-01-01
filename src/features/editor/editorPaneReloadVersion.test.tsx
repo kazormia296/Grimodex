@@ -53,6 +53,7 @@ vi.mock("@/features/concurrency/externalWriteCodexFanOut", () => ({
 
 const scene = makeNodeData({ id: "reload-version", status: "draft" });
 const { id, projectId } = scene;
+const other = makeNodeData({ id: "other-scene", status: "draft" });
 const banner = () => screen.queryByTestId("external-edit-conflict");
 const advance = (ms: number) =>
   act(async () => {
@@ -76,6 +77,20 @@ function select(
   return { ok: true, value: { rows: [record] } };
 }
 
+function CentralPane() {
+  const tab = useTabStore(
+    (s) => s.tabs.find((t) => t.nodeId === s.activeTabId)!,
+  );
+  return (
+    <EditorPane
+      nodeId={tab.nodeId}
+      contentType={tab.contentType}
+      groupIndex={0}
+      onFocus={() => {}}
+    />
+  );
+}
+
 async function open(kind: "scene" | "codex" | "snippet", node = scene) {
   // 通知番号を初期化すると再読が始まるため、画面を閉じてから解除する。
   onTestFinished(() => {
@@ -92,14 +107,18 @@ async function open(kind: "scene" | "codex" | "snippet", node = scene) {
   publishCurrentProjectId(projectId);
   setCurrentWorkspaceIdentity({ path: "fixture.gdx", openRevision: 1 });
   useProjectStore.setState({ currentProjectId: projectId });
-  useTreeStore.setState({ projectId, nodes: [node], scenes: [node] });
+  const nodes = [node, other];
+  useTreeStore.setState({ projectId, nodes, scenes: nodes });
   useSceneContentStore.getState().resetForProject();
   useTabStore.setState(useTabStore.getInitialState());
   const tabs = useTabStore.getState();
+  tabs.openPinned(other.id);
   if (kind === "codex") tabs.openCodexTab(id, "__base__");
   else if (kind === "snippet") tabs.openSnippetTab(id);
   else tabs.openPinned(id);
 
+  const next = installSceneStorage(other, "[]");
+  next.row.content = doc("別の場面");
   const { bridge, row } = installSceneStorage(node, "[]");
   if (kind === "snippet") row.content = "<p>old body</p>";
   const log: string[] = [];
@@ -112,6 +131,8 @@ async function open(kind: "scene" | "codex" | "snippet", node = scene) {
   vi.stubGlobal("grimodex", {
     ...bridge,
     async invoke(command: string, args: Parameters<typeof bridge.invoke>[1]) {
+      if (args?.params?.includes(other.id))
+        return next.bridge.invoke(command, args);
       const sql = args?.sql ?? "";
       if (sql.includes('from "change_events"')) {
         sequence++;
@@ -185,14 +206,7 @@ async function open(kind: "scene" | "codex" | "snippet", node = scene) {
     },
   );
   await processExternalEventsForTest([], projectId);
-  render(
-    <EditorPane
-      nodeId={id}
-      contentType={kind}
-      groupIndex={0}
-      onFocus={() => {}}
-    />,
-  );
+  render(<CentralPane />);
   const editor = paneMockState.editors[0] as Editor;
   await waitFor(() => expect(editor.getText()).toBe("old body"));
   log.length = 0;
@@ -249,7 +263,7 @@ it("読んだ版が保存の結果と同じでも、読取り中に画面の版�
   ]);
 });
 
-it("版を照合して読み直している間の追記は帯で選べる", async () => {
+it("版を照合して読み直している間も、最新の本文を反映するまで入力を止める", async () => {
   const { editor, row, log, latency } = await open("codex");
   append(editor, "追記");
   await act(() => saveScene(id));
@@ -257,15 +271,17 @@ it("版を照合して読み直している間の追記は帯で選べる", asyn
   log.length = 0;
   latency.mockReturnValue(1);
   await act(() => pollExternalWritesForTest());
-  // 最初の三往復を終え、再読の本文が届く前に入力する。
   await advance(6);
   expect(log).toEqual(["本文0", "段階", "独自項目"]);
   Object.assign(row, { version: 2, content: doc("外の文") });
-  append(editor, "続き");
+  expect(editor.isEditable).toBe(false);
+  append(editor, "読取り中");
+  expect(editor.getText()).toBe("old body追記");
   await advance(6);
   expect(log).toContain("本文2");
-  expect(editor.getText()).toBe("old body追記続き");
-  expect(banner()).toBeVisible();
+  expect(editor.getText()).toBe("外の文");
+  expect(editor.isEditable).toBe(true);
+  expect(banner()).toBeNull();
 });
 
 it.each(["保持", "読み直し"])(
@@ -383,6 +399,55 @@ it.each([
     expect(banner()).toBeNull();
   },
 );
+
+const switchTo = (target: string) =>
+  act(async () => useTabStore.getState().setActiveTab(target));
+
+it.each(["scene", "codex", "snippet"] as const)(
+  "%s：通知の読取り中に別の場面へ移り、入り直すと直前に保存した文がある",
+  async (kind) => {
+    const { editor, row, latency, log } = await open(kind);
+    const current = () => paneMockState.editors.at(-1) as Editor;
+    append(editor, "追記");
+    await act(() => saveScene(id));
+    expect(row.content).toContain("old body追記");
+    log.length = 0;
+    latency.mockImplementation((leg) => (leg === "本文の応答" ? 50 : 0));
+    await act(() => pollExternalWritesForTest());
+    expect(log).toEqual(["本文1"]);
+    expect(editor.isEditable).toBe(false);
+    append(editor, "読取り中");
+    expect(editor.getText()).toBe("old body追記");
+    await switchTo(other.id);
+    expect(current().getText()).toBe("別の場面");
+    await advance(50);
+    expect(current().getText()).toBe("別の場面");
+    latency.mockReturnValue(0);
+    await switchTo(id);
+    expect(current().getText()).toBe("old body追記");
+    expect(current().isEditable).toBe(true);
+    expect(banner()).toBeNull();
+    expect(row.version).toBe(1);
+  },
+);
+
+it("先の通知の応答前に元の項目へ入り直したら、後で読んだ本文を保つ", async () => {
+  const { editor, row, latency, log } = await open("codex");
+  latency.mockImplementation((leg) => (leg === "本文の応答" ? 50 : 0));
+  await act(() => pollExternalWritesForTest());
+  expect(log).toEqual(["本文0"]);
+  expect(editor.isEditable).toBe(false);
+  await switchTo(other.id);
+  Object.assign(row, { version: 1, content: doc("次の文") });
+  latency.mockReturnValue(0);
+  await switchTo(id);
+  const current = paneMockState.editors.at(-1) as Editor;
+  expect(current.getText()).toBe("次の文");
+  append(current, "続き");
+  await advance(50);
+  expect(current.getText()).toBe("次の文続き");
+  expect(banner()).toBeNull();
+});
 
 it.each([1, 2, 3, 4])(
   "項目の保存と通知の間隔と往復の時間を変えても保存後の本文を表示する（第%i組）",

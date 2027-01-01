@@ -311,12 +311,11 @@ export function useEditorPaneDocumentLoad({
     const loadWorkspacePath = activeWorkspacePath;
     const loadWorkspaceRevision = workspaceOpenRevision;
     const loadProjectId = activeTreeProjectId;
-    const isLoadStale = (): boolean => {
+    const isTargetStale = (): boolean => {
       const workspace = useWorkspaceStore.getState();
       const tree = useTreeStore.getState();
       return (
         cancelled ||
-        guard?.cancelled === true ||
         workspace.workspaceSwitchInProgress ||
         workspace.activeWorkspacePath !== loadWorkspacePath ||
         workspace.workspaceOpenRevision !== loadWorkspaceRevision ||
@@ -324,6 +323,7 @@ export function useEditorPaneDocumentLoad({
       );
     };
 
+    const isLoadStale = () => guard?.cancelled === true || isTargetStale();
     const beatLoad =
       !isEntryMode && treeNodeType === "scene" ? beginBeatLoad(nodeId) : null;
     const retryLoad = () => {
@@ -344,6 +344,16 @@ export function useEditorPaneDocumentLoad({
       const prevId = prevSceneIdRef.current;
       const previousKey = loadedDocumentKeyRef.current;
       let loadStarted = false;
+      const resumeCurrent = (key: DocumentKey) => {
+        setLoadedProjection(
+          key,
+          loadedTimelapseDescriptorRef.current?.projectId ?? loadProjectId,
+          inputTargetProjectionKey,
+          effectiveInputScopeKey,
+        );
+        setIsSceneContentLoading(false);
+        committed.current = true;
+      };
       const keepCurrent = () => {
         if (!previousKey) return;
         useExternalWriteStore.getState().pushConflict({
@@ -354,14 +364,7 @@ export function useEditorPaneDocumentLoad({
           entityId: nodeId,
         });
         // 以前の投影で列に並んだ保存は通さず、今の本文と保存の束ねは保つ。
-        setLoadedProjection(
-          { ...previousKey },
-          loadedTimelapseDescriptorRef.current?.projectId ?? loadProjectId,
-          inputTargetProjectionKey,
-          effectiveInputScopeKey,
-        );
-        setIsSceneContentLoading(false);
-        committed.current = true;
+        resumeCurrent({ ...previousKey });
       };
       let attemptedKey: DocumentKey | null = null;
       let centerBody: CenterBodyAttempt | undefined;
@@ -414,18 +417,8 @@ export function useEditorPaneDocumentLoad({
               editorInstanceIdRef.current,
               externalReloadNonce,
             );
-            if (guard) {
-              if (!guard()) return keepCurrent();
-              // 同じ文書の読取り中は入力と保存先を保つ。実際の入れ替えから入力を止める。
-              setLoadedProjection(
-                previousKey,
-                loadedTimelapseDescriptorRef.current?.projectId ??
-                  loadProjectId,
-                inputTargetProjectionKey,
-                effectiveInputScopeKey,
-              );
-              setIsSceneContentLoading(false);
-            }
+            // 保存結果の照合に必要な束ねは保ち、入力は読込みが終わるまで止める。
+            if (guard && !guard()) return keepCurrent();
           }
         } else if (prevId && prevId !== nodeId) {
           // Save current cursor/scroll state before leaving this scene
@@ -588,7 +581,6 @@ export function useEditorPaneDocumentLoad({
           }
           if (guard) {
             guard = undefined;
-            setIsSceneContentLoading(true);
             beginReplacement();
             finishExternalUpdate = beginApplyingExternalUpdate();
           }
@@ -1134,6 +1126,9 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        // 読取り中に「保持」を選んだ時も、同じ画面なら今の本文で入力を再開する。
+        if (guard?.cancelled && previousKey && !isTargetStale())
+          resumeCurrent(previousKey);
         if (!cancelled) beatLoad?.finish();
         centerBody?.abandon();
         markEnd("editor.switchScene");

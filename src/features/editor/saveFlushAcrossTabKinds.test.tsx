@@ -754,8 +754,27 @@ function holdRead({ storage, invoke }: View) {
   };
 }
 
+it.each(["保存後", "追記後"])(
+  "%sの変換中に通知が届いたら、本文を入れ替えず帯で選べる",
+  async (when) => {
+    const { editor, storage } = await tabs("database");
+    if (when === "保存後") await flush();
+    storage.outsideWrite({ content: doc("外の文") });
+    fireEvent.compositionStart(editor.view.dom);
+    try {
+      expect(editor.view.composing).toBe(true);
+      await act(() => feed(id));
+      expect(editor.getText()).toBe(latest);
+      expect(editor.isEditable).toBe(true);
+      expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+    } finally {
+      fireEvent.compositionEnd(editor.view.dom);
+    }
+  },
+);
+
 it.each([...sources, "外部の通知2行"] as const)(
-  "%s：本文を読んでいる間の追記を保持して保存できる",
+  "%s：本文の読取り中は入力を受け付けず、反映後に追記して保存できる",
   async (source) => {
     const view = await tabs("database");
     await flush();
@@ -764,13 +783,19 @@ it.each([...sources, "外部の通知2行"] as const)(
       if (source === "外部の通知2行") await act(() => feed(id, id));
       else await requestReload(source, view);
       await read.started();
-      expect(view.editor.isEditable).toBe(true);
-      append(view.editor, "追記");
-      expect(view.editor.getText()).toBe(latest + "追記");
+      expect(view.editor.isEditable).toBe(false);
+      append(view.editor, "読取り中");
+      expect(view.editor.getText()).toBe(latest);
+      expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(false);
     } finally {
       await read.finish();
     }
-    await expectKept(view);
+    expect(view.editor.getText()).toBe("外の文");
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(view.editor.isEditable).toBe(true);
+    append(view.editor, "追記");
+    await flush();
+    expect(docText(view.storage.row.content)).toBe("外の文追記");
   },
 );
 
@@ -888,6 +913,7 @@ it("帯の読取り中に保持を選んだ時は先に頼んだ読み直しで�
     await read.finish();
   }
   expect(view.editor.getText()).toBe(latest);
+  expect(view.editor.isEditable).toBe(true);
   await flush();
   expect(docText(view.storage.row.content)).toBe(latest);
 });
@@ -954,7 +980,7 @@ it("分割の両方が保存を頼んだ本文を表示していれば、応答�
   expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
 });
 
-it("分割の左で読み直すを選んだ後に右で打った文を右の帯から保存できる", async () => {
+it("分割の左で読み直すを選ぶと両側で反映まで入力を止める", async () => {
   const view = await tabs("database");
   await flush();
   const right = render(
@@ -971,22 +997,19 @@ it("分割の左で読み直すを選んだ後に右で打った文を右の帯�
   try {
     requestReload("帯の読み直す", view);
     await read.started(2);
-    append(peer, "右の追記");
+    for (const editor of [view.editor, peer]) {
+      expect(editor.isEditable).toBe(false);
+      append(editor, "読取り中");
+      expect(editor.getText()).toBe(latest);
+    }
   } finally {
     await read.finish();
   }
-  expect(peer.getText()).toBe(latest + "右の追記");
-  expect(view.editor.getText()).not.toBe("外の文");
-  expect(docText(view.storage.row.content)).toBe("外の文");
-  expect(screen.getAllByTestId("external-edit-conflict")).toHaveLength(2);
-  await act(async () =>
-    fireEvent.click(within(right.container).getByTestId("external-edit-keep")),
-  );
-  await waitFor(() =>
-    expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0),
-  );
-  await flush();
-  expect(docText(view.storage.row.content)).toBe(latest + "右の追記");
+  for (const editor of [view.editor, peer]) {
+    expect(editor.isEditable).toBe(true);
+    expect(editor.getText()).toBe("外の文");
+  }
+  expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
 });
 
 it.each(sources)(
