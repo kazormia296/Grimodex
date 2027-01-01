@@ -70,15 +70,25 @@ afterEach(() => {
   useTreeStore.setState(useTreeStore.getInitialState(), true);
 });
 
-async function send(mentionedCodexIds: string[] = []) {
+async function send(
+  mentions: { mentionedCodexIds?: string[]; mentionedSceneIds?: string[] } = {},
+) {
   const result = await useChatStore.getState().refreshContextLayers({
     purpose: "send",
     strict: true,
     privacy: "private",
-    mentionedCodexIds,
+    ...mentions,
   });
   if (!result) throw new Error("文脈が作られなかった");
   return result;
+}
+
+function systemText(result: Awaited<ReturnType<typeof send>>) {
+  return [
+    result.prompt,
+    ...(result.cacheSegments ?? []),
+    result.volatileTail,
+  ].join("\n");
 }
 
 it("除外しない常時のノートは保存した本文が入る（対照）", async () => {
@@ -95,11 +105,7 @@ it("除外中に本文を差し替えて保存した後、常時に戻すと新�
   await patchNode(noteId, { contextMode: "always" });
   const result = await send();
   expect(result.prompt.match(/<note>.*?<\/note>/s)?.[0]).toContain(newBody);
-  expect(
-    [result.prompt, ...(result.cacheSegments ?? []), result.volatileTail].join(
-      "\n",
-    ),
-  ).not.toContain(oldBody);
+  expect(systemText(result)).not.toContain(oldBody);
 });
 
 it("常時と言及が重なっても、対象の2件だけを1回ずつ読む", async () => {
@@ -130,13 +136,9 @@ it("常時と言及が重なっても、対象の2件だけを1回ずつ読む",
     await tree.saveSceneContent(id, doc(body));
   const read = vi.spyOn(tree, "getNode");
   const readAll = vi.spyOn(tree, "listNoteContents");
-  const { prompt } = await send([
-    noteId,
-    mentioned,
-    hidden,
-    excluded,
-    suppressed,
-  ]);
+  const { prompt } = await send({
+    mentionedCodexIds: [noteId, mentioned, hidden, excluded, suppressed],
+  });
   expect(readAll).not.toHaveBeenCalled();
   const readIds = read.mock.calls
     .map(([id]) => id)
@@ -161,6 +163,46 @@ it("表示の更新は保存を起こさず、保存済みの本文を使う", a
     .refreshContextLayers({ purpose: "live", strict: true });
   expect(result?.prompt).toContain(newBody);
   expect(save).not.toHaveBeenCalled();
+});
+
+it("手動のみのノートを開くだけでは、その本文を今のシーンとして送らない", async () => {
+  await useTreeStore.getState().patchNode(noteId, { contextMode: "suppress" });
+  useChatStore.setState({ activeSceneId: noteId });
+  expect(systemText(await send())).not.toContain(oldBody);
+});
+
+it.each(["ピン", "ノートの選択", "会話での指定"])(
+  "手動のみのノートを開いて明示した場合は本文が入る（%s）",
+  async (trigger) => {
+    await useTreeStore
+      .getState()
+      .patchNode(noteId, { contextMode: "suppress" });
+    useChatStore.setState({
+      activeSceneId: noteId,
+      inputPinnedEntryIds: trigger === "ピン" ? [noteId] : [],
+    });
+    const { prompt } = await send({
+      mentionedSceneIds: trigger === "ノートの選択" ? [noteId] : [],
+      mentionedCodexIds: trigger === "会話での指定" ? [noteId] : [],
+    });
+    expect(prompt).toContain(oldBody);
+  },
+);
+
+it("画面が常時でも保存が手動のみなら、自動ではノートを読まない", async () => {
+  await tree.updateNode(noteId, { contextMode: "suppress" });
+  const read = vi.spyOn(tree, "getNode");
+  expect(systemText(await send())).not.toContain(oldBody);
+  expect(read).not.toHaveBeenCalledWith(noteId);
+});
+
+it("常時の送信準備中に suppress に変えたら保存値で外す", async () => {
+  openNote(async () => {
+    await tree.updateNode(noteId, { contextMode: "suppress" });
+  });
+  const result = await send();
+  expect(result.prompt).not.toContain("<note>");
+  expect(systemText(result)).not.toContain(oldBody);
 });
 
 it("保存を待つ間に除外に変わったノートは送らない", async () => {

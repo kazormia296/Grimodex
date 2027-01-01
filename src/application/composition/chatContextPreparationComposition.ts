@@ -85,6 +85,7 @@ import {
   loadSceneContents,
   loadScenesFull,
   type TreeNode,
+  type TreeNodeLite,
 } from "@/features/tree/api";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { awaitPendingSceneWriteStrict } from "@/features/tree/pendingSceneWrites";
@@ -109,7 +110,7 @@ import {
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import {
   canExposeResolvedCodexIdentity,
-  isCodexContextModeHiddenFromAi,
+  isNoteHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
@@ -308,14 +309,19 @@ function cloneTemporalResolution(): CapturedNonSceneContext["temporalResolution"
   };
 }
 
-/** AI から除外されたノートか（hidden と未知の値）。場面以外の node は対象外。 */
-function isHiddenNoteNode(node: {
-  nodeType: string;
-  contextMode?: string | null;
-}): boolean {
+/** 場面の会話で開いたこと自体は「手動のみ」の指定に数えない。 */
+function isExcludedNoteNode(
+  node: { id: string; nodeType: string; contextMode?: string | null },
+  input: ChatContextPreparationInput,
+): boolean {
+  if (isNoteHiddenFromAi(node)) return true;
   return (
     node.nodeType === "note" &&
-    isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
+    node.contextMode === "suppress" &&
+    input.effectiveSceneId !== null &&
+    !input.inputPinnedEntryIds.includes(node.id) &&
+    !input.mentionedSceneIds.includes(node.id) &&
+    !input.mentionedCodexIds.includes(node.id)
   );
 }
 
@@ -333,7 +339,7 @@ interface HiddenNotes {
  * 画面の題で代える。
  */
 async function resolveHiddenNoteIds(
-  projectId: string,
+  input: ChatContextPreparationInput,
   screenNodes: readonly TreeNodeData[],
 ): Promise<HiddenNotes> {
   const notes = screenNodes.filter((node) => node.nodeType === "note");
@@ -343,26 +349,23 @@ async function resolveHiddenNoteIds(
     unavailable: new Set(),
   };
   if (notes.length === 0) return result;
-  let savedById: Map<
-    string,
-    { nodeType: string; title: string; contextMode?: string | null }
-  > | null;
+  let savedById: Map<string, TreeNodeLite> | null;
   try {
-    const rows = await listNodes(projectId);
+    const rows = await listNodes(input.projectId);
     savedById = new Map(rows.map((row) => [row.id, row] as const));
   } catch {
     savedById = null;
   }
   for (const node of notes) {
     const saved = savedById?.get(node.id);
+    const excludedOnScreen = isExcludedNoteNode(node, input);
     const excluded =
-      !saved ||
-      saved.nodeType !== "note" ||
-      isHiddenNoteNode(saved) ||
-      isHiddenNoteNode(node);
+      excludedOnScreen ||
+      saved?.nodeType !== "note" ||
+      isExcludedNoteNode(saved, input);
     if (!excluded) continue;
     result.ids.add(node.id);
-    if (saved?.nodeType !== "note" && !isHiddenNoteNode(node)) {
+    if (saved?.nodeType !== "note" && !excludedOnScreen) {
       result.unavailable.add(node.id);
     }
     const title = saved ? saved.title : node.title;
@@ -439,7 +442,7 @@ async function readSavedNote(
       row.projectId === input.projectId &&
       row.nodeType === "note" &&
       row.archivedAt == null &&
-      !isHiddenNoteNode(row)
+      !isExcludedNoteNode(row, input)
     ) {
       return row;
     }
@@ -456,7 +459,7 @@ async function readSavedNote(
  */
 async function fetchSceneContext(
   sceneId: string,
-  expectedProjectId: string,
+  input: ChatContextPreparationInput,
   screenNode: TreeNodeData | undefined,
   readNote: ReadNote,
 ): Promise<SceneContextLoad | null> {
@@ -475,10 +478,13 @@ async function fetchSceneContext(
     }
     return null;
   }
-  if (node.projectId && node.projectId !== expectedProjectId) {
+  if (node.projectId && node.projectId !== input.projectId) {
     throw new Error("scene context project mismatch");
   }
-  if (isHiddenNoteNode(node) || (screenNode && isHiddenNoteNode(screenNode))) {
+  if (
+    isExcludedNoteNode(node, input) ||
+    (screenNode && isExcludedNoteNode(screenNode, input))
+  ) {
     return { scene: excludedSceneContext(sceneId), excluded: true };
   }
   let content: Awaited<ReturnType<typeof loadSceneContent>>;
@@ -669,14 +675,14 @@ async function prepareCapturedScene(
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
   const screenNode = screenNodes.find((node) => node.id === sceneId);
-  const visibility = resolveHiddenNoteIds(input.projectId, screenNodes);
+  const visibility = resolveHiddenNoteIds(input, screenNodes);
   const readNote = async (id: string) => {
     if ((await visibility).ids.has(id)) return;
     return readSavedNote(id, input, captured.source.noteScopeCurrent);
   };
   const [hiddenNotes, sceneLoad, project] = await Promise.all([
     visibility,
-    fetchSceneContext(sceneId, input.projectId, screenNode, readNote),
+    fetchSceneContext(sceneId, input, screenNode, readNote),
     fetchRequiredProjectContext(input.projectId),
   ]);
   const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
@@ -785,7 +791,7 @@ async function prepareCapturedNonScene(
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
   const { ids: hiddenNoteIds } = await resolveHiddenNoteIds(
-    input.projectId,
+    input,
     captured.sourceSnapshot.treeNodes,
   );
   const request = createNonSceneTurnContextRequest({
