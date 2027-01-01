@@ -201,7 +201,12 @@ export async function maybeRunSummarization(
       };
     });
 
-    return resultMessages;
+    // 画面の一覧には、作り直しで置き換える元の返答のように、この回で送らない行も並ぶ。
+    const sentIds = new Set(messages.map((message) => message.id));
+    return resultMessages.filter(
+      (message) =>
+        sentIds.has(message.id) || message.id === `summary-${chatSummary.id}`,
+    );
   } catch (e) {
     debugLog.error("ChatStore", "summarization", errorDetail(e));
     return messages;

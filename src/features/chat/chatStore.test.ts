@@ -45,7 +45,7 @@ import {
   getCurrentImeWorkspaceIdentity,
   setCurrentImeWorkspaceIdentity,
 } from "@/features/ime/workspaceScope";
-import type { ChatMessage, ChatSession } from "./chatTypes";
+import type { ChatMessage, ChatSession, ChatSummary } from "./chatTypes";
 import type { AiModel } from "./types";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
@@ -10840,6 +10840,20 @@ describe("useChatStore", () => {
           expect(sent.at(-1)?.content).toBe("新しい質問");
         },
       );
+
+      it("作り直しの回で要約しても、置き換える元の返答を送らない", async () => {
+        setupSummarizationTurn();
+        await useChatStore.getState().regenerate("past-assistant-4");
+        expect(chatApi.addSummary).toHaveBeenCalledOnce();
+        const contents = mockSendChatMessageStream.mock.calls
+          .at(-1)![0]
+          .map(({ content }) => content);
+        expect(
+          contents.filter((content) => content.includes("SUMMARY-MARKER-TEXT")),
+        ).toHaveLength(1);
+        expect(contents.at(-1)).toBe("past-user-4");
+        expect(contents).not.toContain("past-assistant-4");
+      });
 
       it("does not regenerate from an earlier turn's user when the assistant row has no user before it", async () => {
         setupAgentTurn();
