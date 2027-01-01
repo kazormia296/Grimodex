@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as visibility from "@/features/codex/context/codexHiddenFromAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { createSceneTurnContextRequest } from "../turnContextRequest";
@@ -118,6 +119,55 @@ describe("collectSceneContext のノートの AI コンテキスト設定", () =
     "言及の本文",
   );
   const always = noteNode("always", "常時の題", "always", "常時の本文");
+
+  it("木に本文がある時も言及・常時のノートをまとめて今の場面で判定する", async () => {
+    const check = vi.spyOn(visibility, "visibleCodexForAi").mockResolvedValue({
+      ids: ["v"],
+      summaries: new Map(),
+      suppressed: new Set(),
+    });
+    try {
+      const input = request({ outgoing: mentioned.title });
+      const nodes = [mentioned, always].map((node) => ({
+        ...node,
+        content: JSON.stringify({
+          type: "doc",
+          content: ["v", "h"].map((id) => ({
+            type: "mention",
+            attrs: { id, label: "旧名" },
+          })),
+        }),
+      }));
+      const entries = [
+        { id: "v", name: "今の名", contextMode: "mentioned" },
+        { id: "h", name: "秘名", contextMode: "hidden" },
+      ].map((entry) => ({
+        ...entry,
+        projectId: input.projectId,
+        type: "character",
+      }));
+      const { promptInput } = await collectSceneContext(
+        {
+          ...input,
+          sourceSnapshot: {
+            ...input.sourceSnapshot,
+            prefetchedCodexEntries: entries as never,
+          },
+        },
+        depsFor(nodes),
+      );
+      expect(promptInput.noteEntries?.map((note) => note.content)).toEqual([
+        "@今の名",
+        "@今の名",
+      ]);
+      expect(check).toHaveBeenCalledExactlyOnceWith(["v", "h"], {
+        projectId: input.projectId,
+        sceneId: input.sceneId,
+      });
+    } finally {
+      check.mockRestore();
+    }
+  });
 
   it("会話の除外に入れたノートは、言及でも常時でも選ばない（対照：除外しなければ選ぶ）", async () => {
     const outgoing = "言及の題について";

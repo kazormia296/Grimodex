@@ -3,6 +3,8 @@ import { deferred, type Deferred } from "../test-fixtures/deferred.js";
 // runtime here is a stand-in that makes the adapter's calls in the adapter's
 // order (begin, dispatched, send, complete or fail) against Main's real audit
 // sink; the real Agent and the third bundle are in `mastra/agentRuntime.bundle.test.ts`.
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
+import type { MastraAgentWriteToolName } from "../shared/mastraAgentTurnWire.js";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
@@ -18,6 +20,15 @@ import {
 } from "vitest";
 
 const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
+/** AI が詳細を読んだ事にする出来事とその版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
+
 vi.mock("./agentWriteTicket.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./agentWriteTicket.js")>();
   return {
@@ -1087,6 +1098,7 @@ async function bindReads(
     tokenizer: createPerCodePointTokenizer(),
     toolDefinitions: tools.map((name) => ({ name, description: name })),
     resultTokenCap: 500,
+    eventReads: createAgentToolLoop(),
   });
 }
 
@@ -12132,14 +12144,18 @@ describe("MP-5 main-owned question holds", () => {
       id = "entry-1",
       initial = codexFixture("mentioned"),
       companion,
+      name = "update_codex_entry",
+      method = "agentCodexUpdate",
+      input = { id, summary: "new" },
     }: {
       id?: string;
       initial?: NapiBackendLike["dbExecute"];
       companion?: "get_codex_entry" | "get_scene";
+      name?: MastraAgentWriteToolName;
+      method?: string;
+      input?: Record<string, unknown>;
     } = {},
   ) {
-    const name = "update_codex_entry";
-    const input = { id, summary: "new" };
     const writer = vi.fn(async (_payload: unknown) =>
       JSON.stringify({
         entityId: "entry-1",
@@ -12159,7 +12175,7 @@ describe("MP-5 main-owned question holds", () => {
           stopReason: "tool_use",
         },
       ],
-      nativeWriterMethods: { agentCodexUpdate: writer },
+      nativeWriterMethods: { [method]: writer },
       readDbExecute: (...args) =>
         executing ? read(...args) : initial(...args),
       issueWriteCapabilities: (senderId, args, result, backend, identity) =>
@@ -12379,6 +12395,47 @@ describe("MP-5 main-owned question holds", () => {
   });
 
   it.each([
+    [
+      "create_event",
+      "agentEventCreate",
+      {
+        title: "到着",
+        startTime: 1,
+        precision: "exact",
+        locationCodexId: "entry-1",
+      },
+    ],
+    [
+      "update_event",
+      "agentEventUpdate",
+      { eventId: "event-1", primaryCodexId: "entry-1" },
+    ],
+    [
+      "set_event_participants",
+      "agentEventSetParticipants",
+      { eventId: "event-1", codexEntryIds: ["entry-1"] },
+    ],
+  ] as const)(
+    "%s は、結ぶ項目の公開を確かめられない時と、AI に隠した時に書かない",
+    async (name, method, input) => {
+      for (const [read, text] of [
+        [codexFixture("error"), "MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE"],
+        [codexFixture("hidden"), "Entry not found"],
+      ] as const) {
+        const { writer, bind, outcome, queries } = await runCodexUpdate(read, {
+          name,
+          method,
+          input,
+        });
+        expect(queries[0]?.sql).toContain("context_mode");
+        expect(outcome).toBe(`Error: ${text}`);
+        expect(bind).not.toHaveBeenCalled();
+        expect(writer).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
     ["a1", "Zz", false],
     ["Zz", "a1", false],
     ["Zz", "Zz", true],
@@ -12565,7 +12622,7 @@ describe("MP-5 main-owned question holds", () => {
         expect(payload).toMatchObject({
           eventId: "event-1",
           title: "Arrival",
-          baseVersion: 3,
+          baseVersion: 2,
         });
       },
     },
@@ -12578,13 +12635,15 @@ describe("MP-5 main-owned question holds", () => {
           eventId: "event-1",
           primaryCodexId: "",
           locationCodexId: "",
-          baseVersion: 3,
+          baseVersion: 2,
         });
       },
     },
   ] as const)(
     "normalizes $name before capability binding and Native dispatch",
     async ({ name, input, method, check }) => {
+      readEvents.set("event-1", 2);
+      onTestFinished(() => readEvents.clear());
       const writer = vi.fn(async (_payload: unknown) =>
         JSON.stringify({
           entityId: `${name}-entity`,

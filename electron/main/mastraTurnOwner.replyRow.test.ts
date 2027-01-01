@@ -75,7 +75,10 @@ function harness(
     },
   );
   const asked = async (count: number) => {
-    await vi.waitFor(() => expect(questions).toHaveLength(count));
+    // 最初の回は実行時の読込みも待つ。
+    await vi.waitFor(() => expect(questions).toHaveLength(count), {
+      timeout: 10_000,
+    });
     return questions[count - 1]!;
   };
   const answer = (

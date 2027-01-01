@@ -11,7 +11,10 @@ export function buildSummarizationPromptEn(
   });
 
   const previousBlock = opts?.previousSummary
-    ? `\n\n=== Previous generation summary ===\n${opts.previousSummary}\n`
+    ? `\nFrom the "Previous generation summary" below, carry over only what is still valid into the new summary: ` +
+      `keep settled story facts, names and titles, and events of finished scenes, and replace agreements that the input messages changed ` +
+      `with the new ones.\n` +
+      `\n=== Previous generation summary ===\n${opts.previousSummary}\n`
     : "";
 
   return (

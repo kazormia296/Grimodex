@@ -14,6 +14,15 @@ vi.mock("./shellCommands.js", () => ({
   registerShellBridgeHandlers: vi.fn(),
 }));
 
+/** e1 の詳細を AI が読んだ後の回にする。 */
+const readEvents = vi.hoisted(() => new Map([["e1", 1]]));
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
+
 afterEach(() => vi.useRealTimers());
 const tools = [
   { name: "delete_event", input: { eventId: "e1" } },

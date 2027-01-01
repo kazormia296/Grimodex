@@ -4,15 +4,41 @@ export function prosemirrorToText(content: string): string {
 }
 
 /** 読み取り対象が確定した場面の本文にはルビの親文字も含める。 */
-export function prosemirrorToSceneText(content: string): string {
-  return toPlainText(content, true);
+export function prosemirrorToSceneText(
+  content: string,
+  names?: ReadonlyMap<string, string>,
+  onMention?: (id: string, offset: number) => void,
+): string {
+  return toPlainText(content, true, names, onMention);
 }
 
-function toPlainText(content: string, includeRubyBase: boolean): string {
+/** 糸のノートは項目の言及以外、従来の text ノードだけを読む。 */
+export function prosemirrorToThreadNoteText(
+  content: string,
+  names: ReadonlyMap<string, string>,
+): string {
+  return toPlainText(content, false, names);
+}
+
+function mayContainMention(content: string): boolean {
+  return (
+    typeof content === "string" &&
+    content.trimStart().startsWith("{") &&
+    (content.includes('"mention"') || content.includes("\\u"))
+  );
+}
+
+function toPlainText(
+  content: string,
+  includeRubyBase: boolean,
+  names?: ReadonlyMap<string, string>,
+  onMention?: (id: string, offset: number) => void,
+): string {
   try {
-    return extractText(JSON.parse(content), includeRubyBase);
+    return extractText(JSON.parse(content), includeRubyBase, names, onMention);
   } catch {
-    return content;
+    // 壊れた doc の保存ラベルや ID を平文として AI に渡さない。
+    return names && mayContainMention(content) ? "" : content;
   }
 }
 
@@ -36,19 +62,61 @@ export function tiptapContentFromDb(
 interface ProseMirrorNode {
   type?: string;
   text?: string;
-  attrs?: { base?: unknown };
+  attrs?: { base?: unknown; id?: unknown; kind?: unknown };
   content?: ProseMirrorNode[];
 }
 
-function extractText(node: ProseMirrorNode, includeRubyBase: boolean): string {
+function codexId({ attrs }: ProseMirrorNode): string | undefined {
+  if ((attrs?.kind ?? "codex") !== "codex") return;
+  if (typeof attrs?.id === "string" && attrs.id) return attrs.id;
+}
+
+/** 保存された doc の content だけをたどり、本文全体で重複を除く。 */
+export function mentionIdsInDocs(bodies: Iterable<string>): string[] {
+  const ids = new Set<string>();
+  function visit(node: ProseMirrorNode) {
+    if (node?.type === "mention") {
+      const id = codexId(node);
+      if (id) ids.add(id);
+    } else if (Array.isArray(node?.content)) {
+      node.content.forEach(visit);
+    }
+  }
+  for (const body of bodies) {
+    if (!mayContainMention(body)) continue;
+    try {
+      visit(JSON.parse(body));
+    } catch {
+      // 旧形式の平文は言及を持たない。
+    }
+  }
+  return [...ids];
+}
+
+function extractText(
+  node: ProseMirrorNode,
+  includeRubyBase: boolean,
+  names?: ReadonlyMap<string, string>,
+  onMention?: (id: string, offset: number) => void,
+  offset = 0,
+): string {
+  if (names && node?.type === "mention") {
+    const id = codexId(node);
+    const name = id && names.get(id);
+    if (!id || !name) return "";
+    onMention?.(id, offset);
+    return `@${name}`;
+  }
   if (includeRubyBase && node.type === "ruby") {
     return typeof node.attrs?.base === "string" ? node.attrs.base : "";
   }
   if (node.text) return node.text;
   if (!node.content) return "";
-  const parts = node.content.map((child) =>
-    extractText(child, includeRubyBase),
-  );
+  const parts = node.content.map((child) => {
+    const part = extractText(child, includeRubyBase, names, onMention, offset);
+    offset += part.length;
+    return part;
+  });
   if (node.type === "paragraph" || node.type === "heading") {
     return parts.join("") + "\n";
   }

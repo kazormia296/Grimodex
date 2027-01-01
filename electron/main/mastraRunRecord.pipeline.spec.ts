@@ -94,6 +94,14 @@ vi.mock("electron", () => ({
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("./windows.js", async (original) => ({
   ...(await original<typeof import("./windows.js")>()),
   getWindow: ipc.window,
@@ -713,6 +721,8 @@ it.each(["approved", "rejected", "timeout"])(
       title: "Event",
       startTime: 0,
     });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const exists = async () =>
       (await f.rows("events")).some((row) => row.id === eventId);
     if (decision === "timeout")

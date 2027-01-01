@@ -20,8 +20,10 @@ export interface CodexCandidate {
   count: number;
   /** 読書順で最初に出現したシーン (初出シーンへのジャンプ用)。 */
   firstSceneId: string;
-  /** 初出箇所の周辺一文 (LLM 種別判定の文脈サンプル用)。 */
+  /** 初出箇所の周辺一文。 */
   context: string;
+  /** Codex の言及を除いた本文での評価用の出現。 */
+  forAi: Pick<CodexCandidate, "surface" | "lemma" | "count" | "context"> | null;
 }
 
 export type CodexCandidateScanResult =

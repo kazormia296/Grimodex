@@ -62,6 +62,36 @@ export function afterEditDeletion(
     : run();
 }
 
+/**
+ * 送信の準備の間に始まった削除も待つ。待った時と、準備した履歴の行が一覧に無い時は、ほかの
+ * 送信条件が同じなら今の一覧で準備し直す。削除が無い時と、準備が送信を断った時（null）は、
+ * `prepare` の結果をそのまま返す。
+ */
+export function prepareWithSettledRows<
+  T extends { readonly capturedMessages: readonly ChatMessage[] },
+>(
+  get: Get,
+  prepare: () => T | null | Promise<T | null>,
+  isUnchanged: (prepared: T, before: ChatState) => boolean,
+): T | null | Promise<T | null> {
+  const before = get();
+  const settle = (prepared: T | null): T | null | Promise<T | null> => {
+    if (!prepared) return null;
+    const again = () =>
+      isUnchanged(prepared, before)
+        ? prepareWithSettledRows(get, prepare, isUnchanged)
+        : null;
+    const deletion = editDeletionSettled(get);
+    if (deletion) return deletion.then((ready) => (ready ? again() : null));
+    const shown = new Set(get().messages.map(({ id }) => id));
+    return prepared.capturedMessages.every(({ id }) => shown.has(id))
+      ? prepared
+      : again();
+  };
+  const prepared = prepare();
+  return prepared instanceof Promise ? prepared.then(settle) : settle(prepared);
+}
+
 /** 削除できた行を一覧から外す。待つ間の読込みで一覧に入った分も含める。 */
 export function withRowsRemoved(
   current: ChatMessage[],

@@ -35,6 +35,7 @@ export const AGENT_NO_RETRY_CONFIG = Object.freeze({
 
 /** `agent.generate(..., options)`／`agent.stream(..., options)` に展開する。tool は tool_use の順に逐次実行（S6 #15）。 */
 export const AGENT_CALL_OPTIONS = Object.freeze({
+  // 出来事の読みの記録（agentEventReads）も、1 つずつ動く事を前提にする。
   toolCallConcurrency: 1,
   // call 時の maxProcessorRetries は agent の値を上書きする（実測）。ここでも 0 に固定する。
   maxProcessorRetries: 0,
