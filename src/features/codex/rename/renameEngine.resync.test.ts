@@ -58,6 +58,7 @@ vi.mock("@/features/semantic-search/scheduler", async (original) => ({
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { IpcInvokeError } from "@/lib/tauri";
+import { setAuthoritativeForeshadowRowsSink } from "@/features/foreshadow/authoritativeRows";
 import { SummaryHeldError } from "./replaceSummaryText";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -167,6 +168,27 @@ beforeEach(() => {
 
 afterEach(() => {
   useGlobalHistoryStore.getState().clear();
+});
+
+it("本文の印と一緒に動いた伏線を、適用と取り消しの後に反映する", async () => {
+  const published = vi.fn();
+  setAuthoritativeForeshadowRowsSink(published);
+  let version = 7;
+  h.invoke.mockImplementation(async () => ({
+    maintenanceTransactionId: "tx-1",
+    undoJournalId: "undo-1",
+    foreshadowRows: [{ id: "f-1", project_id: PROJECT_ID, version: version++ }],
+  }));
+
+  await apply([sceneBodyOf("s1")]);
+  await useGlobalHistoryStore.getState().undo();
+
+  expect(
+    published.mock.calls.map(([rows, moved]) => [rows[0].version, moved]),
+  ).toEqual([
+    [7, true],
+    [8, true],
+  ]);
 });
 
 describe("文書の概要の改名", () => {

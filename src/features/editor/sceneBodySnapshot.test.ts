@@ -3,6 +3,7 @@ import { getSchema } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { SceneBeatNode } from "./SceneBeatNode";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import {
   deriveSceneAiRatio,
   deriveSceneBodySnapshot,
@@ -38,6 +39,36 @@ describe("deriveSceneBodySnapshot", () => {
       { foreshadowId: "fs-2", fromPos: 1, toPos: 4 },
     ]);
     expect(snapshot.foreshadowBaseVersions).toEqual({});
+  });
+
+  it("joins a setup split by bold, but not by a line break", () => {
+    const setup = {
+      type: "foreshadowSetup",
+      attrs: { setupId: "key", foreshadowId: "fs-1", baseVersion: 3 },
+    };
+    const doc = getSchema([StarterKit, ForeshadowSetupMark]).nodeFromJSON({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "銀", marks: [setup] },
+            { type: "text", text: "の鍵", marks: [{ type: "bold" }, setup] },
+            { type: "hardBreak" },
+            { type: "text", text: "束", marks: [setup] },
+          ],
+        },
+      ],
+    });
+
+    const { foreshadowSetups } = deriveSceneBodySnapshot(doc, []);
+
+    expect(
+      foreshadowSetups.map(({ fromPos, toPos }) => [fromPos, toPos]),
+    ).toEqual([
+      [1, 4],
+      [5, 6],
+    ]);
   });
 
   it.each(["2", -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
