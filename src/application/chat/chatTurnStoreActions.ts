@@ -49,7 +49,7 @@ import {
   parseMetadataRecord,
   turnErrorText,
   markFailedReply,
-  replaceReplyRow,
+  replaceReplyInView,
   userRowApi,
   holdAgentRows,
   withTurnRows,
@@ -299,9 +299,7 @@ export function createChatTurnStoreActions(
         defaultMayReplace: capturedTurnAuthorityIsCurrent,
         deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
         removeFromView: (id) =>
-          set((s) => ({
-            messages: replaceReplyRow(s.messages, id, assistantMsg.id),
-          })),
+          replaceReplyInView({ get: ports.get, set }, id, assistantMsg.id),
         logFailure: (error) =>
           debugLog.error(
             "ChatStore",

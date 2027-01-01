@@ -3299,6 +3299,107 @@ describe("useChatStore", () => {
       expect(sentContents()).toEqual(["Aの依頼", "Aの返答", "編集後の依頼"]);
     });
 
+    it.each([
+      ["A3", ["Aの依頼", "Aの返答", "Aの別の依頼", "Aの追加"]],
+      ["A2", ["Aの依頼", "Aの返答", "Aの追加"]],
+    ] as const)(
+      "%s からの削除が終わる前に送っても、削除を待って、消した行を送らない",
+      async (id, sent) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        const deletion = chat().deleteMessage(id);
+        const sending = chat().sendMessage("Aの追加");
+        await Promise.resolve();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        gate.resolve();
+        await Promise.all([deletion, sending]);
+        expect(sentContents()).toEqual(sent);
+      },
+    );
+
+    it("待つ間に始めた削除も待って、どちらの行も送らない", async () => {
+      const gates = [deferred<void>(), deferred<void>()];
+      for (const gate of gates)
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const first = chat().deleteMessage("A3");
+      const sending = chat().sendMessage("Aの追加");
+      const second = chat().deleteMessage("A1");
+      gates[0].resolve();
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      gates[1].resolve();
+      await Promise.all([second, sending]);
+      expect(sentContents()).toEqual(["Aの依頼", "Aの別の依頼", "Aの追加"]);
+    });
+
+    it("削除に失敗した時は知らせて、一覧に見えている行のまま送る", async () => {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const deletion = chat().deleteMessage("A3");
+      const sending = chat().sendMessage("Aの追加");
+      gate.reject(new Error("delete failed"));
+      await Promise.all([deletion, sending]);
+      expect(chat().messages.slice(0, 4)).toEqual(historyA);
+      expect(sentContents()).toEqual([
+        "Aの依頼",
+        "Aの返答",
+        "Aの別の依頼",
+        "削除対象",
+        "Aの追加",
+      ]);
+    });
+
+    it("依頼の削除が終わる前に返答を作り直しても、消した依頼を送らず、行も作らない", async () => {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const deletion = chat().deleteMessage("A2");
+      const regeneration = chat().regenerate("A3");
+      // 待たない作りなら、この間に送信が始まる。
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      gate.resolve();
+      await Promise.all([deletion, regeneration]);
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(mockAddMessage).not.toHaveBeenCalled();
+      expect(chat().messages).toEqual(historyA.slice(0, 2));
+    });
+
+    it("会話の読込み中に作り直しの置き換えが終わったら、元の返答を一覧に並べない", async () => {
+      const { settings } = useAiSettingsStore.getState();
+      onTestFinished(() => useAiSettingsStore.setState({ settings }));
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: session1.model,
+        },
+      });
+      useChatStore.setState({ agentMode: true });
+      const response = deferred<{
+        blocks: { type: "text"; content: string }[];
+        stopReason: string;
+      }>();
+      mockSendAgentMessage.mockReturnValueOnce(response.promise);
+      const regeneration = chat().regenerate("A3");
+      await vi.waitFor(() => expect(mockSendAgentMessage).toHaveBeenCalled(), {
+        timeout: 10_000,
+      });
+      await loadWhileDeleting(historyA, async () => {
+        response.resolve({
+          blocks: [{ type: "text", content: "新回答" }],
+          stopReason: "end_turn",
+        });
+        await regeneration;
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith("A3");
+      });
+      expect(chat().messages.map(({ content }) => content)).toEqual([
+        "Aの依頼",
+        "Aの返答",
+        "Aの別の依頼",
+        "新回答",
+      ]);
+    });
+
     it.each([false, true])(
       "編集の削除に失敗したら送信せず、元の一覧にだけ行を戻す（再選択=%s）",
       async (reselect) => {

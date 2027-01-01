@@ -16,7 +16,7 @@ import {
   requestedSessionListScopeKey,
   type SessionListLoadAuthority,
 } from "./chatSessionAuthority";
-import { trackDeletionsDuringLoad } from "./chatPersistenceStoreActions";
+import { trackDeletionsDuringLoad } from "./chatPendingEditDeletion";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
