@@ -165,7 +165,51 @@ async function extractAndApprove(mode: "single" | (typeof cases)[number][0]) {
         ),
       );
     }
-    if (mode !== "single") await backend.runNarrativeFreshnessCycle!();
+    if (mode !== "single") {
+      for (const sceneId of sceneIds) {
+        const { binding } = (await run("narrative_scene_scope_read", {
+          expectedWorkspacePath: workspacePath,
+          projectId,
+          sceneId,
+        })) as {
+          binding: {
+            version: number;
+            schemaVersion: number;
+            queryIdentity: Record<string, unknown>;
+            materialConstraint: unknown;
+            knowledgeHolder: unknown;
+            audience: unknown;
+          };
+        };
+        const exact = (ref: string) => ({ kind: "exact", ref });
+        await run("narrative_scene_scope_update", {
+          expectedWorkspacePath: workspacePath,
+          payload: {
+            projectId,
+            sceneId,
+            requestId: crypto.randomUUID(),
+            sessionId: "session",
+            eventUid: crypto.randomUUID(),
+            baseVersion: binding.version,
+            updatedAt: new Date().toISOString(),
+            scope: {
+              schemaVersion: binding.schemaVersion,
+              compatibilityMarker: "explicit",
+              queryIdentity: {
+                ...binding.queryIdentity,
+                timeline: exact("timeline:main"),
+                worldline: exact("worldline:prime"),
+                narrativeLayer: exact("layer:manuscript"),
+              },
+              materialConstraint: binding.materialConstraint,
+              knowledgeHolder: binding.knowledgeHolder,
+              audience: binding.audience,
+            },
+          },
+        });
+      }
+      await backend.runNarrativeFreshnessCycle!();
+    }
     const { setCurrentWorkspaceIdentity } = await renderer(
       "@/runtime/workspaceIdentity",
     );
@@ -222,7 +266,10 @@ async function extractAndApprove(mode: "single" | (typeof cases)[number][0]) {
       } else if (!gate) {
         expect(prompt).toContain("@梓の鐘が鳴る。");
       }
-      const reply = extractionReply(prompt);
+      const reply =
+        mode === "single"
+          ? extractionReply(prompt)
+          : extractionReply(prompt).replace('"major"', '"scene-level"');
       const text = gate
         ? reply.replaceAll("鐘が鳴る", "門が開く").replace("鐘の音", "開門")
         : reply;
@@ -295,7 +342,25 @@ async function extractAndApprove(mode: "single" | (typeof cases)[number][0]) {
     }
     expect(send).toHaveBeenCalledTimes(sceneIds.length * 2);
     expect(result.savedProposals).toHaveLength(sceneIds.length);
-    for (const { proposalId, revisionId } of result.savedProposals) {
+    const targets = result.savedProposals.map(
+      ({
+        proposalId,
+        revisionId,
+      }: {
+        proposalId: string;
+        revisionId: string;
+      }) => ({ proposalId, revisionId }),
+    );
+    if (mode !== "single") {
+      // 確認画面の一括承認と同じ command で承認する。
+      const approved = (await run(
+        "narrative_extraction_chronicle_bulk_approve",
+        { payload: { projectId, runId: result.runId, targets } },
+      )) as { approved: unknown[] };
+      expect(approved).toMatchObject({ skipped: [], failed: [] });
+      expect(approved.approved).toHaveLength(sceneIds.length);
+    }
+    for (const { proposalId, revisionId } of mode === "single" ? targets : []) {
       expect(
         await run("narrative_extraction_append_human_decision", {
           payload: {
@@ -322,8 +387,8 @@ async function extractAndApprove(mode: "single" | (typeof cases)[number][0]) {
       expect(item.reviewState).toBe("approved");
       expect(item.otherSceneIds).toEqual([]);
       expect
-        .soft(item.relatedUse.reasons, sceneId)
-        .not.toContain("material-unavailable");
+        .soft(item.relatedUse, sceneId)
+        .toEqual({ likely: true, reasons: [] });
     }
   } finally {
     vi.unstubAllGlobals();
