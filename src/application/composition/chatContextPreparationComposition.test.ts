@@ -3248,8 +3248,9 @@ describe("ノートの AI コンテキスト設定", () => {
   it.each([
     ["画面は言及、保存は除外", "mentioned", "hidden"],
     ["画面は除外、保存は言及", "hidden", "mentioned"],
+    ["画面と保存が手動のみ", "suppress", "suppress"],
   ] as const)(
-    "開いているノートは、%s なら題・要旨・意図・時期・本文・未配置ビートを送らない",
+    "開いているノートは、%s なら題・要旨・意図・別名・時期・本文・未配置ビートを送らない",
     async (_label, screenMode, savedMode) => {
       seedTree(
         [note("note", screenMode)],
