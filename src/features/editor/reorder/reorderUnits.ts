@@ -31,22 +31,11 @@ const graphemeSegmenter = new Intl.Segmenter(undefined, {
   granularity: "grapheme",
 });
 
-/**
- * 書記素ごとに分け、flat 位置は PM と同じ UTF-16 単位で返す。
- * [from, to) の端で書記素が切れるときは範囲で切り、取りこぼさず連続して被覆する。
- */
-export function splitCharacters(
-  text: string,
-  from = 0,
-  to = text.length,
-): ReorderUnit[] {
+/** 段落全体を書記素ごとに分ける。flat 位置は PM と同じ UTF-16 単位で、隙間なく連続する。 */
+export function splitCharacters(text: string): ReorderUnit[] {
   const units: ReorderUnit[] = [];
   for (const { index, segment } of graphemeSegmenter.segment(text)) {
-    const start = Math.max(index, from);
-    const end = Math.min(index + segment.length, to);
-    if (start < end) {
-      units.push({ from: start, to: end, surface: text.slice(start, end) });
-    }
+    units.push({ from: index, to: index + segment.length, surface: segment });
   }
   return units;
 }
