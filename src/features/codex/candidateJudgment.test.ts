@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const mockSend = vi.hoisted(() => vi.fn());
@@ -89,6 +90,22 @@ describe("judgeCandidates", () => {
     mockBlock.mockReturnValue(false);
     mockHidden.mockReset();
     mockHidden.mockResolvedValue(new Set<string>());
+  });
+
+  it("言及がない本文の依頼文は UTF-8 のバイト列が一致する", async () => {
+    const forAi = {
+      surface: "京都",
+      lemma: "京都",
+      count: 2,
+      context: "京都は晴れ。",
+    };
+    const candidate = { ...forAi, firstSceneId: "s1", forAi };
+    aiReturns([{ surface: "京都", suggestedType: "location" }]);
+    await judgeCandidates([candidate], []);
+    const prompt = mockSend.mock.calls[0][0][0].content as string;
+    expect(createHash("sha256").update(prompt, "utf8").digest("hex")).toBe(
+      "4c9060b46dc7ee61fe6db36b84bc8da015c875218b1494275d54d88918588e11",
+    );
   });
 
   it("種別を正規化採用し、不正種別は捨て、未知 aliasOfId は null に倒す", async () => {
