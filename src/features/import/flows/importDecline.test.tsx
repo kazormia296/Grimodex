@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -107,7 +108,10 @@ async function choose(flow: ReactElement, file: File, button: string) {
   fireEvent.change(container.querySelector('input[type="file"]')!, {
     target: { files: [file] },
   });
-  fireEvent.click(await screen.findByRole("button", { name: button }));
+  const target = await screen.findByRole("button", { name: button });
+  // 読み込んだ中身（タグの一覧など）の反映を待ってから押す。
+  await act(async () => {});
+  fireEvent.click(target);
 }
 
 const props = { importTarget: "newProject", onClose: vi.fn() } as const;

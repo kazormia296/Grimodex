@@ -1,3 +1,4 @@
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
 import { confirmBeforeProjectCreate } from "@/features/project/projectCreateConfirm";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -40,9 +41,14 @@ export async function prepareImportTarget(
 
   await confirmBeforeProjectCreate();
   const title = meta.title.trim();
-  await useProjectStore.getState().createNewProject({
+  const created = await useProjectStore.getState().createNewProject({
     title: title || "Imported",
     genre: meta.genre || undefined,
     language: meta.language || undefined,
   });
+  // 作品はできても、切替だけ断られることがある。取り込みは今の作品へ書くので、
+  // 切り替わっていなければ、ほかの作品に混ぜずに止める。
+  if (getCurrentProjectId() !== created.id) {
+    throw new Error("The created project did not become the current project");
+  }
 }

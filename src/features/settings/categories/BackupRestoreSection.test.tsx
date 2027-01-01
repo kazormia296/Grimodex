@@ -440,6 +440,10 @@ describe("BackupRestoreSection", () => {
         return;
       }
       expect(request?.kind).toBe("restore");
+      // まだ復元していないので、「復元中」とは出さない。
+      expect(screen.getByTestId("backup-restore-backup.db")).toHaveTextContent(
+        "全体を置換して復元",
+      );
       act(() => request?.answer(scenario !== "断る"));
       if (scenario === "別の回") generation++;
       if (scenario === "了承") {

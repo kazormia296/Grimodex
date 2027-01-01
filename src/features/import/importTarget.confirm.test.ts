@@ -20,6 +20,7 @@ vi.mock("@/features/license/gate", () => ({
 
 import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
 import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { prepareImportTarget } from "./importTarget";
 
@@ -28,6 +29,11 @@ const stop = vi.fn();
 describe("新しい作品への取り込みの前の、生成中の応答の確認", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    publishCurrentProjectId("before");
+    h.createNewProject.mockImplementation(async () => {
+      publishCurrentProjectId("created");
+      return { id: "created" };
+    });
     h.blockIfUnlicensed.mockReturnValue(false);
     h.guardInlineAiBeforeLeave.mockReturnValue(false);
     registerActiveTurnStopper({ isActive: () => true, stop });
@@ -71,6 +77,14 @@ describe("新しい作品への取り込みの前の、生成中の応答の確�
     generation++;
     await expect(prepared).rejects.toBeInstanceOf(ProjectCreateDeclinedError);
     expect(h.createNewProject).not.toHaveBeenCalled();
+  });
+
+  it("作品ができても切り替わらなければ、取り込みへ進まない", async () => {
+    registerActiveTurnStopper({ isActive: () => false, stop });
+    h.createNewProject.mockResolvedValue({ id: "created" });
+    await expect(
+      prepareImportTarget("newProject", { title: "A" }),
+    ).rejects.toThrow("did not become the current project");
   });
 
   it("今の作品への取り込みでは確認しない", async () => {
