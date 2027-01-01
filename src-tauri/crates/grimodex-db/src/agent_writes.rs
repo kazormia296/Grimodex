@@ -1393,6 +1393,42 @@ fn record_manual_event_fields(
     )
 }
 
+/// 人が編集した出来事の持ち主を記録する。1 件ずつの編集と、年表のまとめ編集で同じ決まりを使う。
+/// 機械が入れた日付とロックのある日付は、値が変わった欄だけを人にする。
+pub(crate) fn record_human_event_edit(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    date_repaired: bool,
+    date_field_changed: impl Fn(&str) -> bool,
+    updated_at: &str,
+) -> anyhow::Result<()> {
+    // Keep existing manual ownership behavior outside generated or explicitly locked dates.
+    let mut protected = std::collections::HashSet::new();
+    if !date_repaired {
+        let mut stmt = conn.prepare(
+            "SELECT field_path FROM narrative_field_authority WHERE project_id = ?1
+             AND entity_kind = 'event' AND entity_id = ?2 AND (owner_kind = 'system' OR explicit_lock = 1)",
+        )?;
+        protected = stmt
+            .query_map(rusqlite::params![project_id, event_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    let paths: Vec<_> = EVENT_AUTHORITY_FIELDS
+        .iter()
+        .copied()
+        .filter(|path| {
+            !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(path)
+                || (!date_repaired && (!protected.contains(*path) || date_field_changed(path)))
+        })
+        .collect();
+    crate::narrative_extraction::record_human_field_write(
+        conn, project_id, "event", event_id, &paths, updated_at,
+    )
+}
+
 const CODEX_ENTRY_AUTHORITY_FIELDS: &[&str] = &[
     "/type",
     "/name",
@@ -11632,37 +11668,19 @@ fn agent_event_update_with_request_and_authority_impl(
                 && authority_paths.is_empty()
                 && !has_date_input;
             if payload.surface.as_deref() == Some("manual") && !author_only {
-                // Keep existing manual ownership behavior outside generated or explicitly locked dates.
-                let mut protected = std::collections::HashSet::new();
-                if repair.is_none() {
-                    let mut stmt = conn.prepare(
-                        "SELECT field_path FROM narrative_field_authority WHERE project_id = ?1
-                         AND entity_kind = 'event' AND entity_id = ?2 AND (owner_kind = 'system' OR explicit_lock = 1)",
-                    )?;
-                    protected = stmt.query_map(rusqlite::params![payload.project_id, payload.event_id],
-                        |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
-                }
-                let manual_paths: Vec<_> = EVENT_AUTHORITY_FIELDS.iter().copied()
-                    .filter(|path| {
-                        if !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(path) {
-                            return true;
-                        }
-                        if repair.is_some() {
-                            return false;
-                        }
-                        if !protected.contains(*path) {
-                            return true;
-                        }
-                        match *path {
-                            "/startGranularity" => canonical_start.granularity != current.start_granularity,
-                            "/endGranularity" => canonical_end.granularity != current.end_granularity,
-                            "/precision" => payload.precision.as_ref().is_some_and(|p| p != &current.precision),
-                            _ => authority_paths.iter().any(|changed| changed.as_str() == *path),
-                        }
-                    })
-                    .collect();
-                record_manual_event_fields(conn, &payload.project_id, &payload.event_id,
-                    payload.surface.as_deref(), &manual_paths, &now)?;
+                record_human_event_edit(
+                    conn,
+                    &payload.project_id,
+                    &payload.event_id,
+                    repair.is_some(),
+                    |path| match path {
+                        "/startGranularity" => canonical_start.granularity != current.start_granularity,
+                        "/endGranularity" => canonical_end.granularity != current.end_granularity,
+                        "/precision" => payload.precision.as_ref().is_some_and(|p| p != &current.precision),
+                        _ => authority_paths.iter().any(|changed| changed.as_str() == path),
+                    },
+                    &now,
+                )?;
             }
 
             let response = AgentWriteResult {
@@ -12947,6 +12965,34 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
     })
 }
 
+const EVENT_RELATION_CONFLICT: &str = "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT";
+
+/// 原因か結果が消えた後、同じ MCP 要求の保存済みの結果だけを返す。
+pub fn agent_event_relation_replay(
+    db: &Database,
+    payload: &AgentEventRelationPayload,
+    add: bool,
+) -> anyhow::Result<Option<Value>> {
+    if payload.surface.as_deref() != Some("mcp") || payload.request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let request_hash = event_relation_request_hash(payload, add)?;
+    db.with_conn(|conn| {
+        match existing_request_result(
+            conn,
+            &payload.request_id,
+            &request_hash,
+            EVENT_RELATION_CONFLICT,
+            payload.surface.as_deref(),
+        ) {
+            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
+            Ok(None) => Ok(None),
+            Err(error) if error.to_string().contains(EVENT_RELATION_CONFLICT) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+}
+
 pub fn agent_event_relation_mutate_impl(
     db: &Database,
     payload: AgentEventRelationPayload,
@@ -12985,7 +13031,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
                 conn,
                 &payload.request_id,
                 &request_hash,
-                "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+                EVENT_RELATION_CONFLICT,
                 payload.surface.as_deref(),
             )?;
             if payload.cause_event_id == payload.effect_event_id {

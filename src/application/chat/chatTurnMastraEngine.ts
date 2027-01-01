@@ -18,6 +18,7 @@ import {
   type MastraUiToolName,
 } from "@/../electron/shared/mastraUiToolDefinitions";
 import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
+import { classifyStreamEnd } from "@/../electron/shared/chatStreamEnd";
 import {
   isMastraAgentTurnProvider,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
@@ -26,6 +27,11 @@ import {
   type MastraAgentTurnLoopResult,
   type MastraAgentWriteToolName,
 } from "@/../electron/shared/mastraAgentTurnWire";
+import {
+  replaceChatSystem,
+  type ChatSendSources,
+  type ChatSystem,
+} from "@/features/chat/chatSendContext";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { ChatStoreSet, SubscribeChatState } from "./chatStoreActionPorts";
@@ -53,6 +59,8 @@ export async function loadMastraTurnEngineDependencies() {
     pendingSceneWrites,
     mastraTurnAuthorityWatcher,
     mastraAgentAiPolicyDamaged,
+    { checkSendExclusions },
+    { AiVisibilityUnconfirmedError },
   ] = await Promise.all([
     import("@/lib/mastraAgentTurn"),
     import("./mastraAgentTurnResponder"),
@@ -60,6 +68,8 @@ export async function loadMastraTurnEngineDependencies() {
     import("@/features/tree/pendingSceneWrites"),
     import("./mastraTurnAuthorityWatcher"),
     import("./mastraAgentAiPolicyDamaged"),
+    import("@/features/ai-context/sendExclusion"),
+    import("@/features/codex/context/codexExclusionCheck"),
   ]);
   return {
     ...mastraAgentTurn,
@@ -68,6 +78,8 @@ export async function loadMastraTurnEngineDependencies() {
     ...pendingSceneWrites,
     ...mastraTurnAuthorityWatcher,
     ...mastraAgentAiPolicyDamaged,
+    checkSendExclusions,
+    AiVisibilityUnconfirmedError,
   };
 }
 
@@ -126,6 +138,8 @@ export interface MastraTurnExecutionContext {
   assistantMessage: ChatMessage;
   updateAssistant: (patch: Partial<ChatMessage>) => void;
   messages: readonly AgentMessagePayload[];
+  /** 送る文に入れた資料の出所。受付の直前に、除外を保存値で照合する。 */
+  sendSources?: ChatSendSources;
   route: ResolvedChatTurnRoute | null;
   systemCacheSegments:
     | MastraAgentTurnStartRequest["systemCacheSegments"]
@@ -154,7 +168,8 @@ export interface MastraTurnExecutionContext {
   isCurrentTurn: () => boolean;
   isAborted: () => boolean;
   isAuthorStopRequested?: () => boolean;
-  onSendAccepted: () => void;
+  /** 照合で文を組み直して送った時は、送った文を渡す。 */
+  onSendAccepted: (rebuilt?: ChatSystem) => void;
   onResponseText: (text: string) => void;
   stream?: import("@/features/chat/chatApi").StreamCallbacks;
   updateContextUsage: (usage: MastraAgentTurnProgressUsage) => void;
@@ -307,6 +322,10 @@ function toAgentLoopResult(
     outputTruncated:
       typeof response.stopReason === "string" &&
       isTruncatedStopReason(response.stopReason),
+    ...(typeof response.stopReason === "string" &&
+    classifyStreamEnd(response.stopReason) !== "normal"
+      ? { endedEarly: true }
+      : {}),
     stoppedReason: loopResult?.stoppedReason ?? "completed",
   };
 }
@@ -422,6 +441,10 @@ export function createMastraTurnAttempt(
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
+      const sources = context.sendSources;
+      const omitted = { codex: new Set<string>(), notes: new Set<string>() };
+      const omittedCount = () => omitted.codex.size + omitted.notes.size;
+      let rebuilt: ChatSystem | undefined;
       const setAssistantContent = (content: string) =>
         context.updateAssistant({ content });
       try {
@@ -493,7 +516,8 @@ export function createMastraTurnAttempt(
               unregisterQuestion?.();
               unregisterQuestion = null;
             } else if (event.kind === "send-accepted") {
-              context.onSendAccepted();
+              context.onSendAccepted(rebuilt);
+              if (event.sendIndex === 1 && rebuilt) sources?.announce(omitted);
               // Main の回が存在する初回受理時に、開始待ち中の切替も反映する。
               if (
                 event.sendIndex === 1 &&
@@ -637,21 +661,63 @@ export function createMastraTurnAttempt(
         };
         startInvoked = true;
 
+        let checked = base;
+        let allowSources = () => true;
+        // 監査は Main が持つので、送らずに組み直しても、画面で閉じる要求は無い。
+        const confirmSources = async (sources: ChatSendSources) => {
+          const before = omittedCount();
+          const allow = await dependencies
+            .checkSendExclusions(sources, omitted)
+            .catch(() => {
+              throw new dependencies.AiVisibilityUnconfirmedError();
+            });
+          if (omittedCount() === before) {
+            // 除外以外で公開条件が狭まった時は、組み直さずに止める。
+            if (!allowSources())
+              throw new dependencies.AiVisibilityUnconfirmedError();
+          } else {
+            const system = sources.without(omitted);
+            rebuilt = system;
+            checked = {
+              ...(replaceChatSystem(
+                base,
+                base.messages,
+                system,
+              ) as typeof base),
+              fullyInjectedIds: base.fullyInjectedIds.filter(
+                (id) => !omitted.codex.has(id),
+              ),
+              // Main は、予算に数える文と先頭の system が同じ時だけ受け付ける。
+              loop: { ...base.loop, fallbackSystem: system.prompt },
+            };
+          }
+          allowSources = allow;
+        };
         let outcome: Awaited<
           ReturnType<typeof dependencies.startMastraAgentTurn>
         >;
         try {
           // 保存や Native の終了は表示側から分からない。未受理の同じ要求だけを再確認する。
+          let sourcesChanged = false;
           for (;;) {
+            if (sources) await confirmSources(sources);
+            const retried = sourcesChanged;
+            sourcesChanged = false;
             // 受付待ちの間にも会話は切り替わる。受理後はこの値との差だけを通知する。
             sessionVisible = context.isSessionVisible();
-            const request = { ...base, sessionVisible };
+            const request = { ...checked, sessionVisible };
             outcome = await dependencies.startMastraAgentTurn(request, () => {
               context.checkRunningAuthority();
               if (context.signal.aborted) return false;
-              dispatched = true;
-              return true;
+              sourcesChanged = !allowSources();
+              dispatched = !sourcesChanged;
+              return dispatched;
             });
+            if (sourcesChanged && !context.signal.aborted) {
+              if (retried)
+                throw new dependencies.AiVisibilityUnconfirmedError();
+              continue;
+            }
             if (
               outcome.kind !== "refused" ||
               shownText ||

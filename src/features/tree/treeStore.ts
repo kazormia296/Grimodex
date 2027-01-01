@@ -9,6 +9,11 @@ import {
   LICENSE_WRITE_RESTRICTED_ERROR,
 } from "@/features/license/gate";
 import type { TreeNodeLite as ApiNode } from "./api";
+import {
+  pickSceneDateColumns,
+  sameSceneDateColumn,
+  type SceneDateColumn,
+} from "./sceneDateColumns";
 import { loadBatchAiRatio } from "@/features/attribution/api";
 import { readRuntimeSetting } from "@/features/settings/runtimeSettings";
 import {
@@ -398,16 +403,6 @@ function canonicalChronicleDatePatch(
 
 function chronicleDateTouched(patch: ChronicleDatePatch): boolean {
   return CHRONICLE_DATE_KEYS.some((key) => hasOwn(patch, key));
-}
-
-function chroniclePatchChanged(
-  node: TreeNodeData,
-  patch: ChronicleDatePatch,
-): boolean {
-  return Object.entries(patch).some(([key, value]) => {
-    const current = node[key as keyof TreeNodeData];
-    return !Object.is(current ?? null, value ?? null);
-  });
 }
 
 export type ChronicleSceneBulkProjectionOperation =
@@ -999,10 +994,69 @@ function updateNodeWithMutationOptions(
     : api.updateNode(id, patch);
 }
 
+/** 同じ場面の日付の書き込みを 1 本ずつ順に通す。 */
+async function serializeChronicleDateWrite(
+  id: string,
+  projectId: string,
+  run: () => Promise<void>,
+): Promise<void> {
+  const write = serializeSceneWrite(`chronicle-date:${projectId}:${id}`, run);
+  // A reader waits by raw scene id, while the merge chain is qualified by
+  // project+scene. Register the outer promise under the raw id immediately,
+  // so a queued (not yet dispatched) date write cannot escape the existing
+  // read-after-write barrier between two inner api.updateNode calls.
+  trackSceneContentWrite(id, write);
+  await write;
+}
+
+/**
+ * 保存した日付を一覧へ映す。書かなかった欄も保存済みの行に合わせる。合わせないと、
+ * 別の所で変わった欄が古いまま、更新の印だけが新しくなり、後の一括の移動が
+ * 古い値から計算した日付を通してしまう。
+ */
+function projectChronicleDate(
+  id: string,
+  projectId: string,
+  patch: ChronicleDatePatch,
+  persisted: Awaited<ReturnType<typeof api.updateNode>>,
+): void {
+  const saved: ChronicleDatePatch = persisted
+    ? pickSceneDateColumns(persisted, (key) => persisted[key] !== undefined)
+    : {};
+  useTreeStore.setState((state) => ({
+    nodes: state.nodes.map((candidate) =>
+      candidate.id === id && candidate.projectId === projectId
+        ? {
+            ...candidate,
+            ...patch,
+            ...saved,
+            updatedAt: persisted?.updatedAt ?? candidate.updatedAt,
+          }
+        : candidate,
+    ),
+  }));
+}
+
+/** 日付の取り消し・やり直し。その操作で変えた欄だけを書き、別の所で変わっていれば止まる。 */
+async function replayChronicleDate(
+  id: string,
+  patch: ChronicleDatePatch,
+  expectedSceneDate: ChronicleDatePatch,
+): Promise<void> {
+  if (Object.keys(patch).length === 0) return;
+  const projectId = useTreeStore
+    .getState()
+    .nodes.find((node) => node.id === id)?.projectId;
+  if (projectId === undefined) return;
+  await serializeChronicleDateWrite(id, projectId, async () => {
+    const persisted = await api.updateNode(id, patch, { expectedSceneDate });
+    projectChronicleDate(id, projectId, patch, persisted);
+  });
+}
+
 async function persistChronicleDate(
   id: string,
   requestedPatch: ChronicleDatePatch,
-  recordHistory: boolean,
   options?: TreeNodeMutationOptions,
 ): Promise<void> {
   const scopedNode = useTreeStore
@@ -1011,93 +1065,70 @@ async function persistChronicleDate(
   if (!scopedNode) return;
   const projectId = scopedNode.projectId;
 
-  const write = serializeSceneWrite(
-    `chronicle-date:${projectId}:${id}`,
-    async () => {
-      // Resolve partial writes only after every earlier date write for this
-      // exact project/scene has settled. This prevents two individually
-      // valid stale endpoint edits from combining into a reversed range.
-      const node = useTreeStore
-        .getState()
-        .nodes.find(
-          (candidate) =>
-            candidate.id === id && candidate.projectId === projectId,
-        );
-      if (!node) return;
-
-      const touchesDate = chronicleDateTouched(requestedPatch);
-      const canonicalNext = touchesDate
-        ? canonicalChronicleDatePatch(node, requestedPatch)
-        : null;
-      const persistedPatch: ChronicleDatePatch = {
-        ...(canonicalNext ?? {}),
-        ...(hasOwn(requestedPatch, "chroniclePrecision")
-          ? { chroniclePrecision: requestedPatch.chroniclePrecision }
-          : {}),
-      };
-      if (!chroniclePatchChanged(node, persistedPatch)) return;
-
-      let restorePatch: ChronicleDatePatch;
-      if (touchesDate) {
-        // Undo never reintroduces a legacy coarse+minute/none+day tuple. A
-        // reversed or incomplete legacy range has no safe persisted target,
-        // so repairing it establishes the first canonical history boundary.
-        let canonicalBefore: CanonicalChronicleDatePatch;
-        try {
-          canonicalBefore = canonicalChronicleDatePatch(node, {});
-        } catch {
-          canonicalBefore = canonicalNext!;
-        }
-        restorePatch = {
-          ...canonicalBefore,
-          ...(hasOwn(requestedPatch, "chroniclePrecision")
-            ? {
-                chroniclePrecision: node.chroniclePrecision ?? "exact",
-              }
-            : {}),
-        };
-      } else {
-        restorePatch = hasOwn(requestedPatch, "chroniclePrecision")
-          ? {
-              chroniclePrecision: node.chroniclePrecision ?? "exact",
-            }
-          : {};
-      }
-
-      // This outer, project-qualified chain serializes partial-date merge and
-      // validation. api.updateNode routes protected temporal fields through
-      // the typed Native writer while retaining the existing store contract.
-      const persisted = await updateNodeWithMutationOptions(
-        id,
-        persistedPatch,
-        options,
+  await serializeChronicleDateWrite(id, projectId, async () => {
+    // Resolve partial writes only after every earlier date write for this
+    // exact project/scene has settled. This prevents two individually
+    // valid stale endpoint edits from combining into a reversed range.
+    const node = useTreeStore
+      .getState()
+      .nodes.find(
+        (candidate) => candidate.id === id && candidate.projectId === projectId,
       );
-      const updatedAt = persisted?.updatedAt ?? node.updatedAt;
-      useTreeStore.setState((state) => ({
-        nodes: state.nodes.map((candidate) =>
-          candidate.id === id && candidate.projectId === projectId
-            ? { ...candidate, ...persistedPatch, updatedAt }
-            : candidate,
-        ),
-      }));
+    if (!node) return;
 
-      if (recordHistory && !useGlobalHistoryStore.getState().isReplaying) {
-        useGlobalHistoryStore.getState().push({
-          kind: "scenes",
-          label: i18next.t("tree.undo.chronicleDateChanged"),
-          entityId: id,
-          undo: () => persistChronicleDate(id, restorePatch, false),
-          redo: () => persistChronicleDate(id, persistedPatch, false),
-        });
+    const before = pickSceneDateColumns(node, () => true);
+    const after: ChronicleDatePatch = {
+      ...before,
+      ...(chronicleDateTouched(requestedPatch)
+        ? canonicalChronicleDatePatch(node, requestedPatch)
+        : {}),
+      chroniclePrecision:
+        requestedPatch.chroniclePrecision ?? before.chroniclePrecision,
+    };
+    // 値が変わる欄だけを書く。時刻の欄は変えていない日も付けて頼むので、頼まれた欄を
+    // そのまま書くと、この窓の一覧がまだ知らない別の所での変更を、古い値で消してしまう。
+    const persistedPatch = pickSceneDateColumns(
+      after,
+      (key) => !sameSceneDateColumn(before, after, key),
+    );
+    if (Object.keys(persistedPatch).length === 0) return;
+
+    // Undo never reintroduces a legacy coarse+minute/none+day tuple. A
+    // reversed or incomplete legacy range has no safe persisted target,
+    // so repairing it establishes the first canonical history boundary.
+    let restored: ChronicleDatePatch = before;
+    if (chronicleDateTouched(requestedPatch)) {
+      try {
+        restored = { ...before, ...canonicalChronicleDatePatch(node, {}) };
+      } catch {
+        restored = { ...after, chroniclePrecision: before.chroniclePrecision };
       }
-    },
-  );
-  // A reader waits by raw scene id, while the merge chain is qualified by
-  // project+scene. Register the outer promise under the raw id immediately,
-  // so a queued (not yet dispatched) date write cannot escape the existing
-  // read-after-write barrier between two inner api.updateNode calls.
-  trackSceneContentWrite(id, write);
-  await write;
+    }
+    const changedByOperation = (key: SceneDateColumn) =>
+      !sameSceneDateColumn(restored, after, key);
+    const undoPatch = pickSceneDateColumns(restored, changedByOperation);
+    const redoPatch = pickSceneDateColumns(after, changedByOperation);
+
+    // This outer, project-qualified chain serializes partial-date merge and
+    // validation. api.updateNode routes protected temporal fields through
+    // the typed Native writer while retaining the existing store contract.
+    const persisted = await updateNodeWithMutationOptions(
+      id,
+      persistedPatch,
+      options,
+    );
+    projectChronicleDate(id, projectId, persistedPatch, persisted);
+
+    if (!useGlobalHistoryStore.getState().isReplaying) {
+      useGlobalHistoryStore.getState().push({
+        kind: "scenes",
+        label: i18next.t("tree.undo.chronicleDateChanged"),
+        entityId: id,
+        undo: () => replayChronicleDate(id, undoPatch, redoPatch),
+        redo: () => replayChronicleDate(id, redoPatch, undoPatch),
+      });
+    }
+  });
 }
 
 export const useTreeStore = create<TreeState>()((set, get) => ({
@@ -2294,7 +2325,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   },
 
   async updateChronicleDate(id, patch, options) {
-    await persistChronicleDate(id, patch, true, options);
+    await persistChronicleDate(id, patch, options);
   },
 
   // --- UI state ---
