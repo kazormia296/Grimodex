@@ -177,6 +177,7 @@ export function createMastraAgentTools(input: {
               input.tokenBudget,
               input.countTokens,
             );
+            result.onDelivered?.(formatted.content);
             input.onToolResult?.({
               toolCallId,
               toolName: name,
