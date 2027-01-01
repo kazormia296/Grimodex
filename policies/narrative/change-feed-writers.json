@@ -2542,9 +2542,11 @@
           "surface": "napi",
           "name": "plot_thread_link_create",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_attach", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_attach", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
-      "writerIds": ["plot_threads.aggregate"],
+      "writerIds": ["plot_threads.aggregate", "plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",
@@ -2608,9 +2610,11 @@
           "surface": "napi",
           "name": "plot_thread_link_delete",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_detach", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_detach", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
-      "writerIds": ["plot_threads.aggregate", "plot_threads.branch"],
+      "writerIds": ["plot_threads.aggregate", "plot_threads.branch", "plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",

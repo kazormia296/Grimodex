@@ -3155,7 +3155,8 @@ function requirePlanFields(
       "note",
       "phaseType",
       "sortOrder",
-      ...(history ? ["afterNodeId", "version", "createdAt", "updatedAt"] : []),
+      "afterNodeId",
+      ...(history ? ["version", "createdAt", "updatedAt"] : []),
     ],
     "plan.",
     command,
@@ -3176,12 +3177,21 @@ function requirePlanFields(
     requireNonEmptyString(plan, "createdAt", command);
     requireNonEmptyString(plan, "updatedAt", command);
     nullableString(plan, "afterNodeId", command);
+  } else if (plan.afterNodeId != null) {
+    requireNonEmptyString(plan, "afterNodeId", command);
   }
 }
 
 function requirePlanPayload(
   args: CommandArgs,
-  op: "create" | "update" | "delete" | "delete_snapshot" | "restore_snapshot",
+  op:
+    | "create"
+    | "update"
+    | "delete"
+    | "attach"
+    | "detach"
+    | "delete_snapshot"
+    | "restore_snapshot",
 ): CommandArgs {
   const command = `plot_thread_plan_${op}`;
   const payload = requireRecord(args, "payload", command);
@@ -3213,6 +3223,10 @@ function requirePlanPayload(
       requireNonNegativeSafeInteger(payload, "baseVersion", command);
     if (op === "delete") requireNonEmptyString(payload, "id", command);
     else requirePlanFields(requireRecord(payload, "plan", command), command);
+    if (op === "attach" || op === "detach")
+      requireNonEmptyString(payload, "nodeId", command);
+    if (op === "detach")
+      requireNonEmptyString(payload, "attachRequestId", command);
   }
   return payload;
 }
@@ -13564,6 +13578,26 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.plotThreadPlanDelete,
           "plotThreadPlanDelete",
         )(requirePlanPayload(a, "delete")),
+      ),
+  },
+  plot_thread_plan_attach: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanAttach,
+          "plotThreadPlanAttach",
+        )(requirePlanPayload(a, "attach")),
+      ),
+  },
+  plot_thread_plan_detach: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDetach,
+          "plotThreadPlanDetach",
+        )(requirePlanPayload(a, "detach")),
       ),
   },
   plot_thread_plan_delete_snapshot: {
