@@ -137,6 +137,15 @@ import {
   createAgentWriteCounter,
   type AgentWriteCounter,
 } from "./agentWriteTicket.js";
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
+import {
+  assertEventDetailRead,
+  eventWriteFailure,
+  eventWriteVersion,
+  linkedCodexIds,
+  noteEventWrite,
+  writesReadEvent,
+} from "./mastraEventWriteReads.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   resolveStaleApprovalLinks,
@@ -2841,6 +2850,8 @@ export function createMastraTurnOwner(
         currentSceneId: turn.currentSceneId,
         tokenizer,
       };
+      // 回の始めは空。再開した回も、読み直すまで前の読みを書き込みの根拠にしない。
+      const eventReads = createAgentToolLoop();
       const turnReadBindings =
         readToolNames.length === 0
           ? null
@@ -2854,6 +2865,7 @@ export function createMastraTurnOwner(
                   request.loop.tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO,
                 ),
               ),
+              eventReads,
             });
       let uiOperationAttempts = 0;
       const writeCapabilities = new Map<string, AgentWireCapabilityGrant>();
@@ -2962,6 +2974,7 @@ export function createMastraTurnOwner(
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
         if (turn.missingExposure || (turn.recordingRefused && !needsApproval))
           throw new Error(MASTRA_WRITE_REFUSED);
+        assertEventDetailRead(name, args, eventReads);
         const approval = turn.approval;
         const begin =
           needsApproval && !turn.recordingRefused && approval
@@ -3195,6 +3208,12 @@ export function createMastraTurnOwner(
             };
           }
           const ticket = turn.writes.open();
+          const canResolve = async (ids: readonly string[]) =>
+            (await loadReadBindings()).canResolveCodexEntries(
+              readContext,
+              ids,
+              turnReadBindings?.codexEntry,
+            );
           if (name === "update_codex_entry") {
             const entryId =
               typeof normalized.entryId === "string"
@@ -3224,12 +3243,7 @@ export function createMastraTurnOwner(
                 : undefined;
               if (typeof version === "number") {
                 normalized.baseVersion = version;
-                const reads = await loadReadBindings();
-                resolved = await reads.canResolveCodexEntry(
-                  readContext,
-                  entryId,
-                  turnReadBindings?.codexEntry,
-                );
+                resolved = await canResolve([entryId]);
               }
             } catch {
               assertActionLive(turn);
@@ -3238,11 +3252,15 @@ export function createMastraTurnOwner(
             assertActionLive(turn);
             if (!resolved) throw new Error("Entry not found");
           }
-          if (
-            name === "update_event" ||
-            name === "delete_event" ||
-            name === "set_event_participants"
-          ) {
+          const linkedIds = linkedCodexIds(name, normalized);
+          if (linkedIds.length > 0) {
+            const resolved = await canResolve(linkedIds).catch(() => null);
+            assertActionLive(turn);
+            if (resolved === null)
+              throw new Error("MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+            if (!resolved) throw new Error("Entry not found");
+          }
+          if (writesReadEvent(name)) {
             if (typeof backend.eventGetVersion !== "function") {
               throw new Error("MASTRA_AGENT_EVENT_VERSION_UNAVAILABLE");
             }
@@ -3254,7 +3272,12 @@ export function createMastraTurnOwner(
             if (typeof version !== "number" || !Number.isSafeInteger(version)) {
               throw new Error("Event not found");
             }
-            normalized.baseVersion = version;
+            normalized.baseVersion = eventWriteVersion(
+              name,
+              normalized,
+              eventReads,
+              version,
+            );
           }
           const payload: CommandArgs = {
             ...normalized,
@@ -3295,7 +3318,9 @@ export function createMastraTurnOwner(
               request.loop.language,
               () =>
                 spec.run(backend, { payload: bound }, { backend, shell: {} }),
-            );
+            ).catch((error: unknown) => {
+              throw eventWriteFailure(name, normalized, error, eventReads);
+            });
             if (
               !content ||
               typeof content !== "object" ||
@@ -3310,6 +3335,7 @@ export function createMastraTurnOwner(
               entityId: string;
               undoJournalId: string;
             };
+            noteEventWrite(name, normalized, result, eventReads);
             writeToolResults.set(key, {
               content,
               undoId: result.undoJournalId,
@@ -3652,7 +3678,12 @@ export function createMastraTurnOwner(
         observeResponse: (response) => {
           refusedApprovalArgs.clear();
           if (loopState.limitMessageInserted) limitReplyReceived = true;
-          if (response.stopReason === "tool_use") turnReadBindings?.clear();
+          if (response.stopReason === "tool_use") {
+            turnReadBindings?.clear();
+            // 前の応答で渡した読みを、この応答の書き込みから根拠にする。
+            eventReads.commit();
+            eventReads.beginBatch();
+          }
           const responseText = response.blocks
             .filter((block) => block.type === "text")
             .map((block) => block.content)

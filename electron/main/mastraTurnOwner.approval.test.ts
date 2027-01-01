@@ -14,6 +14,20 @@ vi.mock("./shellCommands.js", () => ({
   registerShellBridgeHandlers: vi.fn(),
 }));
 
+// e1 の詳細を AI が読んだ後の回にする。読みの確認は mastraEventReads の試験で見る。
+vi.mock("../shared/agentEventReads.js", async (original) => {
+  const actual =
+    await original<typeof import("../shared/agentEventReads.js")>();
+  return {
+    ...actual,
+    createAgentToolLoop: () => {
+      const loop = actual.createAgentToolLoop();
+      loop.noteWritten("e1", 1);
+      return loop;
+    },
+  };
+});
+
 afterEach(() => vi.useRealTimers());
 const tools = [
   { name: "delete_event", input: { eventId: "e1" } },

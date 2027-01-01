@@ -1,4 +1,5 @@
 import { expect, it, onTestFinished } from "vitest";
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { createTurnReadBindings } from "./mastraTurnReadBindings.js";
@@ -89,6 +90,7 @@ async function bindSnippetSearch() {
     request: { tools: ["search_snippets"], loop: { language: "ja" } } as never,
     toolDefinitions: [{ name: "search_snippets", description: "検索" }],
     resultTokenCap: 500,
+    eventReads: createAgentToolLoop(),
   });
   onTestFinished(clear);
   const search = (query: string) =>

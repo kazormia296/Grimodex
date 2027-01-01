@@ -88,6 +88,7 @@ import {
 } from "@/../electron/main/mastraRead/typed";
 import type { MainIssuedCallerIdentity } from "@/../electron/main/profileEgress";
 import type { NapiBackendLike } from "@/../electron/shared/ipcContract";
+import { createAgentToolLoop } from "@/../electron/shared/agentEventReads";
 import {
   CoreProjectRequiredError,
   type CoreReadContext,
@@ -750,6 +751,7 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
             tokenizer,
             toolDefinitions: [{ name, description: name }],
             resultTokenCap,
+            eventReads: createAgentToolLoop(),
           });
           try {
             const bindingResult = await main.bindings[0]!.execute(params, {
