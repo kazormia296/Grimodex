@@ -29,6 +29,7 @@ vi.mock("@/features/timelapse/bodyWriteMode", () => ({
   ) => callbacks.commit(),
 }));
 
+const schema = getSchema(getEditorExtensions({ setMentionPopup: () => {} }));
 const original = JSON.stringify({
   type: "doc",
   content: [{ type: "paragraph", content: [{ type: "text", text: "Hello" }] }],
@@ -174,7 +175,9 @@ describe("本文提案の自動反映と作者の行", () => {
     await expect(apply({ baseVersion: 3 })).resolves.toEqual({ applied: true });
     expect(reads).toEqual(["body", "spans", "body", "spans"]);
     expect(writes.map((body) => body.baseVersion)).toEqual([3, 4]);
-    expect(scene.content).toContain("Hello!");
+    const saved = schema.nodeFromJSON(JSON.parse(scene.content));
+    expect(saved.child(0).textContent).toBe("Hello!");
+    expect(saved.child(1).textContent).toBe("World");
     expect(writes[1].authorshipSpans).toEqual([
       human,
       updated,
@@ -184,9 +187,6 @@ describe("本文提案の自動反映と作者の行", () => {
 
   it("元の本文に手順を再生すると作者の印も含めて保存した本文になる", async () => {
     await apply();
-    const schema = getSchema(
-      getEditorExtensions({ setMentionPopup: () => {} }),
-    );
     let doc = schema.nodeFromJSON(JSON.parse(original));
     for (const step of writes[0].timelapseSteps!) {
       doc = Step.fromJSON(schema, step).apply(doc).doc!;

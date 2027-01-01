@@ -1,6 +1,8 @@
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { EditorState } from "@tiptap/pm/state";
+import { loadAuthorshipSpans } from "@/features/attribution/api";
+import { prepareAuthorshipFallback } from "@/features/editor/anchorLoads";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
@@ -370,6 +372,8 @@ export async function autoApplyProseProposal(
     } else {
       insertPos = doc.content.size;
     }
+    // 途中の保存を版の条件で検出できるよう、作者の行は本文と版より後に読む。
+    const spans = await loadAuthorshipSpans(sceneId);
 
     // Build the prose as new paragraph node(s) with the `authorship`
     // (source='ai') mark BAKED INTO the text nodes. Marking by node construction —
@@ -393,6 +397,8 @@ export async function autoApplyProseProposal(
 
     const state = EditorState.create({ schema, doc });
     const tr = state.tr;
+    // 元の位置に印を重ねる手順も、段落の挿入と一緒に再生できるようにする。
+    prepareAuthorshipFallback(doc, spans)?.(tr);
     tr.insert(insertPos, paragraphs);
     return { tr, nextDoc: state.apply(tr).doc };
   };
