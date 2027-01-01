@@ -16,6 +16,7 @@ interface Row {
 
 const h = vi.hoisted(() => ({
   rows: [] as Row[],
+  snippets: [] as Array<{ id: string; projectId: string; title: string }>,
   send: vi.fn(),
   recordUsage: vi.fn(),
   queries: 0,
@@ -41,7 +42,7 @@ vi.mock("@/features/codex/phaseApi", async (importOriginal) => ({
   listPhasesByEntryIds: () => Promise.resolve([]),
 }));
 vi.mock("@/db/client", async () => {
-  const { codexEntries } = await import("@/db/schema");
+  const { codexEntries, snippets } = await import("@/db/schema");
   const { SQLiteSyncDialect } = await import("drizzle-orm/sqlite-core");
   const dialect = new SQLiteSyncDialect();
   const query = () => {
@@ -74,7 +75,11 @@ vi.mock("@/db/client", async () => {
                   content: "{}",
                   tagsCache: "[]",
                 }))
-            : [];
+            : table === snippets
+              ? h.snippets
+                  .filter((row) => params.includes(row.projectId))
+                  .map((row) => ({ ...row, content: "夜", tagsCache: "[]" }))
+              : [];
         return Promise.resolve(found).then((value) => {
           h.queries++;
           h.onQuery?.();
@@ -111,18 +116,10 @@ const reply = (blocks: unknown[], stopReason: string) => ({
   outputTokens: null,
 });
 let call = 0;
-const search = () =>
-  reply(
-    [
-      {
-        type: "tool_use",
-        id: `call-${++call}`,
-        name: "list_codex_by_type",
-        input: { type: "character" },
-      },
-    ],
-    "tool_use",
-  );
+const callTool = (name: string, input: Record<string, unknown>) =>
+  reply([{ type: "tool_use", id: `call-${++call}`, name, input }], "tool_use");
+const search = () => callTool("list_codex_by_type", { type: "character" });
+const searchSnippets = () => callTool("search_snippets", { query: "夜" });
 const finish = () =>
   reply([{ type: "text", content: '[{"id":"a-1"}]' }], "end_turn");
 
@@ -154,6 +151,10 @@ describe("候補探しの実行中の作品の切替", () => {
       summary: `${name}の概要`,
       contextMode: contextMode!,
     }));
+    h.snippets = [
+      { id: "s-a", projectId: "A", title: "夜 元の作品の断片" },
+      { id: "s-b", projectId: "B", title: "夜 切替先の断片" },
+    ];
     setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
     useWorkspaceStore.setState({
       activeWorkspacePath: "/workspace",
@@ -165,9 +166,58 @@ describe("候補探しの実行中の作品の切替", () => {
   const run = (signal?: AbortSignal) =>
     runContextCreator("人物", [], "claude-sonnet-4-5", signal);
   const expectNothingFromB = () => {
-    expect(sent.join("\n")).not.toContain("切替先の人物");
-    expect(sent.join("\n")).not.toContain("切替先の非表示の人物");
+    expect(sent.join("\n")).not.toContain("切替先");
   };
+
+  // 止まり方には触れず、送った文だけを見る。作りを替えても受入れの条件に使える。
+  describe.each([
+    { kind: "Codex", tool: search, own: "元の作品の人物" },
+    { kind: "スニペット", tool: searchSnippets, own: "元の作品の断片" },
+  ])("$kind の検索", ({ tool, own }) => {
+    it("切り替えなければ、元の作品の結果を送る", async () => {
+      onSend([tool, finish]);
+      await run();
+      expect(sent.join("\n")).toContain(own);
+      expectNothingFromB();
+    });
+
+    it("道具を呼ぶ前に切り替えても、切替先の内容を送らない", async () => {
+      onSend([
+        () => {
+          openProject("B");
+          return tool();
+        },
+        finish,
+      ]);
+      await run().catch(() => undefined);
+      expect(sent.length).toBeGreaterThan(0);
+      expectNothingFromB();
+    });
+
+    it("検索の途中で切り替えても、切替先の内容を送らない", async () => {
+      h.onQuery = () => openProject("B");
+      onSend([tool, tool, finish]);
+      await run().catch(() => undefined);
+      expect(sent.length).toBeGreaterThan(0);
+      expectNothingFromB();
+    });
+  });
+
+  it("監査は、始めた作品と作業場に、1 回の候補探しで 1 つの操作として付ける", async () => {
+    onSend([search, finish]);
+    await run();
+    const audits = h.send.mock.calls.map(
+      (args) => args[2] as Record<string, unknown>,
+    );
+    expect(audits).toHaveLength(2);
+    for (const audit of audits) {
+      expect(audit).toMatchObject({
+        projectId: "A",
+        expectedWorkspacePath: "/workspace",
+        operationId: audits[0]!.operationId,
+      });
+    }
+  });
 
   it("切り替えなければ、元の作品の検索結果を送る", async () => {
     onSend([search, finish]);
