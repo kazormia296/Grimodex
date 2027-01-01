@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -466,6 +467,109 @@ const ALICE = "scene-1/alice";
 const OTHERS = ["scene-1/seed", "scene-2/seed"];
 const RENAMED = [...OTHERS, "scene-2/alice"];
 
+/** 削除した項目の言及の行が、項目と一緒に無くなったことを確かめる。 */
+async function settledWithout(entryId: string) {
+  const { listAllSceneCodexMentionsForProject } = await renderer(
+    "@/features/codex/sceneCodexPinsApi",
+  );
+  const rows: { codexEntryId: string }[] =
+    await listAllSceneCodexMentionsForProject(projectId);
+  expect(rows.map((row) => row.codexEntryId)).not.toContain(entryId);
+}
+
+/** 二つの場面と二つの項目を置き、走査が済んだ所から始める。 */
+async function indexedWorkspace(route: string, byAgent: boolean) {
+  const { useWorkspaceStore } = await renderer("@/features/workspace/store");
+  const workspace = path.join(root, route);
+  expect(await useWorkspaceStore.getState().openWorkspace(workspace)).toBe(
+    "opened",
+  );
+  const { getCurrentWorkspaceIdentity } = await renderer(
+    "@/runtime/workspaceIdentity",
+  );
+  const { createCodexEntry, listCodexMatchTargets } = await renderer(
+    "@/features/codex/api",
+  );
+  const { createNode } = await renderer("@/features/tree/api");
+  const { ensureMentionBackfillOnOpen } = await renderer(
+    "@/features/codex/mentionBackfill",
+  );
+  const { isBodyMentionIndexReady } = await renderer(
+    "@/features/codex/bodyMentionIndexState",
+  );
+  const { listAllSceneCodexMentionsForProject } = await renderer(
+    "@/features/codex/sceneCodexPinsApi",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const texts = ["アリスと別人が来た。", "別人がクロエを呼ぶ。"];
+  for (const [index, id] of scenes.entries()) {
+    await createNode({
+      id,
+      projectId,
+      nodeType: "scene",
+      title: id,
+      sortOrder: id,
+      content: JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: texts[index] }],
+          },
+        ],
+      }),
+    });
+  }
+  const backfill = await renderer("@/features/codex/mentionBackfill");
+  // 準備の段の予約が後から走ると、確かめたい段の予約が無くても揃ってしまう。
+  const withoutReservation = async <T>(work: () => Promise<T>): Promise<T> => {
+    const schedule = vi
+      .spyOn(backfill, "scheduleMentionBackfill")
+      .mockImplementation(() => {});
+    try {
+      return await work();
+    } finally {
+      schedule.mockRestore();
+    }
+  };
+  const alice = await withoutReservation(async () => {
+    const type = "character";
+    await createCodexEntry({ projectId, id: "seed", type, name: "別人" });
+    // AI が変えられるのは、AI が作った名前だけ。
+    if (byAgent)
+      return writeByAgent("create_codex_entry", { type, name: "アリス" });
+    await createCodexEntry({ projectId, id: "alice", type, name: "アリス" });
+    return "alice";
+  });
+  const fill = () =>
+    ensureMentionBackfillOnOpen(projectId, getCurrentWorkspaceIdentity());
+  await fill();
+  await useCodexStore.getState().loadEntries();
+
+  const mentions = async (): Promise<string[]> =>
+    (await listAllSceneCodexMentionsForProject(projectId))
+      .map(
+        (row: { sceneId: string; codexEntryId: string }) =>
+          `${row.sceneId}/${row.codexEntryId === alice ? "alice" : row.codexEntryId}`,
+      )
+      .sort();
+  const settled = (rows: string[]) =>
+    vi.waitFor(
+      async () => {
+        expect(await mentions()).toEqual([...rows].sort());
+        expect(
+          await isBodyMentionIndexReady(
+            projectId,
+            await listCodexMatchTargets(projectId),
+          ),
+        ).toBe(true);
+      },
+      { timeout: 10_000, interval: 100 },
+    );
+  await settled([ALICE, ...OTHERS]);
+  return { workspace, alice, fill, settled, withoutReservation };
+}
+
 it.each([
   ["手動の改名", RENAMED],
   ["手動の別名の追加", [ALICE, ...RENAMED]],
@@ -479,99 +583,12 @@ it.each([
 ])(
   "%s の後、ほかの項目だけが出ていた場面の言及も揃う",
   async (route, expected) => {
-    const { useWorkspaceStore } = await renderer("@/features/workspace/store");
-    const workspace = path.join(root, route);
-    expect(await useWorkspaceStore.getState().openWorkspace(workspace)).toBe(
-      "opened",
-    );
-    const { getCurrentWorkspaceIdentity } = await renderer(
-      "@/runtime/workspaceIdentity",
-    );
-    const { createCodexEntry, updateCodexEntry, listCodexMatchTargets } =
-      await renderer("@/features/codex/api");
-    const { createNode } = await renderer("@/features/tree/api");
-    const { ensureMentionBackfillOnOpen } = await renderer(
-      "@/features/codex/mentionBackfill",
-    );
-    const { isBodyMentionIndexReady } = await renderer(
-      "@/features/codex/bodyMentionIndexState",
-    );
-    const { listAllSceneCodexMentionsForProject } = await renderer(
-      "@/features/codex/sceneCodexPinsApi",
-    );
-    const { useCodexStore } = await renderer("@/features/codex/codexStore");
+    const { workspace, alice, fill, settled, withoutReservation } =
+      await indexedWorkspace(route, route.startsWith("AI"));
+    const { updateCodexEntry } = await renderer("@/features/codex/api");
     const { useGlobalHistoryStore } = await renderer(
       "@/store/globalHistoryStore",
     );
-    const texts = ["アリスと別人が来た。", "別人がクロエを呼ぶ。"];
-    for (const [index, id] of scenes.entries()) {
-      await createNode({
-        id,
-        projectId,
-        nodeType: "scene",
-        title: id,
-        sortOrder: id,
-        content: JSON.stringify({
-          type: "doc",
-          content: [
-            {
-              type: "paragraph",
-              content: [{ type: "text", text: texts[index] }],
-            },
-          ],
-        }),
-      });
-    }
-    const backfill = await renderer("@/features/codex/mentionBackfill");
-    // 準備の段の予約が後から走ると、確かめたい段の予約が無くても揃ってしまう。
-    const withoutReservation = async <T>(
-      work: () => Promise<T>,
-    ): Promise<T> => {
-      const schedule = vi
-        .spyOn(backfill, "scheduleMentionBackfill")
-        .mockImplementation(() => {});
-      try {
-        return await work();
-      } finally {
-        schedule.mockRestore();
-      }
-    };
-    const alice = await withoutReservation(async () => {
-      const type = "character";
-      await createCodexEntry({ projectId, id: "seed", type, name: "別人" });
-      // AI が変えられるのは、AI が作った名前だけ。
-      if (route.startsWith("AI"))
-        return writeByAgent("create_codex_entry", { type, name: "アリス" });
-      await createCodexEntry({ projectId, id: "alice", type, name: "アリス" });
-      return "alice";
-    });
-    const fill = () =>
-      ensureMentionBackfillOnOpen(projectId, getCurrentWorkspaceIdentity());
-    await fill();
-    await useCodexStore.getState().loadEntries();
-
-    const mentions = async (): Promise<string[]> =>
-      (await listAllSceneCodexMentionsForProject(projectId))
-        .map(
-          (row: { sceneId: string; codexEntryId: string }) =>
-            `${row.sceneId}/${row.codexEntryId === alice ? "alice" : row.codexEntryId}`,
-        )
-        .sort();
-    const settled = (rows: string[]) =>
-      vi.waitFor(
-        async () => {
-          expect(await mentions()).toEqual([...rows].sort());
-          expect(
-            await isBodyMentionIndexReady(
-              projectId,
-              await listCodexMatchTargets(projectId),
-            ),
-          ).toBe(true);
-        },
-        { timeout: 10_000, interval: 100 },
-      );
-    await settled([ALICE, ...OTHERS]);
-
     const rename = { name: "クロエ" };
     if (route === "手動の改名")
       await updateCodexEntry(projectId, "alice", rename);
@@ -621,5 +638,297 @@ it.each([
       }
     }
     await settled(expected);
+  },
+);
+
+it.each([
+  "手動の削除の取り消し",
+  "手動の削除の取り消しと開き直し",
+  "AI の作成のやり直し",
+  "ゴミ箱からの復元",
+  "版の復元",
+])("%s で作り直した項目の言及も揃う", async (route) => {
+  const { workspace, alice, fill, settled, withoutReservation } =
+    await indexedWorkspace(route, route.startsWith("AI"));
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const { useGlobalHistoryStore } = await renderer(
+    "@/store/globalHistoryStore",
+  );
+  const { undo, redo } = useGlobalHistoryStore.getState();
+  if (route === "AI の作成のやり直し") {
+    await undo();
+    await settledWithout(alice);
+    await redo();
+  } else if (route === "版の復元") {
+    const { createProjectSnapshot, restoreProjectSnapshot } = await renderer(
+      "@/features/revision/projectSnapshotApi",
+    );
+    const name = "作り直す前";
+    const { id } = await createProjectSnapshot({ name });
+    await useCodexStore.getState().remove(alice);
+    await settledWithout(alice);
+    await restoreProjectSnapshot(id, name, { scopes: ["codex"] });
+    // 復元の後は画面を読み直すので、作品を開いた時の補いが走る。
+    await fill();
+  } else {
+    await useCodexStore.getState().remove(alice);
+    await settledWithout(alice);
+    if (route === "ゴミ箱からの復元") {
+      const restored = await restoreFromTrash("codex-entry", {
+        category: "character",
+        name: "アリス",
+        body: JSON.stringify({ type: "doc", content: [] }),
+        parentId: null,
+        contextMode: "mentioned",
+      });
+      expect(restored).not.toBe(alice);
+      await settled([`scene-1/${restored}`, ...OTHERS]);
+      return;
+    }
+    if (route === "手動の削除の取り消し") await undo();
+    else {
+      // 取り消した直後に閉じ、予約が走る前に開き直した形。
+      await withoutReservation(undo);
+      const { useWorkspaceStore } = await renderer(
+        "@/features/workspace/store",
+      );
+      for (const next of [path.join(root, "別の作業場"), workspace])
+        expect(await useWorkspaceStore.getState().openWorkspace(next)).toBe(
+          "opened",
+        );
+      await settledWithout(alice);
+      await fill();
+    }
+  }
+  await settled([ALICE, ...OTHERS]);
+});
+
+/** 人が承認した抽出の書込みを 1 件、画面と同じ口で確定する。 */
+async function commitExtraction(
+  workspace: string,
+  kind: "codex.entry.create" | "codex.entry.patch",
+  payload: Record<string, unknown>,
+): Promise<{ commitId: string; sessionId: string }> {
+  const { invoke } = await renderer("@/lib/tauri");
+  const workspaceBinding = await invoke(
+    "narrative_extraction_capture_workspace_binding",
+    { expectedWorkspacePath: workspace },
+  );
+  const { version } = await invoke("narrative_runtime_policy_get");
+  await invoke("narrative_runtime_policy_set", {
+    payload: {
+      expectedVersion: version,
+      runtimeMode: "manual-apply",
+      maintenanceEnabled: false,
+      genericImportEnabled: false,
+      backgroundAiEnabled: false,
+    },
+  });
+  const [runId, taskId] = ["extraction-run", "extraction-task"];
+  const proposalSetId = "extraction-set";
+  const sourceKey = `snapshot:${runId}`;
+  const read = { kind: "snapshot-document", revisionToken: "v1" };
+  // 鍵の順は、Native が要約を取る時の並びに揃える。
+  const readSet = [{ inputRef: sourceKey, ...read }];
+  await invoke("narrative_extraction_create_run", {
+    payload: {
+      runId,
+      projectId,
+      surfacePathId: "codex.extract",
+      scopeJson: {},
+      specJson: { domain: "codex" },
+      specDigest: "spec",
+      snapshotDigest: "v1",
+      tasks: [{ taskId, taskKind: "codex.plan-proposals" }],
+    },
+    workspaceBinding,
+  });
+  const saved = await invoke("narrative_extraction_save_proposal_set", {
+    payload: {
+      runId,
+      projectId,
+      proposalSetId,
+      setKind: "codex.extract.review@1",
+      proposals: [
+        {
+          proposalId: "extraction-proposal",
+          proposalKey: "extraction-proposal",
+          kind,
+          payloadJson: payload,
+          reconciliationEnvelope: {
+            schemaVersion: 1,
+            runId,
+            taskId,
+            reconcilerId: "test.record",
+            reconcilerVersion: "1.0.0",
+            proposalSchemaId: "narrative.test",
+            proposalSchemaVersion: "1",
+            sourceBasis: [
+              {
+                sourceKind: read.kind,
+                sourceKey,
+                revisionToken: read.revisionToken,
+              },
+            ],
+            evidenceSet: [],
+            readSet,
+            readSetDigest: `sha256:${createHash("sha256")
+              .update(JSON.stringify(readSet))
+              .digest("hex")}`,
+            changeKind: "add",
+          },
+        },
+      ],
+    },
+    workspaceBinding,
+  });
+  const { proposalId, revisionId } = saved.proposals[0];
+  await invoke("narrative_extraction_append_human_decision", {
+    payload: { runId, projectId, proposalId, revisionId, decision: "approved" },
+  });
+  const { prepareAndApplyCodexCommit } = await renderer(
+    "@/application/narrative-extraction/codexCommitCoordinator",
+  );
+  const sessionId = "extraction-session";
+  const { applied } = await prepareAndApplyCodexCommit({
+    projectId,
+    runId,
+    proposalSetId,
+    requestId: "extraction-commit",
+    sessionId,
+    operations: [{ operation: { kind, payload }, proposalId, revisionId }],
+  });
+  expect(applied.status).toBe("applied");
+  return { commitId: applied.commitId, sessionId };
+}
+
+it("本文だけの版の復元で、版の後に作った項目の言及も揃う", async () => {
+  const { fill, settled, withoutReservation } = await indexedWorkspace(
+    "本文だけの版の復元",
+    false,
+  );
+  const { createCodexEntry } = await renderer("@/features/codex/api");
+  const { createProjectSnapshot, restoreProjectSnapshot } = await renderer(
+    "@/features/revision/projectSnapshotApi",
+  );
+  const name = "項目を作る前";
+  const { id } = await createProjectSnapshot({ name });
+  await withoutReservation(() =>
+    createCodexEntry({
+      projectId,
+      id: "chloe",
+      type: "character",
+      name: "クロエ",
+    }),
+  );
+  await fill();
+  const rows = [ALICE, ...OTHERS, "scene-2/chloe"];
+  await settled(rows);
+  await restoreProjectSnapshot(id, name, { scopes: ["body"] });
+  await settledWithout("chloe");
+  await fill();
+  await settled(rows);
+});
+
+it("補いの途中で削除と取り消しが続いても、その項目の言及が揃う", async () => {
+  const { alice, fill, settled, withoutReservation } = await indexedWorkspace(
+    "補いの途中の作り直し",
+    false,
+  );
+  const { createCodexEntry } = await renderer("@/features/codex/api");
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const { useGlobalHistoryStore } = await renderer(
+    "@/store/globalHistoryStore",
+  );
+  const { useEditorSessionStore } = await renderer(
+    "@/features/editor/editorSessionStore",
+  );
+  const { setDocumentDirty } = useEditorSessionStore.getState();
+  const api = await renderer("@/features/editor/beat/bodyMentionApi");
+  // 項目を 1 つ足して全場面を走査し直させ、1 つ目の場面の後を入力中の形で止める。
+  await withoutReservation(() =>
+    createCodexEntry({
+      projectId,
+      id: "diana",
+      type: "character",
+      name: "ダイアナ",
+    }),
+  );
+  const upsert = api.upsertSceneBodyMentions;
+  let scanned = 0;
+  const spy = vi
+    .spyOn(api, "upsertSceneBodyMentions")
+    .mockImplementation(async (...args: unknown[]) => {
+      await upsert(...args);
+      if (++scanned === 1) setDocumentDirty(scenes[1], true);
+    });
+  let run: Promise<void> | undefined;
+  try {
+    run = fill();
+    await vi.waitFor(() => expect(scanned).toBe(1), { timeout: 10_000 });
+    await withoutReservation(async () => {
+      await useCodexStore.getState().remove(alice);
+      await settledWithout(alice);
+      await useGlobalHistoryStore.getState().undo();
+    });
+    await settledWithout(alice);
+  } finally {
+    setDocumentDirty(scenes[1], false);
+    await run;
+    spy.mockRestore();
+  }
+  await fill();
+  await settled([ALICE, ...OTHERS]);
+});
+
+it.each(["確定", "確定の取り消し", "作成のやり直し"])(
+  "抽出の%s の後も言及が揃う",
+  async (route) => {
+    const { workspace, fill, settled, withoutReservation } =
+      await indexedWorkspace(`抽出の${route}`, false);
+    const { undoCodexCommit, redoCodexCommit } = await renderer(
+      "@/application/narrative-extraction/codexCommitCoordinator",
+    );
+    const commit = () =>
+      route === "確定の取り消し"
+        ? commitExtraction(workspace, "codex.entry.patch", {
+            entryId: "alice",
+            baseVersion: 1,
+            aliases: { kind: "set", values: ["クロエ"] },
+            narrativeEntityId: "extracted-alice",
+          })
+        : commitExtraction(workspace, "codex.entry.create", {
+            entryId: "chloe",
+            typeSlug: "character",
+            name: "クロエ",
+            summary: null,
+            aliases: [],
+            parentId: null,
+            content: '{"type":"doc","content":[]}',
+            narrativeEntityId: "extracted-chloe",
+          });
+    const created = [ALICE, ...OTHERS, "scene-2/chloe"];
+    if (route === "確定") {
+      await commit();
+      await settled(created);
+      return;
+    }
+    const applied = await withoutReservation(commit);
+    await fill();
+    await settled(route === "作成のやり直し" ? created : [ALICE, ...RENAMED]);
+    const replay = (requestId: string) => ({
+      projectId,
+      ...applied,
+      requestId,
+    });
+    if (route === "確定の取り消し") {
+      await undoCodexCommit(replay("extraction-undo"));
+      await settled([ALICE, ...OTHERS]);
+      return;
+    }
+    await withoutReservation(() => undoCodexCommit(replay("extraction-undo")));
+    await settledWithout("chloe");
+    await redoCodexCommit(replay("extraction-redo"));
+    await settled(created);
   },
 );

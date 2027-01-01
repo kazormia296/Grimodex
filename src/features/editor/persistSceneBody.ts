@@ -60,7 +60,10 @@ import {
 } from "./sceneBodySaveRetry";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
-import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
+import {
+  readBodyMentionFingerprint,
+  recordBodyMentionScans,
+} from "@/features/codex/bodyMentionIndexState";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import {
   getCurrentWorkspaceIdentity,
@@ -335,13 +338,18 @@ async function runBodyMentionScan(sceneId: string): Promise<void> {
       if (allEntries.length === 0 || !isBodyMentionScanAuthoritative(current)) {
         return;
       }
+      const fingerprint = await readBodyMentionFingerprint(
+        current.projectId,
+        allEntries,
+      );
+      if (!isBodyMentionScanAuthoritative(current)) return;
       await upsertSceneBodyMentions(
         current.sceneId,
         current.docJsonStr,
         allEntries,
       );
       if (!isBodyMentionScanAuthoritative(current)) return;
-      await recordBodyMentionScans(current.projectId, allEntries, [
+      await recordBodyMentionScans(current.projectId, fingerprint, [
         {
           sceneId: current.sceneId,
           version: current.sceneVersion,

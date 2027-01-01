@@ -169,6 +169,7 @@ vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
   upsertSceneBodyMentions: h.upsertSceneBodyMentions,
 }));
 vi.mock("@/features/codex/bodyMentionIndexState", () => ({
+  readBodyMentionFingerprint: async () => "fingerprint",
   recordBodyMentionScans: h.recordBodyMentionScans,
 }));
 vi.mock("@/features/codex/api", () => ({
@@ -771,7 +772,7 @@ describe("persistSceneBody — DB-native scene", () => {
     );
     expect(h.recordBodyMentionScans).toHaveBeenCalledWith(
       "proj-1",
-      h.state.codexEntries,
+      "fingerprint",
       [
         {
           sceneId: "scene-1",

@@ -9,6 +9,8 @@ import { parseAliases, type CodexMatchTarget } from "./codexMatcher";
 // v3: 照合器を作り直す途中の走査が紐づけの行を消し得たので、本文の版が同じでも
 // 全作品をもう 1 回走査し直す。
 const BODY_MENTION_INDEX_STATE_KEY = "internal.codex.bodyMentionIndex.v3";
+// 項目を入れ直す書込みが、同じ取引で変える値（grimodex-core の body_mention_index.rs）。
+const BODY_MENTION_GENERATION_KEY = "internal.codex.bodyMentionGeneration";
 
 export interface BodyMentionSceneRevision {
   sceneId: string;
@@ -31,6 +33,7 @@ const updateChains = new Map<string, Promise<void>>();
 
 export async function matcherHash(
   entries: readonly CodexMatchTarget[],
+  generation: string | null = null,
 ): Promise<string> {
   const canonical = [...entries]
     .map((entry) => ({
@@ -41,7 +44,10 @@ export async function matcherHash(
       excludedAliases: parseAliases(entry.excludedAliases).sort(),
     }))
     .sort((a, b) => a.id.localeCompare(b.id));
-  const bytes = new TextEncoder().encode(JSON.stringify(canonical));
+  // 世代の値が無い作品では、前に書いた印をそのまま使う。
+  const bytes = new TextEncoder().encode(
+    JSON.stringify(generation === null ? canonical : { canonical, generation }),
+  );
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -79,19 +85,40 @@ function parseState(raw: string | null): BodyMentionIndexState | null {
   }
 }
 
-async function loadState(
+async function readSetting(
   projectId: string,
-): Promise<BodyMentionIndexState | null> {
+  key: string,
+): Promise<string | null> {
   const rows = await db
     .select({ value: projectSettings.value })
     .from(projectSettings)
     .where(
       and(
         eq(projectSettings.projectId, projectId),
-        eq(projectSettings.key, BODY_MENTION_INDEX_STATE_KEY),
+        eq(projectSettings.key, key),
       ),
     );
-  return parseState(rows[0]?.value ?? null);
+  return rows[0]?.value ?? null;
+}
+
+async function loadState(
+  projectId: string,
+): Promise<BodyMentionIndexState | null> {
+  return parseState(await readSetting(projectId, BODY_MENTION_INDEX_STATE_KEY));
+}
+
+/**
+ * 走査の前提（項目の組と、項目を入れ直した世代）の指紋。本文を走査する前に読み、
+ * 印を書く時に渡す。走査の途中で項目が入れ直されたら、その印は今の指紋と合わない。
+ */
+export async function readBodyMentionFingerprint(
+  projectId: string,
+  entries: readonly CodexMatchTarget[],
+): Promise<string> {
+  return matcherHash(
+    entries,
+    await readSetting(projectId, BODY_MENTION_GENERATION_KEY),
+  );
 }
 
 async function saveState(
@@ -123,13 +150,13 @@ async function serializeStateUpdate(
 }
 
 /**
- * Record successful scans against the exact scene revisions and matcher inputs
- * they used. Scenes with zero matches are represented here even though
+ * Record successful scans against the exact scene revisions and the fingerprint
+ * (`readBodyMentionFingerprint`) read before they started. Scenes with zero matches are represented here even though
  * scene_codex_mentions intentionally has no sentinel row for them.
  */
 export async function recordBodyMentionScans(
   projectId: string,
-  entries: readonly CodexMatchTarget[],
+  fingerprint: string,
   scans: readonly BodyMentionSceneRevision[],
 ): Promise<void> {
   if (scans.length === 0) return;
@@ -157,7 +184,6 @@ export async function recordBodyMentionScans(
   });
   if (currentScans.length === 0) return;
 
-  const fingerprint = await matcherHash(entries);
   await serializeStateUpdate(projectId, async () => {
     const previous = await loadState(projectId);
     const state: BodyMentionIndexState =
@@ -213,7 +239,7 @@ export async function isBodyMentionIndexReady(
   if (entries.length === 0) return true;
   const unindexed = await listUnindexedBodyMentionScenes(
     projectId,
-    await matcherHash(entries),
+    await readBodyMentionFingerprint(projectId, entries),
   );
   return unindexed.length === 0;
 }

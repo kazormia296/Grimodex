@@ -17,7 +17,7 @@ import {
 } from "@/runtime/workspaceIdentity";
 import {
   listUnindexedBodyMentionScenes,
-  matcherHash,
+  readBodyMentionFingerprint,
   recordBodyMentionScans,
   type BodyMentionSceneRevision,
 } from "./bodyMentionIndexState";
@@ -154,12 +154,19 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
       if (!isCurrent())
         throw new Error("自動走査の持ち主か項目の組が変わりました");
     };
-    const readEntries = () =>
-      withRescanAdmission(owner, () => listCodexMatchTargets(owner.projectId));
-    const entries = await readEntries();
+    const readMatcher = () =>
+      withRescanAdmission(owner, async () => {
+        const entries = await listCodexMatchTargets(owner.projectId);
+        const { projectId } = owner;
+        return {
+          entries,
+          fingerprint: await readBodyMentionFingerprint(projectId, entries),
+        };
+      });
+    const matcher = await readMatcher();
     if (!isCurrent()) continue;
-    if (!entries?.length) return;
-    const fingerprint = await matcherHash(entries);
+    if (!matcher?.entries.length) return;
+    const { entries, fingerprint } = matcher;
     const scenes = await withRescanAdmission(owner, () =>
       listUnindexedBodyMentionScenes(owner.projectId, fingerprint),
     );
@@ -185,7 +192,7 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
       const scans = [...batch];
       try {
         const written = await runWhenIdle(async () => {
-          await recordBodyMentionScans(owner.projectId, entries, scans);
+          await recordBodyMentionScans(owner.projectId, fingerprint, scans);
           return true;
         });
         // 静止で断られた束は手放さず、次の回で書く。
@@ -240,10 +247,9 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
     await writeBatch();
     if (!stillOwnsRescan(owner)) return;
     if (!isCurrent()) continue;
-    const latest = await readEntries();
+    const latest = await readMatcher();
     if (!latest) return;
-    const latestFingerprint = await matcherHash(latest);
-    if (isCurrent() && latestFingerprint === fingerprint) return;
+    if (isCurrent() && latest.fingerprint === fingerprint) return;
   }
 }
 

@@ -39,6 +39,7 @@ vi.mock("./codexMatchTargets", () => ({
   ],
 }));
 vi.mock("./bodyMentionIndexState", () => ({
+  readBodyMentionFingerprint: async () => "fingerprint",
   recordBodyMentionScans: vi.fn(),
 }));
 vi.mock("@/features/editor/beat/bodyMentionApi", () => ({

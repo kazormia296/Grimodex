@@ -11,7 +11,6 @@ import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   listUnindexedBodyMentionScenes,
-  matcherHash,
   recordBodyMentionScans,
 } from "./bodyMentionIndexState";
 import { listCodexMatchTargets } from "./codexMatchTargets";
@@ -69,8 +68,9 @@ vi.mock("./bodyMentionIndexState", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./bodyMentionIndexState")>()),
   listUnindexedBodyMentionScenes: vi.fn(),
   recordBodyMentionScans: vi.fn(),
-  matcherHash: vi.fn(async (entries: readonly unknown[]) =>
-    JSON.stringify(entries),
+  readBodyMentionFingerprint: vi.fn(
+    async (_projectId: string, entries: readonly unknown[]) =>
+      JSON.stringify(entries),
   ),
 }));
 vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
@@ -184,8 +184,9 @@ it.each(["作成", "open", "明示"])(
     scan.mockReturnValueOnce(first.promise);
     const entries = [alice, { ...chloe, id: "new" }];
     // 最新の組で印を付けた後は、次の不足確認では本文を読まない。
-    writeMarkers.mockImplementation(async (_, targets) => {
-      if (targets.length === 2) readMissing.mockResolvedValue([]);
+    writeMarkers.mockImplementation(async (_, fingerprint) => {
+      if (fingerprint === JSON.stringify(entries))
+        readMissing.mockResolvedValue([]);
     });
     if (kind === "作成") await fireReservation();
     const run =
@@ -356,7 +357,7 @@ it("一致した印の分を飛ばして続きだけを走査し、同じ持ち�
   const run = start();
   expect(start()).toBe(run);
   await run;
-  expect(readMissing).toHaveBeenCalledWith(project, await matcherHash([alice]));
+  expect(readMissing).toHaveBeenCalledWith(project, JSON.stringify([alice]));
   expect(scannedIds()).toEqual(["scene-3"]);
   expect(recordedIds()).toEqual([["scene-3"]]);
 });
@@ -488,8 +489,8 @@ it("明示の再走査が始まると古い組の書き込みを止め、静止�
     await Promise.all([run, rescan]);
   }
   expect(readMissing.mock.calls).toEqual([
-    [project, await matcherHash([alice])],
-    [project, await matcherHash([chloe])],
+    [project, JSON.stringify([alice])],
+    [project, JSON.stringify([chloe])],
   ]);
   expect(scan.mock.calls.map(([, , entries]) => entries[0]?.name)).toEqual([
     "アリス",
