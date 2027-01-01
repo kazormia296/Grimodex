@@ -890,3 +890,36 @@ it.each([true, false])(
     expect(stored(entryId)).toEqual({ version: 1, text: "updated entry body" });
   },
 );
+
+it("項目の本文のビートは未配置に移せず、本文と DB に残る", async () => {
+  const beat = {
+    type: "sceneBeat",
+    attrs: { id: "beat-1", beatType: "free", pov: null, collapsed: false },
+    content: [{ type: "text", text: "beat text" }],
+  };
+  const content = JSON.parse(doc(original));
+  content.content.push(beat);
+  db.run("UPDATE codex_entries SET content = ? WHERE id = ?", [
+    JSON.stringify(content),
+    entryId,
+  ]);
+  await resize(1400);
+  useLayoutStore.getState().setEditorOpen(true);
+  openTab("codex");
+  render(<EditorFrame />);
+  await until(
+    () => wide()?.isEditable && wide()?.getText().includes("beat text"),
+    "beat in the body",
+  );
+
+  await userEvent.click(center().getByTestId("beat-menu-btn"));
+  expect(await screen.findByTestId("beat-menu-unplace")).toBeDisabled();
+  await act(async () => {
+    wide()!.commands.insertContentAt(1, "edited ");
+  });
+  await act(async () => flushAllAutoSaves());
+
+  expect(wide()!.getText()).toContain("beat text");
+  expect(stored().text).toBe(`edited ${original}`);
+  expect(String(row().content)).toContain("beat text");
+});
