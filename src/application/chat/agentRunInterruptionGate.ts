@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { listSessions } from "@/features/chat/chatApi";
 import type {
   AgentRunInterruptedStatus,
@@ -117,6 +118,8 @@ export function checkSelectedRun(
       run.canDiscardUnfinished === true;
     if (entry === "discard" && (unfinished || canDiscardUnreadableRun(run))) {
       if (!sameSelection() || !isIdle() || isBusy()) return false;
+      // 制限中は書けないので、回収待ちの破棄も止める（通常の中断の破棄と同じ検査）。
+      if (unfinished && isWriteRestrictedByLicense()) return false;
       const confirm = confirmAgentRunDiscard({
         entry,
         unfinished,
@@ -125,7 +128,14 @@ export function checkSelectedRun(
         keepsReply: false,
         losesResume: true,
       });
-      if (!(await confirm) || !sameSelection() || !isIdle() || isBusy())
+      // 確認の間に制限されても、閉じる要求は送らない（確認の後にもう一度見る）。
+      if (
+        !(await confirm) ||
+        !sameSelection() ||
+        !isIdle() ||
+        isBusy() ||
+        (unfinished && isWriteRestrictedByLicense())
+      )
         return false;
       const result = await invokeAgentRunCloseAfterPreserve({
         ...selection.request,
@@ -139,9 +149,16 @@ export function checkSelectedRun(
         result !== "discarded" &&
         (unfinished || result !== "discarded_unreadable")
       ) {
+        // 回収待ちの破棄は、同じ回が回収待ちのまま残って断られた時も知らせる（版が変わっていても）。
+        const stillWaiting =
+          typeof refreshed === "object" &&
+          refreshed.status === "found" &&
+          refreshed.runId === run.runId &&
+          refreshed.phase === "waiting_for_recovery";
         if (
           store.getState().selection?.request === selection.request &&
-          (refreshed === undefined ||
+          ((unfinished && stillWaiting) ||
+            refreshed === undefined ||
             refreshed === "unknown" ||
             (typeof refreshed === "object" &&
               refreshed.status === "unavailable"))

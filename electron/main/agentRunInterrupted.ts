@@ -829,11 +829,11 @@ function recoveryFloorAt(activityAt: unknown) {
     : NaN;
 }
 
-function canDiscardUnfinished(reader: Reader, row: RunView, floorAt: number) {
+// 作者の破棄は活動時刻を問わない。回収の下限（30 分）は回収待ちの続けるだけに使う。
+function canDiscardUnfinished(reader: Reader, row: RunView) {
   return (
     isWord(["running", "waiting_user", "waiting_approval"], row.status) &&
     !row.ownedByCaller &&
-    floorAt <= Date.now() &&
     !reader.port.isDriving(row.runId, row.chatSessionId, row.turnId)
   );
 }
@@ -842,7 +842,6 @@ async function projectStatus(
   reader: Reader,
   request: Scope,
   row: RunView,
-  floorAt: number,
   checks?: ResumeChecks,
 ): Promise<Status> {
   const state = await classify(reader, request, row, checks);
@@ -861,7 +860,7 @@ async function projectStatus(
   return {
     status: "found",
     ...(unreadable ? { canDiscardUnreadable: true } : {}),
-    ...(userMessageComplete && canDiscardUnfinished(reader, row, floorAt)
+    ...(userMessageComplete && canDiscardUnfinished(reader, row)
       ? { canDiscardUnfinished: true }
       : {}),
     runId: row.runId,
@@ -955,7 +954,7 @@ export async function readInterruptedStatus(
         };
       }
       const floorAt = recoveryFloorAt(activityAt);
-      before = await projectStatus(reader, request, view, floorAt, checks);
+      before = await projectStatus(reader, request, view, checks);
       reader.check();
       if (view.ownedByCaller || view.status === "interrupted") return before;
 
@@ -988,13 +987,7 @@ export async function readInterruptedStatus(
     try {
       const refreshed = await discoverRun(reader, request);
       const after = refreshed
-        ? await projectStatus(
-            reader,
-            request,
-            refreshed.view,
-            recoveryFloorAt(refreshed.activityAt),
-            checks,
-          )
+        ? await projectStatus(reader, request, refreshed.view, checks)
         : ({ status: "none" } as const);
       reader.check();
       return after;
@@ -1153,10 +1146,10 @@ export async function closeInterruptedAfterPreserve(
     const { runId, expectedVersion, historyCutMessageId } = request;
     const result = await reader.waitBeforeDeadline(
       reader.port.enqueueClose(runId, async (): Promise<Close> => {
-        const { view: row, activityAt } = await reader.readView(runId);
+        const { view: row } = await reader.readView(runId);
         if (row.version !== expectedVersion || row.status !== ref.status)
           return { status: "conflict" };
-        if (canDiscardUnfinished(reader, row, recoveryFloorAt(activityAt))) {
+        if (canDiscardUnfinished(reader, row)) {
           if (
             historyCutMessageId !== undefined ||
             !(await readPersistence(reader, request, row)).userMessageComplete

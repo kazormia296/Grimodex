@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   dialogLoaded: vi.fn(),
   dialogFails: false,
   notify: vi.fn(),
+  restricted: false,
 }));
 
 vi.mock("./agentRunNotifyAvailability", () => ({
@@ -39,6 +40,11 @@ vi.mock("@/features/chat/chatApi", () => ({
   listSessions: mocks.listSessions,
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.notify } }));
+vi.mock("@/features/license/gate", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/license/gate")>()),
+  isWriteRestrictedByLicense: () => mocks.restricted,
+  useLicenseWriteRestricted: () => mocks.restricted,
+}));
 
 const entries = [
   ["送信", "send"],
@@ -97,6 +103,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.enabled = true;
   mocks.dialogFails = false;
+  mocks.restricted = false;
   vi.doMock("./agentRunInterruptionGate", async (original) => {
     mocks.gateLoaded();
     return original();
@@ -1044,7 +1051,7 @@ async function confirmUnfinished() {
   fireEvent.click(screen.getByTestId("agent-run-discard-accept"));
 }
 
-it("他の窓が鍵を保持して破棄が断られたら、回収待ちの帯を読み直す", async () => {
+it("他の窓が鍵を保持して破棄が断られたら、回収待ちの帯を読み直し、破棄できなかったと知らせる", async () => {
   await showBar(unfinished);
   expect(screen.getByText(recoveryHint)).toBeInTheDocument();
   mocks.invoke.mockImplementation(async (command) =>
@@ -1062,7 +1069,9 @@ it("他の窓が鍵を保持して破棄が断られたら、回収待ちの帯�
   ]);
   expect(screen.getByText(recoveryHint)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "破棄" })).toBeEnabled();
-  expect(mocks.notify).not.toHaveBeenCalled();
+  expect(mocks.notify).toHaveBeenCalledExactlyOnceWith(
+    "中断した実行の破棄を確認できませんでした。",
+  );
 });
 
 it("鍵が空いて回収されたら回収待ちから中断の帯に切り替わる", async () => {
@@ -1166,7 +1175,48 @@ it("未完了の破棄が版違いなら新しい中断の帯を表示する", a
   expect(mocks.notify).not.toHaveBeenCalled();
 });
 
-it("未完了の破棄を断られ、再読込も失敗した時だけ破棄の失敗を知らせる", async () => {
+it("未完了の破棄が版違いでも、同じ回が回収待ちのまま残れば破棄の失敗を知らせる", async () => {
+  await showBar(unfinished);
+  mocks.invoke.mockImplementation(async (command) =>
+    command === close ? { status: "conflict" } : { ...unfinished, version: 4 },
+  );
+  await confirmUnfinished();
+  await waitFor(() =>
+    expect(mocks.notify).toHaveBeenCalledExactlyOnceWith(
+      "中断した実行の破棄を確認できませんでした。",
+    ),
+  );
+});
+
+// 遅延 import（確認・ゲート）と、その後の判定・画面の反映を待つ。
+// 判定が確認を開くなら、ここまでに開いている。
+async function flushAsync() {
+  await vi.dynamicImportSettled();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+}
+
+it("制限中は回収待ちの破棄の確認を開かず、閉じる要求も送らない", async () => {
+  await showBar(unfinished);
+  mocks.restricted = true;
+  fireEvent.click(screen.getByRole("button", { name: "破棄" }));
+  await flushAsync();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(mocks.invoke).not.toHaveBeenCalledWith(close, expect.anything());
+});
+
+it("確認の間に制限されたら、承諾しても閉じる要求を送らない", async () => {
+  await showBar(unfinished);
+  fireEvent.click(screen.getByRole("button", { name: "破棄" }));
+  await screen.findByRole("dialog");
+  mocks.restricted = true;
+  fireEvent.click(screen.getByTestId("agent-run-discard-accept"));
+  await flushAsync();
+  expect(mocks.invoke).not.toHaveBeenCalledWith(close, expect.anything());
+});
+
+it("未完了の破棄を断られ、再読込も失敗した時に破棄の失敗を知らせる", async () => {
   await showBar(unfinished);
   mocks.invoke.mockResolvedValue({ status: "unavailable" });
   await confirmUnfinished();

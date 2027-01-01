@@ -1271,13 +1271,12 @@ fn discard_inactive_in_tx(
     expected: &[&str],
     version: i64,
 ) -> Result<RunState> {
-    // 活動時刻は版を進めずに変わる。鍵と書込み権を取ってから照合し、該当した状態で CAS する。
-    const MIN_ACTIVITY_AGE_SECS: i64 = 1_800;
+    // 作者の破棄は活動時刻を問わない（回収の下限は回収側だけが持つ）。鍵と書込み権を取ってから
+    // 版・持ち主・状態を照合し、該当した状態で CAS する。
     let status = tx
         .query_row(
-            "SELECT status FROM agent_runs WHERE run_id=?1 AND execution_owner=?2 AND version=?3
-               AND unixepoch(activity_at)<=unixepoch('now')-?4",
-            params![run_id, owner, version, MIN_ACTIVITY_AGE_SECS],
+            "SELECT status FROM agent_runs WHERE run_id=?1 AND execution_owner=?2 AND version=?3",
+            params![run_id, owner, version],
             |row| row.get::<_, String>(0),
         )
         .optional()?

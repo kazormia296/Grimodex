@@ -367,7 +367,7 @@ async function openQuestion(f: Awaited<ReturnType<typeof fixture>>) {
   recorder.forgetAll();
 }
 
-it("別の持ち主の質問待ちを 30 分後に破棄し、同じ会話で次の送信を開始できる", async () => {
+it("別の持ち主の質問待ちを、状態の読みから下限前でも破棄し、同じ会話で次の送信を開始できる", async () => {
   const f = await fixture();
   await openQuestion(f);
   await f.db
@@ -376,15 +376,20 @@ it("別の持ち主の質問待ちを 30 分後に破棄し、同じ会話で次
     )
     .run(f.first.userMessageId, f.scope.chatSessionId, "依頼");
   await f.db
-    .prepare(
-      "UPDATE agent_runs SET execution_owner=?, activity_at=datetime('now','-31 minutes') WHERE run_id=?",
-    )
+    .prepare("UPDATE agent_runs SET execution_owner=? WHERE run_id=?")
     .run(randomUUID(), f.target.runId);
   expect(await f.runs()).toMatchObject([
     { status: "waiting_user", version: 1 },
   ]);
   await f.blocked();
-  expect(await f.close()).toEqual(result("discarded"));
+  // 画面と同じ順：状態を読み、破棄の釦が出る応答を受けてから、その回と版で破棄する。
+  const read = await f.invoke(interruptedStatus, f.scope);
+  expect(read).toMatchObject(result("found", { canDiscardUnfinished: true }));
+  const { runId, version } = read.value;
+  expect(runId).toBe(f.target.runId);
+  expect(await f.close({ runId, expectedVersion: version })).toEqual(
+    result("discarded"),
+  );
   expect(await f.runs()).toMatchObject([
     { status: "discarded", terminal_reason: "discarded_by_author", version: 2 },
   ]);
