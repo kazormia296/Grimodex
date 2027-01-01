@@ -32,6 +32,7 @@ use crate::narrative_extraction::{
     mint_c2zc_project_birth_epoch_in_tx, mint_c2zc_scan_publish_project_birth_epoch_in_tx,
     scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, with_immediate_transaction,
 };
+use crate::scene_body::{rebuild_scene_authorship_in_tx, SceneWrite};
 
 fn json_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
@@ -1048,6 +1049,13 @@ fn apply_codex_rename_updates_in_tx(
         }
         match update.kind.as_str() {
             "scene-body" => {
+                rebuild_scene_authorship_in_tx(
+                    conn,
+                    &update.ref_id,
+                    &update.value,
+                    updated_at,
+                    SceneWrite::Edit(before_state["content"].as_str().unwrap_or_default()),
+                )?;
                 targets.push(CodexWriteTarget::SceneBody(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
@@ -4513,6 +4521,11 @@ pub fn tree_node_create_wire_with_authority(
             ],
             "run",
         )?;
+        if matches!(payload.node_type.as_str(), "scene" | "note") {
+            if let Some(content) = payload.content.as_deref() {
+                rebuild_scene_authorship_in_tx(&tx, &payload.id, content, &now, SceneWrite::Create)?;
+            }
+        }
         // DR-UND-1: restore the columns the INSERT does not write, in this same
         // transaction and before the Scope binding / Feed read the row.
         if let Some(restore_state) = restore_state.as_ref() {
@@ -5729,6 +5742,17 @@ fn tree_node_patch_in_tx(
             payload.node_id,
             payload.project_id
         );
+    }
+    if let Some(content) = patch.get("content") {
+        if matches!(before["nodeType"].as_str(), Some("scene" | "note")) {
+            rebuild_scene_authorship_in_tx(
+                tx,
+                &payload.node_id,
+                content.as_str().unwrap_or_default(),
+                &effective_updated_at,
+                SceneWrite::Edit(before["content"].as_str().unwrap_or_default()),
+            )?;
+        }
     }
     let row = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
     if let Some(base_version) = payload.base_version {
@@ -11562,6 +11586,63 @@ mod tests {
             Ok(())
         })
         .expect("inspect rename body snapshots");
+    }
+
+    #[test]
+    fn scene_authorship_rename_rolls_back_body_and_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        let content = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}"#;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ?1 WHERE id = 'moved'",
+                [content],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source)
+                   VALUES ('original', 'moved', 1, 2, 'ai');
+                 CREATE TRIGGER stop_rename AFTER INSERT ON authorship_spans
+                   BEGIN SELECT RAISE(ABORT, 'stop rename'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = apply_codex_rename(
+            &db,
+            CodexRenameApplyPayload {
+                request_id: "rename-body".into(),
+                project_id: "p1".into(),
+                session_id: "rename-session".into(),
+                surface: None,
+                entry_id: "c1".into(),
+                updated_at: "2026-08-13T00:00:01Z".into(),
+                updates: vec![CodexRenameUndoUpdate {
+                    kind: "scene-body".into(),
+                    ref_id: "moved".into(),
+                    detail_definition_id: None,
+                    base_version: 0,
+                    value: content.replace('A', "BC"),
+                    char_count: Some(2),
+                    placed_beat_preview: None,
+                }],
+                event_summary: "{}".into(),
+                event_uid: "rename-event".into(),
+                timestamp: 1,
+                redo: false,
+                original_transaction_id: None,
+                undo_journal_id: None,
+            },
+        )
+        .expect_err("abort rename");
+        assert!(error.to_string().contains("stop rename"));
+        db.with_conn(|conn| {
+            let row: (String, i64, String) = conn.query_row(
+                "SELECT content, version, a.id FROM tree_nodes t JOIN authorship_spans a
+                 ON a.node_id = t.id WHERE t.id = 'moved'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(row, (content.into(), 0, "original".into()));
+            Ok(())
+        })
     }
 
     #[test]

@@ -288,6 +288,13 @@ pub fn restore_scene_revision(
                 updated == 1,
                 "REVISION_CONTENT_RESTORE_VERSION_MISMATCH: scene changed during restore"
             );
+            crate::scene_body::rebuild_scene_authorship_in_tx(
+                conn,
+                &payload.entity_id,
+                &revision_content,
+                &occurred_at,
+                crate::scene_body::SceneWrite::Restore,
+            )?;
             // The restored body is a different body even when the bytes are
             // identical, so the Scene's declaration is cleared in this
             // transaction (CB-1) and announced with its own feed event.
@@ -507,6 +514,32 @@ mod tests {
             char_count: 8,
             placed_beat_preview: None,
         }
+    }
+
+    #[test]
+    fn scene_authorship_restore_rolls_back_body_and_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source)
+                   VALUES ('original', 'scene-1', 1, 4, 'ai');
+                 CREATE TRIGGER stop_restore AFTER DELETE ON authorship_spans
+                   BEGIN SELECT RAISE(ABORT, 'stop restore'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = restore_scene_revision(&db, payload()).expect_err("abort restore");
+        assert!(error.to_string().contains("stop restore"));
+        db.with_conn(|conn| {
+            let row: (String, i64, String) = conn.query_row(
+                "SELECT content, version, a.id FROM tree_nodes t JOIN authorship_spans a
+                 ON a.node_id = t.id WHERE t.id = 'scene-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(row, (OLD.into(), 4, "original".into()));
+            Ok(())
+        })
     }
 
     #[test]

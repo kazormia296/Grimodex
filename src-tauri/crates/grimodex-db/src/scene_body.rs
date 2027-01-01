@@ -156,6 +156,127 @@ pub struct SceneAuthorshipSpanInput {
     pub trace_id: Option<String>,
 }
 
+pub(crate) enum SceneWrite<'a> {
+    Create,
+    Restore,
+    Edit(&'a str),
+}
+
+fn authorship_mark(node: &Value) -> Option<&Value> {
+    node["marks"]
+        .as_array()?
+        .iter()
+        .find(|m| m["type"] == "authorship")
+}
+
+fn has_authorship(node: &Value) -> bool {
+    authorship_mark(node).is_some()
+        || node["content"]
+            .as_array()
+            .is_some_and(|children| children.iter().any(has_authorship))
+}
+
+fn scene_doc(content: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .filter(|doc| doc["type"] == "doc")
+}
+
+// ProseMirror の descendants と同じく、doc 自身の開始・終了は数えない。
+fn collect_scene_spans(
+    node: &Value,
+    mut pos: i64,
+    now: &str,
+    spans: &mut Vec<SceneAuthorshipSpanInput>,
+) -> i64 {
+    let Some(children) = node["content"].as_array() else {
+        return pos;
+    };
+    for child in children {
+        match child["type"].as_str() {
+            Some("text") => {
+                let from_pos = pos;
+                pos += grimodex_core::pm_text::utf16_text_len(
+                    child["text"].as_str().unwrap_or_default(),
+                );
+                if let Some(mark) = authorship_mark(child) {
+                    let attrs = &mark["attrs"];
+                    spans.push(SceneAuthorshipSpanInput {
+                        from_pos,
+                        to_pos: pos,
+                        source: attrs["source"].as_str().unwrap_or("human").into(),
+                        model: attrs["model"].as_str().map(str::to_owned),
+                        timestamp: Some(attrs["timestamp"].as_str().unwrap_or(now).into()),
+                        chat_msg_id: attrs["chatMessageId"].as_str().map(str::to_owned),
+                        trace_id: attrs["traceId"].as_str().map(str::to_owned),
+                    });
+                }
+            }
+            Some("hardBreak" | "ruby" | "mention" | "sceneBreak" | "horizontalRule" | "image") => {
+                pos += 1
+            }
+            _ => pos = collect_scene_spans(child, pos + 1, now, spans) + 1,
+        }
+    }
+    pos
+}
+
+pub(crate) fn rebuild_scene_authorship_in_tx(
+    conn: &rusqlite::Connection,
+    node_id: &str,
+    content: &str,
+    now: &str,
+    write: SceneWrite<'_>,
+) -> anyhow::Result<()> {
+    if let SceneWrite::Edit(before) = write {
+        // 改名と本文 patch では、行だけの場面を移行までそのまま扱う。
+        if !scene_doc(before).as_ref().is_some_and(has_authorship)
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM authorship_spans WHERE node_id = ?1)",
+                [node_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+    }
+    let mut spans = Vec::new();
+    if let Some(doc) = scene_doc(content) {
+        collect_scene_spans(&doc, 0, now, &mut spans);
+    }
+    write_scene_spans(conn, node_id, &spans, !matches!(write, SceneWrite::Create))
+}
+
+fn write_scene_spans(
+    conn: &rusqlite::Connection,
+    node_id: &str,
+    spans: &[SceneAuthorshipSpanInput],
+    replace: bool,
+) -> anyhow::Result<()> {
+    if replace {
+        conn.execute("DELETE FROM authorship_spans WHERE node_id = ?1", [node_id])?;
+    }
+    for span in spans {
+        conn.execute(
+            "INSERT INTO authorship_spans
+                (id, node_id, from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                node_id,
+                span.from_pos,
+                span.to_pos,
+                span.source,
+                span.model,
+                span.timestamp,
+                span.chat_msg_id,
+                span.trace_id,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneForeshadowSetupInput {
@@ -727,29 +848,7 @@ fn write_scene_body_bundle(
             let append_body_snapshot = true;
 
             if payload.include_sidecars {
-                conn.execute(
-                    "DELETE FROM authorship_spans WHERE node_id = ?1",
-                    params![payload.scene_id],
-                )?;
-                for span in &payload.authorship_spans {
-                    conn.execute(
-                        "INSERT INTO authorship_spans
-                            (id, node_id, from_pos, to_pos, source, model, timestamp,
-                             chat_msg_id, trace_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![
-                            uuid::Uuid::new_v4().to_string(),
-                            payload.scene_id,
-                            span.from_pos,
-                            span.to_pos,
-                            span.source,
-                            span.model,
-                            span.timestamp,
-                            span.chat_msg_id,
-                            span.trace_id,
-                        ],
-                    )?;
-                }
+                write_scene_spans(conn, &payload.scene_id, &payload.authorship_spans, true)?;
             }
 
             if write_foreshadows {
@@ -1348,6 +1447,49 @@ fn write_scene_body_bundle(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn scene_authorship_uses_text_positions_and_write_time() -> anyhow::Result<()> {
+        let marked = json!({"type":"text", "text":"🙂e\u{301}", "marks":[
+            {"type":"bold"}, {"type":"authorship", "attrs":{"source":"ai", "model":"m",
+             "chatMessageId":"chat", "traceId":"trace"}}
+        ]});
+        let doc = json!({"type":"doc", "content":[
+            {"type":"paragraph", "content":[{"type":"ruby"}, {"type":"mention"},
+                {"type":"hardBreak"}, marked]},
+            {"type":"paragraph"},
+            {"type":"bulletList", "content":[{"type":"listItem", "content":[
+                {"type":"paragraph", "content":[marked]}]}]},
+            {"type":"blockquote", "content":[{"type":"paragraph", "content":[marked]}]}
+        ]})
+        .to_string();
+        let db = test_db();
+        db.with_conn(|conn| {
+            rebuild_scene_authorship_in_tx(conn, "s1", &doc, "now", SceneWrite::Restore)?;
+            let mut stmt = conn.prepare(
+                "SELECT from_pos, to_pos FROM authorship_spans WHERE node_id = 's1'
+                 AND source = 'ai' AND model = 'm' AND chat_msg_id = 'chat'
+                 AND trace_id = 'trace' AND timestamp = 'now' ORDER BY from_pos",
+            )?;
+            let ranges = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(ranges, [(4, 8), (14, 18), (23, 27)]);
+            for body in ["{", r#"{"type":"paragraph"}"#] {
+                rebuild_scene_authorship_in_tx(conn, "s1", &doc, "now", SceneWrite::Restore)?;
+                rebuild_scene_authorship_in_tx(conn, "s1", body, "now", SceneWrite::Edit(&doc))?;
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM authorship_spans WHERE node_id = 's1'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    0
+                );
+            }
+            Ok(())
+        })
+    }
 
     pub(super) fn test_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current schema fixture");

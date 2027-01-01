@@ -556,7 +556,7 @@ fn restore_scene_in_tx(
             payload["excludedAliases"].as_str().unwrap_or("[]"),
         )
     };
-    conn.execute(
+    let updated_at: String = conn.query_row(
         "INSERT INTO tree_nodes (
              id, project_id, parent_id, node_type, title, synopsis, sort_order,
              story_time_order, story_time_label, pov_character_id, location_id,
@@ -565,7 +565,8 @@ fn restore_scene_in_tx(
              chronicle_start_time, chronicle_start_minute, chronicle_start_granularity,
              chronicle_end_time, chronicle_end_minute, chronicle_end_granularity, chronicle_precision
          ) VALUES (?1, ?2, ?3, 'scene', ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+         RETURNING updated_at",
         params![
             new_id,
             project_id,
@@ -593,6 +594,14 @@ fn restore_scene_in_tx(
             date.chronicle_end_granularity.as_deref().unwrap_or("none"),
             date.chronicle_precision.as_deref().unwrap_or("exact"),
         ],
+        |row| row.get(0),
+    )?;
+    crate::scene_body::rebuild_scene_authorship_in_tx(
+        conn,
+        &new_id,
+        content,
+        &updated_at,
+        crate::scene_body::SceneWrite::Create,
     )?;
     let snapshot = Database::execute_with_conn(
         conn,
@@ -607,11 +616,6 @@ fn restore_scene_in_tx(
     .next()
     .map(Value::Object)
     .ok_or_else(|| anyhow::anyhow!("restored Scene was not persisted"))?;
-    let updated_at: String = conn.query_row(
-        "SELECT updated_at FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
-        params![new_id, project_id],
-        |row| row.get(0),
-    )?;
     crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
         conn,
         project_id,
