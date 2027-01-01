@@ -38,12 +38,11 @@ import {
   type ResolvedChatTurnRoute,
 } from "@/features/chat/turn/resolveTurnRoute";
 
-export { buildAgentPayloadMessages } from "./chatAgentPayloadMessages";
 export {
-  contextWindowUsageFromError,
-  stripToolProtocol,
-  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
-};
+  buildAgentPayloadMessages,
+  buildChatPayloadMessages,
+} from "./chatAgentPayloadMessages";
+export { contextWindowUsageFromError, TURN_PAYLOAD_SAFETY_MARGIN_TOKENS };
 
 /**
  * 会話履歴を CLI に渡す単一プロンプトに平坦化する。

@@ -4,6 +4,7 @@ import {
 } from "./chatTurnRouting";
 import {
   buildAgentPayloadMessages,
+  buildChatPayloadMessages,
   contextWindowUsageFromError,
   finalizeConversationTurnPayload,
   finalizedChatTurnContextFields,
@@ -11,7 +12,6 @@ import {
   materializeSystemDeliverySnapshot,
   resolveConversationTurnModelAndBudget,
   snapshotInputTokenRoute,
-  stripToolProtocol,
 } from "./chatTurnPayload";
 import { maybeRunSummarization } from "./chatSummarization";
 import { createAgentSendToLLM } from "./chatAgentSendToLLM";
@@ -41,6 +41,7 @@ import {
   classifyStreamEnd,
   isTruncatedStopReason,
   streamAssistantMetadata,
+  historyToSend,
   sendableHistory,
   continuationReasonAfterTurn,
   agentEndMetadata,
@@ -821,11 +822,8 @@ export function createChatTurnStoreActions(
             if (cancelBeforeTransport()) return;
           }
           if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
-          const summarizedAgentHistory = sendableHistory(agentMessages).filter(
-            (message) =>
-              message.id !== userMsg.id &&
-              message.id !== assistantMsg.id &&
-              !message.isSummarized,
+          const summarizedAgentHistory = historyToSend(agentMessages).filter(
+            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
           );
           const prepared = await prepareContext([
             ...summarizedAgentHistory,
@@ -1440,9 +1438,10 @@ export function createChatTurnStoreActions(
             message.id !== userMsg.id && message.id !== assistantMsg.id,
         );
 
-        // APIペイロードを構築（要約済みメッセージを除外）
         const messagesForApi: ChatMessage[] = [
-          ...priorHistoryMessages.filter((message) => !message.isSummarized),
+          ...historyToSend(currentMessages).filter(
+            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
+          ),
           userMsg,
         ];
 
@@ -1478,12 +1477,7 @@ export function createChatTurnStoreActions(
             chatApiVariant,
             aiSettings?.reasoningEffortOverride ?? undefined,
           );
-        const apiPayload = messagesForApi.map((m) => ({
-          role: m.role,
-          // assistant 履歴の擬似ツール記法を除去してからモデルへ戻す（模倣抑止）。
-          content:
-            m.role === "assistant" ? stripToolProtocol(m.content) : m.content,
-        }));
+        const apiPayload = buildChatPayloadMessages(messagesForApi);
         if (systemPrompt)
           apiPayload.unshift({ role: "system", content: systemPrompt });
         // 画面の contextPlan は準備中の変更で古くなるため、この回の値を使う。

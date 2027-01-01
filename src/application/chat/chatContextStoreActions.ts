@@ -1,4 +1,8 @@
-import { sendableHistory } from "./chatAssistantRowReservation";
+import {
+  buildAgentPayloadMessages,
+  buildChatPayloadMessages,
+} from "./chatAgentPayloadMessages";
+import { historyToSend, sendableHistory } from "./chatAssistantRowReservation";
 import {
   isChatContextPreparationAuthorityCurrent,
   prepareChatContext,
@@ -6,6 +10,7 @@ import {
 } from "./chatContextPreparation";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import { unavailablePromptPreview, type ChatState } from "./chatStoreTypes";
+import { hasSummarizedRows, readUsableSummaries } from "./chatSummaryRestore";
 import {
   resolveCurrentChatTurnPolicy,
   resolveCurrentTurnWebSearchConfig,
@@ -16,6 +21,8 @@ import {
   resolveContextPreparationBudget,
 } from "./chatTurnPayload";
 import { loadAgentToolsSnapshot } from "@/features/chat/agent/toolCatalog";
+import * as chatApi from "@/features/chat/chatApi";
+import type { ChatMessage } from "@/features/chat/chatTypes";
 import {
   trackRecallForPromote,
   type RecallPromoteState,
@@ -148,24 +155,54 @@ export function createChatContextStoreActions(
         mentionedSceneIds?: string[];
         mentionedCodexIds?: string[];
         commandInstruction?: string;
+        omitSystemRows?: boolean;
       },
     ): Promise<string> => {
-      const { messages, agentMode, ragEnabled } = get();
-      const previousMessages = sendableHistory(messages);
+      const before = get();
+      const { activeSessionId, agentMode, ragEnabled } = before;
+      let { messages } = before;
+      if (before.isLoadingMessages)
+        throw new Error("chat conversation is loading");
       const routePolicy = resolveCurrentChatTurnPolicy({
         agentMode,
         ragEnabled,
       });
-      const copyMessages = [
-        ...previousMessages.filter((message) => !message.isSummarized),
-        {
-          id: "copy-outgoing",
-          sessionId: get().activeSessionId ?? "",
-          role: "user" as const,
-          content: userInput,
-          createdAt: new Date().toISOString(),
-        },
-      ];
+      // 送信と同じく、捨てた要約の元の行を並べる。要約を読めない時は今の一覧のまま組む。
+      if (
+        activeSessionId &&
+        !routePolicy.publicWebSearchPath &&
+        hasSummarizedRows(messages)
+      ) {
+        const usable = await readUsableSummaries(
+          chatApi,
+          activeSessionId,
+          messages,
+        ).catch(() => null);
+        const current = get();
+        const shown = new Map(current.messages.map((row) => [row.id, row]));
+        if (
+          current.isLoadingMessages ||
+          contextPromptKey(current) !== contextPromptKey(before) ||
+          // 待つ間に畳んだ返答の要約は、待つ前の一覧には無い。
+          messages.some(
+            ({ id, isSummarized }) =>
+              !isSummarized && shown.get(id)?.isSummarized,
+          )
+        )
+          throw new Error("chat conversation changed while copying");
+        // 待つ間に削除した行は外し、待つ間に送った行は足さない。
+        messages = messages.flatMap(({ id }) => shown.get(id) ?? []);
+        messages = usable?.restore(messages) ?? messages;
+      }
+      const history = historyToSend(messages);
+      const outgoing: ChatMessage = {
+        id: "copy-outgoing",
+        sessionId: activeSessionId ?? "",
+        role: "user",
+        content: userInput,
+        createdAt: new Date().toISOString(),
+      };
+      const copyMessages = [...history, outgoing];
       const parts: string[] = [];
 
       try {
@@ -190,13 +227,19 @@ export function createChatContextStoreActions(
         console.error("[buildPromptForCopy] context fetch failed:", error);
       }
 
-      if (!routePolicy.publicWebSearchPath) {
-        for (const message of previousMessages) {
-          if (message.role === "system") continue;
-          parts.push("[" + message.role + "]\n" + message.content);
-        }
-      }
-      parts.push("[user]\n" + userInput);
+      const body = routePolicy.useAgentPath
+        ? buildAgentPayloadMessages({
+            systemPrompt: "",
+            history: routePolicy.publicWebSearchPath ? [] : history,
+            content: userInput,
+          })
+        : buildChatPayloadMessages(
+            options?.omitSystemRows
+              ? copyMessages.filter(({ role }) => role !== "system")
+              : copyMessages,
+          );
+      for (const { role, content } of body)
+        parts.push("[" + role + "]\n" + content);
       return parts.join("\n\n---\n\n");
     },
     refreshContextLayers: async (opts) => {
@@ -506,9 +549,7 @@ export function createChatContextStoreActions(
         ragEnabled,
       });
       const previewMessages = [
-        ...sendableHistory(get().messages).filter(
-          (message) => !message.isSummarized,
-        ),
+        ...historyToSend(get().messages),
         ...(draft.markdown
           ? [
               {

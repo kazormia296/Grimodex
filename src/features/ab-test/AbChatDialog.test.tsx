@@ -17,6 +17,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
@@ -499,6 +500,52 @@ describe("チャット比較の実行直前の照合", () => {
       ).toEqual([0, 1]);
       expect(build).toHaveBeenCalledOnce();
       expect(mocks.error).not.toHaveBeenCalled();
+    });
+
+    it("前の会話への参照の行は、開く時も組み直す時も入れない", async () => {
+      const before = useChatStore.getState();
+      onTestFinished(() =>
+        useChatStore.setState({
+          messages: before.messages,
+          agentMode: before.agentMode,
+          ragEnabled: before.ragEnabled,
+        }),
+      );
+      useChatStore.setState({
+        agentMode: false,
+        ragEnabled: false,
+        messages: (
+          [
+            ["system", "前の会話への参照"],
+            ["user", "前の依頼"],
+            ["assistant", "前の返答"],
+          ] as const
+        ).map(([role, content]) => ({
+          id: role,
+          sessionId: "chat-a",
+          role,
+          content,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        })),
+      });
+      const { run } = await openComparison();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      expect(build).toHaveBeenCalledTimes(2);
+      const built = await Promise.all(
+        build.mock.results.map(({ value }) => value),
+      );
+      for (const text of [
+        ...built,
+        JSON.stringify(mocks.dispatch.mock.calls),
+      ]) {
+        expect(text).toContain("前の返答");
+        expect(text).not.toContain("前の会話への参照");
+      }
+      // 外へ送らない複写には、送信と同じく入る。
+      expect(
+        await useChatStore.getState().buildPromptForCopy("続き"),
+      ).toContain("[system]\n前の会話への参照");
     });
 
     it("各枠で実行後の保存状態と文脈を照合する", async () => {
@@ -1225,6 +1272,7 @@ describe("チャット比較の実行直前の照合", () => {
       mentionedSceneIds: ["other"],
       mentionedCodexIds: [entry.id],
       commandInstruction: expect.any(String),
+      omitSystemRows: true,
     });
     act(() => {
       editor.commands.setContent("後の下書き");
