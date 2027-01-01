@@ -440,3 +440,18 @@ describe("再点検 3 回目：同じ字が何度も出る引用の切り戻し"
     editor.destroy();
   });
 });
+
+describe("再点検 4 回目：部分の写し", () => {
+  it("引用の一部（会）を離れた所へ貼ると、貼った側の印は外れ、元の引用は一続きのまま", () => {
+    const editor = makeEditor([marked("朝に会う"), text("。")]);
+    applyAnnotationsToEditor(editor, [annOf("a1", "open", 1, 5, "朝に会う")]);
+    const copied = editor.state.doc.slice(3, 4).content;
+    const tr = editor.state.tr.replaceWith(6, 6, copied);
+    tr.setMeta("uiEvent", "paste");
+    tr.setMeta("paste", true);
+    editor.view.dispatch(tr);
+    expect(editor.getText()).toBe("朝に会う。会");
+    expect(runsOf(editor, "a1")).toEqual([{ from: 1, text: "朝に会う" }]);
+    editor.destroy();
+  });
+});

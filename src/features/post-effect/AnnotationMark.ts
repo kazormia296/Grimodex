@@ -2,7 +2,11 @@ import { Mark, mergeAttributes } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
-import { markedInlineNodes, removeAnnotationMarks } from "./annotationSpans";
+import {
+  markedInlineNodes,
+  plainBetween,
+  removeAnnotationMarks,
+} from "./annotationSpans";
 
 /**
  * 一度付けた注釈 id の集合。位置は持たない（位置は文書の印が持つ）。
@@ -36,28 +40,43 @@ function insertedRangesOf(
   return out;
 }
 
-/** 同じ id の印の文字を、文書の順に一つの文字列にする（ルビは base の文字）。 */
-function markedTextOf(doc: ProseMirrorNode, id: string): string {
-  return markedInlineNodes(doc, id)
-    .map((hit) =>
-      doc.textBetween(hit.from, hit.to, "", (leaf: ProseMirrorNode) =>
-        String(leaf.attrs.base ?? ""),
-      ),
-    )
-    .join("");
+/**
+ * 挿入の外にある同じ id の印の文字を、間に文字（挿入された文字を含む）の無いまとまりごとに文字列にする。
+ * 段落の境と、ルビ（保存の引用と同じく文字に数えない）は、まとまりを切らない。
+ */
+function outsideRunsOf(
+  doc: ProseMirrorNode,
+  id: string,
+  inserted: Array<{ from: number; to: number }>,
+): string[] {
+  const pieces: Array<{ from: number; to: number }> = [];
+  for (const hit of markedInlineNodes(doc, id)) {
+    const cuts = inserted
+      .filter((r) => r.from < hit.to && hit.from < r.to)
+      .sort((x, y) => x.from - y.from);
+    let pos = hit.from;
+    for (const r of cuts) {
+      if (r.from > pos)
+        pieces.push({ from: pos, to: Math.min(r.from, hit.to) });
+      pos = Math.max(pos, r.to);
+    }
+    if (pos < hit.to) pieces.push({ from: pos, to: hit.to });
+  }
+  const runs: Array<{ from: number; to: number }> = [];
+  for (const piece of pieces) {
+    const last = runs[runs.length - 1];
+    if (last && plainBetween(doc, last.to, piece.from) === "") {
+      last.to = piece.to;
+    } else {
+      runs.push({ ...piece });
+    }
+  }
+  return runs.map((run) => plainBetween(doc, run.from, run.to));
 }
 
-/** text の中に needle が重ならずに現れる回数。 */
-function countOccurrences(text: string, needle: string): number {
-  let count = 0;
-  for (
-    let at = text.indexOf(needle);
-    at >= 0;
-    at = text.indexOf(needle, at + needle.length)
-  ) {
-    count += 1;
-  }
-  return count;
+/** 段落の境の改行を除いて比べる（保存の引用は段落の境に改行を持つことがある）。 */
+function withoutNewlines(text: string): string {
+  return text.replace(/\n/g, "");
 }
 
 export const AnnotationMark = Mark.create({
@@ -124,9 +143,10 @@ export const AnnotationMark = Mark.create({
                 }
               | undefined;
             if (meta) {
-              next = new Map(next);
-              for (const id of meta.remove ?? []) next.delete(id);
-              for (const { id, quote } of meta.add ?? []) next.set(id, quote);
+              const copy = new Map(next);
+              for (const id of meta.remove ?? []) copy.delete(id);
+              for (const { id, quote } of meta.add ?? []) copy.set(id, quote);
+              next = copy;
             }
             return next;
           },
@@ -159,11 +179,14 @@ export const AnnotationMark = Mark.create({
           let changed = false;
           for (const id of insertedIds) {
             const quote = quotes?.get(id);
-            // 貼った後、同じ id の文字の並びに引用が二つ以上あれば写しとみなし、貼った側の印を外す。
-            // 文字を切って同じ場所に貼り直したときは、引用が一つのままなので残す。
+            // 挿入の外に、引用と同じ文字の並びの印が一つでもあれば、貼った側は写し（貼った文字の印を外す）。
+            // 切って同じ場所に貼り直した時は、外に引用が揃わないので残す。
+            const needle = quote ? withoutNewlines(quote) : "";
             if (
-              !quote ||
-              countOccurrences(markedTextOf(newState.doc, id), quote) < 2
+              !needle ||
+              !outsideRunsOf(newState.doc, id, inserted).some((run) =>
+                withoutNewlines(run).includes(needle),
+              )
             ) {
               continue;
             }
