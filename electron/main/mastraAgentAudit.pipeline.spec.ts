@@ -35,9 +35,10 @@ import {
   buildAiAuditCompletedEvents,
   buildAiAuditDispatchedEvent,
 } from "../shared/aiAuditEvents.js";
-import type {
-  MastraAgentTurnStartRequest,
-  MastraAgentTurnStartResult,
+import {
+  RESERVE_REPLY_ROW,
+  type MastraAgentTurnStartRequest,
+  type MastraAgentTurnStartResult,
 } from "../shared/mastraAgentTurnWire.js";
 import type { NetworkGuard } from "./mastra/agentModel.testSupport.js";
 import {
@@ -718,6 +719,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   // is kept last in this suite.
   beforeEach(() => {
     expect(gate.restricted, "a test after the activating one").toBe(false);
+    sender.send.mockImplementation(answerReplyRow);
   });
   afterAll(async () => {
     const { BrowserWindow } = await import("electron");
@@ -977,6 +979,29 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     ).rows;
   const noop = () => undefined;
   const never = () => false;
+  /** 画面の代わりに、返答の行を用意したと答える。行そのものは各試験が置く。 */
+  function answerReplyRow(
+    _channel: string,
+    event: string,
+    payload: { requestId: string; toolCallId: string; toolName: string },
+  ): boolean {
+    if (
+      event !== "mastra:agent-turn-question" ||
+      payload.toolName !== RESERVE_REPLY_ROW
+    )
+      return false;
+    void route("mastra_agent_turn_answer", {
+      requestId: payload.requestId,
+      result: {
+        toolCallId: payload.toolCallId,
+        name: RESERVE_REPLY_ROW,
+        content: null,
+        summary: "",
+        tokensUsed: 0,
+      },
+    });
+    return true;
+  }
 
   /** Drives one send: the attempt, then the loop when the attempt returns a fallback. */
   async function sendChat(
@@ -1032,7 +1057,8 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       grimodex: { invoke: route, listen: () => noop },
     };
     let requests = 0;
-    sender.send.mockImplementation((_channel, event, payload) => {
+    sender.send.mockImplementation((channel, event, payload) => {
+      if (answerReplyRow(channel, event, payload)) return;
       if (event !== "mastra:agent-turn-question") return;
       requests++;
       policy.armed = true;
