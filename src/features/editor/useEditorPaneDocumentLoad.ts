@@ -89,7 +89,7 @@ import {
   useFocusedContentEditorStore,
 } from "@/store/focusedContentEditorStore";
 import { hasPendingNir1EvidenceNavigation } from "@/features/related-scenes/nir1EvidenceNavigation";
-import { revealJumpTarget } from "./revealJumpTarget";
+import { revealJumpTarget, selectAndReveal } from "./revealJumpTarget";
 import { handlePreSwitchFlushFailure } from "@/features/editor/document/editorSwitchPolicy";
 import type { RefObject } from "react";
 import type { EditorInstanceId } from "./document/documentKey";
@@ -950,16 +950,7 @@ export function useEditorPaneDocumentLoad({
           requestAnimationFrame(() => {
             if (cancelled) return;
             const ed = editorRef.current;
-            if (!ed) return;
-            const docSize = ed.state.doc.content.size;
-            if (fJump.toPos > docSize) {
-              revealJumpTarget(ed);
-              return;
-            }
-            const from = Math.min(fJump.fromPos, Math.max(0, docSize - 1));
-            const to = Math.min(fJump.toPos, Math.max(0, docSize - 1));
-            ed.chain().setTextSelection({ from, to }).run();
-            revealJumpTarget(ed);
+            if (ed) selectAndReveal(ed, fJump);
           });
         } else if (sJump && !cancelled) {
           requestAnimationFrame(() => {

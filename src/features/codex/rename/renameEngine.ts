@@ -45,6 +45,7 @@ import {
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { publishForeshadowsMovedWithBody } from "@/features/foreshadow/authoritativeRows";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
@@ -626,6 +627,7 @@ export async function applyRenamePropagation(
             originalUndoJournalId = undoJournalId;
           }
           setInverseVersions(forward, undoUpdates, result);
+          publishForeshadowsMovedWithBody(result);
           return result;
         },
         project: async () => {
@@ -656,6 +658,7 @@ export async function applyRenamePropagation(
             },
           });
           setInverseVersions(undoUpdates, forward, result);
+          publishForeshadowsMovedWithBody(result);
           return result;
         },
         project: async () => {

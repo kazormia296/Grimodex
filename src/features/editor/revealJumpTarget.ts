@@ -1,6 +1,21 @@
 import type { Editor } from "@tiptap/react";
 
+import { markRangeIn } from "./anchorLoads";
 import { hasFocusedOtherInput } from "./useRequestedEditorFocus";
+
+/** 保存された範囲を選んで見せる。端が字の途中なら、その字を含めて選ぶ。 */
+export function selectAndReveal(
+  editor: Editor,
+  { fromPos, toPos }: { fromPos: number; toPos: number },
+): void {
+  const { doc } = editor.state;
+  if (toPos <= doc.content.size) {
+    editor.commands.setTextSelection(
+      markRangeIn(doc, fromPos, toPos) ?? { from: fromPos, to: toPos },
+    );
+  }
+  revealJumpTarget(editor);
+}
 
 /**
  * ジャンプ先を画面に出す。別の入力欄で打っていなければ本文へ焦点を移す。
