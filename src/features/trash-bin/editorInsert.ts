@@ -10,7 +10,8 @@ import type { Editor, JSONContent } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { readStoredBody } from "@/features/editor/document/readStoredBody";
+import { isCodexMentionAttrs } from "@/features/codex/context/codexMentionText";
 import { snippetBodyText } from "./snippetBodyText";
 import type {
   CodexEntryPayload,
@@ -100,9 +101,32 @@ function structureItemSource(item: TrashItemData): AuthorshipSource {
     : "human";
 }
 
-function containsRuby(node: JSONContent): boolean {
+/**
+ * 言及（mention）の文字。今の名前（names）を優先し、名前の表に無い id（削除済みなど）は
+ * 保存された label、label も無ければ id に落とす。挿入は作者の本文を写すので、文字を黙って欠かさない。
+ * AI へ渡す経路からは呼ばない（AI の規則は codexMentionText）。
+ */
+export function mentionInsertText(
+  attrs: Record<string, unknown> | null | undefined,
+  names: ReadonlyMap<string, string>,
+): string {
+  if (isCodexMentionAttrs(attrs ?? undefined) && attrs?.id != null) {
+    const name = names.get(String(attrs.id));
+    if (name) return `@${name}`;
+  }
+  const label =
+    typeof attrs?.label === "string" && attrs.label !== ""
+      ? attrs.label
+      : attrs?.id;
+  return label == null || label === "" ? "" : `@${String(label)}`;
+}
+
+/** ルビか言及を含む（どちらも読みや文字を残す rich 経路が要る）。 */
+function containsRichLeaf(node: JSONContent): boolean {
   return (
-    node.type === "ruby" || (node.content ?? []).some((c) => containsRuby(c))
+    node.type === "ruby" ||
+    node.type === "mention" ||
+    (node.content ?? []).some((c) => containsRichLeaf(c))
   );
 }
 
@@ -110,6 +134,8 @@ function containsRuby(node: JSONContent): boolean {
 interface RubyInsertOptions {
   allowRuby: boolean;
   allowHardBreak: boolean;
+  /** 言及の文字（名前の表を使う）。 */
+  mentionText: (attrs: Record<string, unknown>) => string;
   /** 行として読む型か（schema の textblock。ビートなど inline を持つ型も含む）。 */
   isTextblock: (type: string) => boolean;
 }
@@ -120,6 +146,10 @@ function inlineRubyContent(
   source: AuthorshipSource,
   opts: RubyInsertOptions,
 ): JSONContent[] {
+  if (node.type === "mention") {
+    const text = opts.mentionText(node.attrs);
+    return text ? [authoredContent(text, source)] : [];
+  }
   if (node.type === "ruby") {
     const base = String(node.attrs?.base ?? "");
     const annotation = String(node.attrs?.annotation ?? "");
@@ -156,7 +186,7 @@ function textblockLines(
 ): JSONContent[][] {
   // 挿入先に無い型（ビートなど）でも、直下に文字かルビを持つ node は 1 行として扱う。
   const holdsInline = (node.content ?? []).some(
-    (c) => c.type === "text" || c.type === "ruby",
+    (c) => c.type === "text" || c.type === "ruby" || c.type === "mention",
   );
   if (opts.isTextblock(node.type ?? "") || holdsInline) {
     return [
@@ -171,16 +201,15 @@ function textblockLines(
  * ルビを含まない本文や doc 以外は null を返し、文字列の経路を使う。
  */
 function snippetRubyInsert(
-  raw: string | null | undefined,
+  doc: JSONContent | "",
   source: AuthorshipSource,
   place: { inCode: boolean; opts: RubyInsertOptions },
 ): { content: JSONContent[]; expected: string } | null {
-  const doc = tiptapContentFromDb(raw);
-  if (typeof doc === "string" || doc.type !== "doc") return null;
-  const root = doc as JSONContent;
-  if (!containsRuby(root)) return null;
-  // 欠けの基準は、変換の前の文字（通常の文字とルビの親文字）から取る。
-  const expected = allParentText(root);
+  if (!doc || doc.type !== "doc") return null;
+  const root = doc;
+  if (!containsRichLeaf(root)) return null;
+  // 欠けの基準は、変換の前の文字（通常の文字・ルビの親文字・言及の文字）から取る。
+  const expected = allParentText(root, place.opts.mentionText);
   const lines = (root.content ?? []).flatMap((block) =>
     textblockLines(block, source, place.opts),
   );
@@ -203,10 +232,16 @@ function snippetRubyInsert(
 }
 
 /** 本文のすべての文字とルビの親文字を、順に集める（構造は見ない）。 */
-function allParentText(node: JSONContent): string {
+function allParentText(
+  node: JSONContent,
+  mentionText: (attrs: Record<string, unknown>) => string,
+): string {
+  if (node.type === "mention") return mentionText(node.attrs ?? {});
   if (node.type === "ruby") return String(node.attrs?.base ?? "");
   if (node.type === "text") return node.text ?? "";
-  return (node.content ?? []).map(allParentText).join("");
+  return (node.content ?? [])
+    .map((c) => allParentText(c, mentionText))
+    .join("");
 }
 
 /** 挿入用の content の、文字数を数える元になる文字（ルビは親文字、改行は 0）。 */
@@ -275,6 +310,7 @@ function placeInsertContent(
   editor: Editor,
   content: JSONContent[],
   expectedText: string,
+  mentionText: (attrs: Record<string, unknown>) => string,
 ): number {
   const expected = expectedText.replace(/\n/g, "");
   if (!expected) return 0;
@@ -285,7 +321,12 @@ function placeInsertContent(
   const parentOnly = (leaf: {
     type: { name: string };
     attrs: Record<string, unknown>;
-  }) => (leaf.type.name === "ruby" ? String(leaf.attrs.base ?? "") : "");
+  }) =>
+    leaf.type.name === "ruby"
+      ? String(leaf.attrs.base ?? "")
+      : leaf.type.name === "mention"
+        ? mentionText(leaf.attrs)
+        : "";
   // 取り消しを使わない。置く前の tr で親文字を確かめ、欠けるなら送らずに 0 を返す。
   // 欠けた変更は本文にも履歴にも残らない（直前の作者の編集は触らない）。
   try {
@@ -330,9 +371,12 @@ function placeInsertContent(
 export function insertTrashItemIntoEditor(
   editor: Editor,
   item: TrashItemData,
+  names: ReadonlyMap<string, string> = new Map(),
 ): number {
+  const mentionText = (attrs: Record<string, unknown>) =>
+    mentionInsertText(attrs, names);
   const insert = (content: JSONContent[], expectedText: string) =>
-    placeInsertContent(editor, content, expectedText);
+    placeInsertContent(editor, content, expectedText, mentionText);
   const insertInline = (content: InsertContent[]) =>
     insert(content, content.map(plainOfContent).join(""));
   // ルビを置けるのは、挿入先の schema に ruby があり、コードブロックの外にいる時だけ。
@@ -363,11 +407,11 @@ export function insertTrashItemIntoEditor(
   if (item.subKind === "snippet") {
     // ルビのある断片は、読みを残してルビとして入れ直す（ルビを置けない所では親文字だけ）。
     const rich = snippetRubyInsert(
-      (item.payload as SnippetPayload).body,
+      readStoredBody((item.payload as SnippetPayload).body),
       source,
       {
         inCode,
-        opts: { allowRuby, allowHardBreak, isTextblock },
+        opts: { allowRuby, allowHardBreak, isTextblock, mentionText },
       },
     );
     if (rich) return insert(rich.content, rich.expected);

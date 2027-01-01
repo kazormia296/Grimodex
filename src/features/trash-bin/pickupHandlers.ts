@@ -136,7 +136,14 @@ export async function dispatchDrop(
         message: i18next.t("inlineAi.peerLocked"),
       };
     }
-    const inserted = insertTrashItemIntoEditor(editor, item);
+    // 言及の文字は今の名前を使う（作品の全件が読み込まれている時だけ。無ければ保存された label）。
+    const codex = useCodexStore.getState();
+    const names = new Map(
+      codex.completionTargetsProjectId === getCurrentProjectId()
+        ? codex.completionTargets.map((row) => [row.id, row.name] as const)
+        : [],
+    );
+    const inserted = insertTrashItemIntoEditor(editor, item, names);
     if (inserted === 0) {
       return {
         ok: false,

@@ -322,6 +322,70 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     expect(parentText(editor)).toBe("直前");
   });
 
+  it("言及（ルビの無い段落）の文字は、前後の文字と一緒に 1 文字も欠けず入り、取り消し 1 回で外れる", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c1","label":"太郎","kind":"codex"}},{"type":"text","text":"後"}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(5);
+    expect(parentText(editor)).toBe("前@太郎後");
+    editor.commands.undo();
+    expect(parentText(editor)).toBe("");
+  });
+
+  it("言及（挿入先に無い型の中）の文字は、行の順を保って全部入る", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"sceneBeat","attrs":{"id":"q"},"content":[{"type":"text","text":"甲"},{"type":"mention","attrs":{"id":"c2","label":"乙","kind":"codex"}}]},{"type":"paragraph","content":[{"type":"text","text":"丙"}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(4);
+    expect(parentText(editor)).toBe("甲@乙丙");
+  });
+
+  it("言及の文字は今の名前を使う（保存された label が古くても、今の名前で入る）", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c1","label":"太郎","kind":"codex"}},{"type":"text","text":"後"}]}]}',
+    );
+    expect(
+      insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+    ).toBe(5);
+    expect(parentText(editor)).toBe("前@次郎後");
+  });
+
+  it("言及の id が名前の表に無い（削除した項目）は、保存された label で入る", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c1","label":"太郎","kind":"codex"}},{"type":"text","text":"後"}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(5);
+    expect(parentText(editor)).toBe("前@太郎後");
+  });
+
+  it("label の無い言及は、id で入る（空にしない）", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c3","kind":"codex"}},{"type":"text","text":"後"}]}]}',
+    );
+    expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(5);
+    expect(parentText(editor)).toBe("前@c3後");
+  });
+
+  it("ルビと言及が両方ある断片は、読みの親文字と言及の文字を欠かさず入る", () => {
+    const item = makeSnippetItem(
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}},{"type":"text","text":"の"},{"type":"mention","attrs":{"id":"c1","label":"太郎","kind":"codex"}}]}]}',
+    );
+    expect(
+      insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+    ).toBe(6);
+    expect(parentText(editor)).toBe("漢字の@次郎");
+  });
+
+  it("保存された HTML の断片の言及も、今の名前で入る", () => {
+    const item = makeSnippetItem(
+      '<p>前<span data-type="mention" data-id="c1" data-label="太郎">@太郎</span>後</p>',
+    );
+    expect(
+      insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+    ).toBe(5);
+    expect(parentText(editor)).toBe("前@次郎後");
+  });
+
   it("ルビの断片の挿入は、取り消し 1 回で元に戻る", () => {
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"ruby","attrs":{"base":"漢字","annotation":"かんじ"}}]}]}',
