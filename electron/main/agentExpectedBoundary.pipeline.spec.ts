@@ -20,7 +20,10 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import { AGENT_APPROVAL_CAPABILITY_TTL_MS } from "./agentApprovalExchange.js";
-import type { AgentEventDeleteExpected } from "./agentApprovalProtectedTools.js";
+import type {
+  AgentApprovalExpected,
+  AgentEventDeleteExpected,
+} from "./agentApprovalProtectedTools.js";
 import {
   agentAuthorityRequestId,
   agentToolInputDigest,
@@ -31,9 +34,20 @@ import { createProfileEgressGate } from "./profileEgress.js";
 
 // 試験の命令名は定数から渡す（既存の pipeline spec と同じ書き方）。
 const AGENT_EVENT_CREATE = "agent_event_create";
+const AGENT_EVENT_UPDATE = "agent_event_update";
+const AGENT_SCENE_EVENT_LINK = "agent_scene_event_link";
 const AGENT_EVENT_RELATION_ADD = "agent_event_relation_add";
 const AGENT_EVENT_DELETE = "agent_event_delete";
 type DeleteCommand = typeof AGENT_EVENT_DELETE | "event_delete";
+
+interface ApprovedWrite {
+  toolName: "stamp_scene_event" | "add_event_relation";
+  cmd: typeof AGENT_SCENE_EVENT_LINK | typeof AGENT_EVENT_RELATION_ADD;
+  writer: "agentSceneEventLink" | "agentEventRelationAdd";
+  modelInput: Record<string, string>;
+  approved: AgentApprovalExpected;
+  current: (eventVersion: number) => Record<string, unknown>;
+}
 
 type Invoke = (event: unknown, cmd: string, args: unknown) => Promise<Envelope>;
 const mocks = vi.hoisted(() => ({ handlers: new Map<string, Invoke>() }));
@@ -143,11 +157,11 @@ async function fixture(senderId: number) {
     startTime: 0,
     title: "target",
   })) as { version: number };
-  await seed(AGENT_EVENT_CREATE, "create-effect", {
-    eventId: "effect-event",
-    startTime: 1,
-    title: "effect",
-  });
+  const { version: neighborVersion } = (await seed(
+    AGENT_EVENT_CREATE,
+    "create-effect",
+    { eventId: "effect-event", startTime: 1, title: "effect" },
+  )) as { version: number };
   await seed(AGENT_EVENT_RELATION_ADD, "link-events", {
     causeEventId: eventId,
     effectEventId: "effect-event",
@@ -288,6 +302,95 @@ async function fixture(senderId: number) {
     }>;
   }
   return { invoke, agentDelete, manualCreate, query };
+
+  const readRows = async <T>(sql: string, params: unknown[]) =>
+    (JSON.parse(await backend.dbExecute(sql, params, "all")) as { rows: T[] })
+      .rows;
+  const counts = () =>
+    readRows<Record<string, number>>(
+      `SELECT (SELECT COUNT(*) FROM scene_events WHERE event_id = ?1) AS links,
+              (SELECT COUNT(*) FROM event_relations WHERE effect_event_id = ?1) AS relations,
+              (SELECT COUNT(*) FROM change_events WHERE project_id = ?2) AS changes,
+              (SELECT COUNT(*) FROM undo_journal WHERE project_id = ?2) AS journals`,
+      [eventId, projectId],
+    );
+  async function expectStaleWriteRejected(write: ApprovedWrite) {
+    const input = {
+      senderId,
+      projectId,
+      toolName: write.toolName,
+      toolCallId: "write-call",
+      executionId: "write-execution",
+      chatMessageId: "write-message",
+      model: null,
+      modelInput: write.modelInput,
+    };
+    const canonicalInputDigest = agentToolInputDigest(
+      input.toolName,
+      input.modelInput,
+    );
+    if (!canonicalInputDigest) throw new Error(`${write.toolName} input`);
+    const prepared = prepareAgentAuthorityCapability({
+      ...input,
+      canonicalInputDigest,
+      ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+      origin: "approval-exchange",
+      approvedTarget: { baseVersions: null, expected: write.approved },
+      stillApproved: () => true,
+    });
+    if (!prepared) throw new Error(`${write.toolName} capability`);
+    onTestFinished(prepared.revoke);
+    prepared.activate();
+    const { grant } = prepared;
+
+    // 許可を有効にした後に、対象の出来事の版を進める。
+    const updated = (await seed(AGENT_EVENT_UPDATE, "update-target", {
+      eventId,
+      baseVersion: version,
+      title: "target updated",
+    })) as { version: number };
+    expect(updated.version).toBeGreaterThan(version);
+    const before = await counts();
+    expect(before).toMatchObject([{ links: 0, relations: 0 }]);
+
+    const handler = mocks.handlers.get(IPC.invoke);
+    if (!handler) throw new Error("IPC.invoke");
+    const spy = vi.spyOn(backend, write.writer);
+    const result = await handler({ sender }, write.cmd, {
+      payload: {
+        ...write.modelInput,
+        projectId,
+        sessionId: "writer-session",
+        expected: write.current(updated.version),
+        origin: "ai-apply",
+        requestId: agentAuthorityRequestId(input),
+        toolCallId: input.toolCallId,
+        chatMessageId: grant.chatMessageId,
+        executionId: grant.executionId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        agentAuthorityCapability: grant.capability,
+      },
+    });
+
+    expect(spy, result.ok ? write.cmd : result.error).toHaveBeenCalledTimes(1);
+    const bound = spy.mock.calls[0]![0] as Record<string, unknown>;
+    const { kind: _kind, ...approvedSnapshot } = write.approved;
+    expect(bound.expected).toStrictEqual(approvedSnapshot);
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("version conflict"),
+    });
+    expect(await counts()).toEqual(before);
+  }
+  return {
+    invoke,
+    agentDelete,
+    expectStaleWriteRejected,
+    readRows,
+    projectId,
+    version,
+    neighborVersion,
+  };
 }
 
 it("交換由来でない呼び出しは画面の期待状態を Native に渡さない", async () => {
@@ -326,4 +429,48 @@ it("手動の作成は router を通り、main が束ねた authority を Native
     "manual-event",
   ]);
   expect(rows).toStrictEqual([{ id: "manual-event", title: "手動の出来事" }]);
+});
+
+it("交換由来の紐付けは、承認の後に出来事の版が進んでいれば Native が受け付けない", async () => {
+  const { expectStaleWriteRejected, readRows, projectId, version } =
+    await fixture(4);
+  const [scene] = await readRows<{ id: string }>(
+    "SELECT id FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' ORDER BY id LIMIT 1",
+    [projectId],
+  );
+  if (!scene) throw new Error("sample scene");
+  await expectStaleWriteRejected({
+    toolName: "stamp_scene_event",
+    cmd: AGENT_SCENE_EVENT_LINK,
+    writer: "agentSceneEventLink",
+    modelInput: { sceneId: scene.id, eventId },
+    approved: {
+      kind: "scene_event_link",
+      linkIncarnation: null,
+      eventVersion: version,
+    },
+    current: (eventVersion) => ({ linkIncarnation: null, eventVersion }),
+  });
+});
+
+it("交換由来の関係の追加は、承認の後に出来事の版が進んでいれば Native が受け付けない", async () => {
+  const { expectStaleWriteRejected, version, neighborVersion } =
+    await fixture(5);
+  await expectStaleWriteRejected({
+    toolName: "add_event_relation",
+    cmd: AGENT_EVENT_RELATION_ADD,
+    writer: "agentEventRelationAdd",
+    modelInput: { causeEventId: "effect-event", effectEventId: eventId },
+    approved: {
+      kind: "event_relation",
+      related: false,
+      causeVersion: neighborVersion,
+      effectVersion: version,
+    },
+    current: (effectVersion) => ({
+      related: false,
+      causeVersion: neighborVersion,
+      effectVersion,
+    }),
+  });
 });
