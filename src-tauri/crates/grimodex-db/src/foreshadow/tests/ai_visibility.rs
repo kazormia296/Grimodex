@@ -1,4 +1,8 @@
 use super::*;
+use crate::agent_writes::{
+    agent_foreshadow_update_with_request_impl, renderer_agent_foreshadow_update_impl,
+    tests::renderer_agent_context, AgentForeshadowUpdatePayload,
+};
 
 const CASES: &str = include_str!("../../../tests/fixtures/foreshadow_ai_visibility_cases.json");
 
@@ -11,9 +15,12 @@ fn cases(fixture: &Value) -> &[Value] {
 }
 
 fn seeded() -> anyhow::Result<(Database, Value)> {
+    seed(test_db())
+}
+
+fn seed(db: Database) -> anyhow::Result<(Database, Value)> {
     let fixture: Value = serde_json::from_str(CASES)?;
     assert_eq!(fixture["schemaVersion"], 1);
-    let db = test_db();
     db.with_conn(|conn| {
         conn.execute_batch(
             "INSERT INTO projects (id, title) VALUES ('project', 'Story'), ('other', 'Other');",
@@ -83,6 +90,136 @@ fn open_list_follows_the_setup_placement_cases() -> anyhow::Result<()> {
         column(&listed.foreshadows, "id"),
         visible_ids(&fixture, |_| true)
     );
+    Ok(())
+}
+
+#[test]
+fn only_ai_label_rows_omit_excluded_and_archived_setups() -> anyhow::Result<()> {
+    let (db, _) = seeded()?;
+    let id = "excluded-note-and-scene";
+    let open = || list_open_for_context(&db, "project".into());
+    let author = || list_with_labels(&db, "project".into());
+    let rows = |list: ForeshadowListWithLabelsResponse, id: &str| {
+        list.setups
+            .into_iter()
+            .filter(|s| s["foreshadow_id"] == id)
+            .collect::<Vec<_>>()
+    };
+    db.execute(
+        "UPDATE foreshadow_setups SET strength = 'subtle' WHERE scene_id = 'excluded-note'",
+        &[],
+        "run",
+    )?;
+    let before = rows(open()?, id);
+    assert_eq!(rows(author()?, id).len(), 2);
+    let context = get_scene_context(&db, "payoff".into())?.setup_scene_rows;
+    db.execute(
+        "DELETE FROM foreshadow_setups WHERE foreshadow_id = ? AND scene_id = 'excluded-note'",
+        &[json!(id)],
+        "run",
+    )?;
+    assert_eq!(rows(author()?, id).len(), 1);
+    assert_eq!(before, rows(open()?, id));
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        context,
+        get_scene_context(&db, "payoff".into())?.setup_scene_rows
+    );
+    assert_eq!(rows(open()?, "suppress-note").len(), 1);
+    assert!(rows(open()?, "archived-scene-only").is_empty());
+    Ok(())
+}
+
+fn update(db: &Database, surface: &str, id: &str) -> anyhow::Result<Value> {
+    let request = format!("update-{surface}-{id}");
+    let payload: AgentForeshadowUpdatePayload = serde_json::from_value(json!({
+        "requestId": request, "projectId": "project", "sessionId": "session",
+        "foreshadowId": id, "baseVersion": 0, "loadBearing": "critical"
+    }))?;
+    if surface == "in-app-agent" {
+        renderer_agent_foreshadow_update_impl(
+            db,
+            payload,
+            renderer_agent_context(&request, &format!("{request}:event")),
+        )
+    } else {
+        agent_foreshadow_update_with_request_impl(db, payload, &request, surface)
+    }
+}
+
+fn assert_rejected(db: &Database, surface: &str) -> anyhow::Result<()> {
+    let state = || -> anyhow::Result<_> {
+        let tables = [
+            "foreshadows",
+            "undo_journal",
+            "change_events",
+            "narrative_change_events",
+            "narrative_field_authority",
+        ];
+        Ok((
+            get(db, "suppress-note".into())?,
+            tables.map(|t| table_count(db, t)),
+        ))
+    };
+    let before = state()?;
+    let missing = update(db, surface, "missing").unwrap_err().to_string();
+    assert_eq!(missing, "foreshadow not found in project");
+    let denied = update(db, surface, "suppress-note").unwrap_err();
+    assert_eq!(format!("{denied:#}"), missing);
+    assert_eq!(state()?, before);
+    Ok(())
+}
+
+const EXCLUDE: &str = "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'suppress-note'";
+
+#[test]
+fn update_rechecks_visibility_in_the_writer() -> anyhow::Result<()> {
+    let (db, _) = seeded()?;
+    let open = list_open_for_context(&db, "project".into())?;
+    assert!(column(&open.foreshadows, "id").contains("suppress-note"));
+    db.execute(EXCLUDE, &[], "run")?;
+    assert_rejected(&db, "in-app-agent")?;
+    assert_rejected(&db, "mcp")
+}
+
+#[test]
+fn update_rechecks_exclusion_committed_by_a_second_connection() -> anyhow::Result<()> {
+    let path = std::env::temp_dir().join(format!("foreshadow-{}.db", uuid::Uuid::new_v4()));
+    let db = Database::new(&path)?;
+    db.migrate()?;
+    let (db, _) = seed(db)?;
+    let open = list_open_for_context(&db, "project".into())?;
+    assert!(column(&open.foreshadows, "id").contains("suppress-note"));
+    let author = Connection::open(&path)?;
+    assert_eq!(author.execute(EXCLUDE, [])?, 1);
+    assert_rejected(&db, "mcp")?;
+    drop(author);
+    drop(db);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn visible_updates_and_author_surfaces_keep_their_behavior() -> anyhow::Result<()> {
+    for surface in ["in-app-agent", "mcp", "manual", "import"] {
+        let (db, _) = seeded()?;
+        for id in [
+            "scene",
+            "no-setup",
+            "suppress-note",
+            "excluded-note-and-scene",
+        ] {
+            assert_eq!(update(&db, surface, id)?["version"], 1, "{surface}: {id}");
+        }
+        if matches!(surface, "manual" | "import") {
+            assert_eq!(update(&db, surface, "one-excluded-note")?["version"], 1);
+        } else {
+            let receipt = update(&db, surface, "suppress-note")?;
+            db.execute(EXCLUDE, &[], "run")?;
+            // 道具の事前確認を通らない直接の再送では、取引内の既存の結果が先。
+            assert_eq!(update(&db, surface, "suppress-note")?, receipt);
+        }
+    }
     Ok(())
 }
 

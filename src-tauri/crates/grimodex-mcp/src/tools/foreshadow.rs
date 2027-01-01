@@ -708,6 +708,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_foreshadow_rechecks_visibility_before_replay() {
+        let server = placed_foreshadow("suppress");
+        let params = || UpdateForeshadowParams {
+            request_id: "same-update".into(),
+            ..rename("f1", 0)
+        };
+        let first = update_foreshadow(&server, params()).await.unwrap();
+        let replay = update_foreshadow(&server, params()).await.unwrap();
+        assert_eq!(result_json(&first), result_json(&replay));
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'n1'",
+                [],
+            )
+            .unwrap();
+        let missing = update_foreshadow(&server, rename("missing", 0))
+            .await
+            .unwrap_err();
+        let denied = update_foreshadow(&server, params()).await.unwrap_err();
+        assert_eq!(denied, missing);
+        assert_eq!(denied.message, "internal error");
+    }
+
+    #[tokio::test]
     async fn update_foreshadow_tool_is_tracked() {
         let server = make_writable_server();
         seed_foreshadow(&server, "f1", "Original");
