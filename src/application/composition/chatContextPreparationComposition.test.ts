@@ -39,6 +39,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import type { EventRow } from "@/features/chronicle/api";
@@ -62,6 +63,7 @@ import {
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import type { ChatSummary } from "@/features/chat/chatTypes";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { serializeSceneWrite } from "@/features/tree/pendingSceneWrites";
 
@@ -83,6 +85,7 @@ const m = vi.hoisted(() => ({
   tools: null as { name: string }[] | null,
   latest: vi.fn(),
   closed: vi.fn(),
+  summaries: vi.fn(async (): Promise<ChatSummary[]> => []),
   treeNode: vi.fn(),
   listNodes: vi.fn(),
   listAllNodes: vi.fn(),
@@ -229,7 +232,7 @@ vi.mock("@/features/chat/chatApi", async (original) => ({
   listPinnedCodexEntries: m.pinned,
   listPinnedSnippetEntries: async () => [],
   listPinnedStickyEntries: async () => [],
-  listSummaries: async () => [],
+  listSummaries: m.summaries,
 }));
 vi.mock("@/features/chat/semanticRecall", async (original) => ({
   ...(await original()),
@@ -3644,6 +3647,46 @@ describe("ノートの AI コンテキスト設定", () => {
       expect(m.visibleCodexForAi).not.toHaveBeenCalled();
     });
   });
+
+  it.each([
+    ["場面", {}],
+    [
+      "作品",
+      {
+        effectiveSceneId: null,
+        activeSceneId: "",
+        chatScope: "project" as const,
+      },
+    ],
+  ])(
+    "%sの会話の要約は 1 回だけ入れ、範囲を絞る再開では読まない",
+    async (_, scope) => {
+      seedTree([], []);
+      m.summaries.mockResolvedValue([
+        {
+          id: "summary-1",
+          sessionId: "session",
+          summary: "保存された要約",
+          sourceMessageIds: ["source-1"],
+          sourceMsgCount: 1,
+          generation: 1,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ]);
+      onTestFinished(() => void m.summaries.mockReset().mockResolvedValue([]));
+      const { prompt } = await prepare({ ...scope, sessionId: "session" });
+      expect(prompt.split("保存された要約")).toHaveLength(2);
+
+      m.summaries.mockClear();
+      const bounded = await prepare({
+        ...scope,
+        sessionId: "session",
+        omitUnboundedConversationContext: true,
+      });
+      expect(systemText(bounded)).not.toContain("保存された要約");
+      expect(m.summaries).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ["画面は言及、保存は除外", "mentioned", "hidden"],
