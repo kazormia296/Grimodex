@@ -173,7 +173,11 @@ interface PlotThreadState {
    */
   plansReadable: boolean;
   addPlan: (threadId: string, fields: PlanFields) => Promise<void>;
-  updatePlan: (id: string, patch: Partial<PlanFields>) => Promise<void>;
+  updatePlan: (
+    id: string,
+    patch: Partial<PlanFields>,
+    options?: { preexistingDraft?: boolean },
+  ) => Promise<void>;
   deletePlan: (id: string) => Promise<void>;
   links: PlotThreadLinkRow[];
   branches: PlotThreadBranchRow[];
@@ -553,27 +557,45 @@ async function changePlan(
   id: string,
   before: PlotThreadPlan | undefined,
   after: PlotPlanInput | undefined,
+  options?: { preexistingDraft?: boolean },
 ) {
   // 読めなかった予定は、読めている予定の代わりに書き換えない。
-  if (!get().plansReadable) return;
+  if (!get().plansReadable) {
+    if (options) throw plansUnreadableError();
+    return;
+  }
   const authority = captureBoundPlotAuthority(get());
-  if (!authority || (!before && !after)) return;
+  if (!authority || (!before && !after)) {
+    if (options) throw new Error("Plot plan draft target is unavailable");
+    return;
+  }
   const { projectId } = authority;
   // 履歴で同じ行を作り直すたびに、元の追加とは別の要求にする。
   let createRequestId = before ? undefined : id;
-  const apply = async (from?: PlotPlanInput, to?: PlotPlanInput) => {
+  const apply = async (
+    from?: PlotPlanInput,
+    to?: PlotPlanInput,
+    draft?: typeof options,
+  ) => {
     if (!get().plansReadable) throw plansUnreadableError();
-    const outcome = await runAuthoritativeMutation(authority, async () => {
-      if (!from && to) {
-        createRequestId ??= crypto.randomUUID();
-        return createPlotThreadPlan(projectId, to, createRequestId);
-      }
-      const live = requiredCurrentPlotRow(get().plans, id, "plot plan");
-      if (to) return updatePlotThreadPlan(projectId, to, live.version);
-      await deletePlotThreadPlan(projectId, id, live.version);
-      return null;
-    });
-    if (outcome.status !== "current") return false;
+    const outcome = await runAuthoritativeMutation(
+      authority,
+      async () => {
+        if (!from && to) {
+          createRequestId ??= crypto.randomUUID();
+          return createPlotThreadPlan(projectId, to, createRequestId);
+        }
+        const live = requiredCurrentPlotRow(get().plans, id, "plot plan");
+        if (to) return updatePlotThreadPlan(projectId, to, live.version);
+        await deletePlotThreadPlan(projectId, id, live.version);
+        return null;
+      },
+      draft,
+    );
+    if (outcome.status !== "current") {
+      if (draft) throw new Error("Plot plan draft authority changed");
+      return false;
+    }
     createRequestId = undefined;
     if (!from && get().plans.some((p) => p.id === id)) return false;
     const plans = get().plans.filter((p) => p.id !== id);
@@ -587,7 +609,7 @@ async function changePlan(
     set({ plans });
     return true;
   };
-  if (!(await apply(before, after))) return;
+  if (!(await apply(before, after, options))) return;
   recordPlotHistory(
     {
       label: i18next.t(
@@ -713,9 +735,16 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
       throw error;
     }
   },
-  updatePlan: async (id, patch) => {
+  updatePlan: async (id, patch, options) => {
     const before = get().plans.find((p) => p.id === id);
-    if (before) await changePlan(get, set, id, before, { ...before, ...patch });
+    await changePlan(
+      get,
+      set,
+      id,
+      before,
+      before && { ...before, ...patch },
+      options,
+    );
   },
   deletePlan: (id) =>
     changePlan(

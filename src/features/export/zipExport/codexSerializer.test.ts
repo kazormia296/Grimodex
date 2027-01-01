@@ -125,6 +125,26 @@ describe("serializeCodexEntries の Notes", () => {
   });
 });
 
+describe("serializeCodexEntries の本文", () => {
+  it("「{」で始まる平文の本文は、写しを止めない", () => {
+    expect(() =>
+      serializeCodexEntries(
+        [fakeEntry({ content: "{主人公}は走った" })],
+        DEFAULT_ZIP_EXPORT_SETTINGS,
+      ),
+    ).not.toThrow();
+  });
+
+  it("描画できない doc の本文は、写しを止める", () => {
+    expect(() =>
+      serializeCodexEntries(
+        [fakeEntry({ content: '{"type":"doc","content":[null]}' })],
+        DEFAULT_ZIP_EXPORT_SETTINGS,
+      ),
+    ).toThrow();
+  });
+});
+
 describe("serializeCodexEntries のフォルダ名", () => {
   it.each([
     ["character", "character"],

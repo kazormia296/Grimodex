@@ -1021,6 +1021,43 @@ async function useActualResume() {
   mocks.resume.mockImplementation(resumeAgentRun);
 }
 
+it.each(["not_resumable", "unavailable", "error", "conflict", "blocked"])(
+  "再開の claim が %s のとき、再開不可が確定した場合だけ通知する",
+  notifyOn,
+  async (status) => {
+    await useActualResume();
+    await enableChatSending();
+    const { toast } = await import("sonner");
+    const failure = vi.spyOn(toast, "error");
+    onTestFinished(() => failure.mockRestore());
+    mocks.invoke.mockImplementation(async (command) => {
+      if (command === statusCommand) return found;
+      if (command === "agent_run_notify") return { status: "recorded" };
+      if (command !== resumeCommand) return otherIpcResponse(command);
+      if (status === "error") throw new Error("応答喪失");
+      if (status === "blocked") return { status, reason: "ai_policy" };
+      return { status };
+    });
+    const { ChatPanel, open, select } = await setup();
+    open(1);
+    await select("chat-a");
+    render(<ChatPanel />);
+    const band = await region();
+    const resume = within(band).getByRole("button", { name: "続きから再開" });
+    fireEvent.click(resume);
+    await waitFor(() => expect(statusCalls()).toHaveLength(2));
+    expect(resume).toBeEnabled();
+    expect(mocks.invoke).toHaveBeenCalledWith(resumeCommand, expect.anything());
+    if (status === "not_resumable") {
+      expect(failure).toHaveBeenCalledExactlyOnceWith(
+        "中断した実行を再開できませんでした。",
+      );
+    } else {
+      expect(failure).not.toHaveBeenCalled();
+    }
+  },
+);
+
 it.each(["再開", "破棄"])(
   "再開チャンクの読み込みに失敗しても次の%sを受け付ける",
   async (next) => {

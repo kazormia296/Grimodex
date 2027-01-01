@@ -5,6 +5,8 @@ import { render, act, fireEvent } from "@testing-library/react";
 import { TimelinePanel } from "./TimelinePanel";
 import { useTimelineStore } from "./timelineStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { getDefaultStore } from "jotai";
+import { selectionAtom } from "./TimelinePlanShelf";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 
@@ -893,6 +895,113 @@ describe("TimelinePanel – arrow key navigation (#3)", () => {
       );
     });
     expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s1"]);
+  });
+
+  it("道具の釦に焦点がある時も左右キーで場面が移る", () => {
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    const { getByTestId } = render(<TimelinePanel />);
+    const button = getByTestId("timeline-panel").querySelector("button");
+    expect(button).not.toBeNull();
+    act(() => {
+      button!.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s2"]);
+  });
+
+  it("予定を選んだまま道具の釦で Delete を押しても、筋は削除されない", () => {
+    const before = usePlotThreadStore.getState();
+    const deleteThread = vi.fn(async () => {});
+    try {
+      usePlotThreadStore.setState({
+        plansReadable: true,
+        threads: [
+          {
+            id: "t1",
+            name: "旅",
+            projectId: "default-project",
+            color: "#2563eb",
+            description: null,
+            sortOrder: "a0",
+            startNodeId: null,
+            endNodeId: null,
+            version: 0,
+            createdAt: "",
+            updatedAt: "",
+          },
+        ] as never,
+        links: [],
+        branches: [],
+        plans: [
+          {
+            id: "p1",
+            threadId: "t1",
+            note: "案",
+            phaseType: null,
+            afterNodeId: null,
+            sortOrder: "a0",
+            version: 0,
+            createdAt: "",
+            updatedAt: "",
+          },
+        ] as never,
+        deleteThread,
+      } as never);
+      useTimelineStore.setState({
+        selectedNodeIds: ["s1"],
+        selectedPlotThreadId: "t1",
+      });
+      getDefaultStore().set(selectionAtom, {
+        id: "p1",
+        generation: useTimelineStore.getState().selectionGen,
+        confirming: false,
+      });
+      const { getByTestId } = render(<TimelinePanel />);
+      const tool = getByTestId("timeline-panel").querySelector("button");
+      act(() => {
+        tool!.focus();
+      });
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
+        );
+      });
+      expect(deleteThread).not.toHaveBeenCalled();
+    } finally {
+      getDefaultStore().set(selectionAtom, null);
+      usePlotThreadStore.setState({
+        threads: before.threads,
+        links: before.links,
+        branches: before.branches,
+        plans: before.plans,
+        plansReadable: before.plansReadable,
+        deleteThread: before.deleteThread,
+      });
+    }
+  });
+
+  it("幅の Splitter（role=separator）に焦点がある時は左右キーで場面が移らない", () => {
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    const { getByTestId } = render(<TimelinePanel />);
+    const panel = getByTestId("timeline-panel");
+    const separator = document.createElement("div");
+    separator.setAttribute("role", "separator");
+    separator.tabIndex = 0;
+    panel.appendChild(separator);
+    act(() => {
+      separator.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s1"]);
+    separator.remove();
   });
 
   it("ArrowRight with no selection selects first scene", () => {

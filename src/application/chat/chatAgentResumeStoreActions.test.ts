@@ -845,6 +845,29 @@ it.each(["失敗応答", "拒否", "応答喪失"])(
   },
 );
 
+it.each(["取り消し", "会話の切り替え"])(
+  "claim 待ちに%sをした後は not_resumable が届いても通知しない",
+  async (change) => {
+    const { resume, actions, chat } = await setup();
+    const pending = deferred<unknown>();
+    claim = () => pending.promise;
+    const task = resume!();
+    await vi.waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        "agent_run_resume",
+        expect.anything(),
+      ),
+    );
+    if (change === "取り消し") actions.stopGeneration();
+    else chat.setState({ activeSessionId: "other-session" });
+    pending.resolve({ status: "not_resumable" });
+    await task;
+    expect(mocks.toast).not.toHaveBeenCalled();
+    expect(events()).toEqual([]);
+    expect(mocks.send).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["応答喪失", "期限切れ"])(
   "claim が%sなら送信せず、main の期限後に状態を読み直す",
   async (outcome) => {

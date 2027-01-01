@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X, Trash2, Ban, ChevronDown, ChevronUp } from "lucide-react";
 import { useTimelineStore } from "@/features/timeline/timelineStore";
+import { usePlanSelection } from "@/features/timeline/TimelinePlanShelf";
+import { toast } from "sonner";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { activeCodexPaletteSlots } from "@/lib/resolveCodexColors";
 import { usePlotThreadStore } from "./plotThreadStore";
@@ -11,6 +13,7 @@ import { PlotBranchEditor } from "./PlotBranchEditor";
 import { PlotMarkerDeleteConfirmDialog } from "./PlotMarkerDeleteConfirmDialog";
 import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import {
   useLatestValueDraftController,
   type LatestValueDraftPersistContext,
@@ -24,7 +27,7 @@ function useQuiescentInlineTextDraft({
   onCommit,
 }: {
   participantId: string;
-  recoveryKind: "plot-marker-note" | "plot-thread-name";
+  recoveryKind: "plot-marker-note" | "plot-plan-note" | "plot-thread-name";
   value: string;
   onCommit: (
     next: string,
@@ -155,7 +158,9 @@ function NoteEditor({
 }) {
   const { draft, setDraft, commit } = useQuiescentInlineTextDraft({
     participantId,
-    recoveryKind: "plot-marker-note",
+    recoveryKind: participantId.startsWith("plot-plan-note:")
+      ? "plot-plan-note"
+      : "plot-marker-note",
     value,
     onCommit,
   });
@@ -202,6 +207,8 @@ export function PlotMarkerInspector({
   const deleteThread = usePlotThreadStore((s) => s.deleteThread);
   const updateMarker = usePlotThreadStore((s) => s.updateMarker);
   const deleteMarker = usePlotThreadStore((s) => s.deleteMarker);
+  const updatePlan = usePlotThreadStore((s) => s.updatePlan);
+  const deletePlan = usePlotThreadStore((s) => s.deletePlan);
 
   // スレッドの色は Codex タイプと同じパレットから選ぶ（アクティブテーマ×モード）。
   const colorTheme = useWorkspaceStore((s) => s.globalSettings?.colorTheme);
@@ -212,6 +219,23 @@ export function PlotMarkerInspector({
   );
 
   const link = links.find((l) => l.id === linkId) ?? null;
+  const { plan, confirming, confirm } = usePlanSelection();
+  const item = link ?? plan;
+  // updatePlan は保存開始時の行を基にする。メモの blur と段階変更を直列にする。
+  const project = usePlotThreadStore((s) => s.activeProjectId);
+  const pending = useRef(Promise.resolve());
+  const writePlan = (write: () => Promise<void>) => {
+    const result = pending.current.then(() => {
+      const state = usePlotThreadStore.getState();
+      if (state.activeProjectId !== project || !state.plansReadable)
+        throw new Error("Plot plan is unavailable");
+      return write();
+    });
+    pending.current = result.catch(() => {
+      toast.error(t("plotThread.planSaveFailed"));
+    });
+    return result;
+  };
   // アクティブなスレッド = 選択マーカーの親 or レーン見出しクリックで選択したスレッド。
   const activeThreadId = link?.threadId ?? threadId;
   const thread = activeThreadId
@@ -270,9 +294,11 @@ export function PlotMarkerInspector({
     >
       <div className="flex items-center justify-between">
         <span className="font-semibold text-foreground">
-          {link
-            ? t("plotThread.marker", "マーカー")
-            : t("plotThread.thread", "スレッド")}
+          {plan
+            ? t("plotThread.plan")
+            : link
+              ? t("plotThread.marker", "マーカー")
+              : t("plotThread.thread", "スレッド")}
         </span>
         <button
           onClick={onClose}
@@ -289,8 +315,8 @@ export function PlotMarkerInspector({
         </p>
       ) : (
         <>
-          {/* マーカー編集（マーカー選択時のみ・最上部） */}
-          {link && (
+          {/* マーカーと予定で段階・メモの編集を共用する。 */}
+          {item && (
             <div className="flex flex-col gap-3">
               <label className="flex flex-col gap-1">
                 <span className="text-muted-foreground">
@@ -298,14 +324,23 @@ export function PlotMarkerInspector({
                 </span>
                 <select
                   aria-label={t("plotThread.phase", "段階")}
-                  value={link.phaseType}
-                  onChange={(e) =>
-                    void updateMarker(link.id, {
-                      phaseType: e.target.value as PlotPhaseType,
-                    })
-                  }
+                  value={item.phaseType ?? ""}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  onChange={(e) => {
+                    const phaseType = e.target.value as PlotPhaseType | "";
+                    if (plan) {
+                      void writePlan(() =>
+                        updatePlan(plan.id, { phaseType: phaseType || null }),
+                      );
+                    } else if (link && phaseType) {
+                      void updateMarker(link.id, { phaseType });
+                    }
+                  }}
                   className="rounded border border-border bg-background px-1.5 py-0.5 focus:outline-none"
                 >
+                  {plan && (
+                    <option value="">{t("plotThread.phaseUndecided")}</option>
+                  )}
                   {PLOT_PHASE_TYPES.map((p) => (
                     <option key={p} value={p}>
                       {t(`plotThread.phaseType.${p}`, p)}
@@ -318,14 +353,37 @@ export function PlotMarkerInspector({
                   {t("plotThread.note", "メモ")}
                 </span>
                 <NoteEditor
-                  key={link.id}
-                  participantId={`plot-marker-note:${link.id}`}
-                  value={link.note ?? ""}
-                  placeholder={t(
-                    "plotThread.notePlaceholder",
-                    "このマーカーのメモ",
-                  )}
+                  key={
+                    plan ? `plan:${project}:${plan.id}` : `marker:${item.id}`
+                  }
+                  participantId={
+                    plan
+                      ? `plot-plan-note:${plan.id}`
+                      : `plot-marker-note:${item.id}`
+                  }
+                  value={item.note ?? ""}
+                  placeholder={
+                    plan
+                      ? t("plotThread.note")
+                      : t("plotThread.notePlaceholder", "このマーカーのメモ")
+                  }
                   onCommit={(next, context) => {
+                    if (plan) {
+                      // blur・選択替えで列に入れた直後に切替が始まる場合もある。
+                      const admitted = canScheduleQuiescenceMutation(context);
+                      return writePlan(() =>
+                        updatePlan(
+                          plan.id,
+                          { note: next },
+                          {
+                            preexistingDraft:
+                              context.preexistingDraft ||
+                              (admitted && !canScheduleQuiescenceMutation()),
+                          },
+                        ),
+                      );
+                    }
+                    if (!link) return;
                     if (context.preexistingDraft) {
                       return updateMarker(
                         link.id,
@@ -340,19 +398,23 @@ export function PlotMarkerInspector({
               </label>
               {/* このマーカーのシーンを起点にした分岐 / 合流の編集。
                   key で選択替え時に内部 state（対象スレッド選択）をリセットする。 */}
-              <PlotBranchEditor
-                key={`${thread.id}:${link.nodeId}`}
-                thread={thread}
-                atNodeId={link.nodeId}
-                threads={threads}
-                linkId={link.id}
-              />
+              {link && (
+                <PlotBranchEditor
+                  key={`${thread.id}:${link.nodeId}`}
+                  thread={thread}
+                  atNodeId={link.nodeId}
+                  threads={threads}
+                  linkId={link.id}
+                />
+              )}
               <button
-                onClick={onClickDeleteMarker}
+                onClick={plan ? () => confirm(true) : onClickDeleteMarker}
                 className="inline-flex items-center gap-1 self-start rounded px-1.5 py-1 text-destructive hover:bg-destructive/10"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                {t("plotThread.deleteMarker", "マーカーを削除")}
+                {plan
+                  ? t("plotThread.deletePlan")
+                  : t("plotThread.deleteMarker", "マーカーを削除")}
               </button>
             </div>
           )}
@@ -360,9 +422,9 @@ export function PlotMarkerInspector({
           {/* スレッド編集（マーカーの下・折りたたみ可能）。マーカー未選択時はスレッドが
               主役なので常に展開する。 */}
           <div
-            className={`flex flex-col gap-3 ${link ? "border-t border-border pt-3" : ""}`}
+            className={`flex flex-col gap-3 ${item ? "border-t border-border pt-3" : ""}`}
           >
-            {link ? (
+            {item ? (
               <button
                 type="button"
                 onClick={() => setThreadExpanded((v) => !v)}
@@ -382,7 +444,7 @@ export function PlotMarkerInspector({
               </span>
             )}
 
-            {(!link || threadExpanded) && (
+            {(!item || threadExpanded) && (
               <>
                 <label className="flex flex-col gap-1">
                   <span className="text-muted-foreground">
@@ -465,6 +527,23 @@ export function PlotMarkerInspector({
             )}
           </div>
         </>
+      )}
+
+      {plan && confirming && (
+        <PlotMarkerDeleteConfirmDialog
+          title={t("plotThread.deletePlanConfirmTitle")}
+          description={
+            plan.note ||
+            (plan.phaseType
+              ? t(`plotThread.phaseType.${plan.phaseType}`)
+              : t("plotThread.phaseUndecided"))
+          }
+          onCancel={() => confirm(false)}
+          onConfirm={() => {
+            confirm(false);
+            void writePlan(() => deletePlan(plan.id));
+          }}
+        />
       )}
 
       {confirmDeleteMarker && (

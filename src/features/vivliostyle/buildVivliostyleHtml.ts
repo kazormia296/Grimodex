@@ -104,6 +104,8 @@ export function buildVivliostyleHtml(input: BuildVivliostyleHtmlInput): string {
     resolveMentionName: input.resolveMentionName,
     htmlWrapper: wrapVivliostyleHtml,
     htmlParagraphs: true,
+    // 描画できない場面は空の行として組む（この組版の画面は場面の題名を出す手段を持たない）。
+    unrenderableBody: "blank",
   };
   return generateExport(exportInput);
 }
