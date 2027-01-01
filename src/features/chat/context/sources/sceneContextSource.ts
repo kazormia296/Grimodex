@@ -40,7 +40,7 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -326,7 +326,7 @@ export function noteContext(
   return {
     id: node.id,
     title: node.title,
-    content: prosemirrorToText(node.content ?? ""),
+    content: prosemirrorToSceneText(node.content ?? ""),
     ...(aliases ? { aliases } : {}),
   };
 }

@@ -50,7 +50,7 @@ import {
   type OpenForeshadowForContext,
   type SetupLabelInput,
 } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 
 export { normalizeForeshadowRow } from "./normalizeForeshadowRow";
@@ -735,7 +735,7 @@ export async function getSceneForeshadowContext(
   });
 
   // #14 fallback: when foreshadows.notes is empty for a setup in the current
-  // scene, derive a short prefix from the scene body via prosemirrorToText.
+  // scene, derive a short prefix from the scene body.
   // PM position-based slicing would be more precise but requires Node-instantiation
   // outside the data layer; the prefix is good enough as last-resort context.
   let sceneExcerptFallback: string | null = null;
@@ -747,7 +747,7 @@ export async function getSceneForeshadowContext(
       .where(eq(treeNodes.id, sceneId));
     const raw = sceneRows[0]?.content;
     if (raw) {
-      const plain = prosemirrorToText(raw).trim();
+      const plain = prosemirrorToSceneText(raw).trim();
       if (plain) {
         sceneExcerptFallback =
           plain.length > SETUP_EXCERPT_FALLBACK_MAX_CHARS

@@ -34,7 +34,7 @@ import {
   recordChatMessagesDeleteFrom,
 } from "@/features/timelapse/captureChat";
 import type { CodexEntry } from "@/features/codex/api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import type { LayerBreakdown } from "./contextBuilder";
 import { scheduleChatIndex } from "@/features/semantic-search/scheduler";
 import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload";
@@ -929,7 +929,7 @@ export async function listPinnedStickyEntries(
     .map((e) => ({
       id: e.id,
       title: e.title,
-      content: prosemirrorToText(e.body),
+      content: prosemirrorToSceneText(e.body),
       pinnedType: "sticky" as const,
     }));
 }

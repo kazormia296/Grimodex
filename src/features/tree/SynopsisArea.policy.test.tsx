@@ -28,7 +28,7 @@ vi.mock("sonner", () => ({
   toast: { error: vi.fn(), warning: vi.fn(), success: vi.fn() },
 }));
 vi.mock("./api", () => ({ loadSceneContent: vi.fn(async () => "本文") }));
-vi.mock("@/lib/prosemirror", () => ({ prosemirrorToText: () => "本文" }));
+vi.mock("@/lib/prosemirror", () => ({ prosemirrorToSceneText: () => "本文" }));
 vi.mock("@/features/chat/chatApi", () => ({
   generateSynopsisFromContent: generate,
 }));

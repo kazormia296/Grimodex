@@ -15,7 +15,7 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { loadSceneContents } from "@/features/tree/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { type PlotPhaseType } from "@/db/schema";
 import {
   usePlotThreadStore,
@@ -38,7 +38,7 @@ export async function loadPlotThreadExtractionScenes(
     title: scene.title,
     // loadSceneContent returned "" for a missing row; keep that exact
     // extraction input instead of silently dropping the scene.
-    bodyText: prosemirrorToText(contents.get(scene.id) ?? ""),
+    bodyText: prosemirrorToSceneText(contents.get(scene.id) ?? ""),
     orderIndex,
   }));
 }

@@ -5,6 +5,7 @@ import {
   useForeshadowStore,
 } from "./foreshadowStore";
 import type { ForeshadowRow, ForeshadowSetupRow } from "./types";
+import { findMentionedEntries } from "@/features/codex/codexMatcher";
 import { attachCreateResultMetadata } from "@/lib/createResultMetadata";
 import { IpcInvokeError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
@@ -120,10 +121,6 @@ vi.mock("@/features/tree/api", () => ({
 
 vi.mock("@/features/editor/editorSaveRegistry", () => ({
   saveScene: vi.fn(),
-}));
-
-vi.mock("@/lib/prosemirror", () => ({
-  prosemirrorToText: vi.fn((s: string) => s),
 }));
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
@@ -1387,6 +1384,36 @@ describe("foreshadowStore", () => {
       expect(ids).toHaveLength(30);
       expect(ids[0]).toBe("s-00");
       expect(ids[29]).toBe("s-29");
+    });
+
+    it("回収場面の抜粋と Codex の言及検出にルビの親文字だけを使う", async () => {
+      mockUseSceneStore.getState.mockReturnValue({
+        nodes: [makeSceneNode("scene-payoff", "a0")],
+        activeSceneId: null,
+      } as never);
+      const body = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "ruby", attrs: { base: "朱音", annotation: "あかね" } },
+            ],
+          },
+        ],
+      });
+      mockLoadSceneContents.mockResolvedValueOnce(
+        new Map([["scene-payoff", body]]),
+      );
+
+      await useForeshadowStore.getState().proposeSetups("f-1");
+
+      const [text] = mockDetectRelatedCodex.mock.calls[0];
+      const base = { id: "base", name: "朱音", type: "character" };
+      const reading = { id: "reading", name: "あかね", type: "character" };
+      expect(findMentionedEntries(text, [base, reading])).toEqual([base]);
+      const { payoffExcerpt } = mockProposePastSetups.mock.calls[0][0];
+      expect(payoffExcerpt).toBe("朱音\n");
     });
 
     it("検出した relatedCodex を空配列でなく実エントリで渡す", async () => {
