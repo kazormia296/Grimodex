@@ -119,6 +119,8 @@ function buildFileBackedExtensions(strict: boolean): Extensions {
 }
 
 /** Restricted TipTap extensions for external MD-backed scenes. */
-export function getFileBackedEditorExtensions(): Extensions {
-  return buildFileBackedExtensions(isStrictLineBreaks());
+export function getFileBackedEditorExtensions(
+  strictLineBreaks = isStrictLineBreaks(),
+): Extensions {
+  return buildFileBackedExtensions(strictLineBreaks);
 }

@@ -65,6 +65,10 @@ export function isKnownDiskContent(
   );
 }
 
+/** この起動の中で、場面の file の内容を読んだか書いたか。 */
+export const hasDiskContent = (nodeId: string, sourceUri: string): boolean =>
+  baselines.has(keyOf(nodeId, sourceUri));
+
 /** 走査の直前に呼ぶ。 */
 export const beginDiskScan = (): void => replaced.clear();
 

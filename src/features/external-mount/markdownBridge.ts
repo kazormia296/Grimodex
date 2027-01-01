@@ -18,11 +18,10 @@ import {
  */
 export function pmJsonToMarkdown(
   content: string | Record<string, unknown>,
+  strictLineBreaks = isStrictLineBreaks(),
 ): string {
   const json = typeof content === "string" ? content : JSON.stringify(content);
-  return renderPmDocToMarkdown(json, {
-    strictLineBreaks: isStrictLineBreaks(),
-  });
+  return renderPmDocToMarkdown(json, { strictLineBreaks });
 }
 
 /**
@@ -52,9 +51,12 @@ function isDocJson(json: string): boolean {
 }
 
 /** GFM markdown → ProseMirror JSON object (requires DOM — use in browser/tests). */
-export function markdownToPmJson(markdown: string): Record<string, unknown> {
+export function markdownToPmJson(
+  markdown: string,
+  strictLineBreaks = isStrictLineBreaks(),
+): Record<string, unknown> {
   const editor = new Editor({
-    extensions: getFileBackedEditorExtensions(),
+    extensions: getFileBackedEditorExtensions(strictLineBreaks),
     content: normalizeImportedMarkdown(markdown),
   });
   try {
