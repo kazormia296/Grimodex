@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::convert::{body_to_markdown, prosemirror_to_markdown};
 use crate::db::{self, CodexEntryFull, CodexFilter};
+use crate::mention_names::MentionNames;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
-use crate::tools::snippets::{is_stored_html, snippet_html_text};
+use crate::tools::snippets::{is_stored_html, snippet_html_text_named};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListCodexParams {
@@ -66,23 +67,45 @@ pub async fn get_codex_entry(
         ));
     };
 
+    // 言及の今の名前は、この項目の全部の文字列から id を集めて、一度にまとめて引く。
+    let names = {
+        let mut texts: Vec<&str> = Vec::new();
+        for e in &entries {
+            texts.push(&e.content);
+            if let Some(notes) = &e.notes {
+                texts.push(notes);
+            }
+            for phase in &e.phases {
+                if let Some(text) = &phase.content_override {
+                    texts.push(text);
+                }
+            }
+            for detail in &e.detail_values {
+                if let Some(value) = &detail.value {
+                    texts.push(value);
+                }
+            }
+        }
+        MentionNames::load(&conn, &server.project_id(), &texts)
+    };
+
     // 本文・注記・フェーズ・詳細値を、AI に渡す平文（Markdown）にする。
     let entries: Vec<serde_json::Value> = entries
         .into_iter()
         .map(|mut e| {
             // 本文の列（本文・注記・フェーズ）は、オブジェクトなら master と同じ変換を通す。
-            e.content = codex_body_text(&e.content, body_to_markdown);
+            e.content = codex_body_text(&e.content, &names, body_to_markdown);
             if let Some(notes) = &e.notes {
-                e.notes = Some(codex_body_text(notes, prosemirror_to_markdown));
+                e.notes = Some(codex_body_text(notes, &names, prosemirror_to_markdown));
             }
             for phase in &mut e.phases {
                 if let Some(text) = &phase.content_override {
-                    phase.content_override = Some(codex_body_text(text, body_to_markdown));
+                    phase.content_override = Some(codex_body_text(text, &names, body_to_markdown));
                 }
             }
             for detail in &mut e.detail_values {
                 if let Some(text) = &detail.value {
-                    detail.value = Some(codex_value_text(text));
+                    detail.value = Some(codex_value_text(text, &names));
                 }
             }
             serde_json::to_value(e).unwrap_or(serde_json::Value::Null)
@@ -97,30 +120,36 @@ pub async fn get_codex_entry(
 
 /// 詳細値を AI に渡す平文にする。doc は「オブジェクトで type が doc」の時だけ Markdown にし、
 /// ほかは平文化（保存された HTML）か生のまま返す。
-fn codex_value_text(raw: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+fn codex_value_text(raw: &str, names: &MentionNames) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) {
         if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
+            names.resolve_doc(&mut v);
             return body_to_markdown(&v);
         }
     }
-    plain_or_raw(raw)
+    plain_or_raw(raw, names)
 }
 
 /// 本文の列（本文・注記・フェーズ）を AI に渡す平文にする。JSON のオブジェクトは、
 /// 渡された変換（master と同じ）を通す。それ以外は plain_or_raw と同じ。
-fn codex_body_text(raw: &str, to_markdown: fn(&serde_json::Value) -> String) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+fn codex_body_text(
+    raw: &str,
+    names: &MentionNames,
+    to_markdown: fn(&serde_json::Value) -> String,
+) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) {
         if v.is_object() {
+            names.resolve_doc(&mut v);
             return to_markdown(&v);
         }
     }
-    plain_or_raw(raw)
+    plain_or_raw(raw, names)
 }
 
 /// 保存された HTML は平文にし、末尾の改行を 1 つ落とす。それ以外は生のまま。
-fn plain_or_raw(raw: &str) -> String {
+fn plain_or_raw(raw: &str, names: &MentionNames) -> String {
     if is_stored_html(raw) {
-        let text = snippet_html_text(raw);
+        let text = snippet_html_text_named(raw, Some(names));
         text.strip_suffix('\n').map(str::to_string).unwrap_or(text)
     } else {
         raw.to_string()
@@ -1442,12 +1471,12 @@ mod plain_text_tests {
     #[test]
     fn codex_value_text_reads_a_doc_as_markdown() {
         let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#;
-        assert_eq!(codex_value_text(doc), "本文");
+        assert_eq!(codex_value_text(doc, &MentionNames::default()), "本文");
     }
 
     #[test]
     fn codex_value_text_reads_stored_html_as_plain_text() {
-        assert_eq!(codex_value_text("<p>前<b>後</b></p>"), "前後");
+        assert_eq!(codex_value_text("<p>前<b>後</b></p>", &MentionNames::default()), "前後");
     }
 
     #[test]
@@ -1462,7 +1491,7 @@ mod plain_text_tests {
             "\"引用\"",
             "ただの文",
         ] {
-            assert_eq!(codex_value_text(raw), raw);
+            assert_eq!(codex_value_text(raw, &MentionNames::default()), raw);
         }
     }
 }
@@ -1562,14 +1591,25 @@ mod plain_text_read_tests {
     }
 
     #[tokio::test]
+    async fn document_mentions_read_as_current_names_in_every_body_column() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"vis","label":"旧名"}},{"type":"mention","attrs":{"id":"hid","label":"秘密"}},{"type":"text","text":"後"}]}]}"#;
+        let entry = read_entry(doc, Some(doc), Some(doc), Some(doc)).await;
+        assert_eq!(entry.content, "前@太郎後");
+        assert_eq!(entry.notes.as_deref(), Some("前@太郎後"));
+        assert_eq!(
+            entry.phases[0].content_override.as_deref(),
+            Some("前@太郎後")
+        );
+        assert_eq!(entry.detail_values[0].value.as_deref(), Some("前@太郎後"));
+    }
+
+    #[tokio::test]
     async fn a_detail_html_reads_as_plain_text_without_a_hidden_name() {
         // 非表示の項目への言及の名前は、詳細値の平文に出ない。
-        let html = r#"<p>師匠：<span class="mention" data-type="mention" data-entry-id="hid" data-label="秘密">@秘密</span>、<span class="mention" data-type="mention" data-entry-id="vis" data-label="太郎">@太郎</span></p>"#;
+        let html = r#"<p>師匠：<span class="mention" data-type="mention" data-id="hid" data-label="秘密">@秘密</span>、<span class="mention" data-type="mention" data-id="vis" data-label="旧名">@旧名</span></p>"#;
         let entry = read_entry("{}", None, None, Some(html)).await;
         let value = entry.detail_values[0].value.clone().unwrap();
-        assert!(value.contains("師匠"), "{value}");
-        assert!(!value.contains("秘密"), "{value}");
-        assert!(!value.contains('<'), "{value}");
+        assert_eq!(value, "師匠：、@太郎");
     }
 
     #[tokio::test]

@@ -218,7 +218,7 @@ macro_rules! node_ai_visible_clause {
 }
 
 /// 節点の読みではノートだけを AI 向けの許可値で絞る。NULL は mentioned と同じ。
-const NODE_AI_VISIBLE: &str = node_ai_visible_clause!("tn");
+pub(crate) const NODE_AI_VISIBLE: &str = node_ai_visible_clause!("tn");
 /// `NODE_AI_VISIBLE` と同じ式を `hn` の別名で使う（会話の題の判定の EXISTS 用）。
 const NODE_AI_VISIBLE_HN: &str = node_ai_visible_clause!("hn");
 
@@ -1691,7 +1691,7 @@ pub fn get_attribution_report(
 /// 項目そのもの（base）の許可値（`isCodexContextModeHiddenFromAi` と一致する allowlist。hidden と
 /// 不明な値は閉じる）。id 指定の読み書きは base だけで判定する（DR-PHC-5）。
 /// 下の `CODEX_VISIBLE_WITHOUT_SCENE` の先頭と同じ許可値。
-const CODEX_BASE_VISIBLE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')";
+pub(crate) const CODEX_BASE_VISIBLE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')";
 
 /// 場面を持たない一覧・件数では base の許可値と、不明な override の有無を判定する。
 /// hidden の Phase はその内容だけを除き、場面を持つ `get_writing_context` の解決は別の作業。
