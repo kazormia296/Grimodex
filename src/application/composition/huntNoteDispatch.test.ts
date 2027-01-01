@@ -1046,6 +1046,30 @@ it("HTML のノートの予算が名前の途中で切れても、送信前に�
   expect(sent[0].text).not.toMatch(/@海|空>|境界外|保存した旧名/);
 });
 
+it.each([
+  ["段落", "p"],
+  ["箇条書き", "li"],
+])(
+  "HTML のノートで言及だけの%sを除外しても、予算の外の名前と本文を足さない",
+  async (_, tag) => {
+    const friend = { ...person("suppress"), id: "friend", name: "友人の名" };
+    people = [person("suppress"), friend];
+    const block = `<${tag}>${htmlMention("person")}</${tag}>`;
+    const head = "@リノカ\n".repeat(8);
+    const pad = "あ".repeat(1500 - head.length);
+    const content = `${tag === "li" ? "<ul>" : ""}${block.repeat(8)}<p>${pad}${htmlMention("friend")}が来る。</p>`;
+    saved = { ...note("always"), content };
+    useTreeStore.setState({ nodes: [scene, saved] });
+    const prepared = await dispatch(request(), undefined, () => {
+      people = people.map((entry) => ({ ...entry, contextMode: "hidden" }));
+    });
+    expect(prepared.prompt).toContain(`${head}${pad}…`);
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(sent[0].text).toContain(`${pad}…`);
+    expect(sent[0].text).not.toMatch(/リノカ|友人|が来る/);
+  },
+);
+
 it("本文の言及：ノートの文字数制限より後の名前を照合せず、組み直しでも本文を広げない", async () => {
   const outside = { ...person("suppress"), id: "outside", name: "欄外" };
   people = [person("suppress"), outside];

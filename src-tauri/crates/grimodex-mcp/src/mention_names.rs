@@ -301,6 +301,27 @@ mod tests {
     }
 
     #[test]
+    fn html_body_markdown_hides_mentions_it_cannot_read() {
+        let conn = fixture();
+        let hidden = r#"<span data-type="mention" data-id="hid">@未完</span>"#;
+        for (html, expected) in [
+            (
+                "前<span data-type=mention data-id=hid>@未完</span>後".to_string(),
+                "前",
+            ),
+            (format!("前<span class=mention>x</span>{hidden}後"), "前"),
+            (
+                "前<span x\" data-type=\"mention\" data-id=\"hid\">@未完</span>後".to_string(),
+                "前",
+            ),
+            (format!("前<span title='{hidden}'>x</span>後"), "前x後"),
+        ] {
+            let names = MentionNames::load(&conn, "p1", &[html.as_str()]);
+            assert_eq!(names.body_markdown(html), expected);
+        }
+    }
+
+    #[test]
     fn a_visible_entry_mention_uses_the_current_name() {
         let conn = fixture();
         let html = html_mention("shown", "codex", "旧名");

@@ -95,6 +95,30 @@ describe("場面とノートの本文", () => {
     ]);
   });
 
+  it.each([
+    [`前<span data-type=mention data-id=pilot>@旧</span>後`, "前"],
+    [`前<span class=mention>x</span>${span}後`, "前"],
+    [`前<span title='<span data-type="mention">@旧'>x</span>後`, "前x後"],
+  ])("属性の書き方を読めない言及も HTML として隠す：%s", (raw, expected) => {
+    expect(prosemirrorToSceneText(raw, names)).toBe(expected);
+  });
+
+  it("HTML の中の比較記号と、その後の文を残す", () => {
+    expect(prosemirrorToSceneText(`a<b の話。${span}が来る`, names)).toBe(
+      `a<b の話。@${name}が来る`,
+    );
+    expect(prosemirrorToText("<p>x<y と書いた</p><p>次</p>")).toBe(
+      "x<y と書いた\n次\n",
+    );
+  });
+
+  it("名前の引用符を、前の記号の属性として読まない", () => {
+    const quoted = new Map([["pilot", "O'Brien"]]);
+    expect(
+      prosemirrorToSceneText(`<p>x<y ${span} 後</p><p>it's > 次</p>`, quoted),
+    ).toBe("x<y @O'Brien 後\nit's > 次\n");
+  });
+
   it("平文・JSON の値・壊れた doc を HTML として読まない", () => {
     for (const text of [
       "<span と書いた",
