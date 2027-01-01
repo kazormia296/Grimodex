@@ -92,7 +92,10 @@ const candidate = { surface: "太郎", lemma: "太郎", count: 2, context: "登�
 it("候補判定の初回に日本語の指示文を送る", async () => {
   const { judgeCandidates } =
     await import("@/features/codex/candidateJudgment");
-  await judgeCandidates([{ ...candidate, firstSceneId: "s" }], []);
+  await judgeCandidates(
+    [{ ...candidate, firstSceneId: "s", forAi: candidate }],
+    [],
+  );
   expect(judge.mock.calls[0]?.[0]).toEqual([
     {
       role: "user",
@@ -116,7 +119,10 @@ it("日本語の読込に失敗したら、他言語や空の指示文を送ら�
     generateSessionTitle("質問", "返答", titleRoute),
   ).resolves.toBeNull();
   await expect(
-    judgeCandidates([{ ...candidate, firstSceneId: "s" }], []),
+    judgeCandidates(
+      [{ ...candidate, firstSceneId: "s", forAi: candidate }],
+      [],
+    ),
   ).rejects.toThrow();
   expect(title).not.toHaveBeenCalled();
   expect(judge).not.toHaveBeenCalled();

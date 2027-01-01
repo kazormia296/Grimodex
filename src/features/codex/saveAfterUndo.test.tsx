@@ -306,20 +306,19 @@ beforeEach(async () => {
           }
           return ok({ rows: [] });
         }
-        if (command === "extract_codex_candidates")
+        if (command === "extract_codex_candidates") {
+          const forAi = {
+            surface: "Rinny",
+            lemma: "Rinny",
+            count: 2,
+            context: "Rinny went home.",
+          };
           return ok(
             candidateEnabled
-              ? [
-                  {
-                    surface: "Rinny",
-                    lemma: "Rinny",
-                    count: 2,
-                    firstSceneId: "scene-1",
-                    context: "Rinny went home.",
-                  },
-                ]
+              ? [{ ...forAi, firstSceneId: "scene-1", forAi }]
               : [],
           );
+        }
         if (["codex_match_text", "editor_sticky_list"].includes(command))
           return ok([]);
         if (command === "narrative_extraction_capture_workspace_binding")

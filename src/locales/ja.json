@@ -2586,6 +2586,7 @@
       "judging": "評価中…",
       "judgeFailed": "AI 評価に失敗しました",
       "judgeNoResult": "AIから有効な評価結果を取得できませんでした。モデル設定を確認して再試行してください。",
+      "judgeNothingToEvaluate": "AI で評価できる候補がありません",
       "acceptAlias": "「{{name}}」の別名として登録",
       "acceptNew": "別名にせず新規エントリとして作成",
       "aliasHint": "「{{name}}」の別名?",
