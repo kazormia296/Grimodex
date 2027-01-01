@@ -131,10 +131,14 @@ fn only_ai_label_rows_omit_excluded_and_archived_setups() -> anyhow::Result<()> 
 }
 
 fn update(db: &Database, surface: &str, id: &str) -> anyhow::Result<Value> {
+    update_at(db, surface, id, 0)
+}
+
+fn update_at(db: &Database, surface: &str, id: &str, version: i64) -> anyhow::Result<Value> {
     let request = format!("update-{surface}-{id}");
     let payload: AgentForeshadowUpdatePayload = serde_json::from_value(json!({
         "requestId": request, "projectId": "project", "sessionId": "session",
-        "foreshadowId": id, "baseVersion": 0, "loadBearing": "critical"
+        "foreshadowId": id, "baseVersion": version, "loadBearing": "critical"
     }))?;
     if surface == "in-app-agent" {
         renderer_agent_foreshadow_update_impl(
@@ -164,8 +168,10 @@ fn assert_rejected(db: &Database, surface: &str) -> anyhow::Result<()> {
     let before = state()?;
     let missing = update(db, surface, "missing").unwrap_err().to_string();
     assert_eq!(missing, "foreshadow not found in project");
-    let denied = update(db, surface, "suppress-note").unwrap_err();
-    assert_eq!(format!("{denied:#}"), missing);
+    for version in [0, 7] {
+        let denied = update_at(db, surface, "suppress-note", version).unwrap_err();
+        assert_eq!(format!("{denied:#}"), missing, "version {version}");
+    }
     assert_eq!(state()?, before);
     Ok(())
 }
@@ -177,9 +183,15 @@ fn update_rechecks_visibility_in_the_writer() -> anyhow::Result<()> {
     let (db, _) = seeded()?;
     let open = list_open_for_context(&db, "project".into())?;
     assert!(column(&open.foreshadows, "id").contains("suppress-note"));
+    for surface in ["in-app-agent", "mcp", "unknown"] {
+        let stale = update_at(&db, surface, "suppress-note", 7).unwrap_err();
+        assert!(stale.to_string().contains("FORESHADOW_VERSION_MISMATCH"));
+    }
     db.execute(EXCLUDE, &[], "run")?;
-    assert_rejected(&db, "in-app-agent")?;
-    assert_rejected(&db, "mcp")
+    for surface in ["in-app-agent", "mcp", "unknown"] {
+        assert_rejected(&db, surface)?;
+    }
+    Ok(())
 }
 
 #[test]
