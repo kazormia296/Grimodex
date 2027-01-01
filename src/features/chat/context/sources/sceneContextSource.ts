@@ -1,5 +1,11 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
+import {
+  childLines,
+  detailReference,
+  pendingBeatSources,
+  relationOrigin,
+} from "../../chatSendContext";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type { CodexContextEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
@@ -422,7 +428,13 @@ async function enrichWithCustomDetails<T extends CodexContext>(
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
     }
-    values.push({ fieldName: detail.fieldName, value });
+    values.push({
+      fieldName: detail.fieldName,
+      value,
+      ...(detail.fieldType === "codex_reference" && {
+        [detailReference]: resolvedValue,
+      }),
+    });
     byEntry.set(detail.entryId, values);
   }
   return entries.map((entry) => {
@@ -447,12 +459,12 @@ function buildChildrenContextForEntry(
     }
   >,
   exposure?: InjectionExposureEvidence,
-): string | undefined {
+) {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
   const budget = computeChildrenTokenBudget(preset, l4Budget);
   if (budget <= 0) return undefined;
-  const lines: string[] = [];
+  const lines = new Map<string, string>();
   let usedTokens = 0;
   const childIds =
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
@@ -473,13 +485,15 @@ function buildChildrenContextForEntry(
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
-    lines.push(line);
+    lines.set(descendant.id, line);
     usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     exposure?.children.set(entry.id, childIds);
   }
-  return lines.join("\n") || undefined;
+  return lines.size
+    ? { childrenContext: [...lines.values()].join("\n"), [childLines]: lines }
+    : undefined;
 }
 
 function stableSortEntries<T extends { id: string }>(entries: T[]): T[] {
@@ -929,7 +943,7 @@ export async function collectSceneContext(
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
-    return childrenContext ? { ...context, childrenContext } : context;
+    return childrenContext ? { ...context, ...childrenContext } : context;
   });
   deps.markStart("buildSceneCtx.enrichWithCustomDetails");
   const enrichedCodexEntries = await enrichWithCustomDetails(
@@ -1011,7 +1025,7 @@ export async function collectSceneContext(
       children: withChildren ? children : undefined,
       ...(aliases ? { aliases } : {}),
       ...(tags ? { tags } : {}),
-      ...(childrenContext ? { childrenContext } : {}),
+      ...childrenContext,
       ...(activePhase ? { phaseLabel: activePhase.label } : {}),
     };
   };
@@ -1258,6 +1272,8 @@ export async function collectSceneContext(
   deps.markEnd(`buildSceneCtx.conversationTokenize.${request.messages.length}`);
 
   let pendingBeatsSection: string | undefined;
+  const beatIds = new Set<string>();
+  let renderBeats: ((excluded: ReadonlySet<string>) => string) | undefined;
   if (request.settings.injectBeats) {
     let sceneDocJson: unknown = null;
     if (scene.contentJson) {
@@ -1279,19 +1295,31 @@ export async function collectSceneContext(
         effectiveIndexEntries,
         { projectId: request.projectId, sceneId: scene.id },
       );
-      pendingBeatsSection = buildPendingBeatsSection({
-        ...pendingSource,
-        resolveCharacterName: (id) => {
-          const name = contextEligibleIds.has(id)
-            ? (effectiveIndexById.get(id)?.name ?? null)
-            : null;
-          if (AGENT_RUN_NOTIFY_ENABLED && name && deps.injectionExposure) {
-            deps.injectionExposure.beatHasPov = true;
-          }
-          return name;
-        },
-        resolveMentionName: (id) => mentionNames.get(id) ?? null,
-      });
+      const visible = (
+        id: string,
+        name: string | undefined,
+        excluded: ReadonlySet<string>,
+      ) => {
+        if (!name || excluded.has(id)) return null;
+        beatIds.add(id);
+        return name;
+      };
+      renderBeats = (excluded) =>
+        buildPendingBeatsSection({
+          ...pendingSource,
+          resolveCharacterName: (id) => {
+            const name = contextEligibleIds.has(id)
+              ? visible(id, effectiveIndexById.get(id)?.name, excluded)
+              : null;
+            if (AGENT_RUN_NOTIFY_ENABLED && name && deps.injectionExposure) {
+              deps.injectionExposure.beatHasPov = true;
+            }
+            return name;
+          },
+          resolveMentionName: (id) =>
+            visible(id, mentionNames.get(id), excluded),
+        });
+      pendingBeatsSection = renderBeats(new Set());
     } catch (cause) {
       pendingBeatsSection = undefined;
       diagnostics.push({
@@ -1533,7 +1561,20 @@ export async function collectSceneContext(
       excludedRelationIds,
       { maxDepth: 1 },
     );
-    relationCodexEntries = expanded.length > 0 ? expanded : undefined;
+    // 深さ 1 の「経由」行は、隣接する最初の起点の名前を含む。
+    const seeds = [...l4SeedIds];
+    if (expanded.length)
+      relationCodexEntries = expanded.map((entry) => {
+        const neighbors = new Set<string>();
+        for (const { fromCodexId, toCodexId } of relations) {
+          if (entry.id === fromCodexId) neighbors.add(toCodexId);
+          if (entry.id === toCodexId) neighbors.add(fromCodexId);
+        }
+        return {
+          ...entry,
+          [relationOrigin]: seeds.find((id) => neighbors.has(id)),
+        };
+      });
     const intra = collectIntraContextRelations(
       [...l4SeedIds],
       relations,
@@ -1606,6 +1647,11 @@ export async function collectSceneContext(
     povName: scenePovName,
   };
 
+  if (pendingBeatsSection && renderBeats && beatIds.size)
+    pendingBeatSources.set(sceneWithSemanticLinks, {
+      ids: beatIds,
+      without: renderBeats,
+    });
   const promptInput: BuildSystemPromptInput = {
     scene: sceneWithSemanticLinks,
     approvedCodexRanker,
@@ -1679,12 +1725,7 @@ export async function collectSceneContext(
   const recalledMessages: RecalledMessageForPromotion[] = episodicRecall.map(
     (message) => ({ messageId: message.messageId, text: message.text }),
   );
-  await recheckCodexContextModes(
-    request.projectId,
-    reads,
-    temporalAnchor,
-    deps,
-  );
+  await recheckCodexContextModes(request, reads, temporalAnchor, deps);
   return {
     scene: sceneWithSemanticLinks,
     project,

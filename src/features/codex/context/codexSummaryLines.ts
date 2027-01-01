@@ -27,6 +27,7 @@ export function buildCodexSummaries(
     lang?: string | null;
     /** 行を出した項目の文を、送信直前の照合のために書き出す先。 */
     included?: Map<string, string>;
+    linesById?: Map<string, string>;
   } = {},
 ): string {
   if (matchedIds.length === 0) return "";
@@ -46,6 +47,7 @@ export function buildCodexSummaries(
     if (total + line.length + 1 > CODEX_SUMMARIES_LIMIT) break;
     lines.push(line);
     options.included?.set(entry.id, summary);
+    options.linesById?.set(entry.id, line);
     total += line.length + 1;
   }
   return lines.join("\n");

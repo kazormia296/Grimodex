@@ -16,13 +16,14 @@ import {
 } from "@/prompts/index";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
+import { AiVisibilityUnconfirmedError } from "@/features/codex/context/codexExclusionCheck";
 import {
   documentKeyForEditor,
   type DocumentKey,
 } from "../document/documentKey";
 import {
   addInlineAiBodySources,
-  setInlineAiCodexSources,
+  bindInlineSendSources,
 } from "../inlineAi/inlineAiBodySources";
 import {
   bindInlineAiPrompt,
@@ -99,7 +100,7 @@ export async function generateBeatAlternative(
     beatModelEndpointId,
   } = ctx;
 
-  const messages = buildBeatMessages({
+  const prompt = {
     instructions,
     beatType,
     projectTitle: ctx.projectTitle,
@@ -111,10 +112,14 @@ export async function generateBeatAlternative(
     customInstruction: useSettingsStore
       .getState()
       .get("aiPrompt.custom.beat", ""),
-  });
+  };
+  const messages = buildBeatMessages(prompt);
   addInlineAiBodySources(messages[0], bodySources);
-  // 指示の言及の名前を出した時は、送信の直前に見せてよいままかを確かめる材料を付ける。
-  if (ctx.codexSources) setInlineAiCodexSources(messages[0], ctx.codexSources);
+  bindInlineSendSources(messages[0], ctx.alternative.sources, (ids) => {
+    const filtered = ctx.alternative.without(ids);
+    if (!filtered.instructions.trim()) throw new AiVisibilityUnconfirmedError();
+    return buildBeatMessages({ ...prompt, ...filtered });
+  });
   bindInlineAiPrompt(
     messages,
     documentKey ?? documentKeyForEditor("scene", sceneId),

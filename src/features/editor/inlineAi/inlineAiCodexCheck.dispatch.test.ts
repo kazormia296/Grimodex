@@ -332,7 +332,11 @@ async function startWithRebuild(excludeBeforeSend = true) {
       rebuildInlineAiContextForSend(first, rows, key),
     ),
   };
-  if (excludeBeforeSend) exclude("基本設定");
+  if (excludeBeforeSend) {
+    exclude("基本設定");
+    // 除外が確定したら送信は続く。従来の停止・手動再試行は未確認の場合で検証する。
+    readRows.mockRejectedValueOnce(new Error("read failed"));
+  }
   await act(() =>
     result.current.generate(command, context, undefined, rebuild),
   );
@@ -406,6 +410,7 @@ it("組み直した文脈も送信時の照合を通り、止まれば同じ種�
     const context = await rebuildInlineAiContextForSend(first, rows, key);
     rows[1] = { ...minato, contextMode: "hidden" };
     updateStore();
+    readRows.mockRejectedValueOnce(new Error("read failed"));
     return context;
   });
   await retry();
@@ -431,6 +436,7 @@ it("組み直した文脈も送信時の照合を通り、止まれば同じ種�
 it("照合で止まっていない再試行の後に照合で止まっても、次の再試行は組み直す", async () => {
   const { rebuild, retry } = await startWithRebuild(false);
   exclude("基本設定");
+  readRows.mockRejectedValueOnce(new Error("read failed"));
   await retry();
   const firstRetry = useInlineAiStore.getState();
   const firstBuilds = rebuild.build.mock.calls.length;
@@ -444,7 +450,7 @@ it("照合で止まっていない再試行の後に照合で止まっても、�
   expect(sent[1]).toContain(minato.summary);
 });
 
-it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
+it.each(["基本設定", "Phase", "DB", "編集", "除外の解除", "未確認"])(
   "再試行は送る時点の公開の設定で扱う（%s）",
   async (mode) => {
     const projection = {
@@ -471,6 +477,7 @@ it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
       updateStore();
     } else {
       exclude(mode);
+      if (mode === "未確認") markEntryUnverified(kagari.id);
       if (mode === "除外の解除") {
         rows[0].contextMode = "mentioned";
         updateStore();
@@ -492,6 +499,13 @@ it.each(["基本設定", "Phase", "DB", "編集", "除外の解除"])(
     if (mode === "編集" || mode === "除外の解除") {
       expect(sent).toHaveLength(1);
       expect(sent[0]).toContain(kagari.summary);
+      return;
+    }
+    if (mode !== "未確認") {
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).not.toContain(kagari.name);
+      expect(sent[0]).toContain(minato.summary);
+      expect(useInlineAiStore.getState().status).toBe("diffShown");
       return;
     }
     expectBlocked();
@@ -636,16 +650,14 @@ it("本文の言及は、見せてよい項目の今の名前で一度送る", a
   expect(sent[0]).not.toContain("保存時の名前");
 });
 
-it("本文の言及の名前を出した後に非公開へ変えたら、送らない", async () => {
+it("本文の言及の名前を出した後に非公開へ変えたら、名前だけ外して送る", async () => {
   editorWithMention(kagari.id);
   const context = await buildMentionOnly();
   exclude("基本設定");
-  const result = await generate(context).catch((error: Error) => error);
-  expectBlocked();
-  expect(result).toMatchObject({
-    message: failure().error,
-    aiVisibilityUnconfirmed: true,
-  });
+  await generate(context);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).not.toContain(kagari.name);
+  expect(sent[0]).toContain("岬で霧が出た。");
 });
 
 it("組み直した文脈の言及も、送る直前に見せてよいかを確かめて一度送る", async () => {
@@ -661,7 +673,7 @@ it("組み直した文脈の言及も、送る直前に見せてよいかを確�
   expect(sent[0]).toContain(`岬で@${kagari.name}霧が出た。`);
 });
 
-it("組み直した文脈でも、言及の名前を出した後に非公開へ変えたら、送らない", async () => {
+it("組み直した文脈でも、言及の名前を出した後に非公開へ変えたら、名前だけ外して送る", async () => {
   editorWithMention(kagari.id);
   const first = await buildMentionOnly();
   const rebuilt = await rebuildInlineAiContextForSend(
@@ -670,12 +682,10 @@ it("組み直した文脈でも、言及の名前を出した後に非公開へ�
     key,
   );
   exclude("基本設定");
-  const result = await generate(rebuilt).catch((error: Error) => error);
-  expectBlocked();
-  expect(result).toMatchObject({
-    message: failure().error,
-    aiVisibilityUnconfirmed: true,
-  });
+  await generate(rebuilt);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).not.toContain(kagari.name);
+  expect(sent[0]).toContain("岬で霧が出た。");
 });
 
 it("最初から非公開の項目の言及は、名前を出さず送信を止めない", async () => {
@@ -841,6 +851,15 @@ it.each([
     await Promise.all(pending);
   }
   expect(await result).not.toBeInstanceOf(InlineAiPhaseBodyBlockedError);
+  if (stage === "監査" && change === "基本設定") {
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toContain(kagari.summary);
+    expect(sent[0]).toContain(minato.summary);
+    expect(audit.cancelAiAuditExecution).toHaveBeenCalledOnce();
+    expect(audit.completeAiAuditExecution).toHaveBeenCalledOnce();
+    expect(listeners.size).toBe(0);
+    return;
+  }
   expectBlocked(true);
   expect(await result).toMatchObject({
     message: failure().error,

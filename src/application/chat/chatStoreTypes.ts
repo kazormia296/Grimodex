@@ -468,6 +468,7 @@ export interface ChatState {
     volatileTail?: string;
     fullyInjectedIds: string[];
     injectionExposure?: PreparedChatContext["injectionExposure"];
+    sendSources?: PreparedChatContext["sendSources"];
     contextWindowUsage: ContextWindowUsage | null;
   } | null>;
   clearMessages: () => void;

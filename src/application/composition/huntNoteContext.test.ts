@@ -271,6 +271,25 @@ it.each(["別の場面", "ノート自身"])(
   },
 );
 
+it.each(["mentioned", "suppress"])(
+  "一覧が読めないとき、言及していない %s は取得不可に数えない",
+  async (contextMode) => {
+    await useTreeStore.getState().patchNode(noteId, { contextMode });
+    vi.spyOn(tree, "listNodes").mockRejectedValue(new Error("list failed"));
+    await send();
+    const unavailable = () =>
+      useChatStore
+        .getState()
+        .contextPlan?.decisions.filter(
+          (item) =>
+            item.key === `note:${noteId}` && item.status === "unavailable",
+        );
+    expect(unavailable()).toHaveLength(0);
+    await send({ mentionedSceneIds: [noteId] });
+    expect(unavailable()).toHaveLength(1);
+  },
+);
+
 it.each(["読取", "一覧", "保存"])(
   "%sの失敗時は旧本文を使わず ContextBar に取得不可を渡す",
   async (operation) => {

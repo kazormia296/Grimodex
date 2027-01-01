@@ -3523,7 +3523,7 @@ describe("ノートの AI コンテキスト設定", () => {
 
     seedTree(
       [note("note", "mentioned"), other],
-      [note("note", "mentioned"), other],
+      [note("note", "mentioned", { content: prosemirror(openBody) }), other],
       openBody,
     );
     const visible = systemText(
@@ -3671,15 +3671,19 @@ describe("ノートの AI コンテキスト設定", () => {
       ],
     });
 
-    seedTree([note("note", "hidden")], [note("note", "hidden")]);
-    m.sceneContent.mockResolvedValue(linkedBody);
+    seedTree(
+      [note("note", "hidden")],
+      [note("note", "hidden", { content: linkedBody })],
+    );
     const hidden = systemText(
       await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
     );
     expect(hidden).not.toContain(TEXT.excerpt);
 
-    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
-    m.sceneContent.mockResolvedValue(linkedBody);
+    seedTree(
+      [note("note", "mentioned")],
+      [note("note", "mentioned", { content: linkedBody })],
+    );
     const visible = systemText(
       await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
     );
