@@ -19,6 +19,8 @@ const h = vi.hoisted(() => ({
   success: vi.fn(),
   createNewProject: vi.fn(),
   write: vi.fn(),
+  project: vi.fn(async () => null),
+  roots: vi.fn(async () => []),
 }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -39,7 +41,7 @@ vi.mock("@/features/project/projectStore", async () => ({
   },
 }));
 vi.mock("@/features/project/api", () => ({
-  getProject: async () => null,
+  getProject: h.project,
   updateProject: h.write,
 }));
 vi.mock("@/features/tree/treeStore", () => ({ useTreeStore: () => vi.fn() }));
@@ -53,7 +55,7 @@ vi.mock("@/features/chat/chatHistoryStore", () => ({
   useChatHistoryStore: () => vi.fn(),
 }));
 vi.mock("@/features/tree/api", () => ({
-  listNodes: async () => [],
+  listNodes: h.roots,
   createNode: h.write,
   updateNode: vi.fn(),
 }));
@@ -192,6 +194,44 @@ it.each(flows)(
     expect(h.success).not.toHaveBeenCalled();
     expect(onFailedChange).toHaveBeenLastCalledWith(true);
     expect(screen.getByText("import.errorTitle")).toBeInTheDocument();
+  },
+);
+
+it.each([
+  ["カクヨム", h.project, null],
+  ["novel", h.roots, []],
+] as const)(
+  "%s: 最初の読みの間に切り替わると、何も書かずに止めて知らせる",
+  async (name, read, value) => {
+    const [, Flow, file, importTarget] = flows.find(([n]) => n === name)!;
+    publishCurrentProjectId("A");
+    const { container } = render(
+      <Flow
+        importTarget={importTarget}
+        onClose={vi.fn()}
+        markdownMode="single"
+        onMarkdownModeChange={vi.fn()}
+      />,
+    );
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [file()] },
+    });
+    const button = await screen.findByRole("button", {
+      name: "import.importButton",
+    });
+    await act(async () => {});
+    read.mockImplementationOnce(async () => {
+      publishCurrentProjectId("B");
+      return value as never;
+    });
+    fireEvent.click(button);
+    await screen.findByRole("button", { name: "import.close" });
+    expect(h.write).not.toHaveBeenCalled();
+    const message = "import.stoppedBySwitch:作品A";
+    expect(h.error).toHaveBeenCalledExactlyOnceWith(message);
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText(/DestinationChanged/)).toBeNull();
+    expect(h.success).not.toHaveBeenCalled();
   },
 );
 

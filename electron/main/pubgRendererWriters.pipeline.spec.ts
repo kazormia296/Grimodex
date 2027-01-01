@@ -377,6 +377,7 @@ interface RendererModules {
     importSnippets(
       destination: ImportDestination,
       snippets: ImportedSnippet[],
+      onProgress?: (progress: { done: number }) => void,
     ): Promise<ImportResult>;
     importTree(
       destination: ImportDestination,

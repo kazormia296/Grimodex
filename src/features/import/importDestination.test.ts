@@ -290,6 +290,23 @@ it("入れ子の場面で止まり、親も続けず、基準も付け直さな�
   ]);
   expect(h.scenes).not.toHaveBeenCalled();
 });
+it.each([
+  [
+    "作品情報",
+    h.metadata,
+    () => importProjectMetadata(destination, { title: "title" }),
+  ],
+  ["メモ", h.updateNode, () => importMemoNote(destination, "title", "body")],
+  ["Codex", h.tags, () => importCodexEntries(destination, [entry])],
+] as const)(
+  "%s: 最後の書込みと同時に切り替わっても止めない",
+  async (_name, last, run) => {
+    h.node.mockResolvedValue({ id: "memo" });
+    last.mockImplementationOnce(async () => switchProject());
+    await run();
+    expect(last).toHaveBeenCalledOnce();
+  },
+);
 it("会話の途中で切り替わると次の会話を作らない", async () => {
   h.values.mockImplementationOnce(switchProject);
   await expect(

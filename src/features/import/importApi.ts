@@ -193,8 +193,8 @@ async function resolveSceneContent(scene: SceneContentSource): Promise<string> {
 }
 
 /**
- * 取り込んだ本文を編集の記録の末尾につなぐ。切り替わった後は行わない
- * （次にその作品を開いた時に、足りない基準が補われる）。
+ * 取り込んだ本文を編集の記録の末尾につなぐ。切り替わった後は行わない。
+ * 基準も編集の記録も無い本文には、次にその作品を開いた時に補われる。
  */
 async function rebaselineImported(
   destination: ImportDestination,
