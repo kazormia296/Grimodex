@@ -33,7 +33,7 @@ pub(super) fn payoff_released(
            JOIN narrative_change_events e ON e.project_id=j.project_id AND e.canonical_change_event_uid=j.change_event_uid
           WHERE j.project_id=?1 AND j.entity_kind='foreshadow' AND j.entity_id=?2
             AND j.surface='manual' AND j.op_kind='update'
-            AND (?3 IS NULL OR j.rowid > (SELECT rowid FROM undo_journal WHERE project_id=?1 AND id=?3))
+            AND (?3 IS NULL OR j.rowid > COALESCE((SELECT rowid FROM undo_journal WHERE project_id=?1 AND id=?3), 0))
             AND CASE WHEN json_valid(j.after_json) THEN json_type(j.after_json,'$.payoffSceneId')='null' END
             AND EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value='/payoff/sceneId'))",
         params![project, foreshadow, mark],
