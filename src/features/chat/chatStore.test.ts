@@ -10821,6 +10821,26 @@ describe("useChatStore", () => {
         ).toHaveLength(2);
       });
 
+      it.each(["元にできる保存済みの行が無い", "保存済みの行を読めない"])(
+        "%s時は要約を頼まず、そのまま送る",
+        async (name) => {
+          setupSummarizationTurn();
+          if (name.startsWith("元")) mockListMessages.mockResolvedValue([]);
+          else mockListMessages.mockRejectedValue(new Error("read failed"));
+          onTestFinished(() => {
+            vi.mocked(chatApi.sendChatMessageWithThinking).mockReset();
+          });
+          await useChatStore.getState().sendMessage("新しい質問");
+          expect(chatApi.sendChatMessageWithThinking).not.toHaveBeenCalled();
+          expect(chatApi.addSummary).not.toHaveBeenCalled();
+          const sent = mockSendChatMessageStream.mock.calls.at(-1)![0];
+          expect(
+            sent.filter(({ content }) => content.startsWith("past-assistant-")),
+          ).toHaveLength(5);
+          expect(sent.at(-1)?.content).toBe("新しい質問");
+        },
+      );
+
       it("does not regenerate from an earlier turn's user when the assistant row has no user before it", async () => {
         setupAgentTurn();
         const sendMessage = vi.fn(async () => {});

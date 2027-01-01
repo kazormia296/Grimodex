@@ -141,6 +141,9 @@ export function prepare(
   const toastError = vi.spyOn(toast, "error").mockReturnValue("test");
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
   const list = vi.spyOn(chatApi, "listSummaries").mockResolvedValue([summary]);
+  vi.spyOn(chatApi, "listMessages").mockResolvedValue(
+    useChatStore.getState().messages,
+  );
   vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(4);
   vi.spyOn(chatApi, "addSummary").mockResolvedValue({
     ...summary,

@@ -74,7 +74,7 @@ export async function maybeRunSummarization(
       (await chatApi.listMessages(sessionId)).map((message) => message.id),
     );
     const candidates = selected.filter((message) => savedIds.has(message.id));
-    if (candidates.length === 0 || !isAuthorized()) return messages;
+    if (candidates.length === 0) return messages;
     const generation = await chatApi.getSummaryGeneration(sessionId);
     if (!isAuthorized()) return messages;
     const previousSummary = getPreviousSummaryText(summaries);
