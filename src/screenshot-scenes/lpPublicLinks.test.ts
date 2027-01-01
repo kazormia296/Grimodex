@@ -2,12 +2,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const lpHtml = readFileSync(resolve(process.cwd(), "docs/lp/index.html"), "utf8");
+const lpHtml = readFileSync(
+  resolve(process.cwd(), "docs/lp/index.html"),
+  "utf8",
+);
 
 const DOWNLOAD_URL = "https://github.com/kazormia296/Grimodex/releases/latest";
 const REPOSITORY_FILES = "https://github.com/kazormia296/Grimodex/blob/master/";
 
-const hrefs = Array.from(lpHtml.matchAll(/\shref="([^"]+)"/g), (match) => match[1]);
+const hrefs = Array.from(
+  lpHtml.matchAll(/\shref="([^"]+)"/g),
+  (match) => match[1],
+);
 
 describe("LP public links", () => {
   it("sends every download button to the public releases page", () => {
