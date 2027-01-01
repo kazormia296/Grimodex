@@ -7,8 +7,9 @@ export function prosemirrorToText(content: string): string {
 export function prosemirrorToSceneText(
   content: string,
   names?: ReadonlyMap<string, string>,
+  onMention?: (id: string, offset: number) => void,
 ): string {
-  return toPlainText(content, true, names);
+  return toPlainText(content, true, names, onMention);
 }
 
 /** 糸のノートは項目の言及以外、従来の text ノードだけを読む。 */
@@ -31,9 +32,10 @@ function toPlainText(
   content: string,
   includeRubyBase: boolean,
   names?: ReadonlyMap<string, string>,
+  onMention?: (id: string, offset: number) => void,
 ): string {
   try {
-    return extractText(JSON.parse(content), includeRubyBase, names);
+    return extractText(JSON.parse(content), includeRubyBase, names, onMention);
   } catch {
     // 壊れた doc の保存ラベルや ID を平文として AI に渡さない。
     return names && mayContainMention(content) ? "" : content;
@@ -95,20 +97,26 @@ function extractText(
   node: ProseMirrorNode,
   includeRubyBase: boolean,
   names?: ReadonlyMap<string, string>,
+  onMention?: (id: string, offset: number) => void,
+  offset = 0,
 ): string {
   if (names && node?.type === "mention") {
     const id = codexId(node);
     const name = id && names.get(id);
-    return name ? `@${name}` : "";
+    if (!id || !name) return "";
+    onMention?.(id, offset);
+    return `@${name}`;
   }
   if (includeRubyBase && node.type === "ruby") {
     return typeof node.attrs?.base === "string" ? node.attrs.base : "";
   }
   if (node.text) return node.text;
   if (!node.content) return "";
-  const parts = node.content.map((child) =>
-    extractText(child, includeRubyBase, names),
-  );
+  const parts = node.content.map((child) => {
+    const part = extractText(child, includeRubyBase, names, onMention, offset);
+    offset += part.length;
+    return part;
+  });
   if (node.type === "paragraph" || node.type === "heading") {
     return parts.join("") + "\n";
   }

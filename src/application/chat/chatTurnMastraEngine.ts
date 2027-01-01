@@ -442,8 +442,13 @@ export function createMastraTurnAttempt(
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
       const sources = context.sendSources;
-      const omitted = { codex: new Set<string>(), notes: new Set<string>() };
-      const omittedCount = () => omitted.codex.size + omitted.notes.size;
+      const omitted = {
+        codex: new Set<string>(),
+        manualOnly: new Set<string>(),
+        notes: new Set<string>(),
+      };
+      const omittedCount = () =>
+        omitted.codex.size + omitted.manualOnly.size + omitted.notes.size;
       let rebuilt: ChatSystem | undefined;
       const setAssistantContent = (content: string) =>
         context.updateAssistant({ content });
@@ -664,18 +669,23 @@ export function createMastraTurnAttempt(
         let checked = base;
         let allowSources = () => true;
         // 監査は Main が持つので、送らずに組み直しても、画面で閉じる要求は無い。
+        let rebuiltForAdmission = false;
         const confirmSources = async (sources: ChatSendSources) => {
           const before = omittedCount();
+          const hidden = omitted.codex.size;
           const allow = await dependencies
             .checkSendExclusions(sources, omitted)
             .catch(() => {
               throw new dependencies.AiVisibilityUnconfirmedError();
             });
-          if (omittedCount() === before) {
+          if (omittedCount() === before && omitted.codex.size === hidden) {
             // 除外以外で公開条件が狭まった時は、組み直さずに止める。
             if (!allowSources())
               throw new dependencies.AiVisibilityUnconfirmedError();
           } else {
+            if (rebuiltForAdmission)
+              throw new dependencies.AiVisibilityUnconfirmedError();
+            rebuiltForAdmission = true;
             const system = sources.without(omitted);
             rebuilt = system;
             checked = {
@@ -685,7 +695,7 @@ export function createMastraTurnAttempt(
                 system,
               ) as typeof base),
               fullyInjectedIds: base.fullyInjectedIds.filter(
-                (id) => !omitted.codex.has(id),
+                (id) => !omitted.codex.has(id) && !omitted.manualOnly.has(id),
               ),
               // Main は、予算に数える文と先頭の system が同じ時だけ受け付ける。
               loop: { ...base.loop, fallbackSystem: system.prompt },
@@ -726,6 +736,9 @@ export function createMastraTurnAttempt(
             )
               break;
             dispatched = false;
+            // 本文の名前を組み直した回は、空き待ちでも二度目を許さない。
+            if (!sources?.hasBodyMentions && !omitted.manualOnly.size)
+              rebuiltForAdmission = false;
             await waitForAdmissionRetry(context.signal);
             if (context.signal.aborted) {
               outcome = { kind: "cancelled-before-dispatch" };

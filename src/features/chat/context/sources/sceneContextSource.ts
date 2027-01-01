@@ -46,7 +46,8 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { mentionIdsInDocs, prosemirrorToSceneText } from "@/lib/prosemirror";
+import { mentionIdsInDocs } from "@/lib/prosemirror";
+import { documentBody } from "../chatBodySources";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -334,12 +335,15 @@ export function noteContext(
   names: ReadonlyMap<string, string>,
 ): NoteContext {
   const aliases = parseAliases(node.aliases);
-  return {
-    id: node.id,
-    title: node.title,
-    content: prosemirrorToSceneText(node.content ?? "", names),
-    ...(aliases ? { aliases } : {}),
-  };
+  return documentBody(
+    {
+      id: node.id,
+      title: node.title,
+      ...(aliases ? { aliases } : {}),
+    },
+    node.content ?? "",
+    names,
+  );
 }
 
 function parseTags(json: string | null | undefined): string[] | undefined {

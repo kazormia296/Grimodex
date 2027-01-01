@@ -1,6 +1,7 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import { childLines, detailReference } from "../../chatSendContext";
+import { copyBodySource } from "../chatBodySources";
 import type { CodexContextEntry, CodexEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -121,6 +122,9 @@ export interface CodexScopeBlocks {
 
 export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
+  completeSceneBodies?: (
+    context: NonSceneContextCollection,
+  ) => Promise<ReadonlySet<string>>;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexEntriesByIds: (
@@ -684,7 +688,6 @@ export async function collectNonSceneContext(
       resolvedIndexContexts.resolvedById,
       resolvedIndexContexts.phasesByEntry,
     );
-  // 項目の会話の照合は最新、本文の名前は今の場面が基準なので、ID は混ぜない。
   const mentionedScenes = await deps.loadMentionedScenes(
     request.projectId,
     request.mentionedSceneIds,
@@ -1378,6 +1381,7 @@ export async function collectNonSceneContext(
       name: request.scope.title,
       body: aggregatedScene?.content ?? "",
     };
+    if (aggregatedScene) copyBodySource(aggregatedScene, focusSubject);
   } else if (codexBlocks?.selectedPinned) {
     focusSubject = { kind: "codex", entry: codexBlocks.selectedPinned };
     scopeAnchor = {
@@ -1404,14 +1408,7 @@ export async function collectNonSceneContext(
   ]);
   if (focusSubject?.kind === "codex") explicitIds.add(focusSubject.entry.id);
   if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
-  await recheckCodexContextModes(
-    request,
-    reads,
-    temporalAnchor,
-    deps,
-    explicitIds,
-  );
-  return {
+  const context: NonSceneContextCollection = {
     promptInput: {
       approvedCodexRanker,
       scene:
@@ -1459,4 +1456,18 @@ export async function collectNonSceneContext(
     chapterOutlines: scopeOutlines,
     diagnostics,
   };
+  const bodyIds = await deps.completeSceneBodies?.(context);
+  if (temporalAnchor.kind !== "latest") {
+    for (const id of bodyIds ?? [])
+      if (!reads.has(id)) reads.set(id, new Set());
+  }
+  await recheckCodexContextModes(
+    request,
+    reads,
+    temporalAnchor,
+    deps,
+    explicitIds,
+    temporalAnchor.kind === "latest" ? bodyIds : undefined,
+  );
+  return context;
 }

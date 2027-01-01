@@ -1,11 +1,94 @@
-/**
- * TipTap HTMLからAuthorshipMarkのspanタグ（data-authorship属性）を除去する。
- * ルビ・傍点等のHTMLタグは保持する。
- */
+import type { getChatSystemPrompts } from "@/prompts";
+import type { BuildSystemPromptInput } from "../contextBuilder";
+import {
+  bodyRange,
+  copyBodySource,
+  joinBodies,
+  type Body,
+} from "./chatBodySources";
+
+const authorship = /<span\b[^>]*\bdata-authorship\b[^>]*>([\s\S]*?)<\/span>/g;
+
+/** 著者情報の span だけを除く。ルビ・傍点等の HTML タグは保持する。 */
 export function sanitizeSceneContent(html: string): string {
-  // data-authorship属性を持つspanタグのみ除去（内容テキストは保持）
-  return html.replace(
-    /<span\b[^>]*\bdata-authorship\b[^>]*>([\s\S]*?)<\/span>/g,
-    "$1",
-  );
+  return html.replace(authorship, "$1");
+}
+
+// 切れ目が span の中にあっても、閉じタグや範囲外の文字を復活させない。
+function sceneText(body: Body): Body {
+  const text = body.content;
+  if (!text) return { content: "" };
+  if (!text.includes("data-authorship")) return body;
+  const parts: Body[] = [];
+  let from = 0;
+  for (const match of text.matchAll(authorship)) {
+    const end = match.index + match[0].length;
+    const close = end - "</span>".length;
+    parts.push(
+      bodyRange(body, from, match.index),
+      bodyRange(body, close - match[1].length, close),
+    );
+    from = end;
+  }
+  parts.push(bodyRange(body, from, text.length));
+  return joinBodies(parts);
+}
+
+export const renderedSceneBodies = new WeakMap<
+  object,
+  { current: Body; mentioned: Body }
+>();
+export const renderedThreads = new WeakMap<object, Body>();
+export const rebuiltSceneBodies = new WeakMap<object, string>();
+
+/** L3 は先頭を、糸の主題は末尾を切る。送信時は見出しも含めて同じ範囲を使う。 */
+export function sceneBodySections(
+  input: BuildSystemPromptInput,
+  s: ReturnType<typeof getChatSystemPrompts>,
+) {
+  const rebuilt = rebuiltSceneBodies.get(input.scene);
+  if (rebuilt !== undefined) return { text: rebuilt };
+  const header = input.scene.content ? `${s.headers.sceneBody}\n` : "";
+  const current = sceneText(input.scene);
+  const parts: (string | Body)[] = [];
+  for (const scene of input.mentionedScenes ?? []) {
+    if (scene.id === input.scene.id) continue;
+    if (!parts.length) parts.push(s.headers.mentionedScenes);
+    parts.push(
+      `\n\n${s.headers.mentionedSceneHeader}${scene.title}${s.headers.mentionedSceneBody}`,
+      sceneText(scene),
+    );
+  }
+  const mentioned = joinBodies(parts);
+  const text = header + current.content + mentioned.content;
+  if (input.tokenCountingMode !== "exact") return { text };
+  return {
+    text,
+    capture(l3: string, tabLength: number, kept: string, threadEnd?: number) {
+      const total = current.content.length + mentioned.content.length;
+      let cut = 0;
+      if (kept !== l3) {
+        const prefix = kept.match(s.trimMarkers.l3.bodyHeaderRegex)?.[1];
+        const tail = prefix ? kept.length - prefix.length : 0;
+        cut = Math.max(0, total + tabLength - tail);
+      }
+      const tailOf = (body: Body, start: number) =>
+        start > 0 ? bodyRange(body, start, body.content.length) : body;
+      renderedSceneBodies.set(input.scene, {
+        current: joinBodies([kept ? header : "", tailOf(current, cut)]),
+        mentioned: tailOf(mentioned, cut - current.content.length),
+      });
+      const subject = input.focusSubject;
+      if (subject?.kind === "thread") {
+        const body = { content: subject.body };
+        copyBodySource(subject, body);
+        renderedThreads.set(
+          subject,
+          threadEnd === undefined
+            ? body
+            : bodyRange(body, 0, threadEnd, threadEnd ? "…" : ""),
+        );
+      }
+    },
+  };
 }

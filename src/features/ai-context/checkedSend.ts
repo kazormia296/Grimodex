@@ -21,8 +21,15 @@ export async function checkedSend<T, R>(
     attempt?: SendAttempt<T>,
   ) => Promise<R | typeof notDispatched>,
 ): Promise<R> {
-  const omitted = { codex: new Set<string>(), notes: new Set<string>() };
-  const count = () => omitted.codex.size + omitted.notes.size;
+  const omitted = {
+    codex: new Set<string>(),
+    manualOnly: new Set<string>(),
+    notes: new Set<string>(),
+  };
+  const count = () =>
+    omitted.codex.size + omitted.manualOnly.size + omitted.notes.size;
+  // 新規の除外と、総数の変わらない「手動のみ → 除外」を区別する。
+  const revision = () => `${count()}:${omitted.codex.size}`;
   for (let pass = 0; ; pass++) {
     let attempt: SendAttempt<T> | undefined;
     let pending: AiAuditExecutionHandle | undefined;
@@ -32,21 +39,27 @@ export async function checkedSend<T, R>(
         checkSendExclusions(sources, omitted).catch(() => {
           throw new AiVisibilityUnconfirmedError();
         });
-      const previous = count();
+      const previous = revision();
       let allow = await check();
-      const before = count();
+      const before = revision();
       if (pass && previous !== before) throw new AiVisibilityUnconfirmedError();
+      const rebuild = count() > 0;
+      const rebuiltNames =
+        rebuild && (sources.hasBodyMentions || omitted.manualOnly.size > 0);
       attempt = {
-        replacement: before ? sources.without(omitted) : undefined,
+        replacement: rebuild ? sources.without(omitted) : undefined,
         async confirm(audit) {
           pending = audit;
           try {
             const atDispatch = await check();
-            if (count() !== before) return false;
+            if (revision() !== before) {
+              unconfirmed = rebuiltNames;
+              return false;
+            }
             // 除外以外で公開条件が狭まった場合は従来どおり送信を止める。
             if (!allow()) throw new AiVisibilityUnconfirmedError();
             allow = atDispatch;
-            if (before) sources.announce(omitted);
+            if (rebuild) sources.announce(omitted);
             return true;
           } catch {
             unconfirmed = true;
