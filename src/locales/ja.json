@@ -2210,6 +2210,7 @@
     "agentFailed": "エージェント実行に失敗しました: {{message}}",
     "rateLimited": "レート制限に達しました。10秒後に再試行します…",
     "sendFailed": "送信に失敗しました: {{message}}",
+    "contextLimitExceeded": "AI に送れる量の上限を超えました。新しい会話で続けるか、添える内容を減らしてください。",
     "ollamaMetadataUnavailable": "Ollamaモデル「{{model}}」のコンテキストとツール能力を /api/show で確認できませんでした。Ollamaの起動状態を確認し、モデルを再ロードしてから再試行してください。",
     "ollamaModelUnavailable": "Ollamaモデル「{{model}}」は設定中のエンドポイントにインストールされていません。インストール済みモデルを選択して再試行してください。",
     "sendCancelledScopeChanged": "送信先が変更されたため、下書きを保持したまま送信を中止しました。",

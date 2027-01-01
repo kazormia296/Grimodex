@@ -7,6 +7,7 @@ import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
 } from "@/features/chat/chatApi";
+import { isMastraRefusedApprovalRecord } from "@/../electron/shared/mastraRefusedApprovalArgs";
 
 import type { ExportedTaskPlan } from "./sessionTasksReader";
 
@@ -62,6 +63,21 @@ function parseMetadata(raw: string | null | undefined): unknown {
   }
 }
 
+/** 大きさで断った呼び出しは、引数の無い呼び出しと同じ形で書き出す。 */
+function withoutRefusedArgs(metadata: unknown): unknown {
+  if (metadata === null || typeof metadata !== "object") return metadata;
+  const { tool_calls: calls } = metadata as { tool_calls?: unknown };
+  if (!Array.isArray(calls)) return metadata;
+  return {
+    ...metadata,
+    tool_calls: calls.map((call: unknown) =>
+      isMastraRefusedApprovalRecord(call)
+        ? { ...(call as object), params: {} }
+        : call,
+    ),
+  };
+}
+
 export function serializeChatSession(
   session: ChatSession,
   messages: ChatMessage[],
@@ -104,7 +120,7 @@ export function serializeChatSession(
       tokensIn: m.tokensIn ?? null,
       tokensOut: m.tokensOut ?? null,
       durationMs: m.durationMs ?? null,
-      metadata: parseMetadata(m.metadata),
+      metadata: withoutRefusedArgs(parseMetadata(m.metadata)),
       isStarred: Boolean(m.isStarred),
       isSummarized: Boolean(m.isSummarized),
       createdAt: m.createdAt,

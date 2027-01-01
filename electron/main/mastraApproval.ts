@@ -8,7 +8,10 @@ import type { AgentApprovalBeginResult } from "../shared/agentApprovalWire.js";
 import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import { AGENT_APPROVAL_OBSERVE_BUDGET_MS } from "./agentApprovalLegacyHold.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
-import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
+import {
+  MASTRA_APPROVAL_TOOLS,
+  mastraApprovalArgsTooLarge,
+} from "./agentApprovalProtectedTools.js";
 import type {
   AgentApprovalRunCloseReason,
   createAgentApprovalRuns,
@@ -56,11 +59,14 @@ export function createMastraApproval(
     }[],
     executionId: string,
     model: string | null,
+    memoryEnabled = false,
   ) {
     held.clear();
     if (!recorder || !owner.senderIsCurrent()) return;
-    const calls = toolUses.filter((block) =>
-      MASTRA_APPROVAL_TOOLS.has(block.name),
+    const calls = toolUses.filter(
+      ({ name, input }) =>
+        MASTRA_APPROVAL_TOOLS.has(name) &&
+        !(memoryEnabled && mastraApprovalArgsTooLarge(name, input)),
     );
     if (!calls.length) return;
     const run = recorder.resolveRun({ senderId, projectId, executionId });

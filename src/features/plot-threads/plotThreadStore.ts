@@ -263,6 +263,8 @@ const pendingPlotDeleteSnapshots =
 const pendingPlotMarkerMoves =
   createPendingCreateRequestRegistry<PlotThreadMoveMarkerBundle>();
 const pendingPlotImportThreads = new Map<string, string>();
+/** 削除の途中のスレッド id。同じ id の二度目の削除を防ぐ。 */
+const pendingThreadDeletes = new Set<string>();
 
 function shouldRetainPendingCreate(error: unknown): boolean {
   return isUnknownIpcOutcomeError(error);
@@ -1138,139 +1140,150 @@ export const usePlotThreadStore = create<PlotThreadState>((set, get) => ({
   },
 
   deleteThread: async (id) => {
-    const thread = get().threads.find((t) => t.id === id);
-    if (!thread) return;
-    const authority = captureBoundPlotAuthority(get());
-    if (!authority) return;
-    const removedLinks = get().links.filter((l) => l.threadId === id);
-    // from/to どちらかが消えた分岐エッジも CASCADE で消える。
-    const removedBranches = get().branches.filter(
-      (b) => b.fromThreadId === id || b.toThreadId === id,
-    );
-    const threadPlans = () => get().plans.filter((p) => p.threadId === id);
-    let replaySnapshot = {
-      projectId: authority.projectId,
-      thread,
-      links: removedLinks,
-      branches: removedBranches,
-    };
-    let planDeletion: PlotThreadDeleteSnapshotResult["planDeletion"];
-    const applyDelete = (result: PlotThreadDeleteSnapshotResult) => {
-      planDeletion = result.planDeletion;
-      set({
-        threads: get().threads.filter((t) => t.id !== id),
-        plans: get().plans.filter((p) => p.threadId !== id),
-        links: get().links.filter((l) => l.threadId !== id), // CASCADE をローカルにも反映
-        branches: get().branches.filter(
-          (b) => b.fromThreadId !== id && b.toThreadId !== id,
+    // 削除を待つ間の二度目の呼出しは、何もしない（同じ行を二度消さない）。
+    if (pendingThreadDeletes.has(id)) return;
+    pendingThreadDeletes.add(id);
+    try {
+      const thread = get().threads.find((t) => t.id === id);
+      if (!thread) return;
+      const authority = captureBoundPlotAuthority(get());
+      if (!authority) return;
+      const removedLinks = get().links.filter((l) => l.threadId === id);
+      // from/to どちらかが消えた分岐エッジも CASCADE で消える。
+      const removedBranches = get().branches.filter(
+        (b) => b.fromThreadId === id || b.toThreadId === id,
+      );
+      const threadPlans = () => get().plans.filter((p) => p.threadId === id);
+      let replaySnapshot = {
+        projectId: authority.projectId,
+        thread,
+        links: removedLinks,
+        branches: removedBranches,
+      };
+      let planDeletion: PlotThreadDeleteSnapshotResult["planDeletion"];
+      const applyDelete = (result: PlotThreadDeleteSnapshotResult) => {
+        planDeletion = result.planDeletion;
+        set({
+          threads: get().threads.filter((t) => t.id !== id),
+          plans: get().plans.filter((p) => p.threadId !== id),
+          links: get().links.filter((l) => l.threadId !== id), // CASCADE をローカルにも反映
+          branches: get().branches.filter(
+            (b) => b.fromThreadId !== id && b.toThreadId !== id,
+          ),
+        });
+      };
+      const outcome = await runAuthoritativeMutation(authority, () =>
+        runRetainedPlotDelete(
+          pendingPlotDeleteSnapshots,
+          `thread:${authority.projectId}:${id}`,
+          { ...replaySnapshot, plans: threadPlans() },
         ),
-      });
-    };
-    const outcome = await runAuthoritativeMutation(authority, () =>
-      runRetainedPlotDelete(
-        pendingPlotDeleteSnapshots,
-        `thread:${authority.projectId}:${id}`,
-        { ...replaySnapshot, plans: threadPlans() },
-      ),
-    );
-    if (outcome.status !== "current") return;
-    const originalTransactionId = requirePlotMaintenanceTransaction(
-      outcome.value,
-      "plot thread delete",
-    );
-    applyDelete(outcome.value);
-    const undoRestoreRequests =
-      createPendingCreateRequestRegistry<PlotRestoreSnapshotPayload>();
-    const redoDeleteRequests =
-      createPendingCreateRequestRegistry<PlotDeleteSnapshotPayload>();
-    recordPlotHistory(
-      {
-        label: i18next.t("plotThread.history.deleteThread", "スレッド削除"),
-        entityId: id,
-        undo: async () => {
-          const snapshot = replaySnapshot;
-          await replayPlotMutation(
-            authority,
-            () =>
-              runRetainedPlotRestore(undoRestoreRequests, {
-                projectId: snapshot.projectId,
-                origin: "undo",
-                originalTransactionId,
-                thread: snapshot.thread,
-                planDeletion,
-                links: snapshot.links,
-                branches: snapshot.branches,
-              }),
-            (restored) => {
-              const restoredThread = restored.thread;
-              const restoredLinks = snapshot.links.map((link) =>
-                restored.links.find((candidate) => candidate.id === link.id),
-              );
-              const restoredBranches = snapshot.branches.map((branch) =>
-                restored.branches.find(
-                  (candidate) => candidate.id === branch.id,
-                ),
-              );
-              if (
-                !restoredThread ||
-                restoredThread.id !== snapshot.thread.id ||
-                restoredLinks.some((link) => !link) ||
-                restoredBranches.some((branch) => !branch)
-              ) {
-                throw new Error(
-                  `plot restore did not return the complete thread snapshot '${id}'`,
+      );
+      if (outcome.status !== "current") return;
+      const originalTransactionId = requirePlotMaintenanceTransaction(
+        outcome.value,
+        "plot thread delete",
+      );
+      applyDelete(outcome.value);
+      const undoRestoreRequests =
+        createPendingCreateRequestRegistry<PlotRestoreSnapshotPayload>();
+      const redoDeleteRequests =
+        createPendingCreateRequestRegistry<PlotDeleteSnapshotPayload>();
+      recordPlotHistory(
+        {
+          label: i18next.t("plotThread.history.deleteThread", "スレッド削除"),
+          entityId: id,
+          undo: async () => {
+            const snapshot = replaySnapshot;
+            await replayPlotMutation(
+              authority,
+              () =>
+                runRetainedPlotRestore(undoRestoreRequests, {
+                  projectId: snapshot.projectId,
+                  origin: "undo",
+                  originalTransactionId,
+                  thread: snapshot.thread,
+                  planDeletion,
+                  links: snapshot.links,
+                  branches: snapshot.branches,
+                }),
+              (restored) => {
+                const restoredThread = restored.thread;
+                const restoredLinks = snapshot.links.map((link) =>
+                  restored.links.find((candidate) => candidate.id === link.id),
                 );
-              }
-              const links = restoredLinks as PlotThreadLinkRow[];
-              const branches = restoredBranches as PlotThreadBranchRow[];
-              replaySnapshot = {
-                projectId: snapshot.projectId,
-                thread: restoredThread,
-                links,
-                branches,
-              };
-              set({
-                threads: [...get().threads, restoredThread],
-                plans: [...get().plans, ...(restored.plans ?? [])],
-                links: [...get().links, ...links],
-                branches: [...get().branches, ...branches],
-              });
-            },
-          );
+                const restoredBranches = snapshot.branches.map((branch) =>
+                  restored.branches.find(
+                    (candidate) => candidate.id === branch.id,
+                  ),
+                );
+                if (
+                  !restoredThread ||
+                  restoredThread.id !== snapshot.thread.id ||
+                  restoredLinks.some((link) => !link) ||
+                  restoredBranches.some((branch) => !branch)
+                ) {
+                  throw new Error(
+                    `plot restore did not return the complete thread snapshot '${id}'`,
+                  );
+                }
+                const links = restoredLinks as PlotThreadLinkRow[];
+                const branches = restoredBranches as PlotThreadBranchRow[];
+                replaySnapshot = {
+                  projectId: snapshot.projectId,
+                  thread: restoredThread,
+                  links,
+                  branches,
+                };
+                set({
+                  threads: [...get().threads, restoredThread],
+                  plans: [...get().plans, ...(restored.plans ?? [])],
+                  links: [...get().links, ...links],
+                  branches: [...get().branches, ...branches],
+                });
+              },
+            );
+          },
+          redo: async () => {
+            const previous = replaySnapshot;
+            const snapshot = {
+              projectId: previous.projectId,
+              thread: requiredCurrentPlotRow(
+                get().threads,
+                previous.thread.id,
+                "plot thread",
+              ),
+              links: previous.links.map((link) =>
+                requiredCurrentPlotRow(get().links, link.id, "plot marker"),
+              ),
+              branches: previous.branches.map((branch) =>
+                requiredCurrentPlotRow(
+                  get().branches,
+                  branch.id,
+                  "plot branch",
+                ),
+              ),
+            };
+            replaySnapshot = snapshot;
+            await replayPlotMutation(
+              authority,
+              () =>
+                runRetainedPlotDelete(redoDeleteRequests, "delete", {
+                  ...snapshot,
+                  plans: threadPlans(),
+                  origin: "redo",
+                  originalTransactionId,
+                }),
+              applyDelete,
+            );
+          },
         },
-        redo: async () => {
-          const previous = replaySnapshot;
-          const snapshot = {
-            projectId: previous.projectId,
-            thread: requiredCurrentPlotRow(
-              get().threads,
-              previous.thread.id,
-              "plot thread",
-            ),
-            links: previous.links.map((link) =>
-              requiredCurrentPlotRow(get().links, link.id, "plot marker"),
-            ),
-            branches: previous.branches.map((branch) =>
-              requiredCurrentPlotRow(get().branches, branch.id, "plot branch"),
-            ),
-          };
-          replaySnapshot = snapshot;
-          await replayPlotMutation(
-            authority,
-            () =>
-              runRetainedPlotDelete(redoDeleteRequests, "delete", {
-                ...snapshot,
-                plans: threadPlans(),
-                origin: "redo",
-                originalTransactionId,
-              }),
-            applyDelete,
-          );
-        },
-      },
-      undefined,
-      authority,
-    );
+        undefined,
+        authority,
+      );
+    } finally {
+      pendingThreadDeletes.delete(id);
+    }
   },
 
   addMarker: async (threadId, nodeId, phaseType) => {
