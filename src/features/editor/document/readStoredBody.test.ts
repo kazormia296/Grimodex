@@ -21,7 +21,11 @@ import {
 } from "@/test-utils/detailNotationFixture";
 import { showsStoredBody } from "../showsStoredBody";
 import { loadEditorDocument } from "./loadEditorDocument";
-import { isStoredHtml, readStoredBody } from "./readStoredBody";
+import {
+  isPlainSnippetWithBlockStart,
+  isStoredHtml,
+  readStoredBody,
+} from "./readStoredBody";
 import {
   defaultEditorDocumentServices,
   saveEditorDocument,
@@ -277,5 +281,73 @@ describe("中央・詳細欄・小さい欄の読み方", () => {
     expect(() =>
       schema.nodeFromJSON(readStoredBody("<p>a</p>") as JSONContent).check(),
     ).not.toThrow();
+  });
+});
+
+describe("画面の保存が作る断片の HTML は、読み直しても HTML のまま", () => {
+  const text = (value: string): JSONContent => ({ type: "text", text: value });
+  const para = (value?: string): JSONContent =>
+    value === undefined
+      ? { type: "paragraph" }
+      : { type: "paragraph", content: [text(value)] };
+
+  it.each([
+    ["空の段落", [para(), para("本文")], ["paragraph", "paragraph"]],
+    ["末尾が空の段落", [para("本文"), para()], ["paragraph", "paragraph"]],
+    [
+      "表",
+      [
+        {
+          type: "table",
+          content: [
+            {
+              type: "tableRow",
+              content: [{ type: "tableHeader", content: [para("見出し")] }],
+            },
+            {
+              type: "tableRow",
+              content: [{ type: "tableCell", content: [para("本文")] }],
+            },
+          ],
+        },
+      ],
+      ["table"],
+    ],
+    [
+      "箇条書き",
+      [
+        {
+          type: "bulletList",
+          content: [{ type: "listItem", content: [para("項目")] }],
+        },
+      ],
+      ["bulletList"],
+    ],
+    [
+      "コード",
+      [{ type: "codeBlock", content: [text("let x = 1;")] }],
+      ["codeBlock"],
+    ],
+  ])("%s は平文と取り違えず、構造のまま読む", async (_, content, types) => {
+    central.commands.setContent(
+      { type: "doc", content },
+      { emitUpdate: false },
+    );
+    const html = central.getHTML();
+    expect(isPlainSnippetWithBlockStart(html)).toBe(false);
+
+    const { json } = await open("snippet", html);
+    // 末尾のブロックの後には、エディタが空の段落を足す（既存の挙動）。先頭の構造だけを比べる。
+    const leading = json.content?.slice(0, types.length) ?? [];
+    expect(leading.map((node) => node.type)).toEqual(types);
+  });
+
+  it("属性付きの段落（段落の字下げの style）も HTML として読む", async () => {
+    const html = '<p style="text-indent: 0">本文</p>';
+    expect(isPlainSnippetWithBlockStart(html)).toBe(false);
+
+    const { json } = await open("snippet", html);
+    expect(json.content?.map((node) => node.type)).toEqual(["paragraph"]);
+    expect(json.content?.[0]?.content?.[0]).toMatchObject({ text: "本文" });
   });
 });
