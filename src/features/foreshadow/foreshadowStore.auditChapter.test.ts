@@ -141,8 +141,21 @@ it.each(["作品の変更", "作品の往復", "作業場の開き直し"])(
     await audit();
     expect(h.send).not.toHaveBeenCalled();
     expect(h.placements.mock.calls[0][1]).toEqual(["p"]);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useForeshadowStore.getState().auditingChapterIds.size).toBe(0);
   },
 );
+
+it("依頼文の準備中に作品を切り替えたら、送らず、切替先に失敗を通知しない", async () => {
+  h.project.mockImplementationOnce(async () => {
+    publishCurrentProjectId("other");
+    return null;
+  });
+  await audit();
+  expect(h.send).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+  expect(useForeshadowStore.getState().auditingChapterIds.size).toBe(0);
+});
 
 it.each(["判定前", "判定後の依頼文の準備中"])(
   "%sに始まったノートの除外が保存中なら送らない",
@@ -159,6 +172,7 @@ it.each(["判定前", "判定後の依頼文の準備中"])(
     try {
       await audit();
       expect(h.send).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith("監査に失敗しました");
     } finally {
       finish?.();
     }
@@ -180,6 +194,19 @@ it("依頼文の準備後でも IPC 送出直前に除外の保存が始まれ�
     nodes: nodes.map((n) =>
       n.id === "note" ? { ...n, contextMode: "hidden" } : n,
     ),
+  }));
+  expect(guard.allow()).toBe(false);
+});
+
+it("判定の前から除外のノートは、外して戻した後だけ送出を止める", async () => {
+  useTreeStore.setState(({ nodes }) => ({
+    nodes: nodes.map((n) => (n.id === "other" ? { ...n, updatedAt: "1" } : n)),
+  }));
+  await audit();
+  const guard = h.send.mock.calls[0][1].ipcDispatchGuard;
+  expect(guard.allow()).toBe(true);
+  useTreeStore.setState(({ nodes }) => ({
+    nodes: nodes.map((n) => (n.id === "other" ? { ...n, updatedAt: "2" } : n)),
   }));
   expect(guard.allow()).toBe(false);
 });

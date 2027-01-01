@@ -1331,7 +1331,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     if (get().auditingChapterIds.has(chapterId)) return;
     const projectId = getCurrentProjectId();
     const revision = getProjectRevision();
-    const isCurrent = foreshadowScope(projectId);
+    const inScope = foreshadowScope(projectId);
+    const isCurrent = () => inScope() && getProjectRevision() === revision;
 
     set((s) => ({
       auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
@@ -1365,23 +1366,25 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
 
       // 仕掛けの判定は保存値に任せ、判定中・依頼文の準備中に始まった除外は送出時にも止める。
-      const hiddenBeforeRead = new Set(
+      // 一度外して戻した除外も分かるように、更新の時刻も控える。
+      const hiddenBeforeRead = new Map(
         listTreeNodes()
           .filter(isNoteHiddenFromAi)
-          .map((n) => n.id),
+          .map((n) => [n.id, n.updatedAt]),
       );
       const canSend = () =>
         isCurrent() &&
-        getProjectRevision() === revision &&
         !listTreeNodes().some(
           (n) =>
             n.nodeType === "note" &&
             (isNoteExclusionPending(n.id) ||
-              (!hiddenBeforeRead.has(n.id) && isNoteHiddenFromAi(n))),
+              (isNoteHiddenFromAi(n) &&
+                (!hiddenBeforeRead.has(n.id) ||
+                  hiddenBeforeRead.get(n.id) !== n.updatedAt))),
         );
-      if (!canSend()) return;
+      if (!canSend()) throw new Error("send-authority-lost");
       const visible = await readAiVisibleForeshadowIds(projectId);
-      if (!canSend()) return;
+      if (!canSend()) throw new Error("send-authority-lost");
       const existingForeshadows = get()
         .items.filter((f) => f.projectId === projectId && visible.has(f.id))
         .map(({ id, title, intent }) => ({ id, title, intent }));
@@ -1394,9 +1397,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         auditResults: { ...s.auditResults, [chapterId]: candidates },
       }));
     } catch (e) {
-      toast.error(
-        i18next.t("foreshadow.store.auditFailed", "監査に失敗しました"),
-      );
+      // 作品や作業場を切り替えた後の画面には、前の監査の失敗を出さない。
+      if (isCurrent()) {
+        toast.error(
+          i18next.t("foreshadow.store.auditFailed", "監査に失敗しました"),
+        );
+      }
       debugLog.error("ForeshadowStore", "auditChapter failed", errorDetail(e));
     } finally {
       set((s) => {
