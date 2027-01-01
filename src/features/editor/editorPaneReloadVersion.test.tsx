@@ -24,15 +24,21 @@ import {
 } from "@/features/concurrency/externalWriteFeed";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
 import { persistedVersion } from "@/lib/saveOutcome";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { EditorPane } from "./EditorPane";
 import { defaultEditorDocumentServices as saves } from "./document/saveEditorDocument";
+import { treeDocumentKey } from "./document/treeDocumentStorage";
 import { saveScene } from "./editorSaveRegistry";
+import { useEditorSessionStore } from "./editorSessionStore";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import {
   append,
   doc,
+  docText,
+  flush,
   installSceneStorage,
 } from "./sceneBodyDateSave.testSupport";
 import { useSceneContentStore } from "./sceneContentStore";
@@ -70,7 +76,7 @@ function select(
   return { ok: true, value: { rows: [record] } };
 }
 
-async function open(kind: "scene" | "codex" | "snippet") {
+async function open(kind: "scene" | "codex" | "snippet", node = scene) {
   // 通知番号を初期化すると再読が始まるため、画面を閉じてから解除する。
   onTestFinished(() => {
     stopExternalWriteFeed();
@@ -86,7 +92,7 @@ async function open(kind: "scene" | "codex" | "snippet") {
   publishCurrentProjectId(projectId);
   setCurrentWorkspaceIdentity({ path: "fixture.gdx", openRevision: 1 });
   useProjectStore.setState({ currentProjectId: projectId });
-  useTreeStore.setState({ projectId, nodes: [scene], scenes: [scene] });
+  useTreeStore.setState({ projectId, nodes: [node], scenes: [node] });
   useSceneContentStore.getState().resetForProject();
   useTabStore.setState(useTabStore.getInitialState());
   const tabs = useTabStore.getState();
@@ -94,7 +100,7 @@ async function open(kind: "scene" | "codex" | "snippet") {
   else if (kind === "snippet") tabs.openSnippetTab(id);
   else tabs.openPinned(id);
 
-  const { bridge, row } = installSceneStorage(scene, "[]");
+  const { bridge, row } = installSceneStorage(node, "[]");
   if (kind === "snippet") row.content = "<p>old body</p>";
   const log: string[] = [];
   const latency = vi.fn((_leg: string) => 0);
@@ -290,6 +296,91 @@ it.each(["保持", "読み直し"])(
       await act(() => saveScene(id));
       expect(row.content).toContain("続き");
     }
+  },
+);
+
+it.each([
+  ["scene", "保持"],
+  ["scene", "読み直す"],
+  ["note", "保持"],
+  ["note", "読み直す"],
+] as const)(
+  "%s：保持した本文の保存予約中に次の通知が届いたら、帯で「%s」を選べる",
+  async (nodeType, choice) => {
+    const { editor, row } = await open("scene", { ...scene, nodeType });
+    const key = treeDocumentKey(id);
+    const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+    const notify = (text: string) => {
+      row.content = doc(text);
+      const sequence = ++row.version;
+      return act(() =>
+        processExternalEventsForTest(
+          [
+            {
+              id: sequence,
+              sequence,
+              eventUid: `event-${sequence}`,
+              projectId,
+              sessionId: "other",
+              domain: "editor",
+              opType: "doc.step",
+              entityType: nodeType,
+              entityId: id,
+              sceneId: id,
+              payload: "{}",
+              timestamp: Date.now(),
+              prevHash: String(sequence - 1),
+              hash: String(sequence),
+            },
+          ],
+          projectId,
+        ),
+      );
+    };
+    const choose = (button: "keep" | "reload") =>
+      act(async () =>
+        fireEvent.click(screen.getByTestId(`external-edit-${button}`)),
+      );
+    const ai = useInlineAiStore.getState();
+    act(() => {
+      ai.startGeneration({
+        commandId: "insert",
+        mode: "insert",
+        originalRange: null,
+        originalText: "",
+        insertPos: 1,
+        abortController: new AbortController(),
+        activeEditor: editor,
+      });
+    });
+    try {
+      await notify("外の文");
+    } finally {
+      act(() => ai.reset());
+    }
+    expect(banner()).toBeVisible();
+    expect(dirty()).toBe(false);
+    await choose("keep");
+    expect(banner()).toBeNull();
+    expect(dirty()).toBe(true);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+
+    await notify("次の外の文");
+    expect.soft(editor.getText()).toBe("old body");
+    expect.soft(dirty()).toBe(true);
+    expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    expect(banner()).toBeVisible();
+    const keep = choice === "保持";
+    await choose(keep ? "keep" : "reload");
+    expect(banner()).toBeNull();
+    await flush();
+    expect(editor.getText()).toBe(keep ? "old body" : "次の外の文");
+    expect(docText(row.content)).toBe(editor.getText());
+    expect(row.version).toBe(keep ? 3 : 2);
+    expect(dirty()).toBe(false);
+    await notify("保存後の通知");
+    expect(editor.getText()).toBe("保存後の通知");
+    expect(banner()).toBeNull();
   },
 );
 

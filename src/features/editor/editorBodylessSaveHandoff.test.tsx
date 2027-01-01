@@ -20,7 +20,7 @@ import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import {
   replaceSummary,
@@ -77,6 +77,7 @@ import {
   UNTRACKED_PEER_BODY_SOURCE,
 } from "./inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { notifyOpenDocuments } from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
@@ -99,7 +100,11 @@ import { codexEntries, codexEntryPhases, events, snippets } from "@/db/schema";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasPendingOrFailedAutoSaveForDocument,
+} from "@/hooks/useAutoSave";
 
 type Kind = "codex" | "snippet" | "event";
 
@@ -858,6 +863,48 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       ).toBe(action === "copy" ? sourceText + suffix : "");
     },
   );
+
+  it("写した本文の保存予約中に次の通知が届いたら、段階の本文と未保存の印を保ち帯を出す", async () => {
+    h.Ribbon = (
+      await vi.importActual<typeof import("./EditorPaneRibbon")>(
+        "./EditorPaneRibbon",
+      )
+    ).EditorPaneRibbon;
+    onTestFinished(() => {
+      h.Ribbon = null;
+    });
+    const { editor, key } = await openPhase(seedPhase(), 0, sourceText);
+    const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+    expect(dirty()).toBe(true);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    Object.assign(h.phase!, { version: 1, contentOverride: pmDoc("外の文") });
+    await act(async () => {
+      notifyOpenDocuments(
+        {
+          id: 1,
+          sequence: 1,
+          timestamp: 1,
+          projectId: PROJECT_ID,
+          sessionId: "other",
+          eventUid: "phase-update",
+          domain: "codex",
+          opType: "phase.update",
+          entityType: "phase",
+          entityId: "P",
+          sceneId: null,
+          payload: "{}",
+          prevHash: "0",
+          hash: "1",
+        },
+        false,
+        () => true,
+      );
+    });
+    expect.soft(editor.getText()).toBe(sourceText);
+    expect.soft(dirty()).toBe(true);
+    expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  });
 
   it.each(["replaceOne", "replaceAll"] as const)(
     "時期指定の本文は選ぶまで %s を受けない",

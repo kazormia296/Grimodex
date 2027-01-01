@@ -9,6 +9,7 @@ import { isPhaseInputKey } from "@/features/codex/components/usePhaseCopyGate";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { resolveRetiringEditorSave, type AutoSave } from "@/hooks/useAutoSave";
 import type { DocumentKey, EditorInstanceId } from "./document/documentKey";
+import { forgetReloadBody } from "./document/reloadGuard";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
 import { setEditorContentFreshHistory } from "./editorDocumentLoad";
 import {
@@ -104,6 +105,7 @@ export function useEditorPanePhaseCopy(
       mutationGate.commitLoad(pending.restored);
     }
     phaseBodyCopy.set(key, "chosen");
+    forgetReloadBody(mutationGate);
     mutationGate.markEdited();
     setDirtyRef.current(true);
     useEditorSessionStore.getState().setDocumentDirty(key, true, instanceId);

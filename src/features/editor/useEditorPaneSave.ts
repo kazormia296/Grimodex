@@ -99,6 +99,7 @@ import { peerSaveStep } from "./document/splitLineage";
 import {
   cancelRequestedReload,
   captureReload,
+  forgetReloadBody,
   recordReloadBody,
   registerReloadPane,
   startReloadBodySave,
@@ -1564,6 +1565,7 @@ export function useEditorPaneSave({
     splitLineage.edited();
     // 予約だけにすると、帯を外すまでの間に提案の差分が出て予約が取り消される。
     if (persistedBinding.kind === "tree") {
+      forgetReloadBody(mutationGate);
       setIsDirtyRef.current(true);
       useEditorSessionStore
         .getState()

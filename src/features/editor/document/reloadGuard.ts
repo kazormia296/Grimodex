@@ -16,6 +16,11 @@ export function recordReloadBody(gate: EditorMutationGate, doc: SavedBody) {
   saved.set(gate, doc);
 }
 
+/** 「保持」「写す」で選んだ本文は、表示が変わらなくても保存済みとは限らない。 */
+export function forgetReloadBody(gate: EditorMutationGate) {
+  saved.delete(gate);
+}
+
 export function startReloadBodySave(gate: EditorMutationGate, doc: Node) {
   const pending: { doc: Node; ok?: boolean } = { doc };
   writing.set(gate, pending);
