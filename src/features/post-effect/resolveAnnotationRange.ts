@@ -6,6 +6,22 @@ export interface ResolvedRange {
 }
 
 /**
+ * 編集で追っている、注釈の今の位置。
+ * - 値: 追っている位置（文字が引用と一致するかは、使う時に確かめる）。
+ * - null: 編集で消えた。もう使わない。
+ * - undefined（引数を省く）: まだ追っていない。保存された位置と本文の検索で決める。
+ */
+export type TrackedRange = ResolvedRange | null;
+
+export interface LocatedRange extends ResolvedRange {
+  /**
+   * 置き換えてよいか。段落の区切り・行内の原子（ルビ、メンションなど）・
+   * 改行を出さないブロックの境をまたがないとき true。下線は、場所が決まれば置換の可否に関係なく出す。
+   */
+  replaceable: boolean;
+}
+
+/**
  * 平文（prosemirrorToText と同じ文字列）と、平文の各単位（UTF-16）の PM 位置。
  * 段落の区切りの改行は PM 位置を持たず -1 になる。ルビなどの原子は平文に入らない。
  */
@@ -115,67 +131,87 @@ function spansInlineAtom(
 }
 
 /**
- * Resolve an annotation's true PM range in the editor doc.
- *
- * Priority:
- * 1. If `rangeStart`/`rangeEnd` already point at a PM range whose text equals
- *    `textSnapshot`, use as-is. This is the happy path after a save-roundtrip
- *    through `extractAnnotationMarks` (which writes PM positions).
- * 2. Otherwise search the plain text (the same text the AI saw, with
- *    whitespace normalized as Rust does) for `textSnapshot`. Every match
- *    counts. `rangeStart` is the Rust UTF-8 byte offset into the plain text:
- *    if a match starts exactly there, that match decides (null when it is
- *    not usable). Otherwise the sole match decides (null when it is not
- *    usable). Several matches without an exact hit are not resolved (null),
- *    so the fix is not applied to a wrong place. A match is usable only when
- *    it stays inside one parent block and crosses no paragraph break or
- *    inline atom (ruby).
- * 3. If `textSnapshot` is empty or unmatched, return null (orphan).
+ * 範囲を置き換えてよいか。同じ親（一つの段落・見出し）の中で、行内の原子を含まないこと。
+ * 段落の区切りと、改行を出さないブロックの境は、同じ親に収まらないので外れる。
  */
-export function resolveAnnotationRange(
+export function replaceableBetween(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+): boolean {
+  return (
+    doc.resolve(from).sameParent(doc.resolve(to)) &&
+    !spansInlineAtom(doc, from, to)
+  );
+}
+
+/**
+ * 注釈の場所を決め、置き換えてよいかを添える（下線はこの場所で出す）。
+ *
+ * 場所の決め方:
+ * 1. `tracked` が値なら、その位置の文字が引用と一致する時だけ使う（編集で追った位置）。
+ *    一致しなければ null（場所が消えた。別の場所へは移らない）。`tracked` が null でも null。
+ * 2. `tracked` が無ければ（undefined）、保存された PM 位置が引用と同じ文字を指す時はそれを使う。
+ * 3. それも無ければ、平文（AI が見た文と同じ形、空白は Rust と同じ規則で正規化）から引用を探す。
+ *    一致は全部数える。`rangeStart` は Rust の UTF-8 バイト位置で、そこにぴったり一致があれば
+ *    その一致に決める。無くて一致が全体で一つだけならそれに決める。複数なら場所を決めない（null）。
+ *
+ * `replaceable` は、決まった場所を置き換えてよいか（段落・ルビ・メンションなどをまたがない）。
+ */
+export function locateAnnotation(
   doc: ProseMirrorNode,
   args: {
     rangeStart: number | null;
     rangeEnd: number | null;
     textSnapshot: string | null;
   },
-): ResolvedRange | null {
+  tracked?: TrackedRange,
+): LocatedRange | null {
   const { rangeStart, rangeEnd, textSnapshot } = args;
-  const docSize = doc.content.size;
+  if (tracked === null) return null;
+  if (!textSnapshot) return null;
+  const needle = normalizeWithMap(textSnapshot).text;
+  if (!needle) return null;
+  const raw = buildRawText(doc);
 
-  // (1) Trust existing PM positions when they round-trip the snapshot exactly.
+  // (1) 編集で追った位置。今もその文字が引用と一致する時だけ使う。
+  if (tracked) {
+    const start = raw.pmAt.indexOf(tracked.from);
+    const last = raw.pmAt.lastIndexOf(tracked.to - 1);
+    if (start < 0 || last < start) return null;
+    if (normalizeWithMap(raw.text.slice(start, last + 1)).text !== needle)
+      return null;
+    return {
+      from: tracked.from,
+      to: tracked.to,
+      replaceable: replaceableBetween(doc, tracked.from, tracked.to),
+    };
+  }
+
+  // (2) 保存された PM 位置が、引用と同じ文字を指していれば、それを使う。
   if (
     rangeStart != null &&
     rangeEnd != null &&
     rangeStart >= 0 &&
     rangeEnd > rangeStart &&
-    rangeEnd <= docSize &&
-    textSnapshot
+    rangeEnd <= doc.content.size
   ) {
     try {
-      const here = doc.textBetween(rangeStart, rangeEnd, "", "");
-      if (here === textSnapshot) {
-        return { from: rangeStart, to: rangeEnd };
+      if (doc.textBetween(rangeStart, rangeEnd, "", "") === textSnapshot) {
+        return {
+          from: rangeStart,
+          to: rangeEnd,
+          replaceable: replaceableBetween(doc, rangeStart, rangeEnd),
+        };
       }
     } catch {
       // textBetween can throw on invalid positions; fall through to search.
     }
   }
 
-  // (2) Search the normalized plain text for the normalized snapshot.
-  if (!textSnapshot) return null;
-  const needle = normalizeWithMap(textSnapshot).text;
-  if (!needle) return null;
-  const raw = buildRawText(doc);
+  // (3) 平文から探す。正規化した平文の中の一致を、PM の位置へ写す。
   const norm = normalizeWithMap(raw.text);
-
-  // 平文の一致は、使えるかに関係なく全部数える（唯一かどうか、保存位置に合うかは全体で決める）。
-  const matches: {
-    rawStart: number;
-    from: number;
-    to: number;
-    usable: boolean;
-  }[] = [];
+  const matches: { rawStart: number; from: number; to: number }[] = [];
   for (
     let k = norm.text.indexOf(needle);
     k !== -1;
@@ -188,25 +224,39 @@ export function resolveAnnotationRange(
       rawEnd--;
     const from = raw.pmAt[rawStart]!;
     const to = raw.pmAt[rawEnd - 1]! + 1;
-    // 段落の区切りや行内の原子（ルビなど）をまたぐ一致は、置換で壊すので使わない。
-    // 改行を出さないブロック（sceneBeat など）の境も、同じ親に収まらないので使わない。
-    const usable =
-      !raw.pmAt.slice(rawStart, rawEnd).includes(-1) &&
-      doc.resolve(from).sameParent(doc.resolve(to)) &&
-      !spansInlineAtom(doc, from, to);
-    matches.push({ rawStart, from, to, usable });
+    matches.push({ rawStart, from, to });
   }
 
-  // 保存位置（バイト）を平文の単位へ換算し、そこにぴったり一致があれば選ぶ。
+  // 保存位置（バイト）を平文の単位へ換算し、そこにぴったり一致があればそれに決める。
+  // ぴったり無くて、一致が全体で一つだけならそれに決める。複数なら場所を決めない（近さでは選ばない）。
   const hint =
     rangeStart != null && rangeStart >= 0
       ? byteOffsetToUnit(raw.text, rangeStart)
       : -1;
-  // ぴったり一致があれば、それが使えるかで決める（使えなければ適用しない。別の一致には移らない）。
-  // ぴったり無くて、一致が全体で一つだけならそれを見る。複数なら適用しない（近さでは選ばない）。
   const chosen =
     matches.find((m) => m.rawStart === hint) ??
     (matches.length === 1 ? matches[0] : undefined);
-  if (!chosen || !chosen.usable) return null;
-  return { from: chosen.from, to: chosen.to };
+  if (!chosen) return null;
+  return {
+    from: chosen.from,
+    to: chosen.to,
+    replaceable: replaceableBetween(doc, chosen.from, chosen.to),
+  };
+}
+
+/**
+ * 置き換えてよい場所だけを返す（適用の経路で使う）。
+ * 場所が決まらない時も、置き換えてはいけない時も null。
+ */
+export function resolveAnnotationRange(
+  doc: ProseMirrorNode,
+  args: {
+    rangeStart: number | null;
+    rangeEnd: number | null;
+    textSnapshot: string | null;
+  },
+  tracked?: TrackedRange,
+): ResolvedRange | null {
+  const located = locateAnnotation(doc, args, tracked);
+  return located?.replaceable ? { from: located.from, to: located.to } : null;
 }

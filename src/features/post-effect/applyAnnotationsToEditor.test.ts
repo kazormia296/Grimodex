@@ -81,7 +81,12 @@ function makeMockEditor(doc = makeDoc("abcdef")) {
       return { run: mockRun };
     });
   const mockChain = vi.fn().mockReturnValue({ command: mockCommand });
-  const editor = { chain: mockChain } as unknown as Editor;
+  // 追跡のプラグインの登録と、その状態（無ければ空）を、実体と同じ形で持たせる。
+  const editor = {
+    chain: mockChain,
+    state: { plugins: [] },
+    registerPlugin: vi.fn(),
+  } as unknown as Editor;
 
   function makeMockTr() {
     const markCreate = vi.spyOn(schema.marks["peAnnotation"]!, "create");

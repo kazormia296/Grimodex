@@ -1,6 +1,12 @@
 import type { Editor } from "@tiptap/core";
 import type { PostEffectAnnotation } from "./types";
-import { resolveAnnotationRange } from "./resolveAnnotationRange";
+import { locateAnnotation } from "./resolveAnnotationRange";
+import {
+  ANNOTATION_TRACK_META,
+  annotationTrackingKey,
+  ensureAnnotationTracking,
+  type TrackedMap,
+} from "./annotationTracking";
 import { ANNOTATION_REBUILD_META } from "./AnnotationPlugin";
 import { isLiveReaderAnnotation } from "./liveReaderAnnotation";
 
@@ -15,15 +21,26 @@ import { isLiveReaderAnnotation } from "./liveReaderAnnotation";
  * offsets into the whitespace-normalized plain text (see Rust `find_text_position`),
  * which do NOT line up with ProseMirror positions (especially for Japanese, where
  * 1 char = 3 bytes and paragraph boundaries add PM positions). So we resolve each
- * annotation's true PM range from `textSnapshot` via `resolveAnnotationRange`,
- * using the stored range only to pick the exact match when there are several;
- * without one usable match the annotation gets no underline.
+ * annotation's true PM range from `textSnapshot` via `locateAnnotation`,
+ * using the stored range only to pick the exact match when there are several.
+ * While the editor is open, the position each annotation was last seen at is
+ * followed through the transaction mapping (annotationTracking.ts), and that
+ * position is used instead of the stored one when its text still matches.
+ * A place that is found gets the underline even when it crosses a paragraph
+ * break, ruby or a mention; applying a fix there is refused by
+ * `resolveAnnotationRange` (the `replaceable` judgement). Without a found place
+ * the annotation gets no underline.
  */
 export function applyAnnotationsToEditor(
   editor: Editor | null,
   annotations: PostEffectAnnotation[],
 ): void {
   if (!editor) return;
+  ensureAnnotationTracking(editor);
+  // 編集で追っている位置（開いている間に写されたもの）。無い注釈は保存された位置で決める。
+  const tracked: TrackedMap =
+    annotationTrackingKey.getState(editor.state) ?? new Map();
+  const next: TrackedMap = new Map();
   editor
     .chain()
     .command(({ tr }) => {
@@ -38,15 +55,25 @@ export function applyAnnotationsToEditor(
         // dismissed / resolved (= closed) はオーバーレイから外す。
         // 旧仕様は dismissed のみ除外で resolved が underline され続けていた。
         if (ann.status !== "open") continue;
-        const resolved = resolveAnnotationRange(tr.doc, {
-          rangeStart: ann.rangeStart,
-          rangeEnd: ann.rangeEnd,
-          textSnapshot: ann.textSnapshot,
-        });
-        if (!resolved) continue;
+        const located = locateAnnotation(
+          tr.doc,
+          {
+            rangeStart: ann.rangeStart,
+            rangeEnd: ann.rangeEnd,
+            textSnapshot: ann.textSnapshot,
+          },
+          tracked.get(ann.id),
+        );
+        if (!located) {
+          // 追っていた注釈の場所が消えたら、消えたと覚えておく。別の場所へは移さない。
+          if (tracked.has(ann.id)) next.set(ann.id, null);
+          continue;
+        }
+        // 下線は場所が決まれば出す。置き換えてよいかは適用の側で決める。
+        next.set(ann.id, { from: located.from, to: located.to });
         tr.addMark(
-          resolved.from,
-          resolved.to,
+          located.from,
+          located.to,
           markType.create({
             annotationId: ann.id,
             category: ann.category,
@@ -56,6 +83,7 @@ export function applyAnnotationsToEditor(
           }),
         );
       }
+      tr.setMeta(ANNOTATION_TRACK_META, next);
       return true;
     })
     .run();

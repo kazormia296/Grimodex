@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core";
+import { trackedRangeOf } from "./annotationTracking";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
@@ -47,11 +48,17 @@ export async function applyTypoFixAndResolve(
   const suggestion = parsed.typo.suggestion;
   if (!suggestion) return { applied: false };
 
-  const resolved = resolveAnnotationRange(editor.state.doc, {
-    rangeStart: ann.rangeStart,
-    rangeEnd: ann.rangeEnd,
-    textSnapshot: ann.textSnapshot,
-  });
+  // 開いている間に追った位置があれば、それを使う（無い注釈は保存された位置で決める）。
+  // 置き換えてよい場所だけを返すので、ルビ・改行・メンションをまたぐ時は適用しない。
+  const resolved = resolveAnnotationRange(
+    editor.state.doc,
+    {
+      rangeStart: ann.rangeStart,
+      rangeEnd: ann.rangeEnd,
+      textSnapshot: ann.textSnapshot,
+    },
+    trackedRangeOf(editor, ann.id),
+  );
   if (!resolved) return { applied: false };
 
   // The suggestion is AI-generated; tag the replacement source='ai' so it is

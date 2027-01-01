@@ -4,6 +4,7 @@ import { Schema } from "@tiptap/pm/model";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import {
   buildRawText,
+  locateAnnotation,
   normalizeWithMap,
   resolveAnnotationRange,
 } from "./resolveAnnotationRange";
@@ -345,5 +346,73 @@ describe("resolveAnnotationRange（使えない一致と、唯一性の数え方
       textSnapshot: "くく",
     });
     expect(r).toBeNull();
+  });
+});
+
+describe("locateAnnotation（場所を決めることと、置き換えてよいかを分ける）", () => {
+  it("保存位置が PM で一致していても、ルビをまたぐ時は置き換えず（規則 4・PM 保存の形）、場所は決める", () => {
+    const doc = rubySchema.node("doc", null, [
+      rubySchema.node("paragraph", null, [
+        rubySchema.text("春の"),
+        rubySchema.node("ruby", { base: "海", annotation: "うみ" }),
+        rubySchema.text("の色"),
+      ]),
+    ]);
+    // 平文は「春のの色」（ルビの親文字「海」は平文に入らない）。PM の 1〜7 がその全体で、ルビをまたぐ。
+    // 保存位置がこの PM 範囲を指すので、場所は決まるが、ルビをまたぐので置き換えはしない。
+    const located = locateAnnotation(doc, {
+      rangeStart: 1,
+      rangeEnd: 7,
+      textSnapshot: "春のの色",
+    });
+    expect(located).toEqual({ from: 1, to: 7, replaceable: false });
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: 1,
+        rangeEnd: 7,
+        textSnapshot: "春のの色",
+      }),
+    ).toBeNull();
+  });
+
+  it("改行をまたぐ一致は、場所は決まるが置き換えはできない", () => {
+    const doc = makeDoc("前の段", "落の後");
+    const located = locateAnnotation(doc, {
+      rangeStart: null,
+      rangeEnd: null,
+      textSnapshot: "段\n落",
+    });
+    expect(located).not.toBeNull();
+    expect(located!.replaceable).toBe(false);
+    expect(
+      resolveAnnotationRange(doc, {
+        rangeStart: null,
+        rangeEnd: null,
+        textSnapshot: "段\n落",
+      }),
+    ).toBeNull();
+  });
+
+  it("追っている位置の文字が引用と一致しなければ、場所を決めない（別の一致へは移らない）", () => {
+    const doc = makeDoc("会会 会う");
+    // 追っている位置（1〜3）の文字は「会会」。引用の「会う」とは一致しない。
+    expect(
+      locateAnnotation(
+        doc,
+        { rangeStart: 0, rangeEnd: 6, textSnapshot: "会う" },
+        { from: 1, to: 3 },
+      ),
+    ).toBeNull();
+  });
+
+  it("追っている位置が null（消えた）なら、保存位置があっても場所を決めない", () => {
+    const doc = makeDoc("会う 会う");
+    expect(
+      locateAnnotation(
+        doc,
+        { rangeStart: 0, rangeEnd: 6, textSnapshot: "会う" },
+        null,
+      ),
+    ).toBeNull();
   });
 });
