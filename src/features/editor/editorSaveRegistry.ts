@@ -84,6 +84,8 @@ export interface EditorRecoveryDraft {
   instanceId: string;
   plainText: string;
   prosemirror: unknown;
+  /** 本文と並べて書き出す、その場面の未配置ビートの列。1 つも無ければ付けない。 */
+  unplacedBeats?: UnplacedBeat[];
 }
 type RecoveryDraftProvider = () => Omit<
   EditorRecoveryDraft,

@@ -982,9 +982,11 @@ function MountedSceneBlock({
       if (!isDirtyRef.current || !currentEditor || currentEditor.isDestroyed) {
         return null;
       }
+      const unplacedBeats = useUnplacedBeatsStore.getState().getBeats(sceneId);
       return {
         plainText: currentEditor.getText(),
         prosemirror: currentEditor.getJSON(),
+        ...(unplacedBeats.length > 0 && { unplacedBeats }),
       };
     };
     registerSaveHandler(documentKey, instanceId, handler);
