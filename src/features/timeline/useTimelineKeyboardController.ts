@@ -5,6 +5,7 @@ import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { afterThreadDelete } from "@/features/plot-threads/threadDeleteFailure";
+import { hasActivePlanSelection } from "./TimelinePlanShelf";
 import { useTimelineStore } from "./timelineStore";
 import { computeFitZoom, STEP_BASE, ZOOM_STEP } from "./timelineZoom";
 import { PAD_LEFT, PAD_RIGHT, SUBWAY_LABEL_GUTTER } from "./TimelineViewport";
@@ -189,6 +190,11 @@ export function useTimelineKeyboardController({
           break;
         case "Delete": {
           if (e.repeat) {
+            e.preventDefault();
+            break;
+          }
+          if (hasActivePlanSelection()) {
+            // 予定の削除は棚の操作だけが受け持つ。選ばれた筋を消さない。
             e.preventDefault();
             break;
           }

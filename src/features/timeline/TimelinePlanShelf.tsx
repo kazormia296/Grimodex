@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, type ReactElement } from "react";
-import { atom, useAtom } from "jotai";
+import { atom, getDefaultStore, useAtom } from "jotai";
 import { useTranslation } from "react-i18next";
 import { Diamond, Plus } from "lucide-react";
 import { toast } from "sonner";
@@ -19,11 +19,20 @@ import { generateKeyBetween } from "@/features/tree/fractionalIndex";
 import { useTimelineStore } from "./timelineStore";
 
 // 予定は選択した筋の中の一件。同じ筋を選び直した場合も前の予定を復活させない。
-const selectionAtom = atom<{
+export const selectionAtom = atom<{
   id: string;
   generation: number;
   confirming: boolean;
 } | null>(null);
+
+// 今の世代の予定が選ばれているか（パネルの Delete が筋の削除に落ちないように見る）。
+export function hasActivePlanSelection(): boolean {
+  const selection = getDefaultStore().get(selectionAtom);
+  return (
+    selection !== null &&
+    selection.generation === useTimelineStore.getState().selectionGen
+  );
+}
 
 export function usePlanSelection() {
   const [selection, setSelection] = useAtom(selectionAtom);

@@ -5,6 +5,8 @@ import { render, act, fireEvent } from "@testing-library/react";
 import { TimelinePanel } from "./TimelinePanel";
 import { useTimelineStore } from "./timelineStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { getDefaultStore } from "jotai";
+import { selectionAtom } from "./TimelinePlanShelf";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 
@@ -909,6 +911,63 @@ describe("TimelinePanel – arrow key navigation (#3)", () => {
       );
     });
     expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s2"]);
+  });
+
+  it("予定を選んだまま道具の釦で Delete を押しても、筋は削除されない", () => {
+    const deleteThread = vi.fn(async () => {});
+    usePlotThreadStore.setState({
+      plansReadable: true,
+      threads: [
+        {
+          id: "t1",
+          name: "旅",
+          projectId: "default-project",
+          color: "#2563eb",
+          description: null,
+          sortOrder: "a0",
+          startNodeId: null,
+          endNodeId: null,
+          version: 0,
+          createdAt: "",
+          updatedAt: "",
+        },
+      ] as never,
+      links: [],
+      branches: [],
+      plans: [
+        {
+          id: "p1",
+          threadId: "t1",
+          note: "案",
+          phaseType: null,
+          afterNodeId: null,
+          sortOrder: "a0",
+          version: 0,
+          createdAt: "",
+          updatedAt: "",
+        },
+      ] as never,
+      deleteThread,
+    } as never);
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    useTimelineStore.setState({ selectedPlotThreadId: "t1" });
+    getDefaultStore().set(selectionAtom, {
+      id: "p1",
+      generation: useTimelineStore.getState().selectionGen,
+      confirming: false,
+    });
+    const { getByTestId } = render(<TimelinePanel />);
+    const tool = getByTestId("timeline-panel").querySelector("button");
+    act(() => {
+      tool!.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
+      );
+    });
+    expect(deleteThread).not.toHaveBeenCalled();
+    getDefaultStore().set(selectionAtom, null);
   });
 
   it("幅の Splitter（role=separator）に焦点がある時は左右キーで場面が移らない", () => {
