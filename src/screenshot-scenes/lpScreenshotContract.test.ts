@@ -4,59 +4,55 @@ import { describe, expect, it } from "vitest";
 
 import { SCREENSHOT_CAPTURES } from "./captureManifest";
 
-const lpSourcePath = resolve(process.cwd(), "docs/lp/lp-variant-h.jsx");
+const lpDir = resolve(process.cwd(), "docs/lp");
 const lpAssetsDir = resolve(process.cwd(), "docs/lp/assets");
-const lpSource = readFileSync(lpSourcePath, "utf8");
+const lpHtml = readFileSync(resolve(process.cwd(), "docs/lp/index.html"), "utf8");
 
-function lpAssetNames(captureId: string) {
-  const stem = captureId.replace(/-\d+x\d+$/, "");
-  return [`${stem}.png`, `${stem}-en.png`] as const;
-}
+const captureStems = SCREENSHOT_CAPTURES.map((capture) =>
+  capture.id.replace(/-\d+x\d+$/, ""),
+);
+
+/** `<img class="j|e" src="assets/shots/<stem>[-en]-<width>.webp">` in document order. */
+const shots = Array.from(
+  lpHtml.matchAll(
+    /<img class="([je])" src="assets\/shots\/([a-z-]+?)(-en)?-(\d+)\.webp"([^>]*)>/g,
+  ),
+  ([, lang, stem, en, width, rest]) => ({ lang, stem, en: Boolean(en), width, rest }),
+);
 
 describe("LP screenshot contract", () => {
-  it("publishes Japanese and English assets for every screenshot capture", () => {
-    const expectedAssetNames = SCREENSHOT_CAPTURES.flatMap((capture) =>
-      lpAssetNames(capture.id),
-    );
-
-    for (const assetName of expectedAssetNames) {
-      expect(lpSource, `${assetName} must be imported by the LP`).toContain(
-        `/assets/${assetName}?`,
-      );
-      expect(
-        existsSync(resolve(lpAssetsDir, assetName)),
-        `${assetName} must exist in the LP assets directory`,
-      ).toBe(true);
+  it("keeps Japanese and English source captures for every screenshot", () => {
+    for (const stem of captureStems) {
+      for (const name of [`${stem}.png`, `${stem}-en.png`]) {
+        expect(existsSync(resolve(lpAssetsDir, name)), name).toBe(true);
+      }
     }
   });
 
-  it("keeps panel metadata, navigation, and public copy on the capture count", () => {
-    const expectedPanelCount = SCREENSHOT_CAPTURES.filter(
-      (capture) => capture.kind === "panel",
-    ).length;
-    const panelMetadataSource = lpSource.slice(
-      lpSource.indexOf("const WS_PANELS = {"),
-      lpSource.indexOf("const WS_ALL_PANEL_KEYS = ["),
-    );
-    const navigationSource = lpSource.match(
-      /const WS_ALL_PANEL_KEYS = \[(?<items>[\s\S]*?)\];/,
-    )?.groups?.items;
+  it("shows only known captures, each in both languages with its own alt text", () => {
+    expect(shots.length).toBe(lpHtml.match(/assets\/shots\/[^" ]+\.webp" (?:srcset|width)/g)?.length);
 
-    expect(panelMetadataSource).not.toBe("");
-    expect(navigationSource).toBeDefined();
+    const japanese = shots.filter((shot) => shot.lang === "j");
+    const english = shots.filter((shot) => shot.lang === "e");
+    expect(japanese.length).toBeGreaterThan(0);
+    expect(english.map((shot) => shot.stem)).toEqual(japanese.map((shot) => shot.stem));
+    expect(japanese.every((shot) => !shot.en)).toBe(true);
+    expect(english.every((shot) => shot.en)).toBe(true);
 
-    const metadataKeys = Array.from(
-      panelMetadataSource.matchAll(/^ {2}([A-Za-z][A-Za-z0-9]*): \{$/gm),
-      (match) => match[1],
-    );
-    const navigationKeys = Array.from(
-      navigationSource?.matchAll(/"([A-Za-z][A-Za-z0-9]*)"/g) ?? [],
-      (match) => match[1],
-    );
+    for (const shot of shots) {
+      expect(captureStems).toContain(shot.stem);
+      expect(shot.rest).toMatch(/\salt="[^"]+"/);
+    }
+  });
 
-    expect(metadataKeys).toHaveLength(expectedPanelCount);
-    expect(new Set(navigationKeys)).toEqual(new Set(metadataKeys));
-    expect(lpSource).toContain(`${expectedPanelCount} PANELS`);
-    expect(lpSource).not.toMatch(/\b15 PANELS\b/);
+  it("references only files that exist next to the page", () => {
+    const files = Array.from(
+      lpHtml.matchAll(/(?<=["\s,/])assets\/[\w./-]+\.(?:webp|png|svg|css|js|woff2)/g),
+      (match) => match[0],
+    );
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(existsSync(resolve(lpDir, file)), file).toBe(true);
+    }
   });
 });

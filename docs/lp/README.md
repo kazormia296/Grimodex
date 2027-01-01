@@ -1,87 +1,78 @@
 # Grimodex Landing Page
 
-GitHub Pages から配信される Grimodex の LP です。実体は **`docs/lp/`** 配下にあり、エントリは **`index.html`** → **`assets/lp-app.js`**（Vite でプリビルドした React バンドル）です。
+GitHub Pages から配信する Grimodex の紹介ページです。ビルドはありません。`index.html`・`assets/lp.css`・`assets/lp.js` を直接編集します。
 
 ## 公開設定
 
-GitHub リポジトリの **Settings → Pages** で以下を設定：
+GitHub の **Settings → Pages** で次のとおりに設定します。
 
 - **Source**: `Deploy from a branch`
-- **Branch**: `main`（または公開用ブランチ）
+- **Branch**: `master`
 - **Folder**: `/docs`
 
-**Document root が `docs/` のとき**、`docs/lp/index.html` は次のような URL になります。
+公開先は <https://kazormia296.github.io/Grimodex/> です。`docs/index.html` が `lp/` へ移動させます。
 
-- `https://<owner>.github.io/<repo>/lp/`
-- `https://<owner>.github.io/<repo>/lp/index.html`
+`docs/.nojekyll` は、`docs/` の Markdown を Jekyll に変換させないための空のファイルです。これがないと、設計書の書き方ひとつで公開が失敗することがあります。
 
-リポジトリルートだけで LP を出したい場合は、`docs/index.html` から `lp/` へリダイレクトするなど、ルート側の用意が別途必要です。
-
-## 独自ドメインを使う場合
-
-1. Pages の公開ルート（多くは `docs/` または `docs/lp/` に合わせた配置）に `CNAME` を置き、1 行目にドメインを書く（例：`grimodex.app`）
-2. ドメインの DNS で `CNAME` レコードを `<owner>.github.io.` に向ける（または A レコードを `185.199.108.153` など 4 つ）
-3. Settings → Pages の Custom domain にドメインを入れて Enforce HTTPS にチェック
+リポジトリを非公開にすると、プランによっては Pages が止まります。公開へ戻しても自動では再開しないので、上の設定をやり直してください。
 
 ## ファイル構成
 
 ```
-docs/lp/
-├── index.html           ← エントリ（`assets/lp-app.js` を読み込み）
-├── build-lp.mjs         ← JSX を結合して Vite ビルド → assets/lp-app.js
-├── serve-lp.mjs         ← ローカルプレビュー用の静的サーバー
-├── assets/
-│   ├── lp-app.js        ← ビルド出力（生成物）
-│   └── grimodex-logo.svg
-├── lp-variants.jsx      ← COPY / Reveal / PanelMock / PanelMiniMock など共通部
-├── lp-clean.jsx         ← D〜F 案 + _Rev2
-└── lp-variant-h.jsx     ← H 案（Swiss × Zine）本体（現行はこれをルートにマウント）
+docs/
+├── .nojekyll
+├── index.html                    ← lp/ への移動だけ
+├── sitemap.xml
+├── google49f7c7bde6a29c34.html   ← Google の所有権確認。消さない
+└── lp/
+    ├── index.html                ← 文言はすべてここ（日本語と英語を並べて書く）
+    ├── build-fonts.mjs           ← 使う文字だけの woff2 を作る
+    ├── build-shots.mjs           ← 撮影した PNG から webp を作る
+    └── assets/
+        ├── lp.css / lp.js
+        ├── og.png                ← SNS などに出る画像（1200×630）
+        ├── fonts/                ← 生成物。書体は SIL OFL 1.1（OFL.txt）
+        ├── shots/                ← 生成物。ページに出る画面写真
+        └── panel-*.png / preset-*.png ← 撮影した原本
 ```
 
-`build-lp.mjs` は `lp-variants.jsx` の先頭〜 Variant A 直前、`lp-clean.jsx` の先頭〜 D 案直前、`lp-variant-h.jsx` 全文を結合してエントリを生成しています。`lp-variants.jsx` には A 案などほかのバリアントのソースもあります。表示する画面は `build-lp.mjs` の `App` 内のコンポーネントを差し替えれば切り替えられます。
+## 文言を変える
 
-## 多言語対応（ja / en）
-
-LP は **日本語 / 英語** の 2 言語に対応しています。実装はすべて `lp-variant-h.jsx`（現行ルート）内で完結します。
-
-- **言語の決定**：`?lang=ja|en` クエリ → `localStorage`（キー `grimodex-lp-lang`）→ `navigator.language`（`en*` なら英語、他は日本語）の優先順で初期言語を判定。ナビ右上の `JA | EN` トグルで即時切替でき、選択は `localStorage` と URL（`?lang=`）に保存されます。切替時に `<html lang>` / `document.title` / `meta[name=description]` も更新します。
-- **本文の翻訳**：読者向け文言は `{ ja, en }` 形式で持ち、`lpText(value, lang)` で取り出します。`WORKSPACE` などの装飾モノラベル（Swiss/Zine の意匠）は共通で両言語とも英語のまま。日本語モードは従来どおり日英併記、英語モードは英語主に統一します。
-- **スクリーンショット**：日英で別カットを出し分けます。撮影レシピの正本は `docs/screenshots/generated/memo.txt` です。`pnpm screenshot -- --scale 2 --ui-scale 100 --theme light` と、末尾に `--lang en` を付けた英語版を実行すると、`docs/screenshots/generated/<id>-light.png`（ja）と `<id>-light-en.png`（en）が生成されます。これを LP の `assets/<id>.png`（ja）/ `assets/<id>-en.png`（en）へコピーし、`lp-variant-h.jsx` が `?as=picture` で両方 import → 言語で選択します。スクショを撮り直したら同じファイル名で再コピーして `node build-lp.mjs` してください。
-- **SEO 注意**：本文は完全クライアントレンダリングのため、`index.html` の OGP/`<html lang>` 静的値（既定 ja）はクローラ向けのまま。言語別の事前レンダリングはしていません（必要になれば Astro 等への移行で対応）。
-
-## アクセントカラーの変更
-
-`index.html` の `:root { --hz-hl: #fff200 }` を書き換えるだけで、ハイライト・ボタン・各種アクセントが連動して変わります。
-
-候補：
-
-- `#fff200` ジン・イエロー（デフォルト）
-- `#39ff14` アシッドグリーン（IDE 寄り）
-- `#ff5f1f` バーントオレンジ（雑誌寄り）
-- `#3b6cff` クライン・ブルー
-- `#ff2d6f` ホットピンク
-
-## ローカルプレビュー
-
-`*.jsx` を編集したあとは、必ずビルドしてからプレビューしてください。
+日本語は `class="j"`、英語は `class="e"` の要素に書き、必ず両方を直します。変えた後に次を実行します。
 
 ```sh
-cd docs/lp
-node build-lp.mjs
-node serve-lp.mjs
+node docs/lp/build-fonts.mjs
 ```
 
-ターミナルに表示される **`http://localhost:8765/index.html`** を開きます。ポートは `PORT` で変更できます（例: `PORT=3000 node serve-lp.mjs`）。
+ページで使う文字だけを書体から抜き出しているので、新しい漢字を足したまま忘れると、その字だけ別の書体で出ます。`src/screenshot-scenes/lpFonts.test.ts` が足りない文字を見つけます。
 
-**別の HTTP サーバーでも可**（ビルド済みであること）:
+表示する言語は `?lang=ja|en`、前回の選択（`localStorage` の `grimodex-lp-lang`）、ブラウザの言語の順で決まります。検索や SNS のクローラに渡す説明は日本語だけです。
+
+## 新しい版を出したとき
+
+`index.html` の次の箇所を確かめます。
+
+- 版の番号（`v2.0.10` で検索）と、更新記録へのリンク
+- ダウンロード先の URL（`releases/latest` で検索）。次の版から配布先を変えるときは、`src/screenshot-scenes/lpPublicLinks.test.ts` も直す
+- 「配備要領」の対応 OS・形式・署名・価格
+
+## 画面写真を撮り直す
+
+撮影の手順は `docs/screenshots/generated/memo.txt` にあります。できた `<id>-light.png` と `<id>-light-en.png` を `assets/<id>.png` と `assets/<id>-en.png` へコピーし（`<id>` から末尾の大きさを除く）、次を実行します。
 
 ```sh
-cd docs/lp
-python3 -m http.server 8000
-# → http://localhost:8000/index.html
+node docs/lp/build-shots.mjs   # ffmpeg が必要
 ```
 
-## 本番化メモ
+今の画面写真は 2026 年 7 月 18 日に撮ったものです。
 
-- JSX を変更したら **`node build-lp.mjs` を実行**し、生成された `assets/lp-app.js` をコミットする運用です（ブラウザ上の Babel 実行には依存していません）。
-- SEO・OGP・サイトマップを一箇所で整えたくなったら、Astro 等への移行も選択肢です。
+## 色
+
+色は `assets/lp.css` の先頭にまとめてあります。青・緑・薄い赤の 3 色は「人間・AI・不明」の意味にだけ使います。
+
+## 手元で見る
+
+```sh
+python3 -m http.server 8765 -d docs
+# → http://localhost:8765/lp/
+```

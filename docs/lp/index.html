@@ -2,46 +2,340 @@
 <html lang="ja">
   <head>
     <meta charset="utf-8" />
-    <title>Grimodex — A Writing Fidget IDE</title>
-    <meta name="description" content="Grimodex は、書いていない時間も書いている、ライティング・フィジェット IDE。Codex / Map / AI Chat のフライホイールで、長編小説の世界が破綻しない。" />
+    <title>Grimodex — 一文字ずつ、誰の言葉かを残す小説執筆エディタ</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Grimodex は長編小説のためのデスクトップ執筆エディタ。本文、AIチャット、設定資料をひとつにまとめ、人間・AI・不明の出所を一文字ずつ記録します。原稿は手元の端末に保存。Windows / macOS / Linux。" />
+    <meta name="theme-color" content="#ff5530" />
+    <link rel="canonical" href="https://kazormia296.github.io/Grimodex/lp/" />
+    <link rel="icon" type="image/png" href="assets/favicon.png" />
 
-    <!-- Favicon — SVG logo. Modern browsers prefer SVG, fallback to default
-         monogram favicon for legacy clients. -->
-    <link rel="icon" type="image/svg+xml" href="assets/grimodex-logo.svg" />
-
-    <!-- Open Graph / Twitter card. Absolute URLs because Facebook / Slack
-         crawlers do not reliably resolve relative og:image. If a custom domain
-         is added later, swap the host in og:url and og:image to match. -->
-    <meta property="og:title" content="Grimodex — A Writing Fidget IDE" />
-    <meta property="og:description" content="書いていない時間も、書いている。Codex / Map / AI Chat のフライホイールで、長編小説の世界が破綻しない執筆 IDE。" />
+    <!-- クローラは相対 URL の og:image を解決しないことがあるため、絶対 URL で書く。 -->
+    <meta property="og:title" content="Grimodex — この一文字は、誰が書いたか。" />
+    <meta property="og:description" content="人間・AI・不明の出所を一文字ずつ記録する、長編小説のためのデスクトップ執筆エディタ。" />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Grimodex" />
+    <meta property="og:locale" content="ja_JP" />
+    <meta property="og:locale:alternate" content="en_US" />
     <meta property="og:url" content="https://kazormia296.github.io/Grimodex/lp/" />
-    <meta property="og:image" content="https://kazormia296.github.io/Grimodex/lp/assets/preset-default.png" />
-    <meta property="og:image:width" content="3840" />
-    <meta property="og:image:height" content="2160" />
+    <meta property="og:image" content="https://kazormia296.github.io/Grimodex/lp/assets/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Grimodex — A Writing Fidget IDE" />
-    <meta name="twitter:description" content="書いていない時間も、書いている。Codex / Map / AI Chat のフライホイールで、長編小説の世界が破綻しない執筆 IDE。" />
-    <meta name="twitter:image" content="https://kazormia296.github.io/Grimodex/lp/assets/preset-default.png" />
+    <meta name="twitter:title" content="Grimodex — この一文字は、誰が書いたか。" />
+    <meta name="twitter:description" content="人間・AI・不明の出所を一文字ずつ記録する、長編小説のためのデスクトップ執筆エディタ。" />
+    <meta name="twitter:image" content="https://kazormia296.github.io/Grimodex/lp/assets/og.png" />
 
-    <style>
-      * { box-sizing: border-box; }
-      html, body {
-        margin: 0; padding: 0;
-        background: #ffffff; color: #0a0a0a;
-        font-family: "Inter Tight", "Helvetica Neue", Arial, sans-serif;
-        -webkit-font-smoothing: antialiased;
-        /* Accent color — change once to retheme the whole page */
-        --hz-hl: #fff200;
-      }
-      @keyframes lp-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
-      @keyframes lp-marquee-r { from { transform: translateX(-50%); } to { transform: translateX(0); } }
-      .lp-shell { width: 100%; min-height: 100vh; background: #ffffff; }
-    </style>
+    <!-- 表示言語は描画の前に決める：?lang= → 前回の選択 → ブラウザの言語 -->
+    <script>
+      (function () {
+        var l;
+        try {
+          l = new URLSearchParams(location.search).get("lang") || localStorage.getItem("grimodex-lp-lang");
+        } catch (e) {}
+        if (l !== "ja" && l !== "en") l = /^en/i.test(navigator.language || "") ? "en" : "ja";
+        document.documentElement.lang = l;
+      })();
+    </script>
+    <link rel="preload" href="assets/fonts/zen-antique-400.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="assets/fonts/zen-kaku-gothic-new-400.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="assets/lp.css" />
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="assets/lp-app.js"></script>
+    <a class="skip" href="#main"><span class="j">本文へ移動</span><span class="e">Skip to content</span></a>
+
+    <header class="top shu">
+      <a class="logo" href="#main" aria-label="Grimodex"><img src="assets/grimodex-logo.svg" alt="" width="174" height="30" /></a>
+      <nav aria-label="ページ内 / On this page">
+        <a href="#origin"><span class="j">出所追跡</span><span class="e">Attribution</span></a>
+        <a href="#desk"><span class="j">画面</span><span class="e">Workspace</span></a>
+        <a href="#longform"><span class="j">長編の管理</span><span class="e">Long-form tools</span></a>
+        <a href="#data"><span class="j">原稿とAI</span><span class="e">Your data</span></a>
+        <a href="#download"><span class="j">価格と入手</span><span class="e">Price &amp; download</span></a>
+      </nav>
+      <div class="lang" role="group" aria-label="Language / 言語">
+        <button type="button" id="lang-ja" data-lang="ja" lang="ja">日本語</button>
+        <button type="button" id="lang-en" data-lang="en" lang="en">English</button>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- 1. 原稿用紙：文字ごとの出所 -->
+      <section class="hero shu">
+        <div class="say">
+          <h1>
+            <span class="j">この一文字は、<br />誰が書いたか。</span>
+            <span class="e">Every letter knows who wrote it.</span>
+          </h1>
+          <p class="lead j">Grimodexは、長編小説のためのデスクトップ執筆エディタです。自分で打った文字、AIから挿入した文字、外から貼り付けた文字を、一文字ずつ区別して残します。</p>
+          <p class="lead e">Grimodex is a desktop editor for writing novels. It keeps the letters you typed, the letters you took from AI, and the letters you pasted in apart, one by one.</p>
+          <p class="go">
+            <a class="btn" href="https://github.com/kazormia296/Grimodex/releases/latest"><span class="j">v2.0.10 を入手する</span><span class="e">Get v2.0.10</span></a>
+            <a class="more" href="#download"><span class="j">対応OSと価格を見る</span><span class="e">Platforms and price</span></a>
+          </p>
+          <p class="fine j">30日間、すべての機能を試せます。アカウント登録もAIの設定も、必須ではありません。</p>
+          <p class="fine e">Every feature is open for a 30-day trial. Neither an account nor an AI setup is required.</p>
+        </div>
+
+        <div class="desk">
+          <figure class="sheet" id="sheet">
+            <!-- スクリプトが動かないときは、この段落がそのまま縦書きの原稿として出る。 -->
+            <div class="ms j" data-ms="ja" lang="ja">
+              <p><span data-o="h">朱音（あかね）は鳥居の手前で立ち止まった。十年ぶりだった。</span></p>
+              <p><span data-o="h">廃社は思っていたより小さかった。記憶の中では鬱蒼とした杉に囲まれた大きな建物だったが、</span><span data-o="a">今は雨に濡れた骨組みのように見えた。</span></p>
+              <p><span data-o="h">拝殿の扉には鍵がかかっていなかった。朱音は錠前を拾い上げ、</span><span data-o="a">しばらく眺めてから、元の場所に置いた。</span></p>
+              <p><span data-o="h">祭壇の奥に、赤いものがあった。朱紐（あかひも）だった。</span></p>
+              <p><span data-o="h">朱紐は乾いていた。</span><span data-o="u">雨ざらしのはずなのに、濡れていなかった。</span><span data-o="h">指が触れた瞬間、記憶が来た。朱音自身の記憶ではなかった。</span></p>
+            </div>
+            <div class="ms e" data-ms="en" lang="en">
+              <p><span data-o="h">Eleanor stopped a few paces short of the gate. It had been ten years.</span></p>
+              <p><span data-o="h">The hall was smaller than she remembered. In her memory it had been a great dark house ringed by old elms; </span><span data-o="a">now it was a half-collapsed shell, wet to the bone with rain.</span></p>
+              <p><span data-o="h">The door to the keeping-room was not locked. There had been a lock, but it had fallen, hasp and all. </span><span data-o="a">Eleanor picked it up, turned it over, and set it back where it had lain.</span></p>
+              <p><span data-o="h">Something had been left on the old hearthstone. A compass.</span></p>
+              <p><span data-o="h">The compass was dry. </span><span data-o="u">It had been left to ten years of rain, and it was not wet. </span><span data-o="h">The moment her finger touched it, the memory came. It was not her own memory.</span></p>
+            </div>
+          </figure>
+          <div class="keys" role="group" aria-label="出所で絞り込む / Filter by origin">
+            <button type="button" id="key-h" data-k="h" aria-pressed="false"><b><span class="j">人間</span><span class="e">Human</span></b><span class="n"></span></button>
+            <button type="button" id="key-a" data-k="a" aria-pressed="false"><b>AI</b><span class="n"></span></button>
+            <button type="button" id="key-u" data-k="u" aria-pressed="false"><b><span class="j">不明</span><span class="e">Unknown</span></b><span class="n"></span></button>
+          </div>
+          <p class="fine j">押すと、その出所の文字だけが残ります。文面はアプリ付属の画面見本、色分けはこのページ用の例です。</p>
+          <p class="fine e">Press one to see only those letters. The text is from the app's demo project; the colouring is an example made for this page.</p>
+        </div>
+      </section>
+
+      <!-- 2. 出所追跡 -->
+      <section class="band" id="origin">
+        <div class="two">
+          <div>
+            <h2 class="j">AIを使っても、<wbr />自分の文章を見失わない</h2>
+            <h2 class="e">Use AI without losing track of your own prose</h2>
+            <p class="j">挿入や貼り付けのたびに、Grimodexは本文の文字へ出所の印を付けます。場面ごと、作品全体の割合は「帰属」パネルで確かめられ、レポートとして書き出せます。</p>
+            <p class="e">Each time text is typed, inserted or pasted, Grimodex marks those letters with where they came from. The Attribution panel totals them by scene and across the whole project, and exports the result as a report.</p>
+            <dl class="origins">
+              <div data-o="h"><dt><span class="j">人間</span><span class="e">Human</span></dt><dd><span class="j">あなたがエディタで入力した文字</span><span class="e">Letters you typed in the editor</span></dd></div>
+              <div data-o="a"><dt>AI</dt><dd><span class="j">AIチャットなどから本文へ挿入した文字</span><span class="e">Letters inserted from AI chat and other AI features</span></dd></div>
+              <div data-o="u"><dt><span class="j">不明</span><span class="e">Unknown</span></dt><dd><span class="j">外からの貼り付けや取り込みで、出所を確かめられない文字</span><span class="e">Pasted or imported letters whose origin can't be confirmed</span></dd></div>
+            </dl>
+          </div>
+          <figure class="shot">
+            <img class="j" src="assets/shots/panel-attribution-920.webp" width="920" height="560" loading="lazy" alt="帰属パネル。シーンごとに、合計・人間・AI・不明の字数とAIの割合を並べた表。" />
+            <img class="e" src="assets/shots/panel-attribution-en-920.webp" width="920" height="560" loading="lazy" alt="The Attribution panel: a table of total, human, AI and unknown counts and the AI share for each scene." />
+          </figure>
+        </div>
+        <p class="note j"><b>この記録は証明書ではありません。</b>残すのは文字が入った経路で、印はあとから手で直せます。自分の執筆を振り返るための道具として使ってください。</p>
+        <p class="note e"><b>This record is not a certificate.</b> It keeps the route by which each letter arrived, and you can correct a mark by hand. It is there for you to look back on your own writing.</p>
+      </section>
+
+      <!-- 3. 画面 -->
+      <section class="band sumi" id="desk">
+        <h2 class="j">本文を真ん中に、<wbr />相談相手と<wbr />設定資料を脇に</h2>
+        <h2 class="e">The manuscript in the middle, your notes and a sounding board beside it</h2>
+        <div class="wide" tabindex="0" role="region" aria-label="Grimodex の執筆画面 / The Grimodex writing screen">
+          <div>
+            <img class="j" src="assets/shots/preset-default-2400.webp" srcset="assets/shots/preset-default-1200.webp 1200w, assets/shots/preset-default-2400.webp 2400w" sizes="(max-width: 900px) 900px, 92vw" width="2400" height="1350" loading="lazy" alt="執筆画面。左にシーン一覧、中央に縦長の本文エディタ、右にAIチャットとCodexが並ぶ。" />
+            <img class="e" src="assets/shots/preset-default-en-2400.webp" srcset="assets/shots/preset-default-en-1200.webp 1200w, assets/shots/preset-default-en-2400.webp 2400w" sizes="(max-width: 900px) 900px, 92vw" width="2400" height="1350" loading="lazy" alt="The writing screen: scene list on the left, the manuscript in the centre, AI chat and Codex on the right." />
+            <ul class="under">
+              <li><b><span class="j">シーン</span><span class="e">Scenes</span></b><span class="j">章と場面に分けて書く。エディタも会話の履歴も、場面ごとに独立。</span><span class="e">Write in chapters and scenes. Each scene has its own editor and chat history.</span></li>
+              <li><b><span class="j">エディタ</span><span class="e">Editor</span></b><span class="j">執筆、構成、校閲など、作業に合わせて並びを切り替えられる。</span><span class="e">Switch the layout to suit drafting, planning or proofreading.</span></li>
+              <li><b><span class="j">チャットとCodex</span><span class="e">Chat and Codex</span></b><span class="j">今の場面についてAIに相談し、人物や世界観の資料をその場で引く。</span><span class="e">Talk the scene over with an AI and look up characters and lore on the spot.</span></li>
+            </ul>
+          </div>
+        </div>
+
+        <h3 class="j">会話で出た設定を、<wbr />使い捨てにしない</h3>
+        <h3 class="e">What comes up in conversation doesn't get thrown away</h3>
+        <ol class="flow">
+          <li>
+            <div class="crop"><img class="j" src="assets/shots/panel-chat-1400.webp" width="1400" height="1071" loading="lazy" alt="主人公の語り口について、AIと相談しているチャット。" /><img class="e" src="assets/shots/panel-chat-en-1400.webp" width="1400" height="1071" loading="lazy" alt="A chat with the AI about the protagonist's voice." /></div>
+            <b><span class="j">相談する</span><span class="e">Talk it over</span></b>
+            <p class="j">書きかけの場面を見せながら、語り口や展開をAIと詰める。</p>
+            <p class="e">Show the AI the scene in progress and work out voice and plot.</p>
+          </li>
+          <li>
+            <div class="crop"><img class="j" src="assets/shots/panel-codex-1400.webp" width="1400" height="1071" loading="lazy" alt="人物、場所、アイテムを分類して並べたCodex。" /><img class="e" src="assets/shots/panel-codex-en-1400.webp" width="1400" height="1071" loading="lazy" alt="The Codex, with characters, places and items sorted by category." /></div>
+            <b><span class="j">拾う</span><span class="e">Keep the good parts</span></b>
+            <p class="j">人物や世界観はCodexへ、使いたい一文はSnippetsへ。返答から直接作れる。</p>
+            <p class="e">Turn a reply into a Codex entry for lore, or a Snippet for a line worth reusing.</p>
+          </li>
+          <li>
+            <div class="crop"><img class="j" src="assets/shots/panel-editor-1400.webp" width="1400" height="1154" loading="lazy" alt="Codexの用語に色が付いた本文エディタ。" /><img class="e" src="assets/shots/panel-editor-en-1400.webp" width="1400" height="1154" loading="lazy" alt="The manuscript editor with scene details beside it." /></div>
+            <b><span class="j">本文へ戻す</span><span class="e">Bring it back to the page</span></b>
+            <p class="j">採ると決めたものだけを本文へ。AIから入れた文字には、AIの印が付く。</p>
+            <p class="e">Insert only what you decide to use. Letters that came from AI carry the AI mark.</p>
+          </li>
+        </ol>
+      </section>
+
+      <!-- 4. 長編の管理 -->
+      <section class="band" id="longform">
+        <h2 class="j">長くなっても、<wbr />物語の現在地が分かる</h2>
+        <h2 class="e">However long it gets, you know where the story stands</h2>
+        <div class="tools">
+          <div class="tabs" role="tablist" aria-label="長編を管理するパネル / Panels for long-form work">
+            <button type="button" role="tab" id="t-map" aria-controls="p-map" aria-selected="true"><span class="j">マップ</span><span class="e">Map</span></button>
+            <button type="button" role="tab" id="t-grid" aria-controls="p-grid" aria-selected="false" tabindex="-1"><span class="j">グリッド</span><span class="e">Grid</span></button>
+            <button type="button" role="tab" id="t-chronicle" aria-controls="p-chronicle" aria-selected="false" tabindex="-1"><span class="j">年表</span><span class="e">Chronicle</span></button>
+            <button type="button" role="tab" id="t-foreshadow" aria-controls="p-foreshadow" aria-selected="false" tabindex="-1"><span class="j">伏線</span><span class="e">Foreshadow</span></button>
+            <button type="button" role="tab" id="t-matrix" aria-controls="p-matrix" aria-selected="false" tabindex="-1"><span class="j">マトリクス</span><span class="e">Matrix</span></button>
+            <button type="button" role="tab" id="t-kouetsu" aria-controls="p-kouetsu" aria-selected="false" tabindex="-1"><span class="j">校閲</span><span class="e">Review</span></button>
+            <button type="button" role="tab" id="t-stats" aria-controls="p-stats" aria-selected="false" tabindex="-1"><span class="j">執筆統計</span><span class="e">Writing Stats</span></button>
+          </div>
+          <div class="panes">
+            <article role="tabpanel" id="p-map" aria-labelledby="t-map">
+              <p class="j">人物、場所、場面を盤に広げ、関係を線でつないで考える。</p>
+              <p class="e">Spread characters, places and scenes over a board and draw the lines between them.</p>
+              <div class="crop"><img class="j" src="assets/shots/panel-map-1400.webp" width="1400" height="1154" loading="lazy" alt="人物、場所、アイテム、場面を線で結んだマップ。" /><img class="e" src="assets/shots/panel-map-en-1400.webp" width="1400" height="1154" loading="lazy" alt="The Map, with a character, place, item and scenes joined by lines." /></div>
+            </article>
+            <article role="tabpanel" id="p-grid" aria-labelledby="t-grid">
+              <p class="j">章と場面をカードで並べ、あらすじと進み具合を見渡す。</p>
+              <p class="e">Lay chapters and scenes out as cards, with their synopses and status.</p>
+              <div class="crop zoom"><img class="j" src="assets/shots/panel-grid-1400.webp" width="1400" height="1154" loading="lazy" alt="三つの場面のカードが縦に並ぶグリッド。" /><img class="e" src="assets/shots/panel-grid-en-1400.webp" width="1400" height="1154" loading="lazy" alt="The Grid with three scene cards in a column." /></div>
+            </article>
+            <article role="tabpanel" id="p-chronicle" aria-labelledby="t-chronicle">
+              <p class="j">出来事を作中の時間と人物のレーンに置き、因果でつなぐ。</p>
+              <p class="e">Place events on story time, in a lane for each character, and link cause to effect.</p>
+              <div class="crop"><img class="j" src="assets/shots/panel-chronicle-1400.webp" width="1400" height="1154" loading="lazy" alt="人物ごとのレーンに出来事が並ぶ年表。" /><img class="e" src="assets/shots/panel-chronicle-en-1400.webp" width="1400" height="1154" loading="lazy" alt="The Chronicle with events in a lane for each character." /></div>
+            </article>
+            <article role="tabpanel" id="p-foreshadow" aria-labelledby="t-foreshadow">
+              <p class="j">仕込んだ伏線と回収の予定を一覧にして、置き忘れに気づく。</p>
+              <p class="e">List what you've planted and where it pays off, so nothing is left behind.</p>
+              <div class="crop"><img class="j" src="assets/shots/panel-foreshadow-1400.webp" width="1400" height="1071" loading="lazy" alt="二つの伏線と、それぞれの状態を示す一覧。" /><img class="e" src="assets/shots/panel-foreshadow-en-1400.webp" width="1400" height="1071" loading="lazy" alt="A list of two foreshadowing threads with their status." /></div>
+            </article>
+            <article role="tabpanel" id="p-matrix" aria-labelledby="t-matrix">
+              <p class="j">誰がどの場面に出てくるかを、表で確かめる。</p>
+              <p class="e">See who turns up in which scene, in one table.</p>
+              <div class="crop"><img class="j" src="assets/shots/panel-matrix-1400.webp" width="1400" height="1071" loading="lazy" alt="場面を行、Codexの項目を列にした表。" /><img class="e" src="assets/shots/panel-matrix-en-1400.webp" width="1400" height="1071" loading="lazy" alt="A table with scenes as rows and Codex entries as columns." /></div>
+            </article>
+            <article role="tabpanel" id="p-kouetsu" aria-labelledby="t-kouetsu">
+              <p class="j">設定との食い違いはAIが、文章の癖は端末内のリンターが、候補として挙げる。</p>
+              <p class="e">AI looks for clashes with your Codex, a local linter for slips in the prose. You judge each one.</p>
+              <div class="crop"><img class="j" src="assets/shots/panel-kouetsu-1400.webp" width="1400" height="1071" loading="lazy" alt="Codexの設定と本文の食い違いなど、四件の指摘が並ぶ校閲パネル。" /><img class="e" src="assets/shots/panel-kouetsu-en-1400.webp" width="1400" height="1071" loading="lazy" alt="The Review panel with four findings, including a clash between the Codex and the prose." /></div>
+            </article>
+            <article role="tabpanel" id="p-stats" aria-labelledby="t-stats">
+              <p class="j">書いた量と続いた日数を記録し、一日の目標と完走の目標を立てる。</p>
+              <p class="e">Track output and streaks, and set a daily goal and a finish line.</p>
+              <div class="crop"><img class="j" src="assets/shots/panel-writing-stats-1400.webp" width="1400" height="1071" loading="lazy" alt="今日、7日、30日の字数と、一年分の執筆ヒートマップ。" /><img class="e" src="assets/shots/panel-writing-stats-en-1400.webp" width="1400" height="1071" loading="lazy" alt="Output for today, 7 and 30 days, and a year of writing as a heatmap." /></div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 組版 -->
+      <section class="band shu set" id="typesetting">
+        <div class="page" lang="ja" role="img" aria-label="ルビと傍点を付けた縦書きの見本 / A vertical Japanese sample with ruby and emphasis dots">
+          <p><ruby>朱紐<rt>あかひも</rt></ruby>は乾いていた。</p>
+          <p>指が触れた瞬間、<br />記憶が来た。</p>
+          <p><ruby>朱音<rt>あかね</rt></ruby><em>自身の</em>記憶では<br />なかった。</p>
+        </div>
+        <div>
+          <h2 class="j">ルビも傍点も縦書きも、<wbr />書きながら</h2>
+          <h2 class="e">Made for Japanese typesetting, fluent in English too</h2>
+          <ul class="plain">
+            <li><b><span class="j">縦書きのまま編集</span><span class="e">Edit in vertical text</span></b><span class="j">作品ごとに縦書きへ切り替え、その向きのまま書き進められます。</span><span class="e">Switch a project to vertical Japanese and keep writing in that direction.</span></li>
+            <li><b><span class="j">ルビと傍点</span><span class="e">Ruby and emphasis dots</span></b><span class="j">エディタの中で付け、書き出すときは投稿先の記法に変わります。</span><span class="e">Add them in the editor; exports convert them to the notation each site uses.</span></li>
+            <li><b><span class="j">日本語の文章リンター</span><span class="e">Prose linter</span></b><span class="j">UniDicの形態素解析を使い、AIに送らず端末の中で点検します。</span><span class="e">Checks Japanese prose on your own machine with UniDic morphology, without AI.</span></li>
+            <li><b><span class="j">投稿サイト向けの書き出し</span><span class="e">Export presets</span></b><span class="j">小説家になろう、カクヨム、pixiv、青空文庫などのプリセットを用意。Vivliostyle CLIを入れれば、PDFとEPUBも組めます。</span><span class="e">Presets for AO3, Word, Markdown and Japanese fiction sites. With the Vivliostyle CLI installed, you can also build PDF and EPUB.</span></li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 6. 原稿とAI -->
+      <section class="band" id="data">
+        <h2 class="j">原稿は、あなたの端末にある</h2>
+        <h2 class="e">Your manuscript stays on your machine</h2>
+        <div class="sides">
+          <div>
+            <h3 class="j">手元に残るもの</h3><h3 class="e">What stays with you</h3>
+            <p class="big j">本文、<wbr />Codex、<wbr />Snippets、<wbr />会話の履歴</p>
+            <p class="big e">Manuscript, Codex, Snippets, chat history</p>
+            <p class="j">選んだフォルダーのSQLiteデータベースに保存します。自動バックアップ、場面ごとのリビジョン履歴、作品全体のスナップショットで、前の状態へ戻せます。</p>
+            <p class="e">Saved in a SQLite database in the folder you choose. Automatic backups, per-scene revision history and whole-project snapshots let you go back.</p>
+          </div>
+          <div>
+            <h3 class="j">外へ出るとき</h3><h3 class="e">When something leaves</h3>
+            <p class="big j">あなたが<wbr />AIの機能を<wbr />実行したとき</p>
+            <p class="big e">When you run an AI feature</p>
+            <p class="j">自分で設定した接続先へ、依頼に必要な本文や設定が送られます。ほかに、ライセンスの確認、更新の確認、検索用モデルと公開のモデル情報の取得で通信しますが、原稿は送りません。</p>
+            <p class="e">The text and notes a request needs go to the provider you set up. Grimodex also goes online to check your licence and updates and to fetch its search model and public model information; none of those carry your manuscript.</p>
+          </div>
+        </div>
+        <div class="via">
+          <h3 class="j">AIは、自分で選んだものをつなぐ</h3><h3 class="e">Bring whichever AI you like</h3>
+          <dl>
+            <div><dt><span class="j">APIキー</span><span class="e">API key</span></dt><dd>OpenRouter, OpenAI, Anthropic</dd></div>
+            <div><dt><span class="j">ローカル</span><span class="e">Local</span></dt><dd><span class="j">Ollama、OpenAI互換サーバー</span><span class="e">Ollama, OpenAI-compatible servers</span></dd></div>
+            <div><dt>CLI</dt><dd>Claude Code, Codex CLI, OpenCode</dd></div>
+            <div><dt><span class="j">つながない</span><span class="e">None</span></dt><dd><span class="j">執筆、構成、リンター、書き出しはAIなしで使える</span><span class="e">Writing, planning, linting and export all work without AI</span></dd></div>
+          </dl>
+          <p class="fine j">AIの利用料は含まれません。送った内容の保存や学習への利用は、つないだ先の規約によります。</p>
+          <p class="fine e">AI usage fees are not included. How a provider stores or trains on what you send depends on its own terms.</p>
+        </div>
+      </section>
+
+      <!-- 7. 入手 -->
+      <section class="band sumi" id="download">
+        <h2 class="j">配備要領</h2>
+        <h2 class="e">DEPLOYMENT PROCEDURE</h2>
+        <div class="two">
+          <div>
+            <p class="price"><span class="j">買い切り</span><span class="e">One-time purchase</span> <strong>¥8,900</strong><span class="e fine">Japanese yen</span></p>
+            <ul class="ticks j">
+              <li>最初の30日間は、購入せずにすべての機能を使えます。</li>
+              <li>購入は、お使いのPCで動くことを確かめてから、アプリの「設定」の「ライセンス」で行えます。</li>
+              <li>有償のアップグレードは、メジャーバージョンが上がるときだけです。</li>
+              <li>ライセンスが切れても、書いた作品の閲覧と書き出しは制限されません。</li>
+            </ul>
+            <ul class="ticks e">
+              <li>Use every feature for the first 30 days without buying.</li>
+              <li>Once you know it runs on your computer, buy from License in the app's Settings.</li>
+              <li>Paid upgrades come only with a new major version.</li>
+              <li>If a licence lapses, you can still read and export everything you wrote.</li>
+            </ul>
+            <p class="fine j">決済とライセンスキーの発行はPolarが行います。決済画面と確認メールは英語の場合があります。</p>
+            <p class="fine e">Payment and licence keys are handled by Polar.</p>
+          </div>
+          <div>
+            <table>
+              <thead><tr><th scope="col"><span class="j">環境</span><span class="e">System</span></th><th scope="col"><span class="j">区分</span><span class="e">Channel</span></th><th scope="col"><span class="j">形式</span><span class="e">File</span></th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Windows x64</th><td><span class="j">正式版</span><span class="e">Stable</span></td><td>.exe</td></tr>
+                <tr><th scope="row">macOS <small>Apple Silicon</small></th><td><span class="j">オープンベータ</span><span class="e">Open beta</span></td><td>.dmg</td></tr>
+                <tr><th scope="row">Linux x86_64</th><td><span class="j">正式版</span><span class="e">Stable</span></td><td>.AppImage .deb .rpm</td></tr>
+                <tr><th scope="row">Arch Linux</th><td><span class="j">正式版</span><span class="e">Stable</span></td><td><a href="https://aur.archlinux.org/packages/grimodex-bin">AUR</a> .pkg.tar.zst</td></tr>
+              </tbody>
+            </table>
+            <p><a class="btn hot" href="https://github.com/kazormia296/Grimodex/releases/latest"><span class="j">GitHubで v2.0.10 を入手する</span><span class="e">Get v2.0.10 on GitHub</span></a></p>
+          </div>
+        </div>
+        <div class="caution j">
+          <h3>導入の前に</h3>
+          <p>Windows版のインストーラーはコード署名がなく、OSが警告を出すことがあります。必ず上の公式配布ページから入手してください。macOS版は署名と公証を済ませたオープンベータです。Linux版にはglibc 2.39以上が必要です。大切な原稿は、先にバックアップを取ってください。</p>
+        </div>
+        <div class="caution e">
+          <h3>Before you install</h3>
+          <p>The Windows installer is not code-signed, so Windows may show a warning; download it only from the official page above. The macOS build is a signed and notarised open beta. Linux builds need glibc 2.39 or later. Back up any manuscript that matters first.</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="shu">
+      <p class="sign j">大規模言語モデル統合型<wbr />物語編纂端末《GRIMODEX》</p>
+      <p class="sign e">GRIMODEX // LLM-INTEGRATED NARRATIVE AUTHORING TERMINAL</p>
+      <nav aria-label="リンク / Links">
+        <a href="https://github.com/kazormia296/Grimodex/blob/master/docs/user-guide/ja/Home.md"><span class="j">利用ガイド</span><span class="e">User guide (Japanese)</span></a>
+        <a class="j" href="https://github.com/kazormia296/Grimodex/blob/master/public/RELEASE_NOTES/v2.0.10.ja.md">更新記録</a>
+        <a class="e" href="https://github.com/kazormia296/Grimodex/blob/master/public/RELEASE_NOTES/v2.0.10.en.md">Release notes</a>
+        <a class="j" href="https://github.com/kazormia296/Grimodex/blob/master/public/PRIVACY_ja.md">プライバシー通知</a>
+        <a class="e" href="https://github.com/kazormia296/Grimodex/blob/master/public/PRIVACY_en.md">Privacy notice</a>
+        <a class="j" href="https://github.com/kazormia296/Grimodex/blob/master/public/TERMS_ja.md">利用規約</a>
+        <a class="e" href="https://github.com/kazormia296/Grimodex/blob/master/public/TERMS_en.md">Terms of use</a>
+        <a href="https://github.com/kazormia296/Grimodex">GitHub</a>
+        <a href="https://discord.gg/ufPXC48kfX">Discord</a>
+      </nav>
+      <p class="fine">© kazormia296. All rights reserved.</p>
+    </footer>
+
+    <script src="assets/lp.js"></script>
   </body>
 </html>

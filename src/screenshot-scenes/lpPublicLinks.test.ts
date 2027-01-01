@@ -1,35 +1,43 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const lpSource = readFileSync(
-  resolve(process.cwd(), "docs/lp/lp-variant-h.jsx"),
-  "utf8",
-);
-const lpBundle = readFileSync(
-  resolve(process.cwd(), "docs/lp/assets/lp-app.js"),
-  "utf8",
-);
+const lpHtml = readFileSync(resolve(process.cwd(), "docs/lp/index.html"), "utf8");
 
-const WEB_EDITOR_URL = "https://grimodex-try.pages.dev/";
+const DOWNLOAD_URL = "https://github.com/kazormia296/Grimodex/releases/latest";
+const REPOSITORY_FILES = "https://github.com/kazormia296/Grimodex/blob/master/";
+
+const hrefs = Array.from(lpHtml.matchAll(/\shref="([^"]+)"/g), (match) => match[1]);
 
 describe("LP public links", () => {
-  it("offers the production Web Editor with Japanese and English CTA copy", () => {
-    expect(lpSource).toContain(`href="${WEB_EDITOR_URL}"`);
-    expect(lpSource).toContain('"ブラウザで試す"');
-    expect(lpSource).toContain('"Try in your browser"');
-    expect(lpBundle).toContain(WEB_EDITOR_URL);
+  it("sends every download button to the public releases page", () => {
+    const buttons = Array.from(
+      lpHtml.matchAll(/<a class="btn[^"]*" href="([^"]+)"/g),
+      (match) => match[1],
+    );
+
+    expect(buttons.length).toBeGreaterThan(0);
+    expect(new Set(buttons)).toEqual(new Set([DOWNLOAD_URL]));
   });
 
-  it("opens the Web Editor safely without exposing the staging deployment", () => {
-    const webEditorLink = lpSource.match(
-      /<a\s+href="https:\/\/grimodex-try\.pages\.dev\/"[\s\S]*?<\/a>/,
-    )?.[0];
+  it("does not offer the retired web version or the private release repository", () => {
+    expect(lpHtml).not.toContain("pages.dev");
+    expect(lpHtml).not.toContain("GrimodexReleases");
+  });
 
-    expect(webEditorLink).toBeDefined();
-    expect(webEditorLink).toContain('target="_blank"');
-    expect(webEditorLink).toContain('rel="noreferrer"');
-    expect(lpSource).not.toContain("grimodex-try-staging.pages.dev");
-    expect(lpBundle).not.toContain("grimodex-try-staging.pages.dev");
+  it("links only to repository documents that exist", () => {
+    const documents = hrefs.filter((href) => href.startsWith(REPOSITORY_FILES));
+
+    expect(documents.length).toBeGreaterThan(0);
+    for (const href of documents) {
+      const file = href.slice(REPOSITORY_FILES.length);
+      expect(existsSync(resolve(process.cwd(), file)), file).toBe(true);
+    }
+  });
+
+  it("resolves every link inside the page", () => {
+    for (const href of hrefs.filter((value) => value.startsWith("#"))) {
+      expect(lpHtml, href).toContain(`id="${href.slice(1)}"`);
+    }
   });
 });
