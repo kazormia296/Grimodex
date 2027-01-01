@@ -5,6 +5,7 @@ import {
   type StorageOrderBy,
 } from "@mastra/core/storage";
 import { parseStoredInstant } from "../../shared/parseStoredInstant.js";
+import { recalledMastraApprovalError } from "../agentApprovalProtectedTools.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
 type RecordKind = "record" | "threads" | "messages" | "observations";
@@ -251,9 +252,13 @@ export class NativeMemoryStorage extends MemoryStorage {
 
   private decodeMessages<T>(wire: string): T {
     const ids = this.providerIdsBySdkId;
-    const reserve = (call: unknown) => {
-      const id = isRecord(call) && call.toolCallId;
-      if (typeof id === "string" && ids && !ids.has(id)) ids.set(id, id);
+    const recall = (call: unknown) => {
+      if (!ids || !isRecord(call) || typeof call.toolCallId !== "string")
+        return;
+      const id = call.toolCallId;
+      if (!ids.has(id)) ids.set(id, id);
+      const refusal = recalledMastraApprovalError(call);
+      if (refusal) call.errorText = refusal;
     };
     return decode<T>(wire, "messages", (row) => {
       // SDK が過去の結果を再利用しないよう、別名は今回の呼出し側に付ける。
@@ -262,9 +267,9 @@ export class NativeMemoryStorage extends MemoryStorage {
         if (Array.isArray(content.parts))
           for (const part of content.parts)
             if (isRecord(part) && part.type === "tool-invocation")
-              reserve(part.toolInvocation);
+              recall(part.toolInvocation);
         if (Array.isArray(content.toolInvocations))
-          content.toolInvocations.forEach(reserve);
+          content.toolInvocations.forEach(recall);
       }
       if (
         typeof row.id === "string" &&

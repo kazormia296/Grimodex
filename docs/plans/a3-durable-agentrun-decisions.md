@@ -1028,7 +1028,7 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
 
 - **PR 5 の実装中の決定（2026-12-04）**：
   - **他 owner の `finalizing` の読み（統合の決定）。** 設計第 2 版 §3 の N-2 のとおり、停止の保存が未完の回を流し直すために、他 owner の `finalizing` でも、owner の lock が取れて活動の下限（問 77-2 の 30 分、同じ値）を過ぎた場合に限り、main が**停止の保存に要る起点の発言だけ**を読む。actor は main のまま、受信先・保存範囲は変えない。5-1a では拒んでいた（実装では専用の読みにする。範囲を広げない）。
-  - **暫定の上限（統合の了解。旗の前に実測して確定し、統合へ提示する。窓 1M の byte 換算は実測前の推測）。** checkpoint の Native の天井 8 MiB（digest は非空・256 byte 以内）、main の導出上限 `min(8 MiB, ceil(9 × tokenBudget) + 256 KiB)`、台帳 512 件・1 件の引数 256 KiB（全文を残す引数にだけ掛ける。DR-A3-35）・合計 2 MiB、質問の回答 64 KiB、作者の発言 256 KiB、`agent_run_checkpoint` の 1 要求 1 MiB（通信は後続）。`start` の同じ回の入力は、ID 512 文字、mention の各配列 256 件、commandInstruction 64 KiB、要求全体 1 MiB、limits の受け入れ天井 10,000,000／512／64。超えた入力は切り詰めず、記録しない（生成と保存は続く）。
+  - **暫定の上限（統合の了解。旗の前に実測して確定し、統合へ提示する。窓 1M の byte 換算は実測前の推測）。** checkpoint の Native の天井 8 MiB（digest は非空・256 byte 以内）、main の導出上限 `min(8 MiB, ceil(9 × tokenBudget) + 256 KiB)`、台帳 512 件・1 件の引数 256 KiB（全文を残す引数にだけ掛ける。DR-A3-35）・合計 2 MiB、質問の回答 64 KiB、作者の発言 256 KiB、`agent_run_checkpoint` の 1 要求 1 MiB（通信は後続）。`start` の同じ回の入力は、ID 512 文字、mention の各配列 256 件、commandInstruction 64 KiB、要求全体 1 MiB、limits の受け入れ天井 10,000,000／512／64。超えた入力は切り詰めず、記録しない（生成と保存は続く）。起点（発言の全文）が上限を超えた回は、起点と段ごとの計数を控えず、再開の対象にしない。
   - **5-1e（W0）の技術判断。** 有効な route は作者の発言と同じ回の入力（`w0`）の無い開始を `unrecorded` にする。最初の注入の設定資料の ID・版は W0 に含めず、露出の記録（5-3d）で扱う。W0 は `chat_agent_main` の最初の送信の前に置く（履歴の要約の送信は従来どおり先行する）。終端した Run の再通知と、期限を過ぎて開始がまだ実行中の operation の再通知は `recorded` を返さない。開始の結果が分からないまま手動停止した回は `finalizing(author_stop)` → 保存 → `finalized` とし、保存せずに終わる回は checkpoint を消す終端を送らない（放棄の語は 5-1h の `abandoned` で扱う）。
   - **5-1f main の設計からの変更（安全側。統合へ事前に連絡。#1407）。** 設計は破損した checkpoint の保存範囲を none（残せるものが無い）としていたが、台帳だけの破損や起点 ID の不一致では作者の発言が残っているのに破棄してしまう。そこで、本文がありうるのに起点を確かめられない行は、content と close を `unavailable` にして何も破棄しない。none は本文が無いと確定した行（step 0、写しから戻した行）だけにする。限界：起点だけを読む経路を足すまで、その行は破棄できない。
   - **5-1g 編集再送・作者の発言の削除（統合了承、g2r 案 1）。** `agent_run_close_after_preserve` に任意の `historyCutMessageId` を足す。main が既存の呼出元・workspace・project・会話・Run の版と `interrupted` の `next: "discard"` を照合し、対象が同じ会話の user 行で起点と同じか以前だと Native が証明した場合に、保存せず既存の破棄で閉じる。保存の流し直しや回収を待つ回は対象外。
@@ -1163,6 +1163,11 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
    - この起動で作った owner の id の集合（`electron/native/grimodex-node/src/agent_runs.rs` の `PROCESS_OWNER_IDS`）に入った id は外さない。同じ起動の中で閉じた作業場の行は、開き直しても次の起動まで残る。
    - 行が残っても、回は生きていると扱わない。回収で中断になり、開き直した作業場では `ownedByCaller` が false になる。試験は `electron/native/grimodex-node/test/agent-runs.test.mjs` の「an approval opened in this process survives workspace switches until the next process」（1620 行）と、`src-tauri/crates/grimodex-db/src/agent_runs_schema_tests/approval_recovery.rs` の `同じ起動で中断した回の承認待ちは次の起動まで残る`（359 行）。
    - owner の取得が途中で失敗した id は、どの行にも書かれない。`WorkspaceOwner::acquire` は id を集合へ入れた後で `try_lock_owner(path, &id)?` を呼び、失敗はそこで返る（`electron/native/grimodex-node/src/agent_runs.rs` の 58〜63 行）。id を持つ `WorkspaceOwner` は lock の後にしか作られず（64 行）、行の owner はその `id` から書く。`try_lock_owner` は lock の file だけを開き、DB に触れない（`src-tauri/crates/grimodex-db/src/agent_runs.rs` の 2792 行）。失敗した id は集合に残るが、どの行にも無いので回収の対象に現れない。この点はコードの読みによる（専用の試験は無い）。
+
+**大きさで断った承認の呼び出しの印**。記憶を使う Mastra の回で、引数が 1 件の上限を超えて実行前に断った承認の呼び出しは、会話の道具の記録と記憶の部品の引数を `{"reason":"request_too_large","digest":"…"}` にする。`digest` は元の引数の照合値（正規形の SHA-256、小文字 hex 64 桁）。印として扱うのは、承認の 3 道具・失敗の状態・この鍵の形（キーはこの 2 つだけ）・照合値の形がそろう時だけ。監査の記録は応答の全文を残す。
+
+- 想起：保存した結果の照合値が、断りの固定文（日英）の照合値と一致する時に、固定文へ戻す。
+- 画面と会話の書き出し（ZIP の `chats/`）：引数を出さない。失敗の状態は、結果の文が断りの固定文であることで見る。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
