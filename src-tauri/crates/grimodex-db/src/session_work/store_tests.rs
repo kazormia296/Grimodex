@@ -613,7 +613,8 @@ fn pending_answer_cleanup_preserves_only_resumable_unanswered_questions() {
         ("elsewhere", OTHER_CHAT, "legacy", true, "pending"),
     ];
     for (id, chat, route, resumable, status) in cases {
-        record(&db, "t", id, Effect::Ui, Outcome::PendingAnswer).unwrap();
+        let ref_id = format!("execution:{id}");
+        record(&db, "t", &ref_id, Effect::Ui, Outcome::PendingAnswer).unwrap();
         write::immediate(&db, |tx| {
             tx.execute(
                 "INSERT INTO agent_runs(run_id, root_run_id, project_id, chat_session_id, turn_id,
@@ -643,7 +644,7 @@ fn pending_answer_cleanup_preserves_only_resumable_unanswered_questions() {
     assert_eq!(cleanup(), 4);
     assert_eq!(cleanup(), 0);
     for link in &active(&db).tasks[0].links {
-        let expected = if link.ref_id == "resume" {
+        let expected = if link.ref_id == "execution:resume" {
             Outcome::PendingAnswer
         } else {
             Outcome::Failed

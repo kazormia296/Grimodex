@@ -179,6 +179,7 @@ impl SessionPlan {
             validate_id(id)?;
         }
         // agent_runs::require_claim_target と ResumeRoutes::Released に合わせ、旧 Mastra 行も除く。
+        // 質問の ref_id は「実行 ID:tool_call_id」。質問の行は実行 ID を持たないので末尾で照合する。
         Ok(conn.execute(
             "UPDATE session_work_task_links AS link
              SET outcome = CASE WHEN ref_id = ?3 THEN 'confirmed' ELSE 'failed' END,
@@ -195,7 +196,7 @@ impl SessionPlan {
                    WHERE r.project_id = ?1 AND r.chat_session_id = ?2
                      AND r.status = 'interrupted' AND r.resumable = 1 AND r.route <> 'mastra'
                      AND i.kind = 'user_question' AND i.status = 'pending'
-                     AND i.tool_call_id = link.ref_id
+                     AND substr(link.ref_id, -length(i.tool_call_id) - 1) = ':' || i.tool_call_id
                )",
             params![project_id, chat_session_id, answered_question_id],
         )?)

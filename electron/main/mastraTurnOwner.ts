@@ -2165,17 +2165,19 @@ export function createMastraTurnOwner(
     if (!sent && removeQuestion(pending)) {
       pending.reject(new Error("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED"));
     }
+    const executionId = turn.handle?.executionId;
     if (
       toolName === "ask_user" &&
       turn.questionLinksEnabled &&
-      !turn.recordingRefused
+      !turn.recordingRefused &&
+      executionId
     ) {
+      // toolCallId は応答をまたぐと重なるので、実行 ID と組にする（links.rs が末尾で照合する）。
+      const refId = `${executionId}:${toolCallId}`;
       // 記録だけを直列化し、表示・回答は Native の完了を待たせない。
       trackRead(
         turn,
-        recordQuestion(turn, toolCallId, sent, result).catch(
-          questionLinkFailed,
-        ),
+        recordQuestion(turn, refId, sent, result).catch(questionLinkFailed),
       );
     }
     return result;

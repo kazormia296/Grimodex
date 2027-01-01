@@ -1870,7 +1870,8 @@ describe("Mastra の回の記録", () => {
         nativeWriterMethods: { sessionWorkMain },
       },
       sessionWorkMain,
-      expectLinks(...outcomes: string[]) {
+      expectLinks(h: Harness, ...outcomes: string[]) {
+        const { executionId } = h.sends[0]!.args.auditContext;
         expect(sessionWorkMain.mock.calls.map(([input]) => input)).toEqual([
           { ...scope, op: "resolve_stale_approval_links" },
           { ...scope, op: "resolve_pending_answer_links" },
@@ -1880,7 +1881,7 @@ describe("Mastra の回の記録", () => {
             op: "record_task_link",
             taskId: "task",
             kind: "tool_call",
-            refId: UI_TOOL_CALL_ID,
+            refId: `${executionId}:${UI_TOOL_CALL_ID}`,
             effect: "ui",
             outcome,
           })),
@@ -1899,7 +1900,7 @@ describe("Mastra の回の記録", () => {
         ASK_USER_ARGS,
         plan.options,
       );
-      plan.expectLinks("pending_answer");
+      plan.expectLinks(h, "pending_answer");
       const answer = answerForQuestion(question);
       if (end === "期限切れ") {
         await vi.advanceTimersByTimeAsync(
@@ -1932,11 +1933,83 @@ describe("Mastra の回の記録", () => {
         status: "refused",
       });
       plan.expectLinks(
+        h,
         "pending_answer",
         end === "回答" ? "confirmed" : "failed",
       );
     },
   );
+
+  it("同じ toolCallId の質問が次の応答で来ても、別の質問として記録する", async () => {
+    const plan = questionPlan();
+    const h: Harness = harness({
+      ...plan.options,
+      sendQuestion: (_senderId, question) => {
+        queueMicrotask(
+          () => void h.owner.answer(context, answerForQuestion(question)),
+        );
+        return true;
+      },
+      runTurn: async (input) => {
+        for (const sendIndex of [0, 1]) {
+          await sendPreparedRequest(input, auditRequestFor(input), sendIndex);
+          await h.owner.requestUiTool(
+            TURN_A,
+            "hermes-0",
+            "ask_user",
+            ASK_USER_ARGS,
+          );
+        }
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A));
+    await flush();
+    const [first, second] = h.sends.map(
+      ({ args }) => `${args.auditContext.executionId}:hermes-0`,
+    );
+    expect(first).not.toBe(second);
+    const links = plan.sessionWorkMain.mock.calls
+      .map(([input]) => input as { op: string; refId: string; outcome: string })
+      .filter(({ op }) => op === "record_task_link")
+      .map(({ refId, outcome }) => [refId, outcome]);
+    expect(links).toHaveLength(4);
+    expect(links).toEqual(
+      expect.arrayContaining([
+        [first, "pending_answer"],
+        [first, "confirmed"],
+        [second, "pending_answer"],
+        [second, "confirmed"],
+      ]),
+    );
+  });
+
+  it("質問の表示中に作業場を切り替えると、失敗の記録が終わるまで待つ", async () => {
+    const failing = deferred<string>();
+    const write = vi
+      .fn(() => failing.promise)
+      .mockResolvedValueOnce('"recorded"');
+    const plan = questionPlan(write);
+    const { h, start } = await startPendingUiQuestion(
+      "ask_user",
+      ASK_USER_ARGS,
+      plan.options,
+    );
+    plan.expectLinks(h, "pending_answer");
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    const switched = vi.fn();
+    void switching.then(switched);
+    try {
+      await expect(start).rejects.toThrow("ABORTED: workspace-switch");
+      await flush();
+      plan.expectLinks(h, "pending_answer", "failed");
+      expect(switched).not.toHaveBeenCalled();
+    } finally {
+      failing.resolve('"recorded"');
+      await (await switching).resume(false);
+    }
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
 
   it("質問を送れなければ回答待ちを作らずその質問だけ失敗にする", async () => {
     const plan = questionPlan();
@@ -1956,7 +2029,7 @@ describe("Mastra の回の記録", () => {
     await expect(
       h.owner.start(h.newContext().context, startRequest(TURN_A)),
     ).rejects.toThrow("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED");
-    plan.expectLinks("failed");
+    plan.expectLinks(h, "failed");
   });
 
   it("回答待ちの記録が遅れて失敗しても質問を送り回答を採用する", async () => {
@@ -1969,7 +2042,7 @@ describe("Mastra の回の記録", () => {
       status: "accepted",
     });
     await expect(pending).resolves.toEqual(answer.result);
-    plan.expectLinks("pending_answer");
+    plan.expectLinks(h, "pending_answer");
     writing.reject(new Error("private native detail"));
     await start;
     await flush();
