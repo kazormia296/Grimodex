@@ -93,6 +93,8 @@ function setup(activeSessionId: string | null = null) {
     addMessage: vi.fn(),
     saveMessagePrompt: vi.fn(),
     deleteMessages: vi.fn(),
+    listSummaries: vi.fn(async () => []),
+    listMessages: vi.fn(async () => []),
   };
   const persistenceRuntime = {
     hasPendingCompletedTurnPersistence: () => false,

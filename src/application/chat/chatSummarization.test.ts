@@ -25,9 +25,14 @@ function conversation(saved: ChatSummary[] = [], length = 10) {
   vi.spyOn(chatApi, "listSummaries").mockImplementation(async () => [
     ...summaries,
   ]);
-  vi.spyOn(chatApi, "listMessages").mockImplementation(async () =>
-    state.messages.filter(({ id }) => !id.startsWith("summary-")),
-  );
+  // 別の窓で保存が変わった時の行。
+  let stored: ChatMessage[] | undefined;
+  const list = vi
+    .spyOn(chatApi, "listMessages")
+    .mockImplementation(
+      async () =>
+        stored ?? state.messages.filter(({ id }) => !id.startsWith("summary-")),
+    );
   const add = vi
     .spyOn(chatApi, "addSummary")
     .mockImplementation(
@@ -52,7 +57,16 @@ function conversation(saved: ChatSummary[] = [], length = 10) {
   return {
     add,
     ask,
+    list,
     mark,
+    store: (rows: ChatMessage[]) => {
+      stored = rows;
+    },
+    summaries,
+    rows: () => state.messages,
+    fold: (rows: ChatMessage[]) => {
+      state = { ...state, messages: rows };
+    },
     run: (l5Budget = 1) =>
       maybeRunSummarization(
         "session",
@@ -221,5 +235,270 @@ describe("maybeRunSummarization", () => {
     await chat.run();
     expect(chat.add.mock.calls[0]![3]).toMatchObject({ generation: 5 });
     expect(chat.add.mock.calls[0]![1]).toMatch(/^<!-- gen=5 /);
+  });
+
+  const marker = (id: string): ChatMessage => ({
+    id: `summary-${id}`,
+    sessionId: "session",
+    role: "assistant",
+    content: "要約",
+    metadata: JSON.stringify({ summary_id: id }),
+    createdAt: "2026-01-02T00:00:00.000Z",
+  });
+
+  it("元の行が削除された要約と後の世代は使わず、残った行を要約前に戻す", async () => {
+    const chat = conversation([
+      savedSummary("0-user", 1, "前の要約"),
+      // 元の 2 行のうち 1 行が削除されている。
+      {
+        ...savedSummary("1-user", 2, "削除した行を含む要約"),
+        sourceMsgCount: 2,
+      },
+      savedSummary("2-user", 3, "引き継いだ要約"),
+    ]);
+    const folded = new Set(["0-user", "1-user", "2-user"]);
+    chat.fold([
+      ...chat
+        .rows()
+        .map((row) => (folded.has(row.id) ? { ...row, isSummarized: 1 } : row)),
+      ...["0-user", "1-user", "2-user"].map(marker),
+    ]);
+    const sent = await chat.run();
+    for (const rows of [sent, chat.rows()]) {
+      expect(
+        rows.filter((row) => row.isSummarized).map(({ id }) => id),
+      ).toEqual(["0-user"]);
+      expect(
+        rows.filter(({ id }) => id.startsWith("summary-")).map(({ id }) => id),
+      ).toEqual(["summary-0-user"]);
+    }
+    expect(chat.ask).not.toHaveBeenCalled();
+    expect(chat.add).not.toHaveBeenCalled();
+  });
+
+  const ids = (rows: ChatMessage[]) => rows.map(({ id }) => id);
+  const foldedIds = (rows: ChatMessage[]) =>
+    ids(rows.filter((row) => row.isSummarized));
+
+  it("別の窓で捨てられた世代の行だけを戻し、残った要約と合わせて重なりも抜けもなく送る", async () => {
+    const chat = conversation();
+    chat.reply("一つ目の要約");
+    await chat.run();
+    const first = foldedIds(chat.rows());
+    chat.next("4");
+    chat.reply("二つ目の要約");
+    await chat.run();
+    const second = foldedIds(chat.rows()).filter((id) => !first.includes(id));
+    expect([first.length, second.length].every((count) => count > 0)).toBe(
+      true,
+    );
+    expect(chat.sentSummaries()).toEqual(["二つ目の要約"]);
+
+    // 別の窓が、二つ目の要約の元の行を 1 つ削除した。
+    const [deleted, ...rest] = second;
+    chat.summaries.pop();
+    chat.store(
+      chat
+        .rows()
+        .filter(({ id }) => id !== deleted && !id.startsWith("summary-"))
+        .map((row) =>
+          rest.includes(row.id) ? { ...row, isSummarized: 0 } : row,
+        ),
+    );
+    const sent = await chat.run(1_000_000);
+    for (const rows of [sent, chat.rows()]) {
+      expect(ids(rows)).not.toContain(deleted);
+      expect(foldedIds(rows)).toEqual(first);
+      const visible = ids(
+        sendableHistory(rows).filter((row) => !row.isSummarized),
+      ).filter((id) => id.endsWith("-assistant"));
+      const all = ["0", "1", "2", "3", "4"].map((name) => `${name}-assistant`);
+      expect(visible).toEqual(
+        all.filter((id) => id !== deleted && !first.includes(id)),
+      );
+    }
+    expect(chat.sentSummaries()).toEqual(["一つ目の要約"]);
+  });
+
+  it("要約が全部捨てられた時も、別の窓で削除した行は戻さずに外す", async () => {
+    const chat = conversation();
+    chat.reply("一つ目の要約");
+    await chat.run();
+    const [deleted, ...rest] = foldedIds(chat.rows());
+    chat.summaries.length = 0;
+    chat.store(chat.rows().filter(({ id }) => rest.includes(id)));
+    const sent = await chat.run(1_000_000);
+    expect(ids(sent)).not.toContain(deleted);
+    expect(ids(sent)).toEqual(expect.arrayContaining(rest));
+    expect(foldedIds(sent)).toEqual([]);
+    expect(chat.sentSummaries()).toEqual([]);
+  });
+
+  it("保存済みの行を読めない時は畳んだままにし、次の送信で戻す", async () => {
+    const chat = conversation();
+    chat.reply("一つ目の要約");
+    await chat.run();
+    const folded = foldedIds(chat.rows());
+    chat.summaries.length = 0;
+    chat.list.mockRejectedValueOnce(new Error("fixture"));
+    expect(foldedIds(await chat.run(1_000_000))).toEqual(folded);
+    expect(chat.sentSummaries()).toEqual([]);
+    expect(foldedIds(await chat.run(1_000_000))).toEqual([]);
+  });
+
+  it("畳んだ行に欠けが無い送信では、保存済みの行を読まない", async () => {
+    const chat = conversation();
+    chat.reply("一つ目の要約");
+    await chat.run();
+    chat.list.mockClear();
+    await chat.run(1_000_000);
+    expect(chat.list).not.toHaveBeenCalled();
+  });
+
+  it("各世代の依頼には、その世代の元の行と前の要約だけが入る", async () => {
+    const chat = conversation();
+    for (const round of ["1", "2", "3"]) {
+      chat.reply(`世代${round}の要約`);
+      await chat.run();
+      if (round === "1")
+        // 前の位置の返答が作り直された。次の世代の元になる。
+        chat.fold([
+          {
+            ...chat.rows()[1]!,
+            id: "redo-assistant",
+            content: `redo-assistant ${text(10)}`,
+            isSummarized: 0,
+          },
+          ...chat.rows(),
+        ]);
+      chat.next(`n${round}`);
+    }
+    const sources = chat.add.mock.calls.map((call) => call[2]);
+    expect(sources[1]).toContain("redo-assistant");
+    const prompts = chat.ask.mock.calls.map((call) => call[0][0]!.content);
+    prompts.forEach((prompt, index) => {
+      sources.forEach((own, generation) => {
+        for (const id of own)
+          expect(prompt.includes(`${id} ${text(10)}`), `${index}: ${id}`).toBe(
+            generation === index,
+          );
+      });
+      const previous = [1, 2, 3].filter((n) =>
+        prompt.includes(`世代${n}の要約`),
+      );
+      expect(previous).toEqual(index === 0 ? [] : [index]);
+    });
+  });
+
+  it.each([
+    ["9-assistant", ["世代1"]],
+    ["1-assistant", []],
+  ])(
+    "本文に差し込んだ返答が後の世代に入る会話で %s を削除すると、その内容を送らない",
+    async (deleted, kept) => {
+      const chat = conversation([], 200);
+      const anchored = ["0", "3", "6", "9", "12"];
+      const add = (from: number, to: number) => {
+        for (let n = from; n <= to; n++) chat.next(String(n));
+        chat.fold(
+          chat
+            .rows()
+            .map((row) =>
+              row.role === "assistant" &&
+              anchored.includes(row.id.split("-")[0]!)
+                ? { ...row, metadata: '{"insertedToEditor":true}' }
+                : row,
+            ),
+        );
+      };
+      // 受け取った行を全部書き写す要約。
+      const copyAll = () => {
+        const round = chat.ask.mock.calls.length + 1;
+        chat.ask.mockImplementationOnce(async ([message]) => ({
+          text: `世代${round} ${message!.content.split("===").slice(2).join(" ")}`,
+          thinkingBlocks: [],
+          stopReason: "end_turn",
+        }));
+      };
+      add(4, 13);
+      copyAll();
+      await chat.run(1_500);
+      add(14, 23);
+      copyAll();
+      await chat.run(1_500);
+      const [first, second] = chat.add.mock.calls.map((call) => call[2]);
+      expect(first).toContain("1-assistant");
+      expect(first).toContain("10-assistant");
+      expect(second).toContain("9-assistant");
+
+      // 保存の側は、削除した行が入った世代と、その後の世代を捨てる。
+      const from = first!.includes(deleted) ? 0 : 1;
+      const discarded = chat.summaries
+        .splice(from)
+        .flatMap((row) => row.sourceMessageIds);
+      chat.store(
+        chat
+          .rows()
+          .filter(({ id }) => id !== deleted && !id.startsWith("summary-"))
+          .map((row) =>
+            discarded.includes(row.id) ? { ...row, isSummarized: 0 } : row,
+          ),
+      );
+      const sent = sendableHistory(await chat.run(1_000_000)).filter(
+        (row) => !row.isSummarized,
+      );
+      expect(sent.map(({ content }) => content).join("\n")).not.toMatch(
+        new RegExp(`(?<![0-9])${deleted}`),
+      );
+      expect(
+        chat.sentSummaries().map((summary) => summary!.split(" ")[0]),
+      ).toEqual(kept);
+      const folded = new Set(from === 0 ? [] : first);
+      expect(ids(sent).filter((id) => id.endsWith("-assistant"))).toEqual(
+        Array.from({ length: 24 }, (_, n) => `${n}-assistant`).filter(
+          (id) => id !== deleted && !folded.has(id),
+        ),
+      );
+    },
+  );
+
+  it("保存の途中で要約が捨てられた時は、元の行をそのまま送る", async () => {
+    const chat = conversation();
+    chat.reply("一つ目の要約");
+    chat.add.mockRejectedValueOnce(new Error("FOREIGN KEY constraint failed"));
+    const before = ids(chat.rows());
+    const sent = await chat.run();
+    expect(ids(sent)).toEqual(before);
+    expect(foldedIds(sent)).toEqual([]);
+    expect(chat.mark).not.toHaveBeenCalled();
+    chat.reply("作り直した要約");
+    await chat.run();
+    expect(chat.sentSummaries()).toEqual(["作り直した要約"]);
+  });
+
+  it("元の行数が 0 の要約は、そのまま使う", async () => {
+    const chat = conversation([
+      {
+        ...savedSummary("1", 1, "前の要約"),
+        sourceMessageIds: [],
+        sourceMsgCount: 0,
+      },
+    ]);
+    chat.reply("次の要約");
+    await chat.run();
+    expect(chat.ask.mock.calls[0]![0][0]!.content).toContain("前の要約");
+    expect(chat.add).toHaveBeenCalledOnce();
+  });
+
+  it("返事を待つ間に前の要約が捨てられたら、新しい要約を保存しない", async () => {
+    const chat = conversation([savedSummary("1", 1, "前の要約")]);
+    chat.ask.mockImplementationOnce(async () => {
+      chat.summaries.length = 0;
+      return { text: "次の要約", thinkingBlocks: [], stopReason: "end_turn" };
+    });
+    await chat.run();
+    expect(chat.ask).toHaveBeenCalledOnce();
+    expect(chat.add).not.toHaveBeenCalled();
+    expect(chat.mark).not.toHaveBeenCalled();
   });
 });

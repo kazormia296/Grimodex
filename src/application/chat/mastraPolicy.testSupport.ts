@@ -127,7 +127,7 @@ export function prepare(
     id: `summary-${id}`,
     sessionId: id,
     summary: "previous",
-    sourceMessageIds: [],
+    sourceMessageIds: ["source"],
     generation: 3,
     sourceMsgCount: 1,
     createdAt,
