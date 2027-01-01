@@ -241,6 +241,14 @@ const MANIFEST: &[ManifestRow] = &[
         1,
         CodexReinsertInvalidates,
     ),
+    // Two compare-and-set UPDATEs, one column each (`content`, `summary`). No type, no parent, no delete.
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/codex_entry.rs",
+        "write",
+        "UPDATE codex_entries",
+        2,
+        CodexNoTypeChange,
+    ),
     (
         "src-tauri/crates/grimodex-db/src/chronicle_bulk.rs",
         "update_scene_to_state",
