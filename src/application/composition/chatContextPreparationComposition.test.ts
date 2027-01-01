@@ -71,6 +71,9 @@ const m = vi.hoisted(() => ({
   listEvents: vi.fn(),
   listSceneEventsForProject: vi.fn(),
   listCodexIdsHiddenFromAi: vi.fn(),
+  readCodexNames: vi.fn(),
+  visibleCodexForAi: vi.fn(),
+  semanticRecall: vi.fn(async () => []),
   enabled: false,
   figures: false,
   pages: false,
@@ -112,12 +115,21 @@ vi.mock("@/features/chronicle/api", async (importOriginal) => ({
 }));
 
 vi.mock(
+  "@/../electron/shared/readDomain/core/chronicleReaders",
+  async (original) => ({
+    ...(await original()),
+    readCodexNames: m.readCodexNames,
+  }),
+);
+
+vi.mock(
   "@/features/codex/context/codexHiddenFromAi",
   async (importOriginal) => ({
     ...(await importOriginal<
       typeof import("@/features/codex/context/codexHiddenFromAi")
     >()),
     listCodexIdsHiddenFromAi: m.listCodexIdsHiddenFromAi,
+    visibleCodexForAi: m.visibleCodexForAi,
     listResumeLatestHiddenIds: m.latest,
   }),
 );
@@ -220,7 +232,7 @@ vi.mock("@/features/chat/chatApi", async (original) => ({
 }));
 vi.mock("@/features/chat/semanticRecall", async (original) => ({
   ...(await original()),
-  fetchSemanticRecall: async () => [],
+  fetchSemanticRecall: m.semanticRecall,
 }));
 
 import {
@@ -3278,6 +3290,160 @@ describe("ノートの AI コンテキスト設定", () => {
     useTabStore.setState({ tabs: [], activeTabId: null, activeGroupIndex: 0 });
     useUnplacedBeatsStore.setState({ sceneBeats: {} });
     usePlotThreadStore.setState({ threads: [], links: [] });
+  });
+
+  describe("本文の項目の言及", () => {
+    const rows = [
+      codex("pilot", "水緒"),
+      codex("light", "星灯台"),
+      codex("map", "潮見図"),
+      codex("ship", "銀帆号"),
+      codex("closed", "夜の船長", { contextMode: "hidden" }),
+    ];
+    const body = (id: string, text: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              ...[id, "closed", "deleted", "foreign"].map((key) => ({
+                type: "mention",
+                attrs: { id: key, label: "保存した旧名" },
+              })),
+              { type: "text", text },
+            ],
+          },
+        ],
+      });
+    const now = body("pilot", "が帆を張った。");
+    const before = body("light", "が明滅した。");
+    beforeEach(() => {
+      seedTree([], []);
+      m.entries.mockResolvedValue(rows);
+      m.readCodexNames.mockResolvedValue({ rows });
+      m.visibleCodexForAi.mockImplementation(async (ids: string[]) => ({
+        ids: ids.filter((id) => id !== "closed"),
+      }));
+    });
+
+    function checkNames(
+      result: Awaited<ReturnType<typeof prepare>>,
+      sceneId: string | null,
+    ) {
+      expect(systemText(result)).not.toMatch(
+        /夜の船長|保存した旧名|closed|deleted|foreign/,
+      );
+      expect(m.readCodexNames).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        scene.projectId,
+      );
+      expect(m.visibleCodexForAi).toHaveBeenCalledExactlyOnceWith(
+        expect.arrayContaining(["pilot", "light", "closed"]),
+        { projectId: scene.projectId, sceneId },
+      );
+    }
+
+    it("今の場面・指定場面・自動と指定の保存済みノートに同じ判定を使う", async () => {
+      const auto = note("auto", "always", { title: "海図" });
+      const manual = note("manual", "suppress", { title: "船舶" });
+      seedTree(
+        [auto, manual],
+        [
+          { ...auto, content: body("map", "を広げる。") },
+          { ...manual, content: body("ship", "が入港する。") },
+        ],
+      );
+      m.sceneContent.mockResolvedValue(now);
+      m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, before]]));
+      const result = await prepare({
+        mentionedSceneIds: [earlier.id, manual.id],
+        allowSceneRecallSeedFallback: true,
+        omitUnboundedConversationContext: true,
+      });
+      for (const text of [
+        "@水緒が帆を張った。",
+        "@星灯台が明滅した。",
+        "@潮見図を広げる。",
+        "@銀帆号が入港する。",
+      ])
+        expect(result.prompt).toContain(text);
+      checkNames(result, scene.id);
+      const seed = JSON.stringify(m.semanticRecall.mock.calls);
+      expect(seed).toContain("@水緒");
+      expect(seed).not.toMatch(/夜の船長|保存した旧名/);
+    });
+
+    it.each(["folder", "project"] as const)(
+      "%s の本文だけにある言及も自動検出する",
+      async (chatScope) => {
+        m.sceneContents.mockResolvedValueOnce(
+          new Map([
+            [earlier.id, before],
+            [scene.id, now],
+          ]),
+        );
+        const activeSceneId = chatScope === "folder" ? scene.id : "";
+        const result = await prepare({
+          chatScope,
+          activeSceneId,
+          scopeAnchorId: chatScope === "folder" ? folder.id : null,
+          effectiveSceneId: null,
+        });
+        expect(result.prompt).toContain("@水緒が帆を張った。");
+        expect(result.prompt).toContain("@星灯台が明滅した。");
+        expect(result.detectedEntries.map(({ id }) => id).sort()).toEqual([
+          "light",
+          "pilot",
+        ]);
+        checkNames(result, activeSceneId || null);
+      },
+    );
+
+    it("場面がない時も指定場面と指定ノートをまとめて読む", async () => {
+      const manual = note("manual", "suppress", { content: now });
+      seedTree([manual], [manual]);
+      m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, before]]));
+      const result = await prepare({
+        chatScope: "project",
+        activeSceneId: "",
+        effectiveSceneId: null,
+        includeBodies: false,
+        mentionedSceneIds: [earlier.id, manual.id],
+      });
+      expect(result.prompt).toContain("@水緒が帆を張った。");
+      expect(result.prompt).toContain("@星灯台が明滅した。");
+      checkNames(result, null);
+    });
+
+    it.each(["名前", "判定"])(
+      "%sを読めない時は旧名にも戻らない",
+      async (reason) => {
+        (reason === "名前"
+          ? m.readCodexNames
+          : m.visibleCodexForAi
+        ).mockRejectedValueOnce(new Error(reason));
+        m.sceneContent.mockResolvedValue(now);
+        const result = await prepare();
+        expect(result.prompt).toContain("が帆を張った。");
+        expect(systemText(result)).not.toMatch(
+          /水緒|夜の船長|保存した旧名|pilot/,
+        );
+        expect(result.detectedEntries).toEqual([]);
+        expect(m.readCodexNames).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("本文に項目の言及が無ければ、名前も判定も読まない", async () => {
+      const auto = note("auto", "always");
+      seedTree([auto], [auto]);
+      m.sceneContents.mockResolvedValueOnce(
+        new Map([[earlier.id, prosemirror("霧の海。")]]),
+      );
+      await prepare({ mentionedSceneIds: [earlier.id] });
+      expect(m.readCodexNames).not.toHaveBeenCalled();
+      expect(m.visibleCodexForAi).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
