@@ -282,6 +282,158 @@ fn codex_edit_preserves_untouched_authorship_counts() {
     }
 }
 
+fn ai_chars(w: &Work, c: &mut Client) -> (i64, i64) {
+    // projectStats と同じく、作品内の Codex の AI 行を UTF-16 で合計する。
+    let rows = w.db().query_row(
+        "SELECT COALESCE(SUM(a.to_pos - a.from_pos), 0) FROM authorship_spans a
+         JOIN codex_entries e ON e.id = a.codex_entry_id WHERE e.project_id = 'p1' AND a.source = 'ai'",
+        [], |r| r.get(0),
+    ).unwrap();
+    let report = c.ok("get_attribution_report", json!({}));
+    let ai = report["by_source"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "ai");
+    (rows, ai.and_then(|s| s["char_count"].as_i64()).unwrap_or(0))
+}
+
+#[test]
+fn codex_edit_replaces_the_body_if_a_row_covers_even_one_unmarked_character() {
+    let w = Work::new();
+    let mut first = human("🍎");
+    first["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"甲乙"}));
+    seed_body(&w, &[first, human("人"), human("末")]);
+    w.db()
+        .execute(
+            "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source,model,timestamp)
+         VALUES('old','body',3,4,'ai','__lane_content__','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let mut c = w.start();
+    assert_eq!(ai_chars(&w, &mut c), (1, 1));
+    c.ok("update_codex_entry", json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"🍎甲乙\n\n人\n\n改"}));
+    assert_eq!(
+        grimodex_core::authorship_count::count_doc(&stored_body(&w)).ai,
+        6
+    );
+    assert_eq!(ai_chars(&w, &mut c), (6, 6));
+}
+
+#[test]
+fn codex_edit_rebuilds_all_ai_rows_without_marking_human_or_unknown_text() {
+    let w = Work::new();
+    let mut ai = human("保存🍎");
+    ai["content"][0]["marks"][0]["attrs"] = json!({"source":"ai","model":"model-a",
+        "timestamp":"2026-01-01T00:00:00Z","chatMessageId":"msg","traceId":"trace"});
+    let mut unknown = human("不明");
+    unknown["content"][0]["marks"][0]["attrs"]["source"] = json!("unknown");
+    // AI 行と端だけが接する無印の文字は、全文置換の理由にならない。
+    let unmarked = json!({"type":"paragraph","content":[{"type":"text","text":"前"}]});
+    let blocks = [unmarked, ai, human("人"), unknown];
+    seed_body(&w, &blocks);
+    w.db()
+        .execute(
+            "INSERT INTO authorship_spans(id,codex_entry_id,from_pos,to_pos,source,model,timestamp)
+         VALUES('old','body',1,5,'ai','__lane_content__','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let mut c = w.start();
+    assert_eq!(ai_chars(&w, &mut c), (4, 4));
+    let args = json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"変更\n\n保存🍎\n\n人\n\n不明"});
+    let receipt = c.ok("update_codex_entry", args.clone());
+    assert_eq!(c.ok("update_codex_entry", args), receipt);
+    let doc = stored_body(&w);
+    assert_eq!(&doc["content"].as_array().unwrap()[1..], &blocks[1..]);
+    assert_eq!(ai_chars(&w, &mut c), (6, 6));
+    let rows = content_spans(&w);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1], (2, 6, "ai".into(), "2026-01-01T00:00:00Z".into()));
+    let ids: (String, String) = w.db().query_row(
+        "SELECT chat_msg_id, trace_id FROM authorship_spans WHERE codex_entry_id='body' AND from_pos=2",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(ids, ("msg".into(), "trace".into()));
+    c.ok("update_codex_entry", json!({"entry_id":"body","base_version":2,"request_id":"move","content":"人\n\n保存🍎\n\n不明"}));
+    assert_eq!(
+        content_spans(&w),
+        [(1, 5, "ai".into(), "2026-01-01T00:00:00Z".into())]
+    );
+}
+
+#[test]
+fn codex_edit_replays_after_delete_but_not_while_hidden() {
+    let w = Work::new();
+    seed_body(&w, &[human("人"), human("旧")]);
+    let mut c = w.start();
+    let mut args =
+        json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"人\n\n新"});
+    let receipt = c.ok("update_codex_entry", args.clone());
+    args["request_id"] = json!("stale");
+    let error = c.call("update_codex_entry", args.clone()).unwrap_err();
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("version conflict"));
+    args["request_id"] = json!("edit");
+    let before = stored_body(&w);
+    w.db()
+        .execute(
+            "UPDATE codex_entries SET context_mode='hidden' WHERE id='body'",
+            [],
+        )
+        .unwrap();
+    assert!(c.call("update_codex_entry", args.clone()).is_err());
+    assert!(c
+        .call(
+            "update_codex_entry",
+            json!({"entry_id":"body","request_id":"hidden","base_version":2,"content":"改"})
+        )
+        .is_err());
+    assert_eq!(stored_body(&w), before);
+    w.db()
+        .execute("DELETE FROM codex_entries WHERE id='body'", [])
+        .unwrap();
+    assert_eq!(c.ok("update_codex_entry", args.clone()), receipt);
+    args["content"] = json!("違う");
+    assert!(c.call("update_codex_entry", args).is_err());
+}
+
+#[test]
+fn codex_edit_without_content_keeps_the_body_and_rows() {
+    let w = Work::new();
+    seed_body(&w, &[human("人")]);
+    let mut c = w.start();
+    c.ok(
+        "update_codex_entry",
+        json!({"entry_id":"body","base_version":1,"request_id":"edit","content":"人\n\n新"}),
+    );
+    let before = (stored_body(&w), content_spans(&w));
+    c.ok("update_codex_entry", json!({"entry_id":"body","base_version":2,"request_id":"meta","tags":["tag"],"summary":"要約"}));
+    assert_eq!((stored_body(&w), content_spans(&w)), before);
+}
+
+#[test]
+fn codex_edit_keeps_repeated_human_replies_between_their_neighbors() {
+    let w = Work::new();
+    let mut blocks = [
+        human("はい。"),
+        human("前"),
+        human("はい。"),
+        human("はい。"),
+        human("後"),
+    ];
+    blocks[0]["content"][0]["marks"][0]["attrs"]["source"] = json!("ai");
+    let doc = edit_body(&w, &blocks, |_| "はい。\n\n前\n\nはい。\n\n後".into());
+    assert_eq!(doc["content"][0], blocks[0]);
+    assert_eq!(doc["content"][2], blocks[2]);
+}
+
 #[test]
 fn codex_edit_reuses_a_duplicate_only_once() {
     let w = Work::new();
@@ -498,6 +650,23 @@ fn timed_codex_update(binary: &std::ffi::OsStr, blocks: &[Value], body: &str) ->
     let elapsed = start.elapsed();
     assert_eq!(receipt["version"], 2);
     (elapsed, stored_body(&w))
+}
+
+#[test]
+fn codex_update_reverses_paragraphs_across_the_lcs_limit() {
+    let current = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_grimodex-mcp"));
+    for n in [2000, 2001] {
+        let mut text: Vec<_> = (0..n).map(|i| format!("本文{i}")).collect();
+        let blocks: Vec<_> = text.iter().map(|s| human(s)).collect();
+        text.reverse();
+        let (elapsed, doc) = timed_codex_update(current, &blocks, &text.join("\n\n"));
+        eprintln!("reverse {n} x {n}: {elapsed:?}");
+        assert!(doc["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .eq(blocks.iter().rev()));
+    }
 }
 
 #[test]

@@ -1669,6 +1669,16 @@ fn stamp_mcp_body(
         return Ok(());
     }
     let mut doc: Value = serde_json::from_str(content)?;
+    stamp_mcp_ranges(&mut doc, ranges, now);
+    *content = doc.to_string();
+    Ok(())
+}
+
+fn stamp_mcp_ranges(
+    doc: &mut Value,
+    mut ranges: std::iter::Peekable<impl Iterator<Item = std::ops::Range<i64>>>,
+    now: &str,
+) {
     let marks = json!([{"type": "authorship", "attrs": {
         "source": "ai", "model": null, "timestamp": now,
         "chatMessageId": null, "traceId": null,
@@ -1694,8 +1704,6 @@ fn stamp_mcp_body(
             }
         }
     }
-    *content = doc.to_string();
-    Ok(())
 }
 
 fn codex_create_request_hash(
@@ -1721,31 +1729,8 @@ fn codex_create_request_hash(
 fn codex_update_request_hash(
     payload: &AgentCodexUpdatePayload,
     tags: Option<&[String]>,
-    body: Option<&McpCodexBodyRequest>,
 ) -> anyhow::Result<String> {
     let mut normalized = payload.clone();
-    // Hash the original plain request as before, not the blocks and ranges derived from the current version.
-    if let Some(body) = body {
-        normalized.content = Some(body.plain.clone());
-        let mut spans = normalized.authorship_spans.take().unwrap_or_default();
-        spans.retain(|s| s.model.as_deref() != Some(LANE_CONTENT_MODEL));
-        let lanes = normalized.authorship_span_lanes.get_or_insert_default();
-        lanes.truncate(spans.len());
-        let len = grimodex_core::pm_text::pm_doc_text_len(&body.plain);
-        if len > 0 {
-            spans.push(AuthorshipSpanInput {
-                from_pos: 0,
-                to_pos: len,
-                source: "ai".into(),
-                model: Some(LANE_CONTENT_MODEL.into()),
-                timestamp: None,
-                chat_msg_id: None,
-                trace_id: None,
-            });
-            lanes.push(Some("content".into()));
-        }
-        normalized.authorship_spans = (!spans.is_empty()).then_some(spans);
-    }
     normalized.session_id.clear();
     normalized.surface = None;
     normalized.timelapse_doc_step_coverage = None;
@@ -4615,10 +4600,80 @@ pub fn agent_codex_update_with_request_impl(
     )
 }
 
-/// Server-side version and plain request for replay checks, never deserialized from tool arguments.
-pub struct McpCodexBodyRequest {
-    pub version: i64,
-    pub plain: String,
+/// Keep the version-dependent edit separate from the plain payload used for retries.
+pub enum McpCodexBodyRequest {
+    Missing,
+    Current {
+        version: i64,
+        edit: grimodex_core::codex_body::BodyEdit,
+    },
+}
+
+fn has_row_only_ai(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+    unmarked: &[std::ops::Range<i64>],
+) -> anyhow::Result<bool> {
+    if unmarked.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT from_pos, to_pos FROM authorship_spans
+         WHERE codex_entry_id = ?1 AND phase_id IS NULL AND detail_value_id IS NULL
+           AND model = ?2 AND source = 'ai' AND from_pos < to_pos",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![entry_id, LANE_CONTENT_MODEL])?;
+    while let Some(row) = rows.next()? {
+        let (from, to): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let i = unmarked.partition_point(|range| range.end <= from);
+        if unmarked.get(i).is_some_and(|range| range.start < to) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn apply_mcp_body_edit(
+    payload: &mut AgentCodexUpdatePayload,
+    mut edit: grimodex_core::codex_body::BodyEdit,
+    now: &str,
+) {
+    stamp_mcp_ranges(&mut edit.doc, edit.new_text.into_iter().peekable(), now);
+    let spans = payload.authorship_spans.get_or_insert_default();
+    spans.retain(|s| s.model.as_deref() != Some(LANE_CONTENT_MODEL));
+    let lanes = payload.authorship_span_lanes.get_or_insert_default();
+    lanes.truncate(spans.len());
+    // As in mainOwnedCodexAuthorship, emit only AI spans and let lane_model select the DB lane.
+    grimodex_core::codex_body::visit_authorship(&edit.doc, &mut 0, &mut |range, attrs| {
+        if attrs["source"] != "ai" {
+            return;
+        }
+        let model = attrs["model"].as_str().unwrap_or(LANE_CONTENT_MODEL);
+        let timestamp = attrs["timestamp"].as_str().unwrap_or(now);
+        let chat = attrs["chatMessageId"].as_str();
+        let trace = attrs["traceId"].as_str();
+        if let Some(last) = spans.last_mut().filter(|s| {
+            s.to_pos == range.start
+                && s.model.as_deref() == Some(model)
+                && s.timestamp.as_deref() == Some(timestamp)
+                && s.chat_msg_id.as_deref() == chat
+                && s.trace_id.as_deref() == trace
+        }) {
+            last.to_pos = range.end;
+            return;
+        }
+        spans.push(AuthorshipSpanInput {
+            from_pos: range.start,
+            to_pos: range.end,
+            source: "ai".into(),
+            model: Some(model.into()),
+            timestamp: Some(timestamp.into()),
+            chat_msg_id: chat.map(str::to_owned),
+            trace_id: trace.map(str::to_owned),
+        });
+        lanes.push(Some("content".into()));
+    });
+    payload.content = Some(edit.doc.to_string());
 }
 
 struct CodexUpdateRequest<'a> {
@@ -4714,7 +4769,7 @@ fn agent_codex_update_internal(
         .as_ref()
         .map(|context| context.request_id.as_str())
         .or_else(|| legacy_request.as_ref().map(|r| r.id));
-    let body = legacy_request.as_ref().and_then(|r| r.body.as_ref());
+    let body = legacy_request.and_then(|r| r.body);
     let request_hash = match renderer_context.as_ref() {
         Some(context) => Some(renderer_codex_request_hash(
             "renderer_agent_codex_update",
@@ -4724,7 +4779,7 @@ fn agent_codex_update_internal(
             matches!(writer, SummaryWriter::Unmarked),
         )?),
         None => request_id
-            .map(|_| codex_update_request_hash(&payload, tags, body))
+            .map(|_| codex_update_request_hash(&payload, tags))
             .transpose()?,
     };
     let request = request_hash
@@ -4745,14 +4800,6 @@ fn agent_codex_update_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
-    if payload.surface.as_deref() == Some("mcp")
-        && payload.content.is_some()
-        && payload.authorship_span_lanes.is_some()
-    {
-        // An empty replacement still clears the old content spans.
-        let spans = payload.authorship_spans.get_or_insert_with(Vec::new);
-        stamp_mcp_body(&mut payload.content, spans, &now)?;
-    }
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     db.with_conn_mut(|conn| {
@@ -4772,13 +4819,32 @@ fn agent_codex_update_internal(
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
-            // A fresh write must match both the version used for alignment and the one checked by the patch.
-            if let Some(body) = body.filter(|b| b.version != payload.base_version) {
-                anyhow::bail!(CodexUpdateVersionConflict {
-                    entry_id: payload.entry_id.clone(),
-                    expected: payload.base_version,
-                    actual: body.version,
-                });
+            if payload.surface.as_deref() == Some("mcp")
+                && payload.content.is_some()
+                && payload.authorship_span_lanes.is_some()
+            {
+                let reuse = match body {
+                    Some(McpCodexBodyRequest::Missing) => anyhow::bail!("Codex entry not found"),
+                    Some(McpCodexBodyRequest::Current { version, edit }) => {
+                        // Check the alignment version as well as the version checked by the patch.
+                        if version != payload.base_version {
+                            anyhow::bail!(CodexUpdateVersionConflict {
+                                entry_id: payload.entry_id.clone(),
+                                expected: payload.base_version,
+                                actual: version,
+                            });
+                        }
+                        (!has_row_only_ai(conn, &payload.entry_id, &edit.old_unmarked)?).then_some(edit)
+                    }
+                    None => None,
+                };
+                if let Some(edit) = reuse {
+                    apply_mcp_body_edit(&mut payload, edit, &now);
+                } else {
+                    // Row-only attribution requires a full replacement, not shifted spans.
+                    let spans = payload.authorship_spans.get_or_insert_default();
+                    stamp_mcp_body(&mut payload.content, spans, &now)?;
+                }
             }
             validate_renderer_replay_lineage_in_tx(
                 conn,
