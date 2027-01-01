@@ -1,4 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { maybeRunSummarization } from "@/application/chat/chatSummarization";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { useTreeStore } from "@/features/tree/treeStore";
+import * as chatApi from "./chatApi";
+import * as contextBuilder from "./contextBuilder";
 import {
   buildHandoffMetaComment,
   parseHandoffMetaComment,
@@ -8,6 +13,10 @@ import {
   createSummarizationPrompt,
 } from "./summarization";
 import type { ChatSummary, ChatMessage } from "./chatTypes";
+
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
 
 function msg(role: ChatMessage["role"], content: string): ChatMessage {
   return {
@@ -19,6 +28,43 @@ function msg(role: ChatMessage["role"], content: string): ChatMessage {
     createdAt: "",
   };
 }
+
+it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+  const messages = Array.from({ length: 8 }, (_, i) => ({
+    ...msg(i % 2 ? "assistant" : "user", "要約対象の発言"),
+    id: `m-${i}`,
+  }));
+  vi.spyOn(contextBuilder, "ensureTokenizer").mockResolvedValue(undefined);
+  vi.spyOn(contextBuilder, "countTokens").mockReturnValue(2);
+  vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
+  vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(1);
+  vi.spyOn(chatApi, "sendChatMessageWithThinking").mockImplementation(
+    async () => {
+      useTreeStore.setState({ projectId: "p2" });
+      return { text: "要約", thinkingBlocks: [] };
+    },
+  );
+  const original = useTreeStore.getState().projectId;
+  try {
+    useTreeStore.setState({ projectId: "p1" });
+    await maybeRunSummarization(
+      "s",
+      "p1",
+      "op",
+      messages,
+      1,
+      "ja",
+      vi.fn(),
+      () => useTreeStore.getState().projectId === "p1",
+    );
+    expect(recordAiUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "p1" }),
+    );
+  } finally {
+    useTreeStore.setState({ projectId: original });
+    vi.restoreAllMocks();
+  }
+});
 
 describe("summarization helpers", () => {
   it("buildHandoffMetaComment embeds generation metadata", () => {

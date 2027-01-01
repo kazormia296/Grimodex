@@ -9,7 +9,10 @@ import { getProject } from "@/features/project/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
-import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import {
+  aiAuditContextForOperation,
+  captureAiOperationAuthority,
+} from "@/features/ai-audit/projectScope";
 
 export interface ProposeThreadsRequest {
   scenes: Array<{
@@ -116,9 +119,13 @@ export async function proposePlotThreads(
   if (nonEmpty.length === 0) return [];
   const allowedSceneIds = new Set(nonEmpty.map((s) => s.sceneId));
 
+  const operation = captureAiOperationAuthority(
+    useTreeStore.getState().projectId,
+    "plot_thread_propose",
+  );
   let lang = "ja";
   try {
-    const project = await getProject(useTreeStore.getState().projectId);
+    const project = await getProject(operation.projectId);
     lang = project?.language ?? "ja";
   } catch {
     // ignore — 既定 ja
@@ -151,10 +158,7 @@ export async function proposePlotThreads(
   const ov = resolveRoleSendOverride("plot_thread_propose");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
-    {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
-      pathId: "plot_thread_propose",
-    },
+    aiAuditContextForOperation(operation, "plot_thread_propose"),
     undefined,
     undefined,
     ov.apiVariant,
@@ -164,6 +168,7 @@ export async function proposePlotThreads(
     ov.endpointId,
   );
   void recordAiUsage({
+    projectId: operation.projectId,
     surface: "plot_thread_extract",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

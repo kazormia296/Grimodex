@@ -486,6 +486,7 @@ export async function generateAiBranchCards(
 
   // N4: 従来 response の usage は捨てられていた。台帳に記録する。
   void recordAiUsage({
+    projectId: authority.projectId,
     surface: "map_branch",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

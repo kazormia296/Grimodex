@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useWorkspaceStore } from "@/features/workspace/store";
 
 // 読みの推定（一括・単体の両方）は、作者が hidden（AI に秘匿）と印した Codex の名前・別名を
 // AI へ送らない。送信の直前に再判定し、判定に失敗したときは何も送らない（fail-closed）。
@@ -45,6 +46,10 @@ function sentPrompt(): string {
 
 describe("inferReadings と hidden の Codex", () => {
   beforeEach(() => {
+    useWorkspaceStore.setState({
+      activeWorkspacePath: "/workspace",
+      workspaceSwitchInProgress: false,
+    });
     h.send.mockReset();
     h.listHidden.mockReset();
     h.send.mockResolvedValue({

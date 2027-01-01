@@ -132,6 +132,7 @@ export async function maybeRunSummarization(
         );
       },
       {
+        projectId,
         lang,
         previousSummary,
         generation,

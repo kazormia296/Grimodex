@@ -56,6 +56,7 @@ export async function runSummarization(
     thinkingParams?: ThinkingParams,
   ) => Promise<ChatMessageResult>,
   opts: {
+    projectId: string;
     lang?: string;
     previousSummary?: string;
     generation: number;
@@ -69,6 +70,7 @@ export async function runSummarization(
   });
   // N4: 要約生成 (L5) の usage を台帳に記録する (従来は API usage を捨てていた)。
   void recordAiUsage({
+    projectId: opts.projectId,
     surface: "summarization",
     tokensIn: result.inputTokens,
     tokensOut: result.outputTokens,
