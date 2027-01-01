@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { getDocText, RubyNode } from "./RubyNode";
+import { getDocText, RubyNode, textBetweenWithRubyBase } from "./RubyNode";
 
 function createTestEditor(content = "") {
   return new Editor({
@@ -147,6 +147,17 @@ describe("RubyNode", () => {
     });
     expect(hasRuby).toBe(true);
     expect(fullText).toContain("彼の名前は");
+    editor.destroy();
+  });
+
+  it("textBetweenWithRubyBase は範囲の親文字を含め、ルビの外の文字はそのまま返す", () => {
+    const editor = createTestEditor("<p>新</p>");
+    editor.commands.setTextSelection(2);
+    editor.commands.setRuby("東京", "とうきょう");
+    editor.commands.insertContent("駅");
+    const end = editor.state.doc.content.size - 1;
+    expect(textBetweenWithRubyBase(editor.state.doc, 1, end)).toBe("新東京駅");
+    expect(editor.state.doc.textBetween(1, end)).toBe("新駅");
     editor.destroy();
   });
 });
