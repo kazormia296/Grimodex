@@ -272,13 +272,33 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
     const absent = await executeTool("get_codex_entry", "c", {
       id: "e-hidden",
     });
-    h.entries = [HIDDEN];
+    h.entries = [
+      {
+        ...HIDDEN,
+        content: JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: HIDDEN.content },
+                {
+                  type: "ruby",
+                  attrs: { base: "秘蔵品", annotation: "ひぞうひん" },
+                },
+              ],
+            },
+          ],
+        }),
+      },
+    ];
     const res = await executeTool("get_codex_entry", "c", { id: "e-hidden" });
     expect(res.content).toEqual(absent.content);
     expect(res.summary).toBe(absent.summary);
     expect(res.error).toBeUndefined();
     expect(JSON.stringify(res)).not.toContain("作者が秘匿した要約");
     expect(JSON.stringify(res)).not.toContain("e-hidden の本文");
+    expect(JSON.stringify(res)).not.toMatch(/秘蔵品|ひぞうひん/u);
   });
 
   it("get_codex_entry: children の hidden も落とす", async () => {
