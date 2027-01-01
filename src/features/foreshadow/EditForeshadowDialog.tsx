@@ -158,6 +158,13 @@ export function EditForeshadowDialog({
       const written = hasPatch
         ? await update(item.id, patch, item.projectId)
         : undefined;
+      // 切替の後は一覧に項目が無く、題名は保存されない。黙って閉じず、入力を残す。
+      if (hasPatch && written === undefined) {
+        toast.error(
+          t("foreshadow.store.updateFailed", "伏線の更新に失敗しました"),
+        );
+        return;
+      }
       // 書いた行の版から始める。行が無い時は、一覧の版か開いた項目の版。
       let version =
         written?.version ??

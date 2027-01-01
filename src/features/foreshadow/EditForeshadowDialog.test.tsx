@@ -192,6 +192,25 @@ describe("EditForeshadowDialog", () => {
     expect(Object.keys(patch)).toEqual(["title"]);
   });
 
+  it("一覧に項目が無く題名が保存されないときは、更新の失敗を出して入力を残す", async () => {
+    const onClose = vi.fn();
+    const item = makeItem({ title: "旧タイトル" });
+    mockUpdate.mockResolvedValueOnce(undefined);
+    render(<EditForeshadowDialog open={true} item={item} onClose={onClose} />);
+    fireEvent.change(screen.getByTestId("edit-foreshadow-title-input"), {
+      target: { value: "新タイトル" },
+    });
+    fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("伏線の更新に失敗しました"),
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      (screen.getByTestId("edit-foreshadow-title-input") as HTMLInputElement)
+        .value,
+    ).toBe("新タイトル");
+  });
+
   it("secret チェックを表示しない", () => {
     render(
       <EditForeshadowDialog open={true} item={makeItem()} onClose={vi.fn()} />,
