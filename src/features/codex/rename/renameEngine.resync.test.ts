@@ -181,7 +181,7 @@ describe("文書の概要の改名", () => {
   { "type": "paragraph", "content": [{ "type": "text", "text": "Alice の友人", "marks": [{ "type": "authorship", "attrs": { "source": "unknown" } }] }] }
 ] }`;
   const forward =
-    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby"},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby"},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
   const held =
     '{"type":"doc","content":[{"type":"x","content":[{"type":"text","text":"x Alice y"}]}]}';
   const heldAndSplit =
@@ -479,7 +479,7 @@ describe("文書の概要の改名", () => {
     const marked =
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x Alice y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Alice","marks":"broken","extra":1},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
     const replaced =
-      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x ","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]},{"type":"text","text":"Bobby"},{"type":"text","text":" y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Bobby"},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x ","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":" y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Bobby"},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
     const notes = pmDoc("Alice met");
     const found = await prepare([
       { id: "a", summary: link },

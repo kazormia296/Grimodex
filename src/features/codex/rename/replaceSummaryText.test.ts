@@ -21,7 +21,7 @@ vi.mock("./applyReplacementsToDoc", async (importOriginal) => {
 const raw =
   '{ "type": "doc", "content": [\n  { "type": "paragraph", "content": [\n    { "type": "text", "text": "😀 Al", "marks": [{ "type": "authorship", "attrs": { "source": "ai", "originalLength": 9007199254740993 } }] },\n    { "text": "ice / Alice", "type": "text", "marks": [{ "type": "authorship", "attrs": { "source": "human", "originalLength": 1.0 } }] },\n    { "type": "hardBreak" },\n    { "type": "text", "text": "Alice" }\n  ] },\n  { "type": "paragraph" },\n  { "type": "paragraph", "content": [{ "type": "text", "text": "Alice の友人", "marks": [{ "type": "authorship", "attrs": { "source": "unknown" } }] }] }\n] }';
 const forward =
-  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby"},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby"},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
 const fixturePath = fileURLToPath(
   new URL(
     "../../../../src-tauri/crates/grimodex-db/tests/fixtures/codex_summary_rename_cases.json",
@@ -77,7 +77,7 @@ describe("replaceSummaryText", () => {
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"xAl","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":"i"},{"type":"text","text":"cey","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}';
     expect(replaceSummaryText(input, [{ from: 1, to: 6 }], "Bobby")).toEqual({
       value:
-        '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":"Bobby"},{"type":"text","text":"y","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}',
+        '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":"y","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}',
       applied: 1,
     });
   });
@@ -391,11 +391,11 @@ describe("replaceSummaryText", () => {
     }
   });
 
-  it("選んだ文字は無印の新しい名前になり、範囲の外は保存値のまま", () => {
+  it("選んだ文字の新しい名前は覆う範囲の出どころの印を持ち、範囲の外は保存値のまま", () => {
     const input =
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x Alice y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Alice","marks":"broken","extra":1},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
     const expected =
-      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x ","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]},{"type":"text","text":"Bobby"},{"type":"text","text":" y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Bobby"},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x ","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":" y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Bobby"},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
     expect(
       replaceSummaryText(
         input,
