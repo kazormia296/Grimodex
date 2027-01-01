@@ -11,6 +11,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const read = (ref: string) => readFileSync(join(root, ref), "utf8");
 const live = /\.live\.test\.tsx?$/u;
 const baseline = "scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs";
+const providerWire = "src-tauri/crates/grimodex-ai/src/lib.rs";
 const measure = "scripts/quality/identity-review-load/run-measure-b.mjs";
 
 const gateRef = "electron/main/mastraAgentTurnGate.ts";
@@ -109,8 +110,8 @@ it("製品から試験専用の経路表を読み込まない", () => {
   ).toEqual([]);
 });
 
-it("直接送信のままにできるのは HTTP の試験だけで、基準待ちは固定評価だけ", () => {
-  for (const row of AI_EVAL_ROUTES) {
+function checkFollows(rows: readonly AiEvalRoute[]) {
+  for (const row of rows) {
     if (row.followsProduct === "stays-direct") {
       expect(["direct-http", "rust-direct-http"], row.sourceRef).toContain(
         row.route,
@@ -118,16 +119,38 @@ it("直接送信のままにできるのは HTTP の試験だけで、基準待�
     }
     if (row.followsProduct === "switch-with-baseline")
       expect(row.sourceRef).toBe(baseline);
-    // 校閲は Rust から送るので、製品の送り口が変われば試験も替える。
-    if (
-      row.route === "rust-direct-http" &&
-      row.pathIds.some((id) => id.startsWith("post_effect_"))
-    )
-      expect(row.followsProduct, row.sourceRef).toBe("must-switch");
+    // Rust で直接のままにできるのは提供元の通信の試験だけ。校閲は製品に追随する。
+    if (row.route === "rust-direct-http")
+      expect(row.followsProduct, row.sourceRef).toBe(
+        row.sourceRef === providerWire ? "stays-direct" : "must-switch",
+      );
     expect(row.followsProduct === "retired", row.sourceRef).toBe(
       row.route === "browser-mock",
     );
   }
+}
+
+it("直接送信のままにできるのは HTTP の試験だけで、基準待ちは固定評価だけ", () => {
+  checkFollows(AI_EVAL_ROUTES);
+});
+
+it("校閲の Rust の試験は、対象の面を書き換えても追随の対象から外せない", () => {
+  const review = AI_EVAL_ROUTES.filter(
+    (row) => row.route === "rust-direct-http" && row.sourceRef !== providerWire,
+  );
+  expect(review).not.toEqual([]);
+  for (const row of review)
+    for (const pathIds of [[], ["ab_chat"]])
+      expect(() =>
+        checkFollows([
+          {
+            ...row,
+            pathIds,
+            noPathReason: "理由",
+            followsProduct: "stays-direct",
+          },
+        ]),
+      ).toThrow();
 });
 
 function inspect(ref: string, source: string) {
@@ -165,7 +188,28 @@ function inspect(ref: string, source: string) {
     return false;
   }
 
+  // 名前を追えない取り込みは、送信経路を見落とすので拒む。
+  function rejectIndirect(from: ts.Node) {
+    if (/\/(?:aiLiveHarness|agentLoop)$/u.test(text(from)))
+      throw new Error(`${ref}: 送信の helper は名前を指定して import する`);
+  }
+
   function visit(node: ts.Node) {
+    if (
+      ts.isImportDeclaration(node) &&
+      node.importClause &&
+      !node.importClause.isTypeOnly &&
+      (node.importClause.name ||
+        (node.importClause.namedBindings &&
+          ts.isNamespaceImport(node.importClause.namedBindings)))
+    )
+      rejectIndirect(node.moduleSpecifier);
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments[0]
+    )
+      rejectIndirect(node.arguments[0]);
     if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
       const bindings = node.importClause?.namedBindings;
       if (bindings && ts.isNamedImports(bindings)) {
@@ -352,7 +396,31 @@ const rust = {
   },
 };
 
-it("Rust の live 試験と製品を起動する評価も表から漏らさない", () => {
+function checkRust(
+  source: string,
+  { tests, sends }: { tests: string[]; sends: string[] },
+) {
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//gu, "")
+    .replace(/^\s*\/\/.*$/gmu, "");
+  for (const name of tests)
+    expect(code).toMatch(new RegExp(`#\\[test\\]\\s+fn ${name}\\(`, "u"));
+  for (const send of sends) expect(code).toContain(`.block_on(${send}(`);
+}
+
+it("Rust の送信はコメントにすると通らない", () => {
+  const spec = { tests: ["sample_live"], sends: ["send"] };
+  const test = "#[test]\nfn sample_live() {\n";
+  checkRust(`${test}  rt.block_on(send(x));\n}`, spec);
+  for (const body of [
+    "  // rt.block_on(send(x));",
+    "  /* rt.block_on(send(x)); */",
+    "  rt.block_on(other(x));",
+  ])
+    expect(() => checkRust(`${test}${body}\n}`, spec)).toThrow();
+});
+
+it("表にある Rust の試験と製品を起動する評価は、固定した一覧と一致する", () => {
   expect(
     AI_EVAL_ROUTES.map((row) => row.sourceRef)
       .filter((ref) => !live.test(ref))
@@ -365,10 +433,7 @@ it.each(AI_EVAL_ROUTES)("$sourceRef の送信経路は $route", (row) => {
   const via = row.via && read(row.via);
   if (row.sourceRef.endsWith(".rs")) {
     expect(row.route).toBe("rust-direct-http");
-    const { tests, sends } = rust[row.sourceRef as keyof typeof rust];
-    for (const name of tests)
-      expect(source).toMatch(new RegExp(`#\\[test\\]\\s+fn ${name}\\(`, "u"));
-    for (const send of sends) expect(source).toContain(`.block_on(${send}(`);
+    checkRust(source, rust[row.sourceRef as keyof typeof rust]);
   } else {
     checkScript(row, source, via);
   }
@@ -415,6 +480,20 @@ it("経路が不明・混在・表と不一致なら拒む（コメントや文�
     expect(() => checkScript(row, source)).toThrow();
   }
   checkScript({ ...row, route: "legacy-agent-loop" }, agent);
+});
+
+it("送信の helper を名前空間や動的な import で隠せない", () => {
+  const row = {
+    sourceRef: "sample.live.test.ts",
+    route: "direct-http",
+  } as const;
+  const direct = 'fetch("https://openrouter.ai/api/v1/chat/completions");';
+  checkScript(row, direct);
+  for (const hidden of [
+    'import * as h from "./aiLiveHarness"; h.runLiveAgent();',
+    'const h = await import("./aiLiveHarness"); h.runLiveAgent();',
+  ])
+    expect(() => checkScript(row, hidden + direct)).toThrow();
 });
 
 it("診断の送信 helper は import して呼び、実際に提供元へ送る", () => {
