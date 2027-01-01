@@ -1578,16 +1578,23 @@ mod tests {
             std::env::temp_dir().join(format!("grimodex-restore-record-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         note_restore_copy(&dir, "grimodex-pre-restore-20260101-000000000.db");
+        // 印を付けただけでは、最初の退避が記録されるまで前の記録は残る。
         begin_restore_copies(&dir);
-        note_restore_copy(&dir, "grimodex-pre-restore-20260102-000000000.db");
         assert_eq!(
             take_restore_copies(&dir),
-            ["grimodex-pre-restore-20260102-000000000.db"]
+            ["grimodex-pre-restore-20260101-000000000.db"]
         );
+        // 同じ復元の 2 本目以降は、すべて足される。
+        note_restore_copy(&dir, "grimodex-pre-restore-20260102-000000000.db");
+        begin_restore_copies(&dir);
         note_restore_copy(&dir, "grimodex-pre-restore-20260103-000000000.db");
+        note_restore_copy(&dir, "grimodex-pre-restore-20260104-000000000.db");
         assert_eq!(
             take_restore_copies(&dir),
-            ["grimodex-pre-restore-20260103-000000000.db"]
+            [
+                "grimodex-pre-restore-20260103-000000000.db",
+                "grimodex-pre-restore-20260104-000000000.db"
+            ]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
