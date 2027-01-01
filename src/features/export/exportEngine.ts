@@ -893,7 +893,7 @@ export function renderArchiveBodyFromDb(
 /**
  * 保存された「{」で始まる本文を、写し用の Markdown にする。doc の JSON は、描画できない
  * 時に投げる（写しが欠けたまま成功しない）。doc でない「{」の文字列（断片の平文など）は、
- * 今までどおり空の行として扱い、写し全体を止めない。
+ * 描画できない時に空の行として扱い、写し全体を止めない。
  */
 export function renderStoredPmBodyForArchive(
   raw: string,
