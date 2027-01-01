@@ -37,6 +37,7 @@ import {
 import type { ToolResult } from "./agentTypes";
 import type { ChatToolRunContext } from "./chatTurnToolScope";
 import { agentToolLoopOf, type AgentToolLoop } from "./toolTurnCache";
+import { canResolveCodexEntry } from "./codexEntryReadContext";
 
 type ToolReturn = Omit<ToolResult, "toolCallId">;
 
@@ -144,7 +145,27 @@ async function isEventVisibleForWrite(eventId: string): Promise<boolean> {
   return (await visibleEventForWrite(eventId)) !== null;
 }
 
+async function codexIdsAreResolvable(
+  ids: string[],
+  context?: ChatToolRunContext,
+): Promise<boolean> {
+  const projectId = useTreeStore.getState().projectId;
+  return Boolean(
+    projectId &&
+    (
+      await Promise.all(
+        ids.map((id) =>
+          canResolveCodexEntry(projectId, context?.currentSceneId, id).catch(
+            () => false,
+          ),
+        ),
+      )
+    ).every(Boolean),
+  );
+}
+
 const NOT_FOUND = "Event not found";
+const CODEX_NOT_FOUND = "Entry not found";
 
 /** kind 文字列を正準 enum に正規化（不正は undefined）。EVENT_KINDS が正本。 */
 function coerceKind(v: unknown): EventKind | undefined {
@@ -199,6 +220,14 @@ export async function createEventTool(
   }
   if (!requestId?.trim()) {
     return fail("create_event", "request identity is required");
+  }
+  const codexIds = [
+    str(params["primaryCodexId"]),
+    str(params["locationCodexId"]),
+    ...strArray(params["participantCodexIds"]),
+  ].filter(Boolean);
+  if (!(await codexIdsAreResolvable(codexIds, context))) {
+    return fail("create_event", CODEX_NOT_FOUND);
   }
   try {
     const input: AgentEventCreateInput = {
@@ -295,6 +324,13 @@ export async function updateEventTool(
   }
   const visibleEvent = await visibleEventForWrite(eventId);
   if (!visibleEvent) return fail("update_event", NOT_FOUND);
+  const codexIds = [
+    str(params["primaryCodexId"]),
+    str(params["locationCodexId"]),
+  ].filter(Boolean);
+  if (!(await codexIdsAreResolvable(codexIds, context))) {
+    return fail("update_event", CODEX_NOT_FOUND);
+  }
   if (!requestId?.trim()) {
     return fail("update_event", "request identity is required");
   }
@@ -487,13 +523,16 @@ export async function setEventParticipantsTool(
   if (!requestId?.trim()) {
     return fail("set_event_participants", "request identity is required");
   }
+  const codexIds = strArray(params["codexEntryIds"]);
+  if (!(await codexIdsAreResolvable(codexIds, context))) {
+    return fail("set_event_participants", CODEX_NOT_FOUND);
+  }
   const loop = agentToolLoopOf(params);
   const fullVersion = loop?.fullVersionFor(eventId);
   if (loop && fullVersion === undefined) {
     return readDetailFirst("set_event_participants", eventId, loop);
   }
   try {
-    const codexIds = strArray(params["codexEntryIds"]);
     const baseVersion = fullVersion ?? visibleEvent.version;
     const result = await agentSetEventParticipants(eventId, codexIds, {
       baseVersion,
