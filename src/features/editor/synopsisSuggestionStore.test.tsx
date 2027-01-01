@@ -155,6 +155,48 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     expect(mockGenerate.mock.calls[0][1]).toBe("前後\n");
   });
 
+  describe("平文化の module を待つ間", () => {
+    const original = () =>
+      vi.importActual<typeof import("@/lib/prosemirror")>("@/lib/prosemirror");
+    afterEach(() => {
+      vi.doUnmock("@/lib/prosemirror");
+    });
+
+    it("何も送らず、読み込んだ後の本文で生成する", async () => {
+      const gate = Promise.withResolvers<void>();
+      const requested = vi.fn();
+      vi.doMock("@/lib/prosemirror", async () => {
+        requested();
+        await gate.promise;
+        return original();
+      });
+      mockLoadScene.mockResolvedValue("<p>待つ前の本文</p>");
+      const generating = acceptProposal();
+      await vi.waitFor(() => expect(requested).toHaveBeenCalledOnce());
+      expect(mockGenerate).not.toHaveBeenCalled();
+      mockLoadScene.mockResolvedValue(sceneHtml);
+      gate.resolve();
+      await generating;
+      expect(mockGenerate).toHaveBeenCalledOnce();
+      expect(mockGenerate.mock.calls[0][1]).toBe("前後\n");
+    });
+
+    it("読み込みに失敗したら何も送らず、あらすじも変えない", async () => {
+      vi.doMock("@/lib/prosemirror", () => {
+        throw new Error("module");
+      });
+      mockLoadScene.mockResolvedValue(sceneHtml);
+      const error = vi.spyOn(toast, "error");
+      await acceptProposal();
+      expect(mockGenerate).not.toHaveBeenCalled();
+      expect(mockUpdateSynopsis).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledWith(
+        "editor.status.synopsisGenerateFailed",
+      );
+      error.mockRestore();
+    });
+  });
+
   it("generate: bodyWrite=off なら生成を呼ばず即 return", async () => {
     mockBlockIfPolicyOff.mockReturnValue(true);
     await acceptProposal();
