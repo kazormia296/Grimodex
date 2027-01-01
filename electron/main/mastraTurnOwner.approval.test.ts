@@ -197,6 +197,8 @@ for (const tool of tools) {
     "superseded",
     "target_changed",
     "interrupted",
+    "switch_waiting",
+    "switch_approved",
     ...(delegated ? [] : ["revoked_after_bind"]),
   ])(`${tool.name}: %s`, async (outcome) => {
     if (outcome === "expired")
@@ -240,6 +242,27 @@ for (const tool of tools) {
         return bound;
       });
     }
+    const switched =
+      outcome === "switch_waiting" || outcome === "switch_approved";
+    const aborted = "MASTRA_AGENT_TURN_ABORTED: workspace-switch";
+    const switchingRead = vi.fn(async (_sql: string) => {
+      h.profile.isIssuedCallerIdentity = () => false;
+      return h.policyRow(true);
+    });
+    if (outcome === "switch_approved" && delegated) {
+      // 委譲の道具は画面が束縛する。承認の後、画面へ送る前の方針の読みで切り替える。
+      approval.runs.beginFromMain = async (call) => {
+        const result = await begin(call);
+        vi.spyOn(h.backend, "dbExecute").mockImplementationOnce(switchingRead);
+        return result;
+      };
+    } else if (outcome === "switch_approved") {
+      h.bindWriteCapability.mockImplementationOnce(async (...args) => {
+        const bound = await consumeAndBindAgentAuthorityCapability(...args);
+        h.profile.isIssuedCallerIdentity = () => false;
+        return bound;
+      });
+    }
     const question = vi.fn();
     void h.question.then(question);
     const started = h.run();
@@ -270,6 +293,22 @@ for (const tool of tools) {
           h.context.sender.emit("destroyed");
           await rejected;
           expect(close).toHaveBeenCalledWith(expect.anything(), "interrupted");
+        } else if (outcome === "switch_waiting") {
+          const rejected = expect(started).rejects.toThrow(aborted);
+          const switching = h.owner.quiesceForWorkspaceSwitch();
+          // 切替を呼んだ時点（最初の await の前）で、承認は閉じている。
+          expect(close).toHaveBeenCalledWith(expect.anything(), "interrupted");
+          expect(wiring.answer({ ...scope, decision: "approved" })).toBe(
+            "unknown",
+          );
+          const lease = await switching;
+          await rejected;
+          expect(wiring.answer({ ...scope, decision: "approved" })).toBe(
+            "unknown",
+          );
+          // 閉じた後の続きを走らせてから、書込みの回数を数える。
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await lease.resume(true);
         } else {
           if (outcome === "superseded") version.mockReturnValue(2);
           if (outcome === "stop") {
@@ -284,6 +323,8 @@ for (const tool of tools) {
               decision: outcome === "rejected" ? "rejected" : "approved",
             }),
           ).toBe("accepted");
+          if (outcome === "switch_approved")
+            await expect(started).rejects.toThrow(aborted);
           if (outcome === "approved" && delegated) {
             const q = await h.question;
             expect(q.authorization?.capability).toBeTruthy();
@@ -301,7 +342,7 @@ for (const tool of tools) {
           }
         }
       }
-      if (outcome !== "interrupted") {
+      if (outcome !== "interrupted" && !switched) {
         const loop = await started;
         if (outcome === "expired" || outcome === "stop") {
           expect(loop.stoppedReason).toBe("aborted");
@@ -317,7 +358,19 @@ for (const tool of tools) {
         }
       }
       expect(begin).toHaveBeenCalledOnce();
-      if (outcome === "revoked_after_bind") {
+      if (switched)
+        expect(close).toHaveBeenCalledWith(expect.anything(), "interrupted");
+      if (outcome === "switch_waiting")
+        expect(h.bindWriteCapability).not.toHaveBeenCalled();
+      if (outcome === "switch_approved" && delegated) {
+        expect(switchingRead).toHaveBeenCalledOnce();
+        expect(switchingRead.mock.calls[0]![0]).toContain("ai_policy");
+        expect(h.bindWriteCapability).not.toHaveBeenCalled();
+      }
+      if (
+        outcome === "revoked_after_bind" ||
+        (outcome === "switch_approved" && !delegated)
+      ) {
         expect(h.bindWriteCapability).toHaveBeenCalledOnce();
         await expect(
           h.bindWriteCapability.mock.results[0]!.value,
