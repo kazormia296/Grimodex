@@ -504,6 +504,7 @@ function unverifiedRow(
   patch: Parameters<typeof phaseApi.updatePhase>[1],
   baseVersion: number,
   error: PhaseEntryWriteUnverifiedError,
+  sentStoredSummary = false,
 ): CodexEntryPhase {
   const row = { ...before };
   for (const [key, value] of Object.entries(patch)) {
@@ -512,9 +513,13 @@ function unverifiedRow(
   if (baseVersion === before.version && typeof error.version === "number") {
     row.version = error.version;
   }
-  if (patch.summaryOverride !== undefined || isSummaryUnconfirmed(before)) {
-    markSummaryUnconfirmed(row);
-  }
+  // 保存時に形が変わるのは人の入力の文字列だけ。null と、取り消し・やり直しで送った値は
+  // そのまま保存されるので、読み直せなくても分かっている。
+  const summaryUnconfirmed =
+    patch.summaryOverride === undefined
+      ? isSummaryUnconfirmed(before)
+      : patch.summaryOverride !== null && !sentStoredSummary;
+  if (summaryUnconfirmed) markSummaryUnconfirmed(row);
   const withVersion = attachWrittenVersion(row, error.version);
   return attachNativeMutationMetadata(
     withVersion,
@@ -895,7 +900,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         const phases = phasesByEntry[entryId];
         const current = phases?.find((p) => p.id === id);
         if (!current) return;
-        const row = unverifiedRow(current, patch, baseVersion, error);
+        const row = unverifiedRow(current, patch, baseVersion, error, true);
         set({
           phasesByEntry: {
             ...phasesByEntry,
