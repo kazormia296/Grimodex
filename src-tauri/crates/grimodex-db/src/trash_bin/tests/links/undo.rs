@@ -191,6 +191,8 @@ fn move_phase(db: &Database, scene: Value, undo: Option<&Value>) -> anyhow::Resu
     if let Some(edit) = undo {
         fields["origin"] = json!("undo");
         fields["originalTransactionId"] = edit["maintenanceTransactionId"].clone();
+        // 画面の段階の取り消しでは、main が履歴の番号を補う。
+        fields["undoJournalId"] = json!(uuid::Uuid::new_v4().to_string());
     }
     crate::trash_bin::tests::link_writers::mutate_codex(db, "phase.update", fields)
 }
