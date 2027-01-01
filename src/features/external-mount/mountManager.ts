@@ -82,6 +82,8 @@ import { EXTERNAL_ROOTS_KEY } from "./types";
 import {
   cancelWriteBack,
   flushWriteBacksForScenes,
+  forgetDiscardedWriteBack,
+  hasDiscardedWriteBack,
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
@@ -1919,6 +1921,18 @@ function importUnlessLocalDraft(
       const incoming = await load();
       assertMountAuthorityCurrent(isCurrent);
       if (!incoming) return false;
+      // 「破棄」で捨てた書き戻しの後は、DB の本文と違う file を取り込まず、競合にする。
+      // 本文を読む await の間に入った下書きも、取り込む前にもう一度確かめる。
+      if (hasDiscardedWriteBack(nodeId)) {
+        const persisted = await loadSceneContent(nodeId);
+        assertMountAuthorityCurrent(isCurrent);
+        if (
+          hasLocalSceneDraft(nodeId) ||
+          !isSameBody(persisted, incoming.content)
+        ) {
+          return false;
+        }
+      }
       await applyExternalContent(
         nodeId,
         rootId,
@@ -2041,12 +2055,22 @@ async function syncFileCache(
   // 前に取り込んだか書いた内容のままの時と、競合に答える前は、DB に何も書かない。
   // 保管中の本文と違う file は、前の内容のままでも取り込む。
   if (hasReloadConflict(nodeId)) return;
-  if (!replaceBody && isKnownDiskContent(nodeId, uri, file.content)) return;
+  // 「破棄」で捨てた書き戻しの後は、前に読んだ内容と同じでも、DB の本文を置き換えず競合にする。
+  const discarded = hasDiscardedWriteBack(nodeId);
+  if (
+    !replaceBody &&
+    !discarded &&
+    isKnownDiskContent(nodeId, uri, file.content)
+  )
+    return;
   assertMountAuthorityCurrent(isCurrent);
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   const bodyChanged = !isSameBody(persistedContent, file.content);
+  if (discarded && !bodyChanged) forgetDiscardedWriteBack(nodeId);
+  // 破棄した印があって本文が違う時は、取り込まない（下の判定を排他の後に読む形は変えない）。
+  const discardedBodyDiffers = discarded && bodyChanged;
   const markReplacement = () => {
     if (replaceBody && persistedContent !== "{}" && isCurrent()) {
       pendingReplacements.set(nodeId, uri);
@@ -2069,6 +2093,7 @@ async function syncFileCache(
   if (
     bodyChanged &&
     parsed &&
+    !discardedBodyDiffers &&
     !hasLocalSceneDraft(nodeId) &&
     canScheduleQuiescenceMutation()
   ) {
@@ -2093,7 +2118,13 @@ async function syncFileCache(
     if (imported) return;
   }
   // 排他の中で見つかった下書きも、本文や控えを書き換える前に確認する。
-  if (bodyChanged && hasLocalSceneDraft(nodeId)) {
+  // 破棄は読みの await の間に起きうるので、印は確認の時にも読み直す（迷ったら競合にする）。
+  if (
+    bodyChanged &&
+    (discardedBodyDiffers ||
+      hasDiscardedWriteBack(nodeId) ||
+      hasLocalSceneDraft(nodeId))
+  ) {
     if (!replaceBody && parsed) {
       assertMountAuthorityCurrent(isCurrent);
       useExternalRootStore.getState().enqueueConflict({
@@ -2500,6 +2531,8 @@ async function applyExternalContent(
       storage: "file",
     },
   });
+  // DB の本文が file の内容になったので、破棄で覚えた違いはもう無い。
+  forgetDiscardedWriteBack(nodeId);
   if (isCurrent()) scheduleCommittedSceneIndex(nodeId);
   // Publish the authoritative DB replacement before any fallible metadata,
   // timelapse, tree, mention, or chat side effect. Mounted editors subscribe

@@ -213,11 +213,13 @@ import {
   _resetWriteBackTimers,
   flushAllWriteBacksStrict,
   flushWriteBacksForScenes,
+  hasDiscardedWriteBack,
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import { subscribeExternalDocumentReloads } from "@/lib/externalDocumentReloadRegistry";
+import { discardQuiescenceProviders } from "@/lib/quiescenceProviders";
 import {
   forgetDiskContents,
   isKnownDiskContent,
@@ -3319,6 +3321,115 @@ describe("再走査の本文の取り込み", () => {
     expectScanConflict();
     await expect(flushAllWriteBacksStrict()).rejects.toThrow();
     expect(mockWriteExternalFile).not.toHaveBeenCalled();
+  });
+
+  /** 書けなかった保存を作り、作者が「破棄」を選ぶ。 */
+  async function failThenDiscard(db: string, disk: string) {
+    await mount(body("old"), disk);
+    mockSaveSceneContent.mockClear();
+    mockWriteExternalFile.mockRejectedValueOnce(
+      new Error("EACCES: permission denied"),
+    );
+    scheduleWriteBack("scene-existing", sceneUri, db);
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+    discardQuiescenceProviders();
+    mockSaveSceneContent.mockClear();
+  }
+
+  it("破棄の後の開き直しは、前に読んだ内容のままでも DB の本文を置き換えず競合にする", async () => {
+    await failThenDiscard(body("typed"), "old\n");
+    await rescan(body("typed"), "old\n");
+    expect(sceneSaves()).toEqual([]);
+    expect(mockWriteExternalFile).toHaveBeenCalledOnce();
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({
+        sceneId: "scene-existing",
+        rootId,
+        relPath: "chapter/01.md",
+        incomingContent: "old\n",
+      }),
+    ]);
+    expect(reloaded).toEqual([]);
+  });
+
+  it("破棄の後に外も変わっていれば、置き換えず競合にする", async () => {
+    await failThenDiscard(body("typed"), "old\n");
+    await rescan(body("typed"), "external\n");
+    expect(sceneSaves()).toEqual([]);
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({
+        sceneId: "scene-existing",
+        incomingContent: "external\n",
+      }),
+    ]);
+    expect(reloaded).toEqual([]);
+  });
+
+  it("破棄の後に外で変わったという通知も、DB の本文を置き換えず競合にする", async () => {
+    await failThenDiscard(body("typed"), "old\n");
+    mockLoadSceneContent.mockResolvedValue(body("typed"));
+    mockReadExternalFile.mockResolvedValue("external\n");
+    // 失敗した書込みが残した監視の除外（1.5 秒）を外し、通知の処理を見る。
+    useExternalRootStore.setState({ mutedWrites: [] });
+    mockWriteExternalFile.mockClear();
+    await handleFileEvent({
+      rootId,
+      relPath: "chapter/01.md",
+      kind: "changed",
+    });
+    expect(sceneSaves()).toEqual([]);
+    expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({
+        sceneId: "scene-existing",
+        rootId,
+        relPath: "chapter/01.md",
+        incomingContent: "external\n",
+      }),
+    ]);
+    expect(hasDiscardedWriteBack("scene-existing")).toBe(true);
+  });
+
+  it("破棄の後の通知でも、本文が揃っていれば取り込み、印を消す", async () => {
+    await failThenDiscard(body("typed"), "old\n");
+    mockLoadSceneContent.mockResolvedValue(body("old"));
+    mockReadExternalFile.mockResolvedValue("old\n");
+    useExternalRootStore.setState({ mutedWrites: [] });
+    await handleFileEvent({
+      rootId,
+      relPath: "chapter/01.md",
+      kind: "changed",
+    });
+    expect(sceneSaves().every((call) => call[1].content === body("old"))).toBe(
+      true,
+    );
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    expect(hasDiscardedWriteBack("scene-existing")).toBe(false);
+  });
+
+  it("破棄の後でも、本文が揃えば競合にせず、印を消す", async () => {
+    await failThenDiscard(body("typed"), "old\n");
+    await rescan(body("old"), "old\n");
+    expect(sceneSaves()).toEqual([]);
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    expect(hasDiscardedWriteBack("scene-existing")).toBe(false);
+  });
+
+  it("破棄の後に作者が再読込で解決したら、覚えた違いを消し、次の外の変更は取り込む", async () => {
+    await failThenDiscard(body("typed"), "old\n");
+    await rescan(body("typed"), "old\n");
+    expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+
+    mockReadExternalFile.mockResolvedValue("old\n");
+    await resolveReloadConflict("reload");
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    expect(hasDiscardedWriteBack("scene-existing")).toBe(false);
+
+    mockSaveSceneContent.mockClear();
+    await rescan(body("old"), "external\n");
+    expect(sceneSaves()).toHaveLength(1);
+    expect(sceneSaves()[0][1].content).toBe(body("external"));
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
   });
 
   it("排他の中で未保存の入力を見つけた再走査は、取り込まず競合を知らせる", async () => {
