@@ -255,6 +255,7 @@ export function agentContinuationReason(
 }
 
 export { classifyStreamEnd };
+export { persistNormalStreamReply } from "./chatNormalStreamSave";
 
 /**
  * stream の応答の行の metadata。thinking、codex app-server の記録、停止と

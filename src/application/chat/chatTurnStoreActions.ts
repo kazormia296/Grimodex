@@ -71,6 +71,7 @@ import {
   withTurnRows,
   mentionedScenesMetadata,
   retryOptions,
+  persistNormalStreamReply,
 } from "./chatStoreSupport";
 import {
   AGENT_RUN_NOTIFY_ENABLED,
@@ -1703,146 +1704,61 @@ export function createChatTurnStoreActions(
                   : null,
               });
 
-              const outputTruncated = isTruncatedStopReason(info.stopReason);
-              const chatMetadata = streamAssistantMetadata({
-                stopReason: info.stopReason,
-                regenerating: !!preflight.replacementAssistantMessageId,
-                thinking: thinkingAccumulator,
-                codex:
-                  sendControl.transport === "codex-app-server"
-                    ? {
-                        threadId: codexThreadId,
-                        turnId: codexTurnId,
-                        items: codexItems,
-                        warnings: codexWarnings,
-                      }
-                    : null,
-              });
-
-              finalizeStreamingDraft(chatMetadata);
-
-              const completedCodexBinding = createCompletedCodexBinding({
-                transport: sendControl.transport,
-                stopReason: info.stopReason,
-                codexHistoryRevision,
-                codexThreadId,
-                codexTurnId,
-                get,
-                priorHistoryMessages,
-                userMsg,
-                assistantMsg,
-              });
-
-              const lastMsg = get().messages.find(
-                (message) => message.id === assistantMsg.id,
-              ) ?? {
-                ...assistantMsg,
-                content: observedResponseText,
-              };
-              const userMetadata = mentionedScenesMetadata(options);
-              turnCoordinator.transition(sendControl, "persisting");
-              const recoverableAssistant =
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated) &&
-                sessionIdForPersist
-                  ? {
-                      ...lastMsg,
-                      sessionId: sessionIdForPersist,
-                      model: chatModel || null,
-                      tokensIn: info.inputTokens,
-                      tokensOut: info.outputTokens,
-                      durationMs: chatDurationMs,
-                      ...(chatMetadata ? { metadata: chatMetadata } : {}),
-                    }
-                  : undefined;
-              const persistToDb = createRetryableCompletedTurnPersistence({
-                persistUser: async () => {
-                  if (!sessionIdForPersist || memorySaved) return;
-                  await rowApi.addMessage(
-                    sessionIdForPersist,
-                    "user",
-                    content,
-                    {
-                      id: userMsg.id,
-                      createdAt: userMsg.createdAt,
-                      recordTimelapse: false,
-                      ...(userMetadata ? { metadata: userMetadata } : {}),
-                    },
-                  );
-                  // 過去メッセージのプロンプト確認用スナップショット
-                  // (fire-and-forget)。user 行が存在してから FK 付きで保存する。
-                  if (sentSystemPrompt) {
-                    void chatApi
-                      .saveMessagePrompt(userMsg.id, {
-                        systemPrompt: sentSystemPrompt,
-                        layers: sentContextLayers,
-                        totalTokens: sentContextTokenCount,
-                        model: chatModel || null,
-                        provider: turnRoute?.provider ?? null,
-                        contextWindow: turnRoute?.contextWindow ?? null,
-                      })
-                      .catch((e) =>
-                        debugLog.warn(
-                          "ChatStore",
-                          "saveMessagePrompt",
-                          errorDetail(e),
-                        ),
-                      );
-                  }
-                },
-                ...(sessionIdForPersist &&
-                lastMsg?.role === "assistant" &&
-                (lastMsg.content || outputTruncated)
-                  ? {
-                      persistAssistant: async () => {
-                        if (!memorySaved)
-                          await chatApi.addMessage(
-                            sessionIdForPersist,
-                            "assistant",
-                            lastMsg.content,
-                            {
-                              id: assistantMsg.id,
-                              model: chatModel || undefined,
-                              tokensIn: info.inputTokens,
-                              tokensOut: info.outputTokens,
-                              durationMs: chatDurationMs,
-                              ...(chatMetadata
-                                ? { metadata: chatMetadata }
-                                : {}),
-                              createdAt: assistantMsg.createdAt,
-                              recordTimelapse: false,
-                            },
-                          );
-                        if (classifyStreamEnd(info.stopReason) === "normal")
-                          await commitAssistantReplacement();
-                      },
-                    }
-                  : {}),
-                finalize: createNormalTurnFinalize({
-                  sessionIdForPersist,
-                  completedCodexBinding,
-                  get,
-                  set,
+              const { persistToDb, recoverableAssistant, userMetadata } =
+                persistNormalStreamReply({
+                  assistantMsg,
                   chatApi,
+                  chatDurationMs,
+                  chatModel,
+                  classifyStreamEnd,
                   codexAppApi,
-                  turnRuntime,
-                  turnProjectId,
-                  sendTurnId,
-                  titleEligibleAtTurnStart,
-                  mastraInBackground,
-                  isFirstResponse,
-                  lastMsg,
+                  codexHistoryRevision,
+                  codexItems,
+                  codexThreadId,
+                  codexTurnId,
+                  codexWarnings,
+                  commitAssistantReplacement,
                   content,
-                  titleRoute,
-                  projectCtx,
-                  isCodexAppServer,
-                  turnWorkspaceIdentity,
-                  hasManualSessionTitle,
-                  hasManualSessionTitleInStore,
+                  createCompletedCodexBinding,
+                  createNormalTurnFinalize,
+                  createRetryableCompletedTurnPersistence,
                   debugLog,
                   errorDetail,
-                }),
-              });
+                  finalizeStreamingDraft,
+                  get,
+                  hasManualSessionTitle,
+                  hasManualSessionTitleInStore,
+                  info,
+                  isCodexAppServer,
+                  isFirstResponse,
+                  isTruncatedStopReason,
+                  mastraInBackground,
+                  memorySaved,
+                  mentionedScenesMetadata,
+                  observedResponseText,
+                  options,
+                  preflight,
+                  priorHistoryMessages,
+                  projectCtx,
+                  rowApi,
+                  sendControl,
+                  sendTurnId,
+                  sentContextLayers,
+                  sentContextTokenCount,
+                  sentSystemPrompt,
+                  sessionIdForPersist,
+                  set,
+                  streamAssistantMetadata,
+                  thinkingAccumulator,
+                  titleEligibleAtTurnStart,
+                  titleRoute,
+                  turnCoordinator,
+                  turnProjectId,
+                  turnRoute,
+                  turnRuntime,
+                  turnWorkspaceIdentity,
+                  userMsg,
+                });
 
               void persistCompletedTurn({
                 retry: persistToDb,
