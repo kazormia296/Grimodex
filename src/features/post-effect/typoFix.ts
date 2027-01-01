@@ -3,7 +3,10 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
-import { resolveAnnotationRange } from "./resolveAnnotationRange";
+import {
+  replaceableBetween,
+  resolveAnnotationRange,
+} from "./resolveAnnotationRange";
 import { updateAnnotationStatus } from "./api";
 import { useAnnotationStore } from "./annotationStore";
 import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
@@ -52,7 +55,13 @@ export async function applyTypoFixAndResolve(
     rangeEnd: ann.rangeEnd,
     textSnapshot: ann.textSnapshot,
   });
-  if (!resolved) return { applied: false };
+  // 段落をまたぐ・ルビを含む範囲は置換しない（段落が合わさる、ルビが消える）。場所は決まっていても断る。
+  if (
+    !resolved ||
+    !replaceableBetween(editor.state.doc, resolved.from, resolved.to)
+  ) {
+    return { applied: false };
+  }
 
   // The suggestion is AI-generated; tag the replacement source='ai' so it is
   // not mis-counted as human in authorship_spans / loadBatchAiRatio. plain text
