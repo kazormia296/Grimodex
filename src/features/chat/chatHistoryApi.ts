@@ -81,6 +81,23 @@ export async function updateSessionTitleIfAutomatic(
   return updated.length > 0;
 }
 
+/** SQLite の束縛変数の上限（32,766）より小さくする。 */
+const ID_BATCH_SIZE = 10_000;
+
+/** `IN` に渡す ID を分けて読み、結果をつなぐ。 */
+async function readByIdBatches<T>(
+  ids: string[],
+  read: (batch: string[]) => Promise<T[]>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; from < ids.length; from += ID_BATCH_SIZE) {
+    for (const row of await read(ids.slice(from, from + ID_BATCH_SIZE))) {
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
 /**
  * List all sessions for a project with aggregated stats:
  * message count, codex extraction count, snippet extraction count,
@@ -99,38 +116,38 @@ export async function listSessionsWithStats(
 
   const sessionIds = sessionRows.map((s) => s.id);
 
-  // Fetch all messages for these sessions in one query
-  const msgs = await db
-    .select({
-      id: chatMessages.id,
-      sessionId: chatMessages.sessionId,
-      role: chatMessages.role,
-      content: chatMessages.content,
-      createdAt: chatMessages.createdAt,
-    })
-    .from(chatMessages)
-    .where(inArray(chatMessages.sessionId, sessionIds))
-    .orderBy(chatMessages.createdAt);
+  // 1 つの会話の発言は同じ回で読むので、会話の中の createdAt 順は保たれる。
+  const msgs = await readByIdBatches(sessionIds, (batch) =>
+    db
+      .select({
+        id: chatMessages.id,
+        sessionId: chatMessages.sessionId,
+        role: chatMessages.role,
+        content: chatMessages.content,
+        createdAt: chatMessages.createdAt,
+      })
+      .from(chatMessages)
+      .where(inArray(chatMessages.sessionId, batch))
+      .orderBy(chatMessages.createdAt),
+  );
 
   const msgIds = msgs.map((m) => m.id);
 
   // Fetch codex extraction counts
-  const codexRows =
-    msgIds.length > 0
-      ? await db
-          .select({ sourceChatMessageId: codexEntries.sourceChatMessageId })
-          .from(codexEntries)
-          .where(inArray(codexEntries.sourceChatMessageId, msgIds))
-      : [];
+  const codexRows = await readByIdBatches(msgIds, (batch) =>
+    db
+      .select({ sourceChatMessageId: codexEntries.sourceChatMessageId })
+      .from(codexEntries)
+      .where(inArray(codexEntries.sourceChatMessageId, batch)),
+  );
 
   // Fetch snippet extraction counts
-  const snippetRows =
-    msgIds.length > 0
-      ? await db
-          .select({ sourceChatMessageId: snippets.sourceChatMessageId })
-          .from(snippets)
-          .where(inArray(snippets.sourceChatMessageId, msgIds))
-      : [];
+  const snippetRows = await readByIdBatches(msgIds, (batch) =>
+    db
+      .select({ sourceChatMessageId: snippets.sourceChatMessageId })
+      .from(snippets)
+      .where(inArray(snippets.sourceChatMessageId, batch)),
+  );
 
   // Aggregate per session
   const msgsBySession: Record<string, typeof msgs> = {};

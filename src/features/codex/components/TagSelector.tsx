@@ -1,4 +1,5 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { Check } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -201,18 +202,26 @@ export function TagSelector({
     optimistic: CodexTag[],
     label: string,
   ) => {
+    // 作品の切替をまたいだ続きは、画面と全体の履歴に入れない（DB の行は残す）。
+    // 書き先（applyEntityTagChange）と同じく、呼んだ時点の作品を捕まえる。
+    const authority = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
     const before = selectedTags;
     onTagsChange(optimistic, { saved: false });
     let applied: AppliedEntityTagChange;
     try {
       applied = await applyChange(entryId, change);
     } catch (err) {
-      await showSaved(before);
+      // 切替後は画面を戻さず、失敗の通知だけを出す。
+      if (isCurrentMutationAuthority(authority)) await showSaved(before);
       toast.error(t("codex.tag.saveFailed"), {
         description: d2aFailureText(err, String(err)),
       });
       return;
     }
+    if (!isCurrentMutationAuthority(authority)) return;
     showApplied(applied);
     if (applied.added.length + applied.removed.length > 0) {
       pushTagAssociation(applied, label);
@@ -258,7 +267,7 @@ export function TagSelector({
       });
     } catch (err) {
       // 切替をまたいで読み直しが取り消されたときは、行は元の作品に残っているので失敗として通知しない。
-      if (!isCurrent()) return;
+      if (!isCurrent() && isIpcLifecycleCancellation(err)) return;
       toast.error(t("codex.tag.createFailed"), {
         description: d2aFailureText(err, String(err)),
       });
@@ -273,14 +282,15 @@ export function TagSelector({
     try {
       applied = await applyChange(entryId, { add: [tag.id] });
     } catch (err) {
-      if (!isCurrent()) return;
       // Tag is created (DB row exists, allTags includes it). Roll back the
       // optimistic association only and skip the history push — the tag
       // creation itself is a valid standalone outcome.
-      await showSaved(before);
+      const current = isCurrent();
+      if (current) await showSaved(before);
       toast.error(t("codex.tag.linkFailed"), {
         description: d2aFailureText(err, String(err)),
       });
+      if (!current) return;
       setNewName("");
       setNewColor(PRESET_COLORS[0]);
       setShowCreate(false);

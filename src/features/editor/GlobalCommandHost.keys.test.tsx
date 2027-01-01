@@ -335,8 +335,24 @@ describe("GlobalCommandHost — パネルのショートカット", () => {
     expect(isActive("scenes")).toBe(false);
   });
 
-  it("overlay のキーと同じ割当は、phone でも空 overlay でも後段に落ちず consume しない", () => {
+  it("overlay の既定キーと同じ保存済みの割り当ては、phone でも空 overlay でも後段が動く", () => {
     rebind({ focusScenes: "Mod+Alt+[" });
+    const phone = mount({ phone: true });
+    expect(
+      press({ ctrlKey: true, altKey: true, key: "[", code: "BracketLeft" }),
+    ).toBe(true);
+    expect(useCompactNavigationStore.getState().activeSurface).toBe("scenes");
+    phone.unmount();
+
+    // overlay が空の desktop。
+    mount();
+    expect(
+      press({ ctrlKey: true, altKey: true, key: "[", code: "BracketLeft" }),
+    ).toBe(true);
+    expect(isActive("scenes")).toBe(true);
+  });
+
+  it("開閉できない overlay の既定キーは、後段に一致が無ければ何も消費しない", () => {
     const phone = mount({ phone: true });
     expect(
       press({ ctrlKey: true, altKey: true, key: "[", code: "BracketLeft" }),
@@ -344,7 +360,6 @@ describe("GlobalCommandHost — パネルのショートカット", () => {
     expect(useCompactNavigationStore.getState().activeSurface).toBe("editor");
     phone.unmount();
 
-    // overlay が空の desktop。
     mount();
     expect(
       press({ ctrlKey: true, altKey: true, key: "[", code: "BracketLeft" }),

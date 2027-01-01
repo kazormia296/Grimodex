@@ -1,10 +1,11 @@
+import { clipPreview } from "./placedBeatPreview";
+
 const MAX_BEATS = 8;
-const MAX_CHARS_PER_BEAT = 60;
 
 type UnplacedBeatLike = { id?: string; content: { text?: string }[] };
 
 /**
- * Unplaced beats の配列から先頭 MAX_BEATS 件 × MAX_CHARS_PER_BEAT 文字の
+ * Unplaced beats の配列から先頭 MAX_BEATS 件 × 60 文字の
  * プレビューを JSON 配列文字列として返す。
  * tree_nodes.unplaced_beat_preview カラムに保存し、Grid カードで bullet 表示する。
  *
@@ -36,7 +37,7 @@ export function buildUnplacedBeatPreview(beats: UnplacedBeatLike[]) {
     if (!raw) continue;
     // Normalize whitespace (newlines, tabs → single space)
     const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
-    items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
+    items.push(clipPreview(normalized));
     const id = typeof beat.id === "string" ? beat.id : "";
     unplacedBeatIds.push(counts.get(id) === 1 ? id : "");
   }
