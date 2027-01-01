@@ -32,6 +32,21 @@ export function getDocText(doc: ProseMirrorNode): string {
   return text;
 }
 
+/**
+ * 範囲の平文。ルビは親文字（attrs.base）で表す。textBetween は既定ではルビの原子を
+ * 空にするため、そのまま使うと親文字が消え、振り直しや断片の保存で本文が欠ける。
+ */
+export function textBetweenWithRubyBase(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+): string {
+  return doc.textBetween(from, to, undefined, (node) => {
+    if (node.type.name === "ruby") return (node.attrs.base as string) ?? "";
+    return node.type.spec.leafText?.(node) ?? "";
+  });
+}
+
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     ruby: {
@@ -62,11 +77,18 @@ export const RubyNode = Node.create({
     return {
       setRuby:
         (base: string, annotation: string) =>
-        ({ chain }) => {
+        ({ chain, state }) => {
+          // 範囲を振り直しても、選択の出どころの印（authorship）を残す。範囲の最初の文字の
+          // 印を、PM の既定の継承と同じく使う。空の選択では印を継がない（従来どおり）。
+          const { selection } = state;
+          const inherited = selection.empty
+            ? []
+            : (selection.$from.marksAcross(selection.$to) ?? []);
           return chain()
             .insertContent({
               type: this.name,
               attrs: { base, annotation },
+              marks: inherited.map((mark) => mark.toJSON()),
             })
             .run();
         },

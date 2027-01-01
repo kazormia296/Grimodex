@@ -59,6 +59,7 @@ import { useCodexReadingRegistrationPrompt } from "@/features/editor/useCodexRea
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
 import { RubyToolbarGlyph } from "./RubyToolbarGlyph";
+import { textBetweenWithRubyBase } from "./RubyNode";
 
 const LayersPopover = lazy(() =>
   import("./LayersPopover").then((module) => ({
@@ -520,7 +521,7 @@ export function Toolbar({
       setRubyFocusAnnotation(false);
     } else {
       const { from, to } = editor.state.selection;
-      const selected = editor.state.doc.textBetween(from, to);
+      const selected = textBetweenWithRubyBase(editor.state.doc, from, to);
       const autoRubySurface = getAutoRubySurface(editor);
       const codexReading = autoRubySurface
         ? resolveReadingForSurface(
