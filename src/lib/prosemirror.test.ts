@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { htmlMention, sceneDoc } from "./__fixtures__/sceneBodies";
 import {
+  mentionIdsInDocs,
+  prosemirrorToThreadNoteText,
   prosemirrorToSceneText,
   prosemirrorToText,
   tiptapContentFromDb,
@@ -28,6 +31,87 @@ describe("tiptapContentFromDb", () => {
   it("passes through non-JSON (e.g. HTML) unchanged", () => {
     const html = "<p>x</p>";
     expect(tiptapContentFromDb(html)).toBe(html);
+  });
+});
+
+describe("場面とノートの本文", () => {
+  const name = `船<b>&amp;"'`;
+  const names = new Map([
+    ["pilot", name],
+    ["s1", "今の題"],
+  ]);
+  const span = htmlMention("pilot");
+
+  it("doc JSON は場面だけに親文字を残し、ビートと空段落を従来どおり読む", () => {
+    expect(prosemirrorToSceneText(sceneDoc, names)).toBe(`前@${name}港後\n拍`);
+    expect(prosemirrorToSceneText(sceneDoc)).toBe("前港後\n拍");
+    expect(prosemirrorToThreadNoteText(sceneDoc, names)).toBe(
+      `前@${name}後\n拍`,
+    );
+    expect(prosemirrorToText(sceneDoc)).toBe("前後\n拍");
+  });
+
+  it("HTML の親文字・改行・見出し・箇条書きは断片と同じ平文にする", () => {
+    const raw =
+      "<h2>題</h2><ul><li><ruby>港<rt>みなと</rt></ruby><br>波</li><li>船</li></ul>";
+    expect(prosemirrorToText(raw)).toBe("題\n港\n波\n船\n");
+  });
+
+  it.each(["", "文字", "  <p>"])(
+    "HTML の言及だけを今の名前か空にする：%s",
+    (prefix) => {
+      const raw =
+        prefix +
+        span +
+        `<SPAN DATA-KIND='scene' DATA-TYPE = 'mention' data-id='s1'>旧題</SPAN>` +
+        htmlMention("closed") +
+        "後";
+      const before = prefix.replace("<p>", "");
+      expect(mentionIdsInDocs([raw, raw])).toEqual(["pilot", "closed"]);
+      expect(prosemirrorToSceneText(raw, names)).toBe(`${before}@${name}後`);
+      expect(prosemirrorToThreadNoteText(raw, names)).toBe(
+        `${before}@${name}後`,
+      );
+      expect(prosemirrorToSceneText(raw)).toBe(`${before}後`);
+      expect(prosemirrorToText(raw)).toBe(`${before}後`);
+    },
+  );
+
+  it("HTML の閉じない言及は段落末まで空にする", () => {
+    const raw = `<p>前${span.replace("</span>", "")}</p><p>後</p>`;
+    expect(prosemirrorToSceneText(raw, names)).toBe("前\n後\n");
+    expect(mentionIdsInDocs([raw])).toEqual([]);
+  });
+
+  it("HTML で実際に出した名前だけ、最終平文の UTF-16 位置で知らせる", () => {
+    const raw = `<p>𠮷&amp;<b>赤</b><br><script>${span}</script>${span}／${span}</p>`;
+    const seen: [string, number][] = [];
+    expect(
+      prosemirrorToSceneText(raw, names, (id, at) => seen.push([id, at])),
+    ).toBe(`𠮷&赤\n@${name}／@${name}\n`);
+    expect(seen).toEqual([
+      ["pilot", 5],
+      ["pilot", 7 + name.length],
+    ]);
+  });
+
+  it("平文・JSON の値・壊れた doc を HTML として読まない", () => {
+    for (const text of [
+      "<span と書いた",
+      "<span>mention</span>",
+      "「<x> は記号」",
+      "",
+    ]) {
+      expect(prosemirrorToSceneText(text, names)).toBe(text);
+    }
+    for (const raw of ["2024", "{}"])
+      expect(prosemirrorToSceneText(raw, names)).toBe("");
+    const broken = ` {"type":"mention",${span}`;
+    expect(prosemirrorToSceneText(broken, names)).toBe("");
+    expect(prosemirrorToSceneText(broken)).toBe(broken);
+    expect(
+      mentionIdsInDocs([broken, JSON.stringify({ type: "doc", text: span })]),
+    ).toEqual([]);
   });
 });
 

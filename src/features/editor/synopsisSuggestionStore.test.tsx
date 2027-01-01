@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { toast, Toaster } from "sonner";
+import { sceneHtml } from "@/lib/__fixtures__/sceneBodies";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
@@ -16,7 +17,7 @@ const {
   mockIsBlocked: vi.fn(() => false),
   mockUpdateSynopsis: vi.fn().mockResolvedValue(undefined),
   mockGenerate: vi.fn().mockResolvedValue("生成あらすじ"),
-  mockLoadScene: vi.fn().mockResolvedValue({ type: "doc" }),
+  mockLoadScene: vi.fn(),
 }));
 
 vi.mock("@/features/ai-policy/policyGuard", () => ({
@@ -39,16 +40,13 @@ vi.mock("@/features/tree/api", () => ({
 vi.mock("@/features/chat/chatApi", () => ({
   generateSynopsisFromContent: mockGenerate,
 }));
-vi.mock("@/lib/prosemirror", () => ({
-  prosemirrorToSceneText: (raw: unknown) => (raw === "" ? "" : "本文テキスト"),
-}));
 vi.mock("i18next", () => ({ default: { t: (k: string) => k } }));
 
 import { useSynopsisSuggestionStore } from "./synopsisSuggestionStore";
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mockLoadScene.mockReset().mockResolvedValue({ type: "doc" });
+  mockLoadScene.mockReset().mockResolvedValue("本文テキスト");
   mockBlockIfPolicyOff.mockReturnValue(false);
   mockIsBlocked.mockReturnValue(false);
   useSynopsisSuggestionStore.setState({ pending: null });
@@ -151,6 +149,12 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     },
   );
 
+  it("HTML から言及を除いた本文であらすじを生成する", async () => {
+    mockLoadScene.mockResolvedValueOnce(sceneHtml);
+    await acceptProposal();
+    expect(mockGenerate.mock.calls[0][1]).toBe("前後\n");
+  });
+
   it("generate: bodyWrite=off なら生成を呼ばず即 return", async () => {
     mockBlockIfPolicyOff.mockReturnValue(true);
     await acceptProposal();
@@ -164,7 +168,7 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     setCurrentWorkspaceIdentity(workspace);
     mockLoadScene.mockImplementationOnce(async () => {
       setCurrentWorkspaceIdentity({ path: "/b", openRevision: 2 });
-      return { type: "doc" };
+      return "本文テキスト";
     });
     await acceptProposal();
     expect(mockGenerate).toHaveBeenCalledWith(

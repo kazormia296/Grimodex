@@ -234,6 +234,54 @@ mod tests {
     }
 
     #[test]
+    fn doc_body_markdown_keeps_ruby_breaks_and_mentions() {
+        let doc = json!({"type":"doc", "content":[
+            {"type":"paragraph", "content":[
+                {"type":"text", "text":"前"},
+                {"type":"mention", "attrs":{"id":"shown", "label":"旧名"}},
+                {"type":"ruby", "attrs":{"base":"港", "annotation":"みなと"}},
+                {"type":"hardBreak"},
+                {"type":"mention", "attrs":{"id":"scene1", "kind":"scene"}},
+                {"type":"text", "text":"後"}
+            ]},
+            {"type":"paragraph"},
+            {"type":"sceneBeat", "content":[{"type":"text", "text":"拍"}]}
+        ]})
+        .to_string();
+        let names = MentionNames::load(&fixture(), "p1", &[&doc]);
+        assert_eq!(
+            names.body_markdown(doc),
+            "前@今の名{港|みなと}\n@今の場面後\n"
+        );
+        for value in ["2024", "{}"] {
+            assert_eq!(names.body_markdown(value.into()), "");
+        }
+    }
+
+    #[test]
+    fn html_body_markdown_uses_snippet_text_and_current_titles() {
+        let conn = fixture();
+        let html = "  <h2>題</h2><ul><li><ruby>海<rt>うみ</rt></ruby><br>\
+                    <span data-id='marks' data-type = 'mention'>旧</span>\
+                    <SPAN DATA-TYPE='mention' data-kind='scene' data-id='scene1'>旧題</SPAN>\
+                    <span data-type='mention' data-id='hid'>未完</li></ul>";
+        let names = MentionNames::load(&conn, "p1", &[html]);
+        assert_eq!(
+            names.body_markdown(html.into()),
+            "  題\n海\n@A<b>&amp;@今の場面\n"
+        );
+        assert_eq!(names.body_markdown("<p>前<br>後</p>".into()), "前\n後\n");
+        for text in [
+            "<span と書いた",
+            "「<x> は記号」",
+            "<span>mention</span>",
+            "",
+        ] {
+            assert_eq!(names.body_markdown(text.into()), text);
+        }
+    }
+
+    #[test]
     fn a_visible_entry_mention_uses_the_current_name() {
         let conn = fixture();
         let html = html_mention("shown", "codex", "旧名");
