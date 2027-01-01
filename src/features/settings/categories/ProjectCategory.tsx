@@ -28,7 +28,15 @@ const LANGUAGE_OPTIONS = [
 
 export function ProjectCategory() {
   const { t } = useTranslation();
-  const { project, isLoading, updateField } = useProjectSettings();
+  const {
+    project,
+    isLoading,
+    updateField,
+    titleDraft,
+    titleUnsaved,
+    onTitleFocus,
+    onTitleBlur,
+  } = useProjectSettings();
   const folderNaming = useSettingControl("tree.folderNaming", "auto");
   const sceneNaming = useSettingControl(
     "tree.sceneNaming",
@@ -126,10 +134,17 @@ export function ProjectCategory() {
         <SettingRow label={t("settings.project.title")}>
           <input
             type="text"
-            value={project.title}
+            value={titleDraft}
+            onFocus={onTitleFocus}
+            onBlur={onTitleBlur}
             onChange={(e) => updateField("title", e.target.value)}
             className="w-48 rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
           />
+          {titleUnsaved && (
+            <span role="status" className="text-xs text-destructive">
+              {t("editor.status.unsaved")}
+            </span>
+          )}
         </SettingRow>
         <SettingRow label={t("settings.project.genre")}>
           <select
