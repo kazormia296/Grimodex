@@ -1052,11 +1052,12 @@ export async function addCodexLink(
   foreshadowId: string,
   codexEntryId: string,
   baseVersion: number,
+  projectId: string,
 ): Promise<ForeshadowRow> {
   return normalizeForeshadowRow(
     await invoke("foreshadow_link_codex", {
       payload: {
-        ...foreshadowMutationIdentity(getCurrentProjectId()),
+        ...foreshadowMutationIdentity(projectId),
         foreshadowId,
         codexId: codexEntryId,
         baseVersion,
@@ -1069,11 +1070,12 @@ export async function removeCodexLink(
   foreshadowId: string,
   codexEntryId: string,
   baseVersion: number,
+  projectId: string,
 ): Promise<ForeshadowRow> {
   return normalizeForeshadowRow(
     await invoke("foreshadow_unlink_codex", {
       payload: {
-        ...foreshadowMutationIdentity(getCurrentProjectId()),
+        ...foreshadowMutationIdentity(projectId),
         foreshadowId,
         codexId: codexEntryId,
         baseVersion,

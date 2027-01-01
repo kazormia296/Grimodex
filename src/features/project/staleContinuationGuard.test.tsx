@@ -2,7 +2,7 @@
 /**
  * 作品の切替の窓（静止の flush の後・commit の前）に始まった作成・取り消し・
  * やり直しの続きは、切替後の作品の一覧と全体の Undo に入らない。DB の行は元の
- * 作品に残り、失敗の通知も出さない。
+ * 作品に残る。保存の失敗は、切替後に返っても通知する。
  *
  * 切替は本物の `loadProject` を通す。差し替えるのは transport（BrowserMock の
  * invoke）だけで、store・lifecycle・静止の処理は本物。
@@ -31,6 +31,9 @@ import { resetIpcQueueForTests } from "@/lib/ipcQueue";
 import { invoke } from "@/lib/tauri";
 import { TagSelector } from "@/features/codex/components/TagSelector";
 import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
+import { EditForeshadowDialog } from "@/features/foreshadow/EditForeshadowDialog";
+import { publishAuthoritativeForeshadowRows } from "@/features/foreshadow/authoritativeRows";
+import { captureForeshadowDeletion } from "@/features/trash-bin/captureHooks";
 import { MapHeader } from "@/features/map/MapHeader";
 import { useMapStore } from "@/features/map/mapStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -64,6 +67,28 @@ vi.mock("@/lib/browser-mock", async (importOriginal) => {
           : real(cmd, args)) as typeof mock.invoke;
       return mock;
     },
+  };
+});
+
+vi.mock("@/features/foreshadow/authoritativeRows", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@/features/foreshadow/authoritativeRows")
+    >();
+  return {
+    ...actual,
+    publishAuthoritativeForeshadowRows: vi.fn(
+      actual.publishAuthoritativeForeshadowRows,
+    ),
+  };
+});
+
+vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
+  return {
+    ...actual,
+    captureForeshadowDeletion: vi.fn(actual.captureForeshadowDeletion),
   };
 });
 
@@ -154,7 +179,8 @@ const settle = () =>
 /**
  * 本物の切替を始め、flush の後の最初の IPC で止めた間に `start` を呼ぶ。
  * `isTarget` の書込みは DB まで通して応答だけを保留し、切替が終わってから返す。
- * `fails` の時は DB へ通さず、切替が終わってから失敗を返す。`afterSwitch` は
+ * `fails` の時は DB へ通さず、切替が終わってから失敗（`failure` があればそれ）を
+ * 返す。`afterSwitch` は
  * 応答を返す前に、切替先で呼ぶ。
  */
 async function switchWhileWriting(options: {
@@ -162,6 +188,7 @@ async function switchWhileWriting(options: {
   isTarget: (cmd: string, args: Record<string, unknown> | undefined) => boolean;
   start: () => unknown;
   fails?: boolean;
+  failure?: Error;
   afterSwitch?: () => unknown;
 }) {
   const windowRead = deferred();
@@ -176,7 +203,7 @@ async function switchWhileWriting(options: {
       if (options.fails) {
         written.resolve();
         await response.promise;
-        throw new Error("書込みの失敗");
+        throw options.failure ?? new Error("書込みの失敗");
       }
       const result = await forward();
       written.resolve();
@@ -246,6 +273,8 @@ const foreshadowTitles = async (projectId: string) =>
 beforeEach(() => {
   transport.hook = null;
   toastError.mockClear();
+  vi.mocked(publishAuthoritativeForeshadowRows).mockClear();
+  vi.mocked(captureForeshadowDeletion).mockClear();
   _resetQuiescenceLeasesForTests();
   resetIpcQueueForTests();
   resetProjectLoadGateForTests();
@@ -367,12 +396,38 @@ describe("伏線: 切替の窓で始まった更新と削除", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  it("切替後に返った削除は、元の作品の id でゴミ箱の記録を呼ぶ", async () => {
+    const { a, b } = await openA();
+    await useForeshadowStore.getState().load(a);
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "foreshadow_delete",
+      start: () => removeIn(a),
+    });
+
+    expect(captureForeshadowDeletion).toHaveBeenCalledTimes(1);
+    expect(captureForeshadowDeletion).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: a }),
+    );
+    expect(history()).toEqual([]);
+  });
+
   it.each([
-    { operation: "更新", cmd: "foreshadow_update", start: updateIn },
-    { operation: "削除", cmd: "foreshadow_delete", start: removeIn },
+    {
+      operation: "更新",
+      cmd: "foreshadow_update",
+      start: updateIn,
+      message: "伏線の更新に失敗しました",
+    },
+    {
+      operation: "削除",
+      cmd: "foreshadow_delete",
+      start: removeIn,
+      message: "伏線の削除に失敗しました",
+    },
   ])(
-    "$operationの失敗が切替後に返っても、切替先に通知を出さない",
-    async ({ cmd, start }) => {
+    "$operationの失敗が切替後に返ると通知し、切替先の一覧と全体の Undo は変えない",
+    async ({ cmd, start, message }) => {
       const { a, b } = await openA();
       await useForeshadowStore.getState().load(a);
       await switchWhileWriting({
@@ -382,10 +437,69 @@ describe("伏線: 切替の窓で始まった更新と削除", () => {
         fails: true,
       });
 
+      expect(listedForeshadows()).toEqual([b]);
       expect(history()).toEqual([]);
-      expect(toastError).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledWith(message);
     },
   );
+});
+
+describe("伏線の編集: 切替の窓で始まった保存", () => {
+  async function saveTitleAndLink(a: string) {
+    await useForeshadowStore.getState().load(a);
+    const item = useForeshadowStore
+      .getState()
+      .items.find((row) => row.id === `${a}-fs`)!;
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    render(<EditForeshadowDialog open item={item} onClose={() => {}} />);
+    await user.click(screen.getByTestId("edit-foreshadow-add-codex"));
+    await user.click(
+      await screen.findByTestId(`edit-foreshadow-codex-option-${a}-codex`),
+    );
+    const title = screen.getByTestId("edit-foreshadow-title-input");
+    await user.clear(title);
+    await user.type(title, "改題");
+    return () => fireEvent.click(screen.getByTestId("edit-foreshadow-save"));
+  }
+
+  const linkedCodex = (projectId: string) =>
+    rows(
+      "SELECT codex_entry_id FROM foreshadow_codex_links WHERE foreshadow_id = ?",
+      [`${projectId}-fs`],
+    );
+
+  it("対照: 切替なしの保存は題名と紐づけを一覧へ反映する", async () => {
+    const { a } = await openA();
+    const save = await saveTitleAndLink(a);
+    await act(async () => {
+      save();
+    });
+    await settle();
+
+    expect(await foreshadowTitles(a)).toEqual([{ title: "改題" }]);
+    expect(await linkedCodex(a)).toEqual([{ codex_entry_id: `${a}-codex` }]);
+    expect(publishAuthoritativeForeshadowRows).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("切替後も題名と紐づけを元の作品に保存し、切替先の一覧には入れない", async () => {
+    const { a, b } = await openA();
+    const save = await saveTitleAndLink(a);
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd) => cmd === "foreshadow_update",
+      start: save,
+    });
+
+    expect(await foreshadowTitles(a)).toEqual([{ title: "改題" }]);
+    expect(await linkedCodex(a)).toEqual([{ codex_entry_id: `${a}-codex` }]);
+    expect(await linkedCodex(b)).toEqual([]);
+    expect(listedForeshadows()).toEqual([b]);
+    expect(publishAuthoritativeForeshadowRows).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+  });
 });
 
 describe("タグ: 切替の窓で始まった付与", () => {
@@ -445,7 +559,7 @@ describe("タグ: 切替の窓で始まった付与", () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
-  it("付与の失敗が切替後に返っても、画面を戻さず通知も出さない", async () => {
+  it("付与の失敗が切替後に返ると通知し、画面は戻さない", async () => {
     const { a, b } = await openA();
     const onTagsChange = vi.fn();
     const user = await openTagList(a, onTagsChange);
@@ -459,7 +573,11 @@ describe("タグ: 切替の窓で始まった付与", () => {
 
     expect(history()).toEqual([]);
     expect(onTagsChange).toHaveBeenCalledTimes(1);
-    expect(toastError).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastError).toHaveBeenCalledWith(
+      "タグの保存に失敗しました",
+      expect.anything(),
+    );
   });
 });
 
@@ -511,6 +629,64 @@ describe("タグ: 切替の窓で始まった作成", () => {
     expect(screen.queryByText("a-tag")).not.toBeInTheDocument();
     expect(history()).toEqual([]);
     expect(onTagsChange).not.toHaveBeenCalled();
+    expect(await definedTags(a)).toHaveLength(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      operation: "作成",
+      cmd: "codex_mutate",
+      message: "タグの作成に失敗しました",
+      defined: 0,
+      calls: 0,
+    },
+    {
+      operation: "作成に続く付与",
+      cmd: "entity_tags_set",
+      message: "タグの関連付けに失敗しました",
+      defined: 1,
+      calls: 1,
+    },
+  ])(
+    "$operationの失敗が切替後に返ると通知し、画面と全体の Undo は変えない",
+    async ({ cmd, message, defined, calls }) => {
+      const { a, b } = await openA();
+      const onTagsChange = vi.fn();
+      const user = await openSelector(a, onTagsChange);
+      await user.type(screen.getByPlaceholderText("タグ名"), "a-tag");
+
+      await switchWhileWriting({
+        b,
+        isTarget: (name) => name === cmd,
+        start: () => user.keyboard("{Enter}"),
+        fails: true,
+      });
+
+      expect(history()).toEqual([]);
+      expect(onTagsChange).toHaveBeenCalledTimes(calls);
+      expect(await definedTags(a)).toHaveLength(defined);
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledWith(message, expect.anything());
+    },
+  );
+
+  it("作成の後の読み直しが取り消された時は、切替後に通知しない", async () => {
+    const { a, b } = await openA();
+    const user = await openSelector(a, vi.fn());
+    await user.type(screen.getByPlaceholderText("タグ名"), "a-tag");
+
+    await switchWhileWriting({
+      b,
+      isTarget: (cmd, args) =>
+        cmd === "db_execute" && /from "codex_tags"/i.test(String(args?.sql)),
+      start: () => user.keyboard("{Enter}"),
+      fails: true,
+      failure: Object.assign(new Error("read cancelled"), {
+        code: "IPC_READ_CANCELLED",
+      }),
+    });
+
     expect(await definedTags(a)).toHaveLength(1);
     expect(toastError).not.toHaveBeenCalled();
   });

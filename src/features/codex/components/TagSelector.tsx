@@ -1,4 +1,5 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { Check } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -213,8 +214,8 @@ export function TagSelector({
     try {
       applied = await applyChange(entryId, change);
     } catch (err) {
-      if (!isCurrentMutationAuthority(authority)) return;
-      await showSaved(before);
+      // 切替後は画面を戻さず、失敗の通知だけを出す。
+      if (isCurrentMutationAuthority(authority)) await showSaved(before);
       toast.error(t("codex.tag.saveFailed"), {
         description: d2aFailureText(err, String(err)),
       });
@@ -266,7 +267,7 @@ export function TagSelector({
       });
     } catch (err) {
       // 切替をまたいで読み直しが取り消されたときは、行は元の作品に残っているので失敗として通知しない。
-      if (!isCurrent()) return;
+      if (!isCurrent() && isIpcLifecycleCancellation(err)) return;
       toast.error(t("codex.tag.createFailed"), {
         description: d2aFailureText(err, String(err)),
       });
@@ -281,14 +282,15 @@ export function TagSelector({
     try {
       applied = await applyChange(entryId, { add: [tag.id] });
     } catch (err) {
-      if (!isCurrent()) return;
       // Tag is created (DB row exists, allTags includes it). Roll back the
       // optimistic association only and skip the history push — the tag
       // creation itself is a valid standalone outcome.
-      await showSaved(before);
+      const current = isCurrent();
+      if (current) await showSaved(before);
       toast.error(t("codex.tag.linkFailed"), {
         description: d2aFailureText(err, String(err)),
       });
+      if (!current) return;
       setNewName("");
       setNewColor(PRESET_COLORS[0]);
       setShowCreate(false);

@@ -114,7 +114,7 @@ interface ForeshadowState {
     id: string,
     patch: Parameters<typeof updateForeshadow>[1],
     projectId: string,
-  ) => Promise<void>;
+  ) => Promise<ForeshadowRow | undefined>;
   remove: (id: string) => Promise<void>;
   loadSetups: (foreshadowId: string) => Promise<void>;
   removeSetup: (setupId: string, foreshadowId: string) => Promise<void>;
@@ -448,7 +448,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     const payoffSceneId =
       patch.payoffSceneId === null ? item.payoffSceneId : null;
 
-    let updated: ForeshadowRow;
+    let updated: ForeshadowRow | undefined;
     try {
       const body = payoffSceneId
         ? await prepareForeshadowBody(payoffSceneId, projectId)
@@ -468,15 +468,17 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       // load は読み込みの世代を進めるので、切替後は呼ばない。
       if (isCurrent()) await get().load(projectId, { isCurrent });
     } catch (e) {
-      if (!isCurrent()) return;
       toast.error(
         i18next.t("foreshadow.store.updateFailed", "伏線の更新に失敗しました"),
       );
       debugLog.error("ForeshadowStore", "update failed", errorDetail(e));
-      return;
+      // 行を書いた後の失敗では、続きの書込みが使う版を返す。
+      return updated;
     }
 
-    if (!isCurrent() || useGlobalHistoryStore.getState().isReplaying) return;
+    if (!isCurrent() || useGlobalHistoryStore.getState().isReplaying) {
+      return updated;
+    }
     const mutationMetadata = getNativeMutationMetadata(updated);
     const originalTransactionId = mutationMetadata?.maintenanceTransactionId;
     const undoJournalId = mutationMetadata?.undoJournalId;
@@ -541,6 +543,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         await get().load(projectId, { isCurrent });
       },
     });
+    return updated;
   },
 
   remove: async (id) => {
@@ -563,7 +566,6 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       set((s) => ({ items: s.items.filter((i) => i.id !== id) }));
     } catch (e) {
-      if (!isCurrent()) return;
       toast.error(
         i18next.t("foreshadow.store.deleteFailed", "伏線の削除に失敗しました"),
       );
@@ -571,7 +573,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
-    if (!isCurrent() || useGlobalHistoryStore.getState().isReplaying) return;
+    if (useGlobalHistoryStore.getState().isReplaying) return;
 
     // Trash 連携: foreshadow の削除をゴミ箱にキャプチャ。
     // setup 行は CASCADE で消えるが復元時には再生できないため payload には含めない。
@@ -581,6 +583,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       foreshadow: before,
       tempId: trashTempId,
     });
+
+    // 切替後は、全体の履歴に入れない。
+    if (!isCurrent()) return;
 
     // The protected delete journal owns the complete aggregate snapshot, so
     // every replay restores setups, payoffs, support edges, and Codex links.
