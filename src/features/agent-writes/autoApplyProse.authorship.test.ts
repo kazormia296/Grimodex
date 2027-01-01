@@ -218,6 +218,25 @@ describe("本文提案の自動反映と作者の行", () => {
     ]);
   });
 
+  it.each([
+    ["終わりが字の途中", 1, 2, 1, 3],
+    ["始まりが字の途中", 2, 4, 1, 4],
+    ["両端が本文の外", -3, 99, 1, 4],
+  ])(
+    "行の%sでも、2 単位の字を割らずに保存する",
+    async (_, fromPos, toPos, savedFrom, savedTo) => {
+      scene.content = original.replace("Hello", "𠮷野");
+      h.loadAuthorshipSpans.mockResolvedValue([{ ...human, fromPos, toPos }]);
+      await expect(apply()).resolves.toEqual({ applied: true });
+      // 組になっていないサロゲートは、JSON では \ud842 のような escape で出る。
+      expect(scene.content).not.toMatch(/\\ud[89a-f]/i);
+      expect(writes[0].authorshipSpans).toEqual([
+        { ...human, fromPos: savedFrom, toPos: savedTo },
+        expect.objectContaining({ fromPos: 6, toPos: 11, source: "ai" }),
+      ]);
+    },
+  );
+
   it("行も印もなければ追記にだけ AI の行を付ける", async () => {
     h.loadAuthorshipSpans.mockResolvedValue([]);
     await apply();
