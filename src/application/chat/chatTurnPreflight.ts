@@ -15,7 +15,11 @@ import { runChatOllamaPreflight } from "./chatOllamaPreflight";
 import { matchesRetryTarget } from "./chatRateLimitRetry";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatContextTurnSeed, ChatState } from "./chatStoreTypes";
-import { replacementCreatedAt, type SourceUserRow } from "./chatTurnUserRow";
+import {
+  mentionedScenesMetadata,
+  replacementCreatedAt,
+  type SourceUserRow,
+} from "./chatTurnUserRow";
 import {
   resolveChatTurnRoutePolicy,
   type AgentPreflightAuthority,
@@ -133,6 +137,7 @@ export interface ChatTurnPreflightOptions {
     Parameters<ChatState["sendMessage"]>[2]
   >["_retryTurn"];
   overrideAgentMode?: boolean;
+  mentionedSceneIds?: string[];
   _replaceAssistantMessageId?: string;
   _sourceUserMessage?: SourceUserRow;
 }
@@ -657,13 +662,17 @@ export function createChatTurnPreflight(
         const sessionId = activeSessionId ?? "";
         const userCreatedAt = nextMessageCreatedAt();
         const assistantCreatedAt = nextMessageCreatedAt();
+        // 会話を読み直す前の編集・作り直しでも、保存行と同じ @ 指定を使う。
+        const metadata = source
+          ? source.metadata
+          : mentionedScenesMetadata(options);
         const userMsg: ChatMessage = {
           id: source?.id ?? runtime.randomUuid(),
           sessionId,
           role: "user",
           content,
           createdAt: source?.createdAt ?? userCreatedAt,
-          ...(source?.metadata ? { metadata: source.metadata } : {}),
+          ...(metadata ? { metadata } : {}),
         };
         const assistantMsg: ChatMessage = {
           id: runtime.randomUuid(),

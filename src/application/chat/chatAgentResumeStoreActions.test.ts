@@ -544,6 +544,15 @@ it("英語の指示文が未読込なら、claim の前に止め、書込みの 
 
 it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添えず、起点と経路を固定して保存する", async () => {
   const { resume, chat } = await setup();
+  const treeIds = ["mention", "note"];
+  claim = () => ({
+    ...claimed,
+    bundle: {
+      ...claimed.bundle,
+      userMessage: { ...user, mentionedSceneIds: treeIds },
+      turn: { ...claimed.bundle.turn, mentionedSceneIds: treeIds },
+    },
+  });
   const { chatContextPreparationComposition } =
     await import("@/application/composition/chatContextPreparationComposition");
   const planner = await import("@/features/chat/context/prepareTurn");
@@ -595,7 +604,7 @@ it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添
     effectiveSceneId: "origin",
     omitUnboundedConversationContext: true,
     commandInstruction: "元の指示",
-    mentionedSceneIds: ["mention"],
+    mentionedSceneIds: treeIds,
     mentionedCodexIds: ["codex"],
   });
   expect(input.messages.map(({ id }: ChatMessage) => id)).toEqual([
@@ -633,7 +642,11 @@ it("ACK の成功まで文脈も送信も待ち、選択中の関係の道を添
       "session",
       "user",
       user.content,
-      expect.objectContaining({ id: user.id, createdAt: user.createdAt }),
+      expect.objectContaining({
+        id: user.id,
+        createdAt: user.createdAt,
+        metadata: JSON.stringify({ mentioned_scene_ids: treeIds }),
+      }),
     ],
     [
       "session",
