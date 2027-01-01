@@ -41,11 +41,19 @@ type Owner = Parameters<typeof createMainAgentApprovalExchange>[0] & {
   senderIsCurrent(): boolean;
 };
 
+interface DetachedOptions {
+  detached: true;
+  beforeApproval?: () => Promise<void>;
+}
+
 interface HeldApproval {
   name: string;
   executionId: string;
   signal?: AbortSignal;
   detached?: {
+    beforeApproval?: DetachedOptions["beforeApproval"];
+    expiresAtMs?: number;
+    recordFailed?: true;
     opened(interactionId?: string): void;
     dropWait?(): void;
     expired?: true;
@@ -58,12 +66,14 @@ interface ApprovalSettlement<Result = AgentApprovalBeginResult> {
   grant: AgentApprovalGrant | undefined;
 }
 
+export type DetachedSettlement = ApprovalSettlement<
+  AgentApprovalBeginResult | { kind: "expired" }
+> & { recordFailed?: true };
+
 interface DetachedApproval {
   /** 回答の受け口を登録した ID。開く前に決着した時は undefined。 */
   opened: Promise<string | undefined>;
-  completion: Promise<
-    ApprovalSettlement<AgentApprovalBeginResult | { kind: "expired" }>
-  >;
+  completion: Promise<DetachedSettlement>;
 }
 
 export function createMastraApproval(
@@ -160,7 +170,24 @@ export function createMastraApproval(
             const { detached } = entry;
             if (!detached) return open(run, signal);
             detachedCalls.set(toolCallId, entry);
-            return open({ ...run, detached: true }, signal)
+            const recordFailure = run.recordDetachedApprovalFailure;
+            return open(
+              {
+                ...run,
+                detached: true,
+                recordDetachedApprovalFailure:
+                  recordFailure &&
+                  (() => {
+                    detached.recordFailed = true;
+                    recordFailure();
+                  }),
+                async beforeApproval(expiresAtMs) {
+                  detached.expiresAtMs = expiresAtMs;
+                  await detached.beforeApproval?.();
+                },
+              },
+              signal,
+            )
               .then((result) => {
                 if (result.kind !== "timeout" || !result.expired) return result;
                 // 通常の timeout は再開待ち (suspended) になるので渡さない。
@@ -188,13 +215,13 @@ export function createMastraApproval(
     name: string,
     executionId: string | undefined,
     toolCallId: string,
-    options: { detached: true },
+    options: DetachedOptions,
   ): Promise<DetachedApproval | undefined>;
   async function begin(
     name: string,
     executionId: string | undefined,
     toolCallId: string,
-    options?: { detached: true },
+    options?: DetachedOptions,
   ): Promise<ApprovalSettlement | DetachedApproval | undefined> {
     const entry = held.get(toolCallId);
     if (!entry || entry.name !== name || entry.executionId !== executionId)
@@ -208,15 +235,22 @@ export function createMastraApproval(
       });
       return {
         result,
+        ...(entry.detached?.recordFailed && { recordFailed: true as const }),
         stillApproved: () =>
-          entry.signal?.aborted === false && owner.senderIsCurrent(),
+          entry.signal?.aborted === false &&
+          owner.senderIsCurrent() &&
+          (entry.detached?.expiresAtMs === undefined ||
+            Date.now() < entry.detached.expiresAtMs),
         grant: result.kind === "approved" ? result.grant : undefined,
       };
     };
     if (!options?.detached) return settle();
 
     const opened = new Promise<string | undefined>((resolve) => {
-      entry.detached = { opened: resolve };
+      entry.detached = {
+        opened: resolve,
+        beforeApproval: options.beforeApproval,
+      };
     });
     const completion = settle()
       .then((settled) =>
@@ -247,7 +281,7 @@ export function createMastraApproval(
 
 export function mastraApprovalText(
   language: string,
-  result?: AgentApprovalBeginResult,
+  result?: AgentApprovalBeginResult | { kind: "expired" },
 ) {
   const locale = language.startsWith("ja") ? "ja" : "en";
   const gate = AGENT_APPROVAL_FIXED_TEXT_LOCALES[locale];

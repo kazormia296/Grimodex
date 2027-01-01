@@ -1,0 +1,773 @@
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import { ContextWindowExceededError } from "../shared/turnPayloadFinalizer.js";
+import { deferred } from "../test-fixtures/deferred.js";
+import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
+import { consumeAndBindAgentAuthorityCapability } from "./ipc.js";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
+import type { MastraTurnOwnerOptions } from "./mastraTurnOwner.js";
+import { fixture, projectId } from "./mastraTurnOwner.stopWrite.testSupport.js";
+
+vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: () => null },
+  ipcMain: { handle: vi.fn() },
+}));
+vi.mock("./shellCommands.js", () => ({
+  buildShellCommandHandlers: () => ({}),
+  registerShellBridgeHandlers: vi.fn(),
+}));
+
+afterEach(() => vi.useRealTimers());
+const pending =
+  "この書き換えは作者の承認待ちで、まだ実行されていません。同じ書き換えをもう一度出してはいけません。この結果に依らない手順を先に進めてください。結果は後で知らせます。";
+const remove = {
+  id: "delete",
+  name: "delete_event",
+  input: { eventId: "e1" },
+} as const;
+const tree = {
+  id: "tree",
+  name: "apply_ai_tree_plan",
+  input: scaffold,
+} as const;
+const ask = {
+  id: "ask",
+  name: "ask_user",
+  input: {
+    questions: [{ question: "Which?", kind: "single", options: ["A", "B"] }],
+  },
+} as const;
+const task = (taskId: string, status: string) => ({
+  taskId,
+  title: taskId,
+  status,
+  version: 0,
+  criterion: null,
+  expectsWrite: false,
+  statusReason: null,
+  doneBy: null,
+});
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const written = {
+  name: remove.name,
+  resultSummary: "delete_event completed",
+  undoId: "undo-first",
+  content: { entityId: "write-1", undoJournalId: "undo-first" },
+};
+
+function setup(
+  calls: (
+    | NonNullable<Parameters<typeof fixture>[0]>[number]
+    | { id: string; name: "get_session_plan"; input: object }
+  )[] = [remove],
+  settings: {
+    omit?: string;
+    lateResult?: boolean;
+    holdLoop?: boolean;
+  } = {},
+) {
+  const { approval, wiring, close, begin } = approvalFixture(false);
+  const { recorder } = approval;
+  const registered = deferred<void>();
+  const notify = approval.runs.opened;
+  vi.spyOn(approval.runs, "opened").mockImplementation((call) => {
+    notify(call);
+    registered.resolve();
+  });
+  const failed = vi.fn();
+  const resolve = recorder.resolveRun;
+  recorder.resolveRun = (key) => {
+    const run = resolve(key);
+    return run.kind === "recorded"
+      ? { ...run, recordDetachedApprovalFailure: failed }
+      : run;
+  };
+  const loopEnd = deferred<void>();
+  const toolStarted = deferred<void>();
+  const release = deferred<void>();
+  let deliver = () => {};
+  const { omit } = settings;
+  const overrides = {
+    approval,
+    sessionPlanToolsOpen: omit !== "plan flag",
+    detachedApprovalOpen: omit !== "flag",
+    ...(omit === "recording" && {
+      runRecording: {
+        legacyRunRecording: { enabled: false as const },
+        shutdown: async () => undefined,
+      },
+    }),
+    loadRuntime: async () => {
+      const runtime = await import("./mastra/agentRuntime.js");
+      return {
+        createMastraAgentRuntime: () => ({
+          async runTurn(input) {
+            const result = await runtime.createMastraAgentRuntime().runTurn({
+              ...input,
+              onToolStart(event) {
+                input.onToolStart?.(event);
+                toolStarted.resolve();
+              },
+              onToolResult(event) {
+                if (settings.lateResult)
+                  deliver = () => input.onToolResult?.(event);
+                else input.onToolResult?.(event);
+              },
+            });
+            loopEnd.resolve();
+            if (settings.holdLoop) await release.promise;
+            return result;
+          },
+        }),
+      };
+    },
+  } satisfies Partial<MastraTurnOwnerOptions>;
+  const h = fixture(
+    calls.filter((call) => call.name !== "get_session_plan"),
+    "",
+    overrides,
+  );
+  if (omit === "hold")
+    vi.spyOn(approval.runs, "holdForMain").mockReturnValue(false);
+  const version = vi.fn(() => 1);
+  const read = h.backend.dbExecute;
+  h.backend.dbExecute = async (sql, ...rest) => {
+    if (!sql.includes("event_card")) return read(sql, ...rest);
+    return JSON.stringify({
+      __grimodexDbResultKind: "read",
+      rows: [
+        { kind: "event", id: "e1", value: version(), total: 2 },
+        {
+          kind: "event_card",
+          id: "e1",
+          value: JSON.stringify({
+            title: "event",
+            note: null,
+            kind: null,
+            precision: null,
+            startGranularity: null,
+            endGranularity: null,
+            startTime: null,
+            endTime: null,
+            startMinute: null,
+            endMinute: null,
+            primaryCodexId: null,
+            locationCodexId: null,
+            revealSceneId: null,
+          }),
+          total: 2,
+        },
+      ],
+    });
+  };
+  const links = vi.fn(async (_input: Record<string, unknown>) => '"recorded"');
+  const work = vi.fn(async (payload: unknown) => {
+    const input = payload as Record<string, unknown>;
+    switch (input.op) {
+      case "proposal_candidate":
+        return JSON.stringify({ taskId: omit === "candidate" ? null : "one" });
+      case "read_plan": {
+        if (omit === "read") throw new Error();
+        return JSON.stringify({
+          planId: "p",
+          version: 1,
+          tasks: [
+            task("one", "in_progress"),
+            task("other", omit === "other" ? "blocked" : "ready"),
+          ],
+        });
+      }
+      case "record_task_link":
+        return links(input);
+      default:
+        return "0";
+    }
+  });
+  Object.assign(h.backend, {
+    agentEventDeleteCheckMain: () => "deletable",
+    eventGetVersion: async () => "1",
+    agentEventDelete: h.writer,
+    sessionWorkMain: work,
+  });
+  const model = vi.spyOn(h.backend, "sendAgentMessage");
+  model.mockResolvedValueOnce(
+    JSON.stringify({
+      blocks: calls.map((call) => ({ type: "tool_use", ...call })),
+      stopReason: "tool_use",
+    }),
+  );
+  model.mockResolvedValue(
+    JSON.stringify({
+      blocks: [{ type: "text", content: "done" }],
+      stopReason: "end_turn",
+    }),
+  );
+  const open = vi.mocked(recorder.openApproval);
+  const answer = (decision: "approved" | "rejected" = "approved", index = 0) =>
+    wiring.answer({
+      senderId: 7,
+      projectId,
+      interactionId: open.mock.calls[index]![0].interactionId,
+      decision,
+    });
+  const start = () => {
+    const result = h.start();
+    result.catch(() => undefined);
+    onTestFinished(async () => {
+      h.stop();
+      release.resolve();
+      await result.catch(() => undefined);
+    });
+    return result;
+  };
+  const opened = async (detached = true) => {
+    await registered.promise;
+    await tick();
+    expect(approval.waits.size).toBe(1);
+    expect(open.mock.calls[0]![0].detached).toBe(detached || undefined);
+  };
+  const outcomes = () => links.mock.calls.map(([input]) => input.outcome);
+  const notIssued = () => {
+    expect(recorder.updateToolCall).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ capabilityState: "issued" }),
+    );
+    expect(h.bindWriteCapability).not.toHaveBeenCalled();
+    expect(h.writer).not.toHaveBeenCalled();
+  };
+  return {
+    ...h,
+    start,
+    opened,
+    answer,
+    open,
+    outcomes,
+    links,
+    work,
+    loopEnd: loopEnd.promise,
+    toolStarted: toolStarted.promise,
+    release,
+    deliver: () => deliver(),
+    version,
+    model,
+    recorder,
+    notIssued,
+    close,
+    begin,
+    failed,
+  };
+}
+
+it("承認待ち中に読み取りと本文提案が進み、loop の途中に承認して一度だけ書く", async () => {
+  const h = setup([
+    remove,
+    { id: "plan", name: "get_session_plan", input: {} },
+    {
+      id: "body",
+      name: "propose_scene_body",
+      input: { sceneId: "scene", text: "draft", mode: "append" },
+    },
+  ]);
+  const turn = h.start();
+  await h.opened();
+  const q = await h.question;
+  expect(q.toolName).toBe("propose_scene_body");
+  expect(
+    h.work.mock.calls.filter(
+      ([input]) => (input as { op: string }).op === "read_plan",
+    ),
+  ).toHaveLength(2);
+  expect(h.answer()).toBe("accepted");
+  expect(h.answer()).not.toBe("accepted");
+  await h.owner.answer(h.context, {
+    requestId: q.requestId,
+    result: {
+      name: q.toolName,
+      toolCallId: q.toolCallId,
+      summary: "proposal",
+      content: { stagingId: "draft" },
+      tokensUsed: 1,
+    },
+  });
+  await expect(turn).resolves.toMatchObject({
+    loopResult: {
+      stoppedReason: "completed",
+      toolCallRecords: [
+        written,
+        { name: "get_session_plan" },
+        { name: "propose_scene_body" },
+      ],
+    },
+  });
+  expect(h.writer).toHaveBeenCalledOnce();
+  expect(h.outcomes()).toEqual(["pending_approval", "confirmed"]);
+  expect(h.links.mock.calls[0]![0]).toEqual({
+    projectId,
+    chatSessionId: "chat",
+    op: "record_task_link",
+    kind: "tool_call",
+    refId: h.open.mock.calls[0]![0].interactionId,
+    taskId: "one",
+    effect: "destructive",
+    outcome: "pending_approval",
+  });
+});
+
+it.each([false, true])(
+  "loop 後の承認まで回を開け、遅い onToolResult でも決着を保つ: %s",
+  async (lateResult) => {
+    const h = setup([remove], { lateResult, holdLoop: lateResult });
+    const turn = h.start();
+    await h.opened();
+    await h.loopEnd;
+    await tick();
+    expect(h.owner.activeTurnCount()).toBe(1);
+    expect(h.model.mock.calls[1]![0]).toMatchObject({
+      messages: expect.arrayContaining([
+        {
+          role: "tool_result",
+          toolUseId: remove.id,
+          content: pending,
+          isError: false,
+        },
+      ]),
+    });
+    expect(h.answer()).toBe("accepted");
+    if (lateResult) {
+      await vi.waitFor(() => expect(h.outcomes()).toContain("confirmed"));
+      h.deliver();
+      h.release.resolve();
+    }
+    await expect(turn).resolves.toMatchObject({
+      loopResult: { stoppedReason: "completed", toolCallRecords: [written] },
+    });
+    expect(h.writer).toHaveBeenCalledOnce();
+    expect(h.bindWriteCapability.mock.calls[0]![1]).toMatchObject({
+      executionId: h.open.mock.calls[0]![0].executionId,
+      toolCallId: remove.id,
+    });
+  },
+);
+
+it.each(["rejected", "expired", "superseded"])(
+  "%s は発行せず、返事は完了する",
+  async (why) => {
+    if (why === "expired")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = setup();
+    const turn = h.start();
+    await h.opened();
+    await h.loopEnd;
+    if (why === "expired")
+      await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+    else {
+      if (why === "superseded") h.version.mockReturnValue(2);
+      expect(h.answer(why === "rejected" ? "rejected" : "approved")).toBe(
+        "accepted",
+      );
+    }
+    await expect(turn).resolves.toMatchObject({
+      loopResult: {
+        stoppedReason: "completed",
+        toolCallRecords: [
+          {
+            resultSummary:
+              AGENT_RUN_FIXED_TEXT_LOCALES.ja[
+                why === "rejected" ? "rejected" : "notExecuted"
+              ],
+          },
+        ],
+      },
+    });
+    expect(h.outcomes()).toEqual([
+      "pending_approval",
+      why === "rejected" ? "rejected" : "failed",
+    ]);
+    if (why !== "rejected")
+      expect(h.recorder.invalidateApproval).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: why }),
+      );
+    expect(h.recorder.interruptForApprovalTimeout).not.toHaveBeenCalled();
+    h.notIssued();
+  },
+);
+
+it.each(["opened", "loop", "returned", "native"])(
+  "停止は待ちを閉じてから集計する: %s",
+  async (when) => {
+    const h = setup([remove], { holdLoop: when === "loop" });
+    const write = deferred<string>();
+    if (when === "native") h.writer.mockReturnValueOnce(write.promise);
+    if (when === "opened")
+      h.links.mockImplementationOnce(async () => {
+        h.stop();
+        return '"recorded"';
+      });
+    const turn = h.start();
+    if (when !== "opened") {
+      await h.opened();
+      await h.loopEnd;
+      if (when === "native") {
+        h.answer();
+        await vi.waitFor(() => expect(h.writer).toHaveBeenCalledOnce());
+      }
+      expect(h.stop()).toBe(true);
+      h.release.resolve();
+      await tick();
+      if (when === "native") {
+        expect(h.owner.activeTurnCount()).toBe(1);
+        write.resolve(JSON.stringify(written.content));
+      }
+    }
+    await expect(turn).resolves.toMatchObject({
+      loopResult: {
+        stoppedReason: "aborted",
+        ...(when === "native" && { toolCallRecords: [written] }),
+      },
+    });
+    expect(h.outcomes()).toEqual([
+      "pending_approval",
+      when === "native" ? "confirmed" : "failed",
+    ]);
+    if (when !== "native") h.notIssued();
+  },
+);
+
+it.each(["failure", "overflow"])(
+  "%s で未回答を閉じ、開始した分は結果を待つ",
+  async (reason) => {
+    for (const started of [false, true]) {
+      const h = setup([remove], { holdLoop: true });
+      const write = deferred<string>();
+      h.writer.mockReturnValueOnce(write.promise);
+      const turn = h.start();
+      await h.opened();
+      await h.loopEnd;
+      if (started) {
+        h.answer();
+        await vi.waitFor(() => expect(h.writer).toHaveBeenCalledOnce());
+      }
+      h.release.reject(
+        reason === "failure"
+          ? new Error("failed")
+          : new ContextWindowExceededError({
+              systemTokens: 0,
+              conversationTokens: 32001,
+              toolTokens: 0,
+              envelopeTokens: 0,
+              safetyMarginTokens: 0,
+              inputTokens: 32001,
+              outputReservedTokens: 0,
+              reservedTotalTokens: 32001,
+              remainingTokens: -1,
+            }),
+      );
+      await tick();
+      if (started) expect(h.owner.activeTurnCount()).toBe(1);
+      write.resolve(JSON.stringify(written.content));
+      if (reason === "overflow")
+        await expect(turn).resolves.toMatchObject({
+          status: "context-window-exceeded",
+        });
+      else await expect(turn).rejects.toThrow();
+      expect(h.outcomes()).toEqual([
+        "pending_approval",
+        started ? "confirmed" : "failed",
+      ]);
+      expect(h.owner.activeTurnCount()).toBe(0);
+      expect(h.answer()).not.toBe("accepted");
+    }
+  },
+);
+
+for (const second of [{ ...remove, id: "second" }, tree, ask]) {
+  it.each([false, true])(
+    `同じ応答の ${second.name} は決着後だけ開く: 停止 %s`,
+    async (stop) => {
+      const h = setup([remove, second]);
+      const recorded = deferred<string>();
+      h.links
+        .mockResolvedValueOnce('"recorded"')
+        .mockReturnValueOnce(recorded.promise);
+      const question = vi.fn();
+      void h.question.then(question);
+      const turn = h.start();
+      await h.opened();
+      await tick();
+      if (stop) h.stop();
+      else h.answer();
+      await vi.waitFor(() => expect(h.links).toHaveBeenCalledTimes(2));
+      expect(h.begin).toHaveBeenCalledOnce();
+      expect(question).not.toHaveBeenCalled();
+      recorded.resolve('"recorded"');
+      if (!stop) {
+        if (second === ask) {
+          const q = await h.question;
+          await h.owner.answer(h.context, {
+            requestId: q.requestId,
+            result: {
+              name: q.toolName,
+              toolCallId: q.toolCallId,
+              summary: "done",
+              tokensUsed: 1,
+              content: {},
+            },
+          });
+        } else {
+          await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
+          expect(h.open.mock.calls[1]![0].detached).toBeUndefined();
+          h.answer("rejected", 1);
+        }
+      }
+      await expect(turn).resolves.toMatchObject({
+        loopResult: { stoppedReason: stop ? "aborted" : "completed" },
+      });
+      if (stop) {
+        expect(h.begin).toHaveBeenCalledOnce();
+        expect(question).not.toHaveBeenCalled();
+      }
+    },
+  );
+}
+
+it.each(["changed", "ttl"])(
+  "先行の同じ対象への書込みの後に照合する: %s",
+  async (why) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const h = setup([
+      remove,
+      {
+        id: "update",
+        name: "update_event",
+        input: { eventId: "e1", title: "changed" },
+      },
+    ]);
+    const write = deferred<string>();
+    const update = vi.fn(() => write.promise);
+    h.backend.agentEventUpdate = update;
+    const turn = h.start();
+    await h.opened();
+    try {
+      await vi.waitFor(() => expect(update).toHaveBeenCalledOnce());
+      const before = h.version.mock.calls.length;
+      expect(h.answer()).toBe("accepted");
+      await tick();
+      expect(h.version).toHaveBeenCalledTimes(before);
+      if (why === "changed") h.version.mockReturnValue(2);
+      else vi.setSystemTime(Date.now() + 61_000);
+    } finally {
+      write.resolve(
+        JSON.stringify({ entityId: "e1", undoJournalId: "update" }),
+      );
+    }
+    await turn;
+    if (why === "changed")
+      expect(h.recorder.invalidateApproval).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: "superseded" }),
+      );
+    expect(h.writer).not.toHaveBeenCalled();
+    expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+  },
+);
+
+it.each(["slow", "throw", "refused"])(
+  "結び付けを追い越さず、失敗時はその場で待つ: %s",
+  async (mode) => {
+    const h = setup();
+    const first = deferred<string>();
+    h.links.mockReturnValueOnce(first.promise);
+    const turn = h.start();
+    await h.opened();
+    await vi.waitFor(() => expect(h.links).toHaveBeenCalledOnce());
+    if (mode === "slow") {
+      h.answer();
+      await tick();
+      expect(h.links).toHaveBeenCalledOnce();
+      first.resolve('"unchanged"');
+    } else {
+      if (mode === "throw") first.reject(new Error());
+      else first.resolve('"refused"');
+      await tick();
+      expect(h.model).toHaveBeenCalledOnce();
+      h.answer();
+    }
+    await expect(turn).resolves.toMatchObject({
+      loopResult: { toolCallRecords: [written] },
+    });
+    expect(h.writer).toHaveBeenCalledOnce();
+    if (mode === "slow")
+      expect(h.outcomes()).toEqual(["pending_approval", "confirmed"]);
+    else
+      expect(h.model.mock.calls[1]![0]).toMatchObject({
+        messages: expect.arrayContaining([
+          expect.objectContaining({
+            toolUseId: remove.id,
+            content: JSON.stringify(written.content),
+          }),
+        ]),
+      });
+  },
+);
+
+it.each([
+  "flag",
+  "plan flag",
+  "tree",
+  "recording",
+  "hold",
+  "candidate",
+  "other",
+  "read",
+  "question",
+])("条件が欠けたら切り出さない: %s", async (omit) => {
+  const h = setup([omit === "tree" ? tree : remove], { omit });
+  if (omit === "question") {
+    h.model
+      .mockReset()
+      .mockImplementationOnce(async () => {
+        const askFirst = h.owner.requestUiTool(
+          "00000000-0000-4000-8000-00000000000a",
+          ask.id,
+          ask.name,
+          ask.input,
+        );
+        void askFirst.catch(() => undefined);
+        await h.question;
+        return JSON.stringify({
+          blocks: [{ type: "tool_use", ...remove }],
+          stopReason: "tool_use",
+        });
+      })
+      .mockResolvedValue(
+        JSON.stringify({
+          blocks: [{ type: "text", content: "done" }],
+          stopReason: "end_turn",
+        }),
+      );
+  }
+  const turn = h.start();
+  if (omit === "question") {
+    const q = await h.question;
+    await h.toolStarted;
+    expect(h.open).not.toHaveBeenCalled();
+    await h.owner.answer(h.context, {
+      requestId: q.requestId,
+      result: {
+        name: q.toolName,
+        toolCallId: q.toolCallId,
+        summary: "done",
+        tokensUsed: 1,
+        content: {},
+      },
+    });
+  }
+  if (omit === "hold" || omit === "recording") {
+    await turn;
+    expect(h.open).not.toHaveBeenCalled();
+  } else {
+    await h.opened(false);
+    h.answer("rejected");
+    await turn;
+  }
+  if (omit === "flag" || omit === "plan flag")
+    expect(h.work).not.toHaveBeenCalled();
+  expect(h.links).not.toHaveBeenCalled();
+  h.notIssued();
+});
+
+it.each(["switch", "sender", "profile", "quit"])(
+  "loop 後の強制中断: %s",
+  async (reason) => {
+    const h = setup();
+    const turn = h.start();
+    await h.opened();
+    await h.loopEnd;
+    if (reason === "switch") await h.owner.quiesceForWorkspaceSwitch();
+    if (reason === "sender") h.context.sender.emit("destroyed");
+    if (reason === "profile") await h.owner.quiesceForProfileEgress();
+    if (reason === "quit") await h.owner.shutdown();
+    await expect(turn).rejects.toThrow(/ABORTED/);
+    await tick();
+    expect(h.close).toHaveBeenCalledWith(expect.anything(), "interrupted");
+    expect(h.answer()).not.toBe("accepted");
+    expect(h.outcomes()).toEqual(["pending_approval"]);
+    h.notIssued();
+  },
+);
+
+it("許可の消費後でも Native に渡す前に受付から60秒を過ぎたら書かない", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const h = setup();
+  h.bindWriteCapability.mockImplementationOnce(async (...args) => {
+    const bound = await consumeAndBindAgentAuthorityCapability(...args);
+    vi.setSystemTime(Date.now() + 61_000);
+    return bound;
+  });
+  const turn = h.start();
+  await h.opened();
+  h.answer();
+  await turn;
+  expect(h.bindWriteCapability).toHaveBeenCalledOnce();
+  expect(h.writer).not.toHaveBeenCalled();
+  expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+});
+
+it("承認の記録に失敗したら未決着を記録して次回の回収に残す", async () => {
+  const h = setup();
+  vi.mocked(h.recorder.decideApproval).mockRejectedValueOnce(new Error());
+  const turn = h.start();
+  await h.opened();
+  await h.loopEnd;
+  h.answer();
+  await turn;
+  expect(h.failed).toHaveBeenCalledOnce();
+  expect(h.outcomes()).toEqual(["pending_approval"]);
+  h.notIssued();
+});
+
+it("承認の記録中に停止したら許可を発行しない", async () => {
+  const h = setup();
+  const decide = vi.mocked(h.recorder.decideApproval);
+  const original = decide.getMockImplementation()!;
+  decide.mockImplementationOnce(async (input) => {
+    const result = await original(input);
+    h.stop();
+    return result;
+  });
+  const turn = h.start();
+  await h.opened();
+  await h.loopEnd;
+  h.answer();
+  await expect(turn).resolves.toMatchObject({
+    loopResult: { stoppedReason: "aborted" },
+  });
+  expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+  h.notIssued();
+});
+
+it("確定の結び付けに失敗しても成功済みの結果を失わない", async () => {
+  const h = setup();
+  h.links
+    .mockResolvedValueOnce('"recorded"')
+    .mockRejectedValueOnce(new Error());
+  const turn = h.start();
+  await h.opened();
+  h.answer();
+  await expect(turn).resolves.toMatchObject({
+    loopResult: { toolCallRecords: [written] },
+  });
+  expect(h.writer).toHaveBeenCalledOnce();
+  expect(h.outcomes()).toEqual(["pending_approval", "confirmed"]);
+});
+
+it("Native の戻りを失った時だけ unknown にする", async () => {
+  const h = setup();
+  h.writer.mockRejectedValueOnce(new Error("unknown"));
+  const turn = h.start();
+  await h.opened();
+  h.answer();
+  await turn;
+  expect(h.outcomes()).toEqual(["pending_approval", "unknown"]);
+  expect(h.writer).toHaveBeenCalledOnce();
+});

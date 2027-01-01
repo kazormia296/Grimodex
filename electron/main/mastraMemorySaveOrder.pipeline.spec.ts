@@ -101,7 +101,7 @@ type Write = {
   }[];
 };
 
-async function fixture(open = true, emptyResource = false) {
+async function fixture(open = true, emptyResource = false, detached = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "memory-order-"));
   const appData = path.join(root, "app");
   await mkdir(appData);
@@ -313,6 +313,7 @@ async function fixture(open = true, emptyResource = false) {
       return true;
     },
     open,
+    ...(detached && { sessionPlanToolsOpen: true, detachedApprovalOpen: true }),
     backend,
     profile,
     memoryOwner,
@@ -1641,6 +1642,178 @@ it.each([
 
     await f.finish(request, f.context, "completed", result);
     await verifyWrites({ ...f, request });
+  },
+  60_000,
+);
+
+it.each(["approved", "expired", "stopped"] as const)(
+  "切り出した承認を待つ間に段と返事を保存し、決着後に回を閉じる: %s",
+  async (decision) => {
+    const f = await fixture(true, false, true);
+    const { projectId, native, context, db } = f;
+    const request = { ...f.request, tools: ["delete_event"] as const };
+    await native.authorMemorySettingSet!(f.workspace, projectId, {
+      key: "workingMemory",
+      value: true,
+    });
+    const work = (payload: object) =>
+      native.sessionWorkMain!({
+        projectId,
+        chatSessionId: request.chatSessionId,
+        ...payload,
+      });
+    await work({
+      op: "update_plan_agent",
+      update: {
+        kind: "add_tasks",
+        planId: "plan",
+        tasks: [
+          { taskId: "a", title: "A", expectsWrite: true },
+          { taskId: "b", title: "B", expectsWrite: false },
+        ],
+      },
+    });
+    await work({
+      op: "set_task_status_agent",
+      taskId: "a",
+      expectedTaskVersion: 0,
+      status: "in_progress",
+    });
+    const eventId = randomUUID();
+    await native.agentEventCreate!({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: randomUUID(),
+          sessionId: "writer",
+          executionId: randomUUID(),
+          mainOwnedProvenanceId: randomUUID(),
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: "Event",
+      startTime: 0,
+    });
+    const remove = vi.spyOn(native, "agentEventDelete");
+    const generation = vi.spyOn(f.memoryOwner, "withTurn");
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          {
+            type: "tool_use",
+            id: "delete",
+            name: "delete_event",
+            input: { eventId },
+          },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+    const turn = f.generate(request);
+    onTestFinished(async () => {
+      f.owner.forceStopForProfileEgress();
+      await turn.catch(() => undefined);
+    });
+    await Promise.race([
+      vi.waitFor(() => expect(f.approvalNotice).toHaveBeenCalledOnce(), {
+        timeout: 30_000,
+      }),
+      turn.then(() => {
+        throw new Error("承認が開かなかった");
+      }),
+    ]);
+    const { interactionId } = f.approvalNotice.mock.calls[0]![2] as {
+      interactionId: string;
+    };
+    expect((await f.run())?.status).toBe("running");
+    await generation.mock.results[0]!.value;
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.owner.activeTurnCount()).toBe(1);
+    expect((await f.run())?.status).toBe("running");
+    await verifyWrites(f);
+    // SDK の返事の ID は、開始要求の chatMessageId とは別。
+    expect(
+      await db
+        .prepare(
+          "SELECT content FROM chat_messages WHERE session_id=? AND role='assistant'",
+        )
+        .all(request.chatSessionId),
+    ).toContainEqual({ content: expect.stringContaining("response") });
+    expect(
+      await db.prepare("SELECT checkpoint_step FROM agent_runs").get(),
+    ).toMatchObject({ checkpoint_step: 1 });
+    const interaction = () =>
+      db
+        .prepare(
+          "SELECT status FROM agent_run_interactions WHERE interaction_id=?",
+        )
+        .get(interactionId);
+    const link = () =>
+      db
+        .prepare(
+          "SELECT outcome FROM session_work_task_links WHERE task_id='a' AND ref_id=?",
+        )
+        .get(interactionId);
+    expect(await interaction()).toEqual({ status: "pending" });
+    expect(await link()).toEqual({ outcome: "pending_approval" });
+    expect(remove).not.toHaveBeenCalled();
+    const stopped = decision === "stopped";
+    const approved = decision === "approved";
+    if (stopped) {
+      expect(f.owner.cancel(context, { turnId: request.turnId })).toMatchObject(
+        { found: true },
+      );
+    } else {
+      const clock =
+        !approved &&
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30 * 60_000);
+      try {
+        expect(
+          f.approval.answer({
+            senderId: context.sender.id,
+            projectId,
+            interactionId,
+            decision: "approved",
+          }),
+        ).toBe(approved ? "accepted" : "unknown");
+      } finally {
+        if (clock) clock.mockRestore();
+      }
+    }
+    const result = await turn;
+    expect(result).toMatchObject({
+      status: "completed",
+      memorySaved: true,
+      loopResult: { stoppedReason: stopped ? "aborted" : "completed" },
+    });
+    await f.finish(
+      request,
+      context,
+      stopped ? "author_stop" : "completed",
+      result,
+    );
+    expect(await interaction()).toEqual({
+      status: approved ? "resolved" : stopped ? "cancelled" : "expired",
+    });
+    expect(await link()).toEqual({
+      outcome: approved ? "confirmed" : "failed",
+    });
+    expect(remove).toHaveBeenCalledTimes(approved ? 1 : 0);
+    expect(
+      await db.prepare("SELECT id FROM events WHERE id=?").all(eventId),
+    ).toHaveLength(approved ? 0 : 1);
+    if (stopped) {
+      const next = {
+        ...request,
+        turnId: randomUUID(),
+        chatMessageId: randomUUID(),
+        userMessageId: randomUUID(),
+      };
+      const following = await f.generate(next);
+      expect(following.status).toBe("completed");
+      await f.finish(next, context, "completed", following);
+    }
   },
   60_000,
 );
