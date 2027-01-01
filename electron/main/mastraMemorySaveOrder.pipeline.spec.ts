@@ -1221,7 +1221,7 @@ it.each([
     const resultDigest = (text: string) =>
       `sha256:${createHash("sha256").update(JSON.stringify(text)).digest("hex")}`;
     const rejected = AGENT_RUN_FIXED_TEXT_LOCALES[language].rejected;
-    const checkSend = ({ messages }: AgentWireArgs, recalled = false) => {
+    const checkSend = ({ messages }: AgentWireArgs) => {
       expect(JSON.stringify(messages).includes(synopsis)).toBe(!memory);
       expect(
         messages.flatMap((m) =>
@@ -1232,14 +1232,7 @@ it.each([
         messages.filter(({ role }) => role === "tool_result"),
       ).toMatchObject([
         ...(memory ? [refusal(large.id, tooLarge)] : []),
-        ...(waits
-          ? [
-              refusal(
-                mixed ? exact.id : large.id,
-                recalled ? resultDigest(rejected) : rejected,
-              ),
-            ]
-          : []),
+        ...(waits ? [refusal(mixed ? exact.id : large.id, rejected)] : []),
         ...(mixed ? [{ toolUseId: read.id, isError: false }] : []),
       ]);
     };
@@ -1314,6 +1307,8 @@ it.each([
         );
         expect(invocations[0].args).toEqual(marker);
         expect(invocations[0].errorText).toBe(resultDigest(tooLarge));
+        if (mixed)
+          expect(invocations[1].errorText).toBe(resultDigest(rejected));
       }
     }
     checkSend(f.send.mock.calls[1]![0]);
@@ -1325,6 +1320,8 @@ it.each([
       })),
     ).toEqual(uses.map(({ name, input }) => ({ name, params: input })));
     if (memory && !fallback) {
+      // 保存した行を次の回に送るのは、要約が働く回。
+      await allowSummary(f);
       const next = {
         ...request,
         turnId: randomUUID(),
@@ -1336,7 +1333,19 @@ it.each([
         status: "completed",
         memorySaved: true,
       });
-      checkSend(f.send.mock.calls[2]![0], true);
+      const sent = f.send.mock.calls[2]![0];
+      expect(f.observe).toHaveBeenCalledTimes(Number(mixed));
+      if (mixed) {
+        // 上限ちょうどの引数は要約の基準を超えるので、行の代わりに要約を送る。
+        const text = JSON.stringify(sent.messages);
+        expect(text).toContain("A note.");
+        expect(text).not.toContain(edge);
+        expect(
+          sent.messages.flatMap((m) =>
+            m.role === "assistant" ? (m.toolUses ?? []) : [],
+          ),
+        ).toEqual([]);
+      } else checkSend(sent);
       await f.finish(next, f.context, "completed", recalled);
     }
   },
@@ -1925,18 +1934,42 @@ it.each([
   }
   if (state === "discarded") {
     const other = f.contextFor(8);
-    for (let i = 0; i < 2; i++) {
+    const system = f.request.messages[0]!;
+    const turns = [
+      // 要約が働かない回は、画面の履歴だけを送る。
+      { summary: false, text: "次の回", reply: "次の返事", stored: [] },
+      // 要約が働く回は、保存した行を読んで送る。捨てた行は入らない。
+      {
+        summary: true,
+        text: "その次の回",
+        reply: "その次の返事",
+        stored: ["次の回", "次の返事"],
+      },
+    ];
+    for (const { summary, text, reply, stored } of turns) {
+      if (summary) await allowSummary(f);
       const next = {
         ...f.request,
         turnId: randomUUID(),
         chatMessageId: randomUUID(),
         userMessageId: randomUUID(),
+        messages: [system, { role: "user" as const, content: text }],
       };
+      f.send.mockResolvedValueOnce(
+        JSON.stringify({
+          blocks: [{ type: "text", content: reply }],
+          stopReason: "end_turn",
+        }),
+      );
       const reads = f.read.mock.calls.length;
-      expect(await f.generate(next, other)).toMatchObject({
-        status: "completed",
-      });
-      expect(f.read.mock.calls.length).toBeGreaterThan(reads);
+      const result = await f.generate(next, other);
+      expect(result).toMatchObject({ status: "completed", memorySaved: true });
+      expect(f.read.mock.calls.length > reads).toBe(summary);
+      expect(
+        f.send.mock.lastCall![0].messages.flatMap((message) =>
+          message.role === "system" ? [] : [message.content],
+        ),
+      ).toEqual([...stored, text]);
       expect(f.writes.at(-1)).toMatchObject({
         runId: (await f.run(next.turnId))?.run_id,
         turnId: next.turnId,
@@ -1944,7 +1977,7 @@ it.each([
       expect(JSON.parse(f.results.at(-1)!)).not.toHaveProperty(
         "refusedNewMessages",
       );
-      await f.finish(next, other);
+      await f.finish(next, other, "completed", result);
     }
     await absent();
   }
