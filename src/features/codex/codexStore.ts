@@ -1044,7 +1044,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 writeContext: redoWrite.acquire(),
               },
             ).catch(async (error: unknown) => {
-              await get().loadEntries({ afterWrite: () => true });
+              await get().loadEntries({
+                afterWrite: () => isCurrentMutationAuthority(authority),
+              });
               throw error;
             });
             recordWrite(captured.id);
@@ -1055,7 +1057,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             set((state) => ({
               entries:
                 !filterType || filterType === captured.type
-                  ? [captured, ...state.entries]
+                  ? [captured, ...withoutEntry(state.entries, captured.id)]
                   : state.entries,
               completionTargets: upsertCompletionTarget(
                 state.completionTargets,

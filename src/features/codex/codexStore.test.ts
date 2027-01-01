@@ -2832,5 +2832,34 @@ describe("codexStore", () => {
         mockEntry.id,
       );
     });
+
+    it("作成のやり直しが一度失敗して読み直しで入った後、もう一度やり直しても項目は一つ", async () => {
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await useCodexStore.getState().create({
+        type: "character",
+        name: mockEntry.name,
+      });
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+
+      mockDeleteCodexEntry.mockResolvedValueOnce(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+      await command.undo();
+
+      // 1 回目のやり直し：作成は DB に入ったが応答が失われ、読み直しで項目が入る。
+      mockCreateCodexEntry.mockRejectedValueOnce(new Error("lost response"));
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await command.redo().catch(() => undefined);
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toEqual([
+        mockEntry.id,
+      ]);
+
+      // 2 回目のやり直しは成功する。同じ項目が二つにならない。
+      mockCreateCodexEntry.mockResolvedValueOnce(mockEntry);
+      await command.redo();
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toEqual([
+        mockEntry.id,
+      ]);
+    });
   });
 });
