@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 
@@ -23,6 +24,8 @@ vi.mock("@/features/tree/treeStore", () => ({
     }) => unknown,
   ) => selector({ updateChronicleDate }),
 }));
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 import { SceneDatePopover } from "./SceneDatePopover";
 
@@ -57,5 +60,36 @@ describe("SceneDatePopover の入力欄の読み込み", () => {
     expect(evaluated.count).toBe(1);
     // 確度の 3 ボタンは入力欄を待たずに操作できる。
     expect(screen.getAllByRole("radio")).toHaveLength(3);
+  });
+});
+
+describe("SceneDatePopover の保存の失敗", () => {
+  it("日付と確度のどちらも、保存に失敗したら知らせる", async () => {
+    updateChronicleDate.mockRejectedValue(new Error("disk full"));
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    render(
+      <SceneDatePopover
+        open
+        onClose={vi.fn()}
+        triggerRef={{ current: trigger }}
+        node={node}
+      />,
+    );
+    const failure = "保存できませんでした。もう一度お試しください。";
+
+    fireEvent.change(
+      await screen.findByLabelText(/startGranularity|開始の粒度/),
+      { target: { value: "year" } },
+    );
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(failure),
+    );
+
+    vi.mocked(toast.error).mockClear();
+    fireEvent.click(screen.getAllByRole("radio")[1]);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(failure),
+    );
   });
 });

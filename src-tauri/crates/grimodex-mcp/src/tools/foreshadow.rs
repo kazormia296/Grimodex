@@ -1,6 +1,7 @@
 //! Foreshadow tools: list_open_foreshadows, get_foreshadow_detail (read);
 //! create_foreshadow, update_foreshadow (write, knowledgeWrite-gated).
 
+use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use schemars;
@@ -297,11 +298,28 @@ pub async fn update_foreshadow(
             None,
         ));
     }
+    let project_id = server.project_id();
+    let visible: bool = server
+        .conn
+        .lock()
+        .map_err(internal_err)?
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM foreshadows f
+                 WHERE f.project_id = ?1 AND f.id = ?2 AND {FORESHADOW_VISIBLE_TO_AI})"
+            ),
+            [&project_id, &id],
+            |row| row.get(0),
+        )
+        .map_err(internal_err)?;
+    if !visible {
+        return Err(internal_err("foreshadow not found in project"));
+    }
     let write = grimodex_db::agent_writes::agent_foreshadow_update_with_request_impl(
         &server.conn,
         grimodex_db::agent_writes::AgentForeshadowUpdatePayload {
             request_id: request_id.to_string(),
-            project_id: server.project_id(),
+            project_id,
             session_id: server.session_id.clone(),
             foreshadow_id: id.clone(),
             base_version: params.base_version,
@@ -589,6 +607,104 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{table} must not be written");
         }
+    }
+
+    fn placed_foreshadow(mode: &str) -> GrimodexServer {
+        let server = make_writable_server();
+        seed_foreshadow(&server, "f1", "Original title");
+        let conn = server.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, context_mode)
+             VALUES ('n1', 'p1', 'note', ?1)",
+            [mode],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO foreshadow_setups (id, foreshadow_id, scene_id) VALUES ('s1', 'f1', 'n1')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        server
+    }
+
+    fn rename(id: &str, base_version: i64) -> UpdateForeshadowParams {
+        serde_json::from_value(serde_json::json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "id": id, "base_version": base_version, "title": "Renamed"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_foreshadow_hidden_matches_missing_without_recording_title() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let server = placed_foreshadow("hidden");
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let mut missing = None;
+        for (id, version) in [("missing", 0), ("f1", 0), ("f1", 9)] {
+            let error = update_foreshadow(&server, rename(id, version))
+                .await
+                .unwrap_err();
+            let reply = serde_json::to_value(error).unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({"code": -32603, "message": "internal error"})
+            );
+            let trace = String::from_utf8(std::mem::take(&mut *log.0.lock().unwrap())).unwrap();
+            assert!(trace.contains("foreshadow not found in project"));
+            assert!(!trace.contains("Original title"));
+            let failure = (reply, trace);
+            assert_eq!(&failure, missing.get_or_insert_with(|| failure.clone()));
+        }
+        let conn = server.conn.lock().unwrap();
+        let row: (String, i64) = conn
+            .query_row(
+                "SELECT title, version FROM foreshadows WHERE id = 'f1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("Original title".into(), 0));
+        for table in ["change_events", "undo_journal", "idempotency_requests"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_foreshadow_visible_manual_note_is_updated() {
+        let server = placed_foreshadow("suppress");
+        let result = update_foreshadow(&server, rename("f1", 0)).await.unwrap();
+        let reply = result_json(&result);
+        assert_eq!(reply["updated"], true);
+        assert_eq!(reply["version"], 1);
+        let conn = server.conn.lock().unwrap();
+        let title: String = conn
+            .query_row("SELECT title FROM foreshadows WHERE id = 'f1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "Renamed");
     }
 
     #[tokio::test]

@@ -1,9 +1,11 @@
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import {
   EVENT_PRECISIONS,
   type EventGranularity,
   type EventPrecision,
 } from "@/db/schema";
+import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import {
   useTreeStore,
   type TreeNodeData,
@@ -51,6 +53,16 @@ export function SceneDateEditor({ node }: SceneDateEditorProps) {
   const cal = calendar ?? FALLBACK_CALENDAR;
   const lang = i18n.language?.startsWith("en") ? "en" : "ja";
 
+  const saveDate = async (patch: ChronicleDatePatch) => {
+    try {
+      await updateChronicleDate(node.id, patch);
+    } catch (error) {
+      if (!notifyIfWorkspaceQuarantined(error)) {
+        toast.error(t("mobileWorkspace.surfaces.codex.saveFailed"));
+      }
+    }
+  };
+
   return (
     <div className="flex flex-shrink-0 flex-col gap-2 border-b border-border bg-muted/30 px-3 py-2.5">
       <span className="text-[11px] font-medium text-muted-foreground">
@@ -68,7 +80,7 @@ export function SceneDateEditor({ node }: SceneDateEditorProps) {
         endGranularity={
           (node.chronicleEndGranularity ?? "none") as EventGranularity
         }
-        onPatch={(p) => void updateChronicleDate(node.id, toChroniclePatch(p))}
+        onPatch={(p) => void saveDate(toChroniclePatch(p))}
         lang={lang}
       />
       <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -76,7 +88,7 @@ export function SceneDateEditor({ node }: SceneDateEditorProps) {
         <select
           value={(node.chroniclePrecision ?? "exact") as EventPrecision}
           onChange={(e) =>
-            void updateChronicleDate(node.id, {
+            void saveDate({
               chroniclePrecision: e.target.value as EventPrecision,
             })
           }

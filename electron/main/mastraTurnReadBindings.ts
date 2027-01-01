@@ -6,6 +6,7 @@ import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
 import type { CoreCodexEntryContext } from "../shared/mastraRead/ports.js";
+import { readAiVisibleForeshadowIds } from "../shared/readDomain/core/foreshadowTools.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
 import { createDbSceneBodyReader } from "../shared/readDomain/core/sceneBody.js";
 import {
@@ -85,6 +86,14 @@ function createTurnReader({
     return { turn, codexEntry };
   }
   return { db, countTokens, readContext };
+}
+
+export async function canResolveForeshadow(
+  options: TurnReadContext,
+  id: string,
+) {
+  const { db } = createTurnReader(options);
+  return (await readAiVisibleForeshadowIds(db, options.projectId, id)).has(id);
 }
 
 export async function canResolveCodexEntry(
