@@ -90,6 +90,7 @@ fn snapshot(rt: &FakeRuntime, run: &str) -> Value {
 async fn raw_reply_and_dispatch_save_the_same_rows() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("reply_parity_cases.json")).unwrap();
     let mut non_object_metrics = Vec::new();
+    let mut saved_rows = std::collections::BTreeMap::new();
     for case in cases {
         let label = format!("{} live={}: {}", case.effect, case.live, case.raw);
         let (rt, start) = case.setup();
@@ -134,6 +135,7 @@ async fn raw_reply_and_dispatch_save_the_same_rows() {
                 saved.saved_count,
                 "{label}"
             );
+            *saved_rows.entry((case.effect, case.live)).or_insert(0) += saved.saved_count;
         }
         assert_eq!(f.finish().status, status, "{label}");
         let mut current = snapshot(&rt, &run);
@@ -148,4 +150,7 @@ async fn raw_reply_and_dispatch_save_the_same_rows() {
         assert_eq!(dispatched, current, "{label}");
     }
     assert_eq!(non_object_metrics, [json!([1]), json!(3)]);
+    // 両方の経路が 0 件で一致しただけの種類を、合格にしない。
+    assert_eq!(saved_rows.len(), 10);
+    assert!(saved_rows.values().all(|n| *n > 0), "{saved_rows:?}");
 }
