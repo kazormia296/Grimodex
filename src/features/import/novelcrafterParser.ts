@@ -438,8 +438,9 @@ function splitNovelBody(
 
   for (const line of lines) {
     // フェンスは場面の本文の中でだけ開く。バッククォートの行は囲みの開き。
-    // 「~」だけの行は小説の場面の区切りに使われるので開かない。~~~ に言語名が
-    // 付いた行だけは開く。閉じるのは同じ記号だけの行（長さは同じか長い）。
+    // 「~」だけの行や飾りの区切り（~~~ ◇ ~~~）は小説の場面の区切りに使われるので開か
+    // ない。~~~ の後ろが言語名の形（英字で始まる一語）の行だけを開く。閉じるのは同じ
+    // 記号だけの行（長さは同じか長い）。
     const delimiter = useFences ? /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line) : null;
     if (delimiter) {
       const marker = delimiter[1];
@@ -448,7 +449,9 @@ function splitNovelBody(
         if (marker.startsWith(fence) && /^[ \t]*$/.test(rest)) fence = "";
       } else if (
         currentScene &&
-        (marker[0] === "`" ? !rest.includes("`") : rest.trim() !== "")
+        (marker[0] === "`"
+          ? !rest.includes("`")
+          : /^[A-Za-z][\w+#.-]*$/.test(rest.trim()))
       ) {
         fence = marker;
       }

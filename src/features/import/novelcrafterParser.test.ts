@@ -526,6 +526,20 @@ by Author
       ]);
     });
 
+    it("飾りの区切り行 ~~~ ◇ ~~~ は場面の区切りのまま、後ろの場面を飲み込まない", () => {
+      const novel = "## Act\n### S1\n~~~ ◇ ~~~\na\n### S2\nb\n~~~";
+      const parsed = parseNovelcrafterZip(makeZip({ "novel.md": novel }));
+      expect(parsed.chapters).toMatchObject([
+        {
+          title: "Act",
+          scenes: [
+            { title: "S1", body: "~~~ ◇ ~~~\na" },
+            { title: "S2", body: "b\n~~~" },
+          ],
+        },
+      ]);
+    });
+
     it("章の直後や最初の場面の前の言語名付きの ~~~ は、フェンスとして開かない", () => {
       const novel =
         "# T\n~~~markdown\n## Act 1\n### S1\n本文\n~~~\n## Act 2\n### Second\nNext";
