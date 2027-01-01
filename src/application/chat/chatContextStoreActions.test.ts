@@ -170,7 +170,7 @@ describe("chatContextStoreActions", () => {
         id: `summary-${id}`,
         sessionId: "session",
         role: "assistant",
-        content: `要約 ${id}`,
+        content: `<!-- gen=${id} source_msg_count=1 last_msg_id=a generated_at=b -->\n\n要約 ${id}`,
         metadata: JSON.stringify({ summary_id: id }),
         createdAt: `2026-01-0${id}T00:00:00.000Z`,
       });
