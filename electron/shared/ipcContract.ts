@@ -943,6 +943,7 @@ export interface NapiBackendLike {
   agentRunFinishFinalizing?(payload: unknown): Promise<string>;
   agentRunFinishWithoutMessages?(payload: unknown): Promise<string>;
   agentRunDiscard?(payload: unknown): Promise<string>;
+  agentRunDiscardUnfinished?(payload: unknown): Promise<string>;
   agentRunClaim?(payload: unknown): Promise<string>;
   agentRunAppendToolCalls?(payload: unknown): Promise<string>;
   agentRunAddAuditExecutionId?(payload: unknown): Promise<string>;

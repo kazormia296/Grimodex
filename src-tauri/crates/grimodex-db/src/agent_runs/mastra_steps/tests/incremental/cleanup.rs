@@ -301,6 +301,36 @@ fn 破棄と置き換えは起点と以前の行を保ち控えの行だけを�
 }
 
 #[test]
+fn author_discard_は中断後の通常破棄と同じく依頼文を残して記憶の途中の返答を消す() {
+    let messages = |direct| {
+        let db = started();
+        save_owned(&db, "origin-user", "user").unwrap();
+        save_owned(&db, "sdk-assistant", "assistant").unwrap();
+        execute(
+            &db,
+            r#"UPDATE chat_messages SET metadata='{"resuming":true}' WHERE id='sdk-assistant';
+               UPDATE agent_runs SET activity_at=datetime('now','-1800 seconds');"#,
+        );
+        assert_eq!(scalar::<i64>(&db, "SELECT count(*) FROM chat_messages"), 2);
+        let request = rows(&db, "id='origin-user'");
+        if direct {
+            runs::discard_unfinished_by_author(&db, &temp_workspace(), "m", 0, false).unwrap();
+            rejected(
+                persist_mastra_step(&db, "owner", step(1)),
+                "AGENT_RUN_TERMINAL",
+            );
+        } else {
+            interrupt(&db);
+            discard(&db, false).unwrap();
+        }
+        let remaining = rows(&db, "1");
+        assert_eq!(remaining, request);
+        remaining
+    };
+    assert_eq!(messages(true), messages(false));
+}
+
+#[test]
 fn 読めない回の破棄は依頼文を残し途中の返答だけを消す() {
     let db = history();
     save_owned(&db, "origin-user", "user").unwrap();
