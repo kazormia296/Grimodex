@@ -2,6 +2,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
+import { clipPreview } from "@/features/editor/beat/placedBeatPreview";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { sceneBeatRanges } from "@/features/attribution/sceneBeatRanges";
 
@@ -118,10 +119,10 @@ function mentionRole(value: unknown): MentionRole {
 function previewLine(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  return trimmed
-    .replace(/[\n\r\t]+/g, " ")
-    .trim()
-    .slice(0, MAX_PREVIEW_CHARS);
+  return clipPreview(
+    trimmed.replace(/[\n\r\t]+/g, " ").trim(),
+    MAX_PREVIEW_CHARS,
+  );
 }
 
 /**

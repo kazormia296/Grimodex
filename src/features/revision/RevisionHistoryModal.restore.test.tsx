@@ -204,6 +204,28 @@ describe("version restore", () => {
     );
   });
 
+  it("補助漢字が 60 文字の境界にある版は、対になった文字だけのプレビューで復元する", async () => {
+    const prefix = "あ".repeat(59);
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "sceneBeat",
+          content: [{ type: "text", text: `${prefix}𠮷` }],
+        },
+      ],
+    });
+    open(null, content);
+    await restore();
+
+    expect(mocks.restore).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content,
+        placedBeatPreview: JSON.stringify([prefix]),
+      }),
+    );
+  });
+
   it("never writes into the primary editor, which may show another document", async () => {
     open(null);
     await restore();

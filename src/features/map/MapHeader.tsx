@@ -154,7 +154,10 @@ export function MapHeader() {
   }
 
   async function handleBoardDuplicate(id: string) {
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
     const newBoard = await duplicateBoard(id, projectId);
+    // 作品の切替をまたいだら、複製した板を一覧と選択に入れない。
+    if (!isCurrentMutationAuthority(authority)) return;
     await reloadBoards();
     setActiveBoardId(newBoard.id);
   }
