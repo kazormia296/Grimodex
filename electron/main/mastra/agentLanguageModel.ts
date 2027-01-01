@@ -252,17 +252,8 @@ function invalidPrompt(message: string): AgentModelError {
   return new AgentModelError("invalid-prompt", message);
 }
 
-/** key 順を無視した同値判定（tool_use の input を戻してよいかの確認用）。 */
-export function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, inner: unknown) => {
-    if (isRecord(inner)) {
-      return Object.fromEntries(
-        Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-      );
-    }
-    return inner;
-  });
-}
+import { canonical } from "../agentArgsDigest.js";
+export { canonical };
 
 export function sameJsonValue(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);

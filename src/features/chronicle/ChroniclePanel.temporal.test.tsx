@@ -106,6 +106,7 @@ function openPanel(
     }[],
     failPatchAt = 0,
     sceneVersion = 1,
+    readDelayMs = 0,
   } = {},
 ) {
   flag.CHRONICLE_TEMPORAL_VIEW_ENABLED = enabled;
@@ -226,8 +227,13 @@ function openPanel(
           },
         };
       }
-      if (command === "chronicle_temporal_inputs_read")
+      if (command === "chronicle_temporal_inputs_read") {
+        // 遅い環境をまねる: 読みの応答を少し遅らせ、画面がその前に空の文を出すかを見る。
+        if (readDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, readDelayMs));
+        }
         return { ok: true, value: read() };
+      }
       if (command === "narrative_author_order_list") {
         if (failOrderList) throw new Error("broken");
         return { ok: true, value: [...orders] };
@@ -316,7 +322,7 @@ it("旗を開けたパネルで前後に切り替え、場面の日付の保存�
   );
   expect(view.getByTestId("temporal-edge-anchor-departure")).toBeTruthy();
   await act(() => updateStoryTime("departure", "a0"));
-  expect(read).toHaveBeenCalledTimes(5);
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(5));
   expect(read.mock.results.at(-1)?.value.scenes[0].storyTimeOrder).toBe("a0");
   await act(() =>
     updateChronicleDate("departure", { chronicleStartTime: null }),
@@ -348,10 +354,14 @@ it("旗が閉じていれば場面があっても場面の順の列を出さな�
     withEvent: false,
     datedScene: false,
     extraScenes: [arrival],
+    readDelayMs: 300,
   });
   await screen.findByText("イベントがまだありません。「追加」で作成できます。");
   expect(useTreeStore.getState().nodes).toHaveLength(2);
-  expect(read.mock.results.at(-1)?.value.scenes).toHaveLength(2);
+  // 出来事が無い空の文は、読みの応答より先に出ることがある。読みと場面 2 件を待ってから見る。
+  await waitFor(() =>
+    expect(read.mock.results.at(-1)?.value.scenes).toHaveLength(2),
+  );
   expect(screen.queryByTestId("chronicle-scene-order")).toBeNull();
 });
 

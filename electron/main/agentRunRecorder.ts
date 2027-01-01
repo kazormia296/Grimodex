@@ -23,7 +23,10 @@ import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
 } from "./agentRunAdoptBatch.js";
-import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
+import {
+  MASTRA_APPROVAL_TOOLS,
+  mastraApprovalArgsTooLarge,
+} from "./agentApprovalProtectedTools.js";
 import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import {
   releaseApprovalWaits,
@@ -327,10 +330,11 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
-// 全文を残す引数の大きさの上限は Native が検査する。残さない引数には掛けない。
 function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
-  return run.route === "legacy" ||
-    (run.mastraMemoryEnabled && MASTRA_APPROVAL_TOOLS.has(name))
+  if (run.route === "legacy") return input;
+  return run.mastraMemoryEnabled &&
+    MASTRA_APPROVAL_TOOLS.has(name) &&
+    !mastraApprovalArgsTooLarge(name, input)
     ? input
     : null;
 }
