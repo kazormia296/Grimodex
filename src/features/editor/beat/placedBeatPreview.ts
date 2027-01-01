@@ -4,6 +4,15 @@ const MAX_BEATS = 8;
 const MAX_CHARS_PER_BEAT = 60;
 
 /**
+ * UTF-16 で MAX_CHARS_PER_BEAT 単位まで切る。境界がサロゲートペアの途中になる時は
+ * ペアの直前で切る（対を欠いた値は、版の復元の JSON 検証を通らない）。
+ */
+function clipPreview(text: string): string {
+  const splitsPair = (text.codePointAt(MAX_CHARS_PER_BEAT - 1) ?? 0) > 0xffff;
+  return text.slice(0, MAX_CHARS_PER_BEAT - (splitsPair ? 1 : 0));
+}
+
+/**
  * Walk a serialized ProseMirror document JSON and extract placed-beat
  * (sceneBeat) preview lines as a JSON array string.
  *
@@ -33,7 +42,7 @@ function walk(node: PmNodeJson | undefined, items: string[]): void {
     const raw = getInlineText(node).trim();
     if (raw) {
       const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
-      items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
+      items.push(clipPreview(normalized));
     }
     return; // don't descend into sceneBeat children
   }
@@ -66,7 +75,7 @@ export function extractPlacedBeatPreviewFromDoc(doc: PMNode): string {
       const raw = node.textContent.trim();
       if (raw) {
         const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
-        items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
+        items.push(clipPreview(normalized));
       }
       return false;
     }
