@@ -36,6 +36,7 @@ import {
   getProjectRevision,
 } from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
+import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
@@ -54,6 +55,7 @@ import {
 import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
+import { buildForeshadowsWithLabels } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
 import { deriveLabel } from "./deriveLabel";
 import {
   foreshadowHistoryStep,
@@ -687,8 +689,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       return;
     }
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       toast.error(
         i18next.t(
           "foreshadow.store.reanchorNoSelection",
@@ -698,6 +701,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { from, to } = range;
     try {
       const row = await reanchorOrphanSetup(
         setupId,
@@ -784,8 +788,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       return;
     }
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       toast.error(
         i18next.t(
           "foreshadow.store.reinsertNoSelection",
@@ -795,6 +800,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { from, to } = range;
     try {
       const inserted = await reinsertOrphanSetup(
         setupId,
@@ -1414,9 +1420,32 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 }));
 
-setAuthoritativeForeshadowRowsSink((rows) => {
+/** 表示中の設置の一覧を読み直し、件数と見出しも合わせる。 */
+async function reloadShownSetups(foreshadowId: string) {
+  await useForeshadowStore.getState().loadSetups(foreshadowId);
+  useForeshadowStore.setState((state) => ({
+    items: state.items.map((item) =>
+      item.id === foreshadowId
+        ? buildForeshadowsWithLabels(
+            [item],
+            state.setupsByForeshadowId[foreshadowId] ?? [],
+          )[0]!
+        : item,
+    ),
+  }));
+}
+
+setAuthoritativeForeshadowRowsSink((rows, setupsMoved) => {
   for (const row of rows) setForeshadowHistoryVersion(row);
   const byId = new Map(rows.map((row) => [row.id, row]));
+  const shown = useForeshadowStore.getState();
+  const moved = shown.items.filter(
+    (item) =>
+      setupsMoved &&
+      shown.setupsByForeshadowId[item.id] &&
+      byId.get(item.id) &&
+      byId.get(item.id)!.version !== item.version,
+  );
   useForeshadowStore.setState((state) => ({
     items: state.items.map((item) => {
       const authoritative = byId.get(item.id);
@@ -1429,4 +1458,5 @@ setAuthoritativeForeshadowRowsSink((rows) => {
         : item;
     }),
   }));
+  for (const { id } of moved) void reloadShownSetups(id);
 });

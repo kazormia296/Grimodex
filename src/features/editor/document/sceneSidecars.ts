@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core";
+import type { Node } from "@tiptap/pm/model";
 import * as attributionApi from "@/features/attribution/api";
 import * as foreshadowApi from "@/features/foreshadow/saveAnchors";
 import * as annotationApi from "@/features/post-effect/api";
@@ -59,6 +60,23 @@ export async function loadSceneSidecars(
   return resolveAnchorLoads(spansR, foreshadowR, annotationR);
 }
 
+const foreshadowMarkKey = (name: string, attrs: Record<string, unknown>) =>
+  `${name}:${name === "foreshadowSetup" ? attrs.setupId : attrs.foreshadowId}`;
+
+/** 本文にある伏線の印の範囲。太字などで分かれた印は、切れ端ごとに入る。 */
+function foreshadowRangesIn(doc: Node) {
+  const ranges = new Map<string, { from: number; to: number }[]>();
+  doc.descendants((node, from) => {
+    for (const { type, attrs } of node.marks) {
+      if (!type.name.startsWith("foreshadow")) continue;
+      const key = foreshadowMarkKey(type.name, attrs);
+      if (!ranges.has(key)) ranges.set(key, []);
+      ranges.get(key)!.push({ from, to: from + node.nodeSize });
+    }
+  });
+  return ranges;
+}
+
 export function applySceneSidecars(
   editor: Editor,
   sceneId: string,
@@ -113,14 +131,23 @@ export function applySceneSidecars(
           tr.setMeta("programmaticInsert", true);
           applyAuthorship?.(tr);
           if (willApplyForeshadow) {
+            // 印の位置は本文が正。行の位置は、本文に印が無い時だけ使う。
+            const inBody = foreshadowRangesIn(tr.doc);
             foreshadowApi.clearAllForeshadowMarks((fn) => fn(tr));
             const schema = tr.doc.type.schema;
-            for (const { from, to, markName, attrs } of foreshadowMarks) {
+            const marks = foreshadowMarks.map((mark) => ({
+              ...mark,
+              ranges: inBody.get(foreshadowMarkKey(mark.markName, mark.attrs)),
+            }));
+            // 重なると後の印が残るので、本文にある印を後に付ける。
+            marks.sort((a, b) => Number(!!a.ranges) - Number(!!b.ranges));
+            for (const { from, to, markName, attrs, ranges } of marks) {
               const markType = schema.marks[markName];
               if (!markType) continue;
-              const range = markRangeIn(tr.doc, from, to);
-              if (range)
-                tr.addMark(range.from, range.to, markType.create(attrs));
+              for (const range of ranges ?? [markRangeIn(tr.doc, from, to)]) {
+                if (range)
+                  tr.addMark(range.from, range.to, markType.create(attrs));
+              }
             }
           }
           return true;

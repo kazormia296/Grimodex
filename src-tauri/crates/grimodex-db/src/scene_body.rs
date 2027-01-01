@@ -21,6 +21,10 @@ mod note_save_tests;
 #[path = "scene_body/foreshadow_mark_tests.rs"]
 mod foreshadow_mark_tests;
 
+#[cfg(test)]
+#[path = "scene_body/foreshadow_realign_tests.rs"]
+mod foreshadow_realign_tests;
+
 use crate::{
     change_events::AppendChangeEvent,
     foreshadow::{
@@ -248,6 +252,241 @@ pub(crate) fn rebuild_scene_authorship_in_tx(
     write_scene_spans(conn, node_id, &spans, !matches!(write, SceneWrite::Create))
 }
 
+type MarkSpans = BTreeMap<String, (i64, i64)>;
+
+/// Where the text of each setup (by setup id) and payoff (by foreshadow id) sits.
+/// A mark split by other formatting counts as one span. Of separate pieces the
+/// last one counts, as in an editor save.
+fn collect_foreshadow_spans(
+    node: &Value,
+    mut pos: i64,
+    setups: &mut MarkSpans,
+    payoffs: &mut MarkSpans,
+) -> i64 {
+    for child in node["content"].as_array().into_iter().flatten() {
+        match child["type"].as_str() {
+            Some("text") => {
+                let from = pos;
+                pos += grimodex_core::pm_text::utf16_text_len(
+                    child["text"].as_str().unwrap_or_default(),
+                );
+                for mark in child["marks"].as_array().into_iter().flatten() {
+                    let (spans, id) = match mark["type"].as_str() {
+                        Some("foreshadowSetup") => (&mut *setups, &mark["attrs"]["setupId"]),
+                        Some("foreshadowPayoff") => (&mut *payoffs, &mark["attrs"]["foreshadowId"]),
+                        _ => continue,
+                    };
+                    if let Some(id) = id.as_str() {
+                        let span = spans.entry(id.to_owned()).or_insert((from, from));
+                        if span.1 != from {
+                            span.0 = from;
+                        }
+                        span.1 = pos;
+                    }
+                }
+            }
+            Some("hardBreak" | "ruby" | "mention" | "sceneBreak" | "horizontalRule" | "image") => {
+                pos += 1
+            }
+            _ => pos = collect_foreshadow_spans(child, pos + 1, setups, payoffs) + 1,
+        }
+    }
+    pos
+}
+
+/// Keeps the foreshadow rows of scenes on their marks when a writer other than
+/// the editor replaces the body. One version step and one announced change per
+/// foreshadow, however many scenes moved.
+#[derive(Default)]
+pub(crate) struct ForeshadowRealign {
+    before: BTreeMap<String, Value>,
+}
+
+impl ForeshadowRealign {
+    pub(crate) fn scene(
+        &mut self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        scene_id: &str,
+        before: &str,
+        after: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<()> {
+        if !before.contains("foreshadow") && !after.contains("foreshadow") {
+            return Ok(());
+        }
+        let (mut setups, mut payoffs) = (MarkSpans::new(), MarkSpans::new());
+        match scene_doc(after) {
+            Some(doc) => {
+                collect_foreshadow_spans(&doc, 0, &mut setups, &mut payoffs);
+            }
+            // An unreadable body does not say that its marks are gone.
+            None if !after.is_empty() => return Ok(()),
+            None => {}
+        }
+        // As in an editor save, a mark that lost its text has no position.
+        let old_setups = mark_ids(before, "foreshadowSetup", "setupId");
+        let old_payoffs = mark_ids(before, "foreshadowPayoff", "foreshadowId");
+
+        let mut statement = conn.prepare(
+            "SELECT setup.id, setup.foreshadow_id, setup.semantic_key,
+                    setup.from_pos, setup.to_pos, setup.is_orphan
+               FROM foreshadow_setups setup
+               JOIN foreshadows root ON root.id = setup.foreshadow_id
+              WHERE setup.scene_id = ?1 AND root.project_id = ?2
+              ORDER BY setup.id",
+        )?;
+        let rows = statement
+            .query_map(params![scene_id, project_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (id, foreshadow_id, key, from, to, is_orphan) in rows {
+            if let Some(&(new_from, new_to)) = setups.get(&id) {
+                if (from, to, is_orphan) == (new_from, new_to, 0) {
+                    continue;
+                }
+                self.remember(conn, project_id, &foreshadow_id)?;
+                let semantic_key = free_setup_key(
+                    conn,
+                    &id,
+                    &foreshadow_id,
+                    scene_id,
+                    new_from,
+                    new_to,
+                    Some(&key),
+                )?;
+                conn.execute(
+                    "UPDATE foreshadow_setups
+                        SET from_pos = ?1, to_pos = ?2, semantic_key = ?3,
+                            is_orphan = 0, updated_at = ?4
+                      WHERE id = ?5",
+                    params![new_from, new_to, semantic_key, now_ms, id],
+                )?;
+            } else if is_orphan == 0 && old_setups.contains(&id) {
+                self.remember(conn, project_id, &foreshadow_id)?;
+                conn.execute(
+                    "UPDATE foreshadow_setups SET is_orphan = 1, updated_at = ?1 WHERE id = ?2",
+                    params![now_ms, id],
+                )?;
+            }
+        }
+
+        let mut statement = conn.prepare(
+            "SELECT id, payoff_from_pos, payoff_to_pos FROM foreshadows
+              WHERE payoff_scene_id = ?1 AND project_id = ?2
+              ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map(params![scene_id, project_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?
+                        .zip(row.get::<_, Option<i64>>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (id, current) in rows {
+            let next = match payoffs.get(&id) {
+                Some(span) => Some(*span),
+                None if old_payoffs.contains(&id) => None,
+                None => continue,
+            };
+            if current == next {
+                continue;
+            }
+            self.remember(conn, project_id, &id)?;
+            conn.execute(
+                "UPDATE foreshadows SET payoff_from_pos = ?1, payoff_to_pos = ?2 WHERE id = ?3",
+                params![next.map(|span| span.0), next.map(|span| span.1), id],
+            )?;
+            crate::foreshadow::drop_legacy_payoff_row(conn, &id)?;
+        }
+        Ok(())
+    }
+
+    fn remember(
+        &mut self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        foreshadow_id: &str,
+    ) -> anyhow::Result<()> {
+        if !self.before.contains_key(foreshadow_id) {
+            let snapshot = foreshadow_feed_snapshot(conn, project_id, foreshadow_id)?
+                .ok_or_else(|| anyhow::anyhow!("foreshadow '{foreshadow_id}' disappeared"))?;
+            self.before.insert(foreshadow_id.to_owned(), snapshot);
+        }
+        Ok(())
+    }
+
+    /// The changes to announce with the body, and the new foreshadow rows.
+    pub(crate) fn finish(
+        self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<(Vec<NarrativeChangeEventInput>, Vec<Value>)> {
+        let mut events = Vec::new();
+        let mut rows = Vec::new();
+        for (id, before) in self.before {
+            rows.push(finish_foreshadow_child_write(
+                conn, &id, true, None, now_ms,
+            )?);
+            let after = foreshadow_feed_snapshot(conn, project_id, &id)?
+                .ok_or_else(|| anyhow::anyhow!("foreshadow '{id}' disappeared"))?;
+            events.push(feed_event(
+                json!({ "kind": "foreshadow", "foreshadowId": id }),
+                "association",
+                "update",
+                Some(&before),
+                Some(&after),
+                vec!["/payoffs".to_string(), "/setups".to_string()],
+            )?);
+        }
+        Ok((events, rows))
+    }
+}
+
+/// The semantic key of a setup at a position. Another row can still hold the
+/// position (an orphaned setup, or a neighbour that has not moved yet).
+fn free_setup_key(
+    conn: &rusqlite::Connection,
+    setup_id: &str,
+    foreshadow_id: &str,
+    scene_id: &str,
+    from_pos: i64,
+    to_pos: i64,
+    existing_key: Option<&str>,
+) -> anyhow::Result<String> {
+    let key = setup_semantic_key_for_upsert(
+        setup_id,
+        foreshadow_id,
+        scene_id,
+        from_pos,
+        to_pos,
+        existing_key,
+    );
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM foreshadow_setups WHERE semantic_key = ?1 AND id <> ?2)",
+        params![key, setup_id],
+        |row| row.get(0),
+    )?;
+    Ok(if taken {
+        format!("{key}#dup:{setup_id}")
+    } else {
+        key
+    })
+}
+
 fn write_scene_spans(
     conn: &rusqlite::Connection,
     node_id: &str,
@@ -368,6 +607,48 @@ struct SceneBodyIdempotencyReceipt {
     foreshadow_ids: Vec<String>,
 }
 
+fn foreshadow_rows_by_id(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    ids: Vec<String>,
+) -> anyhow::Result<Vec<Value>> {
+    let mut foreshadow_rows = Vec::new();
+    for id in ids {
+        let rows = Database::execute_with_conn(
+            conn,
+            "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
+            &[Value::String(id), Value::String(project_id.to_owned())],
+            "get",
+        )?;
+        foreshadow_rows.extend(rows.into_iter().next().map(Value::Object));
+    }
+    Ok(foreshadow_rows)
+}
+
+/// What the replay record of a body write keeps of its response: the ids of the
+/// foreshadow rows, without the author's text in them.
+pub(crate) fn foreshadow_receipt(mut response: Value) -> Value {
+    if let Some(rows) = response["foreshadowRows"].as_array_mut() {
+        for row in rows {
+            *row = row["id"].take();
+        }
+    }
+    response
+}
+
+/// Puts the current foreshadow rows back into a response kept by
+/// [`foreshadow_receipt`]. Older records have none.
+pub(crate) fn replay_foreshadow_receipt(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    mut response: Value,
+) -> anyhow::Result<Value> {
+    let ids = serde_json::from_value::<Option<_>>(response["foreshadowRows"].take())?;
+    response["foreshadowRows"] =
+        foreshadow_rows_by_id(conn, project_id, ids.unwrap_or_default())?.into();
+    Ok(response)
+}
+
 fn replay_scene_body_bundle_result(
     conn: &rusqlite::Connection,
     payload: &SaveSceneBodyBundlePayload,
@@ -381,21 +662,7 @@ fn replay_scene_body_bundle_result(
             params![payload.scene_id, payload.project_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-    let mut foreshadow_rows = Vec::new();
-    for foreshadow_id in receipt.foreshadow_ids {
-        let rows = Database::execute_with_conn(
-            conn,
-            "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
-            &[
-                Value::String(foreshadow_id),
-                Value::String(payload.project_id.clone()),
-            ],
-            "get",
-        )?;
-        if let Some(row) = rows.into_iter().next() {
-            foreshadow_rows.push(Value::Object(row));
-        }
-    }
+    let foreshadow_rows = foreshadow_rows_by_id(conn, &payload.project_id, receipt.foreshadow_ids)?;
     Ok(SaveSceneBodyBundleResult {
         placed_beat_preview,
         unplaced_beat_preview,
@@ -535,6 +802,10 @@ fn validate_foreshadow_payload<'a>(
         {
             anyhow::bail!("invalid foreshadow setup anchor");
         }
+        // As with a payoff below, the last piece of a split mark wins.
+        anchors.setups.retain(|earlier| {
+            (&earlier.id, &earlier.foreshadow_id) != (&setup.id, &setup.foreshadow_id)
+        });
         anchors.setups.push(setup);
     }
     for payoff in &payload.foreshadow_payoffs {
@@ -888,25 +1159,15 @@ fn write_scene_body_bundle(
                             continue;
                         }
                     }
-                    let mut semantic_key = setup_semantic_key_for_upsert(
+                    let semantic_key = free_setup_key(
+                        conn,
                         &setup.id,
                         &setup.foreshadow_id,
                         &payload.scene_id,
                         setup.from_pos,
                         setup.to_pos,
                         existing.as_ref().map(|(_, _, key, ..)| key.as_str()),
-                    );
-                    // Another row can still hold this position (an orphaned
-                    // setup, or a neighbour that has not moved yet).
-                    let key_taken: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM foreshadow_setups
-                          WHERE semantic_key = ?1 AND id <> ?2)",
-                        params![semantic_key, setup.id],
-                        |row| row.get(0),
                     )?;
-                    if key_taken {
-                        semantic_key = format!("{semantic_key}#dup:{}", setup.id);
-                    }
                     let changed = existing.as_ref().is_none_or(
                         |(_, _, existing_key, existing_from, existing_to, existing_orphan)| {
                             existing_key != &semantic_key
