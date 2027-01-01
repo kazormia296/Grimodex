@@ -149,6 +149,8 @@ async function codexIdsAreResolvable(
   ids: string[],
   context?: ChatToolRunContext,
 ): Promise<boolean> {
+  // 確かめる ID が無い時は、project の有無に関係なく通す（今まで通っていた形を保つ）。
+  if (ids.length === 0) return true;
   const projectId = useTreeStore.getState().projectId;
   return Boolean(
     projectId &&

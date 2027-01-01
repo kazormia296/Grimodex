@@ -31,9 +31,10 @@ const m = vi.hoisted(() => ({
 vi.mock("@/features/agent-writes/event", () => m);
 
 // write-by-id は現在 project の出来事を対象にする。
+const treeState = vi.hoisted(() => ({ projectId: "p1" as string | null }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
-    getState: () => ({ projectId: "p1", nodes: [], activeSceneId: "s1" }),
+    getState: () => ({ ...treeState, nodes: [], activeSceneId: "s1" }),
   },
 }));
 const apiMock = vi.hoisted(() => ({
@@ -202,6 +203,20 @@ describe("createEventTool", () => {
       expect(m.agentCreateEvent).not.toHaveBeenCalled();
     },
   );
+
+  it("codex ID を付けない create_event は、project が無くても従来どおり通す", async () => {
+    treeState.projectId = null;
+    try {
+      const result = await createEventTool(
+        { title: "戴冠", startTime: 12, precision: "exact" },
+        "no-project-create-request",
+      );
+      expect(result.error).toBeUndefined();
+      expect(m.agentCreateEvent).toHaveBeenCalled();
+    } finally {
+      treeState.projectId = "p1";
+    }
+  });
 
   it("見える codex ID は create_event で使える", async () => {
     await createEventTool(
