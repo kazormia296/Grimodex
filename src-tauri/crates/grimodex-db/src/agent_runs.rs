@@ -1244,6 +1244,56 @@ fn finish_without_messages_in_tx(
     })
 }
 
+pub fn discard_unfinished_by_author(
+    db: &Database,
+    workspace: &Path,
+    run_id: &str,
+    version: i64,
+    owner_is_this_process: bool,
+) -> Result<RunState> {
+    const EXPECTED: &[&str] = &["running", "waiting_user", "waiting_approval"];
+    let (owner, _) = db
+        .with_conn(|conn| read_owned_state(conn, run_id))?
+        .filter(|(_, run)| run.version == version && EXPECTED.contains(&run.status.as_str()))
+        .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+    ensure!(!owner_is_this_process, "AGENT_RUN_OWNER_LOCK_BUSY");
+    let _lock =
+        acquire_owner_lock(workspace, &owner, true)?.context("AGENT_RUN_OWNER_LOCK_BUSY")?;
+    immediate(db, |tx| {
+        discard_inactive_in_tx(tx, run_id, &owner, EXPECTED, version)
+    })
+}
+
+fn discard_inactive_in_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    owner: &str,
+    expected: &[&str],
+    version: i64,
+) -> Result<RunState> {
+    // 活動時刻は版を進めずに変わる。鍵と書込み権を取ってから照合し、該当した状態で CAS する。
+    const MIN_ACTIVITY_AGE_SECS: i64 = 1_800;
+    let status = tx
+        .query_row(
+            "SELECT status FROM agent_runs WHERE run_id=?1 AND execution_owner=?2 AND version=?3
+               AND unixepoch(activity_at)<=unixepoch('now')-?4",
+            params![run_id, owner, version, MIN_ACTIVITY_AGE_SECS],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|status| expected.contains(&status.as_str()))
+        .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+    finish_without_messages_in_tx(
+        tx,
+        run_id,
+        owner,
+        &status,
+        version,
+        TerminalOutcome::DiscardedByAuthor,
+        false,
+    )
+}
+
 pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Result<RunState> {
     immediate(db, |tx| {
         finish_without_messages_in_tx(

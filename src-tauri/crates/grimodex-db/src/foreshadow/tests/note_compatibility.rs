@@ -192,6 +192,11 @@ fn edits_and_deletes_legacy_note_foreshadows() -> anyhow::Result<()> {
             edit(&db, version(&expected), patch)?;
             expected["version"] = json!(version(&expected) + 1);
             expected[field] = value;
+            // A change to the root payoff (confirmed, scene, or range) drops the
+            // migrated legacy-payoff child row, so the child is gone from here on.
+            if field == "payoffConfirmed" {
+                expected["payoffs"] = json!([]);
+            }
             assert_eq!(
                 snapshot(&db),
                 expected,
@@ -203,6 +208,7 @@ fn edits_and_deletes_legacy_note_foreshadows() -> anyhow::Result<()> {
             edit(&db, version(&expected), json!({ "payoffFromPos": 7 }))?;
             expected["version"] = json!(version(&expected) + 1);
             expected["payoffFromPos"] = json!(7);
+            expected["payoffs"] = json!([]);
             assert_eq!(snapshot(&db), expected);
         }
         let receipt = remove(&db, version(&expected))?;
@@ -212,7 +218,7 @@ fn edits_and_deletes_legacy_note_foreshadows() -> anyhow::Result<()> {
 }
 
 #[test]
-fn deletes_note_payoff_child_after_clearing_root_payoff() -> anyhow::Result<()> {
+fn deletes_note_foreshadow_after_clearing_root_payoff() -> anyhow::Result<()> {
     let db = fixture("scene", "note")?;
     let mut expected = snapshot(&db);
     edit(
@@ -224,6 +230,8 @@ fn deletes_note_payoff_child_after_clearing_root_payoff() -> anyhow::Result<()> 
     expected["payoffSceneId"] = Value::Null;
     expected["payoffFromPos"] = Value::Null;
     expected["payoffToPos"] = Value::Null;
+    // Clearing the root payoff drops the migrated legacy-payoff child row.
+    expected["payoffs"] = json!([]);
     assert_eq!(snapshot(&db), expected);
     let receipt = remove(&db, 1)?;
     assert_deleted(&db, &receipt, &expected)

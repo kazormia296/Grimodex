@@ -50,6 +50,7 @@ export declare class Backend {
   agentRunFinishFinalizing(payload: any): Promise<string>
   agentRunFinishWithoutMessages(payload: any): Promise<string>
   agentRunDiscard(payload: any): Promise<string>
+  agentRunDiscardUnfinished(payload: any): Promise<string>
   agentRunClaim(payload: any): Promise<string>
   agentRunAppendToolCalls(payload: any): Promise<string>
   agentRunAddAuditExecutionId(payload: any): Promise<string>

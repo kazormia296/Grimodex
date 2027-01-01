@@ -51,6 +51,13 @@ function rubyBase(node: ProseMirrorNode): string {
     : "";
 }
 
+/** ルビの読み（空なら無い）。親文字と同じく、ルビ以外の印は持たない。 */
+function rubyReading(node: ProseMirrorNode): string {
+  return node.type.name === "ruby" && typeof node.attrs.annotation === "string"
+    ? node.attrs.annotation
+    : "";
+}
+
 /** 削除範囲の通常文字とルビの親文字を、元の出典ごとに拾う。 */
 function extractSpans(
   doc: ProseMirrorNode,
@@ -66,6 +73,9 @@ function extractSpans(
       : rubyBase(node);
     if (!slice) return true;
     parts.push(slice);
+    // ルビの読みは、親文字の span に 1 つだけ残す（本文の annotation と同じ文字列）。
+    const reading = rubyReading(node);
+    const readingField = reading ? { ruby: reading } : {};
     const mark = node.marks.find((m) => m.type.name === "authorship");
     if (mark) {
       const a = mark.attrs;
@@ -76,6 +86,7 @@ function extractSpans(
         chatMessageId: (a.chatMessageId as string | null) ?? null,
         traceId: (a.traceId as string | null) ?? null,
         timestamp: (a.timestamp as string | null) ?? null,
+        ...readingField,
       });
     } else {
       spans.push({
@@ -85,6 +96,7 @@ function extractSpans(
         chatMessageId: null,
         traceId: null,
         timestamp: null,
+        ...readingField,
       });
     }
     return true;

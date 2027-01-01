@@ -3,6 +3,7 @@ import {
   codexDetailDefinitions,
   codexDetailValues,
   codexEntries,
+  codexPhaseDetailOverrides,
 } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
 import { buildDetailDefinitionCatalog } from "./details/detailDefinitionCatalog";
@@ -256,6 +257,20 @@ export async function listValuesByDefinitionIds(
     })
     .from(codexDetailValues)
     .where(inArray(codexDetailValues.definitionId, definitionIds));
+}
+
+/** 段階の上書きの値を定義 ID ごとに返す（未入力の判定に使う） */
+export async function listPhaseOverrideValuesByDefinitionIds(
+  definitionIds: string[],
+): Promise<Array<{ definitionId: string; value: string | null }>> {
+  if (definitionIds.length === 0) return [];
+  return db
+    .select({
+      definitionId: codexPhaseDetailOverrides.definitionId,
+      value: codexPhaseDetailOverrides.value,
+    })
+    .from(codexPhaseDetailOverrides)
+    .where(inArray(codexPhaseDetailOverrides.definitionId, definitionIds));
 }
 
 export async function listValuesByEntry(

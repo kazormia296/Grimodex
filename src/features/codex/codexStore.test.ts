@@ -1,9 +1,15 @@
+import { registerPersistedBindingHandler } from "@/features/editor/editorSaveRegistry";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import {
   cancelPendingTrash,
   captureCodexDeletion,
 } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
+import {
+  CodexEntryWriteUnverifiedError,
+  isEntryUnverified,
+} from "./entryExclusion";
 import { CodexVersionConflictError } from "./occ";
 import { attachWrittenVersion } from "./writtenVersion";
 import type { CodexEntry, CodexEntryWriteResult, CodexMatchRow } from "./api";
@@ -2230,6 +2236,175 @@ describe("codexStore", () => {
         "codex-1",
         { baseVersion: mockEntry.version, collectLinks: true },
       );
+    });
+  });
+
+  describe("書込み後の読み直しを確かめられなかった時", () => {
+    it("本文の保存は保存済みとして版を返し、失敗のトーストを出さない", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: mockEntry,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await expect(
+          useCodexStore
+            .getState()
+            .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 }),
+        ).resolves.toEqual({ persisted: true, version: 1 });
+        expect(toastSpy).not.toHaveBeenCalled();
+        // 公開の範囲を含まない本文の保存は、AI 送信を止める印を付けない。
+        expect(isEntryUnverified("codex-1")).toBe(false);
+        expect(useCodexStore.getState().completionTargets[0]?.contextMode).toBe(
+          mockEntry.contextMode,
+        );
+        expect(useCodexStore.getState().entries[0]?.version).toBe(1);
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("一覧に行が無く補完の一覧だけにある時、本文の確かめの失敗で印を付ける", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [],
+          selectedEntry: null,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await useCodexStore
+          .getState()
+          .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 });
+
+        expect(isEntryUnverified("codex-1")).toBe(true);
+        expect(useCodexStore.getState().completionTargets[0]?.contextMode).toBe(
+          null,
+        );
+        expect(toastSpy).not.toHaveBeenCalled();
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("一覧と選択の行のどちらかの版が合わない時、本文の確かめの失敗で印を付ける", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: { ...mockEntry, version: 5 },
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await useCodexStore
+          .getState()
+          .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 });
+
+        expect(isEntryUnverified("codex-1")).toBe(true);
+        expect(toastSpy).not.toHaveBeenCalled();
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("種別と要約の保存は保存済みとして新しい版を返し、取り消しの履歴は登録しない", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: mockEntry,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 4, new Error("read")),
+        );
+
+        const result = await useCodexStore
+          .getState()
+          .saveTypeAndSummary(
+            "codex-1",
+            { summary: "新しい要約" },
+            { version: 0, type: mockEntry.type, summary: mockEntry.summary },
+            false,
+          );
+
+        expect(result).toEqual({
+          status: "saved",
+          seen: {
+            version: 4,
+            type: mockEntry.type,
+            summary: "新しい要約",
+          },
+        });
+        expect(toastSpy).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("読みの登録は成功として返し、失敗のトーストを出さない", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      const announced = vi.fn();
+      registerPersistedBindingHandler(
+        { kind: "codex", id: "codex-1", phaseId: null },
+        createEditorInstanceId("ruby-test"),
+        announced,
+      );
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        mockListCodexMatchTargets.mockResolvedValue([
+          completionTarget(mockEntry),
+        ]);
+        mockGetCodexEntry.mockResolvedValue(mockEntry);
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+        useCodexStore.setState({
+          entries: [mockEntry],
+          completionTargets: [completionTarget(mockEntry)],
+        });
+
+        await expect(
+          useCodexStore
+            .getState()
+            .registerRubyReading("codex-1", "アリス", "ありす"),
+        ).resolves.toBe(true);
+        const shown = useCodexStore.getState().entries[0];
+        expect(shown.version).toBe(1);
+        expect(shown.readings).not.toBe(mockEntry.readings);
+        expect(toastSpy).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().past).toEqual([]);
+        expect(announced).toHaveBeenCalledWith(
+          expect.objectContaining({ loadedVersion: 1 }),
+          undefined,
+          undefined,
+          0,
+          0,
+        );
+      } finally {
+        toastSpy.mockRestore();
+      }
     });
   });
 

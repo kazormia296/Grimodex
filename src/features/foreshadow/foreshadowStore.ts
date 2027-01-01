@@ -37,7 +37,11 @@ import {
   writePayoffBody,
 } from "./foreshadowSceneBody";
 import { createRevision } from "@/features/revision/api";
-import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
+import {
+  captureMutationAuthority,
+  captureWorkspaceWriteScope,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
@@ -186,6 +190,15 @@ function shouldRetainPendingForeshadowCreate(error: unknown): boolean {
   return error instanceof IpcInvokeError && error.outcome === "unknown";
 }
 
+/**
+ * 呼んだ時の Workspace を捕捉し、今の作品が `projectId` のままかを返す。保存の
+ * 続きが作品の切替をまたいだら、一覧と全体の履歴には入れない（DB の行は残す）。
+ */
+function foreshadowScope(projectId: string): () => boolean {
+  const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+  return () => isCurrentMutationAuthority(authority);
+}
+
 function swallowForeshadowLoadFailure(promise: Promise<void>): Promise<void> {
   return promise.catch(() => undefined);
 }
@@ -297,6 +310,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 
   create: async (data) => {
+    const isCurrent = foreshadowScope(data.projectId);
     const intent = data.intent ?? null;
     const loadBearing = data.loadBearing ?? null;
     const signature = JSON.stringify({
@@ -330,7 +344,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         setupCount: 0,
         label: "planned",
       };
-      if (!isCreateResultEntityPresent(row)) {
+      // 以下の一覧と全体の Undo への追加は、途中に await が無い。
+      if (!isCreateResultEntityPresent(row) || !isCurrent()) {
         return item;
       }
       setForeshadowHistoryVersion(row);
@@ -360,6 +375,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           kind: "foreshadow",
           label: i18next.t("foreshadow.store.historyCreate"),
           async undo() {
+            const isCurrent = foreshadowScope(cap.projectId);
             if (deleteJournalId) {
               const journalId = deleteJournalId;
               await step(() => applyUndoJournal(journalId, "redo"));
@@ -382,15 +398,23 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
                 receipt.version,
               );
             }
+            if (!isCurrent()) return;
             set((s) => ({ items: s.items.filter((i) => i.id !== cap.id) }));
           },
           async redo() {
+            const isCurrent = foreshadowScope(cap.projectId);
             if (!deleteJournalId) {
               throw new Error("foreshadow create redo has no delete journal");
             }
             const journalId = deleteJournalId;
             await step(() => applyUndoJournal(journalId, "undo"));
-            await get().load(cap.projectId, { propagateError: true });
+            // load は読み込みの世代を進めるので、切替後は呼ばない。
+            if (!isCurrent()) return;
+            await get().load(cap.projectId, {
+              propagateError: true,
+              isCurrent,
+            });
+            if (!isCurrent()) return;
             const restored = get().items.find((item) => item.id === cap.id);
             if (!restored) {
               throw new Error("foreshadow create redo restore is missing");
@@ -467,6 +491,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyUpdate"),
       async undo() {
+        const isCurrent = foreshadowScope(projectId);
         const body = payoffSceneId
           ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
           : undefined;
@@ -481,10 +506,14 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         );
         redoBaseVersion = restored.version;
         setForeshadowHistoryVersion(restored);
+        // 切替後の本文の書込みは版の衝突として断られるので、呼ばない。
+        if (!isCurrent()) return;
         if (body) await writePayoffBody(body, restored);
-        await get().load(projectId);
+        if (!isCurrent()) return;
+        await get().load(projectId, { isCurrent });
       },
       async redo() {
+        const isCurrent = foreshadowScope(projectId);
         if (redoBaseVersion === undefined) {
           throw new Error("foreshadow redo has no authoritative baseVersion");
         }
@@ -503,8 +532,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         );
         undoBaseVersion = reapplied.version;
         setForeshadowHistoryVersion(reapplied);
+        if (!isCurrent()) return;
         if (body) await writePayoffBody(body, reapplied);
-        await get().load(projectId);
+        if (!isCurrent()) return;
+        await get().load(projectId, { isCurrent });
       },
     });
   },
@@ -554,12 +585,15 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyDelete"),
       async undo() {
+        const isCurrent = foreshadowScope(cap.projectId);
         await step(() => {
           // 1500ms 以内 Ctrl+Z 吸収: trash 保留を cancel
           cancelPendingTrash(trashTempId);
           return applyUndoJournal(deleteReceipt.undoJournalId, "undo");
         });
-        await get().load(cap.projectId, { propagateError: true });
+        if (!isCurrent()) return;
+        await get().load(cap.projectId, { propagateError: true, isCurrent });
+        if (!isCurrent()) return;
         const restored = get().items.find((item) => item.id === cap.id);
         if (!restored) {
           throw new Error("foreshadow delete undo restore is missing");
@@ -567,7 +601,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         setForeshadowHistoryVersion(restored);
       },
       async redo() {
+        const isCurrent = foreshadowScope(cap.projectId);
         await step(() => applyUndoJournal(deleteReceipt.undoJournalId, "redo"));
+        if (!isCurrent()) return;
         set((s) => ({ items: s.items.filter((i) => i.id !== cap.id) }));
       },
     });

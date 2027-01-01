@@ -1038,6 +1038,39 @@ impl Backend {
     }
 
     #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_discard_unfinished(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || {
+                if payload.get("replyOnly").is_some() {
+                    return Err(anyhow::anyhow!("unknown field `replyOnly`").into());
+                }
+                from_wire::<RunVersionPayload>("payload", payload)
+            },
+            move |workspace, input| {
+                let _owner = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?;
+                let db = workspace.db();
+                let run = db_runs::get_run_status(db, &input.run_id)?
+                    .filter(|run| run.version == input.version)
+                    .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+                let owner_is_this_process = PROCESS_OWNER_IDS
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+                    .contains(&run.execution_owner);
+                db_runs::discard_unfinished_by_author(
+                    db,
+                    workspace.path(),
+                    &input.run_id,
+                    input.version,
+                    owner_is_this_process,
+                )
+                .map(RunStateWire::from)
+            },
+        ))
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_claim(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: ClaimPayload| {
             let old_owner = row_owner(db, &input.run_id)?;

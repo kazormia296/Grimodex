@@ -437,6 +437,40 @@ fn load_canonical_foreshadow_snapshot_in_tx(
     crate::canonical_feed_snapshots::canonical_foreshadow_snapshot(conn, project_id, id)
 }
 
+/// 親の回収（場面・範囲・確認済み）。値の変化を見るために使う。
+pub(crate) type ParentPayoffValues = (Option<String>, Option<i64>, Option<i64>, i64);
+
+pub(crate) fn parent_payoff_values(
+    conn: &Connection,
+    foreshadow_id: &str,
+) -> anyhow::Result<ParentPayoffValues> {
+    Ok(conn.query_row(
+        "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, payoff_confirmed
+           FROM foreshadows WHERE id = ?1",
+        params![foreshadow_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?)
+}
+
+/// 親の回収の値が変わった時、移行で作った写しの legacy-payoff 行を消す。
+/// 結びの付いた行（foreshadow_setup_payoff_links）は対象にしない。id が完全に一致する行だけに触る。
+pub(crate) fn drop_legacy_payoff_row(conn: &Connection, foreshadow_id: &str) -> anyhow::Result<()> {
+    let legacy_id = format!("legacy-payoff:{foreshadow_id}");
+    let linked: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM foreshadow_setup_payoff_links WHERE payoff_id = ?1",
+        params![legacy_id],
+        |row| row.get(0),
+    )?;
+    if linked > 0 {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM foreshadow_payoffs WHERE id = ?1 AND foreshadow_id = ?2",
+        params![legacy_id, foreshadow_id],
+    )?;
+    Ok(())
+}
+
 /// Publish a child aggregate mutation through the root OCC token. The caller
 /// holds BEGIN IMMEDIATE, so the read + CAS increment is atomic. Pure no-ops
 /// return the unchanged authoritative row without advancing the token.
@@ -1345,11 +1379,15 @@ pub fn update_with_renderer_authority(
             if let Some(scene_id) = effective_scene_id.as_deref() {
                 validate_payoff_scene_ownership(conn, &project_id, scene_id)?;
             }
+            let payoff_before = parent_payoff_values(conn, &id)?;
             Database::execute_with_conn(conn, &sql, &params, "run")?;
             anyhow::ensure!(
                 conn.changes() == 1,
                 "FORESHADOW_VERSION_MISMATCH: expected version {base_version}"
             );
+            if parent_payoff_values(conn, &id)? != payoff_before {
+                drop_legacy_payoff_row(conn, &id)?;
+            }
             let rows = Database::execute_with_conn(
                 conn,
                 "SELECT * FROM foreshadows WHERE id = ?",
@@ -3348,6 +3386,7 @@ fn save_anchors_for_scene_with_context(
                 ],
             )? == 1;
                 if changed {
+                    drop_legacy_payoff_row(conn, &payoff.foreshadow_id)?;
                     changed_roots.insert(payoff.foreshadow_id.clone());
                     changed_paths
                         .entry(payoff.foreshadow_id.clone())
@@ -3588,6 +3627,7 @@ pub fn load_anchors_for_scene(
 mod tests {
     use super::*;
 
+    mod legacy_payoff_clear;
     mod note_compatibility;
     mod undo_adjacent;
 

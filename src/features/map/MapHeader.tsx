@@ -43,6 +43,11 @@ import {
   PopoverContent,
 } from "@/components/ui/popover";
 import { useCurrentProjectId } from "@/features/project/projectStore";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { formatShortcut } from "@/lib/platform";
 import { CorrelationDialog } from "./CorrelationDialog";
 
@@ -130,10 +135,17 @@ export function MapHeader() {
       await renameBoard(editingBoard.id, trimmed);
       await reloadBoards();
     } else {
+      const authority = captureMutationAuthority(
+        projectId,
+        getCurrentProjectId,
+      );
       const newBoard = await createBoard(projectId, trimmed);
-      const all = await reloadBoards();
-      if (all.length === 1 || !activeBoardId) {
-        setActiveBoardId(newBoard.id);
+      // 作品の切替をまたいだら、前の作品の板の一覧を読み直して入れない。
+      if (isCurrentMutationAuthority(authority)) {
+        const all = await reloadBoards();
+        if (all.length === 1 || !activeBoardId) {
+          setActiveBoardId(newBoard.id);
+        }
       }
     }
     setEditingBoard(null);

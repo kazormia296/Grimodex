@@ -462,6 +462,53 @@ describe("plotThreadStore", () => {
     expect(state().plans).toEqual([]);
   });
 
+  it("位置が空になった予定は、筋の削除と取消しの後も、戻った版で直せる", async () => {
+    const state = usePlotThreadStore.getState;
+    const plan = {
+      id: "a",
+      threadId: "t1",
+      version: 2,
+      note: "memo",
+      phaseType: null,
+      afterNodeId: null,
+      sortOrder: "a0",
+      createdAt: "x",
+      updatedAt: "y",
+    };
+    mock(listPlotThreads).mockResolvedValueOnce([row("t1", "a0")]);
+    mock(listPlotThreadPlans).mockResolvedValueOnce([plan]);
+    mock(updatePlotThreadPlan).mockImplementation(async (_, next, version) => ({
+      ...next,
+      version: version + 1,
+    }));
+    await state().load("p1");
+    await state().deleteThread("t1");
+    expect(state().plans).toEqual([]);
+    mock(restorePlotThreadSnapshot).mockResolvedValueOnce({
+      thread: row("t1", "a0"),
+      links: [],
+      branches: [],
+      plans: [{ ...plan, version: 3 }],
+    });
+    await useGlobalHistoryStore.getState().undo();
+    expect(state().plans).toEqual([{ ...plan, version: 3 }]);
+    await state().updatePlan("a", {
+      note: "edited",
+      phaseType: null,
+      sortOrder: "a0",
+    });
+    expect(updatePlotThreadPlan).toHaveBeenLastCalledWith(
+      "p1",
+      expect.objectContaining({ id: "a", afterNodeId: null }),
+      3,
+    );
+    expect(state().plans[0]).toMatchObject({
+      version: 4,
+      note: "edited",
+      afterNodeId: null,
+    });
+  });
+
   it("loads threads and links for the current project", async () => {
     (listPlotThreads as ReturnType<typeof vi.fn>).mockResolvedValue([
       row("t1", "a0"),
