@@ -79,7 +79,7 @@ fn restore_copies_outlive_every_later_automatic_backup() -> anyhow::Result<()> {
     let state = fixture.open()?;
     add_project(&state, "draft")?;
     restore_backup_core(&state, BACKUP_A, || {})?;
-    shutdown_workspace_storage(&state)?;
+    close(state)?;
     let copies = fixture.restore_copies()?;
     assert!(!copies.is_empty());
     for round in 0..3 {
@@ -117,7 +117,7 @@ fn restores_after_a_far_future_copy_keep_the_copies_of_the_last_one() -> anyhow:
             assert!(fixture.holds_project(name, &id)?, "{name}");
         }
     }
-    shutdown_workspace_storage(&state)?;
+    close(state)?;
 
     fixture.reopen_after_the_interval()?;
     assert_eq!(fixture.restore_copies()?, latest);
@@ -135,7 +135,7 @@ fn work_before_two_restores_in_a_row_is_still_kept() -> anyhow::Result<()> {
     let first = fixture.restore_copies()?;
     std::thread::sleep(Duration::from_millis(3));
     restore_backup_core(&state, BACKUP_B, || {})?;
-    shutdown_workspace_storage(&state)?;
+    close(state)?;
     assert!(fixture.restore_copies()?.len() > first.len());
 
     fixture.reopen_after_the_interval()?;
@@ -156,7 +156,7 @@ fn repeated_restores_and_backups_stay_within_two_more_than_the_setting() -> anyh
         let state = fixture.open()?;
         restore_backup_core(&state, BACKUP_A, || {})?;
         // 掃除が日時の古い元の控えを消しても、次の復元で使えるように置き直す。
-        shutdown_workspace_storage(&state)?;
+        close(state)?;
         fixture.reopen_after_the_interval()?;
         let kept = fixture.names();
         assert!(kept.len() <= keep + 2, "{kept:?}");
@@ -206,7 +206,7 @@ fn both_restore_copies_carry_the_restore_name_and_can_be_restored() -> anyhow::R
             })?)
     })?;
     assert_eq!(title, "draft");
-    shutdown_workspace_storage(&state)?;
+    close(state)?;
 
     // Safe Mode の候補にも、自動の世代と復元前の退避がすべて出る。
     let candidates = list_candidates_for_workspace(&fixture.ws)?;
@@ -311,7 +311,7 @@ impl Fixture {
         self.age_all()?;
         let before = self.names();
         let state = self.open()?;
-        shutdown_workspace_storage(&state)?;
+        close(state)?;
         let added = self
             .names()
             .iter()
@@ -342,6 +342,13 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// 閉じて、`state` を捨てる。閉じた `state` は捨てるまで作品の保守の鍵を持つので、残したまま
+/// 同じ作品を開き直して閉じると、自分の鍵を待ち続ける。
+fn close(state: WorkspaceState) -> anyhow::Result<()> {
+    shutdown_workspace_storage(&state)?;
+    Ok(())
 }
 
 fn add_project(state: &WorkspaceState, id: &str) -> anyhow::Result<()> {
@@ -375,11 +382,11 @@ fn run_rotation_with(
             std::thread::sleep(Duration::from_millis(3));
         }
         add_project(&state, "later")?;
-        shutdown_workspace_storage(&state)?;
+        close(state)?;
     }
     if open_inside_interval {
         let state = fixture.open()?;
-        shutdown_workspace_storage(&state)?;
+        close(state)?;
     }
     let before = fixture.names();
     let plain_copies = before
