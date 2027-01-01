@@ -4,13 +4,11 @@ import { connectionTestBackend } from "./mastraConnectionTest.js";
 import { generateConnectionTest } from "./mastra/agentRuntime.js";
 import * as mastraLoader from "./mastraAgentLoader.js";
 
-it("門が開いたら Anthropic の失敗文に提供元の本文を含める", async () => {
+it("門が開いていても Main は Native の失敗文をそのまま返す", async () => {
   const load = vi
     .spyOn(mastraLoader, "loadMastraConnectionTest")
     .mockReturnValue(generateConnectionTest);
-  const providerBody =
-    '{"type":"authentication_error","message":"invalid key"}';
-  const failure = `AI request failed (401): ${providerBody}`;
+  const failure = "HTTP status client error (401 Unauthorized)";
   const sendChatMessage = vi
     .fn<NonNullable<NapiBackendLike["sendChatMessage"]>>()
     .mockRejectedValue(new Error(failure));
