@@ -23,6 +23,8 @@ const h = vi.hoisted(() => ({
   update: vi.fn(),
   remove: vi.fn(),
   tags: vi.fn(),
+  value: vi.fn(),
+  updateNode: vi.fn(),
   snippet: vi.fn(),
   node: vi.fn(),
   values: vi.fn(),
@@ -61,13 +63,13 @@ vi.mock("@/features/codex/tagApi", () => ({
 vi.mock("@/features/codex/detailApi", () => ({
   listDefinitionsByType: async () => [],
   createDefinition: h.definition,
-  upsertValue: vi.fn(),
+  upsertValue: h.value,
 }));
 vi.mock("@/features/snippets/api", () => ({ createSnippet: h.snippet }));
 vi.mock("@/features/tree/api", () => ({
   listNodes: h.roots,
   createNode: h.node,
-  updateNode: vi.fn(),
+  updateNode: h.updateNode,
 }));
 vi.mock("@/db/client", () => ({
   db: { insert: () => ({ values: h.values }) },
@@ -160,7 +162,7 @@ it("サムネイルの変換後に照合する", async () => {
   ).rejects.toMatchObject(changed);
   expect(h.entry).not.toHaveBeenCalled();
 });
-it("Codex の本文とタグは A のまま書き、完成した分だけ基準を付け直す", async () => {
+it("Codex の本文とタグは A のまま書き、切替後は基準を付け直さない", async () => {
   h.entry.mockImplementationOnce(switchProject);
   await expect(
     importCodexEntries(destination, [entry, { ...entry, id: "e2" }]),
@@ -168,9 +170,7 @@ it("Codex の本文とタグは A のまま書き、完成した分だけ基準�
   expect(h.entry).toHaveBeenCalledTimes(1);
   expect(h.update.mock.calls[0][0]).toBe("A");
   expect(h.tags.mock.calls[0][2].projectId).toBe("A");
-  expect(h.entities).toHaveBeenCalledExactlyOnceWith("A", [
-    { kind: "codex", id: "e1" },
-  ]);
+  expect(h.entities).not.toHaveBeenCalled();
 });
 it("最後の Codex 更新が断られた時も A で取り消して止める", async () => {
   h.update.mockImplementationOnce(async () => {
@@ -183,16 +183,75 @@ it("最後の Codex 更新が断られた時も A で取り消して止める", 
   expect(h.remove.mock.calls[0].slice(0, 2)).toEqual(["A", "e1"]);
   expect(h.entities).not.toHaveBeenCalled();
 });
-it("スニペットの基準の付け直しが失敗しても止めた理由を残す", async () => {
-  h.snippet.mockImplementationOnce(switchProject);
-  h.entities.mockRejectedValue(new Error("baseline"));
-  await expect(importSnippets(destination, snippets)).rejects.toMatchObject(
-    changed,
-  );
-  expect(h.snippet).toHaveBeenCalledTimes(1);
-  expect(h.entities).toHaveBeenCalledExactlyOnceWith("A", [
-    { kind: "snippet", id: "s1" },
-  ]);
+it("全部書き終えた後の切替では止めない", async () => {
+  h.snippet.mockResolvedValueOnce({}).mockImplementationOnce(switchProject);
+  await expect(importSnippets(destination, snippets)).resolves.toEqual({
+    imported: 2,
+    errors: [],
+  });
+  expect(h.entities).not.toHaveBeenCalled();
+  await expect(importChatSessionsBatch(destination, [])).resolves.toEqual({
+    imported: 0,
+    errors: [],
+    notImported: 0,
+  });
+});
+it.each([
+  ["切替で失敗した時は、取り込みの失敗にしない", true],
+  ["切替でない失敗は、取り込みの失敗のまま", false],
+])("基準の付け直し: %s", async (_name, switched) => {
+  h.entities.mockImplementation(async () => {
+    if (switched) switchProject();
+    throw new Error("baseline");
+  });
+  const result = importSnippets(destination, snippets);
+  if (switched) await expect(result).resolves.toMatchObject({ imported: 2 });
+  else await expect(result).rejects.toThrow("baseline");
+});
+const replaceWorkspace = () =>
+  setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 2 });
+it.each(["entry", "update", "tags", "value"] as const)(
+  "Codex の %s を書く間に作業場が替わったら、続きも取り消しも書かない",
+  async (kind) => {
+    h.definition.mockImplementation(async (data) => data);
+    h[kind].mockImplementationOnce(async () => {
+      replaceWorkspace();
+      if (kind === "value") throw new Error("stale");
+    });
+    await expect(
+      importCodexEntries(destination, [
+        { ...entry, fields: { one: "1", two: "2" } },
+      ]),
+    ).rejects.toMatchObject(changed);
+    const order = ["entry", "update", "tags", "value"] as const;
+    expect(order.map((name) => h[name].mock.calls.length)).toEqual(
+      order.map((name) => (order.indexOf(name) <= order.indexOf(kind) ? 1 : 0)),
+    );
+    expect(h.remove).not.toHaveBeenCalled();
+  },
+);
+it("会話とメモの途中で作業場が替わったら、続きを書かない", async () => {
+  h.values.mockImplementationOnce(replaceWorkspace);
+  const session = {
+    id: "s1",
+    title: "s1",
+    titleFromFrontmatter: false,
+    createdAt: "2026-01-01",
+    messages: [{ role: "user" as const, content: "hello" }],
+  };
+  await expect(
+    importChatSessionsBatch(destination, [session]),
+  ).rejects.toMatchObject(changed);
+  expect(h.values).toHaveBeenCalledTimes(1);
+  destination = captureImportDestination();
+  h.node.mockImplementationOnce(async () => {
+    setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 3 });
+    return { id: "memo" };
+  });
+  await expect(
+    importMemoNote(destination, "title", "body"),
+  ).rejects.toMatchObject(changed);
+  expect(h.updateNode).not.toHaveBeenCalled();
 });
 it("作品の id が同じでも作業場が替わったら次の書込みも基準の付け直しもしない", async () => {
   h.snippet.mockImplementationOnce(() =>
@@ -204,7 +263,7 @@ it("作品の id が同じでも作業場が替わったら次の書込みも基
   expect(h.snippet).toHaveBeenCalledTimes(1);
   expect(h.entities).not.toHaveBeenCalled();
 });
-it("入れ子の場面で止まり、親も続けず、完成した場面だけ基準を付け直す", async () => {
+it("入れ子の場面で止まり、親も続けず、基準も付け直さない", async () => {
   h.node.mockImplementation(({ id }) => {
     if (id === "s1") switchProject();
   });
@@ -229,7 +288,7 @@ it("入れ子の場面で止まり、親も続けず、完成した場面だけ�
     "inner",
     "s1",
   ]);
-  expect(h.scenes).toHaveBeenCalledExactlyOnceWith("A", ["s1"]);
+  expect(h.scenes).not.toHaveBeenCalled();
 });
 it("会話の途中で切り替わると次の会話を作らない", async () => {
   h.values.mockImplementationOnce(switchProject);

@@ -344,6 +344,22 @@ interface RendererModules {
   "@/features/import/importDestination": {
     captureImportDestination(): ImportDestination;
   };
+  "@/features/settings/api": {
+    setProjectSetting(
+      projectId: string,
+      key: string,
+      value: string,
+    ): Promise<unknown>;
+  };
+  "@/features/timelapse/recorder": {
+    isRecorderEnabled(): boolean;
+  };
+  "@/features/timelapse/timelapseAdmin": {
+    ensureGenesisBaselines(
+      projectId: string,
+      workspacePath: string,
+    ): Promise<void>;
+  };
   "@/features/import/importApi": {
     importChatSessionsBatch(
       destination: ImportDestination,
@@ -795,6 +811,60 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
       ).toHaveLength(2);
     } finally {
       publishCurrentProjectId(projectId);
+    }
+  });
+
+  it("記録を切った作品への取り込みの途中で、記録する作品へ切り替わっても、本文の写しを残さない", async () => {
+    const { projectId, workspacePath, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { createProject } = await renderer("@/features/project/api");
+    const { setProjectSetting } = await renderer("@/features/settings/api");
+    const recording = vi.mocked(
+      (await renderer("@/features/timelapse/recorder")).isRecorderEnabled,
+    );
+    const { importSnippets } = await renderer("@/features/import/importApi");
+    const recorded = "recorded-other";
+    await createProject({ id: recorded, title: recorded });
+    await setProjectSetting(projectId, "timelapse.enabled", "false");
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    const copies = () =>
+      rows(
+        "SELECT project_id FROM state_snapshots WHERE entity_id LIKE 'rec-%'",
+      );
+    try {
+      await expect(
+        importSnippets(
+          destination,
+          ["rec-1", "rec-2"].map((id) => ({
+            id,
+            ncId: id,
+            title: id,
+            content: "text",
+          })),
+          ({ done }) => {
+            if (done !== 1) return;
+            publishCurrentProjectId(recorded);
+            recording.mockReturnValue(true);
+          },
+        ),
+      ).rejects.toMatchObject({ name: "ImportDestinationChangedError" });
+      expect(await copies()).toEqual([]);
+
+      // 記録する作品なら、次に開いた時に補われる。
+      publishCurrentProjectId(projectId);
+      const { ensureGenesisBaselines } = await renderer(
+        "@/features/timelapse/timelapseAdmin",
+      );
+      await ensureGenesisBaselines(projectId, workspacePath);
+      expect(await copies()).toEqual([{ project_id: projectId }]);
+    } finally {
+      recording.mockReturnValue(false);
+      publishCurrentProjectId(projectId);
+      await setProjectSetting(projectId, "timelapse.enabled", "true");
     }
   });
 

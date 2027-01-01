@@ -51,9 +51,11 @@ export function importStoppedMessage(
   error: unknown,
   destination: ImportDestination,
 ): string | null {
-  return error instanceof ImportDestinationChangedError && destination.title
+  if (!(error instanceof ImportDestinationChangedError)) return null;
+  // 作業場ごと替わると、同じ名前の別の作品を指しうるので、作品名を出さない。
+  return destination.title && isSameWorkspaceIdentity(destination.workspace)
     ? t("import.stoppedBySwitch", { title: destination.title })
-    : null;
+    : t("import.failed");
 }
 
 export function importPrepareFailedMessage(
@@ -73,11 +75,20 @@ export function assertImportWorkspaceCurrent(
   }
 }
 
+/** 取り込み先の作品を、始めた時の作業場で今も開いているか。 */
+export function isImportDestinationCurrent(
+  destination: ImportDestination,
+): boolean {
+  return (
+    isSameWorkspaceIdentity(destination.workspace) &&
+    getCurrentProjectId() === destination.projectId
+  );
+}
+
 export function assertImportDestinationCurrent(
   destination: ImportDestination,
 ): void {
-  assertImportWorkspaceCurrent(destination);
-  if (getCurrentProjectId() !== destination.projectId) {
+  if (!isImportDestinationCurrent(destination)) {
     throw new ImportDestinationChangedError();
   }
 }

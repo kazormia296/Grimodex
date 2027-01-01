@@ -26,10 +26,10 @@ import {
   createCodexType,
 } from "@/features/codex/typeApi";
 import { createNode, listNodes, updateNode } from "@/features/tree/api";
-import { isSameWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   assertImportDestinationCurrent,
   assertImportWorkspaceCurrent,
+  isImportDestinationCurrent,
   rethrowIfDestinationChanged,
   type ImportDestination,
 } from "./importDestination";
@@ -192,26 +192,20 @@ async function resolveSceneContent(scene: SceneContentSource): Promise<string> {
   return "{}";
 }
 
-/** 中断時も同じ DB なら、書けた本文を編集記録の末尾につなぐ。 */
-async function withImportBaseline(
+/**
+ * 取り込んだ本文を編集の記録の末尾につなぐ。切り替わった後は行わない
+ * （次にその作品を開いた時に、足りない基準が補われる）。
+ */
+async function rebaselineImported(
   destination: ImportDestination,
-  write: () => Promise<void>,
   rebaseline: () => Promise<void>,
 ): Promise<void> {
+  if (!isImportDestinationCurrent(destination)) return;
   try {
-    await write();
-    assertImportDestinationCurrent(destination);
+    await rebaseline();
   } catch (error) {
-    if (isSameWorkspaceIdentity(destination.workspace)) {
-      try {
-        await rebaseline();
-      } catch {
-        // 基準の付け直しの失敗で中断の理由を隠さない。
-      }
-    }
-    throw error;
+    if (isImportDestinationCurrent(destination)) throw error;
   }
-  await rebaseline();
 }
 
 export async function importProjectMetadata(
@@ -237,7 +231,6 @@ export async function importProjectMetadata(
   assertImportDestinationCurrent(destination);
   await updateProject(destination.projectId, patch);
   if (patch.title) destination.title = patch.title;
-  assertImportDestinationCurrent(destination);
 }
 
 /**
@@ -281,7 +274,6 @@ export async function importMemoNote(
     { contextMode: "suppress" },
     { writeContext: createCanonicalWriteContext("import") },
   );
-  assertImportDestinationCurrent(destination);
 }
 
 /**
@@ -425,135 +417,123 @@ export async function importCodexEntries(
 
   // ── Phase 3: insert entries ───────────────────────────────────────────────
   const createdCodexIds: string[] = [];
-  await withImportBaseline(
-    destination,
-    async () => {
-      for (let i = 0; i < sorted.length; i++) {
-        const e = sorted[i];
-        onProgress?.({ total: sorted.length, done: i, currentName: e.name });
+  for (let i = 0; i < sorted.length; i++) {
+    const e = sorted[i];
+    onProgress?.({ total: sorted.length, done: i, currentName: e.name });
 
+    try {
+      let icon: string | undefined;
+      if (e.thumbnail) {
         try {
-          let icon: string | undefined;
-          if (e.thumbnail) {
-            try {
-              const file = new File(
-                [e.thumbnail as Uint8Array<ArrayBuffer>],
-                "thumbnail.jpg",
-                { type: "image/jpeg" },
-              );
-              icon = await resizeAndConvertToWebP(file);
-            } catch (error) {
-              rethrowIfDestinationChanged(destination, error);
-              // thumbnail conversion is best-effort
-            }
-          }
-
-          const effectiveType = resolvedTypeMap.get(e.id) ?? e.type;
-
-          assertImportDestinationCurrent(destination);
-          await createCodexEntry(
-            {
-              id: e.id,
-              projectId: destination.projectId,
-              type: effectiveType,
-              name: e.name,
-              aliases: JSON.stringify(e.aliases),
-              parentId: e.parentId,
-            },
-            { writeContext: createCanonicalWriteContext("import") },
+          const file = new File(
+            [e.thumbnail as Uint8Array<ArrayBuffer>],
+            "thumbnail.jpg",
+            { type: "image/jpeg" },
           );
-
-          try {
-            assertImportWorkspaceCurrent(destination);
-            await updateCodexEntry(
-              destination.projectId,
-              e.id,
-              {
-                content: fieldValueToProseMirror(e.summary),
-                icon: icon ?? null,
-                contextMode: e.contextMode,
-                // tagsCache is set authoritatively by setEntryTags below
-              },
-              { writeContext: createCanonicalWriteContext("import") },
-            );
-
-            // Set real tag associations (also updates tagsCache on the entry)
-            const tagNames = (
-              JSON.parse(e.tagsCache) as {
-                name: string;
-                color: string | null;
-              }[]
-            )
-              .map((t) => t.name)
-              .filter((n): n is string => Boolean(n));
-            const tagIds = tagNames
-              .map((name) => tagNameToId.get(name))
-              .filter((id): id is string => id !== undefined);
-            assertImportWorkspaceCurrent(destination);
-            await setEntryTags(e.id, tagIds, {
-              projectId: destination.projectId,
-              writeContext: createCanonicalWriteContext("import"),
-            });
-
-            // Upsert custom detail values
-            if (e.fields) {
-              const defMap = typeDefMap.get(effectiveType)!;
-              for (const [fieldName, value] of Object.entries(e.fields)) {
-                const defId = defMap.get(fieldName);
-                if (defId) {
-                  assertImportWorkspaceCurrent(destination);
-                  await upsertValue(
-                    e.id,
-                    defId,
-                    fieldValueToProseMirror(value),
-                    {
-                      writeContext: createCanonicalWriteContext("import"),
-                    },
-                  );
-                }
-              }
-            }
-          } catch (updateErr) {
-            // Roll back the created entry to avoid leaving partial data in the DB.
-            // ON DELETE CASCADE removes codex_entry_tags and codex_detail_values.
-            try {
-              assertImportWorkspaceCurrent(destination);
-              await deleteCodexEntry(destination.projectId, e.id, {
-                writeContext: createCanonicalWriteContext("import"),
-              });
-            } catch {
-              // best-effort rollback
-            }
-            throw updateErr;
-          }
-
-          createdCodexIds.push(e.id);
-          imported++;
-        } catch (err) {
-          rethrowIfDestinationChanged(destination, err);
-          errors.push(`${e.name}: ${String(err)}`);
+          icon = await resizeAndConvertToWebP(file);
+        } catch (error) {
+          rethrowIfDestinationChanged(destination, error);
+          // thumbnail conversion is best-effort
         }
       }
 
-      onProgress?.({
-        total: sorted.length,
-        done: sorted.length,
-        currentName: "",
-      });
-    },
-    async () => {
-      // Timelapse: imported codex bodies are written out of band (no doc.step), so a
-      // later center-tab edit would replay from an empty seed and throw. Re-anchor
-      // each imported entry's baseline at the current chain tail (no-op when
-      // recording is off). Import is past-genesis, so a tail anchor is correct.
-      if (createdCodexIds.length > 0) {
-        await rebaselineEntitiesAtTail(
+      const effectiveType = resolvedTypeMap.get(e.id) ?? e.type;
+
+      assertImportDestinationCurrent(destination);
+      await createCodexEntry(
+        {
+          id: e.id,
+          projectId: destination.projectId,
+          type: effectiveType,
+          name: e.name,
+          aliases: JSON.stringify(e.aliases),
+          parentId: e.parentId,
+        },
+        { writeContext: createCanonicalWriteContext("import") },
+      );
+
+      try {
+        assertImportWorkspaceCurrent(destination);
+        await updateCodexEntry(
           destination.projectId,
-          createdCodexIds.map((id) => ({ kind: "codex" as const, id })),
+          e.id,
+          {
+            content: fieldValueToProseMirror(e.summary),
+            icon: icon ?? null,
+            contextMode: e.contextMode,
+            // tagsCache is set authoritatively by setEntryTags below
+          },
+          { writeContext: createCanonicalWriteContext("import") },
         );
+
+        // Set real tag associations (also updates tagsCache on the entry)
+        const tagNames = (
+          JSON.parse(e.tagsCache) as { name: string; color: string | null }[]
+        )
+          .map((t) => t.name)
+          .filter((n): n is string => Boolean(n));
+        const tagIds = tagNames
+          .map((name) => tagNameToId.get(name))
+          .filter((id): id is string => id !== undefined);
+        assertImportWorkspaceCurrent(destination);
+        await setEntryTags(e.id, tagIds, {
+          projectId: destination.projectId,
+          writeContext: createCanonicalWriteContext("import"),
+        });
+
+        // Upsert custom detail values
+        if (e.fields) {
+          const defMap = typeDefMap.get(effectiveType)!;
+          for (const [fieldName, value] of Object.entries(e.fields)) {
+            const defId = defMap.get(fieldName);
+            if (defId) {
+              assertImportWorkspaceCurrent(destination);
+              await upsertValue(e.id, defId, fieldValueToProseMirror(value), {
+                writeContext: createCanonicalWriteContext("import"),
+              });
+            }
+          }
+        }
+      } catch (updateErr) {
+        // Roll back the created entry to avoid leaving partial data in the DB.
+        // ON DELETE CASCADE removes codex_entry_tags and codex_detail_values.
+        try {
+          assertImportWorkspaceCurrent(destination);
+          await deleteCodexEntry(destination.projectId, e.id, {
+            writeContext: createCanonicalWriteContext("import"),
+          });
+        } catch {
+          // best-effort rollback
+        }
+        throw updateErr;
       }
-    },
-  );
+
+      createdCodexIds.push(e.id);
+      imported++;
+    } catch (err) {
+      rethrowIfDestinationChanged(destination, err);
+      errors.push(`${e.name}: ${String(err)}`);
+    }
+  }
+
+  onProgress?.({
+    total: sorted.length,
+    done: sorted.length,
+    currentName: "",
+  });
+
+  // Timelapse: imported codex bodies are written out of band (no doc.step), so a
+  // later center-tab edit would replay from an empty seed and throw. Re-anchor
+  // each imported entry's baseline at the current chain tail (no-op when
+  // recording is off). Import is past-genesis, so a tail anchor is correct.
+  if (createdCodexIds.length > 0) {
+    await rebaselineImported(destination, () =>
+      rebaselineEntitiesAtTail(
+        destination.projectId,
+        createdCodexIds.map((id) => ({ kind: "codex" as const, id })),
+      ),
+    );
+  }
 
   return { imported, errors };
 }
@@ -570,50 +550,46 @@ export async function importSnippets(
   const errors: string[] = [];
   const createdSnippetIds: string[] = [];
 
-  await withImportBaseline(
-    destination,
-    async () => {
-      for (let i = 0; i < snippets.length; i++) {
-        const s = snippets[i];
-        onProgress?.({ total: snippets.length, done: i, currentName: s.title });
+  for (let i = 0; i < snippets.length; i++) {
+    const s = snippets[i];
+    onProgress?.({ total: snippets.length, done: i, currentName: s.title });
 
-        try {
-          assertImportDestinationCurrent(destination);
-          await createSnippet(
-            {
-              id: s.id,
-              projectId: destination.projectId,
-              title: s.title,
-              content: s.content,
-              contentSource: "human",
-            },
-            { writeContext: createCanonicalWriteContext("import") },
-          );
-          createdSnippetIds.push(s.id);
-          imported++;
-        } catch (err) {
-          rethrowIfDestinationChanged(destination, err);
-          errors.push(`${s.title}: ${String(err)}`);
-        }
-      }
+    try {
+      assertImportDestinationCurrent(destination);
+      await createSnippet(
+        {
+          id: s.id,
+          projectId: destination.projectId,
+          title: s.title,
+          content: s.content,
+          contentSource: "human",
+        },
+        { writeContext: createCanonicalWriteContext("import") },
+      );
+      createdSnippetIds.push(s.id);
+      imported++;
+    } catch (err) {
+      rethrowIfDestinationChanged(destination, err);
+      errors.push(`${s.title}: ${String(err)}`);
+    }
+  }
 
-      onProgress?.({
-        total: snippets.length,
-        done: snippets.length,
-        currentName: "",
-      });
-    },
-    async () => {
-      // Timelapse: same out-of-band body concern as imported codex — anchor each
-      // imported snippet's baseline at the tail so a later center-tab edit replays.
-      if (createdSnippetIds.length > 0) {
-        await rebaselineEntitiesAtTail(
-          destination.projectId,
-          createdSnippetIds.map((id) => ({ kind: "snippet" as const, id })),
-        );
-      }
-    },
-  );
+  onProgress?.({
+    total: snippets.length,
+    done: snippets.length,
+    currentName: "",
+  });
+
+  // Timelapse: same out-of-band body concern as imported codex — anchor each
+  // imported snippet's baseline at the tail so a later center-tab edit replays.
+  if (createdSnippetIds.length > 0) {
+    await rebaselineImported(destination, () =>
+      rebaselineEntitiesAtTail(
+        destination.projectId,
+        createdSnippetIds.map((id) => ({ kind: "snippet" as const, id })),
+      ),
+    );
+  }
 
   return { imported, errors };
 }
@@ -735,15 +711,14 @@ export async function importTree(
     }
   }
 
-  await withImportBaseline(
-    destination,
-    () => insertNodes(roots, null),
-    async () => {
-      if (imported > 0) {
-        await rebaselineScenesAtTail(destination.projectId, createdSceneIds);
-      }
-    },
-  );
+  await insertNodes(roots, null);
+
+  if (imported > 0) {
+    // 取り込み先は今開いている作品なので、末尾につなぐ形で正しい。
+    await rebaselineImported(destination, () =>
+      rebaselineScenesAtTail(destination.projectId, createdSceneIds),
+    );
+  }
 
   onProgress?.({ total, done: total, currentName: "" });
   return { imported, errors, sceneIds: createdSceneIds };
@@ -858,6 +833,5 @@ export async function importChatSessionsBatch(
     done: sessionsToImport.length,
     currentName: "",
   });
-  assertImportDestinationCurrent(destination);
   return { imported, errors, notImported };
 }

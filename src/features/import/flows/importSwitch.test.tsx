@@ -224,3 +224,27 @@ it.each(flows.filter(([name]) => name !== "Markdown (新規)"))(
     expect(h.write).not.toHaveBeenCalled();
   },
 );
+
+it("最後の書込みと同時に切り替わっても、全部入っていれば成功を知らせる", async () => {
+  publishCurrentProjectId("A");
+  // Codex 2 件、章 1 つ、場面 1 つ。
+  h.write.mockImplementation(async (row) => {
+    if (h.write.mock.calls.length === 4) publishCurrentProjectId("B");
+    return row;
+  });
+  const { container } = render(
+    <NovelcrafterImportFlow importTarget="currentProject" onClose={vi.fn()} />,
+  );
+  fireEvent.change(container.querySelector('input[type="file"]')!, {
+    target: { files: [novelcrafter()] },
+  });
+  const button = await screen.findByRole("button", {
+    name: "import.importButton",
+  });
+  await act(async () => {});
+  fireEvent.click(button);
+  await screen.findByRole("button", { name: "import.close" });
+  expect(h.write).toHaveBeenCalledTimes(4);
+  expect(h.success).toHaveBeenCalledExactlyOnceWith("import.success");
+  expect(h.error).not.toHaveBeenCalled();
+});
