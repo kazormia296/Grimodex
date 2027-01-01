@@ -19,7 +19,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 function node(
   id: string,
   parentId: string | null,
-  nodeType: "folder" | "scene" = "scene",
+  nodeType: "folder" | "scene" | "note" = "scene",
 ): TreeNodeData {
   return {
     id,
@@ -533,6 +533,76 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
       "scene: x",
     );
     warn.mockRestore();
+  });
+
+  it.each([
+    { name: "メモの行", nodeType: "note" as const, folder: false },
+    { name: "章の中のメモの行", nodeType: "note" as const, folder: true },
+    { name: "場面の行と本文", nodeType: "scene" as const, folder: false },
+    {
+      name: "章の中の場面の行と本文",
+      nodeType: "scene" as const,
+      folder: true,
+    },
+  ])(
+    "$name を読めない時は、削除を始めずに知らせる",
+    async ({ nodeType, folder }) => {
+      const before = [
+        ...(folder ? [node("folder", null, "folder")] : []),
+        node("readable", folder ? "folder" : null),
+        node("target", folder ? "folder" : null, nodeType),
+      ];
+      const testPorts = ports(before);
+      const error = new Error("read");
+      testPorts.loadRestoreSnapshot = async (id) => {
+        if (id === "target") throw error;
+        return snapshot(id);
+      };
+      vi.mocked(testPorts.loadSceneContent).mockRejectedValue(error);
+
+      await expect(
+        deleteTreeSubtree(folder ? "folder" : "target", testPorts),
+      ).resolves.toBe(false);
+
+      expect(testPorts.deletePersisted).not.toHaveBeenCalled();
+      expect(testPorts.captureTrash).not.toHaveBeenCalled();
+      expect(testPorts.recordChange).not.toHaveBeenCalled();
+      expect(testPorts.history).toEqual([]);
+      expect(testPorts.current).toEqual(before);
+      expect(vi.mocked(testPorts.notifyDeleteFailure).mock.calls).toEqual([
+        [error],
+      ]);
+    },
+  );
+
+  it("章の行だけを読めない時と、行がもう無いメモは、今まで通り削除する", async () => {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("gone", "folder", "note"),
+    ]);
+    testPorts.loadRestoreSnapshot = async (id) => {
+      if (id === "folder") throw new Error("read");
+      return null;
+    };
+    await expect(deleteTreeSubtree("folder", testPorts)).resolves.toBe(true);
+    expect(testPorts.deletePersisted).toHaveBeenCalledWith("folder");
+    expect(testPorts.notifyDeleteFailure).not.toHaveBeenCalled();
+  });
+
+  it("やり直しでメモの行を読めない時は、前の控えのまま削除する", async () => {
+    const testPorts = ports([node("note", null, "note")]);
+    testPorts.loadRestoreSnapshot = vi.fn(async () => snapshot("first"));
+    await deleteTreeSubtree("note", testPorts);
+    await testPorts.history[0]!.undo();
+    vi.mocked(testPorts.loadRestoreSnapshot).mockRejectedValue(new Error("x"));
+    await testPorts.history[0]!.redo();
+    expect(testPorts.deletePersisted).toHaveBeenCalledTimes(2);
+    await testPorts.history[0]!.undo();
+    expect(testPorts.restorePersisted).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "note" }),
+      undefined,
+      snapshot("first"),
+    );
   });
 
   it("puts the re-created row's token and references into the restored store nodes", async () => {

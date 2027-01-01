@@ -9,6 +9,8 @@ vi.mock("@/features/trash-bin/restoreLinks", () => ({
 }));
 import { debugLog } from "@/lib/debugLog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import * as api from "./api";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
@@ -1189,6 +1191,70 @@ describe("treeStore deleteNodes over a selection", () => {
     ).resolves.toBe(true);
     const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
     expect(deleted).toEqual(["F", "T"]);
+    expect(useTreeStore.getState().nodes).toEqual([]);
+  });
+
+  it.each([
+    { name: "選んだメモ", unreadable: "N", bodyToo: false },
+    { name: "選んだ章の中のメモ", unreadable: "INNER", bodyToo: false },
+    { name: "選んだ場面の行と本文", unreadable: "S", bodyToo: true },
+  ])(
+    "$name を読めない時は、どの項目も削除せずに 1 回だけ知らせる",
+    async ({ unreadable, bodyToo }) => {
+      const nodes = [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "N", nodeType: "note" as const },
+        { ...baseNode, id: "S", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+      ];
+      useTreeStore.setState({ nodes });
+      const row = vi.mocked(api.loadTreeNodeRestoreSnapshot);
+      const body = vi.mocked(api.loadSceneContent);
+      row.mockImplementation(async (id) => {
+        if (id === unreadable) throw new Error("read");
+        return null;
+      });
+      body.mockImplementation(async (id) => {
+        if (bodyToo && id === unreadable) throw new Error("read");
+        return "";
+      });
+      try {
+        await expect(
+          useTreeStore.getState().deleteNodes(["A", "N", "S", "F"]),
+        ).resolves.toBe(false);
+      } finally {
+        row.mockReset().mockResolvedValue(null);
+        body.mockReset().mockResolvedValue("");
+      }
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(captureSceneDeletion).not.toHaveBeenCalled();
+      expect(useTreeStore.getState().nodes).toEqual(nodes);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed"), { description: "Error: read" }],
+      ]);
+    },
+  );
+
+  it("まとめての削除では、行を読めない場面も本文を読めれば削除する", async () => {
+    useTreeStore.setState({
+      nodes: ["A", "B"].map((id) => ({
+        ...baseNode,
+        id,
+        nodeType: "scene" as const,
+      })),
+    });
+    const row = vi.mocked(api.loadTreeNodeRestoreSnapshot);
+    row.mockRejectedValue(new Error("read"));
+    try {
+      await expect(
+        useTreeStore.getState().deleteNodes(["A", "B"]),
+      ).resolves.toBe(true);
+    } finally {
+      row.mockReset().mockResolvedValue(null);
+    }
+    expect(toast.error).not.toHaveBeenCalled();
     expect(useTreeStore.getState().nodes).toEqual([]);
   });
 

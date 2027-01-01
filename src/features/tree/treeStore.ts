@@ -61,6 +61,7 @@ import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
   deleteTreeSubtree,
+  findDeleteReadFailure,
   type DeleteTreeSubtreePorts,
   type TreeRestoredFields,
 } from "@/application/tree/deleteTreeSubtree";
@@ -1647,6 +1648,24 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       const ok = await requestDeleteConfirm({ ids, projectId: startProjectId });
       // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
       if (!ok || get().projectId !== startProjectId) return false;
+    }
+    if (ids.length > 1) {
+      // 1 つでも本文を読めなければ、どれも消さない。1 つだけの時は deleteNode が確かめる。
+      const stickies = createOwnerStickyMemory(startProjectId);
+      const failure = await findDeleteReadFailure(get().nodes, ids, {
+        loadRestoreSnapshot: async (id) => {
+          await stickies.capture(id, treeStickyKeys(id));
+          return api.loadTreeNodeRestoreSnapshot(id);
+        },
+        loadSceneContent: api.loadSceneContent,
+      });
+      if (get().projectId !== startProjectId) return false;
+      if (failure) {
+        toast.error(i18next.t("tree.errors.deleteFailed"), {
+          description: String(failure.error),
+        });
+        return false;
+      }
     }
     let allDone = true;
     for (const id of ids) {
