@@ -36,6 +36,20 @@ it("末尾が文字の強調の閉じタグでも、平文のタグ例は残す"
 });
 
 it.each([
+  "<h2>題</h2>",
+  "<blockquote><p>引用</p></blockquote>",
+  "<ul><li><p>一</p></li></ul>",
+  "<ol><li><p>一</p></li></ol>",
+  "<pre><code>x</code></pre>",
+  "<p>本文</p><hr>",
+])(
+  "ブロックの閉じタグで終わる保存 HTML は、タグを落として本文にする: %s",
+  (html) => {
+    expect(exportStoredSnippetText(html)).not.toContain("<");
+  },
+);
+
+it.each([
   "段落には <p> を使う",
   "<p> は段落、<br> は改行",
   "<p>",
