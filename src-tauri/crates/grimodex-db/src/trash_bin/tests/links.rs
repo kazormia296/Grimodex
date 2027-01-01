@@ -968,17 +968,12 @@ fn plot_thread_plan_keeps_new_position() -> anyhow::Result<()> {
 #[test]
 fn plot_thread_plan_stays_unplaced_after_note_edit() -> anyhow::Result<()> {
     let (db, _) = trash_planned_scene()?;
-    crate::plot_threads::plans::update(
-        &db,
-        PROJECT,
-        &serde_json::from_value(json!({"id":"p","threadId":"t","note":"edited","sortOrder":"a"}))?,
-        3,
-        &serde_json::from_value(json!({
-            "requestId":"edit", "eventUid":"edit-event", "origin":"human",
-            "authorityRoute":"human-direct", "caller":"human-ui",
-            "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
-        }))?,
-    )?;
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE plot_thread_plans SET note='edited', version=version+1 WHERE id='p' AND version=3",
+            [],
+        )?)
+    })?;
     assert!(restore(&db, restore_request("item"))?.skipped_links.is_empty());
     assert_plan(&db, None, "edited", 4)
 }
