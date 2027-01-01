@@ -194,8 +194,12 @@ describe("候補探しの実行中の作品の切替", () => {
       expectNothingFromB();
     });
 
-    it("検索の途中で切り替えても、切替先の内容を送らない", async () => {
-      h.onQuery = () => openProject("B");
+    it("検索の途中で切り替えても、次の検索で切替先の内容を送らない", async () => {
+      // 切替は 1 回だけ。問い合わせのたびに切り替えると、全項目が非表示の扱いになる。
+      h.onQuery = () => {
+        h.onQuery = null;
+        openProject("B");
+      };
       onSend([tool, tool, finish]);
       await run().catch(() => undefined);
       expect(sent.length).toBeGreaterThan(0);
@@ -217,6 +221,12 @@ describe("候補探しの実行中の作品の切替", () => {
         operationId: audits[0]!.operationId,
       });
     }
+
+    sent = [];
+    onSend([finish]);
+    await run();
+    const next = h.send.mock.calls[2]![2] as Record<string, unknown>;
+    expect(next.operationId).not.toBe(audits[0]!.operationId);
   });
 
   it("切り替えなければ、元の作品の検索結果を送る", async () => {
