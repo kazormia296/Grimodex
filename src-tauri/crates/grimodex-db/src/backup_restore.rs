@@ -565,6 +565,16 @@ fn reserve_restore_copy_stamp(
     ))
 }
 
+/// 復元の前に書いておいた gzip の控えを、復元前の退避の名前に付け替える。
+fn name_as_restore_copy(backups_dir: &Path, copy: &Path) -> io::Result<()> {
+    let (stamp, _reserved) =
+        reserve_restore_copy_stamp(backups_dir, next_restore_copy_time(backups_dir))?;
+    let named = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db.gz"));
+    crate::fs_replace::rename_replace_with_retry(copy, &named)?;
+    crate::sync_parent_dir(&named);
+    Ok(())
+}
+
 fn sqlite_corruption(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
@@ -769,6 +779,7 @@ pub fn install_staged_workspace_db(
         .switching
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let _switching_guard = SwitchingGuard(&ws_state.switching);
+    let mut gzip_copy: Option<PathBuf> = None;
     let detached_active = if options.detach_active_workspace {
         let old = {
             let mut inner = ws_state.inner.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -804,17 +815,15 @@ pub fn install_staged_workspace_db(
         if let Err(error) = std::fs::create_dir_all(&backups_dir) {
             tracing::warn!("restore: cannot create backups dir for safety copy: {error}");
         } else {
-            // 必須の退避と同じ頭の名前にして、掃除が復元前の退避として数えるようにする。
-            let written =
-                reserve_restore_copy_stamp(&backups_dir, next_restore_copy_time(&backups_dir))
-                    .map_err(anyhow::Error::from)
-                    .and_then(|(stamp, _reserved)| {
-                        let safety =
-                            backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db.gz"));
-                        old.authority.db().backup_to(&safety)
-                    });
-            if let Err(error) = written {
-                tracing::warn!("restore: pre-restore safety backup failed (continuing): {error}");
+            // まず自動の世代の名前で書き、復元が成功した時に退避の名前へ付け替える。断った回の
+            // 控えが、前に成功した復元の退避を掃除の枠から外さないようにするため。
+            let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+            let safety = backups_dir.join(format!("grimodex-{timestamp}.db.gz"));
+            match old.authority.db().backup_to(&safety) {
+                Ok(()) => gzip_copy = Some(safety),
+                Err(error) => tracing::warn!(
+                    "restore: pre-restore safety backup failed (continuing): {error}"
+                ),
             }
         }
 
@@ -1276,6 +1285,11 @@ pub fn install_staged_workspace_db(
             // in-memory state.
             if let Some(on_reopened) = options.on_reopened.take() {
                 on_reopened();
+            }
+            if let Some(copy) = &gzip_copy {
+                if let Err(error) = name_as_restore_copy(&backups_dir, copy) {
+                    tracing::warn!("restore: {copy:?} keeps its automatic name: {error}");
+                }
             }
             #[cfg(feature = "test-failpoints")]
             hit_restore_failpoint(options.failpoint, RestoreFailpoint::FailFinalizeMarker)
