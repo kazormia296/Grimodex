@@ -2020,6 +2020,40 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                                 crate::narrative_extraction::TEMPORAL_FIELD_PATHS,
                                 &now,
                             )?;
+                        } else if renderer_context
+                            .as_ref()
+                            .is_some_and(|context| context.authority_route == "human-direct")
+                        {
+                            // 作者が動かした出来事を、AI が承認なしで動かし直せないようにする。
+                            // AI の一括も同じ関数を通るので、作者の画面からの操作に限る。
+                            let record = &event_records[event_id];
+                            let moved = match &state.fields {
+                                Some(BulkEventFields::Date { date, .. }) => Some(date),
+                                _ => None,
+                            };
+                            crate::agent_writes::record_human_event_edit(
+                                conn,
+                                &payload.project_id,
+                                event_id,
+                                date_repairs.contains_key(event_id),
+                                |path| {
+                                    moved.is_some_and(|date| match path {
+                                        "/startTime" => date.start_time != record.start_time,
+                                        "/startMinute" => date.start_minute != record.start_minute,
+                                        "/startGranularity" => {
+                                            date.start_granularity != record.start_granularity
+                                        }
+                                        "/endTime" => date.end_time != record.end_time,
+                                        "/endMinute" => date.end_minute != record.end_minute,
+                                        "/endGranularity" => {
+                                            date.end_granularity != record.end_granularity
+                                        }
+                                        // まとめ編集は確度を受け取らない。
+                                        _ => false,
+                                    })
+                                },
+                                &now,
+                            )?;
                         }
                         state.last_version = version;
                         event_results.push(BulkEventResult {
