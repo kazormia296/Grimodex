@@ -682,17 +682,20 @@ fn 終了中の回は承認待ちの例外では回収しない() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["r"]);
     waiting(&db, "r", json!({}), true);
-    let (_, version, _) = run_state(&db, "r");
+    // 切り出した承認は回の状態を変えない。承認待ちの行が残ったまま仕上げに入る。
+    let (status, version, _) = run_state(&db, "r");
+    assert_eq!(status, "running");
     agent_runs::begin_finalizing(
         &db,
         "r",
         "dead",
-        ActiveStatus::WaitingApproval,
+        ActiveStatus::Running,
         version,
         TerminalOutcome::Completed,
         "assistant",
     )
     .expect("begin finalizing");
+    assert_eq!(payload(&db, "r").0, "pending");
     let before = (runs(&db), interactions(&db));
 
     let recovered =
