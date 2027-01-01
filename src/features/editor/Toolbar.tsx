@@ -152,6 +152,17 @@ interface ToolbarProps {
 }
 
 /**
+ * 選択が空か、ルビ 1 個ちょうどか。ルビが隣り合うだけの範囲は既存ルビの編集に入らない
+ * （入ると最後のルビの属性だけで置き換え、前のルビの親文字が消える）。
+ */
+function isSingleRubyOrCaret(editor: Editor): boolean {
+  const { from, to, empty } = editor.state.selection;
+  if (empty) return true;
+  const node = editor.state.doc.nodeAt(from);
+  return node?.type.name === "ruby" && to - from === node.nodeSize;
+}
+
+/**
  * 自動ルビへ安全に渡せる単一 textblock 内の平文選択だけを返す。
  * textBetween は hardBreak / ruby 等の leaf を省略するため、それだけで照合すると
  * 見た目が異なる範囲を Codex 表記として即時置換してしまう。
@@ -514,7 +525,7 @@ export function Toolbar({
 
   function openRuby() {
     if (!editor) return;
-    if (editor.isActive("ruby")) {
+    if (editor.isActive("ruby") && isSingleRubyOrCaret(editor)) {
       const attrs = editor.getAttributes("ruby");
       setRubyBase((attrs.base as string) ?? "");
       setRubyAnnotation((attrs.annotation as string) ?? "");

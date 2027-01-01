@@ -1,5 +1,5 @@
 import { Node, mergeAttributes, type RawCommands } from "@tiptap/core";
-import type { Node as ProseMirrorNode } from "prosemirror-model";
+import type { Mark, Node as ProseMirrorNode } from "prosemirror-model";
 
 /**
  * Extract text from a ProseMirror document, including ruby base characters.
@@ -47,6 +47,30 @@ export function textBetweenWithRubyBase(
   });
 }
 
+/**
+ * 振り直す範囲の出どころの印（authorship）。範囲の文字（ルビを含む）がすべて同じ印を持ち、
+ * 新しい親文字が範囲の平文と同じ時だけ返す。それ以外（混在・親文字の書き換え・印なし）は null。
+ */
+export function uniformAuthorshipInRange(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+  base: string,
+): Mark | null {
+  const authorshipType = doc.type.schema.marks["authorship"];
+  if (!authorshipType || from >= to) return null;
+  if (textBetweenWithRubyBase(doc, from, to) !== base) return null;
+  const marks: (Mark | null)[] = [];
+  doc.nodesBetween(from, to, (node) => {
+    if (!node.isInline) return true;
+    marks.push(node.marks.find((m) => m.type === authorshipType) ?? null);
+    return false;
+  });
+  const [first] = marks;
+  if (!first) return null;
+  return marks.every((m) => m !== null && first.eq(m)) ? first : null;
+}
+
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     ruby: {
@@ -77,18 +101,20 @@ export const RubyNode = Node.create({
     return {
       setRuby:
         (base: string, annotation: string) =>
-        ({ chain, state }) => {
-          // 範囲を振り直しても、選択の出どころの印（authorship）を残す。範囲の最初の文字の
-          // 印を、PM の既定の継承と同じく使う。空の選択では印を継がない（従来どおり）。
-          const { selection } = state;
+        ({ chain, state, tr }) => {
+          // 範囲の文字がすべて同じ出どころの印なら、振り直しても残す。その置換は、AiEditedPlugin が
+          // 継いだ印を「人の編集」として外さないよう programmaticInsert を立てる（typoFix と同じ扱い）。
+          // 混在や親文字の書き換えでは継がない（どの印が正しいかは決まっていない）。
+          const { selection, doc } = state;
           const inherited = selection.empty
-            ? []
-            : (selection.$from.marksAcross(selection.$to) ?? []);
+            ? null
+            : uniformAuthorshipInRange(doc, selection.from, selection.to, base);
+          if (inherited) tr.setMeta("programmaticInsert", true);
           return chain()
             .insertContent({
               type: this.name,
               attrs: { base, annotation },
-              marks: inherited.map((mark) => mark.toJSON()),
+              marks: inherited ? [inherited.toJSON()] : [],
             })
             .run();
         },
