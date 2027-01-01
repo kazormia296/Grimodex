@@ -5,7 +5,10 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
+import {
+  AGENT_RUN_RESUME_COMMANDS,
+  isAgentRunResumeResponse,
+} from "../shared/agentRunResumeWire.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
@@ -385,7 +388,14 @@ it("別の持ち主の質問待ちを、状態の読みから下限前でも破�
   // 画面と同じ順：状態を読み、破棄の釦が出る応答を受けてから、その回と版で破棄する。
   const read = await f.invoke(interruptedStatus, f.scope);
   expect(read).toMatchObject(result("found", { canDiscardUnfinished: true }));
-  const { runId, version } = read.value;
+  if (read?.ok !== true) throw new Error("状態の読みが ok ではありません");
+  const found = read.value;
+  if (
+    !isAgentRunResumeResponse(interruptedStatus, found) ||
+    found.status !== "found"
+  )
+    throw new Error("回の状態の応答が想定の形ではありません");
+  const { runId, version } = found;
   expect(runId).toBe(f.target.runId);
   expect(await f.close({ runId, expectedVersion: version })).toEqual(
     result("discarded"),
