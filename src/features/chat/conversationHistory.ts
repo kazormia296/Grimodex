@@ -107,6 +107,9 @@ export function classifyMessagesForL5(
 export const summaryMarkerId = (summaryId: string): string =>
   `summary-${summaryId}`;
 
+/** 一緒に並べる、途中で切れた要約の数。毎回切れるモデルで、送る量が増え続けないようにする。 */
+const MAX_CUT_SUMMARIES = 2;
+
 const isCutSummary = (summary: string): boolean =>
   /^<!-- gen=[^>]* cut=1 -->/.test(summary);
 
@@ -118,19 +121,26 @@ export const summaryBody = (summary: string): string =>
 
 /**
  * 送信に並べる要約（世代の順の列から選ぶ）。次の世代の要約は、並べていた要約を入力に含むので、
- * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えない。
+ * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えず、
+ * 新しい物から `MAX_CUT_SUMMARIES` 件まで並べる。
  * 本文の無い要約は何も引き継がないので、その前の要約も並べる。同じ世代の要約は互いを含まない。
  * 後の世代がある時は、その並びの最後の 1 つだけを引き継がれたと数える。
  */
 export function summariesToSend<
   T extends Pick<ChatSummary, "generation" | "summary">,
 >(summaries: readonly T[]): T[] {
-  return summaries.filter(({ generation }, index) => {
+  const listed = summaries.filter(({ generation }, index) => {
     const next = summaries
       .slice(index + 1)
       .find(({ summary }) => !isCutSummary(summary));
     return !next || next.generation <= generation || !summaryBody(next.summary);
   });
+  const olderCuts = new Set(
+    listed
+      .filter(({ summary }) => isCutSummary(summary))
+      .slice(0, -MAX_CUT_SUMMARIES),
+  );
+  return listed.filter((row) => !olderCuts.has(row));
 }
 
 export function computeL5UsedTokens(

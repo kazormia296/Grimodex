@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
 import { sendableHistory } from "./chatAssistantRowReservation";
@@ -139,6 +140,62 @@ describe("maybeRunSummarization", () => {
     expect(chat.mark).not.toHaveBeenCalled();
     expect(sent.some(({ isSummarized }) => isSummarized)).toBe(false);
     expect(chat.sentSummaries()).toEqual([]);
+  });
+
+  it("毎回切れても、並べる要約と依頼に渡す要約は増え続けない", async () => {
+    const chat = conversation();
+    chat.reply("全文の要約");
+    await chat.run();
+    for (let round = 1; round <= 5; round++) {
+      chat.next(`r${round}`);
+      chat.reply(`切れた要約${round}`, "max_tokens");
+      await chat.run();
+    }
+    expect(chat.sentSummaries()).toEqual([
+      "全文の要約",
+      "切れた要約4",
+      "切れた要約5",
+    ]);
+    const prompt = chat.ask.mock.calls.at(-1)![0][0]!.content;
+    expect(prompt).toContain("全文の要約");
+    expect(prompt).toContain("切れた要約3");
+    expect(prompt).not.toContain("切れた要約2");
+    expect(chat.add).toHaveBeenCalledTimes(6);
+  });
+
+  it("出力の上限が 400 の AI のべりすとの旧モデルで毎回切れても、送る要約は 3 つまでにする", async () => {
+    const { settings } = useAiSettingsStore.getState();
+    onTestFinished(() => useAiSettingsStore.setState({ settings }));
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "ai-novelist",
+        model: "damsel",
+      },
+    });
+    const chat = conversation();
+    chat.reply("全文の要約", "stop");
+    await chat.run();
+    const sent: number[] = [];
+    const asked: number[] = [];
+    for (let round = 1; round <= 8; round++) {
+      chat.next(`r${round}`);
+      chat.reply(`${round}:${text(100)}`, "length");
+      await chat.run();
+      const call = chat.ask.mock.calls[round]!;
+      // 依頼の上限と、送り先のモデル。
+      expect([call[9], call[6], call[10]]).toEqual([
+        400,
+        "damsel",
+        "ai-novelist",
+      ]);
+      asked.push(call[0][0]!.content.length);
+      sent.push(chat.sentSummaries().length);
+    }
+    expect(sent).toEqual([2, 3, 3, 3, 3, 3, 3, 3]);
+    // 3 回目からは、注釈の番号の桁の分しか変わらない。
+    expect(Math.max(...asked) - asked[2]!).toBeLessThan(10);
+    expect(chat.add).toHaveBeenCalledTimes(9);
   });
 
   it("終わり方が分からない要約は、切れた要約として扱わない", async () => {
