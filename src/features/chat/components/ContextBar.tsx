@@ -412,8 +412,14 @@ export function ContextBar({
 
   async function handleCreatorSearch(
     instruction: string,
+    signal: AbortSignal,
   ): Promise<SuggestedEntry[]> {
-    return runContextCreator(instruction, pinnedIds, creatorFallbackRoute);
+    return runContextCreator(
+      instruction,
+      pinnedIds,
+      creatorFallbackRoute,
+      signal,
+    );
   }
 
   async function handleCreatorAddSelected(
