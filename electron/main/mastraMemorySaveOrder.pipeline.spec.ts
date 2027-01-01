@@ -19,7 +19,10 @@ import {
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
-import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
+import {
+  RESERVE_REPLY_ROW,
+  type MastraAgentTurnStartRequest,
+} from "../shared/mastraAgentTurnWire.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import {
   AGENT_APPROVAL_FIXED_TEXT_LOCALES,
@@ -1794,3 +1797,61 @@ it.each([
   // 保存を止めている間に終端が来て、その後で保存を放す試験。処理器の失敗は 2 回受ける。
   expect(logs.reasons).toHaveLength(2);
 });
+
+it.each([
+  ["create_snippet", "snippets", { title: "断片", content: "内容" }],
+  ["create_codex_entry", "codex_entries", { name: "項目", type: "character" }],
+] as const)(
+  "%s：記憶つきの回でも、置いた行を出典にして作り、返答の本文は 1 つの行だけに入る",
+  async (name, table, input) => {
+    const f = await fixture();
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [{ type: "tool_use", id: "make", name, input }],
+        stopReason: "tool_use",
+      }),
+    );
+    const { chatMessageId, chatSessionId } = f.request;
+    const turn = f.generate({
+      ...f.request,
+      tools: [name],
+      loop: { ...f.request.loop, contextWindow: 500000 },
+    });
+    const { requestId, toolCallId } = await f.question.promise;
+    await f.native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant','')",
+      [chatMessageId, chatSessionId],
+      "run",
+    );
+    await f.owner.answer(f.context, {
+      requestId,
+      result: {
+        toolCallId,
+        name: RESERVE_REPLY_ROW,
+        content: null,
+        summary: "",
+        tokensUsed: 0,
+      },
+    });
+    expect(await turn).toMatchObject({
+      status: "completed",
+      memorySaved: true,
+      loopResult: {
+        finalText: "response",
+        toolCallRecords: [{ resultSummary: `${name} completed` }],
+      },
+    });
+    const made = await f.db
+      .prepare(`SELECT source_chat_message_id AS source FROM ${table}`)
+      .all();
+    expect(made).toEqual([{ source: chatMessageId }]);
+    const replies = (await f.db
+      .prepare(
+        "SELECT id, content FROM chat_messages WHERE session_id=? AND role='assistant'",
+      )
+      .all(chatSessionId)) as { id: string; content: string }[];
+    expect(replies.filter(({ content }) => content)).toEqual([
+      { id: expect.any(String), content: "response" },
+    ]);
+  },
+);

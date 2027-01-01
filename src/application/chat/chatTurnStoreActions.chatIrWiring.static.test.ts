@@ -66,11 +66,6 @@ describe("chat IR の配線（chatTurnStoreActions）", () => {
     const start = source.indexOf("createGuardedExecuteTool({");
     expect(start).toBeGreaterThan(-1);
     const block = source.slice(start, source.indexOf("});", start));
-    expect(block).toMatch(
-      /beforeExecute: \(name, toolCallId, authorized\) =>/u,
-    );
-    expect(block).toMatch(
-      /assistantRow\.before\(name, toolCallId, authorized\)/u,
-    );
+    expect(block).toMatch(/beforeExecute: assistantRow\.before,/u);
   });
 });

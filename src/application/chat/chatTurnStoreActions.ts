@@ -292,7 +292,7 @@ export function createChatTurnStoreActions(
       let mastraTurnAdmitted = false;
       const capturedTurnAuthorityIsCurrent = (): boolean =>
         mastraTurnAdmitted && transportStarted
-          ? !shouldAbortTurn()
+          ? !mastraAuthorityLost(sendControl.stopCause !== "author_stop") // 作者の停止だけは含めない。
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       const commitAssistantReplacement = createAssistantReplacement({
         replacementMessageId: preflight.replacementAssistantMessageId,
@@ -310,9 +310,9 @@ export function createChatTurnStoreActions(
           ),
         notifyFailure: () => toast.error(i18next.t("chat.deleteMessageFailed")),
       });
-      const mastraAuthorityLost = (): boolean =>
+      const mastraAuthorityLost = (countStop = true): boolean =>
         turnRuntime.shouldAbortMastraTurn({
-          explicitlyAborted: sendControl.aborted,
+          explicitlyAborted: countStop && sendControl.aborted,
           isCurrentTurn: isCurrentTurn() && queueTurn?.current?.() !== false,
           workspaceIsCurrent: capturedWorkspaceIsCurrent(),
           projectIsCurrent: capturedProjectIsCurrent(),
@@ -999,8 +999,7 @@ export function createChatTurnStoreActions(
             assertTurnAuthority,
             handleAskUserTool,
             runResearchSubagent,
-            beforeExecute: (name, toolCallId, authorized) =>
-              assistantRow.before(name, toolCallId, authorized),
+            beforeExecute: assistantRow.before,
             fullyInjectedIds,
             chatMessageId: assistantMsg.id,
             approval: {
@@ -1019,6 +1018,7 @@ export function createChatTurnStoreActions(
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
                   ...mastraContext,
+                  assistantRow,
                   questionSceneId,
                   updateAssistant: update,
                   messages: agentMsgs,

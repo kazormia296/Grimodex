@@ -56,7 +56,12 @@ import {
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartResult,
   parseMastraAgentTurnQuestionPayload,
+  RESERVE_REPLY_ROW,
 } from "../shared/mastraAgentTurnWire.js";
+import {
+  isSourceChatMessageTool,
+  type SourceChatMessageToolName,
+} from "../shared/sourceChatMessageTools.js";
 import {
   createMastraWriteToolDefinitions,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
@@ -602,6 +607,8 @@ interface Turn {
     executionId: string;
     response: AgentAuditCompletion["response"];
   } | null;
+  /** 出典に使う返答の行の用意。回の中で共有し、失敗した時だけやり直す。 */
+  replyRow?: Promise<void>;
   /** The owner's caller is done (returned or rejected). */
   finished: boolean;
   slotReleased: boolean;
@@ -2021,6 +2028,40 @@ export function createMastraTurnOwner(
       );
   }
 
+  /**
+   * 出典に使う返答の行を、画面に用意させる。窓の質問の順番には入れない（作者の返事を待たせない）。
+   * 作品の書込みの列に入る前に呼ぶ。用意できなければ投げ、書込みを始めない。
+   * 待つ間に止まった回は、書込みの直前の確認が断る。
+   */
+  async function reserveReplyRow(
+    turn: Turn,
+    toolCallId: string,
+    tool: SourceChatMessageToolName,
+  ): Promise<void> {
+    assertInteractionCurrent(turn);
+    const reservation = (turn.replyRow ??= (async () => {
+      const { error } = await prepareQuestion(
+        turn,
+        toolCallId,
+        RESERVE_REPLY_ROW,
+        { tool },
+      )();
+      if (error) throw new Error(error);
+    })());
+    try {
+      await reservation;
+    } catch (error) {
+      if (turn.replyRow === reservation) turn.replyRow = undefined;
+      // 期限切れの文は「やり直さない」と伝える。行の用意はやり直せるので、別の文にする。
+      if (error instanceof AgentToolGuidanceError)
+        throw new Error(
+          "assistant message row could not be reserved: the app did not respond in time",
+          { cause: error },
+        );
+      throw error;
+    }
+  }
+
   function trackDelegatedWrite({
     turn: { sender, win },
     requestId,
@@ -2951,6 +2992,10 @@ export function createMastraTurnOwner(
           turn.deferredWriteGrants.delete(key);
           activate();
         }
+
+        // 許可の無い呼び出しでは用意しない。断りは dispatchWrite が返す。
+        if (grant && isSourceChatMessageTool(name))
+          await reserveReplyRow(turn, toolCallId, name);
 
         const dispatchWrite = async (hold?: HoldWrite) => {
           if (needsApproval) {

@@ -19,7 +19,9 @@ import {
   createMastraWriteToolDefinitions,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
 } from "./mastraWriteToolDefinitions.js";
+import { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools.js";
 import {
+  RESERVE_REPLY_ROW,
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
@@ -1512,6 +1514,47 @@ describe("MP-5 UI question and answer wire", () => {
         }),
       ),
     ).toEqual({ ok: false, issue: "args" });
+  });
+
+  it("返答の行の依頼は、出典を使う 2 つの道具の名前だけを受け付ける", () => {
+    const parse = (args: unknown, extra: Record<string, unknown> = {}) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({ toolName: RESERVE_REPLY_ROW, args, ...extra }),
+      );
+    for (const tool of SOURCE_CHAT_MESSAGE_TOOLS)
+      expect(parse({ tool })).toMatchObject({ ok: true });
+    for (const args of [
+      {},
+      { tool: "update_event" },
+      { tool: null },
+      { tool: "create_snippet", content: "本文" },
+    ])
+      expect(parse(args)).toEqual({ ok: false, issue: "args" });
+    expect(
+      parse({ tool: "create_snippet" }, { authorization: {} }),
+    ).toMatchObject({ ok: false });
+    // AI に見せる道具には含めない。
+    expect(MASTRA_UI_TOOL_NAMES).not.toContain(RESERVE_REPLY_ROW);
+    expect(MASTRA_AGENT_WRITE_TOOL_NAMES).not.toContain(RESERVE_REPLY_ROW);
+  });
+
+  it("返答の行の返事は、成功か失敗の文だけを持つ", () => {
+    const parse = (fields: Record<string, unknown>) =>
+      parseMastraAgentTurnAnswerRequest({
+        requestId: REQUEST_ID,
+        result: {
+          toolCallId: "call-1",
+          name: RESERVE_REPLY_ROW,
+          content: null,
+          summary: "",
+          tokensUsed: 0,
+          ...fields,
+        },
+      }).ok;
+    expect(parse({})).toBe(true);
+    expect(parse({ error: "row failed" })).toBe(true);
+    expect(parse({ content: {} })).toBe(false);
+    expect(parse({ undoId: "undo" })).toBe(false);
   });
 
   it("carries a Main grant for tree and staged scene-body questions", () => {

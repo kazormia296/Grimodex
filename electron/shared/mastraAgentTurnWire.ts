@@ -46,6 +46,10 @@ import {
   type ChatPage,
 } from "./chatPage.js";
 import { PAGE_SHOWN, SHOW_PAGE } from "./chatPageTool.js";
+import {
+  isSourceChatMessageTool,
+  type SourceChatMessageToolName,
+} from "./sourceChatMessageTools.js";
 
 export const MASTRA_AGENT_WRITE_TOOL_NAMES = [
   "create_codex_entry",
@@ -391,8 +395,15 @@ export interface MastraAgentTurnStartRequest {
   )[];
 }
 
+/** Main から画面への内部の依頼。出典に使う返答の行を用意する。AI には見せない。 */
+export const RESERVE_REPLY_ROW = "reserve_reply_row";
+export interface ReserveReplyRowArgs {
+  readonly tool: SourceChatMessageToolName;
+}
+
 export type MastraAgentTurnQuestionToolName =
   | MastraUiToolName
+  | typeof RESERVE_REPLY_ROW
   | "apply_ai_tree_plan"
   | "propose_scene_body";
 
@@ -1329,6 +1340,9 @@ function hasMastraUiToolArgumentBounds(
 ): boolean {
   const entries = plainEntries(args);
   if (entries === null) return false;
+  if (toolName === RESERVE_REPLY_ROW) {
+    return sameKeys(entries, ["tool"]) && isSourceChatMessageTool(args.tool);
+  }
   if (toolName === "apply_ai_tree_plan") {
     return (
       questionKeyIssue(entries, ["kind", "ops"]) === null &&
@@ -1448,9 +1462,11 @@ export function parseMastraAgentTurnQuestionPayload(
   if (isWriteQuestion !== entries.has("authorization")) {
     return questionFail("args");
   }
+  const isReservation = toolName === RESERVE_REPLY_ROW;
   if (
     !(MASTRA_UI_TOOL_NAMES as readonly unknown[]).includes(toolName) &&
-    !isWriteQuestion
+    !isWriteQuestion &&
+    !isReservation
   ) {
     return questionFail("tool-name");
   }
@@ -1476,6 +1492,7 @@ export function parseMastraAgentTurnQuestionPayload(
   if (
     !authValid ||
     (!isWriteQuestion &&
+      !isReservation &&
       (!tool ||
         (toolName === SHOW_PAGE
           ? !parseChatPageInput(args).ok
@@ -1594,6 +1611,7 @@ function isMastraAgentTurnUiToolResult(
   if (
     !isQuestionWireId(entries.get("toolCallId")) ||
     (!(MASTRA_UI_TOOL_NAMES as readonly unknown[]).includes(name) &&
+      name !== RESERVE_REPLY_ROW &&
       name !== "apply_ai_tree_plan" &&
       name !== "propose_scene_body") ||
     !isBoundedQuestionJson(content, {
@@ -1616,6 +1634,14 @@ function isMastraAgentTurnUiToolResult(
         MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX)
   ) {
     return false;
+  }
+  if (name === RESERVE_REPLY_ROW) {
+    return (
+      content === null &&
+      !["undoId", "settingProposal", "figure", "page"].some((key) =>
+        entries.has(key),
+      )
+    );
   }
   if (name === SHOW_PAGE) {
     if (
