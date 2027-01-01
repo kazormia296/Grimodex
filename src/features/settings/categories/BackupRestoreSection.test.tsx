@@ -461,6 +461,15 @@ describe("BackupRestoreSection", () => {
       ).not.toHaveBeenCalled();
       expect(toastMock.error).not.toHaveBeenCalled();
       if (scenario === "断る") expect(stop).not.toHaveBeenCalled();
+      // 始めなかった後も、押し直せばもう一度確認する。
+      fireEvent.click(screen.getByRole("button", { name: "復元" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "全体を置換して復元" }),
+      );
+      const again = useChatStopConfirmStore.getState().request;
+      expect(again?.kind).toBe("restore");
+      act(() => again?.answer(false));
+      expect(await screen.findByRole("button", { name: "復元" })).toBeEnabled();
     } finally {
       registerActiveTurnStopper({ isActive: () => false, stop: vi.fn() });
     }
