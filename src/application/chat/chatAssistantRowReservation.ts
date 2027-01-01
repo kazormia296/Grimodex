@@ -34,7 +34,7 @@ function markersToSend<
 /**
  * 本文のない assistant と、直前に user のない失敗・停止・置換しなかった再生成の
  * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は
- * 交互に数えない。マーカーは、ほかの要約に引き継がれていない物だけを通す。印の無い
+ * 交互に数えない。マーカーは、`summariesToSend` が選ぶ物だけを通す。印の無い
  * 既存の行は位置で落とさない。要約は live store から列を作り直すので、
  * `maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
  */

@@ -168,6 +168,7 @@ describe("summariesToSend", () => {
       });
       expect(prompt).toContain("先の要約");
       expect(prompt).not.toContain("<tool_call>");
+      expect(prompt).not.toContain("probe");
       expect(prompt).toContain("要約 1");
     },
   );
