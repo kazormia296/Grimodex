@@ -136,7 +136,7 @@ html[lang="ja"] #lang-ja, html[lang="en"] #lang-en { background: var(--sumi); co
 .tabs button[aria-selected="true"] { background: var(--shu); }
 .panes article > p { font-size: clamp(18px, 1.5vw, 22px); line-height: 1.6; margin-bottom: 20px; }
 .panes .crop { aspect-ratio: 16 / 10; border: 1.5px solid var(--sumi); }
-.panes .crop.full { aspect-ratio: 16 / 9; }
+.panes .crop.full { aspect-ratio: 1400 / 1154; } /* 切り抜かずに全体を見せる */
 html:not(.js) .panes article + article { margin-top: 56px; }
 
 /* 5. 組版 */
