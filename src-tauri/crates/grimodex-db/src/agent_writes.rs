@@ -11536,9 +11536,9 @@ pub fn agent_event_delete_with_request_impl(
 
 /// MCP の出来事の削除の再送を、保存された結果で返す。
 ///
-/// 要求の番号・作品・道具・引数の要約（ハッシュ）が全部同じで、前の結果が MCP のものである時だけ
-/// `Some` を返す。1 つでも違う時は `None` を返し、呼び出し側は従来どおり存在の確認と writer に進む。
-/// writer は同じ照合で従来の断り方をするので、違う要求に前の結果の中身が渡ることはない。
+/// 出来事が無い時にだけ呼ぶ。要求の番号・作品・道具・引数の要約（ハッシュ）が全部同じで、
+/// 前の結果が MCP のものである時だけ `Some` を返す。1 つでも違う時は `None` を返し、
+/// 呼び出し側は `event not found` で断る。違う要求に前の結果の中身が渡ることはない。
 pub fn agent_event_delete_replay(
     db: &Database,
     payload: &AgentEventIdPayload,

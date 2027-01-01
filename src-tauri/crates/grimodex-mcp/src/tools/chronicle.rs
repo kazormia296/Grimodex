@@ -1140,7 +1140,7 @@ pub async fn delete_event(
         base_version: params.base_version,
         expected: None,
     };
-    // 出来事が在れば、同じ要求の照合は writer が同じ照合を先に行う。
+    // 出来事が在れば、同じ要求の照合は writer に任せる。
     // 消えた後だけ、保存された結果で返す（同じ要求の再送は、消えた後でも同じ結果）。
     if !event_visible_for_write(server, &event_id)? {
         if !request_id.is_empty() {
