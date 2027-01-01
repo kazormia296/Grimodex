@@ -476,10 +476,15 @@ export interface CaptureMapStickyOpts {
   sticky: MapSticky;
   position: MapNodePosition;
   tempId: string;
+  authorship: {
+    aiDerived: number;
+    aiBranchId: string | null;
+    spans: MapStickyPayload["authorshipSpans"];
+  };
 }
 
 export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
-  const { projectId, sticky, position, tempId } = opts;
+  const { projectId, sticky, position, tempId, authorship } = opts;
   const bodyText = extractPlainText(sticky.body ?? "");
   // previewText + 本文の両方が空の Sticky は保存しない。
   // タイトルはデフォルト名で常に埋まっているため判定に含めない。
@@ -502,6 +507,9 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
     y: position.y,
     pinned: Boolean(position.pinned),
     zIndex: position.zIndex,
+    aiDerived: authorship.aiDerived,
+    aiBranchId: authorship.aiBranchId,
+    authorshipSpans: authorship.spans,
   };
 
   useTrashBinStore.getState().enqueuePending(

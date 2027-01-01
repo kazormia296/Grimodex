@@ -811,6 +811,26 @@ export async function listStickies(boardId: string): Promise<MapSticky[]> {
   return db.select().from(mapStickies).where(eq(mapStickies.boardId, boardId));
 }
 
+/** 付箋の作品の印（span）の行。ゴミ箱の控えに入れるため、削除の前に読む。 */
+export async function listStickyAuthorshipSpans(stickyId: string) {
+  const rows = await db
+    .select({
+      source: authorshipSpans.source,
+      fromPos: authorshipSpans.fromPos,
+      toPos: authorshipSpans.toPos,
+      model: authorshipSpans.model,
+      timestamp: authorshipSpans.timestamp,
+      chatMsgId: authorshipSpans.chatMsgId,
+      traceId: authorshipSpans.traceId,
+    })
+    .from(authorshipSpans)
+    .where(eq(authorshipSpans.stickyId, stickyId));
+  return rows.map((row) => ({
+    ...row,
+    source: row.source as "human" | "ai" | "unknown",
+  }));
+}
+
 export async function getSticky(id: string): Promise<MapSticky | undefined> {
   const rows = await db
     .select()

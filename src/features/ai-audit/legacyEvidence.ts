@@ -1275,6 +1275,7 @@ const TRASH_RESTORE_ONLY_FIELDS = new Map<string, readonly string[]>([
   ],
   ["codex-entry", ["tagsCache", "sourceChatMessageId"]],
   ["snippet", ["usageCount", "sourceChatMessageId"]],
+  ["map-sticky", ["aiDerived", "aiBranchId", "authorshipSpans"]],
 ]);
 
 /** 文字屑の payload に、ルビの読みを持つ span が 1 つでもあるかを返す。 */
