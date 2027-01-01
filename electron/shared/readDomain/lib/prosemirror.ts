@@ -68,7 +68,7 @@ function toPlainText(
         mentions?.set(at, id);
         return `@${escapeHtmlText(name).replaceAll("'", "&#39;")}`;
       },
-      { dropSceneMentions: true },
+      { dropSceneMentions: true, escapeTextLt: true },
     );
     return htmlText(
       html,

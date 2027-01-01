@@ -147,6 +147,9 @@ function isBrokenMention(html: string, at: number): boolean {
   return html[at + 1] !== "/" && /mention/i.test(spanFragment(html, at));
 }
 
+/** 開始タグの中の、言及の印。 */
+const MENTION_MARK = /[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i;
+
 /** `data-type` の値として知っているもの。 */
 const DATA_TYPES = new Set(["mention", "scene"]);
 
@@ -159,13 +162,7 @@ const DATA_TYPES = new Set(["mention", "scene"]);
 function isRejectedSpan(html: string, at: number, tag: ParsedTag): boolean {
   if (tag.closing || tag.name !== "span") return false;
   // 引用符が混ざると、属性の外に言及の印が出ることがある。
-  if (
-    tag.strayQuote &&
-    /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
-      spanFragment(html, at),
-    )
-  )
-    return true;
+  if (tag.strayQuote && MENTION_MARK.test(spanFragment(html, at))) return true;
   if (!/mention/i.test(html.slice(at, tag.end + 1))) return false;
   if (tag.strayQuote || tag.unquoted) return true;
   const types = tag.written
@@ -300,10 +297,15 @@ export function escapeHtmlText(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
+/** 読める span の開始タグに言及の印があるか。言及として扱えない書き方も含む。 */
 export function hasMentionSpan(html: string): boolean {
-  for (const match of html.matchAll(/<span\s/gi)) {
+  const spans = /<span\s/gi;
+  for (let match; (match = spans.exec(html)); ) {
     const tag = readTag(html, match.index);
-    if (tag?.attrs.get("data-type")?.toLowerCase() === "mention") return true;
+    if (!tag) continue;
+    if (MENTION_MARK.test(html.slice(match.index, tag.end + 1))) return true;
+    // 属性の中も調べ終えたので、同じ範囲を読み直さない。
+    spans.lastIndex = tag.end + 1;
   }
   return false;
 }

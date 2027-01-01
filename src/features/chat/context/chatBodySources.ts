@@ -2,17 +2,13 @@ import { prosemirrorToSceneText } from "@/lib/prosemirror";
 
 type Span = { id: string; start: number; end: number };
 export type Body = { content: string };
-type Source = {
-  spans: Span[];
-  without: (excluded: ReadonlySet<string>) => string;
-};
 
-// 画面や保存に渡す本文とは別に、準備した doc と名前、描画時の位置だけを持つ。
-const sources = new WeakMap<object, Source>();
+// 画面や保存に渡す本文とは別に、本文に出した名前の位置だけを持つ。
+const sources = new WeakMap<object, Span[]>();
 
 export function copyBodySource(from: object, to: object) {
-  const source = sources.get(from);
-  if (source) sources.set(to, source);
+  const spans = sources.get(from);
+  if (spans) sources.set(to, spans);
 }
 
 export function documentBody<T extends object>(
@@ -25,20 +21,11 @@ export function documentBody<T extends object>(
     spans.push({ id, start, end: start + 1 + names.get(id)!.length });
   });
   const body = { ...fields, content };
-  if (content && spans.length) {
-    sources.set(body, {
-      spans,
-      without(excluded) {
-        const kept = new Map(names);
-        for (const id of excluded) kept.delete(id);
-        return prosemirrorToSceneText(doc, kept);
-      },
-    });
-  }
+  if (spans.length) sources.set(body, spans);
   return body;
 }
 
-/** 元の切れ目を、除外した言及の長さだけずらす。言及の途中で切れた場合も同じ。 */
+/** 切り出した範囲に残る名前の位置を引き継ぐ。名前の途中で切れた場合も同じ。 */
 export function bodyRange(
   body: Body,
   start: number,
@@ -47,32 +34,14 @@ export function bodyRange(
 ): Body {
   if (!start && end === body.content.length && !suffix) return body;
   const result = { content: body.content.slice(start, end) + suffix };
-  const source = sources.get(body);
-  if (!source || end <= start) return result;
-  const spans = source.spans
+  const spans = (sources.get(body) ?? [])
     .filter((span) => span.end > start && span.start < end)
     .map((span) => ({
       id: span.id,
       start: Math.max(start, span.start) - start,
       end: Math.min(end, span.end) - start,
     }));
-  if (spans.length)
-    sources.set(result, {
-      spans,
-      without(excluded) {
-        const offset = (at: number) =>
-          source.spans.reduce(
-            (pos, span) =>
-              excluded.has(span.id)
-                ? pos - Math.max(0, Math.min(at, span.end) - span.start)
-                : pos,
-            at,
-          );
-        return (
-          source.without(excluded).slice(offset(start), offset(end)) + suffix
-        );
-      },
-    });
+  if (spans.length) sources.set(result, spans);
   return result;
 }
 
@@ -87,7 +56,7 @@ export function trimmedBody(body: Body, max = Infinity) {
   );
 }
 
-/** 集約の見出しと並び順を固定し、それぞれの doc の位置を結合後の位置に写す。 */
+/** それぞれの本文の名前の位置を、結合後の位置に写す。 */
 export function joinBodies(parts: (string | Body)[], separator = ""): Body {
   const spans: Span[] = [];
   let content = "";
@@ -95,7 +64,7 @@ export function joinBodies(parts: (string | Body)[], separator = ""): Body {
     if (index) content += separator;
     if (typeof part === "string") content += part;
     else {
-      for (const { id, start, end } of sources.get(part)?.spans ?? [])
+      for (const { id, start, end } of sources.get(part) ?? [])
         spans.push({
           id,
           start: start + content.length,
@@ -105,26 +74,22 @@ export function joinBodies(parts: (string | Body)[], separator = ""): Body {
     }
   }
   const body = { content };
-  if (spans.length)
-    sources.set(body, {
-      spans,
-      without: (excluded) =>
-        parts
-          .map((part) =>
-            typeof part === "string" ? part : bodyWithout(part, excluded),
-          )
-          .join(separator),
-    });
+  if (spans.length) sources.set(body, spans);
   return body;
 }
 
+/** 本文を変換し直さず、除外した名前の範囲だけを切り抜く。ほかの文字は動かさない。 */
 export function bodyWithout(body: Body, excluded: ReadonlySet<string>) {
-  const source = sources.get(body);
-  return source?.spans.some(({ id }) => excluded.has(id))
-    ? source.without(excluded)
-    : body.content;
+  let content = "";
+  let from = 0;
+  for (const { id, start, end } of sources.get(body) ?? []) {
+    if (!excluded.has(id)) continue;
+    content += body.content.slice(from, start);
+    from = end;
+  }
+  return content + body.content.slice(from);
 }
 
 export function bodyIds(body: Body) {
-  return sources.get(body)?.spans.map(({ id }) => id) ?? [];
+  return sources.get(body)?.map(({ id }) => id) ?? [];
 }
