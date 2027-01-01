@@ -144,7 +144,7 @@ import {
   AlreadyNotifiedSaveError,
   INLINE_AI_SAVE_BLOCKED_MESSAGE,
 } from "@/features/editor/document/saveErrors";
-import { useEditorPaneSave } from "./useEditorPaneSave";
+import { useEditorPaneSave, useSceneLoading } from "./useEditorPaneSave";
 import { useEditorPaneTipTap } from "./useEditorPaneTipTap";
 import { useEditorPaneFocusHandoff } from "./useEditorPaneFocusHandoff";
 import { useEditorPanePhaseCopy } from "./useEditorPanePhaseCopy";
@@ -248,10 +248,9 @@ export function EditorPane({
   // scrollOffset=null は「無効（縦横トグルで軸が変わった等）— スクロールは
   // 復元しない」。0 を無効値に使うと onFocus 復元が先頭へのジャンプになる。
   const pendingCursorRestoreRef = useRef<EditorCursorState | null>(null);
-  // count 系 state (charCount/beat) は EditorStatsFooter に分離済み。本体に
-  // 置くとタイピング休止ごとの stat 更新で 2200 行ペイン全体が再レンダー
+  // count 系 state (charCount/beat) は EditorStatsFooter に分離済み。本体に置くとタイピング休止ごとの stat 更新で 2200 行ペイン全体が再レンダー
   // されるため、footer が editor の update イベントを自前購読して再計算する。
-  const [isSceneContentLoading, setIsSceneContentLoading] = useState(true);
+  const sceneLoading = useSceneLoading();
   const workspaceViewportProfile = useWorkspaceViewportProfile();
   const phoneWorkspace = workspaceViewportProfile === "phone";
   const zenMode = useCursorSettingsStore((s) => s.zenMode);
@@ -527,7 +526,7 @@ export function EditorPane({
     externalReloadNonce,
   ]);
   const inputProjectionReady =
-    !isSceneContentLoading &&
+    !sceneLoading.loading &&
     activeLoadedDocumentKey !== null &&
     loadedInputProjectionKey === inputTargetProjectionKey &&
     loadedInputScopeKey === effectiveInputScopeKey;
@@ -611,6 +610,7 @@ export function EditorPane({
     loadedDocumentKeyRef,
     loadedTimelapseDescriptorRef,
     inputProjectionReadyRef,
+    setReloadHold: sceneLoading.setReloadHold,
     inputProjectionKeyRef,
     splitLineage,
     beginApplyingExternalUpdate,
@@ -696,7 +696,7 @@ export function EditorPane({
   const loadedFenceProjectId = inputProjectionReady ? loadedProjectId : null;
   const editorReadOnly = useLicenseEditableSync(
     editor,
-    readOnly || !inputProjectionReady,
+    readOnly || !inputProjectionReady || sceneLoading.reloadHold,
     documentLeaseKey,
     loadedFenceProjectId,
   );
@@ -746,7 +746,7 @@ export function EditorPane({
       loadedInputScopeKey !== effectiveInputScopeKey ||
       !writableMountedEditor ||
       editorReadOnly ||
-      isSceneContentLoading
+      sceneLoading.loading
     ) {
       if (
         !foregroundInputProjection ||
@@ -799,7 +799,7 @@ export function EditorPane({
     groupIndex,
     inputProjectionAuthority,
     inputTargetProjectionKey,
-    isSceneContentLoading,
+    sceneLoading.loading,
     loadedInputProjectionKey,
     loadedInputScopeKey,
     writableMountedEditor,
@@ -937,7 +937,7 @@ export function EditorPane({
   // 同シーン内の伏線ジャンプ要求を処理する。
   // クロスシーンは switchScene の consumeJump に任せる（タイミング統一のため）。
   useEffect(() => {
-    if (!editor || !navigationSceneId || isSceneContentLoading) return;
+    if (!editor || !navigationSceneId || sceneLoading.loading) return;
     const consumePendingJump = () => {
       const jump = useForeshadowNavStore.getState().pendingJump;
       if (!jump || jump.sceneId !== navigationSceneId) return;
@@ -965,7 +965,7 @@ export function EditorPane({
       consumePendingJump();
     });
     return unsubscribe;
-  }, [editor, isSceneContentLoading, navigationSceneId]);
+  }, [editor, sceneLoading.loading, navigationSceneId]);
 
   // 同シーン内のセマンティック検索結果ジャンプ要求を処理する。phone では
   // hidden 済みの secondary が owner になった時も、既存 pending を拾う。
@@ -990,7 +990,7 @@ export function EditorPane({
     sceneId: navigationSceneId,
     ready:
       Boolean(editor) &&
-      !isSceneContentLoading &&
+      !sceneLoading.loading &&
       prevSceneIdRef.current === navigationSceneId,
     applyJump: applySemanticJump,
   });
@@ -999,7 +999,7 @@ export function EditorPane({
     sceneId: navigationSceneId,
     ready:
       Boolean(editor) &&
-      !isSceneContentLoading &&
+      !sceneLoading.loading &&
       prevSceneIdRef.current === navigationSceneId,
     captureState: () => {
       const currentEditor = editorRef.current;
@@ -1027,7 +1027,7 @@ export function EditorPane({
     groupIndex,
     ready:
       phaseIdOverride === undefined &&
-      !isSceneContentLoading &&
+      !sceneLoading.loading &&
       prevSceneIdRef.current === nodeId &&
       (!phoneWorkspace ||
         (treeActiveSceneId === nodeId && phoneEditorOwnerGroup === groupIndex)),
@@ -1464,7 +1464,7 @@ export function EditorPane({
     cancel,
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
-    setIsSceneContentLoading,
+    setIsSceneContentLoading: sceneLoading.setLoading,
     setLoadedProjection,
     setChronicleEventTitle,
   });
@@ -1538,7 +1538,7 @@ export function EditorPane({
     loadFailure,
     // 読込失敗の文書の種類は、このペインの種類（contentType）と同じ。ツリー以外は場面を持ち主にしない。
     loadFailureIsTree: !isEntryMode,
-    isSceneContentLoading,
+    isSceneContentLoading: sceneLoading.loading,
     sceneId: nodeId,
     documentKey: activeLoadedDocumentKey,
     isDocumentCurrent,
@@ -1729,7 +1729,7 @@ export function EditorPane({
       }
       data-editor-loaded-document-kind={activeLoadedDocumentKey?.kind ?? ""}
       data-editor-loaded-projection-key={loadedInputProjectionKey}
-      data-editor-document-loading={isSceneContentLoading ? "true" : "false"}
+      data-editor-document-loading={sceneLoading.loading ? "true" : "false"}
       data-editor-input-authority={inputProjectionAuthority}
       data-editor-input-group={String(groupIndex)}
       data-editor-input-scope-key={effectiveInputScopeKey}
@@ -1795,7 +1795,7 @@ export function EditorPane({
           editor={editor}
           getStatsSceneId={getStatsSceneId}
           isEntryMode={isEntryMode}
-          isSceneContentLoading={isSceneContentLoading}
+          isSceneContentLoading={sceneLoading.loading}
           showAttribution={showAttribution}
           aiRatio={aiRatio}
           isSaving={isSaving}

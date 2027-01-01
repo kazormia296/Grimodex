@@ -17,6 +17,7 @@ import {
   type EditorInstanceId,
 } from "@/features/editor/document/documentKey";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { captureReload } from "./document/reloadGuard";
 import { rootCause } from "@/lib/debugLog";
 
 interface Props {
@@ -59,9 +60,15 @@ export function ExternalEditConflictBanner({
 
   const handleReload = async () => {
     if (guardInlineAiPending()) return;
+    // onReload 自体の待ちも、押した後に打てる時間に含める。
+    const consent =
+      documentKey && captureReload(documentKey, undefined, "reload");
+    if (documentKey && !consent) return;
     setResolving(true);
     try {
       await onReload?.();
+      const nonce = useExternalWriteStore.getState().reloadNonce[stateKey] ?? 0;
+      if (consent && !consent(nonce + 1)) return;
       // Reload completion is owned by the document surface. It clears dirty
       // and the conflict only after persisted content was actually applied;
       // doing so here would turn a failed/asynchronous reload into data loss.

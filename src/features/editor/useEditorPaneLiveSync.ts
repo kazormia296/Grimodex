@@ -100,7 +100,8 @@ export function useEditorPaneLiveSync({
   // Apply is rAF-coalesced: a typing burst on the peer pane collapses to at most
   // one full-doc setContent per frame on the mirror, instead of one per keystroke.
   useEffect(() => {
-    if (!editor || !activeLoadedDocumentKey) return;
+    // 読取り中に「保持」すると、文書の鍵は同じまま投影だけが切り替わる。
+    if (!editor || !activeLoadedDocumentKey || !inputProjectionReady) return;
     const subscribedProjectionKey = inputProjectionKeyRef.current;
     const subscribedDocumentKey = encodeDocumentKey(activeLoadedDocumentKey);
     const unsubscribe = subscribeLiveContentRafCoalesced(
@@ -233,6 +234,7 @@ export function useEditorPaneLiveSync({
     editor,
     editorInstanceIdRef,
     inputProjectionKeyRef,
+    inputProjectionReady,
     inputProjectionReadyRef,
     isDirtyRef,
     loadedDocumentKeyRef,
