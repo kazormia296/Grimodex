@@ -1127,8 +1127,25 @@ pub async fn delete_event(
             None,
         ));
     }
-    ensure_event_visible_for_write(server, &event_id)?;
     let request_id = params.request_id.trim();
+    let payload = grimodex_db::agent_writes::AgentEventIdPayload {
+        project_id: server.project_id(),
+        session_id: server.session_id.clone(),
+        surface: Some("mcp".to_string()),
+        event_id: event_id.clone(),
+        base_version: params.base_version,
+        expected: None,
+    };
+    // 同じ要求の再送は、出来事が消えた後でも保存された結果で返す。存在の確認より先に見る。
+    if !request_id.is_empty() {
+        if let Some(replayed) =
+            grimodex_db::agent_writes::agent_event_delete_replay(&server.conn, &payload, request_id)
+                .map_err(internal_err)?
+        {
+            return ok_json(&replayed);
+        }
+    }
+    ensure_event_visible_for_write(server, &event_id)?;
     if request_id.is_empty() {
         return Err(ErrorData::invalid_params(
             "request_id must not be empty",
@@ -1137,14 +1154,7 @@ pub async fn delete_event(
     }
     let outcome = grimodex_db::agent_writes::agent_event_delete_with_request_impl(
         &server.conn,
-        grimodex_db::agent_writes::AgentEventIdPayload {
-            project_id: server.project_id(),
-            session_id: server.session_id.clone(),
-            surface: Some("mcp".to_string()),
-            event_id,
-            base_version: params.base_version,
-            expected: None,
-        },
+        payload,
         Some(request_id),
     )
     .map_err(internal_err)?;

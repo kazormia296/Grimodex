@@ -11534,6 +11534,48 @@ pub fn agent_event_delete_with_request_impl(
     agent_event_delete_with_request_and_authority_impl(db, payload, request_id, None, via)
 }
 
+/// MCP の出来事の削除の再送を、保存された結果で返す。
+///
+/// 要求の番号・作品・道具・引数の要約（ハッシュ）が全部同じで、前の結果が MCP のものである時だけ
+/// `Some` を返す。1 つでも違う時は `None` を返し、呼び出し側は従来どおり存在の確認と writer に進む。
+/// writer は同じ照合で従来の断り方をするので、違う要求に前の結果の中身が渡ることはない。
+pub fn agent_event_delete_replay(
+    db: &Database,
+    payload: &AgentEventIdPayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    if payload.surface.as_deref() != Some("mcp") {
+        return Ok(None);
+    }
+    let payload_hash = event_delete_request_hash(payload)?;
+    let request = IdempotencyRequest {
+        domain: "agent_event_delete",
+        request_id: Some(request_id),
+        payload_hash: &payload_hash,
+        conflict_marker: "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
+    };
+    // 不一致は従来の断り方に任せる（None）。読み取りの失敗は握りつぶさず、writer と同じく返す。
+    let is_mismatch = |error: &anyhow::Error| error.to_string().contains(request.conflict_marker);
+    db.with_conn(|conn| {
+        let existing = match load_idempotent_response(conn, &request) {
+            Ok(Some(existing)) => existing,
+            Ok(None) => return Ok(None),
+            Err(error) if is_mismatch(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match ensure_mcp_replay_surface(
+            conn,
+            &existing,
+            payload.surface.as_deref(),
+            request.conflict_marker,
+        ) {
+            Ok(()) => Ok(Some(existing)),
+            Err(error) if is_mismatch(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+}
+
 pub fn agent_event_delete_with_authority_impl(
     db: &Database,
     payload: AgentEventIdPayload,
