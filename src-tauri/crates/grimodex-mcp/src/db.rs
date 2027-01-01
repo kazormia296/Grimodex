@@ -8,6 +8,7 @@ use grimodex_core::chronicle_time::{
     ChronicleTimestamp,
 };
 use grimodex_core::summary_document::{is_summary_document, summary_for_ai};
+use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -2269,11 +2270,12 @@ pub fn list_open_foreshadows(
     project_id: &str,
     include_settled: bool,
 ) -> Result<Vec<OpenForeshadowSummary>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, intent, load_bearing, payoff_confirmed, abandoned, updated_at, version
-         FROM foreshadows
-         WHERE project_id = ?1 AND abandoned = 0 AND (payoff_confirmed = 0 OR ?2 = 1)",
-    )?;
+         FROM foreshadows f
+         WHERE project_id = ?1 AND abandoned = 0 AND (payoff_confirmed = 0 OR ?2 = 1)
+           AND {FORESHADOW_VISIBLE_TO_AI}"
+    ))?;
     let rows: Vec<OpenForeshadowRow> = stmt
         .query_map(params![project_id, include_settled], |row| {
             Ok((
@@ -2436,8 +2438,10 @@ pub fn get_foreshadow_detail(
     foreshadow_id: &str,
 ) -> Result<Option<ForeshadowDetail>> {
     let row = conn.query_row(
-        "SELECT id, title, intent, notes, load_bearing, payoff_confirmed, abandoned, payoff_scene_id, version
-         FROM foreshadows WHERE id = ?1 AND project_id = ?2",
+        &format!(
+            "SELECT id, title, intent, notes, load_bearing, payoff_confirmed, abandoned, payoff_scene_id, version
+             FROM foreshadows f WHERE id = ?1 AND project_id = ?2 AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         params![foreshadow_id, project_id],
         |row| {
             Ok((
@@ -8358,5 +8362,6 @@ pub(crate) mod tests {
 
     // lane E2-c（DR-ARC-2）：archived の場面・folder を読み系 tool から外す試験群。
     pub(crate) mod archived_reads;
+    mod foreshadow_ai_visibility;
     pub(crate) mod phase_hidden_fixture;
 }

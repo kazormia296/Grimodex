@@ -1,7 +1,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 
 import { AgentToolGuidanceError } from "../../agentToolFailure.js";
-import type { CoreReadContext } from "../../mastraRead/ports.js";
+import type { CoreReadContext, CoreReadDb } from "../../mastraRead/ports.js";
 import { foreshadows, foreshadowSetups, treeNodes } from "../db/schema.js";
 import {
   foreshadowsForListFromWire,
@@ -45,11 +45,85 @@ async function intentReader(
  * full foreshadow by id, including its `notes`.
  */
 
+export interface ForeshadowPlacement {
+  readonly isOrphan: boolean | null;
+  readonly nodeProjectId: string | null;
+  readonly archivedAt: string | null;
+  readonly nodeType: string | null;
+  readonly contextMode: string | null;
+}
+
+export function isForeshadowHiddenFromAi(
+  placements: readonly ForeshadowPlacement[],
+  projectId: string,
+): boolean {
+  let excluded = false;
+  for (const placement of placements) {
+    // LEFT JOIN: is_orphan は NOT NULL。ここでの null は仕掛けがない伏線。
+    if (placement.isOrphan === null) continue;
+    if (placement.nodeType === null || isNoteHiddenFromAi(placement)) {
+      excluded = true;
+    } else if (
+      !placement.isOrphan &&
+      placement.archivedAt === null &&
+      placement.nodeProjectId === projectId
+    ) {
+      return false;
+    }
+  }
+  return excluded;
+}
+
+export async function readAiVisibleForeshadowIds(
+  db: CoreReadDb,
+  projectId: string,
+  foreshadowId?: string,
+): Promise<ReadonlySet<string>> {
+  const inProject = eq(foreshadows.projectId, projectId);
+  const rows = await db
+    .select({
+      foreshadowId: foreshadows.id,
+      isOrphan: foreshadowSetups.isOrphan,
+      nodeProjectId: treeNodes.projectId,
+      archivedAt: treeNodes.archivedAt,
+      nodeType: treeNodes.nodeType,
+      contextMode: treeNodes.contextMode,
+    })
+    .from(foreshadows)
+    .leftJoin(
+      foreshadowSetups,
+      eq(foreshadowSetups.foreshadowId, foreshadows.id),
+    )
+    .leftJoin(treeNodes, eq(foreshadowSetups.sceneId, treeNodes.id))
+    .where(
+      foreshadowId === undefined
+        ? inProject
+        : and(inProject, eq(foreshadows.id, foreshadowId)),
+    );
+  const placements = new Map<string, ForeshadowPlacement[]>();
+  for (const row of rows) {
+    const list = placements.get(row.foreshadowId);
+    if (list) list.push(row);
+    else placements.set(row.foreshadowId, [row]);
+  }
+  const visible = new Set<string>();
+  for (const [id, list] of placements) {
+    if (!isForeshadowHiddenFromAi(list, projectId)) visible.add(id);
+  }
+  return visible;
+}
+
+const foreshadowNotFound = (): CoreToolResult => ({
+  name: "get_foreshadow_detail",
+  content: null,
+  summary: "Foreshadow not found",
+  tokensUsed: 0,
+});
+
 /**
  * The foreshadows of the project are fetched by `native.foreshadowOpen` for
  * open rows or `native.foreshadowListWithLabels` when settled rows are requested,
- * then built here from their wires. The wires have no secret column, so this
- * layer forwards every row returned by the read.
+ * then built here from their wires. Only the open read is already AI-scoped.
  */
 export async function listOpenForeshadows(
   ctx: CoreReadContext,
@@ -64,9 +138,11 @@ export async function listOpenForeshadows(
   }
   const projectId = requireCoreProjectId(ctx);
   if (params["includeSettled"] === true) {
-    const rows = foreshadowsForListFromWire(
+    const all = foreshadowsForListFromWire(
       await ctx.native.foreshadowListWithLabels({ projectId }),
     );
+    const visible = await readAiVisibleForeshadowIds(ctx.getDb(), projectId);
+    const rows = all.filter((row) => visible.has(row.id));
     const readIntent = await intentReader(ctx, projectId, rows);
     const content = rows.map(
       ({ id, title, intent, loadBearing, setupCount, settled }) => {
@@ -137,14 +213,7 @@ export async function getForeshadowDetail(
     .select()
     .from(foreshadows)
     .where(and(eq(foreshadows.id, id), eq(foreshadows.projectId, projectId)));
-  if (!fs) {
-    return {
-      name: "get_foreshadow_detail",
-      content: null,
-      summary: "Foreshadow not found",
-      tokensUsed: 0,
-    };
-  }
+  if (!fs) return foreshadowNotFound();
 
   // Setups + scene title (innerJoin); an orphan is a field of its own. A setup on
   // an archived scene (archived automatically when an external Markdown file
@@ -193,6 +262,9 @@ export async function getForeshadowDetail(
       payoffScene = { id: row.id, title: row.title };
   }
 
+  if (!(await readAiVisibleForeshadowIds(db, projectId, fs.id)).has(fs.id)) {
+    return foreshadowNotFound();
+  }
   const readIntent = await intentReader(ctx, projectId, [fs]);
   const content = {
     id: fs.id,

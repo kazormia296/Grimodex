@@ -588,6 +588,7 @@ describe("executeTool — Phase 3 dispatch", () => {
   // 結果の各 field（id・title・intent・loadBearing・setupCount）を確かめ続ける。
   it("list_open_foreshadows builds its rows from the foreshadow wire", async () => {
     mockTreeProjectId.mockReturnValue("p1");
+    mockDbRows.mockReturnValue([{ foreshadowId: "f1", isOrphan: null }]);
     mockReadOpenForeshadowWire.mockResolvedValue({
       foreshadows: [
         {
@@ -626,6 +627,10 @@ describe("executeTool — Phase 3 dispatch", () => {
 
   it("list_open_foreshadows uses the settled-list port for includeSettled", async () => {
     mockTreeProjectId.mockReturnValue("p1");
+    mockDbRows.mockReturnValue([
+      { foreshadowId: "open", isOrphan: null },
+      { foreshadowId: "settled", isOrphan: null },
+    ]);
     mockReadForeshadowListWithLabelsWire.mockResolvedValue({
       foreshadows: [
         {
@@ -822,6 +827,12 @@ describe("foreshadow write executors", () => {
       payoffConfirmed: true,
     });
     expect(result.error).toBeUndefined();
+    expect(result.summary).toBe("Updated foreshadow 'f1'");
+    expect(result.content).toEqual({
+      id: "f1",
+      payoffConfirmed: true,
+      abandoned: false,
+    });
     expect(mockAgentUpdateForeshadow).toHaveBeenCalledWith(
       expect.objectContaining({
         requestId: expect.stringMatching(/^agent-tool:[0-9a-f]{64}$/),
@@ -1344,6 +1355,7 @@ describe("search result shaping — plain-text excerpts & tag names", () => {
         const search = await executeTool("search_snippets", "c", {
           query: "手",
         });
+        mockDbRows.mockReturnValue([{ foreshadowId: "f1", isOrphan: null }]);
         const list = await executeTool("list_open_foreshadows", "c", {});
         const text = success ? "@手書き@今の名" : "@手書き";
         expect.soft(search.content).toMatchObject([{ preview: text }]);

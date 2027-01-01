@@ -613,7 +613,8 @@ describe("共有 core の伏線 2 本が main の経路で読むもの（PR-5b�
       includeSettled: true,
     });
     expect(foreshadowSent).toEqual(["p-main"]);
-    expect(sent).toEqual([]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.sql).toContain('left join "tree_nodes"');
 
     const rendererWire = (await readForeshadowListWithLabelsWire("p-main")) as {
       foreshadows: Array<{ id: string }>;
@@ -649,6 +650,146 @@ describe("共有 core の伏線 2 本が main の経路で読むもの（PR-5b�
     ]);
     expect(rows.some((row) => row.id === "fs-4" || row.id === "fs-6")).toBe(
       false,
+    );
+  });
+
+  it("仕掛けの場所の条件は、実際の SQL の上で、画面側と main 側で同じ結果になる（DR-FSR-5）", async () => {
+    setLegacyReadWorkspaceIdentity();
+    await seedLegacyReadFixture();
+    const fixture = JSON.parse(
+      readFileSync(
+        resolve(
+          "src-tauri/crates/grimodex-db/tests/fixtures/foreshadow_ai_visibility_cases.json",
+        ),
+        "utf8",
+      ),
+    ) as {
+      nodes: Record<
+        string,
+        {
+          nodeType: string;
+          contextMode: string | null;
+          project?: string;
+          parent?: string;
+          archived?: boolean;
+        }
+      >;
+      cases: Array<{
+        id: string;
+        visible: boolean;
+        setups: Array<{ node: string; orphan: boolean }>;
+      }>;
+    };
+    const at = "2026-01-01T00:00:00Z";
+    const insert = (table: string, row: Record<string, unknown>) =>
+      invoke("db_execute", {
+        sql: `INSERT INTO ${table} (${Object.keys(row).join(", ")}) VALUES (${Object.keys(
+          row,
+        )
+          .map(() => "?")
+          .join(", ")})`,
+        params: Object.values(row),
+        method: "run",
+      });
+    const projects = { project: "pl-project", other: "pl-other" };
+    for (const id of Object.values(projects)) {
+      await insert("projects", {
+        id,
+        title: id,
+        language: "ja",
+        created_at: at,
+        updated_at: at,
+      });
+    }
+    for (const [name, node] of Object.entries(fixture.nodes)) {
+      await insert("tree_nodes", {
+        id: `pl-${name}`,
+        project_id: node.project ? projects.other : projects.project,
+        parent_id: node.parent ? `pl-${node.parent}` : null,
+        node_type: node.nodeType,
+        title: name,
+        sort_order: "a0",
+        context_mode: node.contextMode,
+        archived_at: node.archived ? at : null,
+        created_at: at,
+        updated_at: at,
+      });
+    }
+    const cases = fixture.cases.filter(({ setups }) =>
+      setups.every(({ node }) => node in fixture.nodes),
+    );
+    for (const { id, setups } of cases) {
+      await insert("foreshadows", {
+        id: `pl-${id}`,
+        project_id: projects.project,
+        title: id,
+        intent: `intent-${id}`,
+        notes: `notes-${id}`,
+        payoff_confirmed: 1,
+        abandoned: 0,
+        secret: 1,
+        created_at: 1,
+        updated_at: 1,
+      });
+      for (const [index, { node, orphan }] of setups.entries()) {
+        await insert("foreshadow_setups", {
+          id: `pl-${id}:${index}`,
+          semantic_key: `pl-${id}:${index}`,
+          foreshadow_id: `pl-${id}`,
+          scene_id: `pl-${node}`,
+          from_pos: 0,
+          to_pos: 1,
+          kind: "designated_existing",
+          attribution: "human",
+          is_orphan: orphan ? 1 : 0,
+          created_at: 1,
+          updated_at: 1,
+        });
+      }
+    }
+
+    await setLegacyReadWorld({ projectId: projects.project });
+    const params = { includeSettled: true };
+    const main = await executors.list_open_foreshadows(params);
+    const renderer = await executeTool(
+      "list_open_foreshadows",
+      "call-placement",
+      params,
+    );
+    expect(renderer.error).toBeUndefined();
+    expect(renderer.content).toEqual(main.content);
+    expect(
+      (main.content as Array<{ id: string }>).map((row) => row.id).sort(),
+    ).toEqual(
+      cases
+        .filter(({ visible }) => visible)
+        .map(({ id }) => `pl-${id}`)
+        .sort(),
+    );
+    for (const { id, visible } of cases) {
+      const detail = { id: `pl-${id}` };
+      const fromMain = await executors.get_foreshadow_detail(detail);
+      const fromRenderer = await executeTool(
+        "get_foreshadow_detail",
+        "call-placement-detail",
+        detail,
+      );
+      expect(fromMain.summary === "Foreshadow not found", id).toBe(!visible);
+      expect(fromRenderer.summary, id).toBe(fromMain.summary);
+      expect(fromRenderer.content, id).toEqual(fromMain.content);
+      if (!visible) expect(fromMain.content, id).toBeNull();
+    }
+    await invoke("db_execute", {
+      sql: "UPDATE foreshadows SET payoff_confirmed = 0 WHERE project_id = ?",
+      params: [projects.project],
+      method: "run",
+    });
+    const open = await executeTool("list_open_foreshadows", "call-open", {});
+    expect(open.error).toBeUndefined();
+    expect(
+      (open.content as Array<{ id: string }>).map(({ id }) => id).sort(),
+    ).toEqual(
+      (main.content as Array<{ id: string }>).map(({ id }) => id).sort(),
     );
   });
 
