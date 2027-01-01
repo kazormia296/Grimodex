@@ -256,6 +256,15 @@ it.each(["終了", "作品切替", "中断前に終了"])(
       result("found", { next: "discard" }),
     );
     expect(await f.close({ expectedVersion: 2 })).toEqual(result("discarded"));
+    expect((await f.related())[1]).toMatchObject([
+      {
+        status: "cancelled",
+        version: 1,
+        request: "",
+        resolution: "",
+        target_basis: null,
+      },
+    ]);
     const next = await recorder.start(f.turn());
     if (next.kind !== "recorded") throw new Error("次の送信を開始できません");
     expect(await openDetached(f, next.runId)).toMatchObject({
