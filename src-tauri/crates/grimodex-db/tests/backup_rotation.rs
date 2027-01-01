@@ -6,17 +6,37 @@ use grimodex_db::{gunzip_file, Database, WorkspaceLifecycleCompatibilityView};
 use std::time::{Duration, SystemTime};
 use std::{fs, sync::Mutex};
 
+const PRE_RESTORE: &str = "grimodex-pre-restore-";
+
 #[test]
 fn first_auto_backup_after_restore_keeps_the_new_work() -> anyhow::Result<()> {
-    check_rotation_after_restores(1)
+    // 保持 1 本：復元の後の新しい自動の世代が残り、復元前の退避は古い物として消える。
+    let (kept, _) = run_rotation(1, 1)?;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].ends_with(".db.gz") && !kept[0].starts_with(PRE_RESTORE), "{kept:?}");
+    Ok(())
 }
 
 #[test]
-fn repeated_restores_leave_each_safety_copy_outside_the_auto_backup_limit() -> anyhow::Result<()> {
-    check_rotation_after_restores(2)
+fn repeated_restores_keep_only_the_newest_dated_copies() -> anyhow::Result<()> {
+    // 復元を 5 回重ね、保持 3 本：新しい自動の世代と、作った順で新しい退避 2 本が残る。
+    // 復元の途中で自動の世代が増えることもあるので、期待値は「開き直す前の日時名の新しい 2 本」で決める。
+    let (kept, before) = run_rotation(3, 5)?;
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    let new_auto: Vec<&String> = kept.iter().filter(|name| !before.contains(*name)).collect();
+    assert_eq!(new_auto.len(), 1, "{kept:?}");
+    let mut stamps: Vec<String> = before.iter().map(|name| stamp_of(name)).collect();
+    stamps.sort();
+    let newest_two = &stamps[stamps.len() - 2..];
+    for name in kept.iter().filter(|name| before.contains(*name)) {
+        assert!(newest_two.contains(&stamp_of(name)), "{kept:?} / {before:?}");
+    }
+    Ok(())
 }
 
-fn check_rotation_after_restores(restore_count: usize) -> anyhow::Result<()> {
+/// 復元を `restore_count` 回重ね、日時名の物をすべて古くしてから開き直す（自動の世代の間隔を過ぎた状態）。
+/// 返すのは、開き直した後に残っている名前と、開き直す前にあった日時名の物すべて。
+fn run_rotation(keep: usize, restore_count: usize) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let root = std::env::temp_dir().join(format!("rotation-{}", uuid::Uuid::new_v4()));
     let ws = root.join("workspace");
     let dir = ws.join("backups");
@@ -28,7 +48,7 @@ fn check_rotation_after_restores(restore_count: usize) -> anyhow::Result<()> {
     let mut settings = GlobalSettings::default();
     settings
         .user_preferences
-        .insert("data.maxBackups".into(), "1".into());
+        .insert("data.maxBackups".into(), keep.to_string());
     settings
         .user_preferences
         .insert("data.backupInterval".into(), "15".into());
@@ -59,6 +79,8 @@ fn check_rotation_after_restores(restore_count: usize) -> anyhow::Result<()> {
         let state = open()?;
         for _ in 0..restore_count {
             restore_backup_core(&state, original, || {})?;
+            // 復元前の退避の名前（ミリ秒）が重ならないように間を空ける。
+            std::thread::sleep(Duration::from_millis(3));
         }
         with_db_state(&state, |db| {
             db.lock()?.execute(
@@ -70,31 +92,38 @@ fn check_rotation_after_restores(restore_count: usize) -> anyhow::Result<()> {
         shutdown_workspace_storage(&state)?;
     }
 
-    // 日時名の世代だけ間隔を経過させ、復元前の安全退避は新しいままにする。
-    let (safety, old): (Vec<_>, Vec<_>) = list_backups_in(&dir)
+    // 日時名の物をすべて間隔の外へ。復元前の退避も数えるので、両方を古くする。
+    let before: Vec<String> = list_backups_in(&dir)
         .into_iter()
-        .partition(|b| b.file_name.starts_with("grimodex-pre-restore-"));
-    assert_eq!(safety.len(), restore_count);
+        .map(|b| b.file_name)
+        .collect();
+    let safety: Vec<String> = before
+        .iter()
+        .filter(|name| name.starts_with(PRE_RESTORE))
+        .cloned()
+        .collect();
+    assert_eq!(safety.len(), restore_count, "{before:?}");
     let elapsed = SystemTime::now() - Duration::from_secs(30 * 60);
-    for backup in &old {
+    for name in &before {
         fs::File::options()
             .write(true)
-            .open(dir.join(&backup.file_name))?
+            .open(dir.join(name))?
             .set_modified(elapsed)?;
     }
     let state = open()?;
     shutdown_workspace_storage(&state)?;
 
-    let kept = list_backups_in(&dir);
-    assert!(safety.iter().all(|copy| kept.contains(copy)), "{kept:?}");
-    assert_eq!(kept.len(), safety.len() + 1, "{kept:?}");
+    let kept: Vec<String> = list_backups_in(&dir)
+        .into_iter()
+        .map(|b| b.file_name)
+        .collect();
     let new_copy = kept
         .iter()
-        .find(|b| b.format == "db.gz")
+        .find(|name| !name.starts_with(PRE_RESTORE) && name.ends_with(".db.gz"))
         .expect("new automatic backup");
-    assert!(!old.iter().any(|b| b.file_name == new_copy.file_name));
+    assert!(!before.contains(new_copy), "{kept:?}");
     let unpacked = root.join("unpacked.db");
-    gunzip_file(&dir.join(&new_copy.file_name), &unpacked)?;
+    gunzip_file(&dir.join(new_copy), &unpacked)?;
     let title: String = rusqlite::Connection::open(unpacked)?.query_row(
         "SELECT title FROM projects WHERE id = 'later'",
         [],
@@ -102,5 +131,14 @@ fn check_rotation_after_restores(restore_count: usize) -> anyhow::Result<()> {
     )?;
     assert_eq!(title, "After restore");
     fs::remove_dir_all(root)?;
-    Ok(())
+    Ok((kept, before))
+}
+
+/// 日時の部分（`grimodex-pre-restore-` と `.db(.gz)` を外したもの）。同じ書き方なので、文字の順が時刻の順。
+fn stamp_of(name: &str) -> String {
+    name.trim_start_matches(PRE_RESTORE)
+        .trim_start_matches("grimodex-")
+        .trim_end_matches(".gz")
+        .trim_end_matches(".db")
+        .to_string()
 }
