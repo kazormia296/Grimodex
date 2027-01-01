@@ -2833,11 +2833,9 @@ pub(crate) mod tests {
         (db, redo, stored)
     }
 
-    #[test]
-    fn phase_summary_update_keeps_ai_mark_for_same_plain_text() {
+    fn assert_phase_summary_keeps_ai_mark(text: &str, update: &str) {
         use grimodex_core::summary_document::AiMarkAttrs;
 
-        let text = "段階の概要";
         let marked = normalize_summary_for_storage(
             text,
             &SummaryOrigin::Ai(AiMarkAttrs {
@@ -2863,11 +2861,21 @@ pub(crate) mod tests {
             mutation(
                 "p1",
                 "phase.update",
-                json!({"phaseId": id, "baseVersion": version, "summaryOverride": text}),
+                json!({"phaseId": id, "baseVersion": version, "summaryOverride": update}),
             ),
         )
         .expect("update with the same plain text");
         assert_eq!(phase_replay_state(&db).0[0].2, Some(stored));
+    }
+
+    #[test]
+    fn phase_summary_update_keeps_ai_mark_for_same_plain_text() {
+        assert_phase_summary_keeps_ai_mark("段階の概要", "段階の概要");
+    }
+
+    #[test]
+    fn phase_summary_update_keeps_ai_mark_for_crlf() {
+        assert_phase_summary_keeps_ai_mark("甲\n乙", "甲\r\n乙");
     }
 
     #[test]
@@ -2899,6 +2907,60 @@ pub(crate) mod tests {
             phase_replay_state(&db).0[0].2,
             Some(summary_doc_from_plain(&text))
         );
+    }
+
+    #[test]
+    fn phase_summary_import_update_wraps_document_shaped_text_without_marks() {
+        let db = test_db();
+        create_phase(&db, "phase", json!({"summaryOverride": "更新前"}));
+        let text = summary_doc_from_plain("取込み");
+        let mut update = mutation(
+            "p1",
+            "phase.update",
+            json!({"phaseId": "phase", "baseVersion": 0, "summaryOverride": text}),
+        );
+        update.origin = NarrativeChangeOrigin::Import;
+        agent_codex_mutate_impl(&db, update).expect("import phase update");
+        assert_eq!(
+            phase_replay_state(&db).0[0].2,
+            Some(summary_doc_from_plain(&text))
+        );
+    }
+
+    fn assert_phase_summary_rejected(operation: &str, origin: NarrativeChangeOrigin) {
+        let db = test_db();
+        let fields = if operation == "phase.create" {
+            json!({"phaseId": "phase", "entryId": "e1", "summaryOverride": "作成"})
+        } else {
+            create_phase(&db, "phase", json!({"summaryOverride": "更新前"}));
+            json!({"phaseId": "phase", "baseVersion": 0, "summaryOverride": "更新後"})
+        };
+        let mut payload = mutation("p1", operation, fields);
+        payload.origin = origin;
+        let before = phase_replay_state(&db);
+        let error = agent_codex_mutate_impl(&db, payload).expect_err("unsupported summary origin");
+        assert!(error.to_string().contains("summaryOverride"), "{error}");
+        assert_eq!(phase_replay_state(&db), before);
+    }
+
+    #[test]
+    fn phase_summary_rejects_ai_apply_create() {
+        assert_phase_summary_rejected("phase.create", NarrativeChangeOrigin::AiApply);
+    }
+
+    #[test]
+    fn phase_summary_rejects_ai_apply_update() {
+        assert_phase_summary_rejected("phase.update", NarrativeChangeOrigin::AiApply);
+    }
+
+    #[test]
+    fn phase_summary_rejects_migration_update() {
+        assert_phase_summary_rejected("phase.update", NarrativeChangeOrigin::Migration);
+    }
+
+    #[test]
+    fn phase_summary_rejects_restore_update() {
+        assert_phase_summary_rejected("phase.update", NarrativeChangeOrigin::Restore);
     }
 
     #[test]

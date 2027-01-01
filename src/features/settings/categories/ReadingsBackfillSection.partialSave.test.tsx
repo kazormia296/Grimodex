@@ -833,7 +833,7 @@ describe("読みの一括推定の保存と、版つきの保存（実の DB・�
     expect(inferReadingsMock).toHaveBeenCalledTimes(inferenceCallsBeforeReload);
   });
 
-  it("書込み後の読み直しが2回失敗すると、保存値と画面の revision がずれる", async () => {
+  it("書込み後の読み直しが2回失敗しても、保存値と画面の revision は一致する", async () => {
     seedEntry({ id: "entry-0", name: "霧0" });
     await useCodexStore.getState().loadEntries();
     breakEntryReadAfterWrite = true;
