@@ -538,6 +538,8 @@ it.each(["after bulk", "during branch deletion"] as const)(
       });
       delayBranchDelete = () => waiting;
     }
+    // 削除の前の線（AI の枝の中の線を含む）。取り消しの後はこの id の集まりに戻る。
+    const beforeEdges = await api.listUserEdges(boardId);
     fireEvent.keyDown(canvas, { key: "Delete" });
     const completeExits = async () => {
       await completeStickyExit(a.sticky.id);
@@ -599,13 +601,27 @@ it.each(["after bulk", "during branch deletion"] as const)(
           height: frame.height,
         }),
       ]);
-      const available = [live, ...removed];
       const restored = await api.listUserEdges(boardId);
-      expect(restored).toHaveLength(available.length);
+      expect(restored.map((edge) => edge.id).sort()).toEqual(
+        beforeEdges.map((edge) => edge.id).sort(),
+      );
       expect(restored).toEqual(
         expect.arrayContaining(
-          available.map(({ id, forwardLabel, backwardLabel }) =>
-            expect.objectContaining({ id, forwardLabel, backwardLabel }),
+          beforeEdges.map(
+            ({
+              id,
+              fromPositionId,
+              toPositionId,
+              forwardLabel,
+              backwardLabel,
+            }) =>
+              expect.objectContaining({
+                id,
+                fromPositionId,
+                toPositionId,
+                forwardLabel,
+                backwardLabel,
+              }),
           ),
         ),
       );
