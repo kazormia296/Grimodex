@@ -20,8 +20,10 @@ fn retry_completed_delete() {
     assert!(a
         .ok("get_event_detail", json!({"event_id":e["id"]}))
         .is_null());
+    let before = row_counts(&w);
     let retry = a.call("delete_event", args);
     assert_eq!(retry, Ok(first));
+    assert_eq!(row_counts(&w), before, "a replay must not write");
 }
 
 #[test]
@@ -103,11 +105,11 @@ fn retry_from_another_project_does_not_return_the_stored_result() {
     let args = json!({"request_id":"del","event_id":e["id"],"base_version":e["version"]});
     let first = a.ok("delete_event", args.clone());
     let mut b = w.start_project("p2");
-    let retry = b.call("delete_event", args);
-    assert!(
-        retry.is_err(),
-        "another project got {retry:?}; first was {first}"
-    );
+    let retry = b.call("delete_event", args).expect_err(&format!(
+        "another project got the stored result; first was {first}"
+    ));
+    assert_eq!(retry["code"], -32602);
+    assert_eq!(retry["message"], "event not found");
 }
 
 #[test]
@@ -293,4 +295,63 @@ fn search_over_2000_long_entries_stays_under_one_second() {
         assert!(hits.as_array().unwrap().is_empty(), "{term}: {hits}");
         assert!(elapsed.as_secs_f64() < 1.0, "{term}: {elapsed:?}");
     }
+}
+
+fn row_counts(w: &Work) -> Vec<i64> {
+    let c = w.db();
+    ["undo_journal", "change_events", "idempotency_requests"]
+        .iter()
+        .map(|table| {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn retry_after_a_manual_delete_with_the_same_arguments_is_not_found() {
+    let w = Work::new();
+    let mut a = w.start();
+    let e = new_event(&mut a, "new");
+    let id = e["id"].as_str().unwrap().to_string();
+    let version = e["version"].as_i64().unwrap();
+    // 画面側の削除を、同じ番号・同じ引数で先に行う。
+    let db = grimodex_db::Database::new(&w.0.join("grimodex.db")).unwrap();
+    grimodex_db::agent_writes::agent_event_delete_with_request_impl(
+        &db,
+        grimodex_db::agent_writes::AgentEventIdPayload {
+            project_id: "p1".to_string(),
+            session_id: "manual-session".to_string(),
+            surface: Some("manual".to_string()),
+            event_id: id.clone(),
+            base_version: version,
+            expected: None,
+        },
+        Some("del"),
+    )
+    .unwrap();
+    let retry = a
+        .call(
+            "delete_event",
+            json!({"request_id":"del","event_id":id,"base_version":version}),
+        )
+        .expect_err("a manual delete must not be replayed to MCP");
+    assert_eq!(retry["code"], -32602);
+    assert_eq!(retry["message"], "event not found");
+}
+
+#[test]
+fn delete_of_a_missing_event_with_a_new_request_is_not_found() {
+    let w = Work::new();
+    let mut a = w.start();
+    let err = a
+        .call(
+            "delete_event",
+            json!({"request_id":"fresh","event_id":"no-such-event","base_version":1}),
+        )
+        .expect_err("a missing event must be refused");
+    assert_eq!(err["code"], -32602);
+    assert_eq!(err["message"], "event not found");
 }
