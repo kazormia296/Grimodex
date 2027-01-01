@@ -450,6 +450,7 @@ fn 保存の読み取りは不正な入力を拒む() {
 const EXECUTION_ID: &str = "execution";
 
 mod approval_recovery;
+mod author_discard;
 mod commit_evidence;
 mod detached_approval;
 

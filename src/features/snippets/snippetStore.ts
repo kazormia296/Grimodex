@@ -17,6 +17,10 @@ import {
 } from "@/features/trash-bin/captureHooks";
 import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import {
   SAVE_NOT_PERSISTED,
@@ -264,10 +268,16 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     try {
       const id = crypto.randomUUID();
       const projectId = getCurrentProjectId();
+      const authority = captureMutationAuthority(
+        projectId,
+        getCurrentProjectId,
+      );
       const input = { id, projectId, ...data };
       const created = options?.strictReadBack
         ? await snippetApi.createSnippet(input, { strictReadBack: true })
         : await snippetApi.createSnippet(input);
+      // 作品の切替をまたいだら、一覧と全体の履歴に入れない（DB の行は残す）。
+      if (!isCurrentMutationAuthority(authority)) return created;
       if (!("readBack" in created)) {
         set((state) => ({ entries: [...state.entries, created] }));
       }
