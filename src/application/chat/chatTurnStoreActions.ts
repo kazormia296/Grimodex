@@ -1,24 +1,6 @@
-import type { toast } from "sonner";
-import type i18next from "@/lib/i18n";
-import type {
-  blockIfPolicyOff,
-  isAiFeatureBlockedByPolicy,
-} from "@/features/ai-policy/policyGuard";
-import type {
-  blockIfUnlicensed,
-  isWriteRestrictedByLicense,
-} from "@/features/license/gate";
-import type * as chatApi from "@/features/chat/chatApi";
-import type {
-  resolveModelForPath,
-  resolveRolePathConfig,
-} from "@/features/chat/modelRouting";
-import type { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   captureSessionTitleRole,
-  type getChatApiVariant,
   isTurnConversationCurrent,
-  type isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import {
   buildAgentPayloadMessages,
@@ -36,8 +18,8 @@ import { createAgentSendToLLM } from "./chatAgentSendToLLM";
 import {
   stopTurnForAuthorityChange,
   assertPersistedSessionScope,
+  hasForeignHistory,
   isCapturedProjectCurrent,
-  type isCapturedWorkspaceCurrent,
 } from "./chatSessionAuthority";
 import {
   ChatTurnPersistenceError,
@@ -56,8 +38,6 @@ import {
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
-  type createSessionForCurrentRuntime,
-  type fetchRequiredProjectContext,
   classifyStreamEnd,
   isTruncatedStopReason,
   streamAssistantMetadata,
@@ -90,10 +70,6 @@ import {
 } from "@/features/chat/contextBuilder";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
 import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
-import type {
-  executeTool,
-  executeReadOnlyTool,
-} from "@/features/chat/agent/toolExecutors";
 import {
   getToolTokenBudgetForContext,
   getAgentToolCallBudgetForContext,
@@ -101,13 +77,11 @@ import {
   getEffortForTask,
   resolveModelCapabilities,
 } from "@/features/chat/agent/modelLimits";
-import type { useAiSettingsStore } from "@/features/chat/store";
 import {
   resolvedChatTurnRouteAuthorityKey,
   createTurnControl,
   createTurnRequest,
 } from "@/features/chat/turn/resolveTurnRoute";
-import type { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
   accumulateInputTokenDrift,
   buildInputTokenDriftMetadata,
@@ -126,11 +100,6 @@ import {
 } from "./chatNormalTurnFinalize";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
-import type {
-  getCurrentProjectId,
-  getLoadedProjectId,
-} from "@/application/project/currentProjectAuthority";
-import type { getTreeProjectId } from "@/features/tree/treeProjection";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { StreamCallbacks } from "@/features/chat/chatApi";
 import type {
@@ -142,7 +111,6 @@ import {
   isNotifiedCodexReadError,
   withRelationPathPreparation,
 } from "./chatTurnRelationPath";
-import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type {
@@ -150,12 +118,11 @@ import type {
   ChatTurnPreflightInput,
 } from "./chatTurnPreflight";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
-import type { createChatRateLimitRetry } from "./chatRateLimitRetry";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
-import type { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
 import { createChatTurnLifecycle } from "./chatTurnLifecycle";
 import type { CaptureCurrentChatInputSubmission } from "@/lib/tauri";
+import type { ChatTurnStoreActionDependencies } from "./chatTurnStoreActionDependencies";
 
 const loadAgentToolHandlers = () => import("./chatAgentToolHandlers");
 
@@ -163,36 +130,6 @@ export interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts 
   prepareChatTurn: (input: ChatTurnPreflightInput) => ChatTurnPreflightDecision;
   turnRuntime: ChatTurnRuntime;
   userQuestionRuntime: ChatUserQuestionRuntime;
-}
-
-interface ChatTurnStoreActionDependencies {
-  retry: ReturnType<typeof createChatRateLimitRetry>;
-  chatApi: typeof chatApi;
-  cliApi: typeof cliApi;
-  codexAppApi: typeof codexAppApi;
-  useAiSettingsStore: typeof useAiSettingsStore;
-  executeTool: typeof executeTool;
-  executeReadOnlyTool: typeof executeReadOnlyTool;
-  recordAiUsage: typeof recordAiUsage;
-  getTreeProjectId: typeof getTreeProjectId;
-  getLoadedProjectId: typeof getLoadedProjectId;
-  getCurrentProjectId: typeof getCurrentProjectId;
-  isCapturedWorkspaceCurrent: typeof isCapturedWorkspaceCurrent;
-  isTurnSendConditionUnchanged: typeof isTurnSendConditionUnchanged;
-  blockIfPolicyOff: typeof blockIfPolicyOff;
-  isAiFeatureBlockedByPolicy: typeof isAiFeatureBlockedByPolicy;
-  blockIfUnlicensed: typeof blockIfUnlicensed;
-  isWriteRestrictedByLicense: typeof isWriteRestrictedByLicense;
-  createSessionForCurrentRuntime: typeof createSessionForCurrentRuntime;
-  fetchRequiredProjectContext: typeof fetchRequiredProjectContext;
-  resolveModelForPath: typeof resolveModelForPath;
-  resolveRolePathConfig: typeof resolveRolePathConfig;
-  getChatApiVariant: typeof getChatApiVariant;
-  englishPrompts: ChatEnglishPromptPort;
-  debugLog: typeof debugLog;
-  errorDetail: typeof errorDetail;
-  toast: typeof toast;
-  i18next: typeof i18next;
 }
 
 export function createChatTurnStoreActions(
@@ -242,18 +179,20 @@ export function createChatTurnStoreActions(
       const ready = turnLifecycle.beforeSend(sendStopGeneration, sourceId);
       if (!(ready instanceof Promise ? await ready : ready)) return;
       if (ports.get().activeSessionId !== sourceId) return;
-      const decision = prepareChatTurn({
-        content,
-        commandInstruction,
-        options,
-      });
-      const preflight = decision instanceof Promise ? await decision : decision;
+      const pending = prepareChatTurn({ content, commandInstruction, options });
+      const preflight = pending instanceof Promise ? await pending : pending;
       if (
         !turnLifecycle.isStopGenerationCurrent(sendStopGeneration, sourceId) ||
-        queueTurn?.current?.() === false ||
-        !preflight
+        queueTurn?.current?.() === false
       )
         return;
+      const selected = ports.get();
+      if (preflight && preflight.activeSessionId !== selected.activeSessionId)
+        return;
+      if (selected.isStreaming || selected.isLoadingMessages) return;
+      if (hasForeignHistory(selected, preflight?.capturedMessages))
+        return selected.selectSession(selected.activeSessionId);
+      if (!preflight) return;
       const {
         turnWorkspaceIdentity,
         activeSceneId,
@@ -726,6 +665,37 @@ export function createChatTurnStoreActions(
       };
       const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
       const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
+      const prepareContext = (conversationMessages: ChatMessage[]) => {
+        const mentions = agentRun?.captureMentions(options) ?? options;
+        return get().refreshContextLayers({
+          purpose: "send",
+          turnSessionId: sessionIdForPersist,
+          conversationMessages,
+          outgoingUserMessage: content,
+          commandInstruction,
+          mentionedSceneIds: mentions?.mentionedSceneIds,
+          mentionedCodexIds: mentions?.mentionedCodexIds,
+          agentModeOverride: useAgentPath,
+          turnRoute: turnRoute ?? undefined,
+          privacy: publicWebSearchPath ? "public-web" : "private",
+          ragActiveOverride: ragActive,
+          inputOverheadTokens: contextInputOverheadTokens,
+          preparationSeed,
+          preparationSnapshot,
+          trackRecallPromote: true,
+          isAuthorized: () => !shouldAbortTurn(),
+          strict: true,
+        });
+      };
+      // 混入した回を先に解放し、再読込みで仮の行を重ね直さない。
+      const reloadHistory = () => {
+        turnCoordinator.abort(sendControl);
+        cancelBeforeTransport();
+        if (!capturedBindingIsCurrent()) return;
+        const current = ports.get();
+        if (current.activeSessionId === turnSessionId)
+          return current.selectSession(turnSessionId);
+      };
       const titleEligibleAtTurnStart =
         get().sessions.find((session) => session.id === sessionIdForPersist)
           ?.titleManual === 0;
@@ -852,33 +822,19 @@ export function createChatTurnStoreActions(
             );
             if (cancelBeforeTransport()) return;
           }
+          if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
           const summarizedAgentHistory = sendableHistory(agentMessages).filter(
             (message) =>
               message.id !== userMsg.id &&
               message.id !== assistantMsg.id &&
               !message.isSummarized,
           );
-          const mentions = agentRun?.captureMentions(options) ?? options;
-          const prepared = await get().refreshContextLayers({
-            purpose: "send",
-            turnSessionId: sessionIdForPersist,
-            conversationMessages: [...summarizedAgentHistory, userMsg],
-            outgoingUserMessage: content,
-            commandInstruction,
-            mentionedSceneIds: mentions?.mentionedSceneIds,
-            mentionedCodexIds: mentions?.mentionedCodexIds,
-            agentModeOverride: useAgentPath,
-            turnRoute: turnRoute ?? undefined,
-            privacy: publicWebSearchPath ? "public-web" : "private",
-            ragActiveOverride: ragActive,
-            inputOverheadTokens: contextInputOverheadTokens,
-            preparationSeed,
-            preparationSnapshot,
-            trackRecallPromote: true,
-            isAuthorized: () => !shouldAbortTurn(),
-            strict: true,
-          });
+          const prepared = await prepareContext([
+            ...summarizedAgentHistory,
+            userMsg,
+          ]);
           if (cancelBeforeTransport()) return;
+          if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
           agentRun?.captureInjection(prepared?.injectionExposure);
           systemPromptForAgent = prepared?.prompt ?? "";
           const systemCacheSegmentsForAgent = prepared?.cacheSegments;
@@ -1479,6 +1435,7 @@ export function createChatTurnStoreActions(
           );
           if (cancelBeforeTransport()) return;
         }
+        if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
         // 要約後の一覧から今回の仮の2行を除き、App Server の初期履歴と版の計算で二重に扱わない。
         const priorHistoryMessages = sendableHistory(currentMessages).filter(
           (message) =>
@@ -1497,27 +1454,10 @@ export function createChatTurnStoreActions(
         let sentContextTokenCount: number | null = null;
 
         if (cancelBeforeTransport()) return;
-        const prepared = await get().refreshContextLayers({
-          purpose: "send",
-          turnSessionId: sessionIdForPersist,
-          conversationMessages: messagesForApi,
-          outgoingUserMessage: content,
-          commandInstruction,
-          mentionedSceneIds: options?.mentionedSceneIds,
-          mentionedCodexIds: options?.mentionedCodexIds,
-          agentModeOverride: useAgentPath,
-          turnRoute: turnRoute ?? undefined,
-          privacy: "private",
-          ragActiveOverride: ragActive,
-          inputOverheadTokens: contextInputOverheadTokens,
-          preparationSeed,
-          preparationSnapshot,
-          trackRecallPromote: true,
-          isAuthorized: () => !shouldAbortTurn(),
-          strict: true,
-        });
+        const prepared = await prepareContext(messagesForApi);
         if (cancelBeforeTransport()) return;
 
+        if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
         const systemPrompt = prepared?.prompt ?? "";
         systemCacheSegments = prepared?.cacheSegments;
         systemVolatileTail = prepared?.volatileTail;
@@ -1626,6 +1566,7 @@ export function createChatTurnStoreActions(
           assertTurnAuthority();
         }
 
+        if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
         // Start streaming — returns a Promise<cleanup_fn>
         await new Promise<void>((resolve, reject) => {
           const draft = createDraftStream(set, assistantMsg.id, isCurrentTurn);

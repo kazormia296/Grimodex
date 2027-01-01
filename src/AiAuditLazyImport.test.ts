@@ -69,6 +69,9 @@ describe("AI audit startup lazy-import boundaries", () => {
   it("keeps chat execution transports out of the static startup graph", () => {
     const chatApi = source("features/chat/chatApi.ts");
     const turnActions = source("application/chat/chatTurnStoreActions.ts");
+    const turnDependencies = source(
+      "application/chat/chatTurnStoreActionDependencies.ts",
+    );
     const turnComposition = source(
       "application/chat/chatTurnStoreComposition.ts",
     );
@@ -90,11 +93,13 @@ describe("AI audit startup lazy-import boundaries", () => {
     expect(chatApi).toContain('from "./lazyTransportApi"');
     expect(lazyTransportApi).toContain('import("./singleShotTransport")');
     expect(lazyTransportApi).toContain('import("./chatStreamTransport")');
-    expect(turnActions).not.toMatch(/import \* as (cliApi|codexAppApi) from/u);
+    for (const file of [turnActions, turnDependencies]) {
+      expect(file).not.toMatch(/import \* as (cliApi|codexAppApi) from/u);
+    }
     expect(turnComposition).not.toMatch(
       /import \* as (cliApi|codexAppApi) from/u,
     );
-    expect(turnActions).toContain('from "@/features/chat/lazyRuntimeApi"');
+    expect(turnDependencies).toContain('from "@/features/chat/lazyRuntimeApi"');
     expect(turnComposition).toMatch(
       /import\s+\{\s*cliApi,\s*codexAppApi\s*\}\s+from\s+"@\/features\/chat\/lazyRuntimeApi"/u,
     );
