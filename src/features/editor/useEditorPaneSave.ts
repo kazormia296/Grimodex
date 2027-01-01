@@ -1643,3 +1643,14 @@ export function useEditorPaneSave({
     stagedProseReloadRef,
   };
 }
+
+// 中央の場面の読込みの印と、再読の保留。読込みが終わる時は保留も解く。
+export function useSceneLoading() {
+  const [loading, setRawLoading] = useState(true);
+  const [reloadHold, setReloadHold] = useState(false);
+  const setLoading = useCallback((next: boolean) => {
+    setRawLoading(next);
+    if (!next) setReloadHold(false);
+  }, []);
+  return { loading, setLoading, reloadHold, setReloadHold };
+}
