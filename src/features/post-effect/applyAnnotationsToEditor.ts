@@ -27,6 +27,8 @@ export function applyAnnotationsToEditor(
     .chain()
     .command(({ tr }) => {
       tr.setMeta("programmaticInsert", true);
+      // 印の付け直し・外しは文書の編集ではないので、undo の 1 手に数えない。
+      tr.setMeta("addToHistory", false);
       tr.setMeta(ANNOTATION_REBUILD_META, true);
       const schema = tr.doc.type.schema;
       const markType = schema.marks["peAnnotation"];
