@@ -109,7 +109,10 @@ function trashItem(data: Captured): TrashItemData {
 }
 
 /** 退避された item を空のエディタへ戻した時の、段落ごとの文字。 */
-function restoredLines(data: Captured): {
+function restoredLines(
+  data: Captured,
+  names: ReadonlyMap<string, string> = new Map(),
+): {
   count: number;
   lines: string[];
   sources: string[];
@@ -118,7 +121,7 @@ function restoredLines(data: Captured): {
     extensions: [StarterKit, AuthorshipMark, RubyNode],
     content: "<p></p>",
   });
-  const count = insertTrashItemIntoEditor(editor, trashItem(data));
+  const count = insertTrashItemIntoEditor(editor, trashItem(data), names);
   const json = editor.getJSON();
   const sources: string[] = [];
   editor.state.doc.descendants((node) => {
@@ -184,6 +187,8 @@ describe("断片の削除はごみ箱に入り、戻すと本文の文字が入�
       content:
         '<p><span data-type="mention" class="mention" data-id="e1" data-label="アリス" data-mention-suggestion-char="@" data-role="mentioned" data-entry-id="e1">@アリス</span> と話す</p>',
       preview: "@アリス と話す",
+      // 言及の今の名前は、挿入の時に名前の表から渡す（見えない言及は断る）。
+      names: new Map([["e1", "アリス"]]),
       lines: ["@アリス と話す"],
     },
     {
@@ -196,7 +201,7 @@ describe("断片の削除はごみ箱に入り、戻すと本文の文字が入�
       preview: "一段落 二段落",
       lines: ["一段落 二段落"],
     },
-  ])("$name", async ({ content, preview, lines }) => {
+  ])("$name", async ({ content, preview, lines, names }) => {
     await removeSnippet(content);
 
     expect(enqueue).toHaveBeenCalledTimes(1);
@@ -206,7 +211,7 @@ describe("断片の削除はごみ箱に入り、戻すと本文の文字が入�
     // 断片パネルへの復元はこの本文をそのまま書き戻す。
     expect((data.payload as SnippetPayload).body).toBe(content);
 
-    const restored = restoredLines(data);
+    const restored = restoredLines(data, names);
     expect(restored.lines).toEqual(lines);
     expect(restored.count).toBe([...lines.join("")].length);
     expect(new Set(restored.sources)).toEqual(new Set(["human"]));

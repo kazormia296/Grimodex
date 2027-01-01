@@ -25,7 +25,7 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
-import { exportPlainText } from "@/features/export/exportPlainText";
+import { exportStoredSnippetText } from "@/features/export/exportPlainText";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -224,7 +224,7 @@ export function SnippetPanel() {
     async (snippet: Snippet) => {
       try {
         await copyWithAttribution(
-          exportPlainText(snippet.content),
+          exportStoredSnippetText(snippet.content),
           (snippet.contentSource as AuthorshipSource) ?? "human",
         );
         toast.success(t("snippets.copied"));
@@ -400,7 +400,10 @@ export function SnippetPanel() {
         sourceChatMessageId?: string | null;
       },
     ) => {
-      e.dataTransfer.setData("text/plain", exportPlainText(snippet.content));
+      e.dataTransfer.setData(
+        "text/plain",
+        exportStoredSnippetText(snippet.content),
+      );
       e.dataTransfer.setData(
         "application/x-grimodex-snippet",
         JSON.stringify({
