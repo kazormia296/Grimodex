@@ -513,12 +513,12 @@ function unverifiedRow(
   if (baseVersion === before.version && typeof error.version === "number") {
     row.version = error.version;
   }
-  // 保存時に形が変わるのは人の入力の文字列だけ。null と、取り消し・やり直しで送った値は
-  // そのまま保存されるので、読み直せなくても分かっている。
+  // 保存時に形が変わるのは人の入力の文字列だけ。null と空文字、取り消し・やり直しで送った
+  // 値はそのまま保存されるので、読み直せなくても分かっている。
   const summaryUnconfirmed =
     patch.summaryOverride === undefined
       ? isSummaryUnconfirmed(before)
-      : patch.summaryOverride !== null && !sentStoredSummary;
+      : Boolean(patch.summaryOverride) && !sentStoredSummary;
   if (summaryUnconfirmed) markSummaryUnconfirmed(row);
   const withVersion = attachWrittenVersion(row, error.version);
   return attachNativeMutationMetadata(
