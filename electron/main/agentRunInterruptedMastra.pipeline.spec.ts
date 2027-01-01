@@ -5,7 +5,10 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
+import {
+  AGENT_RUN_RESUME_COMMANDS,
+  isAgentRunResumeResponse,
+} from "../shared/agentRunResumeWire.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
@@ -335,6 +338,75 @@ it.each([null, "app_shutdown", "renderer_lost"] as const)(
   },
 );
 
+async function openQuestion(f: Awaited<ReturnType<typeof fixture>>) {
+  const { first, recorder } = f;
+  const executionId = randomUUID();
+  const tool = {
+    id: "question",
+    name: "ask_user",
+    input: { question: "選択" },
+  };
+  expect(
+    await recorder.recordResponse({
+      ...first,
+      executionId,
+      chatMessageId: first.assistantMessageId,
+      model: first.modelId,
+      toolUses: [tool],
+    }),
+  ).toBe("recorded");
+  const [{ argsDigest }] = JSON.parse(
+    String((await f.runs())[0].tool_call_ledger),
+  );
+  await f.native.agentRunOpenQuestion!({
+    runId: f.target.runId,
+    expectedVersion: 0,
+    executionId,
+    toolCallId: tool.id,
+    argsDigest,
+    interactionId: randomUUID(),
+    request: "選択",
+  });
+  recorder.forgetAll();
+}
+
+it("別の持ち主の質問待ちを、状態の読みから下限前でも破棄し、同じ会話で次の送信を開始できる", async () => {
+  const f = await fixture();
+  await openQuestion(f);
+  await f.db
+    .prepare(
+      "INSERT INTO chat_messages(id, session_id, role, content) VALUES (?, ?, 'user', ?)",
+    )
+    .run(f.first.userMessageId, f.scope.chatSessionId, "依頼");
+  await f.db
+    .prepare("UPDATE agent_runs SET execution_owner=? WHERE run_id=?")
+    .run(randomUUID(), f.target.runId);
+  expect(await f.runs()).toMatchObject([
+    { status: "waiting_user", version: 1 },
+  ]);
+  await f.blocked();
+  // 画面と同じ順：状態を読み、破棄の釦が出る応答を受けてから、その回と版で破棄する。
+  const read = await f.invoke(interruptedStatus, f.scope);
+  expect(read).toMatchObject(result("found", { canDiscardUnfinished: true }));
+  if (read?.ok !== true) throw new Error("状態の読みが ok ではありません");
+  const found = read.value;
+  if (
+    !isAgentRunResumeResponse(interruptedStatus, found) ||
+    found.status !== "found"
+  )
+    throw new Error("回の状態の応答が想定の形ではありません");
+  const { runId, version } = found;
+  expect(runId).toBe(f.target.runId);
+  expect(await f.close({ runId, expectedVersion: version })).toEqual(
+    result("discarded"),
+  );
+  expect(await f.runs()).toMatchObject([
+    { status: "discarded", terminal_reason: "discarded_by_author", version: 2 },
+  ]);
+  expect(await f.invoke(interruptedStatus, f.scope)).toEqual(result("none"));
+  expect(await f.recorder.start(f.turn())).toMatchObject({ kind: "recorded" });
+});
+
 it.each(["waiting_user", "finalizing"])(
   "Mastra の %s がある会話では開始と破棄を拒む",
   async (status) => {
@@ -347,34 +419,7 @@ it.each(["waiting_user", "finalizing"])(
         first.assistantMessageId,
       );
     } else {
-      const executionId = randomUUID();
-      const tool = {
-        id: "question",
-        name: "ask_user",
-        input: { question: "選択" },
-      };
-      expect(
-        await recorder.recordResponse({
-          ...first,
-          executionId,
-          chatMessageId: first.assistantMessageId,
-          model: first.modelId,
-          toolUses: [tool],
-        }),
-      ).toBe("recorded");
-      const [{ argsDigest }] = JSON.parse(
-        String((await f.runs())[0].tool_call_ledger),
-      );
-      await f.native.agentRunOpenQuestion!({
-        runId: f.target.runId,
-        expectedVersion: 0,
-        executionId,
-        toolCallId: tool.id,
-        argsDigest,
-        interactionId: randomUUID(),
-        request: "選択",
-      });
-      recorder.forgetAll();
+      await openQuestion(f);
     }
     const before = await f.runs();
     expect(before).toMatchObject([
