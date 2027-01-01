@@ -221,5 +221,6 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
     Ok(event_count)
 }
 
+mod codex_entry;
 #[cfg(test)]
 mod tests;
