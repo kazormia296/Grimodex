@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setupChronicleFixtureApplyPolicy } from "./chronicle-extraction-product-journey.mjs";
 
 function assertSealed(row) {
   assert.equal(row.originKind, "enveloped");
@@ -53,6 +54,18 @@ export const APPROVAL_PROCEDURE_CHANGE =
   "Frozen: clear the secret checkbox to create a child, then approve. Observed: approval creates the nonsecret child and its Human Decision in one UI action.";
 
 export async function readChronicleReviewOnlyPolicy(harness, page) {
+  // 新しい作業場の初期値は manual-apply なので、この準備では
+  // 「承認しても年表には取り込まない」(review-only) を明示してから確かめる。
+  const current = await harness.invokeOk(
+    page,
+    "narrative_runtime_policy_get",
+    {},
+  );
+  // 上書きした時は、その記録を戻り値に足して受領書に残す。
+  const setup =
+    current.runtimeMode === "review-only"
+      ? null
+      : await setupChronicleFixtureApplyPolicy(harness, page, "review-only");
   const { runtimeMode, effectiveMode } = await harness.invokeOk(
     page,
     "narrative_runtime_policy_get",
@@ -60,7 +73,7 @@ export async function readChronicleReviewOnlyPolicy(harness, page) {
   );
   assert.equal(runtimeMode, "review-only");
   assert.equal(effectiveMode, "review-only");
-  return { runtimeMode, effectiveMode };
+  return { runtimeMode, effectiveMode, ...(setup && { setup }) };
 }
 
 export async function approveChronicleReviewOnlyChild({
