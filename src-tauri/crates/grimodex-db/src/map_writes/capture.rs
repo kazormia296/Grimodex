@@ -1,8 +1,8 @@
 //! A capture only crosses the bridge as an opaque string. The journal holds its
 //! fingerprint, never the deleted content. All identifiers below are Native-owned.
 use super::{
-    ensure_board_project, ensure_project, payload_fingerprint, required, Database, MapWritePayload,
-    NarrativeChangeOrigin,
+    ensure_board_project, ensure_project, map_component_key, map_feed_event, payload_fingerprint,
+    required, Database, MapWritePayload, NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 use anyhow::{ensure, Result};
 use rusqlite::{params_from_iter, types::Value as SqlValue, OptionalExtension, Transaction};
@@ -41,7 +41,7 @@ struct Capture {
 pub(super) struct Outcome {
     pub captured: Option<String>,
     pub digest: String,
-    pub whole_board: bool,
+    pub events: Vec<NarrativeChangeEventInput>,
     pub skipped: usize,
     pub missing_edges: usize,
     pub branch_failed: bool,
@@ -154,8 +154,52 @@ impl Capture {
         !self.rows[BOARDS].is_empty()
     }
 
-    fn delete(&self, tx: &Transaction<'_>) -> Result<()> {
+    fn root_event(
+        &self,
+        tx: &Transaction<'_>,
+        table: &str,
+        row: &Value,
+        restoring: bool,
+        outcome: &mut Outcome,
+    ) -> Result<()> {
+        // Record the same root row as create-board, never a selection digest on the board.
+        let kind = match table {
+            BOARDS => "board",
+            STICKIES if !self.whole() => "sticky",
+            POSITIONS if !self.whole() => "position",
+            _ => return Ok(()),
+        };
+        let key = map_component_key(kind, row["id"].as_str().expect("validated id"));
+        let mut event = map_feed_event(
+            key,
+            "association",
+            if restoring { "restore" } else { "delete" },
+            (!restoring).then_some(row),
+            restoring.then_some(row),
+            vec!["/".to_string()],
+        )?;
+        if !restoring {
+            // Legacy edits do not advance the feed. The journal fingerprint and redo
+            // check use the live rows, while the event chains from the last published state.
+            let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
+            if let Some((version, Some(digest))) =
+                crate::narrative_extraction::change_feed::previous_event_after_state(
+                    tx,
+                    &self.project_id,
+                    &identity,
+                )?
+            {
+                event.before_version = version;
+                event.before_digest = Some(digest);
+            }
+        }
+        outcome.events.push(event);
+        Ok(())
+    }
+
+    fn delete(&self, tx: &Transaction<'_>, outcome: &mut Outcome) -> Result<()> {
         if self.whole() {
+            self.root_event(tx, BOARDS, &self.rows[BOARDS][0], false, outcome)?;
             ensure!(
                 tx.execute(
                     "DELETE FROM map_boards WHERE id=?1 AND project_id=?2",
@@ -165,6 +209,9 @@ impl Capture {
             );
         } else {
             for table in [POSITIONS, STICKIES] {
+                for row in &self.rows[table] {
+                    self.root_event(tx, table, row, false, outcome)?;
+                }
                 let sql = format!("DELETE FROM {table} WHERE board_id=?1 AND id IN (SELECT value FROM json_each(?2))");
                 let deleted = tx.execute(
                     &sql,
@@ -355,6 +402,7 @@ impl Capture {
                     tx.execute_batch("RELEASE restore_branch")?;
                 }
                 ensure!(inserted? == 1, "Map row not inserted");
+                self.root_event(tx, table, row, true, outcome)?;
             }
         }
         Ok(())
@@ -381,8 +429,7 @@ pub(super) fn apply(tx: &Transaction<'_>, payload: &MapWritePayload) -> Result<O
         let encoded = serde_json::to_string(&data)?;
         result.digest = payload_fingerprint("map-capture", &encoded)?;
         result.captured = Some(encoded);
-        result.whole_board = whole;
-        data.delete(tx)?;
+        data.delete(tx, &mut result)?;
     } else {
         ensure!(
             payload.origin
@@ -409,7 +456,6 @@ pub(super) fn apply(tx: &Transaction<'_>, payload: &MapWritePayload) -> Result<O
             data.project_id == project && data.board_id == board,
             "foreign Map capture"
         );
-        result.whole_board = data.whole();
         if restoring {
             data.restore(tx, &mut result)?;
         } else {
@@ -438,7 +484,7 @@ pub(super) fn apply(tx: &Transaction<'_>, payload: &MapWritePayload) -> Result<O
                     "version conflict: Map edited after undo"
                 );
             }
-            current.delete(tx)?;
+            current.delete(tx, &mut result)?;
             result.captured = Some(encoded.to_owned());
         }
     }

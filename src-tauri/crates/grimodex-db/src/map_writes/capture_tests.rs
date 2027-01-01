@@ -36,6 +36,48 @@ fn scalar(db: &Database, statement: &str) -> String {
 }
 
 #[test]
+fn capture_chains_from_native_board_creation() {
+    let db = fixture();
+    write(
+        &db,
+        json!({
+            "kind":"create-board", "requestId":"create", "eventUid":"create", "sessionId":"s",
+            "projectId":"p1", "board": {"id":"native","projectId":"p1","title":"Test","sortOrder":0,
+                "mode":"free","viewportX":0,"viewportY":0,"viewportZoom":1,"showConfig":"{}",
+                "colorBy":"none","createdAt":"then","updatedAt":"then"}
+        }),
+    )
+    .expect("create board");
+    let mut request = delete(true);
+    request["boardId"] = json!("native");
+    let receipt = write(&db, request).expect("delete created board");
+    let mut undo = replay(&receipt, "undo", "undo");
+    undo["boardId"] = json!("native");
+    write(&db, undo).expect("restore created board");
+}
+
+#[test]
+fn capture_chains_distinct_deletions_and_keeps_an_edit_in_a_new_capture() {
+    let db = fixture();
+    sql(&db, "INSERT INTO map_stickies(id,board_id) VALUES('other','board-1');
+        INSERT INTO map_node_positions(id,board_id,node_ref_type,sticky_id,x,y) VALUES('pos','board-1','sticky','other',1,2);");
+    let first = write(&db, delete(false)).expect("delete");
+    let mut second = delete(false);
+    second["requestId"] = json!("second");
+    second["eventUid"] = json!("second");
+    second["stickyIds"] = json!(["other"]);
+    write(&db, second).expect("delete another sticky");
+    write(&db, replay(&first, "undo", "undo")).expect("restore");
+    sql(&db, "UPDATE map_stickies SET body='edited'");
+    let mut again = delete(false);
+    again["requestId"] = json!("new");
+    again["eventUid"] = json!("new");
+    let receipt = write(&db, again).expect("delete after edit");
+    write(&db, replay(&receipt, "undo", "undo-again")).expect("restore edited");
+    assert_eq!(scalar(&db, "SELECT body FROM map_stickies"), "edited");
+}
+
+#[test]
 fn capture_covers_every_transitive_cascade_from_the_schema() {
     let db = fixture();
     let first = write(&db, delete(true)).expect("capture board");
@@ -121,6 +163,24 @@ fn capture_skips_missing_references_and_counts_dependents() {
     assert_eq!(
         scalar(&db, "SELECT id FROM map_node_positions"),
         "position-1"
+    );
+}
+
+#[test]
+fn capture_counts_a_selection_with_no_remaining_root() {
+    let db = fixture();
+    sql(&db, "INSERT INTO chat_sessions(id,project_id) VALUES('chat','p1');
+        INSERT INTO chat_messages(id,session_id,role,content) VALUES('msg','chat','assistant','sample');
+        UPDATE map_stickies SET source_chat_message_id='msg',ai_derived=1;");
+    let first = write(&db, delete(false)).expect("delete");
+    sql(&db, "DELETE FROM chat_messages WHERE id='msg'");
+    let undo = replay(&first, "undo", "undo");
+    let result = write(&db, undo.clone()).expect("missing source");
+    assert_eq!(result["skippedCount"], 2);
+    assert_eq!(write(&db, undo).expect("retry"), result);
+    assert_eq!(
+        scalar(&db, "SELECT CAST(count(*) AS TEXT) FROM map_stickies"),
+        "0"
     );
 }
 

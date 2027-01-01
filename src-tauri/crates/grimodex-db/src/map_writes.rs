@@ -1549,18 +1549,6 @@ fn map_feed_events(
     after: &MapFeedState,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
     let events = match payload.kind.as_str() {
-        "delete-capture" | "restore-capture" => vec![map_feed_event(
-            map_component_key("board", required(&payload.board_id, "boardId")?),
-            "association",
-            match (&before.target_entity, &after.target_entity) {
-                (None, _) => "restore",
-                (_, None) => "delete",
-                _ => "update",
-            },
-            before.target_entity.as_ref(),
-            after.target_entity.as_ref(),
-            vec!["/".to_string()],
-        )?],
         "create-board" => {
             let board = payload
                 .board
@@ -1796,18 +1784,28 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
             }
             _ => anyhow::bail!("unsupported map write kind '{}'", payload.kind),
         }
-        let mut after_feed_state = capture_map_feed_state(&tx, &payload)?;
-        if let Some(result) = &capture_result {
-            let (present, absent) = if payload.kind == "delete-capture" {
-                (&mut before_feed_state, &mut after_feed_state)
-            } else {
-                (&mut after_feed_state, &mut before_feed_state)
-            };
-            present.target_entity = Some(json!(result.digest));
-            if !result.whole_board {
-                absent.target_entity = Some(json!([]));
+        let after_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let events = if let Some(result) = &mut capture_result {
+            if result.events.is_empty() {
+                // All selected roots lost their references: no mutation to publish.
+                anyhow::ensure!(
+                    payload.kind == "restore-capture" && result.skipped > 0,
+                    "empty Map capture"
+                );
+                let response = json!({
+                    "skippedCount": result.skipped,
+                    "missingEdgeCount": result.missing_edges,
+                    "branchFailed": result.branch_failed,
+                });
+                insert_idempotent_response(&tx, &idempotency_request, &project_id, &response)?;
+                tx.commit()?;
+                return Ok(response);
             }
-        }
+            before_feed_state.target_entity = Some(json!(result.digest));
+            std::mem::take(&mut result.events)
+        } else {
+            map_feed_events(&payload, &before_feed_state, &after_feed_state)?
+        };
         let operation = format!("map.{}", payload.kind.replace('-', "."));
         let timestamp = chrono::Utc::now().timestamp_millis();
         let occurred_at = chrono::DateTime::from_timestamp_millis(timestamp)
@@ -1841,7 +1839,6 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
                 },
             )?;
         }
-        let events = map_feed_events(&payload, &before_feed_state, &after_feed_state)?;
         let append = append_canonical_and_narrative_change_in_tx(
             &tx,
             &project_id,

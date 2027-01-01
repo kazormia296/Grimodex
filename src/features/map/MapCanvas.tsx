@@ -33,6 +33,10 @@ import {
   type AiOperationAuthority,
 } from "@/features/ai-audit/projectScope";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { captureMapStickyDeletion } from "@/features/trash-bin/captureHooks";
 import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
 import { useDropTarget } from "@/features/trash-bin/useDropTarget";
@@ -82,7 +86,8 @@ import {
   adoptAllForBranch,
   createSticky,
   getSticky,
-  upsertNodePosition,
+  listUserEdges,
+  type MapDeletion,
   createFrame,
   getAiBranchSnapshot,
   type AiBranchSnapshot,
@@ -127,7 +132,7 @@ import {
 } from "./branchPlacement";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
-import { findPosByNodeId, buildUpsertArgs } from "./utils/nodeIdCodec";
+import { findPosByNodeId } from "./utils/nodeIdCodec";
 import type { MapNodePositionRecord } from "./types";
 import type { MapEdge, MapFrame } from "@/db/schema";
 import {
@@ -459,85 +464,115 @@ export function MapCanvas() {
     }
   }, [show.derivedEdges, codexEntries]);
 
+  const refreshDeletedRows = useCallback(async () => {
+    if (!boardId || latestBoardIdRef.current !== boardId) return;
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    try {
+      const [positions, stickies, edges] = await Promise.all([
+        listNodePositions(boardId),
+        listStickies(boardId),
+        listUserEdges(boardId),
+      ]);
+      if (
+        latestBoardIdRef.current !== boardId ||
+        !isCurrentMutationAuthority(authority)
+      )
+        return;
+      setPositions(positions as MapNodePositionRecord[]);
+      setStickies(stickies);
+      setUserEdges(edges);
+    } catch {
+      // A failed readback must not replay a committed mutation.
+      if (isCurrentMutationAuthority(authority))
+        useMapStore.getState().bumpBoardDataVersion();
+    }
+  }, [boardId, projectId, setPositions, setStickies, setUserEdges]);
+
   const onStickyExitComplete = useCallback(
     async (stickyId: string) => {
-      // exitFiredRef in StickyNode guarantees this is called at most once per sticky.
-      // Capture the sticky's full state from DB BEFORE the delete so we can
-      // restore on undo. Reading from DB (instead of stickiesRef) captures the
-      // latest body even when StickyNode was still in editing mode and parent
-      // state hadn't synced yet.
-      const capturedSticky =
-        (await getSticky(stickyId)) ??
-        stickiesRef.current.find((s) => s.id === stickyId);
+      if (!boardId || projectId !== getCurrentProjectId()) return;
+      const authority = captureMutationAuthority(
+        projectId,
+        getCurrentProjectId,
+      );
+      // The existing trash entry is separate from the opaque Native undo capture.
+      let capturedSticky;
       const capturedPos = findPosByNodeId(
         positionsRef.current,
         `sticky:${stickyId}`,
       );
 
-      // Call deleteSticky outside the state updater to avoid React Strict Mode double-invoke.
-      await deleteSticky(stickyId);
-      setStickies((prev) => prev.filter((s) => s.id !== stickyId));
-      setDeletingStickyIds((prev) => {
-        const next = new Set(prev);
-        next.delete(stickyId);
-        return next;
-      });
-      if (capturedPos) {
-        setPositions((prev) => prev.filter((p) => p.id !== capturedPos.id));
+      const remove = () => {
+        if (latestBoardIdRef.current !== boardId) return;
+        setStickies((prev) => prev.filter((s) => s.id !== stickyId));
+        setPositions((prev) => prev.filter((p) => p.stickyId !== stickyId));
+        if (capturedPos)
+          setUserEdges((prev) =>
+            prev.filter(
+              (e) =>
+                e.fromPositionId !== capturedPos.id &&
+                e.toPositionId !== capturedPos.id,
+            ),
+          );
+      };
+      let deletion: MapDeletion;
+      try {
+        capturedSticky =
+          (await getSticky(stickyId)) ??
+          stickiesRef.current.find((s) => s.id === stickyId);
+        if (!isCurrentMutationAuthority(authority)) return;
+        deletion = await deleteSticky(stickyId, boardId);
+      } catch (err) {
+        if (
+          isCurrentMutationAuthority(authority) &&
+          !(err instanceof Error && "historyNoticeHandled" in err)
+        ) {
+          toast.error(t("map.toast.nodeDeleteFailed"), {
+            description: d2aFailureText(err, String(err)),
+          });
+        }
+        return;
+      } finally {
+        setDeletingStickyIds((prev) => {
+          const next = new Set(prev);
+          next.delete(stickyId);
+          return next;
+        });
       }
-
-      if (
-        capturedSticky &&
-        capturedPos &&
-        !useGlobalHistoryStore.getState().isReplaying
-      ) {
-        const cap = {
-          sticky: { ...capturedSticky },
-          position: { ...capturedPos },
-        };
-
-        // Trash 連携: 削除した Sticky をゴミ箱にキャプチャ。
-        const trashTempId = `trash-sticky-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${cap.sticky.id}`;
+      remove();
+      if (useGlobalHistoryStore.getState().isReplaying) return;
+      const tempId = `trash-sticky-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${stickyId}`;
+      if (capturedSticky && capturedPos) {
         captureMapStickyDeletion({
-          projectId: getCurrentProjectId(),
-          sticky: cap.sticky,
-          position: cap.position,
-          tempId: trashTempId,
-        });
-
-        pushMapDeletionHistory({
-          kind: "map",
-          label: t("map.history.stickyDelete"),
-          async undo() {
-            // 1500ms 以内 Ctrl+Z 吸収: trash 保留を cancel
-            useTrashBinStore.getState().cancelPending({ tempId: trashTempId });
-            const recreated = await createSticky({
-              id: cap.sticky.id,
-              boardId: cap.sticky.boardId,
-              x: cap.position.x,
-              y: cap.position.y,
-              paletteId: cap.sticky.paletteId,
-              colorSlot: cap.sticky.colorSlot,
-              title: cap.sticky.title ?? undefined,
-              body: cap.sticky.body,
-            });
-            setStickies((prev) => [...prev, recreated.sticky]);
-            setPositions((prev) => [
-              ...prev,
-              recreated.position as MapNodePositionRecord,
-            ]);
-          },
-          async redo() {
-            await deleteStickyForHistory(cap.sticky, "stickyRedoDeleteBlocked");
-            setStickies((prev) => prev.filter((s) => s.id !== cap.sticky.id));
-            setPositions((prev) =>
-              prev.filter((p) => p.stickyId !== cap.sticky.id),
-            );
-          },
+          projectId,
+          sticky: capturedSticky,
+          position: capturedPos,
+          tempId,
         });
       }
+      pushMapDeletionHistory({
+        kind: "map",
+        label: t("map.history.stickyDelete"),
+        async undo() {
+          await deletion.undo();
+          useTrashBinStore.getState().cancelPending({ tempId });
+          await refreshDeletedRows();
+        },
+        async redo() {
+          await deletion.redo();
+          remove();
+        },
+      });
     },
-    [setStickies, setPositions],
+    [
+      boardId,
+      projectId,
+      refreshDeletedRows,
+      setStickies,
+      setPositions,
+      setUserEdges,
+      t,
+    ],
   );
 
   // 採用: AI Branch 由来 Sticky を branch から切り離して通常 Sticky 化する。
@@ -826,6 +861,7 @@ export function MapCanvas() {
     handleToggleStickyChatPin,
   } = useMapContextMenu({
     boardId,
+    refreshDeletedRows,
     projectId: getCurrentProjectId(),
     positions,
     nodes,
@@ -1095,26 +1131,31 @@ export function MapCanvas() {
           setDeletingStickyIds((prev) => new Set(prev).add(stickyId));
         } else if (node.id.startsWith("ai_branch:")) {
           await deleteBranchOnly(node.id.slice("ai_branch:".length));
-          continue;
-        } else if (node.id.startsWith("snippet:")) {
-          // Snippets: remove from board only
-          const pos = findPosByNodeId(positionsRef.current, node.id);
-          if (pos) await deleteNodePosition(pos.id);
-        }
-        // sticky position is cleaned up by onStickyExitComplete after animation
-        if (!node.id.startsWith("sticky:")) {
-          const pos = findPosByNodeId(positionsRef.current, node.id);
-          if (pos) setPositions((prev) => prev.filter((p) => p.id !== pos.id));
         }
       }
     },
-    [deleteBranchOnly, setPositions, positionsRef],
+    [deleteBranchOnly],
   );
 
   const onDeleteSelected = useCallback(async () => {
     if (!boardId) return;
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
     const selectedNodes = getNodes().filter((n) => n.selected);
-    const selectedEdges = getEdges().filter((e) => e.selected);
+    const { frameNodes, immediateNodes, removeFromBoardNodes } =
+      partitionDeletableNodes(selectedNodes);
+    // Let Native capture incident edges with their endpoints, even if the edge is selected too.
+    const capturedNodes = new Set([
+      ...removeFromBoardNodes.map((n) => n.id),
+      ...immediateNodes
+        .filter((n) => n.id.startsWith("sticky:"))
+        .map((n) => n.id),
+    ]);
+    const selectedEdges = getEdges().filter(
+      (e) =>
+        e.selected &&
+        !capturedNodes.has(e.source) &&
+        !capturedNodes.has(e.target),
+    );
 
     // Capture buckets are populated *after* a successful IPC, so the history
     // entry only contains rows that actually got removed from DB. A partial
@@ -1137,9 +1178,6 @@ export function MapCanvas() {
       setUserEdges((prev) => prev.filter((u) => u.id !== userEdgeId));
     }
 
-    const { frameNodes, immediateNodes, removeFromBoardNodes } =
-      partitionDeletableNodes(selectedNodes);
-
     const capturedFrames: MapFrame[] = [];
     for (const node of frameNodes) {
       const frameId = node.id.startsWith("frame:")
@@ -1158,56 +1196,41 @@ export function MapCanvas() {
       setFrames((prev) => prev.filter((f) => f.id !== frameId));
     }
 
-    const capturedSnippetPositions: {
-      nodeId: string;
-      pos: MapNodePositionRecord;
-    }[] = [];
-    for (const node of removeFromBoardNodes) {
+    const positionIds = removeFromBoardNodes.flatMap((node) => {
       const pos = findPosByNodeId(positionsRef.current, node.id);
-      if (!pos) continue;
+      return pos ? [pos.id] : [];
+    });
+    let removedPositions: MapDeletion | undefined;
+    if (!isCurrentMutationAuthority(authority)) return;
+    if (positionIds.length) {
       try {
-        await deleteNodePosition(pos.id);
+        removedPositions = await deleteNodePosition(positionIds, boardId);
+        await refreshDeletedRows();
       } catch (err) {
         toast.error(t("map.toast.removeFromBoardFailed"), {
           description: d2aFailureText(err, String(err)),
         });
-        continue;
-      }
-      capturedSnippetPositions.push({ nodeId: node.id, pos: { ...pos } });
-      setPositions((prev) => prev.filter((p) => p.id !== pos.id));
-    }
-
-    for (const node of immediateNodes) {
-      try {
-        await deleteEntityNodes([node]);
-      } catch (err) {
-        toast.error(t("map.toast.nodeDeleteFailed"), {
-          description: d2aFailureText(err, String(err)),
-        });
       }
     }
 
-    // Push 1 bulk history entry for edges + snippet positions + frames deleted
-    // in this pass. Entity nodes (Scene/Note/Codex/Sticky/AI branch) are
-    // intentionally excluded — those deletions go through their own stores
-    // which already push their own history entries.
+    if (!isCurrentMutationAuthority(authority)) return;
+    // Record the bulk write first: undo must restore the other endpoints before its edges.
     if (
       !useGlobalHistoryStore.getState().isReplaying &&
       (capturedEdges.length > 0 ||
-        capturedSnippetPositions.length > 0 ||
+        removedPositions ||
         capturedFrames.length > 0)
     ) {
       const cap = {
         edges: capturedEdges,
-        snippets: capturedSnippetPositions,
         frames: capturedFrames,
       };
-      // Track upsertNodePosition's possibly-new ids for redo
-      const liveSnippetIds = capturedSnippetPositions.map((s) => s.pos.id);
       let liveEdgeIds: string[] = [];
       const totalCount =
-        cap.edges.length + cap.snippets.length + cap.frames.length;
-      useGlobalHistoryStore.getState().push({
+        cap.edges.length +
+        (removedPositions ? positionIds.length : 0) +
+        cap.frames.length;
+      pushMapDeletionHistory({
         kind: "map",
         label:
           totalCount === 1
@@ -1218,17 +1241,9 @@ export function MapCanvas() {
                 : t("map.menu.removeFromBoard")
             : t("map.history.multiDelete"),
         async undo() {
-          const restored: MapNodePositionRecord[] = [];
-          for (let i = 0; i < cap.snippets.length; i++) {
-            const { nodeId, pos } = cap.snippets[i];
-            const args = buildUpsertArgs(boardId, nodeId, pos.x, pos.y);
-            if (!args) continue;
-            const r = await upsertNodePosition(args);
-            liveSnippetIds[i] = r.id;
-            restored.push(r as MapNodePositionRecord);
-          }
-          if (restored.length > 0) {
-            setPositions((prev) => [...prev, ...restored]);
+          if (removedPositions) {
+            await removedPositions.undo();
+            await refreshDeletedRows();
           }
 
           const restoredFrames: MapFrame[] = [];
@@ -1282,13 +1297,9 @@ export function MapCanvas() {
           if (ids.length > 0) {
             setUserEdges((prev) => prev.filter((u) => !ids.includes(u.id)));
           }
-          for (const id of liveSnippetIds) {
-            await deleteNodePosition(id);
-          }
-          if (liveSnippetIds.length > 0) {
-            setPositions((prev) =>
-              prev.filter((p) => !liveSnippetIds.includes(p.id)),
-            );
+          if (removedPositions) {
+            await removedPositions.redo();
+            await refreshDeletedRows();
           }
           for (const f of cap.frames) {
             await deleteFrame(f.id);
@@ -1301,13 +1312,24 @@ export function MapCanvas() {
         },
       });
     }
+    for (const node of immediateNodes) {
+      if (!isCurrentMutationAuthority(authority)) return;
+      try {
+        await deleteEntityNodes([node]);
+      } catch (err) {
+        toast.error(t("map.toast.nodeDeleteFailed"), {
+          description: d2aFailureText(err, String(err)),
+        });
+      }
+    }
   }, [
     boardId,
+    projectId,
     getNodes,
     getEdges,
     setUserEdges,
     setFrames,
-    setPositions,
+    refreshDeletedRows,
     deleteEntityNodes,
     t,
   ]);

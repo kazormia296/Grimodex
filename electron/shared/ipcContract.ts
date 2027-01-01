@@ -6626,6 +6626,48 @@ function requireMapWritePayload(args: CommandArgs): CommandArgs {
   }
 
   switch (kind) {
+    case "delete-capture":
+    case "restore-capture": {
+      const keys = [
+        ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
+        "kind",
+        "projectId",
+        "boardId",
+      ];
+      requireNonEmptyString(payload, "boardId", command);
+      if (replay) {
+        if ((kind === "restore-capture") !== (origin === "undo")) {
+          throw new Error("invalid Map capture replay");
+        }
+        requireNonEmptyString(payload, "captured", command);
+        rejectUnknownKeys(payload, [...keys, "captured"], "payload.", command);
+      } else {
+        const scope = requireString(payload, "targetType", command);
+        const stickyIds = requireMapWriteStringArray(
+          payload,
+          "stickyIds",
+          command,
+        );
+        const positionIds = requireMapWriteStringArray(
+          payload,
+          "positionIds",
+          command,
+        );
+        if (
+          kind !== "delete-capture" ||
+          (scope !== "selection" && scope !== "board") ||
+          (scope === "board") !== (stickyIds.length + positionIds.length === 0)
+        )
+          throw new Error("invalid Map deletion scope");
+        rejectUnknownKeys(
+          payload,
+          [...keys, "targetType", "stickyIds", "positionIds"],
+          "payload.",
+          command,
+        );
+      }
+      break;
+    }
     case "create-board":
       requireSnapshotScalarRow(
         requirePresent(payload, "board", command),

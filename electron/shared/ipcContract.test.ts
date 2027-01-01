@@ -4945,6 +4945,59 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  it("Map の削除範囲と控えを Native の前で検査する", async () => {
+    const mapWriteBundle = vi.fn().mockResolvedValue("{}");
+    const { backend } = fakeBackend({
+      mapWriteBundle: mapWriteBundle as never,
+    });
+    const dispatch = (fields: object) =>
+      dispatchInvoke(
+        "map_write_bundle",
+        {
+          payload: {
+            requestId: "request",
+            sessionId: "session",
+            eventUid: "event",
+            projectId: "p",
+            boardId: "b",
+            kind: "delete-capture",
+            ...fields,
+          },
+        },
+        { backend, shell: {} },
+      );
+    const selection = {
+      targetType: "selection",
+      stickyIds: ["s"],
+      positionIds: [],
+    };
+    const restore = {
+      kind: "restore-capture",
+      origin: "undo",
+      captured: "opaque",
+      originalTransactionId: "tx",
+      undoJournalId: "journal",
+    };
+    for (const fields of [
+      { ...selection, stickyIds: [] },
+      { ...selection, targetType: "board" },
+      { ...selection, positionIds: [42] },
+      { ...restore, captured: {} },
+      { ...restore, origin: "redo" },
+      { ...selection, unexpected: true },
+    ])
+      expect(await dispatch(fields)).toMatchObject({ ok: false });
+    expect(mapWriteBundle).not.toHaveBeenCalled();
+    for (const fields of [
+      selection,
+      restore,
+      { ...restore, kind: "delete-capture", origin: "redo" },
+    ]) {
+      expect(await dispatch(fields)).toEqual({ ok: true, value: {} });
+    }
+    expect(mapWriteBundle).toHaveBeenCalledTimes(3);
+  });
+
   it.each(["undo", "redo"])(
     "Map branch erase %s validates expectations before Native",
     async (origin) => {
