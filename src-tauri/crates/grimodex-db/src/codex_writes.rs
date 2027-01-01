@@ -2834,6 +2834,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn phase_summary_update_keeps_ai_mark_for_same_plain_text() {
+        use grimodex_core::summary_document::AiMarkAttrs;
+
+        let text = "段階の概要";
+        let marked = normalize_summary_for_storage(
+            text,
+            &SummaryOrigin::Ai(AiMarkAttrs {
+                model: None,
+                timestamp: "2026-01-01T00:00:00Z",
+                chat_message_id: None,
+                trace_id: None,
+            }),
+            None,
+        );
+        let (db, mut redo, _) = phase_summary_redo("phase.create", text);
+        redo.fields.insert("summaryOverride".into(), json!(marked));
+        history_write(&db, redo).expect("restore AI summary");
+        let (id, version, stored) = phase_replay_state(&db).0.pop().expect("restored phase");
+        let stored = stored.expect("stored summary");
+        let doc: Value = serde_json::from_str(&stored).expect("summary document");
+        let mark = &doc["content"][0]["content"][0]["marks"][0];
+        assert_eq!(mark["type"], "authorship");
+        assert_eq!(mark["attrs"]["source"], "ai");
+
+        screen_write(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({"phaseId": id, "baseVersion": version, "summaryOverride": text}),
+            ),
+        )
+        .expect("update with the same plain text");
+        assert_eq!(phase_replay_state(&db).0[0].2, Some(stored));
+    }
+
+    #[test]
     fn phase_summary_update_undo_and_redo_restore_stored_bytes() {
         let (db, redo, stored) = phase_summary_redo("phase.update", " 更新後\n二行目 ");
         history_write(&db, redo).expect("redo update");
