@@ -864,16 +864,34 @@ fn in_placeholders(count: usize) -> String {
         .join(", ")
 }
 
-fn fetch_setup_label_rows(db: &Database, foreshadow_ids: &[String]) -> anyhow::Result<Vec<Value>> {
+const SETUP_NODE_VISIBLE_TO_AI: &str =
+    "(tn.node_type <> 'note' OR COALESCE(tn.context_mode, 'mentioned') \
+     IN ('always', 'mentioned', 'suppress'))";
+
+fn fetch_setup_label_rows(
+    db: &Database,
+    foreshadow_ids: &[String],
+    for_ai: bool,
+) -> anyhow::Result<Vec<Value>> {
     if foreshadow_ids.is_empty() {
         return Ok(vec![]);
     }
     let placeholders = in_placeholders(foreshadow_ids.len());
     let params: Vec<Value> = foreshadow_ids.iter().cloned().map(Value::String).collect();
+    // MCP の一覧と同じく、参照先があるときだけ除外・アーカイブを判定する。
+    let filter = if for_ai {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM tree_nodes tn \
+             WHERE tn.id = foreshadow_setups.scene_id \
+               AND (tn.archived_at IS NOT NULL OR NOT {SETUP_NODE_VISIBLE_TO_AI}))"
+        )
+    } else {
+        String::new()
+    };
     let setup_rows = db.execute(
         &format!(
             "SELECT foreshadow_id, is_orphan, strength, ai_strength, ai_reasoning \
-             FROM foreshadow_setups WHERE foreshadow_id IN ({placeholders})"
+             FROM foreshadow_setups WHERE foreshadow_id IN ({placeholders}){filter}"
         ),
         &params,
         "all",
@@ -1741,6 +1759,17 @@ pub const FORESHADOW_VISIBLE_TO_AI: &str = "\
       AND (vn.node_type <> 'note'
            OR COALESCE(vn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))))";
 
+pub fn is_visible_to_ai(conn: &Connection, project_id: &str, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM foreshadows f
+             WHERE f.project_id = ?1 AND f.id = ?2 AND {FORESHADOW_VISIBLE_TO_AI})"
+        ),
+        [project_id, id],
+        |row| row.get(0),
+    )
+}
+
 /// Open (unresolved) foreshadows + setup label rows in one DB lock acquisition.
 pub fn list_open_for_context(
     db: &Database,
@@ -1772,7 +1801,7 @@ pub fn list_open_for_context(
                 .map(str::to_owned)
         })
         .collect();
-    let setups = fetch_setup_label_rows(db, &ids)?;
+    let setups = fetch_setup_label_rows(db, &ids, true)?;
     Ok(ForeshadowListWithLabelsResponse {
         foreshadows,
         setups,
@@ -1849,8 +1878,7 @@ pub fn get_scene_context(
                  FROM foreshadow_setups fs \
                  INNER JOIN tree_nodes tn ON fs.scene_id = tn.id \
                  WHERE fs.foreshadow_id IN ({placeholders}) \
-                   AND (tn.node_type <> 'note' OR COALESCE(tn.context_mode, 'mentioned') \
-                        IN ('always', 'mentioned', 'suppress'))"
+                   AND {SETUP_NODE_VISIBLE_TO_AI}"
             ),
             &params,
             "all",
@@ -1897,7 +1925,7 @@ pub fn list_by_codex_entry(
         "all",
     )?;
     let foreshadows: Vec<Value> = foreshadow_rows.into_iter().map(Value::Object).collect();
-    let setups = fetch_setup_label_rows(db, &ids)?;
+    let setups = fetch_setup_label_rows(db, &ids, false)?;
     Ok(ForeshadowListWithLabelsResponse {
         foreshadows,
         setups,
@@ -1969,7 +1997,7 @@ pub fn get_chapter_stats(
         &related_params,
         "all",
     )?;
-    let related_setups = fetch_setup_label_rows(db, &related_ids)?;
+    let related_setups = fetch_setup_label_rows(db, &related_ids, false)?;
     Ok(ForeshadowChapterStatsBundle {
         scenes: scenes.into_iter().map(Value::Object).collect(),
         setups_on_scenes: setups_on_scenes.into_iter().map(Value::Object).collect(),
