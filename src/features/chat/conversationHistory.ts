@@ -107,6 +107,28 @@ export function classifyMessagesForL5(
 export const summaryMarkerId = (summaryId: string): string =>
   `summary-${summaryId}`;
 
+/**
+ * 元の行が後から削除された要約と、その後の世代の要約を `stale` に分ける。要約は元の行数と同じ数の
+ * 行に紐づけて保存するので、紐づく行が減っていれば削除されている。後の世代は前の要約を入力に
+ * 受け取っている。元の行数が 0 の要約は、削除の有無を調べられないため `kept` に入れる。
+ */
+export function splitStaleSummaries<
+  T extends Pick<
+    ChatSummary,
+    "generation" | "sourceMsgCount" | "sourceMessageIds"
+  >,
+>(summaries: readonly T[]): { kept: T[]; stale: T[] } {
+  const from = Math.min(
+    ...summaries
+      .filter((row) => row.sourceMessageIds.length < row.sourceMsgCount)
+      .map(({ generation }) => generation),
+  );
+  return {
+    kept: summaries.filter(({ generation }) => generation < from),
+    stale: summaries.filter(({ generation }) => generation >= from),
+  };
+}
+
 /** 一緒に並べる、途中で切れた要約の数。毎回切れるモデルで、送る量が増え続けないようにする。 */
 const MAX_CUT_SUMMARIES = 2;
 

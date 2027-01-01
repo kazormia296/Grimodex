@@ -80,7 +80,11 @@ import {
   type SemanticRecallHitTransform,
 } from "../../semanticRecall";
 import { resolveRecallMentions } from "../../semanticRecallMentions";
-import { summariesToSend, summaryMarkerId } from "../../conversationHistory";
+import {
+  splitStaleSummaries,
+  summariesToSend,
+  summaryMarkerId,
+} from "../../conversationHistory";
 import {
   resolveSemanticRerankerLanguage,
   type SemanticRerankerLanguage,
@@ -1261,7 +1265,7 @@ export async function collectSceneContext(
     // 一覧に印の行がある要約は、履歴として送る。ここに重ねない。
     const sentRowIds = new Set(request.messages.map(({ id }) => id));
     conversationSummary =
-      summariesToSend(summaries)
+      summariesToSend(splitStaleSummaries(summaries).kept)
         .filter(({ id }) => !sentRowIds.has(summaryMarkerId(id)))
         .map(({ summary }) => summary)
         .join("\n\n") || undefined;

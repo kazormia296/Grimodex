@@ -5,6 +5,7 @@ import {
 import { finalizeChatTurnPayload } from "./chatTurnPayload";
 import { getChatApiVariant } from "./chatTurnRouting";
 import type { ChatState } from "./chatStoreTypes";
+import { readUsableSummaries } from "./chatSummaryRestore";
 import * as chatApi from "@/features/chat/chatApi";
 import {
   computeL5UsedTokens,
@@ -29,7 +30,7 @@ export async function maybeRunSummarization(
   sessionId: string,
   projectId: string,
   operationId: string,
-  messages: ChatMessage[],
+  requestMessages: ChatMessage[],
   l5Budget: number,
   lang: string,
   set: (
@@ -38,14 +39,22 @@ export async function maybeRunSummarization(
   isAuthorized: () => boolean,
 ): Promise<ChatMessage[]> {
   await ensureTokenizer();
-  if (!isAuthorized()) return messages;
-  let summaries: Awaited<ReturnType<typeof chatApi.listSummaries>> = [];
+  if (!isAuthorized()) return requestMessages;
+  let usable: Awaited<ReturnType<typeof readUsableSummaries>>;
   try {
-    summaries = await chatApi.listSummaries(sessionId);
+    usable = await readUsableSummaries(chatApi, sessionId, requestMessages);
   } catch {
-    return messages;
+    return requestMessages;
   }
-  if (!isAuthorized()) return messages;
+  if (!isAuthorized()) return requestMessages;
+
+  // 元の行が削除された要約は送らず、残った行を要約前に戻す。
+  const { kept: summaries, stale, restore } = usable;
+  const messages = restore(requestMessages);
+  if (messages !== requestMessages)
+    set((state) =>
+      isAuthorized() ? { messages: restore(state.messages) } : {},
+    );
 
   // 要約の入力は送信と同じ絞り（失敗・停止した turn が残した行を除く）を通す。
   // 戻り値は絞る前の列のまま返し、呼び出し側が送信の前に同じ絞りを掛ける。
@@ -65,7 +74,11 @@ export async function maybeRunSummarization(
     });
   }
 
-  if (!shouldSummarize(eligibleMessages, l5Budget, l5Used)) {
+  // 使わない要約は、次に作品を開いた時に捨てる。世代が重なるので、それまでは新しく作らない。
+  if (
+    stale.length > 0 ||
+    !shouldSummarize(eligibleMessages, l5Budget, l5Used)
+  ) {
     return messages;
   }
 
@@ -157,6 +170,11 @@ export async function maybeRunSummarization(
       },
     );
     if (!isAuthorized()) return messages;
+    // 返事を待つ間に前の要約が捨てられていれば、この要約の入力にも、削除した行の内容がある。
+    const current = new Set(
+      (await chatApi.listSummaries(sessionId)).map(({ id }) => id),
+    );
+    if (summaries.some(({ id }) => !current.has(id))) return messages;
 
     const tokenCount = estimateSummaryTokenCount(summaryText);
     if (!isAuthorized()) return messages;
