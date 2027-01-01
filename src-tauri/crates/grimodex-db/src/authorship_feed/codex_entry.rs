@@ -1,18 +1,24 @@
 use super::{read_feed_head_state, FeedHeadState, FeedTarget};
 use crate::authorship_fields::{read_projected_field, FieldState, ProjectedField};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// （元の保存値、投影済みの値）。
 type Values<'a> = (&'a str, &'a str);
 
 pub(super) enum ExclusionReason {
     ChainBroken,
+    UnsupportedNode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SummarySkip {
+    NullValue,
 }
 
 pub(super) enum Decision<'a> {
     Excluded(ExclusionReason),
-    Unchanged,
-    Ready(FeedTarget, EntryWrite<'a>),
+    Unchanged(Option<SummarySkip>),
+    Ready(FeedTarget, EntryWrite<'a>, Option<SummarySkip>),
 }
 
 pub(super) struct EntryWrite<'a> {
@@ -21,6 +27,10 @@ pub(super) struct EntryWrite<'a> {
     summary: Option<Values<'a>>,
 }
 
+/// 概要の NULL はその欄だけを飛ばし（null_value）、内容は通常どおり判定する。
+/// 内容の NULL、保存値の不一致、行の欠落・別作品は Err とし、呼び手が取引を捨てる。
+/// 更新時は項目の鎖を一度だけ確認する。鎖の不一致（broken_chain）と非対応ノード
+/// （unsupported_node）は項目ごと対象外とし、欄の飛ばしとは重ねて数えない。
 pub(super) fn prepare<'a>(
     conn: &Connection,
     project_id: &str,
@@ -34,6 +44,7 @@ pub(super) fn prepare<'a>(
         summary: None,
     };
     let mut target = None;
+    let mut skipped_summary = None;
     for (field, path, (expected, next), slot) in [
         (
             ProjectedField::CodexEntryContent { entry_id },
@@ -48,6 +59,19 @@ pub(super) fn prepare<'a>(
             &mut write.summary,
         ),
     ] {
+        if matches!(field, ProjectedField::CodexEntrySummary { .. }) {
+            let is_null = conn
+                .query_row(
+                    "SELECT summary IS NULL FROM codex_entries WHERE id = ?1 AND project_id = ?2",
+                    [entry_id, project_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?;
+            if is_null == Some(true) {
+                skipped_summary = Some(SummarySkip::NullValue);
+                continue;
+            }
+        }
         match read_projected_field(conn, project_id, &field, expected, next)? {
             FieldState::Ready { object_key } => {
                 *slot = Some((expected, next));
@@ -59,17 +83,23 @@ pub(super) fn prepare<'a>(
                 entry.changed_paths.push(path.to_owned());
             }
             FieldState::AlreadyApplied { .. } => continue,
-            FieldState::Changed | FieldState::NotInProject | FieldState::UnsupportedNode => {
+            // 現在の Codex の欄では到達しない。
+            FieldState::UnsupportedNode => {
+                return Ok(Decision::Excluded(ExclusionReason::UnsupportedNode));
+            }
+            FieldState::Changed | FieldState::NotInProject => {
                 anyhow::bail!("cannot project codex entry field {path}");
             }
         }
     }
     let Some(target) = target else {
-        return Ok(Decision::Unchanged);
+        return Ok(Decision::Unchanged(skipped_summary));
     };
     match read_feed_head_state(conn, project_id, &target.object_key)? {
         FeedHeadState::Broken => Ok(Decision::Excluded(ExclusionReason::ChainBroken)),
-        FeedHeadState::Absent | FeedHeadState::Continuous => Ok(Decision::Ready(target, write)),
+        FeedHeadState::Absent | FeedHeadState::Continuous => {
+            Ok(Decision::Ready(target, write, skipped_summary))
+        }
     }
 }
 
@@ -200,9 +230,14 @@ mod tests {
             let changes = tx.total_changes();
             let decision = prepare(&tx, PROJECT, ENTRY, content, summary)?;
             assert_eq!(tx.total_changes(), changes);
+            let expected_skip = previous_summary.is_none().then_some(SummarySkip::NullValue);
             match decision {
-                Decision::Unchanged => assert!(paths.is_empty()),
-                Decision::Ready(target, write) => {
+                Decision::Unchanged(skipped) => {
+                    assert!(paths.is_empty());
+                    assert_eq!(skipped, expected_skip);
+                }
+                Decision::Ready(target, write, skipped) => {
+                    assert_eq!(skipped, expected_skip);
                     assert!(!paths.is_empty());
                     assert_eq!(target.object_key, key);
                     assert_eq!(target.change_kind, "metadata");
@@ -397,7 +432,7 @@ mod tests {
         fixture()?.with_conn_mut(|conn| {
             let before = (stored(conn)?, counts(conn)?);
             let tx = conn.transaction()?;
-            let Decision::Ready(_, write) =
+            let Decision::Ready(_, write, None) =
                 prepare(&tx, PROJECT, ENTRY, (BODY, MARKED), ("s", SUMMARY))?
             else {
                 panic!("expected a write");
