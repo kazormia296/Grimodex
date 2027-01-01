@@ -1603,6 +1603,31 @@ mod tests {
     }
 
     #[test]
+    fn only_the_unsupported_sync_errors_are_let_through() {
+        assert!(crate::is_unsupported_sync_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(!crate::is_unsupported_sync_error(&std::io::Error::other(
+            "other"
+        )));
+        #[cfg(unix)]
+        {
+            for code in [libc::EINVAL, libc::ENOTSUP, libc::ENOSYS] {
+                assert!(
+                    crate::is_unsupported_sync_error(&std::io::Error::from_raw_os_error(code)),
+                    "{code}"
+                );
+            }
+            for code in [libc::ENOSPC, libc::EIO] {
+                assert!(
+                    !crate::is_unsupported_sync_error(&std::io::Error::from_raw_os_error(code)),
+                    "{code}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_copy_sync_keeps_the_copy() {
         let dir = std::env::temp_dir().join(format!(
             "grimodex-backup-sync-unsupported-{}",
@@ -1658,9 +1683,12 @@ mod tests {
                 !still_armed,
                 "{dest_name}: the copy must reach its sync step"
             );
+            let Err(error) = result else {
+                panic!("{dest_name}: a failed sync must be returned");
+            };
             assert!(
-                result.is_err(),
-                "{dest_name}: a failed sync must be returned"
+                format!("{error:#}").contains("backup file sync failed"),
+                "{dest_name}: {error:#}"
             );
             assert!(
                 !backup_names(&dir)

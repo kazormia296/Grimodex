@@ -211,7 +211,7 @@ fn sync_backup_file(file: &std::fs::File) -> anyhow::Result<()> {
             return finish_backup_sync(Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
         }
         if SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false)) {
-            anyhow::bail!("injected backup sync failure");
+            return finish_backup_sync(Err(std::io::Error::other("injected backup sync failure")));
         }
     }
     finish_backup_sync(file.sync_all())
