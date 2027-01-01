@@ -253,6 +253,7 @@ describe("dispatchDrop editor target", () => {
 describe("dispatchDrop の言及の名前（AI と同じ判定）", () => {
   let visibleIds: Set<string>;
   let spy: ReturnType<typeof vi.spyOn> | undefined;
+  const editors: Editor[] = [];
 
   function makeMentionSnippet(label: string): TrashItemData {
     const body = JSON.stringify({
@@ -297,6 +298,7 @@ describe("dispatchDrop の言及の名前（AI と同じ判定）", () => {
   /** コードブロックの中に置いた挿入先（言及の node は置けない）。 */
   function codeEditor(): Editor {
     const editor = makeEditor("<pre><code>x</code></pre>");
+    editors.push(editor);
     editor.commands.setTextSelection(2);
     return editor;
   }
@@ -328,6 +330,9 @@ describe("dispatchDrop の言及の名前（AI と同じ判定）", () => {
   afterEach(() => {
     spy?.mockRestore();
     spy = undefined;
+    for (const editor of editors.splice(0)) {
+      if (!editor.isDestroyed) editor.destroy();
+    }
     useCodexStore.setState({
       completionTargets: [],
       completionTargetsProjectId: null,
@@ -417,5 +422,99 @@ describe("dispatchDrop の言及の名前（AI と同じ判定）", () => {
       projectId: "p",
       sceneId: "scene-1",
     });
+  });
+
+  it("名前の判定を待つ間に、同じエディタが別の場面へ替わったら断る（本文は変えない）", async () => {
+    let resolveVisible:
+      | ((value: {
+          ids: string[];
+          summaries: Map<string, string | null>;
+          suppressed: Set<string>;
+        }) => void)
+      | undefined;
+    spy?.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveVisible = resolve;
+        }),
+    );
+    setCodexRows([{ id: "h1", name: "新しい名", contextMode: "always" }], "p");
+    const editor = codeEditor();
+    let key = encodeDocumentKey({
+      kind: "tree",
+      id: "scene-a",
+      storage: "database",
+    });
+    const unregister = registerEditorDocument(editor, () => key);
+    const before = editor.state.doc;
+    try {
+      const pending = dispatchDrop(
+        makeMentionSnippet("謎の男"),
+        makeTarget("scene-editor", editor),
+        { x: 0, y: 0 },
+      );
+      await vi.waitFor(() => expect(resolveVisible).toBeDefined());
+      key = encodeDocumentKey({
+        kind: "tree",
+        id: "scene-b",
+        storage: "database",
+      });
+      resolveVisible?.({
+        ids: ["h1"],
+        summaries: new Map(),
+        suppressed: new Set(),
+      });
+      const result = await pending;
+      expect(result.ok).toBe(false);
+      expect(editor.state.doc).toBe(before);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("名前の判定を待つ間にエディタが破棄されたら、例外にせず断る", async () => {
+    let resolveVisible:
+      | ((value: {
+          ids: string[];
+          summaries: Map<string, string | null>;
+          suppressed: Set<string>;
+        }) => void)
+      | undefined;
+    spy?.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveVisible = resolve;
+        }),
+    );
+    setCodexRows([{ id: "h1", name: "新しい名", contextMode: "always" }], "p");
+    const editor = codeEditor();
+    const pending = dispatchDrop(
+      makeMentionSnippet("謎の男"),
+      makeTarget("scene-editor", editor),
+      { x: 0, y: 0 },
+    );
+    await vi.waitFor(() => expect(resolveVisible).toBeDefined());
+    editor.destroy();
+    resolveVisible?.({
+      ids: ["h1"],
+      summaries: new Map(),
+      suppressed: new Set(),
+    });
+    const result = await pending;
+    expect(result.ok).toBe(false);
+  });
+
+  it("断片の作品が今の作品と違えば、コードブロックで断る", async () => {
+    setCodexRows([{ id: "h1", name: "新しい名", contextMode: "always" }], "p");
+    const editor = codeEditor();
+    const before = editor.state.doc;
+    const item = { ...makeMentionSnippet("謎の男"), projectId: "other" };
+    const result = await dispatchDrop(
+      item,
+      makeTarget("scene-editor", editor),
+      { x: 0, y: 0 },
+    );
+    expect(result.ok).toBe(false);
+    expect(editor.state.doc).toBe(before);
   });
 });

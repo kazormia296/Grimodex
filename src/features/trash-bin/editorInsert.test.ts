@@ -481,6 +481,16 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
       expect(editor.state.doc).toBe(before);
     });
 
+    it("保存 HTML の断片の hidden の言及も、コードブロックで断る（本文は変えない）", () => {
+      const editor = codeEditor();
+      const before = editor.state.doc;
+      const item = makeSnippetItem(
+        '<p>前<span data-type="mention" class="mention" data-id="h1" data-label="謎の男">@謎の男</span>後</p>',
+      );
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(0);
+      expect(editor.state.doc).toBe(before);
+    });
+
     it("一覧が読めていない（名前の表が空）時は、コードブロックで断る", () => {
       const editor = codeEditor();
       const before = editor.state.doc;

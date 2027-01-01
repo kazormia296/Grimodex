@@ -24,6 +24,7 @@ import type { DropTarget, DropPoint } from "@/store/dropTargetRegistry";
 import { getFocusedEditor } from "@/store/focusedContentEditorStore";
 import { isEditorLockedByInlineAiPeer } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { insertTrashItemIntoEditor } from "./editorInsert";
+import { getEditorDocumentKey } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
@@ -138,7 +139,13 @@ export async function dispatchDrop(
       };
     }
     // 言及の名前は AI へ渡す文字と同じ判定で決める（hidden・Phase・一覧の未読込を含む）。
+    // 判定は非同期。待つ間に同じエディタが別の場面（文書キー）へ替わった、または破棄されたら、
+    // 別の場面の名前で入れないよう断る（本文は変えない）。
+    const keyBefore = getEditorDocumentKey(editor);
     const names = await codexNamesForTrashInsert(item, editor);
+    if (editor.isDestroyed || getEditorDocumentKey(editor) !== keyBefore) {
+      return { ok: false, reason: "rejected" };
+    }
     const inserted = insertTrashItemIntoEditor(editor, item, names);
     if (inserted === 0) {
       return {
