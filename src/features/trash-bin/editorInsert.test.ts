@@ -357,7 +357,9 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c1","label":"太郎","kind":"codex"}},{"type":"text","text":"後"}]}]}',
     );
-    expect(insertTrashItemIntoEditor(editor, item)).toBe(5);
+    expect(
+      insertTrashItemIntoEditor(editor, item, new Map([["c1", "太郎"]])),
+    ).toBe(5);
     expect(parentText(editor)).toBe("前@太郎後");
     editor.commands.undo();
     expect(parentText(editor)).toBe("");
@@ -367,7 +369,9 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"sceneBeat","attrs":{"id":"q"},"content":[{"type":"text","text":"甲"},{"type":"mention","attrs":{"id":"c2","label":"乙","kind":"codex"}}]},{"type":"paragraph","content":[{"type":"text","text":"丙"}]}]}',
     );
-    expect(insertTrashItemIntoEditor(editor, item)).toBe(4);
+    expect(
+      insertTrashItemIntoEditor(editor, item, new Map([["c2", "乙"]])),
+    ).toBe(4);
     expect(parentText(editor)).toBe("甲@乙丙");
   });
 
@@ -381,20 +385,24 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     expect(parentText(editor)).toBe("前@次郎後");
   });
 
-  it("言及の id が名前の表に無い（削除した項目）は、保存された label で入る", () => {
+  it("言及の id が名前の表に無い（削除した項目）は、文字に落ちる所では断る（label で入れない）", () => {
+    const editor = createTestEditor();
+    const before = editor.state.doc;
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c1","label":"太郎","kind":"codex"}},{"type":"text","text":"後"}]}]}',
     );
-    expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(5);
-    expect(parentText(editor)).toBe("前@太郎後");
+    expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(0);
+    expect(editor.state.doc).toBe(before);
   });
 
-  it("label の無い言及は、id で入る（空にしない）", () => {
+  it("label の無い言及（名前の表に無い）は、文字に落ちる所では断る", () => {
+    const editor = createTestEditor();
+    const before = editor.state.doc;
     const item = makeSnippetItem(
       '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"c3","kind":"codex"}},{"type":"text","text":"後"}]}]}',
     );
-    expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(5);
-    expect(parentText(editor)).toBe("前@c3後");
+    expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(0);
+    expect(editor.state.doc).toBe(before);
   });
 
   it("ルビと言及が両方ある断片は、読みの親文字と言及の文字を欠かさず入る", () => {
@@ -415,6 +423,87 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
       insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
     ).toBe(5);
     expect(parentText(editor)).toBe("前@次郎後");
+  });
+
+  describe("文字に落ちる所で、AI へ渡す文字が空になる言及は断る", () => {
+    const doc = (content: string) =>
+      `{"type":"doc","content":[{"type":"paragraph","content":[${content}]}]}`;
+    const codex = (id: string, label: string) =>
+      `{"type":"mention","attrs":{"id":"${id}","label":"${label}","kind":"codex"}}`;
+    const text = (t: string) => `{"type":"text","text":"${t}"}`;
+    // 挿入先はコードブロックの中（言及の node は置けない）。
+    const codeEditor = () => {
+      const editor = createMentionEditor("<pre><code>x</code></pre>");
+      editor.commands.setTextSelection(2);
+      return editor;
+    };
+
+    it("hidden の言及入りの断片は、コードブロックで断る（本文・選択は変わらず、名前も出ない）", () => {
+      const editor = codeEditor();
+      const before = editor.state.doc;
+      const selection = editor.state.selection;
+      const textBefore = editor.getText();
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("h1", "謎の男")},${text("後")}`),
+      );
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(0);
+      expect(editor.state.doc).toBe(before);
+      expect(editor.state.selection.eq(selection)).toBe(true);
+      expect(editor.getText()).toBe(textBefore);
+      expect(
+        sceneTextWithCodexMentions(editor.state.doc, new Map()),
+      ).not.toContain("謎の男");
+    });
+
+    it("今の名前が分かる言及だけの断片は、コードブロックで今の名前の文字で入る", () => {
+      const editor = codeEditor();
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("c1", "太郎")},${text("後")}`),
+      );
+      expect(
+        insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+      ).toBe(5);
+      expect(editor.getText()).toContain("前@次郎後");
+      expect(mentionNodes(editor)).toHaveLength(0);
+    });
+
+    it("一つでも AI で空になる言及が混ざると、断片全体をコードブロックで断る", () => {
+      const editor = codeEditor();
+      const before = editor.state.doc;
+      const item = makeSnippetItem(
+        doc(
+          `${text("前")},${codex("c1", "太郎")},${codex("h1", "謎の男")},${text("後")}`,
+        ),
+      );
+      expect(
+        insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+      ).toBe(0);
+      expect(editor.state.doc).toBe(before);
+    });
+
+    it("一覧が読めていない（名前の表が空）時は、コードブロックで断る", () => {
+      const editor = codeEditor();
+      const before = editor.state.doc;
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("c1", "太郎")},${text("後")}`),
+      );
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(0);
+      expect(editor.state.doc).toBe(before);
+    });
+
+    it("hidden の言及入りの断片は、段落では node のまま入り、AI の文字に名前も label も出ない", () => {
+      const editor = createMentionEditor();
+      const item = makeSnippetItem(
+        doc(`${text("前")},${codex("h1", "謎の男")},${text("後")}`),
+      );
+      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(6);
+      expect(mentionNodes(editor)).toEqual([
+        { id: "h1", label: "謎の男", marks: ["authorship"] },
+      ]);
+      expect(
+        sceneTextWithCodexMentions(editor.state.doc, new Map()),
+      ).not.toContain("謎の男");
+    });
   });
 
   describe("言及を node のまま入れる（挿入先に mention がある時）", () => {
@@ -471,13 +560,15 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
       expect(parentText(editor)).toBe("直前");
     });
 
-    it("コードブロックの中では言及を文字にする（名前の表に無ければ label）", () => {
+    it("コードブロックの中では言及を今の名前の文字にする", () => {
       const editor = createMentionEditor("<pre><code>x</code></pre>");
       editor.commands.setTextSelection(2);
       const item = makeSnippetItem(doc(`${text("前")},${codex("c1", "太郎")}`));
-      expect(insertTrashItemIntoEditor(editor, item, new Map())).toBe(4);
+      expect(
+        insertTrashItemIntoEditor(editor, item, new Map([["c1", "次郎"]])),
+      ).toBe(4);
       expect(mentionNodes(editor)).toHaveLength(0);
-      expect(parentText(editor)).toContain("前@太郎");
+      expect(editor.getText()).toContain("前@次郎");
     });
 
     it("codex 以外の言及（kind が scene）は node にせず、label の文字で入る", () => {

@@ -27,6 +27,7 @@ import { insertTrashItemIntoEditor } from "./editorInsert";
 import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { codexNamesForTrashInsert } from "./insertNames";
 import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useMapStore } from "@/features/map/mapStore";
@@ -136,16 +137,8 @@ export async function dispatchDrop(
         message: i18next.t("inlineAi.peerLocked"),
       };
     }
-    // 言及の文字は今の名前を使う（作品の全件が読み込まれている時だけ。無ければ保存された label）。
-    // AI に見せない（hidden）項目は、文字に落ちる時に名前を使わない（label を使う）。
-    const codex = useCodexStore.getState();
-    const names = new Map(
-      codex.completionTargetsProjectId === getCurrentProjectId()
-        ? codex.completionTargets
-            .filter((row) => row.contextMode !== "hidden")
-            .map((row) => [row.id, row.name] as const)
-        : [],
-    );
+    // 言及の名前は AI へ渡す文字と同じ判定で決める（hidden・Phase・一覧の未読込を含む）。
+    const names = await codexNamesForTrashInsert(item, editor);
     const inserted = insertTrashItemIntoEditor(editor, item, names);
     if (inserted === 0) {
       return {

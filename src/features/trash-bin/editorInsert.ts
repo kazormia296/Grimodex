@@ -14,7 +14,10 @@ import {
   isStoredHtml,
   readStoredBody,
 } from "@/features/editor/document/readStoredBody";
-import { isCodexMentionAttrs } from "@/features/codex/context/codexMentionText";
+import {
+  isCodexMentionAttrs,
+  isCodexMentionEmptyForAi,
+} from "@/features/codex/context/codexMentionText";
 import { snippetBodyText } from "./snippetBodyText";
 import type {
   CodexEntryPayload,
@@ -107,8 +110,9 @@ function structureItemSource(item: TrashItemData): AuthorshipSource {
 }
 
 /**
- * 言及（mention）の文字。今の名前（names）を優先し、名前の表に無い id（削除済みなど）は
- * 保存された label、label も無ければ id に落とす。挿入は作者の本文を写すので、文字を黙って欠かさない。
+ * 言及（mention）を文字に落とす時の文字。今の名前（names）を優先し、名前の表に無い言及は
+ * 保存された label、label も無ければ id にする。AI へ渡す文字で空になる Codex の言及は、
+ * 挿入の前に断る（insertTrashItemIntoEditor）。ここへ来るのは名前のある言及と codex 以外。
  * AI へ渡す経路からは呼ばない（AI の規則は codexMentionText）。
  */
 export function mentionInsertText(
@@ -124,6 +128,58 @@ export function mentionInsertText(
       ? attrs.label
       : attrs?.id;
   return label == null || label === "" ? "" : `@${String(label)}`;
+}
+
+/**
+ * 言及を node のまま置くか。挿入先に mention があり（`mentionNode`）、Codex の言及で id があること。
+ * 置けない言及は文字に落ちる（コードブロックなど）。
+ */
+function placesMentionAsNode(
+  attrs: Record<string, unknown> | undefined,
+  mentionNode: boolean,
+): boolean {
+  return mentionNode && isCodexMentionAttrs(attrs) && attrs?.id != null;
+}
+
+/**
+ * 文字に落ちる言及の中に、AI へ渡す文字で空になる Codex の言及があるか。
+ * 名前も label も本文の平文に出さないため、そういう断片は挿入を断る。
+ */
+function hasAiEmptyTextMention(
+  node: JSONContent,
+  mentionNode: boolean,
+  names: ReadonlyMap<string, string>,
+): boolean {
+  if (
+    node.type === "mention" &&
+    !placesMentionAsNode(node.attrs ?? undefined, mentionNode) &&
+    isCodexMentionEmptyForAi(node.attrs ?? undefined, names)
+  ) {
+    return true;
+  }
+  return (node.content ?? []).some((c) =>
+    hasAiEmptyTextMention(c, mentionNode, names),
+  );
+}
+
+/** 断片の本文にある Codex の言及の id（出現順、重複なし）。挿入の名前を決める時に使う。 */
+export function codexMentionIdsOfTrashItem(item: TrashItemData): string[] {
+  if (item.subKind !== "snippet") return [];
+  const doc = readStoredBody((item.payload as SnippetPayload).body);
+  if (!doc) return [];
+  const ids = new Set<string>();
+  const collect = (node: JSONContent): void => {
+    if (
+      node.type === "mention" &&
+      isCodexMentionAttrs(node.attrs ?? undefined) &&
+      node.attrs?.id != null
+    ) {
+      ids.add(String(node.attrs.id));
+    }
+    (node.content ?? []).forEach(collect);
+  };
+  collect(doc);
+  return [...ids];
 }
 
 /** 言及を含む（保存 HTML の断片は、言及がある時だけ rich 経路に入る）。 */
@@ -164,11 +220,7 @@ function inlineRubyContent(
   if (node.type === "mention") {
     // codex の言及は、置ける所では言及のまま（id・label・role も元のまま）入れる。
     // 作者の印は文字と同じく付ける。
-    if (
-      opts.mentionNode &&
-      isCodexMentionAttrs(node.attrs ?? undefined) &&
-      node.attrs?.id != null
-    ) {
+    if (placesMentionAsNode(node.attrs ?? undefined, opts.mentionNode)) {
       return [
         {
           type: "mention",
@@ -442,8 +494,12 @@ export function insertTrashItemIntoEditor(
     // ルビのある断片は、読みを残してルビとして入れ直す（ルビを置けない所では親文字だけ）。
     const body = (item.payload as SnippetPayload).body;
     const html = typeof body === "string" && isStoredHtml(body);
+    const doc = readStoredBody(body);
+    // 文字に落ちる言及が、AI へ渡す文字で空になる（hidden・削除済み・名前が分からない）時は断る。
+    // 何も変えずに 0 を返す（本文・選択・履歴に触れない）。
+    if (doc && hasAiEmptyTextMention(doc, mentionNode, names)) return 0;
     const rich = snippetRubyInsert(
-      readStoredBody(body),
+      doc,
       source,
       {
         inCode,
