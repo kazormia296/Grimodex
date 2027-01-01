@@ -145,13 +145,9 @@ fn refused_restores_do_not_push_out_the_copies_of_the_last_restore() -> anyhow::
         assert!(error.contains("WORKSPACE_DATABASE_IN_USE"), "{error}");
         assert_eq!(fixture.restore_copies()?, copies);
         // 断られた回の控えも、自動の世代として残る。
-        let added: Vec<String> = fixture
-            .names()
-            .into_iter()
-            .filter(|name| !before.contains(name))
-            .collect();
-        assert_eq!(added.len(), 1, "{added:?}");
-        assert!(fixture.holds_project(&added[0], "after")?, "{added:?}");
+        let (_, automatic) = fixture.added_since(&before);
+        assert_eq!(automatic.len(), 1, "{automatic:?}");
+        assert!(fixture.holds_project(&automatic[0], "after")?);
     }
     drop(other);
     close(state)?;
@@ -160,6 +156,56 @@ fn refused_restores_do_not_push_out_the_copies_of_the_last_restore() -> anyhow::
     for name in &copies {
         assert!(fixture.holds_project(name, "draft")?, "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_stop_between_publishing_and_naming_leaves_an_automatic_copy() -> anyhow::Result<()> {
+    // 復元した DB を公開した直後に止まる。gzip の控えは、自動の世代の名前のまま残る。
+    let fixture = Fixture::new(10)?;
+    let state = fixture.open()?;
+    add_project(&state, "draft")?;
+    let before = fixture.names();
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore_backup_core(&state, BACKUP_A, || panic!("公開の直後に止まる"))
+    }));
+    assert!(stopped.is_err());
+    let (named, automatic) = fixture.added_since(&before);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].ends_with(".db"), "{named:?}");
+    assert_eq!(automatic.len(), 1, "{automatic:?}");
+    assert!(fixture.holds_project(&automatic[0], "draft")?);
+    Ok(())
+}
+
+#[test]
+fn a_copy_that_cannot_be_named_does_not_fail_the_restore() -> anyhow::Result<()> {
+    let fixture = Fixture::new(10)?;
+    let state = fixture.open()?;
+    add_project(&state, "draft")?;
+    let before = fixture.names();
+    let dir = fixture.dir();
+    restore_backup_core(&state, BACKUP_A, || {
+        // 公開の後に、次に使える日時をすべてふさぐ。
+        let last = format!("{PRE_RESTORE}99991230-235959999.db");
+        fs::write(dir.join(last), b"last").expect("last name");
+        for ms in 0..1000 {
+            let name = format!("{PRE_RESTORE}99991231-000000{ms:03}.reserved");
+            fs::write(dir.join(name), b"").expect("reserve");
+        }
+    })?;
+    let restored: bool = with_db_state(&state, |db| {
+        Ok(db.lock()?.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM projects WHERE id = 'draft')",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert!(restored);
+    let (_, automatic) = fixture.added_since(&before);
+    assert_eq!(automatic.len(), 1, "{automatic:?}");
+    assert!(fixture.holds_project(&automatic[0], "draft")?);
+    close(state)?;
     Ok(())
 }
 
@@ -333,6 +379,14 @@ impl Fixture {
             .collect();
         names.sort();
         Ok(names)
+    }
+
+    /// `before` の後に増えた名前。復元前の退避と、自動の世代に分けて返す。
+    fn added_since(&self, before: &[String]) -> (Vec<String>, Vec<String>) {
+        self.names()
+            .into_iter()
+            .filter(|name| !before.contains(name))
+            .partition(|name| name.starts_with(PRE_RESTORE))
     }
 
     /// 日時名の物をすべて間隔の外へ。復元前の退避も間隔に数えるので、両方を古くする。
