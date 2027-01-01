@@ -3,10 +3,8 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
-import {
-  replaceableBetween,
-  resolveAnnotationRange,
-} from "./resolveAnnotationRange";
+import { replaceableBetween } from "./resolveAnnotationRange";
+import { appliedSpanFor } from "./annotationSpans";
 import { updateAnnotationStatus } from "./api";
 import { useAnnotationStore } from "./annotationStore";
 import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
@@ -50,11 +48,8 @@ export async function applyTypoFixAndResolve(
   const suggestion = parsed.typo.suggestion;
   if (!suggestion) return { applied: false };
 
-  const resolved = resolveAnnotationRange(editor.state.doc, {
-    rangeStart: ann.rangeStart,
-    rangeEnd: ann.rangeEnd,
-    textSnapshot: ann.textSnapshot,
-  });
+  // 範囲は文書の印から読む（印が無い、または引用と一致しない時は断る）。
+  const resolved = appliedSpanFor(editor.state.doc, ann.id, ann.textSnapshot);
   // 段落をまたぐ・ルビを含む範囲は置換しない（段落が合わさる、ルビが消える）。場所は決まっていても断る。
   if (
     !resolved ||

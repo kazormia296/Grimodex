@@ -71,7 +71,7 @@ function makeAnnotation(
 
 function makeMockEditor(doc = makeDoc("abcdef")) {
   let commandCallback:
-    | ((h: { tr: ReturnType<typeof makeMockTr> }) => boolean)
+    | ((h: { tr: ReturnType<typeof makeMockTr>; state: unknown }) => boolean)
     | null = null;
   const mockRun = vi.fn();
   const mockCommand = vi
@@ -100,7 +100,7 @@ function makeMockEditor(doc = makeDoc("abcdef")) {
     mockCommand,
     mockRun,
     invokeCommand: (tr: ReturnType<typeof makeMockTr>) =>
-      commandCallback?.({ tr }),
+      commandCallback?.({ tr, state: {} }),
     makeMockTr,
   };
 }
@@ -152,19 +152,15 @@ describe("applyAnnotationsToEditor", () => {
     expect(tr.setMeta).toHaveBeenCalledWith("annotationUpdate", true);
   });
 
-  it("clears existing marks when docSize > 2", () => {
-    // <p>abcdef</p> → docSize = 8 (1 open + 6 chars + 1 close)
+  it("does not clear existing marks while the annotation list is not loaded", () => {
+    // 既存の印は、一覧が読み込まれるまで外さない（全部を外してから付け直さない）。
     const { editor, invokeCommand, makeMockTr } = makeMockEditor(
       makeDoc("abcdef"),
     );
     applyAnnotationsToEditor(editor, []);
     const tr = makeMockTr();
     invokeCommand(tr);
-    expect(tr.removeMark).toHaveBeenCalledWith(
-      1,
-      tr.doc.content.size - 1,
-      schema.marks["peAnnotation"],
-    );
+    expect(tr.removeMark).not.toHaveBeenCalled();
   });
 
   it("dismissed annotations are skipped", () => {
