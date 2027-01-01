@@ -3470,12 +3470,13 @@ mod tests {
         );
         assert_eq!(marker(&state), "v2");
         assert!(!state.switching.load(Ordering::SeqCst));
-        // Refused before the mandatory safety copy was made.
+        // Refused before the mandatory safety copy was made, and the gzip copy
+        // of this attempt does not count as one made by a restore.
         let safety: Vec<_> = std::fs::read_dir(dir.join("backups"))
             .expect("read backups")
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(RESTORE_COPY_PREFIX) && name.ends_with(".db"))
+            .filter(|name| name.starts_with(RESTORE_COPY_PREFIX))
             .collect();
         assert!(safety.is_empty(), "{safety:?}");
         assert_no_internal_restore_files(&dir);

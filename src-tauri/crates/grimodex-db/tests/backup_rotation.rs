@@ -125,6 +125,45 @@ fn restores_after_a_far_future_copy_keep_the_copies_of_the_last_one() -> anyhow:
 }
 
 #[test]
+fn refused_restores_do_not_push_out_the_copies_of_the_last_restore() -> anyhow::Result<()> {
+    // 保持 1 本：復元の後、ほかの接続が使用中で 2 回断られても、成功した復元の退避 2 本が残る。
+    let fixture = Fixture::new(1)?;
+    let state = fixture.open()?;
+    add_project(&state, "draft")?;
+    restore_backup_core(&state, BACKUP_A, || {})?;
+    let copies = fixture.restore_copies()?;
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    add_project(&state, "after")?;
+    let other = rusqlite::Connection::open(fixture.ws.join("grimodex.db"))?;
+    let _: i64 = other.query_row("SELECT count(*) FROM projects", [], |row| row.get(0))?;
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(3));
+        let before = fixture.names();
+        let error = restore_backup_core(&state, BACKUP_A, || {})
+            .expect_err("使用中の復元は断られる")
+            .to_string();
+        assert!(error.contains("WORKSPACE_DATABASE_IN_USE"), "{error}");
+        assert_eq!(fixture.restore_copies()?, copies);
+        // 断られた回の控えも、自動の世代として残る。
+        let added: Vec<String> = fixture
+            .names()
+            .into_iter()
+            .filter(|name| !before.contains(name))
+            .collect();
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(fixture.holds_project(&added[0], "after")?, "{added:?}");
+    }
+    drop(other);
+    close(state)?;
+    fixture.reopen_after_the_interval()?;
+    assert_eq!(fixture.restore_copies()?, copies);
+    for name in &copies {
+        assert!(fixture.holds_project(name, "draft")?, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn work_before_two_restores_in_a_row_is_still_kept() -> anyhow::Result<()> {
     // 書きかけの作業 → A を復元 → 違ったので B を復元 → 掃除。保持 5 本なら、古い A と B が外れ、
     // 作業の全体を持つ 1 回目の退避は残る。
