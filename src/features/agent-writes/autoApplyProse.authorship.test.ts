@@ -188,6 +188,8 @@ describe("本文提案の自動反映と作者の行", () => {
     });
     h.loadAuthorshipSpans.mockResolvedValue([
       human,
+      // 錨の段落を、言及をまたいで覆う行。
+      { ...human, fromPos: 5, toPos: 12 },
       { ...ai, fromPos: 14, toPos: 16 },
     ]);
 
@@ -202,9 +204,14 @@ describe("本文提案の自動反映と作者の行", () => {
       "World",
       "夜。",
     ]);
-    expect(saved.child(1).child(1).attrs).toMatchObject({ label: "旧名" });
+    const mention = saved.child(1).child(1);
+    expect(mention.attrs).toMatchObject({ label: "旧名" });
+    expect(mention.marks[0].attrs).toMatchObject({ source: "human" });
+    // 行は文字の所だけに作るので、言及の前後で分かれる。
     expect(writes[0].authorshipSpans).toEqual([
       human,
+      { ...human, fromPos: 5, toPos: 6 },
+      { ...human, fromPos: 7, toPos: 12 },
       expect.objectContaining({ fromPos: 14, toPos: 19, source: "ai" }),
       { ...ai, fromPos: 21, toPos: 23 },
     ]);
