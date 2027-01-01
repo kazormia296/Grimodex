@@ -10815,6 +10815,17 @@ describe("useChatStore", () => {
         ).toBeFalsy();
         const calls = vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls;
         expect(calls).toHaveLength(2);
+        // 画面には要約の印が 2 つとも並び、送信には最新の 1 つだけが入る。
+        expect(
+          useChatStore
+            .getState()
+            .messages.filter(({ id }) => id.startsWith("summary-")),
+        ).toHaveLength(2);
+        expect(
+          mockSendChatMessageStream.mock.calls
+            .at(-1)![0]
+            .filter(({ content }) => content.includes("SUMMARY-MARKER-TEXT")),
+        ).toHaveLength(1);
         // 前の要約は、行としてではなく、保存済みの要約として 1 回だけ渡す。
         expect(
           JSON.stringify(calls[1]![0]).split("SUMMARY-MARKER-TEXT"),

@@ -1,4 +1,8 @@
-import type { ChatMessage, ChatMessageMetadata } from "./chatTypes";
+import type {
+  ChatMessage,
+  ChatMessageMetadata,
+  ChatSummary,
+} from "./chatTypes";
 import { parseChatMessageMetadata } from "./chatTypes";
 import { countTokens } from "./contextBuilder";
 
@@ -96,6 +100,22 @@ export function classifyMessagesForL5(
   );
 
   return { tier1, tier2, tier3 };
+}
+
+/** 一覧に足す要約の印（DB に無い行）の ID。 */
+export const summaryMarkerId = (summaryId: string): string =>
+  `summary-${summaryId}`;
+
+/**
+ * 送信に並べる要約。世代 2 以上の要約は直前の要約を入力に含むので、続きのある要約は外す。
+ * 世代 1 の要約は前の要約を含まないので、その前の要約も並べる。
+ */
+export function summariesToSend<T extends Pick<ChatSummary, "generation">>(
+  summaries: readonly T[],
+): T[] {
+  return summaries.filter(
+    (_, index) => (summaries[index + 1]?.generation ?? 1) <= 1,
+  );
 }
 
 export function computeL5UsedTokens(

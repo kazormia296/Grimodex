@@ -6,7 +6,11 @@ import { finalizeChatTurnPayload } from "./chatTurnPayload";
 import { getChatApiVariant } from "./chatTurnRouting";
 import type { ChatState } from "./chatStoreTypes";
 import * as chatApi from "@/features/chat/chatApi";
-import { computeL5UsedTokens } from "@/features/chat/conversationHistory";
+import {
+  computeL5UsedTokens,
+  summariesToSend,
+  summaryMarkerId,
+} from "@/features/chat/conversationHistory";
 import { ensureTokenizer } from "@/features/chat/contextBuilder";
 import { resolveRolePathConfig } from "@/features/chat/modelRouting";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -49,7 +53,7 @@ export async function maybeRunSummarization(
   const eligibleMessages = sendableHistory(messages).filter(
     (message) => !("summary_id" in parseMetadataRecord(message.metadata)),
   );
-  const summaryTexts = summaries.map((s) => s.summary);
+  const summaryTexts = summariesToSend(summaries).map((s) => s.summary);
   const l5Used = computeL5UsedTokens(eligibleMessages, summaryTexts, l5Budget);
   const maxGen =
     summaries.length > 0 ? Math.max(...summaries.map((s) => s.generation)) : 0;
@@ -177,7 +181,7 @@ export async function maybeRunSummarization(
         candidateIds.includes(m.id) ? { ...m, isSummarized: 1 } : m,
       );
       const summaryMarkerMsg: ChatMessage = {
-        id: `summary-${chatSummary.id}`,
+        id: summaryMarkerId(chatSummary.id),
         sessionId,
         role: "assistant",
         content: summaryText,

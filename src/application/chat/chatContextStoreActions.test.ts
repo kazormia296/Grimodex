@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { verifiedRecall } from "@/features/chat/verifiedRecall";
 import * as search from "@/features/semantic-search/api";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ChatContextPreparationInput } from "./chatContextPreparation";
 
 const loadAgentToolsSnapshot = vi.hoisted(() => vi.fn());
@@ -47,10 +48,10 @@ const context = {
   mapBoardId: null,
 };
 
-function createActions() {
+function createActions(messages: ChatMessage[] = []) {
   const state = {
     ...context,
-    messages: [],
+    messages,
     sessions: [],
     agentMode: true,
     ragEnabled: false,
@@ -158,6 +159,30 @@ describe("chatContextStoreActions", () => {
           expect(verify).toHaveBeenCalledTimes(same ? 1 : 0);
         },
       );
+    },
+  );
+
+  it.each(["preview", "copy", "live"] as const)(
+    "%s の材料も、送信と同じく要約の印を最新の 1 つにする",
+    async (purpose) => {
+      loadAgentToolsSnapshot.mockResolvedValue([]);
+      const marker = (id: string): ChatMessage => ({
+        id: `summary-${id}`,
+        sessionId: "session",
+        role: "assistant",
+        content: `要約 ${id}`,
+        metadata: JSON.stringify({ summary_id: id }),
+        createdAt: `2026-01-0${id}T00:00:00.000Z`,
+      });
+      const actions = createActions([marker("1"), marker("2")]);
+      if (purpose === "copy") await actions.buildPromptForCopy("続き");
+      else if (purpose === "preview") await actions.buildPreviewPrompt();
+      else await actions.refreshContextLayers({});
+      const input = prepareChatContext.mock
+        .calls[0]![0] as ChatContextPreparationInput;
+      expect(
+        input.messages.map(({ id }) => id).filter((id) => id.startsWith("sum")),
+      ).toEqual(["summary-2"]);
     },
   );
 

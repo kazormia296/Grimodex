@@ -63,6 +63,26 @@ describe("sendableHistory の返却行と再生成", () => {
     },
   );
 
+  it("要約の印は最新の 1 つだけ送り、並びが前後しても時刻で選ぶ", () => {
+    const marker = (content: string, createdAt: string) => ({
+      ...summary,
+      content,
+      createdAt,
+    });
+    const older = marker("前の要約", "2026-01-01T00:00:00.000Z");
+    const newest = marker("最新の要約", "2026-01-02T00:00:00.000Z");
+    expect(sendableHistory([user, older, original, newest])).toEqual([
+      user,
+      original,
+      newest,
+    ]);
+    expect(sendableHistory([user, newest, original, older])).toEqual([
+      user,
+      newest,
+      original,
+    ]);
+  });
+
   const later = { role: "user", content: "次の質問" } as const;
   const silent = { role: "assistant", content: "" } as const;
   const kept = {

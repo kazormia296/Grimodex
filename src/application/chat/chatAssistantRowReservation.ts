@@ -15,20 +15,29 @@ export { parseMetadataRecord } from "./chatMessageMetadata";
 
 /**
  * 本文のない assistant と、直前に user のない失敗・停止・置換しなかった再生成の
- * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は通し、
- * 交互には数えない。印の無い既存の行は位置で落とさない。要約は live store から列を
+ * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は
+ * 交互に数えない。マーカーは最新の 1 つだけを通す（前の要約は最新の要約の入力に入っている）。印の無い既存の行は位置で落とさない。要約は live store から列を
  * 作り直すので、`maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
  */
 export function sendableHistory<
   T extends Pick<ChatMessage, "role" | "content"> & {
     metadata?: string | null;
+    createdAt?: string;
   },
 >(messages: readonly T[]): T[] {
   const sendable: T[] = [];
   let previousRole: ChatMessage["role"] | null = null;
+  let marker: T | null = null;
   for (const message of messages) {
     const metadata = parseMetadataRecord(message.metadata);
-    if (message.role === "system" || "summary_id" in metadata) {
+    if (message.role === "system") {
+      sendable.push(message);
+      continue;
+    }
+    if ("summary_id" in metadata) {
+      if ((message.createdAt ?? "") < (marker?.createdAt ?? "")) continue;
+      if (marker) sendable.splice(sendable.indexOf(marker), 1);
+      marker = message;
       sendable.push(message);
       continue;
     }

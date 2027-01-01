@@ -289,6 +289,35 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it("要約は最新の世代だけを渡し、履歴に並ぶ要約は重ねない", async () => {
+    const summaries = [1, 2].map((generation) => ({
+      id: String(generation),
+      sessionId: "session-1",
+      summary: `${generation} 世代目の要約`,
+      sourceMessageIds: [],
+      generation,
+      createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+    }));
+    const collect = async (markerIds: string[]) =>
+      (
+        await collectSceneContext(
+          request({
+            sessionId: "session-1",
+            messages: markerIds.map((id) => ({
+              id,
+              sessionId: "session-1",
+              role: "assistant" as const,
+              content: "要約",
+              createdAt: "2026-01-02T00:00:00.000Z",
+            })),
+          }),
+          { ...phaseDeps([]), listSummaries: async () => summaries },
+        )
+      ).promptInput.conversationSummary;
+    expect(await collect([])).toBe("2 世代目の要約");
+    expect(await collect(["summary-2"])).toBeUndefined();
+  });
+
   it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
     "読み順と照合の結果を確認する（%s）",
     async (step) => {

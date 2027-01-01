@@ -12,6 +12,7 @@ export {
   shouldSummarize,
   selectSummarizationCandidates,
   computeL5UsedTokens,
+  summariesToSend,
   classifyMessagesForL5,
   isTier2Anchor,
   countTurns,

@@ -6,6 +6,8 @@ import {
 import {
   getMaxSummaryGeneration,
   createSummarizationPrompt,
+  getPreviousSummaryText,
+  summariesToSend,
 } from "./summarization";
 import type { ChatSummary, ChatMessage } from "./chatTypes";
 
@@ -85,6 +87,51 @@ describe("summarization helpers", () => {
     ];
     expect(getMaxSummaryGeneration(summaries)).toBe(4);
   });
+});
+
+describe("summariesToSend", () => {
+  const row = (id: string, generation: number): ChatSummary => ({
+    id,
+    sessionId: "s",
+    summary: `要約 ${id}`,
+    sourceMessageIds: [id],
+    generation,
+    createdAt: "",
+  });
+
+  it.each([
+    { generations: [], kept: [] },
+    { generations: [1], kept: [0] },
+    { generations: [1, 2, 3], kept: [2] },
+    // 世代を付ける前の要約はどれも 1 で、前の要約を含まない。
+    { generations: [1, 1, 1], kept: [0, 1, 2] },
+    { generations: [1, 1, 2, 3], kept: [0, 3] },
+  ])(
+    "世代 $generations のうち、ほかの要約に含まれない物だけを並べる",
+    ({ generations, kept }) => {
+      const rows = generations.map((generation, index) =>
+        row(String(index), generation),
+      );
+      expect(summariesToSend(rows)).toEqual(kept.map((index) => rows[index]));
+    },
+  );
+
+  it.each(["ja", "en"])(
+    "次の世代の依頼（%s）は、並べなくなる直前の要約の全文を含む",
+    async (lang) => {
+      const long = {
+        ...row("1", 2),
+        summary: "合意した事項。\n\n".repeat(2_000),
+      };
+      const prompt = await createSummarizationPrompt([msg("user", "続き")], {
+        lang,
+        generation: 3,
+        previousSummary: getPreviousSummaryText([row("0", 1), long]),
+      });
+      expect(prompt).toContain(long.summary);
+      expect(prompt).not.toContain("要約 0");
+    },
+  );
 });
 
 // ── 擬似ツール記法の strip (security review F-4) ─────────────────────────────
