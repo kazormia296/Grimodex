@@ -561,32 +561,49 @@ fn is_backup_file(name: &str) -> bool {
 
 const AUTO_BACKUP_TIMESTAMP: &str = "%Y%m%d-%H%M%S%3f";
 
-/// 直近の復元で作った退避の名前（ワークスペースごと）。次の自動バックアップの掃除で
-/// 取り出して空にし、作ったばかりの物は日時に関わらずその回では消さない。
-static RESTORE_COPIES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Vec<String>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// 復元の始まりに、前の復元の退避の記録を消す（今回の復元の物だけを残すため）。
-pub(crate) fn begin_restore_copies(workspace: &Path) {
-    if let Ok(mut map) = RESTORE_COPIES.lock() {
-        map.remove(workspace);
-    }
+/// 直近の復元で作った退避の名前（ワークスペースごと）。次に掃除をする自動バックアップで
+/// 取り出して空にする。掃除をしない回（間隔の内・無効・失敗）では記録を残す。
+/// `fresh_restore` は、復元が始まったことを表す印。その復元の最初の退避が記録される時に、
+/// 前の記録を置き換える（最初の退避を作る前に復元が失敗しても、前の記録は残る）。
+#[derive(Default)]
+struct RestoreCopyRecord {
+    names: Vec<String>,
+    fresh_restore: bool,
 }
 
-/// 復元で作った退避の名前を記録する。
+static RESTORE_COPIES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, RestoreCopyRecord>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn lock_restore_copies(
+) -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, RestoreCopyRecord>> {
+    // 途中で panic しても、記録は文字列の一覧だけなので、そのまま続けて使う。
+    RESTORE_COPIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 復元の始まりを記録する。前の復元の記録は、この復元の最初の退避が記録される時に置き換える。
+pub(crate) fn begin_restore_copies(workspace: &Path) {
+    let key = workspace_maintenance_key(workspace);
+    lock_restore_copies().entry(key).or_default().fresh_restore = true;
+}
+
+/// 復元で作った退避の名前を記録する。その復元の最初の記録なら、前の記録を置き換える。
 pub(crate) fn note_restore_copy(workspace: &Path, name: &str) {
-    if let Ok(mut map) = RESTORE_COPIES.lock() {
-        map.entry(workspace.to_path_buf())
-            .or_default()
-            .push(name.to_string());
+    let key = workspace_maintenance_key(workspace);
+    let mut map = lock_restore_copies();
+    let record = map.entry(key).or_default();
+    if std::mem::take(&mut record.fresh_restore) {
+        record.names.clear();
     }
+    record.names.push(name.to_string());
 }
 
 fn take_restore_copies(workspace: &Path) -> Vec<String> {
-    RESTORE_COPIES
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(workspace))
+    let key = workspace_maintenance_key(workspace);
+    lock_restore_copies()
+        .get_mut(&key)
+        .map(|record| std::mem::take(&mut record.names))
         .unwrap_or_default()
 }
 
@@ -610,8 +627,7 @@ fn dated_backup_key(name: &str) -> Option<i64> {
     (time.format(format).to_string() == stamp).then(|| time.and_utc().timestamp_millis())
 }
 
-/// Age (seconds) of the most recent dated backup in `dir`, if any. 自動の世代と
-/// 復元前の退避の両方を数える（間隔は今までどおり）。
+/// 日時名の控え（自動の世代と復元前の退避）のうち最新の物の経過秒。日時の取り出せない名前は数えない。
 fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
     let mut newest: Option<std::time::SystemTime> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -664,8 +680,6 @@ fn rotate_backups(dir: &Path, keep: usize, protected: &[String]) {
 /// newest backup is older than the configured interval, write a `VACUUM INTO`
 /// snapshot to `<ws>/backups/` and rotate to `maxBackups`.
 fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
-    // 直近の復元の退避は、間隔の判定より前に取り出す（次の掃除で一度だけ守る）。
-    let mut protected = take_restore_copies(ws_path);
     if !config.enabled {
         return;
     }
@@ -698,6 +712,8 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
         tracing::warn!("auto-backup: VACUUM INTO failed: {e}");
         return;
     }
+    // 直近の復元の退避は、掃除をする回に一度だけ守る。間隔の内や失敗の時は記録を残す。
+    let mut protected = take_restore_copies(ws_path);
     protected.push(dest_name);
     rotate_backups(&dir, config.max_backups, &protected);
 }
@@ -1554,6 +1570,57 @@ mod tests {
         // materialize 用 restore-tmp は "grimodex." 始まり (ハイフン無し) で除外。
         assert!(!is_backup_file("grimodex.db.restore-tmp"));
         assert!(!is_backup_file("other.db"));
+    }
+
+    #[test]
+    fn restore_record_is_replaced_only_by_the_first_copy_of_the_next_restore() {
+        let dir =
+            std::env::temp_dir().join(format!("grimodex-restore-record-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        note_restore_copy(&dir, "grimodex-pre-restore-20260101-000000000.db");
+        begin_restore_copies(&dir);
+        note_restore_copy(&dir, "grimodex-pre-restore-20260102-000000000.db");
+        assert_eq!(
+            take_restore_copies(&dir),
+            ["grimodex-pre-restore-20260102-000000000.db"]
+        );
+        note_restore_copy(&dir, "grimodex-pre-restore-20260103-000000000.db");
+        assert_eq!(
+            take_restore_copies(&dir),
+            ["grimodex-pre-restore-20260103-000000000.db"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_record_follows_the_workspace_through_a_symlink() {
+        let root =
+            std::env::temp_dir().join(format!("grimodex-restore-link-{}", uuid::Uuid::new_v4()));
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        note_restore_copy(&real, "grimodex-pre-restore-20260101-000000000.db");
+        assert_eq!(
+            take_restore_copies(&link),
+            ["grimodex-pre-restore-20260101-000000000.db"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stamps_that_do_not_round_trip_are_not_dated() {
+        // 書き方が一つに決まらない日時は、並べる鍵を持たない（書き直して一致しない物を拒む）。
+        for name in [
+            "grimodex-2026 1 1-000000.db",
+            "grimodex-2026-1-1-000000.db",
+            "grimodex-pre-restore-2026 1 1-000000.db",
+            "grimodex-20260101-0000001.db.gz",
+        ] {
+            assert!(dated_backup_key(name).is_none(), "{name}");
+        }
+        assert!(dated_backup_key("grimodex-20260101-000000.db").is_some());
     }
 
     #[test]

@@ -23,6 +23,31 @@ fn first_auto_backup_after_restore_keeps_the_new_work() -> anyhow::Result<()> {
         kept.iter().any(|name| name.starts_with(PRE_RESTORE)),
         "{kept:?}"
     );
+    let newest_safety = before
+        .iter()
+        .filter(|name| name.starts_with(PRE_RESTORE))
+        .max()
+        .expect("pre-restore copy");
+    assert!(kept.contains(newest_safety), "{kept:?}");
+    Ok(())
+}
+
+#[test]
+fn restore_copies_survive_an_open_inside_the_interval() -> anyhow::Result<()> {
+    // 復元の後、間隔の内で一度開いても、復元の退避の保護は消えない。間隔を過ぎた次の開き直しで守られる。
+    let (kept, before) = run_rotation_with(1, 1, true)?;
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert_eq!(
+        kept.iter().filter(|name| !before.contains(name)).count(),
+        1,
+        "{kept:?}"
+    );
+    let newest_safety = before
+        .iter()
+        .filter(|name| name.starts_with(PRE_RESTORE))
+        .max()
+        .expect("pre-restore copy");
+    assert!(kept.contains(newest_safety), "{kept:?}");
     Ok(())
 }
 
@@ -49,6 +74,16 @@ fn repeated_restores_keep_only_the_newest_dated_copies() -> anyhow::Result<()> {
 /// 復元を `restore_count` 回重ね、日時名の物をすべて古くしてから開き直す（自動の世代の間隔を過ぎた状態）。
 /// 返すのは、開き直した後に残っている名前と、開き直す前にあった日時名の物すべて。
 fn run_rotation(keep: usize, restore_count: usize) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    run_rotation_with(keep, restore_count, false)
+}
+
+/// `open_inside_interval` なら、復元の後に間隔の内で一度開いてから（控えは作られない）、
+/// 日時名の物を古くして開き直す。
+fn run_rotation_with(
+    keep: usize,
+    restore_count: usize,
+    open_inside_interval: bool,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let root = std::env::temp_dir().join(format!("rotation-{}", uuid::Uuid::new_v4()));
     let ws = root.join("workspace");
     let dir = ws.join("backups");
@@ -101,6 +136,10 @@ fn run_rotation(keep: usize, restore_count: usize) -> anyhow::Result<(Vec<String
             )?;
             Ok(())
         })?;
+        shutdown_workspace_storage(&state)?;
+    }
+    if open_inside_interval {
+        let state = open()?;
         shutdown_workspace_storage(&state)?;
     }
 
