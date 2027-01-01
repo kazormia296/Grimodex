@@ -18,7 +18,42 @@ pub struct PlanInput {
     #[serde(default)]
     pub note: String,
     pub phase_type: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::deserialize_present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub after_node_id: Option<Option<String>>,
     pub sort_order: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    #[serde(skip_serializing)]
+    pub session_id: String,
+    pub plan: PlanInput,
+    pub base_version: i64,
+    pub node_id: String,
+}
+
+pub fn attach(
+    _db: &Database,
+    _project_id: &str,
+    _input: &Attachment,
+    _context: &RendererCanonicalWriteContext,
+) -> anyhow::Result<Value> {
+    anyhow::bail!("未実装")
+}
+
+pub fn detach(
+    _db: &Database,
+    _project_id: &str,
+    _input: &Attachment,
+    _attach_request_id: &str,
+    _context: &RendererCanonicalWriteContext,
+) -> anyhow::Result<Value> {
+    anyhow::bail!("未実装")
 }
 
 impl PlanInput {

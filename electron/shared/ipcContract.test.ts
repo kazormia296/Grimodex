@@ -8624,9 +8624,11 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "plot_thread_list",
       "plot_thread_list_links",
       "plot_thread_move_marker_bundle",
+      "plot_thread_plan_attach",
       "plot_thread_plan_create",
       "plot_thread_plan_delete",
       "plot_thread_plan_delete_snapshot",
+      "plot_thread_plan_detach",
       "plot_thread_plan_list",
       "plot_thread_plan_restore_snapshot",
       "plot_thread_plan_update",
@@ -10432,12 +10434,14 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
-  it("plot_thread_plan は作者・版・段階を検査して位置を拒む", async () => {
+  it("plot_thread_plan は作者・版・段階・位置と結び先を検査する", async () => {
     const write = vi.fn(async () => "{}");
     const { backend } = fakeBackend({
       plotThreadPlanCreate: write,
       plotThreadPlanUpdate: write,
       plotThreadPlanDelete: write,
+      plotThreadPlanAttach: write,
+      plotThreadPlanDetach: write,
     });
     const plan = {
       id: "p",
@@ -10461,17 +10465,47 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       { plan, authorityRoute: "history-replay" },
       { plan, caller: "mcp" },
       { plan: { ...plan, phaseType: "other" } },
-      { plan: { ...plan, afterNodeId: "s" } },
+      { plan: { ...plan, afterNodeId: 1 } },
+      { plan: { ...plan, afterNodeId: "" } },
       { plan: { ...plan, after_node_id: "s" } },
     ])
       expect((await send("create", fields)).ok).toBe(false);
     expect((await send("update", { plan })).ok).toBe(false);
     expect((await send("delete", { id: "p", baseVersion: -1 })).ok).toBe(false);
+    const attachment = { plan, baseVersion: 0, nodeId: "s" };
+    for (const op of ["attach", "detach"]) {
+      for (const invalid of [
+        { nodeId: "" },
+        { baseVersion: -1 },
+        { origin: "ai-apply" },
+        { caller: "mcp" },
+      ]) {
+        expect(
+          (await send(op, { ...attachment, attachRequestId: "r", ...invalid }))
+            .ok,
+        ).toBe(false);
+      }
+    }
+    expect((await send("detach", attachment)).ok).toBe(false);
     expect(write).not.toHaveBeenCalled();
     expect((await send("create", { plan })).ok).toBe(true);
-    expect((await send("update", { plan, baseVersion: 0 })).ok).toBe(true);
+    expect(
+      (await send("create", { plan: { ...plan, afterNodeId: "s" } })).ok,
+    ).toBe(true);
+    expect(
+      (
+        await send("update", {
+          plan: { ...plan, afterNodeId: null },
+          baseVersion: 0,
+        })
+      ).ok,
+    ).toBe(true);
     expect((await send("delete", { id: "p", baseVersion: 1 })).ok).toBe(true);
-    expect(write).toHaveBeenCalledTimes(3);
+    expect((await send("attach", attachment)).ok).toBe(true);
+    expect(
+      (await send("detach", { ...attachment, attachRequestId: "r" })).ok,
+    ).toBe(true);
+    expect(write).toHaveBeenCalledTimes(6);
     expect(
       await dispatchInvoke(
         "plot_thread_plan_list",

@@ -2370,6 +2370,8 @@ describe("プロット線の取り消し・やり直しの系譜", () => {
     "create",
     "update",
     "delete",
+    "attach",
+    "detach",
     "delete_snapshot",
     "restore_snapshot",
   ])(

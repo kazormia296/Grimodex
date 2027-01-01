@@ -1696,6 +1696,8 @@ export interface NapiBackendLike {
   plotThreadPlanCreate?(payload: unknown): Promise<string>;
   plotThreadPlanUpdate?(payload: unknown): Promise<string>;
   plotThreadPlanDelete?(payload: unknown): Promise<string>;
+  plotThreadPlanAttach?(payload: unknown): Promise<string>;
+  plotThreadPlanDetach?(payload: unknown): Promise<string>;
   plotThreadPlanDeleteSnapshot?(payload: unknown): Promise<string>;
   plotThreadPlanRestoreSnapshot?(payload: unknown): Promise<string>;
   plotThreadLinkCreate(payload: unknown): Promise<string>;
