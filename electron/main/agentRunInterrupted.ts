@@ -837,12 +837,17 @@ function recoveryFloorAt(activityAt: unknown) {
 }
 
 // 持ち主が別で承認待ちの回。承認の閉鎖は活動時刻の下限に依らず、読み直しで確かめる。
+// 終了中の回は承認を閉じないので、下限どおりに回収を待つ（読むたびに回収を呼ばない）。
 function pendingApproval(view: RunView) {
-  return view.waitingFor === "approval" && !view.ownedByCaller;
+  return (
+    view.waitingFor === "approval" &&
+    !view.ownedByCaller &&
+    view.status !== "finalizing"
+  );
 }
 
 // 承認を閉じられなかった回は、続きを出さない。作者の破棄は残す（表示は既存の文言）。
-function withheldResume(status: Status): Status {
+export function withheldResume(status: Status): Status {
   if (status.status !== "found" || !status.resumable) return status;
   return {
     ...status,

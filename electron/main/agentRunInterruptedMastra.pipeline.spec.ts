@@ -242,12 +242,13 @@ it.each(["終了", "作品切替", "中断前に終了"])(
         operationId: randomUUID(),
       }),
     ).toEqual(result("not_resumable"));
+    // 引数のある承認は、閉じても依頼文と結果は残す（終端の破棄で空になる）。
     expect((await f.related())[1]).toMatchObject([
       {
         status: "cancelled",
         version: 1,
-        request: "",
-        resolution: "",
+        request: "確認",
+        resolution: null,
         target_basis: null,
       },
     ]);
@@ -331,8 +332,14 @@ it("閉鎖の失敗なら旧 owner の承認を再開せず次の送信も拒む
   await f.db
     .exec(`CREATE TRIGGER refuse_close BEFORE UPDATE ON agent_run_interactions
     WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'refused'); END`);
+  // 閉じられない承認は、続きも次の承認も出さず、作者の破棄だけ残す。
   expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
-    result("unavailable"),
+    result("found", {
+      runStatus: "interrupted",
+      phase: "not_resumable",
+      resumable: false,
+      resumeKind: null,
+    }),
   );
   expect(
     await f.invoke(resume, {
@@ -354,6 +361,26 @@ it("閉鎖の失敗なら旧 owner の承認を再開せず次の送信も拒む
   expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
     result("found", { waitingFor: null }),
   );
+});
+
+it("閉鎖が残った中断の回は、続きを出さず、作者の破棄で承認ごと閉じる", async () => {
+  const f = await fixture();
+  await openDetached(f, f.target.runId);
+  await f.recorder.interruptForSwitch("workspace_switched");
+  await f.reopen();
+  await f.db
+    .exec(`CREATE TRIGGER refuse_close BEFORE UPDATE ON agent_run_interactions
+    WHEN NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'refused'); END`);
+  expect(await f.invoke(interruptedStatus, f.scope)).toMatchObject(
+    result("found", {
+      runStatus: "interrupted",
+      resumable: false,
+      resumeKind: null,
+    }),
+  );
+  await f.db.exec("DROP TRIGGER refuse_close");
+  expect(await f.close({ expectedVersion: 2 })).toEqual(result("discarded"));
+  expect((await f.related())[1]).toMatchObject([{ status: "cancelled" }]);
 });
 
 it("Mastra の中断後、再開拒否を読んでも回の行と控えは変わらない", async () => {

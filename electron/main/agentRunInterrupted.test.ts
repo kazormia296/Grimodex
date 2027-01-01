@@ -5,7 +5,7 @@ import {
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
 } from "./agentRunCheckpoint.js";
-import { ReadFailure } from "./agentRunInterrupted.js";
+import { ReadFailure, withheldResume } from "./agentRunInterrupted.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
@@ -2455,6 +2455,44 @@ it("承認の閉鎖が期限を超えたら、今の読みは unavailable のま
   await expect(read).resolves.toMatchObject(value("unavailable"));
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
   pending.resolve("[]");
+});
+
+it("承認を閉じられない回は、再開できる候補でも続きを落とし、破棄だけ残す", () => {
+  type Candidate = Parameters<typeof withheldResume>[0];
+  const resumable = {
+    status: "found",
+    runId: "run",
+    version: 2,
+    runStatus: "interrupted",
+    phase: "resumable",
+    waitingFor: "approval",
+    resumable: true,
+    resumeKind: "batch_resume",
+    contentAvailable: true,
+    savedPendingDiscard: false,
+    userMessageComplete: true,
+    reason: null,
+  } as Candidate;
+  expect(withheldResume(resumable)).toMatchObject({
+    runId: "run",
+    version: 2,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    waitingFor: null,
+    reason: null,
+    contentAvailable: true,
+  });
+  expect(
+    withheldResume({ ...resumable, originRoute: "mastra" } as Candidate),
+  ).toMatchObject({ resumable: false, contentAvailable: false });
+  const blocked = {
+    ...resumable,
+    phase: "blocked",
+    resumable: false,
+    resumeKind: null,
+  } as Candidate;
+  expect(withheldResume(blocked)).toBe(blocked);
 });
 
 it.each(["running", "interrupted"])(
