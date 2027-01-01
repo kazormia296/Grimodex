@@ -907,35 +907,71 @@ it("本文の言及：ノートの文字数制限より後の名前を照合せ�
   expect(sent[0].text).not.toMatch(/リノカ|境界外|欄外/);
 });
 
-it("本文の言及：集約の予算で落とした先頭の名前を照合せず、組み直し後も同じ末尾を使う", async () => {
-  const outside = { ...person("suppress"), id: "outside", name: "欄外" };
-  people = [person("suppress"), outside];
-  const body = JSON.parse(mentionBody("末尾", "海へ出た。".repeat(3000)));
-  body.content[0].content.unshift({
-    type: "mention",
-    attrs: { id: outside.id },
-  });
+it("本文の言及：指定場面の途中が予算の切れ目でも、組み直しで末尾を落とさない", async () => {
+  people = [person("suppress")];
+  const other = makeNodeData({ id: "other", nodeType: "scene", projectId });
+  useTreeStore.setState({ nodes: [scene, other] });
   vi.mocked(loadSceneContents).mockResolvedValueOnce(
-    new Map([[scene.id, JSON.stringify(body)]]),
+    new Map([
+      [other.id, mentionBody("指定場面の末尾", "海へ出た。".repeat(3000))],
+    ]),
   );
   const prepared = await dispatch(
     {
       ...request(),
-      effectiveSceneId: null,
-      chatScope: "project",
+      mentionedSceneIds: [other.id],
       budget: { contextWindow: 4096, deliveryMode: "cache" },
     },
     undefined,
     () => {
-      people = [person("hidden"), outside];
+      people = [person("hidden")];
     },
   );
-  expect(prepared.prompt).toContain("@リノカ末尾");
-  expect(prepared.prompt).not.toContain("欄外");
-  expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+  expect(prepared.prompt).toContain("@リノカ指定場面の末尾");
+  expect(prepared.prompt).not.toContain("場面の文章");
   expect(sent[0].text).toContain(prepared.prompt.replace("@リノカ", ""));
   expect(sent[0].text).not.toContain("リノカ");
 });
+
+it.each(["通常", "著者情報の中"])(
+  "本文の言及：集約の予算で落とした先頭の名前を照合せず、組み直し後も同じ末尾を使う（%s）",
+  async (kind) => {
+    const outside = { ...person("suppress"), id: "outside", name: "欄外" };
+    people = [person("suppress"), outside];
+    const inside = kind === "著者情報の中";
+    const prefix = inside ? '<span data-authorship="human">' : "";
+    const body = JSON.parse(
+      mentionBody(
+        inside ? "末尾</span>" : "末尾",
+        prefix + "海へ出た。".repeat(3000),
+      ),
+    );
+    body.content[0].content.unshift({
+      type: "mention",
+      attrs: { id: outside.id },
+    });
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[scene.id, JSON.stringify(body)]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...request(),
+        effectiveSceneId: null,
+        chatScope: "project",
+        budget: { contextWindow: 4096, deliveryMode: "cache" },
+      },
+      undefined,
+      () => {
+        people = [person("hidden"), outside];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカ末尾");
+    expect(prepared.prompt).not.toContain("欄外");
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(sent[0].text).toContain(prepared.prompt.replace("@リノカ", ""));
+    expect(sent[0].text).not.toMatch(/リノカ|<\/span>/);
+  },
+);
 
 for (const mode of ["suppress", "hidden"] as const) {
   it.each([
