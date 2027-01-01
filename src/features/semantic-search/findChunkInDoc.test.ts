@@ -13,6 +13,17 @@ function makeDoc(content: string) {
 }
 
 describe("findChunkInDoc", () => {
+  it("does not end the selection inside a surrogate pair when the 60-unit prefix cuts one", () => {
+    // 60 UTF-16 単位目が補助漢字（𠮷）の上位サロゲートに当たる。選択末尾が途中で切れてはいけない。
+    const head = "あ".repeat(59);
+    const line = head + "𠮷田が来た。";
+    const doc = makeDoc(`<p>${line}</p>`);
+    const range = findChunkInDoc(doc, line);
+    expect(range).not.toBeNull();
+    const selected = doc.textBetween(range!.from, range!.to, "");
+    expect(selected).toBe(head);
+  });
+
   it("finds a chunk that exists as a single text node", () => {
     const doc = makeDoc("<p>雨が窓を激しく叩いていた。</p>");
     const range = findChunkInDoc(doc, "雨が窓を激しく叩いていた。");
