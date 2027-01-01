@@ -1393,6 +1393,7 @@ mod tests {
     mod fields;
     mod link_writers;
     mod links;
+    mod map_sticky_authorship;
     mod notices;
     mod phases;
     mod stickies;

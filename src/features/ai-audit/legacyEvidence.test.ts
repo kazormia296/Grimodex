@@ -929,6 +929,15 @@ describe("legacy AI evidence collection", () => {
         { body, tags: '["タグ"]' },
         { usageCount: 4, sourceChatMessageId: "message" },
       ],
+      [
+        "map-sticky",
+        { body },
+        {
+          aiDerived: 1,
+          aiBranchId: "branch",
+          authorshipSpans: [{ source: "ai", fromPos: 0, toPos: 3 }],
+        },
+      ],
     ] as const;
     const exportTrash = async (withFields: boolean) => {
       const collection = await loadLegacyEvidence("project-1", {
