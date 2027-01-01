@@ -386,6 +386,7 @@ describe("AgentRun recovery hooks", () => {
       agentTokensOut: null,
       metadata: "{}",
       outputTruncated: false,
+      completedNormally: true,
       commitAssistantReplacement: async () => {},
       finalize: async () => {},
     });

@@ -207,8 +207,24 @@ export function replaceReplyRow(
 }
 
 /**
- * 後に別の依頼がある返答を置き換えるときの createdAt。読込みの順でも元の返答の
- * 位置になるように、元の返答の直後の時刻にする。末尾の返答なら null。
+ * 置き換えない返答（途中で切れた・停止した）の時刻を仕上げの時刻にし、並びの最後へ移す。
+ * 画面の並びを、読み直した後の並び（createdAt 順）と同じにするため。
+ */
+export function settleReplyRow(
+  rows: readonly ChatMessage[],
+  replyId: string,
+  createdAt: string,
+): ChatMessage[] {
+  const row = rows.find((item) => item.id === replyId);
+  if (!row) return [...rows];
+  return [...rows.filter((item) => item.id !== replyId), { ...row, createdAt }];
+}
+
+/**
+ * 置き換える返答の createdAt。読込みの順でも元の返答の位置になるように、元の返答の
+ * 直後の時刻にする。後ろに行が無い（末尾の返答）なら null（今の時刻）。
+ * 後ろの行は元の返答の後で AI の応答を待つ間に作られるので、通常は 1ms より後になる。
+ * 同じ時刻の行の並びは保証しない（時刻を分けて作る）。
  */
 export function replacementCreatedAt(
   rows: readonly ChatMessage[],
@@ -216,7 +232,7 @@ export function replacementCreatedAt(
 ): string | null {
   const index = rows.findIndex((row) => row.id === replacedId);
   if (index === -1) return null;
-  if (!rows.slice(index + 1).some((row) => row.role === "user")) return null;
+  if (index === rows.length - 1) return null;
   const at = Date.parse(rows[index]!.createdAt);
   return Number.isFinite(at) ? new Date(at + 1).toISOString() : null;
 }

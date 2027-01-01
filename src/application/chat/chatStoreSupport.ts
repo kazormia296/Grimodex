@@ -17,6 +17,11 @@ import type { CodexAppItem } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { fetchProjectContext as fetchProjectContextAtom } from "@/features/project/contextAtoms";
 import { readDocumentRuntimeTarget } from "@/runtime/runtimeDocumentTarget";
+import { replacesOriginalReply } from "./chatAssistantRowReservation";
+import {
+  isNormalEndWord,
+  terminalWordForAgentLoop,
+} from "./agentRunTerminalWord";
 
 // ---------------------------------------------------------------------------
 // D-17: Error classification and retry helpers
@@ -213,6 +218,7 @@ export {
 export {
   createAssistantReplacement,
   createAssistantRowReservation,
+  replacesOriginalReply,
   sendableHistory,
   parseMetadataRecord,
 } from "./chatAssistantRowReservation";
@@ -232,6 +238,7 @@ export {
   mentionedScenesMetadata,
   replaceReplyRow,
   retryOptions,
+  settleReplyRow,
   userRowApi,
   withTurnRows,
 } from "./chatTurnUserRow";
@@ -254,8 +261,38 @@ export function agentContinuationReason(
     : null;
 }
 
+/** 作り直しで元の返答が残る回は、続行の釦を出さない。 */
+export function continuationReasonAfterTurn(
+  turn: { regenerates: boolean; reserved: boolean; completedNormally: boolean },
+  result: Parameters<typeof agentContinuationReason>[0],
+  outputContinuable: boolean,
+): ReturnType<typeof agentContinuationReason> {
+  const keepsOriginal =
+    turn.regenerates &&
+    !replacesOriginalReply({
+      reserved: turn.reserved,
+      normalEnd: turn.completedNormally,
+      hasBody: true,
+    });
+  return keepsOriginal
+    ? null
+    : agentContinuationReason(result, outputContinuable);
+}
+
+/** 上限の後に普通に答え終わった回も含め、最後まで普通に答え終わったか。 */
+export function endedNormallyAfterTurn(
+  result: Parameters<typeof terminalWordForAgentLoop>[0],
+  control: Parameters<typeof terminalWordForAgentLoop>[1],
+): boolean {
+  return isNormalEndWord(terminalWordForAgentLoop(result, control));
+}
+
 export { classifyStreamEnd };
-export { persistNormalStreamReply } from "./chatNormalStreamSave";
+export {
+  normalStreamReplyTime,
+  persistNormalStreamReply,
+  settleReplyInStore,
+} from "./chatNormalStreamSave";
 
 /**
  * stream の応答の行の metadata。thinking、codex app-server の記録、停止と

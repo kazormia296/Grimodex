@@ -16,6 +16,8 @@ import type { WorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
 import type { ChatState } from "./chatStoreTypes";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
+import { replacesOriginalReply } from "./chatAssistantRowReservation";
+import { settleReplyRow } from "./chatTurnUserRow";
 import type { ChatTurnPreflightResult } from "./chatTurnPreflight";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { captureSessionTitleRole } from "./chatTurnRouting";
@@ -204,6 +206,13 @@ export function persistNormalStreamReply(input: NormalStreamSaveInput) {
           ...(chatMetadata ? { metadata: chatMetadata } : {}),
         }
       : undefined;
+  // 時刻は保存の再試行で変えないよう、再試行の外で一度だけ決める（作り直しの元の返答を残す回だけ並びの最後）。
+  const { replacesOriginal, settles, createdAt } = normalStreamReplyTime({
+    regenerates: !!preflight.replacementAssistantMessageId,
+    normalEnd: classifyStreamEnd(info.stopReason) === "normal",
+    hasBody: Boolean(lastMsg.content),
+    createdAt: assistantMsg.createdAt,
+  });
   const persistToDb = createRetryableCompletedTurnPersistence({
     persistUser: async () => {
       if (!sessionIdForPersist || memorySaved) return;
@@ -244,6 +253,7 @@ export function persistNormalStreamReply(input: NormalStreamSaveInput) {
     (lastMsg.content || outputTruncated)
       ? {
           persistAssistant: async () => {
+    if (settles) settleReplyInStore(set, assistantMsg.id, createdAt);
             if (!memorySaved)
               await chatApi.addMessage(
                 sessionIdForPersist,
@@ -258,11 +268,11 @@ export function persistNormalStreamReply(input: NormalStreamSaveInput) {
                   ...(chatMetadata
                     ? { metadata: chatMetadata }
                     : {}),
-                  createdAt: assistantMsg.createdAt,
+                  createdAt,
                   recordTimelapse: false,
                 },
               );
-            if (classifyStreamEnd(info.stopReason) === "normal")
+            if (replacesOriginal)
               await commitAssistantReplacement();
           },
         }
@@ -293,4 +303,36 @@ export function persistNormalStreamReply(input: NormalStreamSaveInput) {
     }),
   });
   return { persistToDb, recoverableAssistant, userMetadata };
+}
+
+/**
+ * 通常の保存の置き換えと時刻。作り直しの元の返答を残す回は並びの最後の時刻にし、
+ * 店の行も移す（時刻は保存の再試行で変えないよう、呼び手が再試行の外で一度だけ使う）。
+ */
+export function normalStreamReplyTime(turn: {
+  regenerates: boolean;
+  normalEnd: boolean;
+  hasBody: boolean;
+  createdAt: string;
+}): { replacesOriginal: boolean; settles: boolean; createdAt: string } {
+  const replacesOriginal = replacesOriginalReply({
+    reserved: false,
+    normalEnd: turn.normalEnd,
+    hasBody: turn.hasBody,
+  });
+  const settles = turn.regenerates && !replacesOriginal;
+  return {
+    replacesOriginal,
+    settles,
+    createdAt: settles ? new Date().toISOString() : turn.createdAt,
+  };
+}
+
+/** 店の行を、返答の新しい時刻に合わせて並びの最後へ移す。 */
+export function settleReplyInStore(
+  set: ChatStoreSet,
+  replyId: string,
+  createdAt: string,
+): void {
+  set((s) => ({ messages: settleReplyRow(s.messages, replyId, createdAt) }));
 }

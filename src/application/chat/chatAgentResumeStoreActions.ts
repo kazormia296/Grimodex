@@ -1148,6 +1148,9 @@ export async function resumeAgentRun(
       metadata,
       hasToolCalls: hasResumedToolCalls,
       outputTruncated: result?.outputTruncated ?? false,
+      // 再開は出力の途中切れと停止を正常終了とみなさない（置き換えは noop なので動作は変わらない）。
+      completedNormally:
+        !result?.outputTruncated && !control.aborted && !control.stopCause,
       terminalWord: word,
       commitAssistantReplacement: noop,
       finalize: async () =>

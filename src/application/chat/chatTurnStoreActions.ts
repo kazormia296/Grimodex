@@ -59,9 +59,11 @@ import {
   type fetchRequiredProjectContext,
   classifyStreamEnd,
   isTruncatedStopReason,
-  agentContinuationReason,
   streamAssistantMetadata,
   sendableHistory,
+  continuationReasonAfterTurn,
+  endedNormallyAfterTurn,
+  settleReplyInStore,
   parseMetadataRecord,
   turnErrorText,
   markFailedReply,
@@ -751,6 +753,9 @@ export function createChatTurnStoreActions(
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
           onAbandoned: () =>
             agentRun?.abandoned(sendControl.stopCause, mastraReturned),
+          regeneratesReply: !!preflight.replacementAssistantMessageId,
+          settleStored: (replyId, createdAt) =>
+            settleReplyInStore(set, replyId, createdAt),
           debugLog,
           errorDetail,
         });
@@ -1220,7 +1225,18 @@ export function createChatTurnStoreActions(
             ? agentLoopResult.stoppedReason !== "aborted"
             : undefined;
 
-          const reason = agentContinuationReason(
+          // 上限の後に普通に答え終わった回は、作り直しの元の返事を置き換える（master と同じ）。
+          const completedNormally = endedNormallyAfterTurn(
+            { stoppedReason: agentLoopResult.stoppedReason, outputTruncated },
+            sendControl,
+          );
+          // 続行の釦は、作り直しで元の返事が残る回には出さない（本文の有無によらず判定は同じ）。
+          const reason = continuationReasonAfterTurn(
+            {
+              regenerates: !!preflight.replacementAssistantMessageId,
+              reserved: assistantRow.reserved,
+              completedNormally,
+            },
             {
               outputTruncated:
                 completion?.outputTruncatedForContinuation ?? outputTruncated,
@@ -1296,6 +1312,7 @@ export function createChatTurnStoreActions(
             hasMastraToolCalls:
               mastraTurnAdmitted && toolCallRecords.length > 0,
             outputTruncated,
+            completedNormally,
             commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
               recovery.finalizeAgentTurn({
