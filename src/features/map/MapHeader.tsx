@@ -164,13 +164,17 @@ export function MapHeader() {
 
   async function commitBoardDelete(id: string) {
     const authority = captureMutationAuthority(projectId, getCurrentProjectId);
-    const refresh = async (restored: boolean) => {
+    // onlyIfGone: 応答が届かなかった時の読み直し。板が残っていれば表示は動かさない。
+    const refresh = async (restored: boolean, onlyIfGone = false) => {
       if (!isCurrentMutationAuthority(authority)) return;
       const all = await listBoards(projectId);
       if (!isCurrentMutationAuthority(authority)) return;
       setBoards(all);
       if (restored) setActiveBoardId(id);
-      else if (useMapStore.getState().activeBoardId === id)
+      else if (
+        useMapStore.getState().activeBoardId === id &&
+        (!onlyIfGone || !all.some((board) => board.id === id))
+      )
         setActiveBoardId(all[0]?.id ?? null);
     };
     try {
@@ -191,6 +195,8 @@ export function MapHeader() {
       setEditingBoard(null);
       await refresh(false).catch(console.error);
     } catch (error) {
+      // 応答が届かなかっただけで削除は済んでいることがあるため、まず読み直す。
+      await refresh(false, true).catch(console.error);
       if (
         isCurrentMutationAuthority(authority) &&
         !(error instanceof Error && "historyNoticeHandled" in error)

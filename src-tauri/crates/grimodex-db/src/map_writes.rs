@@ -1543,6 +1543,38 @@ fn map_feed_event(
     })
 }
 
+/// 昇格で付箋が消える記録を、その付箋の最新の公開済みの状態から続ける。
+/// 取り消しで戻した付箋は、編集を公開しないため、履歴の先頭が live の行と一致しない。
+/// 先頭が「消えた」状態（digest なし）の時は変えず、従来どおり断る。
+fn chain_promoted_sticky_delete(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    sticky_id: &str,
+    events: &mut [NarrativeChangeEventInput],
+) -> anyhow::Result<()> {
+    let object_key = map_component_key("sticky", sticky_id);
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&object_key)?;
+    let Some((version, Some(digest))) =
+        crate::narrative_extraction::change_feed::previous_event_after_state(
+            tx,
+            project_id,
+            &identity,
+        )?
+    else {
+        return Ok(());
+    };
+    for event in events.iter_mut() {
+        if event.change_kind == "association"
+            && event.mutation_kind == "delete"
+            && event.object_key == object_key
+        {
+            event.before_version = version;
+            event.before_digest = Some(digest.clone());
+        }
+    }
+    Ok(())
+}
+
 fn map_feed_events(
     payload: &MapWritePayload,
     before: &MapFeedState,
@@ -1804,7 +1836,16 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
             before_feed_state.target_entity = Some(json!(result.digest));
             std::mem::take(&mut result.events)
         } else {
-            map_feed_events(&payload, &before_feed_state, &after_feed_state)?
+            let mut events = map_feed_events(&payload, &before_feed_state, &after_feed_state)?;
+            if payload.kind == "promote-sticky" {
+                chain_promoted_sticky_delete(
+                    &tx,
+                    &project_id,
+                    required(&payload.sticky_id, "stickyId")?,
+                    &mut events,
+                )?;
+            }
+            events
         };
         let operation = format!("map.{}", payload.kind.replace('-', "."));
         let timestamp = chrono::Utc::now().timestamp_millis();

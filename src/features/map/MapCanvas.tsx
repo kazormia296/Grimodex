@@ -1290,16 +1290,17 @@ export function MapCanvas() {
           }
         },
         async redo() {
+          // 配置のやり直しを先に行う。断られた時は、線と配置を変えない（段は既存の規則で外れる）。
+          if (removedPositions) {
+            await removedPositions.redo();
+            await refreshDeletedRows();
+          }
           const ids = liveEdgeIds;
           for (const id of ids) {
             await deleteUserEdge(id);
           }
           if (ids.length > 0) {
             setUserEdges((prev) => prev.filter((u) => !ids.includes(u.id)));
-          }
-          if (removedPositions) {
-            await removedPositions.redo();
-            await refreshDeletedRows();
           }
           for (const f of cap.frames) {
             await deleteFrame(f.id);
