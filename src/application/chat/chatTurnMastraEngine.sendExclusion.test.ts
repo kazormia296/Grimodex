@@ -305,6 +305,20 @@ it("列で待つ間に除外が変われば、その要求を送らずに 1 回�
   expect(announce).toHaveBeenCalledOnce();
 });
 
+it("最初の照合と、列で待つ間の別々の除外を合わせて送る", async () => {
+  check.mockImplementationOnce(async (_sources, omitted) => {
+    omitted.codex.add("person");
+    return changed;
+  });
+  excludeNext({ notes: "note" });
+  await expect(run().outcome).resolves.toMatchObject({ kind: "completed" });
+  expect(sent().map(({ loop }) => loop.fallbackSystem)).toEqual([
+    "土台／person 無し",
+    "土台／person 無し／note 無し",
+  ]);
+  expect(announce).toHaveBeenCalledOnce();
+});
+
 it.each([
   ["Agent の回", {}],
   ["Agent オフの回", { stream }],
@@ -555,27 +569,19 @@ describe.each([
         systemCacheSegments: prepared.cacheSegments ?? null,
         systemVolatileTail: prepared.volatileTail ?? null,
       });
-      if (change === "suppress → hidden") {
-        try {
-          await expect(outcome).rejects.toMatchObject(unconfirmed);
-          expect(mocks.start).toHaveBeenCalledOnce();
-          expect(context.onSendAccepted).not.toHaveBeenCalled();
-          expect(toast.warning).not.toHaveBeenCalled();
-        } finally {
-          useCodexStore.setState({ completionTargets: [] });
-        }
-        return;
-      }
-      await expect(outcome).resolves.toMatchObject({ kind: "completed" });
-      expect(sent()).toHaveLength(1);
-      const [request] = sent();
+      await expect(outcome)
+        .resolves.toMatchObject({ kind: "completed" })
+        .finally(() => useCodexStore.setState({ completionTargets: [] }));
+      expect(sent()).toHaveLength(change === "suppress → hidden" ? 2 : 1);
+      const request = sent().at(-1);
       expect(request.fullyInjectedIds).toEqual(["friend"]);
       expect(request.messages[0].content).toContain("が出航。");
       expect(request.loop.fallbackSystem).toBe(request.messages[0].content);
       expect(JSON.stringify(request)).not.toContain(entry.summary);
       expect(JSON.stringify(request).includes("リノカ")).toBe(
-        contextMode === "suppress",
+        change === "suppress",
       );
+      expect(toast.warning).toHaveBeenCalledOnce();
       expect(context.onSendAccepted).toHaveBeenCalledWith(
         expect.objectContaining({ prompt: request.messages[0].content }),
       );

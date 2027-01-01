@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
+import type { SQL } from "drizzle-orm";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -149,7 +151,20 @@ let relations: {
   relationType: string;
 }[] = [];
 vi.mock("@/db/client", () => ({
-  db: { select: () => ({ from: () => ({ where: async () => people }) }) },
+  db: {
+    select: () => ({
+      from: () => ({
+        // id を指定した読み取りでは、実際の DB と同じく、ほかの項目を返さない。
+        where: async (condition: SQL) => {
+          const { params } = new SQLiteSyncDialect().sqlToQuery(condition);
+          const ids = params.filter((param) => param !== projectId);
+          return ids.length
+            ? people.filter(({ id }) => ids.includes(id))
+            : people;
+        },
+      }),
+    }),
+  },
 }));
 vi.mock("@/features/ai-context/sendExclusion", { spy: true });
 import { checkSendExclusions } from "@/features/ai-context/sendExclusion";
@@ -794,21 +809,128 @@ it.each(["mentioned", "suppress"])(
   },
 );
 
-it("本文の言及：手動のみで組み直した後に除外へ変われば送らない", async () => {
+it("本文の言及：手動のみで組み直した後に除外へ変われば、名前も消して送る", async () => {
   people = [person("always")];
   vi.mocked(loadSceneContent).mockResolvedValueOnce(mentionBody("の航路"));
   vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
     people = [person("hidden")];
   });
-  await expect(
-    dispatch(request(), undefined, () => {
-      people = [person("suppress")];
-    }),
-  ).rejects.toMatchObject({ aiVisibilityUnconfirmed: true });
-  expect(sent).toHaveLength(0);
-  expect(beginAiAuditExecution).toHaveBeenCalledOnce();
+  await dispatch(request(), undefined, () => {
+    people = [person("suppress")];
+  });
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain("の航路");
+  expect(sent[0].text).not.toMatch(/リノカ|CODEX_ONLY/);
+  expect(beginAiAuditExecution).toHaveBeenCalledTimes(2);
   expect(cancelAiAuditExecution).toHaveBeenCalledOnce();
-  expect(toast.warning).not.toHaveBeenCalled();
+  expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("chat.context.decisionSummary", { count: 1 }),
+    expect.anything(),
+  );
+});
+
+it("本文の言及：別の項目への言及があっても、監査の前と途中の除外を合わせて送る", async () => {
+  load("always");
+  const friend = { ...person("suppress"), id: "friend", name: "仲間" };
+  people = [person("always"), friend];
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(
+    mentionBody("と歩く。").replace('"person"', '"friend"'),
+  );
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden"), friend];
+  });
+  await dispatch(request(), undefined, () => {
+    saved = note("hidden");
+  });
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain("@仲間と歩く。");
+  expect(sent[0].text).not.toMatch(/リノカ|CODEX_ONLY/);
+  expect(sent[0].text).not.toContain(old);
+});
+
+it.each(["場面の会話", "項目の会話"])(
+  "本文の言及：本文の見出しと同じ行が指定場面にあっても、予算で残った名前を照合する（%s）",
+  async (kind) => {
+    const focus = { ...person("mentioned"), id: "focus", name: "主題" };
+    people = [focus, person("suppress")];
+    const other = makeNodeData({ id: "other", nodeType: "scene", projectId });
+    useTreeStore.setState({ nodes: [scene, other] });
+    const body = JSON.parse(mentionBody("が前置き。"));
+    for (const text of ["### シーン本文", "海へ出た。".repeat(3000)])
+      body.content.push({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      });
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[other.id, JSON.stringify(body)]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...(kind === "項目の会話" ? codexRequest() : request()),
+        ...(kind === "項目の会話" && { scopeAnchorId: focus.id }),
+        includeBodies: false,
+        mentionedSceneIds: [other.id],
+        budget: { contextWindow: 4096, deliveryMode: "cache" },
+      },
+      undefined,
+      () => {
+        people = [focus, person("hidden")];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカが前置き。");
+    expect(prepared.sendSources?.codexIds).toContain("person");
+    expect(sent[0].text).toContain("が前置き。");
+    expect(sent[0].text).not.toContain("リノカ");
+  },
+);
+
+it.each([16384, 4096])(
+  "本文の言及：糸の主題の本文も照合し、除外した名前を消す（窓 %i）",
+  async (contextWindow) => {
+    people = [person("suppress")];
+    usePlotThreadStore.setState({
+      threads: [{ id: "thread", projectId, title: "糸" }] as never,
+      links: [
+        { id: "link", threadId: "thread", sceneId: scene.id, nodeId: scene.id },
+      ] as never,
+    });
+    const tail = contextWindow === 4096 ? "海へ出た。".repeat(3000) : "";
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[scene.id, mentionBody("が糸の主題。" + tail)]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...request(),
+        effectiveSceneId: null,
+        chatScope: "project",
+        threadFocus: { threadId: "thread", title: "糸" } as never,
+        budget: { contextWindow, deliveryMode: "cache" },
+      },
+      undefined,
+      () => {
+        people = [person("hidden")];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカが糸の主題。");
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    // 組み直しでも、準備した範囲より後の本文は足さない。
+    const [kept] = sent[0].text.match(/が糸の主題。(海へ出た。)*/)!;
+    expect(prepared.prompt).toContain(`@リノカ${kept}`);
+    expect(sent[0].text).not.toContain("リノカ");
+  },
+);
+
+it("本文の言及：開いている常時のノートは、場面の欄とノートの欄の両方から名前を消す", async () => {
+  people = [person("suppress")];
+  saved = { ...note("always"), content: mentionBody("が出航する。") };
+  useTreeStore.setState({ nodes: [scene, saved] });
+  const prepared = await dispatch(request("note"), undefined, () => {
+    people = [person("hidden")];
+  });
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  expect(count(prepared.prompt, "@リノカが出航する。")).toBe(2);
+  expect(sent[0].text).toContain("が出航する。");
+  expect(sent[0].text).not.toContain("リノカ");
 });
 
 it("本文の言及：最初の監査中に手動のみ、次の監査中に除外へ移ったら再送しない", async () => {
