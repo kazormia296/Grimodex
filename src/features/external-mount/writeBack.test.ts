@@ -540,6 +540,8 @@ describe("描画できない本文の書き戻し", () => {
   });
 
   it("描画できない本文の場面は、file に触れず、書き戻しを失敗として残す", async () => {
+    // 控えがある（前回の書込みと同じ原文）。直す前は空の行で上書きしてしまう形。
+    rememberDiskContent(sceneId, uri, "原文");
     scheduleWriteBack(sceneId, uri, '{"type":"doc",');
 
     await expect(flushAllWriteBacksStrict()).rejects.toThrow();

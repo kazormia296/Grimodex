@@ -612,4 +612,11 @@ describe("pmJsonToMarkdownForWrite", () => {
       pmJsonToMarkdownForWrite('{"type":"doc","content":[null]}'),
     ).toThrow();
   });
+
+  it.each(['{"type":"paragraph"}', "[]", "1"])(
+    "doc でない本文（%s）は投げる（段落の形で書き戻さない）",
+    (json) => {
+      expect(() => pmJsonToMarkdownForWrite(json)).toThrow();
+    },
+  );
 });
