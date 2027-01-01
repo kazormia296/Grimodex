@@ -69,4 +69,57 @@ describe("mergeAuthorship（まとめる範囲の出どころ）", () => {
     const unknown = mark("unknown");
     expect(mergeAuthorship([null, unknown])).toBe(unknown);
   });
+
+  // 優先される印を先頭、後ろ、印なしの前後に置いて、並びで決めていないことを押さえる。
+  it("先頭が人でも、後ろの AI を選ぶ（[人, AI]）", () => {
+    const ai = mark("ai", { model: "m1" });
+    expect(mergeAuthorship([mark("human"), ai])).toBe(ai);
+  });
+
+  it("先頭が不明でも、後ろの AI を選ぶ（[不明, AI]）", () => {
+    const ai = mark("ai", { model: "m1" });
+    expect(mergeAuthorship([mark("unknown"), ai])).toBe(ai);
+  });
+
+  it("後ろが印なしでも、先頭の AI を選ぶ（[AI, 印なし]）", () => {
+    const ai = mark("ai", { model: "m1" });
+    expect(mergeAuthorship([ai, null])).toBe(ai);
+  });
+
+  it("後ろが印なしでも、先頭の不明を選ぶ（[不明, 印なし]）", () => {
+    const unknown = mark("unknown");
+    expect(mergeAuthorship([unknown, null])).toBe(unknown);
+  });
+
+  it("先頭が不明でも、後ろの人より不明を選ぶ（[不明, 人]）", () => {
+    const unknown = mark("unknown");
+    expect(mergeAuthorship([unknown, mark("human")])).toBe(unknown);
+  });
+
+  it("後ろが人でも、先頭の人の印を選ぶ（[人, 人]）と、後ろの人は選ばない", () => {
+    const first = mark("human", { timestamp: "t1" });
+    expect(mergeAuthorship([first, mark("human", { timestamp: "t2" })])).toBe(
+      first,
+    );
+  });
+
+  it("先頭が AI なら、後ろの人を選ばず AI（[AI, 人]）", () => {
+    const ai = mark("ai", { model: "m1" });
+    expect(mergeAuthorship([ai, mark("human")])).toBe(ai);
+  });
+
+  it("先頭が AI なら、後ろの不明を選ばず AI（[AI, 不明]）", () => {
+    const ai = mark("ai", { model: "m1" });
+    expect(mergeAuthorship([ai, mark("unknown")])).toBe(ai);
+  });
+
+  it("人の印の後ろに印なしが来ても、人の印を返す（[人, 印なし]）", () => {
+    const human = mark("human", { timestamp: "t1" });
+    expect(mergeAuthorship([human, null])).toBe(human);
+  });
+
+  it("手動の印（manualOverride）の AI も、並びに関係なく AI の印として返す", () => {
+    const manualAi = mark("ai", { model: "m1", manualOverride: true });
+    expect(mergeAuthorship([manualAi, mark("human")])).toBe(manualAi);
+  });
 });
