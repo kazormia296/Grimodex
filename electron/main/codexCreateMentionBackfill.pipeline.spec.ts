@@ -713,7 +713,7 @@ it.each([
     );
     const name = "作り直す前";
     const { id } = await createProjectSnapshot({ name });
-    await useCodexStore.getState().remove(alice);
+    await withoutReservation(() => useCodexStore.getState().remove(alice));
     await settledWithout(alice);
     await restoreProjectSnapshot(id, name, { scopes: ["codex"] });
     // 復元の後は画面を読み直すので、作品を開いた時の補いが走る。

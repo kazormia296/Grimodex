@@ -36,6 +36,7 @@ const h = vi.hoisted(() => ({
     activeChatSceneId: null as string | null,
     fileBacked: false,
     electron: false,
+    fingerprint: "fingerprint",
   },
   saveSceneContent: vi.fn(async () => ({
     placedBeatPreview: null,
@@ -169,7 +170,7 @@ vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
   upsertSceneBodyMentions: h.upsertSceneBodyMentions,
 }));
 vi.mock("@/features/codex/bodyMentionIndexState", () => ({
-  readBodyMentionFingerprint: async () => "fingerprint",
+  readBodyMentionFingerprint: async () => h.state.fingerprint,
   recordBodyMentionScans: h.recordBodyMentionScans,
 }));
 vi.mock("@/features/codex/api", () => ({
@@ -780,6 +781,28 @@ describe("persistSceneBody — DB-native scene", () => {
           updatedAt: "2026-07-13T00:00:01.000Z",
         },
       ],
+    );
+  });
+
+  it("走査の途中で指紋が変わっても、走査の前の指紋で印を書く", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    h.state.fingerprint = "before";
+    h.upsertSceneBodyMentions.mockImplementationOnce(async () => {
+      h.state.fingerprint = "later";
+    });
+    try {
+      await persistSceneBody("scene-1", fakeDoc);
+      await vi.waitFor(() =>
+        expect(h.recordBodyMentionScans).toHaveBeenCalledOnce(),
+      );
+    } finally {
+      h.state.fingerprint = "fingerprint";
+    }
+    expect(h.recordBodyMentionScans).toHaveBeenCalledWith(
+      "proj-1",
+      "before",
+      expect.any(Array),
     );
   });
 

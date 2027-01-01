@@ -1,11 +1,11 @@
-//! 本文の言及の索引が、項目や場面の作り直しを見分けるための値。
+//! 本文の言及の索引が、項目の作り直しと版の復元を見分けるための値。
 
 use rusqlite::{params, Connection};
 
 /// renderer（`bodyMentionIndexState.ts`）が、走査済みの印の指紋に含める設定の鍵。
 pub const BODY_MENTION_GENERATION_KEY: &str = "internal.codex.bodyMentionGeneration";
 
-/// 項目か場面の行を入れ直した取引の中で、作品の世代の値を変える。
+/// 項目の行を入れる取引と、本文か項目の範囲の版の復元の取引の中で、作品の世代の値を変える。
 ///
 /// 項目を削除すると、その項目の言及の行も消える。同じ id と呼び名で入れ直すと、
 /// 呼び名の組は走査した時と同じになり、印だけでは言及が欠けたことが分からない。
