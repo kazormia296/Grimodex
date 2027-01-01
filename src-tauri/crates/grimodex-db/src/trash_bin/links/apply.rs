@@ -500,6 +500,29 @@ impl Owner<'_> {
             {
                 return self.reference(name, row, outcome);
             }
+            "planPosition" if self.kind == "scene" => {
+                let (Some(plan), Some(thread), Some(version)) = (
+                    key(row, "plan_id"),
+                    key(row, "thread_id"),
+                    row["version"].as_i64(),
+                ) else {
+                    return invalid;
+                };
+                if !shape(row, 4) || row["after_node_id"] != self.original {
+                    return invalid;
+                }
+                if let Some(reason) = self.peer("plot_threads", thread)? {
+                    return Ok(Some(reason));
+                }
+                match crate::plot_threads::plans::restore_plan_position_in_tx(
+                    conn, project, thread, plan, id, version,
+                )? {
+                    // 削除後に作者が編集・移動・削除した予定は知らせに含めない。
+                    Some(NOT_RESTORED) => return Ok(None),
+                    Some(reason) => return Ok(Some(reason)),
+                    None => 1,
+                }
+            }
             "plot" | "plotBranch" | "plotStart" | "plotEnd" if self.kind == "scene" => {
                 let (column, threads): (_, &[&str]) = match name {
                     "plot" => ("node_id", &["thread_id"]),

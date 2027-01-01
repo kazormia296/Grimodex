@@ -160,6 +160,24 @@ pub fn list(db: &Database, project_id: &str) -> anyhow::Result<Vec<Value>> {
     Ok(rows.into_iter().map(Value::Object).collect())
 }
 
+pub(crate) fn restore_plan_position_in_tx(
+    conn: &Connection,
+    project: &str,
+    thread: &str,
+    plan: &str,
+    scene: &str,
+    captured_version: i64,
+) -> anyhow::Result<Option<&'static str>> {
+    let changed = conn.execute(
+        "UPDATE plot_thread_plans SET after_node_id = ?1, version = version + 1,
+                updated_at = datetime('now')
+         WHERE id = ?2 AND thread_id = ?3 AND version = ?4 AND after_node_id IS NULL
+           AND thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?5)",
+        params![scene, plan, thread, captured_version, project],
+    )?;
+    Ok((changed == 0).then_some("notRestored"))
+}
+
 pub fn validate_after_node(
     conn: &Connection,
     thread_id: &str,
