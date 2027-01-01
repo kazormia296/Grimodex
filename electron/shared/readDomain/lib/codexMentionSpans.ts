@@ -300,6 +300,14 @@ export function escapeHtmlText(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
+export function hasMentionSpan(html: string): boolean {
+  for (const match of html.matchAll(/<span\s/gi)) {
+    const tag = readTag(html, match.index);
+    if (tag?.attrs.get("data-type")?.toLowerCase() === "mention") return true;
+  }
+  return false;
+}
+
 export function mentionIdsInHtml(html: string): string[] {
   const ids = new Set<string>();
   replaceMentionSpansInHtml(html, (id) => {
@@ -324,8 +332,12 @@ export function mentionSearchSecrets(html: string): string[] {
 
 export function replaceMentionSpansInHtml(
   html: string,
-  mentionText: (id: string | null) => string,
-  options?: { dropSemanticLinks?: boolean; escapeTextLt?: boolean },
+  mentionText: (id: string | null, htmlOffset: number) => string,
+  options?: {
+    dropSemanticLinks?: boolean;
+    escapeTextLt?: boolean;
+    dropSceneMentions?: boolean;
+  },
   onHidden?: (value: string) => void,
 ): string {
   const dropped: boolean[] = [];
@@ -348,7 +360,7 @@ export function replaceMentionSpansInHtml(
       if (rejected || isBrokenMention(html, i)) {
         // 言及の終わりを決められないため、ここから末尾まで隠す。
         onHidden?.(html.slice(i));
-        replace(i, html.length, mentionText(null));
+        replace(i, html.length, mentionText(null, output.length + i - from));
         break;
       }
       const end = brokenSpanEnd(html, i);
@@ -382,7 +394,7 @@ export function replaceMentionSpansInHtml(
     const id = tag.attrs.get("data-id") || null;
     const kind = tag.attrs.get("data-kind") ?? "codex";
     const { close, cut } = findMentionEnd(bodyStart);
-    if (close && kind === "scene") {
+    if (close && kind === "scene" && !options?.dropSceneMentions) {
       // 場面名は伏せる対象でない。中へ進み、中の言及も同じ規則で判定する。
       dropped.push(false);
       i = tag.end;
@@ -391,7 +403,14 @@ export function replaceMentionSpansInHtml(
     onHidden?.(html.slice(bodyStart, cut));
     const end = close ? close.end + 1 : cut;
     // 閉じていない言及と未知の kind は、番号を使わない。
-    replace(i, end, mentionText(close && kind === "codex" ? id : null));
+    replace(
+      i,
+      end,
+      mentionText(
+        close && kind === "codex" ? id : null,
+        output.length + i - from,
+      ),
+    );
     i = end - 1;
   }
   return output + html.slice(from);

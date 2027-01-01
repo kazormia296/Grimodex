@@ -1,4 +1,13 @@
-/** 注釈位置・入力ハッシュ・検索候補の照合には従来の text ノードだけを使う。 */
+import {
+  escapeHtmlText,
+  hasMentionSpan,
+  mentionIdsInHtml,
+  replaceMentionSpansInHtml,
+} from "./codexMentionSpans.js";
+import { isStoredBodyHtml } from "./storedBodyHtml.js";
+import { htmlText } from "./storedHtmlText.js";
+
+/** doc の注釈位置・入力ハッシュ・検索候補の照合には従来の text ノードだけを使う。 */
 export function prosemirrorToText(content: string): string {
   return toPlainText(content, false);
 }
@@ -28,6 +37,14 @@ function mayContainMention(content: string): boolean {
   );
 }
 
+function isHtmlBody(body: string): boolean {
+  return (
+    typeof body === "string" &&
+    !body.trimStart().startsWith("{") &&
+    (isStoredBodyHtml(body) || hasMentionSpan(body))
+  );
+}
+
 function toPlainText(
   content: string,
   includeRubyBase: boolean,
@@ -38,7 +55,29 @@ function toPlainText(
     return extractText(JSON.parse(content), includeRubyBase, names, onMention);
   } catch {
     // 壊れた doc の保存ラベルや ID を平文として AI に渡さない。
-    return names && mayContainMention(content) ? "" : content;
+    if (names && mayContainMention(content)) return "";
+    if (!isHtmlBody(content)) return content;
+
+    // 手入力の同名の文字列と区別するため、置換した @ の位置を平文化まで引き継ぐ。
+    const mentions = onMention && new Map<number, string>();
+    const html = replaceMentionSpansInHtml(
+      content,
+      (id, at) => {
+        const name = id && names?.get(id);
+        if (!id || !name) return "";
+        mentions?.set(at, id);
+        return `@${escapeHtmlText(name).replaceAll("'", "&#39;")}`;
+      },
+      { dropSceneMentions: true },
+    );
+    return htmlText(
+      html,
+      mentions &&
+        ((at, offset) => {
+          const id = mentions.get(at);
+          if (id) onMention?.(id, offset);
+        }),
+    );
   }
 }
 
@@ -71,7 +110,7 @@ function codexId({ attrs }: ProseMirrorNode): string | undefined {
   if (typeof attrs?.id === "string" && attrs.id) return attrs.id;
 }
 
-/** 保存された doc の content だけをたどり、本文全体で重複を除く。 */
+/** doc の content と旧形式の HTML から項目の言及を集め、本文全体で重複を除く。 */
 export function mentionIdsInDocs(bodies: Iterable<string>): string[] {
   const ids = new Set<string>();
   function visit(node: ProseMirrorNode) {
@@ -83,11 +122,12 @@ export function mentionIdsInDocs(bodies: Iterable<string>): string[] {
     }
   }
   for (const body of bodies) {
-    if (!mayContainMention(body)) continue;
+    const html = isHtmlBody(body);
+    if (!html && !mayContainMention(body)) continue;
     try {
       visit(JSON.parse(body));
     } catch {
-      // 旧形式の平文は言及を持たない。
+      if (html) for (const id of mentionIdsInHtml(body)) ids.add(id);
     }
   }
   return [...ids];

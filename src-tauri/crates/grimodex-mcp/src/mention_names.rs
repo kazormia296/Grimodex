@@ -5,7 +5,7 @@
 //! 条件に合わない物、無い物、別の作品の物は空にする（名前を出さない）。
 //! 言及を 1 件ずつ引かず、読む文字列の全部から id を集めて、まとめて引く。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params_from_iter, Connection};
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::convert::prosemirror_to_markdown;
 use crate::db::{CODEX_BASE_VISIBLE, NODE_AI_VISIBLE};
 use crate::tools::mention_spans::strip_mentions_with;
-use crate::tools::snippets::is_stored_html;
+use crate::tools::snippets::{is_stored_html, snippet_html_text_named};
 
 /// 一度に引く id の数（SQL の変数の上限より小さく保つ）。
 const CHUNK: usize = 400;
@@ -72,14 +72,14 @@ impl MentionNames {
         *children = next;
     }
 
-    /// 保存された本文（doc JSON）を、言及を今の名前にした Markdown にする。
-    /// doc JSON でない本文は、そのまま返す。
+    /// doc JSON は Markdown、旧形式の HTML は断片と同じ平文で読む。
     pub(crate) fn body_markdown(&self, raw: String) -> String {
         match serde_json::from_str::<Value>(&raw) {
             Ok(mut doc) => {
                 self.resolve_doc(&mut doc);
                 prosemirror_to_markdown(&doc)
             }
+            Err(_) if is_html_body(&raw) => snippet_html_text_named(&raw, Some(self)),
             Err(_) => raw,
         }
     }
@@ -111,15 +111,34 @@ fn mention_ref(node: &Value) -> Option<(String, bool)> {
     Some((id, scene))
 }
 
+/// ブロックで始まらない本文は、断片の読み取りが言及と認めた span がある時だけ HTML。
+fn is_html_body(text: &str) -> bool {
+    if is_stored_html(text) {
+        return true;
+    }
+    if text.trim_start().starts_with('{') || !text.contains('<') {
+        return false;
+    }
+    let found = Cell::new(false);
+    strip_mentions_with(
+        text,
+        Some(&|_, _| {
+            found.set(true);
+            None
+        }),
+    );
+    found.get()
+}
+
 /// 文字列の中の言及の (id, 場面か) を集める。doc JSON と保存された HTML の両方を読む。
 fn collect_refs(text: &str, refs: &RefCell<HashSet<(String, bool)>>) {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         if value.is_object() {
             collect_doc_refs(&value, refs);
-            return;
         }
+        return;
     }
-    if is_stored_html(text) {
+    if is_html_body(text) {
         strip_mentions_with(
             text,
             Some(&|id, scene| {
