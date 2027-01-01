@@ -36,12 +36,13 @@ fn assert_not_found(result: Result<Value, Value>) {
     assert_eq!(error["message"], "event not found");
 }
 
-fn journal_counts(w: &Work) -> (i64, i64) {
+fn journal_counts(w: &Work) -> (i64, i64, i64) {
     w.db()
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM undo_journal), (SELECT COUNT(*) FROM change_events)",
+            "SELECT (SELECT COUNT(*) FROM undo_journal), (SELECT COUNT(*) FROM change_events),
+                    (SELECT COUNT(*) FROM idempotency_requests)",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap()
 }

@@ -11765,6 +11765,7 @@ fn replay_idempotent_event(
     }
 }
 
+/// 出来事が無い時にだけ呼ぶ。同じ MCP の更新の、保存済みの結果だけを返す。
 pub fn agent_event_update_replay(
     db: &Database,
     payload: &AgentEventUpdatePayload,
@@ -11780,6 +11781,7 @@ pub fn agent_event_update_replay(
     )
 }
 
+/// 出来事が無い時にだけ呼ぶ。同じ MCP の参加者の設定の、保存済みの結果だけを返す。
 pub fn agent_event_participants_replay(
     db: &Database,
     payload: &AgentEventParticipantsPayload,
@@ -13024,6 +13026,7 @@ fn replay_event_journal(
     })
 }
 
+/// 出来事が無い時にだけ呼ぶ。在る時は、今の結び付きも照合する writer を使う。
 pub fn agent_scene_event_replay(
     db: &Database,
     payload: &AgentSceneEventPayload,
