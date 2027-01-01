@@ -18,6 +18,7 @@ import {
   type MastraUiToolName,
 } from "@/../electron/shared/mastraUiToolDefinitions";
 import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
+import { classifyStreamEnd } from "@/../electron/shared/chatStreamEnd";
 import {
   isMastraAgentTurnProvider,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
@@ -324,6 +325,10 @@ function toAgentLoopResult(
     outputTruncated:
       typeof response.stopReason === "string" &&
       isTruncatedStopReason(response.stopReason),
+    ...(typeof response.stopReason === "string" &&
+    classifyStreamEnd(response.stopReason) !== "normal"
+      ? { endedEarly: true }
+      : {}),
     stoppedReason: loopResult?.stoppedReason ?? "completed",
   };
 }

@@ -5,6 +5,7 @@ import {
 } from "../../../../electron/shared/chatDisplayTurn";
 import { SHOW_FIGURE } from "../../../../electron/shared/chatFigureTool";
 import { SHOW_PAGE } from "../../../../electron/shared/chatPageTool";
+import { classifyStreamEnd } from "../../../../electron/shared/chatStreamEnd";
 import type {
   AgentLLMResponse,
   AgentMessagePayload,
@@ -117,6 +118,11 @@ export interface AgentLoopResult {
   tokensOut: number | null;
   /** 最後の provider 応答が出力上限で切られた。 */
   outputTruncated: boolean;
+  /**
+   * 最後の応答が普通の終わりでない時だけ true（断り・内容の制限・途中の中断・出力の上限、
+   * 上限の知らせの後も道具を呼ぶ応答）。作り直しの元の返答を残すかの判定に使う。
+   */
+  endedEarly?: boolean;
   /**
    * ループがなぜ止まったか。"limit_*" のとき UI は「続行」ボタンを出し、
    * ユーザーが新しい予算でターンを再開できるようにする。
@@ -238,6 +244,7 @@ export async function runAgentLoop(
     finalText: string,
     finalThinkingBlocks: ThinkingBlock[],
     outputTruncated = false,
+    endedEarly = false,
   ): AgentLoopResult => ({
     finalText,
     toolCallRecords,
@@ -248,6 +255,7 @@ export async function runAgentLoop(
     tokensOut,
     // 停止を求められた turn の途中で切れた応答は、打ち切りとして扱わない。
     outputTruncated: outputTruncated && !aborted && !options.shouldAbort?.(),
+    ...(endedEarly ? { endedEarly } : {}),
     stoppedReason: aborted ? "aborted" : (limitReason ?? "completed"),
   });
 
@@ -270,24 +278,21 @@ export async function runAgentLoop(
     const currentThinkingBlocks = extractThinkingBlocks(response.blocks);
 
     const truncated = isTruncatedStopReason(response.stopReason);
-    if (response.stopReason === "end_turn" || truncated) {
-      return result(textContent, currentThinkingBlocks, truncated);
-    }
-
-    if (response.stopReason !== "tool_use") {
-      return result(textContent, currentThinkingBlocks);
-    }
+    const finish = () =>
+      result(
+        textContent,
+        currentThinkingBlocks,
+        truncated,
+        classifyStreamEnd(response.stopReason) !== "normal",
+      );
+    if (response.stopReason !== "tool_use") return finish();
 
     // Process tool_use blocks
     const toolUses = extractToolUses(response.blocks);
-    if (toolUses.length === 0) {
-      return result(textContent, currentThinkingBlocks);
-    }
+    if (toolUses.length === 0) return finish();
 
     // If limit was already inserted and LLM still wants tools, stop
-    if (limitMessageInserted) {
-      return result(textContent, currentThinkingBlocks);
-    }
+    if (limitMessageInserted) return finish();
 
     // Append assistant message with tool_uses (and thinking blocks) to conversation
     const assistantToolUses: ToolUseBlock[] = toolUses.map((tu) => ({

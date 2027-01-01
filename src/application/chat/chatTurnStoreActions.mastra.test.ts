@@ -2760,62 +2760,67 @@ describe("Mastra の道具だけの返答の保存", () => {
     },
   );
 
+  /** 送る文に「控え」のノートを入れ、送る直前の照合ではそのノートを確かめられない回。 */
+  function sendWithUnreadableNote(codexIds: string[] = []) {
+    useChatStore.setState({
+      refreshContextLayers: useChatStore.getInitialState().refreshContextLayers,
+    });
+    const announce = vi.fn();
+    const system = (text: string) => ({
+      prompt: text,
+      cacheSegments: [text],
+      volatileTail: "",
+    });
+    const unregister = registerChatContextPreparation({
+      ...chatContextPreparationComposition,
+      prepare: async () =>
+        bindChatSendSources(
+          {
+            ...system("土台と控え"),
+            privacy: "private" as const,
+            totalTokens: 1,
+            layers: [],
+            contextPlan: {} as never,
+            detectedEntries: [],
+            alwaysEntries: [],
+            fullyInjectedIds: [],
+            stableContextIds: [],
+            recalledMessages: [],
+            scopeAnchor: null,
+            projectOutline: undefined,
+            chapterOutlines: [],
+            authority: { chronicleRevision: 0 },
+          },
+          {
+            projectId: session.projectId,
+            codexIds,
+            notes: {
+              ids: ["note"],
+              effectiveSceneId: session.nodeId,
+              inputPinnedEntryIds: [],
+              mentionedSceneIds: [],
+              mentionedCodexIds: [],
+            },
+            without: ({ notes }) => system(`土台（${[...notes]} 無し）`),
+            announce,
+          },
+        ),
+    });
+    onTestFinished(unregister);
+    vi.spyOn(tree, "listNodes").mockRejectedValue(new Error("read failed"));
+    return announce;
+  }
+
   it.each(["Agent", "Agent オフ", "直接の送信"])(
     "%s：送る前に外した資料は、送る文にも送信文の控えにも入れない",
     async (mode) => {
       const agentMode = mode === "Agent";
       mastraMocks.agentOffOpen = mode === "Agent オフ";
-      useChatStore.setState({
-        agentMode,
-        refreshContextLayers:
-          useChatStore.getInitialState().refreshContextLayers,
-      });
-      const announce = vi.fn();
-      const system = (text: string) => ({
-        prompt: text,
-        cacheSegments: [text],
-        volatileTail: "",
-      });
-      const unregister = registerChatContextPreparation({
-        ...chatContextPreparationComposition,
-        prepare: async () =>
-          bindChatSendSources(
-            {
-              ...system("土台と控え"),
-              privacy: "private" as const,
-              totalTokens: 1,
-              layers: [],
-              contextPlan: {} as never,
-              detectedEntries: [],
-              alwaysEntries: [],
-              fullyInjectedIds: [],
-              stableContextIds: [],
-              recalledMessages: [],
-              scopeAnchor: null,
-              projectOutline: undefined,
-              chapterOutlines: [],
-              authority: { chronicleRevision: 0 },
-            },
-            {
-              projectId: session.projectId,
-              codexIds: [],
-              notes: {
-                ids: ["note"],
-                effectiveSceneId: session.nodeId,
-                inputPinnedEntryIds: [],
-                mentionedSceneIds: [],
-                mentionedCodexIds: [],
-              },
-              without: ({ notes }) => system(`土台（${[...notes]} 無し）`),
-              announce,
-            },
-          ),
-      });
       onTestFinished(() => {
         mastraMocks.agentOffOpen = false;
-        unregister();
       });
-      vi.spyOn(tree, "listNodes").mockRejectedValue(new Error("read failed"));
+      useChatStore.setState({ agentMode });
+      const announce = sendWithUnreadableNote();
       const saved = vi
         .spyOn(chatApi, "saveMessagePrompt")
         .mockResolvedValue(undefined);
@@ -2855,6 +2860,73 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(legacy.runAgentLoop).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["長さの上限で切れた", "作者が止めた"])(
+    "資料を外して送った再生成が途中で終わった（%s）時は、元の返事を残し、途中の本文と送った文だけを足す",
+    async (how) => {
+      const announce = sendWithUnreadableNote();
+      const saved = vi
+        .spyOn(chatApi, "saveMessagePrompt")
+        .mockResolvedValue(undefined);
+      const stopped = how === "作者が止めた";
+      respond({ finalText: "途中", toolCallRecords: [] }, () => {
+        reply("途中");
+        if (!stopped)
+          return {
+            kind: "completed",
+            turnId: "00000000-0000-4000-8000-000000000001",
+            executionId: "00000000-0000-4000-8000-000000000002",
+            response: { blocks: [], stopReason: "max_tokens" },
+            loopResult: {
+              ...loop,
+              finalText: "途中",
+              toolCallRecords: [],
+              usage: {
+                totalTokens: 1,
+                tokensIn: null,
+                tokensOut: null,
+                cost: null,
+              },
+            },
+          };
+        stopButton();
+        throw new Error("MASTRA_AGENT_TURN_CANCELLED");
+      });
+      await send(true);
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      const [request] = mastraMocks.start.mock.calls[0]!;
+      expect(JSON.stringify(request)).not.toContain("土台と控え");
+      expect(announce).toHaveBeenCalledOnce();
+      expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+      expect(
+        useChatStore.getState().messages.map(({ content }) => content),
+      ).toEqual([user.content, original.content, "途中"]);
+      expect(savedAssistants().map(([, , content]) => content)).toEqual([
+        "途中",
+      ]);
+      expect(JSON.parse(lastReply().metadata!)).toMatchObject(
+        stopped ? { stopped: true } : { output_truncated: true },
+      );
+      expect(
+        saved.mock.calls.map(([id, row]) => [id, row.systemPrompt]),
+      ).toEqual([[user.id, request.messages[0].content]]);
+    },
+  );
+
+  it("除外の設定を読めずに送らなかった再生成は、元の返事も保存済みの行も変えない", async () => {
+    const announce = sendWithUnreadableNote(["person"]);
+    respond({ finalText: "answer", toolCallRecords: [] });
+    await send(true);
+    expect(mastraMocks.start).not.toHaveBeenCalled();
+    expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    expect(announce).not.toHaveBeenCalled();
+    expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+    expect(savedAssistants()).toEqual([]);
+    expect(useChatStore.getState().messages).toEqual([user, original]);
+    expect(useChatStore.getState().error).toBe(
+      i18next.t("aiVisibility.unconfirmed"),
+    );
+  });
 
   it.each([
     ["ai-novelist", "spiko_ultra", "v1", null],
@@ -4340,6 +4412,62 @@ describe("Mastra の道具だけの返答の保存", () => {
           .filter((message) => message.role !== "system")
           .map((message) => message.content),
       ).toEqual([user.content, "new reply", "次の質問"]);
+    },
+  );
+
+  it.each([
+    ["refusal", "completed"],
+    ["max_tokens", "completed"],
+    ["content_filter", "completed"],
+    ["tool_use", "limit_calls"],
+  ] as const)(
+    "書き込みが済んでいても、普通に答え終わらない再生成（%s）は旧返答を残し、次の送信に入れない",
+    async (stopReason, stoppedReason) => {
+      const write = {
+        name: "update_event",
+        params: { id: "e" },
+        resultSummary: "Updated event e",
+        tokensUsed: 1,
+      };
+      useChatStore.setState({ messages: [user, original] });
+      respond({}, () => ({
+        kind: "completed",
+        turnId: "00000000-0000-4000-8000-000000000001",
+        executionId: "00000000-0000-4000-8000-000000000002",
+        response: { blocks: [], stopReason },
+        loopResult: {
+          ...loop,
+          finalText: "途中の本文",
+          toolCallRecords: [write],
+          stoppedReason,
+          usage: {
+            totalTokens: 1,
+            tokensIn: null,
+            tokensOut: null,
+            cost: null,
+          },
+        },
+      }));
+      await useChatStore.getState().regenerate(original.id);
+      expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+      expect(
+        useChatStore.getState().messages.map(({ content }) => content),
+      ).toEqual([user.content, original.content, "途中の本文"]);
+      expect(JSON.parse(savedAssistants()[0]![3]!.metadata!)).toEqual({
+        tool_calls: [write],
+        ...(stopReason === "max_tokens"
+          ? { output_truncated: true }
+          : { stop_reason: "other" }),
+      });
+      respond({ finalText: "次の返事" });
+      await useChatStore.getState().sendMessage("次の質問");
+      const request = mastraMocks.start.mock.calls.at(-1)![0];
+      const history: { role: string; content: string }[] = request.messages;
+      expect(
+        history
+          .filter((message) => message.role !== "system")
+          .map((message) => message.content),
+      ).toEqual([user.content, original.content, "次の質問"]);
     },
   );
 
