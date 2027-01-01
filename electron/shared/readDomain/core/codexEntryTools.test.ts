@@ -662,7 +662,15 @@ describe("assembleCodexEntry の fail-closed", () => {
       assembleCodexEntry(
         entry,
         { summary: "公開文", content: "{}", released: true, mode: "mentioned" },
-        [{ id: "d", name: "詳細", includeInContext: 1, version: 0 }],
+        [
+          {
+            id: "d",
+            name: "詳細",
+            fieldType: "text",
+            includeInContext: 1,
+            version: 0,
+          },
+        ],
         [
           {
             id: "v",
