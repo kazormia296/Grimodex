@@ -65,10 +65,16 @@ export async function maybeRunSummarization(
     return messages;
   }
 
-  const candidates = selectSummarizationCandidates(eligibleMessages, l5Budget);
-  if (candidates.length === 0) return messages;
+  const selected = selectSummarizationCandidates(eligibleMessages, l5Budget);
+  if (selected.length === 0) return messages;
 
   try {
+    // 途中で失敗した返答のように DB に無い行は、要約の元として保存できない。要約を頼む前に外す。
+    const savedIds = new Set(
+      (await chatApi.listMessages(sessionId)).map((message) => message.id),
+    );
+    const candidates = selected.filter((message) => savedIds.has(message.id));
+    if (candidates.length === 0 || !isAuthorized()) return messages;
     const generation = await chatApi.getSummaryGeneration(sessionId);
     if (!isAuthorized()) return messages;
     const previousSummary = getPreviousSummaryText(summaries);

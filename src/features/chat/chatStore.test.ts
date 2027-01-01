@@ -8216,6 +8216,7 @@ describe("useChatStore", () => {
         agentMode: false,
         ragEnabled: false,
       });
+      mockListMessages.mockResolvedValue(history);
       vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
         responseReservation: 1,
         l1: 1,
@@ -10541,6 +10542,7 @@ describe("useChatStore", () => {
           agentMode: false,
           ragEnabled: false,
         });
+        mockListMessages.mockResolvedValue(useChatStore.getState().messages);
         vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
           responseReservation: 1,
           l1: 1,
@@ -10733,7 +10735,7 @@ describe("useChatStore", () => {
         expect(markerIndex).toBeLessThan(ids.indexOf("left-empty"));
       });
 
-      it("会話を開いたまま続けても、次の要約は保存済みの行だけから作り、送信のたびに作り直さない", async () => {
+      it("会話を開いたまま続けても、次の要約は保存済みの行だけから作る", async () => {
         const saved = new Set<string>();
         const rowsFrom = (name: string) =>
           Array.from({ length: 5 }, (_, index) => [
@@ -10748,6 +10750,11 @@ describe("useChatStore", () => {
               `${name}-assistant-${index}`,
             ),
           ]).flat();
+        // 途中で失敗した返答は、DB に無いまま一覧に並ぶ。
+        const unsaved = [
+          makeMessage("user", "unsaved-user", "unsaved-user"),
+          makeMessage("assistant", "unsaved-assistant", "unsaved-assistant"),
+        ];
         const summaries: ChatSummary[] = [];
         vi.mocked(chatApi.listSummaries).mockImplementation(async () => [
           ...summaries,
@@ -10782,9 +10789,14 @@ describe("useChatStore", () => {
             name === "past" ? null : useChatStore.getState().messages;
           setupSummarizationTurn();
           if (shown)
-            useChatStore.setState({ messages: [...shown, ...rowsFrom(name)] });
-          for (const { id } of useChatStore.getState().messages)
-            if (!id.startsWith("summary-")) saved.add(id);
+            useChatStore.setState({
+              messages: [...shown, ...unsaved, ...rowsFrom(name)],
+            });
+          const rows = useChatStore
+            .getState()
+            .messages.filter(({ id }) => !/^(summary|unsaved)-/.test(id));
+          for (const { id } of rows) saved.add(id);
+          mockListMessages.mockResolvedValue(rows);
           await useChatStore.getState().sendMessage(`${name} の質問`);
         }
         await continueWith("past");
@@ -10795,6 +10807,12 @@ describe("useChatStore", () => {
           expect.arrayContaining(["past-assistant-0"]),
           expect.arrayContaining(["later-assistant-0"]),
         ]);
+        expect(
+          useChatStore
+            .getState()
+            .messages.find(({ id }) => id === "unsaved-assistant")
+            ?.isSummarized,
+        ).toBeFalsy();
         const calls = vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls;
         expect(calls).toHaveLength(2);
         // 前の要約は、行としてではなく、保存済みの要約として 1 回だけ渡す。
@@ -13292,6 +13310,7 @@ describe("useChatStore", () => {
         makeMessage("user", `user-${index}`, `user-${index}`),
         makeMessage("assistant", `assistant-${index}`, `assistant-${index}`),
       ]).flat();
+      mockListMessages.mockResolvedValue(history);
       vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
         responseReservation: 1,
         l1: 1,
