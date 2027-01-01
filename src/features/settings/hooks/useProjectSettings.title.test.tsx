@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useEffect, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ProjectCategory } from "../categories/ProjectCategory";
 import {
@@ -18,11 +19,18 @@ import {
 } from "./projectMetadataWriteQueue";
 import { useProjectSettings } from "./useProjectSettings";
 
-const { updateProject } = vi.hoisted(() => ({
+const { updateProject, quiescence } = vi.hoisted(() => ({
+  quiescence: { open: true },
   updateProject: vi.fn(async (id: string, patch: { title?: string }) => {
     if (patch.title === "") throw new Error("empty title");
     return { id };
   }),
+}));
+vi.mock("@/application/lifecycle/quiescenceLease", async (original) => ({
+  ...(await original<
+    typeof import("@/application/lifecycle/quiescenceLease")
+  >()),
+  canScheduleQuiescenceMutation: () => quiescence.open,
 }));
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
@@ -54,11 +62,25 @@ vi.mock("@/prompts/englishLoaderPort", () => ({
 }));
 
 afterEach(() => {
+  quiescence.open = true;
   cleanup();
   _resetProjectMetadataWritesForTests();
   vi.useRealTimers();
   vi.clearAllMocks();
 });
+
+// 設定の画面と同じく、Escape で閉じると中身を外す（入力欄は焦点のまま消える）。
+function EscapeHarness() {
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, []);
+  return open ? <ProjectCategory /> : null;
+}
 
 async function openTitle() {
   render(<ProjectCategory />);
@@ -184,4 +206,66 @@ it("日本語の変換中に全部消しても元の題を差し込まない", a
   fireEvent.compositionEnd(input, { data: "新" });
   expect(input.value).toBe("新");
   expect(scheduledTitles()).toEqual(["しん", "新"]);
+});
+
+it("静止中に空のまま離れても戻し先は残り、静止が明けて閉じる時に予約する", async () => {
+  render(<EscapeHarness />);
+  const input = await screen.findByDisplayValue<HTMLInputElement>("元の題");
+  input.focus();
+  const user = userEvent.setup();
+  await user.keyboard("{End}{Backspace}{Backspace}{Backspace}");
+  expect(input.value).toBe("");
+  quiescence.open = false;
+  fireEvent.blur(input);
+  quiescence.open = true;
+  await user.keyboard("{Escape}");
+  expect(scheduledTitles()).toEqual(["元の", "元", "元の題"]);
+  await act(flushProjectMetadataWrites);
+  expect(updateProject).toHaveBeenLastCalledWith("p1", { title: "元の題" });
+});
+
+it("空のまま Escape で閉じても、焦点が入った時の題を予約する", async () => {
+  render(<EscapeHarness />);
+  const input = await screen.findByDisplayValue<HTMLInputElement>("元の題");
+  input.focus();
+  const user = userEvent.setup();
+  await user.keyboard("{End}{Backspace}{Backspace}{Backspace}");
+  expect(input.value).toBe("");
+  await user.keyboard("{Escape}");
+  expect(input.isConnected).toBe(false);
+  expect(scheduledTitles()).toEqual(["元の", "元", "元の題"]);
+  await act(flushProjectMetadataWrites);
+  expect(updateProject).toHaveBeenLastCalledWith("p1", { title: "元の題" });
+});
+
+it("保存に失敗した題が残っていても、空のまま Escape で閉じると元の題で置き換える", async () => {
+  render(<EscapeHarness />);
+  const input = await screen.findByDisplayValue<HTMLInputElement>("元の題");
+  input.focus();
+  const user = userEvent.setup();
+  updateProject.mockRejectedValueOnce(new Error("disk full"));
+  input.select();
+  await user.keyboard("新");
+  await act(async () => {
+    await expect(flushProjectMetadataWrites()).rejects.toThrow("disk full");
+  });
+  expect(screen.getByText("未保存")).toBeVisible();
+  input.select();
+  await user.keyboard("{Delete}");
+  expect(input.value).toBe("");
+  await user.keyboard("{Escape}");
+  await act(flushProjectMetadataWrites);
+  expect(updateProject).toHaveBeenCalledTimes(2);
+  expect(updateProject).toHaveBeenLastCalledWith("p1", { title: "元の題" });
+});
+
+it("空でない題のまま Escape で閉じても、余計な予約を出さない", async () => {
+  render(<EscapeHarness />);
+  const input = await screen.findByDisplayValue<HTMLInputElement>("元の題");
+  input.focus();
+  const user = userEvent.setup();
+  input.select();
+  await user.keyboard("新");
+  await user.keyboard("{Escape}");
+  expect(scheduledTitles()).toEqual(["新"]);
 });
