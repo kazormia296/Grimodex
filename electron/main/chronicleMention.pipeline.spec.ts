@@ -1,11 +1,19 @@
 // @vitest-environment happy-dom
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  constants,
+  copyFileSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { NAPI_COMMANDS, type NapiBackendLike } from "../shared/ipcContract.js";
 import { bindRendererAuthorityForIpc } from "./ipc.js";
+import type { NarrativeFreshnessBackendLike } from "./narrativeFreshness.js";
+import type { NarrativeMaintenanceBackendLike } from "./narrativeMaintenance.js";
 
 vi.mock("@grimodex/scan-contract", () =>
   vi.importActual("../../packages/scan-contract/src/index.ts"),
@@ -32,14 +40,39 @@ vi.mock("@/features/chat/modelRouting", async (original) => ({
 const renderer = (path: string) => import(/* @vite-ignore */ path);
 
 it("今の名前で送った文の ID から作った出来事を実 Native で承認する", async () => {
+  await extractAndApprove("single");
+});
+
+const cases = [
+  ["same", "今の名前と同じ言及"],
+  ["renamed", "名前が変わった言及"],
+  ["sentence", "空になった言及だけの文"],
+  ["window", "空になった言及だけの窓"],
+] as const;
+
+it.each(cases)(
+  "%s: %s を含む抽出の両場面で承認した出来事を索引の材料に使える",
+  async (mode) => {
+    await extractAndApprove(mode);
+  },
+);
+
+async function extractAndApprove(mode: "single" | (typeof cases)[number][0]) {
   const { Backend } = createRequire(import.meta.url)(
     "../native/grimodex-node/grimodex-node.node",
-  ) as { Backend: new (appData: string) => NapiBackendLike };
+  ) as {
+    Backend: new (appData: string) => NapiBackendLike &
+      NarrativeFreshnessBackendLike &
+      Pick<NarrativeMaintenanceBackendLike, "runNarrativeMaintenanceCycle"> & {
+        discoverNarrativeMaintenanceWork(reason: string): Promise<string>;
+      };
+  };
   const root = realpathSync(mkdtempSync(join(tmpdir(), "chronicle-mention-")));
   const backend = new Backend(root);
   const projectId = "default-project";
   const workspacePath = join(root, "workspace");
-  const sceneId = "bell";
+  const sceneIds = mode === "single" ? ["bell"] : ["bell", "gate"];
+  send.mockClear();
   try {
     await backend.openWorkspace(workspacePath);
     const run = (cmd: string, args: Record<string, unknown>) =>
@@ -55,6 +88,20 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
       "@/application/narrative-extraction/mentionExtraction.testSupport",
     );
     await backend.retryNarrativeLegacyBackfill!({ projectId });
+    if (mode !== "single") {
+      // 通常の保守で索引の準備に必要な切替を抽出前に済ませる。
+      await backend.runNarrativeFreshnessCycle!();
+      const { pages, workspaceBinding } = JSON.parse(
+        await backend.discoverNarrativeMaintenanceWork("before-cutover"),
+      );
+      await backend.runNarrativeMaintenanceCycle!({
+        work: pages[0].work,
+        wakeProjectIds: [],
+        workspaceBinding,
+      });
+      const cycle = await backend.runNarrativeFreshnessCycle!();
+      expect(cycle && JSON.parse(cycle).cutoverNotReady).not.toBe(true);
+    }
     await run(
       "codex_create",
       bindRendererAuthorityForIpc(
@@ -78,29 +125,47 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
         1,
       ),
     );
-    const content = sceneBody([mention("楓"), "の鐘が鳴る。"]);
-    await run(
-      "tree_node_create",
-      bindRendererAuthorityForIpc(
+    const bell = () => {
+      if (mode === "sentence")
+        return sceneBody([mention("楓", "codex", "missing")], ["鐘が鳴る。"]);
+      if (mode === "window") {
+        // 最初の窓の右の文脈も言及だけにする。
+        return sceneBody(
+          [mention("楓".repeat(5800), "codex", "missing")],
+          [mention("葉".repeat(240), "codex", "missing")],
+          ["鐘が鳴る。"],
+        );
+      }
+      return sceneBody([
+        mention(mode === "same" ? "梓" : "楓"),
+        "の鐘が鳴る。",
+      ]);
+    };
+    for (const [index, sceneId] of sceneIds.entries()) {
+      await run(
         "tree_node_create",
-        {
-          payload: {
-            projectId,
-            requestId: "create",
-            eventUid: "event",
-            sessionId: "session",
-            origin: "human",
-            id: sceneId,
-            parentId: null,
-            nodeType: "scene",
-            title: "鐘",
-            sortOrder: "a0",
-            content,
+        bindRendererAuthorityForIpc(
+          "tree_node_create",
+          {
+            payload: {
+              projectId,
+              requestId: `create-${sceneId}`,
+              eventUid: `event-${sceneId}`,
+              sessionId: "session",
+              origin: "human",
+              id: sceneId,
+              parentId: null,
+              nodeType: "scene",
+              title: index ? "門" : "鐘",
+              sortOrder: `a${index}`,
+              content: index ? sceneBody(["門が開く。"]) : bell(),
+            },
           },
-        },
-        1,
-      ),
-    );
+          1,
+        ),
+      );
+    }
+    if (mode !== "single") await backend.runNarrativeFreshnessCycle!();
     const { setCurrentWorkspaceIdentity } = await renderer(
       "@/runtime/workspaceIdentity",
     );
@@ -110,7 +175,7 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
     const { loadProjectNarrativeSourceRows } = await renderer(
       "@/features/tree/api",
     );
-    const [row] = await loadProjectNarrativeSourceRows(projectId, [sceneId]);
+    const rows = await loadProjectNarrativeSourceRows(projectId, sceneIds);
     const { buildNarrativeCorpusSnapshot } = await renderer(
       "@/features/narrative-extraction/source/buildSnapshot",
     );
@@ -118,12 +183,13 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
       snapshotId: "snapshot-bell",
       language: "ja",
       origin: { kind: "grimodex-project", projectId },
-      documents: [
-        {
+      documents: sceneIds.map((sceneId, orderIndex) => {
+        const row = rows[orderIndex];
+        return {
           sourceKey: `project:scene:${sceneId}`,
           parentSourceKey: null,
           title: row.title,
-          orderIndex: 0,
+          orderIndex,
           proseMirrorJson: row.content,
           origin: {
             kind: "project-node",
@@ -133,17 +199,33 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
             sourceUpdatedAt: row.updatedAt,
             sourceUri: null,
           },
-        },
-      ],
+        };
+      }),
       omissions: [],
-      createdAt: row.updatedAt,
+      createdAt: rows[0].updatedAt,
     });
     expect(built.ok).toBe(true);
     const audit = await renderer("@/features/ai-audit/api");
     send.mockImplementation(async (messages, context) => {
       const prompt = messages.at(-1).content;
-      expect(prompt).toContain("@梓の鐘が鳴る。");
-      const text = extractionReply(prompt);
+      expect([
+        "narrative_observation_extract",
+        "narrative_event_synthesize",
+      ]).toContain(context.pathId);
+      const gate = mode !== "single" && prompt.includes("門が開く。");
+      if (!gate && (mode === "sentence" || mode === "window")) {
+        expect(prompt).toContain("鐘が鳴る。");
+        if (context.pathId === "narrative_observation_extract") {
+          expect(prompt.match(/"evidenceRef":/gu)).toHaveLength(1);
+          expect(prompt).toContain('"text":""}');
+        }
+      } else if (!gate) {
+        expect(prompt).toContain("@梓の鐘が鳴る。");
+      }
+      const reply = extractionReply(prompt);
+      const text = gate
+        ? reply.replaceAll("鐘が鳴る", "門が開く").replace("鐘の音", "開門")
+        : reply;
       const metadata = {
         ...context.metadata,
         ...(await context.onResolvedRouteMetadata(
@@ -179,7 +261,7 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
     const result = await runChronicleExtractionCoordinator(
       {
         projectId,
-        sceneIds: [sceneId],
+        sceneIds,
         folderId: "folder-bell",
         language: "ja",
         authority: {
@@ -198,22 +280,66 @@ it("今の名前で送った文の ID から作った出来事を実 Native で�
         }),
       },
     );
-    expect(result.savedProposals).toHaveLength(1);
-    const { proposalId, revisionId } = result.savedProposals[0];
-    expect(
-      await run("narrative_extraction_append_human_decision", {
-        payload: {
+    if (mode === "window") {
+      const { stageReceipts } = JSON.parse(
+        await backend.narrativeExtractionGetRunReviewBundle({
           projectId,
           runId: result.runId,
-          proposalId,
-          revisionId,
-          decision: "approved",
-        },
-      }),
-    ).toMatchObject({ status: "approved" });
+        }),
+      );
+      expect(
+        stageReceipts.filter(
+          (r: { terminalStatus: string }) => r.terminalStatus === "skipped",
+        ),
+      ).toHaveLength(1);
+    }
+    expect(send).toHaveBeenCalledTimes(sceneIds.length * 2);
+    expect(result.savedProposals).toHaveLength(sceneIds.length);
+    for (const { proposalId, revisionId } of result.savedProposals) {
+      expect(
+        await run("narrative_extraction_append_human_decision", {
+          payload: {
+            projectId,
+            runId: result.runId,
+            proposalId,
+            revisionId,
+            decision: "approved",
+          },
+        }),
+      ).toMatchObject({ status: "approved" });
+    }
+    if (mode === "single") return;
+    await backend.runNarrativeFreshnessCycle!();
+    for (const sceneId of sceneIds) {
+      const page = JSON.parse(
+        await backend.narrativeExtractionListSceneProposals!({
+          projectId,
+          sceneId,
+        }),
+      );
+      expect(page.items).toHaveLength(1);
+      const [item] = page.items;
+      expect(item.reviewState).toBe("approved");
+      expect(item.otherSceneIds).toEqual([]);
+      expect
+        .soft(item.relatedUse.reasons, sceneId)
+        .not.toContain("material-unavailable");
+    }
   } finally {
     vi.unstubAllGlobals();
-    await backend.shutdownWorkspaceLifecycle?.();
-    rmSync(root, { recursive: true, force: true });
+    const closed = JSON.parse(await backend.shutdownWorkspaceLifecycle!());
+    expect(closed.status).toBe("closed");
+    try {
+      const dir = process.env.GRIMODEX_CHRONICLE_MENTION_DB_DIR;
+      if (dir && mode !== "single") {
+        copyFileSync(
+          join(workspacePath, "grimodex.db"),
+          join(dir, `${mode}.db`),
+          constants.COPYFILE_EXCL,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
-});
+}
