@@ -437,14 +437,19 @@ function splitNovelBody(
   }
 
   for (const line of lines) {
-    // Only a bare run of the same marker, at least as long, closes a fence.
-    const delimiter = useFences ? /^ {0,3}(`{3,}|~{3,})/.exec(line) : null;
+    // フェンスは場面の本文の中でだけ開く。バッククォートの行は囲みの開き。
+    // 「~」だけの行は小説の場面の区切りに使われるので開かない。~~~ に言語名が
+    // 付いた行だけは開く。閉じるのは同じ記号だけの行（長さは同じか長い）。
+    const delimiter = useFences ? /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line) : null;
     if (delimiter) {
       const marker = delimiter[1];
-      const rest = line.slice(delimiter[0].length);
+      const rest = delimiter[2];
       if (fence) {
         if (marker.startsWith(fence) && /^[ \t]*$/.test(rest)) fence = "";
-      } else if (marker[0] === "~" || !rest.includes("`")) {
+      } else if (
+        currentScene &&
+        (marker[0] === "`" ? !rest.includes("`") : rest.trim() !== "")
+      ) {
         fence = marker;
       }
     }
