@@ -1,5 +1,7 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
+import { isElectron } from "@/lib/shell";
+import { readAiVisibleForeshadowIds } from "@/../electron/shared/readDomain/core/foreshadowTools";
 import {
   getNode,
   loadSceneContent,
@@ -806,7 +808,20 @@ const READ_PORTS: Pick<
   // foreshadow の ports は wire を返すだけ（組み立ては core）。arrow の中で読むことで試験の mock が効く。
   native: {
     fts: (args) => invoke("fts_search", args),
-    foreshadowOpen: (args) => readOpenForeshadowWire(args.projectId),
+    foreshadowOpen: async ({ projectId }) => {
+      const wire = await readOpenForeshadowWire(projectId);
+      if (isElectron()) return wire;
+      // ブラウザーの Drizzle 分岐は Native の一覧と違い、仕掛けの場所で絞っていない。
+      const visible = await readAiVisibleForeshadowIds(db, projectId);
+      const { foreshadows, setups } = wire as {
+        foreshadows: { id: string }[];
+        setups: unknown[];
+      };
+      return {
+        foreshadows: foreshadows.filter((f) => visible.has(f.id)),
+        setups,
+      };
+    },
     foreshadowListWithLabels: (args) =>
       readForeshadowListWithLabelsWire(args.projectId),
   },
@@ -1386,10 +1401,10 @@ async function updateForeshadowTool(
       input,
       ...foreshadowOptions(authorization, context),
     );
-    // 読み直しが得られない更新では、題や欄が無いことがある。無い欄は返さず、summary は ID で言い表す。
+    // 題は入力にあるときだけ返し、更新後の読み直しで得た題を使わない。
     const content = {
       id: item.id,
-      ...(item.title !== undefined ? { title: item.title } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
       ...(item.payoffConfirmed !== undefined
         ? { payoffConfirmed: item.payoffConfirmed }
         : {}),
@@ -1399,7 +1414,7 @@ async function updateForeshadowTool(
     return {
       name: "update_foreshadow",
       content,
-      summary: `Updated foreshadow '${item.title ?? item.id}'`,
+      summary: `Updated foreshadow '${input.title ?? item.id}'`,
       tokensUsed: countTokens(json),
     };
   } catch (e) {

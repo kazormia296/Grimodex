@@ -31,6 +31,21 @@ function scriptedClient(answers: Record<string, unknown[][]> = {}): {
   const client: CoreReadDbClient = async (sql, params, method) => {
     captured.push({ sql, params, method });
     const table = /from "([a-z_]+)"/u.exec(sql)?.[1] ?? "";
+    if (
+      table === "foreshadows" &&
+      sql.includes('left join "foreshadow_setups"')
+    ) {
+      return {
+        rows: (answers[table] ?? []).map(([id]) => [
+          id,
+          null,
+          null,
+          null,
+          null,
+          null,
+        ]),
+      };
+    }
     return { rows: answers[table] ?? [] };
   };
   return { client, captured };
@@ -597,8 +612,8 @@ describe("createReadExecutors", () => {
           plot_threads: [["t1", "Thread", "d", "a0"]],
           plot_thread_scene_links: [["n1", "develop", "", "a0"]],
           // get_foreshadow_detail: a foreshadow (every column, in the schema's order) with a
-          // payoff scene, so that its three statements (the foreshadow, its setups joined to
-          // the scenes, the payoff scene) are all sent.
+          // payoff scene, so that its four statements (the foreshadow, its setups joined to
+          // the scenes, the payoff scene, the placements of its setups) are all sent.
           foreshadows: [
             [
               "n1",

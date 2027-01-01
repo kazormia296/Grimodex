@@ -15,6 +15,7 @@
 
 use anyhow::Result;
 use grimodex_core::summary_document::summary_for_ai;
+use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use rusqlite::{Connection, OptionalExtension};
@@ -339,14 +340,14 @@ fn collect_scene_foreshadows(
     // list_open_foreshadows uses for setup counting. A foreshadow planted
     // multiple times in one scene still yields ONE context entry (the
     // earliest setup's kind wins), otherwise it spams the payload.
-    let mut setup_stmt = conn.prepare(
+    let mut setup_stmt = conn.prepare(&format!(
         "SELECT f.id, f.title, f.intent, f.load_bearing, s.kind
          FROM foreshadow_setups s
          JOIN foreshadows f ON f.id = s.foreshadow_id
          WHERE s.scene_id = ?1 AND f.project_id = ?2
-           AND f.abandoned = 0 AND s.is_orphan = 0
-         ORDER BY s.created_at",
-    )?;
+           AND f.abandoned = 0 AND s.is_orphan = 0 AND {FORESHADOW_VISIBLE_TO_AI}
+         ORDER BY s.created_at"
+    ))?;
     let setups = setup_stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
         Ok(SceneForeshadowRef {
             foreshadow_id: row.get(0)?,
@@ -365,12 +366,12 @@ fn collect_scene_foreshadows(
         }
     }
 
-    let mut payoff_stmt = conn.prepare(
+    let mut payoff_stmt = conn.prepare(&format!(
         "SELECT id, title, intent, load_bearing
-         FROM foreshadows
+         FROM foreshadows f
          WHERE payoff_scene_id = ?1 AND project_id = ?2
-           AND abandoned = 0",
-    )?;
+           AND abandoned = 0 AND {FORESHADOW_VISIBLE_TO_AI}"
+    ))?;
     let payoffs = payoff_stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
         Ok(SceneForeshadowRef {
             foreshadow_id: row.get(0)?,
