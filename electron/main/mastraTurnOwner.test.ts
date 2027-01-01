@@ -162,6 +162,7 @@ import type {
   MastraSummaryRoleInput,
 } from "./mastra/agentRuntime.js";
 import type {
+  AgentRoute,
   AgentAuditRequest,
   AgentWireArgs,
   AgentWireResponse,
@@ -5646,8 +5647,27 @@ describe("M4 read bindings (T-b)", () => {
       const history: SavedMessage[] = [];
       const steps = memoryStepMocks(request.chatMessageId);
       // 保存した行を次の回に送るのは、要約が働く回。
+      const {
+        provider,
+        model,
+        endpointId,
+        apiVariant,
+        expectedOllamaEndpoint,
+      } = request.route;
+      const summaryRoute: AgentRoute = {
+        provider,
+        model,
+        endpointId,
+        apiVariant,
+        expectedOllamaEndpoint,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        webSearch: null,
+      };
       const { summary, backend: observations } = summaryMemoryFixture({
-        route: request.route,
+        route: summaryRoute,
         audit: createRecordingAudit({
           expectedWorkspacePath: "/fixture",
           projectId: request.projectId,
