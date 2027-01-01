@@ -498,9 +498,7 @@ fn a_body_anchor_move_drops_the_legacy_row_and_an_identical_save_keeps_it() {
 
     let before = db
         .with_conn(|conn| {
-            Ok(crate::narrative_extraction::collect_aggregate_snapshot(
-                conn, &project, &fid,
-            )?)
+            crate::narrative_extraction::collect_aggregate_snapshot(conn, &project, &fid)
         })
         .expect("snapshot before the move");
     save_test_anchors(
@@ -515,9 +513,7 @@ fn a_body_anchor_move_drops_the_legacy_row_and_an_identical_save_keeps_it() {
     .expect("move the payoff in the body");
     let after = db
         .with_conn(|conn| {
-            Ok(crate::narrative_extraction::collect_aggregate_snapshot(
-                conn, &project, &fid,
-            )?)
+            crate::narrative_extraction::collect_aggregate_snapshot(conn, &project, &fid)
         })
         .expect("snapshot after the move");
     // The aggregate changes here on master too (the root range moved), so a journal
