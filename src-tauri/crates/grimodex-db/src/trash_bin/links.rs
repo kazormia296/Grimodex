@@ -33,7 +33,7 @@ const NEW_LINKS: &[&str] = &[
 
 fn notice_kind(name: &str) -> &str {
     match name {
-        "plotBranch" | "plotStart" | "plotEnd" => "plot",
+        "plotBranch" | "plotStart" | "plotEnd" | "planPosition" => "plot",
         _ => name,
     }
 }
@@ -118,7 +118,7 @@ impl Snapshot {
                 "foreshadow" | "setups" | "payoffs" | "payoffScene" | "payoffSupport" => {
                     ("foreshadows", "foreshadow_id")
                 }
-                "plot" | "plotStart" | "plotEnd" => ("plot_threads", "thread_id"),
+                "plot" | "plotStart" | "plotEnd" | "planPosition" => ("plot_threads", "thread_id"),
                 "plotBranch" => ("plot_threads", ""),
                 "phaseAnchor" | "childEntry" => ("codex_entries", "entry_id"),
                 "snippetScene" => ("snippets", "snippet_id"),
@@ -289,6 +289,7 @@ pub(crate) fn capture(
                 ("plotBranch", "SELECT * FROM plot_thread_branches WHERE at_node_id=?1"),
                 ("plotStart", "SELECT id AS thread_id,start_node_id FROM plot_threads WHERE start_node_id=?1"),
                 ("plotEnd", "SELECT id AS thread_id,end_node_id FROM plot_threads WHERE end_node_id=?1"),
+                ("planPosition", "SELECT id AS plan_id,thread_id,after_node_id,version FROM plot_thread_plans WHERE after_node_id=?1"),
                 ("sceneEvent", "SELECT * FROM scene_events WHERE scene_id=?1"),
                 ("phaseAnchor", "SELECT id AS phase_id,entry_id,anchor_node_id FROM codex_entry_phases WHERE anchor_node_id=?1"),
                 ("snippetScene", "SELECT id AS snippet_id,scene_id FROM snippets WHERE scene_id=?1"),

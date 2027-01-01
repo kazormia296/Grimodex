@@ -431,7 +431,7 @@ fn undo_node(
     )
 }
 
-fn undo_scene(db: &Database, deleted: &Value) -> anyhow::Result<()> {
+pub(super) fn undo_scene(db: &Database, deleted: &Value) -> anyhow::Result<()> {
     let undone = undo_node(db, deleted, "s", "scene", None, "a0")?;
     assert_eq!(undone["skippedLinks"], json!([]));
     Ok(())

@@ -429,9 +429,13 @@ fn plot_thread_plan_writes_reject_references_and_imports() {
     }
 }
 
+/// 作者がゴミ箱から場面を戻した時に、消える前の位置へ返す呼出し（trash_bin/links/apply.rs）だけを通す。予定の中身は書かない。
 #[test]
 fn plot_thread_plan_writes_have_no_callers_outside_the_plans_module() -> anyhow::Result<()> {
     use std::path::Path;
+    // The call path is assembled at run time so that this file is not itself a caller.
+    let module = "plans";
+    let plan_position_restore = format!("crate::plot_threads::{module}::restore_plan_position_in_tx(");
 
     let db = Path::new(env!("CARGO_MANIFEST_DIR"));
     let tauri = db.ancestors().nth(2).expect("src-tauri");
@@ -485,6 +489,11 @@ fn plot_thread_plan_writes_have_no_callers_outside_the_plans_module() -> anyhow:
                 continue;
             }
             let source = std::fs::read_to_string(&path)?;
+            let source = if path.ends_with("trash_bin/links/apply.rs") {
+                source.replace(&plan_position_restore, "")
+            } else {
+                source
+            };
             assert!(
                 !references_plot_thread_plans(&source, path == plot_threads),
                 "{} references plot thread plans",
