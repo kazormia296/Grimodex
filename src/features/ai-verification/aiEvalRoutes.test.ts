@@ -1,0 +1,530 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { expect, it } from "vitest";
+import { AI_EVAL_ROUTES, type AiEvalRoute } from "./aiEvalRoutes.testSupport";
+import { AI_PATHS } from "./aiPathRegistry";
+import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN as rendererOpen } from "@/application/chat/mastraAgentTurnProductGate";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const read = (ref: string) => readFileSync(join(root, ref), "utf8");
+const live = /\.live\.test\.tsx?$/u;
+const baseline = "scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs";
+const measure = "scripts/quality/identity-review-load/run-measure-b.mjs";
+
+const gateRef = "electron/main/mastraAgentTurnGate.ts";
+const gate = ts.createSourceFile(
+  gateRef,
+  read(gateRef),
+  ts.ScriptTarget.Latest,
+);
+
+function gateConstant(name: string) {
+  for (const statement of gate.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (declaration.name.getText(gate) !== name || !declaration.initializer)
+        continue;
+      const value = declaration.initializer;
+      if (ts.isStringLiteral(value)) return value.text;
+      const literal = ts.isAsExpression(value) ? value.expression : value;
+      if (literal.kind === ts.SyntaxKind.TrueKeyword) return true;
+      if (literal.kind === ts.SyntaxKind.FalseKeyword) return false;
+    }
+  }
+  throw new Error(`${gateRef}: ${name}`);
+}
+
+function envName(name: string) {
+  const value = gateConstant(name);
+  if (typeof value !== "string" || !value) throw new Error(name);
+  return value;
+}
+
+const owner = envName("MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV");
+const nonce = envName("MASTRA_AGENT_TURN_CI_NONCE_ENV");
+const mainOpen = gateConstant("MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN");
+if (typeof mainOpen !== "boolean" || owner === nonce) throw new Error(gateRef);
+
+function files(dir: string): string[] {
+  return readdirSync(join(root, dir), { withFileTypes: true }).flatMap(
+    (item) => {
+      if (item.name.startsWith(".") || item.name === "node_modules") return [];
+      const ref = `${dir}/${item.name}`;
+      return item.isDirectory() ? files(ref) : item.isFile() ? [ref] : [];
+    },
+  );
+}
+
+function checkLiveFiles(refs: string[], rows: readonly AiEvalRoute[]) {
+  expect(
+    rows
+      .map((row) => row.sourceRef)
+      .filter((ref) => live.test(ref))
+      .sort(),
+  ).toEqual(refs.filter((ref) => live.test(ref)).sort());
+}
+
+it("src と scripts の live 試験を過不足なく一度ずつ登録する", () => {
+  checkLiveFiles([...files("src"), ...files("scripts")], AI_EVAL_ROUTES);
+});
+
+it("未登録の live 試験を見逃さない", () => {
+  expect(() => checkLiveFiles(["src/new.live.test.tsx"], [])).toThrow();
+});
+
+it("検証先と経路 ID を AI_PATHS と照合する", () => {
+  const ids = new Set(AI_PATHS.map((path) => path.id));
+  const rows = new Map(AI_EVAL_ROUTES.map((row) => [row.sourceRef, row]));
+  expect(rows.size).toBe(AI_EVAL_ROUTES.length);
+  for (const row of AI_EVAL_ROUTES) {
+    expect(row.note.trim(), row.sourceRef).toBeTruthy();
+    if (!row.pathIds.length)
+      expect(row.noPathReason?.trim(), row.sourceRef).toBeTruthy();
+    for (const id of row.pathIds) expect(ids, row.sourceRef).toContain(id);
+  }
+  for (const { id, verifier, testRef } of AI_PATHS) {
+    if (["js-live", "rust-live", "covered-by-agent-loop"].includes(verifier)) {
+      expect(rows.get(testRef ?? "")?.pathIds, `${id}: ${testRef}`).toContain(
+        id,
+      );
+    }
+  }
+});
+
+it("製品から試験専用の経路表を読み込まない", () => {
+  const product = [
+    "src",
+    "electron/main",
+    "electron/preload",
+    "electron/shared",
+  ]
+    .flatMap(files)
+    .filter(
+      (ref) => /\.tsx?$/u.test(ref) && !/\.(test|spec)\.tsx?$/u.test(ref),
+    );
+  expect(
+    product.filter((ref) => read(ref).includes("aiEvalRoutes.testSupport")),
+  ).toEqual([]);
+});
+
+it("直接送信のままにできるのは HTTP の試験だけで、基準待ちは固定評価だけ", () => {
+  for (const row of AI_EVAL_ROUTES) {
+    if (row.followsProduct === "stays-direct") {
+      expect(["direct-http", "rust-direct-http"], row.sourceRef).toContain(
+        row.route,
+      );
+    }
+    if (row.followsProduct === "switch-with-baseline")
+      expect(row.sourceRef).toBe(baseline);
+    // 校閲は Rust から送るので、製品の送り口が変われば試験も替える。
+    if (
+      row.route === "rust-direct-http" &&
+      row.pathIds.some((id) => id.startsWith("post_effect_"))
+    )
+      expect(row.followsProduct, row.sourceRef).toBe("must-switch");
+    expect(row.followsProduct === "retired", row.sourceRef).toBe(
+      row.route === "browser-mock",
+    );
+  }
+});
+
+function inspect(ref: string, source: string) {
+  const file = ts.createSourceFile(ref, source, ts.ScriptTarget.Latest, true);
+  const imports = new Map<string, { name: string; from: string }>();
+  const strings = new Map<string, string>();
+  const fetchNames = new Set(["fetch"]);
+  const calls = new Set<string>();
+  const routes = new Set<AiEvalRoute["route"]>();
+  const proofs = new Set<string>();
+  const env = new Set<string>();
+  const launchEnv = new Set<string>();
+  let helper: string | undefined;
+  const text = (node: ts.Node) =>
+    ts.isStringLiteralLike(node) ? node.text : node.getText(file);
+  const value = (node: ts.Node) =>
+    ts.isIdentifier(node)
+      ? strings.get(node.text)
+      : ts.isStringLiteralLike(node)
+        ? node.text
+        : undefined;
+
+  // 起動時の env、または既存の起動用ビルダーに渡す設定だけを通過の根拠にする。
+  function isLaunchEnv(object: ts.Node) {
+    const parent = object.parent;
+    if (ts.isPropertyAssignment(parent)) return text(parent.name) === "env";
+    if (ts.isCallExpression(parent))
+      return text(parent.expression) === "electronEnv";
+    if (ts.isVariableDeclaration(parent))
+      return /env$/iu.test(text(parent.name));
+    if (ts.isReturnStatement(parent)) {
+      const fn = ts.findAncestor(parent, ts.isFunctionDeclaration);
+      return fn?.name?.text === "buildElectronLaunchEnv";
+    }
+    return false;
+  }
+
+  function visit(node: ts.Node) {
+    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+      const bindings = node.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        const from = text(node.moduleSpecifier);
+        for (const item of bindings.elements) {
+          if (item.isTypeOnly) continue;
+          const name = (item.propertyName ?? item.name).text;
+          imports.set(item.name.text, { name, from });
+          if (/\/mastraAgentTurnGate(?:\.js)?$/u.test(from)) {
+            if (name === "MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV")
+              strings.set(item.name.text, owner);
+            if (name === "MASTRA_AGENT_TURN_CI_NONCE_ENV")
+              strings.set(item.name.text, nonce);
+          }
+        }
+      }
+    }
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      const init = node.initializer;
+      if (ts.isStringLiteralLike(init)) strings.set(text(node.name), init.text);
+      // Anthropic の送信関数は試験用の差し替えがなければ fetch を使う。
+      if (
+        ts.isBinaryExpression(init) &&
+        init.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+        ts.isIdentifier(init.right) &&
+        init.right.text === "fetch"
+      )
+        fetchNames.add(text(node.name));
+    }
+    if (
+      ts.isPropertyAssignment(node) ||
+      ts.isShorthandPropertyAssignment(node)
+    ) {
+      const key = ts.isComputedPropertyName(node.name)
+        ? value(node.name.expression)
+        : text(node.name);
+      if (key === owner || key === nonce) {
+        env.add(key);
+        if (isLaunchEnv(node.parent)) launchEnv.add(key);
+      }
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const left = node.left;
+      const key = ts.isElementAccessExpression(left)
+        ? value(left.argumentExpression)
+        : ts.isPropertyAccessExpression(left)
+          ? left.name.text
+          : undefined;
+      if (key === owner || key === nonce) {
+        env.add(key);
+        if (
+          (ts.isElementAccessExpression(left) ||
+            ts.isPropertyAccessExpression(left)) &&
+          /env$/iu.test(text(left.expression))
+        )
+          launchEnv.add(key);
+      }
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(file);
+      const binding = imports.get(callee);
+      const [first, second] = node.arguments;
+      calls.add(callee);
+      if (binding) {
+        const { name, from } = binding;
+        if (/\/aiLiveHarness$/u.test(from)) {
+          if (name === "runLiveAgent") routes.add("legacy-agent-loop");
+          if (name === "runLiveSingleShot") routes.add("direct-http");
+        }
+        if (name === "runAgentLoop" && /\/agentLoop$/u.test(from))
+          routes.add("legacy-agent-loop");
+        if (name === "sendAnthropicMessages")
+          helper = posix.join(posix.dirname(ref), `${from}.ts`);
+        if (name === "createBrowserMock" && from === "@/lib/browser-mock")
+          calls.add("createBrowserMock:imported");
+      }
+      if (
+        first &&
+        fetchNames.has(callee) &&
+        /^https:\/\/(openrouter\.ai|api\.anthropic\.com)\//u.test(
+          value(first) ?? "",
+        )
+      )
+        routes.add("direct-http");
+      if (
+        callee === "mock.invoke" &&
+        first &&
+        value(first) === "send_chat_message" &&
+        calls.has("createBrowserMock:imported")
+      )
+        routes.add("browser-mock");
+      if (
+        callee === "pageCall" &&
+        second &&
+        value(second) === "chronicle.extract"
+      )
+        calls.add("chronicle.extract");
+      if (
+        (callee === "it" || callee === "test") &&
+        first &&
+        second &&
+        ts.isStringLiteralLike(first)
+      )
+        proofs.add(first.text);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+  return { calls, routes, env, launchEnv, proofs, helper };
+}
+
+type ScriptRow = Pick<AiEvalRoute, "sourceRef" | "route" | "via" | "proof">;
+
+function checkScript(row: ScriptRow, source: string, viaSource?: string) {
+  const { sourceRef, via, route, proof } = row;
+  const entry = inspect(sourceRef, source);
+  const through =
+    via && viaSource !== undefined ? inspect(via, viaSource) : undefined;
+  const { routes } = entry;
+  if (entry.helper || (via && route === "direct-http")) {
+    expect(entry.helper).toBe(via);
+    expect(through?.routes).toEqual(new Set(["direct-http"]));
+  }
+  for (const detected of through?.routes ?? []) routes.add(detected);
+  if (sourceRef === measure || sourceRef === baseline) {
+    const identity = sourceRef === measure;
+    expect(entry.calls).toContain(
+      identity ? "window.identityLoad.bJudge" : "chronicle.extract",
+    );
+    expect(through?.calls).toContain("_electron.launch");
+    expect(via).toBe(
+      posix.join(
+        posix.dirname(sourceRef),
+        identity ? "launcher-common.mjs" : "launcher.mjs",
+      ),
+    );
+  }
+  if (route === "mastra") {
+    expect(
+      [entry.launchEnv, through?.launchEnv].some(
+        (env) => env?.has(owner) && env.has(nonce),
+      ),
+      `${sourceRef}: Mastra の起動用環境変数が不足`,
+    ).toBe(true);
+    expect(proof?.trim()).toBeTruthy();
+    expect([...entry.proofs, ...(through?.proofs ?? [])]).toContain(proof);
+    routes.add("mastra");
+  } else {
+    expect(entry.env.size + (through?.env.size ?? 0)).toBe(0);
+    if (sourceRef === measure || sourceRef === baseline)
+      routes.add("product-direct");
+  }
+  expect(routes, sourceRef).toEqual(new Set([route]));
+}
+
+const rust = {
+  "src-tauri/src/commands/post_effect.rs": {
+    tests: [
+      "intent_drift_live",
+      "review_live",
+      "consistency_with_codex_live",
+      "impact_review_with_diff_live",
+    ],
+    sends: ["call_post_effect_api"],
+  },
+  "src-tauri/crates/grimodex-ai/src/ai_responses.rs": {
+    tests: ["single_shot_live", "tool_call_multiturn_live", "post_effect_live"]
+      .flatMap((name) => [name, `${name}_openrouter`, `${name}_sakana`])
+      .concat("tool_call_live", "web_search_live_openrouter"),
+    sends: ["send", "send_with_tools", "post_effect"],
+  },
+  "src-tauri/crates/grimodex-ai/src/lib.rs": {
+    tests: [
+      "ab_live_openrouter",
+      "ab_live_openai",
+      "ab_live_anthropic",
+      "ab_live_sakana",
+      "fusion_live_openrouter",
+    ],
+    sends: ["send_chat"],
+  },
+};
+
+it("Rust の live 試験と製品を起動する評価も表から漏らさない", () => {
+  expect(
+    AI_EVAL_ROUTES.map((row) => row.sourceRef)
+      .filter((ref) => !live.test(ref))
+      .sort(),
+  ).toEqual([...Object.keys(rust), measure, baseline].sort());
+});
+
+it.each(AI_EVAL_ROUTES)("$sourceRef の送信経路は $route", (row) => {
+  const source = read(row.sourceRef);
+  const via = row.via && read(row.via);
+  if (row.sourceRef.endsWith(".rs")) {
+    expect(row.route).toBe("rust-direct-http");
+    const { tests, sends } = rust[row.sourceRef as keyof typeof rust];
+    for (const name of tests)
+      expect(source).toMatch(new RegExp(`#\\[test\\]\\s+fn ${name}\\(`, "u"));
+    for (const send of sends) expect(source).toContain(`.block_on(${send}(`);
+  } else {
+    checkScript(row, source, via);
+  }
+});
+
+function staleRoutes(
+  rows: readonly AiEvalRoute[],
+  main: boolean,
+  renderer: boolean,
+) {
+  if (!main && !renderer) return [];
+  return rows
+    .filter(
+      ({ route, followsProduct }) =>
+        followsProduct === "must-switch" &&
+        ["product-direct", "legacy-agent-loop", "rust-direct-http"].includes(
+          route,
+        ),
+    )
+    .map((row) => row.sourceRef);
+}
+
+const pending = AI_EVAL_ROUTES.filter(
+  (row) =>
+    row.followsProduct === "switch-with-baseline" && row.route !== "mastra",
+).map((row) => row.sourceRef);
+it(`製品の門が開いたら旧経路を残さない（基準の取り直し待ち: ${pending.join(", ") || "なし"}）`, () => {
+  expect(staleRoutes(AI_EVAL_ROUTES, mainOpen, rendererOpen)).toEqual([]);
+});
+
+it("経路が不明・混在・表と不一致なら拒む（コメントや文字列は呼び出しではない）", () => {
+  const agent = 'import { runLiveAgent as run } from "./aiLiveHarness"; run();';
+  const row = {
+    sourceRef: "sample.live.test.ts",
+    route: "direct-http",
+  } as const;
+  for (const source of [
+    agent,
+    '// fetch(url)\n"runLiveSingleShot()";',
+    'fetch("/local")',
+    'import { runLiveSingleShot } from "./aiLiveHarness";',
+    `${agent} fetch("https://openrouter.ai/api/v1/chat/completions");`,
+  ]) {
+    expect(() => checkScript(row, source)).toThrow();
+  }
+  checkScript({ ...row, route: "legacy-agent-loop" }, agent);
+});
+
+it("診断の送信 helper は import して呼び、実際に提供元へ送る", () => {
+  const row = {
+    sourceRef: "sample.live.test.ts",
+    via: "sender.ts",
+    route: "direct-http",
+  } as const;
+  const entry =
+    'import {sendAnthropicMessages} from "./sender"; sendAnthropicMessages();';
+  const helper =
+    'export function sendAnthropicMessages() { fetch("https://api.anthropic.com/v1/messages"); }';
+  checkScript(row, entry, helper);
+  expect(() => checkScript(row, entry, `// ${helper}`)).toThrow();
+  expect(() =>
+    checkScript(row, entry.replace("./sender", "./other"), helper),
+  ).toThrow();
+});
+
+it("起動 helper が門を開いたら product-direct のままにできない", () => {
+  const row = {
+    sourceRef: measure,
+    via: "scripts/quality/identity-review-load/launcher-common.mjs",
+    route: "product-direct",
+  } as const;
+  const entry = "window.identityLoad.bJudge();";
+  checkScript(row, entry, "_electron.launch({ env: {} });");
+  const via = `_electron.launch({ env: { ${owner}: value, ${nonce}: uuid } });`;
+  expect(() => checkScript(row, entry, via)).toThrow();
+  const proof = "Mastra を通る";
+  checkScript(
+    { ...row, route: "mastra", proof },
+    `${entry} it("${proof}", () => {});`,
+    via,
+  );
+});
+
+it("Mastra の起動には両方の環境変数と通過を確認する試験名が要る", () => {
+  const row = {
+    sourceRef: "sample.live.test.ts",
+    route: "mastra",
+    proof: "Mastra を通る",
+  } as const;
+  const test = `it("${row.proof}", () => {});`;
+  const launch = `launch({ env: { ${owner}: value, ${nonce}: uuid } });`;
+  checkScript(row, launch + test);
+  expect(() => checkScript(row, `// ${launch}\n${test}`)).toThrow();
+  expect(() =>
+    checkScript(row, launch.replace(nonce, "missing") + test),
+  ).toThrow();
+  expect(() =>
+    checkScript({ ...row, proof: undefined }, launch + test),
+  ).toThrow();
+  expect(() => checkScript(row, launch)).toThrow();
+  expect(() =>
+    checkScript(
+      row,
+      `const labels = { ${owner}: value, ${nonce}: uuid }; ${test}`,
+    ),
+  ).toThrow();
+});
+
+it("製品のどちらかの門が開けば旧経路を拒み、固定評価は基準の取り直しまで許す", () => {
+  const rows: AiEvalRoute[] = [
+    {
+      sourceRef: measure,
+      route: "product-direct",
+      followsProduct: "must-switch",
+      pathIds: [],
+      note: "測定",
+    },
+    {
+      sourceRef: "agent.live.test.ts",
+      route: "legacy-agent-loop",
+      followsProduct: "must-switch",
+      pathIds: [],
+      note: "道具",
+    },
+    {
+      sourceRef: "review.rs",
+      route: "rust-direct-http",
+      followsProduct: "must-switch",
+      pathIds: [],
+      note: "校閲",
+    },
+    {
+      sourceRef: "provider.rs",
+      route: "rust-direct-http",
+      followsProduct: "stays-direct",
+      pathIds: [],
+      note: "提供元の通信",
+    },
+    {
+      sourceRef: baseline,
+      route: "product-direct",
+      followsProduct: "switch-with-baseline",
+      pathIds: [],
+      note: "固定評価",
+    },
+  ];
+  expect(staleRoutes(rows, false, false)).toEqual([]);
+  for (const [main, renderer] of [
+    [true, false],
+    [false, true],
+    [true, true],
+  ]) {
+    expect(staleRoutes(rows, main, renderer)).toEqual([
+      measure,
+      "agent.live.test.ts",
+      "review.rs",
+    ]);
+  }
+});
