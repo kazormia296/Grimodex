@@ -139,11 +139,16 @@ export async function dispatchDrop(
       };
     }
     // 言及の名前は AI へ渡す文字と同じ判定で決める（hidden・Phase・一覧の未読込を含む）。
-    // 判定は非同期。待つ間に同じエディタが別の場面（文書キー）へ替わった、または破棄されたら、
-    // 別の場面の名前で入れないよう断る（本文は変えない）。
+    // 判定は非同期。待つ間に、同じエディタが別の場面（文書キー）や別の項目へ替わった、
+    // 破棄された、または本文が変わったら、別の宛先・別の名前で入れないよう断る（本文は変えない）。
     const keyBefore = getEditorDocumentKey(editor);
+    const docBefore = editor.state.doc;
     const names = await codexNamesForTrashInsert(item, editor);
-    if (editor.isDestroyed || getEditorDocumentKey(editor) !== keyBefore) {
+    if (
+      editor.isDestroyed ||
+      getEditorDocumentKey(editor) !== keyBefore ||
+      editor.state.doc !== docBefore
+    ) {
       return { ok: false, reason: "rejected" };
     }
     const inserted = insertTrashItemIntoEditor(editor, item, names);

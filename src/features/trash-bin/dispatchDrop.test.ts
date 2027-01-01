@@ -472,6 +472,40 @@ describe("dispatchDrop の言及の名前（AI と同じ判定）", () => {
     }
   });
 
+  it("名前の判定を待つ間に、文書キーの無い編集先の本文が替わったら断る", async () => {
+    let resolveVisible:
+      | ((value: {
+          ids: string[];
+          summaries: Map<string, string | null>;
+          suppressed: Set<string>;
+        }) => void)
+      | undefined;
+    spy?.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveVisible = resolve;
+        }),
+    );
+    setCodexRows([{ id: "h1", name: "新しい名", contextMode: "always" }], "p");
+    const editor = codeEditor();
+    const pending = dispatchDrop(
+      makeMentionSnippet("謎の男"),
+      makeTarget("codex-editor", editor),
+      { x: 0, y: 0 },
+    );
+    await vi.waitFor(() => expect(resolveVisible).toBeDefined());
+    editor.commands.setContent("<pre><code>別の項目</code></pre>");
+    resolveVisible?.({
+      ids: ["h1"],
+      summaries: new Map(),
+      suppressed: new Set(),
+    });
+    const result = await pending;
+    expect(result.ok).toBe(false);
+    expect(editor.getText()).toContain("別の項目");
+    expect(editor.getText()).not.toContain("@新しい名");
+  });
+
   it("名前の判定を待つ間にエディタが破棄されたら、例外にせず断る", async () => {
     let resolveVisible:
       | ((value: {
