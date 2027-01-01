@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type {
@@ -8,6 +10,10 @@ import type {
 } from "../../mastraRead/ports.js";
 import { checkReadSql } from "../../mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../../mastraRead/tables.js";
+import {
+  isForeshadowHiddenFromAi,
+  type ForeshadowPlacement,
+} from "./foreshadowTools.js";
 import { createCoreReadDb } from "./readDb.js";
 import { createReadExecutors } from "./readExecutors.js";
 
@@ -65,10 +71,13 @@ const foreshadowRow = (over: Record<string, unknown> = {}): unknown[] => {
   ];
 };
 
+const withoutSetup = (id: unknown) => [id, null, null, null, null, null];
+
 function makeCtx(
   opts: {
     answers?: Record<string, unknown[][]>;
     visibleCodexNames?: CoreReadContext["visibleCodexNames"];
+    placementsError?: Error;
     foreshadowOpen?: CoreNativeReads["foreshadowOpen"];
     foreshadowListWithLabels?: CoreNativeReads["foreshadowListWithLabels"];
     projectId?: string | (() => string);
@@ -77,7 +86,15 @@ function makeCtx(
   const captured: Captured[] = [];
   const client: CoreReadDbClient = async (sql, params, method) => {
     captured.push({ sql, params, method });
-    const table = /from "([a-z_]+)"/u.exec(sql)?.[1] ?? "";
+    const from = /from "([a-z_]+)"/u.exec(sql)?.[1] ?? "";
+    const table = /left join "tree_nodes"/u.test(sql) ? "placements" : from;
+    if (table === "placements") {
+      if (opts.placementsError) throw opts.placementsError;
+      if (!opts.answers?.placements) {
+        const rows = opts.answers?.foreshadows ?? [];
+        return { rows: rows.map(([id]) => withoutSetup(id)) };
+      }
+    }
     return { rows: opts.answers?.[table] ?? [] };
   };
   const foreshadowOpen = vi.fn(
@@ -291,6 +308,15 @@ describe("list_open_foreshadows", () => {
   it("includeSettled projects only active rows, puts settled rows last, and marks them", async () => {
     const { executors, foreshadowOpen, foreshadowListWithLabels, captured } =
       makeCtx({
+        answers: {
+          placements: [
+            "open-light",
+            "settled-light",
+            "open-critical-old",
+            "settled-critical",
+            "open-critical-new",
+          ].map(withoutSetup),
+        },
         foreshadowListWithLabels: async () => ({
           foreshadows: [
             nativeForeshadow({
@@ -352,7 +378,12 @@ describe("list_open_foreshadows", () => {
     expect(foreshadowListWithLabels).toHaveBeenCalledWith({ projectId: "p1" });
     expect(foreshadowListWithLabels).toHaveBeenCalledTimes(1);
     expect(foreshadowOpen).not.toHaveBeenCalled();
-    expect(captured).toEqual([]);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.params).toEqual(["p1"]);
+    expect(captured[0]!.sql).toContain('left join "tree_nodes"');
+    expect(checkReadSql(captured[0]!.sql, MAIN_READ_TABLE_SET)).toMatchObject({
+      ok: true,
+    });
     expect(result.content).toEqual([
       {
         id: "open-critical-new",
@@ -615,19 +646,19 @@ describe("get_foreshadow_detail", () => {
     ]);
     expect(result.summary).toBe("老魔術師の杖: 2 setup(s), payoff planned");
     expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
-    // Three statements in this order: the foreshadow, its setups joined to the scenes
-    // (where the foreshadow id and a scene that is not archived), the payoff scene
-    // (by id, and not archived).
+    // Detail, live setups, live payoff scene, then all setup placements (even missing nodes).
     expect(captured.map((c) => /from "([a-z_]+)"/u.exec(c.sql)![1])).toEqual([
       "foreshadows",
       "foreshadow_setups",
       "tree_nodes",
+      "foreshadows",
     ]);
     expect(captured[1]!.sql).toMatch(
       /inner join "tree_nodes" on "foreshadow_setups"\."scene_id" = "tree_nodes"\."id"/u,
     );
     expect(captured[1]!.params).toEqual(["f1"]);
     expect(captured[2]!.params).toEqual(["n-pay"]);
+    expect(captured[3]!.params).toEqual(["p1", "f1"]);
     for (const { sql } of captured) {
       expect(checkReadSql(sql, MAIN_READ_TABLE_SET), sql).toMatchObject({
         ok: true,
@@ -737,7 +768,7 @@ describe("get_foreshadow_detail", () => {
     const result = await executors.get_foreshadow_detail({ id: "f1" });
     expect(result.summary).toBe("老魔術師の杖: 0 setup(s), payoff confirmed");
     expect((result.content as { payoffScene: unknown }).payoffScene).toBeNull();
-    expect(captured).toHaveLength(2);
+    expect(captured).toHaveLength(3);
   });
 
   it("takes the project once, and does not call Native", async () => {
@@ -751,5 +782,169 @@ describe("get_foreshadow_detail", () => {
     expect(captured[0]!.params).toEqual(["f1", "p-1"]);
     expect(foreshadowOpen).not.toHaveBeenCalled();
     expect(fts).not.toHaveBeenCalled();
+  });
+});
+
+interface PlacementCase {
+  readonly id: string;
+  readonly visible: boolean;
+  readonly setups: readonly {
+    readonly node: string;
+    readonly orphan: boolean;
+  }[];
+}
+interface PlacementNode {
+  readonly nodeType: string;
+  readonly contextMode: string | null;
+  readonly project?: string;
+  readonly archived?: boolean;
+}
+const placementFixture = JSON.parse(
+  readFileSync(
+    "src-tauri/crates/grimodex-db/tests/fixtures/foreshadow_ai_visibility_cases.json",
+    "utf8",
+  ),
+) as {
+  schemaVersion: number;
+  nodes: Partial<Record<string, PlacementNode>>;
+  cases: PlacementCase[];
+};
+
+const placementsOf = ({ setups }: PlacementCase): ForeshadowPlacement[] =>
+  setups.map(({ node, orphan }) => {
+    const row = placementFixture.nodes[node];
+    return {
+      isOrphan: orphan,
+      nodeProjectId: row ? (row.project ?? "project") : null,
+      archivedAt: row?.archived ? "2026-01-01T00:00:00Z" : null,
+      nodeType: row?.nodeType ?? null,
+      contextMode: row?.contextMode ?? null,
+    };
+  });
+
+describe("the placement of the setups (DR-FSR-5)", () => {
+  it("reads the shared fixture", () => {
+    expect(placementFixture.schemaVersion).toBe(1);
+    expect(placementFixture.cases).toHaveLength(28);
+  });
+
+  it.each(placementFixture.cases)(
+    "$id: the rule, the list and the detail agree",
+    async (placementCase) => {
+      const { id, visible } = placementCase;
+      const placements = placementsOf(placementCase);
+      expect(isForeshadowHiddenFromAi(placements, "project")).toBe(!visible);
+
+      const answers = {
+        foreshadows: [foreshadowRow({ id, project_id: "project" })],
+        placements: placements.length
+          ? placements.map((p) => [
+              id,
+              p.isOrphan ? 1 : 0,
+              p.nodeProjectId,
+              p.archivedAt,
+              p.nodeType,
+              p.contextMode,
+            ])
+          : [withoutSetup(id)],
+      };
+      const listed = await makeCtx({
+        projectId: "project",
+        answers,
+        foreshadowListWithLabels: async () => ({
+          foreshadows: [nativeForeshadow({ id, payoff_confirmed: 1 })],
+          setups: [],
+        }),
+      }).executors.list_open_foreshadows({ includeSettled: true });
+      expect(
+        (listed.content as Array<{ id: string }>).map((row) => row.id),
+      ).toEqual(visible ? [id] : []);
+      expect(listed.summary).toBe(
+        visible
+          ? "1 foreshadowing items (1 settled)"
+          : "0 foreshadowing items (0 settled)",
+      );
+
+      const detail = await makeCtx({
+        projectId: "project",
+        answers,
+      }).executors.get_foreshadow_detail({ id });
+      const missing = await makeCtx({
+        projectId: "project",
+      }).executors.get_foreshadow_detail({ id: "no-such-id" });
+      if (visible) {
+        expect((detail.content as { id: string }).id).toBe(id);
+      } else {
+        expect(detail).toEqual(missing);
+      }
+    },
+  );
+
+  it("除外した伏線は言及を解決せず、題・意図・メモを結果にも要約にも返さない", async () => {
+    const fields = {
+      title: "private-title",
+      intent:
+        '<span data-type="mention" data-id="private-id">private-intent</span>',
+      notes: "private-notes",
+    };
+    const visibleCodexNames = vi.fn(async () => new Map<string, string>());
+    const { executors } = makeCtx({
+      visibleCodexNames,
+      answers: {
+        foreshadows: [foreshadowRow(fields)],
+        placements: [["f1", 0, "p1", null, "note", "hidden"]],
+      },
+      foreshadowListWithLabels: async () => ({
+        foreshadows: [nativeForeshadow(fields)],
+        setups: [],
+      }),
+    });
+    const detail = await executors.get_foreshadow_detail({ id: "f1" });
+    const list = await executors.list_open_foreshadows({
+      includeSettled: true,
+    });
+    expect(detail).toEqual({
+      name: "get_foreshadow_detail",
+      content: null,
+      summary: "Foreshadow not found",
+      tokensUsed: 0,
+    });
+    expect(list.content).toEqual([]);
+    expect(JSON.stringify([detail, list])).not.toContain("private-");
+    expect(visibleCodexNames).not.toHaveBeenCalled();
+  });
+
+  it("一覧や詳細を読んだ後に消えた伏線を、仕掛けなしとして返さない", async () => {
+    const { executors } = makeCtx({
+      answers: { foreshadows: [foreshadowRow()], placements: [] },
+      foreshadowListWithLabels: async () => ({
+        foreshadows: [nativeForeshadow()],
+        setups: [],
+      }),
+    });
+    expect(await executors.get_foreshadow_detail({ id: "f1" })).toMatchObject({
+      content: null,
+      summary: "Foreshadow not found",
+    });
+    expect(
+      await executors.list_open_foreshadows({ includeSettled: true }),
+    ).toMatchObject({ content: [] });
+  });
+
+  it("does not answer when the placements cannot be read", async () => {
+    const opts = {
+      placementsError: new Error("placements unavailable"),
+      answers: { foreshadows: [foreshadowRow()] },
+      foreshadowListWithLabels: async () => ({
+        foreshadows: [nativeForeshadow()],
+        setups: [],
+      }),
+    };
+    await expect(
+      makeCtx(opts).executors.list_open_foreshadows({ includeSettled: true }),
+    ).rejects.toThrow();
+    await expect(
+      makeCtx(opts).executors.get_foreshadow_detail({ id: "f1" }),
+    ).rejects.toThrow();
   });
 });

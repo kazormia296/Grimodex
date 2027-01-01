@@ -1,4 +1,8 @@
 import type { StreamCallbacks } from "@/features/chat/chatApi";
+import type {
+  ChatSendSources,
+  ChatSystem,
+} from "@/features/chat/chatSendContext";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatEnglishPromptPort } from "./chatEnglishPrompts";
 import {
@@ -86,12 +90,35 @@ export function normalTurnLoopOptions(
   };
 }
 
+/**
+ * 送る直前の照合の入力。組み直して送った時は、確認用の控えに残す文を `record` に渡す。
+ * 区切り（cache segments）で送る回は、区切りをつないだ文にする。
+ */
+export function rebuiltSystemRecorder(
+  sendSources: ChatSendSources | undefined,
+  systemCacheSegments: string[] | undefined,
+  record: (text: string) => void,
+) {
+  return (
+    sendSources && {
+      sendSources,
+      onRebuilt: (next: ChatSystem) =>
+        record(
+          systemCacheSegments && next.cacheSegments
+            ? next.cacheSegments.join("") + (next.volatileTail ?? "")
+            : next.prompt,
+        ),
+    }
+  );
+}
+
 export async function runMastraChatStream(
   runtime: ChatTurnRuntime,
   // 型は動的 import の型として読む（静的な import は起動時の graph に入れない。試験の境界）。
   admission: import("./chatTurnMastraEngine").MastraTurnAdmissionInput,
   context: import("./chatTurnMastraEngine").MastraTurnExecutionContext & {
     stream: StreamCallbacks;
+    onRebuilt?: (system: ChatSystem) => void;
   },
   saved: (memorySaved: boolean) => void,
 ) {
@@ -99,13 +126,21 @@ export async function runMastraChatStream(
   if (!attempt) throw new Error("MASTRA_AGENT_TURN_FAILED");
   try {
     if (await attempt.preflight) return;
-    const outcome = await attempt.run(context).catch((error: unknown) => {
-      if (context.isCurrentTurn() && context.isAuthorStopRequested?.()) {
-        context.stream.onDone({ stopReason: "stopped" });
-        return { kind: "cancelled" } as const;
-      }
-      throw error;
-    });
+    const outcome = await attempt
+      .run({
+        ...context,
+        onSendAccepted: (rebuilt) => {
+          if (rebuilt) context.onRebuilt?.(rebuilt);
+          context.onSendAccepted();
+        },
+      })
+      .catch((error: unknown) => {
+        if (context.isCurrentTurn() && context.isAuthorStopRequested?.()) {
+          context.stream.onDone({ stopReason: "stopped" });
+          return { kind: "cancelled" } as const;
+        }
+        throw error;
+      });
     if (outcome.kind === "cancelled") return;
     if (outcome.kind !== "completed")
       throw new Error("MASTRA_AGENT_TURN_FAILED");

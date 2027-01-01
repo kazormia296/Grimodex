@@ -25,6 +25,7 @@ const ALLOWED = {
     "AgentEventRelationPayload",
     // 保存された結果を読むだけで、書かない（同じ要求の再送の照合）。
     "agent_event_delete_replay",
+    "agent_event_relation_replay", // 保存された結果を読むだけで、書かない。
   ],
   "tools/foreshadow.rs": [
     "agent_foreshadow_create_with_surface_impl",

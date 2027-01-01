@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, fireEvent } from "@testing-library/react";
+import { render, fireEvent, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
 import { SceneDateEditor } from "./SceneDateEditor";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import type { ChronicleCalendar } from "./chronicleTime";
@@ -17,6 +18,8 @@ vi.mock("./useProjectCalendar", () => ({
     },
   }),
 }));
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 function makeNode(over: Partial<TreeNodeData> = {}): TreeNodeData {
   return {
@@ -50,6 +53,7 @@ function makeNode(over: Partial<TreeNodeData> = {}): TreeNodeData {
 describe("SceneDateEditor", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.mocked(toast.error).mockClear();
   });
 
   it("粒度変更が chronicle* 列へ写像されて updateChronicleDate を呼ぶ", () => {
@@ -78,6 +82,22 @@ describe("SceneDateEditor", () => {
     expect(spy).toHaveBeenCalledWith("scene-1", {
       chroniclePrecision: "approx",
     });
+  });
+
+  it.each([
+    ["開始の粒度", "year"],
+    ["日付の確度", "approx"],
+  ])("%s の保存に失敗したら知らせる", async (label, value) => {
+    useTreeStore.setState({
+      updateChronicleDate: vi.fn().mockRejectedValue(new Error("disk full")),
+    });
+    const { getByLabelText } = render(<SceneDateEditor node={makeNode()} />);
+    fireEvent.change(getByLabelText(label), { target: { value } });
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "保存できませんでした。もう一度お試しください。",
+      ),
+    );
   });
 
   it("既存の chronicle* 値を初期表示する（確度 select 反映）", () => {

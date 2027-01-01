@@ -2020,6 +2020,40 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                                 crate::narrative_extraction::TEMPORAL_FIELD_PATHS,
                                 &now,
                             )?;
+                        } else if renderer_context
+                            .as_ref()
+                            .is_some_and(|context| context.authority_route == "human-direct")
+                        {
+                            // 作者が動かした出来事を、AI が承認なしで動かし直せないようにする。
+                            // AI の一括も同じ関数を通るので、作者の画面からの操作に限る。
+                            let record = &event_records[event_id];
+                            let moved = match &state.fields {
+                                Some(BulkEventFields::Date { date, .. }) => Some(date),
+                                _ => None,
+                            };
+                            crate::agent_writes::record_human_event_edit(
+                                conn,
+                                &payload.project_id,
+                                event_id,
+                                date_repairs.contains_key(event_id),
+                                |path| {
+                                    moved.is_some_and(|date| match path {
+                                        "/startTime" => date.start_time != record.start_time,
+                                        "/startMinute" => date.start_minute != record.start_minute,
+                                        "/startGranularity" => {
+                                            date.start_granularity != record.start_granularity
+                                        }
+                                        "/endTime" => date.end_time != record.end_time,
+                                        "/endMinute" => date.end_minute != record.end_minute,
+                                        "/endGranularity" => {
+                                            date.end_granularity != record.end_granularity
+                                        }
+                                        // まとめ編集は確度を受け取らない。
+                                        _ => false,
+                                    })
+                                },
+                                &now,
+                            )?;
                         }
                         state.last_version = version;
                         event_results.push(BulkEventResult {
@@ -2392,6 +2426,326 @@ mod tests {
             human, total,
             "消去の後、日付の欄はすべて人の持ち主であること"
         );
+        Ok(())
+    }
+
+    /// すべての欄を AI の持ち主にする。
+    fn own_by_ai(db: &Database, project: &str, event: &str) -> anyhow::Result<()> {
+        db.with_conn(|conn| {
+            for path in crate::agent_writes::EVENT_AUTHORITY_FIELDS {
+                conn.execute(
+                    "INSERT INTO narrative_field_authority (project_id, entity_kind, entity_id,
+                         field_path, owner_kind, explicit_lock, version, updated_at)
+                     VALUES (?1, 'event', ?2, ?3, 'ai', 0, 0, 'fixture')",
+                    rusqlite::params![project, event, path],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 欄ごとの持ち主とロック。
+    fn owners(db: &Database, event: &str) -> anyhow::Result<Vec<(String, String, bool)>> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT field_path, owner_kind, explicit_lock FROM narrative_field_authority
+                  WHERE entity_kind = 'event' AND entity_id = ?1 ORDER BY field_path",
+            )?;
+            let rows = stmt
+                .query_map([event], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+
+    fn bulk_payload(project: &str, operation: ChronicleBulkOperation) -> AgentChronicleBulkPayload {
+        AgentChronicleBulkPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            project_id: project.into(),
+            session_id: "session".into(),
+            surface: Some("manual".into()),
+            operations: vec![operation],
+        }
+    }
+
+    fn set_event_lane(event_id: &str, codex_id: &str) -> ChronicleBulkOperation {
+        ChronicleBulkOperation::EventSetLane {
+            event_id: event_id.into(),
+            base_version: 1,
+            primary_codex_id: Some(codex_id.into()),
+            lane_group: Some("group-a".into()),
+        }
+    }
+
+    /// 承認なしの AI の更新。
+    fn update_as_ai(
+        db: &Database,
+        project: &str,
+        event: &str,
+        base_version: i64,
+        fields: Value,
+    ) -> anyhow::Result<Value> {
+        let request = uuid::Uuid::new_v4().to_string();
+        let mut payload = json!({
+            "projectId": project, "sessionId": "session", "surface": "in-app-agent",
+            "eventId": event, "baseVersion": base_version,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        crate::agent_writes::agent_event_update_with_authority_impl(
+            db,
+            serde_json::from_value(payload)?,
+            crate::agent_writes::tests::renderer_agent_context(
+                &request,
+                &format!("{request}:event"),
+            ),
+        )
+    }
+
+    fn undo_event_write(db: &Database, project: &str, result: &Value) -> anyhow::Result<()> {
+        crate::agent_writes::agent_undo_journal_impl(
+            db,
+            crate::agent_writes::AgentUndoJournalPayload {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                project_id: project.into(),
+                session_id: "session".into(),
+                journal_id: result["undoJournalId"].as_str().unwrap().into(),
+                direction: "undo".into(),
+                authority_route: "history-replay".into(),
+                origin: "undo".into(),
+                caller: "undo-redo-command".into(),
+                controls: history_replay_controls(),
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn human_date_move_makes_ai_date_update_need_approval() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, event, _) = setup(&db);
+        own_by_ai(&db, &project, &event)?;
+        let payload = bulk_payload(&project, set_event_day(event.clone(), 1));
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+
+        let error = update_as_ai(&db, &project, &event, 2, json!({ "startTime": 40 }))
+            .expect_err("作者が動かした日付は、承認なしでは変えられないこと");
+        assert!(
+            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
+            "{error}"
+        );
+        let start: i64 = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT start_time FROM events WHERE id = ?1",
+                [&event],
+                |r| r.get(0),
+            )?)
+        })?;
+        assert_eq!(start, 30);
+        Ok(())
+    }
+
+    #[test]
+    fn human_lane_move_makes_ai_lane_update_need_approval() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, codex, _, event, _) = setup(&db);
+        own_by_ai(&db, &project, &event)?;
+        let payload = bulk_payload(&project, set_event_lane(&event, &codex));
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+
+        let error = update_as_ai(&db, &project, &event, 2, json!({ "laneGroup": "group-b" }))
+            .expect_err("作者が動かした並びは、承認なしでは変えられないこと");
+        assert!(
+            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
+            "{error}"
+        );
+        let lane: String = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT lane_group FROM events WHERE id = ?1",
+                [&event],
+                |r| r.get(0),
+            )?)
+        })?;
+        assert_eq!(lane, "group-a");
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_moves_outside_the_human_route_keep_ownership() -> anyhow::Result<()> {
+        let routes = ["agent", "import", "none"];
+        for (route, lane) in routes.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+            let db = test_db();
+            let (project, codex, _, event, _) = setup(&db);
+            own_by_ai(&db, &project, &event)?;
+            let before = owners(&db, &event)?;
+            let operation = if lane {
+                set_event_lane(&event, &codex)
+            } else {
+                set_event_day(event.clone(), 1)
+            };
+            let mut payload = bulk_payload(&project, operation);
+            let context = match route {
+                "agent" => {
+                    payload.surface = Some("in-app-agent".into());
+                    Some(crate::agent_writes::tests::renderer_agent_context(
+                        &payload.request_id,
+                        &format!("{}:event", payload.request_id),
+                    ))
+                }
+                "import" => Some(serde_json::from_value(json!({
+                    "requestId": payload.request_id, "eventUid": "import", "origin": "import",
+                    "authorityRoute": "import-apply", "caller": "import-session",
+                    "controls": ["import-policy", "source-package-evidence", "typed-writer",
+                                 "occ", "change-event", "change-feed"]
+                }))?),
+                _ => None,
+            };
+            agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, context)?;
+
+            assert_eq!(owners(&db, &event)?, before, "{route}, lane: {lane}");
+            update_as_ai(&db, &project, &event, 2, json!({ "title": "AI" }))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn human_bulk_moves_record_the_same_owners_as_a_single_edit() -> anyhow::Result<()> {
+        // 日付の移動、並びの移動、値の変わらない日付の移動、日付の欄を全部変える移動、
+        // 日付の足りない行（粒度だけ無い行と、終わりだけある行）の並びの移動。
+        for case in [
+            "date",
+            "lane",
+            "same-date",
+            "all-dates",
+            "lane-no-granularity",
+            "lane-end-only",
+        ] {
+            let db = test_db();
+            let (project, codex, single, bulk, _) = setup(&db);
+            for event in [&single, &bulk] {
+                own_by_ai(&db, &project, event)?;
+                db.with_conn(|conn| {
+                    // 機械が入れた日付と、作者がロックした日付。変わらない限り触らない。
+                    conn.execute(
+                        "UPDATE narrative_field_authority SET owner_kind = 'system'
+                          WHERE entity_id = ?1 AND field_path IN
+                                ('/startTime', '/startGranularity', '/precision')",
+                        [event],
+                    )?;
+                    conn.execute(
+                        "UPDATE narrative_field_authority SET explicit_lock = 1
+                          WHERE entity_id = ?1 AND field_path IN ('/endTime', '/endGranularity')",
+                        [event],
+                    )?;
+                    let setup = match case {
+                        "all-dates" => {
+                            "UPDATE narrative_field_authority SET owner_kind = 'system'
+                              WHERE entity_id = ?1 AND field_path IN
+                                    ('/startMinute', '/endTime', '/endMinute', '/endGranularity')"
+                        }
+                        "lane-no-granularity" => {
+                            "UPDATE events SET start_granularity = 'none' WHERE id = ?1"
+                        }
+                        "lane-end-only" => {
+                            "UPDATE events SET start_time = NULL, start_minute = NULL,
+                                    start_granularity = 'none' WHERE id = ?1"
+                        }
+                        _ => return Ok(()),
+                    };
+                    conn.execute(setup, [event])?;
+                    Ok(())
+                })?;
+            }
+            let (operation, fields) = match case {
+                "date" => (
+                    ChronicleBulkOperation::EventSetDate {
+                        event_id: bulk.clone(),
+                        base_version: 1,
+                        start_time: 20,
+                        start_minute: Some(75),
+                        start_granularity: "time".into(),
+                        end_time: Some(22),
+                        end_minute: Some(90),
+                        end_granularity: "time".into(),
+                    },
+                    json!({ "startMinute": 75, "endTime": 22 }),
+                ),
+                "all-dates" => (
+                    ChronicleBulkOperation::EventSetDate {
+                        event_id: bulk.clone(),
+                        base_version: 1,
+                        start_time: 30,
+                        start_minute: None,
+                        start_granularity: "day".into(),
+                        end_time: Some(31),
+                        end_minute: None,
+                        end_granularity: "day".into(),
+                    },
+                    json!({
+                        "startTime": 30, "startGranularity": "day",
+                        "endTime": 31, "endGranularity": "day",
+                    }),
+                ),
+                "lane" | "lane-no-granularity" | "lane-end-only" => (
+                    set_event_lane(&bulk, &codex),
+                    json!({ "primaryCodexId": codex, "laneGroup": "group-a" }),
+                ),
+                _ => (
+                    ChronicleBulkOperation::EventSetDate {
+                        event_id: bulk.clone(),
+                        base_version: 1,
+                        start_time: 20,
+                        start_minute: Some(60),
+                        start_granularity: "time".into(),
+                        end_time: Some(21),
+                        end_minute: Some(90),
+                        end_granularity: "time".into(),
+                    },
+                    json!({ "startTime": 20, "startMinute": 60, "endTime": 21, "endMinute": 90 }),
+                ),
+            };
+            let mut edit = json!({
+                "projectId": project, "sessionId": "session", "surface": "manual",
+                "eventId": single, "baseVersion": 1,
+            });
+            edit.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let single_result =
+                crate::agent_writes::agent_event_update_impl(&db, serde_json::from_value(edit)?)?;
+            let payload = bulk_payload(&project, operation);
+            let context = human_context(&payload);
+            let bulk_result =
+                agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+
+            let recorded = owners(&db, &single)?;
+            assert!(
+                recorded.contains(&("/title".into(), "human".into(), false))
+                    && recorded.contains(&("/precision".into(), "system".into(), false)),
+                "{case}: {recorded:?}"
+            );
+            assert_eq!(owners(&db, &bulk)?, recorded, "{case}");
+            if case == "all-dates" {
+                let human_dates = recorded
+                    .iter()
+                    .filter(|(path, owner, _)| {
+                        owner == "human"
+                            && crate::narrative_extraction::TEMPORAL_FIELD_PATHS
+                                .contains(&path.as_str())
+                    })
+                    .count();
+                assert_eq!(human_dates, 6, "{recorded:?}");
+            }
+
+            undo_event_write(&db, &project, &single_result)?;
+            undo_event_write(&db, &project, &bulk_result)?;
+            assert_eq!(owners(&db, &single)?, recorded, "{case}: undo");
+            assert_eq!(owners(&db, &bulk)?, recorded, "{case}: undo");
+        }
         Ok(())
     }
 

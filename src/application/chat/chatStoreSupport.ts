@@ -226,6 +226,7 @@ export {
 export { isTruncatedStopReason };
 export {
   createDraftStream,
+  rebuiltSystemRecorder,
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,

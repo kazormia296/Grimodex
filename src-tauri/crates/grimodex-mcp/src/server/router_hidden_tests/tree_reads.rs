@@ -186,6 +186,46 @@ async fn tree_reads_keep_sessions_and_count_only_visible_node_references() {
 }
 
 #[tokio::test]
+async fn tree_reads_select_foreshadows_by_the_notes_of_their_setups() {
+    let (root, path) = tree_fixture();
+    Connection::open(&path).unwrap().execute_batch(
+        "INSERT INTO foreshadows (id, project_id, title, intent, notes, payoff_scene_id, created_at, updated_at) VALUES
+           ('fh','p1','private-plot','private-plan','private-notes','child',1,1),
+           ('fn','p1','Plot','Plan','Notes','child',1,1),
+           ('f0','p1','Idea','Plan','Notes',NULL,1,1);
+         INSERT INTO foreshadow_setups
+           (id, foreshadow_id, scene_id, from_pos, to_pos, kind, attribution, semantic_key, created_at, updated_at) VALUES
+           ('fh-h','fh','h',0,1,'designated_existing','human','fh-h',1,1),
+           ('fh-u','fh','u',0,1,'designated_existing','human','fh-u',1,1),
+           ('fn-h','fn','h',0,1,'designated_existing','human','fn-h',1,1),
+           ('fn-n','fn','n',0,1,'designated_existing','human','fn-n',1,1);",
+    ).unwrap();
+    let calls = call_tool_requests(
+        fixture_server(&path, true).with_profile_paths(Some(profile_paths(&root, "open"))),
+        [
+            req("get_foreshadow_detail", json!({"id":"fh"})),
+            req("get_foreshadow_detail", json!({"id":"missing"})),
+            req("list_open_foreshadows", json!({})),
+            req("list_open_foreshadows", json!({"include_settled":true})),
+            req("get_writing_context", json!({"scene_id":"child"})),
+        ],
+    )
+    .await;
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(response_text(&calls[0].1), response_text(&calls[1].1));
+    let rows: Vec<_> = calls.iter().map(|(_, r)| visible_json(r)).collect();
+    assert_eq!(rows[0], Value::Null);
+    for list in &rows[2..4] {
+        let mut listed = ids(list);
+        listed.sort_unstable();
+        assert_eq!(listed, ["f0", "fn"]);
+    }
+    let scene = rows[4]["sceneForeshadows"].as_array().unwrap();
+    assert_eq!(scene.len(), 1);
+    assert_eq!(scene[0]["foreshadowId"], "fn");
+}
+
+#[tokio::test]
 async fn tree_reads_return_only_scenes_as_timeline_neighbors() {
     let (root, path) = tree_fixture();
     Connection::open(&path)
