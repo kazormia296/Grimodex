@@ -1,38 +1,8 @@
 use super::*;
 use grimodex_db::agent_writes;
 
-fn event(c: &mut Client, key: &str) -> Value {
-    c.ok(
-        "create_event",
-        json!({"request_id":key,"title":key,"start_time":1,"precision":"exact"}),
-    )
-}
-
-fn delete(c: &mut Client, event: &Value) {
-    c.ok(
-        "delete_event",
-        json!({"request_id":"delete","event_id":event["id"],"base_version":event["version"]}),
-    );
-}
-
 fn args(key: &str, cause: &Value, effect: &Value) -> Value {
     json!({"request_id":key,"cause_event_id":cause["id"],"effect_event_id":effect["id"]})
-}
-
-fn assert_not_found(result: Result<Value, Value>) {
-    let error = result.unwrap_err();
-    assert_eq!(error["code"], -32602, "{error}");
-    assert_eq!(error["message"], "event not found");
-}
-
-fn journal_counts(w: &Work) -> (i64, i64) {
-    w.db()
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM undo_journal), (SELECT COUNT(*) FROM change_events)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
 }
 
 #[test]

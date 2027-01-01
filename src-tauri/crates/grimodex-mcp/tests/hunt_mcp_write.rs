@@ -1,6 +1,8 @@
 //! 合成した作品を使い、通常の stdio 入口から MCP の更新を確認する。
 #[path = "hunt_mcp_write/cases.rs"]
 mod cases;
+#[path = "hunt_mcp_write/event_edit.rs"]
+mod event_edit;
 #[path = "hunt_mcp_write/relation.rs"]
 mod relation;
 #[path = "hunt_mcp_write/search_delete.rs"]
@@ -13,6 +15,37 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
+
+fn event(c: &mut Client, key: &str) -> Value {
+    c.ok(
+        "create_event",
+        json!({"request_id":key,"title":key,"start_time":1,"precision":"exact"}),
+    )
+}
+
+fn delete(c: &mut Client, event: &Value) {
+    c.ok(
+        "delete_event",
+        json!({"request_id":"delete","event_id":event["id"],"base_version":event["version"]}),
+    );
+}
+
+fn assert_not_found(result: Result<Value, Value>) {
+    let error = result.unwrap_err();
+    assert_eq!(error["code"], -32602, "{error}");
+    assert_eq!(error["message"], "event not found");
+}
+
+fn journal_counts(w: &Work) -> (i64, i64, i64) {
+    w.db()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM undo_journal), (SELECT COUNT(*) FROM change_events),
+                    (SELECT COUNT(*) FROM idempotency_requests)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
 
 struct Work(PathBuf);
 
