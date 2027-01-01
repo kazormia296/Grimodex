@@ -8,6 +8,7 @@ import { AnnotationMark } from "./AnnotationMark";
 import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
 import { useAnnotationStore } from "./annotationStore";
 import { applyTypoFixAndResolve } from "./typoFix";
+import { deriveSceneBodySnapshot } from "@/features/editor/sceneBodySnapshot";
 import type { PostEffectAnnotation } from "./types";
 
 vi.mock("./api", () => ({
@@ -201,6 +202,87 @@ describe("locate vs replaceable", () => {
     const result = await applyTypoFixAndResolve(editor, a);
     expect(result.applied).toBe(false);
     expect(editor.state.doc.textContent).toBe("前の段落の後");
+    editor.destroy();
+  });
+});
+
+describe("隣の字・打ち消し・自動保存の往復", () => {
+  it("still applies the annotation after a character is typed right after it", async () => {
+    const editor = makeEditor(["会う 会う"]);
+    const a1 = typoAnn("a1", "会う", "会える", 0, 6);
+    setAnnotations([a1]);
+    applyAnnotationsToEditor(editor, [a1]);
+
+    editor.chain().insertContentAt(3, "字").run();
+    expect(editor.state.doc.textContent).toBe("会う字 会う");
+
+    const result = await applyTypoFixAndResolve(editor, a1);
+    expect(result.applied).toBe(true);
+    expect(editor.state.doc.textContent).toBe("会える字 会う");
+    editor.destroy();
+  });
+
+  it("still finds the annotation after a deletion at its end is undone", async () => {
+    const editor = makeEditor(["会う 会う"]);
+    const a1 = typoAnn("a1", "会う", "会える", 0, 6);
+    setAnnotations([a1]);
+    applyAnnotationsToEditor(editor, [a1]);
+
+    editor.chain().deleteRange({ from: 2, to: 3 }).run();
+    editor.commands.undo();
+    expect(editor.state.doc.textContent).toBe("会う 会う");
+
+    const result = await applyTypoFixAndResolve(editor, a1);
+    expect(result.applied).toBe(true);
+    expect(editor.state.doc.textContent).toBe("会える 会う");
+    editor.destroy();
+  });
+
+  it("still applies the second word after the whole word is deleted and the deletion is undone", async () => {
+    const editor = makeEditor(["会う 会う"]);
+    const a1 = typoAnn("a1", "会う", "会える", 0, 6);
+    const a2 = typoAnn("a2", "会う", "会える", 7, 13);
+    setAnnotations([a1, a2]);
+    applyAnnotationsToEditor(editor, [a1, a2]);
+
+    editor.chain().deleteRange({ from: 4, to: 6 }).run();
+    editor.commands.undo();
+    expect(editor.state.doc.textContent).toBe("会う 会う");
+
+    const result = await applyTypoFixAndResolve(editor, a2);
+    expect(result.applied).toBe(true);
+    expect(editor.state.doc.textContent).toBe("会う 会える");
+    editor.destroy();
+  });
+
+  it("keeps the same place after an autosave and a reopen, when the quote crosses paragraphs", () => {
+    const editor = makeEditor(["段", "落"]);
+    const a = typoAnn("a1", "段\n落", "段落", 0, 7);
+    setAnnotations([a]);
+    applyAnnotationsToEditor(editor, [a]);
+    expect(underlined(editor, "a1")).toBe("段落");
+
+    // 自動保存は、下線の範囲の引用と位置を書く。
+    const anchor = deriveSceneBodySnapshot(
+      editor.state.doc,
+      [],
+    ).annotationAnchors.find((x) => x.id === "a1")!;
+    expect(anchor.textSnapshot).toBe("段\n落");
+
+    // 開き直し：保存された引用と位置で、もう一度付ける。
+    const reopened = new Editor({
+      extensions: [StarterKit, AuthorshipMark, AnnotationMark],
+      content: editor.getJSON(),
+    });
+    const saved = {
+      ...a,
+      rangeStart: anchor.rangeStart,
+      rangeEnd: anchor.rangeEnd,
+      textSnapshot: anchor.textSnapshot,
+    };
+    applyAnnotationsToEditor(reopened, [saved]);
+    expect(underlined(reopened, "a1")).toBe("段落");
+    reopened.destroy();
     editor.destroy();
   });
 });

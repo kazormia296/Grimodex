@@ -65,8 +65,10 @@ export function applyAnnotationsToEditor(
           tracked.get(ann.id),
         );
         if (!located) {
-          // 追っていた注釈の場所が消えたら、消えたと覚えておく。別の場所へは移さない。
-          if (tracked.has(ann.id)) next.set(ann.id, null);
+          // 場所が決まらなければ、追っている範囲は持ったまま（適用しない）。
+          // 打ち消しの復元で引用が戻れば、同じ場所に付き直す。別の場所へは移さない。
+          const prior = tracked.get(ann.id);
+          if (prior !== undefined) next.set(ann.id, prior);
           continue;
         }
         // 下線は場所が決まれば出す。置き換えてよいかは適用の側で決める。

@@ -8,7 +8,7 @@ export interface ResolvedRange {
 /**
  * 編集で追っている、注釈の今の位置。
  * - 値: 追っている位置（文字が引用と一致するかは、使う時に確かめる）。
- * - null: 編集で消えた。もう使わない。
+ * - null: もう使わない（閉じた注釈の扱いは別に決める）。
  * - undefined（引数を省く）: まだ追っていない。保存された位置と本文の検索で決める。
  */
 export type TrackedRange = ResolvedRange | null;
@@ -145,12 +145,61 @@ export function replaceableBetween(
   );
 }
 
+/** 平文の中の一致。平文の単位（UTF-16、終わりは含まない）と、PM の範囲。 */
+interface TextMatch {
+  rawStart: number;
+  rawEnd: number;
+  from: number;
+  to: number;
+}
+
+/** 正規化した引用の、平文の中の一致を全部集める（使えるかは見ない）。 */
+function findMatches(raw: RawText, needle: string): TextMatch[] {
+  const norm = normalizeWithMap(raw.text);
+  const matches: TextMatch[] = [];
+  for (
+    let k = norm.text.indexOf(needle);
+    k !== -1;
+    k = norm.text.indexOf(needle, k + needle.length)
+  ) {
+    const rawStart = norm.map[k]!;
+    // 番兵は次の文字の位置なので、段落の末尾の改行まで含む。一致の最後の文字で切る。
+    let rawEnd = norm.map[k + needle.length]!;
+    while (rawEnd > rawStart && WHITESPACE.test(raw.text[rawEnd - 1]!))
+      rawEnd--;
+    matches.push({
+      rawStart,
+      rawEnd,
+      from: raw.pmAt[rawStart]!,
+      to: raw.pmAt[rawEnd - 1]! + 1,
+    });
+  }
+  return matches;
+}
+
+/** PM の範囲 [from, to) に入る平文の単位の範囲（段落の区切りは両端の間なら含む）。無ければ null。 */
+function rawWindow(
+  raw: RawText,
+  from: number,
+  to: number,
+): { start: number; end: number } | null {
+  let start = -1;
+  let end = -1;
+  for (let i = 0; i < raw.pmAt.length; i++) {
+    const at = raw.pmAt[i]!;
+    if (at < 0 || at < from || at >= to) continue;
+    if (start < 0) start = i;
+    end = i;
+  }
+  return start < 0 ? null : { start, end };
+}
+
 /**
  * 注釈の場所を決め、置き換えてよいかを添える（下線はこの場所で出す）。
  *
  * 場所の決め方:
- * 1. `tracked` が値なら、その位置の文字が引用と一致する時だけ使う（編集で追った位置）。
- *    一致しなければ null（場所が消えた。別の場所へは移らない）。`tracked` が null でも null。
+ * 1. `tracked` が値なら、その範囲の中に引用がちょうど一つあればその場所に決める（範囲を縮めて持ち直す）。
+ *    0 回（文字が変わった・消えた）と 2 回以上（どれか分からない）は null。別の場所へは移らない。`tracked` が null でも null。
  * 2. `tracked` が無ければ（undefined）、保存された PM 位置が引用と同じ文字を指す時はそれを使う。
  * 3. それも無ければ、平文（AI が見た文と同じ形、空白は Rust と同じ規則で正規化）から引用を探す。
  *    一致は全部数える。`rangeStart` は Rust の UTF-8 バイト位置で、そこにぴったり一致があれば
@@ -173,18 +222,23 @@ export function locateAnnotation(
   const needle = normalizeWithMap(textSnapshot).text;
   if (!needle) return null;
   const raw = buildRawText(doc);
+  const matches = findMatches(raw, needle);
 
-  // (1) 編集で追った位置。今もその文字が引用と一致する時だけ使う。
+  // (1) 編集で追った範囲。その中に引用がちょうど一つあれば、その場所に決めて持ち直す。
+  // 0 回（文字が変わった・消えた）と 2 回以上（どれか分からない）は、場所を決めない。
   if (tracked) {
-    const start = raw.pmAt.indexOf(tracked.from);
-    const last = raw.pmAt.lastIndexOf(tracked.to - 1);
-    if (start < 0 || last < start) return null;
-    if (normalizeWithMap(raw.text.slice(start, last + 1)).text !== needle)
-      return null;
+    const window = rawWindow(raw, tracked.from, tracked.to);
+    const inside = window
+      ? matches.filter(
+          (m) => m.rawStart >= window.start && m.rawEnd - 1 <= window.end,
+        )
+      : [];
+    if (inside.length !== 1) return null;
+    const only = inside[0]!;
     return {
-      from: tracked.from,
-      to: tracked.to,
-      replaceable: replaceableBetween(doc, tracked.from, tracked.to),
+      from: only.from,
+      to: only.to,
+      replaceable: replaceableBetween(doc, only.from, only.to),
     };
   }
 
@@ -209,26 +263,8 @@ export function locateAnnotation(
     }
   }
 
-  // (3) 平文から探す。正規化した平文の中の一致を、PM の位置へ写す。
-  const norm = normalizeWithMap(raw.text);
-  const matches: { rawStart: number; from: number; to: number }[] = [];
-  for (
-    let k = norm.text.indexOf(needle);
-    k !== -1;
-    k = norm.text.indexOf(needle, k + needle.length)
-  ) {
-    const rawStart = norm.map[k]!;
-    // 番兵は次の文字の位置なので、段落の末尾の改行まで含む。一致の最後の文字で切る。
-    let rawEnd = norm.map[k + needle.length]!;
-    while (rawEnd > rawStart && WHITESPACE.test(raw.text[rawEnd - 1]!))
-      rawEnd--;
-    const from = raw.pmAt[rawStart]!;
-    const to = raw.pmAt[rawEnd - 1]! + 1;
-    matches.push({ rawStart, from, to });
-  }
-
-  // 保存位置（バイト）を平文の単位へ換算し、そこにぴったり一致があればそれに決める。
-  // ぴったり無くて、一致が全体で一つだけならそれに決める。複数なら場所を決めない（近さでは選ばない）。
+  // (3) 平文から探す。保存位置（バイト）にぴったり一致があればそれ、無くて一致が一つだけならそれに決める。
+  // 複数で保存位置に合わなければ場所を決めない（近さでは選ばない）。
   const hint =
     rangeStart != null && rangeStart >= 0
       ? byteOffsetToUnit(raw.text, rangeStart)
