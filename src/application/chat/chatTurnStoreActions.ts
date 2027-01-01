@@ -351,7 +351,7 @@ export function createChatTurnStoreActions(
       let mastraTurnAdmitted = false;
       const capturedTurnAuthorityIsCurrent = (): boolean =>
         mastraTurnAdmitted && transportStarted
-          ? !mastraAuthorityLost(false) // 作者の停止は含めない（従来の経路と同じ）。
+          ? !mastraAuthorityLost(sendControl.stopCause !== "author_stop") // 作者の停止だけは含めない。
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       const commitAssistantReplacement = createAssistantReplacement({
         replacementMessageId: preflight.replacementAssistantMessageId,
@@ -369,9 +369,9 @@ export function createChatTurnStoreActions(
           ),
         notifyFailure: () => toast.error(i18next.t("chat.deleteMessageFailed")),
       });
-      const mastraAuthorityLost = (stopped = sendControl.aborted): boolean =>
+      const mastraAuthorityLost = (countStop = true): boolean =>
         turnRuntime.shouldAbortMastraTurn({
-          explicitlyAborted: stopped,
+          explicitlyAborted: countStop && sendControl.aborted,
           isCurrentTurn: isCurrentTurn() && queueTurn?.current?.() !== false,
           workspaceIsCurrent: capturedWorkspaceIsCurrent(),
           projectIsCurrent: capturedProjectIsCurrent(),

@@ -10,6 +10,7 @@ import {
 } from "vitest";
 import { createElement } from "react";
 import { toast } from "sonner";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import i18next from "@/lib/i18n";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ToolCallBlock } from "@/features/chat/components/ToolCallBlock";
@@ -3047,40 +3048,55 @@ describe("Mastra の道具だけの返答の保存", () => {
       },
     );
 
-    it.runIf(path === "Mastra")(
-      "作った後に AI の方針が変わって停止したら、元の返答を残す",
-      async () => {
-        const { currentProjectId, projects } = useProjectStore.getState();
-        onTestFinished(() =>
-          useProjectStore.setState({ currentProjectId, projects }),
-        );
-        await run({
-          regenerate: true,
-          afterCreate: () => {
-            useProjectStore.setState({
-              currentProjectId: session.projectId,
-              projects: [
-                {
-                  id: session.projectId,
-                  aiPolicy: JSON.stringify({
-                    preset: "custom",
-                    toggles: {
-                      chat: false,
-                      bodyWrite: true,
-                      knowledgeWrite: true,
-                      analysis: true,
-                    },
-                  }),
-                },
-              ] as never,
-            });
-            useChatStore.getState().stopGeneration();
+    const allowChat = (chat: boolean) =>
+      useProjectStore.setState({
+        currentProjectId: session.projectId,
+        projects: [
+          {
+            id: session.projectId,
+            aiPolicy: JSON.stringify({
+              preset: "custom",
+              toggles: {
+                chat,
+                bodyWrite: true,
+                knowledgeWrite: true,
+                analysis: true,
+              },
+            }),
           },
-        });
-        expect(savedAssistants()).toHaveLength(2);
-        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
-      },
-    );
+        ] as never,
+      });
+    const stopWith = (cause?: ChatStopCause) =>
+      useChatStore.getState().stopGeneration(cause);
+
+    it.runIf(path === "Mastra").each([
+      [
+        "AI の方針が変わって作者が停止した",
+        () => {
+          allowChat(false);
+          stopWith();
+        },
+      ],
+      [
+        "AI の方針で止まり、保存の前に方針が再び許した",
+        () => {
+          allowChat(false);
+          mastraMocks.watchAuthority.mock.lastCall![0]();
+          allowChat(true);
+        },
+      ],
+      ["作品を切り替えた", () => stopWith("project_switch")],
+      ["作業場を切り替えた", () => stopWith("workspace_switch")],
+      ["窓を閉じた", () => stopWith("window_close")],
+    ])("作った後に%s回の作り直しは、元の返答を残す", async (_, afterCreate) => {
+      const { currentProjectId, projects } = useProjectStore.getState();
+      onTestFinished(() =>
+        useProjectStore.setState({ currentProjectId, projects }),
+      );
+      await run({ regenerate: true, afterCreate });
+      expect(savedAssistants()).toHaveLength(2);
+      expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+    });
   });
 
   function recordedFixture(calls = [writes[0]!]) {
