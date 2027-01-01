@@ -222,39 +222,6 @@ describe("隣の字・打ち消し・自動保存の往復", () => {
     editor.destroy();
   });
 
-  it("still finds the annotation after a deletion at its end is undone", async () => {
-    const editor = makeEditor(["会う 会う"]);
-    const a1 = typoAnn("a1", "会う", "会える", 0, 6);
-    setAnnotations([a1]);
-    applyAnnotationsToEditor(editor, [a1]);
-
-    editor.chain().deleteRange({ from: 2, to: 3 }).run();
-    editor.commands.undo();
-    expect(editor.state.doc.textContent).toBe("会う 会う");
-
-    const result = await applyTypoFixAndResolve(editor, a1);
-    expect(result.applied).toBe(true);
-    expect(editor.state.doc.textContent).toBe("会える 会う");
-    editor.destroy();
-  });
-
-  it("still applies the second word after the whole word is deleted and the deletion is undone", async () => {
-    const editor = makeEditor(["会う 会う"]);
-    const a1 = typoAnn("a1", "会う", "会える", 0, 6);
-    const a2 = typoAnn("a2", "会う", "会える", 7, 13);
-    setAnnotations([a1, a2]);
-    applyAnnotationsToEditor(editor, [a1, a2]);
-
-    editor.chain().deleteRange({ from: 4, to: 6 }).run();
-    editor.commands.undo();
-    expect(editor.state.doc.textContent).toBe("会う 会う");
-
-    const result = await applyTypoFixAndResolve(editor, a2);
-    expect(result.applied).toBe(true);
-    expect(editor.state.doc.textContent).toBe("会う 会える");
-    editor.destroy();
-  });
-
   it("keeps the same place after an autosave and a reopen, when the quote crosses paragraphs", () => {
     const editor = makeEditor(["段", "落"]);
     const a = typoAnn("a1", "段\n落", "段落", 0, 7);

@@ -5,7 +5,7 @@ import type { TrackedRange } from "./resolveAnnotationRange";
 
 /**
  * 開いている間、注釈の位置を編集に追従させる（保存はしない。DB の形と時機は変えない）。
- * 値: 注釈の id → 今の範囲（両端は挿入を含めて写す。空になった範囲も持つ）。null は、もう使わない注釈。
+ * 値: 注釈の id → 今の位置。null は、編集で消えた注釈（もう使わない）。
  * 無い id は、まだ追っていない注釈。
  */
 export type TrackedMap = Map<string, TrackedRange>;
@@ -42,11 +42,10 @@ export const annotationTrackingPlugin = new Plugin<TrackedMap>({
           next.set(id, null);
           continue;
         }
-        // 両端とも挿入を含めて写す。隣に打った字は範囲に入るが、引用と照らして縮める（locate の側）。
-        // 打ち消しの復元で範囲が元へ戻るように、範囲が空になっても持つ。
-        const from = tr.mapping.map(range.from, -1);
-        const to = tr.mapping.map(range.to, 1);
-        next.set(id, { from, to });
+        // 挿入は、注釈の外側に付く（始まりは後ろへ、終わりは前に残る）。
+        const from = tr.mapping.map(range.from, 1);
+        const to = tr.mapping.map(range.to, -1);
+        next.set(id, to > from ? { from, to } : null);
       }
       return next;
     },
