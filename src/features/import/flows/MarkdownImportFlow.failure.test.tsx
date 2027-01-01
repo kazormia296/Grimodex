@@ -47,6 +47,7 @@ vi.mock("@/features/license/gate", () => ({
   blockIfUnlicensed: () => false,
 }));
 
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import { MarkdownImportFlow } from "./MarkdownImportFlow";
 
 beforeEach(() => {
@@ -116,5 +117,46 @@ describe("MarkdownImportFlow failure recovery", () => {
     expect(screen.getByText("Error: database unavailable")).toBeInTheDocument();
     expect(h.toastError).toHaveBeenCalledWith("import.failed");
     expect(onFailedChange).toHaveBeenLastCalledWith(true);
+  });
+
+  it.each([
+    ["中断を断った時は知らせずに戻る", new ProjectCreateDeclinedError(), 0],
+    ["作れなかった時は知らせる", new Error("create failed"), 1],
+  ] as const)("作品を作る前の終わり方: %s", async (_label, error, toasts) => {
+    h.prepareImportTarget.mockRejectedValue(error);
+    const onBusyChange = vi.fn();
+    const { container } = render(
+      <MarkdownImportFlow
+        importTarget="newProject"
+        markdownMode="single"
+        onMarkdownModeChange={vi.fn()}
+        onClose={vi.fn()}
+        allowNativeFolderPicker={false}
+        enforceBrowserLimits
+        onBusyChange={onBusyChange}
+        onFailedChange={vi.fn()}
+      />,
+    );
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: {
+        files: [
+          new File(["# A\n\n## B\n\n### C\n\nBody"], "a.md", {
+            type: "text/markdown",
+          }),
+        ],
+      },
+    });
+    await screen.findByText("import.preview");
+    fireEvent.click(
+      screen.getByRole("button", { name: "import.importButton" }),
+    );
+    await waitFor(() => expect(h.prepareImportTarget).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
+    expect(
+      screen.getByRole("button", { name: "import.importButton" }),
+    ).toBeEnabled();
+    expect(h.toastError).toHaveBeenCalledTimes(toasts);
+    expect(h.importChapters).not.toHaveBeenCalled();
+    expect(h.importTree).not.toHaveBeenCalled();
   });
 });

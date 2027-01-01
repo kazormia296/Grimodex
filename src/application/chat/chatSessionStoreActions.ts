@@ -16,6 +16,8 @@ import {
   requestedSessionListScopeKey,
   type SessionListLoadAuthority,
 } from "./chatSessionAuthority";
+import { trackDeletionsDuringLoad } from "./chatPendingEditDeletion";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
@@ -408,8 +410,10 @@ export function createChatSessionStoreActions(
         return;
       }
       const { projectId } = authority;
+      const loadedProjectId = getLoadedProjectId();
       return enqueueSessionMutation(async () => {
         const generation = nextSessionSelectionGeneration();
+        if (getLoadedProjectId() !== loadedProjectId) return;
         if (!isSessionMutationAuthorityCurrent(authority, get())) return;
         if (streamBlocksChatSelection(get())) return;
         runtime.resetRecallPromote();
@@ -441,19 +445,20 @@ export function createChatSessionStoreActions(
           agentContinuation: null,
           subAgentProgress: null,
         });
+        const ownsSelection = () =>
+          isSessionSelectionGenerationCurrent(generation) &&
+          isSessionMutationAuthorityCurrent(authority, get()) &&
+          get().activeSessionId === sessionId;
+        const isCurrent = () =>
+          ownsSelection() && getLoadedProjectId() === loadedProjectId;
+        const deletions = trackDeletionsDuringLoad(get, isCurrent);
         try {
-          if (!isSessionMutationAuthorityCurrent(authority, get())) return;
+          if (!isCurrent()) return;
           const session = await repository.getSessionForProject(
             sessionId,
             projectId,
           );
-          if (
-            !isSessionSelectionGenerationCurrent(generation) ||
-            !isSessionMutationAuthorityCurrent(authority, get()) ||
-            get().activeSessionId !== sessionId
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
           if (
             !session ||
             !isSessionTargetForAuthority(session, authority) ||
@@ -462,18 +467,11 @@ export function createChatSessionStoreActions(
           ) {
             throw new Error("chat session scope mismatch");
           }
-          if (!isSessionMutationAuthorityCurrent(authority, get())) return;
           const [messages, summaries] = await Promise.all([
             repository.listMessages(sessionId),
             repository.listSummaries(sessionId),
           ]);
-          if (
-            !isSessionSelectionGenerationCurrent(generation) ||
-            !isSessionMutationAuthorityCurrent(authority, get()) ||
-            get().activeSessionId !== sessionId
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
           const rows =
             turn?.request.projectId === projectId &&
             turn.sessionId === sessionId &&
@@ -483,7 +481,9 @@ export function createChatSessionStoreActions(
               : undefined;
           set({
             activeSessionId: sessionId,
-            messages: rows ? overlayAgentRows(messages, rows) : messages,
+            messages: deletions.apply(
+              rows ? overlayAgentRows(messages, rows) : messages,
+            ),
             isLoadingMessages: false,
             summaryCount: summaries.length,
             maxSummaryGeneration:
@@ -498,13 +498,7 @@ export function createChatSessionStoreActions(
             threadFocusOverride: null,
           });
         } catch (error) {
-          if (
-            !isSessionSelectionGenerationCurrent(generation) ||
-            !isSessionMutationAuthorityCurrent(authority, get()) ||
-            get().activeSessionId !== sessionId
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
           set({
             activeSessionId: null,
             messages: [],
@@ -513,6 +507,12 @@ export function createChatSessionStoreActions(
           if (isIpcLifecycleCancellation(error)) return;
           runtime.notifyError(runtime.translate("chat.loadMessagesFailed"));
           runtime.reportError("selectSession", error);
+        } finally {
+          deletions.release();
+          // 読込み済みの作品だけが替わった場合も、履歴に触れずに待機を終える。
+          if (get().isLoadingMessages && ownsSelection()) {
+            set({ isLoadingMessages: false });
+          }
         }
       });
     },

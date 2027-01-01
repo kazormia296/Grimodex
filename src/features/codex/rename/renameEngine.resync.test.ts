@@ -613,6 +613,173 @@ describe("applyRenamePropagation の後の通知", () => {
     expect(h.notify).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["文書", pmDoc("Alice met"), pmDoc('Ann "A\\B" met')],
+    ["旧い平文", undefined, 'Ann "A\\B" met'],
+  ])(
+    "codex-detail の%sは、引用符を含む名前でも壊さずに書き換える",
+    async (_name, rawContent, expected) => {
+      const source = {
+        kind: "codex-detail" as const,
+        refId: "e1",
+        detailDefinitionId: "def-1",
+      };
+      await applyRenamePropagation({
+        projectId: PROJECT_ID,
+        entryId: "e1",
+        oldName: "Alice",
+        newName: 'Ann "A\\B"',
+        selected: [
+          occurrence(
+            rawContent === undefined ? source : { ...source, rawContent },
+          ),
+        ],
+      });
+      const { updates } = h.invoke.mock.calls.find(
+        ([command]) => command === "codex_rename_apply",
+      )![1].payload;
+      expect(updates).toHaveLength(1);
+      const { value } = updates[0];
+      // 名前のほかは、節の属性も含めて元の保存値のまま。
+      expect(value).toBe(expected);
+    },
+  );
+
+  it("codex-detail の文書は文字だけから名前を探し、旧い平文は値のまま探す", async () => {
+    // 名前が太字の境をまたぐ。印の属性の "Alice" は名前ではない。
+    const marked = (...item: object[]) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "bulletList",
+            content: [
+              {
+                type: "listItem",
+                content: [{ type: "paragraph", content: item }],
+              },
+            ],
+          },
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                marks: [
+                  {
+                    type: "authorship",
+                    attrs: {
+                      source: "ai",
+                      timestamp: null,
+                      model: null,
+                      chatMessageId: null,
+                      traceId: "Alice",
+                      toolName: null,
+                      toolVersion: null,
+                      manualOverride: false,
+                      originalLength: null,
+                    },
+                  },
+                ],
+                text: "Bob",
+              },
+            ],
+          },
+        ],
+      });
+    const bold = (text: string) => ({
+      type: "text",
+      marks: [{ type: "bold" }],
+      text,
+    });
+    const stored = marked(bold("Al"), { type: "text", text: "ice met" });
+    h.invoke.mockImplementation(async (command, { sql }) => {
+      if (command !== "db_execute")
+        return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+      if (sql.includes('from "codex_detail_values"')) {
+        return {
+          rows: [
+            ["e2", "def-doc", stored, 4, "text", "文書"],
+            ["e2", "def-plain", "see Alice", 5, "text", "平文"],
+            ["e2", "def-choice", "Alice", 6, "dropdown", "選択"],
+          ],
+        };
+      }
+      if (!sql.includes('from "codex_entries"') || sql.includes('"summary"'))
+        return { rows: [] };
+      return {
+        rows: [["e1", "Bobby", "person", null, null, null, "mentioned"]],
+      };
+    });
+    const { occurrences } = await prepareRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      oldName: "Alice",
+      newName: "Bobby",
+    });
+    expect(
+      occurrences.map(({ source, before, hit, after }) => [
+        source.detailDefinitionId,
+        before,
+        hit,
+        after,
+      ]),
+    ).toEqual([
+      ["def-doc", "\n\n", "Alice", " met\nBob"],
+      ["def-plain", "see ", "Alice", ""],
+    ]);
+
+    await apply(occurrences);
+    const { updates } = h.invoke.mock.calls.find(
+      ([command]) => command === "codex_rename_apply",
+    )![1].payload;
+    expect(updates.map((update: { value: string }) => update.value)).toEqual([
+      // 新しい名前は 1 文字目の書式を使う。ほかは保存値のまま。
+      marked(bold("Bobby"), { type: "text", text: " met" }),
+      "see Bobby",
+    ]);
+  });
+
+  it("codex-detail の文書に欄の編集器が持たない言及があっても、言及を保って書き換える", async () => {
+    const document = (text: string) => ({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text },
+            { type: "mention", attrs: { id: "e9", label: "Carol" } },
+          ],
+        },
+      ],
+    });
+    h.invoke.mockImplementation(async (command, { sql }) => {
+      if (command !== "db_execute")
+        return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+      if (sql.includes('from "codex_detail_values"')) {
+        const stored = JSON.stringify(document("Alice met "));
+        return { rows: [["e2", "def-1", stored, 4, "text", "文書"]] };
+      }
+      if (!sql.includes('from "codex_entries"') || sql.includes('"summary"'))
+        return { rows: [] };
+      return {
+        rows: [["e1", "Bobby", "person", null, null, null, "mentioned"]],
+      };
+    });
+    const { occurrences } = await prepareRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      oldName: "Alice",
+      newName: "Bobby",
+    });
+    expect(occurrences).toHaveLength(1);
+    await apply(occurrences);
+    const { updates } = h.invoke.mock.calls.find(
+      ([command]) => command === "codex_rename_apply",
+    )![1].payload;
+    expect(JSON.parse(updates[0].value)).toMatchObject(document("Bobby met "));
+  });
+
   it("codex-relation-label だけを書いた時も通知しない", async () => {
     await apply([occurrence({ kind: "codex-relation-label", refId: "r1" })]);
     expect(h.notify).not.toHaveBeenCalled();

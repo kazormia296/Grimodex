@@ -134,7 +134,6 @@ vi.mock("./chatApi", () => {
     deleteSession: vi.fn(),
     listMessages: vi.fn(() => Promise.resolve([])),
     listSummaries: vi.fn(() => Promise.resolve([])),
-    getSummaryGeneration: vi.fn(() => Promise.resolve(1)),
     addMessage: vi.fn(() => Promise.resolve({})),
     saveMessagePrompt: vi.fn(() => Promise.resolve()),
     updateSessionTitle: vi.fn(() => Promise.resolve()),

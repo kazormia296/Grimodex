@@ -996,9 +996,13 @@ export function useEditorPaneSave({
     const recoveryProvider = () => {
       const editor = editorRef.current;
       if (!isDirtyRef.current || !editor || editor.isDestroyed) return null;
+      const unplacedBeats = useUnplacedBeatsStore
+        .getState()
+        .getBeats(activeLoadedDocumentKey.id);
       return {
         plainText: editor.getText(),
         prosemirror: editor.getJSON(),
+        ...(unplacedBeats.length > 0 && { unplacedBeats }),
       };
     };
     const captureRecoveryBinding = () =>

@@ -80,6 +80,7 @@ import {
   type SemanticRecallHitTransform,
 } from "../../semanticRecall";
 import { resolveRecallMentions } from "../../semanticRecallMentions";
+import { summariesToSend, summaryMarkerId } from "../../conversationHistory";
 import {
   resolveSemanticRerankerLanguage,
   type SemanticRerankerLanguage,
@@ -1257,11 +1258,13 @@ export async function collectSceneContext(
         [],
       ),
     );
-    if (summaries.length > 0) {
-      conversationSummary = summaries
-        .map((summary) => summary.summary)
-        .join("\n\n");
-    }
+    // 一覧に印の行がある要約は、履歴として送る。ここに重ねない。
+    const sentRowIds = new Set(request.messages.map(({ id }) => id));
+    conversationSummary =
+      summariesToSend(summaries)
+        .filter(({ id }) => !sentRowIds.has(summaryMarkerId(id)))
+        .map(({ summary }) => summary)
+        .join("\n\n") || undefined;
   }
   deps.markStart(
     `buildSceneCtx.conversationTokenize.${request.messages.length}`,

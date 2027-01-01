@@ -438,6 +438,86 @@ function renameField() {
   ).run(fieldId);
 }
 
+it("文字欄の自動保存は太字・段落・作者の印を保ち、続けて打っても開き直しても形が変わらない", async () => {
+  const formatted = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", marks: [{ type: "bold" }], text: "太字" },
+          {
+            type: "text",
+            marks: [
+              {
+                type: "authorship",
+                attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+              },
+            ],
+            text: "生成した文",
+          },
+        ],
+      },
+      {
+        type: "bulletList",
+        content: [
+          {
+            type: "listItem",
+            content: [
+              { type: "paragraph", content: [{ type: "text", text: "箇条" }] },
+            ],
+          },
+        ],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "次の段落" }] },
+    ],
+  };
+  externalValueWrite(fieldId, JSON.stringify(formatted));
+  const view = render(<DetailsSection entry={entry} />);
+  await screen.findByTestId(`detail-field-${fieldId}`);
+  const opened = textEditor().getJSON();
+  vi.useFakeTimers();
+  const append = (text: string) =>
+    act(() => {
+      const editor = textEditor();
+      editor.commands.insertContentAt(editor.state.doc.content.size - 1, text);
+    });
+
+  append("を追記");
+  await elapse();
+  const edited = textEditor().getJSON();
+  expect(JSON.parse(String(savedDetail()?.value))).toEqual(edited);
+  // 打った所の前は、開いた時のまま。
+  expect(edited.content?.slice(0, 2)).toEqual(opened.content?.slice(0, 2));
+  const marks = edited.content?.[0]?.content?.map((node) => node.marks);
+  expect(marks?.[0]).toEqual([expect.objectContaining({ type: "bold" })]);
+  expect(marks?.[1]).toEqual([
+    expect.objectContaining({
+      type: "authorship",
+      attrs: expect.objectContaining({
+        source: "ai",
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+    }),
+  ]);
+
+  append("、もう一度");
+  await elapse();
+  const saved = savedDetail();
+  expect(JSON.parse(String(saved?.value))).toEqual(textEditor().getJSON());
+  expect(banner()).not.toBeInTheDocument();
+
+  view.unmount();
+  vi.useRealTimers();
+  render(<DetailsSection entry={entry} />);
+  await screen.findByTestId(`detail-field-${fieldId}`);
+  expect(JSON.stringify(textEditor().getJSON())).toBe(saved?.value);
+  vi.useFakeTimers();
+  await elapse(10_000);
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(savedDetail()).toEqual(saved);
+});
+
 it("外の通知で隣の値だけが変わっても入力を残し、帯を出さず保存する", async () => {
   seedField(neighborId, "服装", 1);
   await mountDetails();

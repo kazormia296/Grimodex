@@ -1,5 +1,7 @@
 import {
   MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX,
+  RESERVE_REPLY_ROW,
+  type ReserveReplyRowArgs,
   type MastraAgentTurnAnswerRequest,
   type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnQuestionToolName,
@@ -17,6 +19,11 @@ import {
 
 type AskUserContext = Parameters<typeof createAskUserToolHandler>[0];
 type TurnAuthorityCheck = () => void;
+/** 出典に使う返答の行を用意する。用意できなければ失敗の結果を返し、回が無効なら投げる。 */
+export type ReserveReplyRow = (
+  tool: ReserveReplyRowArgs["tool"],
+  toolCallId: string,
+) => Promise<{ readonly error?: string } | null>;
 type DisplayScope = { projectId: string; currentSceneId: string | null };
 type HandlerResult = Pick<
   MastraAgentTurnUiToolResult,
@@ -62,6 +69,20 @@ function errorResult(
     summary: message,
     tokensUsed: 0,
     error: message,
+  };
+}
+
+function rowResult(
+  question: MastraAgentTurnQuestionPayload,
+  error: string | undefined,
+): MastraAgentTurnUiToolResult {
+  return {
+    toolCallId: question.toolCallId,
+    name: question.toolName,
+    content: null,
+    summary: "",
+    tokensUsed: 0,
+    ...(error ? { error: fitAnswerText(error) } : {}),
   };
 }
 
@@ -126,7 +147,7 @@ function isRecordWithUndoId(value: unknown): value is { undoId: string } {
 async function loadHandler(
   name: Exclude<
     MastraAgentTurnQuestionToolName,
-    "apply_ai_tree_plan" | "propose_scene_body"
+    "apply_ai_tree_plan" | "propose_scene_body" | typeof RESERVE_REPLY_ROW
   >,
   askUserContext: AskUserContext,
   scope?: DisplayScope,
@@ -191,6 +212,7 @@ export async function registerMastraAgentTurnResponder(
   askUserContext: AskUserContext,
   scope?: DisplayScope,
   isSessionVisible: () => boolean = () => true,
+  reserveReplyRow?: ReserveReplyRow,
 ): Promise<() => void> {
   let active = true;
   let uiOperationLimit: UiOperationLimit | null = null;
@@ -210,6 +232,21 @@ export async function registerMastraAgentTurnResponder(
       assertTurnAuthority();
     } catch {
       return sendAnswer(question, "authority-revoked");
+    }
+
+    if (question.toolName === RESERVE_REPLY_ROW) {
+      if (!reserveReplyRow)
+        return sendAnswer(question, rowResult(question, "unavailable"));
+      let failed: Awaited<ReturnType<ReserveReplyRow>>;
+      try {
+        failed = await reserveReplyRow(
+          (question.args as unknown as ReserveReplyRowArgs).tool,
+          question.toolCallId,
+        );
+      } catch {
+        return sendAnswer(question, "authority-revoked");
+      }
+      return sendAnswer(question, rowResult(question, failed?.error));
     }
 
     const uiOperation = isUiOperationTool(question.toolName);

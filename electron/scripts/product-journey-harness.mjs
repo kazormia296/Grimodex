@@ -2365,7 +2365,9 @@ export const MAIN_PROCESS_NOISE_ALLOWLIST = Object.freeze([
     id: "electron-gtk-message-box-handler",
     phases: Object.freeze([
       ...PRODUCT_JOURNEY_ELECTRON_PHASES,
+      "chronicle-extract-review-apply-reopen/reopen",
       "chronicle-extract-edit-approve-apply-reopen/reopen",
+      "chronicle-extract-current-scene-apply-reopen/reopen",
     ]),
     reason:
       "Electron 43.8.3 の GTK の確認窓: allowed only up to the number of close-veto confirmation dialogs opened in the same phase.",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { RotateCcw } from "lucide-react";
@@ -7,6 +7,10 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { isUnsettledSaveError } from "@/lib/tauri";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import {
+  canProceedAfterChatStop,
+  confirmStopActiveTurn,
+} from "@/application/lifecycle/chatStopConfirm";
 import { listBackups, type BackupInfo } from "../backupApi";
 import {
   isTerminalRestoreError,
@@ -50,6 +54,8 @@ export function BackupRestoreSection() {
   // 2 クリック確認中のファイル名、および復元実行中のファイル名。
   const [confirmFile, setConfirmFile] = useState<string | null>(null);
   const [restoringFile, setRestoringFile] = useState<string | null>(null);
+  // 中断の確認の答えを待つ間。まだ復元していないので、表示は変えない。
+  const askingToStop = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!workspacePath) {
@@ -73,7 +79,7 @@ export function BackupRestoreSection() {
   }, [refresh]);
 
   async function handleRestore(b: BackupInfo) {
-    if (restoringFile) return;
+    if (restoringFile || askingToStop.current) return;
     // 復元対応: 無圧縮 .db / gzip .db.gz（Phase 2）。
     if (!isSupportedFormat(b.format)) {
       toast.error(t("settings.data.restoreUnsupported"));
@@ -93,6 +99,18 @@ export function BackupRestoreSection() {
     if (guardInlineAiPending()) {
       setConfirmFile(null);
       return;
+    }
+    // 生成中の応答があれば、復元の静止に入る前に中断を確認する（断れば何も始めない）。
+    const stopDecision = confirmStopActiveTurn("restore", "workspace_switch");
+    if (stopDecision !== true) {
+      // 確認の窓が出る前の二度押しで、同じ答えから二つの復元を始めない。
+      askingToStop.current = true;
+      const decision = await stopDecision;
+      askingToStop.current = false;
+      if (!canProceedAfterChatStop(decision)) {
+        setConfirmFile(null);
+        return;
+      }
     }
     setRestoringFile(b.fileName);
     try {

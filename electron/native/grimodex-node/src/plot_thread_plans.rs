@@ -39,6 +39,14 @@ struct Delete {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Detach {
+    #[serde(flatten)]
+    attachment: plans::Attachment,
+    attach_request_id: String,
+}
+
+#[derive(Deserialize)]
 struct History {
     deletion: PlotThreadDeleteSnapshotPayload,
     plans: Value,
@@ -99,6 +107,28 @@ impl Backend {
         self.author_plan_write(payload, |db, project, input: Delete, ctx| {
             plans::delete(db, project, &input.id, input.base_version, ctx)?;
             Ok(Value::Null)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn plot_thread_plan_attach(&self, payload: Value) -> Result<String> {
+        self.author_plan_write(payload, |db, project, input: plans::Attachment, ctx| {
+            plans::attach(db, project, &input, ctx)
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn plot_thread_plan_detach(&self, payload: Value) -> Result<String> {
+        self.author_plan_write(payload, |db, project, input: Detach, ctx| {
+            plans::detach(
+                db,
+                project,
+                &input.attachment,
+                &input.attach_request_id,
+                ctx,
+            )
         })
         .await
     }

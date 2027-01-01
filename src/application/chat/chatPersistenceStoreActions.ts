@@ -7,6 +7,7 @@ import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profile
 import { useAiSettingsStore } from "@/features/chat/store";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import {
   MESSAGE_DELETE_BATCH,
   type ChatWriteScope,
@@ -18,9 +19,16 @@ import {
 } from "./agentRunInterruptionEntry";
 import {
   editDeletionSettled,
+  noteDeletedDuringLoad,
   trackEditDeletion,
+  withRowsRemoved,
 } from "./chatPendingEditDeletion";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  currentSessionSelectionGeneration,
+  hasForeignHistory,
+  isCapturedWorkspaceCurrent,
+  isSessionSelectionGenerationCurrent,
+} from "./chatSessionAuthority";
 
 interface ChatPersistenceRepository {
   addMessage: (
@@ -61,15 +69,6 @@ interface ChatPersistenceRuntime {
   ) => string[] | undefined;
 }
 
-/** 削除できた行を一覧から外す。待つ間の読込みで一覧に入った分も含める。 */
-function withRowsRemoved(
-  current: ChatMessage[],
-  deletedIds: ReadonlySet<string>,
-): ChatMessage[] {
-  const kept = current.filter((row) => !deletedIds.has(row.id));
-  return kept.length === current.length ? current : kept;
-}
-
 /** 一覧から外した行のうち、今の一覧に無いものを元の位置へ出す。 */
 function withRowsShownAgain(
   current: ChatMessage[],
@@ -96,6 +95,25 @@ export function createChatPersistenceStoreActions(
   | "syncInsertedToEditorMetadata"
 > {
   const { set, get, repository, runtime } = deps;
+  const captureDeletion = () => {
+    const authority = captureAgentRunEntryAuthority(get);
+    const { activeProjectId } = get();
+    const remove = (ids: ReadonlySet<string>) => {
+      // 削除済みの行は、同じ会話を開き直した一覧にも残さない。
+      const current = get();
+      if (
+        !isCapturedWorkspaceCurrent(authority.workspace) ||
+        getLoadedProjectId() !== authority.projectId ||
+        current.activeProjectId !== activeProjectId ||
+        current.activeSessionId !== authority.sessionId
+      )
+        return;
+      noteDeletedDuringLoad(get, ids);
+      const messages = withRowsRemoved(current.messages, ids);
+      if (messages !== current.messages) set({ messages });
+    };
+    return { authority, remove };
+  };
   const blockForPendingCompletedTurn = (): boolean => {
     if (!runtime.hasPendingCompletedTurnPersistence()) return false;
     runtime.notifyPendingCompletedTurnPersistence();
@@ -215,12 +233,43 @@ export function createChatPersistenceStoreActions(
         blockForPendingCompletedTurn()
       )
         return;
-      let { activeSessionId, messages } = get();
+      const state = get();
+      const { activeSessionId } = state;
+      if (activeSessionId && hasForeignHistory(state)) return;
+      let { messages } = state;
       const index = messages.findIndex((message) => message.id === messageId);
       if (index === -1) return;
       const message = messages[index];
+      const { authority, remove } = captureDeletion();
+      // 次の送信は、この削除を待つ。消せなかった行は一覧に見えているので、編集でなければ
+      // そのまま送れる。
+      // 履歴の確認の中で消す時は、確認が閉じるまで待たせる（`closed`）。閉じる前の送信は断られる。
+      const finishDeletion = (
+        deleting: Promise<unknown>,
+        cutIds: ReadonlySet<string>,
+        closed?: Promise<void>,
+      ): Promise<void> => {
+        const deletion = (async () => {
+          await deleting;
+          remove(cutIds);
+        })();
+        if (activeSessionId)
+          trackEditDeletion(
+            get,
+            activeSessionId,
+            deletion
+              .then(
+                () => true,
+                () => !edit,
+              )
+              .then(async (ready) => {
+                await closed;
+                return ready;
+              }),
+          );
+        return deletion;
+      };
       if (AGENT_RUN_NOTIFY_ENABLED && message.role === "user") {
-        const authority = captureAgentRunEntryAuthority(get);
         if (!activeSessionId || !authority.workspace || !authority.projectId)
           return;
         const scope = {
@@ -244,6 +293,10 @@ export function createChatPersistenceStoreActions(
         }
         let draft: ReturnType<NonNullable<typeof edit>["stageDraft"]>;
         let deleted = false;
+        let closeCut!: () => void;
+        const cutClosed = new Promise<void>((resolve) => {
+          closeCut = resolve;
+        });
         const prepareDraft = () => {
           if (!edit) return true;
           try {
@@ -272,7 +325,9 @@ export function createChatPersistenceStoreActions(
                 runtime.notifyDeleteFailure();
                 return;
               }
-              const kept = messages.slice(0, cutIndex());
+              const cutIds = new Set(
+                messages.slice(cutIndex()).map(({ id }) => id),
+              );
               if (
                 !prepareDraft() ||
                 !targetIsCurrent() ||
@@ -282,9 +337,13 @@ export function createChatPersistenceStoreActions(
               draft?.apply();
               if (!targetIsCurrent()) return;
               try {
-                await repository.deleteMessages(
-                  toDelete.map(({ id }) => id),
-                  scope,
+                await finishDeletion(
+                  repository.deleteMessages(
+                    toDelete.map(({ id }) => id),
+                    scope,
+                  ),
+                  cutIds,
+                  cutClosed,
                 );
                 deleted = true;
               } catch (error) {
@@ -292,58 +351,41 @@ export function createChatPersistenceStoreActions(
                 runtime.reportError("deleteMessage", error);
                 return;
               }
-              if (
-                authority.isConversationCurrent() &&
-                get().messages === messages
-              )
-                set({ messages: kept });
             },
           });
         } catch (error) {
           runtime.notifyDeleteFailure();
           runtime.reportError("deleteMessage", error);
         } finally {
+          closeCut();
           if (!deleted) draft?.rollback();
         }
         return;
       }
       if (AGENT_RUN_NOTIFY_ENABLED && edit) return;
-      let isCurrent: (() => boolean) | undefined;
       if (AGENT_RUN_NOTIFY_ENABLED && message.role === "assistant") {
-        ({ isCurrent } = captureAgentRunEntryAuthority(get));
         const decision = checkAgentRunEntry("deleteReply", get, () =>
           get().messages.some(
             (row) => row.id === messageId && row.role === "assistant",
           ),
         );
         if (decision !== true && !(await decision)) return;
-        ({ activeSessionId, messages } = get());
+        if (!authority.isCurrent()) return;
       }
       try {
-        if (message.role === "user") {
-          const toDelete = messages
-            .slice(index)
-            .filter((candidate) => candidate.role !== "system");
-          if (activeSessionId) {
-            await repository.deleteMessages(
-              toDelete.map((candidate) => candidate.id),
-            );
-          }
-          set({ messages: messages.slice(0, index) });
-        } else {
-          if (activeSessionId) {
-            await repository.deleteMessages([messageId]);
-          }
-          if (AGENT_RUN_NOTIFY_ENABLED && isCurrent) {
-            if (!isCurrent()) return;
-            messages = get().messages;
-          }
-          set({
-            messages: messages.filter(
-              (candidate) => candidate.id !== messageId,
-            ),
-          });
-        }
+        const cut = message.role === "user" ? messages.slice(index) : [message];
+        const cutIds = new Set(cut.map(({ id }) => id));
+        if (activeSessionId) {
+          // 依頼以降の system 行は従来どおり表示だけから外す。
+          const toDelete =
+            message.role === "user"
+              ? cut.filter(({ role }) => role !== "system")
+              : cut;
+          await finishDeletion(
+            repository.deleteMessages(toDelete.map(({ id }) => id)),
+            cutIds,
+          );
+        } else remove(cutIds);
       } catch (error) {
         runtime.notifyDeleteFailure();
         runtime.reportError("deleteMessage", error);
@@ -357,7 +399,10 @@ export function createChatPersistenceStoreActions(
         blockForPendingCompletedTurn()
       )
         return { content: "" };
-      const { activeSessionId, messages } = get();
+      const state = get();
+      if (state.activeSessionId && hasForeignHistory(state))
+        return { content: "" };
+      const { activeSessionId, messages } = state;
       const index = messages.findIndex((message) => message.id === messageId);
       if (index === -1) return { content: "" };
       const message = messages[index];
@@ -370,23 +415,22 @@ export function createChatPersistenceStoreActions(
         .filter((candidate) => candidate.role !== "system");
       if (activeSessionId) {
         // 行は先に一覧から外す。次の送信はこの削除の成功を待つ。失敗は知らせて、
-        // 同じ会話を開いていれば外した行を一覧に出し直す（K3/2 "D の扱い"）。
-        const workspacePath = getCurrentWorkspaceIdentity()?.path;
+        // 開き直していない一覧にだけ外した行を戻す（K3/2 "D の扱い"）。
+        const { authority, remove } = captureDeletion();
+        const generation = currentSessionSelectionGeneration();
         const removed = messages.slice(index);
         const deletedIds = new Set(toDelete.map((candidate) => candidate.id));
         const deletion = repository.deleteMessages([...deletedIds]).then(
           () => {
-            set((state) => ({
-              messages: withRowsRemoved(state.messages, deletedIds),
-            }));
+            remove(deletedIds);
             return true;
           },
           (error: unknown) => {
             runtime.notifyDeleteFailure();
             runtime.reportError("editUserMessage", error);
             if (
-              get().activeSessionId === activeSessionId &&
-              getCurrentWorkspaceIdentity()?.path === workspacePath
+              isSessionSelectionGenerationCurrent(generation) &&
+              authority.isConversationCurrent()
             ) {
               set((state) => ({
                 messages: withRowsShownAgain(state.messages, removed, index),

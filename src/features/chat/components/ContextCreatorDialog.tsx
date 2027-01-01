@@ -5,7 +5,10 @@ import type { SuggestedEntry } from "../contextCreatorApi";
 import { aiFailureText } from "@/features/profile-egress/profileEgressAiStop";
 
 interface ContextCreatorDialogProps {
-  onSearch: (instruction: string) => Promise<SuggestedEntry[]>;
+  onSearch: (
+    instruction: string,
+    signal: AbortSignal,
+  ) => Promise<SuggestedEntry[]>;
   onAddSelected: (entries: SuggestedEntry[]) => Promise<boolean>;
   onClose: () => void;
 }
@@ -23,10 +26,14 @@ export function ContextCreatorDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [isAdding, setIsAdding] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
+  // 閉じた後は結果を見せる所が無いので、検索も止める。
+  useEffect(() => () => searchRef.current?.abort(), []);
 
   // ESC で閉じる
   useEffect(() => {
@@ -46,8 +53,10 @@ export function ContextCreatorDialog({
     setIsSearching(true);
     setResults(null);
     setSearchError(null);
+    const search = new AbortController();
+    searchRef.current = search;
     try {
-      const entries = await onSearch(q);
+      const entries = await onSearch(q, search.signal);
       setResults(entries);
       // 既にピン留め済みでないものを全選択
       setSelected(

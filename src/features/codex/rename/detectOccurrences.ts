@@ -29,14 +29,18 @@ export type RenameSourceKind =
   | "codex-summary" // codex_entries.summary (plain text or document, scanned as plain text)
   | "codex-content" // codex_entries.content (ProseMirror JSON)
   | "codex-notes" // codex_entries.notes (ProseMirror JSON)
-  | "codex-detail" // codex_detail_values.value (plain, fieldType=text)
+  | "codex-detail" // codex_detail_values.value (ProseMirror JSON or legacy plain, fieldType=text)
   | "codex-relation-label"; // codex_relations.label (plain)
 
-/** Kinds whose underlying storage is a ProseMirror JSON document (need flattening). */
+/**
+ * Kinds whose underlying storage is a ProseMirror JSON document (need flattening).
+ * A legacy plain `codex-detail` has no `rawContent` and is rewritten as a string.
+ */
 export const PM_DOC_KINDS: ReadonlySet<RenameSourceKind> = new Set([
   "scene-body",
   "codex-content",
   "codex-notes",
+  "codex-detail",
 ]);
 
 export interface RenameSourceText {
