@@ -1654,23 +1654,40 @@ fn stamp_mcp_body(
     spans: &mut [AuthorshipSpanInput],
     now: &str,
 ) -> anyhow::Result<()> {
-    let (Some(content), Some(span)) = (
-        content.as_mut(),
-        spans
-            .iter_mut()
-            .find(|span| span.source == "ai" && span.model.as_deref() == Some(LANE_CONTENT_MODEL)),
-    ) else {
+    let Some(content) = content else {
         return Ok(());
     };
+    let mut ranges = spans
+        .iter_mut()
+        .filter(|s| s.source == "ai" && s.model.as_deref() == Some(LANE_CONTENT_MODEL))
+        .map(|s| {
+            s.timestamp = Some(now.to_owned());
+            s.from_pos..s.to_pos
+        })
+        .peekable();
+    if ranges.peek().is_none() {
+        return Ok(());
+    }
     let mut doc: Value = serde_json::from_str(content)?;
     let marks = json!([{"type": "authorship", "attrs": {
         "source": "ai", "model": null, "timestamp": now,
         "chatMessageId": null, "traceId": null,
     }}]);
-    // MCP's Markdown converter stores literal Markdown in paragraph text nodes.
-    for paragraph in doc["content"].as_array_mut().into_iter().flatten() {
-        if paragraph["type"] == "paragraph" {
-            for node in paragraph["content"].as_array_mut().into_iter().flatten() {
+    // Spans cover whole new paragraphs. Reused blocks still advance the UTF-16 cursor.
+    let mut pos = 0;
+    for block in doc["content"].as_array_mut().into_iter().flatten() {
+        let start = pos;
+        pos += grimodex_core::pm_text::walk_pm_text_len(block);
+        while ranges.peek().is_some_and(|range| range.end <= start) {
+            ranges.next();
+        }
+        if pos > start
+            && block["type"] == "paragraph"
+            && ranges
+                .peek()
+                .is_some_and(|range| range.start <= start && pos <= range.end)
+        {
+            for node in block["content"].as_array_mut().into_iter().flatten() {
                 if node["type"] == "text" {
                     node["marks"] = marks.clone();
                 }
@@ -1678,7 +1695,6 @@ fn stamp_mcp_body(
         }
     }
     *content = doc.to_string();
-    span.timestamp = Some(now.to_owned());
     Ok(())
 }
 
@@ -1705,8 +1721,31 @@ fn codex_create_request_hash(
 fn codex_update_request_hash(
     payload: &AgentCodexUpdatePayload,
     tags: Option<&[String]>,
+    body: Option<&McpCodexBodyRequest>,
 ) -> anyhow::Result<String> {
     let mut normalized = payload.clone();
+    // Hash the original plain request as before, not the blocks and ranges derived from the current version.
+    if let Some(body) = body {
+        normalized.content = Some(body.plain.clone());
+        let mut spans = normalized.authorship_spans.take().unwrap_or_default();
+        spans.retain(|s| s.model.as_deref() != Some(LANE_CONTENT_MODEL));
+        let lanes = normalized.authorship_span_lanes.get_or_insert_default();
+        lanes.truncate(spans.len());
+        let len = grimodex_core::pm_text::pm_doc_text_len(&body.plain);
+        if len > 0 {
+            spans.push(AuthorshipSpanInput {
+                from_pos: 0,
+                to_pos: len,
+                source: "ai".into(),
+                model: Some(LANE_CONTENT_MODEL.into()),
+                timestamp: None,
+                chat_msg_id: None,
+                trace_id: None,
+            });
+            lanes.push(Some("content".into()));
+        }
+        normalized.authorship_spans = (!spans.is_empty()).then_some(spans);
+    }
     normalized.session_id.clear();
     normalized.surface = None;
     normalized.timelapse_doc_step_coverage = None;
@@ -4568,7 +4607,39 @@ pub fn agent_codex_update_with_request_impl(
     agent_codex_update_internal(
         db,
         payload,
-        request_id,
+        request_id.map(|id| CodexUpdateRequest { id, body: None }),
+        tags,
+        None,
+        false,
+        SummaryWriter::Ai,
+    )
+}
+
+/// Server-side version and plain request for replay checks, never deserialized from tool arguments.
+pub struct McpCodexBodyRequest {
+    pub version: i64,
+    pub plain: String,
+}
+
+struct CodexUpdateRequest<'a> {
+    id: &'a str,
+    body: Option<McpCodexBodyRequest>,
+}
+
+pub fn mcp_codex_update_impl(
+    db: &Database,
+    payload: AgentCodexUpdatePayload,
+    request_id: &str,
+    tags: Option<&[String]>,
+    body: Option<McpCodexBodyRequest>,
+) -> anyhow::Result<Value> {
+    agent_codex_update_internal(
+        db,
+        payload,
+        Some(CodexUpdateRequest {
+            id: request_id,
+            body,
+        }),
         tags,
         None,
         false,
@@ -4633,7 +4704,7 @@ pub fn renderer_codex_update_wire_impl(
 fn agent_codex_update_internal(
     db: &Database,
     mut payload: AgentCodexUpdatePayload,
-    legacy_request_id: Option<&str>,
+    legacy_request: Option<CodexUpdateRequest<'_>>,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
@@ -4642,7 +4713,8 @@ fn agent_codex_update_internal(
     let request_id = renderer_context
         .as_ref()
         .map(|context| context.request_id.as_str())
-        .or(legacy_request_id);
+        .or_else(|| legacy_request.as_ref().map(|r| r.id));
+    let body = legacy_request.as_ref().and_then(|r| r.body.as_ref());
     let request_hash = match renderer_context.as_ref() {
         Some(context) => Some(renderer_codex_request_hash(
             "renderer_agent_codex_update",
@@ -4652,7 +4724,7 @@ fn agent_codex_update_internal(
             matches!(writer, SummaryWriter::Unmarked),
         )?),
         None => request_id
-            .map(|_| codex_update_request_hash(&payload, tags))
+            .map(|_| codex_update_request_hash(&payload, tags, body))
             .transpose()?,
     };
     let request = request_hash
@@ -4699,6 +4771,14 @@ fn agent_codex_update_internal(
                     )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
+            }
+            // A fresh write must match both the version used for alignment and the one checked by the patch.
+            if let Some(body) = body.filter(|b| b.version != payload.base_version) {
+                anyhow::bail!(CodexUpdateVersionConflict {
+                    entry_id: payload.entry_id.clone(),
+                    expected: payload.base_version,
+                    actual: body.version,
+                });
             }
             validate_renderer_replay_lineage_in_tx(
                 conn,
