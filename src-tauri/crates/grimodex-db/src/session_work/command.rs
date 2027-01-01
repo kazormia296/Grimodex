@@ -266,7 +266,11 @@ mod tests {
     #[test]
     fn proposal_and_cleanup_reject_invalid_or_foreign_scope_and_caller_selection() {
         let db = fixture();
-        for op in ["proposal_candidate", "resolve_stale_approval_links"] {
+        for op in [
+            "proposal_candidate",
+            "resolve_stale_approval_links",
+            "resolve_pending_answer_links",
+        ] {
             let request = json!({"op":op, "projectId":"p", "chatSessionId":"chat"});
             for (key, value) in [
                 ("projectId", json!(1)),
@@ -275,6 +279,7 @@ mod tests {
                 ("planId", json!("other")),
                 ("taskId", json!("t")),
                 ("outcome", json!("failed")),
+                ("answeredQuestionId", json!("question")),
             ] {
                 let mut input = request.clone();
                 input[key] = value;

@@ -581,6 +581,78 @@ fn pending_answer_is_only_recorded_for_ui() {
 }
 
 #[test]
+fn answering_one_question_leaves_the_other_pending() {
+    let db = fixture();
+    add(&db, &["t"]);
+    for id in ["a", "b"] {
+        record(&db, "t", id, Effect::Ui, Outcome::PendingAnswer).unwrap();
+    }
+    record(&db, "t", "a", Effect::Ui, Outcome::Confirmed).unwrap();
+    let plan = active(&db);
+    let links = &plan.tasks[0].links;
+    assert_eq!(links.len(), 2);
+    assert_eq!(
+        links[0].outcome,
+        Some(StoredLinkValue::Known(Outcome::Confirmed))
+    );
+    assert_eq!(
+        links[1].outcome,
+        Some(StoredLinkValue::Known(Outcome::PendingAnswer))
+    );
+}
+
+#[test]
+fn pending_answer_cleanup_preserves_only_resumable_unanswered_questions() {
+    let db = fixture();
+    add(&db, &["t"]);
+    let cases = [
+        ("resume", CHAT, "legacy", true, "pending"),
+        ("blocked", CHAT, "legacy", false, "pending"),
+        ("old-mastra", CHAT, "mastra", true, "pending"),
+        ("answered", CHAT, "legacy", true, "resolved"),
+        ("elsewhere", OTHER_CHAT, "legacy", true, "pending"),
+    ];
+    for (id, chat, route, resumable, status) in cases {
+        record(&db, "t", id, Effect::Ui, Outcome::PendingAnswer).unwrap();
+        write::immediate(&db, |tx| {
+            tx.execute(
+                "INSERT INTO agent_runs(run_id, root_run_id, project_id, chat_session_id, turn_id,
+                    route, origin_user_message_id, model_provider_id, model_id, endpoint_hash,
+                    execution_owner, status, resumable, not_resumable_reason)
+                 VALUES (?1, ?1, ?2, ?3, ?1, ?4, 'user', 'provider', 'model', 'hash', 'owner',
+                    'interrupted', ?5, CASE WHEN NOT ?5 THEN 'restored_from_copy' END)",
+                rusqlite::params![id, PROJECT, chat, route, resumable],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_run_interactions(interaction_id, run_id, root_run_id,
+                    chat_session_id, kind, tool_call_id, tool_name, args_digest, request, status)
+                 VALUES ('interaction-' || ?1, ?1, ?1, ?2, 'user_question', ?1, 'ask_user', 'digest', '', ?3)",
+                [id, chat, status],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let cleanup = || {
+        session_work_main(
+            &db,
+            serde_json::json!({"op":"resolve_pending_answer_links", "projectId":PROJECT, "chatSessionId":CHAT}),
+        )
+        .unwrap()
+    };
+    assert_eq!(cleanup(), 4);
+    assert_eq!(cleanup(), 0);
+    for link in &active(&db).tasks[0].links {
+        let expected = if link.ref_id == "resume" {
+            Outcome::PendingAnswer
+        } else {
+            Outcome::Failed
+        };
+        assert_eq!(link.outcome, Some(StoredLinkValue::Known(expected)));
+    }
+}
+
+#[test]
 fn resolves_pending_answers_once_in_their_project_and_chat() {
     let db = fixture();
     add(&db, &["t"]);
