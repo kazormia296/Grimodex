@@ -21,6 +21,10 @@ import {
 import { aiUpdateReplayVersions } from "../historyVersionLink";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 
 /**
  * `version` は Codex の書込みが進めた版。再読失敗時も版だけは渡す。
@@ -240,6 +244,9 @@ export function TagSelector({
 
   const handleCreate = async () => {
     if (!newName.trim()) return;
+    // 作品の切替をまたいだ続きは、一覧と全体の履歴に入れない（DB の行は残す）。
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const isCurrent = () => isCurrentMutationAuthority(authority);
     const id = crypto.randomUUID();
     let tag: CodexTag;
     try {
@@ -255,6 +262,8 @@ export function TagSelector({
       });
       return;
     }
+    // 切替後の関連付けは切替先の作品を書き先にするので、ここで止める。
+    if (!isCurrent()) return;
     setAllTags((prev) => [...prev, tag]);
     const before = selectedTags;
     onTagsChange([...selectedTags, tag], { saved: false });
@@ -262,6 +271,7 @@ export function TagSelector({
     try {
       applied = await applyChange(entryId, { add: [tag.id] });
     } catch (err) {
+      if (!isCurrent()) return;
       // Tag is created (DB row exists, allTags includes it). Roll back the
       // optimistic association only and skip the history push — the tag
       // creation itself is a valid standalone outcome.
@@ -274,6 +284,7 @@ export function TagSelector({
       setShowCreate(false);
       return;
     }
+    if (!isCurrent()) return;
     showApplied(applied);
     setNewName("");
     setNewColor(PRESET_COLORS[0]);
@@ -299,9 +310,10 @@ export function TagSelector({
           // 後から別の項目や断片にも付いていれば、定義は残す。
           if (!(await isCodexTagAttached(cap.tag.id))) {
             await deleteCodexTag(cap.tag.id);
+            if (!isCurrent()) return;
             setAllTags((prev) => prev.filter((t) => t.id !== cap.tag.id));
           }
-          showApplied(result);
+          if (isCurrent()) showApplied(result);
         },
         async redo() {
           const defined = await listCodexTags(cap.tag.projectId);
@@ -315,11 +327,13 @@ export function TagSelector({
                 ? JSON.parse(cap.tag.typeFilter)
                 : undefined,
             });
+            if (!isCurrent()) return;
             setAllTags((prev) => [...prev, cap.tag]);
           }
+          if (!isCurrent()) return;
           const redone = await applyHistory("redo", { add: [cap.tag.id] });
           cap.attached = redone.added.includes(cap.tag.id);
-          showApplied(redone);
+          if (isCurrent()) showApplied(redone);
         },
       });
     }

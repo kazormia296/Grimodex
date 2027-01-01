@@ -43,6 +43,11 @@ import {
   PopoverContent,
 } from "@/components/ui/popover";
 import { useCurrentProjectId } from "@/features/project/projectStore";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 import { formatShortcut } from "@/lib/platform";
 import { CorrelationDialog } from "./CorrelationDialog";
 
@@ -115,7 +120,8 @@ export function MapHeader() {
 
   const reloadBoards = useCallback(async () => {
     const all = await listBoards(projectId);
-    setBoards(all);
+    // 読んでいる間に作品が切り替わった一覧は、画面に入れない。
+    if (projectId === getCurrentProjectId()) setBoards(all);
     return all;
   }, [projectId]);
 
@@ -130,10 +136,20 @@ export function MapHeader() {
       await renameBoard(editingBoard.id, trimmed);
       await reloadBoards();
     } else {
+      const authority = captureMutationAuthority(
+        projectId,
+        getCurrentProjectId,
+      );
       const newBoard = await createBoard(projectId, trimmed);
-      const all = await reloadBoards();
-      if (all.length === 1 || !activeBoardId) {
-        setActiveBoardId(newBoard.id);
+      // 作品の切替をまたいだら、前の作品の板の一覧を読み直して入れない。
+      if (isCurrentMutationAuthority(authority)) {
+        const all = await reloadBoards();
+        if (
+          isCurrentMutationAuthority(authority) &&
+          (all.length === 1 || !activeBoardId)
+        ) {
+          setActiveBoardId(newBoard.id);
+        }
       }
     }
     setEditingBoard(null);

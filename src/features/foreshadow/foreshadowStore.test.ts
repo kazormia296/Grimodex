@@ -10,6 +10,7 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 // ── Fixtures ────────────────────────────────────────────────────────
 
@@ -198,6 +199,8 @@ function makeEditorChainMock() {
 
 describe("foreshadowStore", () => {
   beforeEach(() => {
+    // 作成と再生の続きは、今の作品が行の作品と同じ時だけ一覧と履歴に入る。
+    publishCurrentProjectId("proj-1");
     vi.clearAllMocks();
     mockCreateForeshadow.mockReset();
     mockApplyUndoJournal.mockReset().mockResolvedValue(undefined);
@@ -780,6 +783,63 @@ describe("foreshadowStore", () => {
         "foreshadow delete undo restore is missing",
       );
 
+      expect(useForeshadowStore.getState().items).toEqual([]);
+    });
+  });
+
+  // 窓の中の本物の切替では Timelapse の門が undo journal の再生を断るため、
+  // 作品の切替は現在の作品の差し替えで模す（本物の切替を通す試験は
+  // features/project/staleContinuationGuard.test.tsx）。
+  describe("undo journal の再生の続きが作品の切替をまたぐ", () => {
+    function holdReplay() {
+      let release!: () => void;
+      mockApplyUndoJournal.mockReturnValueOnce(
+        new Promise<undefined>((resolve) => {
+          release = () => resolve(undefined);
+        }),
+      );
+      return () => release();
+    }
+    function switchProject() {
+      useForeshadowStore.getState().resetForProject();
+      publishCurrentProjectId("proj-other");
+    }
+
+    it("作成のやり直し: 前の作品を読み直さず、失敗にしない", async () => {
+      mockCreateForeshadow.mockResolvedValue(makeRow());
+      mockDeleteForeshadow.mockResolvedValue(makeDeleteReceipt());
+      await useForeshadowStore.getState().create({
+        projectId: "proj-1",
+        title: "白鯨の前兆",
+        intent: null,
+        loadBearing: null,
+      });
+      await useGlobalHistoryStore.getState().undo();
+      const release = holdReplay();
+
+      const redoing = useGlobalHistoryStore.getState().future[0]!.redo();
+      switchProject();
+      release();
+      await redoing;
+
+      expect(mockListForeshadowsWithLabels).not.toHaveBeenCalled();
+      expect(useForeshadowStore.getState().items).toEqual([]);
+    });
+
+    it("削除の取り消し: 前の作品を読み直さず、失敗にしない", async () => {
+      useForeshadowStore.setState({
+        items: [{ ...makeRow(), label: "planned", setupCount: 0 }],
+      });
+      mockDeleteForeshadow.mockResolvedValue(makeDeleteReceipt());
+      await useForeshadowStore.getState().remove("f-1");
+      const release = holdReplay();
+
+      const undoing = useGlobalHistoryStore.getState().past.at(-1)!.undo();
+      switchProject();
+      release();
+      await undoing;
+
+      expect(mockListForeshadowsWithLabels).not.toHaveBeenCalled();
       expect(useForeshadowStore.getState().items).toEqual([]);
     });
   });
