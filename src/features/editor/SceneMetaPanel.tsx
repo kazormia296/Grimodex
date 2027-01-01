@@ -32,7 +32,6 @@ interface SceneMetaPanelProps {
   editor: Editor | null;
   setMentionPopup: (state: CodexMentionPopupState | null) => void;
   embeddedInPhoneSheet?: boolean;
-  loading?: boolean;
 }
 
 /**
@@ -47,7 +46,6 @@ export function SceneMetaPanel({
   editor,
   setMentionPopup,
   embeddedInPhoneSheet = false,
-  loading = false,
 }: SceneMetaPanelProps) {
   const { t } = useTranslation();
   const node = useTreeStore((s) => s.nodes.find((n) => n.id === sceneId));
@@ -55,7 +53,6 @@ export function SceneMetaPanel({
   return (
     <div
       data-testid="scene-meta-panel"
-      inert={loading}
       data-editor-tool-surface
       className="flex h-full w-full flex-col overflow-y-auto border-l border-border bg-muted/20"
     >
@@ -94,7 +91,6 @@ export function SceneMetaPanel({
       <SynopsisHeader sceneId={sceneId} editor={editor} />
       <BeatsHeader
         sceneId={sceneId}
-        paneLoading={loading}
         editor={editor}
         setMentionPopup={setMentionPopup}
       />

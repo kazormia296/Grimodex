@@ -439,7 +439,10 @@ export function EditorPane({
     useState<CodexMentionPopupState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
 
-  // tabStore への反映は effect まで遅れるため、外部 flush は打鍵と同期した isDirtyRef で判定する。
+  // isDirty の同期ミラー。React state (isDirty) の tabStore への同期は
+  // レンダー後 effect まで遅れるため、外部 flush (saveScene) の dirty ゲート
+  // (dirtyGatedSaveHandler) は打鍵と同じ tick で更新されるこの ref を正とする。
+  // 更新は setIsDirtyRef 経由に一本化してあり、両者は乖離しない。
   const documentSession = useEditorDocumentSession();
   const { mutationGate, isDirty, isSaving, loadedPhaseId, isDirtyRef } =
     documentSession;
@@ -460,10 +463,14 @@ export function EditorPane({
     nodeId,
     isFileBacked,
   });
-  // 再読中に保存の束ねを手放しても、改名や作品復元の通知は実際に表示した段階の鍵で受け取る。
+  // Scene reload temporarily revokes the loaded save binding. Keep the exact
+  // notification key stable through that window so one nonce cannot retrigger
+  // the same canonical load.
   const activeDocumentStateKey = documentTargetKey
     ? externalDocumentStateKey(documentTargetKey)
     : null;
+  // 改名や作品復元の宛先にも、再読を待っている間は同じ鍵を登録する。
+  // タブの自動選択先ではなく、実際に表示した段階が通知を受け取る。
   const externalReloadNonce = useExternalReloadNonce(documentTargetKey);
 
   const hasExternalConflict = useExternalWriteStore((state) =>
@@ -594,7 +601,6 @@ export function EditorPane({
     handleKeepExternalEdit,
     handleReloadExternalEdit,
     stagedProseReloadRef,
-    titleEditingRef,
     ...inlineAiSave
   } = useEditorPaneSave({
     documentSession,
@@ -1483,7 +1489,6 @@ export function EditorPane({
   const titleProps = useEditorPaneTitle({
     editor,
     editorTitle,
-    titleEditingRef,
     t,
     contentType,
     nodeId,
@@ -1531,11 +1536,8 @@ export function EditorPane({
     editorTitle,
     loadedPhaseLabel,
     ...titleProps,
-    // 初回表示と違い、再読は保存の鍵を手放した後も題名を止める。
-    titleReadOnly:
-      !inputProjectionReady &&
-      !!(activeLoadedDocumentKey || externalReloadNonce),
     loadFailure,
+    // 読込失敗の文書の種類は、このペインの種類（contentType）と同じ。ツリー以外は場面を持ち主にしない。
     loadFailureIsTree: !isEntryMode,
     isSceneContentLoading,
     sceneId: nodeId,
@@ -1854,7 +1856,6 @@ export function EditorPane({
         <SceneMetaPanel
           sceneId={nodeId}
           editor={loadedMountedEditor}
-          loading={isSceneContentLoading}
           setMentionPopup={setMentionPopupState}
           embeddedInPhoneSheet
         />

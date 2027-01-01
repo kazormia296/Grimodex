@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { closeHistory } from "@tiptap/pm/history";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { projects, snippets } from "@/db/schema";
 import {
@@ -47,8 +47,6 @@ import {
 import { defaultEditorDocumentServices } from "./document/saveEditorDocument";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { BeatsHeader } from "./BeatsHeader";
-import { SceneMetaPanel } from "./SceneMetaPanel";
-import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import {
   append,
   doc,
@@ -80,7 +78,7 @@ vi.mock("@/runtime/workspaceViewportContext", () => ({
   useWorkspaceViewportProfile: () => "wide",
 }));
 vi.mock("./Toolbar", () => ({ Toolbar: () => null }));
-vi.mock("./SceneMetaPanel", () => ({ SceneMetaPanel: vi.fn(() => null) }));
+vi.mock("./SceneMetaPanel", () => ({ SceneMetaPanel: () => null }));
 
 const scene = makeNodeData({ id: "scene-a", status: "draft", charCount: 8 });
 const { id, projectId } = scene;
@@ -825,58 +823,26 @@ async function withBeats() {
 
 const beatField = () => editorIn(screen.getByTestId("beats-unplaced-list"));
 
-it.each(["外部の通知", "読取り中の追加"] as const)(
-  "%s：本文と同時に未配置ビートも止め、再開後の追記は次の通知で保持して保存できる",
+it.each(["帯の読み直す"] as const)(
+  "%s：読取り中に未配置ビートに打った文を保持して保存できる",
   async (source) => {
-    // 独立した欄でなく、本文と同じ読込み状態を受け取る中央のパネルで確かめる。
-    const panel =
-      await vi.importActual<typeof import("./SceneMetaPanel")>(
-        "./SceneMetaPanel",
-      );
-    vi.mocked(SceneMetaPanel).mockImplementation(panel.SceneMetaPanel);
-    onTestFinished(() => {
-      vi.mocked(SceneMetaPanel).mockReset();
-    });
-    const view = await tabs("database");
-    if (source !== "読取り中の追加") {
-      fireEvent.click(screen.getByTestId("beats-add-button"));
-      append(beatField(), "最初");
-    }
+    const view = await withBeats();
+    fireEvent.click(screen.getByTestId("beats-add-button"));
+    append(beatField(), "最初");
     await flush();
+    if (source === "帯の読み直す") append(beatField(), "選択前");
     const read = holdRead(view);
+    let typed: string;
     try {
-      await requestReload("外部の通知", view);
+      await requestReload(source, view);
       await read.started();
-      if (source === "読取り中の追加") {
-        const beat = {
-          id: "arrived",
-          beatType: "free" as const,
-          pov: null,
-          collapsed: false,
-          content: [],
-        };
-        act(() => useUnplacedBeatsStore.getState().addBeat(id, beat));
-        view.storage.row.unplacedBeatsDoc = JSON.stringify([beat]);
-      }
-      expect(view.editor.isEditable).toBe(false);
-      expect(beatField().view.dom).toHaveAttribute("contenteditable", "false");
+      const field = beatField();
+      typed = field.getText() + "追記";
+      append(field, "追記");
+      expect(field.getText()).toBe(typed);
     } finally {
       await read.finish();
     }
-    expect(view.editor.getText()).toBe("外の文");
-    expect(view.editor.isEditable).toBe(true);
-    expect(beatField().isEditable).toBe(true);
-    const typed = beatField().getText() + "追記";
-    append(beatField(), "追記");
-    view.storage.outsideWrite({
-      content: doc("次の文"),
-      unplacedBeatsDoc: "[]",
-    });
-    await requestReload("外部の通知", view);
-    expect(
-      useExternalWriteStore.getState().reloadNonce[encodeDocumentKey(key)],
-    ).toBe(1);
-    expect(view.editor.getText()).toBe("外の文");
     expect(beatField().getText()).toBe(typed);
     expect(screen.queryByTestId("external-edit-conflict")).toBeVisible();
     await act(async () =>
@@ -884,50 +850,8 @@ it.each(["外部の通知", "読取り中の追加"] as const)(
     );
     await flush();
     expect(view.storage.row.unplacedBeatsDoc).toContain(typed);
-
-    // 同じ欄を読み直すと決めたら、次の入力は読んだ文から始める。
-    const beat = useUnplacedBeatsStore.getState().getBeats(id)[0];
-    append(beatField(), "選択前");
-    view.storage.outsideWrite({
-      unplacedBeatsDoc: JSON.stringify([
-        { ...beat, content: [{ type: "text", text: "外のビート" }] },
-      ]),
-    });
-    await requestReload("外部の通知", view);
-    expect(beatField().getText()).toBe(typed + "選択前");
-    await act(async () =>
-      fireEvent.click(screen.getByTestId("external-edit-reload")),
-    );
-    expect(beatField().getText()).toBe("外のビート");
   },
 );
-
-it("帯の読み直す：読取り中に未配置ビートに打った文を保持して保存できる", async () => {
-  const view = await withBeats();
-  fireEvent.click(screen.getByTestId("beats-add-button"));
-  append(beatField(), "最初");
-  await flush();
-  append(beatField(), "選択前");
-  const read = holdRead(view);
-  let typed: string;
-  try {
-    await requestReload("帯の読み直す", view);
-    await read.started();
-    const field = beatField();
-    typed = field.getText() + "追記";
-    append(field, "追記");
-    expect(field.getText()).toBe(typed);
-  } finally {
-    await read.finish();
-  }
-  expect(beatField().getText()).toBe(typed);
-  expect(screen.queryByTestId("external-edit-conflict")).toBeVisible();
-  await act(async () =>
-    fireEvent.click(screen.getByTestId("external-edit-keep")),
-  );
-  await flush();
-  expect(view.storage.row.unplacedBeatsDoc).toContain(typed);
-});
 
 it("未配置ビートを編集して帯で読み直すを選び、その後に打たなければ外の文を表示する", async () => {
   const view = await withBeats();

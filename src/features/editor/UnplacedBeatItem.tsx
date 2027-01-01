@@ -110,7 +110,6 @@ interface UnplacedBeatItemProps {
   mainEditor: TiptapEditor | null;
   setMentionPopup: (state: CodexMentionPopupState | null) => void;
   locked?: boolean;
-  paneLoading?: boolean;
 }
 
 export function UnplacedBeatItem({
@@ -119,7 +118,6 @@ export function UnplacedBeatItem({
   mainEditor,
   setMentionPopup,
   locked = false,
-  paneLoading = false,
 }: UnplacedBeatItemProps) {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -227,16 +225,11 @@ export function UnplacedBeatItem({
       const revision = unplacedBeatEditRevision(beat.content);
       if (revision <= seenRevisionRef.current) {
         // 自分の打鍵の戻り、読込み、巻き戻し。打った欄の文が置き場に無い間は残す。
-        // 中央で読取りを受け入れた欄は、入力停止中に確定した列から次の編集を始める。
-        if (writtenContentRef.current && !paneLoading) {
-          keepsOwnTextRef.current = !same;
-        } else if (!same) {
+        if (writtenContentRef.current) keepsOwnTextRef.current = !same;
+        else if (!same) {
           const basis = getUnplacedBeatBasis(sceneId);
-          if (basis && hasWrittenBeats(sceneId, basis.doc)) {
+          if (basis && hasWrittenBeats(sceneId, basis.doc))
             followStoredContent(editor, next);
-            writtenContentRef.current = null;
-            keepsOwnTextRef.current = false;
-          }
         }
         return;
       }
@@ -250,7 +243,7 @@ export function UnplacedBeatItem({
       if (!insertsOnly) writtenContentRef.current = null;
     };
     followRef.current();
-  }, [editor, sceneId, beat.content, handleUpdate, paneLoading]);
+  }, [editor, sceneId, beat.content, handleUpdate]);
 
   useLayoutEffect(() => {
     if (!editor) return;
@@ -264,7 +257,7 @@ export function UnplacedBeatItem({
     };
   }, [sceneId, beat.id, editor]);
 
-  useLicenseEditableSync(editor, locked || paneLoading);
+  useLicenseEditableSync(editor, locked);
 
   // 欄の先頭の段落が置き場の中身と違う間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
   // 変換中と確定の直後、打った文が置き場から消えた欄が当たる。引き継ぐと、

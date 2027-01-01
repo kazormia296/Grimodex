@@ -34,7 +34,6 @@ import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 interface EditorPaneTitleOptions {
   editor: Editor | null;
   editorTitle: string;
-  titleEditingRef?: RefObject<boolean>;
   contentType: TabContentType;
   nodeId: string;
   documentKey: DocumentKey | null;
@@ -51,7 +50,6 @@ interface EditorPaneTitleOptions {
 export function useEditorPaneTitle({
   editor,
   editorTitle,
-  titleEditingRef: sharedTitleEditingRef,
   contentType,
   nodeId,
   documentKey: titleDocumentKey,
@@ -71,8 +69,7 @@ export function useEditorPaneTitle({
 
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, updateTitleDraft] = useState("");
-  const localTitleEditingRef = useRef(false);
-  const titleEditingRef = sharedTitleEditingRef ?? localTitleEditingRef;
+  const titleEditingRef = useRef(false);
   const titleEditingIdentityRef = useRef<string | null>(null);
   const titleMountedRef = useRef(true);
   useEffect(() => {
@@ -360,7 +357,7 @@ export function useEditorPaneTitle({
       titleEditingIdentityRef.current = null;
       setTitleEditing(false);
     }
-  }, [titleDocumentIdentity, titleEditing, titleEditingRef]);
+  }, [titleDocumentIdentity, titleEditing]);
 
   // 読込みの開始で識別が変わり、入力欄を離れた未保存の題名（待ちは participant の中にだけ
   // 残る）。保存先を失っているので、その文書の読込みが失敗したら捨てる。
@@ -424,7 +421,6 @@ export function useEditorPaneTitle({
     titleEditing,
     titleController,
     editorTitle,
-    titleEditingRef,
     editorInstanceIdRef,
   ]);
 
