@@ -357,8 +357,8 @@ export function createChatPersistenceStoreActions(
           runtime.notifyDeleteFailure();
           runtime.reportError("deleteMessage", error);
         } finally {
-          if (!deleted) draft?.rollback();
           closeCut();
+          if (!deleted) draft?.rollback();
         }
         return;
       }
