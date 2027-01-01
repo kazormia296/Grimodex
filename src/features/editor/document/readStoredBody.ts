@@ -1,6 +1,6 @@
 /**
- * 断片・年表の詳細・Codex の本文の読み方。中央・詳細欄・小さい欄で同じにする
- * （場面は使わない）。
+ * 断片・年表の詳細・Codex の本文の既定の読み方（場面は使わない）。
+ * 断片の詳細欄は、保存形でないタグ例を先に平文として扱う。
  *
  * - ProseMirror の doc の JSON はそのまま
  * - 保存済みの HTML（先頭が block の開きタグ）は中央の schema の HTML
@@ -20,6 +20,17 @@ const STORED_HTML_START =
 
 export const isStoredHtml = (text: string): boolean =>
   STORED_HTML_START.test(text);
+
+/** 断片の詳細欄と書き出しでは、先頭が block でも保存形でないタグ例は平文にする。 */
+export function isPlainSnippetWithBlockStart(raw: string): boolean {
+  if (!isStoredHtml(raw)) return false;
+  // 保存形は先頭の block が閉じ、末尾も block で終わる。hr は空要素。
+  const tag = /^<(\w+)/.exec(raw)![1];
+  if (tag !== "hr" && !raw.includes(`</${tag}>`)) return true;
+  return !/(?:<\/(?:p|h[1-6]|blockquote|ul|ol|pre|table|div)>|<hr\b[^<>]*>)\s*$/.test(
+    raw,
+  );
+}
 
 let schema: Schema | null = null;
 export const centralSchema = () =>
@@ -45,7 +56,7 @@ export function storedBodyLeafText(
   }
 }
 
-function plainTextDocument(text: string): JSONContent {
+export function plainTextDocument(text: string): JSONContent {
   return {
     type: "doc",
     content: text

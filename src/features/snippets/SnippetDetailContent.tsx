@@ -37,7 +37,7 @@ import { resetPeerUndo } from "@/features/editor/document/applyPeerDocument";
 import {
   checkDetailDocument,
   getDetailEditorExtensions,
-  readDetailContent,
+  readSnippetDetailContent,
 } from "@/features/editor/detailEditorExtensions";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
@@ -376,7 +376,7 @@ export function SnippetDetailContent({
     unreadableRef,
     apply: applyDetailContent,
   } = useDetailContentGuard(timelapseInstanceKey, () =>
-    readDetailContent(snippet.content),
+    readSnippetDetailContent(snippet.content),
   );
   // 読めない再読込で受けた原文。それ以外の読めない間は snippet.content が原文。
   const reloadedContentRef = useRef<string | null>(null);
@@ -416,7 +416,7 @@ export function SnippetDetailContent({
   );
 
   holdsBodyRef.current = (content) => {
-    const saved = readDetailContent(content);
+    const saved = readSnippetDetailContent(content);
     if (!editor || editor.isDestroyed || !saved.readable) return false;
     if (!saved.content) return editor.isEmpty;
     return editor.state.doc.eq(editor.schema.nodeFromJSON(saved.content));
@@ -489,7 +489,7 @@ export function SnippetDetailContent({
         reloadedContentRef.current = latest.content;
         isApplyingExternalUpdate.current = true;
         try {
-          applyDetailContent(editor, readDetailContent(latest.content));
+          applyDetailContent(editor, readSnippetDetailContent(latest.content));
           resetEditorHistory(editor.view);
         } finally {
           isApplyingExternalUpdate.current = false;
@@ -570,7 +570,7 @@ export function SnippetDetailContent({
     isApplyingExternalUpdate.current = true;
     try {
       if (editor)
-        applyDetailContent(editor, readDetailContent(snippet.content));
+        applyDetailContent(editor, readSnippetDetailContent(snippet.content));
     } finally {
       isApplyingExternalUpdate.current = false;
     }
@@ -588,7 +588,7 @@ export function SnippetDetailContent({
         return draftBase.same("content", latestContentRef.current);
       const raw = draftBase.saved.content;
       if (base?.raw !== raw) {
-        const saved = readDetailContent(raw);
+        const saved = readSnippetDetailContent(raw);
         if (!saved.readable) return false;
         // 空文字と子のない doc は、欄では空段落 1 つで開く。
         const body = saved.content;
@@ -926,7 +926,10 @@ export function SnippetDetailContent({
           reloadedContentRef.current = latest.content;
           isApplyingExternalUpdate.current = true;
           try {
-            applyDetailContent(editor, readDetailContent(latest.content));
+            applyDetailContent(
+              editor,
+              readSnippetDetailContent(latest.content),
+            );
             resetEditorHistory(editor.view);
           } finally {
             isApplyingExternalUpdate.current = false;
@@ -999,7 +1002,7 @@ export function SnippetDetailContent({
       latestContentRef.current = value;
       isApplyingExternalUpdate.current = true;
       try {
-        applyDetailContent(editor, readDetailContent(value));
+        applyDetailContent(editor, readSnippetDetailContent(value));
         resetEditorHistory(editor.view);
       } finally {
         isApplyingExternalUpdate.current = false;
