@@ -10,7 +10,10 @@ import type { Editor, JSONContent } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
-import { readStoredBody } from "@/features/editor/document/readStoredBody";
+import {
+  isStoredHtml,
+  readStoredBody,
+} from "@/features/editor/document/readStoredBody";
 import { isCodexMentionAttrs } from "@/features/codex/context/codexMentionText";
 import { snippetBodyText } from "./snippetBodyText";
 import type {
@@ -121,6 +124,14 @@ export function mentionInsertText(
   return label == null || label === "" ? "" : `@${String(label)}`;
 }
 
+/** 言及を含む（保存 HTML の断片は、言及がある時だけ rich 経路に入る）。 */
+function containsMention(node: JSONContent): boolean {
+  return (
+    node.type === "mention" ||
+    (node.content ?? []).some((c) => containsMention(c))
+  );
+}
+
 /** ルビか言及を含む（どちらも読みや文字を残す rich 経路が要る）。 */
 function containsRichLeaf(node: JSONContent): boolean {
   return (
@@ -147,7 +158,7 @@ function inlineRubyContent(
   opts: RubyInsertOptions,
 ): JSONContent[] {
   if (node.type === "mention") {
-    const text = opts.mentionText(node.attrs);
+    const text = opts.mentionText(node.attrs ?? {});
     return text ? [authoredContent(text, source)] : [];
   }
   if (node.type === "ruby") {
@@ -204,10 +215,12 @@ function snippetRubyInsert(
   doc: JSONContent | "",
   source: AuthorshipSource,
   place: { inCode: boolean; opts: RubyInsertOptions },
+  html: boolean,
 ): { content: JSONContent[]; expected: string } | null {
   if (!doc || doc.type !== "doc") return null;
   const root = doc;
-  if (!containsRichLeaf(root)) return null;
+  // 保存 HTML のルビは従来どおり親文字の文字で入れる。言及がある時だけ rich 経路に入る。
+  if (!(html ? containsMention(root) : containsRichLeaf(root))) return null;
   // 欠けの基準は、変換の前の文字（通常の文字・ルビの親文字・言及の文字）から取る。
   const expected = allParentText(root, place.opts.mentionText);
   const lines = (root.content ?? []).flatMap((block) =>
@@ -406,13 +419,21 @@ export function insertTrashItemIntoEditor(
   const source = structureItemSource(item);
   if (item.subKind === "snippet") {
     // ルビのある断片は、読みを残してルビとして入れ直す（ルビを置けない所では親文字だけ）。
+    const body = (item.payload as SnippetPayload).body;
+    const html = typeof body === "string" && isStoredHtml(body);
     const rich = snippetRubyInsert(
-      readStoredBody((item.payload as SnippetPayload).body),
+      readStoredBody(body),
       source,
       {
         inCode,
-        opts: { allowRuby, allowHardBreak, isTextblock, mentionText },
+        opts: {
+          allowRuby: allowRuby && !html,
+          allowHardBreak,
+          isTextblock,
+          mentionText,
+        },
       },
+      html,
     );
     if (rich) return insert(rich.content, rich.expected);
   }
