@@ -4,6 +4,9 @@
 //! aggregates crosses this module.  The payload deliberately contains data,
 //! not SQL, so the renderer cannot bypass the writer boundary.
 
+use grimodex_core::summary_document::{
+    is_summary_document, is_valid_stored_summary, normalize_summary_for_storage, SummaryOrigin,
+};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1342,6 +1345,38 @@ fn require_version_above_deleted_phase(
     Ok(())
 }
 
+fn phase_summary_for_storage(
+    payload: &AgentCodexMutationPayload,
+    current: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if !payload.fields.contains_key("summaryOverride") {
+        return Ok(current);
+    }
+    let Some(summary) = optional_string(&payload.fields, "summaryOverride")? else {
+        return Ok(None);
+    };
+    let origin = match (payload.origin, payload.operation.as_str()) {
+        (NarrativeChangeOrigin::Human, _) | (NarrativeChangeOrigin::Import, "phase.create") => {
+            SummaryOrigin::Text
+        }
+        (NarrativeChangeOrigin::Restore, "phase.create") => {
+            // 項目の復元と同じく、読める非正規の文書も作成時に整える。
+            anyhow::ensure!(
+                is_summary_document(&summary) || is_valid_stored_summary(&summary),
+                "summaryOverride requires a readable document or legacy text"
+            );
+            SummaryOrigin::Unmarked
+        }
+        // 取り消し・やり直しは保存時のバイト列をそのまま戻す。
+        _ => return Ok(Some(summary)),
+    };
+    Ok(Some(normalize_summary_for_storage(
+        &summary,
+        &origin,
+        current.as_deref(),
+    )))
+}
+
 fn phase_create(
     conn: &Connection,
     payload: &AgentCodexMutationPayload,
@@ -1391,7 +1426,7 @@ fn phase_create(
             entry_id,
             anchor,
             label,
-            optional_string(&payload.fields, "summaryOverride")?,
+            phase_summary_for_storage(payload, None)?,
             optional_string(&payload.fields, "contentOverride")?,
             optional_string(&payload.fields, "contextModeOverride")?,
             version,
@@ -1486,7 +1521,7 @@ fn phase_patch(
     if let Some(anchor_id) = anchor.as_deref() {
         ensure_scene_in_project(conn, anchor_id, &payload.project_id)?;
     }
-    let summary = nullable_sql_string(&payload.fields, "summaryOverride", current.3)?;
+    let summary = phase_summary_for_storage(payload, current.3)?;
     let content = nullable_sql_string(&payload.fields, "contentOverride", current.4)?;
     let context = nullable_sql_string(&payload.fields, "contextModeOverride", current.5)?;
     let next_version = base_version + 1;
@@ -2130,6 +2165,7 @@ fn agent_codex_mutate_internal(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use grimodex_core::summary_document::summary_doc_from_plain;
 
     fn test_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current schema fixture");
@@ -2744,6 +2780,111 @@ pub(crate) mod tests {
         transaction_id(&screen_write(db, mutation(project, operation, fields)).expect(operation))
     }
 
+    fn phase_summary_redo(
+        operation: &str,
+        raw: &str,
+    ) -> (Database, AgentCodexMutationPayload, String) {
+        use NarrativeChangeOrigin::{Redo, Undo};
+
+        let db = test_db();
+        let mut before = None;
+        let (mut fields, undo) = if operation == "phase.create" {
+            (
+                json!({"phaseId": "phase", "entryId": "e1", "summaryOverride": raw}),
+                mutation(
+                    "p1",
+                    "phase.delete",
+                    json!({"phaseId": "phase", "expectedVersion": 0}),
+                ),
+            )
+        } else {
+            create_phase(&db, "phase", json!({"summaryOverride": "更新前"}));
+            before = phase_replay_state(&db).0[0].2.clone();
+            (
+                json!({"phaseId": "phase", "baseVersion": 0, "summaryOverride": raw}),
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({"phaseId": "phase", "baseVersion": 1, "summaryOverride": before}),
+                ),
+            )
+        };
+        let root = forward_id(&db, "p1", operation, fields.clone());
+        let stored = phase_replay_state(&db).0[0]
+            .2
+            .clone()
+            .expect("stored summary");
+        if raw.is_empty() {
+            assert!(stored.is_empty());
+        } else {
+            assert_eq!(stored, summary_doc_from_plain(raw));
+        }
+        history_write(&db, typed_replay(undo, Undo, &root)).expect("undo phase");
+        if operation == "phase.create" {
+            assert!(phase_replay_state(&db).0.is_empty());
+            fields["version"] = json!(1);
+        } else {
+            assert_eq!(phase_replay_state(&db).0[0].2, before);
+            fields["baseVersion"] = json!(2);
+        }
+        fields["summaryForm"] = json!("stored");
+        fields["summaryOverride"] = json!(stored);
+        let redo = typed_replay(mutation("p1", operation, fields), Redo, &root);
+        (db, redo, stored)
+    }
+
+    #[test]
+    fn phase_summary_update_undo_and_redo_restore_stored_bytes() {
+        let (db, redo, stored) = phase_summary_redo("phase.update", " 更新後\n二行目 ");
+        history_write(&db, redo).expect("redo update");
+        assert_eq!(phase_replay_state(&db).0[0].2, Some(stored));
+    }
+
+    #[test]
+    fn phase_summary_create_redo_restores_stored_document() {
+        let (db, redo, stored) = phase_summary_redo("phase.create", "作成時の概要");
+        history_write(&db, redo).expect("redo creation");
+        assert_eq!(phase_replay_state(&db).0[0].2, Some(stored));
+    }
+
+    #[test]
+    fn phase_summary_import_wraps_document_shaped_text_without_marks() {
+        let db = test_db();
+        let text = summary_doc_from_plain("取込み");
+        let mut create = mutation(
+            "p1",
+            "phase.create",
+            json!({"phaseId": "phase", "entryId": "e1", "summaryOverride": text}),
+        );
+        create.origin = NarrativeChangeOrigin::Import;
+        agent_codex_mutate_impl(&db, create).expect("import phase");
+        assert_eq!(
+            phase_replay_state(&db).0[0].2,
+            Some(summary_doc_from_plain(&text))
+        );
+    }
+
+    #[test]
+    fn phase_summary_restore_normalizes_readable_documents_and_refuses_unreadable() {
+        let db = test_db();
+        let restore = |summary: &str| {
+            let mut create = mutation(
+                "p1",
+                "phase.create",
+                json!({"phaseId": "phase", "entryId": "e1", "summaryOverride": summary}),
+            );
+            create.origin = NarrativeChangeOrigin::Restore;
+            agent_codex_mutate_impl(&db, create)
+        };
+        let before = phase_replay_state(&db);
+        let error = restore(r#"{"type":"doc","content":[{"type":"text","text":"\ud800"}]}"#)
+            .expect_err("unreadable summary");
+        assert!(error.to_string().contains("summaryOverride"));
+        assert_eq!(phase_replay_state(&db), before);
+        restore(r#"{"type": "doc"}"#).expect("restore empty document");
+        assert_eq!(phase_replay_state(&db).0[0].2.as_deref(), Some(""));
+    }
+
     fn detail_patch(version: i64, details: &Value) -> Value {
         json!({"phaseId": "phase", "baseVersion": version, "detailOverrides": details})
     }
@@ -2791,7 +2932,10 @@ pub(crate) mod tests {
                     let phase = crate::narrative_extraction::collect_phase_snapshot(conn, "phase")?;
                     assert_eq!(phase["version"], version);
                     assert_eq!(&phase["detailOverrides"], expected);
-                    assert_eq!(phase["summaryOverride"], " 概要\r\n");
+                    assert_eq!(
+                        phase["summaryOverride"],
+                        summary_doc_from_plain(" 概要\r\n")
+                    );
                     assert_eq!(phase["contentOverride"], " 本文\n");
                     assert_eq!(phase["label"], " 名前 ");
                     Ok(())
