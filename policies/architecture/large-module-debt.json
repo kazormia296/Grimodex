@@ -8,7 +8,7 @@
       "maxRuntimeImports": 19
     },
     "src/features/chat/chatApi.ts": {
-      "maxLines": 1231
+      "maxLines": 1220
     },
     "src/features/chat/contextBuilder.ts": {
       "maxLines": 2364

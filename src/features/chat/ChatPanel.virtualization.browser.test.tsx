@@ -58,7 +58,6 @@ vi.mock("./chatApi", () => ({
   unpinCodexEntry: vi.fn(() => Promise.resolve()),
   unpinCodexEntriesByIds: vi.fn(() => Promise.resolve()),
   listSummaries: vi.fn(() => Promise.resolve([])),
-  getSummaryGeneration: vi.fn(() => Promise.resolve(0)),
   addSummary: vi.fn(() => Promise.resolve()),
   markMessagesSummarized: vi.fn(() => Promise.resolve()),
 }));

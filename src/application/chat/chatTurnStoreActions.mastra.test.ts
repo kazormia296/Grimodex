@@ -2269,7 +2269,6 @@ describe("Mastra の道具だけの返答の保存", () => {
             return withTurnRows(rows, user, reply);
           },
         );
-        vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(1);
         vi.spyOn(chatApi, "sendChatMessageWithThinking").mockRejectedValue(
           new Error("unexpected summary"),
         );

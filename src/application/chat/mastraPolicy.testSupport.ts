@@ -144,7 +144,6 @@ export function prepare(
   vi.spyOn(chatApi, "listMessages").mockResolvedValue(
     useChatStore.getState().messages,
   );
-  vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(4);
   vi.spyOn(chatApi, "addSummary").mockResolvedValue({
     ...summary,
     id: `next-${id}`,
