@@ -5,6 +5,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 // 差し替えるのは Tauri の invoke・読み直し（getForeshadow）・store と、道具の周辺の重い依存だけ。
 const h = vi.hoisted(() => ({
   invoke: vi.fn(),
+  placement: vi.fn(),
   getForeshadow: vi.fn(),
   items: [] as Array<Record<string, unknown>>,
   load: vi.fn(),
@@ -48,7 +49,11 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => ({ projectId: h.projectId }) },
 }));
 
-vi.mock("@/db/client", () => ({ db: {} }));
+vi.mock("@/db/client", async () => {
+  const { createCoreReadDb } =
+    await import("@/../electron/shared/readDomain/core/readDb");
+  return { db: createCoreReadDb(h.placement) };
+});
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
 vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(),
@@ -116,16 +121,31 @@ const writeResult = {
 };
 
 beforeEach(() => {
-  h.invoke.mockReset().mockImplementation(async (command: string) => {
-    if (command === "agent_foreshadow_update") return writeResult;
-    throw new Error(`unexpected invoke: ${command}`);
-  });
+  h.invoke
+    .mockReset()
+    .mockImplementation(async (command: string, { payload }) => {
+      if (command !== "agent_foreshadow_update")
+        throw new Error(`unexpected invoke: ${command}`);
+      if (payload.foreshadowId !== "f1")
+        throw new Error("foreshadow not found in project");
+      if (payload.baseVersion !== storedRow.version)
+        throw new Error("FORESHADOW_VERSION_MISMATCH: 1");
+      h.items[0] = {
+        ...storedRow,
+        payoffConfirmed: payload.payoffConfirmed,
+        version: 2,
+      };
+      return writeResult;
+    });
   h.getForeshadow
     .mockReset()
     .mockImplementation(
       async (id: string) => h.items.find((item) => item.id === id) ?? null,
     );
   h.load.mockReset().mockResolvedValue(undefined);
+  h.placement
+    .mockReset()
+    .mockResolvedValue({ rows: [["f1", 0, "p1", null, "note", "suppress"]] });
   h.items = [{ ...storedRow }];
   h.projectId = "p1";
   setCurrentWorkspaceIdentity({ path: WORKSPACE_PATH, openRevision: 1 });
@@ -136,6 +156,59 @@ afterEach(() => {
 });
 
 describe("update_foreshadow の返事", () => {
+  function update(id: string, baseVersion: number) {
+    return executeTool(
+      "update_foreshadow",
+      "call",
+      { id, baseVersion, payoffConfirmed: true },
+      mainGrant,
+    );
+  }
+
+  it("除外は版にかかわらず未発見と同じ返答で書き込まない", async () => {
+    h.placement.mockImplementation(async (_sql, [projectId, id]) => ({
+      rows: id === "f1" ? [[id, 0, projectId, null, "note", "hidden"]] : [],
+    }));
+    const missing = await update("missing", 1);
+    expect(missing).toStrictEqual({
+      toolCallId: "call",
+      name: "update_foreshadow",
+      content: null,
+      error: "foreshadow not found in project",
+      summary: "foreshadow not found in project",
+      tokensUsed: 0,
+    });
+    for (const version of [1, 0]) {
+      expect.soft(await update("f1", version)).toStrictEqual(missing);
+    }
+    expect.soft(h.items).toStrictEqual([storedRow]);
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.getForeshadow).not.toHaveBeenCalled();
+  });
+
+  it("手動のみのノートの伏線は更新でき、読み直した題は返さない", async () => {
+    const result = await update("f1", 1);
+    expect(h.invoke).toHaveBeenCalledOnce();
+    expect(h.items[0]).toMatchObject({ payoffConfirmed: true, version: 2 });
+    expect(result.content).toStrictEqual({
+      id: "f1",
+      payoffConfirmed: true,
+      abandoned: false,
+    });
+    expect(result.summary).toBe("Updated foreshadow 'f1'");
+  });
+
+  it("更新後の読み直し中に除外されたら、確定 ID と入力した欄だけを返す", async () => {
+    h.load.mockImplementationOnce(async () => {
+      h.placement.mockResolvedValue({
+        rows: [["f1", 0, "p1", null, "note", "hidden"]],
+      });
+    });
+    const result = await update("f1", 1);
+    expect(result.content).toStrictEqual({ id: "f1", payoffConfirmed: true });
+    expect(result.summary).toBe("Updated foreshadow 'f1'");
+  });
+
   it("題の入力が無く読みが失敗しても、返事は入力と確定した ID だけで成功の形になる", async () => {
     h.getForeshadow.mockRejectedValueOnce(new Error("read failed"));
 

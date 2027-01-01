@@ -815,6 +815,7 @@ describe("foreshadow write executors", () => {
   });
 
   it("update_foreshadow passes boolean patch fields through", async () => {
+    mockDbRows.mockReturnValue([{ foreshadowId: "f1", isOrphan: null }]);
     mockAgentUpdateForeshadow.mockResolvedValue({
       id: "f1",
       title: "刻印の謎",
@@ -999,6 +1000,9 @@ describe("durable mutation tool request identity", () => {
   });
 
   it("derives one stable, tool-scoped requestId from the same toolCallId", async () => {
+    mockDbRows.mockReturnValue([
+      { foreshadowId: "foreshadow-1", isOrphan: null },
+    ]);
     mockAgentCreateCodexEntry.mockResolvedValue({
       id: "codex-1",
       name: "Akane",

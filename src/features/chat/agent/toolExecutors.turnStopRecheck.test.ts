@@ -71,6 +71,15 @@ vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
 vi.mock("@/features/codex/api", () => ({ getCodexEntry: m.read }));
 vi.mock("@/features/snippets/api", () => ({ getSnippet: m.read }));
 vi.mock("@/features/foreshadow/api", () => ({ getForeshadow: m.read }));
+vi.mock(
+  "@/../electron/shared/readDomain/core/foreshadowTools",
+  async (original) => ({
+    ...(await original<
+      typeof import("@/../electron/shared/readDomain/core/foreshadowTools")
+    >()),
+    readAiVisibleForeshadowIds: async () => new Set(["h"]),
+  }),
+);
 vi.mock("@/features/chronicle/version", () => ({ getEventVersion: m.read }));
 vi.mock("@/features/codex/version", () => ({
   getCodexEntryVersion: async () => 2,
