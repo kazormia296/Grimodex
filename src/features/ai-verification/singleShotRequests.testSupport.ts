@@ -62,7 +62,7 @@ const audit = {
       title: "",
       orderIndex: 0,
       bodyText:
-        "朱音は棚の奥で古い真鍮の鍵を見つけた。なぜか胸騒ぎがして、誰にも言わずポケットにしまった。",
+        "返却された地図帳の見返しに、鉛筆で小さく日付が書かれていた。店主に呼ばれた朱音は、とっさに頁を閉じて棚へ戻した。",
     },
   ],
 };
@@ -89,7 +89,8 @@ const proposal = {
 const strength = {
   setupId: "setup-1",
   foreshadowIntent: "鍵が終盤の文箱に対応することの伏線",
-  setupExcerpt: "朱音は古い鍵を見つけ、なぜか捨てられずポケットにしまった。",
+  setupExcerpt:
+    "落とし物の鍵を朱音は帳場へ届けそびれ、返却期限の札ごと筆箱に入れて帰った。",
 };
 const plotScenes = [
   {
