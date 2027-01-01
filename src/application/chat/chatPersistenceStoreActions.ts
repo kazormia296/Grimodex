@@ -243,9 +243,11 @@ export function createChatPersistenceStoreActions(
       const { authority, remove } = captureDeletion();
       // 次の送信は、この削除を待つ。消せなかった行は一覧に見えているので、編集でなければ
       // そのまま送れる。
+      // 履歴の確認の中で消す時は、確認が閉じるまで待たせる（`closed`）。閉じる前の送信は断られる。
       const finishDeletion = (
         deleting: Promise<unknown>,
         cutIds: ReadonlySet<string>,
+        closed?: Promise<void>,
       ): Promise<void> => {
         const deletion = (async () => {
           await deleting;
@@ -255,10 +257,15 @@ export function createChatPersistenceStoreActions(
           trackEditDeletion(
             get,
             activeSessionId,
-            deletion.then(
-              () => true,
-              () => !edit,
-            ),
+            deletion
+              .then(
+                () => true,
+                () => !edit,
+              )
+              .then(async (ready) => {
+                await closed;
+                return ready;
+              }),
           );
         return deletion;
       };
@@ -286,6 +293,10 @@ export function createChatPersistenceStoreActions(
         }
         let draft: ReturnType<NonNullable<typeof edit>["stageDraft"]>;
         let deleted = false;
+        let closeCut!: () => void;
+        const cutClosed = new Promise<void>((resolve) => {
+          closeCut = resolve;
+        });
         const prepareDraft = () => {
           if (!edit) return true;
           try {
@@ -332,6 +343,7 @@ export function createChatPersistenceStoreActions(
                     scope,
                   ),
                   cutIds,
+                  cutClosed,
                 );
                 deleted = true;
               } catch (error) {
@@ -346,6 +358,7 @@ export function createChatPersistenceStoreActions(
           runtime.reportError("deleteMessage", error);
         } finally {
           if (!deleted) draft?.rollback();
+          closeCut();
         }
         return;
       }

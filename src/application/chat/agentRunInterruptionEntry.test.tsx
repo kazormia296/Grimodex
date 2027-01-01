@@ -1242,6 +1242,65 @@ async function setupApprovalRecovery(recovery: AgentRunInterruptedStatus) {
   return entry;
 }
 
+it.each([
+  ["成功", true, ["送信"]],
+  ["失敗", false, ["知らせ", "送信"]],
+] as const)(
+  "依頼の削除（%s）を待っていた送信は、履歴の確認が閉じてから始める",
+  async (_, succeeds, expected) => {
+    respond({ status: "none" });
+    const { chat, checkAgentRunEntry, loadAgentRunInterruptionGate } =
+      await setup();
+    await loadAgentRunInterruptionGate();
+    const { createChatPersistenceStoreActions } =
+      await import("./chatPersistenceStoreActions");
+    const { afterEditDeletion } = await import("./chatPendingEditDeletion");
+    let settle!: () => void;
+    const deleteMessages = vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          settle = succeeds
+            ? resolve
+            : () => reject(new Error("delete failed"));
+        }),
+    );
+    const order: string[] = [];
+    const { deleteMessage } = createChatPersistenceStoreActions({
+      get: chat.getState,
+      set: chat.setState,
+      repository: {
+        addMessage: mocks.addMessage,
+        saveMessagePrompt: vi.fn(),
+        deleteMessages,
+      },
+      runtime: {
+        hasPendingCompletedTurnPersistence: () => false,
+        hasPendingCompletedTurnPersistenceForMessage: () => false,
+        notifyPendingCompletedTurnPersistence: vi.fn(),
+        notifySaveFailure: vi.fn(),
+        notifyDeleteFailure: () => order.push("知らせ"),
+        reportError: vi.fn(),
+        reportWarning: vi.fn(),
+        parseMentionedSceneIds: vi.fn(),
+      },
+    });
+    const row = {
+      ...userMessage,
+      role: "user" as const,
+      sessionId: request.chatSessionId,
+    };
+    chat.setState({ messages: [{ ...row, id: "earlier" }, row] });
+    const deletion = deleteMessage(row.id);
+    await waitFor(() => expect(deleteMessages).toHaveBeenCalled());
+    const sending = afterEditDeletion(chat.getState, async () => {
+      if (await checkAgentRunEntry("send", chat.getState)) order.push("送信");
+    });
+    settle();
+    await Promise.all([deletion, sending]);
+    expect(order).toEqual(expected);
+  },
+);
+
 it("Mastra の承認回収待ちが続いていれば読み直し後に返答の削除を通す", async () => {
   const { start, operation } = await setupApprovalRecovery(
     mastraApprovalRecovery,

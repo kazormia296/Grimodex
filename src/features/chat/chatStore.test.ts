@@ -3340,6 +3340,7 @@ describe("useChatStore", () => {
       const sending = chat().sendMessage("Aの追加");
       gate.reject(new Error("delete failed"));
       await Promise.all([deletion, sending]);
+      expect(toast.error).toHaveBeenCalled();
       expect(chat().messages.slice(0, 4)).toEqual(historyA);
       expect(sentContents()).toEqual([
         "Aの依頼",
@@ -3365,30 +3366,18 @@ describe("useChatStore", () => {
     });
 
     it("会話の読込み中に作り直しの置き換えが終わったら、元の返答を一覧に並べない", async () => {
-      const { settings } = useAiSettingsStore.getState();
-      onTestFinished(() => useAiSettingsStore.setState({ settings }));
-      useAiSettingsStore.setState({
-        settings: {
-          ...DEFAULT_AI_SETTINGS,
-          provider: "openrouter",
-          model: session1.model,
+      const started = deferred<StreamCallbacks>();
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, callbacks: StreamCallbacks) => {
+          started.resolve(callbacks);
+          return () => {};
         },
-      });
-      useChatStore.setState({ agentMode: true });
-      const response = deferred<{
-        blocks: { type: "text"; content: string }[];
-        stopReason: string;
-      }>();
-      mockSendAgentMessage.mockReturnValueOnce(response.promise);
+      );
       const regeneration = chat().regenerate("A3");
-      await vi.waitFor(() => expect(mockSendAgentMessage).toHaveBeenCalled(), {
-        timeout: 10_000,
-      });
+      const stream = await started.promise;
       await loadWhileDeleting(historyA, async () => {
-        response.resolve({
-          blocks: [{ type: "text", content: "新回答" }],
-          stopReason: "end_turn",
-        });
+        stream.onTextDelta("新回答");
+        stream.onDone({ stopReason: "end_turn" });
         await regeneration;
         expect(chatApi.deleteMessage).toHaveBeenCalledWith("A3");
       });
