@@ -98,6 +98,23 @@ function encodeObservationalFields(fields: Record<string, unknown>) {
   return JSON.parse(JSON.stringify(stored)) as Record<string, unknown>;
 }
 
+type MessageFilter = NonNullable<
+  Parameters<MemoryStorage["listMessages"]>[0]["filter"]
+>;
+
+/** N-API は Date を空の object として渡すので、期間の両端を文字列にする。 */
+function nativeDateRange({
+  start,
+  end,
+  ...bounds
+}: NonNullable<MessageFilter["dateRange"]>) {
+  return {
+    ...bounds,
+    ...(start === undefined ? {} : { start: isoDate(start) }),
+    ...(end === undefined ? {} : { end: isoDate(end) }),
+  };
+}
+
 function nativeOrderBy(orderBy: StorageOrderBy) {
   switch (orderBy.direction) {
     case undefined:
@@ -435,7 +452,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(orderBy === undefined ? {} : { orderBy: nativeOrderBy(orderBy) }),
         ...(filter?.dateRange === undefined
           ? {}
-          : { dateRange: filter.dateRange }),
+          : { dateRange: nativeDateRange(filter.dateRange) }),
         ...(filter?.metadata === undefined
           ? {}
           : { metadata: filter.metadata }),

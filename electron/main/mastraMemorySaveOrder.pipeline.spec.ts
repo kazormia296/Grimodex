@@ -175,6 +175,17 @@ async function fixture(open = true, emptyResource = false) {
     async () => reply,
   );
   const stream = vi.fn<(args: CommandArgs) => Promise<void>>();
+  const observe = vi.fn(async (..._args: unknown[]) =>
+    JSON.stringify({
+      blocks: [
+        {
+          type: "text",
+          content: "<observations>\n* 🟡 A note.\n</observations>",
+        },
+      ],
+      stopReason: "end_turn",
+    }),
+  );
   const start = vi.fn((input: unknown) => native.agentRunStart(input));
   const read = vi.fn((input: unknown) => native.memoryMessageRead(input));
   const writes: Write[] = [];
@@ -230,17 +241,7 @@ async function fixture(open = true, emptyResource = false) {
     get(target, prop) {
       if (prop === "sendAgentMessage") return send;
       if (prop === "sendChatMessageStream") return stream;
-      if (prop === "sendChatMessage")
-        return async () =>
-          JSON.stringify({
-            blocks: [
-              {
-                type: "text",
-                content: "<observations>\n* 🟡 A note.\n</observations>",
-              },
-            ],
-            stopReason: "end_turn",
-          });
+      if (prop === "sendChatMessage") return observe;
       if (prop === "agentRunStart") return start;
       if (prop === "memoryMessageRead") return read;
       if (
@@ -395,6 +396,7 @@ async function fixture(open = true, emptyResource = false) {
     request,
     send,
     stream,
+    observe,
     start,
     read,
     before,
@@ -414,6 +416,31 @@ async function fixture(open = true, emptyResource = false) {
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** 作者が要約を入れ、送信先に同意した状態にする。 */
+async function allowSummary(f: Fixture) {
+  const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
+    f.request.route;
+  const selection = {
+    provider,
+    model,
+    endpointId,
+    apiVariant,
+    expectedOllamaEndpoint,
+  };
+  const { identity } = JSON.parse(
+    await f.native.mastraMemoryConsentStatus!("memory_observer", selection),
+  );
+  await f.native.mastraMemoryConsentAccept!(
+    "memory_observer",
+    selection,
+    identity,
+  );
+  await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+    key: "observationalMemory",
+    value: true,
+  });
+}
 
 async function verifyWrites(f: Fixture) {
   const runId = (await f.run())?.run_id;
@@ -646,27 +673,7 @@ it.each([
       return reply;
     });
   if (mode === "observe") {
-    const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
-      f.request.route;
-    const selection = {
-      provider,
-      model,
-      endpointId,
-      apiVariant,
-      expectedOllamaEndpoint,
-    };
-    const { identity } = JSON.parse(
-      await f.native.mastraMemoryConsentStatus!("memory_observer", selection),
-    );
-    await f.native.mastraMemoryConsentAccept!(
-      "memory_observer",
-      selection,
-      identity,
-    );
-    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
-      key: "observationalMemory",
-      value: true,
-    });
+    await allowSummary(f);
     await f.native.agentRunStart({
       ...f.pastKey,
       projectId: f.request.projectId,
@@ -767,6 +774,70 @@ it.each([
       ? 2
       : 0,
   );
+});
+
+it("要約を作った会話の次の回は、要約と、要約の後の発言を送る", async () => {
+  const f = await fixture(true, true);
+  await allowSummary(f);
+  await f.native.dbExecute(
+    "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES (?,?,'user',?,?)",
+    [
+      "old",
+      f.request.chatSessionId,
+      `old-question ${"word ".repeat(36_000)}`,
+      "2026-01-01T00:00:00.000Z",
+    ],
+    "run",
+  );
+  for (const round of [1, 2]) {
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [{ type: "text", content: `answer-${round}` }],
+        stopReason: "end_turn",
+      }),
+    );
+    const turn = {
+      ...f.request,
+      turnId: randomUUID(),
+      userMessageId: `user-${round}`,
+      chatMessageId: `reply-${round}`,
+      messages: [
+        f.request.messages[0]!,
+        { role: "user" as const, content: `question-${round}` },
+      ],
+      loop: { ...f.request.loop, contextWindow: 500_000 },
+    };
+    const result = await f.generate(turn);
+    expect(result).toMatchObject({ status: "completed", memorySaved: true });
+    await f.finish(turn, f.context, "completed", result);
+  }
+  // 1 回目の質問までが要約の材料になり、その後の返答から先をそのまま送る。
+  expect(f.observe).toHaveBeenCalledOnce();
+  const observed = JSON.stringify(f.observe.mock.calls[0]);
+  for (const text of ["old-question", "question-1"])
+    expect(observed).toContain(text);
+  const conversations = f.send.mock.calls.map(([{ messages }]) => {
+    const [system, ...conversation] = messages;
+    expect(system).toMatchObject({
+      role: "system",
+      content: expect.stringContaining("A note."),
+    });
+    expect(system!.content).not.toContain("old-question");
+    return conversation;
+  });
+  // 要約の後に続ける時の、SDK の案内の文。
+  const reminder = {
+    role: "user",
+    content: expect.stringMatching(/^<system-reminder>/),
+  };
+  expect(conversations).toEqual([
+    [reminder, { role: "user", content: "question-1" }],
+    [
+      reminder,
+      { role: "assistant", content: "answer-1" },
+      { role: "user", content: "question-2" },
+    ],
+  ]);
 });
 
 const argsLimit = AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES;
