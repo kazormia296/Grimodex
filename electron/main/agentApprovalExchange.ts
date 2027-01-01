@@ -43,7 +43,10 @@ export const AGENT_APPROVAL_CAPABILITY_TTL_MS = 60 * 1000;
 export type AgentApprovalRunHandle = Pick<
   Extract<AgentRunResolution, { readonly kind: "recorded" }>,
   "runId" | "chatSessionId" | "transact" | "recordDetachedApprovalFailure"
->;
+> & {
+  /** 応答の観測後、Mastra が開始時に切り出す呼び出しだけに付ける。 */
+  readonly detached?: true;
+};
 
 export interface AgentApprovalRequest {
   readonly senderId: number;
@@ -137,7 +140,7 @@ export type AgentApprovalExchangeOutcome<TGrant> =
     }
   | { readonly kind: "rejected" }
   | { readonly kind: "superseded" }
-  | { readonly kind: "timeout" }
+  | { readonly kind: "timeout"; readonly expired?: true }
   | { readonly kind: "aborted" }
   | {
       readonly kind: "refused";
@@ -834,7 +837,9 @@ export function createAgentApprovalExchange<
         }
         // 通常の待ちは中断の記録に失敗しても時間切れとして返す。
       }
-      return { kind: "timeout" };
+      return captured.detached
+        ? { kind: "timeout", expired: true }
+        : { kind: "timeout" };
     }
     if (settlement.kind === "aborted") return { kind: "aborted" };
     if (settlement.kind === "notification_failed") {
@@ -875,8 +880,9 @@ export function createAgentApprovalExchange<
     if (!AGENT_APPROVAL_PROTECTED_TOOLS.has(input.toolName))
       return { kind: "refused", reason: "not_protected" };
     if (input.signal.aborted) return { kind: "aborted" };
+    const detached = input.detached ?? input.run.detached;
     if (
-      input.detached &&
+      detached &&
       typeof input.run.recordDetachedApprovalFailure !== "function"
     )
       return { kind: "refused", reason: "port_failed" };
@@ -899,6 +905,7 @@ export function createAgentApprovalExchange<
       }
       const captured: AgentApprovalRequest = Object.freeze({
         ...input,
+        ...(detached && { detached }),
         modelInput,
         observed,
       });
