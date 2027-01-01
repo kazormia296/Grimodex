@@ -1547,14 +1547,25 @@ mod plain_text_read_tests {
     }
 
     #[tokio::test]
+    async fn document_mentions_read_as_current_names_in_every_body_column() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"vis","label":"旧名"}},{"type":"mention","attrs":{"id":"hid","label":"秘密"}},{"type":"text","text":"後"}]}]}"#;
+        let entry = read_entry(doc, Some(doc), Some(doc), Some(doc)).await;
+        assert_eq!(entry.content, "前@太郎後");
+        assert_eq!(entry.notes.as_deref(), Some("前@太郎後"));
+        assert_eq!(
+            entry.phases[0].content_override.as_deref(),
+            Some("前@太郎後")
+        );
+        assert_eq!(entry.detail_values[0].value.as_deref(), Some("前@太郎後"));
+    }
+
+    #[tokio::test]
     async fn a_detail_html_reads_as_plain_text_without_a_hidden_name() {
         // 非表示の項目への言及の名前は、詳細値の平文に出ない。
-        let html = r#"<p>師匠：<span class="mention" data-type="mention" data-entry-id="hid" data-label="秘密">@秘密</span>、<span class="mention" data-type="mention" data-entry-id="vis" data-label="太郎">@太郎</span></p>"#;
+        let html = r#"<p>師匠：<span class="mention" data-type="mention" data-id="hid" data-label="秘密">@秘密</span>、<span class="mention" data-type="mention" data-id="vis" data-label="旧名">@旧名</span></p>"#;
         let entry = read_entry("{}", None, None, Some(html)).await;
         let value = entry.detail_values[0].value.clone().unwrap();
-        assert!(value.contains("師匠"), "{value}");
-        assert!(!value.contains("秘密"), "{value}");
-        assert!(!value.contains('<'), "{value}");
+        assert_eq!(value, "師匠：、@太郎");
     }
 
     #[tokio::test]
