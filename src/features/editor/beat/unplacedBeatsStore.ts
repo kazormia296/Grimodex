@@ -3,6 +3,7 @@ import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
 import { toInlineBeats } from "./inlineBeatContent";
 import {
+  beatDocOfList,
   clearAllUnplacedBeatBases,
   clearUnplacedBeatBasis,
 } from "./unplacedBeatBasis";
@@ -66,8 +67,8 @@ interface UnplacedBeatsState {
   subscribe(sceneId: string, cb: () => void): () => void;
 }
 
-// 編集（updateBeat）で書かれた内容の順番。読込みで入った内容には付かず、巻き戻しで戻った内容は
-// 古い順番のまま。欄は、自分が見た後の編集にだけ追いつく。
+// 編集（updateBeat）で書かれた内容の順番。DB から読んだ内容には、置き換える前の列に未保存の編集が
+// 無い時だけ付く（followLoadedBeats）。巻き戻しで戻った内容は古い順番のまま。欄は、自分が見た後の順番にだけ追いつく。
 const editRevisions = new WeakMap<UnplacedBeat["content"], number>();
 let latestEditRevision = 0;
 
@@ -99,6 +100,48 @@ export function isUnplacedBeatListReplacedSince(
     mark.project !== projectGeneration ||
     mark.scene !== (wholeListReplacementsByScene.get(sceneId) ?? 0)
   );
+}
+
+// 帯の「再読み込み」を押した時の列。次の読込みが、この列のままの時だけ未保存の編集を置き換えてよい。
+const discards = new Map<string, string>();
+
+export function allowBeatDiscard(sceneId: string): void {
+  discards.set(
+    sceneId,
+    beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId)),
+  );
+}
+
+/** 「編集中の内容を保持」を選んだ時と、読込みが終わった時（失敗を含む）に取り消す。 */
+export function revokeBeatDiscard(sceneId: string): void {
+  discards.delete(sceneId);
+}
+
+/** 押した後に打っていれば、列が変わっているので false。 */
+export function isBeatDiscardAllowed(sceneId: string): boolean {
+  const doc = discards.get(sceneId);
+  return (
+    doc !== undefined &&
+    doc === beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
+  );
+}
+
+/**
+ * DB から読んだ行（か、作者が戻すと選んだ下書きの行）に順番を付けて、欄を追いつかせる。置き場へ
+ * 入れる直前に呼ぶ。
+ * 未保存の編集がある列（unsaved）では、作者が「再読み込み」を選んだ時だけ付ける。
+ */
+export function followLoadedBeats(
+  sceneId: string,
+  rows: UnplacedBeat[],
+  unsaved: boolean,
+): void {
+  const replaceable = !unsaved || isBeatDiscardAllowed(sceneId);
+  discards.delete(sceneId);
+  if (!replaceable) return;
+  for (const { content } of rows)
+    if (Array.isArray(content))
+      editRevisions.set(content, ++latestEditRevision);
 }
 
 function countWholeListReplacement(sceneId: string): void {
@@ -139,6 +182,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     resetForProject() {
       projectGeneration += 1;
       subscribers.clear();
+      discards.clear();
       clearAllUnplacedBeatBases();
       set({ sceneBeats: {} });
     },
