@@ -105,6 +105,10 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: m.index,
   scheduleEventIndex: m.index,
 }));
+// 項目の作成から 2.5 秒後に DB を読む予約。動かすと、遅い時に後の試験の呼び出しへ混ざる。
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfillAfterCreate: m.index,
+}));
 vi.mock("@/features/ime/scheduler", () => ({
   scheduleImeExportRefresh: m.index,
 }));
@@ -115,6 +119,8 @@ vi.mock("@/hooks/useAutoSave", () => ({
   hasPendingOrFailedAutoSaveForEntity: () => false,
 }));
 
+// 実行環境が混んでいる時のための上限（既定は 1 秒）。
+const WAIT = { timeout: 10_000 };
 const plan: AiTreePlan = {
   kind: "scaffold",
   ops: [
@@ -469,8 +475,9 @@ for (const name of PROTECTED_TOOLS.keys()) {
     m.invoke.mockImplementation(invoke);
     const task = run(name);
     try {
-      await vi.waitFor(() =>
-        expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]),
+      await vi.waitFor(
+        () => expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]),
+        WAIT,
       );
       expect(shouldAbort).not.toHaveBeenCalled();
       stopped = true;
@@ -508,8 +515,9 @@ it.each([
     ...(!tree && { content: "body" }),
   });
   try {
-    await vi.waitFor(() =>
-      expect(tree ? m.hold : m.fence).toHaveBeenCalledOnce(),
+    await vi.waitFor(
+      () => expect(tree ? m.hold : m.fence).toHaveBeenCalledOnce(),
+      WAIT,
     );
     expect(m.invoke).not.toHaveBeenCalled();
     stopped = true;
@@ -537,7 +545,7 @@ it.each([
   });
   dispatch(name, async () => {});
   const task = run(name);
-  await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce(), WAIT);
   expect(m.invoke).not.toHaveBeenCalled();
   stopped = true;
   gate.release();
@@ -570,7 +578,7 @@ it("update_event: 停止した書込みを静止処理が正常に待ち終え�
   const gate = deferred();
   dispatch("update_event", () => gate.promise);
   const task = run("update_event");
-  await vi.waitFor(() => expect(m.invoke).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(m.invoke).toHaveBeenCalledOnce(), WAIT);
   stopped = true;
   const drain = awaitPendingAuthoritativeMutations();
   gate.release();
