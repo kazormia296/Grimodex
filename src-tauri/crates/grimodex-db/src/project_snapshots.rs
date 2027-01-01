@@ -3325,6 +3325,56 @@ fn validate_insert_project(
     Ok(())
 }
 
+/// 列の無い古い形の関係は、復元で semantic_key が空のまま入り、次に開くまで空が残る。
+/// 開き直しの移行（migrate_codex_relations_v7）と同じ式で、空か欠けの行だけを埋める。
+/// 値のある行は変えず、同じ key の行も消さず、まとめない（移行と同じ扱い）。
+/// project_id は復元先の作品のものを使う。
+fn fill_codex_relation_semantic_keys(
+    project_id: &str,
+    inserts: &mut [SnapshotInsertPlan],
+) -> anyhow::Result<()> {
+    for insert in inserts
+        .iter_mut()
+        .filter(|insert| insert.table == SnapshotRestoreTable::CodexRelations)
+    {
+        let missing = match insert.row.get("semantic_key") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(key)) => key.is_empty(),
+            Some(_) => false,
+        };
+        if !missing {
+            continue;
+        }
+        let row = &insert.row;
+        let text = |column: &str| -> anyhow::Result<&str> {
+            row.get(column)
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("invalid snapshot codex relation column '{column}'"))
+        };
+        let from_id = text("from_codex_id")?;
+        let to_id = text("to_codex_id")?;
+        let relation_type = text("relation_type")?;
+        // 列の無い古い版のスナップショットは directionality を持たない。移行の既定値に揃える。
+        let directionality = row
+            .get("directionality")
+            .and_then(Value::as_str)
+            .unwrap_or("directed");
+        let label = row.get("label").and_then(Value::as_str).unwrap_or("");
+        let inverse_label = row.get("inverse_label").and_then(Value::as_str);
+        let key = crate::codex_relation_keys::build_codex_relation_semantic_key(
+            project_id,
+            from_id,
+            to_id,
+            relation_type,
+            directionality,
+            label,
+            inverse_label,
+        );
+        insert.row.insert("semantic_key".into(), Value::String(key));
+    }
+    Ok(())
+}
+
 fn fill_legacy_semantic_keys(inserts: &mut [SnapshotInsertPlan]) -> anyhow::Result<()> {
     for group in inserts.chunk_by_mut(|a, b| a.table == b.table) {
         let table = group[0].table;
@@ -3505,6 +3555,7 @@ pub fn apply_project_snapshot_restore(
             plan_dropped,
         )?;
         fill_legacy_semantic_keys(&mut canonical_inserts)?;
+        fill_codex_relation_semantic_keys(&payload.project_id, &mut canonical_inserts)?;
         let setting_notices = entity_settings::resolve(
             &transaction,
             &payload.project_id,
@@ -6682,6 +6733,99 @@ mod tests {
             Ok(())
         })
         .expect("verify the restore epoch and Feed");
+    }
+
+    #[test]
+    fn legacy_codex_relation_restore_fills_keys_like_reopen_migration() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name) VALUES ('c1','p1','Character'), ('c2','p1','Peer'), ('c3','p1','Third');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, directionality, inverse_label, semantic_key)
+                 VALUES
+                    ('r1','p1','c1','c2','友人','directed',NULL,'k-old'),
+                    ('r2','p1','c2','c3','仲間','symmetric','仲間','k-old'),
+                    ('r3','p1','c1','c3',NULL,'directed','師','k-old'),
+                    ('r4','p1','c1','c2','友人','directed',NULL,'k-old');",
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = character_snapshot("old");
+        for (entry, name) in [("c2", "Peer"), ("c3", "Third")] {
+            let mut row = snapshot.codex_rows[0].clone();
+            row.insert("entry_id".into(), json!(entry));
+            row.insert("name".into(), json!(name));
+            snapshot.codex_rows.push(row);
+        }
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            let text: String = conn.query_row(
+                "SELECT payload_json FROM project_snapshot_aux WHERE snapshot_id='old' AND scope='codex_relations'",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut payload: Value = serde_json::from_str(&text)?;
+            for row in payload["rows"].as_array_mut().expect("rows") {
+                let object = row.as_object_mut().expect("row object");
+                if object["id"] == json!("r3") {
+                    object.insert("semantic_key".into(), json!("k-keep"));
+                } else {
+                    object.remove("semantic_key");
+                }
+                if object["id"] != json!("r2") {
+                    // 列の無い古い版の形：directed の行は directionality を持たない。
+                    object.remove("directionality");
+                }
+            }
+            conn.execute(
+                "UPDATE project_snapshot_aux SET payload_json = ?1 WHERE snapshot_id='old' AND scope='codex_relations'",
+                [serde_json::to_string(&payload)?],
+            )?;
+            conn.execute("DELETE FROM codex_relations", [])?;
+            Ok(())
+        })?;
+        let payload = canonical_restore_payload(&db, "old", "old", vec![RestoreScope::Codex]);
+        apply_project_snapshot_restore(&db, payload)?;
+        let restored = db.execute(
+            "SELECT id, semantic_key FROM codex_relations ORDER BY id",
+            &[],
+            "all",
+        )?;
+        let keys_after_restore: Vec<(String, String)> = restored
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap_or_default().to_owned(),
+                    row["semantic_key"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(keys_after_restore.len(), 4, "all four relations come back");
+        assert_eq!(keys_after_restore[2], ("r3".to_owned(), "k-keep".to_owned()));
+        assert!(keys_after_restore.iter().all(|(id, key)| id == "r3" || !key.is_empty()));
+        assert_eq!(keys_after_restore[0].1, keys_after_restore[3].1, "duplicate pair keeps one key");
+        db.with_conn(|conn| {
+            conn.execute("UPDATE codex_relations SET semantic_key = '' WHERE id != 'r3'", [])?;
+            Database::migrate_codex_relations_v7(conn)?;
+            Ok(())
+        })?;
+        let reopened = db.execute(
+            "SELECT id, semantic_key FROM codex_relations ORDER BY id",
+            &[],
+            "all",
+        )?;
+        let keys_after_reopen: Vec<(String, String)> = reopened
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap_or_default().to_owned(),
+                    row["semantic_key"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(keys_after_restore, keys_after_reopen, "restore key equals the reopen migration key");
+        Ok(())
     }
 
     #[test]
