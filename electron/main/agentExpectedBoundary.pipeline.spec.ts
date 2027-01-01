@@ -301,7 +301,6 @@ async function fixture(senderId: number) {
       rows: Array<Record<string, unknown>>;
     }>;
   }
-  return { invoke, agentDelete, manualCreate, query };
 
   const readRows = async <T>(sql: string, params: unknown[]) =>
     (JSON.parse(await backend.dbExecute(sql, params, "all")) as { rows: T[] })
@@ -385,6 +384,8 @@ async function fixture(senderId: number) {
   return {
     invoke,
     agentDelete,
+    manualCreate,
+    query,
     expectStaleWriteRejected,
     readRows,
     projectId,
