@@ -121,26 +121,36 @@ export async function createMentionSendText(
     const ranges = parts.map(({ sourceRef, text, offset }) => {
       const view = bySource.get(sourceRef);
       const scene = view && sceneByRef.get(view.documentRef);
-      if (!view || !scene) return null;
+      if (!view || !scene) return "";
       requestScenes.add(scene);
-      const from = offset ?? view.text.indexOf(text);
-      if (
-        from < 0 ||
-        (offset === undefined && view.text.lastIndexOf(text) !== from)
-      )
-        return null;
-      const start = view.documentRange.start + from;
-      const mentions = (byDocument.get(view.documentRef) ?? []).filter(
-        (m) => m.end > start && m.start < start + text.length,
-      );
-      for (const m of mentions)
-        if (m.id && m.start >= start) requestIds.add(m.id);
-      return { text, start, mentions };
+      const all = byDocument.get(view.documentRef);
+      if (!all?.length || !text) return text;
+      const matches = [];
+      let from = offset ?? view.text.indexOf(text);
+      while (from >= 0) {
+        const start = view.documentRange.start + from;
+        const mentions = all.filter(
+          (m) => m.end > start && m.start < start + text.length,
+        );
+        for (const m of mentions)
+          if (m.id && m.start >= start) requestIds.add(m.id);
+        matches.push({ start, mentions });
+        if (offset !== undefined) break;
+        from = view.text.indexOf(text, from + 1);
+      }
+      return { text, matches };
     });
     const names = await namesFor(projectId, requestIds, requestScenes);
     for (const id of names.keys()) if (!stageNames.has(id)) names.delete(id);
-    return ranges.map((range) =>
-      range ? render(range.text, range.start, range.mentions, names) : "",
-    );
+    return ranges.map((range) => {
+      if (typeof range === "string") return range;
+      let result: string | undefined;
+      for (const { start, mentions } of range.matches) {
+        const value = render(range.text, start, mentions, names);
+        if (result !== undefined && result !== value) return "";
+        result = value;
+      }
+      return result ?? "";
+    });
   };
 }

@@ -28,8 +28,9 @@ import {
   runObservationExtractionTask,
 } from "./runObservationExtractionTask";
 
+const blockPolicy = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
-  blockIfPolicyOff: () => false,
+  blockIfPolicyOff: blockPolicy,
 }));
 vi.mock("@/features/license/gate", () => ({
   blockIfUnlicensed: () => false,
@@ -292,6 +293,27 @@ describe("citation binding audit IPC boundary", () => {
 });
 
 describe("citation-ID observation runtime", () => {
+  it.each([false, true])(
+    "AI 停止中で段の指定がない観測は依頼文を作らない（差し替え %s）",
+    async (replace) => {
+      const { binding, window } = await fixture();
+      const mentionSendText = vi.fn(
+        async (parts: readonly { text: string }[]) =>
+          parts.map(({ text }) => text),
+      );
+      blockPolicy.mockReturnValueOnce(true);
+      await expect(
+        runObservationExtractionTask({
+          windows: [{ ...window, windowId: "window-002" }],
+          evidenceMode: CITATION_ID_OBSERVATION_EVIDENCE_MODE,
+          evidenceSpanCatalogBinding: binding,
+          ...(replace && { mentionSendText }),
+        }),
+      ).resolves.toEqual([]);
+      expect(mentionSendText).not.toHaveBeenCalled();
+    },
+  );
+
   it("defines the same independent actuality semantics for legacy observations", () => {
     const prompt = buildObservationExtractionPrompt([]);
     expectCitationIdSemanticGuidance(prompt);

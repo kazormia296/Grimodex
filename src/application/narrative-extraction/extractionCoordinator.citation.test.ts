@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildNarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/buildSnapshot";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
+import { buildNarrativeSourceView } from "@/features/narrative-extraction/source/sourceView";
+import { createMentionSendText } from "./mentionSendText";
 import { CITATION_ID_OBSERVATION_EVIDENCE_MODE } from "./aiTasks/citationIdObservation";
 import type {
   CreateRunPayload,
@@ -1136,6 +1138,34 @@ describe("runChronicleExtractionCoordinator citation-ID lane", () => {
         expect(p).not.toMatch(/楓|葉/u);
       }
     });
+    it("旧方式の繰り返す引用は全位置で同じ送信文になる時だけ使う", async () => {
+      const snapshot = await sceneSnapshot(
+        sceneBody([mention("楓"), "「はい」「はい」", mention("楓"), "楓"]),
+        prose("「はい」「はい」"),
+      );
+      const views = await Promise.all(
+        snapshot.documents.map((document, i) =>
+          buildNarrativeSourceView({
+            ref: `S000${i + 1}`,
+            document,
+            documentRange: { start: 0, end: document.canonical.text.length },
+          }),
+        ),
+      );
+      const prepare = await createMentionSendText("project-a", snapshot, views);
+      expect(
+        await prepare!([
+          { sourceRef: "S0002", text: "「はい」" },
+          { sourceRef: "S0001", text: "「はい」" },
+          { sourceRef: "S0001", text: "@楓" },
+          { sourceRef: "S0001", text: "楓" },
+          { sourceRef: "S0001", text: "別の文" },
+          { sourceRef: "S0002", text: "別の文" },
+          { sourceRef: "S0003", text: "別の文" },
+        ]),
+      ).toEqual(["「はい」", "「はい」", "@梓", "", "", "別の文", ""]);
+    });
+
     it("旧方式の本文でも言及を今の名前で送る", async () => {
       const snapshot = await sceneSnapshot(body);
       send.mockResolvedValue({ text: '{"observations":[]}' });

@@ -406,6 +406,12 @@ export async function runObservationExtractionTask(
   const resolve = capturedCitationBinding
     ? await createEvidenceSpanCatalogSelectionResolver(capturedCitationBinding)
     : undefined;
+  if (
+    !input.stageExecution &&
+    (!input.windows.length || blockNarrativeAiTask())
+  )
+    return [];
+
   const prepare = () =>
     capturedCitationBinding && input.mentionSendText && resolve
       ? prepareCitationPresentation(

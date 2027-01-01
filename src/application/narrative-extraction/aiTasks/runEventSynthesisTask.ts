@@ -453,6 +453,10 @@ export async function runEventSynthesisTask(
     }
   }
 
+  const emptyInput = input.observations.length === 0;
+  if (!input.stageExecution && (emptyInput || blockNarrativeAiTask()))
+    return [];
+
   const quotes = await input.mentionSendText?.(
     input.observations.flatMap((o) =>
       o.evidence.map(({ sourceRef, quote }) => ({ sourceRef, text: quote })),
@@ -460,7 +464,6 @@ export async function runEventSynthesisTask(
   );
   const promptArtifact = buildSynthesisPromptArtifact(input, quotes);
   const blocked = blockNarrativeAiTask();
-  const emptyInput = input.observations.length === 0;
   if (blocked || emptyInput) {
     if (input.stageExecution) {
       const promptDigests = await buildChroniclePromptDigests(promptArtifact);
