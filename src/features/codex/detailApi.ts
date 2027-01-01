@@ -8,6 +8,7 @@ import {
 import { eq, and, inArray } from "drizzle-orm";
 import { buildDetailDefinitionCatalog } from "./details/detailDefinitionCatalog";
 import { detailValueCodec } from "./details/detailValueCodec";
+import { isDetailDocument } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 import {
   DetailDefinitionVersionConflictError,
   DetailValueVersionConflictError,
@@ -104,8 +105,11 @@ function encodeStoredDetailValue(
   ]);
   const record = catalog.records[0];
   if (!record) return value;
+  // 読めない文書はここで断る。
   const decoded = detailValueCodec.decode(record, value);
   if (decoded === null) return null;
+  // 文書は太字・段落・作者の印を持つので、平文に直さずそのまま保存する。
+  if (isDetailDocument(value)) return value;
   return detailValueCodec.encodeBase(record, decoded);
 }
 
