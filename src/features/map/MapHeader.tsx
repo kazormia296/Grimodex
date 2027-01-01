@@ -120,8 +120,7 @@ export function MapHeader() {
 
   const reloadBoards = useCallback(async () => {
     const all = await listBoards(projectId);
-    // 読んでいる間に作品が切り替わった一覧は、画面に入れない。
-    if (projectId === getCurrentProjectId()) setBoards(all);
+    setBoards(all);
     return all;
   }, [projectId]);
 
@@ -144,10 +143,7 @@ export function MapHeader() {
       // 作品の切替をまたいだら、前の作品の板の一覧を読み直して入れない。
       if (isCurrentMutationAuthority(authority)) {
         const all = await reloadBoards();
-        if (
-          isCurrentMutationAuthority(authority) &&
-          (all.length === 1 || !activeBoardId)
-        ) {
+        if (all.length === 1 || !activeBoardId) {
           setActiveBoardId(newBoard.id);
         }
       }

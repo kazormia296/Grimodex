@@ -7,8 +7,9 @@
  * 切替は本物の `loadProject` を通す。差し替えるのは transport（BrowserMock の
  * invoke）だけで、store・lifecycle・静止の処理は本物。
  *
- * undo journal を使う再生と断片の作成は、この窓では Timelapse の門が書込みを
- * 断るため、ここでは再現できない。その守りは各 store の試験が模した切替で見る。
+ * この窓で始めた断片の作成は Timelapse の門が断り、undo journal を使う再生も
+ * 書込みが transport に届かずに終わるため、ここでは再現できない。その守りは各
+ * store の試験が模した切替で見る。
  */
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
