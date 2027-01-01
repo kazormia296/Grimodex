@@ -40,6 +40,8 @@ struct Owner<'a> {
     id: &'a str,
     /// 削除の後の履歴を見分ける目印。無い控えでは、削除の後を見分けて埋めない。
     journal_mark: Option<Option<&'a str>>,
+    /// 今扱う控え。同じ場面を消し直すと控えが複数残るので、番号で区別する。
+    receipt: Option<&'a str>,
 }
 
 fn key<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
@@ -77,7 +79,7 @@ pub(super) fn write(
     kind: &str,
     original: &str,
     id: &str,
-    raw: &str,
+    (receipt, raw): (&str, &str),
     withhold_sessions: bool,
 ) -> anyhow::Result<Outcome> {
     let mut outcome = Outcome::default();
@@ -121,6 +123,7 @@ pub(super) fn write(
             .unsaved
             .is_some()
             .then_some(journal_mark.as_deref()),
+        receipt: Some(receipt),
     };
     if kind == "codex-entry" && id == original {
         owner.undo_phase_values(&snapshot.phase_values, &mut outcome)?;
@@ -388,8 +391,11 @@ impl Owner<'_> {
             let Some(id) = key(row, "foreshadow_id") else {
                 return Ok(false);
             };
-            if history::payoff_moved_away(self.conn, self.project, self.original, id)? {
-                return Ok(true);
+            if let Some(receipt) = self.receipt {
+                let scene = (self.original, receipt);
+                if history::payoff_moved_away(self.conn, self.project, scene, id)? {
+                    return Ok(true);
+                }
             }
             if let Some(mark) = self.journal_mark {
                 return Ok(history::payoff_released(self.conn, self.project, id, mark)?);
@@ -1110,6 +1116,7 @@ pub(in crate::trash_bin) fn finish(
         original,
         id: &restored.new_id,
         journal_mark: None,
+        receipt: None,
     };
     let mut fields = Vec::new();
     match kind {

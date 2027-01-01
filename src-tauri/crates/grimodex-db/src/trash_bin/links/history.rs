@@ -47,7 +47,7 @@ pub(super) fn payoff_released(
 pub(super) fn payoff_moved_away(
     conn: &Connection,
     project: &str,
-    scene: &str,
+    (scene, receipt): (&str, &str),
     foreshadow: &str,
 ) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -55,11 +55,10 @@ pub(super) fn payoff_moved_away(
            JOIN json_each(CASE WHEN json_valid(s.rows_json) THEN s.rows_json END,
                           '$.rows.payoffScene') AS r
           WHERE s.project_id=?1 AND s.kind='scene' AND s.original_id<>?2
-            AND s.rowid > (SELECT MAX(rowid) FROM trash_link_snapshots
-                            WHERE project_id=?1 AND kind='scene' AND original_id=?2)
+            AND s.rowid > (SELECT rowid FROM trash_link_snapshots WHERE receipt_id=?4)
             AND NOT EXISTS(SELECT 1 FROM tree_nodes WHERE id=s.original_id)
             AND CASE WHEN r.type='object' THEN r.value->>'foreshadow_id'=?3 END)",
-        [project, scene, foreshadow],
+        [project, scene, foreshadow, receipt],
         |r| r.get(0),
     )
 }

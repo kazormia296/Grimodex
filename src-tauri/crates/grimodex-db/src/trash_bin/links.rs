@@ -656,7 +656,7 @@ pub(crate) fn undo(
             ..Outcome::default()
         }
     } else {
-        apply::write(conn, project, kind, original, original, &raw, false)?
+        apply::write(conn, project, kind, original, original, (receipt, &raw), false)?
     };
     if unbound {
         conn.execute(
@@ -717,14 +717,14 @@ pub(super) fn restore(
     let scene = (kind == "scene").then(|| remember(false)).transpose()?;
     let outcome = row
         .as_ref()
-        .map(|(_, raw)| {
+        .map(|(receipt, raw)| {
             apply::write(
                 conn,
                 project,
                 kind,
                 original,
                 scene.as_deref().unwrap_or(new_id),
-                raw,
+                (receipt, raw),
                 withhold_sessions,
             )
         })

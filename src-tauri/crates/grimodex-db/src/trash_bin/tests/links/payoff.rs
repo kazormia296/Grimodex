@@ -348,6 +348,23 @@ fn 付け替え先の削除から順に取り消すと元の回収先まで戻�
 }
 
 #[test]
+fn 取り消してから消し直した場面の先の記録を戻しても付け替え前の回収先は書かない() -> anyhow::Result<()> {
+    let db = fixture("scene")?;
+    other_scene(&db)?;
+    let first = trash_scene_as(&db, "s", "item", BODY)?;
+    undo_scene_delete(&db, "s", &first)?;
+    assert_eq!(payoff(&db)?, json!(["s", 1, 3]));
+    move_to(&db, "other", 2, 4)?;
+    trash_scene_as(&db, "other", "item-other", BODY)?;
+    db.with_conn(|conn| crate::trash_bin::links::capture(conn, PROJECT, "scene", "s", "again"))?;
+    scene_sql(&db, "DELETE FROM tree_nodes WHERE id='s'")?;
+    let before = payoff(&db)?;
+    one_skipped(&restore(&db, restore_request("item"))?);
+    assert_eq!(payoff(&db)?, before);
+    Ok(())
+}
+
+#[test]
 fn 目印の履歴が掃除で消えた後も作者が外した回収先は結び直さない() -> anyhow::Result<()> {
     let db = fixture("scene")?;
     other_scene(&db)?;

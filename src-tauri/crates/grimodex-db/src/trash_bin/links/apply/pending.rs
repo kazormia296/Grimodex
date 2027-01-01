@@ -299,6 +299,7 @@ pub(super) fn resume(owner: &Owner<'_>, outcome: &mut Outcome) -> anyhow::Result
             original: &p.original,
             id: &p.id,
             journal_mark: None,
+            receipt: None,
         };
         let mut keep = false;
         let reason = if let Some((kind, field)) = prior.target(&p.name, &p.row) {
