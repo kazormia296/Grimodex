@@ -1379,3 +1379,152 @@ mod tests {
         assert_eq!(keys(&hidden), keys(&none));
     }
 }
+
+/// 保存値を AI に渡す平文にする（②で実装する。①は空の形）。
+fn codex_value_text(raw: &str) -> String {
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod plain_text_tests {
+    use super::*;
+
+    #[test]
+    fn codex_value_text_reads_a_doc_as_markdown() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#;
+        assert_eq!(codex_value_text(doc), "本文");
+    }
+
+    #[test]
+    fn codex_value_text_reads_stored_html_as_plain_text() {
+        assert_eq!(codex_value_text("<p>前<b>後</b></p>"), "前後");
+    }
+
+    #[test]
+    fn codex_value_text_keeps_a_plain_value_as_it_is() {
+        for raw in [
+            "12345",
+            "500",
+            "true",
+            "null",
+            "[1,2]",
+            "{\"a\":1}",
+            "\"引用\"",
+            "ただの文",
+        ] {
+            assert_eq!(codex_value_text(raw), raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod plain_text_read_tests {
+    use super::*;
+    use crate::db::tests::make_simple_db;
+    use crate::db::CodexEntryFull;
+    use rusqlite::params;
+
+    /// 読み取りの口（get_codex_entry）で、項目を 1 つ読む。
+    async fn read_entry(
+        content: &str,
+        notes: Option<&str>,
+        phase: Option<&str>,
+        detail: Option<&str>,
+    ) -> CodexEntryFull {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('p1', 'Novel');
+             INSERT INTO codex_types (id, project_id, slug, label) VALUES ('c', 'p1', 'character', 'Character');
+             INSERT INTO codex_entries (id, project_id, name, type, context_mode) VALUES
+                ('hid', 'p1', '秘密', 'character', 'hidden'),
+                ('vis', 'p1', '太郎', 'character', 'always');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, context_mode, content, notes)
+             VALUES ('e1', 'p1', '名前', 'character', 'always', ?1, ?2)",
+            params![content, notes],
+        )
+        .unwrap();
+        if let Some(value) = detail {
+            conn.execute_batch(
+                "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+                    VALUES ('d1', 'p1', 'character', '師匠', 1);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES ('v1', 'e1', 'd1', ?1)",
+                params![value],
+            )
+            .unwrap();
+        }
+        if let Some(value) = phase {
+            conn.execute(
+                "INSERT INTO codex_entry_phases (id, entry_id, content_override) VALUES ('ph1', 'e1', ?1)",
+                params![value],
+            )
+            .unwrap();
+        }
+        let server = crate::server::GrimodexServer::new(
+            conn,
+            "p1".to_string(),
+            false,
+            true,
+            "test-plain".to_string(),
+            grimodex_core::policy::ParsedAiPolicy::missing().toggles,
+        );
+        let result = get_codex_entry(
+            &server,
+            GetCodexParams {
+                entry_id: Some("e1".to_string()),
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut entries: Vec<CodexEntryFull> =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        entries.remove(0)
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_body_placeholder_reads_as_empty() {
+        // 本文を書いていない項目は保存値が "{}"。AI には空として届く。
+        assert_eq!(read_entry("{}", None, None, None).await.content, "");
+    }
+
+    #[tokio::test]
+    async fn a_number_body_stays_as_it_is() {
+        assert_eq!(read_entry("500", None, None, None).await.content, "500");
+    }
+
+    #[tokio::test]
+    async fn a_number_note_stays_as_it_is() {
+        let entry = read_entry("{}", Some("500"), None, None).await;
+        assert_eq!(entry.notes.as_deref(), Some("500"));
+    }
+
+    #[tokio::test]
+    async fn a_phase_document_reads_as_markdown() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#;
+        let entry = read_entry("{}", None, Some(doc), None).await;
+        assert_eq!(entry.phases[0].content_override.as_deref(), Some("本文"));
+    }
+
+    #[tokio::test]
+    async fn a_detail_html_reads_as_plain_text_without_a_hidden_name() {
+        // 非表示の項目への言及の名前は、詳細値の平文に出ない。
+        let html = r#"<p>師匠：<span class="mention" data-type="mention" data-entry-id="hid" data-label="秘密">@秘密</span>、<span class="mention" data-type="mention" data-entry-id="vis" data-label="太郎">@太郎</span></p>"#;
+        let entry = read_entry("{}", None, None, Some(html)).await;
+        let value = entry.detail_values[0].value.clone().unwrap();
+        assert!(value.contains("師匠"), "{value}");
+        assert!(!value.contains("秘密"), "{value}");
+        assert!(!value.contains('<'), "{value}");
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_phase_placeholder_reads_as_empty() {
+        let entry = read_entry("{}", None, Some("{}"), None).await;
+        assert_eq!(entry.phases[0].content_override.as_deref(), Some(""));
+    }
+}
