@@ -166,7 +166,8 @@ function extractText(
   if (!node.content) return "";
   const parts = node.content.map((child) => {
     const part = extractText(child, includeRubyBase, names, onMention, offset);
-    offset += part.length;
+    // 壊れた doc の text は文字列とは限らない。結合後と同じ長さで数える。
+    offset += String(part).length;
     return part;
   });
   if (node.type === "paragraph" || node.type === "heading") {
