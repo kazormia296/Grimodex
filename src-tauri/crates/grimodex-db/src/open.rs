@@ -561,51 +561,15 @@ fn is_backup_file(name: &str) -> bool {
 
 const AUTO_BACKUP_TIMESTAMP: &str = "%Y%m%d-%H%M%S%3f";
 
-/// 直近の復元で作った退避の名前（ワークスペースごと）。次に掃除をする自動バックアップで
-/// 取り出して空にする。掃除をしない回（間隔の内・無効・失敗）では記録を残す。
-/// `fresh_restore` は、復元が始まったことを表す印。その復元の最初の退避が記録される時に、
-/// 前の記録を置き換える（最初の退避を作る前に復元が失敗しても、前の記録は残る）。
-#[derive(Default)]
-struct RestoreCopyRecord {
-    names: Vec<String>,
-    fresh_restore: bool,
-}
+/// 復元前の退避の名前の頭。この頭を持つ物は、保持数と別に新しい `KEPT_RESTORE_COPIES` 本を残す。
+pub(crate) const RESTORE_COPY_PREFIX: &str = "grimodex-pre-restore-";
 
-static RESTORE_COPIES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, RestoreCopyRecord>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// 保持数に関わらず残す、復元前の退避の本数（`.db` と `.db.gz` を合わせて数える）。
+/// 通常の復元は 1 回で 2 本（gzip の控えと必須の退避）を作るので、直近の 1 回分にあたる。
+const KEPT_RESTORE_COPIES: usize = 2;
 
-fn lock_restore_copies(
-) -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, RestoreCopyRecord>> {
-    // 途中で panic しても、記録は文字列の一覧だけなので、そのまま続けて使う。
-    RESTORE_COPIES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// 復元の始まりを記録する。前の復元の記録は、この復元の最初の退避が記録される時に置き換える。
-pub(crate) fn begin_restore_copies(workspace: &Path) {
-    let key = workspace_maintenance_key(workspace);
-    lock_restore_copies().entry(key).or_default().fresh_restore = true;
-}
-
-/// 復元で作った退避の名前を記録する。その復元の最初の記録なら、前の記録を置き換える。
-pub(crate) fn note_restore_copy(workspace: &Path, name: &str) {
-    let key = workspace_maintenance_key(workspace);
-    let mut map = lock_restore_copies();
-    let record = map.entry(key).or_default();
-    if std::mem::take(&mut record.fresh_restore) {
-        record.names.clear();
-    }
-    record.names.push(name.to_string());
-}
-
-fn take_restore_copies(workspace: &Path) -> Vec<String> {
-    let key = workspace_maintenance_key(workspace);
-    lock_restore_copies()
-        .get_mut(&key)
-        .map(|record| std::mem::take(&mut record.names))
-        .unwrap_or_default()
-}
+/// 日時が今よりこれを超えて先の物は、時計が進んでいた間に書いた物とみなす。
+const FUTURE_TOLERANCE_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// 日時名のバックアップの、並べる鍵（ミリ秒の時刻）。自動の世代
 /// （`grimodex-{日時}.db[.gz]`）と復元前の退避（`grimodex-pre-restore-{日時}.db[.gz]`）
@@ -614,7 +578,7 @@ fn take_restore_copies(workspace: &Path) -> Vec<String> {
 fn dated_backup_key(name: &str) -> Option<i64> {
     let name = name.strip_suffix(".gz").unwrap_or(name);
     let stamp = name
-        .strip_prefix("grimodex-pre-restore-")
+        .strip_prefix(RESTORE_COPY_PREFIX)
         .or_else(|| name.strip_prefix("grimodex-"))?
         .strip_suffix(".db")?;
     let format = match stamp.len() {
@@ -628,49 +592,69 @@ fn dated_backup_key(name: &str) -> Option<i64> {
 }
 
 /// 日時名の控え（自動の世代と復元前の退避）のうち最新の物の経過秒。日時の取り出せない名前は数えない。
+/// 更新日時が今より先の物も数えない（数えると経過が出せず、開くたびに控えを作ってしまう）。
 fn newest_backup_age_secs(dir: &Path) -> Option<u64> {
-    let mut newest: Option<std::time::SystemTime> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if dated_backup_key(&name).is_none() {
-            continue;
-        }
-        if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
-            newest = Some(newest.map_or(modified, |cur| cur.max(modified)));
-        }
-    }
-    std::time::SystemTime::now()
-        .duration_since(newest?)
-        .ok()
-        .map(|d| d.as_secs())
+    let now = std::time::SystemTime::now();
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| dated_backup_key(&entry.file_name().to_string_lossy()).is_some())
+        .filter_map(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+        .filter_map(|modified| now.duration_since(modified).ok())
+        .min()
+        .map(|age| age.as_secs())
 }
 
-/// 日時の新しい順に `keep` 本を残し、古い物から消す。自動の世代と復元前の退避は
-/// 同じ並びで数える。`protected` は作ったばかりの世代（今回の自動の世代と、直近の
-/// 復元で作った退避）で、日時に関わらず残す（その分、残る数が `keep` を超えることがある）。
-fn rotate_backups(dir: &Path, keep: usize, protected: &[String]) {
+/// 掃除で消す名前を、名前の中の日時だけで決める（起動をまたいでも同じ結果になる）。
+/// 次のどちらかに入る物を残し、日時の取り出せない名前には触れない。
+/// - 自動の世代と復元前の退避を混ぜた並びの、新しい `keep` 本（今書いた `just_written` を先頭に置く）
+/// - 復元前の退避の、新しい `KEPT_RESTORE_COPIES` 本
+///
+/// 残す数は最大で `keep + KEPT_RESTORE_COPIES`。日時が `now_ms` より 24 時間を超えて先の物は
+/// いちばん古い側に並べるので、時計が直った後は 1 回に 1 本ずつ今の世代と入れ替わる。
+fn expired_backups(
+    names: impl IntoIterator<Item = String>,
+    keep: usize,
+    just_written: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    let mut dated: Vec<_> = names
+        .into_iter()
+        .filter_map(|name| {
+            let key = dated_backup_key(&name)?;
+            let plausible = key <= now_ms.saturating_add(FUTURE_TOLERANCE_MS);
+            // 同じ時刻は名前の順で決める（結果が毎回同じになるように）。
+            Some((name == just_written, plausible, key, name))
+        })
+        .collect();
+    dated.sort_unstable();
+    let mut restore_copies = 0;
+    dated
+        .into_iter()
+        .rev()
+        .enumerate()
+        .filter_map(|(index, (_, _, _, name))| {
+            let is_restore_copy = name.starts_with(RESTORE_COPY_PREFIX);
+            restore_copies += usize::from(is_restore_copy);
+            let kept = index < keep || (is_restore_copy && restore_copies <= KEPT_RESTORE_COPIES);
+            (!kept).then_some(name)
+        })
+        .collect()
+}
+
+/// `expired_backups` が選んだファイルを消す。フォルダ（退避の保管フォルダなど）は数えない。
+fn rotate_backups(dir: &Path, keep: usize, just_written: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(i64, String, PathBuf)> = entries
+    let names = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let key = dated_backup_key(&name)?;
-            Some((key, name, e.path()))
-        })
-        .collect();
-    // 同じ時刻は名前の順で決める（結果が毎回同じになるように）。
-    files.sort();
-    let mut kept = 0usize;
-    for (_, name, path) in files.iter().rev() {
-        if kept < keep || protected.contains(name) {
-            kept += 1;
-            continue;
-        }
-        if let Err(e) = std::fs::remove_file(path) {
+        .map(|e| e.file_name().to_string_lossy().into_owned());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for name in expired_backups(names, keep, just_written, now_ms) {
+        let path = dir.join(name);
+        if let Err(e) = std::fs::remove_file(&path) {
             tracing::warn!("auto-backup: cannot remove old backup {path:?}: {e}");
         }
     }
@@ -678,7 +662,7 @@ fn rotate_backups(dir: &Path, keep: usize, protected: &[String]) {
 
 /// Automatic backup wiring (DB health audit 2026-07): if enabled and the
 /// newest backup is older than the configured interval, write a `VACUUM INTO`
-/// snapshot to `<ws>/backups/` and rotate to `maxBackups`.
+/// snapshot to `<ws>/backups/` and rotate to `maxBackups` (see `expired_backups`).
 fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
     if !config.enabled {
         return;
@@ -712,10 +696,7 @@ fn maybe_auto_backup(ws_path: &Path, db: &Database, config: AutoBackupConfig) {
         tracing::warn!("auto-backup: copy failed (VACUUM INTO or file sync): {e:#}");
         return;
     }
-    // 直近の復元の退避は、掃除をする回に一度だけ守る。間隔の内や失敗の時は記録を残す。
-    let mut protected = take_restore_copies(ws_path);
-    protected.push(dest_name);
-    rotate_backups(&dir, config.max_backups, &protected);
+    rotate_backups(&dir, config.max_backups, &dest_name);
 }
 
 /// Run backup and log pruning after the workspace authority has been swapped.
@@ -1573,50 +1554,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_record_is_replaced_only_by_the_first_copy_of_the_next_restore() {
-        let dir =
-            std::env::temp_dir().join(format!("grimodex-restore-record-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        note_restore_copy(&dir, "grimodex-pre-restore-20260101-000000000.db");
-        // 印を付けただけでは、最初の退避が記録されるまで前の記録は残る。
-        begin_restore_copies(&dir);
-        assert_eq!(
-            take_restore_copies(&dir),
-            ["grimodex-pre-restore-20260101-000000000.db"]
-        );
-        // 同じ復元の 2 本目以降は、すべて足される。
-        note_restore_copy(&dir, "grimodex-pre-restore-20260102-000000000.db");
-        begin_restore_copies(&dir);
-        note_restore_copy(&dir, "grimodex-pre-restore-20260103-000000000.db");
-        note_restore_copy(&dir, "grimodex-pre-restore-20260104-000000000.db");
-        assert_eq!(
-            take_restore_copies(&dir),
-            [
-                "grimodex-pre-restore-20260103-000000000.db",
-                "grimodex-pre-restore-20260104-000000000.db"
-            ]
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restore_record_follows_the_workspace_through_a_symlink() {
-        let root =
-            std::env::temp_dir().join(format!("grimodex-restore-link-{}", uuid::Uuid::new_v4()));
-        let real = root.join("real");
-        std::fs::create_dir_all(&real).expect("mkdir");
-        let link = root.join("link");
-        std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        note_restore_copy(&real, "grimodex-pre-restore-20260101-000000000.db");
-        assert_eq!(
-            take_restore_copies(&link),
-            ["grimodex-pre-restore-20260101-000000000.db"]
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn stamps_that_do_not_round_trip_are_not_dated() {
         // 書き方が一つに決まらない日時は、並べる鍵を持たない（書き直して一致しない物を拒む）。
         for name in [
@@ -1669,7 +1606,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("grimodex-pre-restore-20260101-000000123.forensic"))
             .expect("forensic dir");
 
-        rotate_backups(&dir, 2, &[]);
+        rotate_backups(&dir, 2, "");
 
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .expect("read dir")
@@ -1689,66 +1626,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn rotation_keeps_the_just_written_copies_beside_future_dated_ones() {
-        let dir =
-            std::env::temp_dir().join(format!("grimodex-rotate-fresh-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let future_a = "grimodex-20300101-000000000.db";
-        let future_b = "grimodex-20310101-000000000.db";
-        let fresh_auto = "grimodex-20260101-120000000.db.gz";
-        let fresh_safety = "grimodex-pre-restore-20260101-120000500.db";
-        for name in [future_a, future_b, fresh_auto, fresh_safety] {
-            std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
-        }
-        // 時計が進んでいた間の世代が枠を埋めていても、作ったばかりの自動と退避は残る。
-        rotate_backups(&dir, 2, &[fresh_auto.to_string(), fresh_safety.to_string()]);
-        assert!(dir.join(fresh_auto).exists());
-        assert!(dir.join(fresh_safety).exists());
-        let _ = std::fs::remove_dir_all(dir);
+    /// 2026-01-10 00:00:00 UTC を「今」として掃除した後に残る名前を、名前の順で返す。
+    fn kept_on_january_tenth(names: &[&str], keep: usize, just_written: &str) -> Vec<String> {
+        let now = dated_backup_key("grimodex-20260110-000000.db").expect("now");
+        let all: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let expired = expired_backups(all.clone(), keep, just_written, now);
+        let mut kept: Vec<String> = all
+            .into_iter()
+            .filter(|name| !expired.contains(name))
+            .collect();
+        kept.sort();
+        kept
     }
 
     #[test]
-    fn rotation_keeps_earlier_generations_after_the_clock_went_back() {
-        let dir =
-            std::env::temp_dir().join(format!("grimodex-rotate-back-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        // 時計が過去に戻った後の世代：前の世代は今より後の日時になって見える。
-        let earlier = "grimodex-20260601-000000000.db.gz";
-        let fresh_auto = "grimodex-20260101-120000000.db.gz";
-        for name in [earlier, fresh_auto] {
-            std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
-        }
-        rotate_backups(&dir, 1, &[fresh_auto.to_string()]);
-        assert!(dir.join(earlier).exists());
-        assert!(dir.join(fresh_auto).exists());
-        let _ = std::fs::remove_dir_all(dir);
+    fn the_two_newest_restore_copies_are_kept_beside_the_setting() {
+        // 保持 1 本：今書いた世代と、`.db` と `.db.gz` を合わせて新しい退避 2 本。
+        let just_written = "grimodex-20260110-000000000.db.gz";
+        let names = [
+            just_written,
+            "grimodex-20260109-000000000.db.gz",
+            "grimodex-pre-restore-20260105-000000001.db",
+            "grimodex-pre-restore-20260105-000000000.db.gz",
+            "grimodex-pre-restore-20260104-000000000.db",
+        ];
+        assert_eq!(
+            kept_on_january_tenth(&names, 1, just_written),
+            [
+                just_written,
+                "grimodex-pre-restore-20260105-000000000.db.gz",
+                "grimodex-pre-restore-20260105-000000001.db",
+            ]
+        );
+        // 保持数の並びに入る間は、3 本目より前の退避も残す。
+        assert_eq!(kept_on_january_tenth(&names, 5, just_written).len(), 5);
     }
 
     #[test]
-    fn rotation_breaks_same_time_ties_by_name_and_keeps_the_protected_file() {
-        let dir =
-            std::env::temp_dir().join(format!("grimodex-rotate-tie-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let auto = "grimodex-20260101-000000500.db";
-        let safety = "grimodex-pre-restore-20260101-000000500.db";
-        for name in [auto, safety] {
-            std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
+    fn rotation_never_keeps_more_than_two_beyond_the_setting() {
+        let just_written = "grimodex-20260110-000000000.db.gz";
+        for keep in 1..=4 {
+            for autos in 0..=6 {
+                for copies in 0..=6 {
+                    let mut names = vec![just_written.to_string()];
+                    names
+                        .extend((0..autos).map(|n| format!("grimodex-2026010{}-120000.db", n + 1)));
+                    names.extend(
+                        (0..copies)
+                            .map(|n| format!("grimodex-pre-restore-2026010{}-130000.db", n + 1)),
+                    );
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let kept = kept_on_january_tenth(&names, keep, just_written);
+                    let case = format!("keep={keep} autos={autos} copies={copies}: {kept:?}");
+                    assert!(kept.len() <= keep + KEPT_RESTORE_COPIES, "{case}");
+                    assert!(kept.len() >= keep.min(names.len()), "{case}");
+                    assert!(kept.iter().any(|name| name == just_written), "{case}");
+                    let kept_copies = kept
+                        .iter()
+                        .filter(|name| name.starts_with(RESTORE_COPY_PREFIX))
+                        .count();
+                    assert!(kept_copies >= copies.min(KEPT_RESTORE_COPIES), "{case}");
+                }
+            }
         }
-        rotate_backups(&dir, 1, &[]);
-        assert!(!dir.join(auto).exists());
-        assert!(dir.join(safety).exists());
+    }
 
-        // 時計が戻った PC：今書いた世代が一番古くても、直後には消さない。
-        let future = "grimodex-20300101-000000.db";
-        let just_written = "grimodex-20260101-000000.db.gz";
-        for name in [future, just_written] {
-            std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
+    #[test]
+    fn only_stamps_more_than_a_day_ahead_are_ordered_as_the_oldest() {
+        let just_written = "grimodex-20260110-000000000.db.gz";
+        let past = "grimodex-20260101-000000000.db.gz";
+        let a_day_ahead = "grimodex-20260111-000000000.db.gz";
+        let beyond_a_day = "grimodex-20260111-000000001.db.gz";
+        assert_eq!(
+            kept_on_january_tenth(&[just_written, past, a_day_ahead], 2, just_written),
+            [just_written, a_day_ahead]
+        );
+        assert_eq!(
+            kept_on_january_tenth(&[just_written, past, beyond_a_day], 2, just_written),
+            [past, just_written]
+        );
+        // 今書いた世代は、24 時間以内の先の日時の物があっても先頭に置く。
+        assert_eq!(
+            kept_on_january_tenth(&[just_written, a_day_ahead], 1, just_written),
+            [just_written]
+        );
+    }
+
+    #[test]
+    fn same_time_ties_are_broken_by_name() {
+        let first = "grimodex-20260101-000000500.db";
+        let second = "grimodex-20260101-000000500.db.gz";
+        for names in [[first, second], [second, first]] {
+            assert_eq!(kept_on_january_tenth(&names, 1, ""), [second]);
         }
-        rotate_backups(&dir, 1, &[just_written.to_string()]);
-        assert!(dir.join(just_written).exists());
-        assert!(dir.join(future).exists());
-        assert!(!dir.join(safety).exists());
+    }
+
+    #[test]
+    fn newest_backup_age_counts_both_restore_copies_and_skips_future_times() {
+        let dir =
+            std::env::temp_dir().join(format!("grimodex-backup-age-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let now = std::time::SystemTime::now();
+        let put = |name: &str, modified: std::time::SystemTime| {
+            std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .and_then(|file| file.set_modified(modified))
+                .expect("set modified time");
+        };
+        let ago = |secs| now - std::time::Duration::from_secs(secs);
+        let age = || newest_backup_age_secs(&dir);
+
+        put(
+            "grimodex-20260101-000000000.db.gz",
+            now + std::time::Duration::from_secs(600),
+        );
+        assert_eq!(age(), None);
+        put("grimodex-20260102-000000000.db.gz", ago(9_000));
+        assert!(age().is_some_and(|secs| (9_000..9_600).contains(&secs)));
+        put("grimodex-pre-restore-20260103-000000000.db", ago(6_000));
+        assert!(age().is_some_and(|secs| (6_000..6_600).contains(&secs)));
+        put("grimodex-pre-restore-20260103-000000001.db.gz", ago(3_000));
+        assert!(age().is_some_and(|secs| (3_000..3_600).contains(&secs)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1794,7 +1794,7 @@ mod tests {
             std::fs::write(dir.join(name), name.as_bytes()).expect("write backup");
         }
 
-        rotate_backups(&dir, 2, &[]);
+        rotate_backups(&dir, 2, "");
 
         assert!(!dir.join("grimodex-20260101-000000.db").exists());
         assert!(!dir.join("grimodex-20260101-000100.db.gz").exists());

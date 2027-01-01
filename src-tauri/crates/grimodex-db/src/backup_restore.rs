@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::error::{AppError, AppResult};
 use crate::migration_supervisor::live_db_watch::LiveDbWatch;
 use crate::narrative_extraction::ensure_restore_epochs_for_workspace;
-use crate::open::{claim_workspace_maintenance_exclusive, SwitchingGuard};
+use crate::open::{claim_workspace_maintenance_exclusive, SwitchingGuard, RESTORE_COPY_PREFIX};
 use crate::state::{ActiveWorkspace, PinnedWorkspaceDb, WorkspaceAuthority, WorkspaceState};
 use crate::workspace_lease;
 use crate::Database;
@@ -491,7 +491,7 @@ fn live_safety_artifact(
     std::fs::create_dir_all(&backups_dir).map_err(anyhow::Error::from)?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
 
-    let logical = backups_dir.join(format!("grimodex-pre-restore-{stamp}.db"));
+    let logical = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db"));
     let pending = PendingSnapshot::create(&logical)?;
     let logical_result =
         capture_live_snapshot(db_path).and_then(|snapshot| snapshot.write_scrubbed(&pending.path));
@@ -501,9 +501,6 @@ fn live_safety_artifact(
             // Include those checks on our private output before publication.
             verify_sqlite_with_flags(&pending.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             pending.publish(&logical)?;
-            if let Some(name) = logical.file_name().and_then(|n| n.to_str()) {
-                crate::open::note_restore_copy(workspace, name);
-            }
             Ok(LiveSafetyArtifact::LogicalDb { path: logical })
         }
         Err(error)
@@ -621,8 +618,6 @@ pub fn install_staged_workspace_db(
     if !options.publish_workspace_authority && options.on_reopened.is_some() {
         return Err(anyhow::anyhow!("restore install callback requires publish").into());
     }
-    // この復元で作る退避だけを、次の自動バックアップの掃除で守る。
-    crate::open::begin_restore_copies(ws_path);
 
     let db_path = ws_path.join("grimodex.db");
     let backups_dir = ws_path.join("backups");
@@ -768,11 +763,10 @@ pub fn install_staged_workspace_db(
             tracing::warn!("restore: cannot create backups dir for safety copy: {error}");
         } else {
             let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
-            let safety = backups_dir.join(format!("grimodex-{timestamp}.db.gz"));
+            // 必須の退避と同じ頭の名前にして、掃除が復元前の退避として数えるようにする。
+            let safety = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{timestamp}.db.gz"));
             if let Err(error) = old.authority.db().backup_to(&safety) {
                 tracing::warn!("restore: pre-restore safety backup failed (continuing): {error}");
-            } else if let Some(name) = safety.file_name().and_then(|n| n.to_str()) {
-                crate::open::note_restore_copy(ws_path, name);
             }
         }
 
@@ -3406,7 +3400,7 @@ mod tests {
             .expect("read backups")
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("grimodex-pre-restore-"))
+            .filter(|name| name.starts_with(RESTORE_COPY_PREFIX) && name.ends_with(".db"))
             .collect();
         assert!(safety.is_empty(), "{safety:?}");
         assert_no_internal_restore_files(&dir);

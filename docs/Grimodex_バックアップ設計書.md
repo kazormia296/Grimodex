@@ -16,7 +16,7 @@
   `maybe_auto_backup(&ws_path, &database)` を呼ぶ。**バックグラウンドタイマーではない**。
   （`src-tauri/crates/grimodex-db/src/open.rs:294`, 呼び出しは `open_workspace` 本体）
 - **間引き**: `data.backupInterval`（既定 60 分）。`backups/` 内の最新バックアップが
-  この間隔より**古いときだけ**新規作成する。
+  この間隔より**古いときだけ**新規作成する。更新日時が今より先の物は数えない。
   （`open.rs:95-108`。判定は `newest_backup_age_secs` = ファイル **mtime** ベース）
   → 1 日 1 回の起動なら実質「毎起動 1 本増える」体感になる。
 - **保存内容**: `grimodex.db` 全体を `VACUUM INTO` で一貫したコピーにした後、
@@ -25,8 +25,13 @@
   （`grimodex-db/src/lib.rs:334-365`）
 - **保存先／命名**: `<ws>/backups/grimodex-<UTC timestamp>.db.gz`。
   `.db` と `.db.gz` は同じ世代集合として列挙・ローテーションする。
-- **保持世代**: `data.maxBackups`（既定 10、下限 1）。`rotate_backups` が
-  **ファイル名ソート**で古い順に削除。（`open.rs:61-78,132`）
+  復元の直前に作る退避は `grimodex-pre-restore-<UTC timestamp>.db` と `.db.gz`。
+- **保持世代**: `data.maxBackups`（既定 10、下限 1）。`expired_backups` が**名前の中の日時**で並べ、
+  次のどちらかに入る物を残して、ほかを削除する。
+  - 自動の世代と復元前の退避を混ぜた並びの、新しい `maxBackups` 本。
+  - 復元前の退避の、新しい 2 本（通常の復元 1 回分）。
+  このため、本数は設定より最大 2 本多くなる。日時が 24 時間を超えて先の物は、いちばん古い側に並べる。
+  日時の取り出せない名前（手で置いた物など）は数えず、削除もしない。
 - **書き込み前チェック**: `db.quick_check()`。破損検知しても「復旧用に**あえて**」
   バックアップは実行する。（`open.rs:122-130`）
 - **ベストエフォート**: 失敗は `tracing::warn!` のみでワークスペース open は止めない。
