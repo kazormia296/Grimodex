@@ -1238,7 +1238,7 @@ it("ライセンスが制限されると再開を押せない理由を出し、�
   ).toBe(false);
 });
 
-it("回収待ちは状態を受け取っても帯を表示しない", async () => {
+it("下限前の回収待ちは前の回の案内だけを表示する", async () => {
   mocks.invoke.mockImplementation(async (command) =>
     command === statusCommand
       ? {
@@ -1260,6 +1260,13 @@ it("回収待ちは状態を受け取っても帯を表示しない", async () =
     await vi.dynamicImportSettled();
   });
   expect(statusCalls()).toHaveLength(1);
+  const band = screen.getByRole("region", {
+    name: "前の回の状態を、まだ確かめられていません。",
+  });
+  expect(band).toHaveTextContent(
+    "前の回は、別の画面や別のパソコンで、まだ動いているかもしれません。30 分を過ぎると、続けられるかを確かめられます。",
+  );
+  expect(within(band).queryByRole("button")).toBeNull();
   expect(screen.queryByRole("region", { name: title })).toBeNull();
 });
 

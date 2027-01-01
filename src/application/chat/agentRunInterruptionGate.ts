@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { listSessions } from "@/features/chat/chatApi";
 import type {
   AgentRunInterruptedStatus,
@@ -90,6 +91,7 @@ export function checkSelectedRun(
   if (
     (cached === "none" && !requireMastra) ||
     (waitingForRecovery &&
+      entry !== "discard" &&
       cached.originRoute !== "mastra" &&
       !cut &&
       !requireMastra)
@@ -102,24 +104,38 @@ export function checkSelectedRun(
   return (async () => {
     const run =
       typeof cached === "object" &&
-      !waitingForRecovery &&
+      (!waitingForRecovery || entry === "discard") &&
       !(cut && cached.status === "mastra_active")
         ? cached
         : await store.getState().refresh();
     if (!canProceed() || store.getState().selection?.key !== selection.key)
       return false;
     if (run === undefined && !sameSelection()) return false;
-    const discardable = canDiscardUnreadableRun(run);
-    if (entry === "discard" && discardable) {
+    const unfinished =
+      typeof run === "object" &&
+      run.status === "found" &&
+      run.phase === "waiting_for_recovery" &&
+      run.canDiscardUnfinished === true;
+    if (entry === "discard" && (unfinished || canDiscardUnreadableRun(run))) {
       if (!sameSelection() || !isIdle() || isBusy()) return false;
+      // 制限中は書けないので、回収待ちの破棄も止める（通常の中断の破棄と同じ検査）。
+      if (unfinished && isWriteRestrictedByLicense()) return false;
       const confirm = confirmAgentRunDiscard({
         entry,
+        unfinished,
         savingStoppedTurn: false,
         savesRequest: true,
         keepsReply: false,
         losesResume: true,
       });
-      if (!(await confirm) || !sameSelection() || !isIdle() || isBusy())
+      // 確認の間に制限されても、閉じる要求は送らない（確認の後にもう一度見る）。
+      if (
+        !(await confirm) ||
+        !sameSelection() ||
+        !isIdle() ||
+        isBusy() ||
+        (unfinished && isWriteRestrictedByLicense())
+      )
         return false;
       const result = await invokeAgentRunCloseAfterPreserve({
         ...selection.request,
@@ -127,10 +143,31 @@ export function checkSelectedRun(
         expectedVersion: run.version,
         operationId: crypto.randomUUID(),
       });
-      if (result !== "discarded" && result !== "discarded_unreadable")
-        return false;
       // none の再読込では selection が作り直されるが、同じ選択の request は保たれる。
-      await store.getState().refresh(selection);
+      const refreshed = await store.getState().refresh(selection);
+      if (
+        result !== "discarded" &&
+        (unfinished || result !== "discarded_unreadable")
+      ) {
+        // 回収待ちの破棄は、同じ回が回収待ちのまま残って断られた時も知らせる（版が変わっていても）。
+        const stillWaiting =
+          typeof refreshed === "object" &&
+          refreshed.status === "found" &&
+          refreshed.runId === run.runId &&
+          refreshed.phase === "waiting_for_recovery";
+        if (
+          store.getState().selection?.request === selection.request &&
+          ((unfinished && stillWaiting) ||
+            refreshed === undefined ||
+            refreshed === "unknown" ||
+            (typeof refreshed === "object" &&
+              refreshed.status === "unavailable"))
+        ) {
+          ensureAgentRunInterruptTranslations();
+          toast.error(i18next.t("agentRunInterrupt.discardFailed"));
+        }
+        return false;
+      }
       return (
         canProceed() &&
         store.getState().selection?.request === selection.request

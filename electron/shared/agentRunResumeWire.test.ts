@@ -278,23 +278,30 @@ describe("中断状態の resumeKind", () => {
   };
   const notResumable = { phase: "not_resumable", resumable: false };
 
-  it("Mastra の running は本文のない承認待ちの回収だけを通す", () => {
-    const recovery = {
-      ...status,
-      originRoute: "mastra",
-      runStatus: "running",
-      phase: "waiting_for_recovery",
-      waitingFor: "approval",
-      resumable: false,
-      resumeKind: null,
-      contentAvailable: false,
-      reason: { kind: "fixed", code: "waiting_for_recovery" },
-    };
-    const accepts = (value: unknown) =>
-      isAgentRunResumeResponse("agent_run_interrupted_status", value);
-    expect(accepts(recovery)).toBe(true);
-    expect(accepts({ ...recovery, waitingFor: "user_question" })).toBe(false);
-    expect(accepts({ ...recovery, waitingFor: null })).toBe(false);
+  const recovery = {
+    ...status,
+    originRoute: "mastra",
+    runStatus: "running",
+    phase: "waiting_for_recovery",
+    waitingFor: "approval",
+    resumable: false,
+    resumeKind: null,
+    contentAvailable: false,
+    reason: { kind: "fixed", code: "waiting_for_recovery" },
+  };
+  const accepts = (value: unknown) =>
+    isAgentRunResumeResponse("agent_run_interrupted_status", value);
+
+  it("Mastra の回収待ちは承認・質問・待ちなしを通す", () => {
+    for (const waitingFor of ["approval", "user_question", null])
+      expect(accepts({ ...recovery, waitingFor })).toBe(true);
+  });
+
+  it("Mastra の回収待ちには本文・質問文を含められない", () => {
+    for (const key of ["content", "userMessage", "question", "activityAt"])
+      expect(
+        accepts({ ...recovery, waitingFor: "user_question", [key]: "text" }),
+      ).toBe(false);
     expect(accepts({ ...recovery, contentAvailable: true })).toBe(false);
     expect(
       accepts({
@@ -303,6 +310,25 @@ describe("中断状態の resumeKind", () => {
         phase: "waiting_for_save_replay",
       }),
     ).toBe(false);
+  });
+
+  it("未完了の破棄可は依頼文を保存した回収待ちの 3 状態だけで真を許す", () => {
+    const discardable = {
+      ...recovery,
+      waitingFor: null,
+      userMessageComplete: true,
+      canDiscardUnfinished: true,
+    };
+    for (const runStatus of ["running", "waiting_user", "waiting_approval"])
+      expect(accepts({ ...discardable, runStatus })).toBe(true);
+    for (const change of [
+      { canDiscardUnfinished: false },
+      { userMessageComplete: false },
+      { runStatus: "finalizing" },
+      { runStatus: "interrupted", phase: "not_resumable" },
+      { activityAt: "2026-12-03 03:00:00" },
+    ])
+      expect(accepts({ ...discardable, ...change })).toBe(false);
   });
 
   it.each([

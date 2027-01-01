@@ -331,6 +331,47 @@ fn author_discard_は中断後の通常破棄と同じく依頼文を残して�
 }
 
 #[test]
+fn author_discard_は活動が新しくても持ち主と版と状態が合えば破棄する() {
+    let db = started();
+    let state = runs::discard_unfinished_by_author(&db, &temp_workspace(), "m", 0, false).unwrap();
+    assert_eq!(state.status, "discarded");
+    assert_eq!(
+        scalar::<String>(&db, "SELECT status FROM agent_runs WHERE run_id='m'"),
+        "discarded"
+    );
+}
+
+#[test]
+fn author_discard_は同じプロセスの持ち主と他の鍵とfinalizingを断り行を変えない() {
+    let db = started();
+    let ws = temp_workspace();
+    rejected(
+        runs::discard_unfinished_by_author(&db, &ws, "m", 0, true),
+        "AGENT_RUN_OWNER_LOCK_BUSY",
+    );
+    let held = runs::try_lock_owner(&ws, "owner").unwrap();
+    rejected(
+        runs::discard_unfinished_by_author(&db, &ws, "m", 0, false),
+        "AGENT_RUN_OWNER_LOCK_BUSY",
+    );
+    drop(held);
+    assert_eq!(
+        scalar::<String>(&db, "SELECT status FROM agent_runs WHERE run_id='m'"),
+        "running"
+    );
+    finalizing(&db);
+    let version = scalar::<i64>(&db, "SELECT version FROM agent_runs WHERE run_id='m'");
+    rejected(
+        runs::discard_unfinished_by_author(&db, &ws, "m", version, false),
+        "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
+    assert_eq!(
+        scalar::<String>(&db, "SELECT status FROM agent_runs WHERE run_id='m'"),
+        "finalizing"
+    );
+}
+
+#[test]
 fn 読めない回の破棄は依頼文を残し途中の返答だけを消す() {
     let db = history();
     save_owned(&db, "origin-user", "user").unwrap();
