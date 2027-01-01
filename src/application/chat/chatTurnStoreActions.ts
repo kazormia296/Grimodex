@@ -52,6 +52,7 @@ import {
   createTurnView,
   removeTurnRows,
   createDraftStream,
+  rebuiltSystemRecorder,
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
@@ -129,7 +130,6 @@ import type {
   getLoadedProjectId,
 } from "@/application/project/currentProjectAuthority";
 import type { getTreeProjectId } from "@/features/tree/treeProjection";
-import type { ChatSystem } from "@/features/chat/chatSendContext";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { StreamCallbacks } from "@/features/chat/chatApi";
 import type {
@@ -1878,12 +1878,11 @@ export function createChatTurnStoreActions(
             sendControl,
           );
 
-          const recordRebuiltSystem = (next: ChatSystem) => {
-            sentSystemPrompt =
-              systemCacheSegments && next.cacheSegments
-                ? next.cacheSegments.join("") + (next.volatileTail ?? "")
-                : next.prompt;
-          };
+          const sendCheck = rebuiltSystemRecorder(
+            prepared?.sendSources,
+            systemCacheSegments,
+            (text) => (sentSystemPrompt = text),
+          );
           const beginStream = () => {
             assertTurnAuthority();
             captureTurn.notifyAccepted(options?._onAccepted);
@@ -1905,7 +1904,7 @@ export function createChatTurnStoreActions(
                 messages: systemPrompt
                   ? apiPayload
                   : [{ role: "system", content: "" }, ...apiPayload],
-                sendSources: prepared?.sendSources,
+                ...sendCheck,
                 fallbackSystem: systemPrompt,
                 systemCacheSegments: systemCacheSegments ?? null,
                 systemVolatileTail: systemVolatileTail ?? null,
@@ -1915,10 +1914,7 @@ export function createChatTurnStoreActions(
                   turnRoute?.contextWindow ?? 0,
                 ),
                 stream: callbacks,
-                onSendAccepted: (rebuilt) => {
-                  if (rebuilt) recordRebuiltSystem(rebuilt);
-                  beginStream();
-                },
+                onSendAccepted: beginStream,
                 updateContextUsage: (usage) => {
                   sentContextTokenCount = usage.inputTokens;
                 },
@@ -1992,10 +1988,7 @@ export function createChatTurnStoreActions(
                     projectId: turnProjectId,
                     pathId: "chat_stream_non_agent",
                     operationId: sendTurnId,
-                    ...(prepared?.sendSources && {
-                      sendSources: prepared.sendSources,
-                      onRebuilt: recordRebuiltSystem,
-                    }),
+                    ...sendCheck,
                   },
                   systemCacheSegments,
                   chatApiVariant,

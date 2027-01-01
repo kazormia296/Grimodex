@@ -2751,11 +2751,11 @@ describe("Mastra の道具だけの返答の保存", () => {
     },
   );
 
-  it.each(["Agent", "Agent オフ"])(
+  it.each(["Agent", "Agent オフ", "直接の送信"])(
     "%s：送る前に外した資料は、送る文にも送信文の控えにも入れない",
     async (mode) => {
       const agentMode = mode === "Agent";
-      mastraMocks.agentOffOpen = !agentMode;
+      mastraMocks.agentOffOpen = mode === "Agent オフ";
       useChatStore.setState({
         agentMode,
         refreshContextLayers:
@@ -2811,8 +2811,29 @@ describe("Mastra の道具だけの返答の保存", () => {
         .spyOn(chatApi, "saveMessagePrompt")
         .mockResolvedValue(undefined);
       respond({ finalText: "answer", toolCallRecords: [] });
+      const direct = vi
+        .spyOn(chatApi, "sendChatMessageStream")
+        .mockImplementation(async (_, _thinking, stream, context) => {
+          const omitted = {
+            codex: new Set<string>(),
+            notes: new Set(["note"]),
+          };
+          context.onRebuilt?.(context.sendSources!.without(omitted), "sent");
+          stream.onTextDelta("answer");
+          stream.onDone({ stopReason: "end_turn" });
+          return () => {};
+        });
       await send();
       expect(lastReply().content).toBe("answer");
+      if (mode === "直接の送信") {
+        expect(direct).toHaveBeenCalledOnce();
+        expect(mastraMocks.start).not.toHaveBeenCalled();
+        expect(saved.mock.calls.map(([, row]) => row.systemPrompt)).toEqual([
+          "土台（note 無し）",
+        ]);
+        return;
+      }
+      expect(direct).not.toHaveBeenCalled();
       expect(mastraMocks.start).toHaveBeenCalledOnce();
       const [request] = mastraMocks.start.mock.calls[0]!;
       expect(request.messages[0].content).toContain("土台（note 無し）");
