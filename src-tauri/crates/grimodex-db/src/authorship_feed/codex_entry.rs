@@ -119,27 +119,41 @@ mod tests {
         r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"s"}]}]}"#;
 
     fn fixture() -> Result<Database> {
+        fixture_with_summary(Some("s"))
+    }
+
+    fn fixture_with_summary(summary: Option<&str>) -> Result<Database> {
         let db = crate::test_support::current_schema_memory()?;
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES (?1, 'Test')",
                 [PROJECT],
             )?;
+            if summary.is_none() {
+                // 作成の記録を取る前に NULL にし、鎖の先頭と保存値を一致させる。
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER legacy_summary AFTER INSERT ON codex_entries
+                     BEGIN UPDATE codex_entries SET summary = NULL WHERE id = NEW.id; END;",
+                )?;
+            }
             crate::narrative_extraction::ensure_scope_registry_in_tx(conn, PROJECT, "fixture")
         })?;
         agent_codex_create_impl(
             &db,
             serde_json::from_value(json!({
                 "requestId":"create", "entryId":ENTRY, "projectId":PROJECT, "sessionId":"test",
-                "typeSlug":"character", "name":"A", "content":BODY, "summary":"s", "authorshipSpans":[]
+                "typeSlug":"character", "name":"A", "content":BODY, "summary":summary, "authorshipSpans":[]
             }))?,
         )?;
-        // 作成時に文書化された概要を、平文を変えずに旧形式に戻す。
         db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE codex_entries SET summary = 's' WHERE id = ?1",
-                [ENTRY],
-            )?;
+            if let Some(summary) = summary {
+                // 作成時に文書化された概要を、平文を変えずに旧形式に戻す。
+                conn.execute(
+                    "UPDATE codex_entries SET summary = ?1 WHERE id = ?2",
+                    [summary, ENTRY],
+                )?;
+            }
+            assert_eq!(stored(conn)?.1.as_deref(), summary);
             Ok(())
         })?;
         Ok(db)
@@ -155,7 +169,7 @@ mod tests {
         )?)
     }
 
-    fn stored(conn: &Connection) -> Result<(String, String, i64, String)> {
+    fn stored(conn: &Connection) -> Result<(String, Option<String>, i64, String)> {
         Ok(conn.query_row(
             "SELECT content, summary, version, updated_at FROM codex_entries WHERE id = ?1",
             [ENTRY],
@@ -173,7 +187,7 @@ mod tests {
         db.with_conn_mut(|conn| {
             let tx = conn.transaction()?;
             let before = counts(&tx)?;
-            let (_, _, version, updated_at) = stored(&tx)?;
+            let (_, previous_summary, version, updated_at) = stored(&tx)?;
             let audit = FeedAudit {
                 domain: "test",
                 op_type: "test.apply",
@@ -201,6 +215,15 @@ mod tests {
                         |c| write.write(c),
                     )?;
                     assert_eq!(appended, events);
+                    if appended > 0 {
+                        let recorded: String = tx.query_row(
+                            "SELECT changed_paths_json FROM narrative_change_events
+                             ORDER BY rowid DESC LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        assert_eq!(serde_json::from_str::<Vec<String>>(&recorded)?, paths);
+                    }
                 }
                 Decision::Excluded(_) => panic!("unexpected exclusion"),
             }
@@ -208,7 +231,12 @@ mod tests {
             assert_eq!(read_feed_head_state(&tx, PROJECT, &key)?, head);
             assert_eq!(
                 stored(&tx)?,
-                (content.1.into(), summary.1.into(), version, updated_at)
+                (
+                    content.1.into(),
+                    previous_summary.map(|_| summary.1.to_owned()),
+                    version,
+                    updated_at
+                )
             );
             tx.commit()?;
             Ok(())
@@ -293,20 +321,48 @@ mod tests {
             assert!(prepare(conn, PROJECT, ENTRY, ("old", MARKED), ("s", SUMMARY)).is_err());
             assert!(prepare(conn, "other", ENTRY, (BODY, MARKED), ("s", SUMMARY)).is_err());
             assert_eq!((stored(conn)?, counts(conn)?), before);
-            conn.execute(
-                "UPDATE codex_entries SET summary = NULL WHERE id = ?1",
-                [ENTRY],
+            // 本表の NOT NULL 制約を変えず、内容が NULL の異常な行を読ませる。
+            conn.execute_batch(
+                "CREATE TEMP VIEW codex_entries AS
+                 SELECT id, project_id, NULL AS content, summary FROM main.codex_entries;",
             )?;
             let changes = conn.total_changes();
-            assert!(prepare(conn, PROJECT, ENTRY, (BODY, MARKED), ("", SUMMARY)).is_err());
+            let Err(error) = prepare(conn, PROJECT, ENTRY, (BODY, MARKED), ("s", SUMMARY)) else {
+                panic!("expected NULL content to fail");
+            };
+            assert_eq!(
+                error.to_string(),
+                "cannot project codex entry field /content"
+            );
             assert_eq!(conn.total_changes(), changes);
             Ok(())
         })
     }
 
     #[test]
+    fn summary_null_is_skipped_and_content_still_projected() -> Result<()> {
+        let db = fixture_with_summary(None)?;
+        apply(&db, (BODY, MARKED), ("", SUMMARY), &["/content"], 1)
+    }
+
+    #[test]
+    fn summary_null_with_applied_content_is_unchanged() -> Result<()> {
+        let db = fixture_with_summary(None)?;
+        apply(&db, ("old", BODY), ("", SUMMARY), &[], 0)
+    }
+
+    #[test]
+    fn summary_null_with_broken_chain_is_excluded_without_writes() -> Result<()> {
+        assert_broken_chain_excluded(&fixture_with_summary(None)?)
+    }
+
+    #[test]
     fn broken_chain_is_excluded_without_writes() -> Result<()> {
-        fixture()?.with_conn(|conn| {
+        assert_broken_chain_excluded(&fixture()?)
+    }
+
+    fn assert_broken_chain_excluded(db: &Database) -> Result<()> {
+        db.with_conn(|conn| {
             conn.execute(
                 "UPDATE codex_entries SET content = 'outside' WHERE id = ?1",
                 [ENTRY],
