@@ -129,7 +129,9 @@ describe("listEmptyDetailFields", () => {
     const defA = makeDefinition("def-a", "外見");
     const defB = makeDefinition("def-b", "性格");
     mockListDefs.mockResolvedValue([defA, defB]);
-    mockListValues.mockResolvedValue([{ definitionId: "def-a", value: EMPTY_DOC }]);
+    mockListValues.mockResolvedValue([
+      { definitionId: "def-a", value: EMPTY_DOC },
+    ]);
     mockListOverrides.mockResolvedValue([
       { definitionId: "def-a", value: FILLED_DOC },
       { definitionId: "def-b", value: EMPTY_DOC },
