@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { IpcInvokeError } from "@/lib/tauri";
 import { useDebugLogStore } from "@/lib/debugLog";
 import ja from "@/locales/ja.json";
@@ -46,6 +52,8 @@ vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
   guardInlineAiPending: () => guardMock.pending,
 }));
 
+import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
+import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { BackupRestoreSection } from "./BackupRestoreSection";
 import { takeNoticeLeftForReload } from "@/lib/noticeAfterReload";
 
@@ -393,5 +401,62 @@ describe("BackupRestoreSection", () => {
       title: "復元に失敗しました",
       description: guidance,
     });
+  });
+
+  it.each([
+    ["断ると復元を始めない", "断る"],
+    ["了承すると止めてから復元する", "了承"],
+    ["了承の直後に別の回が始まったら復元を始めない", "別の回"],
+    ["未確定の差分がある時は、応答を止める確認を出さない", "差分"],
+  ] as const)("生成中の応答があれば確認する: %s", async (_label, scenario) => {
+    vi.spyOn(window.location, "reload").mockImplementation(() => {});
+    const stop = vi.fn();
+    let generation = 1;
+    guardMock.pending = scenario === "差分";
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+      stop,
+    });
+    try {
+      apiMock.listBackups.mockResolvedValue([
+        { fileName: "backup.db", sizeBytes: 100, modifiedMs: 1, format: "db" },
+      ]);
+      render(<BackupRestoreSection />);
+      fireEvent.click(await screen.findByRole("button", { name: "復元" }));
+      expect(useChatStopConfirmStore.getState().request).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: "全体を置換して復元" }),
+      );
+      const request = useChatStopConfirmStore.getState().request;
+      expect(
+        apiMock.restoreBackupWithWorkspaceAuthority,
+      ).not.toHaveBeenCalled();
+      if (scenario === "差分") {
+        expect(request).toBeNull();
+        expect(stop).not.toHaveBeenCalled();
+        return;
+      }
+      expect(request?.kind).toBe("restore");
+      act(() => request?.answer(scenario !== "断る"));
+      if (scenario === "別の回") generation++;
+      if (scenario === "了承") {
+        await waitFor(() =>
+          expect(
+            apiMock.restoreBackupWithWorkspaceAuthority,
+          ).toHaveBeenCalledExactlyOnceWith("backup.db"),
+        );
+        expect(stop).toHaveBeenCalledExactlyOnceWith("workspace_switch");
+        return;
+      }
+      expect(await screen.findByRole("button", { name: "復元" })).toBeEnabled();
+      expect(
+        apiMock.restoreBackupWithWorkspaceAuthority,
+      ).not.toHaveBeenCalled();
+      expect(toastMock.error).not.toHaveBeenCalled();
+      if (scenario === "断る") expect(stop).not.toHaveBeenCalled();
+    } finally {
+      registerActiveTurnStopper({ isActive: () => false, stop: vi.fn() });
+    }
   });
 });

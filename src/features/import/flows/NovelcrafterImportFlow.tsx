@@ -43,6 +43,7 @@ import {
   useImportFailureReset,
 } from "../importShared";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import { chatImportNotice } from "../chatImportNotice";
 import {
   hasAllowedImportExtension,
@@ -188,8 +189,10 @@ export function NovelcrafterImportFlow({
         await prepareImportTarget(importTarget, {
           title: parsed.projectTitle,
         });
-      } catch {
-        toast.error(t("project.create.failed"));
+      } catch (error) {
+        if (!(error instanceof ProjectCreateDeclinedError)) {
+          toast.error(t("project.create.failed"));
+        }
         setPhase("preview");
         return;
       }

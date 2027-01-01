@@ -1,4 +1,5 @@
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
+import { confirmBeforeProjectCreate } from "@/features/project/projectCreateConfirm";
 import { useProjectStore } from "@/features/project/projectStore";
 
 /** Where imported content should land. */
@@ -37,6 +38,7 @@ export async function prepareImportTarget(
 ): Promise<void> {
   if (target === "currentProject") return;
 
+  await confirmBeforeProjectCreate();
   const title = meta.title.trim();
   await useProjectStore.getState().createNewProject({
     title: title || "Imported",

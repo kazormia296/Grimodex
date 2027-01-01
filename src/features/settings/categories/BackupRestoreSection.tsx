@@ -7,6 +7,10 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { isUnsettledSaveError } from "@/lib/tauri";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import {
+  canProceedAfterChatStop,
+  confirmStopActiveTurn,
+} from "@/application/lifecycle/chatStopConfirm";
 import { listBackups, type BackupInfo } from "../backupApi";
 import {
   isTerminalRestoreError,
@@ -91,6 +95,12 @@ export function BackupRestoreSection() {
     // 未確定の inline-AI diff があるうちは破壊しない（確定/破棄を促す）。
     // ProjectSnapshotModal の復元と同じ安全網。
     if (guardInlineAiPending()) {
+      setConfirmFile(null);
+      return;
+    }
+    // 生成中の応答があれば、復元の静止に入る前に中断を確認する（断れば何も始めない）。
+    const stopDecision = confirmStopActiveTurn("restore", "workspace_switch");
+    if (stopDecision !== true && !canProceedAfterChatStop(await stopDecision)) {
       setConfirmFile(null);
       return;
     }

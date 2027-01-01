@@ -14,6 +14,8 @@ import {
   confirmStopActiveTurn,
   useChatStopConfirmStore,
 } from "@/application/lifecycle/chatStopConfirm";
+import { CHAT_STOP_CONFIRM_TRANSLATIONS } from "@/application/lifecycle/chatStopConfirmTranslations";
+import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { ChatStopConfirmHost } from "./ChatStopConfirmHost";
 
 describe("終了や切替の前の、生成中の応答の確認", () => {
@@ -109,5 +111,53 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     });
     expect(canProceedAfterChatStop(await first)).toBe(true);
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it("復元の確認は、応答が残らないことを伝える", async () => {
+    render(<ChatStopConfirmHost />);
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
+    act(() => {
+      decision = confirmStopActiveTurn("restore", "workspace_switch");
+    });
+    fireEvent.click(
+      await screen.findByRole(
+        "button",
+        { name: "中断して復元" },
+        { timeout: 5_000 },
+      ),
+    );
+    expect(canProceedAfterChatStop(await decision)).toBe(true);
+    expect(stop).toHaveBeenCalledExactlyOnceWith("workspace_switch");
+    expect(CHAT_STOP_CONFIRM_TRANSLATIONS.ja.chatStop.restoreDescription).toBe(
+      "中断して復元しますか？復元後の作品には、この応答は残りません。",
+    );
+    expect(CHAT_STOP_CONFIRM_TRANSLATIONS.en.chatStop.restoreDescription).toBe(
+      "Stop it and restore? This response will not be in the restored project.",
+    );
+  });
+
+  it("Escape は確認だけを閉じ、下の窓へ届かない", async () => {
+    const closeBelow = vi.fn();
+    render(
+      <>
+        <AnimatedOverlay open onClose={closeBelow}>
+          <button type="button">下の窓</button>
+        </AnimatedOverlay>
+        <ChatStopConfirmHost />
+      </>,
+    );
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
+    act(() => {
+      decision = confirmStopActiveTurn("switch");
+    });
+    const dialog = await screen.findByTestId(
+      "chat-stop-confirm",
+      {},
+      { timeout: 5_000 },
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await expect(Promise.resolve(decision)).resolves.toBe(false);
+    expect(closeBelow).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
   });
 });
