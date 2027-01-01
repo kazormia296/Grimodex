@@ -14,6 +14,7 @@ ensureAgentRunInterruptTranslations();
 
 export default function AgentRunDiscardConfirmDialog({
   entry,
+  unfinished,
   savingStoppedTurn,
   savesRequest,
   keepsReply,
@@ -29,35 +30,43 @@ export default function AgentRunDiscardConfirmDialog({
         <DialogHeader>
           <DialogTitle>
             {t(
-              discard
-                ? "agentRunInterrupt.discardTitle"
-                : "agentRunInterrupt.confirmTitle",
+              unfinished
+                ? "agentRunInterrupt.discardUnfinishedTitle"
+                : discard
+                  ? "agentRunInterrupt.discardTitle"
+                  : "agentRunInterrupt.confirmTitle",
             )}
           </DialogTitle>
           <DialogDescription>
-            {losesRequest !== undefined
-              ? t(
-                  losesRequest
-                    ? "agentRunInterrupt.historyCutWithRequest"
-                    : "agentRunInterrupt.historyCut",
-                )
-              : (!discard || losesResume) &&
-                t(
-                  `agentRunInterrupt.${savingStoppedTurn ? "confirmReplay" : "confirmDiscard"}.${entry}`,
-                )}
-            {!savingStoppedTurn &&
-              losesRequest === undefined &&
-              savesRequest && (
-                <>
-                  {" "}
-                  {t(
-                    keepsReply
-                      ? "agentRunInterrupt.keepsReply"
-                      : "agentRunInterrupt.keepsRequest",
+            {unfinished ? (
+              t("agentRunInterrupt.discardUnfinishedNotice")
+            ) : (
+              <>
+                {losesRequest !== undefined
+                  ? t(
+                      losesRequest
+                        ? "agentRunInterrupt.historyCutWithRequest"
+                        : "agentRunInterrupt.historyCut",
+                    )
+                  : (!discard || losesResume) &&
+                    t(
+                      `agentRunInterrupt.${savingStoppedTurn ? "confirmReplay" : "confirmDiscard"}.${entry}`,
+                    )}
+                {!savingStoppedTurn &&
+                  losesRequest === undefined &&
+                  savesRequest && (
+                    <>
+                      {" "}
+                      {t(
+                        keepsReply
+                          ? "agentRunInterrupt.keepsReply"
+                          : "agentRunInterrupt.keepsRequest",
+                      )}
+                    </>
                   )}
-                </>
-              )}
-            {discard && <> {t("agentRunInterrupt.discardNotice")}</>}
+                {discard && <> {t("agentRunInterrupt.discardNotice")}</>}
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter className="gap-2 sm:justify-end">

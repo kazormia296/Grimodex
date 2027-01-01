@@ -90,6 +90,7 @@ export function checkSelectedRun(
   if (
     (cached === "none" && !requireMastra) ||
     (waitingForRecovery &&
+      entry !== "discard" &&
       cached.originRoute !== "mastra" &&
       !cut &&
       !requireMastra)
@@ -102,18 +103,23 @@ export function checkSelectedRun(
   return (async () => {
     const run =
       typeof cached === "object" &&
-      !waitingForRecovery &&
+      (!waitingForRecovery || entry === "discard") &&
       !(cut && cached.status === "mastra_active")
         ? cached
         : await store.getState().refresh();
     if (!canProceed() || store.getState().selection?.key !== selection.key)
       return false;
     if (run === undefined && !sameSelection()) return false;
-    const discardable = canDiscardUnreadableRun(run);
-    if (entry === "discard" && discardable) {
+    const unfinished =
+      typeof run === "object" &&
+      run.status === "found" &&
+      run.phase === "waiting_for_recovery" &&
+      run.canDiscardUnfinished === true;
+    if (entry === "discard" && (unfinished || canDiscardUnreadableRun(run))) {
       if (!sameSelection() || !isIdle() || isBusy()) return false;
       const confirm = confirmAgentRunDiscard({
         entry,
+        unfinished,
         savingStoppedTurn: false,
         savesRequest: true,
         keepsReply: false,
@@ -127,10 +133,24 @@ export function checkSelectedRun(
         expectedVersion: run.version,
         operationId: crypto.randomUUID(),
       });
-      if (result !== "discarded" && result !== "discarded_unreadable")
-        return false;
       // none の再読込では selection が作り直されるが、同じ選択の request は保たれる。
-      await store.getState().refresh(selection);
+      const refreshed = await store.getState().refresh(selection);
+      if (
+        result !== "discarded" &&
+        (unfinished || result !== "discarded_unreadable")
+      ) {
+        if (
+          store.getState().selection?.request === selection.request &&
+          (refreshed === undefined ||
+            refreshed === "unknown" ||
+            (typeof refreshed === "object" &&
+              refreshed.status === "unavailable"))
+        ) {
+          ensureAgentRunInterruptTranslations();
+          toast.error(i18next.t("agentRunInterrupt.discardFailed"));
+        }
+        return false;
+      }
       return (
         canProceed() &&
         store.getState().selection?.request === selection.request
