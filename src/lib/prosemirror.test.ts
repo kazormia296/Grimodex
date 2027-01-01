@@ -112,6 +112,15 @@ describe("場面とノートの本文", () => {
     );
   });
 
+  it.each([
+    ["<p>前<!-- 作者のメモ -->後</p>", "前後\n"],
+    ["<p>前<?xml a?>後</p>", "前後\n"],
+    ["<p>前<script>秘</script x>後</p><p>次</p>", "前後\n次\n"],
+  ])("HTML の画面に出ない部分を平文に含めない：%s", (raw, expected) => {
+    expect(prosemirrorToSceneText(raw, names)).toBe(expected);
+    expect(prosemirrorToText(raw)).toBe(expected);
+  });
+
   it("名前の引用符を、前の記号の属性として読まない", () => {
     const quoted = new Map([["pilot", "O'Brien"]]);
     expect(

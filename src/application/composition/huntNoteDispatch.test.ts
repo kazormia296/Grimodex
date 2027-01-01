@@ -1046,6 +1046,43 @@ it("HTML のノートの予算が名前の途中で切れても、送信前に�
   expect(sent[0].text).not.toMatch(/@海|空>|境界外|保存した旧名/);
 });
 
+it("本文の言及：途中で読めない場面が先にあっても、次の場面の除外した名前だけを消す", async () => {
+  people = [person("suppress")];
+  const broken = JSON.parse(mentionBody("", "あ".repeat(16)));
+  broken.content[0].content.push(null);
+  const first = makeNodeData({
+    id: "first",
+    projectId,
+    nodeType: "scene",
+    title: "壱",
+    sortOrder: "a0",
+  });
+  const second = makeNodeData({
+    id: "second",
+    projectId,
+    nodeType: "scene",
+    title: "弐",
+    sortOrder: "a1",
+  });
+  useTreeStore.setState({ nodes: [first, second] });
+  vi.mocked(loadSceneContents).mockResolvedValueOnce(
+    new Map([
+      [first.id, JSON.stringify(broken)],
+      [second.id, mentionBody("が出航する。続きの文。")],
+    ]),
+  );
+  const prepared = await dispatch(
+    { ...request(), effectiveSceneId: null, chatScope: "project" },
+    undefined,
+    () => {
+      people = [person("hidden")];
+    },
+  );
+  expect(prepared.prompt).toContain("@リノカが出航する。続きの文。");
+  expect(sent[0].text).toContain(prepared.prompt.replace("@リノカ", ""));
+  expect(sent[0].text).not.toContain("リノカ");
+});
+
 it.each([
   ["段落", "p"],
   ["箇条書き", "li"],
