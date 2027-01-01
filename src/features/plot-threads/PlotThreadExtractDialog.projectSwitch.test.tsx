@@ -6,7 +6,15 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { toast } from "sonner";
 import * as chat from "@/features/chat/chatApi";
 import * as saves from "@/features/editor/editorSaveRegistry";
@@ -267,7 +275,7 @@ it("作業場の切替開始から再描画までの間も書き込まない", a
   expect(toast.error).not.toHaveBeenCalled();
 });
 
-it("取り込み中に別の作品を経て戻っても、古い処理で新しい窓を閉じない", async () => {
+it("取り込み中に別の作品を経て戻ったら、結果は知らせるが、新しい窓は変えない", async () => {
   const write = pause(undefined);
   const create = vi.mocked(api.createPlotThreadLink).getMockImplementation()!;
   vi.mocked(api.createPlotThreadLink).mockImplementationOnce(
@@ -283,13 +291,121 @@ it("取り込み中に別の作品を経て戻っても、古い処理で新し�
   act(() => selectProject("A"));
   await write.finish();
   expect(onOpenChange).not.toHaveBeenCalled();
-  expect(toast.success).not.toHaveBeenCalled();
+  expect(toast.success).toHaveBeenCalledOnce();
   expect(toast.warning).not.toHaveBeenCalled();
   expectNoResult();
 });
 
+const aborted =
+  "プロジェクトまたはワークスペースが切り替わったため、取り込みを中断しました。";
+const created = (n: number, failed = 0) =>
+  `${n}本を取り込み、0件をスキップ、${failed}件が失敗しました`;
+
+it("取り込みの途中で別の作品に切り替わったら、入った分と中断を知らせる", async () => {
+  vi.mocked(chat.sendChatMessageWithThinking).mockResolvedValueOnce({
+    ...response,
+    text: JSON.stringify({
+      threads: ["候補A", "候補B"].map((name) => ({
+        name,
+        markers: [{ evidenceSceneId: "s1", phaseType: "introduce" }],
+      })),
+    }),
+  });
+  const link = pause(undefined);
+  const create = vi.mocked(api.createPlotThreadLink).getMockImplementation()!;
+  vi.mocked(api.createPlotThreadLink).mockImplementationOnce(
+    async (...args) => {
+      await link.pending;
+      return create(...args);
+    },
+  );
+  await analyze();
+  await importCandidates();
+  switchToB("作品");
+  await link.finish();
+  expect(api.createPlotThread).toHaveBeenCalledOnce();
+  expect(toast.warning).toHaveBeenCalledExactlyOnceWith(created(1), {
+    description: aborted,
+  });
+  expect(onOpenChange).not.toHaveBeenCalled();
+});
+
+describe("窓の部品が外れた後", () => {
+  it("取り込みの成功を知らせる", async () => {
+    const link = pause(undefined);
+    const create = vi.mocked(api.createPlotThreadLink).getMockImplementation()!;
+    vi.mocked(api.createPlotThreadLink).mockImplementationOnce(
+      async (...args) => {
+        await link.pending;
+        return create(...args);
+      },
+    );
+    await analyze();
+    await importCandidates();
+    cleanup();
+    await link.finish();
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith(
+      "1本のスレッドを取り込みました",
+    );
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("取り込みの部分失敗を知らせる", async () => {
+    const link = pause(undefined);
+    vi.mocked(api.createPlotThreadLink).mockImplementationOnce(async () => {
+      await link.pending;
+      throw new Error();
+    });
+    await analyze();
+    await importCandidates();
+    cleanup();
+    await link.finish();
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      created(1, 1),
+      undefined,
+    );
+  });
+
+  it("送信の失敗を知らせる", async () => {
+    const reply = pause(undefined);
+    vi.mocked(chat.sendChatMessageWithThinking).mockImplementationOnce(
+      async () => {
+        await reply.pending;
+        throw new Error();
+      },
+    );
+    await analyze();
+    cleanup();
+    await reply.finish();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith("抽出に失敗しました");
+  });
+});
+
+it.each([false, true])(
+  "取り込みが投げた時、切り替えていなければ知らせる: 切替 %s",
+  async (switched) => {
+    const write = pause(undefined);
+    const { importPlotThreads } = usePlotThreadStore.getState();
+    onTestFinished(() => usePlotThreadStore.setState({ importPlotThreads }));
+    usePlotThreadStore.setState({
+      importPlotThreads: async () => {
+        await write.pending;
+        throw new Error();
+      },
+    });
+    await analyze();
+    await importCandidates();
+    if (switched) switchToB("作業場");
+    await write.finish();
+    expect(vi.mocked(toast.error).mock.calls).toEqual(
+      switched ? [] : [["取り込みを完了できませんでした"]],
+    );
+  },
+);
+
 it("同じ作品なら従来の本文と指示で送信し、候補を A に一度取り込んで閉じる", async () => {
   await analyze();
+  expect(screen.getByRole("button", { name: "解析" })).toBeEnabled();
   expect(projects.getProject).toHaveBeenCalledWith("A");
   expect(chat.sendChatMessageWithThinking).toHaveBeenCalledExactlyOnceWith(
     [

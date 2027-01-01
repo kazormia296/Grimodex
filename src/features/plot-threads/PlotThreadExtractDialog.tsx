@@ -65,6 +65,15 @@ export function PlotThreadExtractDialog(props: PlotThreadExtractDialogProps) {
   );
 }
 
+function isSameDestination(operation: AiOperationAuthority) {
+  try {
+    assertAiOperationAuthorityCurrent(operation, getCurrentProjectId());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function ExtractionDialog({
   open,
   onOpenChange,
@@ -79,14 +88,8 @@ function ExtractionDialog({
     };
   }, []);
 
-  function isCurrent(operation: AiOperationAuthority) {
-    try {
-      assertAiOperationAuthorityCurrent(operation, getCurrentProjectId());
-      return mounted.current;
-    } catch {
-      return false;
-    }
-  }
+  const isCurrent = (operation: AiOperationAuthority) =>
+    mounted.current && isSameDestination(operation);
 
   const nodes = useTreeStore((s) => s.nodes);
   const threads = usePlotThreadStore((s) => s.threads);
@@ -162,7 +165,7 @@ function ExtractionDialog({
     } catch {
       if (
         operation
-          ? !isCurrent(operation)
+          ? !isSameDestination(operation)
           : useWorkspaceStore.getState().workspaceSwitchInProgress
       )
         return;
@@ -212,14 +215,16 @@ function ExtractionDialog({
         preparedImportRef.current = prepared;
       }
       const result = await importPlotThreads(projectId, prepared.proposals);
-      if (!isCurrent(operation)) return;
-      setImportResult(result);
+      // 知らせは窓を閉じた後も出す。窓を変えるのは、この窓が残っている時だけ。
+      const visible = isCurrent(operation);
+      if (visible) setImportResult(result);
       const complete =
         !result.aborted &&
         result.skipped.length === 0 &&
         result.failed.length === 0;
       if (complete) {
         preparedImportRef.current = null;
+        if (!isSameDestination(operation)) return;
         toast.success(
           t(
             "plotThread.extract.imported",
@@ -229,7 +234,7 @@ function ExtractionDialog({
             },
           ),
         );
-        onOpenChange(false);
+        if (visible) onOpenChange(false);
       } else {
         toast.warning(
           t(
@@ -241,10 +246,19 @@ function ExtractionDialog({
               failed: result.failed.length,
             },
           ),
+          // 途中まで入った事は、切り替えた後でも知らせる。
+          result.aborted
+            ? {
+                description: t(
+                  "plotThread.extract.importAborted",
+                  "プロジェクトまたはワークスペースが切り替わったため、取り込みを中断しました。",
+                ),
+              }
+            : undefined,
         );
       }
     } catch {
-      if (!isCurrent(operation)) return;
+      if (!isSameDestination(operation)) return;
       toast.error(
         t("plotThread.extract.importFailed", "取り込みを完了できませんでした"),
       );
