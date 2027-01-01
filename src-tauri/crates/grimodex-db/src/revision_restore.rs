@@ -288,6 +288,13 @@ pub fn restore_scene_revision(
                 updated == 1,
                 "REVISION_CONTENT_RESTORE_VERSION_MISMATCH: scene changed during restore"
             );
+            crate::scene_body::rebuild_scene_authorship_in_tx(
+                conn,
+                &payload.entity_id,
+                &revision_content,
+                &occurred_at,
+                crate::scene_body::SceneWrite::Restore,
+            )?;
             // The restored body is a different body even when the bytes are
             // identical, so the Scene's declaration is cleared in this
             // transaction (CB-1) and announced with its own feed event.
@@ -466,6 +473,10 @@ mod tests {
     const TARGET: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"restored"}]}]}"#;
 
     fn fixture() -> Database {
+        fixture_with_target(TARGET)
+    }
+
+    fn fixture_with_target(target: &str) -> Database {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(&format!(
@@ -477,7 +488,7 @@ mod tests {
                 INSERT INTO content_versions
                     (id, entity_type, entity_id, content, version_number,
                      snapshot_type)
-                 VALUES ('revision-target', 'scene', 'scene-1', '{TARGET}', 1,
+                 VALUES ('revision-target', 'scene', 'scene-1', '{target}', 1,
                          'auto');"
             ))?;
             crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
@@ -507,6 +518,60 @@ mod tests {
             char_count: 8,
             placed_beat_preview: None,
         }
+    }
+
+    fn rows_only_fixture(target: &str) -> anyhow::Result<Database> {
+        let db = fixture_with_target(target);
+        db.execute(
+            "INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source)
+             VALUES ('original', 'scene-1', 1, 4, 'ai')",
+            &[],
+            "run",
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn scene_authorship_unmarked_restore_preserves_rows() -> anyhow::Result<()> {
+        let db = rows_only_fixture(TARGET)?;
+        let spans = "SELECT * FROM authorship_spans WHERE node_id = 'scene-1'";
+        let original = db.execute(spans, &[], "all")?;
+        assert_eq!(original.len(), 1);
+        restore_scene_revision(&db, payload())?;
+        let scene = db.execute(
+            "SELECT content FROM tree_nodes WHERE id = 'scene-1'",
+            &[],
+            "get",
+        )?;
+        assert_eq!(scene[0]["content"], TARGET);
+        assert_eq!(db.execute(spans, &[], "all")?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_authorship_restore_rolls_back_body_and_rows() -> anyhow::Result<()> {
+        let mut request = payload();
+        request.content = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"restored","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#.into();
+        let db = rows_only_fixture(&request.content)?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER stop_restore AFTER DELETE ON authorship_spans
+                   BEGIN SELECT RAISE(ABORT, 'stop restore'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = restore_scene_revision(&db, request).expect_err("abort restore");
+        assert!(error.to_string().contains("stop restore"));
+        db.with_conn(|conn| {
+            let row: (String, i64, String) = conn.query_row(
+                "SELECT content, version, a.id FROM tree_nodes t JOIN authorship_spans a
+                 ON a.node_id = t.id WHERE t.id = 'scene-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(row, (OLD.into(), 4, "original".into()));
+            Ok(())
+        })
     }
 
     #[test]
