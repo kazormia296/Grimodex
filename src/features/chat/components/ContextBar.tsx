@@ -478,7 +478,10 @@ export function ContextBar({
     .filter((decision) => decision.status !== "selected")
     .sort((left, right) => {
       const statusOrder = { unavailable: 0, trimmed: 1, excluded: 2 } as const;
+      const isScene = (key: string) => Number(key.startsWith("scene:"));
       return (
+        // 一覧は 8 件までなので、場面を先に出す。
+        isScene(right.key) - isScene(left.key) ||
         statusOrder[left.status as keyof typeof statusOrder] -
           statusOrder[right.status as keyof typeof statusOrder] ||
         left.key.localeCompare(right.key) ||

@@ -2964,13 +2964,31 @@ describe("prompt injection hardening", () => {
 
     it("keeps the wrapper after trim", () => {
       const longContent = "長い本文。".repeat(2000);
-      const result = buildSystemPrompt({
-        scene: { id: "s1", title: "t", content: longContent },
-        contextWindow: 3000,
-        maxOutputTokens: 100,
-        conversationTokens: 0,
-      });
+      const build = (contextWindow: number) =>
+        buildSystemPrompt({
+          scene: { id: "s1", title: "t", content: longContent },
+          contextWindow,
+          maxOutputTokens: 100,
+          conversationTokens: 0,
+        });
+      const result = build(3000);
       expect(result.trimmedLayers).toContain("L3");
+      const sceneRows = ({ contextPlan }: typeof result) =>
+        contextPlan!.decisions.filter(({ key }) => key.startsWith("scene:"));
+      expect(sceneRows(build(128_000))).toEqual([]);
+      const shown = sceneRows(result);
+      expect(shown).toEqual([
+        {
+          key: "scene:t",
+          status: "trimmed",
+          reason: "budget-priority",
+          tokensBefore: expect.any(Number),
+          tokensAfter: expect.any(Number),
+        },
+      ]);
+      expect(shown[0]!.tokensAfter).toBeGreaterThan(0);
+      expect(shown[0]!.tokensAfter).toBeLessThan(shown[0]!.tokensBefore);
+      expect(shown[0]!.tokensBefore).toBeGreaterThan(countTokens(longContent));
       expect(result.prompt).toContain("<current_scene>");
       expect(result.prompt).toContain("</current_scene>");
       expect(result.prompt).toContain("## 現在のシーン");

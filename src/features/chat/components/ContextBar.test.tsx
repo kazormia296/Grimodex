@@ -757,6 +757,47 @@ describe("ContextBar グループ化", () => {
     expect(within(popover).getByText(/42 → 0 tokens/)).toBeInTheDocument();
   });
 
+  it("切った場面を、ほかの削った物が 8 件を超えても先頭に出す", async () => {
+    const user = userEvent.setup();
+    const trimmed = (key: string, tokensAfter: number) => ({
+      key,
+      status: "trimmed",
+      reason: "budget-priority",
+      tokensBefore: 90_000,
+      tokensAfter,
+    });
+    render(
+      <ContextBar
+        {...defaultProps}
+        pinnedEntries={[]}
+        contextPlan={
+          {
+            requestId: "request-scene",
+            items: [],
+            decisions: [
+              ...Array.from({ length: 9 }, (_, n) => trimmed(`codex:${n}`, 0)),
+              trimmed("scene:夜明け前", 60_000),
+            ],
+            usage: {
+              candidateTokens: 0,
+              selectedTokens: 0,
+              trimmedTokens: 0,
+              budgetTokens: 0,
+            },
+            digest: "ctx-scene",
+          } as never
+        }
+      />,
+    );
+    await user.click(screen.getByTestId("context-decision-summary"));
+    const [first] = within(
+      screen.getByTestId("context-decision-popover"),
+    ).getAllByRole("listitem");
+    expect(first).toHaveTextContent("scene:夜明け前");
+    expect(first).toHaveTextContent("予算により除外");
+    expect(first).toHaveTextContent("90000 → 60000 tokens");
+  });
+
   describe("policy-hidden の補足（DR-MP4-46、Q-G3）", () => {
     const planWith = (reason: string) =>
       ({
