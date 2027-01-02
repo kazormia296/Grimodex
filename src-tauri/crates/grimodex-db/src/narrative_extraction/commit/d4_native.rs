@@ -17,6 +17,9 @@ const INVALID: &str = "NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 review";
 
 type Compiler = fn(&Connection, &str, &str, &str, &str, &Value, &Value) -> Result<Value>;
 
+/// 命令の種類だけで Native の命令と判定するため、各行に専用の種類を割り当て、既存の命令を流用しない。
+/// 表への登録に加え、命令の種類ごとに適用・検査、受け付ける命令の一覧、欄の権限、
+/// 取り消し方の表、取り消し・やり直しの拒否にも処理を追加する。
 pub(super) struct NativeKind {
     pub review_kind: &'static str,
     domain: &'static str,
