@@ -24,6 +24,7 @@ import {
   runTimelapseEditorBodyWrite,
   runOrdinaryTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
@@ -98,7 +99,12 @@ export async function createSnippet(
         "tagsCache" | "sceneId" | "sourceChatMessageId" | "contentSource"
       >
     >,
-  opts?: { writeContext?: CanonicalWriteContext; strictReadBack?: boolean },
+  opts?: {
+    writeContext?: CanonicalWriteContext;
+    strictReadBack?: boolean;
+    /** Only an import into a staging project passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
+  },
 ): Promise<SnippetWriteResult | SnippetCommitStub> {
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
   const write = async (): Promise<SnippetWriteResult | SnippetCommitStub> => {
@@ -117,6 +123,7 @@ export async function createSnippet(
           title: data.title,
           sceneId: data.sceneId ?? null,
         },
+        ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
     const receipt = {
@@ -148,6 +155,10 @@ export async function createSnippet(
     if (!created) throw new Error(`Snippet ${result.entityId} was not created`);
     return attachWriteReceipt(created, receipt);
   };
+  // A staging project has no open editor or history to fence.
+  if (opts?.scanStagingImport) {
+    return runScanStagingMutation(data.projectId, write);
+  }
   return runOrdinaryTimelapseBodyReplacement(
     {
       projectId: data.projectId,

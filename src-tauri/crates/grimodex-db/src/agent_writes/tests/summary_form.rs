@@ -411,3 +411,43 @@ fn request_hash_preserves_default_and_distinguishes_stored() {
         assert_ne!(old, &stored);
     }
 }
+
+#[test]
+fn scan_create_accepts_a_document_only_when_the_ai_wrote_all_of_it() {
+    let staging = || {
+        let db = database();
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO project_settings (project_id,key,value) VALUES ('project','scan.import.state','staging')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        db
+    };
+    let text = |text: &str, source: Option<&str>| match source {
+        Some(source) => json!({"type":"text","text":text,
+            "marks":[{"type":"authorship","attrs":{"source":source}}]}),
+        None => json!({"type":"text","text":text}),
+    };
+    let summary = |texts: &[Value]| {
+        json!({"type":"doc","content":[{"type":"paragraph","content":texts}]}).to_string()
+    };
+    let input = |value: &str| {
+        let mut input = payload(0, value, true);
+        input["requireScanStaging"] = json!(true);
+        input
+    };
+
+    let db = staging();
+    let ai = summary(&[text("説明", Some("ai"))]);
+    write(&db, input(&ai), context(&db, Import)).unwrap();
+    assert_mark(&raw(&db), "ai");
+
+    for refused_value in [
+        summary(&[text("説明", Some("ai")), text("作者", None)]),
+        summary(&[text("説明", Some("ai")), text("作者", Some("human"))]),
+        EMPTY.to_owned(),
+    ] {
+        let db = staging();
+        refused(&db, input(&refused_value), context(&db, Import));
+    }
+}

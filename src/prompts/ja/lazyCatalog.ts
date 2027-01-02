@@ -23,6 +23,11 @@ import {
 import { buildCandidateJudgmentPromptJa } from "./cj";
 import { buildRelationClassifyPromptJa } from "./codexRelationClassify";
 import { buildYomiEstimationPromptJa } from "./codexYomi";
+import {
+  buildImportExtractPromptJa,
+  buildImportPartitionPromptJa,
+  buildImportRoleClassifyPromptJa,
+} from "./genericImport";
 
 // 同期の入口で使う項目は index.ts に残し、非同期の入口からだけ読む。
 export const JA_LAZY_CATALOG = {
@@ -57,5 +62,10 @@ export const JA_LAZY_CATALOG = {
   },
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptJa,
+  },
+  genericImport: {
+    buildRoleClassifyPrompt: buildImportRoleClassifyPromptJa,
+    buildPartitionPrompt: buildImportPartitionPromptJa,
+    buildExtractPrompt: buildImportExtractPromptJa,
   },
 };

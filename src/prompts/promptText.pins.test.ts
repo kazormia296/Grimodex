@@ -11,6 +11,7 @@ import * as jaChatSystem from "./ja/chatSystem";
 import * as jaCodexJudgment from "./ja/cj";
 import * as jaCodexRelationClassify from "./ja/codexRelationClassify";
 import * as jaCodexYomi from "./ja/codexYomi";
+import * as jaGenericImport from "./ja/genericImport";
 import * as jaForeshadow from "./ja/foreshadow";
 import * as jaInferMentionRoles from "./ja/inferMentionRoles";
 import * as jaInlineAi from "./ja/inlineAi";
@@ -25,6 +26,7 @@ import * as enChatSystem from "./en/chatSystem";
 import * as enCodexJudgment from "./en/codexJudgment";
 import * as enCodexRelationClassify from "./en/codexRelationClassify";
 import * as enCodexYomi from "./en/codexYomi";
+import * as enGenericImport from "./en/genericImport";
 import * as enForeshadow from "./en/foreshadow";
 import * as enInferMentionRoles from "./en/inferMentionRoles";
 import * as enInlineAi from "./en/inlineAi";
@@ -62,6 +64,7 @@ const MODULES: Record<string, Record<string, unknown>> = {
   "ja/codexJudgment": jaCodexJudgment,
   "ja/codexRelationClassify": jaCodexRelationClassify,
   "ja/codexYomi": jaCodexYomi,
+  "ja/genericImport": jaGenericImport,
   "ja/foreshadow": jaForeshadow,
   "ja/inferMentionRoles": jaInferMentionRoles,
   "ja/inlineAi": jaInlineAi,
@@ -76,6 +79,7 @@ const MODULES: Record<string, Record<string, unknown>> = {
   "en/codexJudgment": enCodexJudgment,
   "en/codexRelationClassify": enCodexRelationClassify,
   "en/codexYomi": enCodexYomi,
+  "en/genericImport": enGenericImport,
   "en/foreshadow": enForeshadow,
   "en/inferMentionRoles": enInferMentionRoles,
   "en/inlineAi": enInlineAi,
@@ -156,6 +160,7 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "ja/codexJudgment": "d4ed2526f3e6fb66",
   "ja/codexRelationClassify": "9c8846ff971aebd3",
   "ja/codexYomi": "cfdd5d9eed76a55d",
+  "ja/genericImport": "10824a082f8197ca",
   "ja/foreshadow": "80097bd8648fc2e2",
   "ja/inferMentionRoles": "c8309e3396bcc11c",
   "ja/inlineAi": "5692e06f7eccfc9b",
@@ -170,6 +175,7 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/codexJudgment": "b87bc4d42cc9f928",
   "en/codexRelationClassify": "fb0abdae7100227e",
   "en/codexYomi": "61a4f20ca08cf068",
+  "en/genericImport": "f0b0e3d2d8bc44d7",
   "en/foreshadow": "92c8659334a7fbd8",
   "en/inferMentionRoles": "cc043724d31bc0ae",
   "en/inlineAi": "177dfe8a1ff669ea",
@@ -178,8 +184,8 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/summarization": "5b8980a1e9cef104",
 };
 const CATALOG_SHAPE_PINS: Record<string, string> = {
-  ja: "e7b38b782f8bd54b",
-  en: "e7b38b782f8bd54b",
+  ja: "17c43c8765bcd9a6",
+  en: "17c43c8765bcd9a6",
 };
 
 // 組み立てた出力（送信される指示文）の固定。入力は固定の値を使い、出力の digest を比べる。

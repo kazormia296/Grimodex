@@ -1,0 +1,68 @@
+// @vitest-environment happy-dom
+import { describe, expect, it } from "vitest";
+import { validateAgentProseMirrorJson } from "@/features/agent-writes/richTextInput";
+import { aiSummaryDoc, originalContent } from "./aiImportContent";
+
+interface Node {
+  type: string;
+  text?: string;
+  marks?: { type: string; attrs?: { source?: string } }[];
+  content?: Node[];
+}
+
+const texts = (json: string): string[] =>
+  (JSON.parse(json) as Node).content!.map((block) =>
+    (block.content ?? [])
+      .map((node) => (node.type === "hardBreak" ? "\n" : (node.text ?? "")))
+      .join(""),
+  );
+
+const sources = (json: string): (string | undefined)[] => {
+  const found: (string | undefined)[] = [];
+  const visit = (node: Node): void => {
+    if (node.type === "text") {
+      found.push(
+        node.marks?.find(({ type }) => type === "authorship")?.attrs?.source,
+      );
+    }
+    node.content?.forEach(visit);
+  };
+  visit(JSON.parse(json) as Node);
+  return found;
+};
+
+describe("originalContent", () => {
+  it("字下げ・空行・行末の空白を変えず、作者不明として記録する", () => {
+    const lines = [
+      "",
+      "　朝だった。",
+      "",
+      "「おはよう」  ",
+      "　<b>太字</b>",
+      "",
+    ];
+    const json = originalContent(lines, "text");
+    expect(texts(json)).toEqual([
+      "　朝だった。",
+      "",
+      "「おはよう」  ",
+      "　<b>太字</b>",
+    ]);
+    expect(new Set(sources(json))).toEqual(new Set(["unknown"]));
+    expect(() => validateAgentProseMirrorJson(json)).not.toThrow();
+  });
+
+  it("Markdown でも字下げと改行と空行の文字を失わない", () => {
+    const lines = ["　朝だった。", "　彼は*走った*。", "", "　夜。"];
+    const json = originalContent(lines, "markdown");
+    expect(texts(json).join("\n")).toBe("　朝だった。\n　彼は走った。\n　夜。");
+    expect(new Set(sources(json))).toEqual(new Set(["unknown"]));
+    expect(() => validateAgentProseMirrorJson(json)).not.toThrow();
+  });
+});
+
+it("AI が書いた説明は、AI の印を付けた概要にする", () => {
+  const json = aiSummaryDoc("王国の騎士。\n左利き。", "model-x");
+  expect(texts(json)).toEqual(["王国の騎士。", "左利き。"]);
+  expect(sources(json)).toEqual(["ai", "ai"]);
+});

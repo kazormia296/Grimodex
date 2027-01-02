@@ -538,3 +538,28 @@ fn manual_snippet_retry_conflicts_when_payload_changes() {
         .expect("read snippet title");
     assert_eq!(title, "Before");
 }
+
+#[test]
+fn create_for_a_staging_import_is_refused_outside_an_unpublished_import() {
+    let db = fixture();
+    let staging_payload = |request_id: &str| {
+        let mut payload = create_payload(request_id);
+        payload.require_scan_staging = true;
+        payload
+    };
+
+    let error = create(&db, staging_payload("staging-refused"))
+        .expect_err("an ordinary project is not a staging import");
+    assert!(error.to_string().contains("SCAN_STAGING_REQUIRED"));
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO project_settings (project_id, key, value)
+             VALUES ('p1', 'scan.import.state', 'staging')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("mark the project as staging");
+    create(&db, staging_payload("staging-accepted")).expect("staging create");
+}

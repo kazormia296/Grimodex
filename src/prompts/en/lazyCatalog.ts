@@ -29,6 +29,11 @@ import { buildCandidateJudgmentPromptEn } from "./codexJudgment";
 import { buildRelationClassifyPromptEn } from "./codexRelationClassify";
 import { buildYomiEstimationPromptEn } from "./codexYomi";
 import {
+  buildImportExtractPromptEn,
+  buildImportPartitionPromptEn,
+  buildImportRoleClassifyPromptEn,
+} from "./genericImport";
+import {
   buildSynopsisFromContentPromptEn,
   buildSessionTitlePromptEn,
 } from "./chatApi";
@@ -81,5 +86,10 @@ export const EN_CATALOG_LAZY: Omit<
   },
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptEn,
+  },
+  genericImport: {
+    buildRoleClassifyPrompt: buildImportRoleClassifyPromptEn,
+    buildPartitionPrompt: buildImportPartitionPromptEn,
+    buildExtractPrompt: buildImportExtractPromptEn,
   },
 };
