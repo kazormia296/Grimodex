@@ -48,14 +48,17 @@ pub(crate) fn assert_clean(bytes: &[u8]) {
     assert_eq!(hits(bytes, &markers()), 0);
 }
 
+fn all_columns<'a>(conn: &'a Connection, table: &str) -> rusqlite::Result<rusqlite::Statement<'a>> {
+    let table = grimodex_core::write_clock::quote_identifier(table);
+    conn.prepare(&format!("SELECT * FROM {table}"))
+}
+
 pub(crate) fn assert_all_tables_clean(conn: &Connection) -> anyhow::Result<()> {
     let needles = markers();
     let mut tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
     let mut found = 0;
     for table in tables.query_map([], |r| r.get::<_, String>(0))? {
-        let table = table?;
-        let table = grimodex_core::write_clock::quote_identifier(&table);
-        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+        let mut stmt = all_columns(conn, &table?)?;
         let columns = stmt.column_count();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -380,6 +383,8 @@ fn ai_and_mcp_surfaces_do_not_name_the_context_record() -> std::io::Result<()> {
             "narrative_codex_context_clear_marks",
             "read_codex_context_records_for_run",
             "count_codex_context_items",
+            "clear_codex_context_for_entry",
+            "clear_codex_context_for_run",
         ] {
             assert!(!text.contains(name), "{}: {name}", path.display());
         }

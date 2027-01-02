@@ -1,4 +1,9 @@
 use super::*;
+use crate::narrative_extraction::{
+    narrative_extraction_clear_codex_context_for_entry,
+    narrative_extraction_clear_codex_context_for_run,
+};
+use rusqlite::types::Value as SqlValue;
 
 fn expect_cleared(db: &Database, run: &str, count: usize) -> anyhow::Result<()> {
     let rows = read(db, run)?;
@@ -53,6 +58,27 @@ fn output(db: &Database, a: &Attempt) -> anyhow::Result<()> {
     })
 }
 
+type FieldKey = (String, u32, u32, String);
+type FieldRow = BTreeMap<String, SqlValue>;
+
+fn context_rows(conn: &Connection) -> anyhow::Result<BTreeMap<FieldKey, FieldRow>> {
+    let mut stmt = all_columns(conn, "narrative_codex_context_texts")?;
+    let rows = stmt.query_map([], |row| {
+        let key = (
+            row.get("run_id")?,
+            row.get("call_ordinal")?,
+            row.get("item_ordinal")?,
+            row.get("field_name")?,
+        );
+        let mut columns = FieldRow::new();
+        for name in row.as_ref().column_names() {
+            columns.insert(name.to_owned(), row.get(name)?);
+        }
+        Ok((key, columns))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[test]
 fn clear_scopes_preserve_history_and_count_items() -> anyhow::Result<()> {
     for by_run in [false, true] {
@@ -78,17 +104,34 @@ fn clear_scopes_preserve_history_and_count_items() -> anyhow::Result<()> {
         assert_eq!(count(Scope::Entry(ENTRY))?, (3, 0));
         assert_eq!(count(Scope::Run(RUN))?, (3, 0));
         let before = state(&db)?;
+        let mut expected = db.with_conn(context_rows)?;
         let clear = || {
             if by_run {
-                clear_codex_context_for_run(&db, PROJECT, RUN)
+                narrative_extraction_clear_codex_context_for_run(&db, PROJECT, RUN)
             } else {
-                clear_codex_context_for_entry(&db, PROJECT, ENTRY)
+                narrative_extraction_clear_codex_context_for_entry(&db, PROJECT, ENTRY)
             }
         };
         let clock = || db.with_conn(crate::write_clock::read_db_clock);
         let initial = clock()?;
         clear()?;
         let cleared_clock = clock()?;
+        let actual = db.with_conn(context_rows)?;
+        for (key, row) in &mut expected {
+            let target = if by_run {
+                key.0 == RUN
+            } else {
+                row["codex_entry_id"] == SqlValue::Text(ENTRY.into())
+            };
+            if target {
+                let cleared_at = &actual[key]["cleared_at"];
+                assert!(matches!(cleared_at, SqlValue::Text(_)));
+                row.insert("cleared_at".into(), cleared_at.clone());
+                row.insert("field_text".into(), SqlValue::Null);
+                row.insert("field_digest".into(), SqlValue::Null);
+            }
+        }
+        assert_eq!(actual, expected);
         // 一度目は欄の行と印、二度目は印だけが clock を進める。
         assert_eq!(cleared_clock.seq - initial.seq, if by_run { 6 } else { 8 });
         let once = state(&db)?;
