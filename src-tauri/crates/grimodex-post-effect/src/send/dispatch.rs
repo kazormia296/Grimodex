@@ -14,20 +14,27 @@ mod confirm;
 mod finish;
 mod native;
 mod prepare;
-pub use native::{resolve_api_key, Credentials, SentScene, SEND_DEADLINE};
+pub use native::{resolve_api_key, Credentials, SendDisposition, SentScene, SEND_DEADLINE};
 mod results;
 
 pub type Permit = Box<dyn Fn() -> bool + Send>;
+
+#[derive(Clone, Copy)]
+pub enum Check {
+    Dispatch,
+    Reply,
+}
 
 /// 開始元の Native adapter。pin は正規化した workspace と caller を照合し、
 /// 参加 lease を保持する。終了判定は停止要求やタイムアウトではなく実際の終了を返す。
 pub trait DispatchHost: Send + Sync + 'static {
     type Runtime: PostEffectRuntime;
     fn pin(&self, expected_workspace_path: &str, caller: &Caller) -> Result<Self::Runtime, Reject>;
-    fn current(&self, caller: &Caller, db: &PinnedWorkspaceDb) -> bool;
+    fn current(&self, caller: &Caller, db: &PinnedWorkspaceDb, check: Check) -> Result<(), Reject>;
     fn acquire(&self, caller: &Caller) -> Option<Permit>;
     /// 停止の受付から registry への通知までの間も、失効した参加・許可を見落とさない。
     fn stop_requested(&self) -> bool;
+    fn revoked(&self, check: Check) -> bool;
     fn transports_closed(&self, run_id: &str) -> bool;
     fn worker_exited(&self, run_id: &str) -> bool;
     #[cfg(test)]
@@ -128,6 +135,7 @@ pub(crate) enum Outcome {
         message: String,
     },
     Cancelled,
+    PermitRevoked,
     Deadline,
 }
 

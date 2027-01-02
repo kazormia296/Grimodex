@@ -14,9 +14,11 @@ impl<H: DispatchHost> Registry<H> {
             .find(|e| e.id == run_id && e.project == project_id && &e.caller == caller)
             .cloned()
             .ok_or(OwnerInvalid)?;
-        if !entry.host.current(caller, &entry.db) {
-            return Err(OwnerInvalid);
-        }
+        entry
+            .host
+            // 設定保存後も、送信済みの応答を中止できるようにする。送信許可は発行しない。
+            .current(caller, &entry.db, Check::Reply)
+            .map_err(|_| OwnerInvalid)?;
         let changed = entry
             .rt
             .request_abort_if(run_id, |binding| {
@@ -84,8 +86,8 @@ impl<H: DispatchHost> Registry<H> {
             run.recovering = true;
             let diagnostic = run.diagnostic(owner, &error.message);
             run.stop.get_or_insert(diagnostic.message);
-        } else if !entry.host.current(&entry.caller, &entry.db) {
-            return Err(OwnerInvalid);
+        } else {
+            entry.host.current(&entry.caller, &entry.db, Check::Reply)?;
         }
         run.recovering |= entry.run.is_poisoned();
         self.finish_locked(owner, &entry, run)
@@ -132,8 +134,10 @@ impl<H: DispatchHost> Registry<H> {
         if run.next_save != run.slots.len() {
             return Err(StateChanged);
         }
+        // stop 後、worker と全通信の実終了を確認した最後の試行だけは、失敗行を次回 open に委ねる。
+        let final_attempt = entry.stopping() && entry.host.worker_exited(&entry.id);
         let result = entry.terminal(&run);
-        if matches!(result, Err(Reject::Database(_))) {
+        if matches!(result, Err(Reject::Database(_))) && !final_attempt {
             return result;
         }
         entry.rt.clear_abort(&entry.id);

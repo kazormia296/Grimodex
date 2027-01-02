@@ -33,6 +33,8 @@ impl PostEffectRuntime for Pinned {
 }
 
 pub(super) struct Life {
+    state: Weak<AppState>,
+    runtime: tokio::runtime::Handle,
     pinned: Pinned,
     epoch: u64,
     exited: AtomicBool,
@@ -42,7 +44,6 @@ pub(super) struct Life {
 }
 
 pub(super) struct Host {
-    state: Weak<AppState>,
     caller: CallerIdentity,
     life: Arc<Life>,
 }
@@ -53,35 +54,62 @@ impl DispatchHost for Host {
         // new_scoped が同じ開始引数で正規化照合・参加・pin を済ませている。
         Ok(self.life.pinned.clone())
     }
-    fn current(&self, _: &Caller, db: &PinnedWorkspaceDb) -> bool {
-        let Some(state) = self.state.upgrade() else {
-            return false;
-        };
-        let Ok(workspace) = active_workspace_snapshot(&state.ws) else {
-            return false;
-        };
-        Arc::ptr_eq(db, workspace.db())
-            && self
+    fn current(&self, _: &Caller, db: &PinnedWorkspaceDb, check: Check) -> Result<(), Reject> {
+        let state = self.life.state.upgrade().ok_or(Reject::OwnerInvalid)?;
+        let workspace = active_workspace_snapshot(&state.ws).map_err(|_| Reject::OwnerInvalid)?;
+        if !Arc::ptr_eq(db, workspace.db())
+            || self
                 .caller
                 .workspace_id
                 .as_deref()
-                .is_none_or(|id| workspace.path() == std::path::Path::new(id))
-            && crate::reauthorize_profile_egress_workspace(
+                .is_some_and(|id| workspace.path() != std::path::Path::new(id))
+            || self.life.epoch != state.post_effect_dispatch.epoch()
+        {
+            return Err(Reject::OwnerInvalid);
+        }
+        match check {
+            Check::Reply if self.revoked(check) => Err(Reject::OwnerInvalid),
+            Check::Reply => Ok(()),
+            Check::Dispatch => crate::reauthorize_profile_egress_workspace(
                 &state,
                 &self.life.pinned.lease,
                 Some(&self.caller),
                 &workspace,
             )
-            .is_ok()
-            && self.life.epoch == state.post_effect_dispatch.epoch()
+            .map_err(|_| Reject::PermitRejected),
+        }
+    }
+    fn revoked(&self, check: Check) -> bool {
+        let lease = &self.life.pinned.lease;
+        match check {
+            Check::Dispatch => lease.ensure_open().is_err(),
+            Check::Reply => self
+                .life
+                .state
+                .upgrade()
+                .is_none_or(|state| !state.profile_egress.accepts_post_effect_reply(lease)),
+        }
     }
     fn acquire(&self, _: &Caller) -> Option<Permit> {
-        let state = self.state.upgrade()?;
+        let state = self.life.state.upgrade()?;
         let permit = crate::begin_profile_egress_dispatch(&state, Some(&self.caller)).ok()?;
         Some(Box::new(move || permit.ensure_open().is_ok()))
     }
     fn stop_requested(&self) -> bool {
-        self.state
+        #[cfg(test)]
+        if let Some(state) = self.life.state.upgrade() {
+            if let Some(hook) = state
+                .post_effect_dispatch
+                .before_record
+                .lock()
+                .unwrap()
+                .take()
+            {
+                hook();
+            }
+        }
+        self.life
+            .state
             .upgrade()
             .is_none_or(|state| self.life.epoch != state.post_effect_dispatch.epoch())
             || self
@@ -90,7 +118,6 @@ impl DispatchHost for Host {
                 .participant
                 .stop_requested()
                 .unwrap_or(true)
-            || self.life.pinned.lease.ensure_open().is_err()
     }
     fn transports_closed(&self, _: &str) -> bool {
         self.life.transports.load(SeqCst) == 0
@@ -105,6 +132,8 @@ pub(crate) struct Supervisor {
     pub(super) registry: Registry<Host>,
     epoch: AtomicU64,
     stop_lock: Mutex<()>,
+    #[cfg(test)]
+    pub(super) before_record: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     lives: Mutex<HashMap<String, Arc<Life>>>,
 }
 
@@ -116,10 +145,18 @@ pub(super) struct Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        if self.life.transports.fetch_sub(1, SeqCst) == 1 && self.life.exited.load(SeqCst) {
+        let last = self.life.transports.fetch_sub(1, SeqCst) == 1;
+        let panic = std::thread::panicking();
+        if panic || last && self.life.exited.load(SeqCst) {
             let state = self.state.clone();
             let owner = self.owner.clone();
-            tokio::task::spawn_blocking(move || state.post_effect_dispatch.receipt(&owner));
+            self.life.runtime.spawn_blocking(move || {
+                if panic {
+                    state.post_effect_dispatch.recover(&owner, "worker");
+                } else {
+                    state.post_effect_dispatch.receipt(&owner);
+                }
+            });
         }
     }
 }
@@ -137,7 +174,24 @@ impl Supervisor {
         let _stop = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = self.advance_epoch();
         let _ = self.registry.abort_all_post_effect_runs(epoch);
-        (state.post_effect_abort.abort_all(), epoch)
+        let count = state.post_effect_abort.abort_all();
+        // 最後の receipt が既に届いた owner だけを拾う。逆順なら receipt が回収する。
+        let pending: Vec<_> = self
+            .lives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, life)| life.exited.load(SeqCst) && life.transports.load(SeqCst) == 0)
+            .map(|(owner, life)| (owner.clone(), life.clone()))
+            .collect();
+        drop(_stop);
+        for (owner, life) in pending {
+            if let Some(state) = life.state.upgrade() {
+                life.runtime
+                    .spawn_blocking(move || state.post_effect_dispatch.recover(&owner, "worker"));
+            }
+        }
+        (count, epoch)
     }
 
     pub(crate) fn clear(&self, state: &AppState, epoch: u64) {
@@ -179,6 +233,8 @@ impl Supervisor {
             lease,
         };
         let life = Arc::new(Life {
+            state: Arc::downgrade(state),
+            runtime: tokio::runtime::Handle::current(),
             pinned,
             epoch,
             exited: false.into(),
@@ -188,7 +244,6 @@ impl Supervisor {
         });
         let caller = wire::caller(&identity);
         let host = Host {
-            state: Arc::downgrade(state),
             caller: identity,
             life: life.clone(),
         };
@@ -229,7 +284,11 @@ impl Supervisor {
 
     // close 待ちの間に新たな送信・保存で未確定枠を成功に変えない。
     pub(super) fn ensure_scene_open(&self, owner: &str) -> Result<(), Reject> {
-        if self.life(owner)?.finish_requested.load(SeqCst) {
+        let life = self.life(owner)?;
+        if life.finish_requested.load(SeqCst)
+            || life.exited.load(SeqCst)
+            || life.epoch != self.epoch()
+        {
             return Err(Reject::StateChanged);
         }
         Ok(())

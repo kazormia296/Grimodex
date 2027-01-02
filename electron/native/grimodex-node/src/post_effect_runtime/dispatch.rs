@@ -11,6 +11,16 @@ mod tests;
 mod wire;
 pub(crate) use supervisor::Supervisor;
 
+fn send_rejection(error: &Reject, ended: bool) -> napi::Error {
+    let message = match error {
+        Reject::Database(db) => db.to_string(),
+        _ => error.message().to_owned(),
+    };
+    napi::Error::from_reason(
+        json!({"kind":error.kind(),"message":message,"runEnded":ended}).to_string(),
+    )
+}
+
 impl Backend {
     async fn dispatch_task<T: Send + 'static>(
         &self,
@@ -93,9 +103,10 @@ impl Backend {
         let state = self.state.clone();
         // JS 側の待機が消えても、通信を閉じて監査を終えるまでこの task が所有する。
         tokio::spawn(async move {
-            let caller = wire::caller(&wire::identity(caller)?);
-            let key = wire::key(key)?;
-            let _transport = Supervisor::reserve(&state, &owner)?;
+            let closed = |error| send_rejection(&error, true);
+            let _transport = Supervisor::reserve(&state, &owner).map_err(closed)?;
+            let caller = wire::caller(&wire::identity(caller).map_err(closed)?);
+            let key = wire::key(key).map_err(closed)?;
             let result = state
                 .post_effect_dispatch
                 .registry
@@ -111,17 +122,25 @@ impl Backend {
                     SEND_DEADLINE,
                 )
                 .await;
-            let result = if matches!(result, Err(Reject::StateChanged | Reject::Database(_))) {
-                tokio::task::spawn_blocking(move || {
-                    state.post_effect_dispatch.check(&owner, &key, &result);
-                    result
-                })
-                .await
-                .map_err(|_| Reject::StateChanged)?
-            } else {
-                result
+            let sent = match result {
+                Ok(sent) => sent,
+                Err(error) => {
+                    return Err(tokio::task::spawn_blocking(move || {
+                        let supervisor = &state.post_effect_dispatch;
+                        let disposition =
+                            supervisor.registry.send_disposition(&owner, &key, &error);
+                        if matches!(disposition, SendDisposition::Recover) {
+                            supervisor.recover(&owner, error.kind());
+                        }
+                        let ended = !matches!(disposition, SendDisposition::Continue)
+                            || supervisor.ensure_scene_open(&owner).is_err();
+                        send_rejection(&error, ended)
+                    })
+                    .await
+                    .map_err(|_| closed(Reject::StateChanged))?);
+                }
             };
-            Ok(match result? {
+            Ok(match sent {
                 SentScene::Empty => json!({"kind":"empty"}),
                 SentScene::Sent {
                     raw_response,
@@ -130,8 +149,7 @@ impl Backend {
             })
         })
         .await
-        .map_err(crate::join_err_to_napi)?
-        .map_err(rejection)
+        .map_err(|_| send_rejection(&Reject::StateChanged, true))?
     }
 
     #[napi(
@@ -144,15 +162,23 @@ impl Backend {
         phase: String,
         message: String,
     ) -> napi::Result<()> {
+        let phase = match phase.as_str() {
+            "assemble" => Phase::Assemble,
+            "parse" => Phase::Parse,
+            "save" => Phase::Save,
+            "worker" => Phase::Worker,
+            _ => return Err(rejection(Reject::InvalidResult)),
+        };
+        let key = key.map(wire::key).transpose().map_err(rejection)?;
+        if let Some(key) = &key {
+            self.state
+                .post_effect_dispatch
+                .registry
+                .wait_for_failure_turn(&owner, key, phase, &message)
+                .await
+                .map_err(rejection)?;
+        }
         self.dispatch_task(move |state| {
-            let phase = match phase.as_str() {
-                "assemble" => Phase::Assemble,
-                "parse" => Phase::Parse,
-                "save" => Phase::Save,
-                "worker" => Phase::Worker,
-                _ => return Err(Reject::InvalidResult),
-            };
-            let key = key.map(wire::key).transpose()?;
             let supervisor = &state.post_effect_dispatch;
             let result = supervisor.registry.record_post_effect_failure(
                 &owner,

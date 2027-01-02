@@ -2,6 +2,11 @@ use super::super::candidates;
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub(super) fn credential(key: &str) -> Option<&str> {
+    const MIN_KEY_CHARS: usize = 16;
+    key.chars().nth(MIN_KEY_CHARS - 1).map(|_| key)
+}
+
 impl Run {
     pub(super) fn diagnostic(&self, owner: &str, message: &str) -> AuditDiagnostic {
         self.provider_diagnostic(owner, "", message)
@@ -15,7 +20,8 @@ impl Run {
     ) -> AuditDiagnostic {
         const MASK: &str = "[REDACTED:credential]";
         let mut diagnostic = AuditDiagnostic::from(message);
-        let mut secrets = vec![MASK, owner, api_key, self.system.as_str()];
+        let mut secrets = vec![MASK, owner, self.system.as_str()];
+        secrets.extend(credential(api_key));
         for s in &self.slots {
             secrets.extend([s.token.as_str(), &s.version, &s.input.codex_payload_json]);
             let scene = s.input.scene_text.as_str();
@@ -113,7 +119,7 @@ impl<H: DispatchHost> Entry<H> {
     }
 
     fn write(&self, run: &Run, i: usize, parsed: Save) -> Result<Saved, Reject> {
-        self.validate(true)?;
+        self.validate(true, Check::Reply)?;
         let slot = &run.slots[i];
         let scene = &slot.input;
         let context = &slot.context;
@@ -192,6 +198,47 @@ impl<H: DispatchHost> Registry<H> {
         Ok(Recorded { response_audited })
     }
 
+    /// 後続の場面の組み立てだけが待機対象。番の更新を逃さないよう判定前に購読する。
+    pub async fn wait_for_failure_turn(
+        &self,
+        owner: &str,
+        key: &SceneKey,
+        phase: Phase,
+        message: &str,
+    ) -> Result<(), Reject> {
+        if !matches!(phase, Phase::Assemble | Phase::Worker)
+            || message.trim().is_empty()
+            || message.contains('\0')
+        {
+            return Ok(());
+        }
+        let entry = self.entry(owner)?;
+        let mut signal = entry.signal.subscribe();
+        loop {
+            let (entry, key) = (entry.clone(), key.clone());
+            let wait = tokio::task::spawn_blocking(move || {
+                let run = entry.run.lock().map_err(|_| StateChanged)?;
+                let i = run.index(&key)?;
+                if !matches!(run.slots[i].state, State::Pending) || i <= run.next_issue {
+                    return Ok(false);
+                }
+                if run.closing || run.stop.is_some() || entry.stopping() || *entry.signal.borrow() {
+                    return Err(Cancelled);
+                }
+                match entry.validate(false, Check::Dispatch) {
+                    Ok(()) | Err(PermitRejected) => Ok(true),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+            .map_err(|_| StateChanged)??;
+            if !wait {
+                return Ok(());
+            }
+            signal.changed().await.map_err(|_| StateChanged)?;
+        }
+    }
+
     pub fn record_post_effect_failure(
         &self,
         owner: &str,
@@ -206,7 +253,7 @@ impl<H: DispatchHost> Registry<H> {
         let Some(key) = key else {
             let (mut run, rejection) = match entry.run.lock() {
                 Ok(mut run) if !run.finished && phase == Phase::Worker && run.stop.is_none() => {
-                    entry.validate(true)?;
+                    entry.validate(true, Check::Dispatch)?;
                     run.stop = Some(run.diagnostic(owner, message).message);
                     entry.signal.send_replace(true);
                     return Ok(());
@@ -222,12 +269,21 @@ impl<H: DispatchHost> Registry<H> {
             return Err(rejection);
         };
         entry.scene(key, |run, i| {
-            entry.validate(true)?;
-            let diagnostic = run.diagnostic(owner, message);
             let s = &run.slots[i];
+            let check = if matches!(s.state, State::Audited) {
+                Check::Reply
+            } else {
+                Check::Dispatch
+            };
+            let revoked = match entry.validate(true, check) {
+                Ok(()) => false,
+                Err(PermitRejected) => true,
+                Err(error) => return Err(error),
+            };
+            let diagnostic = run.diagnostic(owner, message);
             match (&s.state, phase) {
                 (State::Pending | State::Refresh, Phase::Assemble | Phase::Worker) => {
-                    if run.stop.is_some() || entry.stopping() {
+                    if run.closing || run.stop.is_some() || entry.stopping() {
                         return Err(StateChanged);
                     }
                     if run.multi && entry.rt.is_aborted(&entry.id) {
@@ -238,6 +294,9 @@ impl<H: DispatchHost> Registry<H> {
                             return Err(InvalidResult);
                         }
                         run.next_issue += 1;
+                    }
+                    if revoked {
+                        return entry.reject(run, i, PermitRejected).map(|_| ());
                     }
                     entry.preparation_failure(run, i, phase, diagnostic)
                 }
@@ -262,7 +321,12 @@ impl<H: DispatchHost> Registry<H> {
                 if !matches!(run.slots[i].state, State::Audited) {
                     return Err(InvalidResult);
                 }
-                entry.validate(true)?;
+                // 既に順番待ちに入った保存は維持し、中止後の新たな複数場面の受付を閉じる。
+                if run.multi && entry.rt.is_aborted(&entry.id) {
+                    run.slots[i].state = State::Cancelled { unreported: false };
+                    return Err(Cancelled);
+                }
+                entry.validate(true, Check::Reply)?;
                 if run.contains_private(owner, &parsed.data.to_string()) {
                     run.slots[i].state = State::Failed(Phase::Save, InvalidResult.message().into());
                     return Err(InvalidResult);

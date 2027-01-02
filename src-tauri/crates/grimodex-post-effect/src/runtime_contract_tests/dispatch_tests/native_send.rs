@@ -53,7 +53,13 @@ async fn send(f: &Fixture, i: usize, limit: Duration) -> Result<SentScene, Rejec
 }
 
 async fn receive(listener: &TcpListener) -> (TcpStream, String) {
+    let (stream, body, _) = receive_headers(listener).await;
+    (stream, body)
+}
+
+async fn receive_headers(listener: &TcpListener) -> (TcpStream, String, Vec<String>) {
     let (mut stream, _) = timeout(BOUND, listener.accept()).await.unwrap().unwrap();
+    let mut headers = Vec::new();
     let mut reader = BufReader::new(&mut stream);
     let mut len = None;
     loop {
@@ -62,13 +68,16 @@ async fn receive(listener: &TcpListener) -> (TcpStream, String) {
         if line == "\r\n" {
             break;
         }
+        if line.to_ascii_lowercase().starts_with("authorization:") {
+            headers.push(line.trim().to_owned());
+        }
         if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             len = Some(n.trim().parse::<usize>().unwrap());
         }
     }
     let mut bytes = vec![0; len.unwrap()];
     reader.read_exact(&mut bytes).await.unwrap();
-    (stream, String::from_utf8(bytes).unwrap())
+    (stream, String::from_utf8(bytes).unwrap(), headers)
 }
 
 async fn reply(stream: &mut TcpStream, status: &str, body: &str) {
@@ -563,6 +572,15 @@ async fn all_three_wires_audit_the_same_first_text_as_the_product() {
             r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"first"},{"type":"output_text","text":"second"}]}]}"#,
         ),
         (AiProvider::Ollama, OK),
+        (AiProvider::OpenAI, r#"{"output_text":"first"}"#),
+        (
+            AiProvider::OpenAI,
+            r#"{"output_text":"first","error":{"message":"bad"}}"#,
+        ),
+        (
+            AiProvider::Anthropic,
+            r#"{"content":[{"type":"text","text":"first"}],"stop_reason":"schema_enforcement_failed"}"#,
+        ),
     ] {
         let listener = listen().await;
         let f = Fixture::new(
@@ -610,6 +628,13 @@ async fn all_three_wires_audit_the_same_first_text_as_the_product() {
         let (raw_response, response) = wire.unwrap();
         assert_eq!(raw_response, "first");
         assert_eq!(raw_response, product.unwrap());
+        assert_eq!(
+            response["blocks"][0],
+            json!({"type":"text","content":"first"})
+        );
+        if answer.contains("schema_enforcement_failed") || answer.starts_with(r#"{"output_text"#) {
+            assert_eq!(response["blocks"].as_array().unwrap().len(), 1);
+        }
         let recorded = f
             .registry
             .record_post_effect_dispatch_result(
@@ -760,6 +785,163 @@ async fn provider_errors_match_product_and_never_allow_a_late_success() {
         }
         no_more(listener);
     }
+}
+
+#[tokio::test]
+async fn key_matching_uses_only_long_sent_keys_and_string_values() {
+    for (key, ollama, rejected) in [
+        ("x", false, false),
+        ("1", false, false),
+        ("test", false, false),
+        ("123456789012345", false, false),
+        ("1234567890123456", false, true),
+        ("long-test-credential", false, true),
+        ("long-test-credential", true, false),
+        ("cacheWriteTokens", false, false),
+        ("1111111111111111", false, false),
+        ("nested-credential", false, true),
+    ] {
+        let listener = listen().await;
+        let provider = if ollama {
+            AiProvider::Ollama
+        } else {
+            AiProvider::OpenaiCompatible
+        };
+        let f = Fixture::with_endpoint(
+            current_schema_runtime(),
+            Start::Single(single_args(SCENE, "hash")),
+            provider,
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        );
+        let caller = caller();
+        let send = f.registry.send_post_effect_scene(
+            &f.owner,
+            &f.plans[0].key,
+            Some(request(&f, 0)),
+            &caller,
+            Credentials {
+                api_key: Some(key.into()),
+                api_key_error: None,
+            },
+            BOUND,
+        );
+        let text = match key {
+            "cacheWriteTokens" | "1111111111111111" | "nested-credential" => "answer".to_string(),
+            _ => format!("answer {key}"),
+        };
+        let mut value = json!({"choices":[{"message":{"content":text}}],"usage":{"prompt_tokens":1111111111111111_u64,"prompt_tokens_details":{"cache_write_tokens":1}}});
+        if key == "nested-credential" {
+            value["choices"][0]["message"]["reasoning"] = json!(key);
+        }
+        let body = value.to_string();
+        let (result, headers) = tokio::join!(send, server_for_headers(&listener, &body));
+        let plan = &f.plans[0];
+        let prepared = grimodex_ai::prepare_post_effect_request(
+            &f.settings,
+            &plan.system_prompt,
+            None,
+            &plan.scene_text,
+        )
+        .unwrap();
+        let product = grimodex_ai::call_post_effect_api_prepared(
+            &f.settings,
+            key,
+            &prepared,
+            std::future::pending(),
+        );
+        let (raw, product_headers) = tokio::join!(product, server_for_headers(&listener, &body));
+        assert_eq!(raw.unwrap(), text);
+        assert_eq!(headers, product_headers);
+        if ollama {
+            assert!(headers.is_empty());
+        } else {
+            assert_eq!(headers, [format!("authorization: Bearer {key}")]);
+        }
+        if rejected {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), "provider_failed");
+            assert!(f.save(0, json!({"findings":[]})).await.is_err());
+            assert!(!format!("{err:?} {:?} {:?}", f.events(), f.finish().summary).contains(key));
+        } else {
+            assert!(
+                matches!(result, Ok(SentScene::Sent { raw_response, .. }) if raw_response == text)
+            );
+            assert_eq!(
+                f.save(0, json!({"findings":[{"title":"saved"}]}))
+                    .await
+                    .unwrap()
+                    .saved_count,
+                1
+            );
+            assert_eq!(f.finish().status, "completed");
+        }
+    }
+}
+
+async fn server_for_headers(listener: &TcpListener, body: &str) -> Vec<String> {
+    let (mut stream, _, headers) = receive_headers(listener).await;
+    reply(&mut stream, "200 OK", body).await;
+    headers
+}
+
+#[tokio::test]
+async fn short_key_does_not_corrupt_provider_diagnostics() {
+    for key in ["x", "test", "1", "1234567890123456"] {
+        let listener = listen().await;
+        let f = Fixture::with_endpoint(
+            current_schema_runtime(),
+            Start::Single(single_args(SCENE, "hash")),
+            AiProvider::OpenaiCompatible,
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        );
+        let caller = caller();
+        let send = f.registry.send_post_effect_scene(
+            &f.owner,
+            &f.plans[0].key,
+            Some(request(&f, 0)),
+            &caller,
+            Credentials {
+                api_key: Some(key.into()),
+                api_key_error: None,
+            },
+            BOUND,
+        );
+        let body = json!({"error":{"message":format!("test x1: {key}")}}).to_string();
+        let (result, _) = tokio::join!(send, server_for_headers(&listener, &body));
+        let err = result.unwrap_err();
+        if key.len() < 16 {
+            assert_eq!(err.message(), format!("API error: test x1: {key}"));
+        } else {
+            assert!(!format!("{err:?} {:?} {:?}", f.events(), f.finish().summary).contains(key));
+        }
+    }
+}
+
+#[tokio::test]
+async fn exclusion_during_native_send_keeps_the_dispatched_codex() {
+    let listener = listen().await;
+    let mut a = multi_args(SCENE);
+    a.effect_type = "consistency".into();
+    a.scenes[0].codex_payload_json = CODEX_PAIR.into();
+    let f = fixture(&listener, consistency_runtime(), Start::Multi(a));
+    let server = async {
+        let (mut stream, bytes) = receive(&listener).await;
+        assert!(bytes.contains("Alpha"));
+        consistency_sql(&f.host.rt.db, HIDE_X);
+        reply(&mut stream, "200 OK", OK).await;
+    };
+    let (result, ()) = tokio::join!(send(&f, 0, BOUND), server);
+    result.unwrap();
+    let saved = f
+        .save(
+            0,
+            json!({"violations":[{"entry_id":"x","found_text":"本文"}]}),
+        )
+        .await
+        .unwrap();
+    assert!(!saved.filtered);
+    assert_eq!(saved.saved_count, 1);
+    assert_eq!(f.finish().annotation_count, 1);
 }
 
 #[tokio::test]

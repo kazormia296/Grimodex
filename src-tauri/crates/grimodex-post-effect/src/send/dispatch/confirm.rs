@@ -1,10 +1,8 @@
 use super::*;
 
 impl<H: DispatchHost> Entry<H> {
-    pub(super) fn validate(&self, allow_cancelled: bool) -> Result<(), Reject> {
-        if !self.host.current(&self.caller, &self.db) {
-            return Err(OwnerInvalid);
-        }
+    pub(super) fn validate(&self, allow_cancelled: bool, check: Check) -> Result<(), Reject> {
+        self.host.current(&self.caller, &self.db, check)?;
         let binding = self.rt.abort_registry().lock();
         if !binding
             .databases
@@ -70,7 +68,8 @@ impl<H: DispatchHost> Entry<H> {
                 {
                     return Err(InvalidResult);
                 }
-                if !self.host.current(&self.caller, &self.db) {
+                let current = self.host.current(&self.caller, &self.db, Check::Dispatch);
+                if matches!(current, Err(OwnerInvalid)) {
                     return Err(OwnerInvalid);
                 }
                 if run.stop.is_some() || self.stopping() {
@@ -80,6 +79,9 @@ impl<H: DispatchHost> Entry<H> {
                     return Err(Cancelled);
                 }
                 run.next_issue += 1;
+                if let Err(error) = current {
+                    return self.reject(run, i, error);
+                }
                 if run.multi {
                     let total = run.slots.len();
                     emit_event(
@@ -105,7 +107,14 @@ impl<H: DispatchHost> Entry<H> {
         } else if run.stop.is_some() || self.stopping() {
             Some(StateChanged)
         } else {
-            self.validate(run.multi).err()
+            let error = self.validate(run.multi, Check::Dispatch).err();
+            if matches!(
+                error,
+                Some(StateChanged | OwnerInvalid | Reject::Database(_))
+            ) {
+                run.stop = Some(StateChanged.message().into());
+            }
+            error
         };
         if let Some(error) = rejection {
             return self.reject(run, i, error);
@@ -269,7 +278,13 @@ impl<H: DispatchHost> Entry<H> {
         let Some(permit) = self.host.acquire(&self.caller) else {
             return self.reject_guard(run, i, guard, PermitRejected);
         };
-        if !permit() || self.stopping() || !self.host.current(&self.caller, &self.db) {
+        if !permit()
+            || self.stopping()
+            || self
+                .host
+                .current(&self.caller, &self.db, Check::Dispatch)
+                .is_err()
+        {
             return self.reject_guard(run, i, guard, PermitRejected);
         }
         if self.rt.is_aborted(&self.id) {
@@ -300,7 +315,12 @@ impl<H: DispatchHost> Entry<H> {
         run.rejection(i, error, audit, Phase::ResponseAudit)
     }
 
-    fn reject(&self, run: &mut Run, i: usize, error: Reject) -> Result<Confirmation, Reject> {
+    pub(super) fn reject(
+        &self,
+        run: &mut Run,
+        i: usize,
+        error: Reject,
+    ) -> Result<Confirmation, Reject> {
         let slot = &mut run.slots[i];
         if let State::Authorized(d, _) =
             std::mem::replace(&mut slot.state, State::Cancelled { unreported: false })

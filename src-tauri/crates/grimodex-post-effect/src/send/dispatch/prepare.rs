@@ -267,9 +267,8 @@ impl<H: DispatchHost> Registry<H> {
         }
         let rt = host.pin(expected_workspace_path, &caller)?;
         let db = rt.pinned_database().ok_or(OwnerInvalid)?;
-        if !host.current(&caller, &db) {
-            return Err(OwnerInvalid);
-        }
+        host.current(&caller, &db, Check::Dispatch)
+            .map_err(|_| OwnerInvalid)?;
         if multi {
             ensure_multi_scenes_belong_to_project(&rt, &a.project_id, &a.scenes)
                 .map_err(Reject::Database)?;
@@ -389,9 +388,8 @@ impl<H: DispatchHost> Registry<H> {
             finished: false,
         };
         let scenes = (0..run.slots.len()).map(|i| run.plan(i)).collect();
-        if !host.current(&caller, &db) {
-            return Err(OwnerInvalid);
-        }
+        host.current(&caller, &db, Check::Dispatch)
+            .map_err(|_| OwnerInvalid)?;
         let owner = Uuid::new_v4().to_string();
         let mut directory = self.directory();
         if directory.stopping {

@@ -30,6 +30,12 @@ pub fn resolve_api_key(
     }
 }
 
+pub enum SendDisposition {
+    Continue,
+    Ended,
+    Recover,
+}
+
 #[derive(Debug)]
 pub enum SentScene {
     Empty,
@@ -92,6 +98,15 @@ impl Run {
     }
 }
 
+fn any_string(value: &Value, matches: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(s) => matches(s),
+        Value::Array(items) => items.iter().any(|item| any_string(item, matches)),
+        Value::Object(fields) => fields.values().any(|v| any_string(v, matches)),
+        _ => false,
+    }
+}
+
 struct Flight {
     settings: AiSettings,
     route: PostEffectRequestRoute,
@@ -108,7 +123,10 @@ enum Turn {
 impl<H: DispatchHost> Entry<H> {
     fn begin(&self, key: &SceneKey, request: Option<&Value>) -> Result<Turn, Reject> {
         self.scene(key, |run, i| {
-            if !self.host.current(&self.caller, &self.db) {
+            if matches!(
+                self.host.current(&self.caller, &self.db, Check::Dispatch),
+                Err(OwnerInvalid)
+            ) {
                 return Err(OwnerInvalid);
             }
             if run.closing || *self.signal.borrow() {
@@ -174,21 +192,38 @@ impl<H: DispatchHost> Entry<H> {
             {
                 return Err(InvalidResult);
             }
+            if matches!(outcome, Outcome::PermitRevoked) {
+                let State::InFlight(mut d) = std::mem::replace(
+                    &mut run.slots[i].state,
+                    State::Failed(Phase::Permit, PermitRejected.message().into()),
+                ) else {
+                    unreachable!()
+                };
+                d.guard
+                    .reject_uncalled(&PermitRejected)
+                    .map_err(|_| AuditRejected)?;
+                return Err(PermitRejected);
+            }
             // 中止の終端は active workspace を引き直さず、開始時の guard に書く。
             let cancelled = || {
                 self.rt.is_aborted(&self.id)
                     || self.stopping()
                     || self.host.stop_requested()
+                    || self.host.revoked(Check::Reply)
                     || *self.signal.borrow()
             };
             let deadline = matches!(outcome, Outcome::Deadline);
             let mut interrupted = matches!(outcome, Outcome::Cancelled) || cancelled();
             if !interrupted && !deadline {
-                let valid = self.validate(true);
+                let valid = self.validate(true, Check::Reply);
                 // 照合中に切り替えが始まれば、古い作業場の拒否より切断の記録を優先する。
                 interrupted = cancelled();
                 if !interrupted {
-                    valid?;
+                    valid.inspect_err(|error| {
+                        if matches!(outcome, Outcome::Reply { .. } | Outcome::Failure { .. }) {
+                            run.stop = Some(error.kind().into());
+                        }
+                    })?;
                 }
             }
             if interrupted || deadline {
@@ -215,10 +250,11 @@ impl<H: DispatchHost> Entry<H> {
                     raw_response,
                     response,
                 } => {
+                    let key = results::credential(api_key);
                     let private = |s: &str| {
-                        run.contains_private(owner, s) || !api_key.is_empty() && s.contains(api_key)
+                        run.contains_private(owner, s) || key.is_some_and(|k| s.contains(k))
                     };
-                    if private(&raw_response) || private(&response.to_string()) {
+                    if private(&raw_response) || any_string(&response, &private) {
                         (
                             Err(run.diagnostic(owner, InvalidResult.message())),
                             Value::Null,
@@ -281,27 +317,13 @@ impl<H: DispatchHost> Entry<H> {
         (tokio::time::Instant::now(), SystemTime::now())
     }
 
-    async fn exchange(
-        &self,
-        flight: Flight,
-        credentials: &Credentials,
-        limit: Duration,
-    ) -> Outcome {
-        let key = match resolve_api_key(
-            &flight.settings,
-            credentials.api_key.as_deref(),
-            credentials.api_key_error.as_deref(),
-        ) {
-            Ok(key) => key,
-            Err(e) => {
-                return Outcome::Failure {
-                    message: e.to_string(),
-                }
-            }
-        };
+    async fn exchange(&self, flight: Flight, key: &str, limit: Duration) -> Outcome {
         let mut signal = self.signal.subscribe();
         if self.host.stop_requested() {
             return Outcome::Cancelled;
+        }
+        if self.host.revoked(Check::Dispatch) {
+            return Outcome::PermitRevoked;
         }
         let (start, wall) = self.now();
         let deadline = async {
@@ -321,10 +343,19 @@ impl<H: DispatchHost> Entry<H> {
                 tokio::time::sleep(interval.min(limit - elapsed)).await;
             }
         };
+        // 呼び手の入れ替えなど、stop の通知を伴わない取消しでも通信を閉じる。
+        let revoked = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if self.host.revoked(Check::Reply) {
+                    break;
+                }
+            }
+        };
         let send = post_effect_wire::send(
             &flight.settings,
             flight.route,
-            &key,
+            key,
             flight.body,
             std::future::pending(),
         );
@@ -346,11 +377,38 @@ impl<H: DispatchHost> Entry<H> {
                 Err(e) => Outcome::Failure { message: e.to_string() },
             },
             () = deadline => Outcome::Deadline,
+            () = revoked => Outcome::Cancelled,
         }
     }
 }
 
 impl<H: DispatchHost> Registry<H> {
+    pub fn send_disposition(&self, owner: &str, key: &SceneKey, error: &Reject) -> SendDisposition {
+        let Ok(entry) = self.entry(owner) else {
+            return SendDisposition::Ended;
+        };
+        let Ok(run) = entry.run.lock() else {
+            return SendDisposition::Recover;
+        };
+        if run.stop.is_some()
+            || run.index(key).is_ok_and(|i| {
+                !run.slots[i].state.terminal()
+                    && matches!(error, StateChanged | Reject::Database(_))
+            })
+        {
+            SendDisposition::Recover
+        } else if run.finished
+            || run.closing
+            || *entry.signal.borrow()
+            || entry.stopping()
+            || matches!(error, Cancelled)
+        {
+            SendDisposition::Ended
+        } else {
+            SendDisposition::Continue
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn in_flight_token(&self, owner: &str, i: usize) -> String {
         self.entry(owner).unwrap().run.lock().unwrap().slots[i]
@@ -386,18 +444,26 @@ impl<H: DispatchHost> Registry<H> {
             }
         };
         let authorization = flight.authorization.clone();
-        let outcome = entry.exchange(*flight, &credentials, limit).await;
+        let resolved = resolve_api_key(
+            &flight.settings,
+            credentials.api_key.as_deref(),
+            credentials.api_key_error.as_deref(),
+        );
+        let outcome = match &resolved {
+            Ok(api_key) => entry.exchange(*flight, api_key, limit).await,
+            Err(e) => Outcome::Failure {
+                message: e.to_string(),
+            },
+        };
+        // 診断では未使用の長い入力鍵も隠すが、返信を拒否するのは送った鍵だけ。
+        let secret = if matches!(outcome, Outcome::Reply { .. }) {
+            resolved.unwrap_or_default()
+        } else {
+            credentials.api_key.unwrap_or_default()
+        };
         let (owner, key) = (owner.to_owned(), key.clone());
-        spawn_blocking(move || {
-            entry.record(
-                &owner,
-                &key,
-                &authorization,
-                outcome,
-                credentials.api_key.as_deref().unwrap_or_default(),
-            )
-        })
-        .await
-        .map_err(|_| StateChanged)?
+        spawn_blocking(move || entry.record(&owner, &key, &authorization, outcome, &secret))
+            .await
+            .map_err(|_| StateChanged)?
     }
 }

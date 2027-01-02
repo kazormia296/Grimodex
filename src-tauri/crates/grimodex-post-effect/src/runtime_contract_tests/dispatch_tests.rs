@@ -54,9 +54,11 @@ impl DispatchHost for Host {
         }
         Ok(self.rt.clone())
     }
-    fn current(&self, _: &Caller, db: &PinnedWorkspaceDb) -> bool {
+    fn current(&self, _: &Caller, db: &PinnedWorkspaceDb, _: Check) -> Result<(), Reject> {
         self.switch_at("record");
-        Arc::ptr_eq(db, &self.rt.db) && self.current.load(Ordering::SeqCst)
+        (Arc::ptr_eq(db, &self.rt.db) && self.current.load(Ordering::SeqCst))
+            .then_some(())
+            .ok_or(Reject::OwnerInvalid)
     }
     fn acquire(&self, _: &Caller) -> Option<Permit> {
         let events = self
@@ -78,6 +80,9 @@ impl DispatchHost for Host {
         })
     }
     fn stop_requested(&self) -> bool {
+        false
+    }
+    fn revoked(&self, _: Check) -> bool {
         false
     }
     fn transports_closed(&self, _: &str) -> bool {
@@ -161,13 +166,16 @@ impl Fixture {
             switch: Arc::default(),
             pin_barrier: None,
         };
-        let settings = AiSettings {
+        let mut settings = AiSettings {
             model_api_variant: matches!(provider, AiProvider::OpenAI).then(|| "responses".into()),
             provider,
             model: "test-model".into(),
             ollama_endpoint,
             ..Default::default()
         };
+        if matches!(settings.provider, AiProvider::OpenaiCompatible) {
+            settings.openai_compatible.base_url = settings.ollama_endpoint.clone();
+        }
         let registry = Arc::new(Registry::default());
         let Prepared::Ready {
             owner,
@@ -591,6 +599,51 @@ fn impact_and_empty_scene_do_not_dispatch() {
     assert!(matches!(f.consume(2, &token), Err(Reject::StateChanged)));
     assert_eq!(f.finish().status, "failed");
     assert_eq!(f.events().last().unwrap().0, "execution.failed");
+}
+
+#[tokio::test]
+async fn non_dispatch_plans_use_null_and_advance_the_turn() {
+    for impact in [false, true] {
+        let rt = detail_runtime();
+        let mut args = if impact {
+            impact_args(&rt, IMPACT_DIFF)
+        } else {
+            let mut a = multi_args(SCENE);
+            a.effect_type = "consistency".into();
+            a.scenes.push(a.scenes[0].clone());
+            a
+        };
+        args.scenes.truncate(2);
+        args.scenes[0].codex_payload_json = "bad".into();
+        args.scenes[1].scene_text.clear();
+        let f = Fixture::new(rt, Start::Multi(args), AiProvider::Ollama);
+        let reason = if impact {
+            "impact_settings_check"
+        } else {
+            "state_changed"
+        };
+        assert_eq!(f.plans[0].non_dispatch, Some(reason));
+        for i in 0..2 {
+            let result = f
+                .registry
+                .send_post_effect_scene(
+                    &f.owner,
+                    &f.plans[i].key,
+                    None,
+                    &caller(),
+                    Credentials::default(),
+                    SEND_DEADLINE,
+                )
+                .await;
+            if i == 0 {
+                assert_eq!(result.unwrap_err().kind(), reason);
+            } else {
+                assert!(matches!(result, Ok(SentScene::Empty)));
+            }
+        }
+        assert_eq!(f.host.acquisitions.load(Ordering::SeqCst), 0);
+        assert_eq!(f.finish().status, "failed");
+    }
 }
 
 #[test]

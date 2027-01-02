@@ -87,13 +87,13 @@ fn parse_reply(
         PostEffectRequestRoute::ChatCompletions => extract_first_text_block_openai(value)?,
     };
     let result = match route {
-        PostEffectRequestRoute::AnthropicMessages => parse_anthropic_response(value)?,
+        PostEffectRequestRoute::AnthropicMessages => parse_anthropic_response(value),
         PostEffectRequestRoute::Responses => ai_responses::parse_output(
             value,
             &ai_responses::ParseResponsesOptions {
                 block_mutating_on_native: true,
             },
-        )?,
+        ),
         PostEffectRequestRoute::ChatCompletions => parse_openai_response(
             value,
             &ParseOpenAIOptions {
@@ -101,9 +101,17 @@ fn parse_reply(
                 allowed_tool_names: Vec::new(),
                 block_mutating_on_native: true,
             },
-        )?,
+        ),
     };
-    Ok((raw, serde_json::to_value(result)?))
+    let response = result
+        .ok()
+        .filter(|reply| {
+            reply.blocks.iter().any(
+                |block| matches!(block, ResponseBlock::Text { content } if !content.is_empty()),
+            )
+        })
+        .unwrap_or_else(|| connection_reply(raw.clone()));
+    Ok((raw, serde_json::to_value(response)?))
 }
 
 #[test]
