@@ -223,6 +223,72 @@ fn plot_thread_approved_values_and_snapshots() {
 }
 
 #[test]
+fn plot_thread_records_human_authority_for_every_created_field() {
+    let (db, plan) = approved();
+    let receipt = apply(&db, prepared(&db, &plan)).unwrap();
+    let entities = receipt["created"][0]["entities"].as_array().unwrap();
+    // field_authority の作成欄を、書き手の一覧が欠けても検出できるよう独立して照合する。
+    assert_eq!(entities.len(), 4);
+    let mut expected = Vec::new();
+    for (index, entity) in entities.iter().enumerate() {
+        let (kind, paths): (&str, &[&str]) = if index == 0 {
+            (
+                "plot-thread",
+                &[
+                    "/name",
+                    "/description",
+                    "/color",
+                    "/sortOrder",
+                    "/hypothesisId",
+                ],
+            )
+        } else {
+            (
+                "plot-marker",
+                &[
+                    "/threadId",
+                    "/sceneId",
+                    "/phaseType",
+                    "/note",
+                    "/semanticKey",
+                    "/hypothesisId",
+                ],
+            )
+        };
+        for path in paths {
+            expected.push((
+                "p",
+                kind,
+                entity["entityId"].as_str().unwrap(),
+                path,
+                "human",
+            ));
+        }
+    }
+    expected.sort_unstable();
+    let actual = query(&db, "SELECT json_group_array(json_array(project_id,entity_kind,entity_id,field_path,owner_kind))
+        FROM (SELECT * FROM narrative_field_authority ORDER BY project_id,entity_kind,entity_id,field_path)");
+    assert_eq!(actual, json!(expected));
+}
+
+#[test]
+fn plot_thread_records_creation_events_for_thread_and_markers() {
+    let (db, plan) = approved();
+    let receipt = apply(&db, prepared(&db, &plan)).unwrap();
+    let entities = &receipt["created"][0]["entities"];
+    let marker = |i: usize| json!([{"kind":"plot-marker","markerId":entities[i]["entityId"]},"association","create",["/"]]);
+    let events = query(&db, "SELECT json_group_array(json_array(json(object_key_json),change_kind,mutation_kind,json(changed_paths_json)))
+        FROM (SELECT * FROM narrative_change_events ORDER BY event_ordinal)");
+    assert_eq!(
+        events,
+        json!([
+            [{"kind":"plot-thread","threadId":entities[0]["entityId"]},"metadata","create",["/"]],
+            marker(1), marker(2), marker(3)
+        ])
+    );
+}
+
+#[test]
 fn plot_thread_order_is_allocated_on_apply_and_replay_is_stable() {
     let (db, mut plan) = fixture(true, json!({"kind":"leave"}));
     append_thread(&db, "a0");
@@ -250,7 +316,7 @@ fn plot_thread_order_is_allocated_on_apply_and_replay_is_stable() {
     );
     assert_eq!(apply(&db, request).unwrap()["created"], receipt["created"]);
     plan.request_id = "again".into();
-    assert!(prepare(&db, plan).is_err());
+    refused(prepare(&db, plan), "NEX_PROPOSAL_ALREADY_APPLIED");
     assert_eq!(counts(&db), json!([4, 3, 1, 1, 1]));
 }
 
@@ -280,6 +346,33 @@ fn plot_thread_refuses_caller_operations_bindings_and_mixed_plans() {
     );
     refused(prepare(&db, mixed), KIND);
     assert_eq!(counts(&db), json!([0, 0, 0, 0, 0]));
+}
+
+#[test]
+fn plot_thread_refuses_an_aggregate_on_a_different_review_kind() {
+    let (db, mut plan) = approved();
+    prepared(&db, &plan);
+    plan.operations = serde_json::from_value(sealed(&db)["operations"].clone()).unwrap();
+    assert_eq!(plan.operations[0].kind, "plot.thread.aggregate.create");
+    sql(
+        &db,
+        "UPDATE narrative_proposals SET kind='foreshadow.thread.review' WHERE id='prop'",
+    );
+    refused(prepare(&db, plan), KIND);
+}
+
+#[test]
+fn plot_thread_refuses_duplicate_applications_before_sealing() {
+    let (db, mut plan) = approved();
+    plan.applications.push(plan.applications[0].clone());
+    refused(prepare(&db, plan), "NEX_COMMIT_APPLICATIONS_MISMATCH");
+    assert_eq!(
+        query(
+            &db,
+            "SELECT json_array(count(*)) FROM narrative_apply_commits"
+        ),
+        json!([0])
+    );
 }
 
 fn other_application(db: &Database) -> nx::CommitApplicationRef {
@@ -430,11 +523,18 @@ fn plot_thread_ignores_uncited_body_and_cited_title_changes() {
 fn plot_thread_rolls_back_failed_second_marker_and_invalid_order() {
     let (db, plan) = approved();
     let request = prepared(&db, &plan);
+    let side_effects = || {
+        query(&db, "SELECT json_array((SELECT count(*) FROM narrative_change_events),
+        (SELECT count(*) FROM narrative_change_transactions), (SELECT count(*) FROM narrative_field_authority),
+        (SELECT count(*) FROM narrative_application_contributions))")
+    };
+    let before = side_effects();
     sql(&db,"CREATE TRIGGER stop_second BEFORE INSERT ON plot_thread_scene_links WHEN (SELECT count(*) FROM plot_thread_scene_links)=1 BEGIN SELECT RAISE(ABORT,'second marker'); END");
     assert!(apply(&db, request)
         .unwrap_err()
         .to_string()
         .contains("second marker"));
+    assert_eq!(side_effects(), before);
     assert_eq!(counts(&db), json!([0, 0, 0, 0, 0]));
     let (db, plan) = approved();
     append_thread(&db, "a0");
