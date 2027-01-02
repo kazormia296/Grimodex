@@ -80,6 +80,11 @@ export function sendableHistory<
   return sendable;
 }
 
+/** 送信の本文に並べる行。要約で畳んだ行の代わりには、要約が入る。 */
+export function historyToSend(messages: readonly ChatMessage[]): ChatMessage[] {
+  return sendableHistory(messages).filter((message) => !message.isSummarized);
+}
+
 export interface AssistantRowReservation {
   /**
    * 出典に使う書き込み tool なら、実行の直前に行を（まだなら）作る。作れなければ

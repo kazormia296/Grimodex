@@ -220,6 +220,7 @@ export {
   createAssistantReplacement,
   createAssistantRowReservation,
   replacesOriginalReply,
+  historyToSend,
   sendableHistory,
   parseMetadataRecord,
 } from "./chatAssistantRowReservation";

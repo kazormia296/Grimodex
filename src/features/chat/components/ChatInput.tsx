@@ -1008,6 +1008,8 @@ export function ChatInput({
       const promptOptions = {
         ...collectMentionIds(editor),
         commandInstruction: buildPendingCommandInstruction(commandId),
+        // 比較で選んだ提供元へは、前の会話への参照の行を渡さない。
+        omitSystemRows: true,
       };
       const prompt = await buildPromptForCopy(markdown, promptOptions);
       if (generation !== gate.generation) return;
