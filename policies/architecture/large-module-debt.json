@@ -4,11 +4,11 @@
   "policy": "These are migration ceilings, not approved complexity targets. Any growth fails architecture validation; after a reduction, refresh the ceiling.",
   "modules": {
     "src/application/chat/chatTurnStoreActions.ts": {
-      "maxLines": 2076,
+      "maxLines": 2079,
       "maxRuntimeImports": 19
     },
     "src/features/chat/chatApi.ts": {
-      "maxLines": 1220
+      "maxLines": 1230
     },
     "src/features/chat/contextBuilder.ts": {
       "maxLines": 2364

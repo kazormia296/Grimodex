@@ -1,4 +1,5 @@
 import { toast } from "sonner";
+import { createSendVisibilityGuard } from "@/features/ai-context/sendVisibilityGuard";
 import { AGENT_TOOL_STOP_CODE } from "@/../electron/shared/agentToolFailure";
 import { isUiOperationTool } from "@/../electron/shared/mastraUiToolDefinitions";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
@@ -746,6 +747,9 @@ export async function resumeAgentRun(
           try {
             return await chatApi.sendAgentMessage(...args);
           } catch (error) {
+            // 見せ方の控えで止めた時は、送信側の allow を通らないので、ここで停止として覚える。
+            if (error instanceof AiVisibilityUnconfirmedError)
+              visibilityStop ??= error;
             throw visibilityStop ?? error;
           }
         };
@@ -791,8 +795,11 @@ export async function resumeAgentRun(
           getSessionId: () => chatSessionId,
           dismissNote: agentControl.userDismissMessage,
         });
+        // 回の中の送信と研究の子は、同じ版の控えで比べる。
+        const turnVisibilityGuard = createSendVisibilityGuard();
         const runResearchSubagent = createChatResearchSubagentHandler({
           set,
+          visibilityGuard: turnVisibilityGuard,
           sendAgentMessage,
           research: toolContext.research,
           recordAiUsage,
@@ -860,6 +867,7 @@ export async function resumeAgentRun(
             getSystemPrompt: () => prompt,
           };
           const send = createAgentSendToLLM({
+            visibilityGuard: turnVisibilityGuard,
             turnRoute: route,
             isSessionVisible,
             xprov: null,
