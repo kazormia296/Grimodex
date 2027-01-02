@@ -39,7 +39,6 @@ import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
-import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
 import {
   findQuotedRange,
   insertForeshadowText,
@@ -1050,6 +1049,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
       if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
       const selectedSceneNodes = sceneNodes.slice(0, 30);
+      // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+      const { prosemirrorToSceneText, prosemirrorToText } =
+        await import("@/lib/prosemirror");
       const sceneIds = [
         ...selectedSceneNodes.map((scene) => scene.id),
         foreshadow.payoffSceneId,
@@ -1456,6 +1458,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         .filter((n) => n.parentId === chapterId)
         .sort((a, b) => (a.sortOrder < b.sortOrder ? -1 : 1));
 
+      // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+      const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
       const sceneContents = await loadSceneContents(
         sceneNodes.map((scene) => scene.id),
       );

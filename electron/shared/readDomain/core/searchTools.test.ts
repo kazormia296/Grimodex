@@ -1062,7 +1062,7 @@ describe("search_snippets: the preview of each stored form of a body", () => {
     expect(await previewOf("")).toBe("");
   });
 
-  it("search_scenes does not read a body this way: its excerpt is what it was", async () => {
+  it("search_scenes は HTML を平文で抜粋し、JSON の読み方は変えない", async () => {
     const scenes = async (content: string): Promise<string> => {
       const { executors } = makeCtx({
         fts: async () => [{ sourceType: "scene", id: "n1" }],
@@ -1071,9 +1071,7 @@ describe("search_snippets: the preview of each stored form of a body", () => {
       const result = await executors.search_scenes({ query: "アリア" });
       return (result.content as Array<{ excerpt: string }>)[0]!.excerpt;
     };
-    // The same bodies as above, in the scene's reading (prosemirrorToText): a body that is not a
-    // doc JSON is passed as it is, tags included, and a JSON that is not a doc gives nothing.
-    expect(await scenes("<p>前<br>後</p>")).toBe("<p>前<br>後</p>");
+    expect(await scenes("<p>前<br>後</p>")).toBe("前 後");
     expect(await scenes("2024")).toBe("");
     expect(await scenes("true")).toBe("");
     expect(await scenes(`{"a":1}`)).toBe("");

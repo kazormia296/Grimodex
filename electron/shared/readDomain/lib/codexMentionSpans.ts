@@ -147,6 +147,9 @@ function isBrokenMention(html: string, at: number): boolean {
   return html[at + 1] !== "/" && /mention/i.test(spanFragment(html, at));
 }
 
+/** 開始タグの中の、言及の印。 */
+const MENTION_MARK = /[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i;
+
 /** `data-type` の値として知っているもの。 */
 const DATA_TYPES = new Set(["mention", "scene"]);
 
@@ -159,13 +162,7 @@ const DATA_TYPES = new Set(["mention", "scene"]);
 function isRejectedSpan(html: string, at: number, tag: ParsedTag): boolean {
   if (tag.closing || tag.name !== "span") return false;
   // 引用符が混ざると、属性の外に言及の印が出ることがある。
-  if (
-    tag.strayQuote &&
-    /^<span[\s\S]*?[\s/"']data-type\s*=\s*["']?mention(?![\w-])/i.test(
-      spanFragment(html, at),
-    )
-  )
-    return true;
+  if (tag.strayQuote && MENTION_MARK.test(spanFragment(html, at))) return true;
   if (!/mention/i.test(html.slice(at, tag.end + 1))) return false;
   if (tag.strayQuote || tag.unquoted) return true;
   const types = tag.written
@@ -300,6 +297,19 @@ export function escapeHtmlText(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
+/** 読める span の開始タグに言及の印があるか。言及として扱えない書き方も含む。 */
+export function hasMentionSpan(html: string): boolean {
+  const spans = /<span\s/gi;
+  for (let match; (match = spans.exec(html)); ) {
+    const tag = readTag(html, match.index);
+    if (!tag) continue;
+    if (MENTION_MARK.test(html.slice(match.index, tag.end + 1))) return true;
+    // 属性の中も調べ終えたので、同じ範囲を読み直さない。
+    spans.lastIndex = tag.end + 1;
+  }
+  return false;
+}
+
 export function mentionIdsInHtml(html: string): string[] {
   const ids = new Set<string>();
   replaceMentionSpansInHtml(html, (id) => {
@@ -324,8 +334,13 @@ export function mentionSearchSecrets(html: string): string[] {
 
 export function replaceMentionSpansInHtml(
   html: string,
-  mentionText: (id: string | null) => string,
-  options?: { dropSemanticLinks?: boolean; escapeTextLt?: boolean },
+  mentionText: (id: string | null, htmlOffset: number) => string,
+  options?: {
+    dropSemanticLinks?: boolean;
+    /** 読めない `<` を文字として残す。`before-letter` はコメントや閉じタグを文字にしない。 */
+    escapeTextLt?: boolean | "before-letter";
+    dropSceneMentions?: boolean;
+  },
   onHidden?: (value: string) => void,
 ): string {
   const dropped: boolean[] = [];
@@ -342,13 +357,15 @@ export function replaceMentionSpansInHtml(
     const rejected = !!tag && isRejectedSpan(html, i, tag);
     if (!tag || rejected) {
       if (!isBrokenSpan(html, i)) {
-        if (options?.escapeTextLt) replace(i, i + 1, "&lt;");
+        const escape = options?.escapeTextLt;
+        if (escape === true || (escape && /[a-z]/i.test(html.charAt(i + 1))))
+          replace(i, i + 1, "&lt;");
         continue;
       }
       if (rejected || isBrokenMention(html, i)) {
         // 言及の終わりを決められないため、ここから末尾まで隠す。
         onHidden?.(html.slice(i));
-        replace(i, html.length, mentionText(null));
+        replace(i, html.length, mentionText(null, output.length + i - from));
         break;
       }
       const end = brokenSpanEnd(html, i);
@@ -382,7 +399,7 @@ export function replaceMentionSpansInHtml(
     const id = tag.attrs.get("data-id") || null;
     const kind = tag.attrs.get("data-kind") ?? "codex";
     const { close, cut } = findMentionEnd(bodyStart);
-    if (close && kind === "scene") {
+    if (close && kind === "scene" && !options?.dropSceneMentions) {
       // 場面名は伏せる対象でない。中へ進み、中の言及も同じ規則で判定する。
       dropped.push(false);
       i = tag.end;
@@ -391,7 +408,14 @@ export function replaceMentionSpansInHtml(
     onHidden?.(html.slice(bodyStart, cut));
     const end = close ? close.end + 1 : cut;
     // 閉じていない言及と未知の kind は、番号を使わない。
-    replace(i, end, mentionText(close && kind === "codex" ? id : null));
+    replace(
+      i,
+      end,
+      mentionText(
+        close && kind === "codex" ? id : null,
+        output.length + i - from,
+      ),
+    );
     i = end - 1;
   }
   return output + html.slice(from);
