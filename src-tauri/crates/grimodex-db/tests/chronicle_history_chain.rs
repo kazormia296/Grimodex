@@ -500,6 +500,19 @@ fn g_external_change_before_bulk_date_still_blocks_the_edit_undo() -> Result<()>
     Ok(())
 }
 
+/// 題の再生が進めた版へ、別の変更より前の日付の移動の履歴を付け替えないこと。
+#[test]
+fn external_change_between_bulk_date_and_title_blocks_the_bulk_undo() -> Result<()> {
+    let db = seeded()?;
+    let date = set_date(&db, 1, 30)?;
+    external_before_product_write(&db)?;
+    let edit = title(&db, "e", 3, "T")?;
+    undo_n(&db, &edit, 1, "undo title")?;
+    assert_eq!(state(&db, "e"), row("external", Some(30), 0, 5));
+    assert_rejected(&db, &date, "undo", 1);
+    Ok(())
+}
+
 #[test]
 fn h_external_change_after_bulk_date_blocks_its_undo() -> Result<()> {
     let db = seeded()?;
