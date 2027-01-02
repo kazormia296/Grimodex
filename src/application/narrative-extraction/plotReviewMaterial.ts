@@ -1,3 +1,4 @@
+import { buildReadInputs } from "@/../electron/shared/readDomain/core/readInputs";
 import { isCodexContextModeHiddenFromAi } from "@/../electron/shared/readDomain/features/codex/context/codexVisibilityPolicy";
 import {
   getLoadedProjectId,
@@ -19,8 +20,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { listNodes, type TreeNodeLite } from "@/features/tree/api";
 import { getWorkspaceBindingRevision } from "@/runtime/workspaceIdentity";
 import type { PlotReviewInput } from "./aiTasks/plotReviewExtractionCore";
-import { estimatePlotReviewInput } from "./d4SendLimits";
-import { buildD4SourceSnapshot } from "./d4Source";
+import { D4_SEND_LIMITS, estimatePlotReviewInput } from "./d4SendLimits";
 import {
   belongsToProject,
   buildPlotReviewCatalog,
@@ -30,6 +30,7 @@ import {
 } from "./plotReviewContext";
 import {
   collectNarrativeExternalSourceUris,
+  collectRequestedSceneExternalSourceUris,
   defaultProjectSnapshotAdapterServices,
   derivePersistedProjectSceneScope,
   flushProjectNarrativeScope,
@@ -54,6 +55,7 @@ type Node = Pick<
   | "contextMode"
   | "sourceUri"
   | "storyTimeOrder"
+  | "archivedAt"
 >;
 
 export interface PlotReviewMaterialServices extends PlotReviewContextServices {
@@ -73,6 +75,8 @@ const defaults: PlotReviewMaterialServices = {
 };
 
 const changed = { ok: false, reason: "changed" } as const;
+const panelOpen = { ok: false, reason: "panel-open" } as const;
+const readFailed = { ok: false, reason: "read-failed" } as const;
 function blocked(blockedDocuments: ScopeFlushResult["blockedDocuments"]) {
   return { ok: false, reason: "blocked", blockedDocuments } as const;
 }
@@ -90,9 +94,37 @@ function treeKey(nodes: Node[]) {
         n.contextMode,
         n.sourceUri,
         n.storyTimeOrder,
+        n.archivedAt,
       ])
       .sort(([a], [b]) => (a! < b! ? -1 : a! > b! ? 1 : 0)),
   );
+}
+
+// 章どうしの順序に必要な祖先と選択した部分木だけで、並び順の重複を検査する。
+function chapterTree(
+  nodes: Node[],
+  folders: ReadonlySet<string>,
+  byId: Map<string, Node>,
+) {
+  const children = new Map<string, string[]>();
+  for (const { id, parentId } of nodes) {
+    if (parentId === null) continue;
+    const list = children.get(parentId) ?? [];
+    list.push(id);
+    children.set(parentId, list);
+  }
+  const selected = new Set(folders);
+  for (const id of selected) {
+    for (const child of children.get(id) ?? []) selected.add(child);
+  }
+  for (const id of folders) {
+    let parent = byId.get(id)?.parentId;
+    while (parent && !selected.has(parent)) {
+      selected.add(parent);
+      parent = byId.get(parent)?.parentId;
+    }
+  }
+  return nodes.filter((node) => selected.has(node.id));
 }
 
 async function readTree(
@@ -148,30 +180,46 @@ export async function collectPlotReviewMaterial(
         .filter(save.hasExternalConflict)
         .map((sceneId) => ({ sceneId, reason: "external-conflict" as const }));
     try {
-      if (!current() || (await save.canFlushCompleteScope?.()) === false)
-        return changed;
+      if (!current()) return changed;
+      if ((await save.canFlushCompleteScope?.()) === false) return panelOpen;
       lease = await save.acquireSourceReadLease?.();
       lease?.openReadPhase();
       const nodes = await readTree(projectId, services);
       if (!current() || nodes.some((n) => n.projectId !== projectId))
         return changed;
-      const scope = derivePersistedProjectSceneScope(nodes, folders);
-      if (!scope.ok) return scope;
-      sceneIds = scope.sceneIds;
-      const key = treeKey(nodes);
       const byId = new Map(nodes.map((n) => [n.id, n]));
-      const scopedNodes = sceneIds.map((id) => byId.get(id)!);
-      const uris = folders
-        ? [
-            ...new Set(
-              [...folders].flatMap((id) =>
-                collectNarrativeExternalSourceUris(nodes, id, scopedNodes),
-              ),
-            ),
-          ]
-        : nodes.flatMap((n) =>
-            n.sourceUri && n.nodeType !== "note" ? [n.sourceUri] : [],
-          );
+      const scope = derivePersistedProjectSceneScope(
+        folders ? chapterTree(nodes, folders, byId) : nodes,
+        folders,
+      );
+      if (!scope.ok) return scope;
+      const scopedNodes = scope.sceneIds
+        .map((id) => byId.get(id)!)
+        .filter(
+          (node) =>
+            !isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned"),
+        );
+      sceneIds = scopedNodes.map((node) => node.id);
+      if (!sceneIds.length) return { ok: false, reason: "no-scenes" } as const;
+      // 本文の一括読み取りで許される件数を超えると字数を見積もれない。
+      if (sceneIds.length > 900)
+        return { ok: false, reason: "scope-too-large" } as const;
+      const key = treeKey(nodes);
+      // 除外場面があると、フォルダー単位の照合はそのファイルまで要求してしまう。
+      const uris =
+        sceneIds.length !== scope.sceneIds.length
+          ? collectRequestedSceneExternalSourceUris(scopedNodes)
+          : folders
+            ? [
+                ...new Set(
+                  [...folders].flatMap((id) =>
+                    collectNarrativeExternalSourceUris(nodes, id, scopedNodes),
+                  ),
+                ),
+              ]
+            : nodes.flatMap((n) =>
+                n.sourceUri && n.nodeType !== "note" ? [n.sourceUri] : [],
+              );
       const settle =
         services.settleExternal ?? settleExternalMountMutationsForSourceUris;
       await settle(
@@ -205,55 +253,67 @@ export async function collectPlotReviewMaterial(
       )
         return changed;
       const rowKey = JSON.stringify(rows);
-      const project = await services.getProject(projectId);
-      if (
-        !current() ||
-        project?.id !== projectId ||
-        (project.language !== "ja" && project.language !== "en")
-      )
-        return changed;
-      const language = project.language;
-      const visible = rows.filter(
-        (_, i) =>
-          !isCodexContextModeHiddenFromAi(
-            scopedNodes[i].contextMode ?? "mentioned",
-          ),
-      );
-      const visibleIds = visible.map((r) => r.nodeId);
+      const coverage: "complete" | "partial" =
+        rows.length === nodes.filter((n) => n.nodeType === "scene").length
+          ? "complete"
+          : "partial";
       const unsettled = (id: string) =>
         save.hasPendingAutoSave(id) ||
         save.hasPendingDraft(id) ||
         save.hasPendingWriteBack(id) ||
         save.hasPendingDocumentMutation(id);
-      const source = await buildD4SourceSnapshot({
+      const instruction = () =>
+        useSettingsStore.getState().get("aiPrompt.custom.plotThread", "");
+      const mode = () => readAiPhaseModeValue(usePhaseStore.getState());
+      const phaseResolutionMode = mode();
+      const { sceneTimeIndex } = buildReadInputs({
         projectId,
-        language,
+        treeRows: nodes,
+        project: { phaseResolutionMode },
+        currentSceneId: null,
+      });
+      const source = {
+        projectId,
         snapshotId: save.createSnapshotId(),
         createdAt: save.now(),
-        sceneIds: visibleIds,
-        confirmedSceneIds: visibleIds,
-        rows: visible.map((r) => ({
+        sceneIds,
+        confirmedSceneIds: sceneIds,
+        rows: rows.map((r) => ({
           ...r,
           externalConflict: save.hasExternalConflict(r.nodeId),
           unsettled: unsettled(r.nodeId),
         })),
-      });
-      if (!current()) return changed;
-      if (!source.ok) return source;
-      const { snapshot } = source;
-      const phase = usePhaseStore.getState();
-      const phaseResolutionMode = readAiPhaseModeValue(phase);
-      const instruction = () =>
-        useSettingsStore.getState().get("aiPrompt.custom.plotThread", "");
-      const context = await readPlotReviewContext(
-        projectId,
-        snapshot,
-        { language, customInstruction: instruction(), capsMaxOutputTokens },
-        { sceneTimeIndex: phase.sceneTimeIndex, phaseResolutionMode },
-        services,
-      );
+      };
+      const readContext = async () => {
+        const project = await services.getProject(projectId);
+        if (
+          !current() ||
+          project?.id !== projectId ||
+          (project.language !== "ja" && project.language !== "en")
+        )
+          return null;
+        const language = project.language;
+        return readPlotReviewContext(
+          projectId,
+          { ...source, language },
+          { language, customInstruction: instruction(), capsMaxOutputTokens },
+          { sceneTimeIndex, phaseResolutionMode: mode() },
+          coverage,
+          services,
+        );
+      };
+      const context = await readContext();
       if (!context || !current()) return changed;
-      const { input, threads, links } = context;
+      if (!context.ok) return context;
+      const { input, threads, links, snapshot } = context;
+      const estimate = estimatePlotReviewInput(input);
+      if (
+        estimate.scenes > D4_SEND_LIMITS.maxScenes ||
+        estimate.totalChars > D4_SEND_LIMITS.maxTotalChars
+      )
+        return { ok: false, reason: "over-estimate", estimate } as const;
+      if (!input.scenes.some((scene) => scene.bodyText.trim()))
+        return { ok: false, reason: "empty-body" } as const;
       const { documents } = snapshot;
       if (
         documents.length !== input.scenes.length ||
@@ -277,7 +337,6 @@ export async function collectPlotReviewMaterial(
         ),
       );
       const existing = buildPlotReviewCatalog(
-        projectId,
         threads,
         links,
         sceneDocumentRefs,
@@ -285,31 +344,31 @@ export async function collectPlotReviewMaterial(
       if (!existing) return changed;
       const { catalog, resolveExistingMarker, threadRows, markerRows } =
         existing;
-      const coverage: "complete" | "partial" =
-        documents.length === nodes.filter((n) => n.nodeType === "scene").length
-          ? "complete"
-          : "partial";
 
-      // パネル確認や外部ファイルの照合中にも更新され得るので、最後に木と本文を再読する。
-      const verify = async () =>
+      const verifySource = async () =>
         (await sameTree()) &&
         JSON.stringify(await save.loadSourceRows(projectId, sceneIds)) ===
           rowKey &&
         current();
-      if (!(await verify()) || (await save.canFlushCompleteScope?.()) === false)
-        return changed;
+      if (!(await verifySource())) return changed;
+      if ((await save.canFlushCompleteScope?.()) === false) return panelOpen;
+      if (!current()) return changed;
       await settle(
         uris,
         rows.flatMap(({ sourceUri, content }) =>
           sourceUri === null ? [] : [{ sourceUri, content }],
         ),
       );
+      // 設定・筋を再読し、その間に変わり得る木と保存本文は元の行に照らす。
+      const verified = await readContext();
       if (
-        !(await verify()) ||
+        !verified?.ok ||
+        verified.input.planDigest !== input.planDigest ||
+        !current() ||
+        !(await verifySource()) ||
         !current() ||
         input.customInstruction !== instruction() ||
-        phase.sceneTimeIndex !== usePhaseStore.getState().sceneTimeIndex ||
-        phaseResolutionMode !== readAiPhaseModeValue(usePhaseStore.getState())
+        phaseResolutionMode !== mode()
       )
         return changed;
       const external = conflicts();
@@ -318,7 +377,7 @@ export async function collectPlotReviewMaterial(
       return {
         ok: true,
         input,
-        estimate: estimatePlotReviewInput(input),
+        estimate,
         recheck,
         units: {
           snapshot,
@@ -335,7 +394,7 @@ export async function collectPlotReviewMaterial(
       } as const;
     } catch {
       const external = current() ? conflicts() : [];
-      return external.length ? blocked(external) : changed;
+      return external.length ? blocked(external) : readFailed;
     } finally {
       lease?.release();
     }

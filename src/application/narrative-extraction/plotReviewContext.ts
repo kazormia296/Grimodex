@@ -1,3 +1,12 @@
+import type { JSONContent } from "@tiptap/core";
+import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import {
+  findEffectiveOverridePhase,
+  resolveApplicablePhases,
+} from "@/../electron/shared/readDomain/features/codex/context/resolveApplicablePhases";
+import { mentionIdsInDocs } from "@/../electron/shared/readDomain/lib/prosemirror";
+import { resolveAiPhaseMode } from "@/features/codex/context/aiPhaseResolution";
+import { isCodexMentionAttrs } from "@/features/codex/context/codexMentionText";
 import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import { detailValueToPlainText } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 import {
@@ -22,7 +31,6 @@ import {
   type PlotThreadRow,
 } from "@/features/plot-threads/api";
 import type { ExistingPlotThreadRef } from "@/features/plot-threads/extraction/existingThreadMatcher";
-import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import type {
   PlotThreadHypothesisPayload,
   PlotThreadMarkerCandidate,
@@ -35,6 +43,7 @@ import {
 } from "./d4CodexSelection";
 import type { D4PlotReviewUnitsInput } from "./d4PlotReviewUnits";
 import { D4_SEND_LIMITS } from "./d4SendLimits";
+import { buildD4SourceSnapshot, type D4SourceInput } from "./d4Source";
 
 type Thread = Pick<PlotThreadRow, "projectId" | "id" | "version" | "name">;
 type Link = Pick<
@@ -76,14 +85,88 @@ export function belongsToProject(row: object, projectId: string) {
   return !("projectId" in row) || row.projectId === projectId;
 }
 
+type PhaseContext = Pick<
+  D4CodexSelectionInput,
+  "sceneTimeIndex" | "phaseResolutionMode"
+>;
+
+function visibleNames(
+  sceneIds: readonly string[],
+  entries: Entry[],
+  phases: D4CodexSelectionInput["phases"],
+  { sceneTimeIndex, phaseResolutionMode }: PhaseContext,
+) {
+  const names = new Map(entries.map(({ id, name }) => [id, name]));
+  if (!names.size) return names;
+  const resolutionMode = resolveAiPhaseMode(phaseResolutionMode);
+  if (resolutionMode.kind !== "resolved") return new Map<string, string>();
+  const byEntry = new Map<string, (typeof phases)[number][]>();
+  for (const phase of phases) {
+    const list = byEntry.get(phase.entryId) ?? [];
+    list.push(phase);
+    byEntry.set(phase.entryId, list);
+  }
+  for (const sceneId of sceneIds) {
+    const { hidden, anchor } = decideCodexAiVisibility({
+      entries,
+      phases,
+      sceneId,
+      sceneTimeIndex,
+      resolutionMode,
+    });
+    for (const id of hidden) names.delete(id);
+    // 会話の解決が飛ばす非公開の段階も、筋の項目選別と同じく閉じる。
+    for (const [id, list] of byEntry) {
+      if (!names.has(id)) continue;
+      const applicable = resolveApplicablePhases({
+        phases: list,
+        index: sceneTimeIndex,
+        mode: resolutionMode.mode,
+        anchor,
+      });
+      if (
+        findEffectiveOverridePhase(applicable, "contextModeOverride")
+          ?.contextModeOverride === "hidden"
+      )
+        names.delete(id);
+    }
+  }
+  return names;
+}
+
+function projectMentions(content: string, names: ReadonlyMap<string, string>) {
+  if (!content.includes('"mention"') && !content.includes("\\u"))
+    return content;
+  const doc: JSONContent = JSON.parse(content);
+  function visit(node: JSONContent) {
+    if (node.type === "mention") {
+      const id: unknown = node.attrs?.id;
+      const name =
+        isCodexMentionAttrs(node.attrs) &&
+        typeof id === "string" &&
+        id &&
+        names.get(id);
+      if (name) node.attrs = { id, label: name };
+      else {
+        // 写しだけで空の親文字に置換し、平文は空、元の文書での占有幅は一つに保つ。
+        node.type = "ruby";
+        node.attrs = { base: "" };
+      }
+    } else node.content?.forEach(visit);
+  }
+  visit(doc);
+  return JSON.stringify(doc);
+}
+
 export async function readPlotReviewContext(
   projectId: string,
-  snapshot: NarrativeCorpusSnapshot,
+  source: D4SourceInput,
   options: Pick<
     PlotReviewInput,
     "language" | "customInstruction" | "capsMaxOutputTokens"
   >,
-  phase: Pick<D4CodexSelectionInput, "sceneTimeIndex" | "phaseResolutionMode">,
+  phase: PhaseContext,
+  coverage: D4PlotReviewUnitsInput["coverage"],
   services: PlotReviewContextServices,
 ) {
   const rows = await services.listCodexEntriesForContext(projectId);
@@ -149,9 +232,28 @@ export async function readPlotReviewContext(
       details: details.get(id) ?? [],
     }),
   );
+  const mentioned = new Set(
+    mentionIdsInDocs(source.rows.map((r) => r.content)),
+  );
+  const names = visibleNames(
+    source.sceneIds,
+    rows.filter((row) => mentioned.has(row.id)),
+    phases.filter((p) => mentioned.has(p.entryId)),
+    phase,
+  );
+  const result = await buildD4SourceSnapshot({
+    ...source,
+    rows: source.rows.map((row) => ({
+      ...row,
+      content: projectMentions(row.content, names),
+    })),
+  });
+  if (!result.ok) return result;
+  const { snapshot } = result;
   const threads = await services.listPlotThreads(projectId);
   if (threads.some((t) => t.projectId !== projectId)) return null;
   const links = await services.listPlotThreadLinks(projectId);
+  if (links.some((link) => !belongsToProject(link, projectId))) return null;
   const existingThreadNames = threads.map((t) => t.name);
   const { scenes, codexEntries, digest, counts } = await selectD4CodexEntries({
     scenes: snapshot.documents.map((d) => ({
@@ -178,9 +280,21 @@ export async function readPlotReviewContext(
     detailPlainText: detailValueToPlainText,
     budget: D4_SEND_LIMITS,
     extraCoverage: {
-      existingThreadNames,
-      language: options.language,
-      customInstruction: options.customInstruction,
+      ...options,
+      coverage,
+      index: Array.from(phase.sceneTimeIndex.readingOrder.keys(), (id) => [
+        id,
+        phase.sceneTimeIndex.explicitStoryOrder.get(id),
+      ]),
+      threads: threads.map(({ id, name, version }) => [id, name, version]),
+      links: links.map(({ id, threadId, version, nodeId, phaseType }) => [
+        id,
+        threadId,
+        version,
+        nodeId,
+        phaseType,
+      ]),
+      entryVersions: rows.map((row) => row.version),
       versions: snapshot.documents.map((d) => d.origin.sourceVersion),
       entries,
       phases,
@@ -201,7 +315,7 @@ export async function readPlotReviewContext(
       detailsExcluded: counts.detailsExcluded,
     },
   };
-  return { input, threads, links };
+  return { ok: true, input, threads, links, snapshot } as const;
 }
 
 type RowIdentity = { id: string; version: number };
@@ -212,7 +326,6 @@ type Marker = {
 };
 
 export function buildPlotReviewCatalog(
-  projectId: string,
   threads: Thread[],
   links: Link[],
   sceneDocumentRefs: D4PlotReviewUnitsInput["sceneDocumentRefs"],
@@ -230,7 +343,7 @@ export function buildPlotReviewCatalog(
   }
   for (const link of links) {
     const thread = byId.get(link.threadId);
-    if (!thread || !belongsToProject(link, projectId)) return null;
+    if (!thread) return null;
     const documentRef = sceneDocumentRefs.get(link.nodeId);
     if (!documentRef) continue;
     if (link.version === undefined) return null;
