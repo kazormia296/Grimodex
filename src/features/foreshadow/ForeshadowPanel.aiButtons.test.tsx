@@ -228,16 +228,40 @@ it("離れた印の間は省き、隣り合う印や段落を保つ。前後が�
   );
 });
 
-it("空の段落や改行だけを挟む印の間に省略の印を入れない", async () => {
-  h.body.mockResolvedValue(
-    saved(
-      paragraph(marked("一"), { type: "hardBreak" }, marked("二")),
-      paragraph(),
-      paragraph(marked("三")),
-    ),
-  );
-  await click();
-  expect(excerpt()).toBe("<<<Setup の文>>>\n一\n二\n三");
+describe("改行だけの部分", () => {
+  const lineBreak = { type: "hardBreak" };
+  const blank = [paragraph(lineBreak), paragraph(lineBreak, lineBreak)];
+
+  it("印の間に省略の印を入れず、前後の見出しも出さない", async () => {
+    h.body.mockResolvedValue(
+      saved(
+        ...blank,
+        paragraph(marked("一"), lineBreak, marked("二")),
+        paragraph(),
+        paragraph(marked("三"), lineBreak),
+        ...blank,
+        paragraph(lineBreak, marked("四")),
+        ...blank,
+      ),
+    );
+    await click();
+    expect(excerpt()).toBe("<<<Setup の文>>>\n一\n二\n三\n四");
+  });
+
+  it("印が改行だけなら送らず評価失敗を通知する", async () => {
+    h.body.mockResolvedValue(
+      saved(
+        paragraph(text("前")),
+        paragraph({ ...lineBreak, marks }),
+        paragraph({ ...lineBreak, marks }),
+      ),
+    );
+    await click();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      "AI評価の取得に失敗しました",
+    );
+  });
 });
 
 describe("本文中のビート", () => {

@@ -89,9 +89,11 @@ function setupExcerpt(
   const doc: JSONContent = JSON.parse(withoutSceneBeats(req.content));
   if (doc.type !== "doc") throw new Error("invalid-setup-document");
   const parts = splitSetup(doc, req.setupId);
-  // 分割した段落の終端に変換が補った改行だけを外す。本文の空白は削らない。
-  const read = ({ node }: SetupPart) =>
-    prosemirrorToSceneText(JSON.stringify(node), names).replace(/\n$/, "");
+  // 改行だけの部分は空とみなす。文のある部分は、変換が終端に補った改行だけを外す。
+  const read = ({ node }: SetupPart) => {
+    const text = prosemirrorToSceneText(JSON.stringify(node), names);
+    return /[^\n]/.test(text) ? text.replace(/\n$/, "") : "";
+  };
   let marked = "";
   let skipped = false;
   for (const part of parts) {
