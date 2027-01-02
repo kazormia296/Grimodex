@@ -1191,7 +1191,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           ),
         );
       }
-      await get().loadSetups(foreshadowId);
+      await reloadShownSetups(foreshadowId);
     };
 
     try {
@@ -1234,7 +1234,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           publishAuthoritativeForeshadowRows([row]);
           await writeSetupBody(body, row, setupId);
         }
-        await get().loadSetups(foreshadowId);
+        await reloadShownSetups(foreshadowId);
         // Restore candidate to proposeResults at original index
         set((s) => {
           const list = [...(s.proposeResults[foreshadowId] ?? [])];
@@ -1331,7 +1331,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         {
           row,
           setupId: setupPayload.id,
-          reload: get().loadSetups,
+          reload: reloadShownSetups,
           select: { from, to: setupPayload.toPos },
           nextDoc: () =>
             insertForeshadowText(editor, state, suggestedText, {
@@ -1350,7 +1350,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         snapshotType: "auto",
       });
 
-      await get().loadSetups(foreshadowId);
+      await reloadShownSetups(foreshadowId);
 
       set((s) => ({
         proposeResults: {
@@ -1400,7 +1400,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         sceneVersion = (await writeInsertedBody(body, before, { deleted: row }))
           .version;
         await recordForeshadowMarkBake(capSceneId);
-        await get().loadSetups(foreshadowId);
+        await reloadShownSetups(foreshadowId);
         set((s) => {
           const list = [...(s.proposeResults[foreshadowId] ?? [])];
           list.splice(capIdx, 0, capCandidate);
@@ -1430,11 +1430,11 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
             row: created.foreshadow,
             setupId: setupPayload.id,
             nextDoc: () => after,
-            reload: get().loadSetups,
+            reload: reloadShownSetups,
           })
         ).version;
         await recordForeshadowMarkBake(capSceneId);
-        await get().loadSetups(foreshadowId);
+        await reloadShownSetups(foreshadowId);
         set((s) => ({
           proposeResults: {
             ...s.proposeResults,
@@ -1538,16 +1538,18 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 /** 表示中の設置の一覧を読み直し、件数と見出しも合わせる。 */
 async function reloadShownSetups(foreshadowId: string) {
   await useForeshadowStore.getState().loadSetups(foreshadowId);
-  useForeshadowStore.setState((state) => ({
-    items: state.items.map((item) =>
-      item.id === foreshadowId
-        ? buildForeshadowsWithLabels(
-            [item],
-            state.setupsByForeshadowId[foreshadowId] ?? [],
-          )[0]!
-        : item,
-    ),
-  }));
+  useForeshadowStore.setState((state) => {
+    const setups = state.setupsByForeshadowId[foreshadowId];
+    // 一度も読めていない一覧からは、件数を決めない。
+    if (!setups) return state;
+    return {
+      items: state.items.map((item) =>
+        item.id === foreshadowId
+          ? buildForeshadowsWithLabels([item], setups)[0]!
+          : item,
+      ),
+    };
+  });
 }
 
 setAuthoritativeForeshadowRowsSink((rows, setupsMoved) => {

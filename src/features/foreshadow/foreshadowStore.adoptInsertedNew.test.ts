@@ -220,7 +220,7 @@ describe("adoptInsertedNewSetup", () => {
     mockSaveForeshadowAnchors.mockClear();
     mockSaveSceneContent.mockClear();
     mockCreateRevision.mockClear();
-    mockLoadSetups.mockClear();
+    mockLoadSetups.mockReset().mockResolvedValue([]);
     mockCreateForeshadowSetup.mockImplementation(async (setup, version) => ({
       setup,
       foreshadow: makeForeshadowItem(version + 1),
@@ -495,6 +495,37 @@ describe("adoptInsertedNewSetup", () => {
       [setupId(), 1],
       [setupId(), 3],
     ]);
+  });
+
+  it("採用・取り消し・やり直しの後に、一覧と件数と見出しがそろう", async () => {
+    const shown = () => {
+      const { items, setupsByForeshadowId } = useForeshadowStore.getState();
+      const { setupCount, label } = items[0]!;
+      return [setupsByForeshadowId["f-1"]?.length, setupCount, label];
+    };
+    mockLoadSetups.mockImplementation(async () =>
+      mockCreateForeshadowSetup.mock.calls.length >
+      mockDeleteSetup.mock.calls.length
+        ? [{ id: setupId(), foreshadowId: "f-1", strength: "moderate" }]
+        : [],
+    );
+    await adopt();
+    expect(shown()).toEqual([1, 1, "seeded"]);
+    await history().undo();
+    expect(shown()).toEqual([0, 0, "planned"]);
+    await history().redo();
+    expect(shown()).toEqual([1, 1, "seeded"]);
+  });
+
+  it("一覧を一度も読めていない時は、件数と見出しを変えない", async () => {
+    useForeshadowStore.setState({
+      items: [{ ...makeForeshadowItem(), setupCount: 3, label: "seeded" }],
+    });
+    mockLoadSetups.mockRejectedValueOnce(new Error("読めない"));
+    await adopt();
+    const { items, setupsByForeshadowId } = useForeshadowStore.getState();
+    expect(setupsByForeshadowId["f-1"]).toBeUndefined();
+    expect(items[0]).toMatchObject({ setupCount: 3, label: "seeded" });
   });
 
   it("wrong sceneId のときは何も実行しない", async () => {
