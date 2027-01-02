@@ -35,6 +35,7 @@ vi.mock("@/features/semantic-search/sceneIndexAfterSave", () => ({
   scheduleCommittedSceneIndex: vi.fn(),
 }));
 
+import "@/features/editor/persistSceneBody";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { RubyNode } from "@/features/editor/RubyNode";
