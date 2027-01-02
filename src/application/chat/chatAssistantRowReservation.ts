@@ -363,7 +363,8 @@ export function replacesOriginalReply(turn: {
 
 /**
  * 再生成した返答を残せたら、置き換える元の返答を消す（1 回だけ）。
- * `mayReplace` はその時点で書き込んでよいかを返す。
+ * `mayReplace` はその時点で書き込んでよいかを返す。消せた行は DB に無いので、消す間に設定などが
+ * 替わっていても画面から外す（表示中の会話かは `removeFromView` が確かめる）。
  */
 export function createAssistantReplacement(deps: {
   replacementMessageId: string | null;
@@ -380,7 +381,7 @@ export function createAssistantReplacement(deps: {
     try {
       await deps.deleteMessage(messageId);
       committed = true;
-      if (mayReplace()) deps.removeFromView(messageId);
+      deps.removeFromView(messageId);
     } catch (error) {
       deps.logFailure(error);
       if (mayReplace()) deps.notifyFailure();
