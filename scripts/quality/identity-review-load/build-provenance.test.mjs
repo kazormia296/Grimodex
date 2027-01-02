@@ -1156,7 +1156,7 @@ function fakeElectron({
   };
 }
 
-test("本測定は main の起動値と観測器を鍵の前に照合し、往復数だけを残す", async () => {
+test("本測定は鍵の前に起動を照合し、IPC が二件でも観測した一往復だけを記録する", async () => {
   await withRoot(async (root) => {
     for (const fault of [null, "env", "observer", "directory", "packaged"]) {
       const { cell, events } = await runFakeCell(root, {
@@ -1186,6 +1186,7 @@ test("本測定は main の起動値と観測器を鍵の前に照合し、往�
             if (source.includes("nir1IpcTrace"))
               return [
                 { command: "send_chat_message", completed: true, ok: true },
+                { command: "send_chat_message", completed: true, ok: true },
               ];
             return "0.0.0";
           },
@@ -1194,6 +1195,19 @@ test("本測定は main の起動値と観測器を鍵の前に照合し、往�
       assert.equal(events.includes("body"), !fault, fault);
       assert.equal(cell.status, fault ? "failed" : "completed", fault);
       assert.equal(cell.mastraRoundTrips, fault ? undefined : 1);
+      if (!fault) {
+        assert.equal(cell.ipc.commandCounts.send_chat_message, 2);
+        const egress = {
+          policyApplied: true,
+          sampleCount: 1,
+          socketCountMax: 1,
+          tcpSocketCountMax: 1,
+        };
+        assert.equal(
+          realCellStatus({ ...cell, egress }, { requestsSent: 2 }),
+          "mastra-count-mismatch",
+        );
+      }
       assert.ok(!JSON.stringify(cell).includes("GRIMODEX_MASTRA"));
     }
   });

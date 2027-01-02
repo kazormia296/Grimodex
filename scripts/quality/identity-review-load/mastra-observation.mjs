@@ -21,6 +21,7 @@ export function installMastraObservation(
         const call = current.getStore();
         if (!call || input.mode !== "generate")
           return runtime.runRoundTrip(input);
+        // 観測できるのは往復内の send だけ。同じ IPC で往復の外から直送した分は数えられない。
         call.started++;
         try {
           return await runtime.runRoundTrip({

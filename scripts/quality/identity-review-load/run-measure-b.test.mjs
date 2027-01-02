@@ -6,10 +6,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import process from "node:process";
@@ -19,6 +21,7 @@ import { test } from "node:test";
 import { URL } from "node:url";
 import { tsImport } from "tsx/esm/api";
 import { buildIsolatedLauncherEnv } from "./launch-measure-b.mjs";
+import { installMastraObservation } from "./mastra-observation.mjs";
 import { createEgressSampler } from "./egress-policy.mjs";
 import { BudgetStop, createGate } from "./ledger.mjs";
 import {
@@ -695,7 +698,6 @@ test("Codex 候補判定の送信ごとに Mastra の実往復を照合し、途
       else process.env[name] = original;
     });
   }
-  const { installMastraObservation } = await import("./mastra-observation.mjs");
   const { singleShotBackend } = await tsImport(
     "../../../electron/main/mastraSingleShot.ts",
     import.meta.url,
@@ -785,6 +787,172 @@ test("Codex 候補判定の送信ごとに Mastra の実往復を照合し、途
       );
     }
   });
+});
+
+function observeMessages() {
+  let invoke;
+  const ipc = { handle: (_, listener) => (invoke = listener) };
+  const modules = {
+    require: () => ({ runRoundTrip: ({ run, send }) => run(send) }),
+  };
+  const count = installMastraObservation(ipc, "main.cjs", modules);
+  const { runRoundTrip } = modules.require("mastra-agent.cjs");
+  const backend = async () => "ok";
+  const trip = (run = (send) => send(), send = backend) =>
+    runRoundTrip({ mode: "generate", run, send });
+  ipc.handle("grim:invoke", (_, _command, body) => body(trip, backend));
+  return { count, message: (body) => invoke({}, "send_chat_message", body) };
+}
+
+const normal = (trip) => trip();
+const double = (trip) =>
+  trip(async (send) => {
+    await send();
+    await send();
+  });
+const direct = (_, send) => send();
+
+for (const [name, bodies, expected] of [
+  ["一往復で二重送信", [double], 0],
+  [
+    "一つの IPC で二往復",
+    [
+      async (trip) => {
+        await trip();
+        await trip();
+      },
+    ],
+    0,
+  ],
+  ["正常と直送の並行", [normal, direct], 1],
+  ["二重送信と直送の並行", [double, direct], 0],
+]) {
+  test(`Mastra の照合：${name}は不一致で次の送信を拒む`, async () => {
+    const { count, message } = observeMessages();
+    await Promise.all(bodies.map(message));
+    assert.equal(count(), expected);
+    await assert.rejects(message(normal), /MASTRA_COUNT_MISMATCH/u);
+  });
+}
+
+for (const extra of [false, true]) {
+  test(`Mastra の照合：${extra ? "正常な往復に加えて開始だけの往復がある" : "送信後に往復が終わっていない"}場合は拒む`, async () => {
+    const { count, message } = observeMessages();
+    const pending = Promise.withResolvers();
+    let unfinished;
+    await message(async (trip) => {
+      if (extra) await trip();
+      unfinished = trip((send) => {
+        if (!extra) send();
+        return pending.promise;
+      });
+    });
+    pending.resolve();
+    await unfinished;
+    assert.equal(count(), 0);
+    await assert.rejects(message(normal), /MASTRA_COUNT_MISMATCH/u);
+  });
+}
+
+test("Mastra の照合：通信失敗と次の IPC の再送成功を一往復ずつ数える", async () => {
+  const { count, message } = observeMessages();
+  await assert.rejects(
+    message((trip) =>
+      trip(undefined, async () => {
+        throw new Error("429");
+      }),
+    ),
+    /429/u,
+  );
+  assert.equal(count(), 1);
+  assert.equal(await message(normal), "ok");
+  assert.equal(count(), 2);
+});
+
+test("共有 observer の読込前に Mastra の観測器が入り、createRequire した CJS の往復を数える", async () => {
+  await withTmp(async (dir) => {
+    // 子 process に require の差し替えを閉じ込め、Electron と共有 observer だけを代役にする。
+    const measure = path.join(dir, "measure");
+    mkdirSync(measure, { mode: 0o700 });
+    for (const file of [
+      "electron-observer-b.mjs",
+      "mastra-observation.mjs",
+      "plain-text-keystore.mjs",
+      "dispatch-block.mjs",
+    ])
+      copyFileSync(
+        path.join(import.meta.dirname, file),
+        path.join(measure, file),
+      );
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "electron", exports: "./electron.mjs" }),
+    );
+    writeFileSync(
+      path.join(dir, "electron.mjs"),
+      `
+      export const ipcMain = { handle(_, listener) { this.invoke = listener; } };
+      export const safeStorage = { getSelectedStorageBackend() {}, setUsePlainTextEncryption() {} };
+    `,
+    );
+    writeFileSync(
+      path.join(dir, "mastra-agent.cjs"),
+      "exports.runRoundTrip = ({ send }) => send();",
+    );
+    writeFileSync(
+      path.join(dir, "main.cjs"),
+      `
+      const { createRequire } = require("node:module");
+      const target = require("node:path").join(__dirname, "mastra-agent.cjs");
+      module.exports = createRequire(__filename)(target);
+    `,
+    );
+    mkdirSync(path.join(dir, "nir1-retrieval"));
+    writeFileSync(
+      path.join(dir, "nir1-retrieval/electron-observer.mjs"),
+      `
+      import assert from "node:assert/strict";
+      import { ipcMain } from "electron";
+      assert.equal(globalThis.idlMastraRoundTrips(), 0);
+      const { default: runtime } = await import("../main.cjs");
+      ipcMain.handle("grim:invoke", () => runtime.runRoundTrip({ mode: "generate", send: () => "ok" }));
+      assert.equal(await ipcMain.invoke({}, "send_chat_message"), "ok");
+      assert.equal(globalThis.idlMastraRoundTrips(), 1);
+    `,
+    );
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import assert from "node:assert/strict";
+      await import("./measure/electron-observer-b.mjs");
+      assert.equal(globalThis.idlMastraRoundTrips(), 1);
+    `,
+      ],
+      {
+        cwd: dir,
+        env: {
+          GRIMODEX_IDL_PLAIN_TEXT_KEYSTORE: "1",
+          GRIMODEX_USER_DATA_DIR: measure,
+          GRIMODEX_IDL_RUN_ROOT: dir,
+          GRIMODEX_NIR1_PRODUCTION_MAIN: path.join(dir, "main.cjs"),
+        },
+      },
+    );
+  });
+});
+
+test("本測定の結果は採用かつ観測した往復が正のときだけ mastra と記す", () => {
+  const source = readFileSync(
+    new URL("./run-measure-b.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    source.slice(source.indexOf("async function mainReal")),
+    /route:\s*status === "ok" && cell\.mastraRoundTrips > 0\s*\? "mastra"\s*: "unverified"/u,
+  );
 });
 
 test("本測定の採用条件：許した AI command だけ・送信回数が IPC と一致", () => {
