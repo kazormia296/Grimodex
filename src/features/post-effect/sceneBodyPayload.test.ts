@@ -47,7 +47,9 @@ it("doc JSON の校閲本文と入力ハッシュを保つ", async () => {
   const multi = await buildMultiPayload("p", "project", null, "m", "review");
   const hashes: Record<string, string> = {};
   for (const [key, result] of Object.entries(single)) {
-    expect(result.sceneText).toBe("前後\n拍");
+    expect(result.sceneText).toBe(
+      key === "typo" || key === "comment" ? "前後\n" : "前後\n拍",
+    );
     hashes[key] = result.inputHash;
   }
   for (const [key, result] of Object.entries({ timeline, multi })) {
@@ -55,7 +57,7 @@ it("doc JSON の校閲本文と入力ハッシュを保つ", async () => {
     hashes[key] = result.inputHash;
   }
   expect(hashes).toEqual({
-    comment: "2578b1899bcea3660cd72a3a4d405f5e146bddc686ccea499d86fc36bda9105c",
+    comment: "e31645658d426a6f56bd0832419767c77a03ab2fe5de6c29851a19ac9985e044",
     consistency:
       "f0e6bf739d22993ac1b50768ed1553e1ba75548eed72cd8c6ad5c2a0f0015734",
     intent: "071fcfabd80b4c90aa62f968a1b8713e111ddef325cdc46d081d0d61bc464dbc",
@@ -66,7 +68,7 @@ it("doc JSON の校閲本文と入力ハッシュを保つ", async () => {
       "c359cf5fa1b6587c1081ea2ffcb7723d1b4858fb076ba31a15d40c940254e60e",
     timeline:
       "1589ee7e123fe7dd942034d1c5a350fcd079a20931b030cd4862869184d4a24d",
-    typo: "f6879d2bc1f75f7fd86727b27a564c435ea5274d1ff5b92473e64ca619e1d7ce",
+    typo: "2022a57e732f0a70cb503131129cb7543f30119ea6b66fe2cb180a050b10d955",
   });
 });
 

@@ -30,6 +30,7 @@ import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { getCodexSemanticLinkEntryIds } from "@/features/codex/semanticLinks";
 import { prosemirrorToText } from "@/lib/prosemirror";
+import { readReaderSceneText } from "./readerSceneText";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import {
   computeInputHash,
@@ -41,7 +42,10 @@ import {
   readExposureInputs,
 } from "./consistencyExposureRead";
 import { kouetsuScopeSuffix } from "./customInstruction";
-import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  getAllProjectScenesInOrder,
+  useTreeStore,
+} from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { CodexPayloadEntry, SqliteSourceRevisionGuard } from "./types";
 import { TYPO_PROMPT_VERSION } from "./typoPayloadBuilder";
@@ -528,6 +532,7 @@ export interface MultiPayloadResult {
   scenes: MultiSceneEntry[];
   inputHash: string;
   excludedCount: number;
+  unreadableSceneTitles?: string[];
 }
 
 export async function getSqliteSourceRevision(): Promise<SqliteSourceRevisionGuard> {
@@ -546,19 +551,36 @@ export function getSceneIdsForScope(
   scopeType: "folder" | "project",
   scopeTargetId: string | null,
 ): string[] {
+  return getScenesForScope(nodes, scopeType, scopeTargetId).map((n) => n.id);
+}
+
+function getScenesForScope(
+  nodes: TreeNodeData[],
+  scopeType: "folder" | "project",
+  scopeTargetId: string | null,
+): TreeNodeData[] {
   if (scopeType === "project") {
-    return nodes.filter((n) => n.nodeType === "scene").map((n) => n.id);
+    return nodes.filter((n) => n.nodeType === "scene");
   }
-  const result: string[] = [];
+  const result: TreeNodeData[] = [];
   function walk(parentId: string) {
     for (const n of nodes) {
       if (n.parentId !== parentId) continue;
-      if (n.nodeType === "scene") result.push(n.id);
+      if (n.nodeType === "scene") result.push(n);
       else if (n.nodeType === "folder") walk(n.id);
     }
   }
   if (scopeTargetId) walk(scopeTargetId);
   return result;
+}
+
+/** 送る順は nodes の並びのまま変えず、画面に出す名前だけを木の表示の順にする。 */
+function titlesInTreeOrder(
+  nodes: TreeNodeData[],
+  scenes: Set<TreeNodeData>,
+): string[] {
+  const ordered = new Set([...getAllProjectScenesInOrder(nodes), ...scenes]);
+  return [...ordered].filter((n) => scenes.has(n)).map((n) => n.title);
 }
 
 export async function buildMultiPayload(
@@ -579,12 +601,24 @@ export async function buildMultiPayload(
     effectType === "consistency" ? await readExposureInputs(projectId) : null;
   const temporal = captureTemporalResolution();
   const nodes = useTreeStore.getState().nodes.map((node) => ({ ...node }));
-  const sceneIds = getSceneIdsForScope(nodes, scopeType, scopeTargetId);
+  const targets = getScenesForScope(nodes, scopeType, scopeTargetId);
 
   const payloadIds = new Set<string>();
   const scenes: MultiSceneEntry[] = [];
-  for (const sceneId of sceneIds) {
-    const { sceneText, semanticEntryIds } = await getSceneBodySnapshot(sceneId);
+  const unreadable = new Set<TreeNodeData>();
+  for (const target of targets) {
+    const sceneId = target.id;
+    const { sceneText, semanticEntryIds } =
+      effectType === "typo_detection"
+        ? {
+            sceneText: await readReaderSceneText(sceneId),
+            semanticEntryIds: [],
+          }
+        : await getSceneBodySnapshot(sceneId);
+    if (sceneText === null) {
+      unreadable.add(target);
+      continue;
+    }
     if (effectType === "consistency") {
       const codexPayload = await buildCodexPayload(
         projectId,
@@ -663,5 +697,12 @@ export async function buildMultiPayload(
     scope: `${scopeType}:${scopeTargetId ?? "all"}${kouetsuScopeSuffix(customInstruction)}${filtered ? crypto.randomUUID() : ""}`,
   });
 
-  return { scenes, inputHash, excludedCount };
+  return {
+    scenes,
+    inputHash,
+    excludedCount,
+    ...(unreadable.size > 0 && {
+      unreadableSceneTitles: titlesInTreeOrder(nodes, unreadable),
+    }),
+  };
 }
