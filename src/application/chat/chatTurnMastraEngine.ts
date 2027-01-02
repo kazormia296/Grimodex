@@ -102,6 +102,7 @@ interface EligibilityInput {
   provider: string | null | undefined;
   apiVariant?: string | null;
   resolvedEndpointId?: string | null;
+  endpointId?: string | null;
   agentOff?: boolean;
   chatSessionId: string | null;
   projectId: string | null;
@@ -217,7 +218,9 @@ function shouldUse(input: EligibilityInput): boolean {
       input.apiVariant,
       input.agentOff === true,
     ) ||
-    (input.provider === "openai-compatible" && !input.resolvedEndpointId) ||
+    (input.provider === "openai-compatible" &&
+      !input.resolvedEndpointId &&
+      !input.endpointId) ||
     !input.chatSessionId?.trim() ||
     !input.projectId ||
     (input.projectId === "default-project" && !input.projectLoaded) ||
@@ -374,6 +377,7 @@ export function createMastraTurnAttempt(
       provider: input.provider,
       apiVariant: input.route?.apiVariant,
       resolvedEndpointId: input.route?.resolvedEndpointId,
+      endpointId: input.route?.endpointId,
       agentOff: input.route?.surface === "chat",
       chatSessionId: input.chatSessionId,
       projectId: input.projectId,

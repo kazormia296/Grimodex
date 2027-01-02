@@ -381,6 +381,19 @@ describe("Mastra renderer turn admission", () => {
     expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(base);
   });
 
+  it("門が閉じた後は指定先だけある openai-compatible も従来経路へ回す", () => {
+    expect(
+      chatTurnMastraEngine.shouldUse({
+        ...eligibility,
+        provider: "openai-compatible",
+        toolProtocol: "native",
+        resolvedEndpointId: null,
+        endpointId: "x",
+        gateClosedObserved: true,
+      }),
+    ).toBe(false);
+  });
+
   it.each([null, "legacy", "v2"])(
     "AI のべりすとは native でも v1 以外（%s）を断る",
     (apiVariant) => {
@@ -3399,6 +3412,35 @@ describe("Mastra の道具だけの返答の保存", () => {
         resolvedToolProtocol: "native",
       });
       expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["x", null])(
+    "openai-compatible の解決済み ID がない時は指定先 %s の有無で経路を選ぶ",
+    async (endpointId) => {
+      const { setChatModelOverride } = useAiSettingsStore.getState();
+      setChatModelOverride("local-model", {
+        provider: "openai-compatible",
+        variant: "responses",
+        endpointId,
+      });
+      onTestFinished(() => setChatModelOverride(null));
+      const attempt = vi.spyOn(engine, "createMastraTurnAttempt");
+      await send();
+      expect(attempt.mock.calls[0]?.[0].route).toMatchObject({
+        provider: "openai-compatible",
+        toolProtocol: "native",
+        resolvedEndpointId: null,
+        endpointId,
+      });
+      if (endpointId === null) {
+        expect(mastraMocks.start).not.toHaveBeenCalled();
+        expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+      } else {
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+        expect(mastraMocks.start.mock.calls[0]![0].route.endpointId).toBe("x");
+        expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+      }
     },
   );
 
