@@ -34,6 +34,10 @@ import {
   type RelatedScenesBeginResponse,
 } from "./relatedScenesSearchWire.js";
 import {
+  MAX_REMOVED_FORESHADOW_ID_LENGTH,
+  MAX_REMOVED_FORESHADOW_MARKS,
+} from "./removedForeshadowMarks.js";
+import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
@@ -7719,6 +7723,45 @@ function requireNullableSceneBundleString(
   }
 }
 
+function requireRemovedForeshadowMarks(
+  payload: CommandArgs,
+  command: string,
+): void {
+  if (payload.removedForeshadowMarks === undefined) return;
+  const reject = (key: string, expected: string): never => {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected ${expected}`,
+    );
+  };
+  if (
+    command !== "save_scene_body_bundle" ||
+    payload.origin !== "human" ||
+    payload.includeSidecars !== true
+  ) {
+    reject("removedForeshadowMarks", "only on the author's own scene saves");
+  }
+  const removed = requireRecord(payload, "removedForeshadowMarks", command);
+  requireExactKeys(removed, ["setupIds", "foreshadowIds"], command);
+  for (const key of ["setupIds", "foreshadowIds"] as const) {
+    const ids = requireArray(removed, key, command);
+    if (
+      ids.length > MAX_REMOVED_FORESHADOW_MARKS ||
+      new Set(ids).size !== ids.length ||
+      !ids.every(
+        (id) =>
+          typeof id === "string" &&
+          id.length > 0 &&
+          id.length <= MAX_REMOVED_FORESHADOW_ID_LENGTH,
+      )
+    ) {
+      reject(
+        `removedForeshadowMarks.${key}`,
+        "a bounded list of distinct non-empty ids",
+      );
+    }
+  }
+}
+
 function requireSceneBodyBundlePayload(
   payload: CommandArgs,
   command:
@@ -7760,6 +7803,7 @@ function requireSceneBodyBundlePayload(
     });
   }
   requireBoolean(payload, "includeSidecars", command);
+  requireRemovedForeshadowMarks(payload, command);
   requireNonEmptyString(payload, "updatedAt", command);
   if (payload.baseVersion !== undefined && payload.baseVersion !== null) {
     const baseVersion = requireNumber(payload, "baseVersion", command);

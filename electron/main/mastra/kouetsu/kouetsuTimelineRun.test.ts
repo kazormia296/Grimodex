@@ -1,29 +1,33 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  parseKouetsuTimeline,
-  runKouetsuTimeline,
-} from "./kouetsuTimelineRun.js";
+import { parseKouetsuReply } from "./kouetsuSceneResult.js";
+import { runKouetsuTimeline } from "./kouetsuTimelineRun.js";
 
-describe("parseKouetsuTimeline", () => {
+describe("parseKouetsuReply: timeline_consistency", () => {
   it("時系列の関係と原因の場面を保持する", () => {
     const findings = [
       { found_text: "B", relation: "before", cause_scene_id: "a" },
     ];
-    expect(parseKouetsuTimeline(JSON.stringify({ findings }))).toEqual({
+    expect(
+      parseKouetsuReply("timeline_consistency", JSON.stringify({ findings })),
+    ).toEqual({
       findings,
     });
   });
 
   it("空オブジェクトだけなら指摘なしとする", () => {
-    expect(parseKouetsuTimeline("{}")).toEqual({ findings: [] });
+    expect(parseKouetsuReply("timeline_consistency", "{}")).toEqual({
+      findings: [],
+    });
   });
 
   it.each([{ relation: [] }, { cause_scene_id: 1 }, { note: false }])(
-    "時系列の任意項目も型を検査する: %j",
+    "時系列の型が違う任意項目だけを外す: %j",
     (fields) => {
       const raw = JSON.stringify({ findings: [{ title: "所見", ...fields }] });
-      expect(() => parseKouetsuTimeline(raw)).toThrow("invalid_result");
+      expect(parseKouetsuReply("timeline_consistency", raw)).toEqual({
+        findings: [{ title: "所見" }],
+      });
     },
   );
 });

@@ -1,13 +1,19 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
-import { projectSettings, projects, treeNodes } from "@/db/schema";
+import {
+  codexEntries,
+  projectSettings,
+  projects,
+  treeNodes,
+} from "@/db/schema";
 import {
   isBodyMentionIndexReady,
   matcherHash,
   readBodyMentionFingerprint,
   recordBodyMentionScans,
 } from "./bodyMentionIndexState";
+import { rescanMatcherGuard } from "./mentionRescanSource";
 
 const PROJECT_ID = "body-mention-index-state-test";
 const entries = [
@@ -114,6 +120,46 @@ describe("body mention index state", () => {
       before = await readBodyMentionFingerprint(PROJECT_ID, entries);
       await recordBodyMentionScans(PROJECT_ID, before, scans);
       expect(await isBodyMentionIndexReady(PROJECT_ID, entries)).toBe(true);
+    }
+  });
+
+  it("版か項目の組が走査の時と違えば、印を書かずに false を返す", async () => {
+    await insertScene("scene-1");
+    await db
+      .insert(codexEntries)
+      .values({ ...entries[0]!, projectId: PROJECT_ID, aliases: "[]" });
+    const [target] = await db
+      .select()
+      .from(codexEntries)
+      .where(eq(codexEntries.projectId, PROJECT_ID));
+    const scanned = [target!];
+    const guard = rescanMatcherGuard(PROJECT_ID, scanned);
+    const fingerprint = await readBodyMentionFingerprint(PROJECT_ID, scanned);
+    const scan = (version: number) => ({
+      sceneId: "scene-1",
+      version,
+      updatedAt: "2026-07-13T00:00:01.000Z",
+    });
+    const write = (version: number) =>
+      recordBodyMentionScans(PROJECT_ID, fingerprint, [scan(version)], guard);
+    const ready = () => isBodyMentionIndexReady(PROJECT_ID, scanned);
+    try {
+      expect(await write(2)).toBe(false);
+      const rename = (name: string) =>
+        db
+          .update(codexEntries)
+          .set({ name })
+          .where(eq(codexEntries.id, target!.id));
+      await rename("次郎");
+      expect(await write(1)).toBe(false);
+      expect(await ready()).toBe(false);
+      await rename(target!.name);
+      expect(await write(1)).toBe(true);
+      expect(await ready()).toBe(true);
+    } finally {
+      await db
+        .delete(codexEntries)
+        .where(eq(codexEntries.projectId, PROJECT_ID));
     }
   });
 

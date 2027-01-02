@@ -9,6 +9,7 @@ import {
   getAgentToolCallBudgetForContext,
   getToolTokenBudgetForContext,
 } from "@/features/chat/agent/modelLimits";
+import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
 
@@ -72,12 +73,16 @@ export function createDraftStream(
 export function normalTurnLoopOptions(
   prompts: ChatEnglishPromptPort,
   language: "ja" | "en",
-  contextWindow: number,
+  route: ResolvedChatTurnRoute | null | undefined,
 ) {
+  const contextWindow = route?.contextWindow ?? 0;
   const control = prompts.agentControl(language);
   return {
     fullyInjectedIds: [],
-    tokenBudget: getToolTokenBudgetForContext(contextWindow),
+    tokenBudget: getToolTokenBudgetForContext(
+      contextWindow,
+      route?.outputBudget.responseReservationTokens ?? 0,
+    ),
     maxToolCalls: getAgentToolCallBudgetForContext(contextWindow),
     contextWindow,
     language,

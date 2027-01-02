@@ -195,6 +195,37 @@ it("預かりの鍵が一致する1回だけ開始し、決着の時点で許可
   expect(settled.stillApproved()).toBe(false);
 });
 
+it.each(["rejected", "approved"] as const)(
+  "切り出しでは承認の回答だけが照合前に列を取り、停止なら発行しない: %s",
+  async (decision) => {
+    const f = await fixture();
+    const beforeApproval = vi.fn(async () => f.mastra.close("stopped"));
+    const wait = await f.mastra.begin(...args, {
+      detached: true,
+      beforeApproval,
+    });
+    const interactionId = await wait?.opened;
+    if (!interactionId || !wait) throw new Error("承認待ちなし");
+    expect(beforeApproval).not.toHaveBeenCalled();
+    expect(f.wiring.answer({ ...scope, interactionId, decision })).toBe(
+      "accepted",
+    );
+    const result = await wait.completion;
+    expect(result.result.kind).toBe(
+      decision === "approved" ? "aborted" : "rejected",
+    );
+    expect(beforeApproval).toHaveBeenCalledTimes(
+      decision === "approved" ? 1 : 0,
+    );
+    expect(result.grant).toBeUndefined();
+    expect(f.recorder.updateToolCall).not.toHaveBeenCalledWith(
+      "run",
+      call,
+      expect.objectContaining({ capabilityState: "issued" }),
+    );
+  },
+);
+
 it("開く前の拒否でも両段を解き、待ちを登録しない", async () => {
   const f = await fixture();
   vi.mocked(f.recorder.openApproval).mockRejectedValueOnce(new Error());

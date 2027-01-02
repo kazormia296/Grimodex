@@ -3,7 +3,9 @@ import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { EditorState } from "@tiptap/pm/state";
 import { loadAuthorshipSpans } from "@/features/attribution/api";
 import { prepareAuthorshipFallback } from "@/features/editor/anchorLoads";
+import { addMissingForeshadowMarks } from "@/features/editor/document/sceneSidecars";
 import { getEditorExtensions } from "@/features/editor/extensions";
+import { loadForeshadowAnchors } from "@/features/foreshadow/saveAnchors";
 import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
@@ -372,8 +374,9 @@ export async function autoApplyProseProposal(
     } else {
       insertPos = doc.content.size;
     }
-    // 途中の保存を版の条件で検出できるよう、作者の行は本文と版より後に読む。
+    // 途中の保存を版の条件で検出できるよう、作者と伏線の行は本文と版より後に読む。
     const spans = await loadAuthorshipSpans(sceneId);
+    const foreshadowMarks = await loadForeshadowAnchors(sceneId);
 
     // Build the prose as new paragraph node(s) with the `authorship`
     // (source='ai') mark BAKED INTO the text nodes. Marking by node construction —
@@ -399,6 +402,7 @@ export async function autoApplyProseProposal(
     const tr = state.tr;
     // 元の位置に印を重ねる手順も、段落の挿入と一緒に再生できるようにする。
     prepareAuthorshipFallback(doc, spans)?.(tr);
+    addMissingForeshadowMarks(tr, foreshadowMarks);
     tr.insert(insertPos, paragraphs);
     return { tr, nextDoc: state.apply(tr).doc };
   };

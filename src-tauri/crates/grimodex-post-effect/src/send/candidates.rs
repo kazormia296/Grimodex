@@ -1,20 +1,10 @@
-use super::*;
+use serde_json::Value;
+
+use super::{PostEffectReject, PostEffectReject::InvalidResult};
 use crate::{
     consistency_candidates, finding_candidates, impact_candidates, intra_candidates,
-    typo_candidates, SceneResult,
+    typo_candidates, PostEffectAuditContext, ScenePayload, SceneResult,
 };
-
-impl Scene {
-    pub(super) fn candidates(
-        &self,
-        parsed: Value,
-        model: &str,
-        material: Option<&str>,
-    ) -> Result<SceneResult, PostEffectReject> {
-        let rows = rows(&self.context.effect_type, parsed)?;
-        convert(&self.context, &self.input, rows, model, material)
-    }
-}
 
 pub(super) fn rows(effect: &str, parsed: Value) -> Result<Vec<Value>, PostEffectReject> {
     let field = match effect {

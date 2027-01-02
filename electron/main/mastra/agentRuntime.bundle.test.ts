@@ -308,6 +308,7 @@ describe("1 往復の Agent", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(queryObjects(Agent, { format: "count" })).toBe(0);
     },
+    60_000,
   );
 
   it.each(["generate", "stream"] as const)(

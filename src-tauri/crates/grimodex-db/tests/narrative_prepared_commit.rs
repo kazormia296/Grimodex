@@ -1368,6 +1368,7 @@ fn actual_scene_writer_invalidates_prepared_commit_on_scene_body_change() -> any
             annotation_anchors: vec![],
             beat_mentions: vec![],
             beat_pov_overrides: vec![],
+            removed_foreshadow_marks: None,
             doc_content_size: 2,
         },
     )?;

@@ -63,6 +63,8 @@ import type { ChatScope } from "@/features/chat/chatScope";
 import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
+import type { ChatSummary } from "../../chatTypes";
+import { collectConversationSummary } from "./conversationSummarySource";
 import {
   assertCodexContextModes,
   CodexContextReadError,
@@ -151,6 +153,7 @@ export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   listPinnedSnippets: (
     sessionId: string,
   ) => Promise<PinnedSnippetEntryWithData[]>;
+  listSummaries: (sessionId: string) => Promise<ChatSummary[]>;
   listContextDetails: (entryIds: string[]) => Promise<
     Array<{
       entryId: string;
@@ -194,6 +197,7 @@ export function createNonSceneContextSourceDeps(
     buildAggregatedScene: async () => null,
     listPinnedCodex: async () => [],
     listPinnedSnippets: async () => [],
+    listSummaries: async () => [],
     listContextDetails: async () => [],
     loadMapBoardMarkdown: async () => undefined,
     ...overrides,
@@ -1408,6 +1412,11 @@ export async function collectNonSceneContext(
   ]);
   if (focusSubject?.kind === "codex") explicitIds.add(focusSubject.entry.id);
   if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
+  const conversationSummary = await collectConversationSummary(
+    request,
+    deps.listSummaries,
+    diagnostics,
+  );
   const context: NonSceneContextCollection = {
     promptInput: {
       approvedCodexRanker,
@@ -1442,6 +1451,7 @@ export async function collectNonSceneContext(
         request.sessionStableContextInitialized === true,
       focusSubject,
       activeTabContent,
+      conversationSummary,
       lang: project?.language ?? "ja",
       mapBoardMarkdown,
       mapBoardId:

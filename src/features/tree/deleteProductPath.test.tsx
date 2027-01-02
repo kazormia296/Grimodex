@@ -5,7 +5,15 @@
  * 削除の本体の細部は treeStore.deleteNode.test.ts で扱う（ここは経路の結びつきだけ）。
  */
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import * as api from "./api";
 import { useTreeStore } from "./treeStore";
 import { installDeleteConfirmGate } from "./installDeleteConfirmGate";
@@ -97,6 +105,14 @@ const SCENE = {
   createdAt: "2026-01-01T00:00:00Z",
   updatedAt: "2026-01-01T00:00:00Z",
 };
+
+// 確認の画面は最初に使う時に読み込む。その時間を、画面を待つ時間に入れない。
+beforeAll(async () => {
+  await Promise.all([
+    import("./deleteRevealGate"),
+    import("./deleteRevealCount"),
+  ]);
+}, 60_000);
 
 beforeEach(() => {
   listEventsMock.mockReset();

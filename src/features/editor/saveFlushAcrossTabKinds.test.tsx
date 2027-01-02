@@ -21,6 +21,7 @@ import {
   hasPendingWriteBack,
 } from "@/features/external-mount/writeBack";
 import { useProjectStore } from "@/features/project/projectStore";
+import { registerDeleteConfirmGate } from "@/features/tree/deleteConfirmGate";
 import { SceneEditor } from "@/features/tree/SceneEditor";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -782,6 +783,52 @@ it.each(["保存後", "追記後"])(
     }
   },
 );
+
+/** 削除を受けた時点で保存されていた本文を控える。 */
+function watchDeletion({ invoke, storage }: View) {
+  const bodies: string[] = [];
+  const original = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command, args) => {
+    if (command !== "tree_node_delete") return original(command, args);
+    bodies.push(docText(storage.row.content));
+    return { ok: true, value: { deletedIds: [id] } as never };
+  });
+  registerDeleteConfirmGate(async () => true);
+  return bodies;
+}
+
+it("変換の途中で削除すると、打った所まで保存してから削除する", async () => {
+  const view = await tabs("database");
+  const bodies = watchDeletion(view);
+  fireEvent.compositionStart(view.editor.view.dom);
+  append(view.editor, "変換中");
+  expect(view.editor.view.composing).toBe(true);
+  await act(async () => {
+    expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
+  });
+  expect(bodies).toEqual([latest + "変換中"]);
+});
+
+it("食い違いの帯が出ている間は削除を始めず、文を選んだ後に削除する", async () => {
+  const view = await tabs("database");
+  const bodies = watchDeletion(view);
+  view.storage.outsideWrite({ content: doc("外の文") });
+  await act(() => feed(id));
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  await act(async () => {
+    expect(await useTreeStore.getState().deleteNode(id)).toBe(false);
+  });
+  expect(bodies).toEqual([]);
+  expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  expect(view.editor.getText()).toBe(latest);
+  await act(async () =>
+    fireEvent.click(screen.getByTestId("external-edit-keep")),
+  );
+  await act(async () => {
+    expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
+  });
+  expect(bodies).toEqual([latest]);
+});
 
 it.each([...sources, "外部の通知2行"] as const)(
   "%s：本文の読取り中は入力を受け付けず、反映後に追記して保存できる",

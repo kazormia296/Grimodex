@@ -541,13 +541,16 @@ function SynopsisEditor({
   const dirtyRef = useRef(false);
   const saveOwnerRef = useRef(Symbol(`map-scene-synopsis:${nodeId}`));
   const saveKey = `map-scene-synopsis\u0000${nodeId}`;
+  const openSaveKeyRef = useRef<string | null>(null);
   const statusColor =
     STATUS_COLORS[d.status ?? "outline"] ?? STATUS_COLORS.outline;
   const statusCode = STATUS_CODES[d.status ?? "outline"] ?? "OU";
 
   useEffect(() => {
     textareaRef.current?.focus();
+    openSaveKeyRef.current = saveKey;
     return () => {
+      openSaveKeyRef.current = null;
       // React cleanup cannot await. The shared synopsis registry starts the
       // pending write immediately and exposes it to strict quiescence.
       void flushPendingSynopsisSave(saveKey).catch(() => {});
@@ -586,6 +589,7 @@ function SynopsisEditor({
             t("tree.synopsis.saveFailed", "Synopsis の保存に失敗しました"),
           );
         },
+        isOpen: () => openSaveKeyRef.current === saveKey,
       });
     },
     [onCommit, saveKey, t],

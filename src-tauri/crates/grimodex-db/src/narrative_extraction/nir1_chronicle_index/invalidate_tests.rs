@@ -588,6 +588,7 @@ fn x15_ir_freshness_after_a_body_save_leaves_the_graph_index_clean() {
             annotation_anchors: vec![],
             beat_mentions: vec![],
             beat_pov_overrides: vec![],
+            removed_foreshadow_marks: None,
             doc_content_size: 0,
         },
     )

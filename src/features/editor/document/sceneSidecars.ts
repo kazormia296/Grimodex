@@ -1,5 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import type { Node } from "@tiptap/pm/model";
+import { EditorState, type Transaction } from "@tiptap/pm/state";
 import * as attributionApi from "@/features/attribution/api";
 import * as foreshadowApi from "@/features/foreshadow/saveAnchors";
 import * as annotationApi from "@/features/post-effect/api";
@@ -60,6 +61,8 @@ export async function loadSceneSidecars(
   return resolveAnchorLoads(spansR, foreshadowR, annotationR);
 }
 
+type ForeshadowMarks = ResolvedAnchorLoads["foreshadowMarks"];
+
 const foreshadowMarkKey = (name: string, attrs: Record<string, unknown>) =>
   `${name}:${name === "foreshadowSetup" ? attrs.setupId : attrs.foreshadowId}`;
 
@@ -75,6 +78,56 @@ function foreshadowRangesIn(doc: Node) {
     }
   });
   return ranges;
+}
+
+/** DB の行にある伏線の印だけを、本文に付け直す。 */
+function applyForeshadowMarks(tr: Transaction, rows: ForeshadowMarks) {
+  // 印の位置は本文が正。行の位置は、本文に印が無い時だけ使う。
+  const inBody = foreshadowRangesIn(tr.doc);
+  foreshadowApi.clearAllForeshadowMarks((fn) => fn(tr));
+  const schema = tr.doc.type.schema;
+  const marks = rows.map((mark) => ({
+    ...mark,
+    ranges: inBody.get(foreshadowMarkKey(mark.markName, mark.attrs)),
+  }));
+  // 重なると後の印が残るので、本文にある印を後に付ける。
+  marks.sort((a, b) => Number(!!a.ranges) - Number(!!b.ranges));
+  for (const { from, to, markName, attrs, ranges } of marks) {
+    const markType = schema.marks[markName];
+    if (!markType) continue;
+    for (const range of ranges ?? [markRangeIn(tr.doc, from, to)]) {
+      if (range) tr.addMark(range.from, range.to, markType.create(attrs));
+    }
+  }
+}
+
+/**
+ * 本文に印が無い伏線に、行の位置で印を付ける。付けられない時は何もしない。
+ * この場面の設置の印が本文に 1 つも無い時は、設置の全部に付けられる時だけ付ける。一部だけ付けた
+ * 本文を保存すると、残りの設置が孤立になる（scene_body.rs）。
+ */
+export function addMissingForeshadowMarks(
+  tr: Transaction,
+  rows: ForeshadowMarks,
+) {
+  const setups = rows.filter(({ markName }) => markName === "foreshadowSetup");
+  const markedIn = (doc: Node, among: ForeshadowMarks) => {
+    const inBody = foreshadowRangesIn(doc);
+    return among.filter((row) =>
+      inBody.has(foreshadowMarkKey(row.markName, row.attrs)),
+    ).length;
+  };
+  const before = markedIn(tr.doc, rows);
+  if (before === rows.length) return;
+  const trial = EditorState.create({ doc: tr.doc }).tr;
+  applyForeshadowMarks(trial, rows);
+  if (markedIn(trial.doc, rows) <= before) return;
+  if (
+    markedIn(tr.doc, setups) === 0 &&
+    markedIn(trial.doc, setups) < setups.length
+  )
+    return;
+  for (const step of trial.steps) tr.step(step);
 }
 
 export function applySceneSidecars(
@@ -130,26 +183,7 @@ export function applySceneSidecars(
         .command(({ tr }) => {
           tr.setMeta("programmaticInsert", true);
           applyAuthorship?.(tr);
-          if (willApplyForeshadow) {
-            // 印の位置は本文が正。行の位置は、本文に印が無い時だけ使う。
-            const inBody = foreshadowRangesIn(tr.doc);
-            foreshadowApi.clearAllForeshadowMarks((fn) => fn(tr));
-            const schema = tr.doc.type.schema;
-            const marks = foreshadowMarks.map((mark) => ({
-              ...mark,
-              ranges: inBody.get(foreshadowMarkKey(mark.markName, mark.attrs)),
-            }));
-            // 重なると後の印が残るので、本文にある印を後に付ける。
-            marks.sort((a, b) => Number(!!a.ranges) - Number(!!b.ranges));
-            for (const { from, to, markName, attrs, ranges } of marks) {
-              const markType = schema.marks[markName];
-              if (!markType) continue;
-              for (const range of ranges ?? [markRangeIn(tr.doc, from, to)]) {
-                if (range)
-                  tr.addMark(range.from, range.to, markType.create(attrs));
-              }
-            }
-          }
+          if (willApplyForeshadow) applyForeshadowMarks(tr, foreshadowMarks);
           return true;
         })
         .run();

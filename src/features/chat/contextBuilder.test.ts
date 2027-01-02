@@ -24,6 +24,7 @@ import {
   escapeReservedTags,
   wrapDataLayer,
 } from "./contextBuilder";
+import { resolveOutputBudgetPlan } from "@/features/ai-context/outputBudget";
 import { JA_CHAT_SYSTEM } from "../../prompts/ja/chatSystem";
 import nir1Df06PlainChatFixture from "../../../test-fixtures/nir1-df06-plain-chat.json";
 import { AUTHOR_POLICY_TAG } from "@/prompts/shared/dataLayerRegistry";
@@ -1260,6 +1261,56 @@ describe("contextBuilder", () => {
         expect(result.payloadBudget?.overflowTokens).toBe(0);
       },
     );
+  });
+
+  describe("buildSystemPrompt — 窓 128,000 で、推論の分まで出力を取る時", () => {
+    const line = "試験で並べる文の 1 行。\n";
+    const perLine = countTokens(line.repeat(100)) / 100;
+    const text = (tokens: number) => line.repeat(Math.ceil(tokens / perLine));
+    const build = (sceneTokens: number) => {
+      const contextWindow = 128_000;
+      const body = `場面の先頭\n${text(sceneTokens)}場面の末尾`;
+      const { responseReservationTokens } = resolveOutputBudgetPlan({
+        provider: "openrouter",
+        model: "vendor/reasoner",
+        contextWindow,
+        thinking: { reasoningEnabled: true },
+      });
+      expect(responseReservationTokens).toBe(32_000);
+      const result = buildSystemPrompt({
+        scene: { id: "scene", title: "長い場面", content: body },
+        conversationSummary: `要約の先頭\n${text(10_000)}`,
+        codexEntries: [
+          {
+            id: "person",
+            type: "character",
+            name: "人物甲",
+            summary: text(10_000),
+          },
+        ],
+        contextWindow,
+        outputReservationTokens: responseReservationTokens,
+        conversationTokens: 0,
+      });
+      expect(result.payloadBudget?.overflowTokens).toBe(0);
+      return { ...result, body };
+    };
+
+    it("要約と資料を先に削り、場面の本文は全部残す", () => {
+      const { prompt, trimmedLayers, body } = build(90_000);
+      expect(trimmedLayers).toEqual(expect.arrayContaining(["L5", "L4"]));
+      expect(trimmedLayers).not.toContain("L3");
+      expect(prompt).not.toContain("人物甲");
+      expect(prompt).toContain(body);
+    });
+
+    it("場面だけで入力の量を超える時は、削ったと記録し、本文の末尾を残す", () => {
+      const { prompt, trimmedLayers } = build(100_000);
+      expect(trimmedLayers).toEqual(expect.arrayContaining(["L5", "L4", "L3"]));
+      expect(prompt).not.toContain("要約の先頭");
+      expect(prompt).not.toContain("場面の先頭");
+      expect(prompt).toContain("場面の末尾");
+    });
   });
 
   describe("buildSystemPrompt — pendingBeatsSection (C-3)", () => {
