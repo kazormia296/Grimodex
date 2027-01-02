@@ -157,6 +157,9 @@ export function AiImportReviewStep({
               rangeLines(fileOf(item.range.fileKey), item.range).join("\n"),
               item.wholeFile && (
                 <span className="shrink-0 text-xs text-muted-foreground">
+                  {result.roles.get(item.range.fileKey) === "ignore" &&
+                    !result.authorIgnored.has(item.range.fileKey) &&
+                    `${t("import.ai.skippedByAi")} · `}
                   {t("import.ai.wholeFile", {
                     chars: (
                       result.uncoveredChars.get(item.range.fileKey) ?? 0

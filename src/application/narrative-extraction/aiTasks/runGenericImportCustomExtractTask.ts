@@ -40,6 +40,12 @@ export async function runGenericImportCustomExtractTask(
     ov.model,
     ov.provider,
     ov.endpointId,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    // The author was shown how many sends there are, so none is repeated.
+    true,
   );
   void recordAiUsage({
     surface: GENERIC_IMPORT_CUSTOM_EXTRACT_PATH,

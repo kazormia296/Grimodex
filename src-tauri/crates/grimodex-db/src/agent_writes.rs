@@ -2238,9 +2238,12 @@ fn is_ai_written_summary(value: &str) -> bool {
         if node["type"] == "text" {
             *texts += 1;
             return node["marks"].as_array().is_some_and(|marks| {
-                marks.iter().any(|mark| {
-                    mark["type"] == "authorship" && mark["attrs"]["source"] == "ai"
-                })
+                let mut sources = marks
+                    .iter()
+                    .filter(|mark| mark["type"] == "authorship")
+                    .map(|mark| &mark["attrs"]["source"])
+                    .peekable();
+                sources.peek().is_some() && sources.all(|source| source == "ai")
             });
         }
         node["content"]

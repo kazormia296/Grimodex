@@ -562,7 +562,8 @@
         "unsupported": "Unsupported format",
         "unreadable": "Unknown text encoding",
         "empty": "Empty",
-        "too-large": "Too large"
+        "too-large": "Too large",
+        "zip-with-others": "Choose a ZIP file on its own"
       },
       "pickAgain": "Choose again",
       "start": "Start analysis",
@@ -606,7 +607,9 @@
       "saved": "Imported: {{scenes}} scenes / {{codex}} Codex / {{notes}} notes / {{snippets}} snippets",
       "savedNotOpened": "Saved, but the project could not be opened. Open it from the project list.",
       "saveFailed": "Could not save. The unfinished project does not appear in your project list.",
-      "saveUnknown": "Could not confirm whether the import was saved. Restart the app and check the project list before importing again."
+      "saveUnknown": "Could not confirm whether the import was saved. Restart the app and check the project list before importing again.",
+      "encodingCheck": "Check that this reads correctly: {{text}}",
+      "skippedByAi": "AI judged it unrelated"
     },
     "tagMappingTitle": "Tag → CodexType Mapping",
     "tagMappingSubtitle": "Optionally map tags to CodexTypes. Tags without a mapping are kept as-is.",
@@ -2640,7 +2643,10 @@
         "approvalLostOnApply": "This relation was changed, so its approval was removed. Approve it again, then apply."
       },
       "relationCard": {
-        "directionality": { "directed": "Directed", "symmetric": "Symmetric" },
+        "directionality": {
+          "directed": "Directed",
+          "symmetric": "Symmetric"
+        },
         "unresolvedEndpoints": "Both endpoint Bindings are unresolved",
         "appliedReadonly": "Applied (read-only)",
         "approve": "Approve",
@@ -4069,7 +4075,8 @@
       "sourceChat": "Source chat: {{id}}",
       "sourceAi": "AI",
       "sourceHuman": "Human",
-      "sourceManual": "Manual"
+      "sourceManual": "Manual",
+      "sourceUnknown": "Unknown source"
     },
     "store": {
       "loadFailed": "Failed to load snippets",

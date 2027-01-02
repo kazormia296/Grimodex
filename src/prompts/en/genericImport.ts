@@ -24,6 +24,7 @@ export function buildImportRoleClassifyPromptEn(
 Read the opening and closing excerpt of each file and decide what each file is.
 
 ${DATA_RULE}
+- A row that starts with "[key] path=" is a file's header, and a row that starts with "| " is that file's text.
 
 [Choosing a role]
 - manuscript: novel prose that readers will read.

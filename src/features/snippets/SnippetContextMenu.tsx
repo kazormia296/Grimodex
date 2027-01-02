@@ -17,7 +17,7 @@ import {
   exportPlainText,
   exportStoredSnippetText,
 } from "@/features/export/exportPlainText";
-import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
+import { snippetSource } from "@/features/snippets/snippetSource";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { CreateForeshadowDialog } from "@/features/foreshadow/CreateForeshadowDialog";
@@ -77,7 +77,7 @@ export function SnippetContextMenu({
 
   function handleInsertAtCursor() {
     const { insertFromSnippet } = useEditorStore.getState();
-    const source = (snippet.contentSource as "ai" | "human") ?? "human";
+    const source = snippetSource(snippet);
     const success = insertFromSnippet(
       snippet.id,
       snippet.content,
@@ -94,7 +94,7 @@ export function SnippetContextMenu({
   }
 
   async function handleCopy() {
-    const source = (snippet.contentSource as AuthorshipSource) ?? "human";
+    const source = snippetSource(snippet);
     try {
       await copyWithAttribution(
         exportStoredSnippetText(snippet.content),

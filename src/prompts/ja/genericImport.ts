@@ -24,6 +24,7 @@ export function buildImportRoleClassifyPromptJa(
 各ファイルの冒頭と末尾の抜粋を読み、ファイルが何であるかを 1 つずつ判定してください。
 
 ${DATA_RULE}
+- 「[key] path=…」で始まる行がファイルの見出しで、「| 」で始まる行がそのファイルの文字です。
 
 【role の選び方】
 - manuscript: 読者が読む小説の本文。

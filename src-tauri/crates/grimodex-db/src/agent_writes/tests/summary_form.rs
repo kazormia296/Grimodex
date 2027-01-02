@@ -445,6 +445,11 @@ fn scan_create_accepts_a_document_only_when_the_ai_wrote_all_of_it() {
     for refused_value in [
         summary(&[text("説明", Some("ai")), text("作者", None)]),
         summary(&[text("説明", Some("ai")), text("作者", Some("human"))]),
+        json!({"type":"doc","content":[{"type":"paragraph","content":[{
+            "type":"text","text":"説明","marks":[
+                {"type":"authorship","attrs":{"source":"ai"}},
+                {"type":"authorship","attrs":{"source":"human"}}]}]}]})
+        .to_string(),
         EMPTY.to_owned(),
     ] {
         let db = staging();

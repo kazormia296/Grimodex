@@ -32,7 +32,7 @@ import {
 } from "@/lib/clipboardAttribution";
 import { matchesMod } from "@/lib/platform";
 import { compareInstantValues } from "@/lib/time";
-import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
+import { snippetSource } from "@/features/snippets/snippetSource";
 import type { Snippet } from "./api";
 import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
@@ -225,7 +225,7 @@ export function SnippetPanel() {
       try {
         await copyWithAttribution(
           exportStoredSnippetText(snippet.content),
-          (snippet.contentSource as AuthorshipSource) ?? "human",
+          snippetSource(snippet),
         );
         toast.success(t("snippets.copied"));
       } catch {
@@ -297,7 +297,7 @@ export function SnippetPanel() {
         const snippet = filteredEntries[focusedIndex];
         if (snippet) {
           const { insertFromSnippet } = useEditorStore.getState();
-          const source = (snippet.contentSource as "ai" | "human") ?? "human";
+          const source = snippetSource(snippet);
           const success = insertFromSnippet(
             snippet.id,
             snippet.content,
@@ -409,7 +409,7 @@ export function SnippetPanel() {
         JSON.stringify({
           id: snippet.id,
           content: snippet.content,
-          source: (snippet.contentSource as "ai" | "human") ?? "human",
+          source: snippetSource(snippet),
           originalContent: null,
           sourceChatMessageId: snippet.sourceChatMessageId ?? null,
         }),
@@ -624,11 +624,7 @@ export function SnippetPanel() {
                           })
                         }
                         onCopy={(e) =>
-                          handleCopyWithAttribution(
-                            e,
-                            (snippet.contentSource as AuthorshipSource) ??
-                              "human",
-                          )
+                          handleCopyWithAttribution(e, snippetSource(snippet))
                         }
                         className={`group flex cursor-grab items-start gap-1 rounded-md border border-border p-2 hover:bg-accent/50 active:cursor-grabbing ${
                           selectedSnippet?.id === snippet.id ? "bg-accent" : ""

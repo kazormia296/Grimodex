@@ -296,7 +296,167 @@ describe("AiImportRun", () => {
   });
 });
 
+describe("候補の組み立て", () => {
+  const chapterFile = (key: string, name: string): AiImportFile =>
+    file(key, `本文/${name}.txt`, [name, "　朝。", "＊＊＊", "　夜。"]);
+
+  it.each([
+    ["第一話", "第二話"],
+    ["Chapter 1", "Chapter 2"],
+  ])(
+    "1 ファイル 1 章の作品でも、どの場面にも名前が付く（%s）",
+    async (one, two) => {
+      const files = [chapterFile("F0001", one), chapterFile("F0002", two)];
+      const send = port({
+        classify: vi.fn(async () =>
+          replied({
+            files: files.map(({ key }) => ({ key, role: "manuscript" })),
+          }),
+        ),
+        partition: vi.fn(async () =>
+          replied({
+            sections: [
+              { line: 1, level: "chapter", title: "" },
+              { line: 3, level: "scene", title: "" },
+            ],
+          }),
+        ),
+        extract: vi.fn(async () => replied(empty)),
+      });
+      const { run, done } = start(send, files);
+      await done;
+      expect(outline(run.result(untitled).tree)).toEqual([
+        [
+          "本文",
+          [
+            [one, [one, "場面 2"]],
+            [two, [two, "場面 2"]],
+          ],
+        ],
+      ]);
+    },
+  );
+
+  it("長い段落は、AI が章の見出しと言っても本文に残す", async () => {
+    const prose = "長い段落。".repeat(60);
+    const long = file("F0001", "a.txt", ["前。", "", prose, "", "後。", "***"]);
+    const send = port({
+      partition: vi.fn(async () =>
+        replied({ sections: [{ line: 3, level: "chapter", title: "" }] }),
+      ),
+    });
+    const { run, done } = start(
+      send,
+      [long],
+      new Map([["F0001", "manuscript"]]),
+    );
+    await done;
+    const body = listScenes(run.result(untitled).tree).flatMap((scene) =>
+      sceneLines(long, scene),
+    );
+    expect(body).toEqual(long.lines);
+  });
+
+  it("失敗した塊を後から読めても、本文の順は元のファイルのまま", async () => {
+    const lines = Array.from(
+      { length: 40 },
+      (_, index) => `${index}${"あ".repeat(900)}`,
+    );
+    const mixed = file("F0001", "a.txt", lines);
+    const extract = vi.fn<AiImportSendPort["extract"]>(
+      async ({ startLine, lines: rows }) =>
+        replied({
+          ...empty,
+          scenes: [
+            {
+              title: `S${startLine}`,
+              startLine,
+              endLine: startLine + rows.length - 1,
+            },
+          ],
+        }),
+    );
+    extract.mockRejectedValueOnce(new Error("offline"));
+    const { run, done } = start(
+      port({ extract }),
+      [mixed],
+      new Map([["F0001", "mixed"]]),
+    );
+    await done;
+    await run.retryFailed();
+    const starts = listScenes(run.result(untitled).tree).map(
+      ({ range }) => range.startLine,
+    );
+    expect(starts.length).toBeGreaterThan(2);
+    expect(starts).toEqual([...starts].sort((a, b) => a - b));
+    expect(starts[0]).toBe(1);
+  });
+
+  it("行の多いファイルでも、送信回数の見積もりで止まらない", () => {
+    const big = file(
+      "F0001",
+      "a.txt",
+      Array.from({ length: 200_000 }, () => "＊"),
+    );
+    const began = performance.now();
+    estimateAiImportSends([big], new Map());
+    estimateAiImportSends([big], new Map([["F0001", "manuscript"]]));
+    expect(performance.now() - began).toBeLessThan(3_000);
+  });
+});
+
 describe("確認画面の選択", () => {
+  it("AI だけが「作品外」としたファイルは外さず、作者が外したものだけを外す", async () => {
+    const ignored = port({
+      classify: vi.fn(async () =>
+        replied({
+          files: [
+            { key: "F0001", role: "ignore" },
+            { key: "F0002", role: "ignore" },
+          ],
+        }),
+      ),
+    });
+    const { run, done } = start(
+      ignored,
+      [novel, settings],
+      new Map([["F0002", "ignore"]]),
+    );
+    await done;
+    const review = createAiImportReview(run.result(untitled), [
+      novel,
+      settings,
+    ]);
+    expect(selectedCandidates(review).notes.map(({ title }) => title)).toEqual([
+      "第1巻",
+    ]);
+  });
+
+  it("場面を全部外したら、章の名前だけを保存しない", async () => {
+    const { run, done } = start(
+      port({
+        partition: vi.fn(async () =>
+          replied({
+            sections: [
+              { line: 3, level: "chapter", title: "" },
+              { line: 8, level: "chapter", title: "" },
+            ],
+          }),
+        ),
+      }),
+      [file("F0001", "a.txt", [...NOVEL.slice(0, 8)])],
+      new Map([["F0001", "manuscript"]]),
+    );
+    await done;
+    const result = run.result(untitled);
+    expect(outline(result.tree)).toContainEqual(["第二章", []]);
+    const review = createAiImportReview(result, [novel]);
+    const all = listScenes(result.tree).map(({ id }) => id);
+    expect(
+      selectedCandidates({ ...review, unselected: new Set(all) }).tree,
+    ).toEqual([]);
+  });
+
   it("選んだものだけを、作者の直しを入れて保存に渡す", async () => {
     const { run, done } = start(port());
     await done;

@@ -9,8 +9,9 @@ const SKIPPED = new Set([
 ]);
 const BLOCKS = new Set(
   (
-    "ADDRESS ARTICLE ASIDE BLOCKQUOTE DD DIV DL DT FIGCAPTION FIGURE FOOTER " +
-    "H1 H2 H3 H4 H5 H6 HEADER HR LI MAIN NAV OL P PRE SECTION TABLE TR UL"
+    "ADDRESS ARTICLE ASIDE BLOCKQUOTE CAPTION CENTER DD DETAILS DIV DL DT " +
+    "FIELDSET FIGCAPTION FIGURE FOOTER FORM H1 H2 H3 H4 H5 H6 HEADER HR " +
+    "LEGEND LI MAIN NAV OL P PRE SECTION SUMMARY TABLE TR UL"
   ).split(" "),
 );
 
@@ -53,7 +54,9 @@ export function htmlToLines(html: string): string[] {
     if (node.tagName === "RUBY") {
       const reading = [...node.querySelectorAll("rt")]
         .map((rt) => rt.textContent ?? "")
-        .join("");
+        .join("")
+        .replace(/\s+/gu, " ")
+        .trim();
       if (reading) append("｜");
       for (const child of node.childNodes) visit(child, preformatted);
       if (reading) append(`《${reading}》`);

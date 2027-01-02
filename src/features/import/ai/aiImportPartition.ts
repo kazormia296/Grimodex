@@ -15,6 +15,8 @@ const SEPARATOR = /^\s*[*＊※◇◆☆★○●□■・\-—―─=＝~〜…
 const UNMARKED_SCENE_MAX_CHARS = 20_000;
 const PREVIEW_CHARS = 40;
 const CANDIDATES_PER_SEND = 300;
+/** A longer line is prose even when the AI calls it a heading. */
+const MAX_HEADING_CHARS = 80;
 
 type Candidate = ImportPartitionParams["candidates"][number];
 
@@ -27,23 +29,32 @@ const isMarker = (line: string): boolean =>
  * no heading or break mark and is short enough to be one scene.
  */
 export function partitionSends(file: AiImportFile): Candidate[][] {
+  // The confirm step asks again on every change, and a file never changes.
+  let sends = sendsByFile.get(file);
+  if (!sends) sendsByFile.set(file, (sends = findSends(file)));
+  return sends;
+}
+
+const sendsByFile = new WeakMap<AiImportFile, Candidate[][]>();
+
+function findSends(file: AiImportFile): Candidate[][] {
   const first = file.lines.findIndex((line) => !isBlank(line));
   const marked = file.lines.some(
     (line, index) => index > first && isMarker(line),
   );
   if (!marked && file.charCount <= UNMARKED_SCENE_MAX_CHARS) return [];
   const candidates: Candidate[] = [];
-  file.lines.forEach((line, index) => {
-    if (isBlank(line)) return;
-    if (!isMarker(line) && !isBlank(file.lines[index - 1])) return;
-    candidates.push({
-      line: index + 1,
-      text: line.slice(0, PREVIEW_CHARS),
-      next: (
-        file.lines.slice(index + 1).find((next) => !isBlank(next)) ?? ""
-      ).slice(0, PREVIEW_CHARS),
-    });
-  });
+  let next = "";
+  for (let index = file.lines.length - 1; index >= 0; index -= 1) {
+    const line = file.lines[index]!;
+    if (isBlank(line)) continue;
+    const text = line.slice(0, PREVIEW_CHARS);
+    if (isMarker(line) || isBlank(file.lines[index - 1])) {
+      candidates.push({ line: index + 1, text, next });
+    }
+    next = text;
+  }
+  candidates.reverse();
   if (candidates.length < 2) return [];
   const sends: Candidate[][] = [];
   for (let at = 0; at < candidates.length; at += CANDIDATES_PER_SEND) {
@@ -114,8 +125,12 @@ export function buildManuscriptItems(
       return;
     }
     const heading = makeScene(file, section.line, end, section.title);
+    const line = file.lines[section.line - 1] ?? "";
     const title =
-      heading.title || headingText(file.lines[section.line - 1] ?? "");
+      heading.title ||
+      (HEADING.test(line) && line.length <= MAX_HEADING_CHARS
+        ? headingText(line)
+        : "");
     chapter = { title, children: [] };
     items.push({ kind: "folder", id: crypto.randomUUID(), ...chapter });
     const own = makeScene(file, section.line, end, title);
@@ -170,7 +185,11 @@ export function buildImportTree(
     const stem = fileStem(file.path);
     if (items.length === 1) {
       const only = items[0]!;
-      parent.push({ ...only, title: only.title || stem });
+      parent.push(
+        only.kind === "scene"
+          ? { ...only, title: only.title || stem }
+          : { ...withTitles([only], untitled)[0]!, title: only.title || stem },
+      );
     } else if (filled.length === 1) {
       parent.push(...withTitles(items, untitled));
     } else {
@@ -192,7 +211,11 @@ function withTitles(
   let number = 0;
   const name = (item: AiImportTreeItem): AiImportTreeItem => {
     if (item.kind === "folder") {
-      return { ...item, children: item.children.map(name) };
+      return {
+        ...item,
+        title: item.title || untitled(number + 1),
+        children: item.children.map(name),
+      };
     }
     number += 1;
     return item.title ? item : { ...item, title: untitled(number) };

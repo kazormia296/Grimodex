@@ -96,6 +96,8 @@ export interface AiImportRunSnapshot {
 
 export interface AiImportRunResult extends AiImportCandidates {
   readonly roles: ReadonlyMap<string, AiImportRole>;
+  /** Files the author, not the AI, chose not to analyse. */
+  readonly authorIgnored: ReadonlySet<string>;
   /** Characters of each non-manuscript file that no candidate copies. */
   readonly uncoveredChars: ReadonlyMap<string, number>;
   readonly model: string | null;
@@ -189,7 +191,11 @@ export function estimateAiImportSends(
 export class AiImportRun {
   private readonly roles = new Map<string, AiImportRole>();
   private readonly sections = new Map<string, AiImportSection[]>();
-  private readonly extractions = new Map<string, AiImportExtraction[]>();
+  /** In file order, also when a failed chunk is answered last. */
+  private readonly extractions = new Map<
+    string,
+    (AiImportExtraction & { readonly startLine: number })[]
+  >();
   private readonly pieces: Piece[] = [];
   private current = "";
   private model: string | null = null;
@@ -315,14 +321,13 @@ export class AiImportRun {
           .flatMap(({ codex }) => codex)
           .flatMap(({ sources }) => sources),
       ];
+      const isCovered = new Uint8Array(file.lines.length);
+      for (const { startLine, endLine } of covered) {
+        isCovered.fill(1, startLine - 1, endLine);
+      }
       const uncovered = file.lines.reduce(
         (sum, line, index) =>
-          covered.some(
-            ({ startLine, endLine }) =>
-              index + 1 >= startLine && index + 1 <= endLine,
-          )
-            ? sum
-            : sum + line.trim().length,
+          isCovered[index] ? sum : sum + line.trim().length,
         0,
       );
       if (uncovered === 0) continue;
@@ -352,6 +357,11 @@ export class AiImportRun {
       notes,
       snippets,
       roles: new Map(this.roles),
+      authorIgnored: new Set(
+        [...this.options.roles]
+          .filter(([, role]) => role === "ignore")
+          .map(([key]) => key),
+      ),
       uncoveredChars,
       model: this.model,
     };
@@ -494,9 +504,13 @@ export class AiImportRun {
       append(this.sections, work.file.key, found);
       return;
     }
+    const { startLine } = work.chunk;
     append(this.extractions, work.file.key, [
-      parseExtractReply(text, work.chunk),
+      { ...parseExtractReply(text, work.chunk), startLine },
     ]);
+    this.extractions
+      .get(work.file.key)!
+      .sort((left, right) => left.startLine - right.startLine);
   }
 }
 

@@ -29,6 +29,24 @@ describe("decodeText", () => {
     expect(decodeText(new Uint8Array([0x81, 0xff, 0xff]))).toBeNull();
     expect(decodeText(new Uint8Array([0x41, 0x00, 0x42]))).toBeNull();
   });
+
+  it("英語の古い文字コードを、漢字に化けさせない", () => {
+    const bytes = (text: string): Uint8Array =>
+      Uint8Array.from(text, (char) => {
+        const byte = { "’": 0x92, "—": 0x97, "“": 0x93, "”": 0x94 }[char];
+        return byte ?? char.charCodeAt(0);
+      });
+    for (const text of [
+      "It’s late. I don’t know, and she’s gone.",
+      "“I’m here,” she said. wait—no",
+      "Résumé of the café: naïve",
+    ]) {
+      expect(decodeText(bytes(text))).toEqual({
+        text,
+        encoding: "windows-1252",
+      });
+    }
+  });
 });
 
 describe("readAiImportSource", () => {
@@ -102,6 +120,40 @@ describe("readAiImportSource", () => {
 
   it("1 行の JSON は行で指せる形に広げる", async () => {
     const source = await readAiImportSource([file("a.json", '{"名前":"零"}')]);
-    expect(source.files[0]!.lines).toEqual(["{", '  "名前": "零"', "}"]);
+    expect(source.files[0]!.lines).toEqual(["{", '  "名前":"零"', "}"]);
+  });
+
+  it("JSON の数・重複した名前・文字列の中の記号を変えない", async () => {
+    const json =
+      '{"id":12345678901234567890,"2":"b","1":[],"memo":"a, {b} \\" [","memo":"c","v":1.0,"list":[1,{"x":2}]}';
+    const many = '{\n\t"id": 1.0,\n\t"a": [1, 2]\n}';
+    const source = await readAiImportSource([
+      file("a.json", json),
+      file("b.json", many),
+    ]);
+    const lines = source.files[0]!.lines;
+    expect(lines.length).toBeGreaterThan(8);
+    expect(lines.map((line) => line.trim()).join("")).toBe(json);
+    expect(source.files[1]!.lines.join("\n")).toBe(many);
+  });
+
+  it("HTML の古い中央寄せと、改行入りの読みでも行が崩れない", async () => {
+    const source = await readAiImportSource([
+      file(
+        "a.html",
+        "<p>a</p><center>題</center>b<ruby>零<rt>ぜ\nろ</rt></ruby>",
+      ),
+    ]);
+    expect(source.files[0]!.lines).toEqual(["a", "題", "b｜零《ぜ ろ》"]);
+  });
+
+  it("ほかのファイルと一緒に選んだ ZIP は、理由を分けて知らせる", async () => {
+    const source = await readAiImportSource([
+      file("a.txt", "a"),
+      file("b.zip", "x"),
+    ]);
+    expect(source.skipped).toEqual([
+      { path: "b.zip", reason: "zip-with-others" },
+    ]);
   });
 });

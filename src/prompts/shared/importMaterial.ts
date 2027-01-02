@@ -53,12 +53,20 @@ export interface ImportExtractParams {
   readonly knownNames: readonly string[];
 }
 
+/** Each excerpt line is marked, so it cannot pass for another file's header. */
+function quoteSample(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => `| ${line}`)
+    .join("\n");
+}
+
 export function renderImportSamples(params: ImportRoleClassifyParams): string {
   return params.files
     .map(
       (file) =>
-        `[${file.key}] path=${importMaterialLabel(file.path)} lines=${file.lineCount}\n${file.head}${
-          file.tail ? `\n…\n${file.tail}` : ""
+        `[${file.key}] path=${importMaterialLabel(file.path)} lines=${file.lineCount}\n${quoteSample(file.head)}${
+          file.tail ? `\n…\n${quoteSample(file.tail)}` : ""
         }`,
     )
     .join("\n\n");

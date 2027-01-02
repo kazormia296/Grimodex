@@ -106,7 +106,11 @@ async function readArchive(file: File): Promise<AiImportSource> {
  * which fflate returns as one Latin-1 character per byte.
  */
 function archivePath(name: string): string {
-  const path = name.replace(/\\/gu, "/");
+  const path = name
+    .replace(/\\/gu, "/")
+    .split("/")
+    .filter((part) => part !== "" && part !== ".")
+    .join("/");
   if (!/[\x80-\xff]/u.test(path) || /[^\0-\xff]/u.test(path)) return path;
   const bytes = Uint8Array.from(path, (char) => char.charCodeAt(0));
   return decodeText(bytes)?.text ?? path;
@@ -121,7 +125,10 @@ async function readFiles(input: readonly File[]): Promise<AiImportSource> {
     const path = file.webkitRelativePath || file.name;
     if (isSystemFile(path)) continue;
     if (!(extensionOf(path) in FORMATS)) {
-      skipped.push({ path, reason: "unsupported" });
+      skipped.push({
+        path,
+        reason: extensionOf(path) === "zip" ? "zip-with-others" : "unsupported",
+      });
     } else if (file.size > MAX_IMPORT_TEXT_BYTES) {
       skipped.push({ path, reason: "too-large" });
     } else {
@@ -198,9 +205,28 @@ export function fileStem(path: string): string {
   return name.replace(/\.[^.]+$/u, "") || name;
 }
 
+const KANA = /[\u3041-\u30fa]/u;
+
 /**
- * BOM first, then strict UTF-8, then strict Shift_JIS. Strict decoding refuses
- * a wrong guess instead of importing replacement characters.
+ * Curly quotes and accents of a Western file also decode as Shift_JIS, as
+ * single kanji between ASCII letters. Japanese has kana, or runs of kanji.
+ */
+function readsAsJapanese(text: string): boolean {
+  if (KANA.test(text)) return true;
+  const runs = text.match(/\P{ASCII}+/gu) ?? [];
+  return runs.filter((run) => run.length > 1).length * 2 >= runs.length;
+}
+
+/** Bytes Windows-1252 leaves undefined decode to C1 control characters. */
+function isWesternText(bytes: Uint8Array, text: string): boolean {
+  const high = bytes.reduce((count, byte) => count + (byte > 0x7f ? 1 : 0), 0);
+  return high * 4 < bytes.length && !/[\u0080-\u009f]/u.test(text);
+}
+
+/**
+ * BOM first, then strict UTF-8, Shift_JIS, and Windows-1252. The last two are
+ * guesses: each is taken only when the result looks like its language, and the
+ * confirm step shows a line of it.
  */
 export function decodeText(
   bytes: Uint8Array,
@@ -213,12 +239,16 @@ export function decodeText(
         : [
             ["utf-8", "utf-8"],
             ["shift_jis", "shift_jis"],
+            ["windows-1252", "windows-1252"],
           ];
   for (const [label, encoding] of attempts) {
     try {
       const text = new TextDecoder(label, { fatal: true }).decode(bytes);
       // NUL never occurs in prose: this is a binary file with a text extension.
-      if (!text.includes("\0")) return { text, encoding };
+      if (text.includes("\0")) continue;
+      if (encoding === "shift_jis" && !readsAsJapanese(text)) continue;
+      if (encoding === "windows-1252" && !isWesternText(bytes, text)) continue;
+      return { text, encoding };
     } catch {
       // Try the next encoding.
     }
@@ -230,16 +260,40 @@ function toLines(text: string, format: AiImportFormat): string[] {
   let normalized = text.replace(/\r\n?/gu, "\n");
   if (format === "html") return htmlToLines(normalized);
   if (format === "json") {
-    // One-line JSON cannot be addressed by line, so lay it out first.
-    try {
-      normalized = JSON.stringify(JSON.parse(normalized), null, 2);
-    } catch {
-      // Keep what the author has; it is still readable as text.
-    }
+    normalized = layOutJson(normalized);
   }
   const lines = normalized.split("\n");
   while (lines.length > 1 && lines.at(-1) === "") lines.pop();
   return lines;
+}
+
+/**
+ * One-line JSON cannot be addressed by line. Break it between tokens only:
+ * parsing and printing it again would change numbers and repeated keys.
+ */
+function layOutJson(text: string): string {
+  if (text.trim().includes("\n")) return text;
+  try {
+    JSON.parse(text);
+  } catch {
+    return text;
+  }
+  let depth = 0;
+  const newline = (): string => `\n${"  ".repeat(depth)}`;
+  return text.replace(
+    /"[^"\\]*(?:\\.[^"\\]*)*"|[{[]\s*[}\]]|[{[]\s*|\s*[}\]]|,\s*/gu,
+    (token) => {
+      const mark = token.trim();
+      if (mark.startsWith('"') || /^[{[]\s*[}\]]$/u.test(mark)) return token;
+      if (mark === ",") return `,${newline()}`;
+      if (mark === "{" || mark === "[") {
+        depth += 1;
+        return `${mark}${newline()}`;
+      }
+      depth -= 1;
+      return `${newline()}${mark}`;
+    },
+  );
 }
 
 const KANJI_DIGITS = "〇一二三四五六七八九";

@@ -161,8 +161,10 @@ async function writeCandidates(
     keys: readonly string[],
   ): Promise<void> {
     for (const [index, item] of items.entries()) {
+      // New ids each time: a failed attempt may have left rows behind.
+      const id = crypto.randomUUID();
       const node = {
-        id: item.id,
+        id,
         projectId,
         parentId,
         title: item.title,
@@ -173,7 +175,7 @@ async function writeCandidates(
         step();
         await writeTree(
           item.children,
-          item.id,
+          id,
           generateNKeysBetween(null, null, item.children.length),
         );
         continue;
@@ -217,7 +219,7 @@ async function writeCandidates(
   for (const [index, note] of notes.entries()) {
     await createNode(
       {
-        id: note.id,
+        id: crypto.randomUUID(),
         projectId,
         parentId: notesParent,
         nodeType: "note",
@@ -236,7 +238,7 @@ async function writeCandidates(
   for (const entry of codex) {
     await createCodexEntry(
       {
-        id: entry.id,
+        id: crypto.randomUUID(),
         projectId,
         type: entry.type,
         name: entry.name,
@@ -260,7 +262,7 @@ async function writeCandidates(
   for (const snippet of snippets) {
     await createSnippet(
       {
-        id: snippet.id,
+        id: crypto.randomUUID(),
         projectId,
         title: snippet.title,
         content: contentOf(snippet),

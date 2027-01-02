@@ -18,12 +18,21 @@ export interface AiImportReview {
   readonly edits: ReadonlyMap<string, AiImportEdit>;
 }
 
-/** Everything starts selected, except whole files that are mostly extracted. */
+/**
+ * Everything starts selected, except whole files that are mostly extracted or
+ * that the author chose not to analyse. A file the AI alone called irrelevant
+ * stays selected, so the AI cannot drop the author's text.
+ */
 export function createAiImportReview(
   result: AiImportRunResult,
   files: readonly AiImportFile[],
 ): AiImportReview {
-  const size = new Map(files.map(({ key, charCount }) => [key, charCount]));
+  const size = new Map(
+    files.map(({ key, lines }) => [
+      key,
+      lines.reduce((sum, line) => sum + line.trim().length, 0),
+    ]),
+  );
   return {
     result,
     edits: new Map(),
@@ -32,7 +41,7 @@ export function createAiImportReview(
         .filter(
           ({ wholeFile, range }) =>
             wholeFile &&
-            (result.roles.get(range.fileKey) === "ignore" ||
+            (result.authorIgnored.has(range.fileKey) ||
               (result.uncoveredChars.get(range.fileKey) ?? 0) <
                 (size.get(range.fileKey) ?? 0) / 2),
         )
@@ -85,8 +94,10 @@ export function selectedCandidates(review: AiImportReview): AiImportCandidates {
     });
   }
 
+  const tree = pick(result.tree);
   return {
-    tree: pick(result.tree),
+    // Chapters that hold only a heading come along with the prose, not alone.
+    tree: listScenes(tree).length > 0 ? tree : [],
     codex: result.codex.filter(isSelected).map((entry) => ({
       ...entry,
       name: edits.get(entry.id)?.title?.trim() || entry.name,

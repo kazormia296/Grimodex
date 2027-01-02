@@ -51,6 +51,50 @@ function plainDoc(lines: readonly string[]): PmNode {
   };
 }
 
+/** Tags that only format; everything else in angle brackets is kept as text. */
+const FORMATTING_TAG =
+  /<\/?(?:b|br|del|div|em|i|p|rp|rt|ruby|s|span|strong|sub|sup|u)\b[^<>]*>/giu;
+
+function countLetters(text: string, counts: Map<string, number>, by: number) {
+  for (const letter of text.match(/[\p{L}\p{N}]/gu) ?? []) {
+    counts.set(letter, (counts.get(letter) ?? 0) + by);
+  }
+}
+
+/**
+ * The formatted document, or null when Markdown would hide some of the
+ * author's letters (a comment, a reference definition, an unknown tag) or turn
+ * an indented paragraph into code. The text then stays exactly as written.
+ */
+function markdownDoc(rows: readonly string[]): PmNode | null {
+  const source = rows.join("\n");
+  const doc = markdownToPmJson(source) as unknown as PmNode;
+  const counts = new Map<string, number>();
+  const fenced = /^\s*(?:```|~~~)/mu.test(source);
+  let indentedCode = false;
+  const attrs = (values: Record<string, unknown> | undefined): void => {
+    for (const value of Object.values(values ?? {})) {
+      if (typeof value === "string") countLetters(value, counts, 1);
+    }
+  };
+  const visit = (node: PmNode & { attrs?: Record<string, unknown> }): void => {
+    if (node.type === "codeBlock" && !fenced) indentedCode = true;
+    countLetters(node.text ?? "", counts, 1);
+    attrs(node.attrs);
+    node.marks?.forEach((mark) => attrs(mark.attrs));
+    node.content?.forEach(visit);
+  };
+  visit(doc);
+  if (indentedCode) return null;
+  const written = source
+    .replace(FORMATTING_TAG, "")
+    .replace(/&#?\w+;/gu, "")
+    // List numbers are drawn by the list, not stored as text.
+    .replace(/^[\s>]*\d+[.)]\s/gmu, "");
+  countLetters(written, counts, -1);
+  return [...counts.values()].some((count) => count < 0) ? null : doc;
+}
+
 /**
  * The author's characters as an editor document. Only blank lines at the two
  * edges are dropped. Markdown keeps its formatting through the same bridge as
@@ -62,10 +106,7 @@ export function originalContent(
 ): string {
   const rows = trimBlankEdges(lines);
   if (rows.length === 0) return "{}";
-  const doc =
-    format === "markdown"
-      ? (markdownToPmJson(rows.join("\n")) as unknown as PmNode)
-      : plainDoc(rows);
+  const doc = (format === "markdown" && markdownDoc(rows)) || plainDoc(rows);
   return JSON.stringify(markText(doc, unknownAttrs()));
 }
 

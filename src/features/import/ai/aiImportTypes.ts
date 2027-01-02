@@ -11,11 +11,15 @@ export type AiImportRole = (typeof AI_IMPORT_ROLES)[number];
 export type AiImportRoleChoice = AiImportRole | "auto";
 
 export type AiImportFormat = "text" | "markdown" | "html" | "json" | "table";
-export type AiImportEncoding = "utf-8" | "utf-16" | "shift_jis";
+export type AiImportEncoding =
+  | "utf-8"
+  | "utf-16"
+  | "shift_jis"
+  | "windows-1252";
 
 /**
- * One decoded file. `lines` is the author's text, never rewritten: every
- * candidate refers to it by 1-based line numbers and the app copies the
+ * One decoded file. `lines` is the author's text, never rewritten (one-line
+ * JSON only gains line breaks between its tokens): every candidate refers to it by 1-based line numbers and the app copies the
  * characters itself.
  */
 export interface AiImportFile {
@@ -29,6 +33,7 @@ export interface AiImportFile {
 
 export type AiImportSkipReason =
   | "unsupported"
+  | "zip-with-others"
   | "unreadable"
   | "empty"
   | "too-large";

@@ -106,6 +106,8 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [error, setError] = useState<string | null>(null);
   const runRef = useRef<AiImportRun | null>(null);
+  /** Settles when the last analysis has nothing in flight any more. */
+  const settledRef = useRef<Promise<void>>(Promise.resolve());
   const authorityRef = useRef<AiOperationAuthority | null>(null);
 
   // An outside click must not throw away an analysis the author paid for.
@@ -185,8 +187,12 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
 
   const follow = useCallback(
     async (run: AiImportRun, work: () => Promise<void>) => {
+      setSnapshot(run.snapshot());
       setPhase("analyzing");
-      await work();
+      // A stopped analysis may still be waiting for its reply: one at a time.
+      const current = settledRef.current.then(work);
+      settledRef.current = current;
+      await current;
       if (run.isCancelled || runRef.current !== run) return;
       if (run.snapshot().failed.length > 0) {
         setPhase("analyzed");
@@ -222,7 +228,9 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
         authority,
         isCancelled: () => run.isCancelled,
       }),
-      onChange: setSnapshot,
+      onChange: (next) => {
+        if (runRef.current === run) setSnapshot(next);
+      },
     });
     runRef.current = run;
     void follow(run, () => run.start());
@@ -254,11 +262,16 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
     try {
       await confirmBeforeProjectCreate();
     } catch (cause) {
-      if (!(cause instanceof ProjectCreateDeclinedError)) {
+      if (
+        !(cause instanceof ProjectCreateDeclinedError) &&
+        isAiImportAuthorityCurrent(authority)
+      ) {
         setError(t("import.ai.saveFailed"));
       }
       return;
     }
+    // The question above can outlast the project it was asked in.
+    if (!isAiImportAuthorityCurrent(authority)) return;
     setPhase("importing");
     try {
       const saved = await applyAiImport({
@@ -281,10 +294,17 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
       else toast.success(t("import.ai.saved", counts));
       onComplete();
     } catch (cause) {
-      const unknown = cause instanceof AiImportPublishUnknownError;
-      setError(t(unknown ? "import.ai.saveUnknown" : "import.ai.saveFailed"));
-      // Saving again after an unknown outcome could make a second copy.
-      setPhase(unknown ? "stopped" : "review");
+      if (cause instanceof AiImportPublishUnknownError) {
+        // Saving again after an unknown outcome could make a second copy.
+        setError(t("import.ai.saveUnknown"));
+        setPhase("stopped");
+      } else if (!isAiImportAuthorityCurrent(authority)) {
+        setError(t("import.ai.stoppedBySwitch"));
+        setPhase("stopped");
+      } else {
+        setError(t("import.ai.saveFailed"));
+        setPhase("review");
+      }
     }
   }, [chosen, language, onComplete, review, selected, t, title]);
 

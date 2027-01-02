@@ -155,7 +155,13 @@ function ok<T>(envelope: Envelope): T {
   return envelope.value as T;
 }
 
-type Row = { id: string; title?: string; name?: string };
+type Row = {
+  id: string;
+  title?: string;
+  name?: string;
+  nodeType?: string;
+  content?: unknown;
+};
 type Write = (...args: unknown[]) => Promise<unknown>;
 
 // Renderer modules are loaded by specifier so that their types stay out of the
@@ -472,26 +478,36 @@ describe("Scan import publish pipeline", () => {
     expect(saved).toMatchObject({ scenes: 1, codex: 1, notes: 2, snippets: 1 });
     expect(saved).not.toHaveProperty("openError");
 
-    const scene = (await tree.getNode!(id(202))) as Record<string, unknown>;
+    // Every attempt writes new ids, so rows are found by what they are.
+    const rows = (await tree.listNodes!(saved.projectId)) as Row[];
+    const savedNode = (type: string, title: string): Promise<unknown> =>
+      tree.getNode!(
+        rows.find((row) => row.nodeType === type && row.title === title)!.id,
+      ) as Promise<unknown>;
+    const scene = (await savedNode("scene", "第一章")) as Record<
+      string,
+      unknown
+    >;
     expect(text(scene.content)).toEqual(body.slice(1));
     expect(new Set(markSources(scene.content))).toEqual(new Set(["unknown"]));
-    expect(await tree.getNode!(id(204))).toMatchObject({
+    expect(await savedNode("note", "メモ")).toMatchObject({
       nodeType: "note",
       contextMode: "suppress",
     });
     const entry = (await codex.getCodexEntry!(
       saved.projectId,
-      id(203),
+      ((await codex.listCodexEntries!(saved.projectId)) as Row[])[0]!.id,
     )) as Record<string, unknown>;
     expect(text(entry.summary)).toEqual(["左利きの騎士。"]);
     expect(markSources(entry.summary)).toEqual(["ai"]);
     expect(text(entry.content)).toEqual(["神崎零：左利きの騎士。"]);
     expect(markSources(entry.content)).toEqual(["unknown"]);
-    expect(
-      ((await snippets.listSnippets!(saved.projectId)) as Row[]).map(
-        ({ title }) => title,
-      ),
-    ).toEqual(["空"]);
+    const [snippet, ...others] = (await snippets.listSnippets!(
+      saved.projectId,
+    )) as Row[];
+    expect(others).toEqual([]);
+    expect(snippet!.title).toBe("空");
+    expect(markSources(snippet!.content)).toEqual(["unknown"]);
     expect(await tree.listNodes!(openProjectId)).toEqual(openNodes);
 
     // A switch part-way leaves no project, published or hidden.

@@ -84,7 +84,7 @@ describe.each(tasks)("%s", (pathId, run) => {
         run({ language, authority, canSend: () => true }),
       ).resolves.toEqual({ status: "replied", text: "reply", model: "m" });
       expect(mocks.send).toHaveBeenCalledTimes(1);
-      const [messages, audit] = mocks.send.mock.calls[0]!;
+      const [messages, audit, ...rest] = mocks.send.mock.calls[0]!;
       expect(messages).toHaveLength(1);
       expect(audit).toMatchObject({
         projectId: "project-1",
@@ -92,6 +92,8 @@ describe.each(tasks)("%s", (pathId, run) => {
         operationId: "operation-1",
         pathId,
       });
+      // disableRetry429: the transport must not send the material again.
+      expect(rest[11]).toBe(true);
     },
   );
 

@@ -219,4 +219,37 @@ describe("AiImportFlow", () => {
     click(/import\.ai\.save /);
     await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
   });
+
+  it("中止してすぐ始め直しても、前の返事が届くまで次を送らず、結果も混ざらない", async () => {
+    let answer!: (reply: AiImportReply) => void;
+    mocks.classify.mockReturnValueOnce(
+      new Promise<AiImportReply>((resolve) => (answer = resolve)),
+    );
+    await pickFile();
+    click("import.ai.start");
+    await waitFor(() => expect(mocks.classify).toHaveBeenCalledTimes(1));
+    click("import.ai.stop");
+    click("import.ai.start");
+    await act(async () => undefined);
+    expect(mocks.classify).toHaveBeenCalledTimes(1);
+    await act(async () => answer(replied({ files: [] })));
+    await screen.findByRole("button", { name: /import\.ai\.save / });
+    expect(mocks.classify).toHaveBeenCalledTimes(2);
+  });
+
+  it("保存中に作品が切り替わって失敗したら、再保存できない画面に閉じ込めない", async () => {
+    mocks.apply.mockImplementationOnce(async () => {
+      mocks.current = false;
+      throw new Error("switched");
+    });
+    await pickFile();
+    click("import.ai.start");
+    fireEvent.click(
+      await screen.findByRole("button", { name: /import\.ai\.save / }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "import.ai.stoppedBySwitch",
+    );
+    expect(screen.getByRole("button", { name: "import.close" })).toBeTruthy();
+  });
 });

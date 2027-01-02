@@ -59,6 +59,36 @@ describe("originalContent", () => {
     expect(new Set(sources(json))).toEqual(new Set(["unknown"]));
     expect(() => validateAgentProseMirrorJson(json)).not.toThrow();
   });
+
+  it.each([
+    ["参照の定義", "[memo]: 伏線のメモ"],
+    ["コメント", "<!-- あとで直す -->"],
+    ["知らないタグ", "<foo>bar</foo>"],
+    ["空白 4 つの字下げ", "    四字下げ"],
+  ])("Markdown で隠れる文字（%s）があれば、書いたまま残す", (_, line) => {
+    const json = originalContent(["# 題", "", line], "markdown");
+    expect(texts(json)).toEqual(["# 題", "", line]);
+  });
+
+  it("隠れる文字がない Markdown は書式を保つ", () => {
+    const lines = [
+      "# 第一章",
+      "",
+      "**太字**と[リンク](https://example.com/a)。",
+      "",
+      "1. 一つ目",
+      "2. 二つ目",
+      "",
+      "- 項目 &amp; 記号",
+    ];
+    const doc = JSON.parse(originalContent(lines, "markdown")) as Node;
+    expect(doc.content!.map(({ type }) => type)).toEqual([
+      "heading",
+      "paragraph",
+      "orderedList",
+      "bulletList",
+    ]);
+  });
 });
 
 it("AI が書いた説明は、AI の印を付けた概要にする", () => {

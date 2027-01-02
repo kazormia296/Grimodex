@@ -40,6 +40,12 @@ export async function runGenericImportDocumentPartitionTask(
     ov.model,
     ov.provider,
     ov.endpointId,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    // The author was shown how many sends there are, so none is repeated.
+    true,
   );
   void recordAiUsage({
     surface: GENERIC_IMPORT_DOCUMENT_PARTITION_PATH,
