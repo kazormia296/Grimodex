@@ -21,7 +21,10 @@ import { createScanImportOperations } from "@/features/import/scan/scanImportOpe
 import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
 import { seedCodexTypesFromProject } from "./seedCodexTypes";
 import { PROJECT_ID } from "./constants";
-import { createBrowserMock, type PersistentBrowserMock } from "@/lib/browser-mock";
+import {
+  createBrowserMock,
+  type PersistentBrowserMock,
+} from "@/lib/browser-mock";
 import { installBrowserMock } from "@/lib/tauri";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { waitEntryStageWrites } from "@/features/codex/phaseApi";
