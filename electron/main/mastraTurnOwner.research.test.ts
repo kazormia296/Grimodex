@@ -3,11 +3,13 @@ import {
   AGENT_READ_FAILURE_MESSAGE,
   TOOL_INPUT_NOT_OBJECT_MESSAGE,
 } from "../shared/agentToolFailure.js";
+import { M4_READ_TOOL_NAMES } from "../shared/agentReadToolDefinitions.js";
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
 import type {
   MastraAgentTurnProgressPayload,
   MastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
+import { RESEARCH_UI_TOOL_NAMES } from "../shared/researchToolDefinitions.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import type { AgentWireArgs } from "./mastra/agentWire.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
@@ -624,6 +626,100 @@ it.each([true, false])(
       });
   },
 );
+
+it("版が分からない読みの後も二回目の調べ役は使え、書込みは 0 回のまま。子の道具は読みだけ", async () => {
+  const { memoryOwner, fill } = memory();
+  const h = harness(
+    [
+      calls(research("research")),
+      calls(read, { ...read, id: "other", input: { id: "other" } }),
+      response("found"),
+      calls(research("research-2")),
+      calls({ ...read, id: "read-2" }),
+      response("found again"),
+      calls(writes[0]!),
+      response("done"),
+    ],
+    [research(), writes[0]!],
+    {
+      memoryOwner,
+      memoryRunRecorder: { resolveMastraMemoryRun: () => "trusted" },
+      loadReadBindings: async () => {
+        const module = await import("./mastraTurnReadBindings.js");
+        return {
+          ...module,
+          async createTurnReadBindings(input) {
+            const reads = await module.createTurnReadBindings(input);
+            return {
+              ...reads,
+              bindings: reads.bindings.map((binding) =>
+                binding.name !== read.name
+                  ? binding
+                  : {
+                      ...binding,
+                      async execute(args, context) {
+                        const entryId = (args as { id: string }).id;
+                        return {
+                          text: entryId,
+                          summary: "read",
+                          tokensUsed: 1,
+                          ...(context.includeSourceBasis &&
+                            entryId === "entry" && {
+                              exposure: [
+                                {
+                                  entryId,
+                                  entryVersion: 7,
+                                  released: false,
+                                  appliedPhases: [],
+                                },
+                              ],
+                              sourceBasis: [
+                                {
+                                  sourceKind: "codex_entry",
+                                  sourceId: entryId,
+                                  version: "7",
+                                },
+                              ],
+                            }),
+                        };
+                      },
+                    },
+              ),
+            };
+          },
+        };
+      },
+    },
+  );
+  expect((await h.run()).finalText).toBe("done");
+  // 一回目で版が分からなくなったので、この回の以後の書込みは止まる。読み取りだけの調べ役は、この回でも使える。
+  expect(fill.mock.calls.map(([step]) => step.toolCallId)).toEqual(
+    expect.arrayContaining(["research", "research-2"]),
+  );
+  expect(h.writer).not.toHaveBeenCalled();
+  const lastResults = h.sent
+    .at(-1)!
+    .messages.filter(({ role }) => role === "tool_result");
+  expect(lastResults).toContainEqual(
+    expect.objectContaining({ toolUseId: "research-2", isError: false }),
+  );
+  expect(lastResults).toContainEqual(
+    expect.objectContaining({
+      toolUseId: "write-1",
+      content: "Error: Tool not available this turn: create_foreshadow",
+      isError: true,
+    }),
+  );
+  // 子に渡す道具は読みだけ（書込み・質問・調べ役は含まない）。
+  const readNames = new Set<string>([
+    ...M4_READ_TOOL_NAMES,
+    ...RESEARCH_UI_TOOL_NAMES,
+  ]);
+  const childTools = h.sent[1]!.tools.map(({ name }) => name);
+  expect(childTools.length).toBeGreaterThan(0);
+  expect(childTools.filter((name) => !readNames.has(name))).toEqual([]);
+  expect(childTools).not.toContain("run_research");
+});
 
 it("読み取り専用の回でも調べ役は使え、親にも子にも書込みを許さない", async () => {
   const recorder = {
