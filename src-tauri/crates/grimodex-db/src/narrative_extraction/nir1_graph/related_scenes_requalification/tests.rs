@@ -614,6 +614,78 @@ mod related_scenes_seed_tests {
     }
 
     #[test]
+    fn excluded_viewpoint_is_skipped_before_reading_the_edge_index() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        let read = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&read);
+        w.db()
+            .with_conn_mut(|conn| {
+                conn.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Read {
+                            table_name: "narrative_dependency_edges",
+                            ..
+                        }
+                    ) {
+                        observed.store(true, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(w.choose(), Some((SEED.into(), "pov")));
+        assert!(read.swap(false, Ordering::SeqCst));
+        for mode in ["hidden", "suppress"] {
+            w.execute(&format!(
+                "UPDATE codex_entries SET context_mode='{mode}' WHERE id='nir1-alice'"
+            ));
+            assert_eq!(w.choose(), None);
+            assert!(!read.load(Ordering::SeqCst), "{mode}");
+        }
+    }
+
+    #[test]
+    fn unreadable_pin_phase_leaves_the_begin_without_a_seed() {
+        let w = World::new().unwrap();
+        TEST_NOW.set(Some(Instant::now()));
+        w.scene(None, &[], &[], "Vexa-7");
+        w.execute(
+            "INSERT INTO identity_correction_rule_revisions
+             (id,project_id,rule_id,revision_no,state,kind,scope_kind,surface_text,entry_id,
+              reason,provenance_kind,actor_id,created_at,request_id)
+             VALUES ('rule','default-project','rule',1,'active','must-link-surface','any',
+                     'Vexa-7','nir1-bob','test','manual','author','now','rule')",
+        );
+        let usual = || {
+            use crate::narrative_extraction::{
+                read_retrieval_scene_source, RetrievalSceneSourceRead,
+            };
+            w.db()
+                .with_read_transaction(|conn| {
+                    let RetrievalSceneSourceRead::Available(source) =
+                        read_retrieval_scene_source(conn, PROJECT, QUERY)?
+                    else {
+                        panic!("場面が必要")
+                    };
+                    Ok(json!(crate::related_rule_scenes(conn, &source)?))
+                })
+                .unwrap()
+        };
+        let before = usual();
+        assert!(!before.as_array().unwrap().is_empty());
+        assert_eq!(w.choose(), Some((SEED.into(), "pin")));
+        w.execute(
+            "INSERT INTO codex_entry_phases(id,entry_id,anchor_node_id,label)
+            VALUES ('phase','nir1-alice','a3-source',CAST(x'ff' AS TEXT))",
+        );
+        assert_eq!(w.choose(), None);
+        assert_eq!(usual(), before);
+    }
+
+    #[test]
     fn an_unusable_first_pin_blocks_all_lower_choices() {
         use crate::narrative_extraction::nir1_graph::c_query_worker::REQUEST_BYTES;
         let w = World::new().unwrap();
@@ -703,6 +775,63 @@ mod related_scenes_seed_tests {
             );
         }
         assert_eq!(w.count(), before);
+    }
+
+    #[test]
+    fn automatic_list_reuses_the_seed_read_in_its_transaction() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &[]);
+        call.expected_seed = Some((SEED, "pov"));
+        let (out, reads) = recording(|| qualified(call.run()));
+        assert!(!out.graph_only_list.is_empty());
+        assert_eq!(reads.get(&Read::QueryScene), Some(&1));
+    }
+
+    #[test]
+    fn pinned_paths_and_list_reuse_the_seed_read_in_their_transaction() {
+        let w = World::new().unwrap();
+        TEST_NOW.set(Some(Instant::now()));
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &["g1"]);
+        call.expected_seed = Some((SEED, "pin"));
+        let (out, reads) = recording(|| qualified(call.run()));
+        assert!(!out.attachments.is_empty());
+        assert!(!out.graph_only_list.is_empty());
+        assert_eq!(reads.get(&Read::QueryScene), Some(&1));
+    }
+
+    #[test]
+    fn pinned_click_reuses_the_seed_read_in_a_fresh_transaction() {
+        let w = World::new().unwrap();
+        TEST_NOW.set(Some(Instant::now()));
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &[]);
+        call.expected_seed = Some((SEED, "pin"));
+        let out = qualified(call.run());
+        let GraphOnlySceneDisclosure::Eligible(scene) = &out.graph_only else {
+            panic!("押せる行が必要")
+        };
+        let (result, reads) = recording(|| click(&w, scene.binding(), &row_of(&out).click_path));
+        assert!(matches!(result.unwrap(), GraphOnlyClick::Allowed(_)));
+        assert_eq!(reads.get(&Read::QueryScene), Some(&1));
+    }
+
+    #[test]
+    fn seed_name_counts_towards_the_attachment_text_limit() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        let projection = w.projection();
+        let mut call = Call::new(&w, &projection, &[]);
+        call.expected_seed = Some((SEED, "pov"));
+        TEST_TEXT_LIMIT.set(Some("Alice".len()));
+        assert_eq!(qualified(call.run()).seed.unwrap().0.label, "Alice");
+        TEST_TEXT_LIMIT.set(Some("Alice".len() - 1));
+        assert_eq!(
+            dropped(call.run()),
+            GraphRequalificationDrop::AttachmentLimit
+        );
     }
 
     #[test]
@@ -1895,6 +2024,16 @@ fn the_text_of_the_path_additions_is_bounded_before_it_is_copied() {
     TEST_TEXT_LIMIT.with(|limit| limit.set(Some(once - 1)));
     assert_eq!(
         dropped(Call::new(&world, &projection, &["g1", "g2"]).run()),
+        GraphRequalificationDrop::AttachmentLimit
+    );
+    let mut extended = Call::new(&world, &projection, &["g1", "g2"]);
+    extended.expected_seed = Some((SEED, "pin"));
+    TEST_NOW.set(Some(Instant::now()));
+    TEST_TEXT_LIMIT.set(Some(once + "Alice".len()));
+    assert_eq!(qualified(extended.run()).attachments.len(), 2);
+    TEST_TEXT_LIMIT.set(Some(once + "Alice".len() - 1));
+    assert_eq!(
+        dropped(extended.run()),
         GraphRequalificationDrop::AttachmentLimit
     );
     TEST_TEXT_LIMIT.with(|limit| limit.set(None));

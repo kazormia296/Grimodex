@@ -573,6 +573,8 @@ pub(super) fn begin_extended<T: LeaseEnd>(
     scene: &str,
     read: impl FnOnce() -> Result<Option<(String, &'static str)>>,
 ) -> Result<Value> {
+    #[cfg(test)]
+    tests::EXTENDED_BEGINS.set(tests::EXTENDED_BEGINS.get() + 1);
     let absent = || graph_unavailable(GraphUnavailable::NotRequested);
     let Some(lease) = lease else {
         return Ok(absent());

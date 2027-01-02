@@ -20,14 +20,24 @@ pub(crate) async fn begin(
 ) -> Result<Value> {
     let owner_key = dto.owner_key.clone();
     let extended = dto.extended;
-    let mut value = begin_admitted(Arc::clone(&state), dto).await?;
-    if let Err(error) = guard.finish(&state) {
+    let value = begin_admitted(Arc::clone(&state), dto).await?;
+    finish_begin(&state, &owner_key, extended, guard, value)
+}
+
+pub(super) fn finish_begin(
+    state: &AppState,
+    owner_key: &str,
+    extended: bool,
+    guard: PublicationGuard,
+    mut value: Value,
+) -> Result<Value> {
+    if let Err(error) = guard.finish(state) {
         if let Some(ticket) = value["ir"]["operationTicket"].as_str() {
-            let _ = release(&state, &owner_key, ticket);
+            let _ = release(state, owner_key, ticket);
         }
         return Err(error);
     }
-    if extended && !graph::extended_open(&state) {
+    if extended && !graph::extended_open(state) {
         value["graph"] = unavailable("not-requested");
     }
     Ok(value)
@@ -65,7 +75,13 @@ async fn begin_admitted(state: Arc<AppState>, dto: BeginRequest) -> Result<Value
     .await?
 }
 
-fn begin_blocking(
+#[cfg(test)]
+thread_local! {
+    // 埋め込みモデルを使わず、開始時の分岐が作った欄だけを観測する。
+    pub(super) static PROBE_GRAPH_WIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn begin_blocking(
     state: Arc<AppState>,
     request: SemanticRequest,
     participant: grimodex_db::workspace_lifecycle::WorkspaceParticipant,
@@ -213,6 +229,10 @@ fn begin_blocking(
     } else {
         (None, graph::DeferredRelease::new(None))
     };
+    #[cfg(test)]
+    if PROBE_GRAPH_WIRE.take() {
+        return Ok(graph_wire.unwrap_or(Value::Null));
+    }
     // Exactly one audited query embedding serves both consumers. Raw uses the
     // same limit, scope and description mode as the previous entry point.
     let outcome = (|| -> Result<Value> {
