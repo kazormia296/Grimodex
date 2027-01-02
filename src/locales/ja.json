@@ -518,7 +518,7 @@
       "failed": "Scan取り込みに失敗しました。仮プロジェクトは破棄されました。"
     },
     "ai": {
-      "description": "ファイルやフォルダの内容をAIが読み取り、本文・Codex・ノート・スニペットに振り分けます。取り込む前に、送る内容と見つかった候補を確認できます。",
+      "description": "ファイルやフォルダの内容をAIが読み取り、本文・Codex・ノート・スニペット・プロットスレッド・伏線に振り分けます。取り込む前に、送る内容と見つかった候補を確認できます。",
       "dropzone": "ファイルまたはZIPをドロップ、またはクリックして選択",
       "dropzoneHint": "テキスト、Markdown、HTML、JSON、CSV、TSV、またはそれらを入れたZIP",
       "pickFolder": "フォルダを選ぶ",
@@ -579,7 +579,9 @@
         "scenes": "本文",
         "codex": "Codex",
         "notes": "ノート",
-        "snippets": "スニペット"
+        "snippets": "スニペット",
+        "threads": "プロットスレッド",
+        "foreshadows": "伏線"
       },
       "selectedCount": "{{total}} 件中 {{count}} 件",
       "include": "「{{title}}」を取り込む",
@@ -592,12 +594,21 @@
       "untitledScene": "場面 {{number}}",
       "notesFolder": "取り込んだノート",
       "save": "{{count}} 件を新しい作品に取り込む",
-      "saved": "取り込みました: 本文 {{scenes}} / Codex {{codex}} / ノート {{notes}} / スニペット {{snippets}}",
+      "saved": "取り込みました: 本文 {{scenes}} / Codex {{codex}} / ノート {{notes}} / スニペット {{snippets}} / スレッド {{threads}} / 伏線 {{foreshadows}}",
       "savedNotOpened": "保存しましたが、作品を開けませんでした。作品の一覧から開いてください。",
       "saveFailed": "保存できませんでした。作りかけの作品は一覧に出ません。",
       "saveUnknown": "保存の結果を確かめられませんでした。アプリを再起動して作品の一覧を見て、必要なら取り込み直してください。",
       "encodingCheck": "文字化けしていないか確認してください: {{text}}",
-      "skippedByAi": "AIが作品外と判定"
+      "skippedByAi": "AIが作品外と判定",
+      "story": {
+        "placeLinked": "{{phase}}: 「{{place}}」→ 場面「{{scene}}」に結びつけます",
+        "placeUnlinked": "{{phase}}: {{place}}（結びつける場面が見つかりません。説明には残ります）",
+        "placeNone": "場面の指定なし",
+        "setupLinked": "仕込み: 場面「{{scene}}」の「{{quote}}」に結びつけます",
+        "setupUnlinked": "仕込み: 「{{quote}}」は本文の 1 か所に決まりません。メモには残ります",
+        "payoffLinked": "回収: 場面「{{scene}}」の「{{quote}}」に結びつけます",
+        "payoffUnlinked": "回収: 「{{quote}}」は本文の 1 か所に決まりません。メモには残ります"
+      }
     },
     "tagMappingTitle": "タグ → CodexType マッピング",
     "tagMappingSubtitle": "タグをCodexTypeとして使用する場合は設定してください。設定しないタグはそのまま残ります。",

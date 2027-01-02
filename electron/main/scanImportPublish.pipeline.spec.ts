@@ -472,10 +472,61 @@ describe("Scan import publish pipeline", () => {
           { id: id(205), title: "全体", range: range("F0002", 1, 3) },
         ],
         snippets: [{ id: id(206), title: "空", range: range("F0002", 3, 3) }],
+        threads: [
+          {
+            id: id(207),
+            name: "王位継承",
+            sources: [range("F0002", 2, 3)],
+            steps: [
+              {
+                phase: "introduce",
+                place: "第一章",
+                range: range("F0002", 2, 2),
+                sceneId: id(202),
+              },
+              {
+                phase: "introduce",
+                place: "第一章",
+                range: range("F0002", 3, 3),
+                sceneId: id(202),
+              },
+              {
+                phase: "resolve",
+                place: "",
+                range: range("F0002", 3, 3),
+                sceneId: null,
+              },
+            ],
+          },
+          { id: id(208), name: "説明だけ", sources: [], steps: [] },
+        ],
+        foreshadows: [
+          {
+            id: id(209),
+            title: "朝",
+            sources: [range("F0002", 2, 2)],
+            setup: { text: "朝だった。", sceneId: id(202) },
+            payoff: { text: "「おはよう」", sceneId: id(202) },
+          },
+          {
+            id: id(210),
+            title: "位置なし",
+            sources: [range("F0002", 2, 2)],
+            setup: { text: "見つからない", sceneId: null },
+            payoff: null,
+          },
+        ],
       },
     };
     const saved = (await applyAiImport!(input)) as { projectId: string };
-    expect(saved).toMatchObject({ scenes: 1, codex: 1, notes: 2, snippets: 1 });
+    expect(saved).toMatchObject({
+      scenes: 1,
+      codex: 1,
+      notes: 2,
+      snippets: 1,
+      threads: 2,
+      foreshadows: 2,
+    });
     expect(saved).not.toHaveProperty("openError");
 
     // Every attempt writes new ids, so rows are found by what they are.
@@ -508,6 +559,47 @@ describe("Scan import publish pipeline", () => {
     expect(others).toEqual([]);
     expect(snippet!.title).toBe("空");
     expect(markSources(snippet!.content)).toEqual(["unknown"]);
+    const plot = await renderer("@/features/plot-threads/api");
+    const threads = (await plot.listPlotThreads!(saved.projectId)) as Row[];
+    expect(threads).toMatchObject([
+      { name: "王位継承", description: "伏線メモ\n夕焼け" },
+      { name: "説明だけ" },
+    ]);
+    // One marker per scene and phase; a step without a scene is text only.
+    expect(await plot.listPlotThreadLinks!(saved.projectId)).toMatchObject([
+      {
+        threadId: threads[0]!.id,
+        nodeId: scene.id,
+        phaseType: "introduce",
+        note: "伏線メモ\n\n夕焼け",
+      },
+    ]);
+    const foreshadow = await renderer("@/features/foreshadow/api");
+    const found = (await foreshadow.listForeshadows!(saved.projectId)) as Row[];
+    const planted = found.find(({ title }) => title === "朝")!;
+    expect(planted).toMatchObject({
+      notes: "伏線メモ",
+      payoffSceneId: scene.id,
+      payoffConfirmed: false,
+    });
+    const anchors = await renderer("@/features/foreshadow/saveAnchors");
+    const marks = (await anchors.loadForeshadowAnchors!(scene.id)) as {
+      from: number;
+      to: number;
+      markName: string;
+    }[];
+    // 「　朝だった。」 is the first paragraph, then a blank one, then the line.
+    expect(marks.map(({ from, to, markName }) => [markName, from, to])).toEqual(
+      [
+        ["foreshadowSetup", 2, 7],
+        ["foreshadowPayoff", 11, 17],
+      ],
+    );
+    expect(
+      await foreshadow.listSetups!(
+        found.find(({ title }) => title === "位置なし")!.id,
+      ),
+    ).toEqual([]);
     expect(await tree.listNodes!(openProjectId)).toEqual(openNodes);
 
     // A switch part-way leaves no project, published or hidden.
@@ -520,6 +612,8 @@ describe("Scan import publish pipeline", () => {
           ...input.selected,
           tree: [],
           notes: [],
+          threads: [],
+          foreshadows: [],
           codex: input.selected.codex.map((entryOf) => ({
             ...entryOf,
             id: id(213),

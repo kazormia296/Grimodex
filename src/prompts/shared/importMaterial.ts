@@ -1,7 +1,7 @@
 import { escapeReservedTags } from "@/features/chat/context/promptLayer";
 
-export const GENERIC_IMPORT_PROMPT_VERSION = "generic-import-prompt@2";
-export const GENERIC_IMPORT_RESPONSE_VERSION = "generic-import-response@1";
+export const GENERIC_IMPORT_PROMPT_VERSION = "generic-import-prompt@3";
+export const GENERIC_IMPORT_RESPONSE_VERSION = "generic-import-response@2";
 
 /**
  * Boundary for text read from an imported file. It is used only by the import

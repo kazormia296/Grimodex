@@ -65,5 +65,5 @@ describe.each(["ja", "en"] as const)("取り込みの指示文（%s）", (langua
 });
 
 it("指示文の版", () => {
-  expect(GENERIC_IMPORT_PROMPT_VERSION).toBe("generic-import-prompt@2");
+  expect(GENERIC_IMPORT_PROMPT_VERSION).toBe("generic-import-prompt@3");
 });

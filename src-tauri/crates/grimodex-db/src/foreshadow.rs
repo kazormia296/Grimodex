@@ -915,7 +915,12 @@ pub fn create_with_renderer_authority(
     if let Some(context) = renderer_context.as_ref() {
         validate_renderer_authority_context_for_routes(
             context,
-            &["human-direct", "history-replay", "restore-or-migration"],
+            &[
+                "human-direct",
+                "import-apply",
+                "history-replay",
+                "restore-or-migration",
+            ],
         )?;
         anyhow::ensure!(
             context.request_id == payload.context.request_id,
@@ -2658,7 +2663,11 @@ pub fn setup_create_ai_with_renderer_authority(
         "foreshadow setup create",
         &input.context,
         &renderer_context,
-        &["human-direct", "interactive-agent-command"],
+        &[
+            "human-direct",
+            "interactive-agent-command",
+            "import-apply",
+        ],
     )?;
     setup_create_ai_with_context(db, input, Some(renderer_context))
 }

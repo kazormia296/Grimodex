@@ -73,15 +73,15 @@ ${wrapImportMaterial(renderImportCandidates(params))}`;
 
 const ROLE_GUIDE: Record<ImportExtractParams["role"], string> = {
   manuscript:
-    "This file is novel prose. Extract codex only; leave notes, snippets, and scenes empty.",
+    "This file is novel prose. Extract codex only; leave every other list empty.",
   settings:
-    "This file is reference material. Extract mainly codex, and make explanations that belong to no single entry into notes. Leave scenes empty.",
+    "This file is reference material. Extract mainly codex, and make explanations that belong to no single entry into notes. Put plans for story lines in threads and plans for foreshadowing in foreshadows. Leave scenes empty.",
   notes:
-    "This file is ideas or notes. Make one note per coherent part, and also extract codex where it explains settings. Leave scenes empty.",
+    "This file is ideas or notes. Put story lines in threads, plans for foreshadowing in foreshadows, and settings in codex. Make one note per coherent part of the rest. Leave scenes empty.",
   snippets:
-    "This file is a collection of prose fragments. Make one snippet per fragment, and use notes for any notes. Leave scenes empty.",
+    "This file is a collection of prose fragments. Make one snippet per fragment, and use notes, threads, and foreshadows for any notes. Leave scenes empty.",
   mixed:
-    "This file mixes prose with other material. Put novel prose in scenes, settings in codex, notes in notes, and fragments in snippets.",
+    "This file mixes prose with other material. Put novel prose in scenes, settings in codex, story lines in threads, plans for foreshadowing in foreshadows, other notes in notes, and fragments in snippets.",
 };
 
 export function buildImportExtractPromptEn(
@@ -106,6 +106,8 @@ ${ROLE_GUIDE[params.role]}
 - notes: ideas, notes, and reference material for the author.
 - snippets: fragments to be used in the prose.
 - scenes: a continuous stretch of novel prose (mixed files only).
+- threads: a story line that runs through several chapters or scenes. Only those the author writes about as story lines.
+- foreshadows: what the author writes down as planned foreshadowing (what is planted and where it pays off). Never infer it from the prose.
 
 [Rules]
 1. For line numbers (line, startLine, endLine), use only the numbers shown. startLine must not exceed endLine.
@@ -116,10 +118,13 @@ ${ROLE_GUIDE[params.role]}
 6. Do not make codex entries for passers-by who appear once, or for ordinary objects and places.
 7. Repeat a name already found only when there are new facts, using the same name.
 8. Ranges must not overlap within notes, within snippets, or within scenes. Give each a short descriptive title of at most 12 words; copy the heading if the material has one.
-9. Leave out anything you are not sure of. Use empty lists when there are no candidates.
+9. A thread "name" is a short name for the story line. Give one entry in "steps" for each row that states a stage of it. "phase" is one of "introduce" (it begins), "develop" (it advances), "turn" (a turning point), "climax", or "resolve" (it is settled). "place" is the chapter or scene where that stage happens, copied as the material writes it, or an empty string if it is not stated.
+10. Fill "setupQuote" and "payoffQuote" only when the material quotes a sentence of the prose as the place of the setup or payoff. Copy it exactly, on one line, without the surrounding quotation marks. Otherwise use an empty string.
+11. Never put the same line both in threads or foreshadows and in notes.
+12. Leave out anything you are not sure of. Use empty lists when there are no candidates.
 
 JSON shape (version is ${VERSION}):
-{"version":${VERSION},"codex":[{"type":"character","name":"…","aliases":["…"],"description":"…","evidence":[12],"sources":[{"startLine":10,"endLine":18}]}],"notes":[{"title":"…","startLine":1,"endLine":9}],"snippets":[{"title":"…","startLine":20,"endLine":24}],"scenes":[{"title":"…","startLine":30,"endLine":80}]}
+{"version":${VERSION},"codex":[{"type":"character","name":"…","aliases":["…"],"description":"…","evidence":[12],"sources":[{"startLine":10,"endLine":18}]}],"notes":[{"title":"…","startLine":1,"endLine":9}],"snippets":[{"title":"…","startLine":20,"endLine":24}],"scenes":[{"title":"…","startLine":30,"endLine":80}],"threads":[{"name":"…","startLine":90,"endLine":96,"steps":[{"phase":"introduce","place":"Chapter Three","startLine":91,"endLine":91}]}],"foreshadows":[{"title":"…","startLine":98,"endLine":99,"setupQuote":"…","payoffQuote":""}]}
 ${JSON_ONLY}${known}
 
 ${wrapImportMaterial(renderImportLines(params))}`;

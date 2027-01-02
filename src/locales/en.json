@@ -530,7 +530,7 @@
       "failed": "Scan import failed. The staging project was discarded."
     },
     "ai": {
-      "description": "AI reads your files or folders and sorts them into prose, Codex entries, notes, and snippets. You review what is sent and what was found before anything is saved.",
+      "description": "AI reads your files or folders and sorts them into prose, Codex entries, notes, snippets, plot threads, and foreshadowing. You review what is sent and what was found before anything is saved.",
       "dropzone": "Drop files or a ZIP, or click to choose",
       "dropzoneHint": "Text, Markdown, HTML, JSON, CSV, TSV, or a ZIP of those",
       "pickFolder": "Choose a folder",
@@ -591,7 +591,9 @@
         "scenes": "Prose",
         "codex": "Codex",
         "notes": "Notes",
-        "snippets": "Snippets"
+        "snippets": "Snippets",
+        "threads": "Plot threads",
+        "foreshadows": "Foreshadowing"
       },
       "selectedCount": "{{count}} of {{total}}",
       "include": "Import \"{{title}}\"",
@@ -604,12 +606,21 @@
       "untitledScene": "Scene {{number}}",
       "notesFolder": "Imported notes",
       "save": "Import {{count}} into a new project",
-      "saved": "Imported: {{scenes}} scenes / {{codex}} Codex / {{notes}} notes / {{snippets}} snippets",
+      "saved": "Imported: {{scenes}} scenes / {{codex}} Codex / {{notes}} notes / {{snippets}} snippets / {{threads}} threads / {{foreshadows}} foreshadowing",
       "savedNotOpened": "Saved, but the project could not be opened. Open it from the project list.",
       "saveFailed": "Could not save. The unfinished project does not appear in your project list.",
       "saveUnknown": "Could not confirm whether the import was saved. Restart the app and check the project list before importing again.",
       "encodingCheck": "Check that this reads correctly: {{text}}",
-      "skippedByAi": "AI judged it unrelated"
+      "skippedByAi": "AI judged it unrelated",
+      "story": {
+        "placeLinked": "{{phase}}: “{{place}}” → will be linked to the scene “{{scene}}”",
+        "placeUnlinked": "{{phase}}: {{place}} (no matching scene; it stays in the description)",
+        "placeNone": "no place given",
+        "setupLinked": "Setup: will be linked to “{{quote}}” in the scene “{{scene}}”",
+        "setupUnlinked": "Setup: “{{quote}}” is not found at exactly one place in the prose; it stays in the memo",
+        "payoffLinked": "Payoff: will be linked to “{{quote}}” in the scene “{{scene}}”",
+        "payoffUnlinked": "Payoff: “{{quote}}” is not found at exactly one place in the prose; it stays in the memo"
+      }
     },
     "tagMappingTitle": "Tag → CodexType Mapping",
     "tagMappingSubtitle": "Optionally map tags to CodexTypes. Tags without a mapping are kept as-is.",

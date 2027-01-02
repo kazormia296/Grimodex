@@ -80,6 +80,17 @@ export function sceneLines(file: AiImportFile, scene: AiImportScene): string[] {
   return scene.titleFromFirstLine ? lines.slice(1) : lines;
 }
 
+/** The chapter heading a scene opens with, even when its title is a file name. */
+export function openingHeading(
+  file: AiImportFile,
+  scene: AiImportScene,
+): string {
+  const line = rangeLines(file, scene.range).find((text) => !isBlank(text));
+  return line && line.length <= MAX_HEADING_CHARS && HEADING.test(line)
+    ? headingText(line)
+    : "";
+}
+
 function makeScene(
   file: AiImportFile,
   startLine: number,

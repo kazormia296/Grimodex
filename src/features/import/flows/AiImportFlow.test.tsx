@@ -125,6 +125,8 @@ describe("AiImportFlow", () => {
         notes: [],
         snippets: [],
         scenes: [],
+        threads: [],
+        foreshadows: [],
       }),
     );
     mocks.apply.mockResolvedValue({
@@ -133,6 +135,8 @@ describe("AiImportFlow", () => {
       codex: 1,
       notes: 0,
       snippets: 0,
+      threads: 0,
+      foreshadows: 0,
     });
   });
 

@@ -5736,6 +5736,21 @@ describe("registerIpcRouter fail-soft logging", () => {
     ).toBe(accepted);
   });
 
+  it("lets an import create foreshadows and setups, but not edit or delete them", () => {
+    const route = (command: string, key?: "payload" | "patch") => {
+      const write = { origin: "import", projectId: "p1" };
+      const bound = bindRendererAuthorityForIpc(
+        command,
+        key ? { id: "f1", [key]: write } : write,
+      );
+      return (key ? (bound[key] as typeof bound) : bound).authorityRoute;
+    };
+    expect(route("foreshadow_create", "payload")).toBe("import-apply");
+    expect(route("foreshadow_setup_create_ai")).toBe("import-apply");
+    expect(route("foreshadow_update", "patch")).toBeFalsy();
+    expect(route("foreshadow_delete", "payload")).toBeFalsy();
+  });
+
   it("rejects missing and replayed delete_event capabilities", async () => {
     const grant = await issueAgentCapability(
       "delete_event",

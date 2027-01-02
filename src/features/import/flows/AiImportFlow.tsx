@@ -83,7 +83,9 @@ function countOf(candidates: AiImportCandidates): number {
     listScenes(candidates.tree).length +
     candidates.codex.length +
     candidates.notes.length +
-    candidates.snippets.length
+    candidates.snippets.length +
+    candidates.threads.length +
+    candidates.foreshadows.length
   );
 }
 
@@ -289,6 +291,8 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
         codex: saved.codex,
         notes: saved.notes,
         snippets: saved.snippets,
+        threads: saved.threads,
+        foreshadows: saved.foreshadows,
       };
       if (saved.openError) toast.warning(t("import.ai.savedNotOpened", counts));
       else toast.success(t("import.ai.saved", counts));
