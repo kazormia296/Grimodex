@@ -31,7 +31,10 @@ import {
   collectEditorRecoveryDrafts,
   _resetRetainedEditorRecoveryDraftsForTests,
 } from "@/features/editor/editorSaveRegistry";
-import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
+import {
+  _resetDocumentSaveCoordinatorForTests,
+  acquireExclusiveDocumentMutationLease,
+} from "@/features/editor/document/documentSaveCoordinator";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -1257,4 +1260,35 @@ it("項目の本文のビートは未配置に移せず、本文と DB に残る
   expect(wide()!.getText()).toContain("beat text");
   expect(stored().text).toBe(`edited ${original}`);
   expect(String(row().content)).toContain("beat text");
+});
+
+it("restoring the kept draft waits while a file write holds the scene, then offers the choice again", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  // 取り込みの書込みが場面を押さえている間（排他の印）。
+  const lease = acquireExclusiveDocumentMutationLease({
+    kind: "tree",
+    id: sceneId,
+    storage: "file",
+  });
+  try {
+    await reopen("frame");
+    await choice();
+    await click(screen.getByRole("button", { name: restoreLabel }));
+    // 書込みの間は、下書きを戻さない。下書きは残り、本文は戻らない。
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(wide("tree")?.getText()).not.toBe(draft);
+    expect(recovery()).toEqual([draft]);
+  } finally {
+    lease.release();
+  }
+  // 書込みが終わったら、選ぶ画面を出し直す。もう一度選ぶと戻る。
+  // 書込みが終わると選ぶ画面を出し直す。出し直す前の画面のボタンは何もしないので、届くまで押す。
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (wide("tree")?.getText() === draft) break;
+    const button = screen.queryByRole("button", { name: restoreLabel });
+    if (button) await click(button);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  await until(() => wide("tree")?.getText() === draft, "draft restored");
 });

@@ -197,6 +197,23 @@ export async function awaitCoordinatedDocumentMutationsForDocuments(
   );
 }
 
+/** 排他の書込みが終わるまで待つ。もう無ければ、すぐに戻る。 */
+export function awaitExclusiveDocumentLeaseReleased(
+  documentKey: DocumentKey,
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (!isExclusiveDocumentLeaseActive(documentKey)) {
+      resolve();
+      return;
+    }
+    const unsubscribe = subscribeExclusiveDocumentLease(documentKey, () => {
+      if (isExclusiveDocumentLeaseActive(documentKey)) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 export function subscribeExclusiveDocumentLease(
   documentKey: DocumentKey | null,
   listener: () => void,

@@ -77,6 +77,10 @@ import {
   type DocumentLoadFailure,
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
+import {
+  awaitExclusiveDocumentLeaseReleased,
+  isExclusiveDocumentLeaseActive,
+} from "./document/documentSaveCoordinator";
 import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
 import { recordShownForeshadowMarks } from "./document/shownForeshadowMarks";
 import type { LoadedEditorDocument } from "./document/types";
@@ -827,6 +831,24 @@ export function useEditorPaneDocumentLoad({
             }
             if (restore && !restorable()) {
               // 押した後に基点が変わっていたら、黙って保存済みを開かず、選ぶ画面を出し直す。
+              return retryLoad();
+            }
+            // 取り込みの書込みの間は、下書きを戻さない。戻すと、その書込みの後の読み直しで
+            // 戻した本文が確認なしに消えるため。書込みが終わってから、選び直させる。
+            if (
+              restore &&
+              isExclusiveDocumentLeaseActive({
+                kind: "tree",
+                id: nodeId,
+                storage: "file",
+              })
+            ) {
+              await awaitExclusiveDocumentLeaseReleased({
+                kind: "tree",
+                id: nodeId,
+                storage: "file",
+              });
+              if (isLoadStale()) return;
               return retryLoad();
             }
             // 回答待ちの間は表示中の文書の監視がない。読んだ本文の出所で公開設定を確かめ直す。
