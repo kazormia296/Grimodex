@@ -13,9 +13,35 @@ import path from "node:path";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  // The renderer's `@` alias, for the spec that runs the renderer's own API
-  // functions against the real router and Native (d2bRendererWriters).
-  resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
+  resolve: {
+    alias: [
+      // CI の native job は workspace の package を build しないので、source を読む。
+      {
+        find: /^@grimodex\/scan-contract$/,
+        replacement: path.resolve(
+          __dirname,
+          "./packages/scan-contract/src/index.ts",
+        ),
+      },
+      {
+        find: /^@grimodex\/scan-contract\/web-editor-handoff$/,
+        replacement: path.resolve(
+          __dirname,
+          "./packages/scan-contract/src/webEditorWorkspaceHandoff.ts",
+        ),
+      },
+      {
+        find: /^@grimodex\/scan-core$/,
+        replacement: path.resolve(
+          __dirname,
+          "./packages/scan-core/src/index.ts",
+        ),
+      },
+      // The renderer's `@` alias, for the spec that runs the renderer's own API
+      // functions against the real router and Native (d2bRendererWriters).
+      { find: "@", replacement: path.resolve(__dirname, "./src") },
+    ],
+  },
   test: {
     name: "electron-native",
     environment: "node",
