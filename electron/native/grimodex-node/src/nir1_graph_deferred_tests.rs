@@ -781,7 +781,7 @@ fn begin_releases_the_held_query_after_its_own_commits_and_reads() {
 #[test]
 fn begin_ir_scoring_launch_source_order_guard() {
     let source = include_str!("related_scenes/begin.rs");
-    let body = &source[..source.find("#[cfg(test)]").expect("tests")];
+    let body = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests")];
     let at = |needle: &str| {
         assert_eq!(body.matches(needle).count(), 1, "{needle}");
         body.find(needle).expect("needle")

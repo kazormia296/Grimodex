@@ -59,10 +59,11 @@ export interface RelatedScenesBeginRequest {
   readonly query: string;
   /**
    * Optional Graph seed Entity (CP-3a). A locator claim, not authority: Native
-   * re-reads the seed rule and drops the Graph when it differs. When absent the
-   * request, and the response, are exactly the non-Graph shape.
+   * re-reads the seed rule and drops the Graph when it differs. Mutually
+   * exclusive with Native seed selection.
    */
   readonly graphSeedEntityId?: string;
+  readonly graphForm?: "extended";
 }
 
 export interface RelatedScenesRawHit {
@@ -168,7 +169,7 @@ export interface RelatedScenesBeginResponse {
         readonly status: "unavailable";
         readonly reason: RelatedScenesUnavailableReason;
       };
-  /** Present only when the request carried `graphSeedEntityId`. */
+  /** Present only for an explicit seed or the extended form. */
   readonly graph?: RelatedScenesBeginGraph;
 }
 
@@ -258,6 +259,11 @@ export type RelatedScenesGraphWaitResponse =
   | {
       readonly status: "available";
       readonly queryBinding: string;
+      readonly seed?: {
+        readonly entityId: string;
+        readonly name: string;
+        readonly stage: "pin" | "pov" | "beat-actor" | "link";
+      };
       readonly pathAttachments: readonly RelatedScenesGraphPathAttachment[];
       readonly graphOnly: RelatedScenesGraphOnlyRow | null;
       /** Up to three in rank order. Older Native responses omit the list. */

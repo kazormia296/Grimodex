@@ -281,6 +281,11 @@ pub(super) fn assemble(
     let outcome = requalify_in_workspace(
         &workspace,
         &Requalify {
+            expected_seed: op
+                .graph
+                .extended_seed
+                .get()
+                .map(|(id, stage)| (id.as_str(), *stage)),
             project_id: op.source.project_id(),
             query_scene_id: op.source.scene_id(),
             projection,
@@ -293,6 +298,7 @@ pub(super) fn assemble(
 }
 
 pub(super) struct Requalify<'a> {
+    pub(super) expected_seed: Option<(&'a str, &'a str)>,
     pub(super) project_id: &'a str,
     pub(super) query_scene_id: &'a str,
     pub(super) projection: &'a Nir1GraphProjection,
@@ -334,6 +340,7 @@ pub(super) fn requalify_in_workspace(
             ));
             let budget = GraphOnlyBudget::standard(Some(graph_only_deadline));
             let input = GraphRequalificationInput {
+                expected_seed: request.expected_seed,
                 project_id: request.project_id,
                 query_scene_id: request.query_scene_id,
                 projection: request.projection,
@@ -472,18 +479,19 @@ pub(super) fn response(
         Some((wire, entry, identity)) => (wire, Some(Box::new((identity, entry)))),
         None => (Value::Null, None),
     };
-    Assembled::Available {
-        wire: json!({
-            "status": "available",
-            "queryBinding": query_binding,
-            "pathAttachments": qualified.attachments.iter().map(attachment_wire).collect::<Vec<_>>(),
-            "graphOnly": graph_only,
-            "graphOnlyList": qualified.graph_only_list.iter().enumerate()
-                .map(|(i, row)| list_row_wire(&row.path, &row.title, i + 1))
-                .collect::<Vec<_>>(),
-        }),
-        click,
+    let mut wire = json!({
+        "status": "available",
+        "queryBinding": query_binding,
+        "pathAttachments": qualified.attachments.iter().map(attachment_wire).collect::<Vec<_>>(),
+        "graphOnly": graph_only,
+        "graphOnlyList": qualified.graph_only_list.iter().enumerate()
+            .map(|(i, row)| list_row_wire(&row.path, &row.title, i + 1))
+            .collect::<Vec<_>>(),
+    });
+    if let Some((entity, stage)) = qualified.seed {
+        wire["seed"] = json!({"entityId":entity.entity_id,"name":entity.label,"stage":stage});
     }
+    Assembled::Available { wire, click }
 }
 
 /// Keeps the click entry of a response that is about to leave. Called last,

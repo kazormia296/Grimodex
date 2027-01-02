@@ -200,6 +200,7 @@ fn attachment(scene: &str) -> GraphPathAttachment {
 
 fn qualified(attachments: Vec<GraphPathAttachment>) -> QualifiedGraphForRelatedScenes {
     QualifiedGraphForRelatedScenes {
+        seed: None,
         attachments,
         graph_only: GraphOnlySceneDisclosure::NotAppended(NotAppended),
         graph_only_row: None,
@@ -215,6 +216,30 @@ fn wire_of(assembled: Assembled) -> Value {
         }
         Assembled::Unavailable(reason) => panic!("unavailable: {}", reason.as_str()),
     }
+}
+
+#[test]
+fn available_bytes_only_append_the_requalified_seed_for_the_extended_form() {
+    let original = wire_of(response("query", qualified(vec![])));
+    assert_eq!(
+        original.to_string(),
+        r#"{"status":"available","queryBinding":"query","pathAttachments":[],"graphOnly":null,"graphOnlyList":[]}"#
+    );
+    let mut current = qualified(vec![]);
+    current.seed = Some((
+        GraphPathEntity {
+            entity_id: "entry".into(),
+            label: "Current".into(),
+        },
+        "pov",
+    ));
+    let mut extended = wire_of(response("query", current));
+    let seed = extended.as_object_mut().unwrap().remove("seed").unwrap();
+    assert_eq!(
+        seed.to_string(),
+        r#"{"entityId":"entry","name":"Current","stage":"pov"}"#
+    );
+    assert_eq!(extended.to_string(), original.to_string());
 }
 
 #[test]
@@ -438,6 +463,7 @@ fn run(
     requalify_in_workspace(
         &fixture.workspace(),
         &Requalify {
+            expected_seed: None,
             project_id: PROJECT,
             query_scene_id: SCENE,
             projection,

@@ -504,6 +504,11 @@ impl ProfileEgressState {
         status_locked(&self.lock())
     }
 
+    pub(crate) fn confirmed_unrestricted(&self) -> bool {
+        let state = self.lock();
+        !state.restricted && !state.activation_reserved && state.unavailable.is_none()
+    }
+
     /// Whether the profile is restricted right now. `license-control` selects
     /// its client by [`Self::license_uses_restricted_client`] instead, which
     /// also counts an activation's reservation (DR-DA2-4).

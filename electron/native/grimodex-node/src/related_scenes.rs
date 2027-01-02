@@ -134,16 +134,63 @@ struct OperationResult {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(try_from = "BeginWire")]
 pub(crate) struct BeginRequest {
     owner_key: String,
     expected_workspace_path: String,
     project_id: String,
     current_scene_id: String,
     query: String,
-    /// The Graph seed Entity the renderer chose (CP-3b). Absent: no Graph.
-    #[serde(default)]
     graph_seed_entity_id: Option<String>,
+    extended: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BeginWire {
+    owner_key: String,
+    expected_workspace_path: String,
+    project_id: String,
+    current_scene_id: String,
+    query: String,
+    #[serde(default, deserialize_with = "extended_form")]
+    graph_form: bool,
+    #[serde(default, deserialize_with = "present_seed")]
+    graph_seed_entity_id: Option<Option<String>>,
+}
+
+fn extended_form<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    if String::deserialize(d)? != "extended" {
+        return Err(serde::de::Error::custom("RELATED_SCENES_INVALID_REQUEST"));
+    }
+    Ok(true)
+}
+
+// Preserve explicit null on original requests, but forbid both keys together.
+fn present_seed<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+impl TryFrom<BeginWire> for BeginRequest {
+    type Error = &'static str;
+
+    fn try_from(wire: BeginWire) -> std::result::Result<Self, Self::Error> {
+        let extended = wire.graph_form;
+        if extended && wire.graph_seed_entity_id.is_some() {
+            return Err("RELATED_SCENES_INVALID_REQUEST");
+        }
+        Ok(Self {
+            owner_key: wire.owner_key,
+            expected_workspace_path: wire.expected_workspace_path,
+            project_id: wire.project_id,
+            current_scene_id: wire.current_scene_id,
+            query: wire.query,
+            graph_seed_entity_id: wire.graph_seed_entity_id.flatten(),
+            extended,
+        })
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {

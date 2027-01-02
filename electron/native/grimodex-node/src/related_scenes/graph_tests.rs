@@ -1889,6 +1889,241 @@ fn raw_scene_ids_accept_eight_and_reject_nine() {
 }
 
 #[test]
+fn extended_begin_accepts_only_the_closed_form_without_a_seed() {
+    let mut request = json!({"ownerKey":"owner","expectedWorkspacePath":"workspace","projectId":"p","currentSceneId":"s","query":"q","graphForm":"extended"});
+    assert!(serde_json::from_value::<BeginRequest>(request.clone()).is_ok());
+    for invalid in [Value::Null, json!("other"), json!(1)] {
+        request["graphForm"] = invalid;
+        assert!(serde_json::from_value::<BeginRequest>(request.clone()).is_err());
+    }
+    request["graphForm"] = json!("extended");
+    request["graphSeedEntityId"] = json!("entry");
+    assert!(serde_json::from_value::<BeginRequest>(request).is_err());
+}
+
+#[test]
+fn extended_gate_precedes_every_seed_read_and_closes_existing_results() {
+    for mode in ["closed", "restricted", "barrier", "reserved", "unavailable"] {
+        let leases = Leases {
+            fixture: Fixture::with(mode != "closed", false),
+            registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+        };
+        let fixture = &leases.fixture;
+        let state = &fixture.state;
+        let (_, lease) = leases.idle(OWNER);
+        let prior = GraphState::default();
+        prior.extended_seed.set((SEED.into(), "pov")).expect("seed");
+        match mode {
+            "restricted" | "barrier" => {
+                activate(fixture);
+                if mode == "barrier" {
+                    state
+                        .profile_egress
+                        .begin_startup_barrier()
+                        .expect("barrier");
+                }
+            }
+            "reserved" => state.profile_egress.mark_activation_reserved(
+                grimodex_db::profile_lease::try_acquire_exclusive(&fixture.root).expect("lease"),
+            ),
+            "unavailable" => state.profile_egress.mark_unavailable(
+                crate::profile_egress::ProfileEgressUnavailable::ActivationFailed,
+            ),
+            _ => (),
+        }
+        lock_inner(&prior.inner).caller_epoch = state.profile_egress.status().caller_epoch;
+        let mut reads = 0;
+        let wire = begin_extended(state, Some(&lease), PROJECT, SCENE, || {
+            reads += 1;
+            Ok(Some((SEED.into(), "pov")))
+        })
+        .expect("begin");
+        assert_eq!(reads, 0, "{mode}");
+        assert_eq!(
+            wire.to_string(),
+            r#"{"status":"unavailable","reason":"not-requested"}"#
+        );
+        assert!(graph_gate_reason(state, &prior).is_some(), "{mode}");
+    }
+}
+
+thread_local! {
+    pub(super) static EXTENDED_BEGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[tokio::test]
+async fn begin_blocking_enters_automatic_selection_only_for_the_extended_form() {
+    let fixture = Fixture::with(true, false);
+    let state = &fixture.state;
+    let path = fixture.root.to_string_lossy();
+    grimodex_db::state::active_database(&state.ws)
+        .unwrap()
+        .with_conn(|conn| {
+            conn.execute("UPDATE tree_nodes SET content='query' WHERE id=?1", [SCENE])?;
+            Ok(())
+        })
+        .unwrap();
+    for (extended, seed, expected) in [
+        (false, None, Value::Null),
+        (false, Some(SEED), unavailable("not-requested")),
+        (true, None, unavailable("not-requested")),
+    ] {
+        let request = crate::pin_scoped_semantic_request(state, &path).unwrap();
+        let participant = state
+            .ws
+            .lifecycle_core()
+            .begin_workspace_participant()
+            .unwrap();
+        let dto = BeginRequest {
+            owner_key: OWNER.into(),
+            expected_workspace_path: path.to_string(),
+            project_id: PROJECT.into(),
+            current_scene_id: SCENE.into(),
+            query: "query".into(),
+            graph_seed_entity_id: seed.map(str::to_owned),
+            extended,
+        };
+        EXTENDED_BEGINS.set(0);
+        begin::PROBE_GRAPH_WIRE.set(true);
+        let wire = begin::begin_blocking(
+            Arc::clone(state),
+            request,
+            participant,
+            dto,
+            tokio::runtime::Handle::current(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(wire, expected);
+        assert_eq!(EXTENDED_BEGINS.get(), usize::from(extended));
+    }
+}
+
+#[test]
+fn closing_the_gate_during_the_seed_read_prevents_handover() {
+    let leases = Leases {
+        fixture: Fixture::with(true, false),
+        registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+    };
+    let state = &leases.fixture.state;
+    let (_, lease) = leases.idle(OWNER);
+    let wire = begin_extended(state, Some(&lease), PROJECT, SCENE, || {
+        activate(&leases.fixture);
+        Ok(Some((SEED.into(), "pov")))
+    })
+    .unwrap();
+    assert!(state.profile_egress.is_restricted());
+    assert_eq!(wire, unavailable("not-requested"));
+    assert!(lease.data.graph.extended_seed.get().is_none());
+    assert_eq!(state.nir1_graph.diagnostics().begins, 0);
+}
+
+#[test]
+fn return_gate_replaces_only_the_extended_graph_after_publication_check() {
+    let fixture = Fixture::with(true, false);
+    let state = &fixture.state;
+    let guard = PublicationGuard::admit(state, None).unwrap();
+    let legacy = PublicationGuard::admit(state, None).unwrap();
+    let raw = json!({"status":"raw-ready", "denseHits":[{"sceneId":"s"}], "graph":graph_pending()});
+    assert!(extended_open(state));
+    state.nir1_graph.close_for_shutdown();
+    let value = begin::finish_begin(state, OWNER, true, guard, raw.clone()).unwrap();
+    let mut expected = raw.clone();
+    expected["graph"] = unavailable("not-requested");
+    assert_eq!(value, expected);
+    assert_eq!(
+        begin::finish_begin(state, OWNER, false, legacy, raw.clone()).unwrap(),
+        raw
+    );
+}
+
+#[test]
+fn extended_seed_read_failure_keeps_the_raw_result_but_not_the_graph() {
+    let leases = Leases {
+        fixture: Fixture::with(true, false),
+        registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+    };
+    let state = &leases.fixture.state;
+    let (_, lease) = leases.idle(OWNER);
+    let guard = PublicationGuard::admit(state, None).unwrap();
+    let db = grimodex_db::state::active_database(&state.ws).unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO codex_entries(id,project_id) VALUES ('seed-entity','graph-project');
+            INSERT INTO scene_codex_pins VALUES ('graph-scene','seed-entity','2001-01-01');
+            INSERT INTO codex_entry_phases(id,entry_id,anchor_node_id,label)
+            VALUES ('phase','seed-entity','graph-scene',CAST(x'ff' AS TEXT))",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let wire = begin_extended(state, Some(&lease), PROJECT, SCENE, || {
+        db.with_read_transaction(|conn| {
+            let label: String = conn.query_row(
+                "SELECT label FROM codex_entry_phases JOIN scene_codex_pins USING(entry_id) WHERE scene_id=?1",
+                [SCENE], |row| row.get(0),
+            )?;
+            Ok(Some((label, "pin")))
+        })
+    }).unwrap();
+    let raw = json!({"status":"raw-ready", "denseHits":[{"sceneId":"s"}], "ruleScenes":[{"sceneId":"r"}]});
+    let mut response = raw.clone();
+    response["graph"] = wire;
+    let mut result = begin::finish_begin(state, OWNER, true, guard, response).unwrap();
+    assert_eq!(
+        result.as_object_mut().unwrap().remove("graph"),
+        Some(unavailable("not-requested"))
+    );
+    assert_eq!(result, raw);
+    assert!(lease.data.graph.extended_seed.get().is_none());
+    assert_eq!(state.nir1_graph.diagnostics().begins, 0);
+}
+
+#[test]
+fn extended_seed_cancellation_and_workspace_change_remain_errors() {
+    use grimodex_db::narrative_extraction::{
+        is_validation_terminated, validation_terminated, ValidationTerminationReason,
+    };
+    let leases = Leases {
+        fixture: Fixture::with(true, false),
+        registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+    };
+    let (_, lease) = leases.idle(OWNER);
+    for reason in [
+        ValidationTerminationReason::Cancelled,
+        ValidationTerminationReason::WorkspaceGenerationChanged,
+    ] {
+        let error = begin_extended(&leases.fixture.state, Some(&lease), PROJECT, SCENE, || {
+            Err(validation_terminated(reason, "停止").context("起点の読み取り"))
+        })
+        .unwrap_err();
+        assert!(is_validation_terminated(&error));
+    }
+}
+
+#[test]
+fn cache_hit_keeps_the_new_operations_stage_and_no_name() {
+    let leases = Leases {
+        fixture: Fixture::with(true, false),
+        registry: Mutex::new(RelatedScenesRegistry::new(8, TTL)),
+    };
+    cache_one_unrestricted_result(&leases.fixture);
+    let (_, lease) = leases.idle(OWNER);
+    let wire = begin_extended(&leases.fixture.state, Some(&lease), PROJECT, SCENE, || {
+        Ok(Some((SEED.into(), "link")))
+    })
+    .expect("begin");
+    assert_eq!(wire.to_string(), r#"{"status":"pending"}"#);
+    let graph = &lease.data.graph;
+    assert!(matches!(
+        lock_inner(&graph.inner).slot,
+        GraphSlot::Cached(..)
+    ));
+    assert_eq!(graph.extended_seed.get(), Some(&(SEED.into(), "link")));
+    graph.cancel();
+}
+
+#[test]
 fn the_seed_of_a_begin_request_is_optional_and_not_unknown() {
     let with: BeginRequest = serde_json::from_value(json!({
         "ownerKey": "o", "expectedWorkspacePath": "/w", "projectId": "p",
