@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { inspect } from "node:util";
 import { createMastraAgentLoader } from "../mastraAgentLoader.js";
 import { installNetworkGuard } from "./agentModel.testSupport.js";
-import type { LocalModel, LocalNative } from "./localGenerationTurn.js";
+import type {
+  LocalMessage,
+  LocalModel,
+  LocalNative,
+} from "./localGenerationTurn.js";
 
 // Vitest の console 捕捉の外で、元の出力先もそのまま使う。
 const marker = "LOCAL_PROBE_";
@@ -25,6 +29,7 @@ async function probe() {
     runtime as typeof import("./agentRuntime.js");
   const original = Agent.prototype.stream;
   let mode = "";
+  let streamed: boolean;
   let modelFailures = 0;
   let hooked = false;
   const setLogger = Agent.prototype.__setLogger;
@@ -36,6 +41,7 @@ async function probe() {
     this: InstanceType<typeof Agent>,
     ...args: Parameters<typeof original>
   ) {
+    streamed = true;
     assert(!this.hasOwnMemory());
     assert.deepEqual(await this.listTools(), {});
     if (mode === "sdk") throw new Error(marker + "sdk");
@@ -59,7 +65,13 @@ async function probe() {
     }
     return original.apply(this, args);
   } as typeof original;
+  const invalid: Record<string, unknown> = {
+    emptySystem: { role: "system", content: "" },
+    unknownRole: { role: "unknown", content: marker + "role" },
+    nullContent: { role: "assistant", content: null },
+  };
   for (mode of [
+    ...Object.keys(invalid),
     "success",
     "failed",
     "copy",
@@ -71,6 +83,8 @@ async function probe() {
     "show",
     "sdk",
   ]) {
+    streamed = false;
+    const bad = invalid[mode];
     const run = await prepareLocalGeneration();
     const abort = new AbortController();
     const parts = ["thinking", "text"] as const;
@@ -79,7 +93,8 @@ async function probe() {
     const native: LocalNative = {
       async copy() {
         if (mode === "copy") throw origin();
-        return [{ role: "user", content: marker + "prompt" }];
+        const user: LocalMessage = { role: "user", content: marker + "prompt" };
+        return bad ? [bad as LocalMessage, user] : [user];
       },
       async decide(_, decision) {
         if (decision === "send") sent++;
@@ -112,6 +127,12 @@ async function probe() {
       return null;
     });
     clean(result);
+    if (bad) {
+      assert.equal(streamed, false);
+      assert.equal(sent, 0);
+      assert.equal(result, null);
+      continue;
+    }
     assert.equal(sent, ["prompt", "copy", "sdk"].includes(mode) ? 0 : 1);
     assert.equal(
       result === null,

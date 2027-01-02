@@ -55,7 +55,7 @@ function normalize(messages: readonly LocalMessage[]) {
   return [...system, ...history];
 }
 
-function samePrompt(messages: readonly LocalMessage[], prompt: Call["prompt"]) {
+function samePrompt(expected: readonly LocalMessage[], prompt: Call["prompt"]) {
   const actual: LocalMessage[] = [];
   for (const { role, content } of prompt) {
     if (role === "tool") return false;
@@ -69,20 +69,19 @@ function samePrompt(messages: readonly LocalMessage[], prompt: Call["prompt"]) {
       actual.push({ role, content: text });
     }
   }
-  const a = normalize(messages);
-  const b = normalize(actual);
+  const normalized = normalize(actual);
   return (
-    a.length === b.length &&
-    a.every(
+    expected.length === normalized.length &&
+    expected.every(
       ({ role, content }, i) =>
-        role === b[i]?.role && content === b[i]?.content,
+        role === normalized[i]?.role && content === normalized[i]?.content,
     )
   );
 }
 
 class Turn {
   private phase: "waiting" | "stopped" | "sent" = "waiting";
-  private messages: LocalMessage[] = [];
+  private expected: LocalMessage[] = [];
   private readonly sdk = new AbortController();
   private pending = { text: "", thinking: "" };
   private textUnits = 0;
@@ -137,7 +136,7 @@ class Turn {
   async stream(call: Call) {
     if (this.phase !== "waiting") throw refused();
     if (
-      !samePrompt(this.messages, call.prompt) ||
+      !samePrompt(this.expected, call.prompt) ||
       this.signal.aborted ||
       call.abortSignal?.aborted
     ) {
@@ -155,7 +154,15 @@ class Turn {
   }
 
   private async open() {
-    if (!(await this.native.decide(1, "send"))) throw refused();
+    let accepted: boolean;
+    try {
+      accepted = await this.native.decide(1, "send");
+    } catch {
+      // 受理後の例外かもしれない。停止の合図は重ねない。
+      this.cancel();
+      throw refused();
+    }
+    if (!accepted) throw refused();
     return {
       stream: new ReadableStream<Part>({
         start: (controller) => {
@@ -258,15 +265,20 @@ class Turn {
         this.abort();
         throw refused();
       }
-      this.messages = (await this.native.copy(1)).map(({ role, content }) => ({
-        role,
-        content,
-      }));
-      if (this.signal.aborted) throw refused();
-      const messages: ModelMessage[] = this.messages.map(
-        ({ role, content }) => ({ role, content }),
-      );
-      const output = await agent.stream(messages, {
+      const messages = (await this.native.copy(1)).map(({ role, content }) => {
+        if (
+          !["system", "user", "assistant"].includes(role) ||
+          typeof content !== "string" ||
+          (role === "system" && content === "")
+        )
+          throw refused();
+        return { role, content };
+      });
+      this.expected = normalize(messages);
+      if (this.signal.aborted || !this.expected.some((m) => m.role === "user"))
+        throw refused();
+      const sdkMessages: ModelMessage[] = messages;
+      const output = await agent.stream(sdkMessages, {
         ...AGENT_CALL_OPTIONS,
         maxSteps: 1,
         abortSignal: this.sdk.signal,
@@ -287,7 +299,7 @@ class Turn {
     } catch {
       this.mismatch = true;
     } finally {
-      this.messages = [];
+      this.expected = [];
       this.stop();
       this.detach();
     }
@@ -295,15 +307,17 @@ class Turn {
       // SDK が合図の受理を待たずに中止しても、受理済みなら終端を待つ。
       await this.release;
       const end = await this.pump;
+      if (!end) throw refused();
+      const { state, code } = end;
       if (
-        !end ||
-        !["succeeded", "failed", "cancelled"].includes(end.state) ||
-        !["stop", "failed", "cancelled"].includes(end.code)
+        !(state === "succeeded" && code === "stop") &&
+        !(state === "failed" && code === "failed") &&
+        !(state === "cancelled" && code === "cancelled")
       )
         throw refused();
       return {
-        state: end.state,
-        code: end.code,
+        state,
+        code,
         mismatch: this.mismatch,
         textUnits: this.textUnits,
         thinkingUnits: this.thinkingUnits,

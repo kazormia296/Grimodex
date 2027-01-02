@@ -175,6 +175,36 @@ async function instrument(
   });
 }
 
+const refused = {
+  name: "AgentModelError",
+  message: "LOCAL_TURN_REFUSED",
+  kind: "send-failed",
+  isRetryable: false,
+  origin: undefined,
+};
+
+const user = { role: "user", content: "次" };
+it.each([
+  ["空の配列", []],
+  ["空白だけの user", [{ role: "user", content: " \n\t" }]],
+  ["system だけ", [{ role: "system", content: "指示" }]],
+  ["未知の role", [user, { role: "unknown", content: "次" }]],
+  ["null の content", [user, { role: "assistant", content: null }]],
+  ["空の system", [{ role: "system", content: "" }, user]],
+])("写しが%sなら SDK を呼ばずにやめる", async (_, copy) => {
+  const h = rig();
+  h.native.copy.mockResolvedValue(copy as LocalMessage[]);
+  const stream = vi.spyOn(kit.Agent.prototype, "stream");
+  try {
+    await expect((await prepare())(h)).rejects.toMatchObject(refused);
+    expect(stream).not.toHaveBeenCalled();
+    expect(h.native.decide.mock.calls).toEqual([[1, "stop"]]);
+    expect(h.native.read).not.toHaveBeenCalled();
+  } finally {
+    stream.mockRestore();
+  }
+});
+
 it.each(["role", "順", "一文字", "件数"])(
   "prompt の%sが違えば一度だけやめる",
   async (mode) => {
@@ -234,6 +264,16 @@ it("合図を断られても送信も停止も重ねない", async () => {
     isRetryable: false,
   });
   expect(h.native.decide.mock.calls).toEqual([[1, "send"]]);
+  expect(h.native.read).not.toHaveBeenCalled();
+  expect(h.native.cancel).not.toHaveBeenCalled();
+});
+
+it("送信の合図で例外が出たら一度だけ中止し、停止も読みもしない", async () => {
+  const h = rig();
+  h.native.decide.mockRejectedValue(new Error("decide-marker"));
+  await expect((await prepare())(h)).rejects.toMatchObject(refused);
+  expect(h.native.decide.mock.calls).toEqual([[1, "send"]]);
+  expect(h.native.cancel).toHaveBeenCalledTimes(1);
   expect(h.native.read).not.toHaveBeenCalled();
 });
 
@@ -352,6 +392,29 @@ it.each([false, true])(
     expect(h.native.read).toHaveBeenCalledTimes(parts.length + 1);
   },
 );
+
+it.each([success, failure, cancelled])(
+  "終端の $state/$code をそのまま返す",
+  async (end) => {
+    const h = rig([end]);
+    await expect((await prepare())(h)).resolves.toMatchObject({
+      state: end.state,
+      code: end.code,
+    });
+  },
+);
+
+it.each([
+  ["succeeded", "failed"],
+  ["succeeded", "cancelled"],
+  ["failed", "stop"],
+  ["failed", "cancelled"],
+  ["cancelled", "stop"],
+  ["cancelled", "failed"],
+] as const)("終端の %s/%s は断る", async (state, code) => {
+  const h = rig([{ type: "end", state, code }]);
+  await expect((await prepare())(h)).rejects.toMatchObject(refused);
+});
 
 it("上限より大きい断片の後も進み SDK の finish で Native の失敗を上書きしない", async () => {
   const part = text("波".repeat(local.LOCAL_PENDING_LIMIT + 1));
