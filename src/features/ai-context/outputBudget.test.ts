@@ -67,6 +67,7 @@ describe("resolveOutputBudgetPlan", () => {
     // 今までの名前は、窓を問わない。
     ["openrouter", "deepseek/deepseek-r1", 64_000, undefined, 32_000],
     ["openai", "gpt-5", 64_000, undefined, 32_000],
+    ["ollama", "deepseek-r1:8b", 64_000, undefined, 32_000],
   ] as const)(
     "%s の %s（窓 %i、推論 %s）の出力の上限は %i",
     (provider, model, contextWindow, reasoningEnabled, expected) => {

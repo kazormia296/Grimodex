@@ -11512,6 +11512,41 @@ mod tests {
         Ok(())
     }
 
+    /// 提供元が断った理由（残高の不足など）を、画面に出す失敗の文に入れる。
+    #[tokio::test]
+    async fn chat_completions_refusal_keeps_the_provider_message() -> anyhow::Result<()> {
+        struct Ignore;
+        impl emit::StreamEmitter for Ignore {
+            fn emit(&self, _: &str, _: serde_json::Value) {}
+        }
+        const BODY: &str = r#"{"error":{"message":"This request requires more credits, or fewer max_tokens.","code":402}}"#;
+        for stream in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut settings = AiSettings::default();
+            settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let mut params = anthropic_audit_test_params(&settings, "test-model");
+            params.provider = &AiProvider::OpenaiCompatible;
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_test_http_request(&mut socket).await?;
+                write_test_http_response(&mut socket, "402 Payment Required", &[], BODY).await
+            };
+            let send = async {
+                if stream {
+                    send_chat_stream(&params, &[], Arc::default(), &Ignore, "chat").await
+                } else {
+                    send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
+                }
+            };
+            let (sent, served) = tokio::join!(send, server);
+            served?;
+            let text = format!("{:#}", sent.unwrap_err());
+            assert!(text.contains("402"), "{text}");
+            assert!(text.contains("requires more credits"), "{text}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn http_retry_observer_marks_retry_exhaustion_without_extra_send() -> anyhow::Result<()> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;

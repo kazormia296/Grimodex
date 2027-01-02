@@ -1297,9 +1297,10 @@ describe("contextBuilder", () => {
     };
 
     it("要約と資料を先に削り、場面の本文は全部残す", () => {
-      const { prompt, trimmedLayers, body } = build(85_000);
-      expect(trimmedLayers).toContain("L5");
+      const { prompt, trimmedLayers, body } = build(90_000);
+      expect(trimmedLayers).toEqual(expect.arrayContaining(["L5", "L4"]));
       expect(trimmedLayers).not.toContain("L3");
+      expect(prompt).not.toContain("人物甲");
       expect(prompt).toContain(body);
     });
 
