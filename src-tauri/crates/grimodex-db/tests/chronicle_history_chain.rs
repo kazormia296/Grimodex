@@ -882,3 +882,31 @@ fn relink_does_not_rebind_the_creation_with_another_link() -> Result<()> {
     assert_link_rejected(&db, &unlinked, "redo");
     Ok(())
 }
+
+/// 読めない履歴の行があっても、紐づけの解除の取り消しは通り、その行は変えない。
+/// 読めない行そのものの再生は、今までどおり拒む。
+#[test]
+fn unreadable_link_history_is_skipped_by_the_rebind_and_still_refused() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    let unlinked = link(&db, "unlink", false)?;
+    let linked_id = linked["undoJournalId"].as_str().map(str::to_owned);
+    db.with_conn(|c| {
+        Ok(c.execute(
+            "UPDATE undo_journal SET after_json = 'not json' WHERE id = ?1",
+            [linked_id.as_deref()],
+        )?)
+    })?;
+    undo_n(&db, &unlinked, 1, "undo unlink")?;
+    assert_eq!(links(&db), 1);
+    let kept: String = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT after_json FROM undo_journal WHERE id = ?1",
+            [linked_id.as_deref()],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(kept, "not json");
+    assert!(replay(&db, &linked, "undo", 1).is_err());
+    Ok(())
+}
