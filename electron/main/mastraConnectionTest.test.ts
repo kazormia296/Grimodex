@@ -32,6 +32,17 @@ it("門が開いていても Main は Native の失敗文をそのまま返す",
   expect(sendChatMessage).toHaveBeenCalledOnce();
 });
 
+it("引数が object でない道具を返した接続の確認は失敗にする", async () => {
+  const blocks = [
+    { type: "tool_use", id: "call", name: "list_events", input: "x" },
+  ];
+  await expect(
+    generateConnectionTest("anthropic", async () =>
+      JSON.stringify({ blocks, stopReason: "tool_use" }),
+    ),
+  ).rejects.toThrow(/malformed tool_use block/);
+});
+
 it("門が閉なら callerIdentity を列挙不可のまま元の引数を渡す", async () => {
   const callerIdentity = { senderId: 42 };
   const args = Object.defineProperty(
