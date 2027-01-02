@@ -8779,6 +8779,34 @@ describe("settings and key are resolved once, before the turn begins (DR-MP3-13)
     expect(h.owner.slotsInUse()).toBe(0);
   });
 
+  it.each([
+    ["登録なし", []],
+    ["別の接続先だけを登録", [{ id: "y" }]],
+  ] as const)(
+    "%s：未登録の指定先 x は監査と送信の前に断る",
+    async (_, openaiCompatibleEndpoints) => {
+      const provider = "openai-compatible";
+      const h = harness({
+        getSettings: () =>
+          JSON.stringify({ provider, openaiCompatibleEndpoints }),
+      });
+      const request = startRequest(TURN_A);
+      await expect(
+        h.owner.start(h.newContext().context, {
+          ...request,
+          route: {
+            ...request.route,
+            provider,
+            endpointId: "x",
+            resolvedToolProtocol: "native",
+          },
+        }),
+      ).rejects.toThrow("OpenAI-compatible endpoint is not configured");
+      expect(h.appended).toHaveLength(0);
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
   it("unreadable settings behave the same", async () => {
     const bad = harness({
       backend: {
