@@ -172,6 +172,11 @@ it("Codex の本文とタグは A のまま書き、切替後は基準を付け�
   expect(h.tags.mock.calls[0][2].projectId).toBe("A");
   expect(h.entities).not.toHaveBeenCalled();
 });
+it("AI への渡し方の設定は、項目の作成と 1 回で書く", async () => {
+  await importCodexEntries(destination, [{ ...entry, contextMode: "hidden" }]);
+  expect(h.entry.mock.calls[0][0]).toMatchObject({ contextMode: "hidden" });
+  expect(h.update.mock.calls[0][2]).not.toHaveProperty("contextMode");
+});
 it("最後の Codex 更新が断られた時も A で取り消して止める", async () => {
   h.update.mockImplementationOnce(async () => {
     switchProject();

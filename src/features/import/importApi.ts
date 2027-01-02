@@ -448,6 +448,8 @@ export async function importCodexEntries(
           name: e.name,
           aliases: JSON.stringify(e.aliases),
           parentId: e.parentId,
+          // 後の更新に分けず、作成と 1 回で書く。
+          contextMode: e.contextMode,
         },
         { writeContext: createCanonicalWriteContext("import") },
       );
@@ -460,7 +462,6 @@ export async function importCodexEntries(
           {
             content: fieldValueToProseMirror(e.summary),
             icon: icon ?? null,
-            contextMode: e.contextMode,
             // tagsCache is set authoritatively by setEntryTags below
           },
           { writeContext: createCanonicalWriteContext("import") },
