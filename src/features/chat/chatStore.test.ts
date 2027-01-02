@@ -4382,7 +4382,8 @@ describe("useChatStore", () => {
       expect(mockAddMessage).toHaveBeenCalledWith(
         linkedSession.id,
         "system",
-        expect.stringContaining(session1.title),
+        // AI にも送る行なので、題名と番号のほかは入れない。
+        `前セッション「${session1.title}」(ID: ${session1.id}) を参照して新しいセッションを開始しました。`,
       );
       expect(useChatStore.getState()).toMatchObject({
         sessions: [linkedSession, session1],
@@ -14851,6 +14852,10 @@ describe("useChatStore", () => {
             );
           expect(copy).toContain(inSystem);
           expect(copy).not.toContain("道具");
+          // Agent の送信には、会話の system の行は入らない。
+          expect(copy.split("[system]\n前の会話への参照")).toHaveLength(
+            agentMode ? 1 : 2,
+          );
           // 要約は、指示か本文のどちらかに 1 回だけ入る。
           const last = saved.at(-1);
           if (last)
