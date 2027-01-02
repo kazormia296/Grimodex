@@ -1814,6 +1814,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
+        // 削除の間に打たれて閉じた分も、入れ直す本文へは書かせない。
+        await pauseClosedDraftsForEntity("tree", node.id);
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -1852,8 +1854,6 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           else restoreState![key] = readable;
           debugLog.warn("tree", `undo ${key} not restorable as is`, node.id);
         }
-        // 削除の間に打たれて閉じた分も、入れ直す本文へは書かせない。
-        await pauseClosedDraftsForEntity("tree", node.id);
         const created = await api.createNode(
           {
             id: node.id,

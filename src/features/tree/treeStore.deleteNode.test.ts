@@ -1326,6 +1326,8 @@ describe("保存待ちの入力がある項目の削除", () => {
   it("閉じた画面の下書きは、消した時と入れ直す前に、書かれない状態にする", async () => {
     const order: string[] = [];
     pause.mockImplementation(async (_kind, id) => {
+      // 走っている途中の保存が終わるまで、入れ直さない。
+      await new Promise((done) => setTimeout(done));
       order.push(`止める ${id}`);
     });
     vi.mocked(api.deleteNode).mockImplementationOnce(async () => {
