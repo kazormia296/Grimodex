@@ -1,4 +1,22 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { useEditorStore } from "@/features/editor/editorStore";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
+import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
+import { deriveSceneBodySnapshot } from "@/features/editor/sceneBodySnapshot";
+import {
+  recordShownForeshadowMarks,
+  removedForeshadowMarks,
+} from "@/features/editor/document/shownForeshadowMarks";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
+import * as foreshadowApi from "@/features/foreshadow/api";
+import type {
+  ForeshadowSetupRow,
+  ForeshadowWithLabel,
+} from "@/features/foreshadow/types";
+import scene from "../../../src-tauri/crates/grimodex-db/src/trash_bin/tests/links/open_scene.json";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import "@/application/composition/runtimeStoreComposition";
@@ -124,6 +142,82 @@ describe("ゴミ箱の復元結果", () => {
     expect(useForeshadowStore.getState().load).toHaveBeenCalledOnce();
     expect(usePlotThreadStore.getState().load).toHaveBeenCalledOnce();
   });
+
+  it.each([true, false])(
+    "開いたまま一字打つと復元先に戻った仕込みだけを付け替えて保存する（復元：%s）",
+    async (restored) => {
+      const editor = new Editor({
+        extensions: [StarterKit, ForeshadowSetupMark],
+        content: scene.before,
+      });
+      const unregister = registerEditorDocument(editor, () =>
+        encodeDocumentKey({ kind: "tree", storage: "database", id: "s" }),
+      );
+      useEditorStore.getState().setEditor(editor);
+      recordShownForeshadowMarks(editor);
+      const newId = "restored-foreshadow:item";
+      const previous = useForeshadowStore.getState();
+      vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+        newId,
+        brokenLinks: [],
+      });
+      vi.mocked(previous.load).mockImplementationOnce(async () => {
+        useForeshadowStore.setState({
+          items: [
+            { id: newId, projectId: "p", version: 0 } as ForeshadowWithLabel,
+          ],
+        });
+      });
+      vi.spyOn(foreshadowApi, "listSetups").mockResolvedValue([
+        {
+          id: restored ? "a" : "other",
+          sceneId: "s",
+          foreshadowId: newId,
+          isOrphan: false,
+        } as ForeshadowSetupRow,
+      ]);
+      try {
+        await pickupAndDispatch(
+          {
+            projectId: "p",
+            subKind: "foreshadow",
+            payload: { originalId: "f" },
+          } as TrashItemData,
+          {
+            id: "foreshadow",
+            kind: "foreshadow-panel",
+            rect: () => null,
+            accepts: () => true,
+            onDrop: async () => {},
+          },
+          { x: 0, y: 0 },
+        );
+        editor.commands.insertContentAt(4, "。");
+        const { doc } = editor.state;
+        const saved = deriveSceneBodySnapshot(doc, []);
+        if (restored) {
+          expect({
+            ...saved,
+            removedForeshadowMarks: removedForeshadowMarks(editor, doc),
+          }).toMatchObject(scene.save);
+          expect(JSON.parse(saved.contentJson)).toEqual(scene.after);
+        } else {
+          expect(saved.foreshadowSetups[0]).toMatchObject({
+            id: "a",
+            foreshadowId: "f",
+            baseVersion: 1,
+          });
+        }
+        editor.commands.undo();
+        expect(editor.can().undo()).toBe(false);
+      } finally {
+        useForeshadowStore.setState(previous);
+        useEditorStore.getState().setEditor(null);
+        unregister();
+        editor.destroy();
+      }
+    },
+  );
 
   it("種類ごとの件数を理由でまとめ、一覧を更新する", async () => {
     vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({

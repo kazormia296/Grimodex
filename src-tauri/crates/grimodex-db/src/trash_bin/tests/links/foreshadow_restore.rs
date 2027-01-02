@@ -5,6 +5,10 @@ use serde_json::from_value;
 const BODY: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"合成文"}]}]}"#;
 
 fn fixture() -> anyhow::Result<Database> {
+    fixture_with("")
+}
+
+fn fixture_with(before_first_write: &str) -> anyhow::Result<Database> {
     let db = test_db();
     scene_sql(&db, &format!("INSERT INTO tree_nodes(id,project_id,node_type,content) VALUES
             ('s','default-project','scene','{BODY}'),('t','default-project','scene','{BODY}');
@@ -19,6 +23,7 @@ fn fixture() -> anyhow::Result<Database> {
         INSERT INTO foreshadow_payoffs(id,foreshadow_id,scene_id,is_primary,from_pos,to_pos,semantic_key,created_at,updated_at)
             VALUES('p','f','t',1,1,3,'f|t|1|3',1,2);
         INSERT INTO foreshadow_setup_payoff_links VALUES('f','a','p','unspecified','説明',1);"))?;
+    scene_sql(&db, before_first_write)?;
     foreshadow::link_codex(
         &db,
         foreshadow::ForeshadowCodexLinkPayload {
@@ -234,6 +239,106 @@ fn 両端の場面と項目を待つ伏線は最後の復元で結びを戻す()
 }
 
 #[test]
+fn 復元先に子があれば削除の取り消しだけが版の衝突になる() -> anyhow::Result<()> {
+    for table in ["foreshadow_setups", "foreshadow_payoffs"] {
+        let db = fixture_with(&format!("DELETE FROM {table}"))?;
+        let deletion = discard(&db, "f", "item")?;
+        let id = restore(&db, restore_request("item"))?.new_id;
+        let edit = rename(&db, &id)?;
+        let before = snapshot(&db, &id)?;
+        let events = count(&db, "SELECT count(*) FROM narrative_change_events")?;
+        let error = undo(&db, &deletion).unwrap_err();
+        assert!(error.to_string().contains("version conflict"), "{error:#}");
+        assert_eq!(snapshot(&db, &id)?, before);
+        assert_eq!(count(&db, "SELECT count(*) FROM foreshadows")?, 1);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM narrative_change_events")?,
+            events
+        );
+        undo(&db, &edit)?;
+        assert_eq!(snapshot(&db, &id)?["title"], "題");
+    }
+    Ok(())
+}
+
+#[test]
+fn 取り消し中の仕込みの書込み失敗は版の衝突にしない() -> anyhow::Result<()> {
+    let db = fixture()?;
+    let receipt = discard(&db, "f", "item")?;
+    scene_sql(&db, "CREATE TRIGGER fail_setup BEFORE INSERT ON foreshadow_setups BEGIN SELECT RAISE(ABORT,'仕込みの書込み失敗'); END")?;
+    let error = undo(&db, &receipt).unwrap_err();
+    assert!(format!("{error:#}").contains("仕込みの書込み失敗"));
+    assert!(!error.to_string().contains("version conflict"));
+    assert_eq!(count(&db, "SELECT count(*) FROM foreshadows")?, 0);
+    Ok(())
+}
+
+fn change_payoff(db: &Database, id: &str, scene: Option<&str>) -> anyhow::Result<()> {
+    let request = uuid::Uuid::new_v4().to_string();
+    let patch = json!({
+        "requestId":request,"eventUid":request,"projectId":PROJECT,"sessionId":"session",
+        "surface":"manual","origin":"human","authorityRoute":"human-direct","caller":"human-ui",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+        "baseVersion":snapshot(db,id)?["version"],"payoffSceneId":scene,
+        "payoffFromPos":scene.map(|_| 1),"payoffToPos":scene.map(|_| 2)
+    });
+    foreshadow::update_with_renderer_authority(
+        db,
+        id.into(),
+        from_value(patch.clone())?,
+        Some(from_value(patch)?),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn 復元した伏線の回収先を変えると旧形式の写しは次の復元にも残らない() -> anyhow::Result<()> {
+    let db = fixture_with(
+        "DELETE FROM foreshadow_setup_payoff_links;
+        UPDATE foreshadow_payoffs SET id='legacy-payoff:f' WHERE id='p'",
+    )?;
+    discard(&db, "f", "item")?;
+    discard_scene(&db, "t")?;
+    let scene = restore(&db, restore_request("t"))?.new_id;
+    let id = restore(&db, restore_request("item"))?.new_id;
+    let restored = snapshot(&db, &id)?;
+    assert_eq!(restored["payoffSceneId"], scene);
+    assert_eq!(restored["payoffs"][0]["id"], "legacy-payoff:f");
+    assert_eq!(restored["payoffs"][0]["sceneId"], scene);
+    assert_eq!(restored["payoffs"][0]["isPrimary"], 1);
+    change_payoff(&db, &id, Some("s"))?;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM foreshadow_payoffs WHERE id='legacy-payoff:f'"
+        )?,
+        0
+    );
+    discard(&db, &id, "again")?;
+    let next = restore(&db, restore_request("again"))?.new_id;
+    let after = snapshot(&db, &next)?;
+    assert_eq!(after["payoffSceneId"], "s");
+    assert_eq!(after["payoffs"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn 保留中に作者が外した主の回収行は場面を戻しても復活しない() -> anyhow::Result<()> {
+    let db = fixture()?;
+    discard(&db, "f", "item")?;
+    discard_scene(&db, "t")?;
+    let id = restore(&db, restore_request("item"))?.new_id;
+    change_payoff(&db, &id, Some("s"))?;
+    change_payoff(&db, &id, None)?;
+    restore(&db, restore_request("t"))?;
+    let after = snapshot(&db, &id)?;
+    assert_eq!(after["payoffSceneId"], Value::Null);
+    assert_eq!(children(&after), json!([2, 0, 0, 1]));
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    Ok(())
+}
+
+#[test]
 fn 削除を取り消した伏線から子を複製しない() -> anyhow::Result<()> {
     let db = fixture()?;
     undo(&db, &discard(&db, "f", "item")?)?;
@@ -325,8 +430,53 @@ fn 壊れた仕込みだけを見送り別作品の相手には付けない() ->
 }
 
 #[test]
+fn 開いたまま復元して一字打った本文を保存しても仕込みは孤立しない() -> anyhow::Result<()> {
+    let db = fixture_with("UPDATE foreshadow_setups SET is_orphan=0 WHERE id='a'")?;
+    // 画面の試験で実際の印と保存入力を照合する。
+    let scene: Value = serde_json::from_str(include_str!("open_scene.json"))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET content=?1 WHERE id='s'",
+            [scene["before"].to_string()],
+        )?;
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            PROJECT,
+            "s",
+            "2099-01-01T00:00:00Z",
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )
+    })?;
+    discard(&db, "f", "item")?;
+    let result = restore(&db, restore_request("item"))?;
+    let mut save = json!({
+        "projectId":PROJECT,"sceneId":"s","sessionId":"session","origin":"human",
+        "requestId":"save","eventUid":"save","baseVersion":count(&db,"SELECT version FROM tree_nodes WHERE id='s'")?,"includeSidecars":true,
+        "updatedAt":"2100-01-01T00:00:00Z","contentJson":scene["after"].to_string(),
+        "unplacedBeatsDoc":"[]","authorshipSpans":[],"annotationAnchors":[],"beatMentions":[],"beatPovOverrides":[]
+    });
+    save.as_object_mut()
+        .unwrap()
+        .extend(scene["save"].as_object().unwrap().clone());
+    crate::scene_body::save_scene_body_bundle(&db, from_value(save)?)?;
+    let after = snapshot(&db, &result.new_id)?;
+    assert_eq!(after["setups"][0]["id"], "a");
+    assert_eq!(after["setups"][0]["isOrphan"], 0);
+    Ok(())
+}
+
+#[test]
 fn 範囲外の仕込みは復元時でなく本文を保存した時に孤立する() -> anyhow::Result<()> {
     let db = fixture()?;
+    let mut body: Value = serde_json::from_str(BODY)?;
+    let text = &mut body["content"][0]["content"];
+    *text = json!([{"type":"text","text":"合"},
+        {"type":"text","text":"成","marks":[{"type":"foreshadowSetup","attrs":{"setupId":"b","foreshadowId":"f","baseVersion":1}}]},
+        {"type":"text","text":"文"}]);
+    scene_sql(
+        &db,
+        &format!("UPDATE tree_nodes SET content='{body}' WHERE id='t'"),
+    )?;
     discard(&db, "f", "item")?;
     scene_sql(&db,"UPDATE undo_journal SET before_json=json_set(before_json,'$.setups[0].sceneId','t',
         '$.setups[0].fromPos',99,'$.setups[0].toPos',100,'$.setups[0].isOrphan',0) WHERE op_kind='delete'")?;
@@ -347,11 +497,22 @@ fn 範囲外の仕込みは復元時でなく本文を保存した時に孤立�
             crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
         )
     })?;
+    let mark = &mut body["content"][0]["content"][1]["marks"][0]["attrs"];
+    let anchors = json!(foreshadow::load_anchors_for_scene(&db, "t".into())?);
+    let anchor = anchors
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["attrs"]["setupId"] == mark["setupId"])
+        .unwrap();
+    let attrs = &anchor["attrs"];
+    *mark = attrs.clone();
+    body["content"][0]["content"][2]["text"] = json!("文。");
     let save = from_value(json!({
         "projectId":PROJECT,"sceneId":"t","sessionId":"session","origin":"human",
         "requestId":"save","eventUid":"save","baseVersion":count(&db,"SELECT version FROM tree_nodes WHERE id='t'")?,"includeSidecars":true,
-        "updatedAt":"2100-01-01T00:00:00Z","contentJson":BODY,"charCount":3,"docContentSize":5,
-        "unplacedBeatsDoc":"[]","authorshipSpans":[],"foreshadowSetups":[{"id":"b","foreshadowId":result.new_id,"fromPos":2,"toPos":3,"baseVersion":0}],
+        "updatedAt":"2100-01-01T00:00:00Z","contentJson":body.to_string(),"charCount":4,"docContentSize":6,
+        "unplacedBeatsDoc":"[]","authorshipSpans":[],"foreshadowSetups":[{"id":attrs["setupId"],"foreshadowId":attrs["foreshadowId"],"fromPos":2,"toPos":3,"baseVersion":attrs["baseVersion"]}],
         "foreshadowPayoffs":[],"foreshadowBaseVersions":{(result.new_id):0},"annotationAnchors":[],"beatMentions":[],"beatPovOverrides":[]
     }))?;
     crate::scene_body::save_scene_body_bundle(&db, save)?;
