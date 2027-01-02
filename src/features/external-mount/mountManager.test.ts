@@ -238,7 +238,7 @@ import {
 } from "@/features/editor/document/documentSaveCoordinator";
 import { serializeSceneWrite } from "@/features/tree/pendingSceneWrites";
 import {
-  discardAutoSavesForDocument,
+  discardAllAutoSaves,
   hasPendingOrFailedAutoSaveForDocument,
   useAutoSave,
 } from "@/hooks/useAutoSave";
@@ -2406,12 +2406,12 @@ describe("reload conflict queue", () => {
     const clearDirty = () =>
       useEditorSessionStore.getState().setDocumentDirty(key, false);
 
-    function expectDrafts(present: boolean) {
+    function expectDrafts(present: boolean, retained = present) {
       expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(
         present,
       );
       expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(present);
-      expect(hasRetainedRecoveryDraftForDocument(key)).toBe(present);
+      expect(hasRetainedRecoveryDraftForDocument(key)).toBe(retained);
       expect(hasPendingWriteBack(key.id)).toBe(present);
     }
 
@@ -2750,7 +2750,7 @@ describe("reload conflict queue", () => {
       ]);
     });
 
-    it("DB 差し替え後の失敗では下書きと書き戻し予約を破棄する", async ({
+    it("DB 差し替え後の失敗では、開いている画面の下書きと書き戻し予約を破棄し、閉じた画面の下書きを持つ", async ({
       onTestFinished,
     }) => {
       const schedule = vi.spyOn(
@@ -2768,20 +2768,20 @@ describe("reload conflict queue", () => {
         "scene-1",
         expect.objectContaining({ content: pm("external\n") }),
       );
-      expectDrafts(false);
+      expectDrafts(false, true);
       expect(schedule).not.toHaveBeenCalled();
       expect(useExternalRootStore.getState().conflicts).toEqual([
         conflictFor("external\n"),
       ]);
     });
 
-    it("外が表示内容と同じなら、照合後に下書きを捨てて file と DB に反映する", async () => {
+    it("外が表示内容と同じなら、照合後に開いている画面の下書きを捨てて file と DB に反映し、閉じた画面の下書きを持つ", async () => {
       mockReadExternalFile.mockImplementationOnce(async () => {
         expectDrafts(true);
         return "external\n";
       });
       await resolveReloadConflict("reload");
-      expectDrafts(false);
+      expectDrafts(false, true);
       expect(mockWriteExternalFile).toHaveBeenCalledWith(
         "root-1",
         "chapter/01.md",
@@ -2944,7 +2944,7 @@ describe("reload conflict queue", () => {
       }),
     ]);
 
-    discardAutoSavesForDocument(documentKey);
+    discardAllAutoSaves();
   });
 
   it("rechecks after the initial clean snapshot and preserves an edit that appears while a prior scene write settles", async () => {

@@ -58,6 +58,7 @@ import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { rememberDiskContent } from "@/features/external-mount/diskContentBaseline";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
+import { resolveReloadConflict } from "@/features/external-mount/mountManager";
 import { buildSourceUri } from "@/features/external-mount/sourceUri";
 import {
   _resetWriteBackTimers,
@@ -333,6 +334,14 @@ beforeEach(async () => {
           fileWrites.push(file);
           return success("mtime");
         }
+        const replaced = (
+          args.payload?.patch as { content?: string } | undefined
+        )?.content;
+        if (command === "tree_node_patch" && replaced)
+          db.run(
+            "UPDATE tree_nodes SET content = ?, version = version + 1 WHERE id = ?",
+            [replaced, sceneId],
+          );
         if (command === "tree_node_patch")
           return success({
             ...scene,
@@ -842,6 +851,45 @@ it("external scene asks before replacing a file changed outside", async () => {
   });
   expect(file).toBe("changed outside");
   expect(fileWrites).toEqual([]);
+});
+
+it("choosing the file version keeps the closed draft and offers it on each open", async () => {
+  await leaveExternalDraft("failure");
+  file = "changed outside";
+  useExternalRootStore.getState().enqueueConflict({
+    sceneId,
+    rootId: "root-1",
+    relPath: "scene.md",
+    incomingContent: file,
+    incomingMtime: "mtime",
+  });
+  await act(() => resolveReloadConflict("reload"));
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed outside");
+  expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  failDraft = false;
+  fileWrites = [];
+  for (let opened = 0; opened < 2; opened++) {
+    await reopen("frame");
+    await choice();
+    await click(screen.getByRole("button", { name: openSavedLabel }));
+    await expectDraftKept(persisted);
+    await leave("frame");
+  }
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await center("tree").findByTestId("external-edit-conflict");
+  expect(wide("tree")?.getText()).toBe(draft);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(file).toBe("changed outside");
+  await click(center("tree").getByTestId("external-edit-keep"));
+  await until(
+    () => stored(sceneId).text === draft && recovery().length === 0,
+    "chosen draft saved",
+  );
+  await until(() => fileWrites.length > 0, "file written after the save");
+  expect(file.trim()).toBe(draft);
 });
 
 it.each([true, false])(

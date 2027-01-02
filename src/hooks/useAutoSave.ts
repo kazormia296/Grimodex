@@ -464,14 +464,12 @@ export function discardAllAutoSaves(): void {
 }
 
 /**
- * Explicitly abandon pending/failed AutoSave work for one exact document.
- *
- * Retiring instances remain in the global registry after an unmount failure
- * even though their component-level discard handler is gone. Keeping this
- * document-key provider beside the AutoSave closes that gap for an external
- * Reload choice without touching drafts for other scenes.
+ * 「ファイルから再読み込み」を選んだ時に、この文書の開いている画面の保存をやめる。
+ * 閉じた画面に残る下書きは、次に開いた時に選ばれるまで、保存しない状態で持つ。
  */
-export function discardAutoSavesForDocument(documentKey: DocumentKey): void {
+export function discardOpenAutoSavesForDocument(
+  documentKey: DocumentKey,
+): void {
   const target = encodeDocumentKey(documentKey);
   const instances = new Set([
     ...activeAutoSaves.keys(),
@@ -479,8 +477,8 @@ export function discardAutoSavesForDocument(documentKey: DocumentKey): void {
   ]);
   for (const autoSave of instances) {
     if (!autoSaveTargetsDocument(autoSave, target)) continue;
-    autoSave.cancel();
-    finalizeRetiringAutoSave(autoSave);
+    if (retiringAutoSaves.has(autoSave)) autoSave.pause();
+    else autoSave.cancel();
   }
 }
 

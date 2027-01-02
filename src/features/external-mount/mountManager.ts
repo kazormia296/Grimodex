@@ -61,7 +61,7 @@ import {
   waitForQuiescenceMutationAdmission,
 } from "@/application/lifecycle/quiescenceLease";
 import {
-  discardAutoSavesForDocument,
+  discardOpenAutoSavesForDocument,
   flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
@@ -3087,14 +3087,14 @@ export async function resolveReloadConflict(
           );
         } catch (error) {
           if (databaseReplaced) {
-            discardAutoSavesForDocument(documentKey);
+            discardOpenAutoSavesForDocument(documentKey);
             discardRegisteredDocumentDrafts(documentKey);
           } else if (pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);
           }
           throw error;
         }
-        discardAutoSavesForDocument(documentKey);
+        discardOpenAutoSavesForDocument(documentKey);
         discardRegisteredDocumentDrafts(documentKey);
       },
       { didMutate: () => false },

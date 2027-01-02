@@ -376,7 +376,7 @@ describe("editorSaveRegistry", () => {
     registerDiscardHandler(key, secondId, secondDiscard);
     registerDiscardHandler(otherKey, otherId, otherDiscard);
     retainEditorRecoveryDraft(key, firstId, {
-      plainText: "discard me",
+      plainText: "offer me next",
       prosemirror: { type: "doc" },
     });
     retainEditorRecoveryDraft(otherKey, otherId, {
@@ -389,12 +389,9 @@ describe("editorSaveRegistry", () => {
     expect(firstDiscard).toHaveBeenCalledOnce();
     expect(secondDiscard).toHaveBeenCalledOnce();
     expect(otherDiscard).not.toHaveBeenCalled();
-    expect(collectEditorRecoveryDrafts()).toEqual([
-      expect.objectContaining({
-        documentId: "scene-other",
-        plainText: "keep me",
-      }),
-    ]);
+    expect(
+      collectEditorRecoveryDrafts().map(({ plainText }) => plainText),
+    ).toEqual(["offer me next", "keep me"]);
 
     unregisterDiscardHandler(key, firstId, firstDiscard);
     unregisterDiscardHandler(key, secondId, secondDiscard);

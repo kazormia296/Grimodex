@@ -467,10 +467,11 @@ export function discardAllRegisteredEditorDrafts(): void {
 }
 
 /**
- * Explicitly discard every mounted or retained draft for one canonical
- * document. External reload uses this only after the user selected the disk
- * version, so clearing all split/linear instances of that exact file is
- * intentional while unrelated documents remain untouched.
+ * Explicitly discard every mounted draft for one canonical document. External
+ * reload uses this only after the user selected the disk version, so clearing
+ * all split/linear instances of that exact file is intentional while unrelated
+ * documents remain untouched. A draft retained from a closed editor is kept:
+ * the next open of this document offers it.
  */
 export function discardRegisteredDocumentDrafts(
   reference: DocumentReference,
@@ -481,10 +482,6 @@ export function discardRegisteredDocumentDrafts(
     for (const registered of [...bucket.handlers.values()]) {
       registered.handler();
     }
-  }
-  const prefix = `${encoded}\u0000`;
-  for (const key of [...retainedRecoveryDrafts.keys()]) {
-    if (key.startsWith(prefix)) retainedRecoveryDrafts.delete(key);
   }
 }
 
