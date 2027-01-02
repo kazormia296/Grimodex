@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import * as chat from "@/features/chat/chatApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import * as tauri from "@/lib/tauri";
 import { matchPlotThreadForReview } from "@/features/plot-threads/extraction/existingThreadMatcher";
 import { parsePlotReviewResponse } from "@/features/plot-threads/extraction/plotReviewInput";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -113,6 +114,35 @@ function entry(id: string, alias: string, contextMode = "mentioned") {
     version: 1,
   };
 }
+/** 筋・結び・枝・計画の書込みの命令名。読み取りの命令は含めない。書込みは invoke の 1 つの口を通る。 */
+const PLOT_WRITE_COMMANDS = new Set([
+  "plot_thread_create",
+  "plot_thread_update",
+  "plot_thread_delete",
+  "plot_thread_delete_snapshot",
+  "plot_thread_restore_snapshot",
+  "plot_thread_link_create",
+  "plot_thread_link_update",
+  "plot_thread_link_delete",
+  "plot_thread_branch_create",
+  "plot_thread_branch_update",
+  "plot_thread_branch_delete",
+  "plot_thread_move_marker_bundle",
+  "plot_thread_plan_create",
+  "plot_thread_plan_update",
+  "plot_thread_plan_delete",
+  "plot_thread_plan_delete_snapshot",
+  "plot_thread_plan_restore_snapshot",
+]);
+
+function writeCommandsIn(ipc: { mock: { calls: unknown[][] } }) {
+  return ipc.mock.calls
+    .map(([name]) => name)
+    .filter(
+      (name) => typeof name === "string" && PLOT_WRITE_COMMANDS.has(name),
+    );
+}
+
 function fixture() {
   const nodes = [
     node("c", "last", "a0"),
@@ -1062,8 +1092,20 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
       vi.spyOn(chat, "sendChatMessage"),
       vi.spyOn(proposals, "saveProposalSet"),
     ];
+    const ipc = vi.spyOn(tauri, "invoke").mockResolvedValue(undefined);
     const { recheck } = await fixture().material();
     await recheck();
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    expect(writeCommandsIn(ipc)).toEqual([]);
+  });
+
+  it("書込みの命令は見張りに入る（見張りの対象の確かめ）", async () => {
+    const ipc = vi.spyOn(tauri, "invoke").mockResolvedValue(undefined);
+    await tauri.invoke("plot_thread_create", {});
+    await tauri.invoke("plot_thread_link_delete", {});
+    expect(writeCommandsIn(ipc)).toEqual([
+      "plot_thread_create",
+      "plot_thread_link_delete",
+    ]);
   });
 });
