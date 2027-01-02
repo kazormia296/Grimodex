@@ -1012,8 +1012,9 @@ it("一部の保存に成功した後は、同じ ID と時刻で未保存の段
   expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
 });
 
-it("provider 失敗では checkpoint の元の依頼文を破棄しない", async () => {
-  const { resume, interruptedStatus } = await setup();
+it("再開後の送信が失敗したら checkpoint と会話に元の依頼文を残す", async () => {
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { resume, interruptedStatus, chat } = await setup();
   mocks.send.mockRejectedValue(new Error("送信失敗"));
   await resume!();
   expect(events()).toEqual(["resume_ack", "closed"]);
@@ -1030,8 +1031,34 @@ it("provider 失敗では checkpoint の元の依頼文を破棄しない", asyn
       expectedVersion: status.version,
     }),
   ).resolves.toMatchObject({ status: "found", userMessage: user });
-  expect(mocks.add).not.toHaveBeenCalled();
+  expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual(["user"]);
+  const saved = db.find(({ id }) => id === user.id);
+  expect(saved).toMatchObject({
+    id: user.id,
+    createdAt: user.createdAt,
+    content: user.content,
+  });
+  expect(chat.getState().messages).toContainEqual(saved);
 });
+
+it.each([true, false])(
+  "予約のない再開の失敗は作者の行と途中の返答を一件ずつ残す（保存済み %s）",
+  async (stored) => {
+    db = db.filter(({ id }) => id !== assistant.id);
+    if (stored) db.push(row(user.id, "user", user.createdAt, user.content));
+    const { chat, resume } = await setup();
+    resumeTools(["list_chapters"], "途中");
+    mocks.send.mockRejectedValueOnce(new Error("切断"));
+    await resume!();
+    expect(db.filter(({ id }) => id === user.id)).toHaveLength(1);
+    expect(storedReply()).toMatchObject({ ...assistant, content: "途中" });
+    expect(JSON.parse(storedReply().metadata!)).toMatchObject({
+      runtime_error: "切断",
+    });
+    expect(chat.getState().messages).toContainEqual(storedReply());
+    expect(events()).toEqual(["resume_ack", "closed"]);
+  },
+);
 
 it("出典付き tool の後で送信が失敗しても、表示した途中返答を予約行に残す", async () => {
   const { resume, chat, interruptedStatus } = await setup();
@@ -1058,6 +1085,7 @@ it("出典付き tool の後で送信が失敗しても、表示した途中返�
   expect(mocks.tool).toHaveBeenCalledOnce();
   expect(mocks.add.mock.calls.map(([, role, text]) => [role, text])).toEqual([
     ["assistant", ""],
+    ["user", user.content],
     ["assistant", "途中の返答"],
   ]);
   const saved = db.find(({ id }) => id === assistant.id);
@@ -2488,6 +2516,33 @@ it.each(["", "保存済みの本文"])(
     expect(chat.getState().messages).toContainEqual(stored);
   },
 );
+
+it("再開した返答を再試行で確定してから回を閉じる", async () => {
+  claimBatch(
+    agentResumeBatch({ phase: "awaiting_response", turns: [] }),
+    resumingMark,
+  );
+  const { resume, runtime } = await setup();
+  mocks.send.mockRejectedValueOnce(new Error("切断"));
+  mocks.add
+    .mockImplementationOnce(mocks.add.getMockImplementation()!)
+    .mockRejectedValueOnce(new Error("書込み失敗"));
+  await resume!();
+  expect(runtime.hasPendingCompletedTurnPersistence()).toBe(true);
+  expect(events()).toEqual(["resume_ack"]);
+  expect(JSON.parse(storedReply().metadata!).resuming).toBe(true);
+  await runtime.retryPendingCompletedTurns();
+  expect(mocks.add.mock.calls.map(([, role]) => role)).toEqual([
+    "user",
+    "assistant",
+    "assistant",
+  ]);
+  expect(mocks.add.mock.calls[1]).toEqual(mocks.add.mock.calls[2]);
+  expect(JSON.parse(storedReply().metadata!)).toMatchObject({
+    runtime_error: "切断",
+  });
+  expect(events()).toEqual(["resume_ack", "closed"]);
+});
 
 it("abandoned では失敗として確定せず再開印を両方の行に残す", async () => {
   claimBatch(agentResumeBatch({ phase: "awaiting_response" }));

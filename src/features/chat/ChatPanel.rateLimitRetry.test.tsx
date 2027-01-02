@@ -2041,8 +2041,26 @@ describe.each(["http", "cli"] as const)("再送の取り消し（%s）", (transp
       expect(mastraMocks.start).not.toHaveBeenCalled();
       expect(editor().getText()).toBe(A);
       expect(state().isRateLimitRetryPending).toBe(false);
+      expect(chatApi.addMessage).not.toHaveBeenCalled();
     },
   );
+  it("429 の再送が成功したら作者の行は一件だけ保存する", async () => {
+    const send = setup(transport);
+    await wait(send);
+    expect(chatApi.addMessage).not.toHaveBeenCalled();
+    await advance();
+    expect(send).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      send.mock.lastCall![2].onTextDelta("返事");
+      send.mock.lastCall![2].onDone({ stopReason: "end_turn" });
+    });
+    expect(
+      vi.mocked(chatApi.addMessage).mock.calls.map((call) => call.slice(0, 3)),
+    ).toEqual([
+      ["s1", "user", A],
+      ["s1", "assistant", "返事"],
+    ]);
+  });
   it("受付後の停止で利用者の行を保存する", async () => {
     const send = setup(transport);
     await wait(send);

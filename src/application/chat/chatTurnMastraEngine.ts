@@ -445,6 +445,7 @@ export function createMastraTurnAttempt(
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
+      let accepted = false;
       let rowReservation: Promise<unknown> | undefined;
       const sources = context.sendSources;
       const omitted = {
@@ -537,6 +538,7 @@ export function createMastraTurnAttempt(
               unregisterQuestion = null;
             } else if (event.kind === "send-accepted") {
               context.onSendAccepted(rebuilt);
+              accepted = true;
               if (event.sendIndex === 1 && rebuilt) sources?.announce(omitted);
               // Main の回が存在する初回受理時に、開始待ち中の切替も反映する。
               if (
@@ -854,15 +856,15 @@ export function createMastraTurnAttempt(
             ? { kind: "cancelled" }
             : { kind: "fallback" };
         }
-        // Only the author's Stop button keeps the shown text.
-        // Any other failure removes it before the failure is recorded.
+        // 受理後の失敗と作者による停止は、表示した本文を回の確定に渡す。
         if (
           !context.stream &&
           shownText &&
           !(
             context.isCurrentTurn() &&
             context.bindingIsCurrent() &&
-            context.isAuthorStopRequested?.() === true
+            ((accepted && !context.isAborted()) ||
+              context.isAuthorStopRequested?.() === true)
           )
         ) {
           setAssistantContent(context.assistantMessage.content);

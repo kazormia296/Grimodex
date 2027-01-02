@@ -631,6 +631,8 @@ export function createChatTurnStoreActions(
         isCurrentTurn,
         isAborted: () => sendControl.aborted,
         transportStarted: () => transportStarted,
+        control: sendControl,
+        regeneration: preflight.regeneration,
         isAgentPath: useAgentPath,
         transport: sendControl.transport,
         chatScope,
@@ -1346,21 +1348,13 @@ export function createChatTurnStoreActions(
           }
           const { msg, fixed, kind } = chatFailure(e, mastraTurnAdmitted);
           if (!transportStarted) removeOwnedTurnMessages();
-          // 保存の失敗は返答が届いた後なので、印を付けない。
-          if (!(e instanceof ChatTurnPersistenceError))
-            markFailedReply(
-              set,
-              assistantMsg.id,
-              sendControl.transport,
-              reusesUserRow,
-              msg,
-            );
-          await assistantRow.finalizeAfterFailure(
-            e,
-            msg,
-            currentAgentModel,
-            agentRun,
-          );
+          else if (
+            (await recovery.preserveFailedTurn(e, fixed ?? msg, {
+              assistantRow,
+              model: currentAgentModel,
+            })) === "pending"
+          )
+            return;
           if (isNotifiedCodexReadError(e)) return;
           if (fallbackRefusal && e === fallbackRefusal) notifyRefusal();
           else if (kind === "context") toast.error(msg);
@@ -1967,10 +1961,10 @@ export function createChatTurnStoreActions(
         });
       } catch (caught) {
         let e = caught;
-        if (isCurrentTurn() && chatFailure(e).kind === "rate_limit") {
-          turnRuntime.setStoppedStreamFinalizer(null, sendControl);
+        // 送信の Promise が失敗した回も、保存中の停止では二度確定しない。
+        turnRuntime.setStoppedStreamFinalizer(null, sendControl);
+        if (isCurrentTurn() && chatFailure(e).kind === "rate_limit")
           reserveRetry();
-        }
         let captureCleanupFailed = false;
         try {
           await captureTurn.cancel();
@@ -2017,8 +2011,14 @@ export function createChatTurnStoreActions(
         if (kind === "rate_limit") reserveRetry();
         else retry?.cancel();
         if (transportStarted) finalizeStreamingDraft();
+        // CLI の上限超過で欄と仮行の両方に文がある場合は、保存側が仮行の印で除く。
         if (!transportStarted || (kind !== "rate_limit" && cliInput.restore()))
           removeOwnedTurnMessages();
+        else if (
+          kind !== "rate_limit" &&
+          (await recovery.preserveFailedTurn(e, fixed ?? msg)) === "pending"
+        )
+          return;
         if (isNotifiedCodexReadError(e)) return;
         if (kind === "context") toast.error(msg);
         else if (kind === "auth") {
