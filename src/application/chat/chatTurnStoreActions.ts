@@ -896,14 +896,14 @@ export function createChatTurnStoreActions(
               .contextWindow;
           const tokenBudget = getToolTokenBudgetForContext(
             effectiveContextWindow,
+            turnRoute?.outputBudget.responseReservationTokens ?? 0,
           );
           // model-aware なツール呼び出し上限。大窓モデルほど多段探索を許す。
           const maxToolCalls = getAgentToolCallBudgetForContext(
             effectiveContextWindow,
           );
           // run_research（サブエージェント）の 1 ターンあたり呼び出し上限。
-          // 各サブエージェントは独立したループ（高コスト）なので、親予算とは別枠で
-          // 厳しめに絞る。各呼び出しは maxToolCalls も 1 消費する。
+          // 独立したループ（高コスト）なので、別枠で厳しめに絞る。maxToolCalls も 1 消費する。
           let parentAuditExecutionId: string | null = null;
           const agentThinkingParams =
             turnRoute?.thinking ??
@@ -1850,7 +1850,7 @@ export function createChatTurnStoreActions(
                 ...normalTurnLoopOptions(
                   englishPrompts,
                   projectCtx?.language === "en" ? "en" : "ja",
-                  turnRoute?.contextWindow ?? 0,
+                  turnRoute,
                 ),
                 stream: callbacks,
                 onSendAccepted: beginStream,

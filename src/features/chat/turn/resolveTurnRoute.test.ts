@@ -9,6 +9,7 @@ import {
   __resetDynamicModelCapsForTests,
   registerDynamicModelCaps,
 } from "../agent/dynamicModelCaps";
+import { getToolTokenBudgetForContext } from "../agent/modelLimits";
 import {
   __resetRegistryModelCapsForTests,
   setRegistryModelCaps,
@@ -374,6 +375,12 @@ describe("resolveChatTurnRoute", () => {
       expect(usage(chat, 95_968).remainingTokens).toBe(27_904);
       expect(usage(agent, 95_968).remainingTokens).toBe(0);
       expect(() => usage(agent, 95_969)).toThrow(ContextWindowExceededError);
+      // 道具の結果を予算まで使った後も、約 67,000 の入力を送れる。
+      const toolTokens = getToolTokenBudgetForContext(
+        agent.contextWindow,
+        agent.outputBudget.responseReservationTokens,
+      );
+      expect(usage(agent, 67_000 + toolTokens).remainingTokens).toBe(168);
     },
   );
 

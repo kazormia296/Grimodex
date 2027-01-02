@@ -1590,6 +1590,8 @@ it("passes the resumed loop's result cap and original scene to the chronicle too
   });
   await resume!();
   const [loop] = vi.mocked(runAgentLoop).mock.calls[0]!;
+  // 窓 200,000 から、出力の 4,096 を引いた分の 30%。
+  expect(loop.tokenBudget).toBe(58_771);
   expect(mocks.tool).toHaveBeenCalledExactlyOnceWith(
     "get_character_timeline",
     "timeline",
