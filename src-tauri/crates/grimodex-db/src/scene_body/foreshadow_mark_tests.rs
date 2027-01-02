@@ -194,6 +194,45 @@ fn a_newly_placed_mark_moves_the_payoff_here_even_with_an_old_version() {
 }
 
 #[test]
+fn a_payoff_widened_in_its_scene_is_saved_with_an_older_mark_version() {
+    let db = test_db();
+    run(
+        &db,
+        "UPDATE foreshadows
+            SET payoff_scene_id = 's1', payoff_from_pos = 4, payoff_to_pos = 6,
+                version = 1
+          WHERE id = 'f2'",
+    );
+
+    // 「古い」「聖剣」「の底」は、ルビを挟んで一続きの印。印の版（0）は行の版（1）より古い。
+    // 保存済みの本文にも同じ印がある。同じ場面の中で範囲が広がるので、版の照合では断らない。
+    let mark = r#"{"type":"foreshadowPayoff","attrs":{"foreshadowId":"f2","baseVersion":0}}"#;
+    let text = |value: &str| format!(r#"{{"type":"text","text":"{value}","marks":[{mark}]}}"#);
+    let ruby = format!(
+        r#"{{"type":"ruby","attrs":{{"base":"聖剣","annotation":"せいけん"}},"marks":[{mark}]}}"#
+    );
+    let body = format!(
+        r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{},{ruby},{},{{"type":"text","text":"。"}}]}}]}}"#,
+        text("古い"),
+        text("の底"),
+    );
+    store_body(&db, &body);
+    let mut payoff_input = payoff("f2", Some(0), 1);
+    payoff_input.to_pos = 6;
+    let mut input = marks(vec![], vec![payoff_input]);
+    input.content_json = body;
+    input.doc_content_size = 8;
+    save_scene_body_bundle(&db, input).expect("save the widened payoff");
+
+    assert_eq!(root(&db, "f2")["payoff_scene_id"], "s1");
+    assert_eq!(root(&db, "f2")["payoff_from_pos"], 1);
+    assert_eq!(
+        rows(&db, "SELECT payoff_to_pos FROM foreshadows WHERE id = 'f2'")[0]["payoff_to_pos"],
+        6
+    );
+}
+
+#[test]
 fn a_setup_and_a_payoff_of_one_foreshadow_advance_it_once() {
     let db = test_db();
     save_scene_body_bundle(
@@ -481,11 +520,13 @@ fn a_setup_left_without_marked_text_never_moves_onto_the_text_that_follows() {
     input.doc_content_size = 10;
     save_scene_body_bundle(&db, input).expect("save the ruby and its text");
 
-    // The editor lists marked text only, so the ruby alone is not a position.
+    // Without its mark the ruby is no position, so the setup is orphaned
+    // rather than moving onto the text that follows.
+    let unmarked = r#"{"type":"ruby","attrs":{"base":"聖剣","ruby":"せいけん"}}"#;
     let mut input = unmarked_body();
-    input.content_json = body(&format!("{ruby},{rest}"));
+    input.content_json = body(&format!("{unmarked},{rest}"));
     input.doc_content_size = 7;
-    save_scene_body_bundle(&db, input).expect("save the ruby alone");
+    save_scene_body_bundle(&db, input).expect("save the unmarked ruby");
     assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 1);
     assert!(setup_marks_on_open(&db).is_empty());
 }
