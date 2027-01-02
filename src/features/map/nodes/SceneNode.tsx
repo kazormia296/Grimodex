@@ -33,7 +33,7 @@ export interface SceneNodeData {
     title: string,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  onSynopsisChange?: (synopsis: string) => void | Promise<void>;
+  onSynopsisChange?: (synopsis: string) => void | Promise<boolean | void>;
   onOpen?: () => void;
   onBranchFrom?: (dir: "left" | "right") => void;
   [key: string]: unknown;
@@ -531,7 +531,7 @@ function SynopsisEditor({
   d: SceneNodeData;
   selected: boolean;
   borderColor: string;
-  onCommit: (synopsis: string) => Promise<void>;
+  onCommit: (synopsis: string) => Promise<boolean | void>;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
@@ -581,7 +581,8 @@ function SynopsisEditor({
         value: v,
         delayMs: 2000,
         persist: async (synopsis) => {
-          await onCommit(synopsis);
+          if ((await onCommit(synopsis)) === false)
+            throw new Error("There is no row to save");
           dirtyRef.current = false;
         },
         onError: () => {
@@ -762,7 +763,7 @@ export const SceneNode = memo(function SceneNode({
 
   const handleSynopsisCommit = useCallback(
     async (synopsis: string) => {
-      await d.onSynopsisChange?.(synopsis);
+      if ((await d.onSynopsisChange?.(synopsis)) === false) return false;
       setEditMode("none");
     },
     [d],

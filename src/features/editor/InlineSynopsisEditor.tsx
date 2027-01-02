@@ -24,7 +24,7 @@ interface InlineSynopsisEditorProps {
   nodeId: string;
   synopsis: string | null;
   /** When set, persists via this callback instead of updateSynopsis. */
-  onSave?: (text: string) => Promise<void>;
+  onSave?: (text: string) => Promise<boolean | void>;
   saveFailedLabel?: string;
   placeholder?: string;
   rows?: number;
@@ -64,7 +64,10 @@ export const InlineSynopsisEditor = forwardRef<
   const hasQueuedSaveRef = useRef(false);
   const persist = useCallback(
     async (text: string) => {
-      await (onSave ? onSave(text) : updateSynopsis(nodeId, text));
+      const saved = await (onSave
+        ? onSave(text)
+        : updateSynopsis(nodeId, text));
+      if (saved === false) throw new Error("There is no row to save");
       if (latestScheduledValueRef.current === text) {
         latestScheduledValueRef.current = null;
         hasQueuedSaveRef.current = false;
@@ -82,6 +85,8 @@ export const InlineSynopsisEditor = forwardRef<
   const composingRef = useRef(false);
   const synopsisRef = useRef(synopsis);
   const mountedRef = useRef(false);
+  /** 欄を開いた回数。別の場面に替わって同じ場面に来た時も、前の欄の入力と分ける。 */
+  const openCountRef = useRef(0);
   const activeSaveKeyRef = useRef(saveKey);
   synopsisRef.current = synopsis;
   activeSaveKeyRef.current = saveKey;
@@ -126,6 +131,7 @@ export const InlineSynopsisEditor = forwardRef<
   // synchronously and exposes it to strict lifecycle quiescence.
   useEffect(() => {
     mountedRef.current = true;
+    openCountRef.current++;
     return () => {
       mountedRef.current = false;
       void flushPendingSynopsisSave(saveKey).catch(() => {});
@@ -177,14 +183,14 @@ export const InlineSynopsisEditor = forwardRef<
       }
       latestScheduledValueRef.current = trimmed;
       hasQueuedSaveRef.current = true;
+      const openCount = openCountRef.current;
       schedulePendingSynopsisSave({
         key: saveKey,
         owner: saveOwnerRef.current,
         value: trimmed,
         persist,
         onError: reportSaveFailure,
-        isOpen: () =>
-          mountedRef.current && activeSaveKeyRef.current === saveKey,
+        isOpen: () => mountedRef.current && openCountRef.current === openCount,
       });
     },
     [persist, reportSaveFailure, saveKey],

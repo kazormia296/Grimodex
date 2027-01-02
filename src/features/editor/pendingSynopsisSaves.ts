@@ -34,6 +34,8 @@ interface SynopsisSaveSlot {
 }
 
 const slotsByKey = new Map<string, SynopsisSaveSlot>();
+/** 閉じた欄で保存できず、選ばれるまで書かない入力。全体の書き終えは、これがある間は失敗する。 */
+let heldDrafts: readonly { key: string; value: string }[] = [];
 let draftGeneration = 0;
 const changeListeners = new Set<() => void>();
 
@@ -80,24 +82,52 @@ export async function flushPendingSynopsisSavesForNode(
 }
 
 /**
- * あらすじか狙いに新しい値を書けた時に、閉じた欄に残る前の失敗を捨てる。
- * 後の書き終えで、その新しい値を古い入力に置き換えないため。
+ * 閉じた欄に残る失敗を、選ばれるまで書かない入力として持つ。後の書き終えで、
+ * 入れ直した項目や、後から書いた値（`written`）を知らせ無しに置き換えないため。
+ * `written` と同じ文は、もう書けているので持たない。
  */
-export function supersedeClosedSynopsisFailures(
+export function holdClosedSynopsisFailures(
   nodeId: string,
-  field: "synopsis" | "intent",
+  field?: "synopsis" | "intent",
+  written?: string,
 ): void {
-  for (const slot of slotsOfNode(nodeId)) {
-    const request = slot.failed?.request;
-    const isIntent = slot.key.split("\u0000")[0] === INTENT_SAVE_KEY;
-    if (!request || isIntent !== (field === "intent")) continue;
-    if (request.isOpen?.() ?? true) continue;
-    draftGeneration++;
-    request.cancelled = true;
-    slot.failed = null;
-    cleanupSlotIfIdle(slot);
-    notifyChange();
+  const matches = (key: string) => {
+    const [kind, id] = key.split("\u0000");
+    const isIntent = kind === INTENT_SAVE_KEY;
+    return id === nodeId && (!field || isIntent === (field === "intent"));
+  };
+  for (const slot of [...slotsByKey.values()]) {
+    if (matches(slot.key)) holdClosedFailure(slot);
   }
+  const kept = heldDrafts.filter(
+    (draft) => draft.value !== written || !matches(draft.key),
+  );
+  if (kept.length === heldDrafts.length) return;
+  draftGeneration++;
+  heldDrafts = kept;
+  notifyChange();
+}
+
+function holdClosedFailure(slot: SynopsisSaveSlot): void {
+  const request = slot.failed?.request;
+  if (!request || (request.isOpen?.() ?? true)) return;
+  draftGeneration++;
+  slot.failed = null;
+  heldDrafts = [...heldDrafts, { key: slot.key, value: request.value }];
+  cleanupSlotIfIdle(slot);
+  notifyChange();
+}
+
+/** 走っている途中の保存が終わるのを待ってから、閉じた欄に残る失敗を持つ。 */
+export async function settleAndHoldClosedSynopses(
+  nodeId: string,
+): Promise<void> {
+  for (;;) {
+    const running = slotsOfNode(nodeId).flatMap((slot) => slot.running ?? []);
+    if (running.length === 0) break;
+    await Promise.allSettled(running);
+  }
+  holdClosedSynopsisFailures(nodeId);
 }
 
 function slotsOfNode(nodeId: string): SynopsisSaveSlot[] {
@@ -216,6 +246,9 @@ export function schedulePendingSynopsisSave(options: {
   isOpen?: () => boolean;
   delayMs?: number;
 }): void {
+  // A failure left by a closed field was not on screen while this value was typed.
+  const previous = slotsByKey.get(options.key);
+  if (previous) holdClosedFailure(previous);
   const slot = getSlot(options.key);
   if (slot.timer) clearTimeout(slot.timer);
 
@@ -341,12 +374,16 @@ export function flushPendingSynopsisSave(key: string): Promise<void> {
   return drainSynopsisSaveSlots(key);
 }
 
-export function flushPendingSynopsisSaves(): Promise<void> {
-  return drainSynopsisSaveSlots();
+export async function flushPendingSynopsisSaves(): Promise<void> {
+  await drainSynopsisSaveSlots();
+  if (heldDrafts.length > 0) {
+    throw new Error("A synopsis that could not be saved is still kept");
+  }
 }
 
 function discardPendingSynopsisSaves(): void {
-  if (slotsByKey.size) draftGeneration++;
+  if (slotsByKey.size || heldDrafts.length) draftGeneration++;
+  heldDrafts = [];
   for (const slot of slotsByKey.values()) {
     if (slot.timer) clearTimeout(slot.timer);
     slot.timer = null;
@@ -367,17 +404,18 @@ registerQuiescenceProvider({
   discard: discardPendingSynopsisSaves,
   generation: () => draftGeneration,
   recovery: () =>
-    [...slotsByKey.values()].flatMap((slot) => {
-      const request = slot.pending ?? slot.failed?.request;
-      if (!request || request.cancelled) return [];
-      return [
-        {
-          kind: "inline-synopsis",
-          documentKey: slot.key,
-          value: request.value,
-        },
-      ];
-    }),
+    [
+      ...heldDrafts,
+      ...[...slotsByKey.values()].flatMap((slot) => {
+        const request = slot.pending ?? slot.failed?.request;
+        if (!request || request.cancelled) return [];
+        return [{ key: slot.key, value: request.value }];
+      }),
+    ].map(({ key, value }) => ({
+      kind: "inline-synopsis",
+      documentKey: key,
+      value,
+    })),
 });
 
 export function _resetPendingSynopsisSavesForTests(): void {
@@ -388,4 +426,5 @@ export function _resetPendingSynopsisSavesForTests(): void {
     if (slot.runningRequest) slot.runningRequest.cancelled = true;
   }
   slotsByKey.clear();
+  heldDrafts = [];
 }

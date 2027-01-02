@@ -130,7 +130,7 @@ interface UseMapNodesInput {
   setForceLayoutRunning: (v: boolean) => void;
   setForceAlpha: (v: number) => void;
   updateNodeTitle: (id: string, title: string) => Promise<void>;
-  updateSynopsis: (id: string, synopsis: string) => Promise<void>;
+  updateSynopsis: (id: string, synopsis: string) => Promise<boolean | void>;
   groupDraggingRef: React.MutableRefObject<Set<string>>;
   persistingRef: React.MutableRefObject<Set<string>>;
   deletingStickyIds?: Set<string>;
@@ -426,9 +426,8 @@ export function useMapNodes({
                 onTitleChange: async (title: string) => {
                   await nodeCallbacksRef.current.updateNodeTitle(n.id, title);
                 },
-                onSynopsisChange: async (synopsis: string) => {
-                  await nodeCallbacksRef.current.updateSynopsis(n.id, synopsis);
-                },
+                onSynopsisChange: (synopsis: string) =>
+                  nodeCallbacksRef.current.updateSynopsis(n.id, synopsis),
                 onOpen: () => {
                   openEditorDocument(
                     {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   collectQuiescenceProviderRecovery,
+  discardQuiescenceProviders,
   flushQuiescenceProviderStage,
   QuiescenceProviderStageError,
 } from "@/lib/quiescenceProviders";
@@ -10,10 +11,11 @@ import {
   flushPendingSynopsisSaves,
   flushPendingSynopsisSavesForNode,
   hasPendingSynopsisSaveForNode,
+  holdClosedSynopsisFailures,
   schedulePendingSynopsisSave,
+  settleAndHoldClosedSynopses,
   INTENT_SAVE_KEY,
   subscribePendingSynopsisSaves,
-  supersedeClosedSynopsisFailures,
 } from "./pendingSynopsisSaves";
 
 function deferred<T>(): {
@@ -274,29 +276,102 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
     expect(hasPendingSynopsisSaveForNode("scene-2")).toBe(true);
   });
 
-  it("新しい値を書けた時は、閉じた欄に残る同じ欄の失敗だけを捨てる", async () => {
-    const fail = (key: string, open: boolean) =>
+  describe("閉じた欄で保存できなかった入力", () => {
+    const fail = (key: string, open = false, value = "古い入力") => {
+      const persist = vi.fn().mockRejectedValue(new Error("disk"));
       schedulePendingSynopsisSave({
         key,
         owner: Symbol(key),
-        value: "古い入力",
-        persist: () => Promise.reject(new Error("disk")),
+        value,
+        persist,
         isOpen: () => open,
       });
-    const pending = hasPendingSynopsisSaveForNode;
-    fail("tree-synopsis\u0000closed", false);
-    fail("tree-synopsis\u0000open", true);
-    fail(`${INTENT_SAVE_KEY}\u0000intent`, false);
-    await vi.advanceTimersByTimeAsync(1000);
-    for (const id of ["closed", "open", "intent"])
-      supersedeClosedSynopsisFailures(id, "synopsis");
-    expect(["closed", "open", "intent"].map(pending)).toEqual([
-      false,
-      true,
-      true,
-    ]);
-    supersedeClosedSynopsisFailures("intent", "intent");
-    expect(pending("intent")).toBe(false);
+      return persist;
+    };
+    const entry = (documentKey: string, value = "古い入力") => ({
+      kind: "inline-synopsis",
+      documentKey,
+      value,
+    });
+    const settle = () => vi.advanceTimersByTimeAsync(1000);
+
+    it("新しい値を書けた時は、同じ欄の分だけを、書かずに持つ", async () => {
+      const pending = hasPendingSynopsisSaveForNode;
+      const key = "tree-synopsis\u0000closed";
+      const persist = fail(key);
+      fail("tree-synopsis\u0000open", true);
+      fail(`${INTENT_SAVE_KEY}\u0000intent`);
+      await settle();
+      for (const id of ["closed", "open", "intent"])
+        holdClosedSynopsisFailures(id, "synopsis", "新しい値");
+      expect(["closed", "open", "intent"].map(pending)).toEqual([
+        false,
+        true,
+        true,
+      ]);
+      holdClosedSynopsisFailures("intent", "intent", "新しい値");
+      expect(pending("intent")).toBe(false);
+
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      expect(persist).toHaveBeenCalledOnce();
+      expect(collectQuiescenceProviderRecovery()).toEqual(
+        expect.arrayContaining([
+          entry(key),
+          entry(`${INTENT_SAVE_KEY}\u0000intent`),
+        ]),
+      );
+    });
+
+    it("欄に新しく打っても持ち続け、同じ文を書けた時か破棄で外す", async () => {
+      const key = "tree-synopsis\u0000s1";
+      const type = (value: string) =>
+        schedulePendingSynopsisSave({
+          key,
+          owner: Symbol("次の欄"),
+          value,
+          persist: vi.fn().mockResolvedValue(undefined),
+          isOpen: () => true,
+        });
+      fail(key);
+      await settle();
+      type("次の入力");
+      await settle();
+      expect(collectQuiescenceProviderRecovery()).toEqual([entry(key)]);
+      holdClosedSynopsisFailures("s1", "synopsis", "次の入力");
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      holdClosedSynopsisFailures("s1", "synopsis", "古い入力");
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+
+      fail(key);
+      await settle();
+      holdClosedSynopsisFailures("s1");
+      discardQuiescenceProviders();
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+    });
+
+    it("走っている途中の保存の終わりを待ってから持つ", async () => {
+      let reject!: (error: Error) => void;
+      const key = "tree-synopsis\u0000s1";
+      schedulePendingSynopsisSave({
+        key,
+        owner: Symbol("欄"),
+        value: "古い入力",
+        persist: () =>
+          new Promise<void>((_resolve, onReject) => {
+            reject = onReject;
+          }),
+        isOpen: () => false,
+      });
+      await settle();
+      const held = vi.fn();
+      const waiting = settleAndHoldClosedSynopses("s1").then(held);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(held).not.toHaveBeenCalled();
+      reject(new Error("disk"));
+      await waiting;
+      expect(hasPendingSynopsisSaveForNode("s1")).toBe(false);
+      expect(collectQuiescenceProviderRecovery()).toEqual([entry(key)]);
+    });
   });
 
   it("does not let a throwing observer disturb the save", async () => {

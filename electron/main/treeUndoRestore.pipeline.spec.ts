@@ -268,7 +268,7 @@ interface RendererModules {
     useTreeStore: {
       getState(): Record<
         TreeTextUpdate,
-        (id: string, text: string) => Promise<void>
+        (id: string, text: string) => Promise<boolean | void>
       > & {
         reloadTreeOrThrow(projectId: string): Promise<void>;
         deleteNode(id: string): Promise<boolean>;
@@ -316,6 +316,11 @@ interface RendererModules {
       isOpen?: () => boolean;
     }): void;
     flushPendingSynopsisSavesForNode(nodeId: string): Promise<void>;
+    flushPendingSynopsisSaves(): Promise<void>;
+    _resetPendingSynopsisSavesForTests(): void;
+  };
+  "@/lib/quiescenceProviders": {
+    collectQuiescenceProviderRecovery(): unknown[];
   };
   "@/features/editor/editorSessionStore": {
     useEditorSessionStore: {
@@ -1007,33 +1012,63 @@ describe("tree text history against the current Native row", () => {
   );
 
   it.each([
-    ["synopsis", "updateSynopsis", "tree-synopsis"],
-    ["intent", "updateIntent", "custom-inline-synopsis"],
+    ["synopsis", "新しい値を書く前", "updateSynopsis", "tree-synopsis"],
+    ["intent", "新しい値を書く前", "updateIntent", "custom-inline-synopsis"],
+    ["synopsis", "削除の前", "updateSynopsis", "tree-synopsis"],
+    ["intent", "削除の前", "updateIntent", "custom-inline-synopsis"],
+    ["synopsis", "削除の後", "updateSynopsis", "tree-synopsis"],
+    ["intent", "削除の後", "updateIntent", "custom-inline-synopsis"],
   ] as const)(
-    "%s：閉じた欄に残る失敗は、後から書いた値を削除の前に置き換えない",
-    async (field, update, key) => {
+    "%s：%sに閉じた欄で保存できなかった入力は、場面へ自動では書かずに持つ",
+    async (field, when, update, kind) => {
       const { id, history, tree, read } = await setup();
-      const { schedulePendingSynopsisSave, flushPendingSynopsisSavesForNode } =
-        await renderer("@/features/editor/pendingSynopsisSaves");
-      let offline = true;
-      schedulePendingSynopsisSave({
-        key: `${key}\u0000${id}`,
-        owner: Symbol("欄"),
-        value: "古い入力",
-        persist: async (value) => {
-          if (offline) throw new Error("offline");
-          await tree[update](id, value);
-        },
-        isOpen: () => false,
-      });
-      await expect(flushPendingSynopsisSavesForNode(id)).rejects.toThrow(
-        "offline",
+      const saves = await renderer("@/features/editor/pendingSynopsisSaves");
+      const { collectQuiescenceProviderRecovery } = await renderer(
+        "@/lib/quiescenceProviders",
       );
-      offline = false;
-      await tree[update](id, "B");
-      expect(await tree.deleteNode(id)).toBe(true);
-      await history().undo();
-      expect(await read()).toMatchObject({ [field]: "B" });
+      const key = `${kind}\u0000${id}`;
+      let offline = when !== "削除の後";
+      const typeAndClose = async () => {
+        saves.schedulePendingSynopsisSave({
+          key,
+          owner: Symbol("欄"),
+          value: "古い入力",
+          // 製品の欄と同じに、行が無くて書けなかった時は失敗にする。
+          persist: async (value) => {
+            if (offline) throw new Error("offline");
+            if ((await tree[update](id, value)) === false)
+              throw new Error("no row");
+          },
+          isOpen: () => false,
+        });
+        await expect(
+          saves.flushPendingSynopsisSavesForNode(id),
+        ).rejects.toThrow();
+      };
+      try {
+        if (when !== "削除の後") await typeAndClose();
+        if (when === "新しい値を書く前") {
+          offline = false;
+          await tree[update](id, "B");
+        }
+        expect(await tree.deleteNode(id)).toBe(true);
+        offline = false;
+        if (when === "削除の後") await typeAndClose();
+        await expect(saves.flushPendingSynopsisSaves()).rejects.toThrow();
+
+        await history().undo();
+        await expect(saves.flushPendingSynopsisSaves()).rejects.toThrow();
+        expect(await read()).toMatchObject({
+          [field]: when === "新しい値を書く前" ? "B" : "A",
+        });
+        expect(collectQuiescenceProviderRecovery()).toContainEqual({
+          kind: "inline-synopsis",
+          documentKey: key,
+          value: "古い入力",
+        });
+      } finally {
+        saves._resetPendingSynopsisSavesForTests();
+      }
     },
   );
 
