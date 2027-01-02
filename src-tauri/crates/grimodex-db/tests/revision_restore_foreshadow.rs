@@ -68,14 +68,21 @@ fn fixture(nodes: Value) -> Result<(Database, RestoreSceneRevisionPayload)> {
     ))
 }
 
-fn discard(db: &Database) -> Result<()> {
+fn resolve(db: &Database, action: &str, setup_id: &str) -> Result<Value> {
+    let version: i64 = read(db, "SELECT version FROM foreshadows WHERE id='f'")?;
+    let request = format!("{action}-{setup_id}");
     foreshadow::resolve_orphan(
         db,
         from_value(json!({
-            "projectId":"default-project", "setupId":"a", "baseVersion":0, "action":"discard",
-            "requestId":"discard", "sessionId":"session", "eventUid":"discard", "origin":"human"
+            "projectId":"default-project", "setupId":setup_id, "baseVersion":version, "action":action,
+            "sceneId":"s", "fromPos":1, "toPos":2,
+            "requestId":request, "sessionId":"session", "eventUid":request, "origin":"human"
         }))?,
-    )?;
+    )
+}
+
+fn discard(db: &Database) -> Result<()> {
+    resolve(db, "discard", "a")?;
     Ok(())
 }
 
@@ -165,6 +172,50 @@ fn deleted_foreshadow_keeps_its_mark_for_undo() -> Result<()> {
 }
 
 #[test]
+fn reinserted_setup_keeps_its_old_mark() -> Result<()> {
+    for moved_first in [false, true] {
+        let (db, request) = fixture(marked())?;
+        if moved_first {
+            resolve(&db, "reanchor", "a")?;
+        }
+        resolve(&db, "reinsert", "a")?;
+        restore_scene_revision(&db, request.clone())?;
+        assert_eq!(body(&db)?, request.content);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_setup_without_a_discard_record_keeps_its_mark() -> Result<()> {
+    let (db, request) = fixture(json!([
+        text("a", json!([setup("a")])),
+        text("b", json!([setup("b")]))
+    ]))?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO foreshadow_setups
+                (id,foreshadow_id,scene_id,from_pos,to_pos,kind,is_orphan,semantic_key,created_at,updated_at)
+             VALUES ('b','f','s',2,3,'designated_existing',1,'key-b',1,1)",
+        )?;
+        Ok(())
+    })?;
+    resolve(&db, "discard", "b")?;
+    db.with_conn(|conn| {
+        conn.execute_batch("DELETE FROM foreshadow_setups")?;
+        Ok(())
+    })?;
+    restore_scene_revision(&db, request)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(&db)?)?,
+        doc(json!([
+            text("a", json!([setup("a")])),
+            {"type":"text","text":"b"}
+        ]))
+    );
+    Ok(())
+}
+
+#[test]
 fn only_discarded_setup_is_removed_and_utf16_position_is_preserved() -> Result<()> {
     let kept = text("c", json!([setup("b")]));
     let (db, request) = fixture(json!([text("😀b", json!([setup("a")])), kept]))?;
@@ -231,13 +282,23 @@ fn setup_in_another_scene_or_foreshadow_and_foreign_root_keep_their_marks() -> R
 
 #[test]
 fn lookup_errors_do_not_change_body_rows_or_safety_versions() -> Result<()> {
-    for table in ["foreshadow_setups", "foreshadows"] {
+    for table in [
+        "foreshadow_setups",
+        "foreshadows",
+        "narrative_change_events",
+    ] {
         let (db, request) = fixture(marked())?;
         db.with_conn(|conn| {
             conn.execute_batch(&format!("ALTER TABLE {table} RENAME TO unavailable"))?;
             Ok(())
         })?;
-        assert!(restore_scene_revision(&db, request).is_err());
+        let error = restore_scene_revision(&db, request).expect_err(table);
+        assert!(
+            error
+                .to_string()
+                .starts_with("REVISION_CONTENT_RESTORE_SETUP_LOOKUP_FAILED"),
+            "{error:#}"
+        );
         db.with_conn(|conn| {
             conn.execute_batch(&format!("ALTER TABLE unavailable RENAME TO {table}"))?;
             Ok(())
@@ -253,5 +314,34 @@ fn lookup_errors_do_not_change_body_rows_or_safety_versions() -> Result<()> {
             1
         );
     }
+    Ok(())
+}
+
+#[test]
+fn unreadable_discard_record_fails_the_whole_restore() -> Result<()> {
+    let (db, request) = fixture(marked())?;
+    discard(&db)?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE narrative_change_events SET changed_paths_json = 'broken'
+              WHERE canonical_change_event_uid = 'discard-a';
+             PRAGMA ignore_check_constraints = OFF;",
+        )?;
+        anyhow::ensure!(conn.changes() == 1, "the discard has one record");
+        Ok(())
+    })?;
+    let error = restore_scene_revision(&db, request).expect_err("unreadable record");
+    assert!(
+        error
+            .to_string()
+            .starts_with("REVISION_CONTENT_RESTORE_SETUP_LOOKUP_FAILED"),
+        "{error:#}"
+    );
+    assert_eq!(body(&db)?, OLD);
+    assert_eq!(
+        read::<i64>(&db, "SELECT count(*) FROM content_versions")?,
+        1
+    );
     Ok(())
 }

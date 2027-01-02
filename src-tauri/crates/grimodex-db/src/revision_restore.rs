@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -174,6 +175,9 @@ fn scene_snapshot(
     })
 }
 
+const SETUP_LOOKUP_FAILED: &str =
+    "REVISION_CONTENT_RESTORE_SETUP_LOOKUP_FAILED: foreshadow setups could not be read";
+
 // ProseMirror に合わせて、印を外した後に同じ書式で隣り合う文字をまとめる。
 fn join_text(next: &mut Value, previous: &mut Value) -> bool {
     fn marks(node: &Value) -> &[Value] {
@@ -219,8 +223,11 @@ fn remove_discarded_setups(
             else {
                 continue;
             };
+            let path = format!("/setups/{}", crate::foreshadow::json_pointer_segment(setup));
             if !setup.is_empty()
-                && lookup.query_row([project_id, root, setup], |row| row.get::<_, bool>(0))?
+                && lookup.query_row([project_id, root, setup, &path], |row| {
+                    row.get::<_, bool>(0)
+                })?
             {
                 marks.remove(i);
                 changed = true;
@@ -257,12 +264,28 @@ fn restored_body(
     if doc["type"] != "doc" {
         return Ok(content);
     }
-    // 伏線ごとの削除は取り消せる。設置の行は別の場面・伏線に移っていても残す。
-    let mut lookup = conn.prepare(
-        "SELECT EXISTS(SELECT 1 FROM foreshadows WHERE project_id = ?1 AND id = ?2)
-            AND NOT EXISTS(SELECT 1 FROM foreshadow_setups WHERE id = ?3)",
-    )?;
-    if remove_discarded_setups(&mut doc, project_id, &mut lookup)? {
+    // 伏線ごとの削除は取り消せる。設置の行は別の場面・伏線に移っていても残す。行が無い設置は、
+    // 最後の記録がその設置だけの処置（破棄）の時に外す。再挿入は新旧 2 つの id を記録する。
+    let mut lookup = conn
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM foreshadows WHERE project_id = ?1 AND id = ?2)
+                AND NOT EXISTS(SELECT 1 FROM foreshadow_setups WHERE id = ?3)
+                AND COALESCE((
+                    SELECT json_array_length(feed.changed_paths_json) = 1
+                      FROM change_events event
+                      JOIN narrative_change_events feed
+                        ON feed.project_id = event.project_id
+                       AND feed.canonical_change_event_uid = event.event_uid
+                     WHERE event.project_id = ?1
+                       AND event.domain = 'foreshadow'
+                       AND event.op_type = 'foreshadow.orphan.resolve'
+                       AND event.entity_id = ?2
+                       AND EXISTS(SELECT 1 FROM json_each(feed.changed_paths_json)
+                                   WHERE value = ?4)
+                     ORDER BY event.sequence DESC LIMIT 1), 0)",
+        )
+        .context(SETUP_LOOKUP_FAILED)?;
+    if remove_discarded_setups(&mut doc, project_id, &mut lookup).context(SETUP_LOOKUP_FAILED)? {
         return Ok(serde_json::to_string(&doc)?);
     }
     Ok(content)

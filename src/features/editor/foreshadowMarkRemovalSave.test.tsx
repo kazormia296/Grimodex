@@ -652,10 +652,10 @@ async function closeWithDraft(view: "中央" | "linear" | "印なしの linear")
   expect(sent()).toEqual([view === "印なしの linear" ? NONE : removedSetup]);
 }
 
-async function reopenDraft() {
+async function reopenDraft(text = " body") {
   const { container } = render(pane());
   fireEvent.click(await screen.findByText(i18next.t("sceneLoad.restoreDraft")));
-  return ready(container, " body");
+  return ready(container, text);
 }
 
 it.each(["中央", "linear", "印なしの linear"] as const)(
@@ -672,6 +672,20 @@ it.each(["中央", "linear", "印なしの linear"] as const)(
     ]);
   },
 );
+
+it("下書きで消した回収も、戻した後に一度だけ伝える", async () => {
+  const first = render(pane());
+  remove(await ready(first.container), 5, 9);
+  db.beforeBodySave.mockReturnValueOnce("save failed");
+  first.unmount();
+  await waitFor(() => expect(hasRetiringSave(treeDocumentKey(ID))).toBe(false));
+  const editor = await reopenDraft("old ");
+  await flush();
+  append(editor, "!");
+  await flush();
+  const removed = { setupIds: [], foreshadowIds: ["f2"] };
+  expect(sent()).toEqual([removed, removed, NONE]);
+});
 
 it("下書きを戻した後に削除を取り消して印が戻ると伝えない", async () => {
   await closeWithDraft("中央");
