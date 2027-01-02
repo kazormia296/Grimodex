@@ -188,23 +188,30 @@ describe("本文に挿入して採用：本文の印と DB の位置", () => {
     expect(await payoffRange()).toEqual(savedPayoffRange(doc));
   });
 
-  it("回収の途中のルビにも印がある場面で、題を直した後でも採用でき、位置は通常の保存のまま変わらない", async () => {
-    // 通常の保存が書いた位置。題を直すと伏線の版だけが進み、本文の印の版は前のまま。
+  it("回収の途中のルビにも印がある場面で、題を直した後でも採用でき、位置は通常の保存と同じになる", async () => {
+    // 前の保存は、ルビの印を数えず「の底」だけを書いていた（4〜6）。題を直して保存が済んだ後は、
+    // 印も最新の版に並んでいる（印の版を受け取るのは保存の後）。古い版の印で範囲が広がる場合は、
+    // native の試験（foreshadow_mark_tests.rs の a_run_with_a_ruby_widens_the_payoff…）で確かめる。
     await sql(`UPDATE foreshadows
                   SET payoff_scene_id = 'scene-1', payoff_from_pos = 4,
                       payoff_to_pos = 6, title = '直した題', version = 1
                 WHERE id = 'f-payoff'`);
+    const refreshed = {
+      ...payoffMark,
+      attrs: { foreshadowId: "f-payoff", baseVersion: 1 },
+    };
 
     const doc = await adopt(
       paragraph(
-        text("古い", payoffMark),
-        ruby(payoffMark),
-        text("の底", payoffMark),
+        text("古い", refreshed),
+        ruby(refreshed),
+        text("の底", refreshed),
         text("。"),
       ),
     );
 
-    expect(await payoffRange()).toEqual(["scene-1", 4, 6]);
+    // ルビの印も一続きの範囲に入るので、採用の保存は「古い」から「の底」までを書く。
+    expect(await payoffRange()).toEqual(["scene-1", 1, 6]);
     expect(await payoffRange()).toEqual(savedPayoffRange(doc));
   });
 });

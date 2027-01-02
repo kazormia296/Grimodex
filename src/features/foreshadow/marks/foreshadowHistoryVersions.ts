@@ -57,7 +57,7 @@ function raiseStaleVersions(tr: Transaction, known: Versions): void {
   if (known.size === 0) return;
   const stale: { from: number; to: number; mark: Mark; version: number }[] = [];
   tr.doc.descendants((node, pos) => {
-    if (!node.isText) return;
+    if (!node.isInline) return;
     for (const mark of node.marks) {
       if (!isForeshadowMark(mark)) continue;
       const version = known.get(mark.attrs.foreshadowId as string);

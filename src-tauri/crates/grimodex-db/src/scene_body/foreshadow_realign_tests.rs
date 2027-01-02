@@ -313,6 +313,69 @@ fn a_mark_in_separate_pieces_keeps_the_piece_an_editor_save_stores() {
     assert_eq!((setup_span(&db), payoff_span(&db)), (saved.0, saved.1));
 }
 
+/// "<name>は", then the setup's ruby 「鍵」, 「を」, then the payoff's ruby 「持つ」.
+/// A ruby is one position and carries its mark, as a text piece does.
+fn ruby_story(name: &str) -> String {
+    let setup = json!([{
+        "type": "foreshadowSetup",
+        "attrs": { "setupId": "key", "foreshadowId": "f1" },
+    }]);
+    let payoff = json!([{ "type": "foreshadowPayoff", "attrs": { "foreshadowId": "f2" } }]);
+    json!({ "type": "doc", "content": [{ "type": "paragraph", "content": [
+        { "type": "text", "text": format!("{name}は") },
+        { "type": "ruby", "attrs": { "base": "鍵", "annotation": "かぎ" }, "marks": setup },
+        { "type": "text", "text": "を" },
+        { "type": "ruby", "attrs": { "base": "持つ", "annotation": "もつ" }, "marks": payoff },
+    ]}]})
+    .to_string()
+}
+
+#[test]
+fn a_ruby_carrying_a_mark_keeps_its_position_when_another_writer_replaces_the_body() {
+    let db = test_db();
+    let mut key = setup("key", "f1", 4);
+    key.to_pos = 5;
+    let mut pay = payoff("f2", None, 6);
+    pay.to_pos = 7;
+    let mut input = marks(vec![key], vec![pay]);
+    input.content_json = ruby_story("太郎");
+    input.doc_content_size = 8;
+    save_scene_body_bundle(&db, input).expect("save the ruby marks");
+    assert_eq!(setup_span(&db), (json!(4), json!(5), json!(0)));
+    assert_eq!(payoff_span(&db), (json!(6), json!(7), json!("s1")));
+
+    // The rename moves no text, so both rubies keep their places and their marks.
+    rename(
+        &db,
+        "rename",
+        vec![rename_update(&db, "s1", &ruby_story("花子"))],
+    );
+    assert_eq!(setup_span(&db), (json!(4), json!(5), json!(0)));
+    assert_eq!(payoff_span(&db), (json!(6), json!(7), json!("s1")));
+}
+
+#[test]
+fn a_ruby_carrying_a_mark_moves_with_a_rename_that_lengthens_the_text_before_it() {
+    let db = test_db();
+    let mut key = setup("key", "f1", 4);
+    key.to_pos = 5;
+    let mut pay = payoff("f2", None, 6);
+    pay.to_pos = 7;
+    let mut input = marks(vec![key], vec![pay]);
+    input.content_json = ruby_story("太郎");
+    input.doc_content_size = 8;
+    save_scene_body_bundle(&db, input).expect("save the ruby marks");
+
+    // "太郎の兄は" has two more characters than "太郎は", so both rubies move two places on.
+    rename(
+        &db,
+        "longer",
+        vec![rename_update(&db, "s1", &ruby_story("太郎の兄"))],
+    );
+    assert_eq!(setup_span(&db), (json!(6), json!(7), json!(0)));
+    assert_eq!(payoff_span(&db), (json!(8), json!(9), json!("s1")));
+}
+
 #[test]
 fn neighbouring_setups_move_onto_each_others_positions() {
     let db = test_db();

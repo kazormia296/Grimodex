@@ -196,13 +196,15 @@ export function deriveSceneBodySnapshot(
       }
     }
 
-    if (!node.isText) return true;
+    // 伏線の印は、ルビや改行などの行の中の要素にも付く。位置は PM の大きさで数える。
+    // 作者の印と注釈は、今まで通り文字だけを見る。
+    if (!node.isInline) return true;
     const text = node.text ?? "";
-    const toPos = pos + text.length;
+    const toPos = pos + node.nodeSize;
 
-    const authorship = node.marks.find(
-      (mark) => mark.type.name === "authorship",
-    );
+    const authorship = node.isText
+      ? node.marks.find((mark) => mark.type.name === "authorship")
+      : undefined;
     if (authorship) {
       authorshipSpans.push({
         fromPos: pos,
@@ -296,9 +298,9 @@ export function deriveSceneBodySnapshot(
     }
 
     // 入れ子の注釈は同じ文字に複数の印が付くので、印ごとにその注釈の範囲と文字を集める。
-    for (const annotation of node.marks.filter(
-      (mark) => mark.type.name === "peAnnotation",
-    )) {
+    for (const annotation of node.isText
+      ? node.marks.filter((mark) => mark.type.name === "peAnnotation")
+      : []) {
       const id = nullableString(annotation.attrs.annotationId);
       if (id) {
         const current = annotationById.get(id);

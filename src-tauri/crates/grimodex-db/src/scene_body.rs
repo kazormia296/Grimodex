@@ -255,8 +255,9 @@ pub(crate) fn rebuild_scene_authorship_in_tx(
 type MarkSpans = BTreeMap<String, (i64, i64)>;
 
 /// Where the text of each setup (by setup id) and payoff (by foreshadow id) sits.
-/// A mark split by other formatting counts as one span. Of separate pieces the
-/// last one counts, as in an editor save.
+/// A ruby, a line break or another inline atom is one position, and its marks
+/// count as a character's do. A mark split by other formatting counts as one
+/// span. Of separate pieces the last one counts, as in an editor save.
 fn collect_foreshadow_spans(
     node: &Value,
     mut pos: i64,
@@ -270,28 +271,40 @@ fn collect_foreshadow_spans(
                 pos += grimodex_core::pm_text::utf16_text_len(
                     child["text"].as_str().unwrap_or_default(),
                 );
-                for mark in child["marks"].as_array().into_iter().flatten() {
-                    let (spans, id) = match mark["type"].as_str() {
-                        Some("foreshadowSetup") => (&mut *setups, &mark["attrs"]["setupId"]),
-                        Some("foreshadowPayoff") => (&mut *payoffs, &mark["attrs"]["foreshadowId"]),
-                        _ => continue,
-                    };
-                    if let Some(id) = id.as_str() {
-                        let span = spans.entry(id.to_owned()).or_insert((from, from));
-                        if span.1 != from {
-                            span.0 = from;
-                        }
-                        span.1 = pos;
-                    }
-                }
+                note_foreshadow_marks(child, from, pos, setups, payoffs);
             }
             Some("hardBreak" | "ruby" | "mention" | "sceneBreak" | "horizontalRule" | "image") => {
+                note_foreshadow_marks(child, pos, pos + 1, setups, payoffs);
                 pos += 1
             }
             _ => pos = collect_foreshadow_spans(child, pos + 1, setups, payoffs) + 1,
         }
     }
     pos
+}
+
+/// Records the foreshadow marks of one piece, which spans `from..to`.
+fn note_foreshadow_marks(
+    node: &Value,
+    from: i64,
+    to: i64,
+    setups: &mut MarkSpans,
+    payoffs: &mut MarkSpans,
+) {
+    for mark in node["marks"].as_array().into_iter().flatten() {
+        let (spans, id) = match mark["type"].as_str() {
+            Some("foreshadowSetup") => (&mut *setups, &mark["attrs"]["setupId"]),
+            Some("foreshadowPayoff") => (&mut *payoffs, &mark["attrs"]["foreshadowId"]),
+            _ => continue,
+        };
+        if let Some(id) = id.as_str() {
+            let span = spans.entry(id.to_owned()).or_insert((from, from));
+            if span.1 != from {
+                span.0 = from;
+            }
+            span.1 = to;
+        }
+    }
 }
 
 /// Keeps the foreshadow rows of scenes on their marks when a writer other than
@@ -324,7 +337,7 @@ impl ForeshadowRealign {
             None if !after.is_empty() => return Ok(()),
             None => {}
         }
-        // As in an editor save, a mark that lost its text has no position.
+        // As in an editor save, a mark that no text or inline atom carries has no position.
         let old_setups = mark_ids(before, "foreshadowSetup", "setupId");
         let old_payoffs = mark_ids(before, "foreshadowPayoff", "foreshadowId");
 
