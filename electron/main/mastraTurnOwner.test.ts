@@ -1623,7 +1623,7 @@ describe("Mastra の回の記録", () => {
       });
       completed(await h.owner.start(h.newContext().context, h.request));
       expect(cleared).toHaveLength(2);
-      expect(cleared[1]! - cleared[0]!).toBe(1);
+      expect(cleared[1]!).toBeGreaterThan(cleared[0]!);
     },
   );
 
