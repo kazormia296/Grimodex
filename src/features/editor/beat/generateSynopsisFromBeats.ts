@@ -3,6 +3,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { streamInlineAiText } from "./streamInlineAiText";
 import { beatEditorOwner } from "./beatOperations";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { getProject } from "@/features/project/api";
 import i18next from "@/lib/i18n";
@@ -30,7 +31,7 @@ export async function generateSynopsisFromBeats(
   const beatInstructions: string[] = [];
   editor.state.doc.descendants((node) => {
     if (node.type.name === "sceneBeat") {
-      const text = node.textContent.trim();
+      const text = extractBeatTextFromNode(node, () => "").trim();
       if (text) beatInstructions.push(text);
       return false;
     }
@@ -54,8 +55,13 @@ export async function generateSynopsisFromBeats(
   try {
     await ensurePromptsForLanguage(lang);
   } catch {
-    // 英語の指示文が読めない時は、生成を止めて知らせる（日本語へは落とさない）。
-    callbacks?.onError?.(i18next.t("chat.englishPromptsUnavailable"));
+    callbacks?.onError?.(
+      i18next.t(
+        lang === "en"
+          ? "chat.englishPromptsUnavailable"
+          : "inlineAi.generateFailed",
+      ),
+    );
     return;
   }
 

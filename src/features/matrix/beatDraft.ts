@@ -1,3 +1,10 @@
+import type { ChangeEventRow } from "@/features/concurrency/externalWriteFeedRead";
+import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
+import {
+  beatInputKey,
+  beatInputScope,
+  type BeatInputScope,
+} from "@/features/editor/beat/beatInputState";
 import { guardBeatDraft } from "./beatDraftGuard";
 
 interface Draft {
@@ -6,10 +13,63 @@ interface Draft {
   generation: number;
   text: string;
   saving?: { generation: number; text: string };
+  failed?: boolean;
   close?: () => void;
+  stopWatching?: () => void;
 }
 const drafts = new Map<string, Draft>();
 export const getBeatDraft = (field: string) => drafts.get(field);
+
+// 削除が確定した場面は保存中・保存失敗後の稿も開き直せない。
+export function finishBeatDrafts(
+  target:
+    | ((field: string) => boolean)
+    | (BeatInputScope & { deletedIds: readonly string[] }),
+) {
+  if (!drafts.size) return;
+  if (typeof target !== "function") {
+    const deleted = new Set(
+      target.deletedIds.map((id) => beatInputKey(target, id)),
+    );
+    for (const [field, draft] of [...drafts]) {
+      const scope = beatFieldPart(field, 0);
+      if (typeof scope === "string" && deleted.has(scope))
+        releaseBeatDraft(field, draft);
+    }
+    return;
+  }
+  // 列の非表示・Matrix の取外しでは、保存に失敗した稿は取消か再試行まで残す。
+  for (const [field, draft] of [...drafts])
+    if (target(field) && !draft.failed) void finishBeatDraft(field, draft);
+}
+
+// 稿の field は [場面の範囲, 列] の JSON。
+function beatFieldPart(field: string, index: 0 | 1): unknown {
+  try {
+    return (JSON.parse(field) as unknown[])[index] ?? null;
+  } catch {
+    return null;
+  }
+}
+export const beatFieldColumn = (field: string) => beatFieldPart(field, 1);
+
+type DeletionListener = (events: readonly ChangeEventRow[]) => void;
+const deletionListeners = new Set<DeletionListener>();
+let stopDeletions: (() => void) | undefined;
+
+export function onBeatDraftDeletion(
+  field: string,
+  sceneId: string,
+  listener: DeletionListener,
+) {
+  const key = beatFieldPart(field, 0);
+  const notify: DeletionListener = (events) => {
+    if (drafts.has(field) && key === beatInputKey(beatInputScope(), sceneId))
+      listener(events);
+  };
+  deletionListeners.add(notify);
+  return () => deletionListeners.delete(notify);
+}
 
 export function markBeatDraft(field: string, text: string, close: () => void) {
   let draft = drafts.get(field);
@@ -17,6 +77,9 @@ export function markBeatDraft(field: string, text: string, close: () => void) {
     const id = crypto.randomUUID();
     draft = { id, generation: 0, text, close, release: guardBeatDraft(id) };
     drafts.set(field, draft);
+    stopDeletions ??= subscribeExternalWrites((events) => {
+      for (const notify of deletionListeners) notify(events);
+    });
   }
   draft.text = text;
   draft.generation++;
@@ -39,17 +102,28 @@ export async function finishBeatDraft(
   }
   if (save) {
     draft.saving = { generation, text };
+    draft.failed = false;
     try {
       await save(text.trim());
     } catch {
+      draft.failed = true;
       return;
     } finally {
       draft.saving = undefined;
     }
     if (draft.generation !== generation) return;
   }
+  releaseBeatDraft(field, draft);
+}
+
+export function releaseBeatDraft(field: string, draft: Draft) {
   if (drafts.get(field)?.id !== draft.id) return;
   drafts.delete(field);
+  if (!drafts.size) {
+    stopDeletions?.();
+    stopDeletions = undefined;
+  }
+  draft.stopWatching?.();
   draft.release(drafts.size);
   draft.close?.();
 }

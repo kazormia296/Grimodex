@@ -8,7 +8,13 @@
  * 1500ms 以内 Ctrl+Z を吸収できる。
  */
 
+import type { JSONContent } from "@tiptap/core";
+import type {
+  DeletedSnippetFields,
+  LinkSnapshot,
+} from "../../../electron/shared/ipcContract.js";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
@@ -24,6 +30,7 @@ import type {
   GridChapterPayload,
   MapStickyPayload,
   ScenePayload,
+  SceneRestoreFields,
   SnippetPayload,
   TrashStickyPayload,
 } from "./types";
@@ -123,13 +130,51 @@ function allBlank(...parts: Array<string | null | undefined>): boolean {
   return parts.every((p) => !p || p.trim().length === 0);
 }
 
+/** ルビの親文字は text ではなく atom の attrs にある。 */
+function hasRubyBase(content: string): boolean {
+  const doc = tiptapContentFromDb(content);
+  function visit(node: JSONContent): boolean {
+    if (node.type === "ruby") {
+      const base = node.attrs?.base;
+      return typeof base === "string" && !allBlank(base);
+    }
+    return Array.isArray(node.content) && node.content.some(visit);
+  }
+  return typeof doc !== "string" && visit(doc);
+}
+
+/** 設定・断片の退避時だけ、doc の text とルビの親文字を出現順に拾う。 */
+function captureBodyText(
+  raw: string,
+  fallback: (raw: string) => string,
+): string {
+  const doc = tiptapContentFromDb(raw);
+  if (typeof doc === "string" || doc.type !== "doc") return fallback(raw);
+
+  const parts: string[] = [];
+  function visit(node: JSONContent) {
+    const text = node.type === "ruby" ? node.attrs?.base : node.text;
+    if (typeof text === "string") parts.push(text);
+    if (Array.isArray(node.content)) node.content.forEach(visit);
+  }
+  visit(doc);
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function hasLinks(snapshot?: LinkSnapshot): boolean {
+  return !!snapshot && (snapshot.count > 0 || snapshot.unreadable > 0);
+}
+
 export interface CaptureSceneOpts {
+  linkSnapshot?: LinkSnapshot;
   projectId: string;
   node: SceneCaptureNodeInput;
   /** ProseMirror JSON serialized (treeApi.loadSceneContent の戻り値) */
   content: string;
   /** unplacedBeatsDoc — TreeNodeData には載っていないので呼び出し側で渡す。未指定なら "[]" */
   beats?: string;
+  sceneFields?: SceneRestoreFields;
+  unplacedBeatsUnreadable?: boolean;
   /** 親フォルダの表示名 (削除時点の値、Tree から解決して渡す) */
   folderHintName: string | null;
   tempId: string;
@@ -137,18 +182,31 @@ export interface CaptureSceneOpts {
   stickies?: readonly EditorSticky[];
 }
 
-export function unplacedBeatCount(doc: unknown): number | null {
+function arrayLength(doc: unknown): number | null {
   if (typeof doc !== "string") return null;
   try {
-    const beats: unknown = JSON.parse(doc);
-    return Array.isArray(beats) ? beats.length : null;
+    const items: unknown = JSON.parse(doc);
+    return Array.isArray(items) ? items.length : null;
   } catch {
     return null;
   }
 }
 
+/** 未配置ビートの件数（読めない時は null）。 */
+export function unplacedBeatCount(doc: unknown): number | null {
+  return arrayLength(doc);
+}
+
 export function captureSceneDeletion(opts: CaptureSceneOpts): void {
-  const { projectId, node, content, beats, folderHintName, tempId } = opts;
+  const {
+    projectId,
+    node,
+    content,
+    beats,
+    sceneFields,
+    folderHintName,
+    tempId,
+  } = opts;
 
   // フォルダ自体はゴミ箱に入れない (中の scene のみが trash に積まれる仕様)。
   // 万一フォルダで呼ばれても黙って無視する。
@@ -156,8 +214,25 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
 
   const bodyText = extractPlainText(content);
   const kept = stickyField(opts.stickies);
-  // タイトルには既定名が入るため、本文・付箋・未配置ビートで判定する。
-  if (allBlank(bodyText) && !kept.stickies && !unplacedBeatCount(beats)) return;
+  // タイトルには既定名が入るため判定に含めない。
+  if (
+    allBlank(
+      bodyText,
+      node.synopsis,
+      sceneFields?.intent,
+      node.povCharacterId,
+      node.locationId,
+    ) &&
+    !hasLinks(opts.linkSnapshot) &&
+    !sceneFields?.chroniclePrecision &&
+    !sceneFields?.chronicleUnreadable &&
+    !sceneFields?.aliasesUnreadable &&
+    !kept.stickies &&
+    !opts.unplacedBeatsUnreadable &&
+    !unplacedBeatCount(beats) &&
+    !hasRubyBase(content)
+  )
+    return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(node.title || bodyPreview, PREVIEW_TEXT_MAX);
 
@@ -167,6 +242,8 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     // 本文が読めなかった時は空文字になる。空の本文でないと復元できない。
     body: content || "{}",
     beats: beats ?? "[]",
+    ...sceneFields,
+    ...(opts.unplacedBeatsUnreadable ? { unplacedBeatsUnreadable: true } : {}),
     povCharacterId: node.povCharacterId ?? null,
     folderHintId: node.parentId ?? null,
     folderHintName,
@@ -188,6 +265,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
       projectId,
       kind: "structure-item",
       subKind: "scene",
+      linkReceiptId: opts.linkSnapshot?.receiptId,
       originSceneId: null,
       originCodexId: null,
       previewText,
@@ -246,6 +324,7 @@ export function captureGridChapterDeletion(opts: CaptureGridChapterOpts): void {
 }
 
 export interface CaptureCodexOpts {
+  linkSnapshot?: LinkSnapshot;
   projectId: string;
   entry: CodexEntry;
   /** Codex 種別の表示用ラベル (e.g. "Character") — meta 表示に使う */
@@ -263,7 +342,7 @@ export interface CaptureCodexOpts {
 export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const { projectId, entry, categoryLabel, iconName, tempId } = opts;
   const summary = summaryPlain(entry.summary ?? "");
-  const bodyText = extractPlainText(entry.content ?? "");
+  const bodyText = captureBodyText(entry.content ?? "", extractPlainText);
   // base の付箋は記録の直下に、段階の付箋はその段階の欄の中に残す。
   const kept = stickyField(codexStickiesOf(opts.stickies, null));
   const phaseData = phaseFields(opts.phases, opts.stickies);
@@ -271,12 +350,17 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     phaseData.phasesUnreadable === true || (phaseData.phases?.length ?? 0) > 0;
   // 名前は初期値でも埋まるため判定に含めない。空の読みは {} で保存される。
   const readings = entry.readings?.trim();
+  const notes = entry.notes?.trim();
   if (
-    allBlank(summary, bodyText) &&
+    allBlank(summary, bodyText, entry.icon, entry.parentId) &&
+    !hasLinks(opts.linkSnapshot) &&
     (!readings || readings === "{}") &&
+    !arrayLength(entry.aliases) &&
+    !arrayLength(entry.tagsCache) &&
     !kept.stickies &&
     !opts.stickiesUnreadable &&
-    !hasPhaseData
+    !hasPhaseData &&
+    (!notes || notes === "[]" || allBlank(readSnippetBody(notes)))
   ) {
     return;
   }
@@ -295,6 +379,8 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     aliases: entry.aliases ?? null,
     excludedAliases: entry.excludedAliases ?? null,
     readings: entry.readings ?? null,
+    tagsCache: entry.tagsCache ?? null,
+    sourceChatMessageId: entry.sourceChatMessageId ?? null,
     icon: entry.icon ?? null,
     notes: entry.notes ?? null,
     contextMode: entry.contextMode,
@@ -313,6 +399,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
       projectId,
       kind: "structure-item",
       subKind: "codex-entry",
+      linkReceiptId: opts.linkSnapshot?.receiptId,
       originSceneId: null,
       originCodexId: null,
       previewText,
@@ -328,7 +415,7 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   );
 }
 
-export interface CaptureSnippetOpts {
+export interface CaptureSnippetOpts extends DeletedSnippetFields {
   projectId: string;
   snippet: Snippet;
   tempId: string;
@@ -338,12 +425,15 @@ export interface CaptureSnippetOpts {
 
 export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
-  const bodyText = readSnippetBody(snippet.content);
+  const bodyText = captureBodyText(snippet.content, readSnippetBody);
   const kept = stickyField(opts.stickies);
-  // 本文が空の Snippet は保存しない。
-  // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  // 付箋があれば保存する。
-  if (allBlank(bodyText) && !kept.stickies) return;
+  if (
+    allBlank(bodyText, snippet.sceneId) &&
+    !hasLinks(opts.linkSnapshot) &&
+    !kept.stickies &&
+    !arrayLength(snippet.tagsCache)
+  )
+    return;
   const bodyPreview = truncate(
     bodyText.replace(/\s+/g, " ").trim(),
     BODY_PREVIEW_MAX,
@@ -357,6 +447,8 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
     tags: snippet.tagsCache ?? null,
     contentSource: snippet.contentSource ?? null,
     sceneId: snippet.sceneId ?? null,
+    usageCount: opts.usageCount,
+    sourceChatMessageId: opts.sourceChatMessageId,
     ...kept,
   };
 
@@ -365,6 +457,7 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
       projectId,
       kind: "structure-item",
       subKind: "snippet",
+      linkReceiptId: opts.linkSnapshot?.receiptId,
       originSceneId: null,
       originCodexId: null,
       previewText,
@@ -383,10 +476,15 @@ export interface CaptureMapStickyOpts {
   sticky: MapSticky;
   position: MapNodePosition;
   tempId: string;
+  authorship: {
+    aiDerived: number;
+    aiBranchId: string | null;
+    spans: MapStickyPayload["authorshipSpans"];
+  };
 }
 
 export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
-  const { projectId, sticky, position, tempId } = opts;
+  const { projectId, sticky, position, tempId, authorship } = opts;
   const bodyText = extractPlainText(sticky.body ?? "");
   // previewText + 本文の両方が空の Sticky は保存しない。
   // タイトルはデフォルト名で常に埋まっているため判定に含めない。
@@ -409,6 +507,9 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
     y: position.y,
     pinned: Boolean(position.pinned),
     zIndex: position.zIndex,
+    aiDerived: authorship.aiDerived,
+    aiBranchId: authorship.aiBranchId,
+    authorshipSpans: authorship.spans,
   };
 
   useTrashBinStore.getState().enqueuePending(
@@ -433,14 +534,21 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
 export interface CaptureForeshadowOpts {
   projectId: string;
   foreshadow: ForeshadowRow;
+  linkCount?: number;
   tempId: string;
 }
 
 export function captureForeshadowDeletion(opts: CaptureForeshadowOpts): void {
   const { projectId, foreshadow, tempId } = opts;
-  // intent + notes の両方が空の伏線は保存しない。
-  // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  if (allBlank(foreshadow.intent, foreshadow.notes)) return;
+  // 回収先の場面が消えても、位置だけ残ることがある。
+  const hasPayoffRange =
+    foreshadow.payoffFromPos != null && foreshadow.payoffToPos != null;
+  if (
+    allBlank(foreshadow.intent, foreshadow.notes, foreshadow.payoffSceneId) &&
+    !hasPayoffRange &&
+    (opts.linkCount ?? 0) <= 0
+  )
+    return;
   const previewText = truncate(
     foreshadow.title || foreshadow.intent || "",
     PREVIEW_TEXT_MAX,

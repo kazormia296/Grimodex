@@ -9,6 +9,7 @@ import { paneMockState } from "./editorPaneMocks.testSupport";
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   waitFor,
@@ -18,6 +19,10 @@ import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { useCallback } from "react";
 import { afterEach, describe, expect, it } from "vitest";
+import { isSummaryEditorDom } from "@/features/codex/components/summaryField.testSupport";
+
+// 詳細欄と中央の読込み・保存の反映は、混んだ機械では既定の 1 秒に収まらない。
+configure({ asyncUtilTimeout: 10_000 });
 
 const PROJECT_ID = "project-1";
 
@@ -491,7 +496,7 @@ function seedPhase() {
 
 const latestEditor = () => h.editors.at(-1) as TiptapEditor;
 
-describe("保存せず閉じた後に書き終わった保存", { timeout: 20_000 }, () => {
+describe("保存せず閉じた後に書き終わった保存", { timeout: 90_000 }, () => {
   it.each(["codex", "snippet", "event", "phase"] as const)(
     "開き直した中央は読み直し、先の文の後ろに書ける: %s",
     async (kind) => {
@@ -554,7 +559,9 @@ describe("保存せず閉じた後に書き終わった保存", { timeout: 20_00
       const { view } = await openDetail(d, { bodyEditable: false });
       const detailEditor = () =>
         (
-          view.container.querySelector(".ProseMirror") as HTMLElement & {
+          Array.from(view.container.querySelectorAll(".ProseMirror")).find(
+            (el) => !isSummaryEditorDom(el),
+          ) as HTMLElement & {
             editor: TiptapEditor;
           }
         )?.editor;
@@ -605,7 +612,9 @@ describe("保存せず閉じた後に書き終わった保存", { timeout: 20_00
         : (await openDetail(d, { bodyEditable: false })).view;
       const detailEditor = () =>
         (
-          detail!.container.querySelector(".ProseMirror") as HTMLElement & {
+          Array.from(detail!.container.querySelectorAll(".ProseMirror")).find(
+            (el) => !isSummaryEditorDom(el),
+          ) as HTMLElement & {
             editor: TiptapEditor;
           }
         )?.editor;

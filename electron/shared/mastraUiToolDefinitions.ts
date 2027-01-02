@@ -3,6 +3,12 @@ import {
   AGENT_SETTING_CATALOG,
   AGENT_SETTING_KEYS,
 } from "./agentSettingCatalog.js";
+import { CHAT_FIGURES_OPEN } from "./chatFigureAvailability.js";
+import { SHOW_FIGURE } from "./chatFigureTool.js";
+import { CHAT_PAGES_OPEN } from "./chatPageAvailability.js";
+import { CHAT_PAGE_LIMITS } from "./chatPage.js";
+import { PAGE_DESCRIPTION, SHOW_PAGE } from "./chatPageTool.js";
+import { CHAT_FIGURE_LIMITS as limits } from "./chatFigure.js";
 import type { AgentReadToolDefinition } from "./agentReadToolDefinitions.js";
 
 export const ASK_USER_TOOL = "ask_user";
@@ -21,6 +27,8 @@ export const MASTRA_UI_TOOL_NAMES = [
   GET_UI_STATE_TOOL,
   GET_APP_HELP_INDEX_TOOL,
   GET_APP_HELP_TOOL,
+  ...(CHAT_FIGURES_OPEN ? ([SHOW_FIGURE] as const) : []),
+  ...(CHAT_PAGES_OPEN ? ([SHOW_PAGE] as const) : []),
 ] as const;
 export type MastraUiToolName = (typeof MASTRA_UI_TOOL_NAMES)[number];
 
@@ -28,6 +36,10 @@ export const UI_OPERATION_TOOL_NAMES = Object.freeze([
   RUN_APP_COMMAND_TOOL,
   APPLY_LAYOUT_PRESET_TOOL,
 ]);
+export function isUiOperationTool(name: string): boolean {
+  return UI_OPERATION_TOOL_NAMES.some((tool) => tool === name);
+}
+
 /** Shared by the legacy renderer and Main's Mastra bindings. */
 export const MAX_UI_OPERATIONS_PER_TURN = 10;
 
@@ -70,6 +82,81 @@ const PROPOSE_SETTING_DESCRIPTION = (() => {
     "Anything else (API keys, providers, endpoints, sending or export options, other settings) cannot be proposed: tell the user where it is in the settings screen instead (get_app_help_index)."
   );
 })();
+
+function pageDefinition(): AgentReadToolDefinition {
+  const limits = CHAT_PAGE_LIMITS;
+  const properties = {
+    title: { type: "string", maxLength: limits.titleChars },
+    summary: { type: "string", maxLength: limits.summaryChars },
+    html: { type: "string", maxLength: limits.htmlChars },
+    refs: {
+      type: "array",
+      maxItems: limits.refs,
+      items: {
+        type: "object",
+        required: ["kind", "id"],
+        properties: {
+          kind: { type: "string", enum: ["codex", "scene"] },
+          id: { type: "string", maxLength: limits.idChars },
+        },
+      },
+    },
+  };
+  return {
+    name: SHOW_PAGE,
+    description: PAGE_DESCRIPTION,
+    inputSchema: {
+      type: "object",
+      required: ["title", "summary", "html", "refs"],
+      properties,
+    },
+  };
+}
+
+function figureDefinition(): AgentReadToolDefinition {
+  const key = { type: "string", maxLength: limits.nodeKeyChars };
+  const properties = {
+    title: { type: "string", maxLength: limits.titleChars },
+    nodes: {
+      type: "array",
+      maxItems: limits.nodes,
+      items: {
+        type: "object",
+        required: ["key", "name"],
+        properties: {
+          key,
+          name: { type: "string", maxLength: limits.nodeNameChars },
+          id: { type: "string" },
+        },
+      },
+    },
+    edges: {
+      type: "array",
+      maxItems: limits.edges,
+      items: {
+        type: "object",
+        required: ["from", "to", "label", "direction"],
+        properties: {
+          from: key,
+          to: key,
+          label: { type: "string", maxLength: limits.edgeLabelChars },
+          direction: { type: "string", enum: ["forward", "none"] },
+        },
+      },
+    },
+    note: { type: "string", maxLength: limits.noteChars },
+  };
+  return {
+    name: SHOW_FIGURE,
+    description:
+      "Draw a relation diagram inside your reply. Grimodex draws it from the data you pass; never pass HTML, SVG, Mermaid or image URLs. Use it when who-relates-to-whom is the point of the answer and three or more items are involved; otherwise answer in text. For an item that exists in this work, give its Codex id from the context or a tool result, and never invent an id. Leave id out for something the work does not have. All labels are plain text. The app marks which lines match registered relations; you do not state that. Nothing is saved to the work. After it is shown, do not repeat the diagram in text.",
+    inputSchema: {
+      type: "object",
+      required: ["title", "nodes", "edges"],
+      properties,
+    },
+  };
+}
 
 /** Same name, description, and schema bytes as the legacy renderer definitions. */
 export function createMastraUiToolDefinitions(): AgentReadToolDefinition[] {
@@ -222,5 +309,7 @@ export function createMastraUiToolDefinitions(): AgentReadToolDefinition[] {
         required: ["key", "value"],
       },
     },
+    ...(CHAT_FIGURES_OPEN ? [figureDefinition()] : []),
+    ...(CHAT_PAGES_OPEN ? [pageDefinition()] : []),
   ];
 }

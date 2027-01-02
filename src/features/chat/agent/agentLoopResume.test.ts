@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import fixture from "../../../../electron/shared/__fixtures__/agentLoopCheckpoint.json";
+import { FIGURE_SHOWN } from "../../../../electron/shared/chatFigureTool";
 import {
   runAgentLoop,
   type AgentLoopCut,
@@ -159,6 +160,187 @@ function foldCuts(cuts: AgentLoopCut[]) {
 }
 
 describe("agent loop の途中経過", () => {
+  it("ページを訂正した後の再開も検査した理由と成否だけを返す", () => {
+    const name = "show_page";
+    const params = { title: "題", kind: "html" } as const;
+    const page = {
+      ...params,
+      version: 1,
+      summary: "概要",
+      html: "文",
+      refs: [],
+    } as const;
+    const reason = "Invalid page title. Correct the page and retry once.";
+    const { messages } = rebuildAgentLoopResume({
+      turns: [
+        {
+          text: "",
+          thinkingBlocks: [],
+          toolUses: ["a", "b"].map((id) => ({ id, name, input: params })),
+          results: [reason, "Page shown."].map((summary, i) => ({
+            toolUseId: i ? "b" : "a",
+            isError: !i,
+            content: "private",
+            summary,
+            tokensUsed: 1,
+          })),
+        },
+      ],
+      toolCallRecords: [
+        { name, params, resultSummary: reason, tokensUsed: 1 },
+        { name, params, page, resultSummary: "Page shown.", tokensUsed: 1 },
+      ],
+      counters: initialCounters,
+      phase: "awaiting_response",
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    expect(messages.slice(-2)).toMatchObject([
+      { isError: true, content: `Error: ${reason}` },
+      { isError: false, content: JSON.stringify({ shown: true, fixes: [] }) },
+    ]);
+  });
+  it.each(["batch", "awaiting_response"] as const)(
+    "%s の再開はページ本体を結果に入れず、記録がなければ訂正を求める",
+    (phase) => {
+      const { messages, resume } = rebuildAgentLoopResume({
+        turns: [
+          {
+            text: "",
+            thinkingBlocks: [],
+            toolUses: [
+              {
+                id: "p",
+                name: "show_page",
+                input: { title: "題", html: "文" },
+              },
+            ],
+            results: [
+              {
+                toolUseId: "p",
+                isError: false,
+                content: "private",
+                summary: "Page shown.",
+                tokensUsed: 1,
+              },
+            ],
+          },
+        ],
+        counters: initialCounters,
+        phase,
+        savedLimits: fixture.limits,
+        currentLimits: fixture.limits,
+        ...limitMessages,
+      });
+      expect(resume.toolCallRecords[0]?.params).toEqual({
+        kind: "html",
+        title: "題",
+      });
+      expect(resume.batch?.done.get("p") ?? messages.at(-1)).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("No page shown"),
+      });
+    },
+  );
+  it.each(["batch", "awaiting_response"] as const)(
+    "%s の再開時に図が残っていなければ再作成できる結果を返す",
+    (phase) => {
+      const { messages, resume } = rebuildAgentLoopResume({
+        turns: [
+          {
+            text: "",
+            thinkingBlocks: [],
+            toolUses: [
+              { id: "a", name: "show_figure", input: { title: "図" } },
+            ],
+            results: [
+              {
+                toolUseId: "a",
+                isError: false,
+                content: '{"shown":true}',
+                summary: FIGURE_SHOWN,
+                tokensUsed: 1,
+              },
+            ],
+          },
+        ],
+        counters: initialCounters,
+        phase,
+        savedLimits: fixture.limits,
+        currentLimits: fixture.limits,
+        ...limitMessages,
+      });
+      expect(resume.batch?.done.get("a") ?? messages.at(-1)).toMatchObject({
+        isError: true,
+        content: expect.stringContaining("No diagram shown"),
+      });
+    },
+  );
+  it("図の縮約後も完了済みの呼出しと結果は ID で対応し、再実行しない", async () => {
+    const params = { title: "図", kind: "relation" };
+    const toolUses = ["a", "b"].map((id) => ({
+      id,
+      name: "show_figure",
+      input: params,
+    }));
+    const results = ["b", "a"].map((toolUseId) => ({
+      toolUseId,
+      content: `result-${toolUseId}`,
+      isError: toolUseId === "a",
+      summary: `summary-${toolUseId}`,
+      tokensUsed: 1,
+    }));
+    const restored = rebuildAgentLoopResume({
+      turns: [{ text: "", thinkingBlocks: [], toolUses, results }],
+      counters: initialCounters,
+      phase: "batch",
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    const { options, executeTool, sent } = script(
+      restored,
+      fixture.turns.length - 1,
+    );
+    const result = await runAgentLoop(options);
+    expect(executeTool).not.toHaveBeenCalled();
+    expect(sent[0]?.slice(0, 3)).toEqual([
+      { role: "assistant", content: "", toolUses },
+      {
+        role: "tool_result",
+        toolUseId: "a",
+        content: "result-a",
+        isError: true,
+      },
+      {
+        role: "tool_result",
+        toolUseId: "b",
+        content: "result-b",
+        isError: false,
+      },
+    ]);
+    expect(
+      result.toolCallRecords.map((record) => record.resultSummary),
+    ).toEqual(["summary-a", "summary-b"]);
+    const raw = { title: "図", nodes: [{ key: "secret" }], edges: [] };
+    const fromLedger = rebuildAgentLoopResume({
+      turns: [
+        {
+          text: "",
+          thinkingBlocks: [],
+          toolUses: [{ ...toolUses[0]!, input: raw }],
+          results,
+        },
+      ],
+      counters: initialCounters,
+      phase: "awaiting_response",
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    expect(fromLedger.resume.toolCallRecords[0]?.params).toEqual(params);
+  });
   it("成功の版は切れ目だけに載せ、エラーと空の版は省く", () => {
     const basis = [
       { sourceKind: "tree_node", sourceId: "scene", version: "8" },
@@ -187,6 +369,43 @@ describe("agent loop の途中経過", () => {
         formatAgentLoopToolResult(other, 100, (text) => text.length),
       ).not.toHaveProperty("basis");
     }
+  });
+
+  it.each([
+    ["切らない結果は、道具が数えた数のまま", 100, 7, 7],
+    ["切った結果は、切った文の数", 40, 90, null],
+    ["切った文より小さい数は増やさない", 40, 3, 3],
+  ])("%sを控える", (_, tokenBudget, tokensUsed, expected) => {
+    const cut = formatAgentLoopToolResult(
+      {
+        name: "get_scene",
+        toolCallId: "tool",
+        content: "あ".repeat(20),
+        summary: "場面",
+        tokensUsed,
+      },
+      tokenBudget,
+      (text) => text.length,
+    );
+    expect(cut.content.includes("[truncated: ")).toBe(tokenBudget === 40);
+    expect(cut.tokensUsed).toBe(expected ?? cut.content.length);
+  });
+
+  it("失敗した道具の結果は、切っても道具が数えた数のまま", () => {
+    const cut = formatAgentLoopToolResult(
+      {
+        name: "get_scene",
+        toolCallId: "tool",
+        content: "本文",
+        summary: "場面",
+        error: "あ".repeat(20),
+        tokensUsed: 90,
+      },
+      40,
+      (text) => text.length,
+    );
+    expect(cut.content.includes("[truncated: ")).toBe(true);
+    expect(cut.tokensUsed).toBe(90);
   });
 
   it("途中経過の通知と再開を省略しても、整形済みの会話と実行結果を保つ", async () => {

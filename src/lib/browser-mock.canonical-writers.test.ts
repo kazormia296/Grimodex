@@ -141,6 +141,52 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ]);
   });
 
+  it("writes the contextMode of a new note in the create and refuses it elsewhere", async () => {
+    const create = (change: Record<string, unknown>) =>
+      mock.invoke<{ contextMode: string | null }>("tree_node_create", {
+        payload: {
+          ...context("tree-note-mode"),
+          id: "note-mode",
+          projectId: "default-project",
+          nodeType: "note",
+          title: "Note",
+          sortOrder: "a0",
+          ...change,
+        },
+      });
+    for (const change of [
+      { nodeType: "scene", contextMode: "suppress" },
+      { nodeType: "folder", contextMode: "suppress" },
+      { contextMode: "other" },
+      { contextMode: "" },
+      { contextMode: null },
+      { contextMode: ["suppress"] },
+      {
+        ...context("tree-note-mode", {
+          origin: "undo",
+          originalTransactionId: "tree-note-mode-delete",
+          undoJournalId: "tree-note-mode-delete",
+        }),
+        contextMode: "suppress",
+        restoreState: { intent: "狙い" },
+      },
+    ]) {
+      await expect(create(change)).rejects.toThrow("contextMode");
+    }
+    expect(
+      await rows(mock, "SELECT id FROM tree_nodes WHERE id = 'note-mode'"),
+    ).toEqual([]);
+    expect(await create({ contextMode: "suppress" })).toMatchObject({
+      contextMode: "suppress",
+    });
+    expect(
+      await rows(
+        mock,
+        "SELECT op_kind FROM undo_journal WHERE entity_id = 'note-mode'",
+      ),
+    ).toEqual([{ op_kind: "create" }]);
+  });
+
   it("rolls the complete Tree write back when the Feed append fails", async () => {
     await mock.invoke("db_execute", {
       sql: `CREATE TRIGGER reject_tree_feed
@@ -518,6 +564,10 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ["agent_scene_event_link_batch", { sceneIds: ["scene"], eventId: "event" }],
     ["agent_scene_event_unlink", { sceneId: "scene", eventId: "event" }],
     [
+      "agent_scene_event_set_kind",
+      { sceneId: "scene", eventId: "event", kind: "draw" },
+    ],
+    [
       "agent_event_relation_add",
       { causeEventId: "cause", effectEventId: "effect" },
     ],
@@ -755,30 +805,74 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ).toEqual([{ author_reveal_scene_id: "scene" }]);
   });
 
-  it("requires dates on Chronicle create and date-changing updates", async () => {
+  it("discards the end day and minute when creating a point event", async () => {
+    await mock.invoke("agent_event_create", {
+      payload: {
+        projectId: "default-project",
+        sessionId: "event-date-create-session",
+        requestId: "event-date-create-point",
+        title: "Point",
+        startTime: 1,
+        endTime: 2,
+        endMinute: 121,
+        endGranularity: "none",
+      },
+    });
+    expect(
+      await rows(
+        mock,
+        "SELECT start_time, end_time, end_minute, end_granularity, precision FROM events WHERE title = 'Point'",
+      ),
+    ).toEqual([
+      {
+        start_time: 1,
+        end_time: null,
+        end_minute: null,
+        end_granularity: "none",
+        precision: "exact",
+      },
+    ]);
+  });
+
+  it("allows undated Chronicle creates but rejects inconsistent dates and date clearing", async () => {
     const create = {
       projectId: "default-project",
       sessionId: "event-date-create-session",
       title: "Undated",
     };
-    await expect(
-      mock.invoke("agent_event_create", {
-        payload: { ...create, requestId: "event-date-create-missing" },
-      }),
-    ).rejects.toThrow(CHRONICLE_EVENT_DATE_REQUIRED);
-    await expect(
-      mock.invoke("agent_event_create", {
-        payload: {
-          ...create,
-          requestId: "event-date-create-none",
-          startTime: 1,
-          startGranularity: "none",
-        },
-      }),
-    ).rejects.toThrow(CHRONICLE_EVENT_DATE_REQUIRED);
+    await mock.invoke("agent_event_create", {
+      payload: { ...create, requestId: "event-date-create-missing" },
+    });
+    for (const [index, fields] of [
+      { startTime: 1, startGranularity: "none" },
+      { startGranularity: "day" },
+      { endTime: 1 },
+      { endGranularity: "day" },
+      { startMinute: 0, startGranularity: "none" },
+      { endMinute: 0 },
+      { startTime: 1, endMinute: 0, endGranularity: "none" },
+      { endTime: 2, endGranularity: "none" },
+    ].entries()) {
+      await expect(
+        mock.invoke("agent_event_create", {
+          payload: { ...create, requestId: `invalid-date-${index}`, ...fields },
+        }),
+      ).rejects.toThrow(CHRONICLE_EVENT_DATE_REQUIRED);
+    }
     expect(
-      await rows(mock, "SELECT id FROM events WHERE title = 'Undated'"),
-    ).toEqual([]);
+      await rows(
+        mock,
+        "SELECT start_time, start_granularity, end_time, end_granularity, precision FROM events WHERE title = 'Undated'",
+      ),
+    ).toEqual([
+      {
+        start_time: null,
+        start_granularity: "none",
+        end_time: null,
+        end_granularity: "none",
+        precision: "unknown",
+      },
+    ]);
 
     await mock.invoke("db_execute", {
       sql: `INSERT INTO events

@@ -109,6 +109,9 @@ export function normalizeSceneEventRow(raw: unknown): SceneEventRow {
   return {
     sceneId: s(r.sceneId ?? r.scene_id),
     eventId: s(r.eventId ?? r.event_id),
+    ...(r.kind === "draw" || r.kind === "touch" || r.kind === "unclassified"
+      ? { kind: r.kind }
+      : {}),
   };
 }
 

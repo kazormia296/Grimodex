@@ -40,15 +40,17 @@ describe("DR-NAC-2 artifact kind の一覧と版", () => {
       snapshot: "source.snapshot@1",
       windowPlan: "source.window-plan@1",
       observations: "chronicle.raw-observations@1",
+      sentMentions: "chronicle.sent-mentions@1",
       resolvedEvidence: "evidence.resolved@1",
       mergedObservations: "chronicle.merged-observations@1",
       clusters: "chronicle.event-clusters@1",
       hypotheses: "chronicle.event-hypotheses@1",
       stageSynthesisOutputs: "chronicle.stage-synthesis-outputs@1",
       matches: "chronicle.existing-event-matches@1",
+      codexContext: "codex.context-record@1",
       proposals: "chronicle.proposal-plan@1",
     });
-    expect(Object.keys(CHRONICLE_EXTRACT_ARTIFACT_KINDS)).toHaveLength(10);
+    expect(Object.keys(CHRONICLE_EXTRACT_ARTIFACT_KINDS)).toHaveLength(12);
   });
 
   it("kind は `<名前>@<整数>` で、重複しない", () => {
@@ -70,10 +72,31 @@ describe("DR-NAC-2 artifact kind の一覧と版", () => {
     for (const kind of Object.values(CHRONICLE_EXTRACT_ARTIFACT_KINDS)) {
       expect(rustKindSources, `Rust に ${kind} が無い`).toContain(`"${kind}"`);
     }
-    // resume 検証の TASK_ARTIFACTS は companion の stage-synthesis-outputs を含めない 9 組。
+    // 段の必須の組は 10 組。送った言及の記録は任意で、必須にしない。
     const taskArtifacts =
       /const TASK_ARTIFACTS: \[\(&str, &str\); (\d+)\]/u.exec(repository);
-    expect(taskArtifacts?.[1]).toBe("9");
+    expect(taskArtifacts?.[1]).toBe("10");
+  });
+
+  it("送った言及の記録を AI タスクが読み込まず、汎用 SQL でも読めない", () => {
+    const tasks = path.join(
+      REPO_ROOT,
+      "src/application/narrative-extraction/aiTasks",
+    );
+    for (const file of walkFiles(tasks)) {
+      if (!file.endsWith(".ts") || isTestSourcePath(file)) continue;
+      const source = readFileSync(file, "utf8");
+      expect(source, file).not.toContain(
+        CHRONICLE_EXTRACT_ARTIFACT_KINDS.sentMentions,
+      );
+      expect(source, file).not.toMatch(
+        /artifactRepository|loadInlineJsonArtifact|hydrateInlineArtifactsFromNative|narrative_extraction_artifacts/u,
+      );
+    }
+    const egress = readRepoFile(
+      "src-tauri/crates/grimodex-db/src/profile_egress_policy.rs",
+    );
+    expect(egress).toContain(`closed("${TABLE}")`);
   });
 
   it("Rust の IR（cold build）が読む evidence.resolved@1 の anchor field は TS の型に在る", () => {

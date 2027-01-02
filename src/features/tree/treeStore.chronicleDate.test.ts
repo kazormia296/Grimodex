@@ -280,7 +280,7 @@ describe("updateChronicleDate (tracked)", () => {
     expect(readerSettled).toBe(true);
   });
 
-  it("date-touchはlegacy coarse minuteを正規化し、一回のfull date patchで保存する", async () => {
+  it("date-touchはlegacy coarse minuteを正規化し、変わる欄だけを一回で保存する", async () => {
     reset({
       chronicleStartTime: 100,
       chronicleStartMinute: 600,
@@ -297,10 +297,6 @@ describe("updateChronicleDate (tracked)", () => {
     expect(api.updateNode).toHaveBeenCalledWith("scene-1", {
       chronicleStartTime: 101,
       chronicleStartMinute: null,
-      chronicleStartGranularity: "day",
-      chronicleEndTime: null,
-      chronicleEndMinute: null,
-      chronicleEndGranularity: "none",
     });
   });
 
@@ -319,9 +315,6 @@ describe("updateChronicleDate (tracked)", () => {
       chronicleStartTime: 101,
       chronicleStartMinute: null,
       chronicleStartGranularity: "day",
-      chronicleEndTime: null,
-      chronicleEndMinute: null,
-      chronicleEndGranularity: "none",
     });
     expect(
       useTreeStore.getState().nodes.find((node) => node.id === "scene-1"),
@@ -375,17 +368,15 @@ describe("updateChronicleDate (tracked)", () => {
       chronicleEndGranularity: "month",
     });
 
-    expect(api.updateNode).toHaveBeenCalledWith(
-      "scene-1",
-      expect.objectContaining({
-        chronicleStartTime: 300,
-        chronicleStartMinute: null,
-        chronicleStartGranularity: "day",
-        chronicleEndTime: 301,
-        chronicleEndMinute: null,
-        chronicleEndGranularity: "month",
-      }),
-    );
+    expect(api.updateNode).toHaveBeenCalledWith("scene-1", {
+      chronicleStartTime: 300,
+      chronicleStartGranularity: "day",
+      chronicleEndTime: 301,
+      chronicleEndGranularity: "month",
+    });
+    expect(
+      useTreeStore.getState().nodes.find((node) => node.id === "scene-1"),
+    ).toMatchObject({ chronicleStartMinute: null, chronicleEndMinute: null });
   });
 
   it.each([Number.NaN, Number.POSITIVE_INFINITY, 1.5])(
@@ -552,7 +543,7 @@ describe("nullable metadata undo", () => {
   async function expectNullRestored(
     field: "synopsis" | "intent" | "status",
     value: string,
-    update: () => Promise<void>,
+    update: () => Promise<unknown>,
   ) {
     vi.mocked(api.updateNode)
       .mockResolvedValueOnce(persistedAt("2024-01-01T00:00:01Z"))

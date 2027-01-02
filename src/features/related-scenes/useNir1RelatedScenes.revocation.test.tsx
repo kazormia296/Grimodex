@@ -3,6 +3,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Nir1RelatedScenesFetchResult } from "./nir1RelatedScenesFetchTypes";
 import { notifyNir1GraphOnlyRevoked } from "./nir1GraphOnlyRevocation";
+import { createNir1RelatedScenesSession } from "./nir1RelatedScenesSession";
 
 // R-1 (D8-b, DR-CP3B-9): a revoke in this window drops the shown Graph-only
 // row of that Scene and queries once more.
@@ -59,7 +60,10 @@ vi.mock("./nir1GraphAvailability", () => ({
 }));
 import { useNir1RelatedScenes } from "./useNir1RelatedScenes";
 
-function withGraphOnly(sceneId: string | null): Nir1RelatedScenesFetchResult {
+function withGraphOnly(
+  sceneId: string | null,
+  listSceneId?: string,
+): Nir1RelatedScenesFetchResult {
   return {
     status: "completed",
     rawStatus: "completed",
@@ -83,6 +87,17 @@ function withGraphOnly(sceneId: string | null): Nir1RelatedScenesFetchResult {
             path: { hop: 1, pinEntityId: "p", edges: [] },
           }
         : null,
+      graphOnlyList: listSceneId
+        ? [
+            {
+              sceneId: listSceneId,
+              sceneTitle: "Listed",
+              rank: 1,
+              reason: "ally",
+              citations: { hop: 1, pinEntityId: "p", edges: [] },
+            },
+          ]
+        : [],
     },
     session: null,
     timing: { tFetchMs: 0, tRawReadyMs: 1, tReturnMs: 1 },
@@ -123,6 +138,44 @@ describe("Graph-only revocation notice", () => {
     await advance(1000);
     expect(h.fetch).toHaveBeenCalledTimes(2);
   });
+
+  it("withdraws the list immediately on session invalidation before Raw recovery", async () => {
+    const session = createNir1RelatedScenesSession("p");
+    h.fetch.mockResolvedValueOnce({ ...withGraphOnly(null, "other"), session });
+    const view = renderHook(() => useNir1RelatedScenes(true));
+    await advance(0);
+    await advance(400);
+    expect(view.result.current.fetch?.graph?.graphOnlyList?.[0].sceneId).toBe(
+      "other",
+    );
+    act(() => session.invalidate());
+    expect(view.result.current.fetch).toBeNull();
+    await advance(400);
+    expect(h.fetch.mock.lastCall?.[1].rawOnly).toBe(true);
+  });
+
+  it.each(["shown", "in flight"])(
+    "withdraws a revoked list scene and refreshes once (%s)",
+    async (when) => {
+      const listed = withGraphOnly("g", "other");
+      h.fetch.mockImplementationOnce(async () => {
+        if (when === "in flight") notifyNir1GraphOnlyRevoked("other");
+        return listed;
+      });
+      const view = renderHook(() => useNir1RelatedScenes(true));
+      await advance(0);
+      await advance(400);
+      if (when === "shown") {
+        expect(view.result.current.fetch).toBe(listed);
+        act(() => notifyNir1GraphOnlyRevoked("other"));
+      }
+      expect(view.result.current.fetch).toBeNull();
+      await advance(1000);
+      expect(h.fetch).toHaveBeenCalledTimes(2);
+      expect(view.result.current.fetch?.graph?.graphOnlyList).toEqual([]);
+      expect(view.result.current.fetch?.graph?.graphOnly?.sceneId).toBe("g");
+    },
+  );
 
   it("a notice for another scene does nothing", async () => {
     const view = renderHook(() => useNir1RelatedScenes(true));

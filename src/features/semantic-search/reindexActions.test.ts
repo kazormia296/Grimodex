@@ -20,7 +20,7 @@ const toastMock = vi.hoisted(() => {
   return Object.assign(fn, { success: vi.fn(), error: vi.fn() });
 });
 
-vi.mock("./api", () => apiMock);
+vi.mock("./indexCommands", () => apiMock);
 vi.mock("./autoIndex", () => autoIndexMock);
 vi.mock("sonner", () => ({ toast: toastMock }));
 vi.mock("@/features/project/projectStore", () => ({

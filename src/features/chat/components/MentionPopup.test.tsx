@@ -40,6 +40,33 @@ describe("MentionPopup — listbox の a11y 配線", () => {
     expect(listbox.id).toBe(MENTION_LISTBOX_ID);
   });
 
+  it("種類の印は、木のノートだけに既存のノート訳を使う", () => {
+    render(
+      <MentionPopup
+        items={[
+          items[0],
+          { kind: "scene", id: "n", name: "資料", typeLabel: "note" },
+          {
+            kind: "codex",
+            id: "c",
+            name: "項目",
+            typeLabel: "note",
+            source: {} as never,
+          },
+        ]}
+        selectedIndex={0}
+        onSelect={() => {}}
+        onChangeIndex={() => {}}
+        clientRect={null}
+      />,
+    );
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "chat.context.mentionSceneシーン1",
+      "map.nodeType.note資料",
+      "note項目",
+    ]);
+  });
+
   it("各 option に aria-activedescendant 用の id と aria-selected が付く", () => {
     render(
       <MentionPopup

@@ -7,11 +7,21 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
+import { toast } from "sonner";
+import { prepareCodexExport } from "../exportUtils";
 import { DataCategory } from "./DataCategory";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -36,6 +46,7 @@ vi.mock("sonner", () => ({
   toast: {
     error: vi.fn(),
     success: vi.fn(),
+    warning: vi.fn(),
   },
 }));
 vi.mock("react-i18next", () => ({
@@ -71,6 +82,7 @@ vi.mock("../dataApi", () => ({
 }));
 vi.mock("../exportUtils", () => ({
   exportCodexJson: vi.fn(async () => "{}"),
+  prepareCodexExport: vi.fn(),
 }));
 vi.mock("../components/SettingSection", () => ({
   SettingSection: ({ children }: { children: ReactNode }) => (
@@ -109,6 +121,58 @@ vi.mock("@/runtime/runtimeCapabilitiesContext", () => ({
   CapabilityGate: ({ children }: { children: ReactNode }) => children,
 }));
 
+describe("Codex JSON の出力", () => {
+  const result = {
+    json: '[{"id":"a"}]',
+    count: 1,
+    unreadable: [{ id: "b", name: "別項目" }],
+    isCurrent: () => true,
+  };
+
+  let filename: string | undefined;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    filename = undefined;
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      filename = this.download;
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function startExport(data = result) {
+    vi.mocked(prepareCodexExport).mockResolvedValueOnce(data);
+    render(<DataCategory />);
+    await act(async () => fireEvent.click(screen.getByText("Codex JSON")));
+  }
+
+  it("読めない別名の項目があっても、全件を確認なしで保存し、項目の名前を知らせる", async () => {
+    await startExport();
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
+    expect(filename).toBe("codex.json");
+    expect(toast.success).toHaveBeenCalledWith("settings.data.exportSuccess");
+    expect(toast.warning).toHaveBeenCalledWith(
+      "settings.data.exportUnreadableAliases",
+      expect.objectContaining({ description: "別項目" }),
+    );
+  });
+
+  it("全件の別名が読めれば、知らせを出さない", async () => {
+    await startExport({ ...result, unreadable: [] });
+    expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("保存の前に作品が切り替わった場合は保存しない", async () => {
+    await startExport({ ...result, isCurrent: () => false });
+    expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith("settings.data.exportFail");
+  });
+});
+
 describe("DataCategory profile activation item (DA-2 ST3)", () => {
   it("creates no element and requests no chunk while the constant is off", async () => {
     render(<DataCategory />);
@@ -119,6 +183,11 @@ describe("DataCategory profile activation item (DA-2 ST3)", () => {
 });
 
 describe("DataCategory Chat history lifecycle admission", () => {
+  // 中断した実行の確かめは最初に使う時に読み込む。その時間を、文言を待つ時間に入れない。
+  beforeAll(async () => {
+    await import("@/application/chat/agentRunInterruptionGate");
+  }, 60_000);
+
   beforeEach(() => {
     _resetQuiescenceLeasesForTests();
     vi.clearAllMocks();

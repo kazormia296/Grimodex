@@ -1,18 +1,20 @@
 import type { ModelMessage } from "ai";
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
+import { AGENT_RUN_TOOL_EXPOSURE } from "../../shared/agentRunToolExposure.js";
+import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
 import type { AgentWireToolUse } from "./agentWire.js";
 import type {
   MemoryStepCall,
+  MemoryStepFill,
   MemoryStepIdentity,
 } from "./napiMemoryBackend.js";
 
 export type SavedMastraStep = MemoryStepIdentity & {
   readonly stepNumber: number;
   readonly sdkMessageId: string;
-  readonly calls: readonly (Omit<MemoryStepCall, "args"> & {
-    readonly args: unknown;
-  })[];
+  readonly calls: readonly (Omit<MemoryStepCall, "args"> &
+    Pick<MemoryStepFill, "exposure"> & { readonly args: unknown })[];
 };
 
 type SourceDisposition = "current" | "changed" | "hidden";
@@ -20,10 +22,34 @@ type SourceDisposition = "current" | "changed" | "hidden";
 const CHANGED_SOURCE_RESULT =
   "This result was removed because its source changed while the run was paused. Read the source again if needed.";
 // 手順の読み（DR-RB-4 と D16）は、保存された結果が source の基準を持たないので、再入の時に変更済みとして置き換える。
-const readTools: ReadonlySet<string> = new Set<string>([
+export const durableReadTools: ReadonlySet<string> = new Set<string>([
   ...M4_READ_TOOL_NAMES,
   SESSION_PLAN_READ_TOOL_NAME,
 ]);
+
+// 調べ役（run_research）は子の読みの版を和集合で返す。版が分からない時は書込みを止めるので、ここにだけ足す。
+// durableReadTools と M4_READ_TOOL_NAMES には足さない（子が自分を呼べない・履歴の置換の対象を変えない）。
+const codexReads = new Set<string>([
+  ...M4_READ_TOOL_NAMES.filter(
+    (name) => AGENT_RUN_TOOL_EXPOSURE[name] === "codex",
+  ),
+  RESEARCH_SUBAGENT_TOOL,
+]);
+
+// 空配列は「露出した項目なし」。欄が欠けた成功の読みと、調べ役の失敗は版が分からない。
+// 調べ役の失敗は子が読んだ内容を返せないので、失敗の値（error-text）でも欄が無ければ版が分からない（DR-A3R-32 決定 3）。
+// ほかの読みの失敗の値は内容を出していないので、数えない。
+export function missingCodexExposure(
+  name: string,
+  result: unknown,
+  exposure: MemoryStepFill["exposure"],
+) {
+  return (
+    codexReads.has(name) &&
+    !Array.isArray(exposure) &&
+    (typeof result === "string" || name === RESEARCH_SUBAGENT_TOOL)
+  );
+}
 
 function invalidHistory(): Error {
   return new Error("MASTRA_MEMORY_REENTRY_HISTORY_INVALID");
@@ -103,6 +129,8 @@ export async function restoreDurableMastraHistory(input: {
         Array.isArray(args)
       )
         throw invalidHistory();
+      if (missingCodexExposure(toolName, result, saved.exposure))
+        throw new Error("MASTRA_MEMORY_REENTRY_UNVERIFIABLE");
       callsInBatch.add(toolCallId);
 
       const toolInput = structuredClone(args) as Record<string, unknown>;
@@ -115,7 +143,7 @@ export async function restoreDurableMastraHistory(input: {
       const output = savedOutput(result);
       if (
         disposition === "changed" ||
-        (readTools.has(toolName) && !saved.sourceBasis?.length)
+        (durableReadTools.has(toolName) && !saved.sourceBasis?.length)
       )
         output.value = CHANGED_SOURCE_RESULT;
 

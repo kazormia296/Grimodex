@@ -6,7 +6,12 @@ import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
   type AgentApprovalRequest,
 } from "./agentApprovalExchange.js";
-import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import {
+  advanceTreeObservation,
+  committedTreeUpdates,
+  createAgentApprovalTargetReader,
+  type CommittedTreeUpdate,
+} from "./agentApprovalTargetReader.js";
 import type { AgentApprovalEventPreviewBackend } from "./agentApprovalEventPreview.js";
 import {
   createAgentEventDeleteGate,
@@ -50,11 +55,19 @@ export function createMainAgentApprovalExchange(
   owner: ApprovalReadOwner,
   dependencies: Pick<
     AgentApprovalExchangeDependencies<AgentAuthorityCapabilityGrant>,
-    "port" | "onPending" | "newId" | "setTimer" | "buildCard" | "now"
+    | "port"
+    | "acquireWait"
+    | "onPending"
+    | "newId"
+    | "setTimer"
+    | "buildCard"
+    | "now"
   >,
 ) {
   const { identity, profile, sender, projectId, backend } = owner;
   const lifetime = new AbortController();
+  // 交換は応答ごとに作られる。別の回・応答や再開には引き継がない。
+  const treeUpdates = new Map<string, CommittedTreeUpdate[]>();
   const isLive = () => {
     if (
       !identity.workspaceId ||
@@ -148,7 +161,10 @@ export function createMainAgentApprovalExchange(
   });
   return {
     async observeResponse(
-      call: Omit<AgentApprovalRequest, "run" | "signal" | "observed">,
+      call: Omit<
+        AgentApprovalRequest,
+        "run" | "signal" | "observed" | "onTreeCommitted"
+      >,
     ) {
       if (!owns(call) || !isLive()) return null;
       // The later approval uses this response's arguments and target, even when
@@ -160,13 +176,36 @@ export function createMainAgentApprovalExchange(
         };
         const observed = await readTarget(captured);
         if (!observed) return null;
-        return (run: AgentApprovalRequest["run"], signal: AbortSignal) =>
-          exchange.request({
+        return (run: AgentApprovalRequest["run"], signal: AbortSignal) => {
+          const request = {
             ...captured,
             run,
             observed,
             signal: AbortSignal.any([signal, lifetime.signal]),
+          };
+          if (captured.toolName !== "apply_ai_tree_plan")
+            return exchange.request(request);
+          const key = JSON.stringify([
+            run.runId,
+            captured.executionId,
+            captured.chatMessageId,
+          ]);
+          const changes = treeUpdates.get(key) ?? [];
+          treeUpdates.set(key, changes);
+          const expected = changes.length
+            ? advanceTreeObservation(captured, observed, changes)
+            : observed;
+          return exchange.request({
+            ...request,
+            observed: expected,
+            onTreeCommitted(updates, versions) {
+              if (expected && !request.signal.aborted && isLive())
+                changes.push(
+                  ...committedTreeUpdates(expected, updates, versions),
+                );
+            },
           });
+        };
       } catch {
         return null;
       }

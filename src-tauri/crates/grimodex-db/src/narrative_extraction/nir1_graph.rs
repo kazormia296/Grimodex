@@ -61,6 +61,7 @@ use super::nir1_entity_relation_index::{
     is_complete_registered_with_scratch, GraphProgressCallback, GraphWorkControl, GraphWorkStage,
     INDEX_KEY,
 };
+use super::project_scope_authority::registered_scope::RegisteredScope;
 use super::source_revision::{
     validation_terminated, ValidationTerminated, ValidationTerminationReason,
 };
@@ -76,18 +77,19 @@ pub(crate) use self::input::{A2SqlObservation, A3SqlObservation};
 use self::memory::{RetainedLedger, RetainedPart};
 #[cfg(feature = "native-current-human-capture")]
 pub use self::related_scenes_requalification::{
-    requalify_graph_for_related_scenes, requalify_graph_only_click, with_graph_requalification_read,
-    GraphClickPath, GraphOnlyBudget, GraphOnlyRow, GraphPathAttachment, GraphPathEdge,
-    GraphPathEntity, GraphPathEvidence, GraphRequalification, GraphRequalificationDrop,
-    GraphRequalificationInput, QualifiedGraphForRelatedScenes, ATTACHMENT_TEXT_MAX_BYTES,
-    GRAPH_ONLY_VM_STEPS,
+    requalify_graph_for_related_scenes, requalify_graph_only_click,
+    with_graph_requalification_read, GraphClickPath, GraphOnlyBudget, GraphOnlyRow,
+    GraphPathAttachment, GraphPathEdge, GraphPathEntity, GraphPathEvidence, GraphRequalification,
+    GraphRequalificationDrop, GraphRequalificationInput, QualifiedGraphForRelatedScenes,
+    ATTACHMENT_TEXT_MAX_BYTES, GRAPH_ONLY_VM_STEPS,
 };
 #[cfg(feature = "native-current-human-capture")]
 pub use self::scene_disclosure::{
-    evaluate_graph_only_append, evaluate_graph_only_scene, requalify_graph_only_scene_disclosure, AppendSlot, EligibleGraphScene, GraphDisclosureQuery,
-    GraphDisclosureWorkspace, GraphOnlyCandidate, GraphOnlyClick, GraphOnlyScan,
-    GraphOnlyScanInput, GraphOnlySceneBinding, GraphOnlySceneDisclosure, GraphPathRevalidator,
-    GraphSceneRange, GraphSceneRevalidationRefused, NotAppended, COMMON_SLOT_RAW_LIMIT,
+    evaluate_graph_only_append, evaluate_graph_only_scene, requalify_graph_only_scene_disclosure,
+    AppendSlot, EligibleGraphScene, GraphDisclosureQuery, GraphDisclosureWorkspace,
+    GraphOnlyCandidate, GraphOnlyClick, GraphOnlyScan, GraphOnlyScanInput, GraphOnlySceneBinding,
+    GraphOnlySceneDisclosure, GraphPathRevalidator, GraphSceneRange, GraphSceneRevalidationRefused,
+    NotAppended, COMMON_SLOT_RAW_LIMIT,
 };
 use self::scenes::{SceneJoinBudget, ScenePinLocator};
 use self::worker_frame::{
@@ -198,6 +200,7 @@ thread_local! {
     /// rows instead of re-deriving it. A query that does not reach an
     /// available Graph leaves the previous value.
     static LAST_QUERY_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LAST_QUERY_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -424,12 +427,14 @@ struct PendingRegistration {
     project: String,
     identity: ReadIdentity,
     seal: Seal,
+    scope_copy: Option<RegisteredScope>,
 }
 
 struct Registration {
     project: String,
     identity: ReadIdentity,
     seal: Seal,
+    scope_copy: Option<RegisteredScope>,
 }
 
 /// The A3 disclosure contains several validation-only structures (material
@@ -693,6 +698,7 @@ impl Nir1GraphReader {
             inner: owner,
             stopped: Arc::clone(&owner_stopped),
         };
+        let mut scope_copy = None;
         let result = (|| {
             // The callback covers the interval inside SQLite; retain a Rust
             // boundary before BEGIN so an owner closure can stop the attempt
@@ -735,6 +741,7 @@ impl Nir1GraphReader {
                     &mut registration_owner,
                     scratch_scope,
                     Some(input::REVISION_A2_BYTES),
+                    matches!(self.connection, ReaderConnection::Borrowed).then_some(&mut scope_copy),
                 )? {
                     return Ok(None);
                 }
@@ -779,6 +786,7 @@ impl Nir1GraphReader {
                 project: project.to_owned(),
                 identity: before.clone(),
                 seal: seal.clone(),
+                scope_copy,
             });
             Ok(true)
         } else {
@@ -898,6 +906,7 @@ impl Nir1GraphReader {
             project: pending.project,
             identity: pending.identity,
             seal: pending.seal,
+            scope_copy: pending.scope_copy,
         });
         Ok(())
     }
@@ -1156,6 +1165,7 @@ impl Nir1GraphReader {
                     control,
                     &mut _observation,
                     worker_path,
+                    registration.scope_copy.as_ref(),
                 )
             },
         );
@@ -1878,6 +1888,7 @@ fn query_in_snapshot(
     control: &mut dyn GraphWorkControl,
     _observation: &mut Option<&mut StageObservation>,
     worker_path: bool,
+    scope_copy: Option<&RegisteredScope>,
 ) -> Result<Nir1GraphResponse> {
     let mut usage = QueryUsage::default();
     usage.admit(
@@ -2028,25 +2039,18 @@ fn query_in_snapshot(
                     // once below. What belongs to one Revision is admitted for
                     // each.
                     let first_project_reads = project_reads.is_none();
+                    let mut deferred_scope_rows = 0;
                     if first_project_reads {
-                        #[cfg(feature = "nir1-material-diagnostics")]
-                        let shared_preflight = input::preflight_project_reads_observed(
+                        let shared_admission = input::preflight_project_reads_inner(
                             conn,
                             &request.project_id,
                             &request.query_scene_id,
                             MAX_GRAPH_QUERY_RECORDS - usage.rows,
                             MAX_GRAPH_INPUT_BYTES - usage.bytes,
+                            scope_copy.map(|_| &mut deferred_scope_rows),
+                            #[cfg(feature = "nir1-material-diagnostics")]
                             _observation.as_deref_mut().map(|value| &mut value.a3_sql),
-                        );
-                        #[cfg(not(feature = "nir1-material-diagnostics"))]
-                        let shared_preflight = input::preflight_project_reads(
-                            conn,
-                            &request.project_id,
-                            &request.query_scene_id,
-                            MAX_GRAPH_QUERY_RECORDS - usage.rows,
-                            MAX_GRAPH_INPUT_BYTES - usage.bytes,
-                        );
-                        let shared_admission = shared_preflight?;
+                        )?;
                         usage.admit(shared_admission.rows, shared_admission.bytes)?;
                         usage.admit_transient_material_reserve(
                             shared_admission.bytes,
@@ -2099,11 +2103,31 @@ fn query_in_snapshot(
                     #[cfg(feature = "nir1-material-diagnostics")]
                     let a3_started = _observation.as_ref().map(|_| Instant::now());
                     if first_project_reads {
-                        project_reads = Some(Nir1ProjectReads::load(
-                            conn,
-                            &request.project_id,
-                            &request.query_scene_id,
-                        )?);
+                        // A failed decode supplies no rows. Charge them and refuse without rereading.
+                        let scope = match scope_copy.map(RegisteredScope::decode).transpose() {
+                            Ok(scope) => scope,
+                            Err(error) => {
+                                ensure!(
+                                    deferred_scope_rows <= MAX_GRAPH_QUERY_RECORDS - usage.rows,
+                                    input::DISCLOSURE_ROW_LIMIT
+                                );
+                                usage.admit(deferred_scope_rows, 0)?;
+                                return Err(error);
+                            }
+                        };
+                        project_reads = Some(match scope {
+                            Some(scope) => Nir1ProjectReads::load_from(
+                                conn,
+                                &request.project_id,
+                                &request.query_scene_id,
+                                Some(scope),
+                            )?,
+                            None => Nir1ProjectReads::load(
+                                conn,
+                                &request.project_id,
+                                &request.query_scene_id,
+                            )?,
+                        });
                     }
                     let reads = project_reads
                         .as_ref()
@@ -2328,6 +2352,7 @@ fn query_in_snapshot(
     #[cfg(test)]
     {
         LAST_QUERY_ROWS.set(Some(usage.rows));
+        LAST_QUERY_BYTES.set(Some(usage.bytes));
         LAST_QUERY_PAGES.set(Some(usage.pages));
     }
     Ok(response)

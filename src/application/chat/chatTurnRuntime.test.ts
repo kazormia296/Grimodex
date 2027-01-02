@@ -11,6 +11,8 @@ import {
   listMessages,
   updateSessionTitleIfAutomatic,
 } from "@/features/chat/chatApi";
+import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
+import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { createBrowserMock } from "@/lib/browser-mock";
 import { invoke } from "@/lib/tauri";
@@ -78,6 +80,27 @@ function completedTurnInput(turnId: string, retry: () => Promise<void>) {
 }
 
 describe("createChatTurnRuntime", () => {
+  it("送信準備と Mastra の受付を会話ごとに保持し、別の回の解放を無視する", () => {
+    const runtime = createChatTurnRuntime();
+    const first = runtime.claimSendPreflight("scope", "a")!;
+    const second = runtime.claimSendPreflight("scope", "b")!;
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(runtime.claimSendPreflight("scope", "a")).toBeNull();
+    runtime.clearSendPreflight("a");
+    expect(runtime.isSendPreflightCurrent(first)).toBe(false);
+    expect(runtime.isSendPreflightCurrent(second)).toBe(true);
+    expect(runtime.claimMastraTurn("a1", "a")).toBe(true);
+    expect(runtime.claimMastraTurn("a2", "a")).toBe(false);
+    expect(runtime.claimMastraTurn("a1", "b")).toBe(false);
+    expect(runtime.claimMastraTurn("b1", "b")).toBe(true);
+    runtime.releaseMastraTurn("a1");
+    expect(runtime.claimMastraTurn("a2", "a")).toBe(true);
+    runtime.releaseMastraTurn("a1");
+    expect(runtime.hasActiveMastraTurn("a")).toBe(true);
+    expect(runtime.hasActiveMastraTurn("b")).toBe(true);
+  });
+
   it("uses the production Mastra abort decision", () => {
     const input = {
       explicitlyAborted: false,
@@ -361,6 +384,13 @@ describe("completed-turn retries during quiescence", () => {
       const invokeMock = vi.mocked(invoke);
       const { activeWorkspacePath, workspaceSwitchInProgress } =
         useWorkspaceStore.getState();
+      const { settings } = useAiSettingsStore.getState();
+      const titleRoute = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: { ...DEFAULT_AI_SETTINGS, model: "model" },
+        taskEffort: "low",
+      });
+      useAiSettingsStore.setState({ settings: titleRoute.effectiveSettings });
       const titleWriteStarted = deferred<void>();
       const releaseTitleWrite = deferred<void>();
       const insertAttempts: string[] = [];
@@ -372,6 +402,7 @@ describe("completed-turn retries during quiescence", () => {
         database.close();
         invokeMock.mockReset();
         beginAudit.mockRestore();
+        useAiSettingsStore.setState({ settings });
         useWorkspaceStore.setState({
           activeWorkspacePath,
           workspaceSwitchInProgress,
@@ -426,7 +457,7 @@ describe("completed-turn retries during quiescence", () => {
               generateSessionTitle(
                 "question",
                 "answer",
-                "model",
+                titleRoute,
                 "ja",
                 projectId,
               ).then(async (title) => {

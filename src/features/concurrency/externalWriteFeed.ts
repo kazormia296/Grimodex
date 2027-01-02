@@ -4,9 +4,7 @@ import { eq, desc } from "drizzle-orm";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
-import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
-import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   useGlobalHistoryStore,
   setHistoryReplayGuard,
@@ -15,23 +13,40 @@ import {
   guardInlineAiPending,
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
-import { useExternalWriteStore, isNarrativeApply } from "./externalWriteStore";
+import {
+  openExternalWriteTargets,
+  useExternalWriteStore,
+} from "./externalWriteStore";
 import {
   useProseStagingStore,
   type PendingProseProposal,
+  type ProseWait,
 } from "@/features/agent-writes/proseStagingStore";
+import * as prose from "@/features/agent-writes/proseAdmission";
 import { loadProposedProseById } from "@/features/agent-writes/prose";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
 // 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
 import "./historyConflictSurface";
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import { reloadExternalLists } from "./externalWriteListReloads";
+import { fanOutCodexChanges } from "./externalWriteCodexFanOut";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
+  clearHistoryForRestore,
+  eventChangesDocumentAggregate,
   fetchExternalRows,
+  flushDraftComparisons,
+  isCodexEntryTarget,
+  isNarrativeCommit,
+  isSceneRestore,
+  mayRewriteDocument,
   noteDeniedPoll,
-  resetDeniedPolls,
+  notifyEditorDocument,
+  resetFeedReadState,
+  resolveDetailTargets,
+  startUnseenWriteDelivery,
+  targetsOpenDocumentsOnly,
+  type ChangeEventRow,
 } from "./externalWriteFeedRead";
 import {
   parseChangePayload,
@@ -40,18 +55,15 @@ import {
 } from "./changeEventPayload";
 const POLL_MS = 750;
 
-/**
- * Optional handler for incoming MCP/agent prose proposals (headless auto-apply).
- * Injected via {@link setProseProposalHandler} so this low-level concurrency
- * module need not import the heavy auto-apply graph (persistSceneBody → editor
- * side-effects), the same decoupling as in historyConflictSurface. Returns true
- * if it consumed the proposal (auto-applied) — then it is NOT enqueued into the
- * human review UI; false falls back to the existing diff-UI enqueue.
- */
+const proposalOwner = () =>
+  prose.PROSE_ADMISSION_ENABLED && prose.captureProseOwner();
+
+/** 適用側の依存は登録元で読み込む。 */
 type ProseProposalHandler = (
   proposal: PendingProseProposal,
   projectId: string,
   isAuthoritative: () => boolean,
+  wait?: ProseWait,
 ) => boolean | Promise<boolean>;
 
 let proseProposalHandler: ProseProposalHandler | null = null;
@@ -66,7 +78,6 @@ export function setProseProposalHandler(fn: ProseProposalHandler | null): void {
 // it is wired before any undo can run. Same leaf-DI rationale: globalHistoryStore
 // must not import the inline-AI layer directly.
 setHistoryReplayGuard(() => guardInlineAiPending());
-
 interface PollerState {
   projectId: string | null;
   cursor: number;
@@ -80,15 +91,12 @@ const state: PollerState = {
   timer: null,
   generation: 0,
 };
-
 interface FeedAuthority {
   projectId: string;
   generation: number;
 }
 
 let pollInFlightToken: symbol | null = null;
-
-type ChangeEventRow = typeof changeEvents.$inferSelect;
 
 function captureFeedAuthority(): FeedAuthority | null {
   return state.projectId
@@ -118,20 +126,18 @@ function invalidateHistoryForEntity(
   entityId: string | null,
 ): void {
   if (!entityId) return;
-  const history = useGlobalHistoryStore.getState();
   // Best-effort: external write on a tracked entity invalidates fragile closures.
-  const kind =
-    entityType === "codex_entry"
-      ? "codex"
-      : entityType === "snippet"
-        ? "snippets"
-        : entityType === "tree_batch"
-          ? "scenes"
-          : entityType === "event"
-            ? "chronicle"
-            : null;
+  const kind = isCodexEntryTarget(entityType)
+    ? "codex"
+    : entityType === "snippet"
+      ? "snippets"
+      : entityType === "tree_batch"
+        ? "scenes"
+        : entityType === "event"
+          ? "chronicle"
+          : null;
   if (!kind) return;
-  history.invalidateForEntity(kind, entityId);
+  useGlobalHistoryStore.getState().invalidateForEntity(kind, entityId);
 }
 
 type ChronicleBulkEventKind =
@@ -287,48 +293,33 @@ function invalidateEventMetadataHistory(event: ChangeEventRow): void {
   }
 }
 
-function isDocumentDirty(documentKey: DocumentKey): boolean {
-  const state = useEditorSessionStore.getState();
-  return typeof state.isDocumentDirty === "function"
-    ? state.isDocumentDirty(documentKey)
-    : state.dirtyDocumentIds.has(documentKey.id);
-}
-
-function notifyEditorDocument(
-  documentKey: DocumentKey,
+/** 表示中の鍵に通知し、通常の宛先への配信が不要なら true を返す。 */
+export function notifyOpenDocuments(
   event: ChangeEventRow,
   inlineAiPending: boolean,
-): void {
-  const extStore = useExternalWriteStore.getState();
-  if (isDocumentDirty(documentKey) || inlineAiPending) {
-    extStore.pushConflict({
-      documentKey,
-      sceneId: documentKey.id,
-      domain: event.domain,
-      opType: event.opType,
-      entityId: event.entityId,
-    });
-  } else {
-    extStore.bumpReloadNonce(documentKey);
+  isAuthoritative: () => boolean,
+  reloaded?: Map<string, "reload" | "compare">,
+) {
+  const openOnly = targetsOpenDocumentsOnly(event);
+  if (!openOnly && !isCodexEntryTarget(event.entityType)) return false;
+  for (const { key, dirty } of openExternalWriteTargets()) {
+    if (!isAuthoritative()) break;
+    // 項目の本文は通常の宛先に任せ、ここでは詳細値の下書きだけを拾う。
+    if (!openOnly && key.id === event.entityId) continue;
+    if (mayRewriteDocument(event, key, dirty))
+      notifyEditorDocument(key, event, inlineAiPending || dirty, reloaded);
   }
-}
-
-function eventChangesDocumentAggregate(event: ChangeEventRow): boolean {
-  return (
-    event.entityType === "event" &&
-    (event.opType === "event.create" ||
-      event.opType === "event.update" ||
-      event.opType === "event.participants" ||
-      event.opType === "event.delete")
-  );
+  return openOnly;
 }
 
 async function fanOut(
   events: ChangeEventRow[],
   projectId: string,
   isAuthoritative: () => boolean,
+  owner: ReturnType<typeof proposalOwner>,
 ): Promise<void> {
   if (!isAuthoritative()) return;
+  clearHistoryForRestore(events);
   const projectors = getExternalWriteProjectors();
   const domains = new Set(events.map((e) => e.domain));
   const bulkTargets = new Map<ChangeEventRow, ChronicleBulkChangeTargets>();
@@ -338,16 +329,19 @@ async function fanOut(
   }
   if (
     domains.has("grid") ||
+    domains.has("tree") ||
     [...bulkTargets.values()].some((targets) => targets.sceneIds.size > 0)
   ) {
     await useTreeStore.getState().reloadTreeOrThrow(projectId);
     if (!isAuthoritative()) return;
   }
   if (domains.has("codex")) {
-    const options = { afterWrite: isAuthoritative, propagateError: true };
-    await useCodexStore.getState().loadEntries({ ...options, forFeed: true });
+    await fanOutCodexChanges(
+      projectId,
+      isAuthoritative,
+      scheduleImeExportRefresh,
+    );
     if (!isAuthoritative()) return;
-    scheduleImeExportRefresh(projectId);
   }
   if (domains.has("snippet")) {
     await useSnippetStore.getState().loadEntries();
@@ -358,13 +352,10 @@ async function fanOut(
     await projectors.reloadForeshadows(projectId);
     if (!isAuthoritative()) return;
   }
-  // 以下 3 ドメインは metadata 系（Rust agent_writes / MCP が記録する）。
-  // 従来 fanOut は grid/codex/snippet/foreshadow の 4 ドメインしか反映せず、
-  // 別プロセス（MCP 等）が年表(event)・プロット・ラベルを書いても UI が stale
-  // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
-  // application-owned projector boundary に委譲し、この transport が各 feature
-  // store を直接 import しないようにする。
-  if (domains.has("event") || events.some(isNarrativeApply)) {
+  // 別プロセス（MCP 等）での年表・プロット・ラベルの変更も反映する。
+  // 再ロードは application-owned projector boundary に委譲し、
+  // この transport が各 feature store を直接 import しないようにする。
+  if (domains.has("event") || events.some(isNarrativeCommit)) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
     // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
     if (!isAuthoritative()) return;
@@ -380,15 +371,15 @@ async function fanOut(
 
   if (!isAuthoritative()) return;
   const editorEvents = events.filter(
-    (e) => e.domain === "editor" && e.sceneId != null,
+    (e) => e.sceneId != null && (e.domain === "editor" || isSceneRestore(e)),
   );
   const inlineAiPending = isInlineAiPending();
-
+  const reloaded = new Map<string, "reload" | "compare">();
   for (const ev of editorEvents) {
     if (!isAuthoritative()) return;
-    const sceneId = ev.sceneId!;
+    const key = treeDocumentKey(ev.sceneId!);
     invalidateHistoryForEntity(ev.entityType, ev.entityId);
-    notifyEditorDocument(treeDocumentKey(sceneId), ev, inlineAiPending);
+    notifyEditorDocument(key, ev, inlineAiPending, reloaded);
   }
 
   for (const ev of events) {
@@ -397,33 +388,47 @@ async function fanOut(
       continue;
     const { sceneId, entityId: stagingId } = ev;
     if (!sceneId || !stagingId) continue;
+    if (owner !== false && owner?.projectId !== projectId) continue;
     if (!isAuthoritative()) return;
     try {
-      // 通知の行だけを対象にする（場面の最新行は使わない）。
       const scope = { projectId, sceneId };
-      const proposal = await loadProposedProseById(stagingId, scope);
+      const row = await loadProposedProseById(stagingId, scope);
       if (!isAuthoritative()) return;
-      if (!proposal) continue;
+      if (!row) continue;
+      const handler = proseProposalHandler;
       let consumed = false;
-      if (proseProposalHandler) {
+      if (owner) {
+        if (row.stagingId !== stagingId || row.sceneId !== sceneId) continue;
+        const admission = prose.getProseAdmission();
+        const wait = admission.admit(owner, sceneId, stagingId);
+        if (!wait) continue;
         try {
-          consumed = await proseProposalHandler(
-            proposal,
-            projectId,
-            isAuthoritative,
-          );
-        } catch (err) {
-          console.warn("[externalWriteFeed] prose auto-apply failed", err);
+          if (
+            handler &&
+            ev.sessionId === row.sourceSessionId &&
+            admission.sourceAllowsAuto(owner, sceneId, row)
+          )
+            consumed = await handler(row, projectId, isAuthoritative, wait);
+        } finally {
+          if (consumed === false && isAuthoritative())
+            admission.keepManual(owner, sceneId, stagingId);
         }
+        continue;
+      }
+      try {
+        if (handler) consumed = await handler(row, projectId, isAuthoritative);
+      } catch (err) {
+        console.warn("[externalWriteFeed] prose auto-apply failed", err);
       }
       if (!isAuthoritative()) return;
-      if (!consumed) useProseStagingStore.getState().enqueueArrival(proposal);
+      if (!consumed) useProseStagingStore.getState().enqueueArrival(row);
     } catch {
       // ignore load failures; user can reopen scene to retry
     }
   }
 
-  for (const ev of events) {
+  const comparisons = new Set<string>();
+  for (const ev of resolveDetailTargets(events, projectId)) {
     if (!isAuthoritative()) return;
     const chronicleBulk = bulkTargets.get(ev);
     if (chronicleBulk) {
@@ -448,13 +453,14 @@ async function fanOut(
       }
     }
     invalidateEventMetadataHistory(ev);
-    if (ev.entityType === "codex_entry" && ev.entityId) {
-      invalidateHistoryForEntity(ev.entityType, ev.entityId);
-      notifyEditorDocument(
-        { kind: "codex", id: ev.entityId, phaseId: null },
-        ev,
-        inlineAiPending,
-      );
+    const entryId = isCodexEntryTarget(ev.entityType) && ev.entityId;
+    if (entryId) invalidateHistoryForEntity(ev.entityType, entryId);
+    if (notifyOpenDocuments(ev, inlineAiPending, isAuthoritative, reloaded))
+      continue;
+    if (!isAuthoritative()) return;
+    if (entryId) {
+      const key = { kind: "codex", id: entryId, phaseId: null } as const;
+      notifyEditorDocument(key, ev, inlineAiPending, reloaded, comparisons);
     }
     if (ev.entityType === "snippet" && ev.entityId) {
       invalidateHistoryForEntity(ev.entityType, ev.entityId);
@@ -473,20 +479,15 @@ async function fanOut(
       );
     }
   }
+
+  flushDraftComparisons(comparisons, isAuthoritative);
 }
 
 async function pollTick(
-  requestedAuthority: FeedAuthority | null = captureFeedAuthority(),
+  authority: FeedAuthority | null = captureFeedAuthority(),
 ): Promise<void> {
-  if (
-    !requestedAuthority ||
-    !isCurrentFeedAuthority(requestedAuthority) ||
-    pollInFlightToken
-  ) {
+  if (!authority || !isCurrentFeedAuthority(authority) || pollInFlightToken)
     return;
-  }
-
-  const authority = requestedAuthority;
   const { projectId } = authority;
   const cursor = state.cursor;
   const inFlightToken = Symbol("external-write-poll");
@@ -494,14 +495,9 @@ async function pollTick(
   const isAuthoritative = (): boolean =>
     pollInFlightToken === inFlightToken && isCurrentFeedAuthority(authority);
 
-  // Everything below runs inside one try/catch. pollTick is fired via
-  // `void pollTick()` in setInterval, so ANY throw here (including the DB reads,
-  // not just fan-out) escapes as a [Global] unhandled rejection. In particular
-  // db_execute can hit ipcQueue's 10s timeout when a native modal dialog blocks
-  // IPC dispatch — e.g. the save dialog at the end of a timelapse export. Swallow
-  // + log and retain state.cursor (only advanced on success) so the next tick
-  // retries the same range instead of crashing the poll or dropping events.
+  // タイマーからの呼出しでは読取も含めて例外を受け、同じ cursor から再試行する。
   try {
+    const owner = proposalOwner();
     const sessionId = getRecorderSessionId();
     let rows = await fetchExternalRows(projectId, cursor, sessionId);
     if (!isAuthoritative()) return;
@@ -513,14 +509,12 @@ async function pollTick(
         // Re-fetch once: events may have landed between the first query and tail read.
         rows = await fetchExternalRows(projectId, cursor, sessionId);
         if (!isAuthoritative()) return;
-        if (rows.length === 0) {
-          state.cursor = tail;
-        }
+        if (rows.length === 0) state.cursor = tail;
       }
       if (rows.length === 0) return;
     }
 
-    await fanOut(rows, projectId, isAuthoritative);
+    await fanOut(rows, projectId, isAuthoritative, owner);
     if (!isAuthoritative()) return;
     state.cursor = rows[rows.length - 1].sequence;
   } catch (err) {
@@ -551,12 +545,17 @@ export async function startExternalWriteFeed(projectId: string): Promise<void> {
   state.timer = setInterval(() => {
     void pollTick(authority);
   }, POLL_MS);
+  startUnseenWriteDelivery(
+    projectId,
+    () => state.cursor,
+    () => isCurrentFeedAuthority(authority),
+  );
 }
 
 /** Stop polling (project switch / workspace close). */
 export function stopExternalWriteFeed(): void {
   state.generation += 1;
-  resetDeniedPolls();
+  resetFeedReadState();
   // The transport read cannot be aborted, but relinquishing this ownership
   // token lets the replacement feed poll immediately. The old tick's finally
   // block cannot clear a newer tick's token.
@@ -578,7 +577,8 @@ export async function processExternalEventsForTest(
   state.projectId = projectId;
   const authority = captureFeedAuthority();
   if (!authority) return;
-  await fanOut(events, projectId, () => isCurrentFeedAuthority(authority));
+  const current = () => isCurrentFeedAuthority(authority);
+  await fanOut(events, projectId, current, proposalOwner());
 }
 
 /** Test hook: run one poll cycle synchronously. */

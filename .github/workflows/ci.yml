@@ -397,7 +397,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag'
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag'
@@ -547,8 +547,11 @@ jobs:
 
       - name: 型チェック
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm exec tsc --noEmit
+
+      - name: TypeScript 7 でも型チェック
+        uses: ./tools/typecheck
 
       - name: Lint
         run: pnpm lint
@@ -561,7 +564,7 @@ jobs:
 
       - name: Web Editor-only production artifact
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm build:web-editor
 
   frontend-unit:
@@ -848,7 +851,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
@@ -946,7 +949,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         if: inputs.source_focused && !inputs.source_audit_compat
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - name: Record source-focused checkout identity
         if: inputs.source_focused
@@ -1125,7 +1128,7 @@ jobs:
       - name: Electron production build
         if: ${{ !inputs.source_focused }}
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # Mastra 移行 MP-3a：製品の bundle（main／preload に @mastra が無い、mastra-agent.cjs は ee の stub を通る）。
@@ -1288,7 +1291,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         if: steps.product-journey-impact.outputs.should_run == 'true'
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: steps.product-journey-impact.outputs.should_run == 'true'
@@ -1304,7 +1307,7 @@ jobs:
       - name: Build native module and production Electron app
         if: steps.product-journey-impact.outputs.should_run == 'true'
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           pnpm napi:build
           pnpm electron:build
@@ -1395,7 +1398,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
@@ -1677,7 +1680,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
@@ -1725,15 +1728,32 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --lib same_path_reopen_does_not_retain_the_previous_active_database
 
-      - name: Build licensed MCP sidecar on Windows
+      - name: Build MCP sidecar on Windows
         run: >-
           cargo build --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-mcp --bin grimodex-mcp --features licensing
+          -p grimodex-mcp --bin grimodex-mcp
 
       - name: Test profile leases on Windows
         run: >-
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --lib profile_lease::
+
+      - name: Test settings file replacement in grimodex-core on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-core --lib atomic_file
+
+      - name: Test settings file replacement in grimodex-ai on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-ai --lib --
+          replace_error_preserves_original_bytes
+          replaces_existing_settings_twice
+
+      - name: Test workspace metadata creation on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-db --lib ensure_workspace_meta
 
       - name: Parse the migration E2E PowerShell script
         shell: pwsh
@@ -1752,7 +1772,7 @@ jobs:
 
       - name: Build Electron JavaScript
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # This job validates electron-builder's two makensis passes, not the
@@ -1782,7 +1802,7 @@ jobs:
           }
 
   electron-macos-codex:
-    name: Electron macOS (Codex launch unit test / licensed MCP build)
+    name: Electron macOS (Codex launch unit test / MCP build)
     needs: [changes]
     if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.windows != 'false' }}
     runs-on: macos-15
@@ -1817,7 +1837,7 @@ jobs:
       - name: Set up Rust on macOS
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - name: Cache Rust builds on macOS
         uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
@@ -1825,10 +1845,10 @@ jobs:
           workspaces: src-tauri
           key: mcp-macos-profile-lease
 
-      - name: Build licensed MCP sidecar on macOS
+      - name: Build MCP sidecar on macOS
         run: >-
           cargo build --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-mcp --bin grimodex-mcp --features licensing
+          -p grimodex-mcp --bin grimodex-mcp
 
   electron-native:
     name: Electron native (N-API / release features / MCP)
@@ -1890,7 +1910,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           components: clippy
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
@@ -1924,28 +1944,38 @@ jobs:
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-development-tests'"
         run: pnpm --dir electron/native/grimodex-node test
 
-      - name: Check both release-only native features
+      - name: Check the release native configuration
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
         run: >-
           cargo check
           --manifest-path electron/native/grimodex-node/Cargo.toml
-          --features licensing,legacy-keyring-migration
+          --features legacy-keyring-migration
 
-      - name: Clippy both release-only native features
+      - name: Clippy the release native configuration
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
         run: >-
           cargo clippy
           --manifest-path electron/native/grimodex-node/Cargo.toml
           --all-targets
-          --features licensing,legacy-keyring-migration
+          --features legacy-keyring-migration
           -- -D warnings
 
-      - name: Test both release-only native features
+      - name: Test the release native configuration
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-tests'"
+        run: >-
+          cargo test
+          --manifest-path electron/native/grimodex-node/Cargo.toml
+          --features legacy-keyring-migration
+
+      # Distribution builds leave `licensing` off. These unit tests exist only
+      # with `licensing` on, so this step also keeps that configuration building.
+      - name: Test the native license modes with licensing
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-tests'"
         run: >-
           cargo test
           --manifest-path electron/native/grimodex-node/Cargo.toml
           --features licensing,legacy-keyring-migration
+          --lib license_mode
 
       - name: Test licensed MCP sidecar
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-licensed-mcp'"
@@ -2049,7 +2079,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           components: clippy
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
@@ -2237,8 +2267,10 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest","windows-latest"]' || ((inputs.canonical_profile == 'c-query-practical' || inputs.canonical_profile == 'c-query-lifecycle' || github.event_name == 'pull_request' || needs.changes.outputs.cquery_cross_os == 'false') && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]')) }}
     runs-on: ${{ matrix.os }}
     # The macOS leg spends most of its time in the release build; it took 43 to
-    # 45 minutes and once ran out of time (2026-11-29). Only macOS gets 60.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 45 }}
+    # 45 minutes and ran out of time on 2026-11-29 (limit 45) and 2026-12-29
+    # (limit 60), so macOS gets 90. The Windows leg takes 36 to 37 minutes when
+    # it passes and ran out of time more than once on 2026-12-30, so it gets 60.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || matrix.os == 'windows-latest' && 60 || 45 }}
     steps:
       - name: Validate standalone C-query worker selection
         if: inputs.canonical_profile
@@ -2268,7 +2300,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
@@ -2379,7 +2411,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:

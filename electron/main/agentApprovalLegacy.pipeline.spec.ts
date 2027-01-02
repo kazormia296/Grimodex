@@ -645,7 +645,11 @@ async function openFixture() {
         "SELECT status, terminal_reason, interrupt_reason FROM agent_runs WHERE project_id = ? AND origin_assistant_message_id = ?",
         [projectId, assistantMessageId],
       );
-    async function expectInterrupted(interactionId: string, reason: string) {
+    async function expectInterrupted(
+      interactionId: string,
+      reason: string,
+      status: "pending" | "cancelled" = "pending",
+    ) {
       expect(await runState()).toEqual([
         {
           status: "interrupted",
@@ -654,7 +658,7 @@ async function openFixture() {
         },
       ]);
       expect(await interaction(interactionId)).toEqual([
-        { status: "pending", resolution: null },
+        { status, resolution: null },
       ]);
     }
     async function expectClosed(
@@ -839,6 +843,23 @@ async function openFixture() {
     }
   }
 
+  /** ほかの作品を開いている間に、この作品の承認の行を読む。 */
+  async function storedInteraction(interactionId: string) {
+    const db = await openSqliteInChildProcess(
+      path.join(workspacePath, "grimodex.db"),
+      { readOnly: true },
+    );
+    try {
+      return await db
+        .prepare(
+          "SELECT status, resolution FROM agent_run_interactions WHERE interaction_id = ?",
+        )
+        .all(interactionId);
+    } finally {
+      await db.close();
+    }
+  }
+
   async function expectNewConversationCommit() {
     // The interrupted run still owns its conversation.
     const id = randomUUID();
@@ -858,6 +879,7 @@ async function openFixture() {
     workspacePath,
     win,
     rows,
+    storedInteraction,
     changed,
     replies,
     invoke,
@@ -1212,6 +1234,7 @@ it("creates an event, updates it and sets its participants through approval gran
       fields: expect.arrayContaining([
         {
           field: "title",
+          owner: "ai",
           before: { kind: "text", text: initial.title },
           after: { kind: "text", text: edit.title },
         },
@@ -1361,13 +1384,19 @@ it("settles a pending approval without a grant across a workspace switch and reo
   expect(await approval.result()).toEqual({ kind: "aborted" });
   expect(await opening).toMatchObject({ ok: true, value: { status: "ready" } });
   await turn.expectClosed(approval, "suspended");
+  const { interactionId } = approval.target;
+  expect(await fixture.storedInteraction(interactionId)).toEqual([
+    { status: "pending", resolution: null },
+  ]);
   expect(
     await fixture.invoke("open_workspace", { path: fixture.workspacePath }),
   ).toMatchObject({ ok: true });
   await turn.expectClosed(approval, "suspended");
+  // 作品を開き直すと、残った承認待ちは閉じる。中断の理由は変わらない。
   await turn.expectInterrupted(
-    approval.target.interactionId,
+    interactionId,
     "workspace_switched",
+    "cancelled",
   );
   await expect(turn.write()).resolves.toMatchObject({ ok: false });
   await fixture.expectForeshadows();

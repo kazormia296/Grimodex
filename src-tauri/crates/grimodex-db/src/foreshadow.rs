@@ -207,7 +207,7 @@ where
     })
 }
 
-fn json_pointer_segment(value: &str) -> String {
+pub(crate) fn json_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 
@@ -435,6 +435,41 @@ fn load_canonical_foreshadow_snapshot_in_tx(
     id: &str,
 ) -> anyhow::Result<Value> {
     crate::canonical_feed_snapshots::canonical_foreshadow_snapshot(conn, project_id, id)
+}
+
+/// 親の回収（場面・範囲・確認済み）。値の変化を見るために使う。
+pub(crate) type ParentPayoffValues = (Option<String>, Option<i64>, Option<i64>, i64);
+
+pub(crate) fn parent_payoff_values(
+    conn: &Connection,
+    foreshadow_id: &str,
+) -> anyhow::Result<ParentPayoffValues> {
+    Ok(conn.query_row(
+        "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, payoff_confirmed
+           FROM foreshadows WHERE id = ?1",
+        params![foreshadow_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?)
+}
+
+/// 親の回収の値が変わった時、移行で作った写しの legacy-payoff 行を消す。
+/// 復元を繰り返しても写しの番号は元のまま。結びのある行と別の伏線の行には触れない。
+pub(crate) fn drop_legacy_payoff_row(conn: &Connection, foreshadow_id: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM foreshadow_payoffs WHERE foreshadow_id = ?1
+           AND id IN (
+             WITH RECURSIVE originals(id, project_id) AS (
+               SELECT id, project_id FROM foreshadows WHERE id=?1 UNION
+               SELECT m.original_id, m.project_id FROM trash_restored_ids m
+                 JOIN originals o ON m.new_id=o.id AND m.project_id=o.project_id
+                WHERE m.kind='foreshadow'
+             ) SELECT 'legacy-payoff:' || id FROM originals
+           )
+           AND NOT EXISTS (SELECT 1 FROM foreshadow_setup_payoff_links
+                            WHERE payoff_id = foreshadow_payoffs.id)",
+        [foreshadow_id],
+    )?;
+    Ok(())
 }
 
 /// Publish a child aggregate mutation through the root OCC token. The caller
@@ -830,16 +865,34 @@ fn in_placeholders(count: usize) -> String {
         .join(", ")
 }
 
-fn fetch_setup_label_rows(db: &Database, foreshadow_ids: &[String]) -> anyhow::Result<Vec<Value>> {
+const SETUP_NODE_VISIBLE_TO_AI: &str =
+    "(tn.node_type <> 'note' OR COALESCE(tn.context_mode, 'mentioned') \
+     IN ('always', 'mentioned', 'suppress'))";
+
+fn fetch_setup_label_rows(
+    db: &Database,
+    foreshadow_ids: &[String],
+    for_ai: bool,
+) -> anyhow::Result<Vec<Value>> {
     if foreshadow_ids.is_empty() {
         return Ok(vec![]);
     }
     let placeholders = in_placeholders(foreshadow_ids.len());
     let params: Vec<Value> = foreshadow_ids.iter().cloned().map(Value::String).collect();
+    // MCP の一覧と同じく、参照先があるときだけ除外・アーカイブを判定する。
+    let filter = if for_ai {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM tree_nodes tn \
+             WHERE tn.id = foreshadow_setups.scene_id \
+               AND (tn.archived_at IS NOT NULL OR NOT {SETUP_NODE_VISIBLE_TO_AI}))"
+        )
+    } else {
+        String::new()
+    };
     let setup_rows = db.execute(
         &format!(
             "SELECT foreshadow_id, is_orphan, strength, ai_strength, ai_reasoning \
-             FROM foreshadow_setups WHERE foreshadow_id IN ({placeholders})"
+             FROM foreshadow_setups WHERE foreshadow_id IN ({placeholders}){filter}"
         ),
         &params,
         "all",
@@ -1345,11 +1398,15 @@ pub fn update_with_renderer_authority(
             if let Some(scene_id) = effective_scene_id.as_deref() {
                 validate_payoff_scene_ownership(conn, &project_id, scene_id)?;
             }
+            let payoff_before = parent_payoff_values(conn, &id)?;
             Database::execute_with_conn(conn, &sql, &params, "run")?;
             anyhow::ensure!(
                 conn.changes() == 1,
                 "FORESHADOW_VERSION_MISMATCH: expected version {base_version}"
             );
+            if parent_payoff_values(conn, &id)? != payoff_before {
+                drop_legacy_payoff_row(conn, &id)?;
+            }
             let rows = Database::execute_with_conn(
                 conn,
                 "SELECT * FROM foreshadows WHERE id = ?",
@@ -1618,9 +1675,14 @@ pub fn delete_with_renderer_authority(
                 chrono::Utc::now().timestamp_millis(),
             )?;
 
+            let link_count: usize = ["setups", "payoffs", "codexEntryIds"]
+                .iter()
+                .map(|field| before[*field].as_array().map_or(0, Vec::len))
+                .sum();
             Ok(serde_json::json!({
                 "entityId": id,
                 "projectId": project_id,
+                "linkCount": link_count,
                 "version": current_version,
                 "changeEventUid": event_uid,
                 "undoJournalId": undo_id,
@@ -1682,15 +1744,50 @@ pub fn list_with_labels(
     })
 }
 
+/// 外側の `foreshadows` は `f`。除外・参照切れの仕掛けがなければ、仕掛けなしも含めて表示する。
+/// ある場合は、同じ作品の有効な仕掛けが別にあるときだけ表示する。
+pub const FORESHADOW_VISIBLE_TO_AI: &str = "\
+(NOT EXISTS (
+    SELECT 1 FROM foreshadow_setups vs
+    WHERE vs.foreshadow_id = f.id
+      AND NOT EXISTS (
+        SELECT 1 FROM tree_nodes vn
+        WHERE vn.id = vs.scene_id
+          AND (vn.node_type <> 'note'
+               OR COALESCE(vn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))))
+  OR EXISTS (
+    SELECT 1 FROM foreshadow_setups vs
+    JOIN tree_nodes vn ON vn.id = vs.scene_id
+    WHERE vs.foreshadow_id = f.id
+      AND vs.is_orphan = 0
+      AND vn.project_id = f.project_id
+      AND vn.archived_at IS NULL
+      AND (vn.node_type <> 'note'
+           OR COALESCE(vn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))))";
+
+pub fn is_visible_to_ai(conn: &Connection, project_id: &str, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM foreshadows f
+             WHERE f.project_id = ?1 AND f.id = ?2 AND {FORESHADOW_VISIBLE_TO_AI})"
+        ),
+        [project_id, id],
+        |row| row.get(0),
+    )
+}
+
 /// Open (unresolved) foreshadows + setup label rows in one DB lock acquisition.
 pub fn list_open_for_context(
     db: &Database,
     project_id: String,
 ) -> anyhow::Result<ForeshadowListWithLabelsResponse> {
     let foreshadow_rows = db.execute(
-        "SELECT id, title, intent, load_bearing, version, payoff_confirmed, abandoned, updated_at \
-         FROM foreshadows \
-         WHERE project_id = ? AND payoff_confirmed = 0 AND abandoned = 0",
+        &format!(
+            "SELECT id, title, intent, load_bearing, version, payoff_confirmed, abandoned, updated_at \
+             FROM foreshadows f \
+             WHERE project_id = ? AND payoff_confirmed = 0 AND abandoned = 0 \
+               AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         &[Value::String(project_id)],
         "all",
     )?;
@@ -1710,7 +1807,7 @@ pub fn list_open_for_context(
                 .map(str::to_owned)
         })
         .collect();
-    let setups = fetch_setup_label_rows(db, &ids)?;
+    let setups = fetch_setup_label_rows(db, &ids, true)?;
     Ok(ForeshadowListWithLabelsResponse {
         foreshadows,
         setups,
@@ -1754,17 +1851,21 @@ pub fn get_scene_context(
     scene_id: String,
 ) -> anyhow::Result<ForeshadowSceneContextResponse> {
     let setup_rows = db.execute(
-        "SELECT DISTINCT f.title AS title, f.intent AS intent \
-         FROM foreshadow_setups fs \
-         INNER JOIN foreshadows f ON fs.foreshadow_id = f.id \
-         WHERE fs.scene_id = ? AND f.abandoned = 0",
+        &format!(
+            "SELECT DISTINCT f.title AS title, f.intent AS intent \
+             FROM foreshadow_setups fs \
+             INNER JOIN foreshadows f ON fs.foreshadow_id = f.id \
+             WHERE fs.scene_id = ? AND f.abandoned = 0 AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         &[Value::String(scene_id.clone())],
         "all",
     )?;
     let payoff_rows = db.execute(
-        "SELECT f.id AS id, f.title AS title, f.intent AS intent \
-         FROM foreshadows f \
-         WHERE f.payoff_scene_id = ? AND f.abandoned = 0",
+        &format!(
+            "SELECT f.id AS id, f.title AS title, f.intent AS intent \
+             FROM foreshadows f \
+             WHERE f.payoff_scene_id = ? AND f.abandoned = 0 AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         &[Value::String(scene_id.clone())],
         "all",
     )?;
@@ -1783,8 +1884,7 @@ pub fn get_scene_context(
                  FROM foreshadow_setups fs \
                  INNER JOIN tree_nodes tn ON fs.scene_id = tn.id \
                  WHERE fs.foreshadow_id IN ({placeholders}) \
-                   AND (tn.node_type <> 'note' OR COALESCE(tn.context_mode, 'mentioned') \
-                        IN ('always', 'mentioned', 'suppress'))"
+                   AND {SETUP_NODE_VISIBLE_TO_AI}"
             ),
             &params,
             "all",
@@ -1831,7 +1931,7 @@ pub fn list_by_codex_entry(
         "all",
     )?;
     let foreshadows: Vec<Value> = foreshadow_rows.into_iter().map(Value::Object).collect();
-    let setups = fetch_setup_label_rows(db, &ids)?;
+    let setups = fetch_setup_label_rows(db, &ids, false)?;
     Ok(ForeshadowListWithLabelsResponse {
         foreshadows,
         setups,
@@ -1903,7 +2003,7 @@ pub fn get_chapter_stats(
         &related_params,
         "all",
     )?;
-    let related_setups = fetch_setup_label_rows(db, &related_ids)?;
+    let related_setups = fetch_setup_label_rows(db, &related_ids, false)?;
     Ok(ForeshadowChapterStatsBundle {
         scenes: scenes.into_iter().map(Value::Object).collect(),
         setups_on_scenes: setups_on_scenes.into_iter().map(Value::Object).collect(),
@@ -2138,6 +2238,97 @@ pub fn get(db: &Database, id: String) -> anyhow::Result<Value> {
     Ok(Value::Object(detail))
 }
 
+/// 伏線と Codex の項目の紐づけを 1 件書く。既にあれば書かずに false。
+fn insert_codex_link_in_tx(
+    conn: &Connection,
+    foreshadow_id: &str,
+    codex_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO foreshadow_codex_links
+        (foreshadow_id, codex_entry_id) VALUES (?1, ?2)",
+        params![foreshadow_id, codex_id],
+    )? == 1)
+}
+
+// ProseMirror の doc.content.size。文書自身の両端は含めず、空の段落にも両端がある。
+fn payoff_document_size(content: &str) -> Option<i64> {
+    fn node_size(node: &Value) -> Option<i64> {
+        let kind = node["type"].as_str()?;
+        if kind == "text" {
+            return Some(grimodex_core::pm_text::utf16_text_len(
+                node["text"].as_str()?,
+            ));
+        }
+        let Some(children) = node.get("content") else {
+            return Some(match kind {
+                "doc" => 0,
+                "paragraph" | "heading" | "codeBlock" | "sceneBeat" => 2,
+                _ => 1,
+            });
+        };
+        let ends = if kind == "doc" { 0 } else { 2 };
+        children
+            .as_array()?
+            .iter()
+            .try_fold(ends, |size, child| Some(size + node_size(child)?))
+    }
+    let doc: Value = serde_json::from_str(content).ok()?;
+    if doc["type"] != "doc" {
+        return None;
+    }
+    node_size(&doc)
+}
+
+pub(crate) fn payoff_fits_document(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> rusqlite::Result<bool> {
+    if validate_payoff_anchor(Some(scene), from, to).is_err() {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT content FROM tree_nodes WHERE project_id=?1 AND id=?2 AND node_type IN ('scene','note')",
+        [project, scene],
+        |row| {
+            let Some(end) = to else { return Ok(true) };
+            Ok(row.get_ref(0)?.as_str().ok().and_then(payoff_document_size)
+                .is_some_and(|size| end <= size))
+        },
+    )
+    .optional()
+    .map(|fits| fits.unwrap_or(false))
+}
+
+pub(crate) fn restore_payoff_scene_in_tx(
+    conn: &Connection,
+    project: &str,
+    foreshadow: &str,
+    scene: &str,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE foreshadows SET payoff_scene_id=?1, payoff_from_pos=?4, payoff_to_pos=?5
+          WHERE id=?2 AND project_id=?3 AND payoff_scene_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM foreshadow_payoffs WHERE foreshadow_id=?2 AND is_primary<>0 AND scene_id<>?1)",
+        params![scene, foreshadow, project, from, to],
+    )
+}
+
+/// 項目の復元で紐づけを 1 件戻す。削除で紐づけが消える時と同じく伏線の版は変えないので、
+/// 削除の前に積んだ取り消しはそのまま当たる。呼び手は、伏線が同じ作品にあることを確かめる。
+pub(crate) fn restore_codex_link_in_tx(
+    conn: &Connection,
+    foreshadow_id: &str,
+    codex_id: &str,
+) -> anyhow::Result<bool> {
+    insert_codex_link_in_tx(conn, foreshadow_id, codex_id)
+}
+
 pub fn link_codex(db: &Database, payload: ForeshadowCodexLinkPayload) -> anyhow::Result<Value> {
     link_codex_with_context(db, payload, None)
 }
@@ -2204,11 +2395,7 @@ fn link_codex_with_context(
                 "foreshadow Codex link cannot cross projects"
             );
             let before = load_foreshadow_row_in_tx(conn, &payload.foreshadow_id)?;
-            let changed = conn.execute(
-                "INSERT OR IGNORE INTO foreshadow_codex_links
-                (foreshadow_id, codex_entry_id) VALUES (?1, ?2)",
-                params![payload.foreshadow_id, payload.codex_id],
-            )? == 1;
+            let changed = insert_codex_link_in_tx(conn, &payload.foreshadow_id, &payload.codex_id)?;
             let result = finish_foreshadow_child_write(
                 conn,
                 &payload.foreshadow_id,
@@ -2545,7 +2732,7 @@ fn setup_create_ai_with_context(
                 }
             }
             validate_setup_anchor_ownership(conn, &input.foreshadow_id, &input.scene_id)?;
-            let semantic_key = setup_semantic_key_for_upsert(
+            let mut semantic_key = setup_semantic_key_for_upsert(
                 &input.id,
                 &input.foreshadow_id,
                 &input.scene_id,
@@ -2553,6 +2740,38 @@ fn setup_create_ai_with_context(
                 input.to_pos,
                 existing.as_ref().map(|(_, _, key, ..)| key.as_str()),
             );
+            // A setup that is in the body refuses another one on the same words,
+            // whichever of them holds the natural key. An orphan keeps the
+            // position it had and refuses nothing.
+            let moves = existing.as_ref().is_none_or(|(_, _, _, from, to, _)| {
+                (*from, *to) != (input.from_pos, input.to_pos)
+            });
+            let in_body: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM foreshadow_setups
+                  WHERE foreshadow_id = ?1 AND scene_id = ?2 AND from_pos = ?3
+                    AND to_pos = ?4 AND id <> ?5 AND is_orphan = 0)",
+                params![
+                    input.foreshadow_id,
+                    input.scene_id,
+                    input.from_pos,
+                    input.to_pos,
+                    input.id
+                ],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !(moves && in_body),
+                "the foreshadow already has a setup at this position"
+            );
+            let held_by_orphan: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM foreshadow_setups
+                  WHERE semantic_key = ?1 AND id <> ?2 AND is_orphan <> 0)",
+                params![semantic_key, input.id],
+                |row| row.get(0),
+            )?;
+            if held_by_orphan {
+                semantic_key = format!("{semantic_key}#dup:{}", input.id);
+            }
             let changed = existing.as_ref().is_none_or(
                 |(_, _, existing_key, existing_from, existing_to, existing_orphan)| {
                     *existing_from != input.from_pos
@@ -2811,7 +3030,9 @@ fn resolve_orphan_with_context(
                 },
             )
         }
-        "delete" => run_atomic_foreshadow_mutation(
+        // "discard" is the list's button for an orphan. "delete" also undoes an
+        // adoption, where the setup is still in the body.
+        "delete" | "discard" => run_atomic_foreshadow_mutation(
             db,
             IdempotencyRequest {
                 domain: "foreshadow.orphan.resolve",
@@ -2821,14 +3042,14 @@ fn resolve_orphan_with_context(
             },
             &payload.project_id,
             |conn| {
-                let foreshadow_id: Option<String> = conn
+                let existing: Option<(String, i64)> = conn
                     .query_row(
-                        "SELECT foreshadow_id FROM foreshadow_setups WHERE id = ?1",
+                        "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE id = ?1",
                         params![payload.setup_id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                let Some(foreshadow_id) = foreshadow_id else {
+                let Some((foreshadow_id, is_orphan)) = existing else {
                     return Ok(serde_json::json!({ "setupId": null, "foreshadow": null }));
                 };
                 let before = load_foreshadow_row_in_tx(conn, &foreshadow_id)?;
@@ -2836,6 +3057,11 @@ fn resolve_orphan_with_context(
                     before.get("project_id").and_then(Value::as_str)
                         == Some(payload.project_id.as_str()),
                     "foreshadow orphan delete cannot cross projects"
+                );
+                // The list may be older than a save that found the mark again.
+                anyhow::ensure!(
+                    payload.action != "discard" || is_orphan != 0,
+                    "FORESHADOW_SETUP_NOT_ORPHANED: the setup is in the body"
                 );
                 let changed = conn.execute(
                     "DELETE FROM foreshadow_setups WHERE id = ?1",
@@ -3316,6 +3542,7 @@ fn save_anchors_for_scene_with_context(
                 ],
             )? == 1;
                 if changed {
+                    drop_legacy_payoff_row(conn, &payoff.foreshadow_id)?;
                     changed_roots.insert(payoff.foreshadow_id.clone());
                     changed_paths
                         .entry(payoff.foreshadow_id.clone())
@@ -3556,6 +3783,8 @@ pub fn load_anchors_for_scene(
 mod tests {
     use super::*;
 
+    mod ai_visibility;
+    mod legacy_payoff_clear;
     mod note_compatibility;
     mod undo_adjacent;
 
@@ -5477,6 +5706,58 @@ mod tests {
             .expect("load setup after rejected collision");
         assert_eq!(after_collision[0]["from_pos"], Value::Number(6.into()));
         assert_eq!(after_collision[0]["to_pos"], Value::Number(10.into()));
+    }
+
+    #[test]
+    fn setup_create_ai_ignores_the_position_an_orphan_still_holds() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let foreshadow_id = insert_foreshadow(&db, &project_id);
+        let scene_id = insert_scene(&db, &project_id);
+        insert_setup(&db, &foreshadow_id, &scene_id, 1, 5, true);
+        let setups = || {
+            db.execute(
+                "SELECT * FROM foreshadow_setups ORDER BY is_orphan DESC",
+                &[],
+                "all",
+            )
+            .expect("load the setups")
+        };
+        let orphan = setups().remove(0);
+        let adopt = |id: &str, version: i64| {
+            let mut input = setup_create_ai_input(&project_id, id, &foreshadow_id, &scene_id, 1, 5);
+            input.base_version = version;
+            setup_create_ai(&db, input)
+        };
+
+        adopt("again", 0).expect("adopt the same words again");
+        let after = setups();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], orphan, "the orphan stays as it was");
+        let natural_key = setup_semantic_key(&foreshadow_id, &scene_id, 1, 5);
+        assert_eq!(after[1]["semantic_key"], format!("{natural_key}#dup:again"));
+
+        // The words have a live setup now, as if the orphan were not there.
+        let error = adopt("twice", 1).expect_err("the same words twice");
+        assert!(
+            error.to_string().contains("already has a setup"),
+            "{error:#}"
+        );
+        assert_eq!(setups(), after);
+
+        // The orphan is gone and its key is free. The words are still taken.
+        db.execute(
+            "DELETE FROM foreshadow_setups WHERE is_orphan <> 0",
+            &[],
+            "run",
+        )
+        .expect("drop the orphan");
+        let error = adopt("thrice", 1).expect_err("the same words after the orphan left");
+        assert!(
+            error.to_string().contains("already has a setup"),
+            "{error:#}"
+        );
+        assert_eq!(setups(), after[1..]);
     }
 
     #[test]

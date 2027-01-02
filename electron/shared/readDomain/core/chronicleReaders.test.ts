@@ -63,6 +63,7 @@ const EVENT_ROW = {
   start_granularity: "day",
   end_granularity: "none",
   precision: "exact",
+  date_origin: "app-provisional",
   kind: "generic",
   secret: 1,
   reveal_scene_id: null,
@@ -155,6 +156,9 @@ describe("readEvents (the renderer's read)", () => {
     const rows = await readEvents(createCoreReadDb(a.client), "p1");
     await readEventsFailClosed(createCoreReadDb(b.client), "p1");
     expect(a.captured[0]!.sql).toBe(b.captured[0]!.sql);
+    expect(selectColumns(a.captured[0]!.sql)).toContain("date_origin");
+    expect(rows[0]).not.toHaveProperty("dateOrigin");
+    expect(rows[0]).not.toHaveProperty("date_origin");
     expect(rows.map((r) => [r.id, r.secret])).toEqual([
       ["ev-1", true],
       ["ev-2", false],
@@ -232,15 +236,16 @@ describe("readEventParticipantsForProject", () => {
 describe("readSceneEventsForProject", () => {
   const ROW = { scene_id: "s1", event_id: "ev-1" };
 
-  it("joins events and scopes by events.project_id, selecting the two bridge columns", async () => {
-    const { client, captured } = clientAnswering([ROW]);
+  it("joins events and scopes the link kind and ids by events.project_id", async () => {
+    const { client, captured } = clientAnswering([{ ...ROW, kind: "touch" }]);
     const rows = await readSceneEventsForProject(
       createCoreReadDb(client),
       "p1",
     );
-    expect(rows).toEqual([{ sceneId: "s1", eventId: "ev-1" }]);
+    expect(rows).toEqual([{ sceneId: "s1", eventId: "ev-1", kind: "touch" }]);
     expect(selectColumns(captured[0]!.sql).sort()).toEqual([
       "event_id",
+      "kind",
       "scene_id",
     ]);
     expect(captured[0]!.sql.toLowerCase()).toContain('inner join "events"');

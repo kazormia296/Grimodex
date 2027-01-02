@@ -4,6 +4,7 @@ import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { Plugin } from "@tiptap/pm/state";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { RubyNode } from "./RubyNode";
 import {
   createTrashBinCapturePlugin,
   META_ORIGIN,
@@ -28,7 +29,7 @@ import type {
 
 function createTestEditor(content: string, origin: TrashOrigin | null) {
   const editor = new Editor({
-    extensions: [StarterKit, AuthorshipMark],
+    extensions: [StarterKit, AuthorshipMark, RubyNode],
     content,
   });
   editor.registerPlugin(createTrashBinCapturePlugin());
@@ -46,6 +47,12 @@ function createTestEditor(content: string, origin: TrashOrigin | null) {
 
 function deleteRange(editor: Editor, from: number, to: number) {
   editor.view.dispatch(editor.state.tr.delete(from, to));
+}
+
+function pendingQueue(): TextFragmentPayload[] {
+  return useTrashBinStore
+    .getState()
+    .pendingQueue.map((p) => p.data.payload as TextFragmentPayload);
 }
 
 function pendingTexts(): string[] {
@@ -244,6 +251,46 @@ describe("TrashBinCapturePlugin", () => {
     // バッファには入っているが、500ms 経って flush されると 2 文字未満で破棄
     vi.advanceTimersByTime(600);
     expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+    editor.destroy();
+  });
+
+  it("ルビの親文字は読みを span に残し、読みの無い文字には欄を書かない", () => {
+    vi.useFakeTimers();
+    const editor = createTestEditor(
+      '<p>前<ruby data-base="山田" data-annotation="やまだ">山田<rt>やまだ</rt></ruby></p>',
+      { kind: "scene", id: "s1" },
+    );
+    deleteRange(editor, 0, editor.state.doc.content.size);
+    vi.advanceTimersByTime(600);
+    const spans = pendingQueue()[0]?.spans ?? [];
+    expect(spans.find((s) => s.text === "山田")).toMatchObject({
+      ruby: "やまだ",
+    });
+    const plain = spans.find((s) => s.text === "前");
+    expect(plain).toBeDefined();
+    expect(plain && "ruby" in plain).toBe(false);
+    editor.destroy();
+  });
+
+  it("印の混ざるルビは、文字ごとの印の控えも span に残す", () => {
+    vi.useFakeTimers();
+    const kept = [
+      { length: 1, attrs: { source: "ai", model: "m1" } },
+      { length: 1, attrs: null },
+    ];
+    const editor = createTestEditor("<p></p>", { kind: "scene", id: "s1" });
+    editor.commands.insertContent({
+      type: "ruby",
+      attrs: { base: "霧島", annotation: "きりしま", baseAuthorship: kept },
+      marks: [{ type: "authorship", attrs: { source: "ai", model: "m1" } }],
+    });
+    deleteRange(editor, 0, editor.state.doc.content.size);
+    vi.advanceTimersByTime(600);
+    expect(pendingQueue()[0]?.spans?.[0]).toMatchObject({
+      text: "霧島",
+      ruby: "きりしま",
+      rubyAuthorship: kept,
+    });
     editor.destroy();
   });
 

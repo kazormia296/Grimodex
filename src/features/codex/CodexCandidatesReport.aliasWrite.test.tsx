@@ -6,6 +6,7 @@ import { render, screen, waitFor, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import i18next from "i18next";
 import { toast } from "sonner";
+import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
 
 const extractCandidates = vi.hoisted(() => vi.fn());
 vi.mock("./candidateExtractor", () => ({
@@ -120,6 +121,34 @@ describe("候補の別名登録は、読み直した版で、実の SQLite に�
     expect(fx.row(ENTRY)!.version).toBe(3);
   });
 
+  it("別名の登録の保存は、保存の待ちに載る", async () => {
+    await useCodexStore.getState().loadEntries();
+    let finish!: () => void;
+    const previousUpdate = useCodexStore.getState().update;
+    const update = vi.fn(
+      () =>
+        new Promise<{ persisted: boolean; version: number }>((resolve) => {
+          finish = () => resolve({ persisted: false, version: 0 });
+        }),
+    );
+    useCodexStore.setState({ update });
+    try {
+      await clickRegisterAliasFor("ライカ嬢");
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      let settled = false;
+      const waiting = awaitPendingEditorWrites().then(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(settled).toBe(false);
+      finish();
+      await waiting;
+      expect(settled).toBe(true);
+    } finally {
+      useCodexStore.setState({ update: previousUpdate });
+    }
+  });
+
   it("登録の後、書いた版を同じ項目を開いている画面へ知らせる", async () => {
     await useCodexStore.getState().loadEntries();
     const peer = createEditorInstanceId("codex-candidates-alias-peer");
@@ -167,5 +196,33 @@ describe("候補の別名登録は、読み直した版で、実の SQLite に�
     expect(aliasesInDb()).toEqual(["リン", "ライカ嬢"]);
     await useGlobalHistoryStore.getState().undo();
     expect(aliasesInDb()).toEqual(["リン"]);
+  });
+  it("数値の別名は消えず、そのまま残す", async () => {
+    await useCodexStore.getState().loadEntries();
+    fx.externalWrite(ENTRY, { aliases: '["リン",1]' });
+
+    await clickRegisterAliasFor("ライカ嬢");
+
+    await waitFor(() => expect(aliasesInDb()).toEqual(["リン", 1, "ライカ嬢"]));
+  });
+
+  it("読めない別名の列は書き換えない", async () => {
+    await useCodexStore.getState().loadEntries();
+    fx.externalWrite(ENTRY, { aliases: "[" });
+
+    await clickRegisterAliasFor("ライカ嬢");
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledOnce());
+    expect(fx.log).toEqual([]);
+    expect(fx.row(ENTRY)!.aliases).toBe("[");
+    expect(fx.row(ENTRY)!.version).toBe(2);
+  });
+  it("数値の別名は数値のまま残り、新しい別名だけを末尾に足す", async () => {
+    await useCodexStore.getState().loadEntries();
+    fx.externalWrite(ENTRY, { aliases: '["別名",1]' });
+
+    await clickRegisterAliasFor("新");
+
+    await waitFor(() => expect(aliasesInDb()).toEqual(["別名", 1, "新"]));
   });
 });

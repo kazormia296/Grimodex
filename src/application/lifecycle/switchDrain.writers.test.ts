@@ -16,7 +16,10 @@ import {
 } from "@/features/editor/pendingSynopsisSaves";
 import { createLoadedTimelapseDescriptor } from "@/features/editor/sceneEditorTransactionPipeline";
 import { readExternalFile } from "@/features/external-mount/api";
-import { forgetDiskContents } from "@/features/external-mount/diskContentBaseline";
+import {
+  forgetDiskContents,
+  rememberDiskContent,
+} from "@/features/external-mount/diskContentBaseline";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import { buildSourceUri } from "@/features/external-mount/sourceUri";
 import {
@@ -233,8 +236,9 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
       key: ["tree-synopsis", node.id].join("\u0000"),
       owner: Symbol("inline-synopsis"),
       value: updated,
-      persist: (value) =>
-        useTreeStore.getState().updateSynopsis(node.id, value),
+      persist: async (value) => {
+        await useTreeStore.getState().updateSynopsis(node.id, value);
+      },
     });
     expect((await getNode(node.id))?.synopsis).toBe("Original synopsis");
 
@@ -299,6 +303,7 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
   it("saves a pending external file and its source timestamp", async () => {
     const rootId = "switch-root";
     const relPath = "scene.md";
+    const writtenMtime = "2020-01-02T00:00:00.000Z";
     let fileContent = `${beforeText}\n`;
     // BrowserMock has no file storage for these two commands.
     installBrowserMock({
@@ -313,7 +318,7 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
             typeof args.content === "string"
           ) {
             fileContent = args.content;
-            return undefined as T;
+            return writtenMtime as T;
           }
         }
         return browser.invoke<T>(command, args);
@@ -332,6 +337,7 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
       content: afterJson,
     });
 
+    rememberDiskContent(scene.id, sourceUri, fileContent);
     scheduleWriteBack(scene.id, sourceUri, afterJson);
     expect(await readExternalFile(rootId, relPath)).toBe(`${beforeText}\n`);
     expect((await getNode(scene.id))?.sourceMtime).toBe(sourceMtime);
@@ -339,8 +345,6 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
     await switchWithPendingWriter();
 
     expect(await readExternalFile(rootId, relPath)).toBe(`${afterText}\n`);
-    expect((await getNode(scene.id))?.sourceMtime).toBe(
-      new Date().toISOString(),
-    );
+    expect((await getNode(scene.id))?.sourceMtime).toBe(writtenMtime);
   });
 });

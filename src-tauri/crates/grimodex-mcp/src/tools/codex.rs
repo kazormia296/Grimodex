@@ -5,10 +5,12 @@ use rmcp::ErrorData;
 use schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::convert::prosemirror_to_markdown;
+use crate::convert::{body_to_markdown, prosemirror_to_markdown};
 use crate::db::{self, CodexEntryFull, CodexFilter};
+use crate::mention_names::MentionNames;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
+use crate::tools::snippets::{is_stored_html, snippet_html_text_named};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListCodexParams {
@@ -65,16 +67,45 @@ pub async fn get_codex_entry(
         ));
     };
 
-    // Convert ProseMirror JSON content/notes to Markdown
+    // 言及の今の名前は、この項目の全部の文字列から id を集めて、一度にまとめて引く。
+    let names = {
+        let mut texts: Vec<&str> = Vec::new();
+        for e in &entries {
+            texts.push(&e.content);
+            if let Some(notes) = &e.notes {
+                texts.push(notes);
+            }
+            for phase in &e.phases {
+                if let Some(text) = &phase.content_override {
+                    texts.push(text);
+                }
+            }
+            for detail in &e.detail_values {
+                if let Some(value) = &detail.value {
+                    texts.push(value);
+                }
+            }
+        }
+        MentionNames::load(&conn, &server.project_id(), &texts)
+    };
+
+    // 本文・注記・フェーズ・詳細値を、AI に渡す平文（Markdown）にする。
     let entries: Vec<serde_json::Value> = entries
         .into_iter()
         .map(|mut e| {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&e.content) {
-                e.content = prosemirror_to_markdown(&v);
-            }
+            // 本文の列（本文・注記・フェーズ）は、オブジェクトなら master と同じ変換を通す。
+            e.content = codex_body_text(&e.content, &names, body_to_markdown);
             if let Some(notes) = &e.notes {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(notes) {
-                    e.notes = Some(prosemirror_to_markdown(&v));
+                e.notes = Some(codex_body_text(notes, &names, prosemirror_to_markdown));
+            }
+            for phase in &mut e.phases {
+                if let Some(text) = &phase.content_override {
+                    phase.content_override = Some(codex_body_text(text, &names, body_to_markdown));
+                }
+            }
+            for detail in &mut e.detail_values {
+                if let Some(text) = &detail.value {
+                    detail.value = Some(codex_value_text(text, &names));
                 }
             }
             serde_json::to_value(e).unwrap_or(serde_json::Value::Null)
@@ -85,6 +116,44 @@ pub async fn get_codex_entry(
     Ok(CallToolResult::success(vec![
         rmcp::model::ContentBlock::text(json),
     ]))
+}
+
+/// 詳細値を AI に渡す平文にする。doc は「オブジェクトで type が doc」の時だけ Markdown にし、
+/// ほかは平文化（保存された HTML）か生のまま返す。
+fn codex_value_text(raw: &str, names: &MentionNames) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
+            names.resolve_doc(&mut v);
+            return body_to_markdown(&v);
+        }
+    }
+    plain_or_raw(raw, names)
+}
+
+/// 本文の列（本文・注記・フェーズ）を AI に渡す平文にする。JSON のオブジェクトは、
+/// 渡された変換（master と同じ）を通す。それ以外は plain_or_raw と同じ。
+fn codex_body_text(
+    raw: &str,
+    names: &MentionNames,
+    to_markdown: fn(&serde_json::Value) -> String,
+) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.is_object() {
+            names.resolve_doc(&mut v);
+            return to_markdown(&v);
+        }
+    }
+    plain_or_raw(raw, names)
+}
+
+/// 保存された HTML は平文にし、末尾の改行を 1 つ落とす。それ以外は生のまま。
+fn plain_or_raw(raw: &str, names: &MentionNames) -> String {
+    if is_stored_html(raw) {
+        let text = snippet_html_text_named(raw, Some(names));
+        text.strip_suffix('\n').map(str::to_string).unwrap_or(text)
+    } else {
+        raw.to_string()
+    }
 }
 
 // ─── Chat executor parity read tools ─────────────────────────────────────────
@@ -339,7 +408,7 @@ pub struct UpdateCodexEntryParams {
     pub summary: Option<String>,
     /// New content as plain Markdown (optional; replaces existing content).
     pub content: Option<String>,
-    /// New tags list (optional; replaces existing tags).
+    /// New tags list (optional; replaces existing tags). Use [] to clear all tags; a non-empty list containing only blank names is rejected.
     pub tags: Option<Vec<String>>,
 }
 
@@ -358,6 +427,14 @@ pub async fn update_codex_entry(
     if !policy.knowledge_write {
         return Err(ErrorData::invalid_params(
             "knowledgeWrite policy is off for this project",
+            None,
+        ));
+    }
+
+    let tags = params.tags.as_deref();
+    if tags.is_some_and(|tags| !tags.is_empty() && tags.iter().all(|tag| tag.trim().is_empty())) {
+        return Err(ErrorData::invalid_params(
+            "tags must contain a non-blank name or be [] to clear all tags",
             None,
         ));
     }
@@ -388,12 +465,48 @@ pub async fn update_codex_entry(
         None
     };
 
-    let content_pm = if let Some(md) = &params.content {
+    let project_id = server.project_id();
+    let request_id = params.request_id.trim();
+    if request_id.is_empty() {
+        return Err(ErrorData::invalid_params(
+            "request_id must not be empty",
+            None,
+        ));
+    }
+    let (content_pm, body_request) = if let Some(md) = &params.content {
         sanitize::validate_content_size(md)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        Some(sanitize::markdown_to_prosemirror(md))
+        let current = {
+            let conn = server.conn.lock().map_err(internal_err)?;
+            db::codex_body_for_update(&conn, &project_id, &params.entry_id).map_err(internal_err)?
+        };
+        let md = sanitize::strip_control_chars(md);
+        use grimodex_db::agent_writes::McpCodexBodyRequest;
+        let request = if let Some((content, version)) = current {
+            let doc = serde_json::from_str::<serde_json::Value>(&content)
+                .ok()
+                .filter(|doc| doc["type"] == "doc")
+                .unwrap_or_else(|| serde_json::json!({"type":"doc"}));
+            McpCodexBodyRequest::Current {
+                version,
+                edit: grimodex_core::codex_body::edit_body(doc, &md),
+            }
+        } else {
+            McpCodexBodyRequest::Missing
+        };
+        // 再送の照合と全文置換には、保存済みの節に依存しない元の要求を渡す。
+        (
+            Some(grimodex_core::codex_body::plain_doc(&md)),
+            Some(request),
+        )
     } else {
-        None
+        let conn = server.conn.lock().map_err(internal_err)?;
+        if db::codex_entry_is_base_hidden(&conn, &project_id, &params.entry_id)
+            .map_err(internal_err)?
+        {
+            return Err(internal_err("Codex entry not found"));
+        }
+        (None, None)
     };
 
     let mut spans = Vec::new();
@@ -412,12 +525,12 @@ pub async fn update_codex_entry(
             lanes.push(Some("summary".to_string()));
         }
     }
-    if let Some(ref c) = content_pm {
-        let content_text_len = grimodex_core::pm_text::pm_doc_text_len(c);
-        if content_text_len > 0 {
+    if let Some(doc) = &content_pm {
+        let len = grimodex_core::pm_text::walk_pm_text_len(doc);
+        if len > 0 {
             spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
                 from_pos: 0,
-                to_pos: content_text_len,
+                to_pos: len,
                 source: "ai".to_string(),
                 model: Some(grimodex_core::writes::LANE_CONTENT_MODEL.to_string()),
                 timestamp: None,
@@ -427,29 +540,7 @@ pub async fn update_codex_entry(
             lanes.push(Some("content".to_string()));
         }
     }
-    let span_ref = if spans.is_empty() {
-        None
-    } else {
-        Some(spans.as_slice())
-    };
-
-    let request_id = params.request_id.trim();
-    if request_id.is_empty() {
-        return Err(ErrorData::invalid_params(
-            "request_id must not be empty",
-            None,
-        ));
-    }
-    let project_id = server.project_id();
-    {
-        let conn = server.conn.lock().map_err(internal_err)?;
-        if db::codex_entry_is_base_hidden(&conn, &project_id, &params.entry_id)
-            .map_err(internal_err)?
-        {
-            return Err(internal_err("Codex entry not found"));
-        }
-    }
-    let write = grimodex_db::agent_writes::agent_codex_update_with_request_impl(
+    let write = grimodex_db::agent_writes::mcp_codex_update_impl(
         &server.conn,
         grimodex_db::agent_writes::AgentCodexUpdatePayload {
             project_id,
@@ -460,7 +551,7 @@ pub async fn update_codex_entry(
             type_slug: None,
             name,
             summary,
-            content: content_pm,
+            content: content_pm.map(|doc| doc.to_string()),
             timelapse_doc_step_coverage: None,
             aliases: aliases_str,
             excluded_aliases: None,
@@ -474,13 +565,23 @@ pub async fn update_codex_entry(
             model: None,
             chat_message_id: None,
             trace_id: None,
-            authorship_spans: span_ref.map(|items| items.to_vec()),
+            authorship_spans: (!spans.is_empty()).then_some(spans),
             authorship_span_lanes: Some(lanes),
         },
-        Some(request_id),
-        params.tags.as_deref(),
+        request_id,
+        tags,
+        body_request,
     )
-    .map_err(internal_err)?;
+    .map_err(|error| {
+        if error.is::<grimodex_db::agent_writes::CodexUpdateVersionConflict>() {
+            ErrorData::internal_error(
+                "version conflict; read the item again and retry with its current version",
+                None,
+            )
+        } else {
+            internal_err(error)
+        }
+    })?;
 
     let json = serde_json::json!({
         "id": params.entry_id,
@@ -551,6 +652,39 @@ mod tests {
             "sess-mcp".to_string(),
             policy,
         )
+    }
+
+    #[tokio::test]
+    async fn attribution_report_counts_ai_summary_written_by_create_codex_entry() {
+        let server = make_writable_server();
+        create_codex_entry(
+            &server,
+            CreateCodexEntryParams {
+                request_id: "create-with-summary".to_string(),
+                type_slug: "character".to_string(),
+                name: "Alice".to_string(),
+                aliases: None,
+                summary: Some("概要テスト".to_string()),
+                content: None,
+                tags: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let conn = server.conn.lock().unwrap();
+        let summary: String = conn
+            .query_row("SELECT summary FROM codex_entries", [], |row| row.get(0))
+            .unwrap();
+        assert!(grimodex_core::summary_document::is_summary_document(
+            &summary
+        ));
+        let counts = grimodex_core::authorship_count::count_json_or_plain(&summary);
+        assert_eq!((counts.ai, counts.total()), (5, 5));
+
+        let report = db::get_attribution_report(&conn, "p1", None).unwrap();
+        let ai = report.by_source.iter().find(|row| row.source == "ai");
+        assert_eq!(ai.map(|r| (r.char_count, r.span_count)), Some((5, 1)));
     }
 
     #[tokio::test]
@@ -687,6 +821,90 @@ mod tests {
                     ('p1', 'codex-entry', 'entry', '/content', 'ai', datetime('now'));",
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_summary_form_create_and_update_mark_document_strings_as_ai_text() {
+        let input = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#;
+        for create in [true, false] {
+            let server = make_writable_server();
+            if create {
+                create_codex_entry(
+                    &server,
+                    CreateCodexEntryParams {
+                        request_id: "summary-create".into(),
+                        type_slug: "character".into(),
+                        name: "Alice".into(),
+                        aliases: None,
+                        summary: Some(input.into()),
+                        content: None,
+                        tags: None,
+                    },
+                )
+                .await
+                .unwrap();
+            } else {
+                seed_updatable_codex_entry(&server, "mentioned");
+                let mut params = codex_update_params("entry");
+                params.summary = Some(input.into());
+                update_codex_entry(&server, params).await.unwrap();
+            }
+            let stored: String = server
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT summary FROM codex_entries", [], |row| row.get(0))
+                .unwrap();
+            let doc: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            let node = &doc["content"][0]["content"][0];
+            assert_eq!(node["text"], input);
+            let marks = node["marks"].as_array().unwrap();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0]["type"], "authorship");
+            assert_eq!(marks[0]["attrs"]["source"], "ai");
+            assert_eq!(
+                grimodex_core::summary_document::summary_plain(&stored),
+                input
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn update_codex_entry_after_ui_tag_change_requires_current_version() {
+        let server = make_writable_server();
+        seed_updatable_codex_entry(&server, "mentioned");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO codex_tags (id, project_id, name) VALUES ('tag', 'p1', 'Lead')",
+                [],
+            )
+            .unwrap();
+        grimodex_db::domain_writes::set_entity_tags(
+            &server.conn,
+            serde_json::from_value(serde_json::json!({
+                "projectId": "p1", "requestId": "tags", "sessionId": "ui", "eventUid": "ui-tags",
+                "entityKind": "codex", "entityId": "entry", "tagIds": ["tag"],
+                "origin": "human", "updatedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = update_codex_entry(&server, codex_update_params("entry"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(
+            error.message,
+            "version conflict; read the item again and retry with its current version"
+        );
+        assert_eq!(error.data, None);
+        let mut retry = codex_update_params("entry");
+        retry.base_version = 2;
+        update_codex_entry(&server, retry).await.unwrap();
     }
 
     #[tokio::test]
@@ -1243,5 +1461,160 @@ mod tests {
             v[0].as_object().unwrap().keys().cloned().collect()
         };
         assert_eq!(keys(&hidden), keys(&none));
+    }
+}
+
+#[cfg(test)]
+mod plain_text_tests {
+    use super::*;
+
+    #[test]
+    fn codex_value_text_reads_a_doc_as_markdown() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#;
+        assert_eq!(codex_value_text(doc, &MentionNames::default()), "本文");
+    }
+
+    #[test]
+    fn codex_value_text_reads_stored_html_as_plain_text() {
+        assert_eq!(codex_value_text("<p>前<b>後</b></p>", &MentionNames::default()), "前後");
+    }
+
+    #[test]
+    fn codex_value_text_keeps_a_plain_value_as_it_is() {
+        for raw in [
+            "12345",
+            "500",
+            "true",
+            "null",
+            "[1,2]",
+            "{\"a\":1}",
+            "\"引用\"",
+            "ただの文",
+        ] {
+            assert_eq!(codex_value_text(raw, &MentionNames::default()), raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod plain_text_read_tests {
+    use super::*;
+    use crate::db::tests::make_simple_db;
+    use crate::db::CodexEntryFull;
+    use rusqlite::params;
+
+    /// 読み取りの口（get_codex_entry）で、項目を 1 つ読む。
+    async fn read_entry(
+        content: &str,
+        notes: Option<&str>,
+        phase: Option<&str>,
+        detail: Option<&str>,
+    ) -> CodexEntryFull {
+        let conn = make_simple_db();
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('p1', 'Novel');
+             INSERT INTO codex_types (id, project_id, slug, label) VALUES ('c', 'p1', 'character', 'Character');
+             INSERT INTO codex_entries (id, project_id, name, type, context_mode) VALUES
+                ('hid', 'p1', '秘密', 'character', 'hidden'),
+                ('vis', 'p1', '太郎', 'character', 'always');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, context_mode, content, notes)
+             VALUES ('e1', 'p1', '名前', 'character', 'always', ?1, ?2)",
+            params![content, notes],
+        )
+        .unwrap();
+        if let Some(value) = detail {
+            conn.execute_batch(
+                "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+                    VALUES ('d1', 'p1', 'character', '師匠', 1);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES ('v1', 'e1', 'd1', ?1)",
+                params![value],
+            )
+            .unwrap();
+        }
+        if let Some(value) = phase {
+            conn.execute(
+                "INSERT INTO codex_entry_phases (id, entry_id, content_override) VALUES ('ph1', 'e1', ?1)",
+                params![value],
+            )
+            .unwrap();
+        }
+        let server = crate::server::GrimodexServer::new(
+            conn,
+            "p1".to_string(),
+            false,
+            true,
+            "test-plain".to_string(),
+            grimodex_core::policy::ParsedAiPolicy::missing().toggles,
+        );
+        let result = get_codex_entry(
+            &server,
+            GetCodexParams {
+                entry_id: Some("e1".to_string()),
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut entries: Vec<CodexEntryFull> =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        entries.remove(0)
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_body_placeholder_reads_as_empty() {
+        // 本文を書いていない項目は保存値が "{}"。AI には空として届く。
+        assert_eq!(read_entry("{}", None, None, None).await.content, "");
+    }
+
+    #[tokio::test]
+    async fn a_number_body_stays_as_it_is() {
+        assert_eq!(read_entry("500", None, None, None).await.content, "500");
+    }
+
+    #[tokio::test]
+    async fn a_number_note_stays_as_it_is() {
+        let entry = read_entry("{}", Some("500"), None, None).await;
+        assert_eq!(entry.notes.as_deref(), Some("500"));
+    }
+
+    #[tokio::test]
+    async fn a_phase_document_reads_as_markdown() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"}]}]}"#;
+        let entry = read_entry("{}", None, Some(doc), None).await;
+        assert_eq!(entry.phases[0].content_override.as_deref(), Some("本文"));
+    }
+
+    #[tokio::test]
+    async fn document_mentions_read_as_current_names_in_every_body_column() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"前"},{"type":"mention","attrs":{"id":"vis","label":"旧名"}},{"type":"mention","attrs":{"id":"hid","label":"秘密"}},{"type":"text","text":"後"}]}]}"#;
+        let entry = read_entry(doc, Some(doc), Some(doc), Some(doc)).await;
+        assert_eq!(entry.content, "前@太郎後");
+        assert_eq!(entry.notes.as_deref(), Some("前@太郎後"));
+        assert_eq!(
+            entry.phases[0].content_override.as_deref(),
+            Some("前@太郎後")
+        );
+        assert_eq!(entry.detail_values[0].value.as_deref(), Some("前@太郎後"));
+    }
+
+    #[tokio::test]
+    async fn a_detail_html_reads_as_plain_text_without_a_hidden_name() {
+        // 非表示の項目への言及の名前は、詳細値の平文に出ない。
+        let html = r#"<p>師匠：<span class="mention" data-type="mention" data-id="hid" data-label="秘密">@秘密</span>、<span class="mention" data-type="mention" data-id="vis" data-label="旧名">@旧名</span></p>"#;
+        let entry = read_entry("{}", None, None, Some(html)).await;
+        let value = entry.detail_values[0].value.clone().unwrap();
+        assert_eq!(value, "師匠：、@太郎");
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_phase_placeholder_reads_as_empty() {
+        let entry = read_entry("{}", None, Some("{}"), None).await;
+        assert_eq!(entry.phases[0].content_override.as_deref(), Some(""));
     }
 }

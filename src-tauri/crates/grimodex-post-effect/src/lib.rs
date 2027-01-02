@@ -11,16 +11,18 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use uuid::Uuid;
 
 use grimodex_ai::{AiProvider, AiSettings};
 use grimodex_db::{read_db_clock, AppError, Database, PinnedWorkspaceDb};
 
 mod audit;
+pub mod send;
 use audit::*;
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ pub trait PostEffectRuntime: Clone + Send + Sync + 'static {
 /// 1 回の post-effect API 呼び出しに必要な値。
 /// role override を使わない effect は model_override=None / role_override=default
 /// を渡すことで、現行 Tauri の非対称な override 契約をそのまま保存する。
+#[derive(Clone, Copy)]
 pub struct PostEffectAiRequest<'a> {
     pub model_override: Option<&'a str>,
     pub role_override: &'a RoleProviderOverride,
@@ -228,6 +231,16 @@ struct PostEffectAbortState {
     /// start 時の pinned DB。workspace switch 後の abort command も開始元 run を
     /// cancel できるよう run_id と一緒に保持する。
     databases: HashMap<String, PinnedWorkspaceDb>,
+    signals: HashMap<String, tokio::sync::watch::Sender<bool>>,
+}
+
+impl PostEffectAbortState {
+    fn mark(&mut self, run_id: &str) {
+        self.aborted.insert(run_id.to_owned());
+        if let Some(signal) = self.signals.get(run_id) {
+            signal.send_replace(true);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -246,14 +259,14 @@ impl PostEffectAbortRegistry {
     }
 
     pub fn request(&self, run_id: &str) {
-        self.lock().aborted.insert(run_id.to_string());
+        self.lock().mark(run_id);
     }
 
     pub fn bind_database(&self, run_id: &str, db: PinnedWorkspaceDb) {
         let mut state = self.lock();
         state.databases.insert(run_id.to_string(), db);
         if state.abort_all_pending {
-            state.aborted.insert(run_id.to_string());
+            state.mark(run_id);
         }
     }
 
@@ -266,7 +279,7 @@ impl PostEffectAbortRegistry {
         let mut state = self.lock();
         let changed = request(state.databases.get(run_id))?;
         if changed {
-            state.aborted.insert(run_id.to_string());
+            state.mark(run_id);
         }
         Ok(changed)
     }
@@ -283,7 +296,9 @@ impl PostEffectAbortRegistry {
         state.abort_all_pending = true;
         let run_ids: Vec<String> = state.databases.keys().cloned().collect();
         let count = run_ids.len();
-        state.aborted.extend(run_ids);
+        for id in run_ids {
+            state.mark(&id);
+        }
         count
     }
 
@@ -304,6 +319,7 @@ impl PostEffectAbortRegistry {
         let mut state = self.lock();
         state.aborted.remove(run_id);
         state.databases.remove(run_id);
+        state.signals.remove(run_id);
     }
 }
 
@@ -361,6 +377,8 @@ pub struct StartPostEffectRunArgs {
     endpoint_id_override: Option<String>,
     prompt_version: String,
     input_hash: String,
+    #[serde(default)]
+    source_guard: Option<SqliteSourceRevisionGuard>,
     /// JSON array of CodexPayloadEntry (consistency のみ; intra では空 JSON array を渡す)
     codex_payload_json: String,
     scene_text: String,
@@ -432,8 +450,7 @@ pub struct StartPostEffectRunMultiArgs {
     endpoint_id_override: Option<String>,
     prompt_version: String,
     input_hash: String,
-    /// Snapshot guard. Required for Impact Review and rejected for every other
-    /// multi-run effect.
+    /// Snapshot guard. Required for Impact Review and accepted for project/folder consistency.
     #[serde(default)]
     source_guard: Option<SqliteSourceRevisionGuard>,
     scenes: Vec<ScenePayload>,
@@ -2473,6 +2490,18 @@ fn find_overlapping_open_annotation(
 // consistency run
 // ---------------------------------------------------------------------------
 
+struct AnnotationCandidates {
+    detected_model: String,
+    deduped: Vec<Value>,
+}
+
+struct ConsistencyCandidates {
+    detected_model: String,
+    deduped: Vec<Value>,
+    name_map: HashMap<String, String>,
+    detail_names_by_entry: HashMap<String, HashSet<String>>,
+}
+
 /// consistency チェックを 1 シーン分実行し、挿入したアノテーション数を返す。
 /// 進捗イベントや run ステータス更新は呼び出し側が担当する。
 #[allow(clippy::too_many_arguments)]
@@ -2493,6 +2522,39 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_consistency_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        codex_payload_json,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_consistency_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_consistency_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    codex_payload_json: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<ConsistencyCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -2574,6 +2636,22 @@ where
         "[post_effect] consistency: parsed violations"
     );
 
+    Ok(consistency_candidates(
+        run_id,
+        scene_id,
+        codex_payload_json,
+        detected_model,
+        violations,
+    ))
+}
+
+fn consistency_candidates(
+    run_id: &str,
+    scene_id: &str,
+    codex_payload_json: &str,
+    detected_model: String,
+    violations: Vec<Value>,
+) -> ConsistencyCandidates {
     let codex_entries: Vec<Value> = serde_json::from_str(codex_payload_json).unwrap_or_default();
     let name_map: HashMap<String, String> = codex_entries
         .iter()
@@ -2602,8 +2680,8 @@ where
     // entry_id の検証: LLM が hallucinate した存在しない entry_id を捨てる。
     // (silent に DB へ入れると entry_name が空の不格好な annotation になる)
     let mut hallucinated: Vec<String> = Vec::new();
-    let validated: Vec<&Value> = violations
-        .iter()
+    let validated: Vec<Value> = violations
+        .into_iter()
         .filter(|v| {
             if violation_has_valid_entry_id(v, &name_map) {
                 return true;
@@ -2628,9 +2706,8 @@ where
     }
 
     let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = validated
-        .iter()
-        .copied()
+    let deduped = validated
+        .into_iter()
         .filter(|v| {
             let entry_id = v["entry_id"].as_str().unwrap_or("");
             let source_field = v["source_field"].as_str().unwrap_or("");
@@ -2644,6 +2721,29 @@ where
         })
         .collect();
 
+    ConsistencyCandidates {
+        detected_model,
+        deduped,
+        name_map,
+        detail_names_by_entry,
+    }
+}
+
+fn save_consistency_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: ConsistencyCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let ConsistencyCandidates {
+        detected_model,
+        deduped,
+        name_map,
+        detail_names_by_entry,
+    } = candidates;
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -2950,6 +3050,33 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_intra_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        &on_stage,
+    )
+    .await?;
+    save_intra_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_intra_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -3025,9 +3152,17 @@ where
         "[post_effect] intra: parsed pairs"
     );
 
+    Ok(intra_candidates(scene_id, detected_model, pairs))
+}
+
+fn intra_candidates(
+    scene_id: &str,
+    detected_model: String,
+    pairs: Vec<Value>,
+) -> AnnotationCandidates {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = pairs
-        .iter()
+    let deduped = pairs
+        .into_iter()
         .filter(|p| {
             let a_t = strong_normalize(p["a"]["found_text"].as_str().unwrap_or(""));
             let b_t = strong_normalize(p["b"]["found_text"].as_str().unwrap_or(""));
@@ -3037,6 +3172,26 @@ where
             seen.insert(key)
         })
         .collect();
+
+    AnnotationCandidates {
+        detected_model,
+        deduped,
+    }
+}
+
+fn save_intra_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -3250,6 +3405,33 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_typo_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        &on_stage,
+    )
+    .await?;
+    save_typo_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_typo_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -3325,10 +3507,14 @@ where
         "[post_effect] typo: parsed issues"
     );
 
+    Ok(typo_candidates(detected_model, issues))
+}
+
+fn typo_candidates(detected_model: String, issues: Vec<Value>) -> AnnotationCandidates {
     // dedupe: 同じ scene 内で同じ (found_text + suggestion) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = issues
-        .iter()
+    let deduped = issues
+        .into_iter()
         .filter(|p| {
             let ft = strong_normalize(p["found_text"].as_str().unwrap_or(""));
             let sg = strong_normalize(p["suggestion"].as_str().unwrap_or(""));
@@ -3338,6 +3524,26 @@ where
             seen.insert(format!("{ft}|{sg}"))
         })
         .collect();
+
+    AnnotationCandidates {
+        detected_model,
+        deduped,
+    }
+}
+
+fn save_typo_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -3515,6 +3721,37 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_review_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_review_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_review_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -3581,10 +3818,14 @@ where
         "[post_effect] review: parsed findings"
     );
 
+    Ok(finding_candidates(detected_model, findings))
+}
+
+fn finding_candidates(detected_model: String, findings: Vec<Value>) -> AnnotationCandidates {
     // dedupe: 同じ scene 内で同じ (title + found_text) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = findings
-        .iter()
+    let deduped = findings
+        .into_iter()
         .filter(|f| {
             let title = strong_normalize(f["title"].as_str().unwrap_or(""));
             let ft = strong_normalize(f["found_text"].as_str().unwrap_or(""));
@@ -3595,6 +3836,25 @@ where
         })
         .collect();
 
+    AnnotationCandidates {
+        detected_model,
+        deduped,
+    }
+}
+
+fn save_review_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
         db.with_conn(|conn| {
@@ -3772,7 +4032,29 @@ where
         findings_count = findings.len(),
         "[post_effect] intent_drift: parsed findings"
     );
+    save_intent_drift_scene(
+        runtime,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        &detected_model,
+        &findings,
+        on_stage,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn save_intent_drift_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    detected_model: &str,
+    findings: &[Value],
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped: Vec<&Value> = findings
         .iter()
@@ -3926,16 +4208,16 @@ async fn run_intent_drift_task<R, A>(
     .await;
 }
 
-/// timeline_consistency チェックを 1 シーン分実行し、挿入したアノテーション数を返す。
+/// timeline_consistency チェックを 1 シーン分実行し、保存候補を返す。
 ///
 /// クロスシーンの整合性は run_multi_task のシーン fan-out で扱う。物語内時系列の
 /// 順序付き要約 (title / story_time_label / 概要) は TS 側で system_prompt に注入済で、
 /// このシーン本文がその確立済タイムラインと矛盾する箇所だけを findings として返させる。
 /// 1 シーン分の処理形は process_intent_drift_scene と同型 (scene_text + system_prompt)。
 #[allow(clippy::too_many_arguments)]
-async fn process_timeline_scene<R, A>(
-    runtime: &R,
-    ai: &A,
+async fn call_and_parse_timeline_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
     run_id: &str,
     project_id: &str,
     scene_id: &str,
@@ -3943,12 +4225,8 @@ async fn process_timeline_scene<R, A>(
     system_prompt: &str,
     model_override: Option<&str>,
     prov: &RoleProviderOverride,
-    on_stage: impl Fn(f32, &str) + Send,
-) -> Result<usize, anyhow::Error>
-where
-    R: PostEffectRuntime,
-    A: PostEffectAiClient,
-{
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<AnnotationCandidates> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -4015,18 +4293,22 @@ where
         "[post_effect] timeline_consistency: parsed findings"
     );
 
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = findings
-        .iter()
-        .filter(|f| {
-            let title = strong_normalize(f["title"].as_str().unwrap_or(""));
-            let ft = strong_normalize(f["found_text"].as_str().unwrap_or(""));
-            if title.is_empty() && ft.is_empty() {
-                return false;
-            }
-            seen.insert(format!("{title}|{ft}"))
-        })
-        .collect();
+    Ok(finding_candidates(detected_model, findings))
+}
+
+fn save_timeline_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: AnnotationCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let AnnotationCandidates {
+        detected_model,
+        deduped,
+    } = candidates;
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -4175,13 +4457,49 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let candidates = call_and_parse_impact_review_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        codex_payload_json,
+        scene_text,
+        system_prompt,
+        model_override,
+        prov,
+        &on_stage,
+    )
+    .await?;
+    save_impact_review_scene(
+        runtime, run_id, project_id, scene_id, scene_text, candidates, on_stage,
+    )
+}
+
+struct ImpactReviewCandidates {
+    detected_model: String,
+    deduped: Vec<Value>,
+    diff: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_impact_review_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    codex_payload_json: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<ImpactReviewCandidates> {
     // 差分ペイロードを寛容にデシリアライズ (欠落キーで hard-fail しない)。
-    // entry メタは annotation metadata に転記するため取り出す。
     let diff: Value = serde_json::from_str(codex_payload_json).unwrap_or(Value::Null);
     let change_id = diff["change_id"].as_str().unwrap_or("");
     let entry_id = diff["entry_id"].as_str().unwrap_or("");
-    let entry_name = diff["entry_name"].as_str().unwrap_or("");
-    let change_summary = diff["change_summary"].as_str().unwrap_or("");
 
     tracing::info!(
         run_id = run_id,
@@ -4259,10 +4577,19 @@ where
         "[post_effect] impact_review: parsed judgments"
     );
 
+    Ok(impact_candidates(diff, detected_model, judgments))
+}
+
+fn impact_candidates(
+    diff: Value,
+    detected_model: String,
+    judgments: Vec<Value>,
+) -> ImpactReviewCandidates {
+    let change_id = diff["change_id"].as_str().unwrap_or("");
     // dedup: (change_id + strong_normalize(found_text))。空 found_text は除外。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let deduped: Vec<&Value> = judgments
-        .iter()
+    let deduped = judgments
+        .into_iter()
         .filter(|j| {
             let ft = strong_normalize(j["found_text"].as_str().unwrap_or(""));
             if ft.is_empty() {
@@ -4271,6 +4598,32 @@ where
             seen.insert(format!("{}|{}", strong_normalize(change_id), ft))
         })
         .collect();
+
+    ImpactReviewCandidates {
+        detected_model,
+        deduped,
+        diff,
+    }
+}
+
+fn save_impact_review_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    candidates: ImpactReviewCandidates,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
+    let ImpactReviewCandidates {
+        detected_model,
+        deduped,
+        diff,
+    } = candidates;
+    let change_id = diff["change_id"].as_str().unwrap_or("");
+    let entry_id = diff["entry_id"].as_str().unwrap_or("");
+    let entry_name = diff["entry_name"].as_str().unwrap_or("");
+    let change_summary = diff["change_summary"].as_str().unwrap_or("");
 
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
@@ -4538,7 +4891,31 @@ where
         comments_count = comments.len(),
         "[post_effect] pseudo_comment: parsed comments"
     );
+    save_pseudo_comment_scene(
+        runtime,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        persona,
+        &detected_model,
+        &comments,
+        on_stage,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn save_pseudo_comment_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    persona: Option<&str>,
+    detected_model: &str,
+    comments: &[Value],
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     // dedupe: 同じ scene 内で同じ (found_text + content) を 1 件にまとめる
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped: Vec<&Value> = comments
@@ -4737,6 +5114,29 @@ where
     let comments = extract_array_field(&parsed, "comments")
         .map_err(|e| anyhow::anyhow!("LLM 出力の構造が不正: {e}"))?;
 
+    save_live_pseudo_comment_scene(
+        runtime,
+        run_id,
+        project_id,
+        scene_id,
+        persona,
+        &detected_model,
+        &comments,
+        on_stage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_live_pseudo_comment_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    persona: Option<&str>,
+    detected_model: &str,
+    comments: &[Value],
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     // 永続 run と同じ dedupe 契約を保つ。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let deduped: Vec<&Value> = comments
@@ -4880,6 +5280,31 @@ where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
 {
+    let lenses = call_and_parse_meta_structure_scene(
+        runtime,
+        ai,
+        run_id,
+        project_id,
+        scene_id,
+        scene_text,
+        system_prompt,
+        &on_stage,
+    )
+    .await?;
+    save_meta_structure_scene(runtime, run_id, project_id, scene_id, lenses, on_stage)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_and_parse_meta_structure_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    scene_text: &str,
+    system_prompt: &str,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<Vec<Value>> {
     tracing::info!(
         run_id = run_id,
         scene_id = scene_id,
@@ -4917,9 +5342,17 @@ where
         anyhow::anyhow!("LLM 出力のパース失敗: {e}")
     })?;
 
-    let lenses = extract_array_field(&parsed, "lenses")
-        .map_err(|e| anyhow::anyhow!("LLM 出力の構造が不正: {e}"))?;
+    extract_array_field(&parsed, "lenses").map_err(|e| anyhow::anyhow!("LLM 出力の構造が不正: {e}"))
+}
 
+fn save_meta_structure_scene(
+    runtime: &impl PostEffectRuntime,
+    run_id: &str,
+    project_id: &str,
+    scene_id: &str,
+    lenses: Vec<Value>,
+    on_stage: impl Fn(f32, &str),
+) -> anyhow::Result<usize> {
     on_stage(0.7, "saving");
     let count: usize = runtime.with_db(|db| {
         db.with_conn(|conn| {
@@ -5228,13 +5661,20 @@ struct ResolutionNode {
     archived_at: Option<String>,
 }
 
+#[derive(PartialEq)]
+struct EntryVisibility {
+    mode: String,
+    entry_type: String,
+}
+
 #[derive(Default, PartialEq)]
 struct CodexVisibility {
-    modes: HashMap<String, String>,
+    entries: HashMap<String, EntryVisibility>,
     phases: HashMap<String, Vec<PhaseVisibility>>,
-    included_definitions: HashSet<String>,
+    included_definitions: HashMap<String, (String, String)>,
     detail_owners: Vec<(String, String)>,
     tree: Vec<ResolutionNode>,
+    scene_modes: HashMap<String, Option<String>>,
     resolution_mode: String,
 }
 
@@ -5251,9 +5691,15 @@ fn read_codex_visibility(
                 [project_id],
                 |row| row.get(0),
             )?;
-            let modes = tx
-                .prepare("SELECT id, context_mode FROM codex_entries WHERE project_id = ?")?
-                .query_map([project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            let entries = tx
+                .prepare("SELECT id, context_mode, type FROM codex_entries WHERE project_id = ?")?
+                .query_map([project_id], |row| {
+                    let entry = EntryVisibility {
+                        mode: row.get(1)?,
+                        entry_type: row.get(2)?,
+                    };
+                    Ok((row.get(0)?, entry))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             let mut phases: HashMap<String, Vec<PhaseVisibility>> = HashMap::new();
             {
@@ -5274,14 +5720,18 @@ fn read_codex_visibility(
                         });
                 }
             }
+            // 場面の送信指定は Phase 解決用の木の比較に含めない。
+            let mut scene_modes = HashMap::new();
             let tree = tx
                 .prepare(
-                    "SELECT id, parent_id, node_type, sort_order, story_time_order, archived_at
+                    "SELECT id, parent_id, node_type, sort_order, story_time_order, archived_at, context_mode
                        FROM tree_nodes WHERE project_id = ? ORDER BY id",
                 )?
                 .query_map([project_id], |row| {
+                    let id: String = row.get(0)?;
+                    scene_modes.insert(id.clone(), row.get(6)?);
                     Ok(ResolutionNode {
-                        id: row.get(0)?,
+                        id,
                         parent_id: row.get(1)?,
                         node_type: row.get(2)?,
                         sort_order: row.get(3)?,
@@ -5291,8 +5741,11 @@ fn read_codex_visibility(
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             let included_definitions = tx
-                .prepare("SELECT id FROM codex_detail_definitions WHERE project_id = ? AND include_in_context = 1")?
-                .query_map([project_id], |row| row.get(0))?
+                .prepare(
+                    "SELECT id, type_slug, name FROM codex_detail_definitions
+                      WHERE project_id = ? AND include_in_context = 1",
+                )?
+                .query_map([project_id], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
                 .collect::<rusqlite::Result<_>>()?;
             let detail_owners = tx
                 .prepare(
@@ -5310,51 +5763,29 @@ fn read_codex_visibility(
                 .collect::<rusqlite::Result<_>>()?;
             tx.commit()?;
             Ok(CodexVisibility {
-                modes,
+                entries,
                 phases,
                 included_definitions,
                 detail_owners,
                 tree,
+                scene_modes,
                 resolution_mode,
             })
         })
     })
 }
 
-fn consistency_scene_codex(
-    runtime: &impl PostEffectRuntime,
-    project_id: &str,
-    baseline: &Result<CodexVisibility, AppError>,
-    payload: String,
-) -> anyhow::Result<(String, bool)> {
-    let mut entries: Vec<Value> = serde_json::from_str(&payload)?;
-    if entries.is_empty() {
-        return Ok((payload, false));
+impl CodexVisibility {
+    fn resolution_changed(&self, baseline: &Self) -> bool {
+        baseline.resolution_mode != self.resolution_mode || baseline.tree != self.tree
     }
-    let baseline = baseline.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let current = read_codex_visibility(runtime, project_id)?;
-    let resolution_changed =
-        baseline.resolution_mode != current.resolution_mode || baseline.tree != current.tree;
-    // 定義の削除で値も消えるため、両時点の所属を見る。
-    let excluded_by_detail: HashSet<_> = baseline
-        .detail_owners
-        .iter()
-        .chain(&current.detail_owners)
-        .filter(|(_, definition)| {
-            baseline.included_definitions.contains(definition)
-                && !current.included_definitions.contains(definition)
-        })
-        .map(|(entry, _)| entry.as_str())
-        .collect();
-    let keep = |id: &str| {
-        if excluded_by_detail.contains(id) {
-            return false;
-        }
-        let Some(mode) = baseline.modes.get(id) else {
+
+    fn entry_matches(&self, baseline: &Self, id: &str, resolution_changed: bool) -> bool {
+        let (Some(before), Some(now)) = (baseline.entries.get(id), self.entries.get(id)) else {
             return false;
         };
         let phases = baseline.phases.get(id);
-        if current.modes.get(id) != Some(mode) || current.phases.get(id) != phases {
+        if now.mode != before.mode || self.phases.get(id) != phases {
             return false;
         }
         // 両時点の Phase が一致するので、上書きの有無は片方で確認できる。
@@ -5363,6 +5794,36 @@ fn consistency_scene_codex(
                 rows.iter()
                     .any(|phase| phase.context_mode_override.is_some())
             })
+    }
+}
+
+// 除外がない場合は元の JSON をそのまま送るため、差し替え分だけを返す。
+fn consistency_scene_codex(
+    runtime: &impl PostEffectRuntime,
+    project_id: &str,
+    baseline: &Result<CodexVisibility, AppError>,
+    payload: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut entries: Vec<Value> = serde_json::from_str(payload)?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let baseline = baseline.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let current = read_codex_visibility(runtime, project_id)?;
+    let resolution_changed = current.resolution_changed(baseline);
+    // 定義の削除で値も消えるため、両時点の所属を見る。
+    let excluded_by_detail: HashSet<_> = baseline
+        .detail_owners
+        .iter()
+        .chain(&current.detail_owners)
+        .filter(|(_, definition)| {
+            baseline.included_definitions.contains_key(definition)
+                && !current.included_definitions.contains_key(definition)
+        })
+        .map(|(entry, _)| entry.as_str())
+        .collect();
+    let keep = |id: &str| {
+        !excluded_by_detail.contains(id) && current.entry_matches(baseline, id, resolution_changed)
     };
     let mut filtered = false;
     entries.retain_mut(|entry| {
@@ -5373,7 +5834,8 @@ fn consistency_scene_codex(
         if let Some(details) = entry.get_mut("detail_values").and_then(Value::as_array_mut) {
             details.retain(|detail| {
                 let remove = detail["value"].as_str().is_some_and(|id| {
-                    (baseline.modes.contains_key(id) || current.modes.contains_key(id)) && !keep(id)
+                    (baseline.entries.contains_key(id) || current.entries.contains_key(id))
+                        && !keep(id)
                 });
                 filtered |= remove;
                 !remove
@@ -5382,9 +5844,334 @@ fn consistency_scene_codex(
         true
     });
     if filtered {
-        Ok((serde_json::to_string(&entries)?, true))
+        Ok(Some(serde_json::to_string(&entries)?))
     } else {
-        Ok((payload, false))
+        Ok(None)
+    }
+}
+
+#[derive(Deserialize)]
+struct ImpactDiff {
+    entry_id: String,
+    changes: Vec<ImpactChange>,
+}
+
+#[derive(Deserialize)]
+struct ImpactChange {
+    field: String,
+    name: Option<String>,
+    old: String,
+    new: String,
+}
+
+fn can_send_impact_scene(
+    runtime: &impl PostEffectRuntime,
+    project_id: &str,
+    baseline: &Result<CodexVisibility, AppError>,
+    scene: &ScenePayload,
+) -> bool {
+    let (Ok(baseline), Ok(current), Ok(diff)) = (
+        baseline,
+        read_codex_visibility(runtime, project_id),
+        serde_json::from_str::<ImpactDiff>(&scene.codex_payload_json),
+    ) else {
+        return false;
+    };
+    let is_scene = |node: &&ResolutionNode| node.id == scene.scene_id && node.node_type == "scene";
+    let (Some(before), Some(now), Some(mode)) = (
+        baseline.tree.iter().find(is_scene),
+        current.tree.iter().find(is_scene),
+        current.scene_modes.get(&scene.scene_id),
+    ) else {
+        return false;
+    };
+    if (before.archived_at.is_none() && now.archived_at.is_some())
+        || !matches!(mode.as_deref(), None | Some("always" | "mentioned"))
+    {
+        return false;
+    }
+    let resolution_changed = current.resolution_changed(baseline);
+    let keep = |id: &str| current.entry_matches(baseline, id, resolution_changed);
+    let Some(entry) = current
+        .entries
+        .get(&diff.entry_id)
+        .filter(|_| keep(&diff.entry_id))
+    else {
+        return false;
+    };
+    let same_type = baseline
+        .entries
+        .get(&diff.entry_id)
+        .is_some_and(|start| start.entry_type == entry.entry_type);
+    diff.changes.iter().all(|change| {
+        if matches!(change.field.as_str(), "detail" | "phase_detail") {
+            // 開始時と同じ定義 ID・種類・欄名で、今も「含める」の欄が 1 つあることを確かめる。
+            let included = baseline
+                .included_definitions
+                .iter()
+                .any(|(id, definition)| {
+                    let (kind, name) = definition;
+                    kind == &entry.entry_type
+                        && Some(name) == change.name.as_ref()
+                        && current.included_definitions.get(id) == Some(definition)
+                });
+            // 同じ欄名の開始時の「含める」定義は、種類を問わず、すべて今も同じ定義のまま「含める」であることも確かめる。
+            let same_name_kept = baseline
+                .included_definitions
+                .iter()
+                .all(|(id, definition)| {
+                    Some(&definition.1) != change.name.as_ref()
+                        || current.included_definitions.get(id) == Some(definition)
+                });
+            if !same_type || !included || !same_name_kept {
+                return false;
+            }
+        }
+        [&change.old, &change.new].into_iter().all(|id| {
+            !(baseline.entries.contains_key(id) || current.entries.contains_key(id)) || keep(id)
+        })
+    })
+}
+
+// チャットの枠とは別に、校閲の run 内でだけ制限する。
+const POST_EFFECT_SCENE_LIMIT: usize = 4;
+
+// 子タスクを切り離さず、親の中で最大 4 件の future を完了順に回収する。
+// 全件が待機中で空き枠があれば None を返し、次の 1 件を受け入れる。
+async fn poll_scene_buffer<F: Future>(
+    active: &mut Vec<(usize, Instant, Pin<Box<F>>)>,
+    more: bool,
+) -> Option<(usize, Instant, std::thread::Result<F::Output>)> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Poll;
+
+    std::future::poll_fn(|cx| {
+        // 追加した scene は必ずその場で開始する。未 poll の予約は残さない。
+        for (slot, (_, _, call)) in active.iter_mut().enumerate().rev() {
+            let outcome = match catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(cx))) {
+                Ok(Poll::Pending) => continue,
+                Ok(Poll::Ready(result)) => Ok(result),
+                Err(panic) => Err(panic),
+            };
+            let (idx, started, _) = active.swap_remove(slot);
+            return Poll::Ready(Some((idx, started, outcome)));
+        }
+        if active.is_empty() || (more && active.len() < POST_EFFECT_SCENE_LIMIT) {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+enum SceneResult {
+    Empty,
+    Cancelled,
+    Stop(String),
+    Consistency(ConsistencyCandidates, bool),
+    Typo(AnnotationCandidates),
+    Review(AnnotationCandidates),
+    Structure(Vec<Value>),
+    Timeline(AnnotationCandidates),
+    Impact(ImpactReviewCandidates),
+    Intra(AnnotationCandidates),
+}
+
+impl SceneResult {
+    fn save(
+        self,
+        rt: &impl PostEffectRuntime,
+        run: &str,
+        project: &str,
+        scene: &ScenePayload,
+    ) -> anyhow::Result<usize> {
+        let (id, text) = (scene.scene_id.as_str(), scene.scene_text.as_str());
+        let stage = |_: f32, _: &str| {};
+        match self {
+            Self::Consistency(c, _) => save_consistency_scene(rt, run, project, id, text, c, stage),
+            Self::Typo(c) => save_typo_scene(rt, run, project, id, text, c, stage),
+            Self::Review(c) => save_review_scene(rt, run, project, id, text, c, stage),
+            Self::Structure(c) => save_meta_structure_scene(rt, run, project, id, c, stage),
+            Self::Timeline(c) => save_timeline_scene(rt, run, project, id, text, c, stage),
+            Self::Impact(c) => save_impact_review_scene(rt, run, project, id, text, c, stage),
+            Self::Intra(c) => save_intra_scene(rt, run, project, id, text, c, stage),
+            Self::Empty | Self::Cancelled | Self::Stop(_) => anyhow::bail!("no scene result"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_multi_scene(
+    runtime: &impl PostEffectRuntime,
+    ai: &impl PostEffectAiClient,
+    run_id: &str,
+    project_id: &str,
+    effect_type: &str,
+    scene: &ScenePayload,
+    system_prompt: &str,
+    model_override: Option<&str>,
+    prov: &RoleProviderOverride,
+    baseline: &Result<CodexVisibility, AppError>,
+    idx: usize,
+    total: usize,
+) -> anyhow::Result<SceneResult> {
+    // 従来どおり、送信可否の再確認に入る前に開始番号を通知する。
+    let msg = format!("{}/{}", idx + 1, total);
+    emit_event(
+        runtime,
+        "post_effect:progress",
+        ProgressEvent {
+            run_id,
+            stage: "calling_ai",
+            progress: idx as f32 / total as f32 * 0.9,
+            message: Some(&msg),
+        },
+    );
+    let id = &scene.scene_id;
+    let text = &scene.scene_text;
+    let skip = |reason| {
+        append_post_effect_scene_non_execution(
+            runtime,
+            run_id,
+            project_id,
+            id,
+            "execution.skipped",
+            reason,
+        )
+    };
+    let audit_error = |error| SceneResult::Stop(format!("AI監査ログの保存に失敗しました: {error}"));
+    if text.trim().is_empty() {
+        tracing::info!(
+            %run_id, idx = idx + 1, total, scene_id = %id,
+            "[post_effect] skipping empty scene"
+        );
+        return Ok(match skip("empty_scene") {
+            Ok(()) => SceneResult::Empty,
+            Err(error) => audit_error(error),
+        });
+    }
+
+    tracing::info!(
+        %run_id, idx = idx + 1, total, scene_id = %id,
+        scene_text_len = text.chars().count(),
+        "[post_effect] processing scene START"
+    );
+    // 枠を得てから読み直し、DB の確認中に届いた中断も送信前に反映する。
+    let replacement = match effect_type {
+        "consistency" => {
+            consistency_scene_codex(runtime, project_id, baseline, &scene.codex_payload_json)?
+        }
+        "impact_review" if !can_send_impact_scene(runtime, project_id, baseline, scene) => {
+            if let Err(error) = skip("impact_settings_check") {
+                return Ok(audit_error(error));
+            }
+            anyhow::bail!("項目の設定を確認できないため、この場面は確認していません");
+        }
+        _ => None,
+    };
+    if runtime.is_aborted(run_id) {
+        return Ok(SceneResult::Cancelled);
+    }
+    let on_stage = |_: f32, _: &str| {};
+    match effect_type {
+        "consistency" => {
+            let codex = replacement.as_deref().unwrap_or(&scene.codex_payload_json);
+            call_and_parse_consistency_scene(
+                runtime,
+                ai,
+                run_id,
+                project_id,
+                id,
+                codex,
+                text,
+                system_prompt,
+                model_override,
+                prov,
+                on_stage,
+            )
+            .await
+            .map(|candidates| SceneResult::Consistency(candidates, replacement.is_some()))
+        }
+        "typo_detection" => call_and_parse_typo_scene(
+            runtime,
+            ai,
+            run_id,
+            project_id,
+            id,
+            text,
+            system_prompt,
+            on_stage,
+        )
+        .await
+        .map(SceneResult::Typo),
+        "review" => call_and_parse_review_scene(
+            runtime,
+            ai,
+            run_id,
+            project_id,
+            id,
+            text,
+            system_prompt,
+            model_override,
+            prov,
+            on_stage,
+        )
+        .await
+        .map(SceneResult::Review),
+        "meta_structure" => call_and_parse_meta_structure_scene(
+            runtime,
+            ai,
+            run_id,
+            project_id,
+            id,
+            text,
+            system_prompt,
+            on_stage,
+        )
+        .await
+        .map(SceneResult::Structure),
+        "timeline_consistency" => call_and_parse_timeline_scene(
+            runtime,
+            ai,
+            run_id,
+            project_id,
+            id,
+            text,
+            system_prompt,
+            model_override,
+            prov,
+            on_stage,
+        )
+        .await
+        .map(SceneResult::Timeline),
+        "impact_review" => call_and_parse_impact_review_scene(
+            runtime,
+            ai,
+            run_id,
+            project_id,
+            id,
+            &scene.codex_payload_json,
+            text,
+            system_prompt,
+            model_override,
+            prov,
+            on_stage,
+        )
+        .await
+        .map(SceneResult::Impact),
+        _ => call_and_parse_intra_scene(
+            runtime,
+            ai,
+            run_id,
+            project_id,
+            id,
+            text,
+            system_prompt,
+            on_stage,
+        )
+        .await
+        .map(SceneResult::Intra),
     }
 }
 
@@ -5399,6 +6186,7 @@ async fn run_multi_task<R, A>(
     system_prompt: String,
     model_override: Option<String>,
     prov: RoleProviderOverride,
+    impact_baseline: Result<CodexVisibility, AppError>,
 ) where
     R: PostEffectRuntime,
     A: PostEffectAiClient,
@@ -5406,7 +6194,7 @@ async fn run_multi_task<R, A>(
     let total = scenes.len();
     let mut total_count = 0usize;
     // 1 シーンの失敗で run 全体を落とさず、失敗を集計して最後に着地を決める
-    // (decide_multi_outcome)。成功シーンの annotation はその場で保存済み。
+    // (decide_multi_outcome)。失敗の順序も保存と同じく入力順にする。
     let mut attempted = 0usize;
     let mut failures: Vec<(String, String)> = Vec::new();
     tracing::info!(
@@ -5417,231 +6205,119 @@ async fn run_multi_task<R, A>(
     );
 
     let mut filtered = false;
-    let baseline = if effect_type == "consistency" {
-        read_codex_visibility(&runtime, &project_id)
-    } else {
-        Ok(CodexVisibility::default())
-    };
-    let mut scene_iter = scenes.into_iter().enumerate();
-    while let Some((idx, scene)) = scene_iter.next() {
-        if runtime.is_aborted(&run_id) {
-            tracing::warn!(run_id = %run_id, "[post_effect] aborted by user");
-            let pending_scenes = std::iter::once(scene).chain(scene_iter.map(|(_, scene)| scene));
-            for pending_scene in pending_scenes {
-                if let Err(error) = append_post_effect_scene_non_execution(
-                    &runtime,
-                    &run_id,
-                    &project_id,
-                    &pending_scene.scene_id,
-                    "execution.cancelled",
-                    "run_cancelled_before_dispatch",
-                ) {
-                    tracing::error!(
-                        run_id = %run_id,
-                        scene_id = %pending_scene.scene_id,
-                        error = %error,
-                        "failed to append cancelled post-effect scene audit"
+    let mut active = Vec::with_capacity(POST_EFFECT_SCENE_LIMIT);
+    let mut completed = BTreeMap::new();
+    let mut next_dispatch = 0;
+    let mut next_save = 0;
+    let mut stop = None;
+    loop {
+        let more = stop.is_none() && next_dispatch < total;
+        let Some((idx, started, outcome)) = poll_scene_buffer(&mut active, more).await else {
+            if !more {
+                break;
+            }
+            if runtime.is_aborted(&run_id) {
+                stop = Some(ABORTED_MESSAGE.to_owned());
+                continue;
+            }
+            let call = call_multi_scene(
+                &runtime,
+                &ai,
+                &run_id,
+                &project_id,
+                &effect_type,
+                &scenes[next_dispatch],
+                &system_prompt,
+                model_override.as_deref(),
+                &prov,
+                &impact_baseline,
+                next_dispatch,
+                total,
+            );
+            active.push((next_dispatch, Instant::now(), Box::pin(call)));
+            next_dispatch += 1;
+            continue;
+        };
+
+        let result = outcome.unwrap_or_else(|payload| {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("Box<dyn Any>");
+            tracing::error!(%run_id, idx = idx + 1, scene_id = %scenes[idx].scene_id,
+                error = detail, "[post_effect] processing scene panicked");
+            Ok(SceneResult::Stop(format!(
+                "post-effect multi タスクが panic しました: {detail}"
+            )))
+        });
+        match &result {
+            Ok(SceneResult::Cancelled) => {
+                // 初回 poll の送信前に中断したこの scene も未開始に含める。
+                next_dispatch = idx;
+                stop = Some(ABORTED_MESSAGE.to_owned());
+            }
+            Ok(SceneResult::Stop(message)) => {
+                stop.get_or_insert_with(|| message.clone());
+            }
+            _ => {}
+        }
+        // 回収のたびに連続した先頭だけを保存する。空・失敗・停止も順番を進める。
+        completed.insert(idx, (started, result));
+        while let Some((started, result)) = completed.remove(&next_save) {
+            let idx = next_save;
+            next_save += 1;
+            let id = &scenes[idx].scene_id;
+            let saved = match result {
+                Ok(SceneResult::Empty | SceneResult::Cancelled | SceneResult::Stop(_)) => continue,
+                Ok(result) => {
+                    filtered |= matches!(result, SceneResult::Consistency(_, true));
+                    result.save(&runtime, &run_id, &project_id, &scenes[idx])
+                }
+                Err(error) => Err(error),
+            };
+            attempted += 1;
+            let elapsed_ms = started.elapsed().as_millis();
+            match saved {
+                Ok(n) => {
+                    tracing::info!(
+                        %run_id, idx = idx + 1, scene_id = %id, annotation_count = n, elapsed_ms,
+                        "[post_effect] processing scene OK"
                     );
+                    total_count += n;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %run_id, idx = idx + 1, scene_id = %id, elapsed_ms, %error,
+                        "[post_effect] processing scene FAILED (continuing with remaining scenes)"
+                    );
+                    failures.push((id.clone(), error.to_string()));
                 }
             }
-            finish_failure(&runtime, &run_id, "中断されました");
-            return;
         }
+    }
 
-        let progress = (idx as f32) / (total as f32).max(1.0) * 0.9;
-        let msg = format!("{}/{}", idx + 1, total);
-        emit_event(
-            &runtime,
-            "post_effect:progress",
-            ProgressEvent {
-                run_id: &run_id,
-                stage: "calling_ai",
-                progress,
-                message: Some(&msg),
-            },
-        );
-
-        // 空シーンは AI に投げない。空本文に指摘は存在しえず、弱いローカル
-        // モデルは空入力に対して `{}` 等の degenerate な出力を返しやすい
-        // (プロジェクト全体チェック失敗の主要因の一つだった)。
-        if scene.scene_text.trim().is_empty() {
-            tracing::info!(
-                run_id = %run_id,
-                idx = idx + 1,
-                total = total,
-                scene_id = %scene.scene_id,
-                "[post_effect] skipping empty scene"
-            );
-            let audit_result = append_post_effect_scene_non_execution(
+    // 全件成功後の中断フラグでは失敗にしない。DB で確定した中断は終端 CAS が扱う。
+    let all_succeeded = stop.is_none() && failures.is_empty();
+    if runtime.is_aborted(&run_id) && !all_succeeded {
+        stop = Some(ABORTED_MESSAGE.to_owned());
+    }
+    if let Some(message) = stop {
+        for scene in &scenes[next_dispatch..] {
+            if let Err(error) = append_post_effect_scene_non_execution(
                 &runtime,
                 &run_id,
                 &project_id,
                 &scene.scene_id,
-                "execution.skipped",
-                "empty_scene",
-            );
-            if let Err(error) = audit_result {
-                finish_failure(
-                    &runtime,
-                    &run_id,
-                    &format!("AI監査ログの保存に失敗しました: {error}"),
-                );
-                return;
-            }
-            continue;
-        }
-        attempted += 1;
-
-        tracing::info!(
-            run_id = %run_id,
-            idx = idx + 1,
-            total = total,
-            scene_id = %scene.scene_id,
-            scene_text_len = scene.scene_text.chars().count(),
-            "[post_effect] processing scene START"
-        );
-        let scene_start = std::time::Instant::now();
-
-        let result = match effect_type.as_str() {
-            "consistency" => {
-                async {
-                    let (codex, scene_filtered) = consistency_scene_codex(
-                        &runtime,
-                        &project_id,
-                        &baseline,
-                        scene.codex_payload_json,
-                    )?;
-                    filtered |= scene_filtered;
-                    process_consistency_scene(
-                        &runtime,
-                        &ai,
-                        &run_id,
-                        &project_id,
-                        &scene.scene_id,
-                        &codex,
-                        &scene.scene_text,
-                        &system_prompt,
-                        model_override.as_deref(),
-                        &prov,
-                        |_p, _s| {},
-                    )
-                    .await
-                }
-                .await
-            }
-            "typo_detection" => {
-                process_typo_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.scene_text,
-                    &system_prompt,
-                    |_p, _s| {},
-                )
-                .await
-            }
-            "review" => {
-                process_review_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.scene_text,
-                    &system_prompt,
-                    model_override.as_deref(),
-                    &prov,
-                    |_p, _s| {},
-                )
-                .await
-            }
-            "meta_structure" => {
-                process_meta_structure_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.scene_text,
-                    &system_prompt,
-                    |_p, _s| {},
-                )
-                .await
-            }
-            "timeline_consistency" => {
-                process_timeline_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.scene_text,
-                    &system_prompt,
-                    model_override.as_deref(),
-                    &prov,
-                    |_p, _s| {},
-                )
-                .await
-            }
-            "impact_review" => {
-                process_impact_review_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.codex_payload_json,
-                    &scene.scene_text,
-                    &system_prompt,
-                    model_override.as_deref(),
-                    &prov,
-                    |_p, _s| {},
-                )
-                .await
-            }
-            _ => {
-                process_intra_scene(
-                    &runtime,
-                    &ai,
-                    &run_id,
-                    &project_id,
-                    &scene.scene_id,
-                    &scene.scene_text,
-                    &system_prompt,
-                    |_p, _s| {},
-                )
-                .await
-            }
-        };
-
-        let elapsed_ms = scene_start.elapsed().as_millis();
-
-        match result {
-            Ok(n) => {
-                tracing::info!(
-                    run_id = %run_id,
-                    idx = idx + 1,
-                    scene_id = %scene.scene_id,
-                    annotation_count = n,
-                    elapsed_ms = elapsed_ms,
-                    "[post_effect] processing scene OK"
-                );
-                total_count += n;
-            }
-            Err(e) => {
-                tracing::error!(
-                    run_id = %run_id,
-                    idx = idx + 1,
-                    scene_id = %scene.scene_id,
-                    elapsed_ms = elapsed_ms,
-                    error = %e,
-                    "[post_effect] processing scene FAILED (continuing with remaining scenes)"
-                );
-                failures.push((scene.scene_id.clone(), e.to_string()));
+                "execution.cancelled",
+                "run_cancelled_before_dispatch",
+            ) {
+                tracing::error!(%run_id, scene_id = %scene.scene_id, %error,
+                    "failed to append cancelled post-effect scene audit");
             }
         }
+        finish_failure(&runtime, &run_id, &message);
+        return;
     }
 
     let outcome = decide_multi_outcome(attempted, &failures);
@@ -5710,12 +6386,12 @@ fn claim_terminal<R: PostEffectRuntime>(
     run_id: &str,
     status: &str,
     error_message: Option<&str>,
-    filtered: bool,
+    clear_hash: bool,
 ) -> Result<TerminalClaim, AppError> {
     runtime.with_db(|db| {
         db.with_conn(|conn| {
             let changed = match status {
-                "completed" if filtered => conn.execute(
+                "completed" if clear_hash => conn.execute(
                     "UPDATE post_effect_runs
                         SET status = 'completed', completed_at = datetime('now'), input_hash = NULL
                       WHERE id = ? AND status = 'running'",
@@ -5729,9 +6405,10 @@ fn claim_terminal<R: PostEffectRuntime>(
                 )?,
                 "failed" => conn.execute(
                     "UPDATE post_effect_runs
-                        SET status = 'failed', error_message = ?, completed_at = datetime('now')
+                        SET status = 'failed', error_message = ?, completed_at = datetime('now'),
+                            input_hash = CASE WHEN ? THEN NULL ELSE input_hash END
                       WHERE id = ? AND status = 'running'",
-                    params![error_message, run_id],
+                    params![error_message, clear_hash, run_id],
                 )?,
                 other => anyhow::bail!("unsupported post-effect terminal status: {other}"),
             };
@@ -6215,6 +6892,12 @@ where
         )
         .into());
     }
+    if args.source_guard.is_some() {
+        return Err(anyhow::anyhow!(
+            "source_guard is only supported for impact_review or multi consistency"
+        )
+        .into());
+    }
     let supported = matches!(
         effect_type,
         "consistency"
@@ -6579,8 +7262,13 @@ where
     if effect_type == "impact_review" && args.source_guard.is_none() {
         return Err(anyhow::anyhow!("source_guard is required for impact_review").into());
     }
-    if effect_type != "impact_review" && args.source_guard.is_some() {
-        return Err(anyhow::anyhow!("source_guard is only supported for impact_review").into());
+    let guarded_consistency_scope = effect_type == "consistency"
+        && matches!(args.scope_type.as_str(), "folder" | "project");
+    if effect_type != "impact_review" && !guarded_consistency_scope && args.source_guard.is_some() {
+        return Err(anyhow::anyhow!(
+            "source_guard is only supported for impact_review or multi consistency"
+        )
+        .into());
     }
     if effect_type == "impact_review" && args.prompt_version != IMPACT_REVIEW_PROMPT_VERSION {
         tracing::warn!(
@@ -6595,6 +7283,13 @@ where
     // XPROJ fail-closed: 1件でも別project / 不明sceneなら、cache照合・running INSERT・
     // AI開始のいずれよりも前に同期rejectする。
     ensure_multi_scenes_belong_to_project(&runtime, &args.project_id, &args.scenes)?;
+
+    // Capture visibility before acceptance for guarded consistency and impact review.
+    let impact_baseline = if args.source_guard.is_some() || effect_type == "consistency" {
+        read_codex_visibility(&runtime, &args.project_id)
+    } else {
+        Ok(CodexVisibility::default())
+    };
 
     // キャッシュチェック + running 行 INSERT (ensure_post_effect_run に集約)
     let run_id = match ensure_post_effect_run(
@@ -6674,11 +7369,13 @@ where
                 system_prompt,
                 model_override,
                 prov,
+                impact_baseline,
             )
             .await;
         })
         .await;
         if let Err(join_err) = join {
+            tracing::error!(run_id = %rid_clone, error = %join_err, "[post_effect] run_multi_task join failed");
             let msg = if join_err.is_panic() {
                 format!("post-effect multi タスクが panic しました: {join_err}")
             } else {
@@ -6706,31 +7403,33 @@ pub fn abort_post_effect_run<R: PostEffectRuntime>(
     // DB の所有権+running CASが取れたときだけ registry を立てる。これにより
     // cross-project run の停止と、terminal/cache runへのlate abortリークを防ぐ。
     runtime.request_abort_if(run_id, |bound_db| {
-        let cancel = |db: &Database| -> Result<bool, AppError> {
-            Ok(db.with_conn(|conn| {
-                let changed = conn.execute(
-                    "UPDATE post_effect_runs
-                        SET status = 'cancelled', completed_at = datetime('now')
-                      WHERE id = ? AND project_id = ? AND status = 'running'",
-                    params![run_id, project_id],
-                )?;
-                Ok(changed == 1)
-            })?)
-        };
-
         match bound_db {
             // start 時に bind 済みなら workspace switch 後も開始元 DB を cancel。
-            Some(db) => cancel(db),
+            Some(db) => cancel_running(db, run_id, project_id),
             // 移行前/手動seed run は現在 workspace 上で従来どおり照合する。
-            None => runtime.with_db(|db| Ok(cancel(db)?)),
+            None => runtime.with_db(|db| Ok(cancel_running(db, run_id, project_id)?)),
         }
     })?;
     Ok(())
 }
 
+fn cancel_running(db: &Database, run_id: &str, project_id: &str) -> Result<bool, AppError> {
+    Ok(db.with_conn(|conn| {
+        let changed = conn.execute(
+            "UPDATE post_effect_runs
+                        SET status = 'cancelled', completed_at = datetime('now')
+                      WHERE id = ? AND project_id = ? AND status = 'running'",
+            params![run_id, project_id],
+        )?;
+        Ok(changed == 1)
+    })?)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod runtime_contract_tests {
+    mod dispatch_tests;
+
     use super::*;
     use grimodex_db::WorkspaceAuthority;
     use std::path::Path;
@@ -6742,6 +7441,7 @@ mod runtime_contract_tests {
 
     #[derive(Clone)]
     struct FakeRuntime {
+        after_db: Option<fn(&Self)>,
         db: PinnedWorkspaceDb,
         events: Arc<Mutex<Vec<(String, Value)>>>,
         aborts: PostEffectAbortRegistry,
@@ -6760,7 +7460,11 @@ mod runtime_contract_tests {
         where
             F: FnOnce(&Database) -> anyhow::Result<T>,
         {
-            Ok(f(&self.db)?)
+            let result = f(&self.db)?;
+            if let Some(after_db) = self.after_db {
+                after_db(self);
+            }
+            Ok(result)
         }
 
         fn emit(&self, channel: &str, payload: Value) {
@@ -6962,6 +7666,7 @@ mod runtime_contract_tests {
     fn runtime() -> FakeRuntime {
         let db = seeded_db();
         FakeRuntime {
+            after_db: None,
             db,
             events: Arc::new(Mutex::new(Vec::new())),
             aborts: PostEffectAbortRegistry::new(),
@@ -6971,6 +7676,7 @@ mod runtime_contract_tests {
     fn current_schema_runtime() -> FakeRuntime {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         FakeRuntime {
+            after_db: None,
             db: seed_and_pin_database(db),
             events: Arc::new(Mutex::new(Vec::new())),
             aborts: PostEffectAbortRegistry::new(),
@@ -7028,6 +7734,7 @@ mod runtime_contract_tests {
             endpoint_id_override: None,
             prompt_version: REVIEW_PROMPT_VERSION.to_string(),
             input_hash: input_hash.to_string(),
+            source_guard: None,
             codex_payload_json: "[]".to_string(),
             scene_text: "本文".to_string(),
             system_prompt: "review".to_string(),
@@ -7340,7 +8047,130 @@ mod runtime_contract_tests {
 
         assert!(error
             .to_string()
-            .contains("only supported for impact_review"));
+            .contains("only supported for impact_review or multi consistency"));
+        assert_eq!(run_count(&runtime), 0);
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_accepted_for_project_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "project".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let started = start_post_effect_run_multi(runtime.clone(), ai, args)
+            .await
+            .expect("multi consistency accepts matching source guard");
+
+        assert!(!started.run_id.is_empty());
+        assert_eq!(run_count(&runtime), 1);
+    }
+
+    #[test]
+    fn source_guard_is_accepted_for_project_consistency_multi_run_via_ensure() {
+        let runtime = current_schema_runtime();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "project".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let outcome = ensure_post_effect_run(
+            &runtime,
+            PROJECT,
+            "consistency",
+            "project",
+            None,
+            "audit-model",
+            "consistency_v1.4",
+            "consistency-guard-match",
+            args.source_guard.as_ref(),
+        )
+        .expect("matching consistency guard is accepted");
+
+        assert!(matches!(outcome, EnsureRunOutcome::Created(_)));
+        assert_eq!(run_count(&runtime), 1);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_accepted_for_folder_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "folder".to_string();
+        args.scope_target_id = Some("scene-own".to_string());
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        args.input_hash = "folder-consistency-guard-match".to_string();
+        let started = start_post_effect_run_multi(runtime.clone(), FakeAi::default(), args)
+            .await
+            .expect("matching folder consistency guard is accepted through multi start");
+
+        assert!(!started.run_id.is_empty());
+        assert_eq!(run_count(&runtime), 1);
+    }
+
+    #[tokio::test]
+    async fn source_guard_behavior_for_single_consistency_run() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let mut args = single_args("scene-own", "single-guard");
+        args.effect_type = "consistency".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let error = start_post_effect_run(runtime.clone(), ai.clone(), args)
+            .await
+            .expect_err("single consistency cannot use a source guard");
+
+        assert!(error.to_string().contains("only supported"));
+        assert_eq!(run_count(&runtime), 0);
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_source_guard_rejects_project_consistency_before_run_creation() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let guard = source_guard(runtime.db.db());
+        runtime
+            .with_db(|db| {
+                db.execute(
+                    "UPDATE projects SET title = 'changed' WHERE id = ?",
+                    &[Value::String(PROJECT.to_string())],
+                    "run",
+                )?;
+                Ok(())
+            })
+            .expect("mutate source");
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.source_guard = Some(guard);
+
+        let error = start_post_effect_run_multi(runtime.clone(), ai.clone(), args)
+            .await
+            .expect_err("stale project consistency guard must be rejected");
+
+        assert!(error.to_string().contains(IMPACT_SOURCE_CHANGED_MARKER));
+        assert_eq!(run_count(&runtime), 0);
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn source_guard_is_rejected_for_scene_consistency_multi_run() {
+        let runtime = current_schema_runtime();
+        let ai = FakeAi::default();
+        let mut args = multi_args("scene-own");
+        args.effect_type = "consistency".to_string();
+        args.scope_type = "scene".to_string();
+        args.source_guard = Some(source_guard(runtime.db.db()));
+
+        let error = start_post_effect_run_multi(runtime.clone(), ai.clone(), args)
+            .await
+            .expect_err("scene consistency cannot use a source guard");
+
+        assert!(error.to_string().contains("only supported"));
         assert_eq!(run_count(&runtime), 0);
         assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
     }
@@ -7457,13 +8287,14 @@ mod runtime_contract_tests {
     }
 
     #[derive(Clone)]
-    struct ConsistencyAi {
+    struct SceneAi {
         db: PinnedWorkspaceDb,
         first_change: &'static str,
+        response: &'static str,
         sent: Arc<Mutex<Vec<String>>>,
     }
 
-    impl PostEffectAiClient for ConsistencyAi {
+    impl PostEffectAiClient for SceneAi {
         fn resolve_audit_route(&self, _: &PostEffectAiRequest<'_>) -> PostEffectAiResolvedRoute {
             fake_audit_route("fake")
         }
@@ -7476,7 +8307,7 @@ mod runtime_contract_tests {
                     consistency_sql(&self.db, self.first_change);
                 }
                 Ok(PostEffectAiOutput {
-                    raw_response: r#"{"violations":[]}"#.into(),
+                    raw_response: self.response.into(),
                     detected_model: "fake".into(),
                 })
             })
@@ -7490,9 +8321,10 @@ mod runtime_contract_tests {
         payloads: [&str; N],
     ) -> Vec<String> {
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let ai = ConsistencyAi {
+        let ai = SceneAi {
             db: runtime.pinned_database().unwrap(),
             first_change,
+            response: r#"{"violations":[]}"#,
             sent: sent.clone(),
         };
         let scenes = ["scene-own", "scene-next", "scene-last"]
@@ -7514,6 +8346,7 @@ mod runtime_contract_tests {
             "consistency".into(),
             None,
             RoleProviderOverride::default(),
+            read_codex_visibility(runtime, PROJECT),
         )
         .await;
         Arc::try_unwrap(sent).unwrap().into_inner().unwrap()
@@ -7524,6 +8357,460 @@ mod runtime_contract_tests {
     }
 
     const HIDE_X: &str = "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'x'";
+
+    mod parallel_scenes {
+        use super::*;
+        use tokio::sync::{mpsc, oneshot};
+
+        const IDS: [&str; 6] = [
+            "scene-own",
+            "scene-next",
+            "scene-last",
+            "scene-4",
+            "scene-5",
+            "scene-6",
+        ];
+
+        struct Call {
+            scene: String,
+            codex: String,
+            reply: oneshot::Sender<anyhow::Result<()>>,
+            returned: oneshot::Receiver<()>,
+        }
+
+        impl Call {
+            async fn finish(self, result: anyhow::Result<()>) {
+                self.reply.send(result).unwrap();
+                self.returned.await.unwrap();
+            }
+        }
+
+        #[derive(Clone)]
+        struct DelayedAi {
+            calls: mpsc::UnboundedSender<Call>,
+            active: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+            hide_after_first: Option<PinnedWorkspaceDb>,
+        }
+
+        impl PostEffectAiClient for DelayedAi {
+            fn resolve_audit_route(
+                &self,
+                _: &PostEffectAiRequest<'_>,
+            ) -> PostEffectAiResolvedRoute {
+                fake_audit_route("fake")
+            }
+
+            fn call<'a>(&'a self, request: PostEffectAiRequest<'a>) -> PostEffectAiCallFuture<'a> {
+                Box::pin(async move {
+                    let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak.fetch_max(active, Ordering::SeqCst);
+                    let (reply, wait) = oneshot::channel();
+                    let (ack, returned) = oneshot::channel();
+                    self.calls
+                        .send(Call {
+                            scene: request.scene_content.into(),
+                            codex: request.codex_content.unwrap().into(),
+                            reply,
+                            returned,
+                        })
+                        .unwrap();
+                    if request.scene_content == "scene-own" {
+                        if let Some(db) = &self.hide_after_first {
+                            consistency_sql(db, HIDE_X);
+                        }
+                    }
+                    let result = wait.await.unwrap();
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    ack.send(()).unwrap();
+                    result?;
+                    Ok(PostEffectAiOutput {
+                        raw_response: r#"{"violations":[],"judgments":[{"found_text":"scene","reason":"確認"}]}"#.into(),
+                        detected_model: "fake".into(),
+                    })
+                })
+            }
+        }
+
+        struct Run {
+            runtime: FakeRuntime,
+            calls: mpsc::UnboundedReceiver<Call>,
+            peak: Arc<AtomicUsize>,
+            worker: tokio::task::JoinHandle<()>,
+        }
+
+        impl Run {
+            fn start(effect: &str, count: usize, setup: &str, empty_second: bool) -> Self {
+                Self::start_with(detail_runtime(), effect, count, setup, empty_second)
+            }
+
+            fn start_with(
+                runtime: FakeRuntime,
+                effect: &str,
+                count: usize,
+                setup: &str,
+                empty_second: bool,
+            ) -> Self {
+                consistency_sql(
+                    &runtime.db,
+                    "INSERT INTO tree_nodes (id, project_id, node_type, sort_order) VALUES
+                    ('scene-4', 'default-project', 'scene', 'a3'),
+                    ('scene-5', 'default-project', 'scene', 'a4'),
+                    ('scene-6', 'default-project', 'scene', 'a5')",
+                );
+                if effect == "impact_review" {
+                    consistency_sql(&runtime.db, "UPDATE post_effect_runs SET effect_type = 'impact_review' WHERE id = 'pair'");
+                }
+                consistency_sql(&runtime.db, setup);
+                let (tx, calls) = mpsc::unbounded_channel();
+                let peak = Arc::new(AtomicUsize::new(0));
+                let ai = DelayedAi {
+                    calls: tx,
+                    active: Arc::default(),
+                    peak: peak.clone(),
+                    hide_after_first: (effect == "consistency").then(|| runtime.db.clone()),
+                };
+                let scenes = IDS[..count]
+                    .iter()
+                    .map(|&id| ScenePayload {
+                        scene_id: id.into(),
+                        scene_text: if empty_second && id == "scene-next" {
+                            String::new()
+                        } else {
+                            id.into()
+                        },
+                        codex_payload_json: if effect == "consistency" {
+                            CODEX_PAIR
+                        } else {
+                            IMPACT_DIFF
+                        }
+                        .into(),
+                    })
+                    .collect();
+                let worker = tokio::spawn(run_multi_task(
+                    runtime.clone(),
+                    ai,
+                    "pair".into(),
+                    PROJECT.into(),
+                    effect.into(),
+                    scenes,
+                    "test".into(),
+                    None,
+                    RoleProviderOverride::default(),
+                    read_codex_visibility(&runtime, PROJECT),
+                ));
+                Self {
+                    runtime,
+                    calls,
+                    peak,
+                    worker,
+                }
+            }
+
+            async fn next(&mut self, expected: &str) -> Call {
+                let call =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), self.calls.recv())
+                        .await
+                        .expect("別の応答を待たずに送信する")
+                        .unwrap();
+                assert_eq!(call.scene, expected);
+                call
+            }
+
+            async fn join(&mut self) {
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut self.worker)
+                    .await
+                    .expect("追加の送信を待たずに終端する")
+                    .unwrap();
+                assert!(self.calls.recv().await.is_none());
+            }
+
+            fn saved(&self) -> Vec<String> {
+                self.runtime.db.with_conn(|conn| {
+                    let mut stmt = conn.prepare("SELECT scene_id FROM post_effect_annotations WHERE run_id = 'pair' ORDER BY rowid")?;
+                    let rows = stmt.query_map([], |row| row.get(0))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                }).unwrap()
+            }
+
+            fn audited(&self, kind: &str) -> Vec<String> {
+                self.runtime
+                    .db
+                    .read_ai_audit_snapshot(PROJECT, None, None, None)
+                    .unwrap()
+                    .events
+                    .into_iter()
+                    .filter(|e| e.event_type == kind)
+                    .map(|e| e.payload["sceneId"].as_str().unwrap().into())
+                    .collect()
+            }
+        }
+
+        #[tokio::test]
+        async fn saves_ready_prefix_while_later_scenes_are_in_flight() {
+            let mut run = Run::start("impact_review", 6, "", false);
+            let first = run.next(IDS[0]).await;
+            let second = run.next(IDS[1]).await;
+            let third = run.next(IDS[2]).await;
+            let fourth = run.next(IDS[3]).await;
+            // 次の枠が開いた時点で、親が直前の応答を回収済みと分かる。
+            second.finish(Ok(())).await;
+            let fifth = run.next(IDS[4]).await;
+            assert!(run.saved().is_empty());
+            first.finish(Ok(())).await;
+            let sixth = run.next(IDS[5]).await;
+            assert_eq!(run.saved(), IDS[..2]);
+            for call in [sixth, fifth, fourth, third] {
+                call.finish(Ok(())).await;
+            }
+            run.join().await;
+            assert_eq!(run.saved(), IDS);
+        }
+
+        #[tokio::test]
+        async fn abort_after_last_save_keeps_completed_run() {
+            let mut runtime = detail_runtime();
+            runtime.after_db = Some(|rt| {
+                let saved: bool = rt.db.with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM post_effect_annotations WHERE run_id = 'pair')",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                }).unwrap();
+                if saved && db_run_status(&rt.db, "pair").as_deref() == Some("running") {
+                    rt.aborts.request("pair");
+                }
+            });
+            let mut run = Run::start_with(runtime, "impact_review", 1, "", false);
+            run.next(IDS[0]).await.finish(Ok(())).await;
+            run.join().await;
+            assert!(run.runtime.is_aborted("pair"));
+            assert_eq!(run_status(&run.runtime, "pair"), "completed");
+            assert_eq!(
+                event_channels(&run.runtime).last().unwrap(),
+                "post_effect:done"
+            );
+        }
+
+        #[tokio::test]
+        async fn abort_after_visibility_read_prevents_dispatch() {
+            let mut runtime = detail_runtime();
+            runtime.after_db = Some(|rt| {
+                // 開始通知後、最初の DB 操作は送信直前の公開設定の読み直し。
+                if event_channels(rt) == ["post_effect:progress"] {
+                    rt.aborts.request("pair");
+                }
+            });
+            let mut run = Run::start_with(runtime, "impact_review", 1, "", false);
+            run.join().await;
+            assert_eq!(run.peak.load(Ordering::SeqCst), 0);
+            assert_eq!(run.audited("execution.cancelled"), [IDS[0]]);
+        }
+
+        #[tokio::test]
+        async fn unstarted_empty_scene_is_cancelled_not_skipped() {
+            let runtime = detail_runtime();
+            runtime.aborts.request("pair");
+            let mut run = Run::start_with(runtime, "impact_review", 2, "", true);
+            run.join().await;
+            assert_eq!(run.audited("execution.cancelled"), IDS[..2]);
+            assert!(run.audited("execution.skipped").is_empty());
+        }
+
+        #[tokio::test]
+        async fn panic_payload_reaches_terminal_error() {
+            let mut run = Run::start("impact_review", 2, "", false);
+            let first = run.next(IDS[0]).await;
+            run.next(IDS[1]).await.finish(Ok(())).await;
+            drop(first.reply);
+            run.join().await;
+            assert_eq!(run.saved(), [IDS[1]]);
+            let row = pair_row(&run.runtime);
+            assert!(row["errorMessage"].as_str().unwrap().contains("RecvError"));
+            let events = run.runtime.events.lock().unwrap();
+            assert_eq!(events.last().unwrap().1["error"], row["errorMessage"]);
+        }
+
+        #[tokio::test]
+        async fn consistency_rechecks_hidden_before_second_dispatch() {
+            let mut run = Run::start("consistency", 5, "", false);
+            let first = run.next("scene-own").await;
+            let second = run.next("scene-next").await;
+            let third = run.next("scene-last").await;
+            let fourth = run.next("scene-4").await;
+            assert_eq!(first.codex, CODEX_PAIR);
+            assert_eq!(second.codex, ONLY_Y);
+            consistency_sql(
+                &run.runtime.db,
+                "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'y'",
+            );
+            second.finish(Ok(())).await;
+            let fifth = run.next("scene-5").await;
+            assert_eq!(fourth.codex, ONLY_Y);
+            assert_eq!(fifth.codex, "[]");
+            for call in [fifth, fourth, third, first] {
+                call.finish(Ok(())).await;
+            }
+            run.join().await;
+            assert_eq!(run_status(&run.runtime, "pair"), "completed");
+        }
+
+        #[tokio::test]
+        async fn four_slots_recheck_impact_when_a_slot_opens() {
+            let mut run = Run::start("impact_review", 6, "", false);
+            let first = run.next("scene-own").await;
+            let second = run.next("scene-next").await;
+            let third = run.next("scene-last").await;
+            let fourth = run.next("scene-4").await;
+            consistency_sql(
+                &run.runtime.db,
+                "UPDATE tree_nodes SET context_mode = 'suppress' WHERE id = 'scene-5'",
+            );
+            fourth.finish(Ok(())).await;
+            let sixth = run.next("scene-6").await;
+            for call in [sixth, third, second, first] {
+                call.finish(Ok(())).await;
+            }
+            run.join().await;
+            assert_eq!(run.peak.load(Ordering::SeqCst), 4);
+            assert_eq!(run.audited("execution.skipped"), ["scene-5"]);
+            assert_eq!(
+                run.saved(),
+                [
+                    "scene-own",
+                    "scene-next",
+                    "scene-last",
+                    "scene-4",
+                    "scene-6"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn reversed_responses_keep_annotation_and_failure_order() {
+            let mut run = Run::start("impact_review", 4, "", false);
+            let first = run.next("scene-own").await;
+            let second = run.next("scene-next").await;
+            let third = run.next("scene-last").await;
+            run.next("scene-4")
+                .await
+                .finish(Err(anyhow::anyhow!("fourth")))
+                .await;
+            third.finish(Ok(())).await;
+            second.finish(Err(anyhow::anyhow!("second"))).await;
+            first.finish(Ok(())).await;
+            run.join().await;
+            assert_eq!(
+                run.audited("execution.succeeded"),
+                ["scene-last", "scene-own"]
+            );
+            assert_eq!(run.audited("execution.failed"), ["scene-4", "scene-next"]);
+            assert_eq!(run.saved(), ["scene-own", "scene-last"]);
+            assert!(pair_done(&run.runtime)["summary"]
+                .as_str()
+                .unwrap()
+                .ends_with("second"));
+        }
+
+        #[tokio::test]
+        async fn rate_limit_fails_only_one_scene_without_retry() {
+            let mut run = Run::start("impact_review", 3, "", false);
+            let first = run.next("scene-own").await;
+            run.next("scene-next")
+                .await
+                .finish(Err(anyhow::anyhow!("429")))
+                .await;
+            run.next("scene-last").await.finish(Ok(())).await;
+            first.finish(Ok(())).await;
+            run.join().await;
+            assert_eq!(run.audited("execution.failed"), ["scene-next"]);
+            assert_eq!(run.saved(), ["scene-own", "scene-last"]);
+            assert!(pair_done(&run.runtime)["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("1/3 シーン"));
+            assert_eq!(run_status(&run.runtime, "pair"), "failed");
+        }
+
+        #[tokio::test]
+        async fn abort_drains_started_scenes_before_terminal() {
+            let mut run = Run::start("impact_review", 6, "", false);
+            let first = run.next("scene-own").await;
+            let second = run.next("scene-next").await;
+            let third = run.next("scene-last").await;
+            let fourth = run.next("scene-4").await;
+            abort_post_effect_run(&run.runtime, "pair", PROJECT).unwrap();
+            for call in [fourth, third, second] {
+                call.finish(Ok(())).await;
+            }
+            assert!(event_channels(&run.runtime)
+                .iter()
+                .all(|c| c == "post_effect:progress"));
+            assert!(run.audited("execution.cancelled").is_empty());
+            first.finish(Ok(())).await;
+            run.join().await;
+            assert_eq!(
+                run.saved(),
+                ["scene-own", "scene-next", "scene-last", "scene-4"]
+            );
+            assert_eq!(run.audited("execution.cancelled"), ["scene-5", "scene-6"]);
+            assert_eq!(
+                event_channels(&run.runtime).last().unwrap(),
+                "post_effect:error"
+            );
+            assert_eq!(run_status(&run.runtime, "pair"), "cancelled");
+        }
+
+        #[tokio::test]
+        async fn panic_drains_other_calls_and_stops_dispatch() {
+            let mut run = Run::start("impact_review", 5, "", false);
+            let first = run.next("scene-own").await;
+            let second = run.next("scene-next").await;
+            let third = run.next("scene-last").await;
+            let fourth = run.next("scene-4").await;
+            // 応答口を閉じて偽 AI の待機中に panic を起こす。
+            drop(fourth.reply);
+            assert!(fourth.returned.await.is_err());
+            assert!(event_channels(&run.runtime)
+                .iter()
+                .all(|c| c == "post_effect:progress"));
+            for call in [third, second, first] {
+                call.finish(Ok(())).await;
+            }
+            run.join().await;
+            assert_eq!(run.saved(), ["scene-own", "scene-next", "scene-last"]);
+            assert_eq!(run.audited("execution.failed"), ["scene-4"]);
+            assert_eq!(run.audited("execution.cancelled"), ["scene-5"]);
+            assert_eq!(
+                event_channels(&run.runtime).last().unwrap(),
+                "post_effect:error"
+            );
+        }
+
+        #[tokio::test]
+        async fn skip_audit_failure_drains_before_terminal() {
+            for empty in [false, true] {
+                let mut run = Run::start("impact_review", 3, "UPDATE tree_nodes SET context_mode = 'suppress' WHERE id = 'scene-next';
+                    CREATE TRIGGER reject_skip BEFORE INSERT ON ai_audit_events WHEN NEW.event_type = 'execution.skipped'
+                    BEGIN SELECT RAISE(ABORT, 'reject skip'); END", empty);
+                let first = run.next("scene-own").await;
+                assert_eq!(
+                    event_channels(&run.runtime),
+                    ["post_effect:progress", "post_effect:progress"]
+                );
+                first.finish(Ok(())).await;
+                run.join().await;
+                assert_eq!(run.saved(), ["scene-own"]);
+                assert_eq!(run.audited("execution.cancelled"), ["scene-last"]);
+                assert_eq!(
+                    event_channels(&run.runtime).last().unwrap(),
+                    "post_effect:error"
+                );
+                assert_eq!(run_status(&run.runtime, "pair"), "failed");
+            }
+        }
+    }
 
     fn pair_row(runtime: &FakeRuntime) -> Value {
         grimodex_db::post_effect::list_post_effect_runs(
@@ -7776,9 +9063,9 @@ mod runtime_contract_tests {
     }
 
     #[derive(Clone)]
-    struct RestorePhases(FakeRuntime);
+    struct ThirdSceneSql(FakeRuntime, &'static str);
 
-    impl PostEffectRuntime for RestorePhases {
+    impl PostEffectRuntime for ThirdSceneSql {
         fn pin_database(&self) -> Result<Self, AppError> {
             Ok(self.clone())
         }
@@ -7793,10 +9080,7 @@ mod runtime_contract_tests {
         }
         fn emit(&self, channel: &str, payload: Value) {
             if channel == "post_effect:progress" && payload["message"] == "3/3" {
-                consistency_sql(
-                    &self.0.db,
-                    "ALTER TABLE saved_phases RENAME TO codex_entry_phases",
-                );
+                consistency_sql(&self.0.db, self.1);
             }
             self.0.emit(channel, payload);
         }
@@ -7807,7 +9091,10 @@ mod runtime_contract_tests {
 
     #[tokio::test]
     async fn consistency_third_scene_after_one_read_error() {
-        let runtime = RestorePhases(consistency_runtime());
+        let runtime = ThirdSceneSql(
+            consistency_runtime(),
+            "ALTER TABLE saved_phases RENAME TO codex_entry_phases",
+        );
         let sent = consistency_pair(
             &runtime,
             "pair",
@@ -7821,6 +9108,397 @@ mod runtime_contract_tests {
             .as_str()
             .unwrap()
             .starts_with("1/3 シーン"));
+    }
+
+    const IMPACT_DIFF: &str = r#"{ "change_id":"change", "entry_id":"x", "entry_type":"character",
+        "entry_name":"Alpha", "change_summary":"color",
+        "changes":[{"field":"detail","name":"color","old":"red","new":"blue"}] }"#;
+    const THREE_SCENES: [&str; 3] = ["scene-own", "scene-next", "scene-last"];
+    const FIRST_ONLY: &[&str] = &["scene-own"];
+    const FIRST_LAST: &[&str] = &["scene-own", "scene-last"];
+
+    fn impact_args(runtime: &FakeRuntime, payload: &str) -> StartPostEffectRunMultiArgs {
+        let mut args = multi_args("scene-own");
+        args.effect_type = "impact_review".into();
+        args.prompt_version = IMPACT_REVIEW_PROMPT_VERSION.into();
+        args.source_guard = Some(source_guard(&runtime.db));
+        args.scenes = THREE_SCENES
+            .iter()
+            .map(|id| ScenePayload {
+                scene_id: id.to_string(),
+                scene_text: id.to_string(),
+                codex_payload_json: payload.into(),
+            })
+            .collect();
+        args
+    }
+
+    async fn check_impact(
+        setup: &str,
+        payload: &str,
+        first_change: &'static str,
+        third_change: &'static str,
+        expected: &[&str],
+    ) {
+        let runtime = detail_runtime();
+        consistency_sql(&runtime.db, setup);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ai = SceneAi {
+            db: runtime.db.clone(),
+            first_change,
+            response: r#"{"judgments":[{"found_text":"scene","reason":"確認"}]}"#,
+            sent: sent.clone(),
+        };
+        let args = impact_args(&runtime, payload);
+        let result =
+            start_post_effect_run_multi(ThirdSceneSql(runtime.clone(), third_change), ai, args)
+                .await
+                .unwrap();
+        let run_id = &result.run_id;
+        wait_for_terminal(&runtime.db, run_id).await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![payload; expected.len()],
+            "{first_change}"
+        );
+        let complete = expected.len() == THREE_SCENES.len();
+        assert_eq!(
+            run_status(&runtime, run_id),
+            if complete { "completed" } else { "failed" }
+        );
+        if expected.is_empty() {
+            assert!(event_channels(&runtime)
+                .iter()
+                .any(|c| c == "post_effect:error"));
+        } else {
+            let done = pair_done(&runtime);
+            assert_eq!(done["annotation_count"], expected.len());
+            assert_eq!(done["summary"].is_string(), !complete);
+            if !complete {
+                assert!(done["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("項目の設定を確認できないため、この場面は確認していません"));
+            }
+        }
+        let audit = runtime
+            .db
+            .read_ai_audit_snapshot(PROJECT, None, None, None)
+            .unwrap();
+        for id in THREE_SCENES {
+            let saved: bool = runtime
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM post_effect_annotations
+                        WHERE run_id = ? AND scene_id = ?)",
+                        params![run_id, id],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(saved, expected.contains(&id), "{id}");
+            assert_eq!(
+                audit
+                    .events
+                    .iter()
+                    .any(|event| event.event_type == "execution.skipped"
+                        && event.payload["sceneId"] == id
+                        && event.payload["reason"] == "impact_settings_check"
+                        && event.payload["modelDispatched"] == false),
+                !saved
+            );
+        }
+        let repeat = ensure_post_effect_run(
+            &runtime,
+            PROJECT,
+            "impact_review",
+            "project",
+            None,
+            "audit-model",
+            IMPACT_REVIEW_PROMPT_VERSION,
+            "multi-hash",
+            Some(&source_guard(&runtime.db)),
+        )
+        .unwrap();
+        if complete {
+            assert!(matches!(repeat, EnsureRunOutcome::Cached(id) if id == *run_id));
+        } else {
+            assert!(matches!(repeat, EnsureRunOutcome::Created(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn impact_sends_with_matching_entry_and_phase() {
+        for change in [
+            HIDE_X,
+            "UPDATE codex_entry_phases SET context_mode_override = 'hidden' WHERE id = 'initial'",
+            "UPDATE projects SET phase_resolution_mode = 'story' WHERE id = 'default-project'",
+            "UPDATE tree_nodes SET sort_order = 'b2' WHERE id = 'scene-last'",
+            "DELETE FROM codex_entries WHERE id = 'x'",
+        ] {
+            check_impact(BASE_COLOR, IMPACT_DIFF, change, "", FIRST_ONLY).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn impact_sends_with_included_base_and_phase_fields() {
+        let phase = IMPACT_DIFF.replace(r#""detail""#, r#""phase_detail","phase":"Later""#);
+        for change in [
+            DISABLE_COLOR,
+            "DELETE FROM codex_detail_definitions WHERE id = 'color'",
+            "UPDATE codex_detail_definitions SET name = 'tone' WHERE id = 'color'",
+        ] {
+            check_impact(BASE_COLOR, IMPACT_DIFF, change, "", FIRST_ONLY).await;
+            check_impact(
+                "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+                VALUES ('initial', 'color', 'blue')",
+                &phase,
+                change,
+                "",
+                FIRST_ONLY,
+            )
+            .await;
+        }
+        let empty = IMPACT_DIFF.replace("blue", "");
+        check_impact("", &empty, DISABLE_COLOR, "", FIRST_ONLY).await;
+        check_impact(
+            "",
+            &empty,
+            "UPDATE codex_entries SET type = 'location' WHERE id = 'x'",
+            "",
+            FIRST_ONLY,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_rejects_detail_enabled_only_after_start() {
+        check_impact(
+            "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'color';
+             CREATE TRIGGER on_start AFTER INSERT ON post_effect_runs BEGIN
+             UPDATE codex_detail_definitions SET include_in_context = 1 WHERE id = 'color'; END",
+            IMPACT_DIFF,
+            "",
+            "",
+            &[],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_rejects_reused_detail_name() {
+        let replace = "UPDATE codex_detail_definitions SET name = 'tone' WHERE id = 'color';
+            INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+            VALUES ('replacement', 'default-project', 'character', 'color', 1)";
+        check_impact(BASE_COLOR, IMPACT_DIFF, replace, "", FIRST_ONLY).await;
+        check_impact(
+            "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+            VALUES ('initial', 'color', 'blue')",
+            &IMPACT_DIFF.replace(r#""detail""#, r#""phase_detail","phase":"Later""#),
+            replace,
+            "",
+            FIRST_ONLY,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_rejects_changed_entry_type_with_matching_name() {
+        let location = "INSERT OR IGNORE INTO codex_types (id, project_id, slug, label)
+            VALUES ('loc', 'default-project', 'location', 'Location')";
+        check_impact(
+            &format!("{location}; {BASE_COLOR};
+                INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+                VALUES ('loc-color', 'default-project', 'location', 'color', 1)"),
+            IMPACT_DIFF,
+            "UPDATE codex_entries SET type = 'location' WHERE id = 'x'",
+            "",
+            FIRST_ONLY,
+        )
+        .await;
+        check_impact(
+            &format!("{location}; {BASE_COLOR}"),
+            IMPACT_DIFF,
+            "UPDATE codex_entries SET type = 'location' WHERE id = 'x';
+             UPDATE codex_detail_definitions SET type_slug = 'location' WHERE id = 'color'",
+            "",
+            FIRST_ONLY,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_checks_all_same_name_definitions_at_start() {
+        // 同じ欄名の「含める」定義が開始時に複数あり、途中でどれかを外す場合は送らない。
+        let location = "INSERT OR IGNORE INTO codex_types (id, project_id, slug, label)
+            VALUES ('loc', 'default-project', 'location', 'Location')";
+        check_impact(
+            &format!(
+                "{location}; {BASE_COLOR};
+                INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+                VALUES ('loc-color', 'default-project', 'location', 'color', 1)"
+            ),
+            IMPACT_DIFF,
+            "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'loc-color'",
+            "",
+            FIRST_ONLY,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_checks_both_reference_values() {
+        for value in ["red", "blue"] {
+            let reference = IMPACT_DIFF.replace(value, "y");
+            check_impact(
+                "",
+                &reference,
+                "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'y'",
+                "",
+                FIRST_ONLY,
+            )
+            .await;
+            check_impact(
+                "",
+                &reference,
+                "DELETE FROM codex_entries WHERE id = 'y'",
+                "",
+                FIRST_ONLY,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn impact_sends_each_selected_scene() {
+        let inherit = "UPDATE codex_entry_phases SET context_mode_override = NULL";
+        for change in [
+            "DELETE FROM tree_nodes WHERE id = 'scene-next'",
+            "UPDATE tree_nodes SET archived_at = datetime('now') WHERE id = 'scene-next'",
+            "UPDATE tree_nodes SET node_type = 'folder' WHERE id = 'scene-next'",
+            "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'scene-next'",
+            "UPDATE tree_nodes SET context_mode = 'suppress' WHERE id = 'scene-next'",
+            "UPDATE tree_nodes SET context_mode = 'unknown' WHERE id = 'scene-next'",
+        ] {
+            check_impact(inherit, IMPACT_DIFF, change, "", FIRST_LAST).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn impact_sends_scene_archived_before_start() {
+        check_impact(
+            "UPDATE tree_nodes SET archived_at = datetime('now') WHERE id = 'scene-next'",
+            IMPACT_DIFF,
+            "",
+            "",
+            &THREE_SCENES,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_stops_if_skipped_scene_audit_fails() {
+        let runtime = detail_runtime();
+        consistency_sql(
+            &runtime.db,
+            "UPDATE tree_nodes SET context_mode = 'suppress' WHERE id = 'scene-own';
+             CREATE TRIGGER reject_skip BEFORE INSERT ON ai_audit_events
+             WHEN NEW.event_type = 'execution.skipped' BEGIN SELECT RAISE(ABORT, 'reject skip'); END",
+        );
+        let ai = FakeAi::default();
+        let args = impact_args(&runtime, IMPACT_DIFF);
+        let result = start_post_effect_run_multi(runtime.clone(), ai.clone(), args)
+            .await
+            .unwrap();
+        wait_for_terminal(&runtime.db, &result.run_id).await;
+        assert_eq!(run_status(&runtime, &result.run_id), "failed");
+        assert_eq!(ai.calls.load(Ordering::SeqCst), 0);
+        let events = runtime.events.lock().unwrap();
+        let (channel, event) = events.last().unwrap();
+        assert_eq!(channel, "post_effect:error");
+        assert!(event["error"]
+            .as_str()
+            .unwrap()
+            .contains("AI監査ログの保存に失敗"));
+        assert!(!events.iter().any(|(c, _)| c == "post_effect:done"));
+    }
+
+    #[tokio::test]
+    async fn impact_reads_each_scene_independently() {
+        check_impact(
+            BASE_COLOR,
+            IMPACT_DIFF,
+            DISABLE_COLOR,
+            "UPDATE codex_detail_definitions SET include_in_context = 1 WHERE id = 'color'",
+            FIRST_LAST,
+        )
+        .await;
+        check_impact(
+            BASE_COLOR,
+            IMPACT_DIFF,
+            RENAME_PHASES,
+            "ALTER TABLE saved_phases RENAME TO codex_entry_phases",
+            FIRST_LAST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_keeps_saved_judgment_across_a_failed_scene() {
+        // 最初の指摘が保存済みの場合だけ、最後のシーンの設定を復元する。
+        check_impact(
+            BASE_COLOR,
+            IMPACT_DIFF,
+            DISABLE_COLOR,
+            "UPDATE codex_detail_definitions SET include_in_context = 1 WHERE id = 'color'
+             AND EXISTS (SELECT 1 FROM post_effect_annotations
+                         WHERE scene_id = 'scene-own' AND text_snapshot = 'scene' AND content = '確認')",
+            FIRST_LAST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_requires_initial_settings_and_diff() {
+        for payload in ["{", r#"{"changes":[]}"#, r#"{"entry_id":"x"}"#] {
+            check_impact("", payload, "", "", &[]).await;
+        }
+        check_impact(
+            RENAME_PHASES,
+            IMPACT_DIFF,
+            "",
+            "ALTER TABLE saved_phases RENAME TO codex_entry_phases",
+            &[],
+        )
+        .await;
+        check_impact(
+            "CREATE TRIGGER on_start AFTER INSERT ON post_effect_runs BEGIN
+            UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'x'; END",
+            IMPACT_DIFF,
+            "",
+            "",
+            &[],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn impact_preserves_diff_bytes_and_reuses_complete_runs() {
+        check_impact(BASE_COLOR, IMPACT_DIFF, "", "", &THREE_SCENES).await;
+        let other = "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context)
+            VALUES ('size', 'default-project', 'character', 'size', 1);
+            INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES ('size-x','x','size','large')";
+        for change in [
+            "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'size'",
+            "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'other-color'",
+            "UPDATE codex_detail_definitions SET include_in_context = 0 WHERE id = 'color';
+             UPDATE codex_detail_definitions SET include_in_context = 1 WHERE id = 'color'",
+            "UPDATE tree_nodes SET context_mode = 'always' WHERE id = 'scene-next'",
+            "UPDATE tree_nodes SET context_mode = 'mentioned' WHERE id = 'scene-next'",
+        ] {
+            check_impact(other, IMPACT_DIFF, change, "", &THREE_SCENES).await;
+        }
     }
 
     #[tokio::test]
@@ -7977,6 +9655,7 @@ mod runtime_contract_tests {
             "review".to_string(),
             None,
             RoleProviderOverride::default(),
+            Ok(CodexVisibility::default()),
         )
         .await;
 
@@ -8066,6 +9745,7 @@ mod runtime_contract_tests {
             WorkspaceAuthority::from_database_for_test(db, path.parent().unwrap().to_path_buf())
                 .expect("authority");
         let runtime = FakeRuntime {
+            after_db: None,
             db: Arc::clone(&db),
             events: Arc::new(Mutex::new(Vec::new())),
             aborts: PostEffectAbortRegistry::new(),

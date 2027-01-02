@@ -22,6 +22,8 @@ import {
   generateNovelExport,
   type NovelExportCodexEntry,
 } from "./novelExport";
+import { SceneBodyRenderError } from "./exportEngine";
+import { exportFailedText } from "./exportFailedText";
 
 interface Props {
   open: boolean;
@@ -83,7 +85,10 @@ export function NovelExportBody({ onClose }: { onClose: () => void }) {
       const sceneDocs = sceneIds.map((id) => {
         const liveDoc = live[id];
         if (liveDoc) return JSON.stringify(liveDoc);
-        return loaded.get(id)?.content ?? "{}";
+        const row = loaded.get(id);
+        // 行を読めない場面は、本文の無い場面として通さない。
+        if (!row) throw new SceneBodyRenderError(id);
+        return row.content;
       });
 
       // Codex → キャラクターブック。suppress/hidden は文脈注入と同じ基準で除外。
@@ -112,6 +117,7 @@ export function NovelExportBody({ onClose }: { onClose: () => void }) {
         outline: project?.outline ?? "",
         aiInstructions: project?.aiInstructions ?? "",
         sceneDocs,
+        sceneIds,
         codexEntries,
         resolveMentionName: currentCodexMentionResolver(),
       });
@@ -128,8 +134,16 @@ export function NovelExportBody({ onClose }: { onClose: () => void }) {
         onClose();
       }
     } catch (err) {
+      const scene =
+        err instanceof SceneBodyRenderError
+          ? nodes.find((n) => n.id === err.sceneId)
+          : undefined;
       toast.error(
-        t("novelExport.failed", { error: d2aFailureText(err, String(err)) }),
+        scene
+          ? exportFailedText(t, scene.title)
+          : t("novelExport.failed", {
+              error: d2aFailureText(err, String(err)),
+            }),
       );
     } finally {
       setIsExporting(false);

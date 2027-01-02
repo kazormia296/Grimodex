@@ -40,6 +40,7 @@ import {
   createChatUserQuestionRuntime,
   createChatUserQuestionStoreActions,
   installChatNavigationBlockers,
+  projectTurnSelection,
   type ChatComposerAuthority,
 } from "@/application/chat/chatStoreActions";
 export { contextPromptKey };
@@ -53,7 +54,7 @@ import {
   parseMentionedSceneIdsFromMetadata,
 } from "@/application/chat/chatStoreSupport";
 
-import { snapshotAgentTools } from "./agent/toolDefinitions";
+import { agentToolCatalogRuntime } from "./agent/toolCatalog";
 import { useAiSettingsStore, refreshDynamicCapsForProvider } from "./store";
 import { resolvedChatTurnRouteAuthorityKey } from "./turn/resolveTurnRoute";
 import {
@@ -69,6 +70,14 @@ import { setSnippetDeletedHandler } from "@/features/snippets/anchorNotify";
 
 const turnRuntime = createChatTurnRuntime({ registerQuiescence: true });
 const userQuestionRuntime = createChatUserQuestionRuntime();
+export function isCurrentCodexTurn(sessionId: string, turnId: string): boolean {
+  const turn = turnRuntime.coordinator.current(sessionId);
+  return (
+    turn?.id === turnId &&
+    turn.transport === "codex-app-server" &&
+    !turn.aborted
+  );
+}
 let configuredChatTurnPreflight: ReturnType<
   typeof createChatTurnPreflight
 > | null = null;
@@ -99,8 +108,8 @@ function getConfiguredChatTurnPreflight(
         refreshDynamicCapsForProvider(provider, options),
     },
     runtime: {
-      claimSendPreflight: (scopeKey) =>
-        turnRuntime.claimSendPreflight(scopeKey),
+      claimSendPreflight: (scopeKey, sessionId) =>
+        turnRuntime.claimSendPreflight(scopeKey, sessionId),
       releaseSendPreflight: (claimId) =>
         turnRuntime.releaseSendPreflight(claimId),
       isSendPreflightCurrent: (claimId) =>
@@ -112,7 +121,7 @@ function getConfiguredChatTurnPreflight(
       getCurrentProjectId: () => getCurrentProjectId(),
       blockIfPolicyOff: () => blockIfPolicyOff("chat"),
       blockIfUnlicensed: () => blockIfUnlicensed(),
-      snapshotAgentTools: () => snapshotAgentTools(),
+      ...agentToolCatalogRuntime,
       readSetting: (key, defaultValue) => readRuntimeSetting(key, defaultValue),
       translate: (key, options) => i18next.t(key, options),
       notifyError: (message) => toast.error(message),
@@ -175,6 +184,8 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   messages: [],
   streamingDraft: null,
   isStreaming: false,
+  streamingSessionIds: new Set(),
+  turnStartGeneration: 0,
   error: null,
   activeSceneId: "",
   activeProjectId: null,
@@ -201,7 +212,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   agentProgress: null,
   subAgentProgress: null,
   agentContinuation: null,
-  pendingUserQuestion: null,
+  pendingUserQuestionBySession: new Map(),
   ragEnabled: false,
   chatScope: "scene",
   scopeAnchorId: null,
@@ -218,7 +229,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   _lastCachedModel: null,
 
   ...createChatScopeStoreActions({
-    set,
+    set: projectTurnSelection(set, turnRuntime.coordinator.current),
     get,
     runtime: {
       turnRuntime,
@@ -254,29 +265,15 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   setPendingLookupText: (text) => set({ pendingLookupText: text }),
 
   // --- Session management ---
-
   ...createChatSessionStoreActions({
-    set,
+    set: projectTurnSelection(set, turnRuntime.coordinator.current),
     get,
     repository: {
       listSessions: (projectId, nodeId, codexAnchorId, snippetAnchorId) =>
         chatApi.listSessions(projectId, nodeId, codexAnchorId, snippetAnchorId),
       getSessionForProject: (sessionId, projectId) =>
         chatApi.getSessionForProject(sessionId, projectId),
-      createSession: (
-        projectId,
-        title,
-        nodeId,
-        codexAnchorId,
-        snippetAnchorId,
-      ) =>
-        createSessionForCurrentRuntime(
-          projectId,
-          title,
-          nodeId,
-          codexAnchorId,
-          snippetAnchorId,
-        ),
+      createSession: createSessionForCurrentRuntime,
       deleteSession: (sessionId) => chatApi.deleteSession(sessionId),
       listMessages: (sessionId) => chatApi.listMessages(sessionId),
       listSummaries: (sessionId) => chatApi.listSummaries(sessionId),
@@ -287,7 +284,8 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
         chatApi.clearProjectChatHistory(projectId),
     },
     runtime: {
-      snapshotAgentTools,
+      activeTurn: turnRuntime.coordinator.current,
+      snapshotAgentTools: () => agentToolCatalogRuntime.peekSnapshot(),
       resetRecallPromote: () => resetRecallPromote(recallPromoteTracker),
       hasPendingCompletedTurnPersistence: () =>
         turnRuntime.hasPendingCompletedTurnPersistence(),
@@ -304,13 +302,11 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
     set,
     get,
     repository: {
-      addMessage: (sessionId, role, content, extra) =>
-        extra === undefined
-          ? chatApi.addMessage(sessionId, role, content)
-          : chatApi.addMessage(sessionId, role, content, extra),
-      saveMessagePrompt: (messageId, snapshot) =>
-        chatApi.saveMessagePrompt(messageId, snapshot),
+      addMessage: (...args) => chatApi.addMessage(...args),
+      saveMessagePrompt: (...args) => chatApi.saveMessagePrompt(...args),
       deleteMessages: (...args) => chatApi.deleteMessages(...args),
+      listSummaries: (sessionId) => chatApi.listSummaries(sessionId),
+      listMessages: (sessionId) => chatApi.listMessages(sessionId),
     },
     runtime: {
       hasPendingCompletedTurnPersistence: () =>
@@ -334,7 +330,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   }),
 
   ...createConfiguredChatTurnStoreActions({
-    set,
+    set: projectTurnSelection(set, turnRuntime.coordinator.current),
     get,
     subscribe: store.subscribe,
     prepareChatTurn: (input) => getConfiguredChatTurnPreflight(set, get)(input),
@@ -358,19 +354,18 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
   }),
 
   ...createChatUserQuestionStoreActions({
-    set,
     get,
     runtime: userQuestionRuntime,
-    abortTurn: () => {
-      turnRuntime.coordinator.abort();
+    abortTurn: (sessionId) => {
+      const turn = turnRuntime.coordinator.current(sessionId);
+      if (turn?.sessionId === sessionId) turnRuntime.coordinator.abort(turn);
     },
   }),
 
   setIncludeBodies: (on: boolean) => set({ includeBodies: on }),
   setIncludeMapBoard: (on, options) => {
-    // 現状 source は telemetry / 将来拡張用。動作上は user/auto 共通で
-    // includeMapBoard と mapBoardId を更新するだけ（panel/board 変更で
-    // 再同期される設計のため、override セマンティクスは持たない）。
+    // source は計測用。user/auto 共にパネル・地図の変更で再同期し、
+    // includeMapBoard と mapBoardId に上書き指定は持たせない。
     const next: Partial<ChatState> = { includeMapBoard: on };
     if (options?.boardId !== undefined) {
       next.mapBoardId = options.boardId;
@@ -393,7 +388,10 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
 installChatNavigationBlockers({
   getState: useChatStore.getState,
   hasPendingPersistence: turnRuntime.hasPendingCompletedTurnPersistence,
-  activeTurnSurface: () => turnRuntime.coordinator.current()?.surface ?? null,
+  activeTurnSurface: () =>
+    turnRuntime.coordinator.current(useChatStore.getState().activeSessionId)
+      ?.surface ?? null,
+  activeTurn: turnRuntime.coordinator.current,
 });
 
 // Snippet 削除 → snippet スコープを scene へ戻す。snippetStore からの直接 import は

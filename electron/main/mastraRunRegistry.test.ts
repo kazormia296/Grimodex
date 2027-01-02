@@ -35,8 +35,11 @@ import {
 import {
   closeRegistered,
   forgetMastraRun,
+  forgetReturnedMastraRun,
   isMastraRunRegistered,
+  mastraTerminalTarget,
   registerMastraRun,
+  rememberMastraClose,
   returnedMastraRuns,
   watchReturnedMastraRun,
 } from "./mastraRunRegistry.js";
@@ -73,6 +76,20 @@ vi.mock("@/features/chat/agent/toolWriteAuthorization", () => {
   const module = "../../src/features/chat/agent/toolWriteAuthorization.ts";
   return import(module);
 });
+// 見せ方の確かめは、この試験の対象ではない。送信の経路と許可だけを通す（電子の試験は @/ を解けない）。
+vi.mock("@/features/ai-context/sendVisibilityGuard", () => ({
+  createSendVisibilityGuard: () => ({
+    begin: () => undefined,
+    freeze: () => undefined,
+    unchanged: () => true,
+  }),
+  beginVisibilityGate: (_guard: unknown, allowDispatch?: () => boolean) => ({
+    allow: () => allowDispatch?.() ?? true,
+    mapError: (error: unknown): never => {
+      throw error;
+    },
+  }),
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({}));
 vi.mock("../../src/features/chat/agent/toolWriteInputError", () => ({}));
 vi.mock("@/features/chat/agent/runAgentLoopLazy", () => ({}));
@@ -81,7 +98,9 @@ vi.mock("@/features/chat/contextBuilder", () => ({}));
 vi.mock("@/features/ai-usage/inputTokenDrift", () => ({}));
 vi.mock("@/features/chat/agent/askUser", () => ({}));
 vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({}));
-vi.mock("@/features/chat/agent/uiOperationTools", () => ({}));
+vi.mock("@/features/chat/agent/uiOperationTools", () => ({
+  UI_OPERATION_TOOL_NAMES: [],
+}));
 vi.mock("../../src/application/chat/chatSessionAuthority", () => ({}));
 vi.mock("../../src/application/chat/researchExposure", () => ({}));
 vi.mock("../../src/application/chat/chatTurnPayload", () => ({}));
@@ -180,6 +199,56 @@ describe("Mastra の登録と中断の確認", () => {
     expect(returnedMastraRuns(key)).toStrictEqual([key]);
     forgetMastraRun(key);
     expect(returnedMastraRuns(key)).toEqual([]);
+  });
+
+  it("作業場を替えたら閉じ直し先は捨て、未確定の回の旧経路は引き続き断る", () => {
+    const key = {
+      senderId: sender.id,
+      operationId: "pending-close",
+      projectId,
+      chatSessionId: "chat",
+    };
+    registerMastraRun(key);
+    try {
+      rememberMastraClose(key, {
+        forcedCause: "workspace-switch",
+        quitting: false,
+        reason: "provider_error",
+      });
+      expect(returnedMastraRuns(key)).toHaveLength(1);
+      forgetReturnedMastraRun(key);
+      expect(returnedMastraRuns(key)).toEqual([]);
+      expect(isMastraRunRegistered(key)).toBe(true);
+    } finally {
+      forgetMastraRun(key);
+    }
+  });
+
+  it("記憶の保存に失敗した回だけ完了相当の終端を変更し、登録解除で判定を捨てる", () => {
+    const key = { senderId: sender.id, operationId: "memory" };
+    registerMastraRun(key, true);
+    try {
+      watchReturnedMastraRun(
+        { ...key, projectId, chatSessionId: "chat" },
+        { sender: new EventEmitter(), win: null },
+        vi.fn(),
+        true,
+      );
+      for (const target of [
+        "completed",
+        "limit_tokens",
+        "output_truncated",
+        "context_window_exceeded",
+      ] as const)
+        expect(mastraTerminalTarget(key, target)).toBe("record_failed");
+      expect(mastraTerminalTarget(key, "user_stop")).toBe("user_stop");
+      expect(mastraTerminalTarget({ ...key, senderId: 43 }, "completed")).toBe(
+        "completed",
+      );
+    } finally {
+      forgetMastraRun(key);
+    }
+    expect(mastraTerminalTarget(key, "completed")).toBe("completed");
   });
 
   it.each(["completed", "failed", "cancelled", "discarded"] as const)(

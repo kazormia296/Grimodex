@@ -1,24 +1,42 @@
 import type * as chatApi from "@/features/chat/chatApi";
+import { classifyStreamEnd } from "../../../electron/shared/chatStreamEnd";
 import { cliFailureText } from "@/features/chat/cliFailureText";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import {
+  parseHandoffMetaComment,
+  summariesToSend,
+} from "@/features/chat/conversationHistory";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { ChatTurnPersistenceError } from "./chatTurnPersistence";
-import { parseMetadataRecord } from "./chatMessageMetadata";
+import { CLI_INPUT_RETURNED, parseMetadataRecord } from "./chatMessageMetadata";
 import { failureWord } from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 
 export { parseMetadataRecord } from "./chatMessageMetadata";
 
+function markersToSend<
+  T extends Pick<ChatMessage, "content"> & { metadata?: string | null },
+>(messages: readonly T[]): ReadonlySet<T> {
+  const markers = messages
+    .filter((row) => "summary_id" in parseMetadataRecord(row.metadata))
+    .map((row) => ({
+      row,
+      summary: row.content,
+      generation: parseHandoffMetaComment(row.content).generation ?? 1,
+    }))
+    .sort((a, b) => a.generation - b.generation);
+  return new Set(summariesToSend(markers).map(({ row }) => row));
+}
+
 /**
- * 会話履歴として送る列。この修正が残す行（出典用に作った assistant の行）のうち、
- * 本文が空のもの、失敗・停止の印（`runtime_error`／`stopped`）があって直前に user が
- * 無いもの（user の行は完了時にしか保存しないため、失敗した turn では assistant の行
- * だけが残る）を除く。system の行と要約のマーカー（metadata の `summary_id`）は通し、
- * 交互には数えない。印の無い既存の行は位置で落とさない。要約は live store から列を
- * 作り直すので、`maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
+ * 本文のない assistant と、直前に user のない失敗・停止・置換しなかった再生成の
+ * 返答を履歴から除く。system の行と要約のマーカー（metadata の `summary_id`）は
+ * 交互に数えない。マーカーは、`summariesToSend` が選ぶ物だけを通す。印の無い
+ * 既存の行は位置で落とさない。要約は live store から列を作り直すので、
+ * `maybeRunSummarization` の戻り値（`isSummarized` で絞る前）に掛ける。
  */
 export function sendableHistory<
   T extends Pick<ChatMessage, "role" | "content"> & {
@@ -27,24 +45,44 @@ export function sendableHistory<
 >(messages: readonly T[]): T[] {
   const sendable: T[] = [];
   let previousRole: ChatMessage["role"] | null = null;
+  const markers = markersToSend(messages);
   for (const message of messages) {
     const metadata = parseMetadataRecord(message.metadata);
-    if (message.role === "system" || "summary_id" in metadata) {
+    if (message.role === "system") {
       sendable.push(message);
       continue;
     }
-    const leftByFailedTurn =
-      ("runtime_error" in metadata || metadata.stopped === true) &&
-      previousRole !== "user";
+    if ("summary_id" in metadata) {
+      if (markers.has(message)) sendable.push(message);
+      continue;
+    }
+    // 欄へ返した文は、表示用の仮行ではなく次の送信からだけ渡す。
+    if (
+      message.role === "user" &&
+      metadata.runtime_error === CLI_INPUT_RETURNED
+    )
+      continue;
+    const extraReply =
+      previousRole !== "user" &&
+      ("runtime_error" in metadata ||
+        metadata.stopped === true ||
+        metadata.missing_terminal === true ||
+        metadata.output_truncated === true ||
+        (typeof metadata.stop_reason === "string" &&
+          classifyStreamEnd(metadata.stop_reason) !== "normal"));
     const orphan =
-      message.role === "assistant" &&
-      (!message.content.trim() || leftByFailedTurn);
+      message.role === "assistant" && (!message.content.trim() || extraReply);
     if (!orphan) {
       sendable.push(message);
       previousRole = message.role;
     }
   }
   return sendable;
+}
+
+/** 送信の本文に並べる行。要約で畳んだ行の代わりには、要約が入る。 */
+export function historyToSend(messages: readonly ChatMessage[]): ChatMessage[] {
+  return sendableHistory(messages).filter((message) => !message.isSummarized);
 }
 
 export interface AssistantRowReservation {
@@ -59,6 +97,11 @@ export interface AssistantRowReservation {
   ): Promise<ToolResult | null>;
   /** 行を作った後か（作れたか分からないときも true。完了時は UPSERT で書く）。 */
   readonly reserved: boolean;
+  /**
+   * 残す返答（置き換えない途中・停止の返答）の時刻。元の返答の後ろに行があれば予約の時の
+   * 並びで決めた時刻、無ければ呼ばれた時刻（仕上げの時刻）。
+   */
+  keptCreatedAt(): string;
   /** 本文の断片を控える（turn が current でなくなり store から消えた後の確定に使う）。 */
   observeText(text: string): void;
   /** 完了・停止時の保存。行を作っていれば更新し、無ければ INSERT する。 */
@@ -70,6 +113,11 @@ export interface AssistantRowReservation {
       tokensIn?: number;
       tokensOut?: number;
       metadata?: string;
+      /**
+       * 置き換えない返答（途中・停止）の時刻。早い予約の行が無いときだけ使い、店の行も
+       * この時刻に移す。予約の行があるときは予約の時刻のまま（UPSERT の照合に合わせる）。
+       */
+      settledAt?: string;
     },
   ): Promise<ChatMessage>;
   /** 失敗した turn の残り（その時点の内容）で行を確定する。保存の失敗は返さず記録する。 */
@@ -110,6 +158,14 @@ export function createAssistantRowReservation(deps: {
    */
   writeGuards: readonly (() => boolean)[];
   onAbandoned?: () => Promise<void> | undefined;
+  /**
+   * 作り直しの回の情報（元の返答を残す可能性がある回。作り直しでない回は null）。
+   * `keptCreatedAt` は、元の返答の後ろに行がある時の、残す返答の時刻（予約の時の並びで決めた値）。
+   * null なら、残す返答は仕上げの時刻にする（並びの最後に居る行の時刻を、読込みの並べ替えに合わせる）。
+   */
+  regeneratesReply?: { keptCreatedAt: string | null } | null;
+  /** 置き換えない返答の時刻を、店の行にも移す（`persist` の `settledAt`）。 */
+  settleStored?: (replyId: string, createdAt: string) => void;
   debugLog: { warn: (scope: string, what: string, detail: string) => void };
   errorDetail: (error: unknown) => string;
 }): AssistantRowReservation {
@@ -122,16 +178,19 @@ export function createAssistantRowReservation(deps: {
   let observedText = "";
   let abandonmentNotification: Promise<void | undefined> | undefined;
   const { message } = deps;
+  const keptCreatedAt = (): string =>
+    deps.regeneratesReply?.keptCreatedAt ?? new Date().toISOString();
   const write = (
     sessionId: string,
     content: string,
     extra: Record<string, unknown>,
     replace: boolean,
+    createdAt: string = message.createdAt,
   ) =>
     deps.chatApi.addMessage(sessionId, "assistant", content, {
       ...extra,
       id: message.id,
-      createdAt: message.createdAt,
+      createdAt,
       recordTimelapse: false,
       ...(replace ? { replaceReservedAssistant: true } : {}),
       ...(deps.resume ? { requireReservedAssistantCreatedAt: true } : {}),
@@ -141,14 +200,25 @@ export function createAssistantRowReservation(deps: {
     content,
     extra,
   ) => {
+    const { settledAt, ...saveExtra } = extra;
+    const early = reserved || attempted;
+    // 作り直しの回で、行が確かに無い（予約の書込みが失敗し、読み直しでも無かった）時は、
+    // 置き換えない返答と同じく仕上げの時刻にする。再開は予約の時刻を変えない（requireReservedAssistantCreatedAt）。
+    const atSettled =
+      !reserved &&
+      settledAt !== undefined &&
+      deps.resume === undefined &&
+      Boolean(deps.regeneratesReply);
     const saved = await write(
       sessionId,
       content,
       deps.resume?.replacePartial
-        ? { ...extra, replacePartialAssistant: true }
-        : extra,
-      reserved || attempted,
+        ? { ...saveExtra, replacePartialAssistant: true }
+        : saveExtra,
+      early,
+      atSettled ? settledAt : message.createdAt,
     );
+    if (atSettled) deps.settleStored?.(message.id, settledAt);
     finalized = true;
     return saved;
   };
@@ -169,6 +239,10 @@ export function createAssistantRowReservation(deps: {
           ...parseMetadataRecord(current?.metadata),
           ...marker,
         }),
+        // 作り直しの予約の無い失敗の行は、置き換えない返答として仕上げの時刻にする（予約の行は時刻を変えない）。
+        ...(reserved || !deps.regeneratesReply
+          ? {}
+          : { settledAt: keptCreatedAt() }),
       });
     } catch (persistError) {
       deps.debugLog.warn(
@@ -182,6 +256,7 @@ export function createAssistantRowReservation(deps: {
     get reserved() {
       return reserved;
     },
+    keptCreatedAt,
     persist,
     async before(name, toolCallId, authorized) {
       const sessionId = deps.getSessionId();
@@ -266,8 +341,30 @@ export function createAssistantRowReservation(deps: {
 }
 
 /**
+ * 作り直しの元の返答を、この回の返答で置き換えるかの判定（保存・画面・次の送信で共通）。
+ * 停止と完了の確定で使う。書込み tool の出典の行（予約の行）がある回は、終わり方によらず置き換える（従来どおり）。
+ * 予約の無い回は、最後まで普通に答え終わり、本文がある時だけ置き換える
+ * （persistAgentTurn は、道具の呼び出しがある回も本文ありとして渡す）。
+ * 途中で切れた回・停止した回は元の返答を残す。承認の満了は、本文があれば置き換える。
+ * 失敗と放棄の確定は、置き換えを呼ばない（予約があっても元の返答は残る）。
+ */
+export function replacesOriginalReply(turn: {
+  reserved: boolean;
+  /** 最後まで普通に答え終わった（上限の後に普通に答えた回も含む）。 */
+  normalEnd: boolean;
+  /** 本文か道具の呼び出しがある。 */
+  hasBody: boolean;
+  approvalTimedOut?: boolean;
+}): boolean {
+  if (turn.reserved) return true;
+  if (turn.approvalTimedOut) return turn.hasBody;
+  return turn.normalEnd && turn.hasBody;
+}
+
+/**
  * 再生成した返答を残せたら、置き換える元の返答を消す（1 回だけ）。
- * `mayReplace` はその時点で書き込んでよいかを返す。
+ * `mayReplace` はその時点で書き込んでよいかを返す。消せた行は DB に無いので、消す間に設定などが
+ * 替わっていても画面から外す（表示中の会話かは `removeFromView` が確かめる）。
  */
 export function createAssistantReplacement(deps: {
   replacementMessageId: string | null;
@@ -284,7 +381,7 @@ export function createAssistantReplacement(deps: {
     try {
       await deps.deleteMessage(messageId);
       committed = true;
-      if (mayReplace()) deps.removeFromView(messageId);
+      deps.removeFromView(messageId);
     } catch (error) {
       deps.logFailure(error);
       if (mayReplace()) deps.notifyFailure();

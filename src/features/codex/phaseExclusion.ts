@@ -1,3 +1,4 @@
+import { bumpAiVisibilityVersion } from "@/features/ai-context/aiVisibilityVersion";
 import { beginEntryExclusion } from "./entryExclusion";
 
 /** phaseStore と送信の判定の両方が読むので、どちらにも置かない。 */
@@ -15,7 +16,11 @@ export function beginPhaseExclusion(id: string): () => void {
   const change = { id };
   pending.add(change);
   started.set(id, phaseExclusionGeneration(id) + 1);
-  return () => pending.delete(change);
+  bumpAiVisibilityVersion();
+  return () => {
+    bumpAiVisibilityVersion();
+    return pending.delete(change);
+  };
 }
 
 /** 保存を始めた回数。押した時と読み直した後で比べ、その間に保存が始まったかを見る。 */
@@ -28,12 +33,27 @@ export function isPhaseExclusionPending(id: string): boolean {
   return false;
 }
 
+/** 読み直して初めて ID が分かる時期も、読込前からの保存・未確認を見落とさない。 */
+export function capturePhaseExclusionCheck() {
+  const unsettled = new Set(unverified);
+  for (const { id } of pending) unsettled.add(id);
+  const generations = new Map(started);
+  return (id: string) =>
+    unsettled.has(id) ||
+    isPhaseExclusionPending(id) ||
+    isPhaseUnverified(id) ||
+    generations.get(id) !== started.get(id);
+}
+
 export function markPhaseUnverified(id: string): void {
+  if (unverified.has(id)) return;
   unverified.add(id);
+  bumpAiVisibilityVersion();
 }
 
 export function clearPhaseUnverified(id: string): void {
-  unverified.delete(id);
+  if (!unverified.delete(id)) return;
+  bumpAiVisibilityVersion();
 }
 
 export function isPhaseUnverified(id: string): boolean {

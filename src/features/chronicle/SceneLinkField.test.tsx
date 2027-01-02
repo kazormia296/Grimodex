@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
-import { SceneLinkField, filterLinkableScenes } from "./SceneLinkField";
+import {
+  SceneLinkField,
+  filterLinkableScenes,
+  type SceneLinkFieldProps,
+} from "./SceneLinkField";
 
 const SCENES = [
   { id: "s1", title: "旅立ち" },
@@ -53,14 +57,18 @@ const DATED = [
 
 function setup(
   linkedSceneIds: string[] = [],
-  scenes: { id: string; title: string; hasDate?: boolean }[] = SCENES,
+  scenes: SceneLinkFieldProps["scenes"] = SCENES,
+  linkedSceneLinks?: SceneLinkFieldProps["linkedSceneLinks"],
 ) {
+  const onSetKind = vi.fn();
   const onLink = vi.fn();
   const onUnlink = vi.fn();
   const utils = render(
     <SceneLinkField
       scenes={scenes}
       linkedSceneIds={linkedSceneIds}
+      linkedSceneLinks={linkedSceneLinks}
+      onSetKind={onSetKind}
       onLink={onLink}
       onUnlink={onUnlink}
     />,
@@ -69,7 +77,7 @@ function setup(
     utils
       .getAllByTestId("link-scene-candidate")
       .find((b) => b.getAttribute("data-scene-id") === id) as HTMLElement;
-  return { ...utils, onLink, onUnlink, candidate };
+  return { ...utils, onLink, onUnlink, onSetKind, candidate };
 }
 
 describe("SceneLinkField", () => {
@@ -85,6 +93,37 @@ describe("SceneLinkField", () => {
     expect(chips.length).toBe(2);
     expect(chips[0].textContent).toContain("旅立ち");
     expect(chips[1].textContent).toContain("森の対決");
+  });
+
+  it("シーン ID ごとに結びの種類を表示し、変更したシーンだけを通知する", () => {
+    const { getByRole, onSetKind } = setup(["s1", "s2"], SCENES, [
+      { sceneId: "s2", kind: "touch" },
+      { sceneId: "s1", kind: "draw" },
+    ]);
+    const first = getByRole("combobox", {
+      name: /旅立ち/,
+    }) as HTMLSelectElement;
+    const second = getByRole("combobox", {
+      name: /森の対決/,
+    }) as HTMLSelectElement;
+    expect(first.value).toBe("draw");
+    expect(second.value).toBe("touch");
+    expect(Array.from(first.options, (o) => [o.value, o.text])).toEqual([
+      ["draw", "描く"],
+      ["touch", "触れる"],
+      ["unclassified", "未分類"],
+    ]);
+    fireEvent.change(second, { target: { value: "unclassified" } });
+    expect(onSetKind).toHaveBeenCalledTimes(1);
+    expect(onSetKind).toHaveBeenCalledWith("s2", "unclassified");
+  });
+
+  it("種類のない既存の結びは書き換えず未分類で表示する", () => {
+    const { getByRole, onSetKind } = setup(["s1"]);
+    expect((getByRole("combobox") as HTMLSelectElement).value).toBe(
+      "unclassified",
+    );
+    expect(onSetKind).not.toHaveBeenCalled();
   });
 
   it("× で onUnlink(sceneId) を呼ぶ", () => {

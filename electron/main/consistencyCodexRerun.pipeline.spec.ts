@@ -56,7 +56,8 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: vi.fn(),
   scheduleSceneIndex: vi.fn(),
 }));
-vi.mock("@/features/codex/mentionRescanQueue", () => ({
+vi.mock("@/features/codex/mentionRescanQueue", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
   enqueueRescan: vi.fn(async () => {}),
 }));
 

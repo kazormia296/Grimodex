@@ -26,12 +26,13 @@ import { useTranslation } from "react-i18next";
 import { useEditor, EditorContent, useEditorState } from "@tiptap/react";
 import type { ChainedCommands, Editor } from "@tiptap/core";
 import { Button } from "@/components/ui/button";
-import { useAiSettingsStore } from "../store";
+import { notifyAiSaveFailure, useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
   captureAgentRunEntryAuthority,
   checkAgentRunEntry,
+  type AgentRunSendOptions,
 } from "@/application/chat/agentRunInterruptionEntry";
 import {
   admitConversationEdit,
@@ -50,6 +51,7 @@ import {
   ROLE_PROVIDERS_KEY,
 } from "../modelRouting";
 import { resolveAinoveristApiVariant } from "../aiNovelist";
+import { PageRevisionNotice } from "../page/PageRevisionNotice";
 import { getChatInputExtensions } from "../extensions/chatInputExtensions";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { CodexPopover } from "@/features/editor/CodexPopover";
@@ -105,12 +107,10 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
-  _onCliNoResponse?: (
-    sessionId: string,
-    returnAs?: { text: string },
-  ) => boolean;
+  _onSendCheck?: AgentRunSendOptions["_onSendCheck"];
+  _onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
   overrideAgentMode?: boolean;
-  /** @ で指定された scene ID 一覧（送信時に context へ一時 pin される） */
+  /** @ で指定された場面・ノートの ID（送信準備で木の種類を確認する） */
   mentionedSceneIds?: string[];
   /** @ で指定された人物(codex) ID 一覧（作中年表スナップショットの人物 seed） */
   mentionedCodexIds?: string[];
@@ -159,29 +159,64 @@ export function readChatInputEditorState(editor: Editor): ChatInputEditorState {
   }
 }
 
+/** 場面・ノートは木の ID としてまとめ、年表の人物 seed とは分ける。 */
+function collectMentionIds(editor: Editor) {
+  // 編集で各チップに戻せるよう、重複は本文を選ぶ段階で除く。
+  const tree: string[] = [];
+  const codex = new Set<string>();
+  editor.state.doc.descendants((node) => {
+    if (node.type.name !== "mention") return;
+    const { id, kind } = node.attrs;
+    if (typeof id !== "string" || !id) return;
+    if (kind === "scene") tree.push(id);
+    if (kind === "codex") codex.add(id);
+  });
+  return {
+    mentionedSceneIds: tree.length ? tree : undefined,
+    mentionedCodexIds: codex.size ? [...codex] : undefined,
+  };
+}
+
 /**
  * 編集再開時の chip 再構築ヘルパー。
  *
- * tiptap-markdown は mention ノードを `@Title` の plain text として
- * シリアライズするため、`editor.setContent(markdown)` の往復で chip が
- * 消える。metadata に保存していた scene id から tree store でタイトルを
- * 引き直し、doc 内の `@Title` 出現箇所を mention ノードに置換する。
- *
- * - tree から消えた scene id は単に無視する（旧メッセージの参照保護）。
- * - 同じ Title が複数あっても最初の出現のみ置換する（同名 scene の運用は
- *   そもそも紛らわしいので、復元が完全でなくても妥協する）。
+ * metadata の場面・ノートの ID で現在の題を引く。木から消えた ID は無視する。
+ * `@Title` は最初の一致だけ、Markdown の `[mention]` は数が合う時だけ復元する。
  */
 export function restoreSceneMentionChips(
   editor: Editor,
   sceneIds: string[],
   chain?: ChainedCommands,
 ): void {
-  const scenes = useTreeStore.getState().scenes;
+  const { scenes, nodes } = useTreeStore.getState();
   const idToTitle = new Map(scenes.map((s) => [s.id, s.title]));
+  for (const node of nodes) {
+    if (node.nodeType === "note") idToTitle.set(node.id, node.title);
+  }
   const mentionType = editor.schema.nodes.mention;
   if (!mentionType) return;
 
   const restore = (chain ?? editor.chain()).command(({ tr, commands }) => {
+    // html: false の tiptap-markdown では種類も題も残らない。人物の分が混じれば推測しない。
+    const slots: number[] = [];
+    tr.doc.descendants((node, pos) => {
+      if (!node.text) return;
+      for (const match of node.text.matchAll(/\[mention\]/g))
+        slots.push(pos + match.index);
+    });
+    if (slots.length === sceneIds.length) {
+      for (let i = slots.length - 1; i >= 0; i--) {
+        const id = sceneIds[i];
+        const label = idToTitle.get(id);
+        if (!label) continue;
+        tr.replaceWith(
+          slots[i],
+          slots[i] + "[mention]".length,
+          mentionType.create({ id, label, kind: "scene", role: "mentioned" }),
+        );
+      }
+      return true;
+    }
     for (const id of sceneIds) {
       const title = idToTitle.get(id);
       if (!title) continue;
@@ -222,7 +257,19 @@ export function ChatInput({
 }: ChatInputProps) {
   const { t } = useTranslation();
   const reduced = useReducedMotion();
-  const isStreaming = disabled ?? false;
+  const hasQueuedSend = useChatStore((s) => s.hasQueuedSend);
+  const isStreaming = !!disabled || hasQueuedSend;
+  const canQueue = useChatStore(
+    (s) =>
+      s.isStreaming &&
+      !!s.activeSessionId &&
+      !s.isRateLimitRetryPending &&
+      !s.isLoadingSessions &&
+      !s.isLoadingMessages,
+  );
+  const inputBlocked = isStreaming && !canQueue;
+  const queued = useChatStore((s) => s.queuedMessages);
+  const cancelQueued = useChatStore((s) => s.cancelQueuedMessage);
 
   const stopGeneration = useChatStore((s) => s.stopGeneration);
   const retryWaiting = useChatStore((s) => s.isRateLimitRetryPending);
@@ -417,8 +464,21 @@ export function ChatInput({
   // 送信先の保存・authority 検証が成功するまでは消費せず、失敗時に
   // composer 本文と一緒に再送できるよう保持する。
   const pendingCommandRef = useRef<string | null>(null);
+  const activeSessionId = useChatStore((state) => state.activeSessionId);
+  const pendingSubmissions = useRef(new Set<string | null>());
+  const [submittedIds, setSubmittedIds] = useState<ReadonlySet<string | null>>(
+    new Set(),
+  );
+  // 新しいチャットの送信中は、そのために作られた会話でも編集と二重送信を止める。
+  const [knownSessions, setKnownSessions] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const isSubmitting =
+    submittedIds.has(activeSessionId) ||
+    (submittedIds.has(null) &&
+      activeSessionId !== null &&
+      !knownSessions.has(activeSessionId));
   const submissionPendingRef = useRef(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
   // 書きかけの保存先。送信の受付で消せるよう、submitDraft から参照する。
   const draftDiscardRef = useRef<ChatInputDraftController | null>(null);
   const buildPendingCommandInstruction = useCallback(
@@ -435,33 +495,43 @@ export function ChatInput({
       markdown: string,
       options?: Omit<ChatSendOptions, "commandInstruction">,
     ): Promise<void> => {
-      if (isStreaming || submissionPendingRef.current) return;
+      const sessionId = useChatStore.getState().activeSessionId;
+      if (
+        inputBlocked ||
+        isSubmitting ||
+        pendingSubmissions.current.has(sessionId) ||
+        draftDiscardRef.current?.isChecking()
+      )
+        return;
+      const editor = draftDiscardRef.current?.editor;
+      if (
+        useChatStore.getState().isStreaming &&
+        (pendingCommandRef.current ||
+          (editor && readChatInputEditorState(editor).hasMentions))
+      )
+        return;
+      pendingSubmissions.current.add(sessionId);
       submissionPendingRef.current = true;
-      setIsSubmitting(true);
+      setSubmittedIds((ids) => new Set(ids).add(sessionId));
+      if (sessionId === null)
+        setKnownSessions(
+          new Set(useChatStore.getState().sessions.map(({ id }) => id)),
+        );
+      const unlock = () =>
+        setSubmittedIds((ids) => {
+          const next = new Set(ids);
+          next.delete(sessionId);
+          return next;
+        });
       const commandId = pendingCommandRef.current;
       const commandInstruction = buildPendingCommandInstruction(commandId);
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
-      let failed = false;
-      try {
-        const cancelled = useChatStore.getState().cancelRateLimitRetry();
-        const accepted = await onSend(markdown, {
-          ...options,
-          commandInstruction,
-          _onCliNoResponse: (sessionId, returnAs) => {
-            if (!draftCapture) return false;
-            if (returnAs)
-              return draftCapture.returnInput(sessionId, returnAs.text);
-            failed = true;
-            return (
-              draftCapture.onCliNoResponse(sessionId) ||
-              (cancelled && draftCapture.returnInput(sessionId, markdown))
-            );
-          },
-        });
-        if (!accepted || failed) return;
-        // 送信を受け付けたら書きかけの保存を消す（失敗時は残して再送できるようにする）。
-        // 返り値は「入力欄を空にしてよいか」。準備中に別の会話へ移り、入力欄がその会話の
-        // 下書きに入れ替わっていたら空にしない。
+      const clearSentDraft = () => {
+        if (
+          !draftCapture &&
+          useChatStore.getState().activeSessionId !== sessionId
+        )
+          return;
         const controller = draftDiscardRef.current;
         if (
           controller?.discardAfterSend(draftCapture) &&
@@ -471,16 +541,51 @@ export function ChatInput({
             pendingCommandRef.current = null;
           controller.editor.commands.clearContent();
         }
+      };
+      let failed = false;
+      let accepted = false;
+      let finishCheck: ((accepted: boolean) => void) | undefined;
+      try {
+        const cancelled = useChatStore.getState().cancelRateLimitRetry();
+        accepted = await onSend(markdown, {
+          ...options,
+          ...(editor && collectMentionIds(editor)),
+          commandInstruction,
+          _onSendCheck: (id) => {
+            if (!draftCapture || finishCheck) return;
+            clearSentDraft();
+            finishCheck = draftCapture.waitForAcceptance(id, markdown);
+            unlock();
+          },
+          _onCliNoResponse: (sessionId, returnAs) => {
+            if (!draftCapture) return false;
+            if (returnAs)
+              return draftCapture.returnInput(sessionId, returnAs.text);
+            failed = true;
+            const result = draftCapture.onCliNoResponse(sessionId);
+            if (result !== false || !cancelled) return result;
+            return draftCapture.returnInput(sessionId, markdown);
+          },
+        });
+        if (accepted && !failed && !finishCheck) clearSentDraft();
       } catch {
         return;
       } finally {
-        submissionPendingRef.current = false;
+        pendingSubmissions.current.delete(sessionId);
+        submissionPendingRef.current = pendingSubmissions.current.size > 0;
+        if (finishCheck) finishCheck(accepted);
+        else unlock();
         draftDiscardRef.current?.receive();
-        setIsSubmitting(false);
       }
     },
-    [buildPendingCommandInstruction, isStreaming, onSend],
+    [buildPendingCommandInstruction, inputBlocked, isSubmitting, onSend],
   );
+
+  // キーマップは editor 作成時のままなので、送信先と入力可否は最新の回を使う。
+  const submitRef = useRef(submitDraft);
+  useLayoutEffect(() => {
+    submitRef.current = submitDraft;
+  }, [submitDraft]);
 
   const handleStop = () => {
     stopGeneration("author_stop", "author_button");
@@ -489,7 +594,7 @@ export function ChatInput({
   const editor = useEditor({
     extensions: getChatInputExtensions({
       placeholder,
-      onSubmit: submitDraft,
+      onSubmit: (markdown) => submitRef.current(markdown),
       onStop: handleStop,
       onEditLast: () => editLastFnRef.current(),
       setMentionPopup: (state) => {
@@ -606,10 +711,7 @@ export function ChatInput({
           const { content, mentionedSceneIds } = editUserMessage(last.id);
           if (content) {
             editor.commands.setContent(content);
-            // tiptap-markdown は mention を `@Title` plain text にシリアライズ
-            // してしまうため、metadata に保存していた scene id から chip を
-            // 再構築する。markdown 上の `@Title` 出現箇所を mention ノードに
-            // 置換する形を取る。
+            // Markdown に残らない場面・ノートの ID を metadata から戻す。
             if (mentionedSceneIds && mentionedSceneIds.length > 0) {
               restoreSceneMentionChips(editor, mentionedSceneIds);
             }
@@ -702,8 +804,8 @@ export function ChatInput({
   // preflight 中の追加入力・二重送信で別 draft を巻き込まない。
   useEffect(() => {
     if (!isEditorViewReady(mountedEditor)) return;
-    mountedEditor.setEditable(!isStreaming && !isSubmitting);
-  }, [mountedEditor, isStreaming, isSubmitting]);
+    mountedEditor.setEditable(!inputBlocked && !isSubmitting);
+  }, [mountedEditor, inputBlocked, isSubmitting]);
 
   const modelLabel = (() => {
     if (!currentModel) {
@@ -750,11 +852,11 @@ export function ChatInput({
         binaryPath: "",
         model: "",
       };
-      await saveSettings({
+      const saved = await saveSettings({
         ...aiSettings,
         cli: { ...cli, model: model.id },
-      });
-      setModelOpen(false);
+      }).catch(notifyAiSaveFailure);
+      if (saved) setModelOpen(false);
       return;
     }
     // OpenAI 互換は provider が同じでも「どのエンドポイントのモデルか」で送信先が変わる。
@@ -794,14 +896,16 @@ export function ChatInput({
     await saveSettings({
       ...aiSettings,
       thinkingEnabled: !aiSettings.thinkingEnabled,
-    });
+    }).catch(notifyAiSaveFailure);
   };
 
   const handleChangeReasoningEffort = async (
     value: ReasoningEffortValue | null,
   ) => {
     if (!aiSettings) return;
-    await saveSettings({ ...aiSettings, reasoningEffortOverride: value });
+    await saveSettings({ ...aiSettings, reasoningEffortOverride: value }).catch(
+      notifyAiSaveFailure,
+    );
   };
 
   // @メンション選択: エントリを入力 doc に挿入するだけにする。
@@ -841,35 +945,6 @@ export function ChatInput({
     [editor, incrementTemplateUsage],
   );
 
-  // 現在の doc から `@シーン名` メンションされた scene ID 群を抽出する。
-  // 送信用と preview-copy 用で同じロジックを共有して prompt が食い違わない
-  // ようにする。
-  const collectMentionedSceneIds = useCallback((): string[] | undefined => {
-    if (!editor) return undefined;
-    const sceneIdSet = new Set<string>();
-    editor.state.doc.descendants((node) => {
-      if (node.type.name !== "mention") return;
-      const kind = node.attrs.kind as string | undefined;
-      const id = node.attrs.id as string | undefined;
-      if (kind === "scene" && id) sceneIdSet.add(id);
-    });
-    return sceneIdSet.size > 0 ? Array.from(sceneIdSet) : undefined;
-  }, [editor]);
-
-  // 現在の doc から `@人物名`(codex) メンションされた codex ID 群を抽出する。
-  // collectMentionedSceneIds と対で、年表スナップショットの人物 seed に使う。
-  const collectMentionedCodexIds = useCallback((): string[] | undefined => {
-    if (!editor) return undefined;
-    const codexIdSet = new Set<string>();
-    editor.state.doc.descendants((node) => {
-      if (node.type.name !== "mention") return;
-      const kind = node.attrs.kind as string | undefined;
-      const id = node.attrs.id as string | undefined;
-      if (kind === "codex" && id) codexIdSet.add(id);
-    });
-    return codexIdSet.size > 0 ? Array.from(codexIdSet) : undefined;
-  }, [editor]);
-
   // プレビュー(ContextBar)が seed / 表示に使う入力中テキストを on-demand 提供する。
   useEffect(() => {
     registerInputDraftProvider(() => {
@@ -886,26 +961,21 @@ export function ChatInput({
       >;
       const text = editor.getText().trim();
       const markdown = markdownStorage.markdown?.getMarkdown?.() ?? text;
+      const mentions = collectMentionIds(editor);
       return {
         markdown,
-        mentionedSceneIds: collectMentionedSceneIds() ?? [],
-        mentionedCodexIds: collectMentionedCodexIds() ?? [],
+        mentionedSceneIds: mentions.mentionedSceneIds ?? [],
+        mentionedCodexIds: mentions.mentionedCodexIds ?? [],
         commandInstruction: buildPendingCommandInstruction(),
       };
     });
     return () => registerInputDraftProvider(null);
-  }, [
-    editor,
-    registerInputDraftProvider,
-    collectMentionedSceneIds,
-    collectMentionedCodexIds,
-    buildPendingCommandInstruction,
-  ]);
+  }, [editor, registerInputDraftProvider, buildPendingCommandInstruction]);
 
   const handleSendClick = async (options?: {
     overrideAgentMode?: boolean;
   }): Promise<void> => {
-    if (!editor || isStreaming || isSubmitting) return;
+    if (!editor || inputBlocked || isSubmitting) return;
     const text = editor.getText().trim();
     if (!text) return;
     const markdownStorage = editor.storage as unknown as Record<
@@ -913,13 +983,7 @@ export function ChatInput({
       { getMarkdown?: () => string } | undefined
     >;
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
-    const mentionedSceneIds = collectMentionedSceneIds();
-    const mentionedCodexIds = collectMentionedCodexIds();
-    await submitDraft(markdown, {
-      ...options,
-      mentionedSceneIds,
-      mentionedCodexIds,
-    });
+    await submitDraft(markdown, options);
   };
 
   const handleSendWithAgent = () => {
@@ -937,12 +1001,9 @@ export function ChatInput({
       const text = editor.getText().trim();
       const markdown: string =
         markdownStorage.markdown?.getMarkdown?.() ?? text;
-      const mentionedSceneIds = collectMentionedSceneIds();
-      const mentionedCodexIds = collectMentionedCodexIds();
       try {
         const prompt = await buildPromptForCopy(markdown, {
-          mentionedSceneIds,
-          mentionedCodexIds,
+          ...collectMentionIds(editor),
           commandInstruction: buildPendingCommandInstruction(),
         });
         await navigator.clipboard.writeText(prompt);
@@ -951,14 +1012,7 @@ export function ChatInput({
         toast.error(t("chat.copyFailed"));
       }
     },
-    [
-      editor,
-      buildPromptForCopy,
-      collectMentionedSceneIds,
-      collectMentionedCodexIds,
-      buildPendingCommandInstruction,
-      t,
-    ],
+    [editor, buildPromptForCopy, buildPendingCommandInstruction, t],
   );
 
   // A/B 比較を起動: 現在の下書き + 文脈から buildPromptForCopy で基底プロンプトを
@@ -977,8 +1031,6 @@ export function ChatInput({
       return;
     }
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
-    const mentionedSceneIds = collectMentionedSceneIds();
-    const mentionedCodexIds = collectMentionedCodexIds();
     const projectId = getCurrentProjectId();
     const { isConversationCurrent } = captureAgentRunEntryAuthority(
       useChatStore.getState,
@@ -987,8 +1039,7 @@ export function ChatInput({
     const commandId = pendingCommandRef.current;
     try {
       const promptOptions = {
-        mentionedSceneIds,
-        mentionedCodexIds,
+        ...collectMentionIds(editor),
         commandInstruction: buildPendingCommandInstruction(commandId),
       };
       const prompt = await buildPromptForCopy(markdown, promptOptions);
@@ -1011,8 +1062,6 @@ export function ChatInput({
     editor,
     isStreaming,
     buildPromptForCopy,
-    collectMentionedSceneIds,
-    collectMentionedCodexIds,
     buildPendingCommandInstruction,
     t,
   ]);
@@ -1075,6 +1124,33 @@ export function ChatInput({
       data-testid="chat-input-region"
       className="border-t border-border px-3 pb-2 pt-3"
     >
+      {queued?.some((item) => item.sessionId === activeSessionId) && (
+        <div className="mb-2 text-xs" aria-live="polite">
+          <p className="font-medium">{t("chat.sendQueue")}</p>
+          <ol className="max-h-32 overflow-y-auto">
+            {queued.map(
+              (item) =>
+                item.sessionId === activeSessionId && (
+                  <li key={item.id} className="flex items-center gap-2">
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={item.content}
+                    >
+                      {item.content}
+                    </span>
+                    <button
+                      type="button"
+                      className="shrink-0 py-1 underline"
+                      onClick={() => cancelQueued(item.id)}
+                    >
+                      {t("chat.cancelQueuedMessage")}
+                    </button>
+                  </li>
+                ),
+            )}
+          </ol>
+        </div>
+      )}
       {/* @メンション補完ポップアップ */}
       {mentionPopup && (
         <MentionPopup
@@ -1129,6 +1205,7 @@ export function ChatInput({
 
       {/* 場面の範囲で開いているノートが AI から除外なら、送られない旨を 1 行出す */}
       <ExcludedSceneNoteNotice />
+      <PageRevisionNotice />
 
       {/* 1px border + 8px inset + 16px action radius = 25px. The shell and
           Send/Stop arcs therefore share the same bottom-right centre. */}
@@ -1311,7 +1388,7 @@ export function ChatInput({
                 <Square className="h-4 w-4" />
               </Button>
             )}
-            {!isStreaming && (
+            {(!isStreaming || (canQueue && hasText)) && (
               <Button
                 type="button"
                 data-testid="chat-send"

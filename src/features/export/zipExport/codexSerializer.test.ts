@@ -125,6 +125,50 @@ describe("serializeCodexEntries の Notes", () => {
   });
 });
 
+describe("serializeCodexEntries の本文", () => {
+  it("「{」で始まる平文の本文は、写しを止めない", () => {
+    expect(() =>
+      serializeCodexEntries(
+        [fakeEntry({ content: "{主人公}は走った" })],
+        DEFAULT_ZIP_EXPORT_SETTINGS,
+      ),
+    ).not.toThrow();
+  });
+
+  function bodyOf(content: string): string {
+    const [file] = serializeCodexEntries(
+      [fakeEntry({ content })],
+      DEFAULT_ZIP_EXPORT_SETTINGS,
+    );
+    // frontmatter の後が本文
+    return file.content.split("\n---\n")[1];
+  }
+
+  it.each([
+    "城の地下には扉がある。",
+    "{主人公}は走った",
+    '{"name":"設定メモ"}',
+    "<主人公>は走った",
+  ])("doc でも保存済み HTML でもない本文は、文字をそのまま出す: %s", (body) => {
+    expect(bodyOf(body)).toBe(`${body}\n`);
+  });
+
+  it("保存済み HTML の本文は、段落と書式を読んで出す", () => {
+    expect(bodyOf("<p>城の<strong>地下</strong></p><p>扉がある。</p>")).toBe(
+      "城の**地下**\n\n扉がある。\n",
+    );
+  });
+
+  it("描画できない doc の本文は、写しを止める", () => {
+    expect(() =>
+      serializeCodexEntries(
+        [fakeEntry({ content: '{"type":"doc","content":[null]}' })],
+        DEFAULT_ZIP_EXPORT_SETTINGS,
+      ),
+    ).toThrow();
+  });
+});
+
 describe("serializeCodexEntries のフォルダ名", () => {
   it.each([
     ["character", "character"],

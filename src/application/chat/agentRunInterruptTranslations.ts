@@ -1,6 +1,6 @@
 import i18next from "@/lib/i18n";
 
-// 確定済みの見出し以外は利用者確認前の案。
+// 確定済みの見出し・再確認・書き換えの断り以外は利用者確認前の案。
 const translations = {
   ja: {
     agentRunInterrupt: {
@@ -9,14 +9,22 @@ const translations = {
       resume: "続きから再開",
       discard: "破棄",
       confirmTitle: "中断した実行の確認",
+      discardTitle: "途中で止まった返答を破棄しますか？",
+      discardUnfinishedTitle: "前の回を破棄しますか？",
+      discardUnfinishedNotice:
+        "別のパソコンでまだ動いている場合、その回の書き換えや返事が後から入ることがあります。すでに行われた書き換えは取り消されません。",
+      discardNotice: "すでに行った書き換えは取り消されません。",
+      discardCancel: "やめる",
+      discardAccept: "破棄する",
       keepsRequest: "依頼文は会話に残します。",
+      keepsReply: "依頼文と途中までの返答は会話に残ります。",
       confirmDiscard: {
         send: "中断した実行を破棄してから、送信します。",
         regenerate: "中断した実行を破棄してから、返答を再生成します。",
         continue: "中断した実行を破棄してから、続行します。",
         deleteReply: "中断した実行を破棄してから、この返答を削除します。",
         adopt: "中断した実行を破棄してから、選んだ返答を採用します。",
-        discard: "中断した実行を破棄します。",
+        discard: "続きから再開できなくなります。",
       },
       confirmReplay: {
         send: "停止した回を会話に保存してから、送信します。",
@@ -62,7 +70,19 @@ const translations = {
       // 利用者確認前の文言案。
       resumeRouteUnsupported:
         "現在の AI 接続方法では、この返答を再開できません。",
+      rewriteUnavailable:
+        "中断が残ると、破棄するか新しい依頼をするまで、その会話で書き換えが使えません。",
+      discardUnsavedRequest:
+        "この依頼は保存されていません。先に破棄してから、新しい依頼をしてください。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
+      previousRunUnverified: "前の回の状態を、まだ確かめられていません。",
+      recoveryHint:
+        "前の回は、別の画面や別のパソコンで、まだ動いているかもしれません。30 分を過ぎると、続けられるかを確かめられます。",
+      checkAgainHint: "少し時間をおいてから、もう一度確かめてください。",
+      checkAgain: "もう一度確かめる",
+      rewriteRefused: "今回は、AI が書き換えることはできません。",
+      unreadableDiscard:
+        "前の回の状態を確認できません。破棄することはできます。",
       showRequest: "依頼文を表示",
       hideRequest: "依頼文を閉じる",
       loadingRequest: "依頼文を読み込んでいます…",
@@ -94,7 +114,16 @@ const translations = {
       resume: "Resume",
       discard: "Discard",
       confirmTitle: "Interrupted run",
+      discardTitle: "Discard the interrupted response?",
+      discardUnfinishedTitle: "Discard the previous reply?",
+      discardUnfinishedNotice:
+        "If it is still running on another computer, its edits or reply may still arrive later. Edits already made are not undone.",
+      discardNotice: "Changes already made will not be undone.",
+      discardCancel: "Cancel",
+      discardAccept: "Discard response",
       keepsRequest: "Your request will remain in the conversation.",
+      keepsReply:
+        "Your request and the partial response will remain in the conversation.",
       confirmDiscard: {
         send: "Discard the interrupted run, then send your request.",
         regenerate:
@@ -102,7 +131,7 @@ const translations = {
         continue: "Discard the interrupted run, then continue.",
         deleteReply: "Discard the interrupted run, then delete this response.",
         adopt: "Discard the interrupted run, then keep the selected response.",
-        discard: "Discard the interrupted run.",
+        discard: "You won’t be able to resume this response.",
       },
       confirmReplay: {
         send: "Save the stopped turn to the conversation before sending your request.",
@@ -156,8 +185,21 @@ const translations = {
       // 利用者確認前の文言案。
       resumeRouteUnsupported:
         "The current AI connection does not support resuming this response.",
+      rewriteUnavailable:
+        "While an interrupted run remains, rewriting is unavailable in this conversation until you discard it or make a new request.",
+      discardUnsavedRequest:
+        "This request was not saved. Discard it first, then send a new request.",
       stateUnavailable:
         "The information needed to resume could not be verified.",
+      previousRunUnverified:
+        "The state of the previous reply has not been confirmed yet.",
+      recoveryHint:
+        "The previous reply may still be running in another window or on another computer. After 30 minutes, you can check whether it can be continued.",
+      checkAgainHint: "Please wait a little, then check again.",
+      checkAgain: "Check again",
+      rewriteRefused: "The AI can't rewrite anything this time.",
+      unreadableDiscard:
+        "The run state could not be verified. You can discard it.",
       showRequest: "Show request",
       hideRequest: "Hide request",
       loadingRequest: "Loading the request…",

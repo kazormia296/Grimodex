@@ -13,18 +13,19 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData};
 use rusqlite::Connection;
 
 use crate::profile_gate::{self, AdmissionDenied, ProfilePaths};
+use crate::reply_lease::ReplySlot;
 use crate::tools;
 
-#[cfg(test)]
+pub(crate) mod thin_server;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolAccess {
     Read,
     Write,
 }
 
-/// Test-only classification for every router tool; new tools need an entry or inventory tests fail.
+/// Access classification used to apply policy checks at dispatch.
 /// This is not an allow-list.
-#[cfg(test)]
 const PROFILE_TOOL_LEDGER: &[(&str, ToolAccess)] = &[
     ("list_projects", ToolAccess::Read),
     // Read only; project switching is available with --all-projects.
@@ -82,6 +83,10 @@ pub(crate) const D2A_EGRESS_DENIED_MARKER: &str = "D2A_EGRESS_DENIED:";
 /// that an internal error occurred.
 pub(crate) fn internal_err(e: impl std::fmt::Display) -> ErrorData {
     tracing::error!("grimodex-mcp internal error: {e}");
+    if crate::dev_entry_enabled() {
+        // 仮の文
+        crate::write_fixed_stderr_line("grimodex-mcp: internal error");
+    }
     ErrorData::internal_error("internal error".to_string(), None)
 }
 
@@ -89,6 +94,7 @@ pub(crate) const INVALID_POLICY_WRITE_DENIAL: &str =
     "AI policy is invalid; write tools are disabled";
 pub(crate) const PROJECT_UNAVAILABLE_WRITE_DENIAL: &str =
     "Project is unavailable; write tools are disabled";
+pub(crate) const AI_POLICY_OFF_DENIAL: &str = "knowledgeWrite policy is off for this project";
 
 pub struct GrimodexServer {
     pub conn: grimodex_db::Database,
@@ -194,6 +200,28 @@ impl GrimodexServer {
         }
     }
 
+    /// Deny project-scoped reads when every AI policy axis is disabled.
+    /// Missing and invalid policies retain their established read behavior.
+    pub(crate) fn ensure_read_policy(&self, project_id: &str) -> Result<(), ErrorData> {
+        let conn = self.conn.lock().map_err(internal_err)?;
+        let policy = match grimodex_core::policy::load_policy(&conn, project_id) {
+            Ok(policy) => policy,
+            Err(grimodex_core::policy::PolicyLoadError::ProjectNotFound) => return Ok(()),
+            Err(error) => return Err(internal_err(error)),
+        };
+        let toggles = policy.toggles;
+        if policy.state == grimodex_core::policy::AiPolicyState::Valid
+            && !toggles.chat
+            && !toggles.body_write
+            && !toggles.analysis
+            && !toggles.structure_write
+            && !toggles.knowledge_write
+        {
+            return Err(ErrorData::invalid_params(AI_POLICY_OFF_DENIAL, None));
+        }
+        Ok(())
+    }
+
     /// Reload policy from DB on each mutating tool call (in-app toggles take
     /// effect). Reads the *current* project so write-gating follows
     /// `select_project` in all-projects mode (not the startup project).
@@ -221,7 +249,7 @@ impl GrimodexServer {
     /// アプリ側での再アクティベートを MCP の再起動なしで反映するため
     /// (`reload_policy` と同じ思想。write 呼び出しは低頻度なので I/O は許容)。
     ///
-    /// licensing feature 無効ビルド (ベータ) では常に許可。fail-soft:
+    /// licensing feature 無効ビルド (無償版・開発版) では常に許可。fail-soft:
     /// license.json の欠損・破損・パス解決不能は許可側に倒す (read 側が
     /// default = 試用初期状態を返すため)。
     pub fn ensure_license_allows_write(&self) -> Result<(), ErrorData> {
@@ -530,7 +558,7 @@ impl GrimodexServer {
 
     /// Propose plain-text scene body prose (staged accept/reject in app). bodyWrite gate.
     #[tool(
-        description = "Propose plain-text body prose for a scene. mode='append' (default) adds to the end; mode='insert' with anchor_text (a unique substring of an existing block, from read_scene) inserts before/after that block. Staged for user accept/reject in the app unless headless auto-apply is enabled. Disabled in readonly mode. File-backed scenes are excluded."
+        description = "Propose plain-text body prose for a scene. mode='append' (default) adds to the end; mode='insert' with anchor_text (a unique substring of an existing block, copied exactly from read_scene including names and any '@') inserts before/after that block. Staged for user accept/reject in the app unless headless auto-apply is enabled. Disabled in readonly mode. File-backed scenes are excluded."
     )]
     async fn propose_scene_body(
         &self,
@@ -587,7 +615,7 @@ impl GrimodexServer {
 
     /// Create a chronicle event (tracked; undo-able). knowledgeWrite gate.
     #[tool(
-        description = "Create a chronicle event: title, start_time (required, days from the in-world epoch), and precision (required: exact|approx|unknown); note, kind ('generic'|'birth'|'death', default generic), primary_codex_id, location_codex_id, end_time, start_minute/end_minute (time of day, 0-1439, 24h clock), start_granularity ('season'|'year'|'month'|'day'|'time'; omitted values are inferred from the supplied date/time), end_granularity ('none'|'season'|'year'|'month'|'day'|'time'), participant_codex_ids, scene_ids. start_granularity cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. Returns id, title, and the initial version; pass that version as base_version to the next Event aggregate write. Tracked (undo_journal + change_event). Disabled in readonly mode."
+        description = "Create a chronicle event: title, optional start_time (days from the in-world epoch), and precision (required for dated events: exact|approx|unknown); note, kind ('generic'|'birth'|'death', default generic), primary_codex_id, location_codex_id, end_time, start_minute/end_minute (time of day, 0-1439, 24h clock), start_granularity and end_granularity ('none'|'season'|'year'|'month'|'day'|'time'; inferred when omitted), participant_codex_ids, scene_ids. To put an undated event in the holding area, omit both dates and minutes and omit both granularities or use 'none'. Returns id, title, and the initial version; pass that version as base_version to the next Event aggregate write. Tracked (undo_journal + change_event). Disabled in readonly mode."
     )]
     async fn create_event(
         &self,
@@ -609,7 +637,8 @@ impl GrimodexServer {
 
     /// Delete a chronicle event (cascade snapshot). knowledgeWrite gate.
     #[tool(
-        description = "Delete a chronicle event by event_id. Author-owned events are protected. base_version is required and must equal the latest version returned by create/list/detail/a previous write; stale versions fail without mutation. Its participants, scene links, and causal relations cascade. A snapshot is recorded before deletion. Scoped to the active project. Tracked. Cannot be undone through the app's Undo command. Disabled in readonly mode."
+        description = "Delete a chronicle event by event_id. Author-owned events are protected. base_version is required and must equal the latest version returned by create/list/detail/a previous write; stale versions fail without mutation. Its participants, scene links, and causal relations cascade. A snapshot is recorded before deletion. Scoped to the active project. Tracked. Cannot be undone through the app's Undo command. Disabled in readonly mode.",
+        annotations(destructive_hint = true)
     )]
     async fn delete_event(
         &self,
@@ -631,7 +660,8 @@ impl GrimodexServer {
 
     /// Remove a scene↔event stamp. knowledgeWrite gate.
     #[tool(
-        description = "Remove a chronicle scene↔event stamp (scene_id + event_id). Tracked. Disabled in readonly mode."
+        description = "Remove a chronicle scene↔event stamp (scene_id + event_id). Tracked. Disabled in readonly mode.",
+        annotations(destructive_hint = true)
     )]
     async fn unstamp_scene_event(
         &self,
@@ -664,7 +694,8 @@ impl GrimodexServer {
 
     /// Remove a causal edge between two events. knowledgeWrite gate.
     #[tool(
-        description = "Remove a causal edge between two chronicle events (cause_event_id → effect_event_id). Tracked. Disabled in readonly mode."
+        description = "Remove a causal edge between two chronicle events (cause_event_id → effect_event_id). Tracked. Disabled in readonly mode.",
+        annotations(destructive_hint = true)
     )]
     async fn remove_event_relation(
         &self,
@@ -682,7 +713,7 @@ impl rmcp::ServerHandler for GrimodexServer {
         request: CallToolRequestParams,
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let _lease = match profile_gate::admit(self.profile_paths.as_ref()) {
+        let lease = match profile_gate::admit(self.profile_paths.as_ref()) {
             Ok(lease) => lease,
             Err(denied) => {
                 if let AdmissionDenied::Profile(reason) = denied {
@@ -691,8 +722,24 @@ impl rmcp::ServerHandler for GrimodexServer {
                 return deny_unadmitted_call().map(CallToolResponse::from);
             }
         };
+        if request.name != "list_projects"
+            && request.name != "select_project"
+            && PROFILE_TOOL_LEDGER
+                .iter()
+                .any(|(name, access)| *name == request.name && *access == ToolAccess::Read)
+        {
+            self.ensure_read_policy(&self.project_id())?;
+        }
+        let slot = context.extensions.get::<ReplySlot>().cloned();
+        if let Some(slot) = &slot {
+            slot.mark_executed();
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        Self::tool_router().call(tcc).await
+        let result = Self::tool_router().call(tcc).await;
+        if let Some(slot) = slot {
+            slot.finish(lease);
+        }
+        result
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -705,7 +752,7 @@ fn deny_unadmitted_call() -> Result<CallToolResult, ErrorData> {
     Err(ErrorData::invalid_params(D2A_EGRESS_DENIED_MARKER, None))
 }
 
-#[cfg(all(test, feature = "licensing"))]
+#[cfg(test)]
 mod license_tests {
     use super::*;
     use grimodex_core::license::{ActivatedLicense, LicenseFile};
@@ -729,7 +776,7 @@ mod license_tests {
     }
 
     #[test]
-    fn injected_revoked_file_reaches_the_server_write_gate() {
+    fn revoked_license_blocks_writes_only_in_licensed_builds() {
         let root = std::env::temp_dir().join(format!(
             "grimodex-mcp-server-license-{}",
             uuid::Uuid::new_v4()
@@ -749,7 +796,10 @@ mod license_tests {
         grimodex_core::license::write_license_file(&path, &file).expect("write revoked fixture");
 
         let server = server_with_license_path(path);
+        #[cfg(feature = "licensing")]
         assert!(server.ensure_license_allows_write().is_err());
+        #[cfg(not(feature = "licensing"))]
+        assert!(server.ensure_license_allows_write().is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -802,6 +852,10 @@ mod tool_route_tests {
                     "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
                     [FULL_POLICY],
                 )?;
+                conn.execute(
+                    "INSERT INTO projects (id, title, ai_policy) VALUES ('p2', 'Target Novel', ?1)",
+                    [FULL_POLICY],
+                )?;
                 Ok(())
             })
             .expect("seed test project");
@@ -813,6 +867,23 @@ mod tool_route_tests {
         fixture_server_with_connection(
             rusqlite::Connection::open(db_path).expect("open test database connection"),
             readonly,
+        )
+    }
+
+    fn all_projects_server(db_path: &Path, current_project: &str) -> GrimodexServer {
+        GrimodexServer::new(
+            rusqlite::Connection::open(db_path).expect("open test database connection"),
+            current_project.to_string(),
+            true,
+            false,
+            "session-test".to_string(),
+            grimodex_core::policy::AiPolicyToggles {
+                chat: true,
+                body_write: true,
+                analysis: true,
+                structure_write: true,
+                knowledge_write: true,
+            },
         )
     }
 
@@ -871,6 +942,13 @@ mod tool_route_tests {
         server: GrimodexServer,
         requests: impl IntoIterator<Item = (String, Arguments)>,
     ) -> Vec<(String, CallOutcome)> {
+        call_tool_requests_with_project_id(server, requests).await.0
+    }
+
+    async fn call_tool_requests_with_project_id(
+        server: GrimodexServer,
+        requests: impl IntoIterator<Item = (String, Arguments)>,
+    ) -> (Vec<(String, CallOutcome)>, String) {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let server_transport =
@@ -909,8 +987,9 @@ mod tool_route_tests {
                 .await;
             outcomes.push((name, result));
         }
+        let project_id = running.service().project_id();
         running.cancel().await.expect("close test server");
-        outcomes
+        (outcomes, project_id)
     }
 
     fn codex_entry_count(db_path: &Path) -> i64 {
@@ -1172,6 +1251,19 @@ mod tool_route_tests {
     }
 
     #[tokio::test]
+    async fn direct_call_releases_the_profile() {
+        let (root, db_path) = test_database();
+        let paths = profile_paths(&root, "client");
+        let profile = paths.user_data.clone();
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(paths));
+        let calls = [("get_project".to_owned(), Arguments::new())];
+        let outcomes = call_tool_requests(server, calls).await;
+        assert!(outcomes[0].1.is_ok());
+        try_acquire_exclusive(&profile).expect("profile available after the call");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn readonly_server_refuses_every_write_tool_through_the_router() {
         let (root, db_path) = test_database();
         let before = database_snapshot(&db_path);
@@ -1228,6 +1320,123 @@ mod tool_route_tests {
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
+    #[tokio::test]
+    async fn project_read_tools_obey_current_ai_policy() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open fixture database");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set Off policy");
+        drop(conn);
+        let off_paths = profile_paths(&root, "off-open");
+        let off_outcome = call_tool_requests(
+            fixture_server(&db_path, false).with_profile_paths(Some(off_paths)),
+            [("get_project".to_string(), Arguments::new())],
+        )
+        .await
+        .pop()
+        .expect("get_project outcome")
+        .1;
+        let error = off_outcome.expect_err("Off project read is denied");
+        assert!(
+            error.to_string().contains(super::AI_POLICY_OFF_DENIAL)
+                || format!("{error:?}").contains(super::AI_POLICY_OFF_DENIAL),
+            "{error:?}; {error}"
+        );
+
+        let (on_root, on_db_path) = test_database();
+        let on_paths = profile_paths(&on_root, "on-open");
+        let on_outcome = call_tool_requests(
+            fixture_server(&on_db_path, false).with_profile_paths(Some(on_paths)),
+            [("get_project".to_string(), Arguments::new())],
+        )
+        .await
+        .pop()
+        .expect("get_project outcome")
+        .1;
+        assert!(on_outcome.is_ok(), "On project remains readable");
+        std::fs::remove_dir_all(root).expect("remove Off fixture");
+        std::fs::remove_dir_all(on_root).expect("remove On fixture");
+    }
+
+    #[tokio::test]
+    async fn switching_from_off_current_policy_to_enabled_target_succeeds() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set current Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-on")));
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
+        assert!(outcome.is_ok(), "target policy controls switching: {outcome:?}");
+        assert_eq!(selected_project, "p2", "successful switch selects target");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn switching_from_off_to_off_target_is_denied_without_target_details() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p1'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set current Off policy");
+        conn.execute(
+            "UPDATE projects SET title = 'Secret Target Name', ai_policy = ?1 WHERE id = 'p2'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set target Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-off")));
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
+        let error = outcome.expect_err("Off target is denied");
+        let message = format!("{error:?} {error}");
+        assert!(message.contains(super::AI_POLICY_OFF_DENIAL), "{message}");
+        assert!(!message.contains("Secret Target Name"), "{message}");
+        assert!(!message.contains("preset") && !message.contains("bodyWrite"), "{message}");
+        assert_eq!(selected_project, "p1", "denied switch preserves current project");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn switching_to_off_target_is_denied_from_enabled_current_policy() {
+        let (root, db_path) = test_database();
+        let conn = rusqlite::Connection::open(&db_path).expect("open test database connection");
+        conn.execute(
+            "UPDATE projects SET ai_policy = ?1 WHERE id = 'p2'",
+            [r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#],
+        )
+        .expect("set target Off policy");
+        drop(conn);
+        let server = all_projects_server(&db_path, "p1").with_profile_paths(Some(profile_paths(&root, "switch-enabled")));
+        let (outcomes, selected_project) = call_tool_requests_with_project_id(
+            server,
+            [("select_project".to_string(), serde_json::json!({"project_id":"p2"}).as_object().unwrap().clone())],
+        )
+        .await;
+        let outcome = outcomes.into_iter().next().expect("select_project outcome").1;
+        let error = outcome.expect_err("Off target is denied regardless of current policy");
+        assert!(format!("{error:?} {error}").contains(super::AI_POLICY_OFF_DENIAL));
+        assert_eq!(selected_project, "p1", "denied switch preserves current project");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
     #[test]
     fn ledger_classifies_writes_exactly_as_the_policy_gate_matrix() {
         let ledger_writes: HashSet<&str> = PROFILE_TOOL_LEDGER
@@ -1242,6 +1451,50 @@ mod tool_route_tests {
         assert_eq!(policy_writes.len(), WRITE_TOOL_PAYLOADS.len());
         assert_eq!(ledger_writes.len(), 14);
         assert_eq!(ledger_writes, policy_writes);
+    }
+
+    #[test]
+    fn data_deleting_tools_carry_destructive_hint_only() {
+        // tools/list と同じ一覧から、削除の道具だけに破壊的操作の印が出ることを確かめる。
+        let mut destructive: Vec<String> = GrimodexServer::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.destructive_hint)
+                    == Some(true)
+            })
+            .map(|tool| tool.name.to_string())
+            .collect();
+        destructive.sort();
+        assert_eq!(
+            destructive,
+            vec![
+                "delete_event".to_string(),
+                "remove_event_relation".to_string(),
+                "unstamp_scene_event".to_string(),
+            ]
+        );
+        for tool in GrimodexServer::tool_router().list_all() {
+            let hint = tool.annotations.as_ref().and_then(|a| a.destructive_hint);
+            assert!(
+                hint.is_none() || destructive.iter().any(|name| name == tool.name.as_ref()),
+                "{} must not carry a destructive hint",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn mount_detach_is_not_an_mcp_tool_or_write_parameter() {
+        for tool in GrimodexServer::tool_router().list_all() {
+            assert_ne!(tool.name, "tree_node_patch");
+            let schema = serde_json::to_string(&tool.input_schema).unwrap();
+            for field in ["sourceUri", "source_uri", "external.roots"] {
+                assert!(!schema.contains(field), "{}: {field}", tool.name);
+            }
+        }
     }
 
     #[test]
@@ -1275,7 +1528,7 @@ mod tool_route_tests {
     }
 
     #[test]
-    fn tool_inventory_matches_every_router_tool_exactly() {
+    fn tool_access_classification_matches_every_router_tool() {
         let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER
             .iter()
             .map(|(name, _)| *name)
@@ -1297,6 +1550,15 @@ mod tool_route_tests {
             "every generated router tool must have an explicit test classification"
         );
         assert!(ledger_names.contains("select_project"));
+    }
+
+    #[test]
+    fn standalone_tools_exclude_relation_category_writes() {
+        for tool in GrimodexServer::tool_router().list_all() {
+            let definition = serde_json::to_string(&tool).unwrap();
+            assert!(!definition.contains("relation.category.set"));
+            assert!(!tool.name.contains("relation_category"));
+        }
     }
 
     #[test]

@@ -45,10 +45,20 @@ function nextTempId(): string {
   return `trash-pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/**
- * 削除範囲のテキストノードから authorship mark を抽出して
- * TrashSpan[] と連結テキストを返す。
- */
+function rubyBase(node: ProseMirrorNode): string {
+  return node.type.name === "ruby" && typeof node.attrs.base === "string"
+    ? node.attrs.base
+    : "";
+}
+
+/** ルビの読み（空なら無い）。親文字と同じく、ルビ以外の印は持たない。 */
+function rubyReading(node: ProseMirrorNode): string {
+  return node.type.name === "ruby" && typeof node.attrs.annotation === "string"
+    ? node.attrs.annotation
+    : "";
+}
+
+/** 削除範囲の通常文字とルビの親文字を、元の出典ごとに拾う。 */
 function extractSpans(
   doc: ProseMirrorNode,
   from: number,
@@ -57,13 +67,19 @@ function extractSpans(
   const spans: TrashSpan[] = [];
   const parts: string[] = [];
   doc.nodesBetween(from, to, (node, pos) => {
-    if (!node.isText) return true;
-    const text = node.text ?? "";
-    const sliceFrom = Math.max(from, pos) - pos;
-    const sliceTo = Math.min(to, pos + text.length) - pos;
-    if (sliceFrom >= sliceTo) return true;
-    const slice = text.slice(sliceFrom, sliceTo);
+    // ルビは親文字が何文字でも文書上は 1 位置なので、切り分けない。
+    const slice = node.isText
+      ? (node.text ?? "").slice(Math.max(0, from - pos), to - pos)
+      : rubyBase(node);
+    if (!slice) return true;
     parts.push(slice);
+    // ルビの読みは、親文字の span に 1 つだけ残す（本文の annotation と同じ文字列）。
+    const reading = rubyReading(node);
+    const kept: unknown = reading ? node.attrs.baseAuthorship : null;
+    const readingField = {
+      ...(reading ? { ruby: reading } : {}),
+      ...(Array.isArray(kept) ? { rubyAuthorship: kept } : {}),
+    };
     const mark = node.marks.find((m) => m.type.name === "authorship");
     if (mark) {
       const a = mark.attrs;
@@ -74,6 +90,7 @@ function extractSpans(
         chatMessageId: (a.chatMessageId as string | null) ?? null,
         traceId: (a.traceId as string | null) ?? null,
         timestamp: (a.timestamp as string | null) ?? null,
+        ...readingField,
       });
     } else {
       spans.push({
@@ -83,6 +100,7 @@ function extractSpans(
         chatMessageId: null,
         traceId: null,
         timestamp: null,
+        ...readingField,
       });
     }
     return true;
@@ -276,6 +294,8 @@ export function createTrashBinCapturePlugin(): Plugin<TrashBinCaptureState> {
               0,
               sliceContent.size,
               "",
+              // 読みの変更など、ルビを挿し直す置換は削除ではない。
+              (node) => node.type.spec.leafText?.(node) ?? rubyBase(node),
             );
             if (sliceText.length > 0) continue;
 

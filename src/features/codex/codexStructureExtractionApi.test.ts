@@ -101,6 +101,7 @@ import {
 } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
 import { CODEX_BASE_DETAIL_SET_PROPOSAL_KIND } from "@/features/narrative-extraction/proposals/setCodexBaseDetailProposal";
 import { CODEX_PHASE_BIND_PROPOSAL_KIND } from "@/features/narrative-extraction/proposals/bindCodexPhaseProposal";
+import { beginEntityDecision, finishEntityDecision } from "./entityReviewEdits";
 import { buildCodexReviewRevisionEnvelope } from "./extraction/reviewRevisionEnvelope";
 import { buildCodexRelationSemanticKey } from "./extraction/relationVocabulary";
 import {
@@ -1764,6 +1765,144 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
       });
       expect(stored("b1")?.bulkApprovedExactBind).toBe(true);
       expect(stored("c1")?.bulkApprovedExactBind).toBe(false);
+    });
+
+    it("一括承認中の保存で承認が外れた行は、新規・結び付けとも結果の件数に含めない", async () => {
+      publish([
+        createRow("c1", "ミナ"),
+        bindRow("b1", "リク", "K0003", "ne-b1"),
+        bindRow("b2", "ソラ", "K0005", "ne-b2"),
+      ]);
+      appendRevisionMock.mockResolvedValue({ revisionId: "rev-edited" });
+      reviseAndDecideAsHumanMock.mockImplementation(async ({ proposalId }) => {
+        if (proposalId === "b2") {
+          await Promise.all(
+            ["c1", "b1"].map((id) =>
+              reviseCodexStructureProposal({
+                proposalId: id,
+                patch: { summary: "騎士" },
+              }),
+            ),
+          );
+        }
+        return { revisionId: `approved-${proposalId}` };
+      });
+      const result = await bulkApproveSafeCodexStructureProposals({
+        entries: LIVE_ENTRIES,
+      });
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(3);
+      expect(stored("c1")?.status).toBe("unreviewed");
+      expect(stored("b1")?.status).toBe("unreviewed");
+      expect(stored("b2")?.status).toBe("approved");
+      expect(result).toEqual({
+        approved: 1,
+        approvedCreateNew: 0,
+        approvedBindExisting: 1,
+        failed: [],
+        excluded: [],
+      });
+    });
+
+    it("最後の一括承認の送信中に同じ行の保存を予約した場合も結果の件数から外す", async () => {
+      publish([createRow("c1", "ミナ")]);
+      appendRevisionMock.mockResolvedValue({ revisionId: "rev-edited" });
+      let edit: Promise<void> | undefined;
+      reviseAndDecideAsHumanMock.mockImplementationOnce(async () => {
+        edit = reviseCodexStructureProposal({
+          proposalId: "c1",
+          patch: { summary: "騎士" },
+        });
+        return { revisionId: "rev-approved" };
+      });
+      const result = await bulkApproveSafeCodexStructureProposals();
+      await edit;
+      expect(
+        appendRevisionMock.mock.calls[0][0].expectedCurrentRevisionId,
+      ).toBe("rev-approved");
+      expect(stored("c1")?.status).toBe("unreviewed");
+      expect(result).toMatchObject({ approved: 0, approvedCreateNew: 0 });
+    });
+
+    it("一括承認の途中で保存待ちの間にフォルダを替えても、残りの行を除外に数える", async () => {
+      publish([
+        createRow("c1", "ミナ"),
+        createRow("c2", "ヨル"),
+        createRow("c3", "ネル"),
+      ]);
+      let finishSave!: (result: { revisionId: string }) => void;
+      appendRevisionMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishSave = resolve;
+          }),
+      );
+      let save!: Promise<void>;
+      reviseAndDecideAsHumanMock.mockImplementationOnce(async () => {
+        save = reviseCodexStructureProposal({
+          proposalId: "c2",
+          patch: { summary: "騎士" },
+        });
+        return { revisionId: "approved-c1" };
+      });
+
+      const bulk = bulkApproveSafeCodexStructureProposals();
+      await vi.waitFor(() => expect(stored("c1")?.status).toBe("approved"));
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({
+        ...store.projection!,
+        folderId: "folder-b",
+        proposals: [],
+      });
+      finishSave({ revisionId: "rev-edited" });
+      await save;
+
+      const { approved, failed, excluded } = await bulk;
+      expect(approved + failed.length + excluded.length).toBe(3);
+      expect(approved).toBe(1);
+      expect(excluded).toEqual([
+        { proposalId: "c2", reason: "no-longer-safe" },
+        { proposalId: "c3", reason: "no-longer-safe" },
+      ]);
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ proposalId: "c1" }),
+      );
+    });
+
+    it("個別承認の順番待ちで押した時の版が変わったら、後の版には書かない", async () => {
+      publish([createRow("c1", "ミナ")]);
+      appendRevisionMock.mockResolvedValue({ revisionId: "rev-edited" });
+      const edit = reviseCodexStructureProposal({
+        proposalId: "c1",
+        patch: { summary: "騎士" },
+      });
+      const approval = decideCodexStructureProposal({
+        proposalId: "c1",
+        status: "approved",
+      });
+      await edit;
+      expect(await approval).toBe(false);
+      expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+      expect(stored("c1")?.status).toBe("unreviewed");
+    });
+
+    it("個別の判断中の行だけを一括の除外に数え、次の行は承認する", async () => {
+      publish([createRow("c1", "ミナ"), createRow("c2", "ヨル")]);
+      const pending = beginEntityDecision("c1", "rev-c1");
+      if (!pending) throw new Error("個別判断を開始できませんでした");
+      try {
+        const result = await bulkApproveSafeCodexStructureProposals();
+        expect(result).toMatchObject({
+          approved: 1,
+          excluded: [{ proposalId: "c1", reason: "no-longer-safe" }],
+          failed: [],
+        });
+        expect(reviseAndDecideAsHumanMock).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ proposalId: "c2" }),
+        );
+        expect(stored("c1")?.status).toBe("unreviewed");
+      } finally {
+        finishEntityDecision("c1", pending);
+      }
     });
 
     it("覚えた規則が変わった提案は、新規作成も結び付けも対象にしない", async () => {

@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useLintStore } from "@/features/lint/lintStore";
-import { useLintProjectStore } from "@/features/lint/lintProjectStore";
+import {
+  completedProjectScan,
+  useLintProjectStore,
+} from "@/features/lint/lintProjectStore";
 import { useAnnotationStore } from "@/features/post-effect/annotationStore";
 import { usePostEffectRunStore } from "@/features/post-effect/runStore";
 import { useEditorStore } from "@/features/editor/editorStore";
@@ -105,8 +108,7 @@ export function useUnifiedIssues(): UnifiedIssues {
   const nodes = useTreeStore((s) => s.nodes);
   const annotationsByScene = useAnnotationStore((s) => s.annotationsByScene);
   const liveDiagnostics = useLintStore((s) => s.diagnostics);
-  const projectScanPhase = useLintProjectStore((s) => s.phase);
-  const projectScanScenes = useLintProjectStore((s) => s.scenes);
+  const projectScanScenes = useLintProjectStore(completedProjectScan);
 
   const [projectAnnotations, setProjectAnnotations] = useState<
     PostEffectAnnotation[]
@@ -257,7 +259,7 @@ export function useUnifiedIssues(): UnifiedIssues {
         const issue = fromAnnotation(ann);
         if (issue) issues.push(issue);
       }
-      if (projectScanPhase === "done") {
+      if (projectScanScenes) {
         for (const scene of projectScanScenes) {
           if (!inScope(scene.sceneId)) continue;
           scene.diagnostics.forEach((diag, i) => {
@@ -279,7 +281,6 @@ export function useUnifiedIssues(): UnifiedIssues {
     liveDiagnostics,
     lensRecords,
     projectAnnotations,
-    projectScanPhase,
     projectScanScenes,
     scopeSceneIds,
   ]);

@@ -10,6 +10,7 @@ import {
 
 import { isAgentEventSecretInputSupported } from "../shared/agentEventSecretWritePolicy.js";
 import { isAgentForeshadowSecretInputSupported } from "../shared/agentForeshadowSecretWritePolicy.js";
+import { defaultEventCreatePrecision } from "../shared/chronicleEventDate.js";
 import type { CommandArgs } from "../shared/ipcContract.js";
 
 export {
@@ -269,6 +270,7 @@ const AGENT_TOOL_INPUT_DEFAULTS: Readonly<
     kind: "generic",
     primaryCodexId: null,
     locationCodexId: null,
+    startTime: null,
     endTime: null,
     startMinute: null,
     endMinute: null,
@@ -588,6 +590,9 @@ function canonicalAgentToolInput(
         valueProjection,
       );
     }
+  }
+  if (toolName === "create_event" && normalized.precision === undefined) {
+    normalized.precision = defaultEventCreatePrecision(normalized);
   }
   return stableCanonicalJson(normalized);
 }

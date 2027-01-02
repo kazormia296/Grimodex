@@ -5,7 +5,11 @@ import { createEditorProjectionGuardExtension } from "@/features/editor/editorPr
 import { getFileBackedEditorExtensions } from "@/features/external-mount/fileBackedEditorExtensions";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtension";
-import { type DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  documentKeyForEditor,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import type { EditorDocumentTarget } from "./document/types";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { parseClipboardHtml } from "@/lib/clipboardAttribution";
 import {
@@ -48,6 +52,10 @@ import type { SplitLineage } from "./document/splitLineage";
 import type { EditorCursorState } from "./useEditorPaneDocumentLoad";
 import type { AutoSave } from "@/hooks/useAutoSave";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
+
+export function editorExtensionKind(key: DocumentKey | EditorDocumentTarget) {
+  return key.kind === "tree" ? key.storage : "entry";
+}
 
 interface EditorPaneTipTapOptions {
   documentSession: Pick<EditorDocumentSession, "mutationGate" | "setDirtyRef">;
@@ -117,22 +125,31 @@ export function useEditorPaneTipTap({
   const insertFromSnippet = useEditorStore((s) => s.insertFromSnippet);
   const insertFromPaste = useEditorStore((s) => s.insertFromPaste);
 
+  // 切替前の保存が完了して読込み側が鍵を手放すまでは、元の editor を保つ。
+  const extensionKind = editorExtensionKind(
+    loadedDocumentKeyRef.current ??
+      documentKeyForEditor(contentType, nodeId, {
+        storage: isFileBacked ? "file" : "database",
+      }),
+  );
   // Built once: a fresh extensions array on every render makes TipTap's
   // useEditor onRender effect call editor.setOptions each render (schema/
   // plugin churn). setMentionPopupState/setMentionIndex are stable setters.
   const editorExtensions = useMemo(() => {
-    const extensions = isFileBacked
-      ? getFileBackedEditorExtensions()
-      : getEditorExtensions({
-          getTreeNodeId: () => {
-            const key = loadedDocumentKeyRef.current;
-            return key?.kind === "tree" ? key.id : undefined;
-          },
-          setMentionPopup: (s) => {
-            setMentionPopupState(s);
-            setMentionIndex(0);
-          },
-        });
+    const extensions =
+      extensionKind === "file"
+        ? getFileBackedEditorExtensions()
+        : getEditorExtensions({
+            scene: extensionKind === "database",
+            getTreeNodeId: () => {
+              const key = loadedDocumentKeyRef.current;
+              return key?.kind === "tree" ? key.id : undefined;
+            },
+            setMentionPopup: (s) => {
+              setMentionPopupState(s);
+              setMentionIndex(0);
+            },
+          });
     extensions.push(
       createEditorProjectionGuardExtension(
         inputProjectionReadyRef,
@@ -145,7 +162,7 @@ export function useEditorPaneTipTap({
     editorWritableRef,
     inputProjectionReadyRef,
     isApplyingProgrammaticProjectionUpdate,
-    isFileBacked,
+    extensionKind,
     loadedDocumentKeyRef,
     setMentionIndex,
     setMentionPopupState,
@@ -159,6 +176,7 @@ export function useEditorPaneTipTap({
         attributes: {
           role: "textbox",
           "aria-multiline": "true",
+          "data-editor-pane-body": "",
         },
         handlePaste(view, event, slice) {
           const html = event.clipboardData?.getData("text/html");
@@ -309,7 +327,7 @@ export function useEditorPaneTipTap({
         // 再度 onUpdate が走り、その時に通常の schedule が実行される。
         // owner 判定 (activeEditor === e) なので、分割ビューで別ペインが生成中でも
         // このペインの通常編集は保存される (LinearSceneBlock.onUpdate と同契約)。
-        if (mutationGate.captureSave() === null) {
+        if (mutationGate.captureSave(e) === null) {
           // 未ロード/ロード失敗中の editor は read-only かつ global insertion
           // target から外す。それでも programmatic transaction が到達した場合は
           // persistence 対象として受理せず、dirty/autosave を絶対に arm しない。

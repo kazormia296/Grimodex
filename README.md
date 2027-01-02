@@ -60,7 +60,7 @@ _Chat — AIチャットと会話履歴を並べたビュー_
 - **Codex** — Characters, worldbuilding, items, whatever. Extract from chat and reference in-editor.
 - **Snippets** — Reusable fragments pulled from chat.
 - **Source attribution** — Every inserted range is tagged human / ai / unknown.
-- **Local storage** — SQLite (WAL mode) + FTS5 on disk. No account required. Manuscripts leave the device only when you explicitly send context to a configured AI; Electron may also contact services for license validation, update checks, semantic-model downloads, and (in the packaged app only) a fetch of public model information (context lengths and capabilities) from `raw.githubusercontent.com` shortly after each launch and every 24 hours while the app is running (up to 3 attempts per cycle if a request fails); the last one sends no manuscript, settings, or keys and can be turned off under AI settings ("Auto-update model information"), after which only the information bundled with the app is used.
+- **Local storage** — SQLite (WAL mode) + FTS5 on disk. No account required. Manuscripts leave the device only when you explicitly send context to a configured AI; Electron may also contact services for update checks, semantic-model downloads, and (in the packaged app only) a fetch of public model information (context lengths and capabilities) from `raw.githubusercontent.com` shortly after each launch and every 24 hours while the app is running (up to 3 attempts per cycle if a request fails); the last one sends no manuscript, settings, or keys and can be turned off under AI settings ("Auto-update model information"), after which only the information bundled with the app is used.
 
 - **チャプター / シーンエディタ** — シーンごとに独立したTipTapインスタンス、帰属追跡つきリッチテキスト。
 - **日本語小説向け組版** — ルビ（ふりがな）、傍点、縦書きプレビュー。
@@ -71,7 +71,7 @@ _Chat — AIチャットと会話履歴を並べたビュー_
 - **Codex** — 登場人物・世界観・アイテムなど。チャットから抽出してエディタ内で参照。
 - **スニペット** — チャットから拾った再利用可能な断片。
 - **出所追跡** — 挿入されたテキストは human / ai / unknown でタグづけ。
-- **ローカル保存** — SQLite（WALモード）+ FTS5。アカウントは必須ではありません。原稿本文が端末外へ出るのは、設定したAIへユーザーが明示的にコンテキストを送る場合です。Electron版では、これとは別にライセンス検証、更新確認、意味検索モデル取得、および（配布版だけ）公開のモデル情報（文脈長や機能）を `raw.githubusercontent.com` から、起動のしばらく後と、起動中は24時間ごと（失敗したときは同じ周期の中で最大3回まで）に取得する通信が発生する場合があります。最後の通信は原稿・設定・キーを送らず、AI設定の「モデル情報の自動更新」で止められます（止めると、アプリに同梱の情報だけを使います）。
+- **ローカル保存** — SQLite（WALモード）+ FTS5。アカウントは必須ではありません。原稿本文が端末外へ出るのは、設定したAIへユーザーが明示的にコンテキストを送る場合です。Electron版では、これとは別に更新確認、意味検索モデル取得、および（配布版だけ）公開のモデル情報（文脈長や機能）を `raw.githubusercontent.com` から、起動のしばらく後と、起動中は24時間ごと（失敗したときは同じ周期の中で最大3回まで）に取得する通信が発生する場合があります。最後の通信は原稿・設定・キーを送らず、AI設定の「モデル情報の自動更新」で止められます（止めると、アプリに同梱の情報だけを使います）。
 
 ---
 
@@ -108,11 +108,34 @@ pnpm test               # frontend tests (Vitest)
 pnpm test:electron --run
 pnpm electron:smoke
 pnpm lint:fix
-npx tsc --noEmit        # type check
+node --max-old-space-size=6144 node_modules/typescript/bin/tsc --noEmit  # TypeScript 6
 
 cargo check --manifest-path electron/native/grimodex-node/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
 ```
+
+### デスクトップ版のライセンス設定
+
+無償版では、`package.json` の `napi:build:release` と `mcp:build:release` の両方で Cargo の `licensing` を指定しません。既存の `license.json` はお礼を表示するために読み取るだけで、試用日数も消費しません。
+
+全面的に有償版へ戻す場合は、両方に `licensing` を追加し、N-API の `legacy-keyring-migration` は維持します。`electron/scripts/verify-release-native.mjs` の期待値、`electron/main/packagingConfig.test.ts` と `scripts/quality/nir1-graph-eval/native-architecture.mjs` の配布条件、`.github/workflows/ci.yml` と `scripts/local-ci-registry.json` の native の段（固定する試験と割り当て表の照合値を含む）も合わせて更新し、`pnpm electron:native:release` で検証します。旧版の試用日数や失効状態も再び判定対象になります。一部の機能のみを有料化する場合は、既存の編集制限と分けて対象機能ごとに利用可否を判定します。
+
+### 型検査
+
+依存を初めて導入した後や共有パッケージの変更後は、先に `pnpm build:workspace:dependencies` を実行します。
+TypeScript 6 の初回検査には、上記のとおり CI と同じヒープ上限を指定してください。
+移行中は CI の `frontend-static` で TypeScript 6 と 7 の両方の合格を求めます。
+普段の編集では次の手順で TypeScript 7 だけを使って確認できます。
+
+```sh
+# 初回と tools/typecheck の依存更新時のみ
+pnpm --dir tools/typecheck install --ignore-workspace --frozen-lockfile --ignore-scripts
+pnpm --dir tools/typecheck run check
+```
+
+ESLint やビルド用スクリプトは引き続きルートの TypeScript 6 を使います。
+両方の型検査は同じ `tsconfig.json` を読み、差分情報を `.cache/typecheck/` に版ごとに分けて保存します。
+CI と同じ設定の照合は `node --test tools/typecheck/config.test.mjs` で実行できます。
 
 ### Working with coding agents / コーディングエージェントとの開発
 
@@ -168,10 +191,14 @@ Request は受け付けていません。メンテナから依頼があり、個
 
 **Proprietary — All Rights Reserved / プロプライエタリ — 全権利留保。**
 
+The desktop build from this revision requires no purchase or license activation and has no trial time limit. Third-party AI services may charge separately. [Terms of Use v2.1](public/TERMS_en.md) take effect when you accept them in the updated app, even if you previously accepted v2.0.
+
 The source is publicly viewable for reference, security review, and Issue
 reporting only. Official binaries may be used under the applicable Grimodex
 Terms of Use. See [LICENSE](./LICENSE) and [LICENSING.md](./LICENSING.md).
 Third-party components remain under their respective licenses.
+
+このリビジョンからビルドするデスクトップ版には、購入やライセンス認証は不要で、試用期限もありません。外部 AI サービスの利用料は別途かかる場合があります。[利用規約 v2.1](public/TERMS_ja.md) は、更新後のアプリで同意した時点から適用されます。v2.0 に同意済みの場合も再同意が必要です。
 
 ソースは参照、セキュリティ監査および Issue 報告のために公開されています。
 公式バイナリは適用される Grimodex 利用規約に基づいて利用できます。詳細は

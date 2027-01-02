@@ -81,6 +81,8 @@ export const injectionExposureFields = {
   mentionedScenes: "none",
   lang: "none",
   agentMode: "none",
+  showFigureAvailable: "none",
+  showPageAvailable: "none",
   customChatInstruction: "none",
   sessionStableCodexIds: "none",
   sessionStableContextInitialized: "none",

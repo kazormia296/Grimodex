@@ -158,6 +158,7 @@ function setup() {
       calls.push("system の読取");
       return prompt;
     },
+    isSessionVisible: () => true,
     assertTurnAuthority: () => {
       calls.push("権限確認");
     },
@@ -234,6 +235,35 @@ afterEach(() => {
 });
 
 describe("エージェント送信のコールバック", () => {
+  it("初回の要求を作り直したら、次の回は送った文と実行 ID を引き継ぐ", async () => {
+    const { deps, sendAgentMessage, response } = setup();
+    const system = { prompt: "除外後", cacheSegments: ["残した資料"] };
+    const sendSources = {
+      projectId: deps.turnProjectId,
+      codexIds: ["person"],
+      without: () => system,
+      announce: vi.fn(),
+    };
+    sendAgentMessage.mockImplementationOnce(async (_, _tools, context) => {
+      expect(context.sendSources).toBe(sendSources);
+      context.onSendAccepted?.(system, "replacement");
+      return response;
+    });
+    const send = createAgentSendToLLM({
+      ...deps,
+      turnRoute: null,
+      sendSources,
+    });
+    const messages = [{ role: "system" as const, content: "除外前" }, ...msgs];
+    await send(messages, tools);
+    await send(messages, tools);
+    const [next, , context, , cache, , , tail] = sendAgentMessage.mock.calls[1];
+    expect(next[0].content).toBe(system.prompt);
+    expect(cache).toEqual(system.cacheSegments);
+    expect(tail).toBeUndefined();
+    expect(context.sendSources).toBeUndefined();
+    expect(context.parentExecutionId).toBe("replacement");
+  });
   it("受付・送信開始・実行開始を順に行い、確定した引数を元の位置で送信する", async () => {
     const {
       calls,
@@ -323,6 +353,7 @@ describe("エージェント送信のコールバック", () => {
           executionId: firstExecutionId,
           parentExecutionId: null,
           chatMessageId: deps.assistantMessageId,
+          visibilityGuard: expect.any(Object),
         },
         deps.agentThinkingParams,
         finalizedCache,
@@ -340,6 +371,29 @@ describe("エージェント送信のコールバック", () => {
         signal,
       ],
     ]);
+  });
+
+  it("裏の回には画面を変える道具を提示しない", async () => {
+    const { deps, sendAgentMessage } = setup();
+    const send = createAgentSendToLLM({
+      ...deps,
+      isSessionVisible: () => false,
+    });
+    await send(msgs, [
+      ...tools,
+      { ...tools[0]!, name: "run_app_command" },
+      { ...tools[0]!, name: "apply_layout_preset" },
+    ]);
+    expect(sendAgentMessage.mock.calls[0]![1]).toEqual(tools);
+  });
+
+  it("旗を閉じた送信では図を含む控えからも従来の定義だけを渡す", async () => {
+    const { deps, sendAgentMessage } = setup();
+    const snapshot = [...tools, { ...tools[0]!, name: "show_figure" }];
+    await createAgentSendToLLM(deps)(msgs, snapshot);
+    expect(JSON.stringify(sendAgentMessage.mock.calls[0]![1])).toBe(
+      JSON.stringify(tools),
+    );
   });
 
   it("実行の記録が無ければ開始とその直後の確認を省いて送信する", async () => {

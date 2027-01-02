@@ -59,6 +59,10 @@ export function SceneBeatNodeView({
   const ctx = useSceneBeatEditorContext();
   const sceneId = ctx?.sceneId ?? null;
   const documentKey = ctx?.documentKey ?? null;
+  // 未配置の欄があり、列を保存するのは tree の文書だけ。ほかの文書には外したビートの置き場が無い。
+  const canUnplace =
+    !!sceneId &&
+    (ctx?.documentKey === undefined || ctx.documentKey?.kind === "tree");
 
   // Resolve POV id → codex character name (Slice 3c-i).
   const povName = useCodexStore((s) =>
@@ -230,7 +234,7 @@ export function SceneBeatNodeView({
 
   const handleUnplace = () => {
     runMenuAction(() => {
-      if (!editor || !beatId || !sceneId) return;
+      if (!editor || !beatId || !sceneId || !canUnplace) return;
       if (unplaceBeat(editor, beatId, sceneId)) {
         toast.info(t("editor.beat.unplaceToast"));
       }
@@ -471,7 +475,7 @@ export function SceneBeatNodeView({
                   type="button"
                   role="menuitem"
                   data-testid="beat-menu-unplace"
-                  disabled={!sceneId}
+                  disabled={!canUnplace}
                   onClick={handleUnplace}
                   className="block w-full px-3 py-1.5 text-left hover:bg-primary hover:text-primary-foreground disabled:opacity-50"
                 >
@@ -556,10 +560,10 @@ export function SceneBeatNodeView({
           // way selection / undo / save logic continue to work transparently.
           className="hidden"
         >
-          <NodeViewContent />
+          <NodeViewContent<"div"> />
         </div>
       ) : (
-        <NodeViewContent
+        <NodeViewContent<"div">
           as="div"
           className="px-2 py-1 text-sm leading-relaxed focus:outline-none"
         />

@@ -1,8 +1,14 @@
 // @vitest-environment happy-dom
-import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+} from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import { Schema } from "@tiptap/pm/model";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -10,6 +16,7 @@ import {
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { acquireReproposalPriority } from "@/features/agent-writes/reproposalPriority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { setUnseenWriteDelivery } from "@/features/concurrency/keepConflictHold";
 import {
   discardAllAutoSaves,
   flushAllAutoSaves,
@@ -38,7 +45,10 @@ import { createLoadedEditorBinding } from "./document/types";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   hasRetainedRecoveryDraftForDocument,
+  registerSaveHandler,
+  unregisterSaveHandler,
   saveDocument,
+  saveDocumentAcrossSurfaces,
   saveScene,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -46,8 +56,10 @@ import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { resetPendingGuardThrottle } from "./inlineAi/pendingGuard";
 import { useAgentProseStaging } from "./inlineAi/useAgentProseStaging";
 import { createPaneSessionBinding } from "./sceneSession/paneSessionBinding";
+import { ExternalEditConflictBanner } from "./ExternalEditConflictBanner";
 import { useEditorPaneSave } from "./useEditorPaneSave";
 
+const sceneVersion = vi.hoisted(() => ({ read: async () => 1 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn() } }));
 vi.mock("@/lib/a11y/announcer", () => ({ announce: vi.fn() }));
 vi.mock("@/features/settings/hooks/useEditorSettings", () => ({
@@ -55,7 +67,7 @@ vi.mock("@/features/settings/hooks/useEditorSettings", () => ({
 }));
 vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
-  getSceneVersion: async () => 1,
+  getSceneVersion: () => sceneVersion.read(),
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
   loadLatestProposedProse: async () => null,
@@ -69,20 +81,7 @@ const direct = () => saveScene(key.id);
 const delay = 2000;
 
 // 実際の保存列・世代確定を通し、DB 境界で発行順と確定版を別々に数える。
-function mount() {
-  const pane = createPaneSessionBinding();
-  const gate = pane.mutationGate;
-  gate.commitLoad(createLoadedEditorBinding("scene", key.id));
-  const id = createEditorInstanceId();
-  const state = { doc: schema.node("doc") };
-  const editor = {
-    state,
-    getText: () => state.doc.textContent,
-    getJSON: () => state.doc.toJSON(),
-    view: { dom: document.createElement("div") },
-    on: vi.fn(),
-    off: vi.fn(),
-  } as unknown as Editor;
+function mockStore() {
   const row = { version: 0, text: "" };
   const write = vi.spyOn(services, "persistSceneBody");
   const commit: typeof services.persistSceneBody = async (
@@ -115,20 +114,42 @@ function mount() {
     });
     return { release, fail };
   }
+  return { row, write, hold };
+}
+
+function mount({ loading = false, store = mockStore() } = {}) {
+  const pane = createPaneSessionBinding();
+  const gate = pane.mutationGate;
+  if (!loading) gate.commitLoad(createLoadedEditorBinding("scene", key.id));
+  const id = createEditorInstanceId();
+  const state = { doc: schema.node("doc") };
+  const editor = {
+    state,
+    getText: () => state.doc.textContent,
+    getJSON: () => state.doc.toJSON(),
+    view: { dom: document.createElement("div") },
+    on: vi.fn(),
+    off: vi.fn(),
+  } as unknown as Editor;
+  const loaded = loading ? null : key;
   const options = {
     documentSession: {
       ...pane,
       sceneBodyBaselineRef: { current: null },
       isDirty: false,
     },
-    activeLoadedDocumentKey: key,
-    sceneDocumentKey: key,
+    activeLoadedDocumentKey: loaded,
+    sceneDocumentKey: loaded,
     editorRef: { current: editor },
     editorInstanceIdRef: { current: id },
-    loadedDocumentKeyRef: { current: key },
+    loadedDocumentKeyRef: { current: loaded },
     loadedTimelapseDescriptorRef: { current: null },
-    inputProjectionReadyRef: { current: true },
-    inputProjectionKeyRef: { current: "projection" },
+    inputProjectionReadyRef: { current: !loading },
+    inputProjectionKeyRef: {
+      current: loading
+        ? JSON.stringify(["scope", "scene", key.id, encodeDocumentKey(key)])
+        : "projection",
+    },
     splitLineage: createSplitLineage(id),
     beginApplyingExternalUpdate: () => () => {},
     runProgrammaticProjectionUpdate: (run: () => void) => run(),
@@ -205,10 +226,10 @@ function mount() {
     editor,
     pane,
     gate,
-    row,
-    write,
-    hold,
+    ...store,
+    lineage: options.splitLineage,
     stage,
+    projection: options.inputProjectionKeyRef,
     close: view.unmount,
   };
 }
@@ -894,6 +915,269 @@ it("前倒しの保存が保留中に unmount しても、書込みは 1 回に�
   await advance();
   expect(row.text).toBe("甲");
   expect(write).toHaveBeenCalledTimes(1);
+});
+
+describe("帯の保持の途中に届く 2 件目（場面）", () => {
+  afterEach(() => {
+    setUnseenWriteDelivery(null);
+    sceneVersion.read = async () => 1;
+  });
+  const keep = async (save: ReturnType<typeof mount>["save"]) => {
+    const view = render(
+      <ExternalEditConflictBanner
+        nodeId={key.id}
+        documentKey={key}
+        onKeepMine={save.handleKeepExternalEdit}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(view.getByTestId("external-edit-keep"));
+    });
+  };
+
+  it.each(["先", "後"])(
+    "版の読みの間に書かれたら保持を取りやめ、書かない（通知が%s）",
+    async (order) => {
+      const { save, edit, row } = mount();
+      edit();
+      conflict();
+      const kept = useExternalWriteStore.getState().conflicts;
+      let versionRead = false;
+      sceneVersion.read = async () => {
+        Object.assign(row, { version: 2, text: "2 件目" });
+        if (order === "先") conflict();
+        versionRead = true;
+        return row.version;
+      };
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && versionRead) conflict();
+      });
+      await keep(save);
+      await advance(delay * 2);
+      await act(async () => {
+        await direct().catch(() => {});
+      });
+      await advance(delay * 2);
+      expect(row.text).toBe("2 件目");
+      expect(useExternalWriteStore.getState().conflicts).toBe(kept);
+    },
+  );
+
+  it("2 件目が無ければ 1 回の保持で書き、帯を消す", async () => {
+    const { save, edit, row } = mount();
+    edit();
+    conflict();
+    row.version = 1;
+    setUnseenWriteDelivery(() => async () => {});
+    await keep(save);
+    await advance(delay * 2);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(row).toEqual({ version: 2, text: "甲" });
+  });
+});
+
+describe("登録した面の前倒し保存", () => {
+  it("U1 読込中の中央は面なしの保存不要にせず、対象だけを止める", async () => {
+    const { write, close } = mount({ loading: true });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "missing-surface",
+    });
+    await expect(
+      saveDocumentAcrossSurfaces({ ...key, id: "other" }),
+    ).resolves.toEqual({
+      kind: "unneeded",
+    });
+    close();
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unneeded",
+    });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("U4 読込済みで未編集の中央は保存不要", async () => {
+    const { write } = mount();
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unneeded",
+    });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  function split() {
+    const store = mockStore();
+    const a = mount({ store });
+    const b = mount({ store });
+    // 同じ本文を写し合った未保存の二面。相手の保存時は本文を変えず版を引き継ぐ。
+    a.lineage.load("tree");
+    a.lineage.edited();
+    b.lineage.load("tree");
+    b.lineage.adopt(a.lineage.current());
+    a.edit();
+    b.edit();
+    return { a, b, ...store };
+  }
+
+  it.each([false, true])(
+    "U2 A が v1、B が v2 を確定し、A が v2 を引き継ぐ（同じ版で再読込: %s）",
+    async (reloaded) => {
+      const { a, b, write } = split();
+      if (reloaded) {
+        const adopt = a.gate.advancePeerSave;
+        vi.spyOn(a.gate, "advancePeerSave").mockImplementationOnce(
+          (binding) => {
+            const adopted = adopt(binding);
+            a.gate.commitLoad({ ...binding });
+            return adopted;
+          },
+        );
+      }
+      const result = await saveDocumentAcrossSurfaces(key);
+      expect(
+        write.mock.calls.map(([, , options]) => options.baseVersion),
+      ).toEqual([0, 1]);
+      expect(a.gate.captureSave()?.binding.loadedVersion).toBe(2);
+      expect(b.gate.captureSave()?.binding.loadedVersion).toBe(2);
+      expect(result).toEqual(
+        reloaded
+          ? { kind: "unsettled", reason: "surface-changed" }
+          : { kind: "all-persisted" },
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "U2/U3 B の保存中に A で追加入力: %s",
+    async (edited) => {
+      const { a, hold, row, write } = split();
+      hold().release();
+      const second = hold();
+      const saving = saveDocumentAcrossSurfaces(key);
+      await advance();
+      expect(row.version).toBe(1);
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(a.pane.isDirtyRef.current).toBe(false);
+      if (edited) a.edit("乙");
+      second.release();
+      await expect(saving).resolves.toEqual(
+        edited
+          ? { kind: "unsettled", reason: "surface-changed" }
+          : { kind: "all-persisted" },
+      );
+      expect(row.version).toBe(2);
+      expect(a.pane.isDirtyRef.current).toBe(edited);
+    },
+  );
+
+  it("P1 prepare の枝から確定版を settled として報告し、全件成立になる", async () => {
+    const { edit, write } = mount();
+    const options = { prepare: true, report: vi.fn() };
+    edit();
+    await saveDocument(key, () => true, options);
+    expect(options.report).toHaveBeenCalledExactlyOnceWith({
+      kind: "settled",
+      version: 1,
+    });
+    edit("乙");
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "all-persisted",
+    });
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("P2 prepare なしでは従来どおり一度書いて void を返し、報告は次の prepare だけ", async () => {
+    const { edit, write } = mount();
+    const report = vi.fn();
+    edit();
+    await expect(saveDocument(key, () => true)).resolves.toBeUndefined();
+    expect(write).toHaveBeenCalledOnce();
+    const normal = { prepare: false, report };
+    await saveDocument(key, () => true, normal);
+    expect(report).not.toHaveBeenCalled();
+    const ahead = { prepare: true, report };
+    await saveDocument(key, () => true, ahead);
+    expect(report).toHaveBeenCalledExactlyOnceWith({ kind: "unneeded" });
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("P3 failed の時は例外になり、失敗を一度だけ報告する", async () => {
+    const { edit, write } = mount();
+    const options = { prepare: true, report: vi.fn() };
+    write.mockRejectedValueOnce(new Error("disk"));
+    edit();
+    await expect(saveDocument(key, () => true, options)).rejects.toThrow(
+      AlreadyNotifiedSaveError,
+    );
+    expect(options.report).toHaveBeenCalledExactlyOnceWith({
+      kind: "unsettled",
+      reason: "failed",
+    });
+    await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+      kind: "unsettled",
+      reason: "failed",
+    });
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "clean の面にも相手の保存版が反映された時だけ成立する（反映: %s）",
+    async (adopted) => {
+      const { gate, write } = mount();
+      const peer = createEditorInstanceId();
+      registerSaveHandler(key, peer, async (_, options) => {
+        if (adopted) {
+          gate.advancePeerSave({
+            ...gate.captureSave()!.binding,
+            loadedVersion: 1,
+          });
+        }
+        options?.report?.({ kind: "settled", version: 1 });
+      });
+      try {
+        await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual(
+          adopted
+            ? { kind: "all-persisted" }
+            : { kind: "unsettled", reason: "surface-changed" },
+        );
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        unregisterSaveHandler(key, peer);
+      }
+    },
+  );
+
+  it("別の面の完了までに投影が替われば、先に完了した面も成立と扱わない", async () => {
+    const { projection, write } = mount();
+    const peer = createEditorInstanceId();
+    registerSaveHandler(key, peer, async (_, options) => {
+      await Promise.resolve();
+      projection.current = "next";
+      options?.report?.({ kind: "unneeded" });
+    });
+    try {
+      await expect(saveDocumentAcrossSurfaces(key)).resolves.toEqual({
+        kind: "unsettled",
+        reason: "surface-changed",
+      });
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      unregisterSaveHandler(key, peer);
+    }
+  });
+
+  it("前倒しで世代が確定しなければ、書込み後も成立と扱わない", async () => {
+    const { edit, hold, gate, write } = mount();
+    const first = hold();
+    edit();
+    const saving = saveDocumentAcrossSurfaces(key);
+    await advance();
+    gate.markEdited();
+    first.release();
+    await expect(saving).resolves.toEqual({
+      kind: "unsettled",
+      reason: "surface-changed",
+    });
+    expect(write).toHaveBeenCalledOnce();
+  });
 });
 
 it("書くものがない面は「不要」を同期で返す", () => {

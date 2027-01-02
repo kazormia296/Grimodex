@@ -48,6 +48,8 @@ export const AGENT_RUN_TOOL_KIND = Object.freeze({
   run_app_command: "ui_state",
   apply_layout_preset: "ui_state",
   propose_setting_change: "ui_state",
+  show_figure: "ui_state",
+  show_page: "ui_state",
 } satisfies Record<keyof typeof AGENT_RUN_TOOL_EXPOSURE, ToolKind>);
 
 export function agentRunToolKind(name: string): ToolKind | undefined {

@@ -3,7 +3,10 @@
 // chatSystem も静的（この目録と共有する依存を、別の chunk に分けないため）。
 // この module は `loadEnglishPrompts`（index.ts）からだけ import() で読む。起動時の JS には入れない。
 import type { PromptCatalog } from "../index";
-import { buildSummarizationPromptEn } from "./summarization";
+import {
+  buildSummarizationPromptEn,
+  SUMMARIZATION_OMITTED_EN,
+} from "./summarization";
 import { buildBeatSystemPromptEn, buildBeatUserPromptEn } from "./beat";
 import { buildMentionRolesPromptEn } from "./inferMentionRoles";
 import {
@@ -23,6 +26,7 @@ import {
 import { buildProposePlotThreadsPromptEn } from "./plotThread";
 import { buildPlotReviewExtractionPromptEn } from "./plotThread";
 import { buildCandidateJudgmentPromptEn } from "./codexJudgment";
+import { buildRelationClassifyPromptEn } from "./codexRelationClassify";
 import { buildYomiEstimationPromptEn } from "./codexYomi";
 import {
   buildSynopsisFromContentPromptEn,
@@ -37,6 +41,7 @@ export const EN_CATALOG_LAZY: Omit<
 > = {
   summarization: {
     buildPrompt: buildSummarizationPromptEn,
+    omitted: SUMMARIZATION_OMITTED_EN,
   },
   beat: {
     buildSystemPrompt: buildBeatSystemPromptEn,
@@ -70,6 +75,9 @@ export const EN_CATALOG_LAZY: Omit<
   },
   codexJudgment: {
     buildCandidateJudgmentPrompt: buildCandidateJudgmentPromptEn,
+  },
+  codexRelationClassify: {
+    buildRelationClassifyPrompt: buildRelationClassifyPromptEn,
   },
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptEn,

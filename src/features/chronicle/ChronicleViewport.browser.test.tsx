@@ -155,6 +155,84 @@ function LongPanHarness() {
   );
 }
 
+const undatedEvent: LayoutEventInput = {
+  id: "e-undated",
+  title: "失われた日付",
+  primaryCodexId: "c1",
+  kind: "generic",
+  precision: "unknown",
+  sceneLinked: true,
+  startDay: 546,
+  endDay: null,
+};
+const allEvents = [...events, undatedEvent];
+
+function UndatedColumnHarness() {
+  const [view, setView] = useState({ pxPerDay: 1.4, viewStartDay: -10 });
+  const [trackW, setTrackW] = useState(460);
+  const layout = useMemo(
+    () =>
+      buildChronicleLayout({
+        events: allEvents,
+        lanes: [{ ...lanes[0], eventIds: ["e1", "e2", "e-undated"] }],
+        view,
+        trackW,
+        density: "standard",
+        labelsOn: true,
+        calendar: cal,
+        hasCalendarAxis: true,
+        dataStart: 18,
+        dataEnd: 545,
+        relations: [{ causeId: "e2", effectId: "e-undated" }],
+        causalConflictPairs: new Set(),
+        lang: "ja",
+      }),
+    [trackW, view],
+  );
+  const markerEvents = new Map(eventsById());
+  markerEvents.set("e-undated", {
+    id: "e-undated",
+    title: "失われた日付",
+    kind: "generic",
+    precision: "unknown",
+    sceneLinked: true,
+    primaryCodexId: "c1",
+  });
+  return (
+    <div
+      style={{
+        width: 900,
+        height: 420,
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setView({ pxPerDay: 2, viewStartDay: 40 })}
+      >
+        move-axis
+      </button>
+      <ChronicleViewport
+        view={view}
+        onViewChange={setView}
+        onMeasureTrack={setTrackW}
+        layout={layout}
+        eventsById={markerEvents}
+        undatedEventIds={new Set(["e-undated"])}
+        selectedEventId={null}
+        activeLaneKey={null}
+        conflictIds={new Set()}
+        relatedIds={new Set()}
+        showEdges
+        labelsOn
+        onSelectEvent={() => {}}
+        relations={[{ causeId: "e2", effectId: "e-undated" }]}
+      />
+    </div>
+  );
+}
+
 function mount(width = 900) {
   const view = { pxPerDay: 1.4, viewStartDay: -10 };
   const trackW = width - densitySpacing("standard").gutterX;
@@ -287,6 +365,43 @@ async function settleBrowserLayout() {
 }
 
 describe("ChronicleViewport geometry (real Chromium)", () => {
+  it("日付なし列は軸幅を予約し、ズーム後も固定位置で行と因果線を保つ", async () => {
+    const host = document.createElement("div");
+    host.style.width = "900px";
+    host.style.height = "420px";
+    host.style.display = "flex";
+    host.style.flexDirection = "column";
+    document.body.appendChild(host);
+    const mounted = render(<UndatedColumnHarness />, { container: host });
+    try {
+      await settleBrowserLayout();
+      const column = mounted.getByTestId("chronicle-undated-column");
+      const header = mounted.getByTestId("chronicle-undated-column-heading");
+      const marker = mounted.container.querySelector(
+        '[data-event-id="e-undated"]',
+      )!;
+      const xBefore = marker.getBoundingClientRect().left;
+      expect(column.getBoundingClientRect().width).toBe(250);
+      expect(header.getBoundingClientRect().width).toBe(250);
+      expect(marker.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+        column.getBoundingClientRect().left,
+      );
+      expect(mounted.getByTestId("undated-marker-label").textContent).toBe(
+        "日付なし",
+      );
+      expect(
+        mounted.container.querySelector('[data-causal-edge="e2|e-undated"]'),
+      ).toBeTruthy();
+      await act(async () => {
+        mounted.getByText("move-axis").click();
+        await settleBrowserLayout();
+      });
+      expect(marker.getBoundingClientRect().left).toBe(xBefore);
+    } finally {
+      mounted.unmount();
+      host.remove();
+    }
+  });
   it("実際の中ボタン release を取消し、パンで既定の paste を起動しない", async () => {
     const mounted = mount();
     await settleBrowserLayout();

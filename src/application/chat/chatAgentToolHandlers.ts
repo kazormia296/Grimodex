@@ -1,9 +1,17 @@
+import {
+  createSendVisibilityGuard,
+  type SendVisibilityGuard,
+} from "@/features/ai-context/sendVisibilityGuard";
+
+/** 回の中の送信と研究の子が、同じ版の控えを共有するために使う。 */
+export { createSendVisibilityGuard };
 import i18next from "i18next";
 import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import {
   PROTECTED_TOOLS,
   writeGrantFailure,
 } from "@/features/chat/agent/toolWriteAuthorization";
+import { AGENT_TOOL_MANIFEST } from "../../features/chat/agent/toolManifest";
 import {
   getResearchSubagentTools,
   RESEARCH_SUBAGENT_TOOL,
@@ -13,6 +21,7 @@ import type {
   AgentToolAuthorization,
   ToolResult,
 } from "@/features/chat/agent/agentTypes";
+import type { MastraResearchUsage } from "@/../electron/shared/mastraAgentTurnWire";
 import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
 import { countTokens } from "@/features/chat/contextBuilder";
 import {
@@ -50,6 +59,71 @@ import {
   MAX_UI_OPERATIONS_PER_TURN,
   UI_OPERATION_TOOL_NAMES,
 } from "@/features/chat/agent/uiOperationTools";
+
+const SAFE_MASTRA_ONLY_EFFECTS = new Set(["read", "ui"]);
+const TOOL_EFFECT_BY_NAME = new Map(
+  AGENT_TOOL_MANIFEST.map(({ name, effect }) => [name, effect]),
+);
+
+export function createResearchUsageRecorder(
+  record: RecordAiUsage,
+  input: {
+    model: string;
+    provider: string;
+    projectId: string;
+    messageId: string;
+    route: InputTokenRouteSnapshot | null;
+    estimatorFamily: InputTokenEstimatorFamily;
+    language: string;
+  },
+): (usage: MastraResearchUsage) => void {
+  return (usage) => {
+    if (usage.requestCount === 0) return;
+    void record({
+      surface: "agent",
+      model: input.model || undefined,
+      provider: input.provider,
+      projectId: input.projectId,
+      tokensIn: usage.tokensIn,
+      tokensOut: usage.tokensOut,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      costUsd: usage.cost ?? null,
+      traceId: input.messageId,
+      refId: input.messageId,
+      metadata: input.route
+        ? buildInputTokenDriftMetadata({
+            scope: "agent-research",
+            projectId: input.projectId,
+            route: input.route,
+            estimatorFamily: input.estimatorFamily,
+            language: input.language,
+            contextPlanDigest: null,
+            totals: {
+              estimatedInputTokens: usage.estimatedInputTokens,
+              normalizedActualInputTokens: usage.normalizedActualInputTokens,
+              safetyMarginTokens: null,
+              cacheReadTokens: usage.cacheReadTokens,
+              cacheWriteTokens: usage.cacheWriteTokens,
+              requestCount: usage.requestCount,
+            },
+          })
+        : null,
+    });
+  };
+}
+
+export function hasUnsafeFallback(
+  tools: readonly { readonly name: string }[],
+  provider: string | null | undefined,
+): boolean {
+  return (
+    provider === "cli" ||
+    !tools.every((tool) =>
+      SAFE_MASTRA_ONLY_EFFECTS.has(TOOL_EFFECT_BY_NAME.get(tool.name) ?? ""),
+    )
+  );
+}
 
 type SendAgentMessage =
   typeof import("@/features/chat/chatApi").sendAgentMessage;
@@ -130,6 +204,8 @@ interface ChatResearchSubagentOptions {
   initialCallCount?: number;
   systemPrompt: string;
   limitMessage: string;
+  /** 親の回と共有する見せ方の控え。子の起動時に新しく作らない。 */
+  visibilityGuard?: SendVisibilityGuard;
 }
 
 /** Create the depth-one, read-only child handler owned by one captured chat turn. */
@@ -163,6 +239,7 @@ export function createChatResearchSubagentHandler({
   initialCallCount = 0,
   systemPrompt,
   limitMessage,
+  visibilityGuard,
 }: ChatResearchSubagentOptions) {
   let callCount = initialCallCount;
   const maxCalls = 4;
@@ -243,6 +320,9 @@ export function createChatResearchSubagentHandler({
       : undefined;
     let researchInputTokenDrift = createInputTokenDriftTotals();
     let researchAuditExecutionId = getParentAuditExecutionId();
+    // 研究の子の回の中の送信も、親の回と同じ版の控えで比べる（親の控えが無ければ子で作る）。
+    const researchVisibilityGuard =
+      visibilityGuard ?? createSendVisibilityGuard();
     let childResult: Awaited<ReturnType<typeof runAgentLoop>>;
     try {
       const tools = getResearchSubagentTools();
@@ -278,6 +358,7 @@ export function createChatResearchSubagentHandler({
               operationId,
               executionId,
               parentExecutionId: researchAuditExecutionId,
+              visibilityGuard: researchVisibilityGuard,
             },
             thinkingParams,
             finalized?.transport.systemCacheSegments,
@@ -378,14 +459,32 @@ export function createChatResearchSubagentHandler({
       ...union?.finish(),
     };
   };
-  const dispatch: DispatchResearchSubagent = (name, toolCallId, params) =>
-    name === RESEARCH_SUBAGENT_TOOL ? run(toolCallId, params) : null;
-  return Object.assign(dispatch, { callCount: () => callCount });
+  const dispatch = (
+    name: string,
+    toolCallId: string,
+    params: Record<string, unknown>,
+  ) => (name === RESEARCH_SUBAGENT_TOOL ? run(toolCallId, params) : null);
+  return Object.assign(dispatch, {
+    callCount: () => callCount,
+    researchInstructions: systemPrompt,
+    researchLimit: limitMessage,
+    recordResearchUsage: createResearchUsageRecorder(recordAiUsage, {
+      model,
+      provider,
+      projectId: turnProjectId,
+      messageId: assistantMessageId,
+      route: usageRoute,
+      estimatorFamily: tokenEstimatorFamily,
+      language: projectLanguage,
+    }),
+  });
 }
 
 export function createAskUserToolHandler(input: {
   set: ChatStoreSet;
   runtime: ChatUserQuestionRuntime;
+  projectId: string;
+  sceneId: string | null;
   getSessionId: () => string | null;
   dismissNote: string;
   checkpoint?: (cut: QuestionCut) => void;
@@ -405,15 +504,18 @@ export function createAskUserToolHandler(input: {
     }
     input.checkpoint?.({ kind: "question", toolUseId: toolCallId, spec });
     return new Promise<ToolResult>((resolve) => {
-      input.runtime.register(resolve);
-      input.set({
-        pendingUserQuestion: {
+      input.runtime.register(
+        {
+          projectId: input.projectId,
+          sceneId: input.sceneId,
           sessionId: input.getSessionId(),
           toolCallId,
           spec,
           dismissNote: input.dismissNote,
         },
-      });
+        resolve,
+        input.set,
+      );
     });
   };
 }
@@ -525,6 +627,7 @@ async function runApprovalGateLazily(
  */
 export function createGuardedExecuteTool(input: {
   executeTool: ExecuteTool;
+  isSessionVisible?: () => boolean;
   assertTurnAuthority: () => void;
   handleAskUserTool: ReturnType<typeof createAskUserToolHandler>;
   runResearchSubagent: DispatchResearchSubagent;
@@ -593,6 +696,17 @@ export function createGuardedExecuteTool(input: {
     const boundAuthorization = grant ? { ...grant, chatMessageId } : undefined;
     const failed = await beforeExecute(name, toolCallId, !!boundAuthorization);
     if (failed) return failed;
+    if (UI_OPERATION_TOOL_NAMES.includes(name) && !input.isSessionVisible?.()) {
+      const error = `Tool not available this turn: ${name}`;
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: error,
+        tokensUsed: 0,
+        error,
+      };
+    }
     return boundAuthorization
       ? executeTool(name, toolCallId, params, boundAuthorization)
       : executeTool(name, toolCallId, params);

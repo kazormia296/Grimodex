@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -12,6 +13,15 @@ import {
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  summaryDisplay,
+  summaryDocFromPlain,
+} from "@/../electron/shared/summaryDocument";
+import {
+  isSummaryEditorDom,
+  replaceSummary,
+  summaryText,
+} from "./components/summaryField.testSupport";
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -58,6 +68,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { HistoryButtons } from "@/features/history/HistoryButtons";
 import { CodexManagementPanel } from "./CodexManagementPanel";
+import { CodexDetailContent } from "./components/CodexDetailContent";
 import "@/application/composition/runtimeStoreComposition";
 import {
   startExternalWriteFeed,
@@ -68,6 +79,30 @@ import { useCodexStore } from "./codexStore";
 import { usePhaseStore } from "./phaseStore";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+
+// 混んだ機械では、手順の途中で概要（1 秒）や本文（2 秒）の自動保存が先に走り、版が
+// 1 つ進む。それが困る試験だけ delayMs を入れて時間での発火を遠ざけ、保存は flush()
+// で起こす。null の間は製品の間隔のまま。
+const autoSaveHold = vi.hoisted(() => ({ delayMs: null as number | null }));
+vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAutoSave")>();
+  return {
+    ...actual,
+    useAutoSave: (
+      saveFn: Parameters<typeof actual.useAutoSave>[0],
+      delayMs?: number,
+      lifecycle?: Parameters<typeof actual.useAutoSave>[2],
+    ) => actual.useAutoSave(saveFn, autoSaveHold.delayMs ?? delayMs, lifecycle),
+  };
+});
+const holdAutoSaveTimers = () => {
+  autoSaveHold.delayMs = 60 * 60 * 1000;
+};
+
+// 混んだ機械では画面の読込みと保存の反映が既定の 1 秒と 5 秒を超えるので、
+// 待ちと試験の上限を延ばす。固定の時間だけ待つ箇所の長さは変わらない。
+configure({ asyncUtilTimeout: 10_000 });
+vi.setConfig({ testTimeout: 60_000 });
 
 const projectId = "project-1";
 const workspacePath = "/undo-test.gdx";
@@ -296,20 +331,19 @@ beforeEach(async () => {
           }
           return ok({ rows: [] });
         }
-        if (command === "extract_codex_candidates")
+        if (command === "extract_codex_candidates") {
+          const forAi = {
+            surface: "Rinny",
+            lemma: "Rinny",
+            count: 2,
+            context: "Rinny went home.",
+          };
           return ok(
             candidateEnabled
-              ? [
-                  {
-                    surface: "Rinny",
-                    lemma: "Rinny",
-                    count: 2,
-                    firstSceneId: "scene-1",
-                    context: "Rinny went home.",
-                  },
-                ]
+              ? [{ ...forAi, firstSceneId: "scene-1", forAi }]
               : [],
           );
+        }
         if (["codex_match_text", "editor_sticky_list"].includes(command))
           return ok([]);
         if (command === "narrative_extraction_capture_workspace_binding")
@@ -387,12 +421,12 @@ afterEach(() => {
   useTabStore.setState(useTabStore.getInitialState());
   db.close();
   Reflect.deleteProperty(window, "grimodex");
+  autoSaveHold.delayMs = null;
 });
 
 const nameInput = () =>
   screen.getByTestId("codex-detail-name") as HTMLInputElement;
-const summaryInput = () =>
-  screen.getByTestId("codex-detail-summary") as HTMLTextAreaElement;
+const summaryInput = () => screen.getByTestId("codex-detail-summary");
 const toasts = () =>
   toast
     .getHistory()
@@ -406,8 +440,11 @@ const getTab = (index: 1 | 2) =>
 const host = () =>
   document.querySelector<HTMLElement>('[data-editor-group="0"]')!;
 const editorIn = (container: HTMLElement) =>
-  container.querySelector<HTMLElement & { editor?: Editor }>(".ProseMirror")
-    ?.editor;
+  Array.from(
+    container.querySelectorAll<HTMLElement & { editor?: Editor }>(
+      ".ProseMirror",
+    ),
+  ).find((el) => !isSummaryEditorDom(el))?.editor;
 const central = () => editorIn(host());
 const body = (value: unknown) =>
   JSON.parse(String(value || "{}")).content?.[0]?.content?.[0]?.text ?? "";
@@ -531,7 +568,7 @@ async function open(surface: Surface) {
 
 async function edit(surface: Surface, value = draft) {
   if (surface === "summary") {
-    fireEvent.change(summaryInput(), { target: { value } });
+    replaceSummary(summaryInput(), value);
   } else if (surface === "central") {
     await typeEditor(central()!, value);
   } else {
@@ -543,7 +580,9 @@ async function edit(surface: Surface, value = draft) {
 }
 
 function stored(field: Field) {
-  return field === "summary" ? row().summary : body(row()[field]);
+  return field === "summary"
+    ? summaryDisplay(row().summary as string)
+    : body(row()[field]);
 }
 
 async function replay(direction: "undo" | "redo") {
@@ -712,18 +751,20 @@ it.each(["name", "aliases", "readings", "summary"] as const)(
                 ? "codex-hero-reading-input"
                 : "aliases-input",
             );
-    fireEvent.change(input, { target: { value: draft } });
+    if (field === "summary") replaceSummary(input, draft);
+    else fireEvent.change(input, { target: { value: draft } });
     await undo();
     expect(input).toBeInTheDocument();
-    expect(input).toHaveValue(draft);
+    if (field === "summary") expect(summaryText(input)).toBe(draft);
+    else expect(input).toHaveValue(draft);
     if (field === "summary") {
       await flush();
       expect(row()).toMatchObject({
         name: entry.name,
-        summary: draft,
+        summary: summaryDocFromPlain(draft),
         version: 3,
       });
-      expectSaved(2, 2, { summary: draft });
+      expectSaved(2, 2, { summary: summaryDocFromPlain(draft) });
     } else {
       await act(async () => {
         if (field === "aliases") fireEvent.keyDown(input, { key: "Enter" });
@@ -981,15 +1022,22 @@ it("cannot overwrite restored summary with a delayed generated summary", async (
   await click(screen.getByTestId("codex-generate-summary"));
   await waitFor(() => expect(summaryRequests).toBe(1));
   await undo();
+  const before = summaryText(summaryInput());
+  const count = log.length;
+  const button = screen.getByTestId("codex-generate-summary");
+  expect(button).toBeDisabled();
   await act(async () => {
     reply.resolve("late AI summary");
   });
-  await waitFor(() => expect(summaryInput()).toHaveValue("late AI summary"));
-  await act(async () => {
-    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  await waitFor(() => {
+    if (button.isConnected) expect(button).toBeEnabled();
   });
+  expect(summaryText(summaryInput())).toBe(before);
+  await act(async () => {
+    await flushAllAutoSaves();
+  });
+  expect(log).toHaveLength(count);
   expect(row()).toMatchObject({ summary: "restored summary", version: 2 });
-  expect(log.at(-1)).toMatchObject({ base: 1, ok: false });
 });
 
 it.each(["central", "summary"] as const)(
@@ -1114,7 +1162,7 @@ it.each([
     if (edits) expect(log[2].sent).toStrictEqual({ type: "location" });
     await edit("summary");
     await flush();
-    expectSaved(3, 3, { summary: draft });
+    expectSaved(3, 3, { summary: summaryDocFromPlain(draft) });
     await edit("central", "central draft");
     await flush();
     expectSaved(4, 4, { content: row().content });
@@ -1135,6 +1183,134 @@ it("keeps the input of a Tracking reading whose alias is removed by undo", async
   expect(screen.queryByTestId("reading-2-input")).toBeNull();
   expect(screen.queryByTestId("reading-2-add-button")).toBeNull();
   expect(row().aliases).toBe(entry.aliases);
+});
+
+describe("詳細の別名と読みの保存", () => {
+  async function openTracking() {
+    await useCodexStore.getState().loadEntries();
+    const [loaded] = useCodexStore.getState().entries;
+    await act(async () => {
+      render(
+        <CodexDetailContent
+          entry={loaded}
+          initialTab="tracking"
+          onDelete={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  it.each(["[", "{}", '"x"'])(
+    "別名が %s でも、改名で別名と除外別名の原文を保ち、名前の読みだけ移す",
+    async (aliases) => {
+      const excludedAliases = " [ ";
+      const others = {
+        別名: ["べつめい", " 別称 ", "べつめい"],
+        旧称: ["きゅうしょう"],
+      };
+      const primary = ["なまえ", "めい"];
+      db.prepare(
+        "UPDATE codex_entries SET aliases=?, excluded_aliases=?, readings=? WHERE id=?",
+      ).run(
+        aliases,
+        excludedAliases,
+        JSON.stringify({ [entry.name]: primary, ...others }),
+        entry.id,
+      );
+      await openTracking();
+      await rename();
+      expect(row()).toMatchObject({
+        name: "Renamed",
+        aliases,
+        excludedAliases,
+        version: 1,
+      });
+      expect(JSON.parse(String(row().readings))).toEqual({
+        Renamed: primary,
+        ...others,
+      });
+      expect(log[0].sent).not.toHaveProperty("aliases");
+      expect(log[0].sent).not.toHaveProperty("excludedAliases");
+    },
+  );
+
+  it.each(["[", "[]", '"x"'])(
+    "読みが %s なら改名しても読みの列を書かない",
+    async (readings) => {
+      db.prepare(
+        "UPDATE codex_entries SET aliases='[', readings=? WHERE id=?",
+      ).run(readings, entry.id);
+      await openTracking();
+      await rename();
+      expect(log[0].sent).toEqual({ name: "Renamed" });
+      expect(row()).toMatchObject({ aliases: "[", readings, version: 1 });
+    },
+  );
+
+  it("読めない別名の列に別名を足しても、読みの列は動かさない", async () => {
+    const readings = JSON.stringify({ 旧別名: ["ふるいよみ"] });
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[', readings=? WHERE id=?",
+    ).run(readings, entry.id);
+    await openTracking();
+    await addAlias("新しい別名");
+    await waitFor(() =>
+      expect(row()).toMatchObject({ aliases: '["新しい別名"]' }),
+    );
+    expect(row().readings).toBe(readings);
+  });
+
+  it("配列を読めない欄は、追加すると原文を新しい一覧に置き換えて保存する", async () => {
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[', excluded_aliases='{}' WHERE id=?",
+    ).run(entry.id);
+    await openTracking();
+    expect(log).toEqual([]);
+    expect(screen.getByTestId("aliases-add-button")).toBeEnabled();
+    expect(screen.getByTestId("excluded-aliases-add-button")).toBeEnabled();
+    await addAlias("追加");
+    await waitFor(() => expect(row()).toMatchObject({ aliases: '["追加"]' }));
+  });
+
+  it("有効な空配列なら改名時に表記のない読みを整理する", async () => {
+    db.prepare(
+      "UPDATE codex_entries SET aliases='[]', readings=? WHERE id=?",
+    ).run(
+      JSON.stringify({ [entry.name]: ["なまえ"], 旧称: ["きゅうしょう"] }),
+      entry.id,
+    );
+    await openTracking();
+    await rename();
+    expect(JSON.parse(String(row().readings))).toEqual({ Renamed: ["なまえ"] });
+  });
+
+  it.each([
+    ["aliases", "aliases"],
+    ["excludedAliases", "excluded-aliases"],
+  ] as const)(
+    "%s の追加・削除で、表示の文字として保存する",
+    async (column, field) => {
+      const raw = JSON.stringify(["1", 1, true]);
+      db.prepare(
+        "UPDATE codex_entries SET aliases=?, excluded_aliases=? WHERE id=?",
+      ).run(raw, raw, entry.id);
+      await openTracking();
+      await click(screen.getByTestId(`${field}-add-button`));
+      const input = screen.getByTestId(`${field}-input`);
+      fireEvent.change(input, { target: { value: "x" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+      const saved = () => JSON.parse(String(row()[column]));
+      expect(saved()).toEqual(["1", "1", "true", "x"]);
+      await click(screen.getByTestId(`${field}-remove-0`));
+      expect(saved()).toEqual(["1", "true", "x"]);
+      await click(screen.getByTestId(`${field}-remove-0`));
+      expect(saved()).toEqual(["true", "x"]);
+      const other = column === "aliases" ? "excludedAliases" : "aliases";
+      expect(row()[other]).toBe(raw);
+    },
+  );
 });
 
 it("restores an originally empty alias list before the next alias is saved", async () => {
@@ -1353,6 +1529,7 @@ it.each([
   "readings",
   "summary",
 ] as const)("an unversioned write preserves a draft in %s", async (field) => {
+  holdAutoSaveTimers();
   await open("central");
   if (field === "aliases")
     await click(screen.getByTestId("aliases-add-button"));
@@ -1370,11 +1547,13 @@ it.each([
                   ? "aliases-input"
                   : "codex-hero-reading-input",
               );
-  if (input) fireEvent.change(input, { target: { value: draft } });
+  if (field === "summary") replaceSummary(input!, draft);
+  else if (input) fireEvent.change(input, { target: { value: draft } });
   else await edit("central");
   const operation = field === "title" || field === "aliases" ? "type" : "name";
   await applyOutsideWrite(operation);
-  if (input) expect(input).toHaveValue(draft);
+  if (field === "summary") expect(summaryText(input!)).toBe(draft);
+  else if (input) expect(input).toHaveValue(draft);
   else expect(central()?.getText()).toBe(draft);
   if (field === "central" || field === "summary") {
     await flush();
@@ -1402,6 +1581,8 @@ it.each(["central", "summary"] as const)(
       "content",
       entry.content!.replace(beforeBody, "external body"),
     );
+    // 本文の編集中に一覧だけが先に新しい版を受け取る。
+    await act(async () => useCodexStore.getState().loadEntries());
     await applyOutsideWrite("name", 2);
     await edit(surface);
     await act(async () => {
@@ -1417,6 +1598,7 @@ it.each(["central", "summary"] as const)(
 );
 
 it("an unversioned phase title save advances a dirty base editor and the detail form", async () => {
+  holdAutoSaveTimers();
   insert(codexEntryPhases, {
     id: "phase-1",
     entryId: entry.id,
@@ -1453,6 +1635,8 @@ it("an unversioned phase title save advances a dirty base editor and the detail 
   await waitFor(() =>
     expect(editorIn(phase.container)?.getText()).toBe("phase body"),
   );
+  // 段階の解決条件が変わると中央も読み直すので、書けるようになるまで待つ。
+  await waitFor(() => expect(central()?.isEditable).toBe(true));
   await edit("central");
   await submitTitle(await openTitle(within(phase.container)), "Stage title");
   expect(row()).toMatchObject({ name: "Stage title", version: 1 });
@@ -1463,7 +1647,7 @@ it("an unversioned phase title save advances a dirty base editor and the detail 
   expect(row()).toMatchObject({
     version: 3,
     name: "Stage title",
-    summary: "Saved summary",
+    summary: summaryDocFromPlain("Saved summary"),
   });
   expect(log).toMatchObject([
     { base: 0, ok: true },

@@ -1,8 +1,20 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { createInstance } from "i18next";
+import ja from "@/locales/ja.json";
+import en from "@/locales/en.json";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
+import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
+import { star } from "../figure/chatFigure.fixture";
 import { toast } from "sonner";
 import { ChatMessage } from "./ChatMessage";
+import type { ToolCallRecord } from "../agent/agentTypes";
 import type { ChatMessage as ChatMessageType } from "../chatTypes";
 import {
   handleCopyWithAttribution,
@@ -25,8 +37,10 @@ vi.mock("react-markdown", () => ({
   ),
 }));
 vi.mock("remark-gfm", () => ({ default: () => ({}) }));
-vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (k: string) => k }),
+const translate = vi.hoisted(() => vi.fn((key: string) => key));
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
+  useTranslation: () => ({ t: translate }),
 }));
 vi.mock("@/lib/perfLog", () => ({ recordMark: vi.fn() }));
 
@@ -35,14 +49,21 @@ vi.mock("@/lib/perfLog", () => ({ recordMark: vi.fn() }));
 vi.mock("./ChatMessageActions", () => ({
   ChatMessageActions: ({
     onInsert,
+    onCopy,
     onRegenerate,
     onDelete,
   }: {
     onInsert?: () => void;
+    onCopy?: () => void;
     onRegenerate?: (messageId: string) => void;
     onDelete?: (messageId: string) => void;
   }) => (
     <>
+      {onCopy && (
+        <button type="button" data-testid="copy-btn" onClick={onCopy}>
+          copy message
+        </button>
+      )}
       {onDelete ? (
         <button
           type="button"
@@ -73,7 +94,15 @@ vi.mock("./MessageBadge", () => ({
   MessageBadge: ({ stopReason }: { stopReason?: "approval_timeout" }) =>
     stopReason && <span data-testid="stop-reason">{stopReason}</span>,
 }));
-vi.mock("./ToolCallBlock", () => ({ ToolCallBlock: () => null }));
+vi.mock("@/features/commands/uiOperationUndo", () => ({
+  useUiUndoStore: (
+    select: (state: { entries: Record<string, never> }) => unknown,
+  ) => select({ entries: {} }),
+}));
+vi.mock("../page/ChatPageFrame", () => ({ ChatPageFrame: () => null }));
+vi.mock("../figure/prepareFigureAttachment", () => ({
+  lastDisplay: () => null,
+}));
 vi.mock("./SettingProposalCard", () => ({
   SettingProposalCard: ({ proposal }: { proposal: { id: string } }) => (
     <div data-testid={`proposal-card-${proposal.id}`} />
@@ -163,6 +192,197 @@ function renderMsg(
     />,
   );
 }
+
+const { listRelations, openEntry, targets } = vi.hoisted(() => ({
+  listRelations: vi.fn(),
+  openEntry: vi.fn(async () => {}),
+  targets: [
+    { id: "entry-0", name: "現在名", type: "person", contextMode: "hidden" },
+    { id: "entry-1", name: "相手", type: "person" },
+  ],
+}));
+vi.mock("@/application/project/currentProjectAuthority", () => ({
+  getLoadedProjectId: () => "project",
+  getProjectRevision: () => 1,
+  subscribeCurrentProjectChange: () => () => {},
+}));
+vi.mock("@/features/codex/codexRelationApi", () => ({
+  listCodexRelations: listRelations,
+}));
+vi.mock("@/features/codex/codexStore", () => ({
+  useCodexStore: (select: (state: unknown) => unknown) =>
+    select({
+      completionTargets: targets,
+      completionTargetsProjectId: "project",
+    }),
+}));
+vi.mock("@/features/editor/codexHighlightStore", () => ({
+  useCodexHighlightStore: (select: (state: unknown) => unknown) =>
+    select({ typeColorMap: { person: { fg: "#123456" } } }),
+}));
+vi.mock("@/features/codex/multiwindow/codexSelectionRouting", () => ({
+  requestOpenInCodex: openEntry,
+}));
+
+it("ページの読み込み中も失敗後も返事の本文を表示する", async () => {
+  let fail!: (error: Error) => void;
+  const load = vi.fn(
+    () =>
+      new Promise<never>((_, reject) => {
+        fail = reject;
+      }),
+  );
+  vi.doMock("../page/ChatPageCard", load);
+  try {
+    const view = renderMsg();
+    expect(load).not.toHaveBeenCalled();
+    view.unmount();
+    renderMsg({
+      metadata: JSON.stringify({
+        tool_calls: [{ name: "show_page", page: {} }],
+      }),
+    });
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+    await act(async () => {
+      fail(new Error("chunk unavailable"));
+      await vi.dynamicImportSettled();
+    });
+    expect(screen.getByText("本文テキスト")).toBeTruthy();
+  } finally {
+    vi.doUnmock("../page/ChatPageCard");
+  }
+});
+
+describe("ChatMessage — 関係図", () => {
+  const diagram = star(3);
+  const figure = {
+    ...diagram,
+    edges: [{ ...diagram.edges[0], label: "友人" }],
+    note: "<b>注記</b>",
+  };
+  const record = { name: "show_figure", figure };
+  const relation = {
+    fromCodexId: "entry-0",
+    toCodexId: "entry-1",
+    directionality: "directed",
+    label: "友人",
+    inverseLabel: null,
+  };
+
+  // 図のカードは遅延の読込み。混んだ機械では 1 回目が待ちの上限を超えるので、
+  // 先に読んでおく。
+  beforeAll(async () => {
+    await import("../figure/ChatFigureCard");
+  }, 60_000);
+
+  it("検査に通る記録だけを描き、注記と現在の項目を表示し、項目を開く", async () => {
+    listRelations.mockResolvedValue([]);
+    renderMsg({
+      metadata: JSON.stringify({
+        tool_calls: [
+          { ...record, name: "other" },
+          { name: "show_figure" },
+          { ...record, figure: { ...figure, note: { text: "invalid" } } },
+          record,
+        ],
+      }),
+    });
+    // 混んだ機械では描画と役割の検索も遅いので、既定の上限より長く待つ。
+    const svg = await screen.findByRole("group", {}, { timeout: 10_000 });
+    expect(screen.getAllByText("chat.userQuestion.aiGenerated")).toHaveLength(
+      1,
+    );
+    expect(screen.getByText(figure.note).closest(".chat-figure")).toBeNull();
+    expect(
+      screen.getByText("chat.userQuestion.aiGenerated").closest(".chat-figure"),
+    ).toBeNull();
+    expect(screen.getByText(/項目2.*chatFigure.missingEntry/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /項目2/ })).toBeNull();
+    const current = screen.getByRole("button", { name: "現在名" });
+    expect(current.querySelector("g")?.getAttribute("style")).toContain(
+      "#123456",
+    );
+    fireEvent.click(current);
+    expect(openEntry).toHaveBeenCalledWith("entry-0");
+    await waitFor(() =>
+      expect(
+        svg.querySelector("path[stroke]")?.getAttribute("stroke-dasharray"),
+      ).toBe("6 4"),
+    );
+    expect(listRelations).toHaveBeenCalledTimes(1);
+    expect(listRelations).toHaveBeenCalledWith("project");
+  }, 60_000);
+
+  it("関係の変更を反映し、取得失敗時や古い応答では線と一覧を分類しない", async () => {
+    listRelations.mockResolvedValueOnce([relation]);
+    renderMsg({ metadata: JSON.stringify({ tool_calls: [record] }) });
+    const svg = await screen.findByRole("group");
+    fireEvent.click(screen.getByText("chatFigure.textView"));
+    expect(await screen.findByText(/chatFigure.registered/)).toBeTruthy();
+    const line = svg.querySelector("path[stroke]")!;
+    expect(line.getAttribute("stroke-dasharray")).toBeNull();
+    await act(() => notifyCodexRelationsChanged("other-project"));
+    expect(screen.getByText(/chatFigure.registered/)).toBeTruthy();
+    listRelations.mockResolvedValueOnce([]);
+    await act(() => notifyCodexRelationsChanged("project"));
+    expect(screen.getByText(/chatFigure.aiRead/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("6 4");
+
+    let finish!: (rows: unknown[]) => void;
+    listRelations.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await act(() => notifyCodexRelationsChanged("project"));
+    expect(screen.getByText(/chatFigure.aiRead/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("6 4");
+    listRelations.mockRejectedValueOnce(new Error("unavailable"));
+    await act(() => notifyCodexRelationsChanged("project"));
+    await act(() => finish([relation]));
+    expect(screen.queryByText(/chatFigure\.(aiRead|registered)/)).toBeNull();
+    expect(screen.getByText(/現在名 → 相手: 友人/)).toBeTruthy();
+    expect(line.getAttribute("stroke-dasharray")).toBe("2 4");
+  });
+
+  it("読み込み後に図表の注記とページの見出しを表示する", async () => {
+    const page = {
+      version: 1,
+      kind: "html",
+      title: "航路",
+      summary: "島への道",
+      html: "<p>海</p>",
+      refs: [],
+    };
+    // 失敗時に React.lazy が保持した空のカードを引き継がない。
+    vi.resetModules();
+    const { ChatMessage } = await import("./ChatMessage");
+    const msg = fakeMsg({
+      metadata: JSON.stringify({
+        tool_calls: [record, { name: "show_page", page }],
+      }),
+    });
+    vi.stubGlobal("location", { protocol: "app:", host: "bundle" });
+    try {
+      listRelations.mockResolvedValue([]);
+      render(<ChatMessage msg={msg} isStreaming={false} onInsert={vi.fn()} />);
+      // resetModules の後は 2 つのカードを読み直すので、長く待つ。
+      expect(
+        await screen.findByText(figure.note, {}, { timeout: 10_000 }),
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByRole(
+          "heading",
+          { name: page.title },
+          { timeout: 10_000 },
+        ),
+      ).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 60_000);
+});
 
 const LEAKED_CONTENT =
   "検索を行います。\n" +
@@ -256,6 +476,68 @@ describe("ChatMessage — 擬似ツール記法の除去", () => {
     const bubble = screen.getByTestId("chat-message-m2");
     // user メッセージは加工せずそのまま（万一の貼り付け内容を壊さない）。
     expect(bubble.textContent).toContain("これは原文");
+  });
+});
+
+describe("ChatMessage — Mastra の書込み結果", () => {
+  it("本文がなくても各道具のカードに引数と結果を一度ずつ出し、画面の退避がないときは戻すボタンを出さない", () => {
+    const records: ToolCallRecord[] = [
+      {
+        name: "create_event",
+        params: { title: "出発" },
+        resultSummary: "create_event completed",
+        tokensUsed: 12,
+        undoId: "journal-1",
+      },
+      {
+        name: "update_codex_entry",
+        params: { id: "entry-1", name: "港" },
+        resultSummary: "update_codex_entry completed",
+        tokensUsed: 14,
+        undoId: "journal-2",
+      },
+      {
+        name: "stamp_scene_event",
+        params: { sceneId: "scene-1", eventId: "event-1" },
+        resultSummary: "stamp_scene_event completed",
+        tokensUsed: 16,
+        undoId: "journal-3",
+      },
+    ];
+    renderMsg({
+      content: "",
+      metadata: JSON.stringify({ tool_calls: records }),
+    });
+
+    for (const { name, params, resultSummary } of records) {
+      const header = screen.getByRole("button", {
+        name: new RegExp(`^${name}`),
+      });
+      for (const [key, value] of Object.entries(params)) {
+        expect(header).toHaveTextContent(`${key}: ${JSON.stringify(value)}`);
+      }
+      expect(header.parentElement).toHaveTextContent(resultSummary);
+    }
+    expect(
+      screen.queryByRole("button", { name: "agentUiOps.undoAria" }),
+    ).toBeNull();
+  });
+
+  it("undoId のない失敗は成功の概要ではなくエラー文を出し、戻すボタンを出さない", () => {
+    const failed: ToolCallRecord = {
+      name: "create_event",
+      params: { title: "出発" },
+      resultSummary: "Error: エラーが発生しました",
+      tokensUsed: 0,
+    };
+    renderMsg({ metadata: JSON.stringify({ tool_calls: [failed] }) });
+
+    const header = screen.getByRole("button", { name: /^create_event/ });
+    expect(header.parentElement).toHaveTextContent(failed.resultSummary);
+    expect(screen.queryByText(/create_event completed/)).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "agentUiOps.undoAria" }),
+    ).toBeNull();
   });
 });
 
@@ -385,6 +667,63 @@ describe("ChatMessage regenerate action", () => {
       renderRetry();
       expect(screen.queryByTestId("agent-retry-m1")).toBeNull();
     });
+  });
+});
+
+describe("ChatMessage — 終端を確認できなかった返答", () => {
+  it.each([
+    [
+      "ja",
+      "この返事は、最後まで届いたことを確認できませんでした。途中で切れているかもしれません。",
+    ],
+    [
+      "en",
+      "This reply may have been cut off. The end of the response could not be confirmed.",
+    ],
+  ])(
+    "%s の注記を開き直しても本文の下に出し、コピーには含めない",
+    async (lng, notice) => {
+      const i18n = createInstance();
+      await i18n.init({
+        lng,
+        fallbackLng: false,
+        resources: { ja: { translation: ja }, en: { translation: en } },
+      });
+      const row = fakeMsg({
+        metadata: JSON.stringify({ missing_terminal: true }),
+      });
+      await translate.withImplementation(
+        (key) => i18n.t(key),
+        async () => {
+          const view = renderMsg(row);
+          expect(screen.getByText(notice)).toBeInTheDocument();
+          view.unmount();
+          renderMsg(JSON.parse(JSON.stringify(row)));
+          expect(screen.getByText(row.content)).toBeInTheDocument();
+          expect(screen.getByText(notice)).toHaveClass("select-none");
+          fireEvent.click(screen.getByTestId("copy-btn"));
+          expect(copyChatMessageWithAttribution).toHaveBeenLastCalledWith(
+            row.content,
+            row.id,
+            row.model,
+          );
+        },
+      );
+    },
+  );
+
+  it.each([
+    {},
+    { stopped: true },
+    { runtime_error: "error" },
+    { output_truncated: true },
+    { missing_terminal: true, stopped: true },
+    { missing_terminal: true, runtime_error: "error" },
+    { missing_terminal: true, stop_reason: "error" },
+    { missing_terminal: "true" },
+  ])("正常・停止・エラー・上限切れには注記を重ねない: %j", (metadata) => {
+    renderMsg({ metadata: JSON.stringify(metadata) });
+    expect(screen.queryByText("chat.missingTerminal")).toBeNull();
   });
 });
 

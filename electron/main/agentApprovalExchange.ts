@@ -42,8 +42,12 @@ export const AGENT_APPROVAL_CAPABILITY_TTL_MS = 60 * 1000;
 
 export type AgentApprovalRunHandle = Pick<
   Extract<AgentRunResolution, { readonly kind: "recorded" }>,
-  "runId" | "transact"
->;
+  "runId" | "chatSessionId" | "transact" | "recordDetachedApprovalFailure"
+> & {
+  /** 応答の観測後、Mastra が開始時に切り出す呼び出しだけに付ける。 */
+  readonly detached?: true;
+  readonly beforeApproval?: (expiresAtMs: number) => Promise<void>;
+};
 
 export interface AgentApprovalRequest {
   readonly senderId: number;
@@ -54,7 +58,9 @@ export interface AgentApprovalRequest {
   readonly toolName: string;
   readonly model: string | null;
   readonly modelInput: Record<string, unknown>;
-  readonly observed: AgentApprovalObservation | null;
+  readonly observed: AgentApprovalTarget | null;
+  readonly detached?: true;
+  readonly onTreeCommitted?: (updates: unknown, versions: unknown) => void;
   readonly run: AgentApprovalRunHandle;
   readonly signal: AbortSignal;
 }
@@ -96,6 +102,9 @@ export interface AgentApprovalGrantLike {
 
 export interface AgentApprovalExchangeDependencies<TGrant> {
   readonly port: AgentRunApprovalPort;
+  acquireWait(
+    request: AgentApprovalRequest,
+  ): ((counted: boolean) => void) | null;
   isOwnerLive?(): boolean;
   isPolicyAllowed(
     request: AgentApprovalRequest,
@@ -132,7 +141,7 @@ export type AgentApprovalExchangeOutcome<TGrant> =
     }
   | { readonly kind: "rejected" }
   | { readonly kind: "superseded" }
-  | { readonly kind: "timeout" }
+  | { readonly kind: "timeout"; readonly expired?: true }
   | { readonly kind: "aborted" }
   | {
       readonly kind: "refused";
@@ -146,6 +155,7 @@ type AgentApprovalReopenResult<TGrant> =
       readonly completion: Promise<AgentApprovalExchangeOutcome<TGrant>>;
     }
   | { readonly kind: "superseded" }
+  | { readonly kind: "refused"; readonly reason: "too_many_approvals" }
   | { readonly kind: "unavailable" };
 
 type Settlement =
@@ -239,9 +249,12 @@ function canonicalVersions(
 }
 
 function sameObservation(
+  toolName: string,
   observed: AgentApprovalObservation | null,
   target: AgentApprovalTarget,
 ): boolean {
+  if (toolName === "apply_ai_tree_plan" && !target.treeStateHash) return false;
+  if (observed?.treeStateHash !== target.treeStateHash) return false;
   if (observed === null)
     return (
       target.basis === null &&
@@ -392,6 +405,14 @@ function summaryBytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+function detachedKey({
+  detached,
+  executionId,
+  toolCallId,
+}: AgentApprovalRequest) {
+  return detached ? { detached: { executionId, toolCallId } } : {};
+}
+
 function requestKey(request: AgentApprovalRequest): string {
   return `${request.run.runId}\0${request.executionId}\0${request.toolCallId}`;
 }
@@ -402,7 +423,7 @@ function createLiveWait(
   run: AgentApprovalRunHandle,
   signal: AbortSignal,
   setTimer: (ms: number, fn: () => void) => () => void,
-  remove: () => void,
+  remove: (settlement: Settlement) => void,
   card: AgentApprovalCard | undefined,
   now: () => number,
 ): LiveWait {
@@ -415,7 +436,7 @@ function createLiveWait(
   });
   const onAbort = () => settle({ kind: "aborted" });
 
-  function cleanup(): void {
+  function cleanup(value: Settlement): void {
     try {
       cancelTimer();
     } catch {
@@ -423,14 +444,14 @@ function createLiveWait(
     } finally {
       signal.removeEventListener("abort", onAbort);
       live.card = undefined;
-      remove();
+      remove(value);
     }
   }
 
   function settle(value: Settlement): boolean {
     if (settled) return false;
     settled = true;
-    cleanup();
+    cleanup(value);
     resolvePromise(value);
     return true;
   }
@@ -485,9 +506,12 @@ export function createAgentApprovalExchange<
     signal: AbortSignal,
     op: (version: number) => Promise<T>,
   ): Promise<T> =>
-    run.transact((version) => {
+    run.transact(async (version) => {
       if (signal.aborted) throw ABORTED;
-      return op(version);
+      const state = await op(version);
+      if (!Number.isSafeInteger(state.version) || state.version !== version + 1)
+        throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+      return state;
     });
 
   const policyAllowed = async (
@@ -557,13 +581,16 @@ export function createAgentApprovalExchange<
           expectedVersion,
           interactionId,
           interactionVersion,
+          ...detachedKey(request),
         };
         return outcome === "rejected"
           ? dependencies.port.decideApproval({ ...input, decision: outcome })
           : dependencies.port.invalidateApproval({ ...input, outcome });
       });
     } catch {
-      return request.signal.aborted ? "aborted" : "port_failed";
+      if (request.signal.aborted) return "aborted";
+      if (request.detached) request.run.recordDetachedApprovalFailure?.();
+      return "port_failed";
     }
     try {
       await dependencies.port.updateToolCall(
@@ -622,7 +649,11 @@ export function createAgentApprovalExchange<
     let targetMatches = false;
     if (target !== null) {
       try {
-        targetMatches = sameObservation(originalTarget, target);
+        targetMatches = sameObservation(
+          request.toolName,
+          originalTarget,
+          target,
+        );
       } catch {
         targetMatches = false;
       }
@@ -661,15 +692,17 @@ export function createAgentApprovalExchange<
           expectedVersion,
           interactionId: live.info.interactionId,
           interactionVersion: live.interactionVersion,
+          ...detachedKey(request),
           decision: "approved",
         }),
       );
     } catch {
-      return request.signal.aborted
-        ? { kind: "aborted" }
-        : { kind: "refused", reason: "port_failed" };
+      if (request.signal.aborted) return { kind: "aborted" };
+      if (request.detached) request.run.recordDetachedApprovalFailure?.();
+      return { kind: "refused", reason: "port_failed" };
     }
 
+    if (request.detached && request.signal.aborted) return { kind: "aborted" };
     let prepared: PreparedAgentApprovalCapability<TGrant> | null;
     try {
       prepared = dependencies.prepareCapability(request, target, humanApproval);
@@ -735,6 +768,7 @@ export function createAgentApprovalExchange<
     interactionId: string,
     interactionVersion: number,
     card: AgentApprovalCard | undefined,
+    release: (counted: boolean) => void,
   ): { live: LiveWait; started: boolean } {
     // 台帳・通知・取得は、凍結した同じ控えから作る（呼び手が input を後から
     // 書き換えても、待ちの持ち主と識別子がずれない）。
@@ -754,7 +788,9 @@ export function createAgentApprovalExchange<
       captured.run,
       captured.signal,
       dependencies.setTimer,
-      () => {
+      (settlement) => {
+        // 時間切れは回答に数えない。
+        release(settlement.kind === "answer");
         if (liveByInteraction.get(interactionId) === live)
           liveByInteraction.delete(interactionId);
       },
@@ -784,16 +820,28 @@ export function createAgentApprovalExchange<
     const settlement = await live.promise;
     if (settlement.kind === "timeout") {
       try {
-        await live.run.transact((expectedVersion) =>
-          dependencies.port.interruptForApprovalTimeout({
-            runId: live.run.runId,
-            expectedVersion,
-          }),
-        );
+        await live.run.transact((expectedVersion) => {
+          const cas = { runId: live.run.runId, expectedVersion };
+          if (!captured.detached)
+            return dependencies.port.interruptForApprovalTimeout(cas);
+          return dependencies.port.invalidateApproval({
+            ...cas,
+            interactionId: live.info.interactionId,
+            interactionVersion: live.interactionVersion,
+            ...detachedKey(captured),
+            outcome: "expired",
+          });
+        });
       } catch {
-        // A timeout still ends the local wait; the owner records the failed interruption.
+        if (captured.detached) {
+          live.run.recordDetachedApprovalFailure?.();
+          return { kind: "refused", reason: "port_failed" };
+        }
+        // 通常の待ちは中断の記録に失敗しても時間切れとして返す。
       }
-      return { kind: "timeout" };
+      return captured.detached
+        ? { kind: "timeout", expired: true }
+        : { kind: "timeout" };
     }
     if (settlement.kind === "aborted") return { kind: "aborted" };
     if (settlement.kind === "notification_failed") {
@@ -818,6 +866,16 @@ export function createAgentApprovalExchange<
         ? { kind: "refused", reason: "port_failed" }
         : { kind: "rejected" };
     }
+    if (captured.detached && captured.run.beforeApproval) {
+      if (captured.signal.aborted) return { kind: "aborted" };
+      try {
+        await captured.run.beforeApproval(
+          settlement.acceptedAtMs + AGENT_APPROVAL_CAPABILITY_TTL_MS,
+        );
+      } catch {
+        return supersede(captured, live);
+      }
+    }
     return finishApproval(
       captured,
       live,
@@ -834,13 +892,20 @@ export function createAgentApprovalExchange<
     if (!AGENT_APPROVAL_PROTECTED_TOOLS.has(input.toolName))
       return { kind: "refused", reason: "not_protected" };
     if (input.signal.aborted) return { kind: "aborted" };
+    const detached = input.detached ?? input.run.detached;
+    if (
+      detached &&
+      typeof input.run.recordDetachedApprovalFailure !== "function"
+    )
+      return { kind: "refused", reason: "port_failed" };
     const key = requestKey(input);
     if (activeRequests.has(key))
       return { kind: "refused", reason: "duplicate" };
     activeRequests.add(key);
+    let release: ((counted: boolean) => void) | null | undefined;
     try {
       let modelInput: Record<string, unknown>;
-      let observed: AgentApprovalObservation | null;
+      let observed: AgentApprovalRequest["observed"];
       try {
         modelInput = cloneFrozenJson(input.modelInput);
         if (!Object.hasOwn(input, "observed"))
@@ -852,6 +917,7 @@ export function createAgentApprovalExchange<
       }
       const captured: AgentApprovalRequest = Object.freeze({
         ...input,
+        ...(detached && { detached }),
         modelInput,
         observed,
       });
@@ -889,7 +955,11 @@ export function createAgentApprovalExchange<
         return { kind: "refused", reason: "target_unreadable" };
       let observationMatches = false;
       try {
-        observationMatches = sameObservation(observed, target);
+        observationMatches = sameObservation(
+          captured.toolName,
+          observed,
+          target,
+        );
       } catch {
         observationMatches = false;
       }
@@ -905,6 +975,9 @@ export function createAgentApprovalExchange<
       if (summaryBytes(target.summary) > 64 * 1024)
         return { kind: "refused", reason: "request_too_large" };
 
+      release = dependencies.acquireWait(captured);
+      if (release === null)
+        return { kind: "refused", reason: "too_many_approvals" };
       let card: AgentApprovalCard | undefined;
       let shownFields: readonly string[] | null | undefined;
       if (dependencies.buildCard) {
@@ -968,6 +1041,7 @@ export function createAgentApprovalExchange<
             argsDigest: digest!,
             request: target!.summary,
             targetBasis: target!.basis,
+            ...(captured.detached && { detached: captured.detached }),
           }),
         );
       } catch {
@@ -983,9 +1057,12 @@ export function createAgentApprovalExchange<
         interactionId,
         opened.interactionVersion,
         card,
+        release,
       );
+      release = undefined;
       return await completeWait(captured, live, target, digest, shownFields);
     } finally {
+      release?.(false);
       activeRequests.delete(key);
     }
   }
@@ -1005,6 +1082,7 @@ export function createAgentApprovalExchange<
     );
     if (checked.kind === "unavailable") return checked;
 
+    let release: ((counted: boolean) => void) | null | undefined;
     try {
       const {
         interactionId,
@@ -1040,6 +1118,9 @@ export function createAgentApprovalExchange<
       const cardFacts = resolved.cardFacts;
       const target = snapshotObservation(resolved);
       if (lacksParticipantsBasis(toolName, target)) return unavailable;
+      release = dependencies.acquireWait(captured);
+      if (release === null)
+        return { kind: "refused", reason: "too_many_approvals" };
       if (!sameBasis(basis, target.basis)) {
         if (
           dependencies.isOwnerLive?.() === false ||
@@ -1088,7 +1169,9 @@ export function createAgentApprovalExchange<
         interactionId,
         interactionVersion,
         card,
+        release,
       );
+      release = undefined;
       if (!started || captured.signal.aborted) return unavailable;
 
       let expiresAt: string;
@@ -1105,6 +1188,8 @@ export function createAgentApprovalExchange<
       };
     } catch {
       return unavailable;
+    } finally {
+      release?.(false);
     }
   }
 

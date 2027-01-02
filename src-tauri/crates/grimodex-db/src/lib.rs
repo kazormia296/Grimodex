@@ -197,8 +197,84 @@ fn gzip_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::new(6));
     let mut reader = std::io::BufReader::new(input);
     std::io::copy(&mut reader, &mut encoder)?;
-    encoder.finish()?;
-    Ok(())
+    let output = encoder.finish()?;
+    sync_backup_file(&output)
+}
+
+/// 控えの中身を OS に書き切らせてから、名前を変える・古い世代を消す。失敗は呼び手まで返す
+/// （書き切れていない控えが、良い世代を押し出さないため）。ただし、この場所がファイルの同期に
+/// 対応していない時（`is_unsupported_sync_error`）だけは、同期なしで控えを残す。
+fn sync_backup_file(file: &std::fs::File) -> anyhow::Result<()> {
+    #[cfg(test)]
+    {
+        if SYNC_UNSUPPORTED_INJECTION.with(|flag| flag.replace(false)) {
+            return finish_backup_sync(Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        }
+        if SYNC_FAILURE_INJECTION.with(|flag| flag.replace(false)) {
+            return finish_backup_sync(Err(std::io::Error::other("injected backup sync failure")));
+        }
+    }
+    finish_backup_sync(file.sync_all())
+}
+
+/// 同期の結果を呼び手の形にする。対応していない場所では警告を 1 行出して続け、それ以外の
+/// 失敗（書けない・空きが無い・I/O の失敗）は文脈を付けて返す。
+fn finish_backup_sync(result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if is_unsupported_sync_error(&e) => {
+            tracing::warn!(
+                "backup: this location does not support file sync; keeping the copy without it: {e}"
+            );
+            Ok(())
+        }
+        Err(e) => Err(anyhow::Error::new(e).context("backup file sync failed")),
+    }
+}
+
+/// ファイルの同期そのものに対応していない場所のエラー（ErrorKind::Unsupported、unix の
+/// EINVAL・ENOTSUP・ENOSYS）。空きの不足や I/O の失敗はここに入らない。
+fn is_unsupported_sync_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            e.raw_os_error(),
+            Some(code) if code == libc::EINVAL || code == libc::ENOTSUP || code == libc::ENOSYS
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// 非 gz の控え（`.db`）の中身を同期する。
+fn sync_backup_path(path: &Path) -> anyhow::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    sync_backup_file(&file)
+}
+
+/// 名前の変更を親フォルダにも書き切らせる。開けない場所（Windows など）では無視する（best-effort）。
+fn sync_parent_dir(path: &Path) {
+    let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return;
+    };
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 試験だけ：次の控えの同期を 1 回失敗させる（電源断や書けない場所の代わり）。
+    pub(crate) static SYNC_FAILURE_INJECTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// 試験だけ：次の控えの同期を、対応していない場所の失敗として 1 回返す。
+    pub(crate) static SYNC_UNSUPPORTED_INJECTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// gzip の `src` を解凍して `dst` に書く（ストリーミング・一定メモリ）。
@@ -352,11 +428,16 @@ impl SnapshotCopy {
     /// The named file written here contains only live, scrubbed rows, even if
     /// writing is interrupted. VACUUM INTO also omits source freelist pages.
     fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
-        agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
+        self.scrub(true)?;
+        self.vacuum_into(destination)
+    }
+
+    fn scrub(&mut self, clean_messages: bool) -> anyhow::Result<()> {
+        agent_runs::scrub_copy(&mut self.0, clean_messages).map_err(|error| {
             let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
             error.context(message)
         })?;
-        self.vacuum_into(destination)
+        Ok(())
     }
 
     fn vacuum_into(&self, destination: &Path) -> anyhow::Result<()> {
@@ -846,7 +927,7 @@ impl Database {
     ///   live generation in `rotate_backups` (evicting a real one). Temp names end
     ///   in `.tmp`, invisible to `is_backup_file`.
     pub fn backup_to(&self, dest: &Path) -> anyhow::Result<()> {
-        let snapshot = {
+        let mut snapshot = {
             let conn = self.lock_conn()?;
             SnapshotCopy::capture(&conn)?
         };
@@ -855,15 +936,34 @@ impl Database {
             if sqlite_tmp.exists() {
                 std::fs::remove_file(&sqlite_tmp)?;
             }
-            slim_backup_copy(&snapshot.0)?;
-            snapshot.write_scrubbed(&sqlite_tmp)?;
+            // 行を削除する可能性がある写しでは、削除トリガーに元の FTS が必要。
+            let scrub_first = snapshot
+                .0
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mastra_message_parts)
+                      OR EXISTS(SELECT 1 FROM agent_runs WHERE mastra_memory_turn=1 AND checkpoint IS NOT NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(true);
+            if !scrub_first {
+                slim_backup_copy(&snapshot.0)?;
+            }
+            snapshot.scrub(scrub_first)?;
+            if scrub_first {
+                slim_backup_copy(&snapshot.0)?;
+            }
+            snapshot.vacuum_into(&sqlite_tmp)?;
             if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let gz_tmp = with_suffix(dest, ".tmp");
                 gzip_file(&sqlite_tmp, &gz_tmp)?;
                 std::fs::remove_file(&sqlite_tmp)?;
                 fs_replace::rename_replace_with_retry(&gz_tmp, dest)?;
+                sync_parent_dir(dest);
             } else {
+                sync_backup_path(&sqlite_tmp)?;
                 fs_replace::rename_replace_with_retry(&sqlite_tmp, dest)?;
+                sync_parent_dir(dest);
             }
             Ok(())
         })();
@@ -1033,11 +1133,18 @@ pub mod agent_event_write_probe;
 pub mod agent_runs;
 pub mod agent_writes;
 pub mod ai_audit;
+pub use domain_writes::author_orders;
+#[cfg(test)]
+mod author_orders_tests;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
+// 投影した値を書く前の、所有と元の値の照合（読むだけ）。呼び出しは未接続。
+#[cfg_attr(not(test), allow(dead_code))]
+mod authorship_fields;
 pub(crate) mod phase_cascade_feed;
 pub mod change_events;
-#[cfg(any(test, feature = "native-current-human-capture"))]
+#[path = "chat_typed_writes/observations.rs"]
+mod chat_observations;
 mod chat_source_unlink_feed;
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;
@@ -1095,6 +1202,9 @@ pub mod snippet_writes;
 mod state_history;
 pub use state_history::{codex_state_history_list, StateHistoryListError};
 pub use state_history::STATE_HISTORY_MAX_CURSOR_BYTES;
+// 保存値の書き換えと同じ取引で記録の鎖へ追記する共通の部分。呼び出しは未接続。
+#[cfg_attr(not(test), allow(dead_code))]
+mod authorship_feed;
 pub mod structure_health;
 pub mod timelapse;
 pub mod trash_bin;

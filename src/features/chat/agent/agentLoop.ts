@@ -1,3 +1,16 @@
+import {
+  getWindowOverflowTokens,
+  shortenLargestReadResult,
+} from "../../../../electron/shared/agentWindowOverflow";
+import {
+  chatToolRecordParams,
+  createFigureTurn,
+  createPageTurn,
+} from "../../../../electron/shared/chatDisplayTurn";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../../../../electron/shared/agentToolFailure";
+import { SHOW_FIGURE } from "../../../../electron/shared/chatFigureTool";
+import { SHOW_PAGE } from "../../../../electron/shared/chatPageTool";
+import { classifyStreamEnd } from "../../../../electron/shared/chatStreamEnd";
 import type {
   AgentLLMResponse,
   AgentMessagePayload,
@@ -111,6 +124,11 @@ export interface AgentLoopResult {
   /** 最後の provider 応答が出力上限で切られた。 */
   outputTruncated: boolean;
   /**
+   * 最後の応答が普通の終わりでない時だけ true（断り・内容の制限・途中の中断・出力の上限、
+   * 上限の知らせの後も道具を呼ぶ応答）。作り直しの元の返答を残すかの判定に使う。
+   */
+  endedEarly?: boolean;
+  /**
    * ループがなぜ止まったか。"limit_*" のとき UI は「続行」ボタンを出し、
    * ユーザーが新しい予算でターンを再開できるようにする。
    */
@@ -135,22 +153,8 @@ function extractThinkingBlocks(blocks: ResponseBlock[]): ThinkingBlock[] {
     .map((b) => ({ thinking: b.content, signature: b.signature }));
 }
 
-function extractToolUses(blocks: ResponseBlock[]): Array<{
-  type: "tool_use";
-  id: string;
-  name: string;
-  input: Record<string, unknown>;
-}> {
-  return blocks.filter(
-    (
-      b,
-    ): b is {
-      type: "tool_use";
-      id: string;
-      name: string;
-      input: Record<string, unknown>;
-    } => b.type === "tool_use",
-  );
+function extractToolUses(blocks: ResponseBlock[]) {
+  return blocks.filter((b) => b.type === "tool_use");
 }
 
 export async function runAgentLoop(
@@ -176,6 +180,8 @@ export async function runAgentLoop(
   const toolLoop = createAgentToolLoop();
   const conversation: AgentMessagePayload[] = [...options.messages];
   const toolCallRecords = [...(resume?.toolCallRecords ?? [])];
+  const runFigure = createFigureTurn(toolCallRecords);
+  const runPage = createPageTurn(toolCallRecords);
   let {
     totalCalls = 0,
     userQuestionCalls = 0,
@@ -229,6 +235,7 @@ export async function runAgentLoop(
     finalText: string,
     finalThinkingBlocks: ThinkingBlock[],
     outputTruncated = false,
+    endedEarly = false,
   ): AgentLoopResult => ({
     finalText,
     toolCallRecords,
@@ -239,8 +246,30 @@ export async function runAgentLoop(
     tokensOut,
     // 停止を求められた turn の途中で切れた応答は、打ち切りとして扱わない。
     outputTruncated: outputTruncated && !aborted && !options.shouldAbort?.(),
+    ...(endedEarly ? { endedEarly } : {}),
     stoppedReason: aborted ? "aborted" : (limitReason ?? "completed"),
   });
+
+  /** 窓を超えたら、集めた結果を入る分まで短くし、道具を閉じて答えさせる。 */
+  const send = async (): Promise<AgentLLMResponse> => {
+    while (true) {
+      try {
+        return await sendToLLM(conversation, tools);
+      } catch (error) {
+        const overflow = getWindowOverflowTokens(error);
+        const shortened =
+          overflow > 0 &&
+          shortenLargestReadResult(conversation, overflow, countTokens);
+        if (!shortened) throw error;
+        conversation.splice(0, conversation.length, ...shortened);
+        if (!limitMessageInserted) {
+          limitReason = "limit_tokens";
+          limitMessageInserted = true;
+          conversation.push(agentLoopLimitMessage(limitReason, options));
+        }
+      }
+    }
+  };
 
   while (true) {
     // 次の LLM 呼び出し前に中断確認（Stop 後に新ターンを発火させない）。
@@ -251,7 +280,7 @@ export async function runAgentLoop(
 
     const batch = pendingBatch;
     pendingBatch = undefined;
-    const response = batch?.response ?? (await sendToLLM(conversation, tools));
+    const response = batch?.response ?? (await send());
     accumulate(response);
 
     // Collect any text blocks from this response
@@ -261,24 +290,21 @@ export async function runAgentLoop(
     const currentThinkingBlocks = extractThinkingBlocks(response.blocks);
 
     const truncated = isTruncatedStopReason(response.stopReason);
-    if (response.stopReason === "end_turn" || truncated) {
-      return result(textContent, currentThinkingBlocks, truncated);
-    }
-
-    if (response.stopReason !== "tool_use") {
-      return result(textContent, currentThinkingBlocks);
-    }
+    const finish = () =>
+      result(
+        textContent,
+        currentThinkingBlocks,
+        truncated,
+        classifyStreamEnd(response.stopReason) !== "normal",
+      );
+    if (response.stopReason !== "tool_use") return finish();
 
     // Process tool_use blocks
     const toolUses = extractToolUses(response.blocks);
-    if (toolUses.length === 0) {
-      return result(textContent, currentThinkingBlocks);
-    }
+    if (toolUses.length === 0) return finish();
 
     // If limit was already inserted and LLM still wants tools, stop
-    if (limitMessageInserted) {
-      return result(textContent, currentThinkingBlocks);
-    }
+    if (limitMessageInserted) return finish();
 
     // Append assistant message with tool_uses (and thinking blocks) to conversation
     const assistantToolUses: ToolUseBlock[] = toolUses.map((tu) => ({
@@ -299,8 +325,9 @@ export async function runAgentLoop(
     beginAgentToolTurn();
     toolLoop.beginBatch();
     const toolResults: AgentMessagePayload[] = [];
-    const addToolResult = (result: ToolResult) => {
-      const cut = formatAgentLoopToolResult(result, tokenBudget, countTokens);
+    const formatResult = (result: ToolResult) =>
+      formatAgentLoopToolResult(result, tokenBudget, countTokens);
+    const addToolResult = (cut: ReturnType<typeof formatResult>) => {
       toolLoop.deliver(cut.content);
       toolResults.push(agentLoopToolResultMessage(cut.toolUseId, cut));
       checkpoint(cut);
@@ -322,8 +349,12 @@ export async function runAgentLoop(
       // 宣言ゲート: このターンで宣言していないツールは実行しない。skip すると
       // tool_use に対応する tool_result が欠落し次ターンの API が壊れるため、
       // error tool_result を返してペアリングを保つ（security review F-2）。
-      if (!declaredToolNames.has(tu.name)) {
-        const msg = `Tool not available this turn: ${tu.name}`;
+      // 引数を読めなかった呼び出しも、空の引数では実行せずに同じ形で断る。
+      const declared = declaredToolNames.has(tu.name);
+      if (!declared || tu.inputUnreadable) {
+        const msg = declared
+          ? TOOL_INPUT_NOT_OBJECT_MESSAGE
+          : `Tool not available this turn: ${tu.name}`;
         const rejected: ToolResult = {
           toolCallId: tu.id,
           name: tu.name,
@@ -334,13 +365,13 @@ export async function runAgentLoop(
         };
         const record: ToolCallRecord = {
           name: tu.name,
-          params: tu.input,
+          params: chatToolRecordParams(tu.name, tu.input),
           resultSummary: msg,
           tokensUsed: 0,
         };
         toolCallRecords.push(record);
         onToolComplete(record, false);
-        addToolResult(rejected);
+        addToolResult(formatResult(rejected));
         continue;
       }
 
@@ -360,20 +391,31 @@ export async function runAgentLoop(
       const unbind = bindAgentToolLoop(tu.input, toolLoop);
       let toolRes: ToolResult;
       try {
-        toolRes = authorization
-          ? await executeTool(tu.name, tu.id, tu.input, authorization)
-          : await executeTool(tu.name, tu.id, tu.input);
+        toolRes =
+          tu.name === SHOW_FIGURE || tu.name === SHOW_PAGE
+            ? await (tu.name === SHOW_PAGE ? runPage : runFigure)(tu.id, () =>
+                executeTool(tu.name, tu.id, tu.input),
+              )
+            : authorization
+              ? await executeTool(tu.name, tu.id, tu.input, authorization)
+              : await executeTool(tu.name, tu.id, tu.input);
       } finally {
         unbind();
       }
 
-      const recordTool = () => {
-        totalTokens += toolRes.tokensUsed;
+      const recordTool = ({ tokensUsed }: Pick<ToolResult, "tokensUsed">) => {
+        totalTokens += tokensUsed;
         const record: ToolCallRecord = {
           name: toolRes.name,
-          params: tu.input,
+          params: chatToolRecordParams(tu.name, tu.input),
+          ...(tu.name === SHOW_PAGE && toolRes.page && !toolRes.error
+            ? { page: toolRes.page }
+            : {}),
+          ...(tu.name === SHOW_FIGURE && toolRes.figure && !toolRes.error
+            ? { figure: toolRes.figure }
+            : {}),
           resultSummary: toolRes.summary,
-          tokensUsed: toolRes.tokensUsed,
+          tokensUsed,
           ...(toolRes.undoId ? { undoId: toolRes.undoId } : {}),
           ...(toolRes.settingProposal && !toolRes.error
             ? { settingProposal: toolRes.settingProposal }
@@ -390,17 +432,18 @@ export async function runAgentLoop(
           toolRes.error === undefined &&
           options.keepsAfterStop?.(tu.name) === true
         ) {
-          const record = recordTool();
+          const record = recordTool(toolRes);
           onToolComplete(record, true, true);
         }
         aborted = true;
         return result(textContent, currentThinkingBlocks);
       }
 
-      const record = recordTool();
+      const cut = formatResult(toolRes);
+      const record = recordTool(cut);
       onToolComplete(record, toolRes.error === undefined);
 
-      addToolResult(toolRes);
+      addToolResult(cut);
     }
 
     // Append tool results to conversation

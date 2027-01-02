@@ -512,6 +512,7 @@ fn insert_codex_from_snap(
         "codex entry '{}' was not restored",
         entity_id
     );
+    crate::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
     restore_codex_authorship_spans(conn, entity_id, snap, restore_sequence)?;
     Ok(())
 }
@@ -1424,7 +1425,7 @@ fn restore_snippet_fields(
     let updated = conn.execute(
         "UPDATE snippets SET
             title = ?1, content = ?2, tags_cache = ?3, content_source = ?4,
-            scene_id = ?5, source_chat_message_id = ?6, usage_count = ?7,
+            scene_id = ?5, source_chat_message_id = ?6, usage_count = COALESCE(?7, usage_count),
             version = ?8, updated_at = datetime('now')
           WHERE id = ?9 AND project_id = ?10 AND version = ?11",
         params![
@@ -1434,7 +1435,8 @@ fn restore_snippet_fields(
             snippet_nullable_string(snap, "contentSource", Some("human")),
             snippet_nullable_string(snap, "sceneId", None),
             snippet_nullable_string(snap, "sourceChatMessageId", None),
-            snap["usageCount"].as_i64().unwrap_or(0),
+            // 控えに使用回数が無い時は、今の値を残す（編集の控えは使用回数を持たない）。
+            snap["usageCount"].as_i64(),
             replay_version,
             entity_id,
             project_id,
@@ -1448,6 +1450,27 @@ fn restore_snippet_fields(
         expected_current_version
     );
     restore_snippet_authorship_spans(conn, entity_id, snap)?;
+    Ok(())
+}
+
+/// 削除の控え（before_json）の使用回数を、削除の時点の値に合わせる。
+fn refresh_snippet_delete_usage_count(
+    conn: &Connection,
+    journal_id: &str,
+    before_json: Option<&str>,
+    usage_count: i64,
+) -> anyhow::Result<()> {
+    let Some(raw) = before_json else {
+        return Ok(());
+    };
+    let mut snap: serde_json::Value = serde_json::from_str(raw)?;
+    // 控えの値は削除より前の値。やり直し・取り消しの間に編集の控えが 0 を入れた場合に備え、大きい方を残す（使用回数は増えるだけ）。
+    let kept = snap["usageCount"].as_i64().map_or(usage_count, |old| old.max(usage_count));
+    snap["usageCount"] = serde_json::json!(kept);
+    conn.execute(
+        "UPDATE undo_journal SET before_json = ?1 WHERE id = ?2",
+        params![snap.to_string(), journal_id],
+    )?;
     Ok(())
 }
 
@@ -1559,17 +1582,27 @@ pub fn revert_undo_journal_in_tx(
         },
         "snippet" => match row.op_kind.as_str() {
             "create" => {
-                let deleted = conn.execute(
-                    "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3",
-                    params![row.entity_id, project_id, row.result_version],
-                )?;
-                if deleted == 0 {
+                // 使用は履歴に積まれないため、取り消す時点の回数をやり直し用に控える。
+                let Some(usage_count) = conn
+                    .query_row(
+                        "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3
+                         RETURNING usage_count",
+                        params![row.entity_id, project_id, row.result_version],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                else {
                     anyhow::bail!(
                         "revert create: snippet '{}' version {} not found",
                         row.entity_id,
                         row.result_version
                     );
-                }
+                };
+                conn.execute(
+                    "UPDATE undo_journal SET after_json = json_set(after_json, '$.usageCount', ?1)
+                     WHERE id = ?2 AND project_id = ?3",
+                    params![usage_count, row.id, project_id],
+                )?;
             }
             "update" => {
                 let before = row
@@ -1832,16 +1865,29 @@ pub fn apply_undo_journal_in_tx(
                 )?;
             }
             "delete" => {
-                let deleted = conn.execute(
-                    "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3",
-                    params![row.entity_id, project_id, row.result_version],
+                // やり直しの削除は、削除の時点の使用回数で取り消し用の控えを更新する。
+                // 取り消し後に使われた分を失わないため（控えの値が古いまま残らないようにする）。
+                let usage_count: Option<i64> = conn
+                    .query_row(
+                        "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3
+                         RETURNING usage_count",
+                        params![row.entity_id, project_id, row.result_version],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let usage_count = usage_count.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "apply delete: snippet '{}' version {} not found",
+                        row.entity_id,
+                        row.result_version
+                    )
+                })?;
+                refresh_snippet_delete_usage_count(
+                    conn,
+                    &row.id,
+                    row.before_json.as_deref(),
+                    usage_count,
                 )?;
-                anyhow::ensure!(
-                    deleted == 1,
-                    "apply delete: snippet '{}' version {} not found",
-                    row.entity_id,
-                    row.result_version
-                );
             }
             other => anyhow::bail!("apply_undo_journal: unsupported snippet op_kind '{other}'"),
         },

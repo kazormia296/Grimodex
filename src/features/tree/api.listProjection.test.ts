@@ -2,6 +2,8 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { canReadNodeForAi } from "./noteAiVisibility";
 import { db } from "@/db/client";
+import * as tauri from "@/lib/tauri";
+import workspaceTreeSql from "../../../src-tauri/crates/grimodex-db/src/domain_writes/list_nodes.sql?raw";
 import {
   changeEvents,
   idempotencyRequests,
@@ -16,6 +18,7 @@ import {
 import {
   listNodes,
   listAllNodes,
+  listArchivedScenes,
   listNoteContents,
   listProjectSceneDocuments,
   loadProjectNarrativeSourceRows,
@@ -98,6 +101,20 @@ it("保存された AI 設定の判定は id・種別・設定の 3 列だけを
 });
 
 describe("listNodes projection", () => {
+  it("作品の木を開く時と同じ SQL で読む", async () => {
+    const invoke = vi.spyOn(tauri, "invoke");
+    try {
+      await listNodes(PROJECT_ID);
+      expect(invoke).toHaveBeenCalledWith("db_execute", {
+        sql: workspaceTreeSql.trim().replace(/\s+/g, " "),
+        params: [PROJECT_ID],
+        method: "all",
+      });
+    } finally {
+      invoke.mockRestore();
+    }
+  });
+
   it("content / unplacedBeatsDoc を行に含めず、メタ列・preview 列・version は返す", async () => {
     await insertNode({ id: "s1", nodeType: "scene", synopsis: "あらすじ" });
     await saveSceneContent("s1", {
@@ -152,6 +169,25 @@ describe("listNodes projection", () => {
     expect("content" in childRows[0]).toBe(false);
     expect("unplacedBeatsDoc" in childRows[0]).toBe(false);
   });
+});
+
+it("保管の一覧はこの作品のファイル付き場面の題と場所だけを読む", async () => {
+  const archivedAt = "2026-01-01";
+  const sourceUri = "external-root://r/dir/s.md";
+  await insertNode({ id: "dir", nodeType: "folder", sourceUri, archivedAt });
+  await insertNode({
+    id: "s",
+    nodeType: "scene",
+    sourceUri,
+    archivedAt,
+    content: SCENE_DOC,
+  });
+  await insertNode({ id: "other", nodeType: "scene", archivedAt });
+  await insertNode({ id: "live", nodeType: "scene", sourceUri });
+  expect(await listArchivedScenes(PROJECT_ID)).toEqual([
+    { id: "s", title: "s", sourceUri, archivedAt },
+  ]);
+  expect(await listArchivedScenes("another-project")).toEqual([]);
 });
 
 describe("listAllNodes projection", () => {

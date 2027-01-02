@@ -1560,17 +1560,41 @@ fn a_child_undo_continues_the_feed_the_delete_wrote() {
           WHERE feed_tx.cause_kind = 'undo'
             AND event.mutation_kind = 'create'
             AND event.before_version IS NULL
-            AND event.after_version IS NOT NULL",
+            AND event.after_version IS NOT NULL
+            AND json_extract(event.object_key_json, '$.kind') <> 'scene-scope'",
     );
     assert_eq!(undo_creates, 5, "an event per node, none with a before");
+    let undo_scopes = count(
+        &tree.db,
+        "SELECT COUNT(*)
+           FROM narrative_change_transactions feed_tx
+           JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
+          WHERE feed_tx.cause_kind = 'undo'
+            AND event.mutation_kind = 'create'
+            AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+    );
     let deleted_events = count(
         &tree.db,
         "SELECT COUNT(*)
            FROM narrative_change_transactions feed_tx
            JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
-          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'",
+          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'
+            AND json_extract(event.object_key_json, '$.kind') <> 'scene-scope'",
     );
     assert_eq!(deleted_events, 5, "the delete wrote an event per node");
+    let deleted_scopes = count(
+        &tree.db,
+        "SELECT COUNT(*)
+           FROM narrative_change_transactions feed_tx
+           JOIN narrative_change_events event ON event.transaction_id = feed_tx.id
+          WHERE feed_tx.cause_kind = 'forward' AND feed_tx.request_id = 'delete-folder-a'
+            AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+    );
+    assert_eq!(
+        (deleted_scopes, undo_scopes),
+        (2, 2),
+        "each scene with a scope record gets a delete and a create event"
+    );
 }
 
 /// T7（測定。通常は走らせない）：大きい章の undo の時間。debug build の値で、閾値の assert は置かない。
@@ -1634,4 +1658,149 @@ fn measure_a_large_folder_undo() {
         children / scenes as u32,
         started.elapsed()
     );
+}
+
+// ---- 新しいメモの作成と一緒に渡す AI への渡し方 ----
+
+fn note_with_mode(id: &str, mode: Value) -> Value {
+    let mut payload = create_payload(id, "note", None);
+    payload["contextMode"] = mode;
+    payload
+}
+
+/// 全部の表の行数。作成で増える記録を、書き方どうしで比べる。
+fn all_table_counts(db: &Database) -> std::collections::BTreeMap<String, i64> {
+    let tables: Vec<String> = db
+        .with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT name FROM sqlite_master
+                  WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+                    AND name NOT LIKE '%\\_fts%' ESCAPE '\\'",
+            )?;
+            let names = statement.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(names.collect::<Result<Vec<_>, _>>()?)
+        })
+        .expect("tables");
+    tables
+        .into_iter()
+        .map(|table| {
+            let rows = count(db, &format!("SELECT COUNT(*) FROM \"{table}\""));
+            (table, rows)
+        })
+        .collect()
+}
+
+fn text(db: &Database, sql: &str) -> String {
+    db.with_conn(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))
+        .expect("text")
+}
+
+#[test]
+fn a_new_note_is_created_with_each_context_mode() {
+    let db = new_db();
+    for mode in ["hidden", "suppress", "mentioned", "always"] {
+        let id = format!("note-{mode}");
+        let response = create_wire(&db, note_with_mode(&id, json!(mode))).expect(mode);
+        assert_eq!(response["contextMode"], json!(mode));
+        assert_eq!(row(&db, &id).unwrap()["contextMode"], json!(mode));
+    }
+    create_wire(&db, create_payload("note-plain", "note", None)).expect("plain");
+    assert_eq!(row(&db, "note-plain").unwrap()["contextMode"], Value::Null);
+}
+
+#[test]
+fn a_context_mode_adds_no_record_to_a_note_create() {
+    let plain = new_db();
+    create_wire(&plain, create_payload("note", "note", None)).expect("plain");
+    let with_mode = new_db();
+    create_wire(&with_mode, note_with_mode("note", json!("suppress"))).expect("with mode");
+    assert_eq!(all_table_counts(&with_mode), all_table_counts(&plain));
+
+    // 変更の記録の中身は同じ。控えの行だけが、渡した値を持つ。
+    let event = "SELECT domain || op_type || payload FROM change_events WHERE entity_id = 'note'";
+    assert_eq!(text(&with_mode, event), text(&plain, event));
+    let journal = |db: &Database| {
+        let raw = text(
+            db,
+            "SELECT after_json FROM undo_journal WHERE entity_id = 'note'",
+        );
+        let mut after: serde_json::Map<String, Value> = serde_json::from_str(&raw).expect("json");
+        let mode = after.insert("contextMode".into(), Value::Null);
+        for clock in ["createdAt", "updatedAt"] {
+            after.insert(clock.into(), Value::Null);
+        }
+        (after, mode)
+    };
+    let (plain_after, plain_mode) = journal(&plain);
+    let (mode_after, mode) = journal(&with_mode);
+    assert_eq!(mode_after, plain_after);
+    assert_eq!(plain_mode, Some(Value::Null));
+    assert_eq!(mode, Some(json!("suppress")));
+
+    // 作ってから設定する 2 回の書込みより、記録は少ない。
+    let twice = new_db();
+    create_wire(&twice, create_payload("note", "note", None)).expect("create");
+    patch(
+        &twice,
+        "note",
+        "set-mode",
+        json!({ "contextMode": "suppress" }),
+    )
+    .expect("patch");
+    let (once, twice) = (all_table_counts(&with_mode), all_table_counts(&twice));
+    assert!(once["undo_journal"] < twice["undo_journal"]);
+    assert!(once["change_events"] < twice["change_events"]);
+}
+
+#[test]
+fn a_context_mode_is_part_of_the_resend_fingerprint_only_when_given() {
+    let db = new_db();
+    let first = create_wire(&db, note_with_mode("note", json!("hidden"))).expect("create");
+    let again = create_wire(&db, note_with_mode("note", json!("hidden"))).expect("resend");
+    assert_eq!(again, first);
+    for changed in [
+        note_with_mode("note", json!("always")),
+        create_payload("note", "note", None),
+    ] {
+        let error = create_wire(&db, changed).expect_err("another request");
+        assert!(
+            error
+                .to_string()
+                .contains("TREE_NODE_CREATE_REQUEST_CONFLICT"),
+            "{error}"
+        );
+    }
+    assert_eq!(row(&db, "note").unwrap()["contextMode"], json!("hidden"));
+}
+
+#[test]
+fn a_context_mode_is_refused_outside_a_new_note() {
+    let db = new_db();
+    let (before, receipt) = seeded_scene(&db, "scene-kept");
+    let before_counts = all_table_counts(&db);
+    let of_type = |node_type: &str| {
+        let mut payload = create_payload("refused", node_type, None);
+        payload["contextMode"] = json!("suppress");
+        payload
+    };
+    let mut undo = undo_payload_with_state("scene-kept", "note", &before, &receipt, "undo-mode");
+    undo["contextMode"] = json!("suppress");
+    for (payload, expected) in [
+        (of_type("scene"), "only accepted for a new note"),
+        (of_type("folder"), "only accepted for a new note"),
+        (undo, "only accepted for a new note"),
+        (
+            note_with_mode("refused", json!("other")),
+            "contextMode must be",
+        ),
+        (note_with_mode("refused", json!("")), "contextMode must be"),
+        (note_with_mode("refused", Value::Null), "invalid type"),
+        (note_with_mode("refused", json!(1)), "invalid type"),
+    ] {
+        let label = payload.to_string();
+        let error = create_wire(&db, payload).expect_err(&label);
+        assert!(error.to_string().contains(expected), "{label}: {error}");
+    }
+    assert!(row(&db, "refused").is_none());
+    assert_eq!(all_table_counts(&db), before_counts);
 }

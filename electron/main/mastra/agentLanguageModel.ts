@@ -24,14 +24,18 @@
 import { randomUUID } from "node:crypto";
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
+import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
+import { SHOW_FIGURE } from "../../shared/chatFigureTool.js";
+import { SHOW_PAGE } from "../../shared/chatPageTool.js";
 
 import {
   AgentModelError,
+  assertRoundTripProvider,
   assertSupportedAgentProvider,
   isAgentModelError,
   wireStopReasonToFinishReason,
   wireToAgentUsage,
-  type AgentSupportedProvider,
+  type RoundTripProvider,
 } from "./agentModelPolicy.js";
 import type {
   AgentAuditHandle,
@@ -248,17 +252,8 @@ function invalidPrompt(message: string): AgentModelError {
   return new AgentModelError("invalid-prompt", message);
 }
 
-/** key 順を無視した同値判定（tool_use の input を戻してよいかの確認用）。 */
-function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, inner: unknown) => {
-    if (isRecord(inner)) {
-      return Object.fromEntries(
-        Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-      );
-    }
-    return inner;
-  });
-}
+import { canonical } from "../agentArgsDigest.js";
+export { canonical };
 
 export function sameJsonValue(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
@@ -580,27 +575,38 @@ const optionalNumber = (
   return value;
 };
 
-function parseBlock(value: unknown): AgentWireBlock {
+function parseBlock(
+  value: unknown,
+  onMalformedInput?: () => void,
+): AgentWireBlock {
   if (!isRecord(value)) throw invalidResponse("a block is not an object");
   switch (value.type) {
     case "text":
       if (typeof value.content !== "string")
         throw invalidResponse("text block without content");
       return { type: "text", content: value.content };
-    case "tool_use":
-      if (
-        typeof value.id !== "string" ||
-        typeof value.name !== "string" ||
-        !isRecord(value.input)
-      ) {
+    case "tool_use": {
+      if (typeof value.id !== "string" || typeof value.name !== "string")
         throw invalidResponse("malformed tool_use block");
+      const unreadable = value.inputUnreadable === true;
+      const input = isRecord(value.input) && !unreadable ? value.input : {};
+      // 図の形式エラーは道具の検査で返し、会話を続ける。
+      if (
+        input !== value.input &&
+        value.name !== SHOW_FIGURE &&
+        value.name !== SHOW_PAGE
+      ) {
+        if (onMalformedInput) onMalformedInput();
+        // 渡さない呼び手は道具を実行しない。1 往復の枠は元の応答を返し、画面の loop が印を見て断る。
+        else if (!unreadable) throw invalidResponse("malformed tool_use block");
       }
       return {
         type: "tool_use",
         id: value.id,
         name: value.name,
-        input: value.input,
+        input,
       };
+    }
     case "thinking":
       if (typeof value.content !== "string")
         throw invalidResponse("thinking block without content");
@@ -660,8 +666,15 @@ function parseGrant(value: unknown): AgentWireCapabilityGrant {
   };
 }
 
-/** 注入された send の戻り値を検証して、既知の field だけを持つ値にする。 */
-export function parseWireResponse(value: unknown): AgentWireResponse {
+/**
+ * 注入された send の戻り値を検証して、既知の field だけを持つ値にする。
+ * `onMalformedToolInput` を渡した呼び手だけ、object でない道具の引数を `{}` で受ける。
+ * Native が読めなかった印を付けた引数は、どの呼び手でも `{}` で受ける。
+ */
+export function parseWireResponse(
+  value: unknown,
+  onMalformedToolInput?: (position: number) => void,
+): AgentWireResponse {
   if (!isRecord(value)) throw invalidResponse("not an object");
   if (!Array.isArray(value.blocks))
     throw invalidResponse("blocks is not an array");
@@ -691,7 +704,12 @@ export function parseWireResponse(value: unknown): AgentWireResponse {
   );
   const cost = optionalNumber(value.cost, "cost");
   return {
-    blocks: value.blocks.map(parseBlock),
+    blocks: value.blocks.map((block, position) =>
+      parseBlock(
+        block,
+        onMalformedToolInput && (() => onMalformedToolInput(position)),
+      ),
+    ),
     stopReason: value.stopReason,
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
@@ -786,7 +804,7 @@ function responseToContent(response: AgentWireResponse): Content[] {
 function contentToStream(
   content: readonly Content[],
   response: AgentWireResponse,
-  provider: AgentSupportedProvider,
+  provider: RoundTripProvider,
 ): ReadableStream<StreamPart> {
   const parts: StreamPart[] = [{ type: "stream-start", warnings: [] }];
   let index = 0;
@@ -904,6 +922,7 @@ function assertSynchronousClosureResult(value: unknown, name: string): void {
 export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly send: AgentSend;
   readonly audit: AgentAuditSink<H>;
+  readonly agentOff?: true;
   /** main が持つ turn 開始時の tool 定義（`snapshotAgentTools` の結果）。名前で引いて元の定義へ戻す。 */
   readonly originalTools: readonly AgentWireToolDefinition[];
   /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
@@ -912,12 +931,22 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly priorToolResponseCount?: number;
   /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
-  /** Summary roles receive their route from Main, independent of the SDK call's options. */
-  readonly fixedRequestOptions?: AgentGrimodexOptions;
+  /**
+   * 今の応答のうち、引数が object でない・読めなかった呼出しの SDK ID。渡した回は、その呼出しを `{}` で受けて続ける。
+   * 道具の側は、この集合にある呼出しを実行しない。
+   */
+  readonly malformedToolCalls?: Set<string>;
+  /** 要約と 1 往復は main の固定経路を使う。SDK の指定では対象を広げない。 */
+  readonly fixedRequestOptions?: AgentGrimodexOptions & {
+    roundTrip?: true;
+    memoryRole?: BackgroundMemoryRole;
+  };
   readonly prepareSend?: AgentPrepareSend;
   /** Awaited after request preparation and before the audit begin. */
   readonly assertSendAllowed?: AgentSendGuard;
+  readonly isLimitResponse?: () => boolean;
   readonly observeResponse?: AgentObserveResponse;
+  readonly openToolStep?: (blocks: readonly AgentWireBlock[]) => Promise<void>;
 }
 
 /**
@@ -959,12 +988,19 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
   /** 1 回の送信。audit の begin → dispatched → send → complete（失敗は fail）を、doGenerate／doStream で共通に回す。 */
   async function call(callOptions: CallOptions): Promise<{
     response: AgentWireResponse;
-    provider: AgentSupportedProvider;
+    provider: RoundTripProvider;
   }> {
     const grimodex =
       options.fixedRequestOptions ??
       parseGrimodexOptions(callOptions.providerOptions);
-    const provider = assertSupportedAgentProvider(grimodex.route.provider);
+    const provider = options.fixedRequestOptions?.roundTrip
+      ? assertRoundTripProvider(grimodex.route.provider)
+      : assertSupportedAgentProvider(
+          grimodex.route.provider,
+          grimodex.route,
+          options.fixedRequestOptions,
+          options.agentOff,
+        );
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     if (providerIdsBySdkId)
@@ -994,10 +1030,13 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     const args = buildWireArgs(preparedRequest, handle);
 
     let raw: AgentWireResponse;
+    const { malformedToolCalls } = options;
+    const malformedPositions = new Set<number>();
     try {
       await options.audit.dispatched(handle);
       raw = parseWireResponse(
         await options.send(args, { signal: callOptions.abortSignal }),
+        malformedToolCalls && ((position) => malformedPositions.add(position)),
       );
     } catch (error) {
       try {
@@ -1042,6 +1081,22 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
         block.type === "tool_use" ? [block.name] : [],
       ),
     };
+    // 監査には元の応答を使い、記憶の段と SDK では実行しない道具を待たず本文で閉じる。
+    if (raw.stopReason === "tool_use" && options.isLimitResponse?.()) {
+      const hasText = raw.blocks.some(
+        (block) => block.type === "text" && block.content.length > 0,
+      );
+      raw = {
+        ...forAudit,
+        stopReason: "end_turn",
+        blocks: hasText
+          ? raw.blocks.filter((block) => block.type !== "tool_use")
+          : [],
+      };
+    }
+    // SDK が道具を実行できるようになる前に、元の呼び出し ID で段を開く。
+    if (raw.stopReason === "tool_use" && options.openToolStep)
+      await options.openToolStep(raw.blocks);
     if (options.observeResponse) {
       const observed = options.observeResponse(structuredClone(raw));
       assertSynchronousClosureResult(observed, "observeResponse");
@@ -1057,8 +1112,12 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           ++toolResponseNumber,
         );
       const response = live ? { ...forAudit, blocks: live.sdkBlocks } : raw;
-      for (const block of response.blocks) {
-        if (block.type === "tool_use") rememberToolUse(block);
+      // 前の応答の道具は全部済んでいる。ID は次の応答で使い回されうるので、応答ごとに作り直す。
+      malformedToolCalls?.clear();
+      for (const [position, block] of response.blocks.entries()) {
+        if (block.type !== "tool_use") continue;
+        rememberToolUse(block);
+        if (malformedPositions.has(position)) malformedToolCalls?.add(block.id);
       }
       for (const [toolCallId, grant] of Object.entries(
         agentAuthorityCapabilities ?? {},
@@ -1071,7 +1130,19 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     return { response: raw, provider };
   }
 
-  const model = {
+  const model = createMastraModel(call, stats);
+  return { model, capabilities, stats };
+}
+
+/** Agent と単発の接続テストで共通の Mastra model。provider は使用量の換算にだけ使う。 */
+export function createMastraModel(
+  call: (options: CallOptions) => Promise<{
+    response: AgentWireResponse;
+    provider: RoundTripProvider;
+  }>,
+  stats: AgentLanguageModelStats = { doGenerateCalls: 0, doStreamCalls: 0 },
+) {
+  return {
     specificationVersion: "v4" as const,
     provider: AGENT_NEUTRAL_PROVIDER,
     modelId: AGENT_NEUTRAL_MODEL_ID,
@@ -1105,6 +1176,4 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       };
     },
   } satisfies LanguageModelV4 satisfies MastraModelConfig;
-
-  return { model, capabilities, stats };
 }

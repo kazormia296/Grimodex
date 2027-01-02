@@ -1,5 +1,6 @@
 import type { TabContentType } from "@/features/editor/tabStore";
 import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
+import type { DocumentKey } from "./documentKey";
 
 /**
  * The document a surface intends to show. This is deliberately separate from
@@ -42,7 +43,8 @@ export type EditorDocumentIdentity =
 
 export type LoadedEditorBinding = EditorDocumentIdentity & {
   loadedVersion: number;
-  restoredFrom?: string;
+  /** 戻した下書き。`key` は、下書きを持つ文書の鍵。 */
+  restoredFrom?: { key: DocumentKey; instanceId: string };
 };
 
 export type EditorDocumentContent = string | Record<string, unknown>;
@@ -53,6 +55,7 @@ export interface LoadedEditorDocument {
   content: EditorDocumentContent;
   /** Codex の表示本文の出所。項目のベース本文なら null。 */
   codexContentSourcePhaseId?: string | null;
+  needsPhaseCopyChoice?: boolean;
   title?: string;
   unplacedBeatsDoc?: string;
   sceneBodyBaseline?: SceneBodyBaseline;

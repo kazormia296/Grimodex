@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { afterAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
   FixtureBackend,
   FixtureRun,
@@ -38,6 +38,11 @@ import {
   type WriteScenario,
 } from "../test-fixtures/mastraDurableStepProtocol.js";
 
+// fixture の子は混んだ機械で 1 回に 1 分近くかかるので、子の上限は固まった時にだけ切れる長さにする。
+// 1 試験で子を 2 回起こす物があるので、試験の上限は子 2 回分より長くする。
+const CHILD_STALL_MS = 120_000;
+vi.setConfig({ testTimeout: 300_000 });
+
 const runChild = promisify(execFile);
 afterAll(async () => {
   (await loadMastraForTest()).guard.restore();
@@ -58,7 +63,7 @@ async function readLines<T>(file: string): Promise<T[]> {
 async function runTurn(
   root: string,
   mode: "continuous" | "interrupt",
-  scenario: "read" | "scene-revision" | WriteScenario = "read",
+  scenario: "read" | "partial" | "scene-revision" | WriteScenario = "read",
 ) {
   const dir = path.join(root, mode);
   await mkdir(dir);
@@ -68,12 +73,13 @@ async function runTurn(
     "mastraDurableStepTurn.ts",
   );
   if (
+    scenario === "partial" ||
     scenario === "before-native-write" ||
     scenario === "after-native-commit"
   ) {
     const child = fork(fixture, [dir, mode, scenario], {
       execArgv: ["--import", "tsx"],
-      timeout: 45_000,
+      timeout: CHILD_STALL_MS,
       killSignal: "SIGKILL",
     });
     let killedAtBoundary = false;
@@ -90,7 +96,7 @@ async function runTurn(
     await runChild(
       process.execPath,
       ["--import", "tsx", fixture, dir, mode, scenario],
-      { timeout: 45_000, killSignal: "SIGKILL" },
+      { timeout: CHILD_STALL_MS, killSignal: "SIGKILL" },
     );
   }
   return {
@@ -142,25 +148,24 @@ async function inspectDatabase(file: string, runId: string) {
       JOIN agent_runs r ON r.run_id=p.run_id WHERE r.run_id=? ORDER BY p.step_number`,
       )
       .all(runId);
-    const steps: SavedMastraStep[] = rows.map(({ parts, ...identity }) => ({
-      runId: String(identity.runId),
-      turnId: String(identity.turnId),
-      projectId: String(identity.projectId),
-      chatSessionId: String(identity.chatSessionId),
-      sdkMessageId: String(identity.sdkMessageId),
-      stepNumber: Number(identity.stepNumber),
-      calls: (
-        JSON.parse(String(parts)) as {
-          parts: {
-            toolInvocation: { state: string } & ObservedCall;
-          }[];
-        }
-      ).parts.map(({ toolInvocation }) => {
-        const { state, ...call } = toolInvocation;
-        expect(state).toBe("result");
-        return call;
-      }),
-    }));
+    const steps: SavedMastraStep[] = rows.map(({ parts, ...identity }) => {
+      const stored = JSON.parse(String(parts)) as {
+        format: number;
+        response?: unknown;
+        parts: { toolInvocation: { state: string } & ObservedCall }[];
+      };
+      expect(stored.format).toBe(3);
+      return {
+        runId: String(identity.runId),
+        turnId: String(identity.turnId),
+        projectId: String(identity.projectId),
+        chatSessionId: String(identity.chatSessionId),
+        sdkMessageId: String(identity.sdkMessageId),
+        stepNumber: Number(identity.stepNumber),
+        ...(stored.response ? { response: stored.response } : {}),
+        calls: stored.parts.map(({ toolInvocation }) => toolInvocation),
+      };
+    });
     return {
       steps,
       run: await db
@@ -214,13 +219,123 @@ async function inspectAutomaticBackup(
   }
 }
 
+describe("unfinished tool response", () => {
+  let root: string;
+  let cut: Awaited<ReturnType<typeof runTurn>>;
+  const pending = ["alpha", "beta"].map((id) => ({
+    state: "call",
+    toolCallId: "call-" + id,
+    toolName: "get_scene",
+    args: savedArgs({ id, chapter: "A" }),
+    result: null,
+  }));
+  const partial = [
+    {
+      ...pending[0],
+      state: "result",
+      result: "body for alpha",
+      sourceBasis: [
+        { sourceKind: "tree_node", sourceId: "alpha", version: "7" },
+      ],
+    },
+    pending[1],
+  ];
+  const snapshot = async (name: string) =>
+    JSON.parse(await readFile(path.join(cut.dir, name), "utf8"));
+  beforeAll(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "grimodex-partial-"));
+    cut = await runTurn(root, "interrupt", "partial");
+    // 子の上限より長くして、止まった子はその上限で失敗させる。
+  }, 180_000);
+  afterAll(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  it("opens the response before the first tool executes", async () => {
+    const { workspacePath: _path, ...identity } = cut.scope;
+    expect(await snapshot("open.json")).toEqual({
+      ...identity,
+      stepNumber: 1,
+      sdkMessageId: "mp9-assistant",
+      calls: pending,
+      response: {
+        blocks: [
+          {
+            type: "thinking",
+            content: "think",
+            summary: "summary",
+            signature: "sig",
+          },
+          { type: "text", content: "reading" },
+          { type: "tool_use", id: "call-alpha" },
+          { type: "tool_use", id: "call-beta" },
+        ],
+      },
+    });
+  });
+
+  it("reads the first result while the second call is pending", async () => {
+    expect(await snapshot("partial.json")).toEqual({
+      ...(await snapshot("open.json")),
+      calls: partial,
+    });
+  });
+
+  it("keeps the open step and the filled result after interruption", async () => {
+    const { workspacePath, runId } = cut.scope;
+    const reopened = new Backend(path.join(cut.dir, "app-data"));
+    try {
+      await reopened.openWorkspace(workspacePath);
+      await reopened.agentRunRecover({
+        minActivityAgeSecs: 0,
+        finalizingEvidence: [],
+      });
+      const db = await inspectDatabase(
+        path.join(workspacePath, "grimodex.db"),
+        runId,
+      );
+      expect(db.run).toMatchObject({
+        status: "interrupted",
+        lastCompletedStep: 0,
+      });
+      expect(db.steps).toEqual([
+        { ...(await snapshot("open.json")), calls: partial },
+      ]);
+    } finally {
+      await reopened.shutdownWorkspaceLifecycle();
+    }
+  });
+});
+
 function digest(value: unknown) {
   return (
     "sha256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex")
   );
 }
 
-it("reproduces the continuous tool-only request from durable batches after process exit, and scrubs terminal and backup bodies", async () => {
+// ここの fixture は文字列の平坦な引数だけを使う。段に全文がないことを独立に検査する。
+function savedArgs(input: Record<string, string>) {
+  const json = JSON.stringify(input, Object.keys(input).sort());
+  return { digest: createHash("sha256").update(json).digest("hex") };
+}
+
+// 再生用の引数は固定の試験入力から渡し、段の照合値が違えば再生しない。
+function verifiedSteps(
+  steps: readonly SavedMastraStep[],
+  inputs: Record<string, string>[],
+) {
+  let index = 0;
+  return steps.map((step) => ({
+    ...step,
+    calls: step.calls.map((call) => {
+      const args = inputs[index++]!;
+      expect(call.args).toEqual(savedArgs(args));
+      return { ...call, args };
+    }),
+  }));
+}
+
+it("reproduces the continuous tool-only request with verified fixture arguments after process exit, and scrubs terminal and backup bodies", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-durable-steps-"));
   try {
     const continuous = await runTurn(root, "continuous");
@@ -245,9 +360,11 @@ it("reproduces the continuous tool-only request from durable batches after proce
       expect(step).toMatchObject({
         ...identity,
         stepNumber: index + 1,
-        sdkMessageId: expect.any(String),
+        sdkMessageId: "mp9-assistant",
       });
-      expect(step.sdkMessageId.trim()).not.toBe("");
+      expect(step.calls).toMatchObject(
+        step.calls.map(() => ({ state: "result" })),
+      );
     }
     expect(calls.map((call) => call.sourceBasis)).toEqual(
       ordered.map((id) => [
@@ -260,14 +377,23 @@ it("reproduces the continuous tool-only request from durable batches after proce
     const wireResults = reference.request.messages.filter(
       (message) => message.role === "tool_result",
     );
+    const file = path.join(workspacePath, "grimodex.db");
+    const recovered = await inspectDatabase(file, identity.runId);
+    expect(recovered.steps).toEqual(observed);
+    const replaySteps = verifiedSteps(
+      recovered.steps,
+      ordered.map((id) => ({ id, chapter: "A" })),
+    );
     // Compare both the order of calls and JSON argument keys with the uninterrupted request.
     expect(
       JSON.stringify(
-        calls.map((c) => ({
-          id: c.toolCallId,
-          name: c.toolName,
-          input: c.args,
-        })),
+        replaySteps
+          .flatMap((step) => step.calls)
+          .map((c) => ({
+            id: c.toolCallId,
+            name: c.toolName,
+            input: c.args,
+          })),
       ),
     ).toBe(JSON.stringify(wireCalls));
     expect(calls.map((c) => [c.toolCallId, c.result])).toEqual(
@@ -277,12 +403,8 @@ it("reproduces the continuous tool-only request from durable batches after proce
       ordered.map((id) => "body for " + id),
     );
 
-    const file = path.join(workspacePath, "grimodex.db");
-    const recovered = await inspectDatabase(file, identity.runId);
-    expect(recovered.steps).toEqual(observed);
-    // Rehydrate the fresh SDK solely from the observed database rows and fixed fixture configuration.
     const input = {
-      steps: recovered.steps,
+      steps: replaySteps,
       scope: identity,
       lastCompletedStep: Number(recovered.run?.lastCompletedStep),
     };
@@ -406,7 +528,10 @@ it("uses current Native scene revisions to remove changed and deleted results fr
       };
       const input = {
         scope,
-        steps: recovered.steps,
+        steps: verifiedSteps(
+          recovered.steps,
+          ["alpha", "beta", "gamma"].map((id) => ({ id, chapter: "A" })),
+        ),
         lastCompletedStep: Number(recovered.run?.lastCompletedStep),
         evaluate,
       };
@@ -509,9 +634,10 @@ it.each([
           : lostReplyError;
       expect(recovered.steps[0].calls).toEqual([
         {
+          state: "result",
           toolCallId: snippetCallId,
           toolName: snippetTool.name,
-          args,
+          args: savedArgs(args),
           result: { type: "error-text", value: expectedError },
         },
       ]);
@@ -528,7 +654,7 @@ it.each([
         },
       ]);
       const replay = await replayToolOnlyHistory({
-        steps: recovered.steps,
+        steps: verifiedSteps(recovered.steps, [args]),
         scope: cut.scope,
         lastCompletedStep: Number(recovered.run?.lastCompletedStep),
         definition: snippetTool,
@@ -572,14 +698,34 @@ it.each([
       expect(cut.effects).toEqual(
         count ? [{ toolCallId: snippetCallId, id: snippetRequestId }] : [],
       );
-      expect(await inspectDatabase(file, runId)).toEqual({
+      const beforeRecovery = await inspectDatabase(file, runId);
+      expect(beforeRecovery).toEqual({
         run: {
           status: "running",
           resumable: 0,
           reason: "route_unsupported",
           lastCompletedStep: 0,
         },
-        steps: [],
+        steps: [
+          {
+            runId,
+            projectId,
+            chatSessionId: cut.scope.chatSessionId,
+            turnId: cut.scope.turnId,
+            stepNumber: 1,
+            sdkMessageId: "mp9-assistant",
+            response: { blocks: [{ type: "tool_use", id: snippetCallId }] },
+            calls: [
+              {
+                state: "call",
+                toolCallId: snippetCallId,
+                toolName: snippetTool.name,
+                args: savedArgs({ title: snippetTitle }),
+                result: null,
+              },
+            ],
+          },
+        ],
       });
       expect(await inspectSnippetEffects(file, projectId)).toEqual(
         expectedEffects,
@@ -623,7 +769,9 @@ it.each([
       } finally {
         await reopened.shutdownWorkspaceLifecycle();
       }
-      expect((await inspectDatabase(file, runId)).steps).toEqual([]);
+      expect((await inspectDatabase(file, runId)).steps).toEqual(
+        beforeRecovery.steps,
+      );
       expect(await inspectSnippetEffects(file, projectId)).toEqual(
         expectedEffects,
       );

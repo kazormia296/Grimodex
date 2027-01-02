@@ -5,19 +5,25 @@
  * - ProseMirror の doc の JSON は、空白を畳んだ 1 行
  * - 平文と保存済み HTML は `readStoredBody` で読み、行を "\n" で区切る
  */
-import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
 import {
   centralSchema,
+  isStoredHtml,
   readStoredBody,
   storedBodyLeafText,
 } from "@/features/editor/document/readStoredBody";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import {
+  codexMentionIds,
+  codexMentionText,
+  isCodexMentionAttrs,
+} from "@/features/codex/context/codexMentionText";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import { registerSnippetBodyReader } from "./snippetBodyReader";
 
 export function snippetBodyText(raw: string | null | undefined): string {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string" && content.type === "doc") {
-    return extractPlainText(raw!);
+    return extractTextNodesOnly(raw!);
   }
   try {
     return storedBodyText(raw);
@@ -27,16 +33,42 @@ export function snippetBodyText(raw: string | null | undefined): string {
   }
 }
 
-function storedBodyText(raw: string | null | undefined): string {
+function storedBodyText(
+  raw: string | null | undefined,
+  names?: ReadonlyMap<string, string>,
+): string {
   const body = readStoredBody(raw);
   if (!body) return "";
   const doc = centralSchema().nodeFromJSON(body);
   const text = doc.textBetween(0, doc.content.size, "\n", (leaf) =>
-    storedBodyLeafText(leaf.type.name, leaf.attrs),
+    names && leaf.type.name === "mention" && isCodexMentionAttrs(leaf.attrs)
+      ? codexMentionText(String(leaf.attrs.id ?? ""), names)
+      : storedBodyLeafText(leaf.type.name, leaf.attrs),
   );
   return text.trim() ? text : "";
 }
 
 export function installSnippetBodyReader(): void {
-  registerSnippetBodyReader(snippetBodyText);
+  registerSnippetBodyReader(
+    snippetBodyText,
+    (raw, names) => {
+      try {
+        const content = tiptapContentFromDb(raw);
+        return typeof content !== "string" && content.type === "doc"
+          ? extractTextNodesOnly(raw!)
+          : storedBodyText(raw, names);
+      } catch {
+        return "";
+      }
+    },
+    (raw) => {
+      try {
+        if (!raw || !isStoredHtml(raw)) return [];
+        const body = readStoredBody(raw);
+        return body ? codexMentionIds(centralSchema().nodeFromJSON(body)) : [];
+      } catch {
+        return [];
+      }
+    },
+  );
 }

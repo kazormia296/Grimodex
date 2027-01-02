@@ -93,11 +93,18 @@ export function checkAgentRunEntry(
   entry: AgentRunEntry,
   get: () => ChatState,
   targetIsCurrent: () => boolean = () => true,
+  requireMastra?: () => void,
 ): true | Promise<boolean> {
   if (AGENT_RUN_NOTIFY_ENABLED) {
     const authority = captureAgentRunEntryAuthority(get);
     const check = (module: NonNullable<typeof gate>) =>
-      module.checkSelectedRun(entry, authority, targetIsCurrent);
+      module.checkSelectedRun(
+        entry,
+        authority,
+        targetIsCurrent,
+        undefined,
+        requireMastra,
+      );
     if (gate) return check(gate);
     return loadAgentRunInterruptionGate().then(check, () => false);
   }

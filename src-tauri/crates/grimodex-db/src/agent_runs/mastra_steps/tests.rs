@@ -85,6 +85,50 @@ mod claim;
 mod incremental;
 
 #[test]
+fn interrupted_mastra_step_exposes_only_run_origin_even_if_checkpoint_is_corrupt() {
+    use crate::agent_runs::{interrupt_run, read_resume_state, InterruptReason};
+
+    let db = current_schema_memory().unwrap();
+    seed_sessions(&db);
+    let run = RunStart {
+        origin_assistant_message_id: Some("origin-assistant"),
+        ..run_start("m", "s", RunRoute::Mastra, true)
+    };
+    start_run(&db, &run).unwrap();
+    persist_mastra_step(&db, "owner", step(1)).unwrap();
+    assert!(read_resume_state(&db, "m", Some("other")).is_err());
+    interrupt_run(
+        &db,
+        "m",
+        "owner",
+        ActiveStatus::Running,
+        0,
+        InterruptReason::AppShutdown,
+    )
+    .unwrap();
+    let read =
+        || serde_json::to_value(read_resume_state(&db, "m", Some("other")).unwrap()).unwrap();
+    let expected = json!({
+        "runId":"m", "version":1, "status":"interrupted", "ownedByCaller":false,
+        "checkpointStep":1, "checkpointDigest":null, "checkpoint":null, "ledger":[],
+        "originOnly":{
+            "route":"mastra", "projectId":"p", "chatSessionId":"s", "turnId":"turn",
+            "originUserMessageId":"origin-user", "originAssistantMessageId":"origin-assistant"
+        }
+    });
+    assert_eq!(read(), expected);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_runs SET checkpoint='broken',tool_call_ledger='[{}]' WHERE run_id='m'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read(), expected);
+}
+
+#[test]
 fn batch_round_trip_matches_wire_order_and_advances_only_once() {
     let db = fixture();
     let first = step(1);
@@ -199,10 +243,14 @@ fn both_verbs_require_live_m_admission_and_writes_reject_foreign_message_ids() {
         ("s", "user", false),
         ("s", "assistant", true),
     ] {
-        use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
-        let saved = message_write(
+        use crate::mastra_memory::{
+            message_write_with_owner, MemoryMessageInput, MessageWriteCommand,
+        };
+        let saved = message_write_with_owner(
             &db,
             MessageWriteCommand::Save {
+                run_id: Some(first.run_id.clone()),
+                turn_id: Some(first.turn_id.clone()),
                 messages: vec![MemoryMessageInput {
                     id: first.sdk_message_id.clone(),
                     thread_id: session.into(),
@@ -215,8 +263,12 @@ fn both_verbs_require_live_m_admission_and_writes_reject_foreign_message_ids() {
                     expected_seed_digest: None,
                 }],
             },
+            Some("owner"),
         );
         assert_eq!(saved.is_ok(), allowed);
+        if allowed {
+            assert_eq!(saved.unwrap()["messages"][0]["id"], first.sdk_message_id);
+        }
     }
     let mut other = first;
     other.run_id = "other-run".into();
@@ -333,7 +385,7 @@ fn persistence_and_each_terminal_path_are_atomic() {
 
 #[test]
 fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs() {
-    use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
+    use crate::mastra_memory::{message_write_with_owner, MemoryMessageInput, MessageWriteCommand};
     let db = fixture();
     let args = json!({
         "errorText":"author text",
@@ -348,9 +400,11 @@ fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs(
             {"type":"text","text":"done","errorText":"ordinary field"}
         ]
     });
-    message_write(
+    message_write_with_owner(
         &db,
         MessageWriteCommand::Save {
+            run_id: Some("m".into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: "ordinary".into(),
                 thread_id: "s".into(),
@@ -363,6 +417,7 @@ fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs(
                 expected_seed_digest: None,
             }],
         },
+        Some("owner"),
     )
     .unwrap();
     let raw: String = scalar(

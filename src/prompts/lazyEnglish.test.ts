@@ -28,6 +28,8 @@ describe("英語の指示文の遅延読込", () => {
     const plotThread = await import("@/prompts/en/plotThread");
     const chatApi = await import("@/prompts/en/chatApi");
     const codexJudgment = await import("@/prompts/en/codexJudgment");
+    const codexRelationClassify =
+      await import("@/prompts/en/codexRelationClassify");
     const codexYomi = await import("@/prompts/en/codexYomi");
     const chatSystem = await import("@/prompts/en/chatSystem");
     const agentControl = await import("@/prompts/en/agentControl");
@@ -37,6 +39,7 @@ describe("英語の指示文の遅延読込", () => {
       chatSystem: chatSystem.EN_CHAT_SYSTEM,
       agentControl: agentControl.EN_AGENT_CONTROL,
       "summarization.buildPrompt": summarization.buildSummarizationPromptEn,
+      "summarization.omitted": summarization.SUMMARIZATION_OMITTED_EN,
       "beat.buildSystemPrompt": beat.buildBeatSystemPromptEn,
       "beat.buildUserPrompt": beat.buildBeatUserPromptEn,
       "inferMentionRoles.buildPrompt": mentionRoles.buildMentionRolesPromptEn,
@@ -63,6 +66,8 @@ describe("英語の指示文の遅延読込", () => {
       "chatApi.buildSessionTitlePrompt": chatApi.buildSessionTitlePromptEn,
       "codexJudgment.buildCandidateJudgmentPrompt":
         codexJudgment.buildCandidateJudgmentPromptEn,
+      "codexRelationClassify.buildRelationClassifyPrompt":
+        codexRelationClassify.buildRelationClassifyPromptEn,
       "codexYomi.buildYomiEstimationPrompt":
         codexYomi.buildYomiEstimationPromptEn,
     };
@@ -71,6 +76,8 @@ describe("英語の指示文の遅延読込", () => {
     for (const [path, value] of Object.entries(expected)) {
       expect(valueAt(en, path), path).toBe(value);
     }
+    expect(() => prompts.getPromptCatalog("ja")).toThrow("日本語の指示文");
+    await prompts.ensurePromptsForLanguage("ja");
     // 日本語の目録の葉が、英語の表に全て載っている（抜けがあれば、ここで落ちる）。
     expect(new Set(leafPaths(prompts.getPromptCatalog("ja")))).toEqual(
       new Set(Object.keys(expected)),
@@ -88,7 +95,7 @@ function valueAt(root: unknown, path: string): unknown {
     );
 }
 
-/** 目録の葉のパス。chatSystem・agentControl は値そのもの、他は関数の項目。 */
+/** 目録の葉のパス。chatSystem・agentControl は値そのもの、他は関数と文字列の項目。 */
 function leafPaths(catalog: Record<string, unknown>): string[] {
   const out: string[] = [];
   for (const [key, value] of Object.entries(catalog)) {
@@ -98,7 +105,8 @@ function leafPaths(catalog: Record<string, unknown>): string[] {
     }
     if (value && typeof value === "object") {
       for (const [sub, fn] of Object.entries(value)) {
-        if (typeof fn === "function") out.push(`${key}.${sub}`);
+        if (typeof fn === "function" || typeof fn === "string")
+          out.push(`${key}.${sub}`);
       }
     }
   }

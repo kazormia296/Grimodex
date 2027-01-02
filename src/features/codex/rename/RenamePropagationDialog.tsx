@@ -47,7 +47,8 @@ interface Group {
  * Modal preview for Codex rename propagation (Item C). Lists every plain-text
  * occurrence of the old name; the user confirms which to rewrite to the new
  * name. Ambiguous renames (another entry shares the name) default every row
- * OFF and show a warning; ruby occurrences are shown read-only (not rewritable).
+ * OFF and show a warning. Occurrences that are a whole ruby base get the reading typed
+ * here; those overlapping only part of one are shown read-only (not rewritable).
  */
 export function RenamePropagationDialog() {
   const { t, i18n } = useTranslation();
@@ -62,18 +63,25 @@ export function RenamePropagationDialog() {
   );
   const ambiguous = pending?.result.ambiguous ?? false;
 
-  // Default selection: ambiguous → none; otherwise every non-ruby row.
-  // Re-initialised whenever a new rename session opens (idiomatic effect, not
-  // a render-phase setState which can wedge re-renders across sessions).
+  const initialReading =
+    occurrences.find((o) => o.rubyReading)?.rubyReading ?? "";
+  // 読みが分かれる時は、ルビの行を作者が選んだ時だけ改名する。
   const [checked, setChecked] = useState<Record<string, boolean>>({});
+  // 未編集の時だけ各行の読みを残す。初期値への書き戻しも編集に含める。
+  const [rubyReading, setRubyReading] = useState<string>();
   useEffect(() => {
     if (!pending) return;
+    const mixed = occurrences.some(
+      (o) => o.rubyReading !== undefined && o.rubyReading !== initialReading,
+    );
     const init: Record<string, boolean> = {};
-    for (const o of pending.result.occurrences) {
-      init[occKey(o)] = !pending.result.ambiguous && !o.ruby;
+    for (const o of occurrences) {
+      init[occKey(o)] =
+        !ambiguous && !o.ruby && !(mixed && o.rubyReading !== undefined);
     }
     setChecked(init);
-  }, [pending]);
+    setRubyReading(undefined);
+  }, [pending, occurrences, ambiguous, initialReading]);
 
   const groups = useMemo<Group[]>(() => {
     const labels = kindLabels();
@@ -100,6 +108,8 @@ export function RenamePropagationDialog() {
   const selected = occurrences.filter((o) => checked[occKey(o)] && !o.ruby);
   const selectableCount = occurrences.filter((o) => !o.ruby).length;
 
+  const hasRuby = occurrences.some((o) => o.rubyReading !== undefined);
+
   const setAll = (value: boolean) => {
     const next: Record<string, boolean> = {};
     for (const o of occurrences) next[occKey(o)] = value && !o.ruby;
@@ -116,6 +126,7 @@ export function RenamePropagationDialog() {
         oldName: pending.oldName,
         newName: pending.newName,
         selected,
+        rubyReading,
       });
       close();
     } catch (e) {
@@ -152,6 +163,21 @@ export function RenamePropagationDialog() {
           <div className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
             {t("codex.rename.ambiguousWarning")}
           </div>
+        )}
+
+        {hasRuby && (
+          <label className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>{t("codex.rename.rubyReading")}</span>
+            <input
+              type="text"
+              value={rubyReading ?? initialReading}
+              onChange={(e) => setRubyReading(e.target.value)}
+              disabled={isApplying}
+              data-testid="rename-ruby-reading"
+              className="w-40 rounded border border-border bg-background px-2 py-1 text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+            <span>{t("codex.rename.rubyReadingHint")}</span>
+          </label>
         )}
 
         <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
@@ -195,6 +221,11 @@ export function RenamePropagationDialog() {
                       <span className="rounded bg-primary/15 px-0.5 font-medium text-primary">
                         {o.hit}
                       </span>
+                      {o.rubyReading && (
+                        <span className="text-muted-foreground">
+                          {`（${o.rubyReading}）`}
+                        </span>
+                      )}
                       <span className="text-muted-foreground">{o.after}</span>
                       {o.ruby && (
                         <span className="ml-1 text-[10px] text-amber-600">

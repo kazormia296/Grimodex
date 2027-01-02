@@ -34,15 +34,18 @@ import {
   listenMastraAgentTurnQuestion,
   listenMastraAgentTurnProgress,
   startMastraAgentTurn,
+  updateMastraTurnVisibility,
 } from "./mastraAgentTurn";
 
 const TURN_ID = "8f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a";
 
-const REQUEST: MastraAgentTurnStartRequest = {
+const REQUEST = {
   turnId: TURN_ID,
+  sessionVisible: false,
   chatSessionId: "session-1",
   writerSessionId: "writer-session-1",
   projectId: "project-1",
+  projectLoaded: true,
   currentSceneId: "scene-1",
   chatMessageId: "message-1",
   userMessageId: "user-1",
@@ -77,7 +80,7 @@ const REQUEST: MastraAgentTurnStartRequest = {
     fallbackSystem: "system",
   },
   tools: [],
-};
+} satisfies MastraAgentTurnStartRequest;
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -149,9 +152,11 @@ describe("startMastraAgentTurn", () => {
       executionId: "exec-1",
       response: { blocks: [], stopReason: "tool_use" },
       loopResult,
+      memorySaved: true,
     });
     await expect(startMastraAgentTurn(REQUEST)).resolves.toMatchObject({
       kind: "completed",
+      memorySaved: true,
       loopResult,
     });
   });
@@ -223,6 +228,27 @@ describe("startMastraAgentTurn", () => {
 });
 
 describe("cancelMastraAgentTurn", () => {
+  it.each([false, true])(
+    "表示の通知には回 ID と sessionVisible=%s を渡す",
+    async (sessionVisible) => {
+      invokeMock.mockResolvedValue({
+        status: "ok",
+        turnId: TURN_ID,
+        found: true,
+      });
+      await expect(
+        updateMastraTurnVisibility(TURN_ID, sessionVisible),
+      ).resolves.toEqual({ kind: "ok", found: true });
+      expect(invokeMock).toHaveBeenCalledWith(
+        MASTRA_AGENT_TURN_CANCEL_COMMAND,
+        {
+          turnId: TURN_ID,
+          sessionVisible,
+        },
+      );
+    },
+  );
+
   it("sends only the turn ID and maps the answers", async () => {
     invokeMock.mockResolvedValue({
       status: "ok",

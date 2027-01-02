@@ -15,7 +15,7 @@
  * 検証範囲: 「本番プロンプト × 実モデル応答 × 本番パーサ」。本番の Tauri→Rust
  * トランスポート (send_chat_message の provider routing / usage 台帳) は範囲外。
  */
-import { describe, it, expect, vi } from "vitest";
+import { beforeAll, describe, it, expect, vi } from "vitest";
 
 // aiLiveHarness 経由で agentLoop→contextBuilder を読むため WASM tokenizer を避ける。
 vi.mock("@/features/chat/contextBuilder", () => ({
@@ -23,7 +23,12 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import { getPromptCatalog } from "@/prompts/index";
+import { ensurePromptsForLanguage } from "@/prompts/index";
+import {
+  CANDIDATES,
+  EXISTING,
+  judgmentPrompt,
+} from "./codexRequests.testSupport";
 import {
   liveApiKey,
   liveModel,
@@ -34,36 +39,9 @@ import { candidateKey } from "./codexCandidates";
 
 const KEY = liveApiKey();
 const LIVE_TIMEOUT = 120_000;
-const cat = getPromptCatalog("ja");
-
-// 明白な文脈の評価用フィクスチャ。人物/場所/物 と「既存エントリの別名」を1件ずつ。
-const CANDIDATES = [
-  {
-    surface: "円明",
-    lemma: "円明",
-    count: 5,
-    context: "円明は剣を抜き、敵に向かって駆け出した。",
-  },
-  {
-    surface: "帝都アルカディア",
-    lemma: "帝都アルカディア",
-    count: 3,
-    context: "一行は帝都アルカディアの城門をくぐった。",
-  },
-  {
-    surface: "星辰剣",
-    lemma: "星辰剣",
-    count: 2,
-    context: "彼は星辰剣を鞘から抜き放った。",
-  },
-  {
-    surface: "田中",
-    lemma: "田中",
-    count: 2,
-    context: "「田中、置いていくぞ」と隊長が呼びかけた。",
-  },
-];
-const EXISTING = [{ id: "e-tanaka", name: "田中太郎", aliases: ["太郎"] }];
+beforeAll(async () => {
+  await ensurePromptsForLanguage("ja");
+});
 
 describe.skipIf(!KEY)(
   `codex candidate judgment live E2E (${liveModel()})`,
@@ -71,10 +49,7 @@ describe.skipIf(!KEY)(
     it(
       "本番プロンプト×実モデルで種別分類と別名検出が成立する",
       async () => {
-        const prompt = cat.codexJudgment.buildCandidateJudgmentPrompt({
-          candidates: CANDIDATES,
-          existingEntries: EXISTING,
-        });
+        const prompt = judgmentPrompt();
         const validSurfaces = new Set(
           CANDIDATES.map((c) => candidateKey(c.surface)),
         );

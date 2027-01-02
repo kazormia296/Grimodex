@@ -158,7 +158,7 @@ export function SynopsisHeader({ sceneId, editor }: SynopsisHeaderProps) {
             <InlineSynopsisEditor
               nodeId={sceneId}
               synopsis={node?.intent ?? null}
-              onSave={(text) => updateIntent(sceneId, text)}
+              onSave={(...args) => updateIntent(sceneId, ...args)}
               saveFailedLabel={t("editor.synopsis.intentSaveFailed")}
               alwaysEditing
               rows={2}

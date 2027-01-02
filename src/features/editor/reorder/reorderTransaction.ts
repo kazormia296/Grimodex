@@ -18,6 +18,7 @@ import {
   collectPreservedInlines,
   unitPmRangesFor,
 } from "./paragraphPreserved";
+import { splitCharacters } from "./reorderUnits";
 import { isEnglishLanguage } from "./sentenceSplit";
 import { needsEnglishUnitGap } from "./englishUnitGap";
 
@@ -179,10 +180,19 @@ export function buildParagraphReorderTransaction(
       lang,
       gran,
     );
+    // キャレットは書記素の先頭に置く（サロゲートペア・結合濁点の途中に落とさない）。
+    const lastOffset = Math.min(
+      newFlatOffset,
+      Math.max(0, newFlat.text.length - 1),
+    );
+    const caretStart =
+      splitCharacters(newFlat.text).find(
+        (u) => lastOffset >= u.from && lastOffset < u.to,
+      )?.from ?? lastOffset;
     const caretPm = flatRangeToPm(
       newFlat,
-      Math.min(newFlatOffset, Math.max(0, newFlat.text.length - 1)),
-      Math.min(newFlatOffset + 1, newFlat.text.length),
+      caretStart,
+      Math.min(caretStart + 1, newFlat.text.length),
     ).from;
     tr2.setSelection(TextSelection.near(tr2.doc.resolve(caretPm)));
   }

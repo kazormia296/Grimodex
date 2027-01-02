@@ -6,7 +6,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneStore } from "@/features/tree/store";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { loadSceneContents } from "@/features/tree/api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
@@ -80,23 +80,30 @@ export function StorySoFarCoverage() {
 
     let done = 0;
     let failed = 0;
+    let stopped = false;
     const contents = await loadStorySoFarContents(
       missing.map((scene) => scene.id),
     );
     for (const scene of missing) {
+      stopped = blockIfPolicyOff("bodyWrite");
+      if (stopped) break;
       try {
         if (!contents) throw new Error("scene batch load failed");
         const rawContent = contents.get(scene.id) ?? "";
-        const content = prosemirrorToText(rawContent);
+        const content = prosemirrorToSceneText(rawContent);
         if (content?.trim()) {
           const synopsis = await generateSynopsisFromContent(
             scene.title,
             content,
             scene.owner,
           );
+          stopped = blockIfPolicyOff("bodyWrite");
+          if (stopped) break;
           await updateSynopsis(scene.id, synopsis.trim());
         }
       } catch {
+        stopped = blockIfPolicyOff("bodyWrite");
+        if (stopped) break;
         failed++;
         setFailedCount(failed);
       }
@@ -106,6 +113,7 @@ export function StorySoFarCoverage() {
 
     setIsGenerating(false);
     setOpen(false);
+    if (stopped) return;
     const succeeded = done - failed;
     if (failed > 0) {
       toast.warning(

@@ -1,11 +1,26 @@
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import {
+  SHOW_FIGURE,
+  toolsForChatRoute,
+} from "@/../electron/shared/chatFigureTool";
 import {
   captureChatContextPreparationSnapshot,
+  captureFigureHistory,
   type ChatContextPreparationSnapshot,
   type ChatContextPreparationSnapshotInput,
 } from "./chatContextPreparation";
 import { runChatOllamaPreflight } from "./chatOllamaPreflight";
+import { matchesRetryTarget } from "./chatRateLimitRetry";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatContextTurnSeed, ChatState } from "./chatStoreTypes";
+import {
+  keptReplyCreatedAt,
+  mentionedScenesMetadata,
+  replacementCreatedAt,
+  type SourceUserRow,
+} from "./chatTurnUserRow";
 import {
   resolveChatTurnRoutePolicy,
   type AgentPreflightAuthority,
@@ -13,6 +28,7 @@ import {
   type ChatTurnRoutePolicy,
 } from "./chatTurnRouting";
 import { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS } from "./chatTurnPayload";
+import { computeProjectLoaded } from "./projectLoadedMarker";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import type {
   AgentToolDefinition,
@@ -36,6 +52,7 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { useProjectStore } from "@/features/project/projectStore";
 import { getAgentControlPrompts } from "@/prompts/index";
 
 type ChatPreflightAiState = Pick<
@@ -89,7 +106,10 @@ interface ChatTurnPreflightProviderPorts {
 }
 
 interface ChatTurnPreflightRuntimePorts {
-  claimSendPreflight: (scopeKey: string) => string | null;
+  claimSendPreflight: (
+    scopeKey: string,
+    sessionId: string | null,
+  ) => string | null;
   releaseSendPreflight: (claimId: string) => void;
   isSendPreflightCurrent: (claimId: string) => boolean;
   hasPendingSessionMutations: () => boolean;
@@ -100,6 +120,8 @@ interface ChatTurnPreflightRuntimePorts {
   blockIfPolicyOff: () => boolean;
   blockIfUnlicensed: () => boolean;
   snapshotAgentTools: () => AgentToolDefinition[];
+  /** 道具の定義が読み込み前なら、その読み込みを待つ。読み込み済みなら null。 */
+  awaitAgentToolCatalog: () => Promise<void> | null;
   readSetting: (key: string, defaultValue: string) => string;
   translate: (key: string, options?: Record<string, unknown>) => string;
   notifyError: (message: string) => void;
@@ -108,10 +130,17 @@ interface ChatTurnPreflightRuntimePorts {
 }
 
 export interface ChatTurnPreflightOptions {
+  pageRevision?: (message: ChatMessage) => number | undefined;
   relationPath?: ChatContextTurnSeed["relationPath"];
+  _pathSend?: ChatContextTurnSeed["pathSend"];
   _rateLimitRetry?: number;
+  _retryTurn?: NonNullable<
+    Parameters<ChatState["sendMessage"]>[2]
+  >["_retryTurn"];
   overrideAgentMode?: boolean;
+  mentionedSceneIds?: string[];
   _replaceAssistantMessageId?: string;
+  _sourceUserMessage?: SourceUserRow;
 }
 
 export interface ChatTurnPreflightInput {
@@ -131,6 +160,11 @@ export interface ChatTurnPreflightResult {
   readonly capturedMessages: ChatMessage[];
   readonly initialMessages: ChatMessage[];
   readonly replacementAssistantMessageId: string | null;
+  /**
+   * 作り直しの回の情報（作り直しでなければ null）。`keptCreatedAt` は、元の返答の後ろに
+   * 行がある時の、残す返答の時刻。無ければ null（残す返答は仕上げの時刻にする）。
+   */
+  readonly regeneration: { readonly keptCreatedAt: string | null } | null;
   readonly preflightAuthority: AgentPreflightAuthority;
   readonly agentModeForThisSend: boolean;
   readonly turnAgentToolsSnapshot: AgentToolDefinition[];
@@ -143,6 +177,7 @@ export interface ChatTurnPreflightResult {
   readonly webSearchConfigAtTurnStart: WebSearchConfig | null;
   readonly contextInputOverheadTokens: number;
   readonly turnProjectId: string;
+  readonly projectLoaded: boolean;
   readonly preparationSeed: ChatContextTurnSeed;
   readonly preparationSnapshot: ChatContextPreparationSnapshot | undefined;
   readonly sessionId: string;
@@ -182,6 +217,10 @@ export function createChatTurnPreflight(
   };
 
   return ({ content, commandInstruction, options }) => {
+    const retry = options?._retryTurn;
+    const mayRetry = () =>
+      !retry || (retry.current() && matchesRetryTarget(get(), retry.target));
+    if (!mayRetry()) return null;
     const captureSendPreflightScopeKey = (): string => {
       const state = get();
       return JSON.stringify([
@@ -219,6 +258,7 @@ export function createChatTurnPreflight(
     const sendInvocationAiAuthority = captureSendInvocationAiAuthority();
     const sendPreflightClaimId = runtime.claimSendPreflight(
       sendPreflightScopeKey,
+      (retry?.target ?? get()).activeSessionId,
     );
     if (sendPreflightClaimId === null) return null;
     const releaseSendPreflightClaim = (): void => {
@@ -227,21 +267,29 @@ export function createChatTurnPreflight(
 
     const prepareAfterSessionMutations = (): ChatTurnPreflightDecision => {
       const turnWorkspaceIdentity = runtime.getWorkspaceIdentity();
+      const state = get();
       const {
-        isStreaming,
-        isLoadingSessions,
-        isLoadingMessages,
         activeSceneId,
         activeProjectId,
         activeSessionId,
         chatScope,
         scopeAnchorId,
+      } = retry?.target ?? state;
+      const {
+        isStreaming,
+        isLoadingSessions,
+        isLoadingMessages,
         threadFocusOverride,
         ragEnabled: capturedRagEnabled,
         messages: capturedMessages,
         sessions: initialSessions,
-      } = get();
-      if (isStreaming || isLoadingSessions || isLoadingMessages) {
+      } = state;
+      if (
+        !mayRetry() ||
+        isStreaming ||
+        isLoadingSessions ||
+        isLoadingMessages
+      ) {
         releaseSendPreflightClaim();
         return null;
       }
@@ -261,11 +309,16 @@ export function createChatTurnPreflight(
         releaseSendPreflightClaim();
         return null;
       }
-      const initialMessages = replacementAssistantMessageId
-        ? capturedMessages.filter(
-            (message) => message.id !== replacementAssistantMessageId,
-          )
-        : capturedMessages;
+      // 使い続ける元の user 行は、履歴から外してこの回の user 行として 1 回だけ渡す。
+      const source = options?._sourceUserMessage;
+      const initialMessages =
+        replacementAssistantMessageId || source
+          ? capturedMessages.filter(
+              (message) =>
+                message.id !== replacementAssistantMessageId &&
+                message.id !== source?.id,
+            )
+          : capturedMessages;
 
       // A new send invalidates the previous turn's continuation.
       if (get().agentContinuation) set({ agentContinuation: null });
@@ -364,11 +417,11 @@ export function createChatTurnPreflight(
           set({ cacheInvalidatedReason: null });
         }
         const existingAgentToolsSnapshot = get().sessionAgentToolsSnapshot;
-        const turnAgentToolsSnapshot = existingAgentToolsSnapshot
+        const sessionTools = existingAgentToolsSnapshot
           ? structuredClone(existingAgentToolsSnapshot)
           : runtime.snapshotAgentTools();
         if (!existingAgentToolsSnapshot) {
-          set({ sessionAgentToolsSnapshot: turnAgentToolsSnapshot });
+          set({ sessionAgentToolsSnapshot: sessionTools });
         }
         set({ _lastCachedModel: chatModelEarly });
 
@@ -432,6 +485,10 @@ export function createChatTurnPreflight(
           useAgentPath,
           publicWebSearchPath,
         } = turnPolicy;
+        const turnAgentToolsSnapshot = toolsForChatRoute(
+          sessionTools,
+          turnRoute,
+        );
         if (
           resolvedChatTurnRouteAuthorityKey(turnRoute) !==
           preflightRouteAuthorityKey
@@ -503,6 +560,13 @@ export function createChatTurnPreflight(
                 { role: "user", content },
               ]));
         const turnProjectId = activeProjectId ?? runtime.getCurrentProjectId();
+        const projectLoaded = computeProjectLoaded({
+          turnWorkspaceIdentity,
+          isWorkspaceCurrent: (id) => runtime.isWorkspaceCurrent(id),
+          publishedProjectId:
+            useProjectStore.getState().projectPublication.projectId,
+          turnProjectId,
+        });
         const activeSessionAtTurnStart = activeSessionId
           ? initialSessions.find(
               (session: ChatSession) => session.id === activeSessionId,
@@ -519,6 +583,7 @@ export function createChatTurnPreflight(
         const preparationSeed: ChatContextTurnSeed = {
           projectId: turnProjectId,
           ...(options?.relationPath && {
+            pathSend: options._pathSend,
             relationPath: {
               ...options.relationPath,
               resend: (options._rateLimitRetry ?? 0) >= 1,
@@ -568,27 +633,75 @@ export function createChatTurnPreflight(
           includeMapBoard: preparationSeed.includeMapBoard,
           mapBoardId: preparationSeed.mapBoardId,
         };
+        if (
+          (CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) &&
+          !publicWebSearchPath &&
+          useAgentPath &&
+          agentModeForThisSend
+        ) {
+          if (
+            CHAT_FIGURES_OPEN &&
+            turnAgentToolsSnapshot.some(({ name }) => name === SHOW_FIGURE)
+          )
+            snapshotInput.showFigureAvailable = true;
+          if (
+            CHAT_PAGES_OPEN &&
+            turnAgentToolsSnapshot.some(({ name }) => name === SHOW_PAGE)
+          )
+            snapshotInput.showPageAvailable = true;
+          if (
+            activeSessionId &&
+            (snapshotInput.showFigureAvailable ||
+              snapshotInput.showPageAvailable)
+          ) {
+            snapshotInput.figureHistory = captureFigureHistory(
+              activeSessionId,
+              initialMessages,
+              snapshotInput.showPageAvailable
+                ? options?.pageRevision
+                : undefined,
+            );
+          }
+        }
         const preparationSnapshot =
           captureChatContextPreparationSnapshot(snapshotInput);
         const sessionId = activeSessionId ?? "";
         const userCreatedAt = nextMessageCreatedAt();
         const assistantCreatedAt = nextMessageCreatedAt();
+        // 会話を読み直す前の編集・作り直しでも、保存行と同じ @ 指定を使う。
+        const metadata = source
+          ? source.metadata
+          : mentionedScenesMetadata(options);
         const userMsg: ChatMessage = {
-          id: runtime.randomUuid(),
+          id: source?.id ?? runtime.randomUuid(),
           sessionId,
           role: "user",
           content,
-          createdAt: userCreatedAt,
+          createdAt: source?.createdAt ?? userCreatedAt,
+          ...(metadata ? { metadata } : {}),
         };
+        // 元の返答の後ろに行があるか（予約の時の並び）で、残す返答の時刻を 1 回だけ決める。
+        const replacementTime = replacementCreatedAt(
+          capturedMessages,
+          replacementAssistantMessageId,
+        );
         const assistantMsg: ChatMessage = {
           id: runtime.randomUuid(),
           sessionId,
           role: "assistant",
           content: "",
-          createdAt: assistantCreatedAt,
+          createdAt: replacementTime ?? assistantCreatedAt,
         };
 
         return Object.freeze({
+          regeneration: replacementAssistantMessageId
+            ? {
+                keptCreatedAt: keptReplyCreatedAt(
+                  capturedMessages,
+                  replacementAssistantMessageId,
+                ),
+              }
+            : null,
           turnWorkspaceIdentity,
           activeSceneId,
           activeSessionId,
@@ -611,6 +724,7 @@ export function createChatTurnPreflight(
           webSearchConfigAtTurnStart,
           contextInputOverheadTokens,
           turnProjectId,
+          projectLoaded,
           preparationSeed,
           preparationSnapshot,
           sessionId,
@@ -625,7 +739,7 @@ export function createChatTurnPreflight(
       const captureRouteAuthorityKey = (
         ollamaReady: boolean,
       ): { routeAuthorityKey: string | null } | null => {
-        if (!ollamaReady) return null;
+        if (!ollamaReady || !mayRetry()) return null;
         return {
           routeAuthorityKey: resolvedChatTurnRouteAuthorityKey(
             provider.resolveCurrentTurnPolicy({
@@ -668,12 +782,27 @@ export function createChatTurnPreflight(
     };
 
     // Preserve Send's synchronous authority snapshot on the normal fast path.
-    // Only a queued session mutation or an Ollama selected-model probe yields.
-    if (runtime.hasPendingSessionMutations()) {
-      return runtime.getSessionMutationTail().then(
+    // A queued session mutation, an unloaded tool catalog, or an Ollama
+    // selected-model probe yields.
+    const catalogReady = runtime.awaitAgentToolCatalog();
+    const sessionTail = runtime.hasPendingSessionMutations()
+      ? runtime.getSessionMutationTail()
+      : null;
+    if (catalogReady || sessionTail) {
+      return Promise.all([catalogReady, sessionTail]).then(
         () => {
           if (
+            !runtime.isSendPreflightCurrent(sendPreflightClaimId) ||
             captureSendInvocationAiAuthority() !== sendInvocationAiAuthority
+          ) {
+            releaseSendPreflightClaim();
+            return null;
+          }
+          // 一覧だけを待った時は、待つ間に会話や場面が変わっていないかを読み直す。
+          if (
+            !sessionTail &&
+            (captureSendPreflightScopeKey() !== sendPreflightScopeKey ||
+              !runtime.isSendPreflightCurrent(sendPreflightClaimId))
           ) {
             releaseSendPreflightClaim();
             return null;

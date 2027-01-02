@@ -278,14 +278,20 @@ async function seed(table: Table, content = body) {
   if (table === "codex_entries") {
     const { createCodexEntry } = await renderer("@/features/codex/api");
     const { useCodexStore } = await renderer("@/features/codex/codexStore");
-    await createCodexEntry({
-      id,
-      projectId,
-      type: "character",
-      name: id,
-      content,
-      summary,
-    });
+    const { summaryDraftFromStored } = await renderer(
+      "@/features/codex/components/summaryDraft",
+    );
+    await createCodexEntry(
+      {
+        id,
+        projectId,
+        type: "character",
+        name: id,
+        content,
+        summary: summaryDraftFromStored(summary),
+      },
+      { summaryForm: "stored" },
+    );
     await useCodexStore.getState().loadEntries();
     remove = () => useCodexStore.getState().remove(id);
   } else if (table === "tree_nodes") {
@@ -384,10 +390,12 @@ async function overwrite(original: Seed) {
     await updateNode(id, { content: unmarked });
   } else if (table === "codex_entries") {
     const { updateCodexEntry } = await renderer("@/features/codex/api");
-    await updateCodexEntry(projectId, id, {
-      content: unmarked,
-      summary: unmarked,
-    });
+    await updateCodexEntry(
+      projectId,
+      id,
+      { content: unmarked, summary: unmarked },
+      { summaryForm: "stored" },
+    );
   } else {
     const { updateSnippet } = await renderer("@/features/snippets/api");
     await updateSnippet(projectId, id, { content: unmarked });

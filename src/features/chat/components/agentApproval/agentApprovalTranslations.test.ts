@@ -7,7 +7,7 @@ const GATE = "chat.agentApproval.gate";
 /**
  * 承認ゲートが tool_result として AI に返す固定の文。道具の記録の結果欄として、作者の画面にも出る。
  * 再開した回の固定結果（実行済み・失敗・使えない結果）は、既存の 2 つ（拒否・未実行）と
- * 同じ「書き換え」の語でそろえる。
+ * 同じ「書き換え」の語でそろえる。pending は、承認を待つ間に先へ進める時に返す。
  */
 const ADDED = {
   ja: {
@@ -17,6 +17,8 @@ const ADDED = {
       "この書き換えは失敗し、反映されていません。必要なら、もう一度提案してください。",
     staleResult:
       "この結果は、元の内容が変更されたため使えません。必要なら、もう一度調べてください。",
+    pending:
+      "この書き換えは作者の承認待ちで、まだ実行されていません。同じ書き換えをもう一度出してはいけません。この結果に依らない手順を先に進めてください。結果は後で知らせます。",
   },
   en: {
     alreadyExecuted:
@@ -25,6 +27,8 @@ const ADDED = {
       "This change failed and was not applied. If it is still needed, propose it again.",
     staleResult:
       "This result is no longer valid because its source changed. If it is still needed, look it up again.",
+    pending:
+      "This change is awaiting the author's approval and has not been applied yet. Do not propose the same change again. Proceed with steps that do not depend on this result. You will be notified of the result later.",
   },
 } as const;
 
@@ -46,6 +50,15 @@ function gateBundle(language: "ja" | "en"): Record<string, unknown> {
 describe("承認ゲートの固定の文言", () => {
   beforeAll(() => {
     ensureAgentApprovalTranslations();
+  });
+
+  it.each([
+    ["ja", "保護された項目", "AI の項目"],
+    ["en", "Protected fields", "AI fields"],
+  ])("%s：更新欄の見出しを登録する", (language, protectedFields, aiFields) => {
+    const t = i18next.getFixedT(language);
+    expect(t("chat.agentApproval.owner.protected")).toBe(protectedFields);
+    expect(t("chat.agentApproval.owner.ai")).toBe(aiFields);
   });
 
   it.each(["ja", "en"] as const)(

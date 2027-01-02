@@ -1,4 +1,10 @@
-import { memo, useEffect, useRef, type CSSProperties } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  type CSSProperties,
+} from "react";
 import { motion } from "motion/react";
 import { SceneEditor } from "@/features/tree/SceneEditor";
 import { useZenGlassConfig } from "@/features/editor/zen/useZenBackgroundAppearance";
@@ -20,29 +26,27 @@ export const EditorArea = memo(function EditorArea() {
     "--editor-fluid-glass-shine": glass.shine,
   } as CSSProperties;
 
-  useEffect(() => {
-    registerEditorFocusHandler(() => {
-      containerRef.current?.focus({ preventScroll: true });
-      const editor = containerRef.current?.querySelector<HTMLElement>(
-        ".ProseMirror, [contenteditable='true']",
-      );
-      editor?.focus({ preventScroll: true });
-    });
-    return () => registerEditorFocusHandler(null);
+  const focusEditor = useCallback(() => {
+    const container = containerRef.current;
+    // グループ指定で移った本文を、遅れて届いたパネルの要求で先頭に戻さない。
+    if (!container || container.querySelector("[data-editor-pane-body]:focus"))
+      return;
+    container.focus({ preventScroll: true });
+    const editor = container.querySelector<HTMLElement>(
+      ".ProseMirror, [contenteditable='true']",
+    );
+    editor?.focus({ preventScroll: true });
   }, []);
 
   useEffect(() => {
-    if (!prevOpenRef.current && editorOpen) {
-      requestAnimationFrame(() => {
-        containerRef.current?.focus({ preventScroll: true });
-        const editor = containerRef.current?.querySelector<HTMLElement>(
-          ".ProseMirror, [contenteditable='true']",
-        );
-        editor?.focus({ preventScroll: true });
-      });
-    }
+    registerEditorFocusHandler(focusEditor);
+    return () => registerEditorFocusHandler(null);
+  }, [focusEditor]);
+
+  useEffect(() => {
+    if (!prevOpenRef.current && editorOpen) requestAnimationFrame(focusEditor);
     prevOpenRef.current = editorOpen;
-  }, [editorOpen]);
+  }, [editorOpen, focusEditor]);
 
   return (
     // PanelChromeMenu: TabBar 行 (data-panel-header) の右クリックメニュー +

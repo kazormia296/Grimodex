@@ -12,7 +12,10 @@ mod write;
 
 pub use command::session_work_main;
 pub(crate) use links::record_prose_outcome_in_tx;
-pub use links::{main_complete_applied_proposal, main_record_task_link, LinkRecord};
+pub use links::{
+    main_complete_applied_proposal, main_record_task_link, main_resolve_stale_stage_links,
+    LinkRecord,
+};
 pub use read::{
     list_project_plans, read_session_plan, SessionPlan, SessionTask, StoredLinkValue, TaskLink,
 };
@@ -92,6 +95,7 @@ string_enum!(ToolEffect {
 string_enum!(LinkOutcome {
     Pending => "pending",
     PendingApproval => "pending_approval",
+    PendingAnswer => "pending_answer",
     Confirmed => "confirmed",
     Rejected => "rejected",
     Failed => "failed",

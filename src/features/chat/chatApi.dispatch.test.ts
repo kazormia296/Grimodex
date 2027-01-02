@@ -85,7 +85,7 @@ it.each(["非公開に変更", "変更なし"])(
       {
         projectId: "project",
         pathId: "chat_agent_main",
-        operationId: "resume",
+        operationId: `resume-${change}`,
       },
       undefined,
       undefined,
@@ -117,10 +117,12 @@ it.each(["非公開に変更", "変更なし"])(
       await Promise.all(pending);
     }
     if (change === "非公開に変更") {
-      await expect(result).rejects.toThrow("send-authority-lost");
+      await expect(result).rejects.toMatchObject({
+        name: "AiVisibilityUnconfirmedError",
+      });
       expect(sent).not.toHaveBeenCalled();
       expect(audit.cancelAiAuditExecution).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ operationId: "resume" }),
+        expect.objectContaining({ operationId: `resume-${change}` }),
         expect.objectContaining({ reason: "send-authority-lost" }),
       );
       expect(audit.completeAiAuditExecution).not.toHaveBeenCalled();
@@ -131,6 +133,8 @@ it.each(["非公開に変更", "変更なし"])(
       expect(audit.completeAiAuditExecution).toHaveBeenCalledOnce();
     }
     expect(audit.failAiAuditExecution).not.toHaveBeenCalled();
-    expect(allow).toHaveBeenCalledOnce();
+    // 見せ方の控えが先に止めた時は、呼び手の allow は呼ばれない。
+    if (change === "非公開に変更") expect(allow).not.toHaveBeenCalled();
+    else expect(allow).toHaveBeenCalledOnce();
   },
 );

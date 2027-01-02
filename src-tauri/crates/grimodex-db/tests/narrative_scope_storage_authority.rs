@@ -24,13 +24,15 @@
 //!    grimodex-core undo journal, which is only reached through the method J1
 //!    guard in `replay_undo_journal_via_core_in_tx`);
 //! 5. the Scene rewrites that do not advance `version`: only W1
-//!    (`tree_node_patch_with_expected_fields`, which `tree_node_patch_with_authority`
+//!    (`tree_node_patch_in_tx`, which `tree_node_patch_with_authority`
 //!    delegates to; `bumpVersion=false`) and W2
-//!    (`update_scene_to_state`, Chronicle bulk) may exist, and both keep
-//!    `updated_at` strictly later as an instant. A sixth, DR-UND-1, is not a rewrite
+//!    (`update_scene_to_state`, Chronicle bulk) may exist, plus W3
+//!    (`move_mount_children_to_root`, mounted chapter delete), and all keep
+//!    `updated_at` strictly later as an instant. Another, DR-UND-1, is not a rewrite
 //!    of an existing row: `restore_tree_node_state_in_tx` finishes the row that
 //!    the Undo of a delete just INSERTed, in the same transaction (class
-//!    `TreeRestoreInCreateTx`; see its contract below).
+//!    `TreeRestoreInCreateTx`; see its contract below). The authorship projection
+//!    changes marks only, retaining the body Source token for the same text.
 //!
 //! Scope of the guarantee (proposal Delta 1, (i)-(iii)): only rewrites inside one
 //! restore epoch are counted. INSERTs, whole-project restores and the FK
@@ -240,12 +242,42 @@ const MANIFEST: &[ManifestRow] = &[
         1,
         CodexReinsertInvalidates,
     ),
+    // Two compare-and-set UPDATEs, one column each (`content`, `summary`). No type, no parent, no delete.
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/codex_entry.rs",
+        "write",
+        "UPDATE codex_entries",
+        2,
+        CodexNoTypeChange,
+    ),
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/note.rs",
+        "write",
+        "UPDATE tree_nodes",
+        1,
+        TreeNoScope,
+    ),
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/scene.rs",
+        "write",
+        "UPDATE tree_nodes",
+        1,
+        TreeNoScope,
+    ),
     (
         "src-tauri/crates/grimodex-db/src/chronicle_bulk.rs",
         "update_scene_to_state",
         "UPDATE tree_nodes",
         1,
         TreeScopeWriter,
+    ),
+    // 3b: restores a Codex entry's parent only where it is NULL, after validating the parent. No type, no delete.
+    (
+        "src-tauri/crates/grimodex-db/src/agent_writes.rs",
+        "restore_child_parent_in_tx",
+        "UPDATE codex_entries",
+        1,
+        CodexNoTypeChange,
     ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
@@ -298,21 +330,28 @@ const MANIFEST: &[ManifestRow] = &[
     ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-        "tree_node_delete_with_authority",
+        "move_mount_children_to_root",
+        "UPDATE tree_nodes",
+        1,
+        TreeScopeWriter,
+    ),
+    (
+        "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+        "tree_node_delete_wire_with_authority",
         "DELETE narrative_scene_scope_bindings",
         1,
         BindingDelete,
     ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-        "tree_node_delete_with_authority",
+        "tree_node_delete_wire_with_authority",
         "DELETE tree_nodes",
         1,
         TreeDelete,
     ),
     (
         "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-        "tree_node_patch_with_expected_fields",
+        "tree_node_patch_in_tx",
         "UPDATE tree_nodes",
         1,
         TreeScopeWriter,
@@ -545,7 +584,7 @@ const MANIFEST: &[ManifestRow] = &[
         "src-tauri/crates/grimodex-db/src/scene_body.rs",
         "write_scene_body_bundle",
         "UPDATE tree_nodes",
-        1,
+        2,
         TreeNoScope,
     ),
     (
@@ -1203,7 +1242,7 @@ fn scope_writer_coverage_manifest_is_complete() {
     }
 
     // A Scene row is deleted together with its binding row: explicit delete in
-    // `tree_node_delete_with_authority`, and the foreign key below for the others.
+    // `tree_node_delete_wire_with_authority`, and the foreign key below for the others.
     for hit in hits.iter().filter(|hit| {
         class_of(hit) == BindingDelete && hit.verb_table == "DELETE narrative_scene_scope_bindings"
     }) {
@@ -1229,10 +1268,14 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
         .collect();
     // migrate_tree_nodes_note_context is the one-shot schema migration of the
     // `context_mode` column for notes; it writes no Scene column.
+    let scene = "src-tauri/crates/grimodex-db/src/authorship_feed/scene.rs";
+    let note = "src-tauri/crates/grimodex-db/src/authorship_feed/note.rs";
     let expected: BTreeSet<(String, String)> = [
+        (scene, "write"),
+        (note, "write"),
         (
             "src-tauri/crates/grimodex-db/src/domain_writes.rs",
-            "tree_node_patch_with_expected_fields",
+            "tree_node_patch_in_tx",
         ),
         // DR-UND-1: finishes the row the Undo's INSERT created, in the same
         // transaction, never writing version or updated_at (class
@@ -1244,6 +1287,12 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
         (
             "src-tauri/crates/grimodex-db/src/chronicle_bulk.rs",
             "update_scene_to_state",
+        ),
+        // W3: deleting a mounted chapter moves the kept Scenes and notes to the
+        // root without bumping version; updated_at stays strictly later.
+        (
+            "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+            "move_mount_children_to_root",
         ),
         (
             "src-tauri/crates/grimodex-db/src/migrate.rs",
@@ -1260,12 +1309,32 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
          (T method). Add the guarantee, then update this set."
     );
 
+    // The mark projection preserves the Source token. Only the expected body may be replaced.
+    for projection in [scene, note] {
+        let write = hits
+            .iter()
+            .find(|hit| hit.file == projection)
+            .expect("body projection");
+        assert_eq!(
+            assignment_columns(&write.set_text),
+            BTreeSet::from(["content".to_owned()])
+        );
+        assert_body_contains(write, &["WHERE id = ?2 AND content = ?3"]);
+    }
+
     // W1: the helper is used by the writer itself.
     let w1 = hits
         .iter()
-        .find(|hit| hit.function == "tree_node_patch_with_expected_fields")
+        .find(|hit| hit.function == "tree_node_patch_in_tx")
         .expect("W1");
     assert_body_contains(w1, &["strictly_later_updated_at("]);
+
+    // W3: the move draws each new `updated_at` from the same helper.
+    let w3 = hits
+        .iter()
+        .find(|hit| hit.function == "move_mount_children_to_root")
+        .expect("W3");
+    assert_body_contains(w3, &["strictly_later_updated_at("]);
 
     // W2: `fresh_updated_at` delegates to the same helper, and every caller of
     // `update_scene_to_state` draws the new `updated_at` from it.
@@ -1357,7 +1426,7 @@ fn undo_journal_core_is_reached_only_through_the_j1_guard() {
     }
     assert_eq!(
         guard_callers,
-        BTreeSet::from(["agent_undo_journal_impl".to_string()])
+        BTreeSet::from(["agent_undo_journal_wire_impl".to_string()])
     );
 }
 
@@ -1490,7 +1559,10 @@ fn chronicle_event_write_inventory() {
     let manifest = [
         // Checked public writes (participant and lane writes leave all six fields alone).
         ("grimodex-db/src/agent_writes.rs", "agent_event_update_with_request_and_authority_impl", "UPDATE", 1),
-        ("grimodex-db/src/agent_writes.rs", "agent_event_set_participants_with_request_and_authority_impl", "UPDATE", 1),
+        // bump_event_version_in_tx: the participant write (preflight /participants) and the restore of the trash link
+        // snapshot's participants for the restored item, both from undo and from trash restore (restore_event_participant_in_tx,
+        // no /participants preflight; only rows of the restored item are written).
+        ("grimodex-db/src/agent_writes.rs", "bump_event_version_in_tx", "UPDATE", 1),
         ("grimodex-db/src/chronicle.rs", "set_event_participants", "UPDATE", 1),
         ("grimodex-db/src/chronicle_bulk.rs", "update_event_to_fields", "UPDATE", 2),
         ("grimodex-db/src/narrative_extraction/temporal_operations.rs", "apply_event_metadata_patch_in_tx", "UPDATE", 1),
@@ -1502,6 +1574,9 @@ fn chronicle_event_write_inventory() {
         // Explicit replay and restore exclusions.
         ("grimodex-db/src/agent_writes.rs", "apply_event_snapshot", "INSERT", 1),
         ("grimodex-db/src/agent_writes.rs", "restore_event_update_snapshot", "UPDATE", 1),
+        // 3b: a restored Event Codex reference (primary or location). It advances the
+        // Event version (next_event_replay_version) and its UPDATE is guarded by the base version.
+        ("grimodex-db/src/agent_writes.rs", "restore_event_reference_in_tx", "UPDATE", 1),
         ("grimodex-db/src/narrative_extraction/temporal_operations.rs", "restore_event_chronicle_patch", "UPDATE", 1),
         // Seed and migration.
         // CED/1 I2・I3: fills missing dates; not a user write (no version bump).
@@ -1761,6 +1836,11 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
     assert_eq!(
         literal,
         vec![
+            // W1 repairs a missing binding only for a restored POV, without inheritance.
+            (
+                "src-tauri/crates/grimodex-db/src/domain_writes.rs",
+                "tree_node_patch_in_tx"
+            ),
             (
                 "src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs",
                 "seed_catalog_and_authorities"

@@ -37,7 +37,7 @@ const detailSchema = () => (schema ??= getSchema(getDetailEditorExtensions()));
 
 /** 毎 render の新しい配列は editor の設定し直しを起こすので、1 度だけ作る。 */
 export function getDetailEditorExtensions(): Extensions {
-  extensions ??= getEditorExtensions()
+  extensions ??= getEditorExtensions({ scene: false })
     .filter((extension) => !DETAIL_REMOVED_EXTENSIONS.has(extension.name))
     .map((extension) => {
       // ビートは node を残し、中央のメニュー（NodeView）だけを外して素の表示にする。
@@ -79,10 +79,16 @@ export function checkDetailDocument(content: object): DetailContent {
  */
 export function readDetailContent(
   raw: string | null | undefined,
+  kind?: "snippet",
 ): DetailContent {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string" && content.type === "doc") {
     return checkDetailDocument(content);
   }
-  return { readable: true, content: readStoredBody(raw) };
+  return { readable: true, content: readStoredBody(raw, kind) };
+}
+
+/** チャットや選択範囲から保存した断片には、タグで始まる平文もある。 */
+export function readSnippetDetailContent(raw: string): DetailContent {
+  return readDetailContent(raw, "snippet");
 }

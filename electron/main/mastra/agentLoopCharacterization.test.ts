@@ -4,10 +4,15 @@ vi.mock("../../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/features/chat/agent/toolTurnCache.js")>()),
-  beginAgentToolTurn: () => undefined,
-}));
+vi.mock(
+  "../../../src/features/chat/agent/toolTurnCache.js",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("../../../src/features/chat/agent/toolTurnCache.js")
+    >()),
+    beginAgentToolTurn: () => undefined,
+  }),
+);
 
 import type { AiAuditEventInput } from "../../shared/aiAuditEvents.js";
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
@@ -31,7 +36,10 @@ import {
   type MastraAgentTurnInput,
 } from "./agentRuntime.js";
 import { createMastraAgentTools } from "./agentToolAdapter.js";
-import { loadMastraForTest } from "./agentModel.testSupport.js";
+import {
+  loadMastraForTest,
+  summaryMemoryFixture,
+} from "./agentModel.testSupport.js";
 import {
   restoreDurableMastraHistory,
   type SavedMastraStep,
@@ -1495,7 +1503,13 @@ describe("T-a runtime tool adapter", () => {
 
   it("同じ会話の記憶は前の質問を含み、指示文に添えた関係の道は含まない", async () => {
     const history = new Map<string, { id: string }>();
+    // 保存した行を次の回に送るのは、要約が働く回。
+    const { summary, backend: observations } = summaryMemoryFixture({
+      route: ROUTE,
+      audit: auditHarness().audit,
+    });
     const memoryOwner = new MemoryRuntimeOwner({
+      ...observations,
       memoryResourceRead: async () => '{"id":"resource"}',
       memoryThreadRead: async () =>
         '{"id":"thread","resourceId":"resource","title":"test"}',
@@ -1505,7 +1519,7 @@ describe("T-a runtime tool adapter", () => {
         messages: { id: string }[];
       }) => {
         for (const row of messages) history.set(row.id, row);
-        return JSON.stringify(messages);
+        return JSON.stringify({ messages });
       },
       memoryMessageRead: async () =>
         JSON.stringify({
@@ -1534,6 +1548,7 @@ describe("T-a runtime tool adapter", () => {
                   backend,
                   projectId: "project",
                   chatSessionId: "thread",
+                  summary,
                 },
               },
             ),
@@ -1541,7 +1556,9 @@ describe("T-a runtime tool adapter", () => {
       );
     const path = "ソラとヒナは友人。";
     await run(`system\n<codex_entries>${path}</codex_entries>`, "最初の質問");
-    await run("system", "次の質問");
+    await expect(run("system", "次の質問")).resolves.toEqual({
+      memorySaved: true,
+    });
     expect(sent).toHaveLength(2);
     expect(JSON.stringify(sent[0])).toContain(path);
     expect(JSON.stringify(sent[1].messages)).toContain("最初の質問");
@@ -1550,7 +1567,8 @@ describe("T-a runtime tool adapter", () => {
 
   it("U2c: memory turns keep provider IDs in storage, sends and audit", async () => {
     const memoryMessageWrite = vi.fn(
-      async ({ messages }: { messages: unknown[] }) => JSON.stringify(messages),
+      async ({ messages }: { messages: unknown[] }) =>
+        JSON.stringify({ messages }),
     );
     const memory = new MemoryRuntimeOwner({
       memoryMessageWrite,
@@ -1618,10 +1636,11 @@ describe("T-a runtime tool adapter", () => {
     }
   });
 
-  it("executes a selected tool, derives the step limit, caps its result, and reports the original token count", async () => {
+  it("executes a selected tool, derives the step limit, caps its result, and reports the token count of the capped text", async () => {
     const sent: AgentWireArgs[] = [];
     const events: unknown[] = [];
     const resultText = JSON.stringify("abcdefghijklmno");
+    const cappedText = '"abcd...[truncated: 元 17 tokens]';
     const binding: MastraAgentToolBinding = {
       name: "search_events",
       description: "selected owner description",
@@ -1675,7 +1694,7 @@ describe("T-a runtime tool adapter", () => {
         {
           toolCallId: "call-1",
           toolName: "search_events",
-          tokens: 123,
+          tokens: cappedText.length,
           summary: "found",
         },
       ],
@@ -1685,7 +1704,7 @@ describe("T-a runtime tool adapter", () => {
     );
     expect(toolResult).toMatchObject({
       role: "tool_result",
-      content: '"abcd...[truncated: 元 17 tokens]',
+      content: cappedText,
       isError: false,
     });
   });
@@ -1874,6 +1893,148 @@ describe("T-a runtime tool adapter", () => {
       isError: true,
     });
   });
+
+  it.each([
+    {
+      name: "読めない呼び出しと読める呼び出しが混ざる",
+      stopReason: "tool_use",
+      executed: ["good", "same"],
+      sends: 3,
+    },
+    {
+      name: "長さの上限で切れた",
+      stopReason: "length",
+      executed: [],
+      sends: 1,
+    },
+    {
+      name: "内容の制限で切れた",
+      stopReason: "content_filter",
+      executed: [],
+      sends: 1,
+    },
+    {
+      name: "提供元が途中で失敗した",
+      stopReason: "error",
+      executed: [],
+      sends: 1,
+    },
+  ])(
+    "$name応答の道具を、旧い loop と同じに扱う",
+    async ({ stopReason, executed, sends }) => {
+      const legacy = await vi.importActual<{
+        runAgentLoop(options: never): Promise<{ finalText: string }>;
+      }>("../../../src/features/chat/agent/agentLoop");
+      const name = "search_events";
+      const call = (id: string, query: string) => ({
+        type: "tool_use" as const,
+        id,
+        name,
+        input: { query },
+      });
+      // 提供元が次の応答で同じ ID を使っても、前の応答の断りを引き継がない。
+      const replies = (): AgentWireResponse[] => [
+        {
+          blocks: [
+            { type: "text", content: "途中の本文" },
+            {
+              type: "tool_use",
+              id: "same",
+              name,
+              input: {},
+              inputUnreadable: true,
+            },
+            call("good", "a"),
+          ],
+          stopReason,
+        },
+        { blocks: [call("same", "b")], stopReason: "tool_use" },
+        response("end_turn"),
+      ];
+      const toolResults = (messages: readonly unknown[]) =>
+        messages.filter(
+          (message) => (message as { role?: unknown }).role === "tool_result",
+        );
+
+      const sent: AgentWireArgs[] = [];
+      const mainExecuted: unknown[] = [];
+      const { audit, events } = auditHarness(true);
+      const mainReplies = replies();
+      const binding: MastraAgentToolBinding = {
+        name,
+        description: "probe",
+        async execute(args, { toolCallId }) {
+          mainExecuted.push([toolCallId, args]);
+          return { text: "ok", summary: "ok", tokensUsed: 1 };
+        },
+      };
+      await createMastraAgentRuntime().runTurn(
+        toolTurnInput(
+          async (args) => {
+            sent.push(structuredClone(args));
+            return mainReplies[sent.length - 1]!;
+          },
+          {
+            audit,
+            bindings: [binding],
+            toolDefinitions: [TOOL_SNAPSHOT],
+            maxToolCalls: 10,
+            maxUserQuestions: 1,
+            tokenBudget: 1000,
+            countTokens: (text) => text.length,
+          },
+        ),
+      );
+
+      const legacySent: unknown[][] = [];
+      const legacyExecuted: unknown[] = [];
+      const legacyReplies = replies();
+      await legacy.runAgentLoop({
+        messages: [{ role: "user", content: "start" }],
+        tools: [{ name }],
+        tokenBudget: 1000,
+        maxToolCalls: 10,
+        maxUserQuestions: 1,
+        sendToLLM: async (messages: unknown[]) => {
+          legacySent.push(structuredClone(messages));
+          return legacyReplies[legacySent.length - 1]!;
+        },
+        executeTool: async (
+          toolName: string,
+          toolCallId: string,
+          args: unknown,
+        ) => {
+          legacyExecuted.push([toolCallId, args]);
+          return {
+            name: toolName,
+            toolCallId,
+            content: null,
+            summary: "ok",
+            tokensUsed: 1,
+          };
+        },
+        onProgress: () => undefined,
+        onTextChunk: () => undefined,
+        callLimitMessage: "calls",
+        tokenBudgetMessage: "tokens",
+        userQuestionLimitMessage: "questions",
+      } as never);
+
+      expect(mainExecuted).toEqual(legacyExecuted);
+      expect(mainExecuted.map((entry) => (entry as unknown[])[0])).toEqual(
+        executed,
+      );
+      expect(sent).toHaveLength(sends);
+      expect(legacySent).toHaveLength(sends);
+      expect(toolResults(sent.at(-1)!.messages)).toEqual(
+        toolResults(legacySent.at(-1)!),
+      );
+      // 印は、次の送信にも監査にも残さない。
+      expect(JSON.stringify([sent, legacySent, events])).not.toContain(
+        "inputUnreadable",
+      );
+    },
+  );
 
   it("caps thrown and unavailable tool errors like the legacy loop", async () => {
     const legacy = await vi.importActual<{

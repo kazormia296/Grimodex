@@ -54,6 +54,7 @@ export type MastraAgentTurnStartOutcome =
       /** The adapter's raw `AgentWireResponse`; the caller checks it (MP-4). */
       readonly response: Readonly<Record<string, unknown>>;
       readonly loopResult: MastraAgentTurnLoopResult | null;
+      readonly memorySaved?: boolean;
     }
   | {
       readonly kind: "context-window-exceeded";
@@ -150,7 +151,9 @@ const mainWriteCompletionTools = new Set<string>(
 /** Starts a turn; settles when the turn does. */
 export async function startMastraAgentTurn(
   // writerSessionId はこの wrapper が付ける（呼び手は渡さない）。
-  request: Omit<MastraAgentTurnStartRequest, "writerSessionId">,
+  request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> & {
+    readonly sessionVisible: boolean;
+  },
   beforeDispatch?: () => boolean,
 ): Promise<MastraAgentTurnStartOutcome> {
   const cancelled = Symbol();
@@ -208,16 +211,30 @@ export async function startMastraAgentTurn(
     executionId: answer.executionId,
     response: answer.response,
     loopResult: answer.loopResult ?? null,
+    memorySaved: answer.memorySaved,
   };
 }
 
 /** Stops a turn after its current step. An unknown or finished turn is `found: false`. */
-export async function cancelMastraAgentTurn(
+export function cancelMastraAgentTurn(
+  request: Pick<MastraAgentTurnCancelRequest, "turnId">,
+): Promise<MastraAgentTurnCancelOutcome> {
+  return controlMastraTurn({ turnId: request.turnId });
+}
+
+export function updateMastraTurnVisibility(
+  turnId: string,
+  sessionVisible: boolean,
+) {
+  return controlMastraTurn({ turnId, sessionVisible });
+}
+
+async function controlMastraTurn(
   request: MastraAgentTurnCancelRequest,
 ): Promise<MastraAgentTurnCancelOutcome> {
   const raw = await invokeMastraAgentTurnControl<unknown>(
     "mastra_agent_turn_cancel",
-    { turnId: request.turnId },
+    { ...request },
   );
   const answer = parseMastraAgentTurnCancelResult(raw);
   if (answer === null) return { kind: "invalid-response" };

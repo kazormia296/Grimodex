@@ -25,6 +25,25 @@ fn day(conn: &Connection, id: &str) -> Result<i64> {
 }
 
 #[test]
+fn forward_repairs_skip_only_fully_undated_rows_without_an_origin() -> Result<()> {
+    let db = crate::test_support::current_schema_memory()?;
+    let conn = db.lock()?;
+    conn.execute_batch(
+        "INSERT INTO projects(id) VALUES ('p');
+         INSERT INTO events(id, project_id, precision, date_origin) VALUES
+             ('old', 'p', 'exact', NULL), ('new', 'p', 'unknown', NULL),
+             ('marked', 'p', 'unknown', 'app-provisional');
+         INSERT INTO events(id, project_id, start_time) VALUES ('partial', 'p', 10);",
+    )?;
+    let ids = BTreeSet::from(["old", "new", "marked", "partial"]);
+    let repairs = update_date_repairs(&conn, "p", &ids)?;
+    assert_eq!(repairs.len(), 2);
+    assert!(matches!(repairs["marked"], DateRepair::Provisional(11)));
+    assert!(matches!(repairs["partial"], DateRepair::StartGranularity(_)));
+    Ok(())
+}
+
+#[test]
 fn orders_per_project_and_only_writes_dates_and_write_clock() -> Result<()> {
     let db = crate::test_support::current_schema_memory()?;
     let conn = db.lock()?;
@@ -91,6 +110,7 @@ fn orders_per_project_and_only_writes_dates_and_write_clock() -> Result<()> {
             "end_minute",
             "end_granularity",
             "start_time",
+            "date_origin",
             "start_minute",
             "start_granularity",
             "precision"
@@ -101,7 +121,8 @@ fn orders_per_project_and_only_writes_dates_and_write_clock() -> Result<()> {
              (id='dated' AND start_granularity='day' AND precision='approx' AND end_time=120 AND end_granularity='none')
           OR (id='minute' AND start_granularity='time' AND start_minute=15 AND precision='exact')
           OR (id='first' AND start_granularity='day' AND start_minute IS NULL AND precision='unknown'
-                    AND end_time IS NULL AND end_minute IS NULL AND end_granularity='none')",
+                    AND end_time IS NULL AND end_minute IS NULL AND end_granularity='none'
+                    AND date_origin='app-provisional')",
         [], |r|r.get::<_,i64>(0))?,3);
     assert_eq!(original, snapshot(&conn, metadata)?);
     assert_eq!(original_end, snapshot(&conn, legacy_end)?);
@@ -161,7 +182,7 @@ fn skips_unexpected_rows_and_leaves_them_unchanged() -> Result<()> {
         ]
     );
     assert_eq!(report.changed.len(), 3);
-    assert_eq!(report.changed[0].changed_columns, ["start_time"]);
+    assert_eq!(report.changed[0].changed_columns, ["start_time", "date_origin"]);
     assert_eq!(day(&conn, "ok")?, 91);
     // The out-of-range day of `huge` is not counted as the latest day.
     assert_eq!(day(&conn, "x")?, 11);

@@ -72,7 +72,6 @@ const participants: readonly ProjectLifecycleParticipant[] = [
     id: "global-history",
     reset: () => useGlobalHistoryStore.getState().clear(),
   },
-  { id: "tabs", reset: () => useTabStore.getState().resetForProject() },
   {
     id: "chat-history",
     reset: () => useChatHistoryStore.getState().resetForProject(),
@@ -143,6 +142,7 @@ const participants: readonly ProjectLifecycleParticipant[] = [
   { id: "command-panel", reset: () => usePanelStore.getState().reset() },
   { id: "results-panel", reset: () => useResultsPanelStore.getState().reset() },
   { id: "lint", reset: () => useLintStore.getState().clear() },
+  { id: "lint-scan", reset: () => useLintStore.getState().clearProjectScan() },
   {
     id: "term-dictionary",
     reset: () => useTermDictionaryStore.getState().resetForProject(),
@@ -171,6 +171,16 @@ const participants: readonly ProjectLifecycleParticipant[] = [
       );
       return () => applyTreeHydration(snapshot);
     },
+  },
+  {
+    id: "tabs",
+    // 同期リセットの直前に旧作品の配置を確定する。作業場の交換後は再保存しない。
+    prepareCritical: ({ workspaceOpenRevision }) => {
+      if (workspaceOpenRevision === undefined) {
+        return useTabStore.getState().flushPendingTabState();
+      }
+    },
+    reset: () => useTabStore.getState().resetForProject(),
   },
   {
     id: "chat-active-scene",

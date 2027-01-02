@@ -1354,6 +1354,9 @@ export const codexRelations = sqliteTable(
     sourceMapEdgeId: text("source_map_edge_id"),
     createdAt: text("created_at").notNull().$defaultFn(nowInstantString),
     updatedAt: text("updated_at").notNull().$defaultFn(nowInstantString),
+    // 関係の分類。項目の種別ではない。
+    category: text("category"),
+    categorySource: text("category_source", { enum: ["ai", "human"] }),
   },
   (table) => [
     index("idx_codex_relations_project").on(table.projectId),
@@ -1423,6 +1426,34 @@ export const plotThreadSceneLinks = sqliteTable(
   ],
 );
 
+// 作者の予定。書き込みは専用 IPC のみ。
+export const plotThreadPlans = sqliteTable(
+  "plot_thread_plans",
+  {
+    id: text("id").primaryKey(),
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => plotThreads.id, { onDelete: "cascade" }),
+    note: text("note").notNull().default(""),
+    phaseType: text("phase_type").$type<PlotPhaseType>(),
+    afterNodeId: text("after_node_id").references(() => treeNodes.id, {
+      onDelete: "set null",
+    }),
+    sortOrder: text("sort_order").notNull(),
+    version: integer("version").notNull().default(0),
+    createdAt: text("created_at").notNull().$defaultFn(nowInstantString),
+    updatedAt: text("updated_at").notNull().$defaultFn(nowInstantString),
+  },
+  (table) => [
+    index("idx_plot_thread_plans_thread").on(
+      table.threadId,
+      table.sortOrder,
+      table.id,
+    ),
+  ],
+);
+
+export type PlotThreadPlan = typeof plotThreadPlans.$inferSelect;
 export type PlotThread = typeof plotThreads.$inferSelect;
 export type NewPlotThread = typeof plotThreads.$inferInsert;
 export type PlotThreadSceneLink = typeof plotThreadSceneLinks.$inferSelect;
@@ -1547,6 +1578,7 @@ export const events = sqliteTable(
     endGranularity: text("end_granularity").notNull().default("none"),
     // 'exact' | 'approx' | 'unknown'（CHECK は SQL 側）。日付の確度。
     precision: text("precision").notNull().default("exact"),
+    dateOrigin: text("date_origin"),
     // 'generic' | 'birth' | 'death'。birth は年齢計算の基準点。
     kind: text("kind").notNull().default("generic"),
     // AI 秘匿（伏線 foreshadows.secret と同 idiom・reveal アンカー方式）。
@@ -1602,6 +1634,7 @@ export const sceneEvents = sqliteTable(
       .notNull()
       .references(() => events.id, { onDelete: "cascade" }),
     incarnationToken: text("incarnation_token").notNull().default(""),
+    kind: text("kind").notNull().default("unclassified"),
   },
   (table) => [
     primaryKey({ columns: [table.sceneId, table.eventId] }),

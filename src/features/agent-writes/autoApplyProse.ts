@@ -1,7 +1,11 @@
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { EditorState } from "@tiptap/pm/state";
+import { loadAuthorshipSpans } from "@/features/attribution/api";
+import { prepareAuthorshipFallback } from "@/features/editor/anchorLoads";
+import { addMissingForeshadowMarks } from "@/features/editor/document/sceneSidecars";
 import { getEditorExtensions } from "@/features/editor/extensions";
+import { loadForeshadowAnchors } from "@/features/foreshadow/saveAnchors";
 import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
@@ -15,6 +19,11 @@ import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  codexMentionIds,
+  codexMentionText,
+  isCodexMentionAttrs,
+} from "@/features/codex/context/codexMentionText";
 import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
 import { isElectron } from "@/lib/shell";
 import { IpcInvokeError } from "@/lib/tauri";
@@ -48,11 +57,14 @@ export type AnchorResolve =
  * the position before/after it. Zero or multiple matches → an error (the caller
  * must NOT guess; it leaves the proposal for manual review). Block boundaries
  * are valid insertion points for the block paragraphs the applier builds.
+ * `blockText` only decides which block matches; the position always comes from
+ * the document itself.
  */
 export function resolveAnchorInsertPos(
   doc: ProseMirrorNode,
   anchorText: string,
   position: "before" | "after",
+  blockText: (block: ProseMirrorNode) => string = (block) => block.textContent,
 ): AnchorResolve {
   const needle = anchorText.trim();
   if (!needle) return { error: "anchor-not-found" };
@@ -60,7 +72,7 @@ export function resolveAnchorInsertPos(
   let offset = 0;
   let size = 0;
   doc.forEach((node, nodeOffset) => {
-    if (node.textContent.includes(needle)) {
+    if (blockText(node).includes(needle)) {
       count += 1;
       offset = nodeOffset;
       size = node.nodeSize;
@@ -69,6 +81,87 @@ export function resolveAnchorInsertPos(
   if (count === 0) return { error: "anchor-not-found" };
   if (count > 1) return { error: "anchor-ambiguous" };
   return { pos: position === "before" ? offset : offset + size };
+}
+
+/** 段落の文を、Codex の言及を「@今の名前」にして読む。`names` に無い項目は空。 */
+function blockTextWithMentionNames(
+  names: ReadonlyMap<string, string>,
+): (block: ProseMirrorNode) => string {
+  return (block) =>
+    block.textBetween(0, block.content.size, "", (leaf) =>
+      leaf.type.name === "mention"
+        ? codexMentionText(String(leaf.attrs.id ?? ""), names)
+        : (leaf.type.spec.leafText?.(leaf) ?? ""),
+    );
+}
+
+/** Codex 以外（場面・ノート）の言及があるか。今の題を引かないので、名前入りの文を作れない。 */
+function hasOtherMention(doc: ProseMirrorNode): boolean {
+  let found = false;
+  doc.descendants((node) => {
+    if (node.type.name === "mention" && !isCodexMentionAttrs(node.attrs))
+      found = true;
+    return !found;
+  });
+  return found;
+}
+
+/**
+ * 外部の AI が読んだ本文と同じ条件の、項目の今の名前。外部の AI は場面ごとの Phase を通さずに
+ * 読むので、この場面の Phase でだけ見せる項目（`released`）は空のままにする。
+ * 読めない時は null。
+ */
+async function currentMentionNames(
+  ids: readonly string[],
+  projectId: string,
+  sceneId: string,
+): Promise<ReadonlyMap<string, string> | null> {
+  try {
+    const [{ readCodexNames }, { resolveCodexForAi }, { db }] =
+      await Promise.all([
+        import("@/../electron/shared/readDomain/core/chronicleReaders"),
+        import("@/features/codex/context/codexHiddenFromAi"),
+        import("@/db/client"),
+      ]);
+    const { names } = await readCodexNames(db, projectId);
+    const { texts } = await resolveCodexForAi({
+      entryIds: ids,
+      projectId,
+      sceneId,
+    });
+    const visible = new Map<string, string>();
+    for (const [id, text] of texts) {
+      const name = names.get(id);
+      if (name && !text.released) visible.set(id, name);
+    }
+    return visible;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 錨が当たりうる段落の数。今の本文で当たる段落と、言及を今の名前にした文で当たる段落
+ * （「@」の有無は問わない）を合わせて数える。入る場所を決めるのには使わない。
+ */
+function countPossibleAnchorBlocks(
+  doc: ProseMirrorNode,
+  anchorText: string,
+  names: ReadonlyMap<string, string>,
+): number {
+  const blockText = blockTextWithMentionNames(names);
+  const needle = anchorText.trim();
+  const looseNeedle = needle.replaceAll("@", "");
+  let count = 0;
+  doc.forEach((block) => {
+    if (
+      block.textContent.includes(needle) ||
+      blockText(block).replaceAll("@", "").includes(looseNeedle)
+    ) {
+      count += 1;
+    }
+  });
+  return count;
 }
 
 let cachedSchema: Schema | null = null;
@@ -226,9 +319,47 @@ export async function autoApplyProseProposal(
     }
   }
 
+  // 錨の位置を決める。まず今の本文で探し、見つからない時だけ、言及を今の名前にした文で探す。
+  // 今の本文で 1 か所に決まっても、AI が読んだ文では別の段落にも当たりうる時は止める。
+  const resolveAnchor = async (
+    doc: ProseMirrorNode,
+    anchor: string,
+    projectId: string,
+  ): Promise<AnchorResolve> => {
+    const position = proposal.anchorPosition ?? "after";
+    const first = resolveAnchorInsertPos(doc, anchor, position);
+    if ("error" in first && first.error === "anchor-ambiguous") return first;
+    // 場面の言及の題は引かないので、AI が読んだ文での当たりを数えられない。
+    if (hasOtherMention(doc)) {
+      return "error" in first ? first : { error: "anchor-ambiguous" };
+    }
+    const mentionIds = codexMentionIds(doc);
+    if (mentionIds.length === 0) return first;
+    const names = await currentMentionNames(mentionIds, projectId, sceneId);
+    if (!("error" in first)) {
+      // 名前を読めない時は数え直せないので、無人では書かない。
+      return names && countPossibleAnchorBlocks(doc, anchor, names) <= 1
+        ? first
+        : { error: "anchor-ambiguous" };
+    }
+    if (!names) return first;
+    return resolveAnchorInsertPos(
+      doc,
+      anchor,
+      position,
+      blockTextWithMentionNames(names),
+    );
+  };
+
   // 読んだ本文に提案を足した次の本文を作る。当て直しでは読み直した本文に作り直す。
-  const plan = (raw: string) => {
-    const doc = buildDoc(schema, raw);
+  const plan = async ({
+    content,
+    projectId,
+  }: {
+    content: string;
+    projectId: string;
+  }) => {
+    const doc = buildDoc(schema, content);
     // Fail safe: never replace unreadable-but-present prose with an empty doc.
     if (!doc) return { reason: "content-unparseable" } as const;
 
@@ -237,16 +368,15 @@ export async function autoApplyProseProposal(
     // matches — never guess where to splice an unattended write).
     let insertPos: number;
     if (anchored) {
-      const resolved = resolveAnchorInsertPos(
-        doc,
-        anchorText!,
-        proposal.anchorPosition ?? "after",
-      );
+      const resolved = await resolveAnchor(doc, anchorText!, projectId);
       if ("error" in resolved) return { reason: resolved.error };
       insertPos = resolved.pos;
     } else {
       insertPos = doc.content.size;
     }
+    // 途中の保存を版の条件で検出できるよう、作者と伏線の行は本文と版より後に読む。
+    const spans = await loadAuthorshipSpans(sceneId);
+    const foreshadowMarks = await loadForeshadowAnchors(sceneId);
 
     // Build the prose as new paragraph node(s) with the `authorship`
     // (source='ai') mark BAKED INTO the text nodes. Marking by node construction —
@@ -270,10 +400,16 @@ export async function autoApplyProseProposal(
 
     const state = EditorState.create({ schema, doc });
     const tr = state.tr;
+    // 元の位置に印を重ねる手順も、段落の挿入と一緒に再生できるようにする。
+    prepareAuthorshipFallback(doc, spans)?.(tr);
+    addMissingForeshadowMarks(tr, foreshadowMarks);
     tr.insert(insertPos, paragraphs);
     return { tr, nextDoc: state.apply(tr).doc };
   };
-  let next = plan(read.content);
+  let next = await plan(read);
+  if (!isAuthoritative()) {
+    return { applied: false, reason: "authority-changed" };
+  }
   if ("reason" in next) return { applied: false, reason: next.reason! };
 
   const hasPendingInlineAi = () => {
@@ -287,9 +423,6 @@ export async function autoApplyProseProposal(
         ))
     );
   };
-  if (!isAuthoritative()) {
-    return { applied: false, reason: "authority-changed" };
-  }
   if (hasPendingInlineAi()) {
     return { applied: false, reason: "inline-ai-pending" };
   }
@@ -335,11 +468,11 @@ export async function autoApplyProseProposal(
     }
     read = await readScene();
     if (!read) return { applied: false, reason: "authority-changed" };
-    next = plan(read.content);
-    if ("reason" in next) return { applied: false, reason: next.reason! };
+    next = await plan(read);
     if (!isAuthoritative()) {
       return { applied: false, reason: "authority-changed" };
     }
+    if ("reason" in next) return { applied: false, reason: next.reason! };
     if (hasPendingInlineAi()) {
       return { applied: false, reason: "inline-ai-pending" };
     }

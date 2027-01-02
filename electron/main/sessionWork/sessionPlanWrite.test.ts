@@ -801,10 +801,12 @@ describe("sameResponseDoneRefusals (受入れ 7)", () => {
     ).toEqual([1, 3]);
   });
 
-  it("names exactly the two proposal tools", () => {
+  it("names exactly the three proposal tools", () => {
     expect([...SESSION_PLAN_PROPOSAL_TOOL_NAMES].sort()).toEqual([
       "propose_scene_body",
       "propose_setting_change",
+      "show_figure",
+      "show_page",
     ]);
   });
 

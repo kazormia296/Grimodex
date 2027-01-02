@@ -1,10 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { getSchema, type JSONContent } from "@tiptap/core";
-import type { Schema } from "@tiptap/pm/model";
-import StarterKit from "@tiptap/starter-kit";
-import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
-import { AuthorshipCodeBlock } from "@/features/attribution/AuthorshipCodeBlock";
+import type { JSONContent } from "@tiptap/core";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import {
@@ -32,8 +28,13 @@ import {
   readDetailContent,
   type DetailContent,
 } from "@/features/editor/detailEditorExtensions";
+import {
+  detailTextExtensions,
+  getDetailTextSchema,
+} from "@/features/codex/detailTextSchema";
 import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
+import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
 import {
   createLoadedMiniEditorTimelapseAuthority,
@@ -71,6 +72,8 @@ interface CodexContentEditorProps {
   compact?: boolean;
   /** 別窓が同一 entry を編集中 → read-only（advisory lock）。 */
   readOnly?: boolean;
+  /** 継承の選択待ち。選択したら新しい履歴で作り直す。 */
+  copyLocked?: boolean;
   /** 中央がこの本文を持つ間は、保存・写し・ゴミ箱の挿入先の登録をしない。 */
   writeBlocked?: boolean;
   /**
@@ -86,8 +89,6 @@ interface CodexContentEditorProps {
    */
   basic?: boolean;
 }
-
-let basicSchema: Schema | null = null;
 
 /**
  * 素の欄の読み方。本文の doc の JSON はこれまでどおり。ほかは中央と同じ読み方にし、
@@ -106,19 +107,12 @@ function readBasicContent(raw: string): DetailContent {
   }
   const content = readStoredBody(raw) as JSONContent;
   try {
-    basicSchema ??= getSchema(basicExtensions());
-    basicSchema.nodeFromJSON(content).check();
+    getDetailTextSchema().nodeFromJSON(content).check();
     return { readable: true, content };
   } catch {
     return { readable: false };
   }
 }
-
-const basicExtensions = () => [
-  StarterKit.configure({ codeBlock: false }),
-  AuthorshipCodeBlock,
-  AuthorshipMark,
-];
 
 export function CodexContentEditor({
   content,
@@ -131,6 +125,7 @@ export function CodexContentEditor({
   externalContent,
   compact = false,
   readOnly = false,
+  copyLocked = false,
   basic = false,
   writeBlocked = false,
   centerClaimEntryId,
@@ -209,7 +204,18 @@ export function CodexContentEditor({
 
   const editor = useEditor(
     {
-      extensions: basic ? basicExtensions() : getDetailEditorExtensions(),
+      ...(copyLocked ? { editable: false } : {}),
+      extensions: copyLocked
+        ? [
+            ...getDetailEditorExtensions(),
+            createEditorProjectionGuardExtension(
+              { current: false },
+              isApplyingExternalUpdate,
+            ),
+          ]
+        : basic
+          ? detailTextExtensions()
+          : getDetailEditorExtensions(),
       content: initialContent,
       onCreate: () => {
         loadedTimelapseAuthorityRef.current = timelapseAuthority;
@@ -267,7 +273,7 @@ export function CodexContentEditor({
       : null;
   useLicenseEditableSync(
     editor,
-    readOnly || unreadable,
+    readOnly || unreadable || copyLocked,
     loadedFenceDocumentKey,
     loadedFenceProjectId,
   );

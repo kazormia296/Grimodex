@@ -21,39 +21,41 @@ function buildDecorations(doc: ProseMirrorNode): DecorationSet {
 
   doc.descendants((node, pos) => {
     if (!node.isText) return;
-    const mark = node.marks.find((m) => m.type.name === "peAnnotation");
-    if (!mark) return;
+    // 入れ子の注釈は同じ文字に複数の印が付くので、印ごとに下線を出す。
+    for (const mark of node.marks) {
+      if (mark.type.name !== "peAnnotation") continue;
 
-    const category = (mark.attrs.category as string) ?? "";
-    const severity = (mark.attrs.severity as string) ?? "warning";
-    const status = (mark.attrs.status as string) ?? "open";
-    const live = mark.attrs.live === true;
+      const category = (mark.attrs.category as string) ?? "";
+      const severity = (mark.attrs.severity as string) ?? "warning";
+      const status = (mark.attrs.status as string) ?? "open";
+      const live = mark.attrs.live === true;
 
-    if (status === "dismissed") return;
-    // pseudo_comment (読者コメント) は「校閲の指摘」とは別レイヤーでゲートする
-    if (
-      !live &&
-      (category === "pseudo_comment" ? !showReaderComments : !showAnnotations)
-    )
-      return;
+      if (status === "dismissed") continue;
+      // pseudo_comment (読者コメント) は「校閲の指摘」とは別レイヤーでゲートする
+      if (
+        !live &&
+        (category === "pseudo_comment" ? !showReaderComments : !showAnnotations)
+      )
+        continue;
 
-    const classes = [
-      "pe-annotation",
-      `pe-annotation-${category}`,
-      `pe-annotation-severity-${severity}`,
-    ]
-      .filter(Boolean)
-      .join(" ");
+      const classes = [
+        "pe-annotation",
+        `pe-annotation-${category}`,
+        `pe-annotation-severity-${severity}`,
+      ]
+        .filter(Boolean)
+        .join(" ");
 
-    decos.push(
-      Decoration.inline(pos, pos + node.nodeSize, {
-        class: classes,
-        "data-pe-ann-id": mark.attrs.annotationId as string,
-        "data-pe-category": category,
-        "data-pe-severity": severity,
-        ...(live ? { "data-pe-live": "true" } : {}),
-      }),
-    );
+      decos.push(
+        Decoration.inline(pos, pos + node.nodeSize, {
+          class: classes,
+          "data-pe-ann-id": mark.attrs.annotationId as string,
+          "data-pe-category": category,
+          "data-pe-severity": severity,
+          ...(live ? { "data-pe-live": "true" } : {}),
+        }),
+      );
+    }
   });
 
   return DecorationSet.create(doc, decos);

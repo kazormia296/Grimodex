@@ -5,9 +5,13 @@ import {
   InlineAiPhaseBodyBlockedError,
   isAiVisibilityUnconfirmed,
 } from "./inlineAiPhaseBody";
-import { copyInlineAiSourcesToPrompt } from "./inlineAiBodySources";
+import {
+  bindInlineSendSources,
+  copyInlineAiSourcesToPrompt,
+  readInlineAiCodexSources,
+} from "./inlineAiBodySources";
 import { sendInlineAiStream } from "./inlineAiStreamLoader";
-import { getPromptCatalog } from "@/prompts/index";
+import { getEditorPrompts } from "@/prompts/index";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { serializePromptMessages } from "@/features/attribution/generationLogApi";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
@@ -19,7 +23,7 @@ export function buildSystemPrompt(
   ctx: InlineAiContext,
   lang = "ja",
 ): string {
-  return getPromptCatalog(lang).inlineAi.buildSystemPrompt(command, ctx);
+  return getEditorPrompts(lang).inlineAi.buildSystemPrompt(command, ctx);
 }
 
 export function buildUserPrompt(
@@ -27,7 +31,7 @@ export function buildUserPrompt(
   ctx: InlineAiContext,
   lang = "ja",
 ): string {
-  return getPromptCatalog(lang).inlineAi.buildUserPrompt(command, ctx);
+  return getEditorPrompts(lang).inlineAi.buildUserPrompt(command, ctx);
 }
 
 /**
@@ -50,12 +54,20 @@ export async function generateInlineAi(
   stopReason: string;
   promptText: string;
 }> {
-  const messages = [
-    { role: "system", content: buildSystemPrompt(command, context, lang) },
-    { role: "user", content: buildUserPrompt(command, context, lang) },
+  const render = (ctx: InlineAiContext) => [
+    { role: "system", content: buildSystemPrompt(command, ctx, lang) },
+    { role: "user", content: buildUserPrompt(command, ctx, lang) },
   ];
-
+  const messages = render(context);
+  let sentMessages = messages;
   copyInlineAiSourcesToPrompt(context, messages[0]);
+  const codex = readInlineAiCodexSources(context);
+  const without = codex?.without;
+  if (codex && without)
+    bindInlineSendSources(messages[0], codex, (ids) => {
+      sentMessages = render(without(ids));
+      return sentMessages;
+    });
   if (documentKey) bindInlineAiPrompt(messages, documentKey);
 
   // 機能別モデル: inline ロールが設定されていればそれを使い、未設定なら
@@ -68,6 +80,7 @@ export async function generateInlineAi(
   const cleanupRef: { fn: (() => void) | null } = { fn: null };
   let abortRequested = false;
   let dispatched = false;
+  let projectId: string | undefined;
 
   const result = await new Promise<{
     stopReason: string;
@@ -112,10 +125,11 @@ export async function generateInlineAi(
       }
     }
 
+    projectId = requireAuditProjectId(useTreeStore.getState().projectId);
     sendInlineAiStream(
       messages,
       {
-        projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+        projectId,
         pathId: "inline_ai_stream",
       },
       {
@@ -168,6 +182,7 @@ export async function generateInlineAi(
   // N4: インライン AI 生成の usage を台帳に記録する (model は設定値を採用)。
   if (!abortRequested || dispatched)
     void recordAiUsage({
+      projectId,
       surface: "inline_ai",
       tokensIn: result.inputTokens,
       tokensOut: result.outputTokens,
@@ -180,6 +195,6 @@ export async function generateInlineAi(
     // （settings.model を FE が知らないための暫定値。真値化は Phase 2）。
     model: roleModel ?? "claude-sonnet-4-6",
     stopReason: result.stopReason,
-    promptText: serializePromptMessages(messages),
+    promptText: serializePromptMessages(sentMessages),
   };
 }

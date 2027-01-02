@@ -12,6 +12,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
   install: () => Promise<void>;
 }> = [
   {
+    file: "features/chronicle/chronicleAuthorOrderTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chronicle/chronicleAuthorOrderTranslations")
+      ).ensureChronicleAuthorOrderTranslations(),
+  },
+  {
     file: "features/chronicle/chronicleChangeTranslations.ts",
     install: async () =>
       (
@@ -24,6 +31,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       (
         await import("@/features/codex/stateHistoryI18n")
       ).ensureStateHistoryTranslations(),
+  },
+  {
+    file: "features/codex/connections/connectionsTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/connections/connectionsTranslations")
+      ).ensureConnectionsTranslations(),
   },
   {
     file: "features/editor/beat/gridBeatWriteNoticeI18n.ts",
@@ -145,6 +159,18 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
     file: "features/chat/cliFailureTranslations.ts",
     install: async () => {
       await import("@/features/chat/cliFailureTranslations");
+    },
+  },
+  {
+    file: "features/chat/figure/chatFigureTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/figure/chatFigureTranslations");
+    },
+  },
+  {
+    file: "features/chat/page/chatPageTranslations.ts",
+    install: async () => {
+      await import("@/features/chat/page/chatPageTranslations");
     },
   },
   {

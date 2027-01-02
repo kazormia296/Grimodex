@@ -18,6 +18,7 @@ vi.mock("@/lib/tauri", async (importOriginal) => ({
   isTauri: () => false,
 }));
 
+import { captureImportDestination } from "./importDestination";
 import { importChatSessionsBatch } from "./importApi";
 import { chatImportNotice } from "./chatImportNotice";
 import type { ParsedChatSession } from "./novelcrafterParser";
@@ -62,7 +63,9 @@ describe("importChatSessionsBatch", () => {
       ),
     );
     const progress = vi.fn();
-    await expect(importChatSessionsBatch(sessions, progress)).resolves.toEqual({
+    await expect(
+      importChatSessionsBatch(captureImportDestination(), sessions, progress),
+    ).resolves.toEqual({
       imported: 0,
       errors: [],
       notImported: 3,
@@ -84,7 +87,9 @@ describe("importChatSessionsBatch", () => {
       (command: string, args?: Record<string, unknown>) =>
         browser.invoke(command, args),
     );
-    await expect(importChatSessionsBatch(sessions)).resolves.toEqual({
+    await expect(
+      importChatSessionsBatch(captureImportDestination(), sessions),
+    ).resolves.toEqual({
       imported: 3,
       errors: [],
       notImported: 0,

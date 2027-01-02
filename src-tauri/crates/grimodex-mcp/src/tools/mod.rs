@@ -4,6 +4,7 @@ pub mod codex;
 pub mod context;
 pub mod foreshadow;
 pub mod lint;
+pub(crate) mod mention_spans;
 pub mod project;
 pub mod scene;
 pub mod search;

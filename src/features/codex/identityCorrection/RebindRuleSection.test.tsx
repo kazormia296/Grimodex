@@ -1,18 +1,28 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import {
   buildCodexEntityProposalSafetyFlags,
   resetCodexStructureExtractionStoreForTests,
+  useCodexStructureExtractionStore,
+  type CodexStructureExtractionReviewProjection,
   type CodexEntityReviewProposal,
   type CodexReviewEvidenceQuote,
   type CodexStructureCatalogSnapshot,
 } from "../codexStructureExtractionStore";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import { useReapplyLedgerStore, workspaceKey } from "./reapplyLedgerStore";
 import RebindRuleSection from "./RebindRuleSection";
 import { ruleRow } from "./ruleRowFixture";
 
+const ledgerKey = workspaceKey("project-1", "/ws");
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   create: vi.fn(),
@@ -151,7 +161,15 @@ async function openForm() {
 describe("RebindRuleSection", () => {
   beforeEach(() => {
     resetCodexStructureExtractionStoreForTests();
-    useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+    setCurrentWorkspaceIdentity({ path: "/ws", openRevision: 1 });
+    useCodexStructureExtractionStore.getState().setProjection({
+      projectId: "project-1",
+      runId: "run-1",
+      workspacePath: "/ws",
+      openRevision: 1,
+      proposals: [],
+    } as unknown as CodexStructureExtractionReviewProjection);
+    useReapplyLedgerStore.setState(useReapplyLedgerStore.getInitialState());
     mocks.list.mockReset().mockResolvedValue([ANY_RULE]);
     mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
     mocks.supersede.mockReset().mockResolvedValue({ id: "new-rev-2" });
@@ -163,6 +181,111 @@ describe("RebindRuleSection", () => {
     mocks.ledgerAdd.mockReset().mockResolvedValue(undefined);
     mocks.ledgerRemove.mockReset().mockResolvedValue(undefined);
     mocks.ledgerList.mockReset().mockResolvedValue([]);
+  });
+
+  afterEach(() => setCurrentWorkspaceIdentity(null));
+
+  it.each(["whole", "scene"])(
+    "%s：規則を読む間に解析が替わったら、書かずに選択肢を読み直す",
+    async (mode) => {
+      renderSection();
+      await openForm();
+      fireEvent.click(
+        await screen.findByTestId(`codex-rebind-rule-mode-${mode}`),
+      );
+      mocks.list
+        .mockImplementationOnce(async () => {
+          const store = useCodexStructureExtractionStore.getState();
+          store.setProjection({ ...store.projection!, runId: "other" });
+          return [ANY_RULE];
+        })
+        .mockResolvedValue([]);
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+      );
+      expect(mocks.supersede).not.toHaveBeenCalled();
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(mocks.list).toHaveBeenCalledTimes(3);
+      expect(screen.queryByTestId("codex-rebind-rule-mode-whole")).toBeNull();
+      expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled();
+    },
+  );
+
+  it("規則の読み込み中に作品が替わったら、新しい作品の規則を表示する", async () => {
+    const view = renderSection();
+    await openForm();
+    fireEvent.click(await screen.findByTestId("codex-rebind-rule-mode-whole"));
+    mocks.list
+      .mockImplementationOnce(async () => {
+        const store = useCodexStructureExtractionStore.getState();
+        store.setProjection({ ...store.projection!, projectId: "project-2" });
+        view.rerender(
+          <RebindRuleSection
+            proposal={proposal()}
+            catalog={CATALOG}
+            projectId="project-2"
+          />,
+        );
+        return [ANY_RULE];
+      })
+      .mockImplementation(async (id) => (id === "project-2" ? [] : [ANY_RULE]));
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+    );
+    expect(mocks.supersede).not.toHaveBeenCalled();
+    expect(mocks.list).toHaveBeenLastCalledWith("project-2");
+    expect(screen.queryByTestId("codex-rebind-rule-mode-whole")).toBeNull();
+  });
+
+  it.each(["置き換え", "控え", "失敗"])(
+    "%sの応答前に作業場が替わったら続きを書かず、知らせずにフォームを保つ",
+    async (step) => {
+      renderSection();
+      await openForm();
+      fireEvent.click(
+        await screen.findByTestId("codex-rebind-rule-mode-whole"),
+      );
+      const change = () =>
+        setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
+      if (step === "控え") mocks.ledgerAdd.mockImplementationOnce(change);
+      else
+        mocks.supersede.mockImplementationOnce(async () => {
+          change();
+          if (step === "失敗") throw new Error("down");
+          return { id: "new-rev-2" };
+        });
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+      );
+      if (step !== "控え") expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+      expect(useReapplyLedgerStore.getState().pending[ledgerKey] ?? []).toEqual(
+        step === "失敗" ? [] : [{ id: "new-rev-2", kind: "learn" }],
+      );
+      expect(mocks.reapply).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+      expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled();
+      expect(mocks.list).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("場面の例外を作る間に確認画面を閉じたら、当て直さずに控える", async () => {
+    renderSection(proposal({ evidence: [quote("scene-1", "第1章")] }));
+    await openForm();
+    fireEvent.click(await screen.findByTestId("codex-rebind-rule-mode-scene"));
+    mocks.create.mockImplementationOnce(async () => {
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return { id: "scene-rule" };
+    });
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("codex-rebind-rule-submit")),
+    );
+    expect(mocks.ledgerAdd).toHaveBeenCalledExactlyOnceWith(
+      "project-1",
+      "scene-rule",
+      "learn",
+    );
+    expect(mocks.reapply).not.toHaveBeenCalled();
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("規則で結んだ提案に、［規則で結んだ］と今の結び先と［結び先を選び直す］を出す", async () => {
@@ -243,6 +366,20 @@ describe("RebindRuleSection", () => {
     fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
     await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(1));
     expect(screen.getByTestId("codex-rebind-rule-form")).toBeInTheDocument();
+  });
+
+  it("この提案だけの保存が書かれなかったら（false）、知らせず、フォームは開いたまま", async () => {
+    mocks.rebind.mockResolvedValue(false);
+    renderSection();
+    await openForm();
+    fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+    await waitFor(() => expect(mocks.rebind).toHaveBeenCalledTimes(1));
+    // 保存中の表示が解けるまで待ってから、フォームが残っていることを見る。
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-rebind-rule-submit")).toBeEnabled(),
+    );
+    expect(screen.getByTestId("codex-rebind-rule-form")).toBeInTheDocument();
+    expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
   it.each([true, false])(
@@ -328,7 +465,7 @@ describe("RebindRuleSection", () => {
     ).toHaveTextContent(
       "次の解析から、この場面だけ「ミラ・ソーン」に結びます（今の確認待ちは変わりません）。",
     );
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("この場面だけ例外（根拠の場面が 1 つの提案）：すぐ当て直して結び直す。同じ場面の例外があれば置き換える", async () => {
@@ -396,7 +533,7 @@ describe("RebindRuleSection", () => {
     expect(mocks.supersede).not.toHaveBeenCalled();
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.reapply).not.toHaveBeenCalled();
-    expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
+    expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false);
   });
 
   it("場面の例外：開いた時と押した時で「作る」が「置き換える」に変わっていたら、何も書かずに形を更新し、次に押した時に置き換える", async () => {
@@ -419,7 +556,7 @@ describe("RebindRuleSection", () => {
     fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
     await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
     await waitFor(() =>
-      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false),
+      expect(useReapplyLedgerStore.getState().busy[ledgerKey]).toBe(false),
     );
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.supersede).not.toHaveBeenCalled();
@@ -467,12 +604,12 @@ describe("RebindRuleSection", () => {
   it("実行中は二重に押せず、［やめる］でフォームを閉じられる", async () => {
     renderSection();
     await openForm();
-    useReapplyLedgerStore.getState().setBusy("project-1", true);
+    useReapplyLedgerStore.getState().setBusy(ledgerKey, true);
     expect(
       await screen.findByTestId("codex-rebind-rule-submit"),
     ).toBeDisabled();
     expect(screen.getByTestId("codex-rebind-rule-busy")).toBeInTheDocument();
-    useReapplyLedgerStore.getState().setBusy("project-1", false);
+    useReapplyLedgerStore.getState().setBusy(ledgerKey, false);
     await waitFor(() =>
       expect(screen.getByTestId("codex-rebind-rule-cancel")).not.toBeDisabled(),
     );

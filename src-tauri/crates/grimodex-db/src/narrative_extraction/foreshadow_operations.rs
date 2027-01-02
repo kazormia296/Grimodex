@@ -330,6 +330,10 @@ fn validate_items(
         !setups.is_empty() || !payoffs.is_empty(),
         "foreshadow aggregate requires at least one setup or payoff"
     );
+    anyhow::ensure!(
+        payoffs.iter().filter(|payoff| payoff.primary).count() <= 1,
+        "NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID: foreshadow aggregate has multiple primary payoffs"
+    );
 
     for setup in setups {
         anyhow::ensure!(
@@ -390,14 +394,25 @@ fn insert_children(
     payoffs: &[Payoff],
     edges: &[Edge],
     codex_entry_ids: &[String],
+    d4: bool,
 ) -> anyhow::Result<()> {
     let now = Utc::now().timestamp_millis();
     for setup in setups {
-        conn.execute(
+        // D4 proposals record their setups as AI-attributed. Other aggregate writes
+        // leave the column to its default, as master does.
+        let sql = if d4 {
+            "INSERT INTO foreshadow_setups
+                (id, foreshadow_id, scene_id, from_pos, to_pos, kind, ai_strength,
+                 ai_rationale, role, semantic_key, attribution, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ai', ?11, ?11)"
+        } else {
             "INSERT INTO foreshadow_setups
                 (id, foreshadow_id, scene_id, from_pos, to_pos, kind, ai_strength,
                  ai_rationale, role, semantic_key, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)"
+        };
+        conn.execute(
+            sql,
             params![
                 setup.setup_id,
                 root_id,
@@ -654,6 +669,7 @@ pub(crate) fn apply_create(
     project_id: &str,
     payload: &CreatePayload,
     _now: &str,
+    d4: bool,
 ) -> anyhow::Result<Result> {
     ensure_id_available(conn, project_id, &payload.foreshadow_id)?;
     validate_items(
@@ -688,6 +704,7 @@ pub(crate) fn apply_create(
         &payload.payoffs,
         &payload.support_edges,
         &payload.codex_entry_ids,
+        d4,
     )?;
     mirror_primary_payoff(conn, &payload.foreshadow_id)?;
     Ok(Result {
@@ -699,11 +716,35 @@ pub(crate) fn apply_create(
     })
 }
 
+/// 既存の主の回収の数。子表に主が無くても、親に回収の場面があれば 1 つの主として数える。
+/// 親だけに値がある状態（作者が画面で決めた場面）を、主の回収の上書きから守るため。
+fn existing_primary_payoff_count(conn: &Connection, foreshadow_id: &str) -> anyhow::Result<i64> {
+    let child_primary: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM foreshadow_payoffs
+          WHERE foreshadow_id = ?1 AND is_primary = 1",
+        params![foreshadow_id],
+        |row| row.get(0),
+    )?;
+    if child_primary > 0 {
+        return Ok(child_primary);
+    }
+    // 親に作者の回収の場面がある、または確認済みの印がある時は、主が 1 つあると数える。
+    // 場面を消して印だけが残った形でも、作者の印を黙って替えないため。
+    let author_payoff: bool = conn.query_row(
+        "SELECT payoff_scene_id IS NOT NULL OR payoff_confirmed <> 0
+           FROM foreshadows WHERE id = ?1",
+        params![foreshadow_id],
+        |row| row.get(0),
+    )?;
+    Ok(i64::from(author_payoff))
+}
+
 pub(crate) fn apply_patch(
     conn: &Connection,
     project_id: &str,
     payload: &PatchPayload,
     now: &str,
+    d4: bool,
 ) -> anyhow::Result<Result> {
     ensure_version(
         conn,
@@ -711,6 +752,19 @@ pub(crate) fn apply_patch(
         &payload.foreshadow_id,
         payload.base_version,
     )?;
+    let adds_primary = payload.add_payoffs.iter().any(|payoff| payoff.primary);
+    if adds_primary {
+        let existing_primary_count = existing_primary_payoff_count(conn, &payload.foreshadow_id)?;
+        let added_primary_count = payload
+            .add_payoffs
+            .iter()
+            .filter(|payoff| payoff.primary)
+            .count() as i64;
+        anyhow::ensure!(
+            existing_primary_count + added_primary_count <= 1,
+            "NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID: foreshadow aggregate has multiple primary payoffs"
+        );
+    }
     validate_items(
         conn,
         project_id,
@@ -728,6 +782,7 @@ pub(crate) fn apply_patch(
         &payload.add_payoffs,
         &payload.add_support_edges,
         &payload.add_codex_entry_ids,
+        d4,
     )?;
 
     let (intent, mechanism): (Option<String>, Option<String>) = conn.query_row(
@@ -777,7 +832,10 @@ pub(crate) fn apply_patch(
         changed == 1,
         "NEX_FORESHADOW_VERSION_MISMATCH: patch conflict"
     );
-    mirror_primary_payoff(conn, &payload.foreshadow_id)?;
+    // 主の回収を足した時だけ、親の回収の場面を書く。それ以外は作者の決めた値に触らない。
+    if adds_primary {
+        mirror_primary_payoff(conn, &payload.foreshadow_id)?;
+    }
     Ok(Result {
         entity_id: payload.foreshadow_id.clone(),
         version: next_version,
@@ -785,4 +843,262 @@ pub(crate) fn apply_patch(
         before_snapshot: Some(before_snapshot),
         op_kind: "patch",
     })
+}
+
+#[cfg(test)]
+mod append_payoff_scene_tests {
+    use super::*;
+    use crate::test_support::fresh_migrated_memory;
+
+    fn seed(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type) VALUES
+                ('scene-a', 'default-project', 'scene'),
+                ('scene-b', 'default-project', 'scene');
+             INSERT INTO foreshadows (id, project_id, title, created_at, updated_at)
+             VALUES ('f', 'default-project', '伏線', 1, 1);",
+        )?;
+        Ok(())
+    }
+
+    // 親の回収の場面：子表の主の行が無い（S）場合は、作者が画面で決めた状態を表す。
+    fn set_parent(conn: &Connection, scene: Option<&str>) -> anyhow::Result<()> {
+        conn.execute(
+            "UPDATE foreshadows SET payoff_scene_id = ?1, payoff_from_pos = 1,
+                payoff_to_pos = 2, payoff_confirmed = 1 WHERE id = 'f'",
+            params![scene],
+        )?;
+        Ok(())
+    }
+
+    fn add_child_primary(conn: &Connection, scene: &str) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO foreshadow_payoffs (id, foreshadow_id, scene_id, from_pos, to_pos,
+                 is_primary, attribution, semantic_key, created_at, updated_at)
+             VALUES ('pa', 'f', ?1, 1, 2, 1, 'human', 'f|' || ?1 || '|1|2', 1, 1)",
+            params![scene],
+        )?;
+        Ok(())
+    }
+
+    fn payoff(id: &str, scene: &str, primary: bool) -> Payoff {
+        Payoff {
+            payoff_id: id.to_string(),
+            scene_id: scene.to_string(),
+            from_pos: 5,
+            to_pos: 6,
+            role: "payoff".to_string(),
+            confirmed: false,
+            primary,
+            rationale: None,
+            semantic_key: None,
+        }
+    }
+
+    fn patch(payoffs: Vec<Payoff>) -> PatchPayload {
+        PatchPayload {
+            foreshadow_id: "f".to_string(),
+            hypothesis_id: "h".to_string(),
+            base_version: 0,
+            intent: None,
+            mechanism: None,
+            add_setups: Vec::new(),
+            add_payoffs: payoffs,
+            add_support_edges: Vec::new(),
+            add_codex_entry_ids: Vec::new(),
+        }
+    }
+
+    // (payoff_scene_id, payoff_from_pos, payoff_to_pos, payoff_confirmed)
+    type ParentColumns = (Option<String>, Option<i64>, Option<i64>, i64);
+    fn parent(conn: &Connection) -> anyhow::Result<ParentColumns> {
+        Ok(conn.query_row(
+            "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, payoff_confirmed
+               FROM foreshadows WHERE id = 'f'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    }
+
+    fn version_and_intent(conn: &Connection) -> anyhow::Result<(i64, Option<String>)> {
+        Ok(conn.query_row(
+            "SELECT version, intent FROM foreshadows WHERE id = 'f'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    fn payoff_row_count(conn: &Connection) -> anyhow::Result<i64> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn child_primary_count(conn: &Connection) -> anyhow::Result<i64> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM foreshadow_payoffs WHERE foreshadow_id = 'f' AND is_primary = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    // AI の追記を 1 回適用する（版は 0 のまま）。
+    fn append(conn: &Connection, payoffs: Vec<Payoff>) -> anyhow::Result<Result> {
+        apply_patch(conn, "default-project", &patch(payoffs), "2", false)
+    }
+
+    #[test]
+    fn scene_only_on_parent_survives_a_non_primary_append() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            set_parent(conn, Some("scene-b"))?;
+            let before = parent(conn)?;
+            append(conn, vec![payoff("p-new", "scene-a", false)])?;
+            assert_eq!(parent(conn)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn author_changed_scene_survives_a_non_primary_append() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            add_child_primary(conn, "scene-a")?;
+            set_parent(conn, Some("scene-b"))?;
+            let before = parent(conn)?;
+            append(conn, vec![payoff("p-new", "scene-a", false)])?;
+            assert_eq!(parent(conn)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn author_cleared_scene_stays_empty_after_a_non_primary_append() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            add_child_primary(conn, "scene-a")?;
+            // 画面で外した形：場面・範囲・確認済みを全部空にする。
+            conn.execute(
+                "UPDATE foreshadows SET payoff_scene_id = NULL, payoff_from_pos = NULL,
+                    payoff_to_pos = NULL, payoff_confirmed = 0 WHERE id = 'f'",
+                [],
+            )?;
+            let before = parent(conn)?;
+            append(conn, vec![payoff("p-new", "scene-a", false)])?;
+            assert_eq!(parent(conn)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_without_any_primary_sets_the_parent_scene() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            append(conn, vec![payoff("p-new", "scene-a", true)])?;
+            assert_eq!(parent(conn)?.0.as_deref(), Some("scene-a"));
+            assert_eq!(child_primary_count(conn)?, 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_over_an_author_scene_is_refused_and_changes_nothing() -> anyhow::Result<()>
+    {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            set_parent(conn, Some("scene-b"))?;
+            let before = parent(conn)?;
+            let (version_before, intent_before) = version_and_intent(conn)?;
+            let total_before = payoff_row_count(conn)?;
+            let err = append(conn, vec![payoff("p-new", "scene-a", true)])
+                .expect_err("a second primary must be refused");
+            assert!(err
+                .to_string()
+                .contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
+            assert_eq!(parent(conn)?, before);
+            assert_eq!(child_primary_count(conn)?, 0);
+            assert_eq!(payoff_row_count(conn)?, total_before);
+            assert_eq!(version_and_intent(conn)?, (version_before, intent_before));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_over_an_existing_child_primary_is_refused() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            add_child_primary(conn, "scene-a")?;
+            set_parent(conn, Some("scene-a"))?;
+            let before = parent(conn)?;
+            let total_before = payoff_row_count(conn)?;
+            let err = append(conn, vec![payoff("p-new", "scene-b", true)])
+                .expect_err("a second primary must be refused");
+            assert!(err
+                .to_string()
+                .contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
+            assert_eq!(child_primary_count(conn)?, 1);
+            assert_eq!(parent(conn)?, before);
+            assert_eq!(payoff_row_count(conn)?, total_before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_is_refused_when_only_the_confirmed_mark_remains() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            // 場面を削除した後の形：場面は空、確認済みの印だけが 1 のまま。
+            conn.execute(
+                "UPDATE foreshadows SET payoff_scene_id = NULL, payoff_from_pos = 1,
+                    payoff_to_pos = 2, payoff_confirmed = 1 WHERE id = 'f'",
+                [],
+            )?;
+            let before = parent(conn)?;
+            let (version_before, intent_before) = version_and_intent(conn)?;
+            let total_before = payoff_row_count(conn)?;
+            let err = append(conn, vec![payoff("p-new", "scene-a", true)])
+                .expect_err("a confirmed mark on the parent must block a primary append");
+            assert!(err
+                .to_string()
+                .contains("NEX_FORESHADOW_PRIMARY_PAYOFF_INVALID"));
+            assert_eq!(parent(conn)?, before);
+            assert_eq!(payoff_row_count(conn)?, total_before);
+            assert_eq!(version_and_intent(conn)?, (version_before, intent_before));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_primary_append_works_when_the_parent_has_no_scene_and_no_mark() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            append(conn, vec![payoff("p-new", "scene-a", true)])?;
+            assert_eq!(parent(conn)?.0.as_deref(), Some("scene-a"));
+            assert_eq!(child_primary_count(conn)?, 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn the_before_snapshot_keeps_the_author_scene_for_undo() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            seed(conn)?;
+            set_parent(conn, Some("scene-b"))?;
+            let result = append(conn, vec![payoff("p-new", "scene-a", false)])?;
+            let before = result.before_snapshot.expect("before snapshot");
+            assert_eq!(before["payoffSceneId"], "scene-b");
+            Ok(())
+        })
+    }
 }

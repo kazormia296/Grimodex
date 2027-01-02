@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 
+use grimodex_core::workspace_schema::PLOT_PHASE_TYPES;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -28,7 +29,8 @@ use crate::narrative_extraction::change_feed::{
     NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 
-const PHASE_TYPES: [&str; 5] = ["introduce", "develop", "turn", "climax", "resolve"];
+pub mod plans;
+
 const BRANCH_KINDS: [&str; 2] = ["branch", "merge"];
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -359,7 +361,7 @@ fn normalize_plot_feed_events_in_tx(
 }
 
 fn validate_phase(p: &str) -> anyhow::Result<()> {
-    if PHASE_TYPES.contains(&p) {
+    if PLOT_PHASE_TYPES.contains(&p) {
         Ok(())
     } else {
         Err(anyhow::anyhow!("invalid phase_type: {p:?}"))
@@ -395,6 +397,11 @@ where
     T: serde::Deserialize<'de>,
 {
     <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn thread_has_plans(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM plot_thread_plans WHERE thread_id = ?1")?
+        .exists([thread_id])
 }
 
 fn delete_versioned_row(
@@ -435,93 +442,118 @@ fn delete_versioned_row(
             "originalTransactionId": write_context.original_transaction_id,
         }),
     )?;
-    let id = payload.id;
-    let project_id = payload.project_id;
-    let base_version = payload.base_version;
     let request = IdempotencyRequest {
         domain: idempotency_domain,
         request_id: Some(write_context.request_id.as_str()),
         payload_hash: &payload_hash,
         conflict_marker: idempotency_conflict,
     };
-    run_atomic_plot_mutation(db, request, &project_id, |conn| {
-        let actual_project_id = project_for_plot_table(conn, table, &id)?
-            .ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
-        anyhow::ensure!(
-            actual_project_id == project_id,
-            "plot delete target belongs to another project"
-        );
-        let before = load_row(conn, table, &id)?
-            .ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
-        let delete_sql = format!("DELETE FROM {table} WHERE id = ? AND version = ?");
-        Database::execute_with_conn(
+    run_atomic_plot_mutation(db, request, &payload.project_id, |conn| {
+        delete_versioned_row_in_tx(
             conn,
-            &delete_sql,
-            &[
-                Value::String(id.clone()),
-                Value::Number(base_version.into()),
-            ],
-            "run",
-        )?;
-        if conn.changes() == 1 {
-            let (entity_kind, field_paths) = plot_entity_authority(table);
-            record_plot_field_authority(conn, &project_id, entity_kind, &id, field_paths)?;
-            let event = match table {
-                "plot_threads" => plot_root_feed_event(
-                    &id,
-                    "catalog",
-                    "delete",
-                    Some(&before),
-                    None,
-                    vec!["/".to_string()],
-                )?,
-                "plot_thread_scene_links" => plot_marker_feed_event(
-                    &id,
-                    "association",
-                    "delete",
-                    Some(&before),
-                    None,
-                    vec!["/".to_string()],
-                )?,
-                "plot_thread_branches" => plot_branch_feed_event(
-                    &id,
-                    "association",
-                    "delete",
-                    Some(&before),
-                    None,
-                    vec!["/".to_string()],
-                )?,
-                _ => unreachable!("delete table was validated above"),
-            };
-            let transaction_id = append_plot_feed(
-                conn,
-                PlotFeedAppend {
-                    project_id: &project_id,
-                    operation,
-                    entity_type,
-                    entity_id: &id,
-                    context: &write_context,
-                    cause_kind: write_context.cause_kind,
-                    origin: write_context.origin,
-                    original_transaction_id: write_context.original_transaction_id.clone(),
-                    events: vec![event],
-                },
-            )?;
-            return Ok(json!({
-                "id": id,
-                "deleted": true,
-                "maintenanceTransactionId": transaction_id,
-            }));
-        }
-        let select_sql = format!("SELECT version FROM {table} WHERE id = ?");
-        let rows =
-            Database::execute_with_conn(conn, &select_sql, &[Value::String(id.clone())], "get")?;
-        let current = rows
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
-        let current_version = current.get("version").and_then(Value::as_i64).unwrap_or(0);
-        anyhow::bail!("{conflict_marker}: expected {base_version}, found {current_version}")
+            table,
+            conflict_marker,
+            &payload,
+            &write_context,
+            operation,
+            entity_type,
+        )
     })
+}
+
+fn delete_versioned_row_in_tx(
+    conn: &Connection,
+    table: &str,
+    conflict_marker: &str,
+    payload: &PlotDeletePayload,
+    write_context: &ResolvedWriteContext,
+    operation: &str,
+    entity_type: &str,
+) -> anyhow::Result<Value> {
+    let id = &payload.id;
+    let project_id = payload.project_id.as_str();
+    let base_version = payload.base_version;
+    let actual_project_id = project_for_plot_table(conn, table, id)?
+        .ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
+    anyhow::ensure!(
+        actual_project_id == project_id,
+        "plot delete target belongs to another project"
+    );
+    let before =
+        load_row(conn, table, id)?.ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
+    if table == "plot_threads" {
+        anyhow::ensure!(
+            !thread_has_plans(conn, id)?,
+            "PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread plans changed since snapshot"
+        );
+    }
+    let delete_sql = format!("DELETE FROM {table} WHERE id = ? AND version = ?");
+    Database::execute_with_conn(
+        conn,
+        &delete_sql,
+        &[
+            Value::String(id.clone()),
+            Value::Number(base_version.into()),
+        ],
+        "run",
+    )?;
+    if conn.changes() == 1 {
+        let (entity_kind, field_paths) = plot_entity_authority(table);
+        record_plot_field_authority(conn, project_id, entity_kind, id, field_paths)?;
+        let event = match table {
+            "plot_threads" => plot_root_feed_event(
+                id,
+                "catalog",
+                "delete",
+                Some(&before),
+                None,
+                vec!["/".to_string()],
+            )?,
+            "plot_thread_scene_links" => plot_marker_feed_event(
+                id,
+                "association",
+                "delete",
+                Some(&before),
+                None,
+                vec!["/".to_string()],
+            )?,
+            "plot_thread_branches" => plot_branch_feed_event(
+                id,
+                "association",
+                "delete",
+                Some(&before),
+                None,
+                vec!["/".to_string()],
+            )?,
+            _ => unreachable!("delete table was validated above"),
+        };
+        let transaction_id = append_plot_feed(
+            conn,
+            PlotFeedAppend {
+                project_id,
+                operation,
+                entity_type,
+                entity_id: id,
+                context: write_context,
+                cause_kind: write_context.cause_kind,
+                origin: write_context.origin,
+                original_transaction_id: write_context.original_transaction_id.clone(),
+                events: vec![event],
+            },
+        )?;
+        return Ok(json!({
+            "id": id,
+            "deleted": true,
+            "maintenanceTransactionId": transaction_id,
+        }));
+    }
+    let select_sql = format!("SELECT version FROM {table} WHERE id = ?");
+    let rows = Database::execute_with_conn(conn, &select_sql, &[Value::String(id.clone())], "get")?;
+    let current = rows
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("{table} row not found: {id}"))?;
+    let current_version = current.get("version").and_then(Value::as_i64).unwrap_or(0);
+    anyhow::bail!("{conflict_marker}: expected {base_version}, found {current_version}")
 }
 
 /// 行 id の所属 project_id を引く。table は静的リテラルのみ（インジェクション無し）。
@@ -720,6 +752,9 @@ pub struct PlotThreadSnapshotRow {
     updated_at: String,
     #[serde(default)]
     version: i64,
+    // 作者の履歴だけに保持し、IPC 入力や筋の変更記録には含めない。
+    #[serde(skip)]
+    plans: Vec<plans::SnapshotRow>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -1249,6 +1284,120 @@ fn insert_or_validate_branch(
     Ok(())
 }
 
+/// ゴミ箱の場面の新しい番号でキーを組み直し、通常の履歴と同じ書き手に渡す。
+pub(crate) fn restore_scene_link_in_tx(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    name: &str,
+    row: Value,
+    events: &mut Vec<NarrativeChangeEventInput>,
+) -> anyhow::Result<Option<&'static str>> {
+    let suffix = row["semanticKey"]
+        .as_str()
+        .and_then(|k| k.rsplit_once("#dup:"))
+        .map(|(_, id)| format!("#dup:{id}"))
+        .unwrap_or_default();
+    let taken = |table: &str, id: &str, key: &str| {
+        conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1 OR semantic_key=?2)"),
+            [id, key],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    let mut event = match name {
+        "plot" => {
+            let Ok(mut link) = serde_json::from_value::<PlotThreadLinkSnapshotRow>(row) else {
+                return Ok(Some("unreadable"));
+            };
+            if validate_phase(&link.phase_type).is_err() {
+                return Ok(Some("unreadable"));
+            }
+            link.node_id = scene.into();
+            link.semantic_key = Some(link_natural_key(&link) + &suffix);
+            if taken(
+                "plot_thread_scene_links",
+                &link.id,
+                &link_semantic_key(&link),
+            )? {
+                return Ok(Some("occupied"));
+            }
+            insert_or_validate_link(conn, &link)?;
+            plot_marker_feed_event(
+                &link.id,
+                "association",
+                "restore",
+                None,
+                Some(&serde_json::to_value(&link)?),
+                vec!["/".into()],
+            )?
+        }
+        "plotBranch" => {
+            let Ok(mut branch) = serde_json::from_value::<PlotThreadBranchSnapshotRow>(row) else {
+                return Ok(Some("unreadable"));
+            };
+            if validate_branch_kind(&branch.kind).is_err()
+                || branch.project_id != project
+                || branch.from_thread_id == branch.to_thread_id
+            {
+                return Ok(Some("mismatch"));
+            }
+            branch.at_node_id = scene.into();
+            branch.semantic_key = Some(branch_natural_key(&branch) + &suffix);
+            if taken(
+                "plot_thread_branches",
+                &branch.id,
+                &branch_semantic_key(&branch),
+            )? {
+                return Ok(Some("occupied"));
+            }
+            insert_or_validate_branch(conn, &branch)?;
+            plot_branch_feed_event(
+                &branch.id,
+                "association",
+                "restore",
+                None,
+                Some(&serde_json::to_value(&branch)?),
+                vec!["/".into()],
+            )?
+        }
+        _ => {
+            let Some(thread) = row["threadId"].as_str() else {
+                return Ok(Some("unreadable"));
+            };
+            let (column, path) = if name == "plotStart" {
+                ("start_node_id", "/startNodeId")
+            } else {
+                ("end_node_id", "/endNodeId")
+            };
+            let before = crate::canonical_feed_snapshots::canonical_plot_thread_snapshot(
+                conn, project, thread,
+            )?;
+            if conn.execute(&format!("UPDATE plot_threads SET {column}=?1 WHERE id=?2 AND project_id=?3 AND {column} IS NULL"),
+                [scene,thread,project])? == 0 { return Ok(Some("occupied")); }
+            plot_root_feed_event(
+                thread,
+                "metadata",
+                "update",
+                Some(&before),
+                None,
+                vec![path.into()],
+            )?
+        }
+    };
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&event.object_key)?;
+    if let Some((_, Some(_))) =
+        crate::narrative_extraction::change_feed::previous_event_after_state(
+            conn, project, &identity,
+        )?
+    {
+        event.mutation_kind = "update".into();
+    }
+    normalize_plot_feed_events_in_tx(conn, project, std::slice::from_mut(&mut event))?;
+    events.push(event);
+    Ok(None)
+}
+
 fn restore_snapshot_response(
     request_id: &str,
     payload: &PlotThreadRestoreSnapshotPayload,
@@ -1294,7 +1443,7 @@ fn load_exact_restore_snapshot(
         let Some(row) = load_map(conn, "plot_threads", &expected.id)? else {
             return Ok(None);
         };
-        if !thread_row_matches(&row, expected) {
+        if !thread_row_matches(&row, expected) || !expected.restored_plans_match(conn)? {
             return Ok(None);
         }
     }
@@ -1614,13 +1763,9 @@ pub fn link_create(db: &Database, p: PlotThreadLinkCreatePayload) -> anyhow::Res
             "sortOrder": p.sort_order,
         }),
     )?;
-    let id = p.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let requested_project_id = p.project_id;
-    let thread_id = p.thread_id;
-    let node_id = p.node_id;
-    let phase_type = p.phase_type;
-    let note = p.note;
-    let sort_order = p.sort_order;
+    let id =
+        p.id.clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     run_atomic_create(
         db,
         IdempotencyRequest {
@@ -1629,123 +1774,124 @@ pub fn link_create(db: &Database, p: PlotThreadLinkCreatePayload) -> anyhow::Res
             payload_hash: &payload_hash,
             conflict_marker: "PLOT_THREAD_LINK_IDEMPOTENCY_CONFLICT",
         },
-        |conn| {
-            validate_phase(&phase_type)?;
-            // XPROJ is evaluated after the durable replay lookup. An exact
-            // replay can therefore return its original response even when a
-            // later cascade removed the thread or scene.
-            let project_id = project_of_conn(conn, "plot_threads", &thread_id)?
-                .ok_or_else(|| anyhow::anyhow!("plot thread link thread does not exist"))?;
-            anyhow::ensure!(
-                project_id == requested_project_id.as_str(),
-                "plot thread link must belong to payload project"
-            );
-            require_project_scene(conn, &node_id, &project_id, "plot thread link scene")?;
-            let semantic_key = format!("{thread_id}|{node_id}|{phase_type}");
-            Database::execute_with_conn(
-                conn,
-                "INSERT INTO plot_thread_scene_links
-                     (id, thread_id, node_id, phase_type, note, sort_order, semantic_key, version)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-                &[
-                    Value::String(id.clone()),
-                    Value::String(thread_id.clone()),
-                    Value::String(node_id.clone()),
-                    Value::String(phase_type.clone()),
-                    note.clone().map(Value::String).unwrap_or(Value::Null),
-                    sort_order
-                        .clone()
-                        .map(Value::String)
-                        .unwrap_or(Value::Null),
-                    Value::String(semantic_key),
-                ],
-                "run",
-            )
-            .or_else(|error| {
-                let existing = Database::execute_with_conn(
-                    conn,
-                    "SELECT * FROM plot_thread_scene_links WHERE id = ?",
-                    &[Value::String(id.clone())],
-                    "get",
-                )?;
-                let Some(row) = existing.first() else {
-                    return Err(error);
-                };
-                let matches = row.get("thread_id").and_then(Value::as_str)
-                    == Some(thread_id.as_str())
-                    && row.get("node_id").and_then(Value::as_str)
-                        == Some(node_id.as_str())
-                    && row.get("phase_type").and_then(Value::as_str)
-                        == Some(phase_type.as_str())
-                    && row.get("note")
-                        == Some(&note.clone().map(Value::String).unwrap_or(Value::Null))
-                    && row.get("sort_order")
-                        == Some(
-                            &sort_order
-                                .clone()
-                                .map(Value::String)
-                                .unwrap_or(Value::Null),
-                        );
-                if matches {
-                    Ok(Vec::new())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "PLOT_THREAD_LINK_IDEMPOTENCY_CONFLICT: request id reused with different payload"
-                    ))
-                }
-            })?;
-            let row = one(Database::execute_with_conn(
-                conn,
-                "SELECT * FROM plot_thread_scene_links WHERE id = ?",
-                &[Value::String(id.clone())],
-                "get",
-            )?);
-            if row.is_null() {
-                anyhow::bail!("plot thread link create completed without a persisted row");
-            }
-            record_plot_field_authority(
-                conn,
-                &project_id,
-                "plot-marker",
-                &id,
-                &[
-                    "/threadId",
-                    "/sceneId",
-                    "/phaseType",
-                    "/note",
-                    "/sortOrder",
-                    "/semanticKey",
-                ],
-            )?;
-            let transaction_id = append_plot_feed(
-                conn,
-                PlotFeedAppend {
-                    project_id: &project_id,
-                    operation: "plot.marker.create",
-                    entity_type: "plot-marker",
-                    entity_id: &id,
-                    context: &write_context,
-                    cause_kind: write_context.cause_kind,
-                    origin: write_context.origin,
-                    original_transaction_id: write_context.original_transaction_id.clone(),
-                    events: vec![plot_marker_feed_event(
-                        &id,
-                        "association",
-                        "create",
-                        None,
-                        Some(&row),
-                        vec!["/".to_string()],
-                    )?],
-                },
-            )?;
-            Ok((
-                project_id,
-                attach_maintenance_transaction_id(row, transaction_id),
-            ))
-        },
+        |conn| create_link_in_tx(conn, p, id.clone(), &write_context),
         |conn| load_row(conn, "plot_thread_scene_links", &id),
     )
     .map(|outcome| outcome.into_wire_value())
+}
+
+fn create_link_in_tx(
+    conn: &Connection,
+    p: PlotThreadLinkCreatePayload,
+    id: String,
+    write_context: &ResolvedWriteContext,
+) -> anyhow::Result<(String, Value)> {
+    let requested_project_id = p.project_id;
+    let thread_id = p.thread_id;
+    let node_id = p.node_id;
+    let phase_type = p.phase_type;
+    let note = p.note;
+    let sort_order = p.sort_order;
+    validate_phase(&phase_type)?;
+    // XPROJ is evaluated after the durable replay lookup. An exact
+    // replay can therefore return its original response even when a
+    // later cascade removed the thread or scene.
+    let project_id = project_of_conn(conn, "plot_threads", &thread_id)?
+        .ok_or_else(|| anyhow::anyhow!("plot thread link thread does not exist"))?;
+    anyhow::ensure!(
+        project_id == requested_project_id.as_str(),
+        "plot thread link must belong to payload project"
+    );
+    require_project_scene(conn, &node_id, &project_id, "plot thread link scene")?;
+    let semantic_key = format!("{thread_id}|{node_id}|{phase_type}");
+    Database::execute_with_conn(
+        conn,
+        "INSERT INTO plot_thread_scene_links
+                     (id, thread_id, node_id, phase_type, note, sort_order, semantic_key, version)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        &[
+            Value::String(id.clone()),
+            Value::String(thread_id.clone()),
+            Value::String(node_id.clone()),
+            Value::String(phase_type.clone()),
+            note.clone().map(Value::String).unwrap_or(Value::Null),
+            sort_order.clone().map(Value::String).unwrap_or(Value::Null),
+            Value::String(semantic_key),
+        ],
+        "run",
+    )
+    .or_else(|error| {
+        let existing = Database::execute_with_conn(
+            conn,
+            "SELECT * FROM plot_thread_scene_links WHERE id = ?",
+            &[Value::String(id.clone())],
+            "get",
+        )?;
+        let Some(row) = existing.first() else {
+            return Err(error);
+        };
+        let matches = row.get("thread_id").and_then(Value::as_str) == Some(thread_id.as_str())
+            && row.get("node_id").and_then(Value::as_str) == Some(node_id.as_str())
+            && row.get("phase_type").and_then(Value::as_str) == Some(phase_type.as_str())
+            && row.get("note") == Some(&note.clone().map(Value::String).unwrap_or(Value::Null))
+            && row.get("sort_order")
+                == Some(&sort_order.clone().map(Value::String).unwrap_or(Value::Null));
+        if matches {
+            Ok(Vec::new())
+        } else {
+            Err(anyhow::anyhow!(
+                "PLOT_THREAD_LINK_IDEMPOTENCY_CONFLICT: request id reused with different payload"
+            ))
+        }
+    })?;
+    let row = one(Database::execute_with_conn(
+        conn,
+        "SELECT * FROM plot_thread_scene_links WHERE id = ?",
+        &[Value::String(id.clone())],
+        "get",
+    )?);
+    if row.is_null() {
+        anyhow::bail!("plot thread link create completed without a persisted row");
+    }
+    record_plot_field_authority(
+        conn,
+        &project_id,
+        "plot-marker",
+        &id,
+        &[
+            "/threadId",
+            "/sceneId",
+            "/phaseType",
+            "/note",
+            "/sortOrder",
+            "/semanticKey",
+        ],
+    )?;
+    let transaction_id = append_plot_feed(
+        conn,
+        PlotFeedAppend {
+            project_id: &project_id,
+            operation: "plot.marker.create",
+            entity_type: "plot-marker",
+            entity_id: &id,
+            context: write_context,
+            cause_kind: write_context.cause_kind,
+            origin: write_context.origin,
+            original_transaction_id: write_context.original_transaction_id.clone(),
+            events: vec![plot_marker_feed_event(
+                &id,
+                "association",
+                "create",
+                None,
+                Some(&row),
+                vec!["/".to_string()],
+            )?],
+        },
+    )?;
+    Ok((
+        project_id,
+        attach_maintenance_transaction_id(row, transaction_id),
+    ))
 }
 
 pub fn link_update(db: &Database, id: String, patch: PlotThreadLinkPatch) -> anyhow::Result<Value> {
@@ -3197,7 +3343,7 @@ pub fn restore_snapshot(
     )?;
     let (cause_kind, origin, original_transaction_id) =
         plot_history_semantics(payload.origin, payload.original_transaction_id.clone())?;
-    let fingerprint_payload = json!({
+    let mut fingerprint_payload = json!({
         "projectId": payload.project_id,
         "thread": payload.thread,
         "links": payload.links,
@@ -3205,6 +3351,9 @@ pub fn restore_snapshot(
         "origin": origin,
         "originalTransactionId": original_transaction_id,
     });
+    if let Some(thread) = &payload.thread {
+        thread.include_plans_in_fingerprint(&mut fingerprint_payload)?;
+    }
     let payload_hash = payload_fingerprint("plot_thread_restore_snapshot", &fingerprint_payload)?;
     let mut restored = payload;
     advance_restore_snapshot_versions(&mut restored)?;
@@ -3224,6 +3373,9 @@ pub fn restore_snapshot(
                 insert_or_validate_thread(conn, thread)?;
             }
             validate_restore_snapshot_membership(conn, &restored)?;
+            if let Some(thread) = &restored.thread {
+                thread.restore_plans(conn)?;
+            }
             for link in &restored.links {
                 insert_or_validate_link(conn, link)?;
             }
@@ -3382,6 +3534,10 @@ fn validate_thread_delete_snapshot(
         anyhow::bail!("PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread changed since snapshot");
     }
 
+    anyhow::ensure!(
+        thread.read_plans(conn)? == thread.plans,
+        "PLOT_THREAD_DELETE_PRECONDITION_FAILED: thread plans changed since snapshot"
+    );
     let expected_links = load_sorted_ids(
         conn,
         "SELECT id FROM plot_thread_scene_links WHERE thread_id = ? ORDER BY id",
@@ -3438,6 +3594,22 @@ fn validate_thread_delete_snapshot(
         }
     }
     Ok(())
+}
+
+fn delete_snapshot_hash(payload: &PlotThreadDeleteSnapshotPayload) -> anyhow::Result<String> {
+    let mut fingerprint = json!({
+        "projectId": payload.project_id,
+        "thread": payload.thread,
+        "link": payload.link,
+        "links": payload.links,
+        "branches": payload.branches,
+        "origin": payload.origin,
+        "originalTransactionId": payload.original_transaction_id,
+    });
+    if let Some(thread) = &payload.thread {
+        thread.include_plans_in_fingerprint(&mut fingerprint)?;
+    }
+    payload_fingerprint("plot_thread_delete_snapshot", &fingerprint)
 }
 
 pub fn delete_snapshot(
@@ -3498,16 +3670,7 @@ pub fn delete_snapshot(
     )?;
     let (cause_kind, origin, original_transaction_id) =
         plot_history_semantics(payload.origin, payload.original_transaction_id.clone())?;
-    let fingerprint_payload = json!({
-        "projectId": payload.project_id,
-        "thread": payload.thread,
-        "link": payload.link,
-        "links": payload.links,
-        "branches": payload.branches,
-        "origin": origin,
-        "originalTransactionId": original_transaction_id,
-    });
-    let payload_hash = payload_fingerprint("plot_thread_delete_snapshot", &fingerprint_payload)?;
+    let payload_hash = delete_snapshot_hash(&payload)?;
 
     run_atomic_create(
         db,
@@ -4766,6 +4929,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00.000Z".into(),
             updated_at: "2026-01-02T00:00:00.000Z".into(),
             version: 0,
+            plans: vec![],
         }
     }
 

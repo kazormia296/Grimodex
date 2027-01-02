@@ -122,6 +122,7 @@
     "fix": {
       "disablesRemoved": "Applying the fix removed {{count}} Lint disable(s)",
       "disablesRemovedBulk": "Applying fixes in bulk removed {{count}} Lint disable(s)",
+      "partialRuby": "This can't be replaced automatically because it covers only part of the text that has ruby.",
       "sceneOpenRequired": "Open the scene before applying the fix"
     },
     "export": {
@@ -294,7 +295,9 @@
     "done": "Done",
     "more": "+{{count}} more",
     "unitScenes": "scenes",
-    "unitCodex": "codex"
+    "unitCodex": "codex",
+    "unreadableScenes": "These scenes weren't checked because their text couldn't be read: {{scenes}}",
+    "unreadableScene": "This scene can't be checked because its text couldn't be read."
   },
   "mobileWorkspace": {
     "navigation": {
@@ -490,6 +493,8 @@
     "doneSuccess": "All entries imported successfully.",
     "errorTitle": "Some entries had errors",
     "failed": "The import could not be completed. Some content may already have been imported; review it before retrying.",
+    "stoppedBySwitch": "The import stopped because you switched projects partway through. What was imported so far is in \"{{title}}\".",
+    "createdNotOpened": "The new project \"{{title}}\" was created, but nothing was imported because Grimodex couldn't switch to it. The empty project is still in your project list.",
     "cancel": "Cancel",
     "close": "Close",
     "noFile": "No file selected",
@@ -541,6 +546,8 @@
       "success": "Import complete: {{folders}} folders / {{scenes}} scenes ({{imported}} nodes)",
       "warnings": {
         "emptyBody": "{{file}}: empty body",
+        "bodyLineCountMismatch": "{{file}}: The body line count differs from the heading. Declared: {{declared}}. Read: {{actual}}.",
+        "bodyEndedAtHeading": "{{file}}: Everything from the heading 【{{heading}}】 onward was not added to the body. Check the original file in case it contains more of your text.",
         "missingEpisodeFile": "No {{file}} found for episode {{num}} in the table of contents",
         "titleMismatch": "episode {{num}}: TOC title \"{{tocTitle}}\" differs from file title \"{{fileTitle}}\" (using the file title)",
         "episodeNotInToc": "{{file}} was not found in the table of contents — appending it to the end of the tree"
@@ -555,6 +562,7 @@
       "folderOrZip": "Folder / ZIP",
       "folderOrZipHint": "ZIP containing Markdown files",
       "headingRule": "Headings: # title / ## chapter / ### scene (two-level: # chapter / ## scene)",
+      "prefaceNotice": "Text before the first chapter is placed at the start of the first scene.",
       "pickFolder": "Select folder…",
       "pickFolderBrowser": "Select folder (browser)",
       "noFiles": "No Markdown files found",
@@ -801,6 +809,9 @@
       "showStickiesDesc": "Show display-only notes placed over the manuscript. They do not affect text, exports, or AI context.",
       "codexCompletion": "Codex completion",
       "codexCompletionDesc": "Suggest Codex names and aliases while typing. Press Tab to accept. Disabled during IME composition.",
+      "rubySection": "Ruby",
+      "autoRuby": "Auto ruby",
+      "autoRubyDesc": "When you type a Codex name or alias that has a registered reading, its first appearance in the scene gets ruby. Pasted text and AI text are left alone. Saved per project.",
       "codexReadingPrompt": "Confirm saving manual ruby as a Codex reading",
       "codexReadingPromptDesc": "When a Codex name or alias has no reading, ask whether to save a manually applied ruby annotation as its reading.",
       "codexPopoverOnCaret": "Show Codex popover at caret",
@@ -1175,6 +1186,12 @@
       "toolProtocolDesc": "Tool-call format for the agent. \"auto\" treats it as Hermes format (in-body <tool_call>) only when the model name contains \"hermes\". Select \"hermes\" explicitly for Qwen, etc.",
       "toolProtocolAuto": "auto (recommended)",
       "connectionSettingsConflict": "Connection settings changed in another window, so this change was not saved. Review them and try again.",
+      "saveConflict": {
+        "title": "This change has not been saved",
+        "body": "Connection settings were changed in another window. Show the current settings, then enter your change again.",
+        "action": "Discard input and show current settings",
+        "hint": "This button does not delete saved API keys or endpoints."
+      },
       "modelInfoAutoUpdate": "Auto-update model information",
       "modelInfoAutoUpdateDesc": "In the packaged app, fetches public model information (context length, capabilities) from raw.githubusercontent.com (GitHub) shortly after each launch and then every 24 hours while the app is running (if a request fails, it is tried up to 3 times in the same cycle; development builds do not fetch). No manuscript text, settings, or API keys are sent. Turn this off to delete the fetched copy and use only the information bundled with the app.",
       "modelInfoAutoUpdateSaveFailed": "Could not save the model information auto-update setting: {{message}}",
@@ -1360,7 +1377,9 @@
       "exportFail": "Export failed",
       "rebuildMentionCache": "Rebuild Codex mention cache",
       "scanning": "Scanning…",
-      "running": "Running…"
+      "running": "Running…",
+      "exportUnreadableAliases_one": "{{count}} item has aliases that could not be read. Its aliases were exported as the stored text.",
+      "exportUnreadableAliases_other": "{{count}} items have aliases that could not be read. Their aliases were exported as the stored text."
     },
     "codex": {
       "titleFontSection": "Title appearance",
@@ -1438,7 +1457,6 @@
         "description": "Not a terms document — words from the developer (Japanese only)"
       },
       "licensingEnabled": "Licensing enabled",
-      "licensingDisabled": "No licensing (beta)",
       "npmPackages": "npm Packages",
       "rustCrates": "Rust Crates"
     },
@@ -1529,6 +1547,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "Proper-noun candidate judgment",
         "codex_yomi": "Reading estimation",
+        "codex_relation_classify": "Group relationship names",
         "plot_thread_extract": "Plot thread extraction",
         "chronicle_extract": "Chronicle event extraction",
         "narrative_observation_extract": "Narrative observation extract",
@@ -1679,6 +1698,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "This scene has no text, so it wasn't sent to the AI.",
     "triage": {
       "openSuffix": "open issues",
       "noOpen": "No open issues",
@@ -1774,6 +1794,7 @@
       "donePartial": "Done with some scene failures — {{count}} findings",
       "cached": "Reused cached result — nothing has changed since the last run",
       "failed": "Failed: {{error}}",
+      "sendDeadlineExceeded": "Stopped because the AI didn't finish replying within 30 minutes.",
       "abort": "Abort",
       "aborting": "Aborting…",
       "abortFailed": "Failed to request abort",
@@ -2007,6 +2028,22 @@
     "toolAuthorizationRequired": "Tool execution requires authorization.",
     "toolInputUnsupported": "The tool input format or fields are unsupported.",
     "title": "AI Chat",
+    "relationPath": {
+      "add": "Add to next message",
+      "heading": "Added to your next message",
+      "timing": "Relations have no timing, so ones that start after the current scene are included too.",
+      "reply": "The AI's reply may keep these names.",
+      "remove": "Don't add this",
+      "notice6": "Replaced your previous selection.",
+      "notice7": "The content or its AI setting changed, so nothing was sent. Here is the current version.",
+      "notice8": "This connection includes an entry set to \"Exclude from AI\", so it can't be sent to AI.",
+      "notice9": "The selected connection can't be found. Search again.",
+      "notice10": "The content couldn't be checked. Try again.",
+      "notice11": "Nothing was sent.",
+      "notice12": "Not added to messages that use web search.",
+      "notice13": "Not added with the current Codex transport, because it can't be limited to one message.",
+      "notice14": "The selected connection wasn't added when the message was sent again."
+    },
     "generating": "Generating…",
     "agentContinue": "Continue",
     "agentContinueHint": "Stopped at the limit. Resumes with a fresh budget.",
@@ -2080,6 +2117,9 @@
     "reasoningEffortLocked": "This model has a fixed reasoning effort.",
     "promptCopied": "Full prompt copied to clipboard",
     "copyFailed": "Copy failed",
+    "sendQueue": "Queued",
+    "cancelQueuedMessage": "Cancel",
+    "missingTerminal": "This reply may have been cut off. The end of the response could not be confirmed.",
     "placeholderStreaming": "Generating…",
     "placeholderScene": "Ask about this scene...",
     "placeholderGlobal": "Ask about this project...",
@@ -2173,6 +2213,9 @@
       "clear": "Clear thread focus"
     },
     "sessions": "Sessions",
+    "replying": "Replying",
+    "waitingForAnswer": "Waiting for an answer",
+    "otherSessionWaitingForAnswer": "Another conversation is waiting for an answer",
     "newSession": "New session",
     "fallbackSceneTitle": "This scene",
     "searching": "Searching…",
@@ -2189,6 +2232,7 @@
     "agentFailed": "Agent execution failed: {{message}}",
     "rateLimited": "Rate limited. Retrying in 10 seconds…",
     "sendFailed": "Send failed: {{message}}",
+    "contextLimitExceeded": "This is more than the AI can accept at once. Continue in a new conversation, or include less context.",
     "ollamaMetadataUnavailable": "Could not verify context and tool capabilities for Ollama model \"{{model}}\" via /api/show. Confirm that Ollama is running and reload the model before retrying.",
     "ollamaModelUnavailable": "Ollama model \"{{model}}\" is not installed on the configured endpoint. Select an installed model and retry.",
     "sendCancelledScopeChanged": "The destination changed, so sending was cancelled and the draft was kept.",
@@ -2341,10 +2385,15 @@
       "childViaParent": "via {{name}}",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} not included",
+      "decisionListHeading": "{{count}} excluded or shortened",
       "decisionSummaryTitle": "Context decisions",
       "decisionUnavailable": "Unavailable",
       "decisionTrimmed": "Trimmed by budget",
+      "decisionShortened": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
+      "decisionNotInSummary": "Not in the summary sent",
+      "olderReplies_one": "{{count}} older reply",
+      "olderReplies_other": "{{count}} older replies",
       "decisionMore": "and {{count}} more",
       "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
       "heading": "Context"
@@ -2564,6 +2613,7 @@
       "judging": "Evaluating…",
       "judgeFailed": "AI evaluation failed",
       "judgeNoResult": "AI returned no valid evaluation results. Check the model settings and try again.",
+      "judgeNothingToEvaluate": "There are no candidates to evaluate with AI",
       "acceptAlias": "Register as an alias of \"{{name}}\"",
       "acceptNew": "Create as a new entry instead",
       "aliasHint": "alias of \"{{name}}\"?",
@@ -2584,6 +2634,7 @@
     "lore": "Lore",
     "aliasPlaceholder": "Alias...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "The saved aliases could not be read. Editing aliases here will replace the original content with a new list.",
     "addAlias": "Alias",
     "kicker": "Codex",
     "untitled": "Untitled",
@@ -2703,6 +2754,7 @@
       "targetRequired": "Select a target entry",
       "directionOutgoing": "This entry → target",
       "directionIncoming": "Target → this entry",
+      "reading": "{{to}} is {{from}}'s {{label}}",
       "labelPlaceholder": "Relation label (e.g. close friend)",
       "labelRequired": "Enter a label",
       "duplicate": "This relation already exists",
@@ -2772,6 +2824,7 @@
       "backfillTitle": "Bulk reading estimation",
       "backfillDesc": "AI estimates readings for kanji-bearing surfaces that have none. Used for IME dictionary injection, ruby, and kana sorting. Entries hidden from AI are excluded.",
       "backfillRun": "Estimate all missing readings",
+      "backfillReload": "Reload required. Reload list",
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
       "backfillDone": "Registered {{count}} readings",
@@ -2864,6 +2917,7 @@
       "updateFailed": "Failed to update Codex entry",
       "editConflict": "Couldn't save: this entry was updated in another window. Reload the latest version and edit again.",
       "deleteFailed": "Failed to delete Codex entry",
+      "deleteSnapshotUnavailable": "This deletion can’t be undone because the Trash record could not be read.",
       "filterFailed": "Failed to apply filter",
       "agentHistoryCreate": "Agent: Create Codex",
       "agentHistoryUpdate": "Agent: Update Codex"
@@ -2911,13 +2965,16 @@
       "ambiguousWarning": "Another Codex entry shares this name or alias. Since the intended entry cannot be determined automatically, everything is off by default. Review the content and select individually.",
       "selectAll": "Select all",
       "deselectAll": "Deselect all",
-      "rubyExcluded": "(Ruby excluded)",
+      "rubyExcluded": " (ruby on part of the name is not rewritten)",
+      "rubyReading": "Reading for names with ruby",
+      "rubyReadingHint": "Leave empty to remove the ruby and keep only the new name.",
       "selectedCount": "{{selected}} / {{total}} selected",
       "applyButton": "Apply {{count}}",
       "applying": "Applying…",
       "applyStale": "The target was updated, so the rename was not applied (nothing was rewritten). Rename it to something else and back to get the candidates once more.",
       "fileChanged": "Not applied to these scenes because their files were changed outside the app: {{titles}}",
       "fileNotWritten": "Couldn't update the files of these scenes: {{titles}}",
+      "summaryLeftUnchanged": "These items' summaries were left with the old name because their text has an unusual structure: {{titles}}",
       "applyFailed": "Could not confirm the result of applying the rename. Text may or may not have been rewritten. Please check the content.",
       "draftSaveFailed": "The name was changed, but unsaved content could not be saved, so the old name will not be replaced in the body or other text.",
       "kindSceneBody": "Body",
@@ -3667,6 +3724,7 @@
     },
     "store": {
       "evaluateFailed": "Failed to get AI evaluation",
+      "setupsHidden": "This foreshadow's setups are only in notes excluded from AI, so it isn't sent to AI. To use AI on it, change those notes' AI Context Settings.",
       "createSuccess": "Registered as foreshadow",
       "updateFailed": "Failed to update foreshadow",
       "adoptDone": "Adopted",
@@ -3785,7 +3843,72 @@
     "pickupFailed": "Failed to pick up",
     "pickupSuccess": "Restored",
     "brokenLinkWarning": "Restored, but some links are broken",
+    "linksNotSaved": "Links were not saved in this record, so they will not be restored.",
+    "linksExpired": "The links could not be restored because their retention period has expired.",
+    "linksOnCopy": "The links are on the copy restored from the Trash.",
+    "versionsRestored": "Restored {{restored}} of {{versions}} versions.",
+    "linkCount": "{{kind}}: {{count}}",
+    "linkSeparator": ", ",
+    "linkKinds": {
+      "chronicle": "Story date",
+      "aliases": "Aliases",
+      "stickies": "Sticky notes",
+      "phases": "Phases",
+      "folder": "Folder",
+      "povCharacter": "POV",
+      "location": "Location",
+      "parent": "Parent entry",
+      "category": "Type",
+      "phaseAnchor": "Anchor scene",
+      "sourceChatMessage": "Chat messages",
+      "scene": "Scene",
+      "payoffScene": "Payoff scene",
+      "phaseValues": "Phase field values",
+      "board": "Board",
+      "setups": "Setups",
+      "detail": "Field values",
+      "relation": "Relationships",
+      "tag": "Tags",
+      "scenePin": "Scene pins",
+      "quickPin": "Pinned Codex entries",
+      "dismissed": "Dismissed suggestions",
+      "participant": "Event lanes",
+      "foreshadow": "Foreshadowing",
+      "spotlight": "Spotlight",
+      "anchor": "Conversation anchors",
+      "reveal": "Reveal scenes",
+      "authorReveal": "Author disclosure scenes",
+      "unknown": "Links",
+      "label": "Labels",
+      "payoffs": "Payoffs",
+      "payoffSupport": "Setup and payoff pairs",
+      "codexLink": "Codex links",
+      "plot": "Plot threads",
+      "sceneEvent": "Event scene links",
+      "snippetScene": "Snippet scenes",
+      "chatSession": "Scene chats",
+      "mapPosition": "Map positions",
+      "mapEdge": "Map connections",
+      "versions": "Version history",
+      "eventPrimary": "Event main characters",
+      "eventLocation": "Event locations",
+      "childEntry": "Child entries"
+    },
+    "linkReasons": {
+      "pending": "{{items}}: The other item is in the trash. The link will be restored when you restore that item.",
+      "limit": "Not restored because the storage limit was exceeded: {{items}}.",
+      "expired": "Not restored because the retention period expired: {{items}}.",
+      "notFound": "Not restored because the linked items could not be found: {{items}}.",
+      "notRestored": "Not restored: {{items}}.",
+      "notSaved": "Not restored because no copy was saved: {{items}}.",
+      "missing": "Not restored because the linked items were deleted: {{items}}.",
+      "mismatch": "Not restored because the project or type did not match: {{items}}.",
+      "occupied": "Not restored because a value was already set: {{items}}.",
+      "unreadable": "Not restored because the saved data could not be read: {{items}}.",
+      "withheld": "Not restored to match the Context setting: {{items}}."
+    },
     "restoredHiddenWarning": "Some details could not be restored, so this was restored as \"Exclude from AI\". Please review it.",
+    "restoredExcludedWarning": "Restored as \"Exclude from AI\" to match the current setting of the same entry. Please review it.",
     "noDropTarget": "No pickup target is open",
     "copyToClipboard": "Copy to clipboard",
     "copied": "Copied",
@@ -3943,6 +4066,7 @@
       "moved": "Move"
     },
     "errors": {
+      "revealCycle": "This scene can't be shown in the tree because its folder structure is damaged.",
       "deleteFailed": "Failed to delete node"
     },
     "applyScopeDefaultToChapter": "Apply the default to unset scenes in this chapter"
@@ -4225,6 +4349,13 @@
       "linearMode": "Linear mode",
       "linearModeUnavailable": "Linear mode is only available on manuscript tabs"
     },
+    "autoRuby": {
+      "askTitle": "Register a reading for “{{surface}}”?",
+      "askOne": "The alias “{{reading}}” will be saved as the reading and added as ruby.",
+      "askMany": "Alias to save as the reading and use as ruby:",
+      "use": "Register",
+      "decline": "Don't use"
+    },
     "contextMenu": {
       "cut": "Cut",
       "copy": "Copy",
@@ -4236,6 +4367,10 @@
       "searchSnippet": "Search snippets…",
       "noSnippet": "No snippets available",
       "setRuby": "Set Ruby…",
+      "addRuby": "Add ruby to “{{surface}}”",
+      "addRubyWithReading": "Add ruby to “{{surface}}” ({{reading}})",
+      "removeRuby": "Remove ruby from “{{surface}}”",
+      "applyReading": "Add",
       "addToCodex": "Add to Codex",
       "semanticLink": "Link to an existing Codex entry…",
       "registerAsExcludedAlias": "Register as excluded alias of \"{{name}}\"",
@@ -4382,6 +4517,19 @@
       "title": "Synopsis",
       "intentLabel": "Intent (What you want to achieve in this scene)",
       "intentSaveFailed": "Failed to save intent",
+      "unsaved": {
+        "quoted": "“{{text}}”",
+        "synopsis": {
+          "choose": "You have an unsaved synopsis. Choose which version to use.",
+          "use": "Use unsaved synopsis",
+          "keepSaved": "Keep saved synopsis"
+        },
+        "intent": {
+          "choose": "You have an unsaved intent. Choose which version to use.",
+          "use": "Use unsaved intent",
+          "keepSaved": "Keep saved intent"
+        }
+      },
       "intentPlaceholder": "What you want to convey to readers / effect you want to achieve in this scene",
       "povLabel": "POV",
       "generateFromBeats": "Generate synopsis from beats",
@@ -4430,6 +4578,8 @@
     "proposalApplyFailed": "Could not apply the proposal. The scene text is unchanged.",
     "proposalSaveNotConfirmed": "This suggestion wasn't shown because the text couldn't be confirmed as saved. It may appear again when you reopen the scene.",
     "proposalSavePaused": "The text still couldn't be confirmed as saved, so suggestions are paused in this scene. Reopen the scene to resume.",
+    "proposalSaveConfirmed": "The text is saved. Reopen the scene to see the remaining proposal.",
+    "proposalSaveConfirmedUnavailable": "The text is saved. The remaining proposal can no longer be shown because the text changed.",
     "proposalApplyUnknown": "Could not confirm whether the proposal was applied. Select Accept to check again.",
     "proposalApplyConflictRetry": "The scene text changed. It was reloaded and the proposal is shown again.",
     "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
@@ -4650,11 +4800,13 @@
     "exportHtml": "HTML",
     "exportProjectReportTitle": "Export project-wide authorship report",
     "exportAiAuditBundle": "AI evidence audit ZIP",
-    "exportAiAuditBundleTitle": "Export current body attribution, the forward execution ledger, and selected surviving legacy evidence with a structural AI-origin basis. This is not a complete pre-ledger history. The ZIP may contain full prompts, context, responses, other scenes, and secrets typed into model-visible content; review every file before sharing",
+    "exportAiAuditBundleTitle": "Export current body attribution, the forward execution ledger, and surviving legacy evidence. This is not a complete pre-ledger history. The ZIP also includes the full text of material the AI has never touched and of material kept private from the AI. That text is mainly in the semantic-search index, the edit records, and the AI processing records (the text read while building the index and reranker candidate text), and it can also appear in other files. Titles and names are included too. Text from before an edit, or deleted text, can also remain. The ZIP may contain full prompts, context, responses, other scenes, and secrets typed into model-visible content; review every file before sharing",
+    "exportAiAuditBundleContentScope": "The ZIP also includes the full text of material the AI has never touched and of material kept private from the AI.",
     "aiAudit": {
       "aiRunning": "An AI run is in progress, so the export was not started. Export again after it finishes.",
       "verificationFailed": "The audit ZIP was exported, but hash-chain verification failed. Review its README and manifest.",
-      "exportFailed": "The AI use audit ZIP could not be exported."
+      "exportFailed": "The AI use audit ZIP could not be exported.",
+      "chronicleAiEventsStatement": "This list shows the events that were imported through the Chronicle's AI extraction. It also includes content that was edited by hand before import. Events made by extraction in earlier versions (up to 2.0.10) are not included."
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}} chars",
     "aiUsageLocations": "AI usage locations",
@@ -4814,6 +4966,10 @@
     "updateFailed": "Failed to update Phase",
     "deleteFailed": "Failed to delete Phase",
     "updateMissing": "Could not save because this Phase was deleted or could not be found.",
+    "copyNotice": "This content was written in a Phase hidden from AI.",
+    "copyAction": "Copy",
+    "emptyAction": "Start blank without copying",
+    "cancelAction": "Cancel",
     "editConflict": "This Phase was updated in another window. Reload the latest version before editing it again.",
     "history": {
       "created": "Phase created",
@@ -4917,7 +5073,8 @@
         "map_source_links": "Map source references",
         "snippet_source_message": "Snippet source chat messages",
         "analysis_run_links": "Analysis run links",
-        "analysis_annotations": "Analysis annotations"
+        "analysis_annotations": "Analysis annotations",
+        "plot_thread_plans": "Plot plans"
       }
     }
   },
@@ -5329,6 +5486,7 @@
   },
   "externalWrite": {
     "conflictBody": "Another AI session or MCP changed this content. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite this change when they are saved.",
+    "sceneConflictBody": "The body or an unplaced beat of this scene was changed elsewhere (another AI session, MCP, or another view). Reloading discards your unsaved edits to the body and unplaced beats. Keeping your edits may overwrite this change when they are saved.",
     "retiredSaveBody": "Changes that couldn't be saved earlier from a previous view have now been saved. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite those changes when they are saved.",
     "keepMine": "Keep my edits",
     "reload": "Reload from database",
@@ -5360,6 +5518,23 @@
     }
   },
   "externalMount": {
+    "missingScenes": {
+      "notice_one": "{{count}} scene from external folders can no longer be found.",
+      "notice_other": "{{count}} scenes from external folders can no longer be found.",
+      "view": "View scenes",
+      "keep": "Keep in app",
+      "dismiss": "Dismiss notice",
+      "kept_one": "Kept {{count}} scene in the app.",
+      "kept_other": "Kept {{count}} scenes in the app.",
+      "title": "Missing scenes",
+      "trash": "You can delete scenes you don't need here. Deleted scenes go to the Trash.",
+      "noTrash": "You can delete scenes you don't need here. The trash is turned off, so deleted scenes will not go to the trash.",
+      "delete": "Delete",
+      "close": "Close",
+      "empty": "There are no missing scenes.",
+      "returnedOne": "The missing scene \"{{title}}\" is back with the text from the file. The previous text is in Revision History.",
+      "returnedMany": "{{count}} missing scenes are back with the text from their files. The previous text is in each scene's Revision History."
+    },
     "title": "External MD Roots",
     "description": "Mount a folder of Markdown files. Files sync bidirectionally; Git is managed externally.",
     "remove": "Remove mount",
@@ -5377,8 +5552,10 @@
     "keepLocal": "Keep my edits",
     "reload": "Reload from file",
     "removeConfirmTitle": "Remove mount?",
-    "removeConfirmBody": "Removing \"{{label}}\" will permanently delete linked scenes and annotation data (attribution, foreshadowing, etc.). Markdown files on disk are not deleted.",
-    "removeConfirmAction": "Remove and delete",
+    "removeConfirmBody": "Disconnect \"{{label}}\". Its scenes stay in the app as ordinary scenes, detached from the folder. Edits not yet written are saved to their files first. Disconnecting does not delete any file.",
+    "removeConfirmBodyUnreachable": "Disconnect \"{{label}}\". Its scenes stay in the app as ordinary scenes, detached from the folder. The folder can't be reached, so its files won't be updated before disconnecting. The text stays in the app, but the files may be out of date. Disconnecting does not delete any file.",
+    "removeConfirmArchived": "Archived scenes (such as those whose files were deleted) will also appear in the list.",
+    "removeConfirmAction": "Disconnect",
     "addTitle": "Add External MD Root",
     "path": "Folder path",
     "pathPlaceholder": "/path/to/novel",
@@ -5388,6 +5565,8 @@
     "toast": {
       "mounted": "Mounted {{label}}",
       "removed": "External mount removed",
+      "unsavedScenes": "Some scenes could not finish saving to their files, so the folder was not disconnected. If a file conflict is waiting, resolve it, then try again.",
+      "writeConflict": "The file changed outside the app, so nothing was written. Reload it and try again.",
       "fileDeletedExternally": "File was deleted externally",
       "renamed": "Renamed to {{title}}",
       "reconcileFailed": "Failed to sync \"{{label}}\"",
@@ -5809,6 +5988,7 @@
   "license": {
     "writeBlocked": "Editing is locked without a valid license (reading, search, and export remain available)",
     "settings": {
+      "betaThanks": "Thank you for helping us beta test Grimodex.",
       "statusLabel": "License status",
       "status": {
         "trial": "Trial — {{days}} days left (only days you write count)",
@@ -6177,6 +6357,7 @@
       "reject": "Reject"
     },
     "correlation": {
+      "unreadableAliases": "The relationship map can't be created because the aliases of these items could not be read: {{items}}. Open each item and check its aliases.",
       "noTargetCharacters": "No target characters",
       "defaultBoardTitle": "Character Correlation Diagram"
     },
@@ -6202,6 +6383,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "The thread couldn't be deleted. Reopen the project and try again.",
     "autoArrange": "Arrange by importance",
     "history": {
       "addThread": "Add thread",
@@ -6227,6 +6409,13 @@
     "unnamed": "(unnamed)",
     "discussInChat": "Discuss this thread with AI",
     "marker": "Marker",
+    "plan": "Plan",
+    "planShelf": "Plan shelf",
+    "addPlan": "Add plan",
+    "phaseUndecided": "Undecided",
+    "deletePlan": "Delete plan",
+    "deletePlanConfirmTitle": "Delete plan",
+    "planSaveFailed": "Failed to save the plan.",
     "thread": "Thread",
     "name": "Name",
     "color": "Color",
@@ -6300,6 +6489,13 @@
       "title": "Plot thread proposal review",
       "hint": "Review AI-proposed plot thread candidates (preview feature).",
       "empty": "No proposals awaiting review yet.",
+      "dropped": {
+        "duplicateMarker": "Merged duplicate references in this scene",
+        "unknownReason": "The reason could not be confirmed",
+        "sceneUnavailable": "Could not verify the scene",
+        "emptyRefs": "This candidate was removed because it has no references.",
+        "createNewExistingMarker": "A matching marker already exists, so it was not created again."
+      },
       "markerCount": "{{n}} marker(s)",
       "blocked": "Needs review",
       "binding": {
@@ -6340,7 +6536,14 @@
       "unknownThread": "(unknown thread)"
     }
   },
+  "phaseSourcePicker": {
+    "choices": "Source choices",
+    "confirm": "Confirm",
+    "emptyQuote": "The quote is empty",
+    "noScene": "No scene"
+  },
   "chronicle": {
+    "undatedColumn": "No date",
     "newEvent": "New event",
     "untitled": "Untitled event",
     "detail": {
@@ -6365,6 +6568,12 @@
     "noProject": "Open a project",
     "zoomIn": "Zoom in",
     "zoomOut": "Zoom out",
+    "temporalMode": "Date / before and after",
+    "temporalDate": "Date",
+    "temporalBeforeAfter": "Before / after",
+    "temporalStorage": "Storage",
+    "sceneOrder": "Scene order",
+    "sceneOrderUnset": "No story order set",
     "unassigned": "Unassigned",
     "viewportLabel": "Story chronicle",
     "scrollbarLabel": "Horizontal story chronicle scroll",
@@ -6529,6 +6738,10 @@
     "pull": "Pull from scene",
     "pullHint": "Read the linked scene's story-time into this event",
     "linkedScenes": "Linked scenes",
+    "sceneLinkKind": "Link type",
+    "sceneLinkDraw": "Depicts",
+    "sceneLinkTouch": "Mentions",
+    "sceneLinkUnclassified": "Unclassified",
     "linkScene": "Link a scene",
     "linkSceneSearch": "Search scenes…",
     "noLinkedScenes": "No linked scenes",
@@ -6562,6 +6775,7 @@
     "startTime": "Start",
     "endTime": "End",
     "precisionLabel": "Date precision",
+    "dateOriginLabel": "Date origin",
     "sceneDate": "Story date",
     "primaryCodex": "Main",
     "none": "None",
@@ -6734,6 +6948,9 @@
       "exact": "Exact",
       "approx": "Approx",
       "unknown": "Unknown"
+    },
+    "dateOrigin": {
+      "provisional": "Provisional date added by the app"
     },
     "a11yLoaded": "Chronicle loaded ({{count}} events)",
     "a11yZoomLevel": "Zoom: {{unit}} scale",
@@ -7019,10 +7236,27 @@
   "narrativeMaintenance": {
     "title": "Structure health",
     "shortLabel": "Health",
+    "blockedCandidate": {
+      "heading": "This candidate is on hold",
+      "line": "References in this candidate conflict with other candidates. It stays on hold until you decide.",
+      "count": "Conflicting references: {{count}}",
+      "unknown": "The reason for the hold could not be confirmed. Please review the original candidate again."
+    },
     "openPreview": "Structure health (preview)",
     "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
     "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
+    "unreadableProposal": {
+      "reasons": {
+        "payload": "Its content cannot be read, so it cannot be opened.",
+        "envelopeMissing": "Its metadata is missing, so it cannot be opened.",
+        "envelopeBroken": "Its metadata is damaged, so it cannot be opened.",
+        "revision": "Its revision cannot be found, so it cannot be opened.",
+        "fallback": "The reason could not be confirmed."
+      },
+      "discardLabel": "Discard this proposal",
+      "discardConfirmation": "This proposal will be discarded. This cannot be undone."
+    },
     "inbox": {
       "loading": "Counting…",
       "noProject": "No project is loaded, so nothing can be counted.",

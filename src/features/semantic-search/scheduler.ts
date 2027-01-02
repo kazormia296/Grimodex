@@ -2,10 +2,12 @@ import { debugLog } from "@/lib/debugLog";
 import { errorDetail } from "@/lib/debugLog";
 import {
   semanticIndexScene,
+  semanticReindexAll,
   codexIndexEntry,
   chatIndexMessage,
   eventsIndexEntry,
-} from "./api";
+  type SemanticIndexAuthority,
+} from "./indexCommands";
 import {
   cancelEditorAnalysisTask,
   scheduleEditorAnalysisTask,
@@ -17,7 +19,6 @@ import {
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
-import type { SemanticIndexAuthority } from "./api";
 
 /**
  * シーン保存後にデバウンス付きでセマンティックインデックスを走らせるスケジューラ。
@@ -77,7 +78,24 @@ function sceneTaskKey(sceneId: string): string {
   return `semantic-scene:${sceneId}`;
 }
 
-export function scheduleSceneIndex(sceneId: string): void {
+interface BulkSceneIndex {
+  projectId: string;
+  runId: string;
+  onOpen?: boolean;
+}
+
+export function scheduleSceneIndex(run: BulkSceneIndex): Promise<number>;
+export function scheduleSceneIndex(sceneId: string): void;
+export function scheduleSceneIndex(
+  sceneId: string | BulkSceneIndex,
+): void | Promise<number> {
+  // 一括は呼出し側の runId と Native の singleflight・項目別の実行枠を維持する。
+  if (typeof sceneId !== "string") {
+    const { projectId, runId, onOpen } = sceneId;
+    return onOpen
+      ? semanticReindexAll(projectId, runId, true)
+      : semanticReindexAll(projectId, runId);
+  }
   if (!sceneId) return;
   const authority = captureScheduledSemanticAuthority();
   if (!authority) return;

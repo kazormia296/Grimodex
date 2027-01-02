@@ -52,6 +52,7 @@ vi.mock("./undoJournal", () => ({ applyUndoJournal: h.applyUndoJournal }));
 
 import {
   uiLinkSceneEvent,
+  uiSetSceneEventKind,
   uiUnlinkSceneEvent,
   agentLinkSceneEvent,
   agentLinkSceneEventsBatch,
@@ -72,7 +73,7 @@ const writeResult = {
   undoJournalId: "j1",
 };
 
-describe("uiLinkSceneEvent / uiUnlinkSceneEvent (手動リンクの tracked-write)", () => {
+describe("シーンと出来事の手動リンクの tracked-write", () => {
   beforeEach(() => {
     h.blockIfPolicyOff.mockClear();
     h.blockIfPolicyOff.mockReturnValue(false);
@@ -114,6 +115,26 @@ describe("uiLinkSceneEvent / uiUnlinkSceneEvent (手動リンクの tracked-writ
       documentKey: { kind: "chronicle-event", id: "e1" },
       retainOnVersionConflict: true,
     });
+  });
+
+  it("種類変更は人専用の manual-wrapper でシーン・出来事・種類を送る", async () => {
+    await uiSetSceneEventKind("s1", "e1", "touch");
+    expect(h.blockIfPolicyOff).not.toHaveBeenCalled();
+    expect(h.invoke).toHaveBeenCalledWith("agent_scene_event_set_kind", {
+      payload: expect.objectContaining({
+        requestId: expect.any(String),
+        projectId: "p1",
+        sessionId: "sess-1",
+        sceneId: "s1",
+        eventId: "e1",
+        kind: "touch",
+        origin: "human",
+        authorityRoute: "human-direct",
+        surface: "manual",
+        caller: "manual-wrapper",
+      }),
+    });
+    expect(h.bumpRevision).toHaveBeenCalledTimes(1);
   });
 
   it("unlink も surface='manual' で scene_event_unlink を invoke する", async () => {
@@ -322,6 +343,25 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
       }),
     });
   });
+
+  it.each([
+    [{}, "unknown"],
+    [{ startTime: null, startGranularity: "none" }, "unknown"],
+    [{ startTime: 0 }, "exact"],
+    [{ precision: "approx" }, "approx"],
+  ] as const)(
+    "agentCreateEvent は日付に合わせて確度を補う: %j",
+    async (fields, precision) => {
+      await agentCreateEvent({
+        requestId: "event-precision",
+        title: "t",
+        ...fields,
+      });
+      expect(h.invoke).toHaveBeenCalledWith("agent_event_create", {
+        payload: expect.objectContaining({ precision }),
+      });
+    },
+  );
 
   it("granularity 省略を native 推論へ渡し、日付を none で上書きしない", async () => {
     await agentCreateEvent({
@@ -628,6 +668,21 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
       payload: expect.objectContaining({
         requestId: "event-participants-retry-1",
       }),
+    });
+  });
+
+  it("手動で日時を消すと event_update に null のまま渡す", async () => {
+    const dates = {
+      startTime: null,
+      startMinute: null,
+      endTime: null,
+      endMinute: null,
+      startGranularity: "none",
+      endGranularity: "none",
+    } as const;
+    await uiUpdateEvent({ eventId: "e1", baseVersion: 0, ...dates });
+    expect(h.invoke).toHaveBeenCalledWith("event_update", {
+      payload: expect.objectContaining(dates),
     });
   });
 

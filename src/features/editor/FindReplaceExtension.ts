@@ -1,6 +1,15 @@
-import { Extension, type RawCommands } from "@tiptap/core";
+import {
+  Extension,
+  type Command,
+  type CommandProps,
+  type RawCommands,
+} from "@tiptap/core";
 import { Plugin, PluginKey, type Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
+import { phaseCopyPlugin } from "./phaseBodyCopy";
+import { flattenParagraph, flatRangeToPm } from "./reorder/paragraphFlat";
+import type { ParagraphFlat } from "./reorder/types";
+import { META_SKIP } from "./TrashBinCapturePlugin";
 
 export interface FindReplaceStorage {
   query: string;
@@ -46,37 +55,103 @@ function scrollMatchIntoView(
   }
 }
 
+function findCommand(
+  run: (props: CommandProps, storage: FindReplaceStorage) => boolean,
+): Command {
+  return (props) => {
+    const { editor, dispatch, tr } = props;
+    const storage = editor.storage.findReplace;
+    const handled = run(props, storage);
+    // TipTap は空の transaction でも引用や見出しの後に空段落を足す。
+    if (!tr.docChanged) tr.setMeta("skipTrailingNode", true);
+    if (handled && dispatch) {
+      const { matches, currentIndex } = storage;
+      tr.setMeta(pluginKey, { matches, currentIndex });
+      dispatch(tr);
+    }
+    return handled;
+  };
+}
+
+function selectMatch({ commands, editor }: CommandProps, match: FindMatch) {
+  // 別の transaction を発行せず、検索の装飾と選択を一緒に反映する。
+  commands.setTextSelection(match);
+  scrollMatchIntoView(editor, match.from);
+}
+
+// 親文字の内部は両側が同じ PM 位置。サロゲート対の内部も検索・置換の端にしない。
+function isBoundary({ text, flatPmPos }: ParagraphFlat, offset: number) {
+  return (
+    flatPmPos[offset - 1] !== flatPmPos[offset] &&
+    (text.codePointAt(offset - 1) ?? 0) <= 0xffff
+  );
+}
+
+function collectBlockMatches(
+  flat: ParagraphFlat,
+  regex: RegExp,
+  matches: FindMatch[],
+) {
+  const { text, flatPmPos } = flat;
+
+  function scan(start: number, end: number) {
+    const run = text.slice(start, end);
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(run)) !== null) {
+      const from = start + match.index;
+      const to = from + match[0].length;
+      if (from === to || !isBoundary(flat, from) || !isBoundary(flat, to)) {
+        // 空一致や親文字の部分一致で、次の有効な開始位置を飛ばさない。
+        const point = run.codePointAt(match.index) ?? 0;
+        regex.lastIndex = match.index + (point > 0xffff ? 2 : 1);
+        continue;
+      }
+      matches.push(flatRangeToPm(flat, from, to));
+    }
+  }
+
+  // 検索文字列に含まれない改行やメンションを置換に巻き込まない。
+  let start = 0;
+  for (let i = 1; i < text.length; i++) {
+    if (flatPmPos[i] > flatPmPos[i - 1] + 1) {
+      scan(start, i);
+      start = i;
+    }
+  }
+  scan(start, text.length);
+}
+
+function searchRegex(query: string, caseSensitive: boolean, useRegex: boolean) {
+  const flags = caseSensitive ? "g" : "gi";
+  const pattern = useRegex
+    ? query
+    : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try {
+    return new RegExp(pattern, `${flags}u`);
+  } catch (error) {
+    // 従来使えた \- など、u でのみ構文エラーになる式を受け付ける。
+    if (!useRegex || !(error instanceof SyntaxError)) throw error;
+    return new RegExp(pattern, flags);
+  }
+}
+
 function buildMatches(
   doc: import("prosemirror-model").Node,
   query: string,
   caseSensitive: boolean,
   useRegex: boolean,
-): { matches: Array<{ from: number; to: number }>; regexError: boolean } {
+): { matches: FindMatch[]; regexError: boolean } {
   if (!query) return { matches: [], regexError: false };
 
-  const matches: Array<{ from: number; to: number }> = [];
-
+  const matches: FindMatch[] = [];
   try {
-    const flags = caseSensitive ? "g" : "gi";
-    const pattern = useRegex
-      ? query
-      : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(pattern, flags);
+    const regex = searchRegex(query, caseSensitive, useRegex);
 
     doc.descendants((node, pos) => {
-      if (!node.isText || !node.text) return;
-      let match: RegExpExecArray | null;
-      regex.lastIndex = 0;
-      while ((match = regex.exec(node.text)) !== null) {
-        if (match[0].length === 0) {
-          regex.lastIndex++;
-          continue;
-        }
-        matches.push({
-          from: pos + match.index,
-          to: pos + match.index + match[0].length,
-        });
-      }
+      if (!node.isTextblock) return;
+      collectBlockMatches(flattenParagraph(node, pos + 1), regex, matches);
+      return false;
     });
   } catch {
     // Invalid regex pattern
@@ -84,6 +159,62 @@ function buildMatches(
   }
 
   return { matches, regexError: false };
+}
+
+// 置換後の文に出典や注釈を移さず、範囲全体に共通する装飾だけを残す。
+const formattingMarks = new Set([
+  "bold",
+  "italic",
+  "underline",
+  "strike",
+  "code",
+  "emphasisDots",
+  "tcy",
+]);
+
+function replaceMatch(
+  tr: Transaction,
+  { from, to }: FindMatch,
+  replacement: string,
+) {
+  const { parent, parentOffset } = tr.doc.resolve(from);
+  const matched = parent.cut(parentOffset, parentOffset + (to - from));
+  const flat = flattenParagraph(matched, from);
+  const { text, flatPmPos } = flat;
+  if (!text || text === replacement) return;
+
+  // 共通部分を残すと削除だけの step になっても、空文字への置換以外はゴミ箱に入れない。
+  if (replacement) tr.setMeta(META_SKIP, true);
+
+  // 共通の両端は元のノードに残す。親文字やサロゲート対は丸ごと比較する。
+  const limit = Math.min(text.length, replacement.length);
+  let prefix = 0;
+  while (prefix < limit && text[prefix] === replacement[prefix]) prefix++;
+  while (!isBoundary(flat, prefix)) prefix--;
+  let suffix = 0;
+  while (
+    suffix < limit - prefix &&
+    text.at(-1 - suffix) === replacement.at(-1 - suffix)
+  ) {
+    suffix++;
+  }
+  while (!isBoundary(flat, text.length - suffix)) suffix--;
+
+  const start = flatPmPos[prefix] ?? to;
+  const end = flatPmPos[text.length - suffix] ?? to;
+  const middle = replacement.slice(prefix, replacement.length - suffix);
+  if (!middle) {
+    tr.delete(start, end);
+    return;
+  }
+
+  const nodes = matched.content.content;
+  const marks = nodes[0].marks.filter(
+    (mark) =>
+      formattingMarks.has(mark.type.name) &&
+      nodes.every((node) => mark.isInSet(node.marks)),
+  );
+  tr.replaceWith(start, end, tr.doc.type.schema.text(middle, marks));
 }
 
 function buildDecorations(
@@ -168,123 +299,73 @@ export const FindReplaceExtension = Extension.create<
 
   addCommands() {
     return {
-      setFindQuery:
-        (query: string) =>
-        ({ editor, dispatch, tr }) => {
-          editor.storage.findReplace.query = query;
-          editor.storage.findReplace.currentIndex = 0;
+      setFindQuery: (query) =>
+        findCommand((props, storage) => {
+          if (!props.dispatch) return true;
+          storage.query = query;
+          storage.currentIndex = 0;
           const { matches, regexError } = buildMatches(
-            tr.doc,
+            props.tr.doc,
             query,
-            editor.storage.findReplace.caseSensitive,
-            editor.storage.findReplace.useRegex,
+            storage.caseSensitive,
+            storage.useRegex,
           );
-          editor.storage.findReplace.matches = matches;
-          editor.storage.findReplace.regexError = regexError;
-          if (dispatch) {
-            tr.setMeta(pluginKey, { matches, currentIndex: 0 });
-            dispatch(tr);
-          }
-          if (matches.length > 0) {
-            const first = matches[0];
-            editor
-              .chain()
-              .setTextSelection({ from: first.from, to: first.to })
-              .run();
-            scrollMatchIntoView(editor, first.from);
-          }
+          storage.matches = matches;
+          storage.regexError = regexError;
+          if (matches.length > 0) selectMatch(props, matches[0]);
           return true;
-        },
+        }),
 
-      setFindOptions:
-        (
-          opts: Partial<Pick<FindReplaceStorage, "caseSensitive" | "useRegex">>,
-        ) =>
-        ({ editor, dispatch, tr }) => {
+      setFindOptions: (opts) =>
+        findCommand(({ dispatch, tr }, storage) => {
+          if (!dispatch) return true;
           if (opts.caseSensitive !== undefined)
-            editor.storage.findReplace.caseSensitive = opts.caseSensitive;
-          if (opts.useRegex !== undefined)
-            editor.storage.findReplace.useRegex = opts.useRegex;
+            storage.caseSensitive = opts.caseSensitive;
+          if (opts.useRegex !== undefined) storage.useRegex = opts.useRegex;
           const { matches, regexError } = buildMatches(
             tr.doc,
-            editor.storage.findReplace.query,
-            editor.storage.findReplace.caseSensitive,
-            editor.storage.findReplace.useRegex,
+            storage.query,
+            storage.caseSensitive,
+            storage.useRegex,
           );
-          editor.storage.findReplace.matches = matches;
-          editor.storage.findReplace.regexError = regexError;
-          editor.storage.findReplace.currentIndex = 0;
-          if (dispatch) {
-            tr.setMeta(pluginKey, { matches, currentIndex: 0 });
-            dispatch(tr);
-          }
+          storage.matches = matches;
+          storage.regexError = regexError;
+          storage.currentIndex = 0;
           return true;
-        },
+        }),
 
-      findNext:
-        () =>
-        ({ editor, dispatch, tr }) => {
-          const storage = editor.storage.findReplace as FindReplaceStorage;
+      findNext: () =>
+        findCommand((props, storage) => {
           if (storage.matches.length === 0) return false;
-          const nextIndex = (storage.currentIndex + 1) % storage.matches.length;
-          storage.currentIndex = nextIndex;
-          const match = storage.matches[nextIndex];
-          if (dispatch) {
-            tr.setMeta(pluginKey, {
-              matches: storage.matches,
-              currentIndex: nextIndex,
-            });
-            dispatch(tr);
-          }
-          editor
-            .chain()
-            .setTextSelection({ from: match.from, to: match.to })
-            .run();
-          scrollMatchIntoView(editor, match.from);
+          if (!props.dispatch) return true;
+          storage.currentIndex =
+            (storage.currentIndex + 1) % storage.matches.length;
+          selectMatch(props, storage.matches[storage.currentIndex]);
           return true;
-        },
+        }),
 
-      findPrev:
-        () =>
-        ({ editor, dispatch, tr }) => {
-          const storage = editor.storage.findReplace as FindReplaceStorage;
+      findPrev: () =>
+        findCommand((props, storage) => {
           if (storage.matches.length === 0) return false;
-          const prevIndex =
+          if (!props.dispatch) return true;
+          storage.currentIndex =
             (storage.currentIndex - 1 + storage.matches.length) %
             storage.matches.length;
-          storage.currentIndex = prevIndex;
-          const match = storage.matches[prevIndex];
-          if (dispatch) {
-            tr.setMeta(pluginKey, {
-              matches: storage.matches,
-              currentIndex: prevIndex,
-            });
-            dispatch(tr);
-          }
-          editor
-            .chain()
-            .setTextSelection({ from: match.from, to: match.to })
-            .run();
-          scrollMatchIntoView(editor, match.from);
+          selectMatch(props, storage.matches[storage.currentIndex]);
           return true;
-        },
+        }),
 
-      replaceOne:
-        (replacement: string) =>
-        ({ editor, dispatch, tr }) => {
-          const storage = editor.storage.findReplace as FindReplaceStorage;
+      replaceOne: (replacement) =>
+        findCommand(({ editor, dispatch, tr }, storage) => {
           if (storage.matches.length === 0) return false;
+          const ask = phaseCopyPlugin.getState(editor.state);
+          if (ask) {
+            if (dispatch) ask();
+            return false;
+          }
           const match = storage.matches[storage.currentIndex];
           if (dispatch) {
-            if (replacement) {
-              tr.replaceWith(
-                match.from,
-                match.to,
-                editor.schema.text(replacement),
-              );
-            } else {
-              tr.delete(match.from, match.to);
-            }
+            replaceMatch(tr, match, replacement);
             // Rebuild matches after replacement
             const { matches: newMatches, regexError } = buildMatches(
               tr.doc,
@@ -299,55 +380,38 @@ export const FindReplaceExtension = Extension.create<
             storage.matches = newMatches;
             storage.regexError = regexError;
             storage.currentIndex = newIndex;
-            tr.setMeta(pluginKey, {
-              matches: newMatches,
-              currentIndex: newIndex,
-            });
-            dispatch(tr);
           }
           return true;
-        },
+        }),
 
-      replaceAll:
-        (replacement: string) =>
-        ({ editor, dispatch, tr }) => {
-          const storage = editor.storage.findReplace as FindReplaceStorage;
+      replaceAll: (replacement) =>
+        findCommand(({ editor, dispatch, tr }, storage) => {
           if (storage.matches.length === 0) return false;
-          // Replace from end to start so positions don't shift
-          const sorted = [...storage.matches].sort((a, b) => b.from - a.from);
-          for (const match of sorted) {
-            if (replacement) {
-              tr.replaceWith(
-                match.from,
-                match.to,
-                editor.schema.text(replacement),
-              );
-            } else {
-              tr.delete(match.from, match.to);
-            }
+          const ask = phaseCopyPlugin.getState(editor.state);
+          if (ask) {
+            if (dispatch) ask();
+            return false;
           }
+          if (dispatch) {
+            // 検索結果は文書順なので、後ろから置換して位置を保つ。
+            for (let i = storage.matches.length - 1; i >= 0; i--) {
+              replaceMatch(tr, storage.matches[i], replacement);
+            }
+            storage.matches = [];
+            storage.currentIndex = 0;
+          }
+          return true;
+        }),
+
+      clearFind: () =>
+        findCommand(({ dispatch }, storage) => {
+          if (!dispatch) return true;
+          storage.query = "";
           storage.matches = [];
           storage.currentIndex = 0;
-          if (dispatch) {
-            tr.setMeta(pluginKey, { matches: [], currentIndex: 0 });
-            dispatch(tr);
-          }
+          storage.regexError = false;
           return true;
-        },
-
-      clearFind:
-        () =>
-        ({ editor, dispatch, tr }) => {
-          editor.storage.findReplace.query = "";
-          editor.storage.findReplace.matches = [];
-          editor.storage.findReplace.currentIndex = 0;
-          editor.storage.findReplace.regexError = false;
-          if (dispatch) {
-            tr.setMeta(pluginKey, { matches: [], currentIndex: 0 });
-            dispatch(tr);
-          }
-          return true;
-        },
+        }),
     } as Partial<RawCommands>;
   },
 

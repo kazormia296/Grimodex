@@ -182,7 +182,7 @@ describe("D4 の Codex 選別", () => {
     expect(result.counts.gateExcluded).toBe(1);
   });
 
-  it("末尾だけの解除は足りず、全場面で解除されれば読む順の末尾の文を採る", async () => {
+  it("基で非公開なら、末尾だけでも全場面でも解除を採らない", async () => {
     const input = {
       scenes: [scene("終", 2), scene("灯")],
       entries: [entry("灯", { contextMode: "hidden" })],
@@ -200,9 +200,8 @@ describe("D4 の Codex 選別", () => {
       contentOverride: doc("前"),
     });
     const result = await select({ ...input, phases: [first, last] });
-    expect(result.codexEntries).toMatchObject([
-      { summary: "末", content: "後", mode: "always" },
-    ]);
+    expect(result.codexEntries).toEqual([]);
+    expect(result.counts).toEqual({ ...zero, gateExcluded: 1 });
   });
 
   it("片方で未知の上書きが効く項目を一度だけ除き、両方で見える項目は残す", async () => {
@@ -264,7 +263,7 @@ describe("D4 の Codex 選別", () => {
     expect(result.digest).toBe((await select()).digest);
   });
 
-  it.each(["mentioned", "hidden"])(
+  it.each(["mentioned", "always"])(
     "%s の詳細は末尾の解決値を平文化し、消去・非対象・空白を省く",
     async (contextMode) => {
       const row = entry("灯", {
@@ -435,23 +434,19 @@ describe("D4 の Codex 選別", () => {
     expect(result.counts).toEqual({ ...zero, detailsExcluded: 1 });
   });
 
-  it("末尾の場面だけ非公開の Phase でも、項目を残して詳細を外す", async () => {
+  it("末尾の場面だけ非公開の Phase でも、項目ごと外す", async () => {
     const result = await select({
       scenes: [scene("終", 2), scene("灯")],
       entries: [entry("灯", { details: [detail("色", "赤")] })],
       phases: [phase("灯", 2, { contextModeOverride: "hidden" })],
     });
-    expect(result.codexEntries[0].details).toEqual([]);
-    expect(result.counts).toEqual({ ...zero, detailsExcluded: 1 });
+    expect(result.codexEntries).toEqual([]);
+    expect(result.counts).toEqual({ ...zero, gateExcluded: 1 });
   });
 
-  it.each([
-    ["unknown", 0],
-    ["hidden", 1], // 項目自体は AI 向けの解決どおりに残す。
-    ["suppress", 0],
-  ] as const)(
-    "先の場面の Phase が %s なら後で公開されても詳細を出さない",
-    async (contextModeOverride, entryCount) => {
+  it.each(["unknown", "hidden", "suppress"])(
+    "先の場面の Phase が %s なら後で公開されても項目を出さない",
+    async (contextModeOverride) => {
       const result = await select({
         scenes: [scene("灯"), scene("終", 2)],
         entries: [entry("灯", { details: [detail("色", "非公開の色")] })],
@@ -460,7 +455,7 @@ describe("D4 の Codex 選別", () => {
           phase("灯", 2, { contextModeOverride: "mentioned" }),
         ],
       });
-      expect(result.codexEntries).toHaveLength(entryCount);
+      expect(result.codexEntries).toEqual([]);
       expect(JSON.stringify(result)).not.toContain("非公開の色");
     },
   );
@@ -483,6 +478,7 @@ describe("D4 の Codex 選別", () => {
       details.map((d) => ({
         id: d.definitionId,
         name: d.label,
+        fieldType: d.fieldType,
         includeInContext: Number(d.includeInContext),
         version: 0,
       })),
@@ -607,6 +603,23 @@ describe("D4 の Codex 選別", () => {
     });
   });
 
+  it("除外別名を取り除いた後につながった別名や参照値も送らない", async () => {
+    const result = await select({
+      entries: [
+        entry("灯", {
+          excludedAliases: ["別名", "秘称"],
+          content: doc("秘別名称"),
+          details: [detail("関係", "id-別名月"), detail("形", "丸")],
+        }),
+        entry("月"),
+      ],
+    });
+    expect(result.codexEntries[0].content).not.toContain("秘称");
+    expect(result.codexEntries[0].details).toEqual([
+      { label: "形", value: "丸" },
+    ]);
+  });
+
   it("作者の文章に含まれる除外項目の名前は書き換えない", async () => {
     const result = await select({
       scenes: [scene("灯と月")],
@@ -667,6 +680,7 @@ describe("D4 の Codex 選別", () => {
         id: "id-灯",
         name: "灯",
         summary: null,
+        summaryUnreadable: true,
         content: "本文",
         mode: "mentioned",
         details: [],
@@ -739,6 +753,7 @@ describe("D4 の Codex 選別", () => {
         id: "id-灯",
         name: "灯",
         summary: null,
+        summaryUnreadable: false,
         content: "本文",
         mode: "mentioned",
         details: [],

@@ -1,13 +1,13 @@
 //! Lightweight shared primitives for Grimodex AI writes (no ort/lindera).
 
-pub const SCHEMA_VERSION: i32 = 56;
+pub const SCHEMA_VERSION: i32 = 62;
 /// Last *published* workspace schema (v2.0.10). Gate A2 release fixtures must
 /// stamp this marker — not [`PREVIOUS_COMPATIBLE_SCHEMA_VERSION`], which tracks
 /// the in-tree previous marker for open fast-path / Schema bump bookkeeping and
 /// can diverge from the physical seed after intermediate bumps (e.g. 3→4).
 pub const LAST_PUBLIC_RELEASE_SCHEMA_VERSION: i32 = 2;
-pub const PREVIOUS_COMPATIBLE_SCHEMA_VERSION: i32 = 55;
-pub const PREVIOUS_COMPATIBLE_TARGET_SCHEMA_VERSION: i32 = 56;
+pub const PREVIOUS_COMPATIBLE_SCHEMA_VERSION: i32 = 61;
+pub const PREVIOUS_COMPATIBLE_TARGET_SCHEMA_VERSION: i32 = 62;
 
 /// Commit a manually-opened transaction, rolling back if the COMMIT itself
 /// fails. On the shared single connection a failed COMMIT (deferred FK check,
@@ -31,13 +31,16 @@ pub fn now_rfc3339_millis() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub mod atomic_file;
 pub mod authorship_count;
 pub mod authorship_count_html;
+pub mod body_mention_index;
 pub mod canonical_json;
 pub mod change_events;
 pub mod chronicle_calendar;
 pub mod chronicle_order;
 pub mod chronicle_time;
+pub mod codex_body;
 pub mod codex_matching;
 // 旧範囲の診断専用。保存・起動経路には接続しない。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -64,6 +67,7 @@ pub mod narrative_scope_dependency_projection;
 pub mod nir1_local_io;
 pub mod nir1_local_send_policy;
 pub mod nir1_local_wire;
+pub mod pm_markdown;
 pub mod pm_text;
 pub mod policy;
 // C2・C3 の診断用。保存・起動経路には接続しない。

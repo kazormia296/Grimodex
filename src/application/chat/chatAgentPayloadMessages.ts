@@ -2,6 +2,16 @@ import type { AgentMessagePayload } from "@/features/chat/agent/agentTypes";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import { stripToolProtocol } from "@/features/chat/toolProtocol";
 
+/** 通常の会話の本文。模倣を防ぐため、返答から擬似ツール記法を外す。 */
+export function buildChatPayloadMessages(
+  messages: ReadonlyArray<Pick<ChatMessage, "role" | "content">>,
+) {
+  return messages.map(({ role, content }) => ({
+    role,
+    content: role === "assistant" ? stripToolProtocol(content) : content,
+  }));
+}
+
 export function buildAgentPayloadMessages({
   systemPrompt,
   history,

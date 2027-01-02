@@ -40,6 +40,8 @@ export type ResponseBlock =
       id: string;
       name: string;
       input: Record<string, unknown>;
+      /** 引数を読めなかった呼び出し。実行せずに断る。保存も送信もしない。 */
+      inputUnreadable?: true;
     }
   | { type: "thinking"; content: string; summary?: string; signature?: string };
 
@@ -174,6 +176,8 @@ export interface ToolResult {
   exposure?: readonly CheckpointExposureItem[];
   /** UI 操作ツールが、操作の直前の表示状態を退避した id（「元に戻す」の鍵）。 */
   undoId?: string;
+  figure?: import("@/../electron/shared/chatFigure").ChatFigure;
+  page?: import("@/../electron/shared/chatPage").ChatPage;
   /** propose_setting_change が成功したときだけ付く、検証済みの提案（モデルには返さない）。 */
   settingProposal?: SettingProposal;
 }
@@ -199,6 +203,8 @@ export interface ToolCallRecord {
   tokensUsed: number;
   /** 保存するのは id だけ。退避した表示状態はメモリ上にあり、再読込後は「元に戻す」は出ない。 */
   undoId?: string;
+  figure?: import("@/../electron/shared/chatFigure").ChatFigure;
+  page?: import("@/../electron/shared/chatPage").ChatPage;
   /** propose_setting_change の検証済みの提案。無い呼び出し（失敗・保存前の履歴）にはカードを出さない。 */
   settingProposal?: SettingProposal;
   /**

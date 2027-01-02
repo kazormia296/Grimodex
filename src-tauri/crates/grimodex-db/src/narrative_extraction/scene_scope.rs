@@ -22,8 +22,8 @@ use grimodex_core::narrative_scene_scope::{
 
 use super::change_feed::{
     append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
-    AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
-    NarrativeChangeOrigin,
+    previous_event_after_state, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
+    NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 #[cfg(test)]
 use super::nir1_capacity::project_read_probe;
@@ -447,9 +447,19 @@ struct TemporalEvent {
     start_granularity: String,
     end_granularity: String,
     linked_scene_ids: Vec<String>,
+    linked_scene_links: Vec<TemporalSceneLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date_origin: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemporalSceneLink {
+    scene_id: String,
+    kind: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -544,7 +554,7 @@ pub fn read_chronicle_temporal_inputs(
     let mut events = conn
         .prepare(
             "SELECT id, ordinal, precision, start_time, end_time, start_minute, end_minute,
-                    start_granularity, end_granularity, version, created_at, updated_at
+                    start_granularity, end_granularity, version, created_at, updated_at, date_origin
                FROM events WHERE project_id = ?1 ORDER BY ordinal, id",
         )?
         .query_map([project_id], |row| {
@@ -561,7 +571,11 @@ pub fn read_chronicle_temporal_inputs(
                 version: row.get(9)?,
                 created_at: row.get(10)?,
                 updated_at: row.get(11)?,
+                date_origin: row
+                    .get::<_, Option<String>>(12)?
+                    .filter(|origin| origin == "app-provisional"),
                 linked_scene_ids: Vec::new(),
+                linked_scene_links: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -571,22 +585,27 @@ pub fn read_chronicle_temporal_inputs(
         .enumerate()
         .map(|(rank, scene)| (scene.scene_id.as_str(), rank))
         .collect();
-    let mut links = BTreeMap::<String, Vec<String>>::new();
+    let mut links = BTreeMap::<String, Vec<TemporalSceneLink>>::new();
     let mut statement = conn.prepare(
-        "SELECT l.event_id, l.scene_id FROM events e JOIN scene_events l ON l.event_id = e.id
+        "SELECT l.event_id, l.scene_id, l.kind FROM events e JOIN scene_events l ON l.event_id = e.id
           WHERE e.project_id = ?1",
     )?;
     let mut rows = statement.query([project_id])?;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(1)?;
-        if ranks.contains_key(id.as_str()) {
-            links.entry(row.get(0)?).or_default().push(id);
+        let scene_id: String = row.get(1)?;
+        if ranks.contains_key(scene_id.as_str()) {
+            let link = TemporalSceneLink {
+                scene_id,
+                kind: row.get(2)?,
+            };
+            links.entry(row.get(0)?).or_default().push(link);
         }
     }
     for event in &mut events {
-        if let Some(mut ids) = links.remove(&event.event_id) {
-            ids.sort_unstable_by_key(|id| ranks.get(id.as_str()));
-            event.linked_scene_ids = ids;
+        if let Some(mut group) = links.remove(&event.event_id) {
+            group.sort_unstable_by_key(|link| ranks.get(link.scene_id.as_str()));
+            event.linked_scene_ids = group.iter().map(|link| link.scene_id.clone()).collect();
+            event.linked_scene_links = group;
         }
     }
 
@@ -963,8 +982,8 @@ pub(crate) fn refresh_scene_scope_source_token_in_tx(
     let after = canonical_scene_scope_snapshot(conn, project_id, scene_id)?;
     scene_scope_feed_event(
         scene_id,
-        &before,
-        &after,
+        Some(&before),
+        Some(&after),
         vec![
             "/binding/sourceToken".to_owned(),
             "/binding/updatedAt".to_owned(),
@@ -973,27 +992,87 @@ pub(crate) fn refresh_scene_scope_source_token_in_tx(
     )
 }
 
+fn scene_scope_object_key(scene_id: &str) -> Value {
+    json!({ "kind": SCENE_SCOPE_OBJECT_KIND, "sceneId": scene_id })
+}
+
+fn scene_scope_head(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<(Option<i64>, Option<String>)>> {
+    let key = scene_scope_object_key(scene_id);
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+    previous_event_after_state(conn, project_id, &identity)
+}
+
+pub(crate) fn scene_scope_delete_event_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<NarrativeChangeEventInput>> {
+    let Some((version, digest)) = scene_scope_head(conn, project_id, scene_id)? else {
+        return Ok(None);
+    };
+    // 範囲を読めない場面もツリーからは削除できる。
+    let Ok(before) = canonical_scene_scope_snapshot(conn, project_id, scene_id) else {
+        return Ok(None);
+    };
+    let event = scene_scope_feed_event(scene_id, Some(&before), None, vec!["/".to_owned()])?;
+    Ok((version == event.before_version && digest == event.before_digest).then_some(event))
+}
+
+/// 場面の作成で Feed に足す範囲の事象（1 回の作成で 1 つまで）。範囲の行を作った後に呼ぶ。
+/// 先頭が無い場面には足さない。削除を記録した先頭には create を、版が残る先頭には
+/// その状態からつなぐ update を返す。
+pub(crate) fn scene_scope_create_event_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<Option<NarrativeChangeEventInput>> {
+    let Some((version, digest)) = scene_scope_head(conn, project_id, scene_id)? else {
+        return Ok(None);
+    };
+    let after = canonical_scene_scope_snapshot(conn, project_id, scene_id)?;
+    if (version, digest.as_deref()) == (None, None) {
+        return scene_scope_feed_event(scene_id, None, Some(&after), vec!["/".to_owned()])
+            .map(Some);
+    }
+    let mut event = scene_scope_feed_event(
+        scene_id,
+        Some(&after),
+        Some(&after),
+        vec!["/binding".to_owned()],
+    )?;
+    event.before_version = version;
+    event.before_digest = digest;
+    Ok(Some(event))
+}
+
 fn scene_scope_feed_event(
     scene_id: &str,
-    before: &Value,
-    after: &Value,
+    before: Option<&Value>,
+    after: Option<&Value>,
     changed_paths: Vec<String>,
 ) -> Result<NarrativeChangeEventInput> {
+    let mutation_kind = match (before, after) {
+        (Some(_), Some(_)) => "update",
+        (Some(_), None) => "delete",
+        (None, Some(_)) => "create",
+        (None, None) => anyhow::bail!("scene scope event requires a snapshot"),
+    };
     let structural_impact = json!({
         "changedPaths": changed_paths.clone(),
         "scopeAuthorityChanged": true,
     });
     Ok(NarrativeChangeEventInput {
-        object_key: json!({
-            "kind": SCENE_SCOPE_OBJECT_KIND,
-            "sceneId": scene_id,
-        }),
+        object_key: scene_scope_object_key(scene_id),
         change_kind: "metadata".to_owned(),
-        mutation_kind: "update".to_owned(),
-        before_version: before["binding"]["version"].as_i64(),
-        before_digest: Some(narrative_snapshot_digest(before)?),
-        after_version: after["binding"]["version"].as_i64(),
-        after_digest: Some(narrative_snapshot_digest(after)?),
+        mutation_kind: mutation_kind.to_owned(),
+        before_version: before.and_then(|v| v["binding"]["version"].as_i64()),
+        before_digest: before.map(narrative_snapshot_digest).transpose()?,
+        after_version: after.and_then(|v| v["binding"]["version"].as_i64()),
+        after_digest: after.map(narrative_snapshot_digest).transpose()?,
         changed_paths,
         text_impact: None,
         structural_impact: Some(structural_impact),
@@ -1821,8 +1900,8 @@ pub(crate) fn invalidate_character_references_with_events_in_tx(
         let after = canonical_scene_scope_snapshot(conn, project_id, &scene_id)?;
         events.push(scene_scope_feed_event(
             &scene_id,
-            &before,
-            &after,
+            Some(&before),
+            Some(&after),
             vec![
                 "/binding/compatibilityMarker".to_owned(),
                 "/binding/queryIdentity".to_owned(),
@@ -2177,8 +2256,8 @@ pub fn update_narrative_scene_scope_registry(
                     canonical_scene_scope_snapshot(tx, &payload.project_id, &scene_id)?;
                 events.push(scene_scope_feed_event(
                     &scene_id,
-                    &before_scope,
-                    &after_scope,
+                    Some(&before_scope),
+                    Some(&after_scope),
                     vec![
                         "/registry".to_owned(),
                         "/binding/sourceToken".to_owned(),
@@ -2992,6 +3071,32 @@ mod tests {
     }
 
     #[test]
+    fn temporal_inputs_keep_link_kinds_in_scene_order() -> Result<()> {
+        migrated_db().with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order) VALUES
+                    ('z', 'p1', 'scene', 'First', 'Zz'), ('a', 'p1', 'scene', 'Last', 'a1');
+                 INSERT INTO events (id, project_id) VALUES ('e', 'p1');
+                 INSERT INTO scene_events (scene_id, event_id, kind) VALUES
+                    ('a', 'e', 'touch'), ('z', 'e', 'draw');
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('s1', 'e');",
+            )?;
+            backfill_scene_scope_storage_in_tx(conn)?;
+            let event = &temporal_json(conn, "p1")?["events"][0];
+            assert_eq!(event["linkedSceneIds"], json!(["z", "s1", "a"]));
+            assert_eq!(
+                event["linkedSceneLinks"],
+                json!([
+                    {"sceneId": "z", "kind": "draw"},
+                    {"sceneId": "s1", "kind": "unclassified"},
+                    {"sceneId": "a", "kind": "touch"}
+                ])
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn temporal_inputs_keep_undated_scenes_and_events_without_live_links() -> Result<()> {
         migrated_db().with_conn(|conn| {
             conn.execute_batch(
@@ -3015,6 +3120,7 @@ mod tests {
             for (event, id) in events.iter().zip(["z", "a", "b"]) {
                 assert_eq!(event["eventId"], id);
                 assert_eq!(event["linkedSceneIds"], json!([]));
+                assert_eq!(event["linkedSceneLinks"], json!([]));
             }
             // 作品の権威は場面の下の子を拒むため、共有の場面判定を直接確かめる。
             conn.execute("UPDATE tree_nodes SET parent_id = 's1' WHERE id = 'child'", [])?;
@@ -3075,8 +3181,8 @@ mod tests {
                     chronicle_end_time = 30, chronicle_end_minute = 40, chronicle_start_granularity = 'time',
                     chronicle_end_granularity = 'day', chronicle_precision = 'approx', version = 5, updated_at = 's' WHERE id = 's1';
                  INSERT INTO events (id, project_id, start_time, end_time, start_minute, end_minute,
-                    start_granularity, end_granularity, precision, version, created_at, updated_at)
-                    VALUES ('e', 'p1', 1, 2, 3, 4, 'day', 'time', 'unknown', 6, 'c', 'u');
+                    start_granularity, end_granularity, precision, date_origin, version, created_at, updated_at)
+                    VALUES ('e', 'p1', 1, 2, 3, 4, 'day', 'time', 'unknown', 'app-provisional', 6, 'c', 'u');
                  INSERT INTO project_calendar (project_id, version, updated_at) VALUES ('p1', 7, 't');",
             )?;
             let axis = json!({"kind":"unresolved", "reason":"legacy-axis-unknown"});
@@ -3088,7 +3194,8 @@ mod tests {
                     "queryIdentity":{"timeline":axis, "worldline":axis, "narrativeLayer":axis}, "version":5, "updatedAt":"s"}],
                 "events":[{"eventId":"e", "ordinal":"a0", "startTime":1, "endTime":2, "startMinute":3,
                     "endMinute":4, "startGranularity":"day", "endGranularity":"time", "precision":"unknown",
-                    "linkedSceneIds":[], "version":6, "createdAt":"c", "updatedAt":"u"}],
+                    "linkedSceneIds":[], "linkedSceneLinks":[], "dateOrigin":"app-provisional",
+                    "version":6, "createdAt":"c", "updatedAt":"u"}],
                 "calendar":{"daysPerYear":360, "seasonBoundaries":"[]", "startYear":0, "months":"[]",
                     "weekdayNames":"[]", "weekdayStartIndex":0, "leapRule":"{\"kind\":\"none\"}",
                     "ageReckoning":"full", "reform":"null", "version":7, "updatedAt":"t"}

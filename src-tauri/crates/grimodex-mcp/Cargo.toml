@@ -15,13 +15,13 @@ path = "src/main.rs"
 
 [features]
 # ライセンスゲート (ライセンス認証設計書 §9.1)。ルート crate の licensing
-# feature から伝搬される。無効 (ベータ) では write ツールのゲートが素通り。
+# feature から伝搬される。無効 (無償版・開発版) では write ツールのゲートが素通り。
 licensing = []
 
 [dependencies]
 grimodex-core = { path = "../grimodex-core" }
 grimodex-db = { path = "../grimodex-db" }
-rmcp = { version = "3.9", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.17", features = ["server", "transport-io", "macros"] }
 schemars = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

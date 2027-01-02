@@ -12,6 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => ({
   invoke: vi.fn(),
   notify: vi.fn(),
+  scheduleSceneIndex: vi.fn(),
+  scheduleMentionBackfill: vi.fn(),
   currentProjectId: "project-1",
 }));
 
@@ -49,7 +51,19 @@ vi.mock("@/features/project/projectStore", async (importOriginal) => ({
 }));
 
 vi.mock("../mentionRescanQueue", () => ({ enqueueRescan: vi.fn() }));
+vi.mock("../mentionBackfill", () => ({
+  scheduleMentionBackfill: h.scheduleMentionBackfill,
+}));
+vi.mock("@/features/semantic-search/scheduler", async (original) => ({
+  ...(await original<typeof import("@/features/semantic-search/scheduler")>()),
+  scheduleSceneIndex: h.scheduleSceneIndex,
+}));
 
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
+import { setAuthoritativeForeshadowRowsSink } from "@/features/foreshadow/authoritativeRows";
+import { SummaryHeldError } from "./replaceSummaryText";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
@@ -142,6 +156,8 @@ const notified = () =>
 beforeEach(() => {
   h.invoke.mockReset();
   h.notify.mockReset();
+  h.scheduleSceneIndex.mockClear();
+  h.scheduleMentionBackfill.mockClear();
   h.notify.mockReturnValue("reload");
   h.currentProjectId = PROJECT_ID;
   h.invoke.mockResolvedValue({
@@ -159,57 +175,451 @@ afterEach(() => {
   useGlobalHistoryStore.getState().clear();
 });
 
-it("概要の表示文字だけを検出し、forward と Undo は平文を渡す", async () => {
-  const marked = (text: string) =>
-    JSON.stringify({
+it("本文の印と一緒に動いた伏線を、適用と取り消しの後に反映する", async () => {
+  const published = vi.fn();
+  setAuthoritativeForeshadowRowsSink(published);
+  let version = 7;
+  h.invoke.mockImplementation(async () => ({
+    maintenanceTransactionId: "tx-1",
+    undoJournalId: "undo-1",
+    foreshadowRows: [{ id: "f-1", project_id: PROJECT_ID, version: version++ }],
+  }));
+
+  await apply([sceneBodyOf("s1")]);
+  await useGlobalHistoryStore.getState().undo();
+
+  expect(
+    published.mock.calls.map(([rows, moved]) => [rows[0].version, moved]),
+  ).toEqual([
+    [7, true],
+    [8, true],
+  ]);
+});
+
+describe("文書の概要の改名", () => {
+  const raw = `{ "type": "doc", "content": [
+  { "type": "paragraph", "content": [
+    { "type": "text", "text": "😀 Al", "marks": [{ "type": "authorship", "attrs": { "source": "ai", "originalLength": 9007199254740993 } }] },
+    { "text": "ice / Alice", "type": "text", "marks": [{ "type": "authorship", "attrs": { "source": "human", "originalLength": 1.0 } }] },
+    { "type": "hardBreak" },
+    { "type": "text", "text": "Alice" }
+  ] },
+  { "type": "paragraph" },
+  { "type": "paragraph", "content": [{ "type": "text", "text": "Alice の友人", "marks": [{ "type": "authorship", "attrs": { "source": "unknown" } }] }] }
+] }`;
+  const forward =
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😀 ","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai","originalLength":9007199254740993}}]},{"text":" / ","type":"text","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"human","originalLength":1.0}}]},{"type":"hardBreak"},{"type":"text","text":"Bobby"}]},{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"Alice の友人","marks":[{"type":"authorship","attrs":{"source":"unknown"}}]}]}]}';
+  const held =
+    '{"type":"doc","content":[{"type":"x","content":[{"type":"text","text":"x Alice y"}]}]}';
+  const heldAndSplit =
+    '{"type":"doc","content":[{"type":"x","content":[{"type":"text","text":"x Alice y"}]},{"type":"paragraph","content":[{"type":"text","text":"Al"}]},{"type":"paragraph","content":[{"type":"text","text":"ice"}]}]}';
+  const names = { oldName: "Alice", newName: "Bobby" };
+  const changeCase = { oldName: "alice", newName: "Alice" };
+  const history = useGlobalHistoryStore.getState;
+  const push = history().push;
+  const notice = "codex.rename.summaryLeftUnchanged";
+
+  beforeEach(() => {
+    vi.spyOn(i18next, "t");
+    vi.spyOn(toast, "error").mockReturnValue(0);
+    useGlobalHistoryStore.setState({ push: vi.fn(push) });
+  });
+
+  afterEach(() => {
+    useGlobalHistoryStore.setState({ push });
+    vi.restoreAllMocks();
+  });
+
+  async function prepare(
+    entries: Array<{
+      id: string;
+      name?: string;
+      summary: string;
+      content?: string;
+      notes?: string;
+      hidden?: boolean;
+    }>,
+    rename = names,
+  ) {
+    h.invoke.mockImplementation(async (command, { sql }) => {
+      if (command !== "db_execute")
+        return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+      if (!sql.includes('from "codex_entries"')) return { rows: [] };
+      if (sql.includes('"summary"')) {
+        return {
+          rows: entries.map(({ id, name, summary, content, notes }) => [
+            id,
+            name ?? id,
+            3,
+            summary,
+            content ?? "",
+            notes ?? null,
+          ]),
+        };
+      }
+      const targets = entries.some((e) => e.id === "e1")
+        ? entries
+        : [...entries, { id: "e1", name: rename.newName, hidden: false }];
+      return {
+        rows: targets.map(({ id, name, hidden }) => [
+          id,
+          id === "e1" ? rename.newName : (name ?? id),
+          "person",
+          null,
+          null,
+          null,
+          hidden ? "hidden" : "mentioned",
+        ]),
+      };
+    });
+    const { occurrences } = await prepareRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      ...rename,
+    });
+    return occurrences;
+  }
+
+  const applyCase = (selected: RenameOccurrence[]) =>
+    applyRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      ...changeCase,
+      selected,
+    });
+
+  function lastUpdates(command = "codex_rename_apply") {
+    const call = h.invoke.mock.calls.at(-1)!;
+    expect(call[0]).toBe(command);
+    return call[1].payload.updates as Array<{
+      refId: string;
+      kind: string;
+      value: string;
+      baseVersion: number;
+    }>;
+  }
+
+  function expectNotice(titles: string) {
+    expect(
+      vi.mocked(i18next.t).mock.calls.filter(([k]) => k === notice),
+    ).toEqual([[notice, { titles }]]);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  }
+
+  function expectNoWrite() {
+    expect(h.invoke).not.toHaveBeenCalledWith(
+      "codex_rename_apply",
+      expect.anything(),
+    );
+    expect(history().push).not.toHaveBeenCalled();
+    expect(h.notify).not.toHaveBeenCalled();
+  }
+
+  it("読みの指定がない改名では本文の各ルビの読みを保った文書を渡す", async () => {
+    const paragraphs = (base: string) =>
+      ["アリス", "あの子"].map((annotation) => ({
+        type: "paragraph",
+        content: [{ type: "ruby", attrs: { base, annotation } }],
+      }));
+    const content = JSON.stringify({
       type: "doc",
-      content: [
+      content: paragraphs("Alice"),
+    });
+    const found = await prepare([{ id: "a", summary: "", content }]);
+    expect(found.map((o) => o.rubyReading)).toEqual(["アリス", "あの子"]);
+    expect(await apply(found)).toEqual({ applied: 2 });
+    const [update] = lastUpdates();
+    expect(update).toMatchObject({ kind: "codex-content", refId: "a" });
+    expect(JSON.parse(update!.value)).toMatchObject({
+      content: paragraphs("Bobby"),
+    });
+  });
+
+  it("概要の平文から旧名を見つけ、適用は選んだ範囲だけを替えた文書、取り消しは読んだ保存値を渡す", async () => {
+    const marked = (text: string) =>
+      `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"${text}","marks":[{"type":"authorship","attrs":{"traceId":"Alice"}}]}]}]}`;
+    const saved = marked("😺 Alice");
+    const occurrences = await prepare([
+      { id: "a", name: "A", summary: saved },
+      { id: "b", name: "B", summary: marked("別") },
+    ]);
+    expect(occurrences.map((o) => [o.source.refId, o.from, o.to])).toEqual([
+      ["a", 3, 8],
+    ]);
+    await apply(occurrences);
+    expect(lastUpdates()).toMatchObject([
+      {
+        refId: "a",
+        value:
+          '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"😺 ","marks":[{"type":"authorship","attrs":{"traceId":"Alice"}}]},{"type":"text","text":"Bobby"}]}]}',
+      },
+    ]);
+    await history().undo();
+    expect(lastUpdates("codex_rename_undo")).toMatchObject([
+      { refId: "a", value: saved },
+    ]);
+  });
+
+  it("最初の三か所だけを替え、取り消しは保存値、やり直しは適用時の値を渡す", async () => {
+    const found = await prepare([{ id: "a", summary: raw }]);
+    expect(found.map(({ from, to }) => [from, to])).toEqual([
+      [3, 8],
+      [11, 16],
+      [17, 22],
+      [24, 29],
+    ]);
+    expect(await apply(found.slice(0, 3))).toEqual({ applied: 3 });
+    const value = lastUpdates()[0]!.value;
+    expect(value).toBe(forward);
+    await history().undo();
+    expect(lastUpdates("codex_rename_undo")[0]!.value).toBe(raw);
+    await history().redo();
+    expect(lastUpdates()[0]!.value).toBe(value);
+  });
+
+  it("同じ表記の印を保ち、同じ表記だけの概要は送らず、件数に数えない", async () => {
+    const mixed =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"ALICE "},{"type":"text","text":"Alice","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}';
+    const found = await prepare(
+      [
+        { id: "a", summary: mixed },
+        { id: "b", summary: pmDoc("Alice") },
+      ],
+      changeCase,
+    );
+    expect(found.map((o) => o.hit)).toEqual(["ALICE", "Alice", "Alice"]);
+    expect(await applyCase(found)).toEqual({ applied: 1 });
+    expect(lastUpdates()).toMatchObject([
+      { refId: "a", value: mixed.replace("ALICE", "Alice") },
+    ]);
+    await history().undo();
+    expect(lastUpdates("codex_rename_undo")).toMatchObject([
+      { refId: "a", value: mixed },
+    ]);
+    expect(notified().map((n) => n.key.id)).toEqual(["a", "a"]);
+  });
+
+  it("選んだ文字がすべて同じ表記なら何も送らない", async () => {
+    const found = await prepare(
+      [{ id: "a", summary: pmDoc("Alice") }],
+      changeCase,
+    );
+    expect(found).toHaveLength(1);
+    h.invoke.mockClear();
+    expect(await applyCase(found)).toEqual({ applied: 0 });
+    expectNoWrite();
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("段落の境目をまたぐ範囲があれば、ほかの概要とメモも送る前に止まる", async () => {
+    const split = occurrence({
+      kind: "codex-summary",
+      refId: "b",
+      text: "Al\nice",
+      rawContent:
+        '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Al"}]},{"type":"paragraph","content":[{"type":"text","text":"ice"}]}]}',
+    });
+    const valid = await prepare([{ id: "a", summary: pmDoc("Alice") }]);
+    await expect(
+      apply([...valid, { ...split, to: 6 }, notesOf("c")]),
+    ).rejects.toThrow();
+    expectNoWrite();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("親をまたぐ同じ表記を選んだ時も送る前に止まる", async () => {
+    const found = await prepare(
+      [
+        { id: "a", summary: pmDoc("ALICE met") },
         {
-          type: "paragraph",
-          content: [
-            {
-              type: "text",
-              text,
-              marks: [{ type: "authorship", attrs: { traceId: "Alice" } }],
-            },
-          ],
+          id: "b",
+          summary:
+            '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"paragraph","content":[{"type":"text","text":"Al"}]},{"type":"text","text":"ice"}]}]}',
         },
       ],
-    });
-  h.invoke.mockImplementation(async (command, { sql }) => {
-    if (command !== "db_execute")
-      return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
-    if (!sql.includes('from "codex_entries"')) return { rows: [] };
-    return {
-      rows: sql.includes('"summary"')
-        ? [
-            ["a", "A", 3, marked("😺 Alice"), "", null],
-            ["b", "B", 3, marked("別"), "", null],
-          ]
-        : [["e1", "Bobby", "person", null, null, null, "mentioned"]],
-    };
+      changeCase,
+    );
+    expect(found.map((o) => o.hit)).toEqual(["ALICE", "Alice"]);
+    await expect(applyCase(found)).rejects.toThrow();
+    expectNoWrite();
+    expect(toast.error).not.toHaveBeenCalled();
   });
-  const { occurrences } = await prepareRenamePropagation({
-    projectId: PROJECT_ID,
-    entryId: "e1",
-    oldName: "Alice",
-    newName: "Bobby",
+
+  it.each([
+    ["段落でない親だけ", held, 1],
+    [
+      "印のある段落と段落でない親",
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Alice","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]},{"type":"x","content":[{"type":"text","text":"Alice"}]}]}',
+      2,
+    ],
+  ] as const)(
+    "%s の概要は値と版を保ち、ほかの概要を反映して一度知らせる",
+    async (_, summary, count) => {
+      const found = await prepare([
+        { id: "e1", name: "Alice", summary },
+        { id: "a", summary: raw },
+      ]);
+      expect(found).toHaveLength(count + 4);
+      const row = { summary, version: 3 };
+      h.invoke.mockClear().mockImplementation(async (_, { payload }) => {
+        for (const update of payload.updates) {
+          if (update.refId !== "e1") continue;
+          row.version++;
+          if (update.kind === "codex-summary") row.summary = update.value;
+        }
+        return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+      });
+      expect(await apply(found.slice(0, -1))).toEqual({ applied: 3 });
+      expect(h.invoke).toHaveBeenCalledTimes(1);
+      expectNotice("Bobby");
+      for (const [stage, value] of [
+        ["apply", forward],
+        ["undo", raw],
+        ["redo", forward],
+      ] as const) {
+        if (stage !== "apply") await history()[stage]();
+        const command =
+          stage === "undo" ? "codex_rename_undo" : "codex_rename_apply";
+        expect(lastUpdates(command)).toMatchObject([
+          { refId: "a", kind: "codex-summary", value },
+        ]);
+        expect(row).toEqual({ summary, version: 3 });
+      }
+      expectNotice("Bobby");
+    },
+  );
+
+  it("段落でない親だけの概要が二件なら送らず、題をまとめて一度知らせる", async () => {
+    const found = await prepare([
+      { id: "a", name: "項目甲", summary: held },
+      { id: "b", name: "項目乙", summary: held },
+    ]);
+    expect(await apply(found)).toEqual({ applied: 0 });
+    expectNoWrite();
+    expectNotice("項目甲 / 項目乙");
   });
-  expect(occurrences.map((o) => [o.source.refId, o.from, o.to])).toEqual([
-    ["a", 3, 8],
-  ]);
-  await apply(occurrences);
-  await useGlobalHistoryStore.getState().undo();
-  for (const [command, value] of [
-    ["codex_rename_apply", "😺 Bobby"],
-    ["codex_rename_undo", "😺 Alice"],
-  ]) {
-    expect(h.invoke).toHaveBeenCalledWith(command, {
-      payload: expect.objectContaining({
-        updates: [expect.objectContaining({ refId: "a", value })],
-      }),
+
+  it.each(["CODEX_RENAME_VERSION_MISMATCH", "DB error"])(
+    "適用が拒否された時は残した概要を知らせない（%s）",
+    async (message) => {
+      const found = await prepare([
+        { id: "a", summary: held },
+        { id: "b", summary: pmDoc("Alice") },
+      ]);
+      const error = new IpcInvokeError("codex_rename_apply", {
+        code: "UNKNOWN",
+        message,
+        retryable: false,
+        outcome: "failed",
+      });
+      h.invoke.mockRejectedValueOnce(error);
+      await expect(apply(found)).rejects.toBe(error);
+      expect(history().push).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("リンクなどの印を持つ概要とメモを同じ回に反映し、保存値に戻す", async () => {
+    const link =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Alice / "},{"type":"text","text":"memo","marks":[{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]}]}';
+    const marked =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x Alice y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Alice","marks":"broken","extra":1},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
+    const replaced =
+      '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x ","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]},{"type":"text","text":"Bobby","marks":[{"type":"authorship","attrs":{"source":"ai"}}]},{"type":"text","text":" y","marks":[{"type":"authorship","attrs":{"source":"ai"}},{"type":"link","attrs":{"href":"https://example.invalid/"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"Bobby"},{"type":"text","text":" z","marks":"broken","extra":1}]}]}';
+    const notes = pmDoc("Alice met");
+    const found = await prepare([
+      { id: "a", summary: link },
+      { id: "b", summary: marked },
+      { id: "c", summary: raw, notes },
+    ]);
+    expect(await apply(found.filter((o) => o.from !== 24))).toEqual({
+      applied: 7,
     });
-  }
+    expect(lastUpdates()).toMatchObject([
+      { refId: "a", value: link.replace("Alice", "Bobby") },
+      { refId: "b", value: replaced },
+      { refId: "c", value: forward },
+      { kind: "codex-notes", value: expect.stringContaining("Bobby met") },
+    ]);
+    await history().undo();
+    expect(lastUpdates("codex_rename_undo").map((u) => u.value)).toEqual([
+      link,
+      marked,
+      raw,
+      notes,
+    ]);
+  });
+
+  it("AI から除外した項目の題は画面の知らせにだけ渡る", async () => {
+    const logs = (
+      ["log", "debug", "info", "warn", "error", "trace"] as const
+    ).map((key) => vi.spyOn(console, key));
+    const found = await prepare([
+      { id: "hidden", name: "題ZZ", summary: held, hidden: true },
+      { id: "a", summary: pmDoc("Alice") },
+    ]);
+    expect(await apply(found)).toEqual({ applied: 1 });
+    expectNotice("題ZZ");
+    const otherCalls = vi
+      .mocked(i18next.t)
+      .mock.calls.filter(([k]) => k !== notice);
+    expect(
+      JSON.stringify([
+        otherCalls,
+        h.invoke.mock.calls,
+        vi.mocked(history().push).mock.calls,
+        ...logs.map((log) => log.mock.calls),
+      ]),
+    ).not.toContain("題ZZ");
+  });
+
+  it("改名した項目が AI から除外されていても、知らせの新名と改名の記録を分ける", async () => {
+    const found = await prepare([
+      { id: "e1", name: "Bobby", summary: held, hidden: true },
+      { id: "a", summary: pmDoc("Alice") },
+    ]);
+    await apply(found);
+    expectNotice("Bobby");
+    expect(
+      JSON.parse(h.invoke.mock.calls.at(-1)![1].payload.eventSummary),
+    ).toEqual({
+      entryId: "e1",
+      ...names,
+      applied: 1,
+    });
+  });
+
+  it("段落でない親の概要を残し、同じ項目の本文だけを反映する", async () => {
+    const found = await prepare([
+      { id: "a", summary: heldAndSplit, content: pmDoc("start. Alice") },
+    ]);
+    expect(found.map((o) => [o.source.kind, o.from, o.to])).toEqual([
+      ["codex-summary", 2, 7],
+      ["codex-content", 7, 12],
+    ]);
+    expect(await apply(found)).toEqual({ applied: 1 });
+    expect(lastUpdates()).toMatchObject([
+      { kind: "codex-content", value: expect.stringContaining("start. Bobby") },
+    ]);
+    await history().undo();
+    expect(lastUpdates("codex_rename_undo")).toMatchObject([
+      { kind: "codex-content", value: pmDoc("start. Alice"), baseVersion: 4 },
+    ]);
+  });
+
+  it("段落でない親の後に段落の境目をまたぐ範囲があれば全体を止める", async () => {
+    const found = await prepare([
+      { id: "a", summary: pmDoc("Alice") },
+      { id: "b", summary: heldAndSplit },
+    ]);
+    expect(found).toHaveLength(2);
+    const result = apply([...found, { ...found[1]!, from: 10, to: 16 }]);
+    await expect(result).rejects.toThrow();
+    await expect(result).rejects.not.toBeInstanceOf(SummaryHeldError);
+    expectNoWrite();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
 });
 
 describe("applyRenamePropagation の後の通知", () => {
@@ -248,6 +658,189 @@ describe("applyRenamePropagation の後の通知", () => {
       expect.anything(),
     );
     expect(h.notify).not.toHaveBeenCalled();
+  });
+
+  it("codex-detail だけを書いた時も、適用・取り消し・やり直しのたびに言及の補いを 1 回予約する", async () => {
+    await apply([
+      occurrence({
+        kind: "codex-detail",
+        refId: "e1",
+        detailDefinitionId: "def-1",
+      }),
+    ]);
+    expect(h.scheduleMentionBackfill.mock.calls).toEqual([[PROJECT_ID]]);
+    for (const replay of ["undo", "redo"] as const) {
+      h.scheduleMentionBackfill.mockClear();
+      await useGlobalHistoryStore.getState()[replay]();
+      expect(h.scheduleMentionBackfill.mock.calls).toEqual([[PROJECT_ID]]);
+    }
+  });
+
+  it.each([
+    ["文書", pmDoc("Alice met"), pmDoc('Ann "A\\B" met')],
+    ["旧い平文", undefined, 'Ann "A\\B" met'],
+  ])(
+    "codex-detail の%sは、引用符を含む名前でも壊さずに書き換える",
+    async (_name, rawContent, expected) => {
+      const source = {
+        kind: "codex-detail" as const,
+        refId: "e1",
+        detailDefinitionId: "def-1",
+      };
+      await applyRenamePropagation({
+        projectId: PROJECT_ID,
+        entryId: "e1",
+        oldName: "Alice",
+        newName: 'Ann "A\\B"',
+        selected: [
+          occurrence(
+            rawContent === undefined ? source : { ...source, rawContent },
+          ),
+        ],
+      });
+      const { updates } = h.invoke.mock.calls.find(
+        ([command]) => command === "codex_rename_apply",
+      )![1].payload;
+      expect(updates).toHaveLength(1);
+      const { value } = updates[0];
+      // 名前のほかは、節の属性も含めて元の保存値のまま。
+      expect(value).toBe(expected);
+    },
+  );
+
+  it("codex-detail の文書は文字だけから名前を探し、旧い平文は値のまま探す", async () => {
+    // 名前が太字の境をまたぐ。印の属性の "Alice" は名前ではない。
+    const marked = (...item: object[]) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "bulletList",
+            content: [
+              {
+                type: "listItem",
+                content: [{ type: "paragraph", content: item }],
+              },
+            ],
+          },
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                marks: [
+                  {
+                    type: "authorship",
+                    attrs: {
+                      source: "ai",
+                      timestamp: null,
+                      model: null,
+                      chatMessageId: null,
+                      traceId: "Alice",
+                      toolName: null,
+                      toolVersion: null,
+                      manualOverride: false,
+                      originalLength: null,
+                    },
+                  },
+                ],
+                text: "Bob",
+              },
+            ],
+          },
+        ],
+      });
+    const bold = (text: string) => ({
+      type: "text",
+      marks: [{ type: "bold" }],
+      text,
+    });
+    const stored = marked(bold("Al"), { type: "text", text: "ice met" });
+    h.invoke.mockImplementation(async (command, { sql }) => {
+      if (command !== "db_execute")
+        return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+      if (sql.includes('from "codex_detail_values"')) {
+        return {
+          rows: [
+            ["e2", "def-doc", stored, 4, "text", "文書"],
+            ["e2", "def-plain", "see Alice", 5, "text", "平文"],
+            ["e2", "def-choice", "Alice", 6, "dropdown", "選択"],
+          ],
+        };
+      }
+      if (!sql.includes('from "codex_entries"') || sql.includes('"summary"'))
+        return { rows: [] };
+      return {
+        rows: [["e1", "Bobby", "person", null, null, null, "mentioned"]],
+      };
+    });
+    const { occurrences } = await prepareRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      oldName: "Alice",
+      newName: "Bobby",
+    });
+    expect(
+      occurrences.map(({ source, before, hit, after }) => [
+        source.detailDefinitionId,
+        before,
+        hit,
+        after,
+      ]),
+    ).toEqual([
+      ["def-doc", "\n\n", "Alice", " met\nBob"],
+      ["def-plain", "see ", "Alice", ""],
+    ]);
+
+    await apply(occurrences);
+    const { updates } = h.invoke.mock.calls.find(
+      ([command]) => command === "codex_rename_apply",
+    )![1].payload;
+    expect(updates.map((update: { value: string }) => update.value)).toEqual([
+      // 新しい名前は 1 文字目の書式を使う。ほかは保存値のまま。
+      marked(bold("Bobby"), { type: "text", text: " met" }),
+      "see Bobby",
+    ]);
+  });
+
+  it("codex-detail の文書に欄の編集器が持たない言及があっても、言及を保って書き換える", async () => {
+    const document = (text: string) => ({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text },
+            { type: "mention", attrs: { id: "e9", label: "Carol" } },
+          ],
+        },
+      ],
+    });
+    h.invoke.mockImplementation(async (command, { sql }) => {
+      if (command !== "db_execute")
+        return { maintenanceTransactionId: "tx", undoJournalId: "undo" };
+      if (sql.includes('from "codex_detail_values"')) {
+        const stored = JSON.stringify(document("Alice met "));
+        return { rows: [["e2", "def-1", stored, 4, "text", "文書"]] };
+      }
+      if (!sql.includes('from "codex_entries"') || sql.includes('"summary"'))
+        return { rows: [] };
+      return {
+        rows: [["e1", "Bobby", "person", null, null, null, "mentioned"]],
+      };
+    });
+    const { occurrences } = await prepareRenamePropagation({
+      projectId: PROJECT_ID,
+      entryId: "e1",
+      oldName: "Alice",
+      newName: "Bobby",
+    });
+    expect(occurrences).toHaveLength(1);
+    await apply(occurrences);
+    const { updates } = h.invoke.mock.calls.find(
+      ([command]) => command === "codex_rename_apply",
+    )![1].payload;
+    expect(JSON.parse(updates[0].value)).toMatchObject(document("Bobby met "));
   });
 
   it("codex-relation-label だけを書いた時も通知しない", async () => {
@@ -298,6 +891,26 @@ describe("applyRenamePropagation の後の通知", () => {
 });
 
 describe("applyRenamePropagation の後の通知（場面）", () => {
+  it("反映・取消し・やり直しの確定ごとに、本文を変えた場面だけを索引に予約する", async () => {
+    await apply([sceneTitleOf("s1"), sceneBodyOf("s2"), sceneBodyOf("s3")]);
+    const expected = [["s2"], ["s3"]];
+    expect(h.scheduleSceneIndex.mock.calls).toEqual(expected);
+    await useGlobalHistoryStore.getState().undo();
+    expect(h.scheduleSceneIndex.mock.calls).toEqual([...expected, ...expected]);
+    await useGlobalHistoryStore.getState().redo();
+    expect(h.scheduleSceneIndex.mock.calls).toEqual([
+      ...expected,
+      ...expected,
+      ...expected,
+    ]);
+  });
+
+  it("改名の保存に失敗した場面は予約しない", async () => {
+    h.invoke.mockRejectedValueOnce(new Error("failed"));
+    await expect(apply([sceneBodyOf("s1")])).rejects.toThrow("failed");
+    expect(h.scheduleSceneIndex).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["scene-body", sceneBodyOf],
     ["node-title", sceneTitleOf],

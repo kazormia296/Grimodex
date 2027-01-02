@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import "../outputTruncationTranslations";
 import { toast } from "sonner";
@@ -40,6 +40,13 @@ import { useCodexMarkdownComponents } from "@/features/chat/hooks/useCodexMarkdo
 import { recordMark } from "@/lib/perfLog";
 import { isResuming } from "@/application/chat/chatMessageMetadata";
 
+const ChatPageCard = lazy(() =>
+  import("../page/ChatPageCard").catch(() => ({ default: () => null })),
+);
+const ChatFigureCard = lazy(() =>
+  import("../figure/ChatFigureCard").catch(() => ({ default: () => null })),
+);
+
 interface ParsedMetadata {
   tool_calls?: ToolCallRecord[];
   thinking_blocks?: Array<{
@@ -56,6 +63,8 @@ interface ParsedMetadata {
   stop_reason?: unknown;
   /** 利用者が生成を止めた応答（chatStoreSupport が保存する）。 */
   stopped?: unknown;
+  runtime_error?: unknown;
+  missing_terminal?: unknown;
   /** 再開の途中の印。再開中の行には停止の印を出さない。 */
   resuming?: unknown;
   /** 応答が出力の上限などで途中で切れた。 */
@@ -150,7 +159,9 @@ function ChatMessageImpl({
   );
   const showActions = !isStreaming && safeContent.length > 0 && !isSummary;
   const toolCalls =
-    isAssistant && !isSummary ? (parsedMeta.tool_calls ?? []) : [];
+    isAssistant && !isSummary && Array.isArray(parsedMeta.tool_calls)
+      ? parsedMeta.tool_calls
+      : [];
   const thinkingBlocks =
     isAssistant && !isSummary ? (parsedMeta.thinking_blocks ?? []) : [];
   const citations =
@@ -284,13 +295,31 @@ function ChatMessageImpl({
             {toolCalls.length > 0 && (
               <div className="mb-2 space-y-1">
                 {toolCalls.map((record, i) =>
-                  record.name === "ask_user" ? (
+                  typeof record?.name !== "string" ? null : record.name ===
+                    "ask_user" ? (
                     <AnsweredQuestionBlock key={i} record={record} />
                   ) : record.name === "propose_setting_change" &&
                     record.settingProposal ? (
                     <div key={i}>
                       <ToolCallBlock record={record} />
                       <SettingProposalCard proposal={record.settingProposal} />
+                    </div>
+                  ) : record.name === "show_page" && record.page != null ? (
+                    <div key={i} className="[overflow-wrap:anywhere]">
+                      <Suspense fallback={null}>
+                        <ChatPageCard
+                          page={record.page}
+                          message={msg}
+                          index={i}
+                        />
+                      </Suspense>
+                    </div>
+                  ) : record.name === "show_figure" && record.figure != null ? (
+                    <div key={i} className="[overflow-wrap:anywhere]">
+                      <ToolCallBlock record={record} />
+                      <Suspense fallback={null}>
+                        <ChatFigureCard figure={record.figure} />
+                      </Suspense>
                     </div>
                   ) : (
                     <ToolCallBlock key={i} record={record} />
@@ -314,6 +343,16 @@ function ChatMessageImpl({
               </ReactMarkdown>
             </div>
             {citations.length > 0 && <CitationList citations={citations} />}
+            {parsedMeta.missing_terminal === true &&
+              parsedMeta.stopped !== true &&
+              !("runtime_error" in parsedMeta) &&
+              parsedMeta.stop_reason !== "error" &&
+              parsedMeta.stop_reason !== "stopped" &&
+              !stopReason && (
+                <p className="mt-2 select-none text-xs text-muted-foreground">
+                  {t("chat.missingTerminal")}
+                </p>
+              )}
             {parsedMeta.output_truncated && (
               <p
                 data-testid={`output-truncated-${msg.id}`}

@@ -6,6 +6,7 @@
  * tracked invoke → store reload → globalHistory undo push.
  */
 import i18next from "i18next";
+import { loadBearingInputError } from "@/../electron/shared/agentWriteNormalization";
 import { invoke } from "@/lib/tauri";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
@@ -79,18 +80,9 @@ interface AgentWriteResult {
   undoJournalId: string;
 }
 
-const LOAD_BEARING_VALUES: ReadonlySet<string> = new Set([
-  "critical",
-  "supporting",
-  "optional",
-]);
-
 function assertLoadBearing(value: string | undefined): void {
-  if (value !== undefined && !LOAD_BEARING_VALUES.has(value)) {
-    throw new Error(
-      `loadBearing must be one of critical|supporting|optional, got '${value}'`,
-    );
-  }
+  const error = loadBearingInputError(value);
+  if (error) throw new Error(error);
 }
 
 type ForeshadowWriteTool = "create_foreshadow" | "update_foreshadow";

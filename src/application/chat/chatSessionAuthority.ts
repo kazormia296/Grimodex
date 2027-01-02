@@ -12,7 +12,7 @@ import {
   type ChatScope,
   type ScopeSessionKey,
 } from "@/features/chat/chatScope";
-import type { ChatSession } from "@/features/chat/chatTypes";
+import type { ChatMessage, ChatSession } from "@/features/chat/chatTypes";
 
 /**
  * 送信の権限が変わった turn を止め、投げる例外を返す。停止の例外として記録から外せるよう
@@ -25,6 +25,32 @@ export function stopTurnForAuthorityChange(control: {
   return Object.assign(new Error("chat turn authority changed"), {
     code: AGENT_TOOL_STOP_CODE,
   });
+}
+
+/** 保存済みの会話が同じ作品にあり、起点が送信の範囲と食い違わないことを確かめる。 */
+export function assertPersistedSessionScope(
+  session: ChatSession | null | undefined,
+  turn: {
+    chatScope: ChatScope;
+    effectiveSceneId: string | null | undefined;
+    scopeAnchorId: string | null | undefined;
+  },
+  messages: { t(key: "chat.loadSessionsFailed"): string },
+): void {
+  if (!session) throw new Error("chat session project mismatch");
+  const { codexAnchorId, snippetAnchorId } = resolveScopeSessionKey(
+    turn.chatScope,
+    turn.effectiveSceneId,
+    turn.scopeAnchorId,
+  );
+  if (
+    (session.codexAnchorId != null &&
+      session.codexAnchorId !== codexAnchorId) ||
+    (session.snippetAnchorId != null &&
+      session.snippetAnchorId !== snippetAnchorId)
+  ) {
+    throw new Error(messages.t("chat.loadSessionsFailed"));
+  }
 }
 
 // Async session reads can finish after a scope/project transition. Only the
@@ -68,6 +94,18 @@ export function captureSessionMutationAuthority(
       state.scopeAnchorId,
     ),
   };
+}
+
+/** 要約で表示中の行を取り直す場合も、送信に使う列と表示の両方を確かめる。 */
+export function hasForeignHistory(
+  state: Pick<ChatState, "activeSessionId" | "messages">,
+  history = state.messages,
+): boolean {
+  const foreign = (row: ChatMessage) => row.sessionId !== state.activeSessionId;
+  return (
+    history.some(foreign) ||
+    (history !== state.messages && state.messages.some(foreign))
+  );
 }
 
 export function isCapturedWorkspaceCurrent(
@@ -171,7 +209,6 @@ export function clearedSessionScopeState(): Partial<ChatState> {
     agentProgress: null,
     agentContinuation: null,
     subAgentProgress: null,
-    pendingUserQuestion: null,
   };
 }
 
@@ -276,6 +313,10 @@ export function enqueueSessionMutation<T>(
 
 export function nextSessionListGeneration(): number {
   return ++_sessionListGeneration;
+}
+
+export function currentSessionSelectionGeneration(): number {
+  return _sessionSelectionGeneration;
 }
 
 export function nextSessionSelectionGeneration(): number {

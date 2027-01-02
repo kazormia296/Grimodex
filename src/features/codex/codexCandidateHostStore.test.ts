@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { extractMock, loadMock, saveMock, toastErrorMock, structureReviewFlag } =
   vi.hoisted(() => ({
@@ -21,6 +21,7 @@ vi.mock("./codexStructureExtractionFlag", () => ({
   isCodexStructureExtractionReviewEnabled: () => structureReviewFlag.enabled,
 }));
 
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   useCodexCandidateHostStore,
@@ -36,6 +37,7 @@ function candidate(surface: string): CodexCandidate {
     count: 2,
     firstSceneId: "scene-1",
     context: "",
+    forAi: { surface, lemma: surface, count: 2, context: "" },
   };
 }
 
@@ -57,6 +59,7 @@ const store = () => useCodexCandidateHostStore.getState();
 
 beforeEach(() => {
   vi.resetAllMocks();
+  setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
   store().reset();
   structureReviewFlag.enabled = true;
   useGlobalHistoryStore.getState().clear();
@@ -64,6 +67,8 @@ beforeEach(() => {
   saveMock.mockResolvedValue(undefined);
   extractMock.mockResolvedValue(result("空"));
 });
+
+afterEach(() => setCurrentWorkspaceIdentity(null));
 
 describe("syncProject", () => {
   it("is idempotent, clears on change, and ignores an old dismissal read", async () => {
@@ -420,6 +425,96 @@ describe("mutateDismissed", () => {
     expect(store().dismissed).toBe(second);
     expect(loadMock).toHaveBeenCalledTimes(1);
     expect(toastErrorMock).not.toHaveBeenCalled();
+  });
+
+  describe("workspace of the write", () => {
+    /** 1 件目の保存を終わらせずに待たせ、その後ろに 2 件目の却下を並べる。 */
+    async function queueSecondWrite() {
+      store().syncProject("p1");
+      await vi.waitFor(() => expect(store().dismissedLoaded).toBe(true));
+      const firstWrite = deferred<void>();
+      saveMock
+        .mockReturnValueOnce(firstWrite.promise)
+        .mockResolvedValue(undefined);
+      const first = new Set(["空"]);
+      const second = new Set(["空", "雲"]);
+      store().mutateDismissed(first, new Set(), "dismiss", () => "保存失敗");
+      await vi.waitFor(() => expect(saveMock).toHaveBeenCalledTimes(1));
+      store().mutateDismissed(second, first, "dismiss", () => "保存失敗");
+      return { firstWrite, second };
+    }
+
+    it.each([
+      { label: "another path", next: { path: "/copy", openRevision: 1 } },
+      { label: "a reopen", next: { path: "/w", openRevision: 2 } },
+    ])(
+      "skips a queued write after a switch to $label and shows what is stored, without a notice",
+      async ({ next }) => {
+        const { firstWrite } = await queueSecondWrite();
+        setCurrentWorkspaceIdentity(next);
+        loadMock.mockResolvedValueOnce(new Set(["雨"]));
+        firstWrite.resolve();
+        await vi.waitFor(() =>
+          expect(store().dismissed).toEqual(new Set(["雨"])),
+        );
+        expect(saveMock).toHaveBeenCalledTimes(1);
+        expect(toastErrorMock).not.toHaveBeenCalled();
+        expect(loadMock).toHaveBeenCalledTimes(2);
+
+        // 替わった後に呼ばれた書き込みは、いまの作業場の物として書く。
+        const later = new Set(["風"]);
+        store().mutateDismissed(later, new Set(), "dismiss", () => "保存失敗");
+        await vi.waitFor(() => expect(saveMock).toHaveBeenCalledTimes(2));
+        expect(saveMock).toHaveBeenLastCalledWith("p1", later);
+      },
+    );
+
+    it("does not send a write pressed mid-switch, even while there is still no workspace", async () => {
+      store().syncProject("p1");
+      await vi.waitFor(() => expect(store().dismissedLoaded).toBe(true));
+      setCurrentWorkspaceIdentity(null);
+      const value = new Set(["空"]);
+      store().mutateDismissed(value, new Set(), "dismiss", () => "保存失敗");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(saveMock).not.toHaveBeenCalled();
+
+      loadMock.mockResolvedValueOnce(new Set(["雨"]));
+      setCurrentWorkspaceIdentity({ path: "/copy", openRevision: 1 });
+      await vi.waitFor(() =>
+        expect(store().dismissed).toEqual(new Set(["雨"])),
+      );
+      expect(saveMock).not.toHaveBeenCalled();
+      expect(toastErrorMock).not.toHaveBeenCalled();
+    });
+
+    it("waits for the next workspace before reading back a write skipped mid-switch", async () => {
+      const { firstWrite, second } = await queueSecondWrite();
+      setCurrentWorkspaceIdentity(null);
+      loadMock.mockResolvedValueOnce(new Set(["雨"]));
+      firstWrite.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(saveMock).toHaveBeenCalledTimes(1);
+      expect(loadMock).toHaveBeenCalledTimes(1);
+      expect(store().dismissed).toBe(second);
+
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 2 });
+      await vi.waitFor(() =>
+        expect(store().dismissed).toEqual(new Set(["雨"])),
+      );
+      expect(loadMock).toHaveBeenCalledTimes(2);
+
+      // 読み戻しは 1 回だけ。
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 3 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(loadMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("writes the queued value once in the same workspace", async () => {
+      const { firstWrite, second } = await queueSecondWrite();
+      firstWrite.resolve();
+      await vi.waitFor(() => expect(saveMock).toHaveBeenCalledTimes(2));
+      expect(saveMock).toHaveBeenLastCalledWith("p1", second);
+    });
   });
 
   it("undo after a project switch writes only to the captured project", async () => {

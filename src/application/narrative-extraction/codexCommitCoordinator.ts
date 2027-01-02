@@ -8,6 +8,7 @@ import {
   registerExistingBinding,
 } from "@/features/codex/extraction/compiler";
 import { compileSetCodexBaseDetailOperation } from "@/features/codex/extraction/detailCompiler";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import {
   compileCreateCodexPhaseOperation,
   compilePatchCodexPhaseOperation,
@@ -289,8 +290,16 @@ export async function applyCodexCommit(
   input: CommitCodexOperationsInput,
   prepared: Pick<PrepareCommitResult, "preparedCommitId" | "version">,
 ): Promise<ApplyCommitResult> {
-  return narrativeExtractionApplyCommit(toApplyWire(input, prepared));
+  const applied = await narrativeExtractionApplyCommit(
+    toApplyWire(input, prepared),
+  );
+  // 確定・取り消し・やり直しは、項目の作成と別名の追加を含み得る。
+  scheduleMentionBackfill(input.projectId);
+  return applied;
 }
+
+/** `isCurrent` が false になったので、その先の書き込みを送らなかった。 */
+export class CodexCommitScopeChangedError extends Error {}
 
 /**
  * Idempotent prepare→apply for Codex commits.
@@ -299,12 +308,21 @@ export async function applyCodexCommit(
  */
 export async function prepareAndApplyCodexCommit(
   input: CommitCodexOperationsInput,
+  options?: {
+    /** prepare と apply を送る直前（間の待ちの後）に見る。 */
+    readonly isCurrent?: () => boolean;
+  },
 ): Promise<{
   readonly prepared: PrepareCommitResult;
   readonly applied: ApplyCommitResult;
   readonly status: GetCommitStatusResult;
   readonly commitMap: CommitMap;
 }> {
+  const assertCurrent = () => {
+    if (options?.isCurrent && !options.isCurrent()) {
+      throw new CodexCommitScopeChangedError();
+    }
+  };
   const { planDigest, commitMap } = await resolvePlanDigest(input);
 
   const existing = await narrativeExtractionGetCommitStatus({
@@ -324,6 +342,8 @@ export async function prepareAndApplyCodexCommit(
       commitStatus === "redone" ||
       commitStatus === "undone"
     ) {
+      // 書けた後に応答を受け取れなかった回の分も、ここで補う。
+      scheduleMentionBackfill(input.projectId);
       const applied = receiptFromStatus(existing, planDigest);
       return {
         prepared: {
@@ -339,6 +359,7 @@ export async function prepareAndApplyCodexCommit(
       };
     }
     if (commitStatus === "prepared") {
+      assertCurrent();
       const applied = await applyCodexCommit(input, {
         preparedCommitId: existing.commitId ?? "",
         version: existing.version,
@@ -374,9 +395,11 @@ export async function prepareAndApplyCodexCommit(
     }
   }
 
+  assertCurrent();
   const prepared = await narrativeExtractionPrepareCommit(
     toPrepareWire(input, planDigest),
   );
+  assertCurrent();
   const applied = await applyCodexCommit(input, prepared);
   const status = await narrativeExtractionGetCommitStatus({
     projectId: input.projectId,
@@ -393,11 +416,15 @@ export async function prepareAndApplyCodexCommit(
 export async function undoCodexCommit(
   payload: UndoCommitPayload,
 ): Promise<ApplyCommitResult> {
-  return narrativeExtractionUndoCommit(payload);
+  const applied = await narrativeExtractionUndoCommit(payload);
+  scheduleMentionBackfill(payload.projectId);
+  return applied;
 }
 
 export async function redoCodexCommit(
   payload: UndoCommitPayload,
 ): Promise<ApplyCommitResult> {
-  return narrativeExtractionRedoCommit(payload);
+  const applied = await narrativeExtractionRedoCommit(payload);
+  scheduleMentionBackfill(payload.projectId);
+  return applied;
 }

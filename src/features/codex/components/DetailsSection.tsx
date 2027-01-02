@@ -6,11 +6,13 @@ import {
   useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
+import i18next from "@/lib/i18n";
 import { Bot, Settings, Plus, X, Layers, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { detailValueToPlainText } from "../detailCleanup";
 import { usePhaseStore } from "../phaseStore";
+import type { CodexEntryPhase } from "../phaseApi";
 import type {
   CodexDetailDefinition,
   DetailValueWithDefinition,
@@ -24,10 +26,17 @@ import { DetailDefinitionVersionConflictError } from "../detailOcc";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { PinEntryDialog } from "./PinEntryDialog";
+import { PhaseCopyNotice } from "./PhaseCopyNotice";
 import { ManageFieldsDialog } from "./ManageFieldsDialog";
 import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
+import { registerDetailValues } from "@/features/concurrency/externalWriteFeedRead";
+import { subscribeExternalWrites } from "@/features/concurrency/externalWriteListReloads";
+import {
+  openExternalWriteTargets,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 
 import {
   useDetailValueSave,
@@ -170,6 +179,11 @@ function ReferenceField(props: ReferenceFieldProps) {
   );
 }
 
+interface ResolvedDetailValue {
+  value: string | null;
+  source: Pick<CodexEntryPhase, "id" | "contextModeOverride">;
+}
+
 interface DetailFieldRowProps {
   entryId: string;
   definition: CodexDetailDefinition;
@@ -186,7 +200,7 @@ interface DetailFieldRowProps {
   /** activePhase におけるこのフィールドの上書き値（undefined = 上書きなし） */
   overrideValue?: string | null;
   /** 以前の applicable Phase から継承した解決値（undefined = Base を継承） */
-  inheritedValue?: string | null;
+  inheritedValue?: ResolvedDetailValue;
   onUpsertOverride: (definitionId: string, value: string | null) => void;
   onDeleteOverride: (definitionId: string) => void;
 }
@@ -217,7 +231,7 @@ function PhaseOverrideEditor({
     usePhaseOverrideSave(
       entryId,
       activePhase.id,
-      definition.id,
+      definition,
       overrideValue,
       activePhase.version,
     );
@@ -283,11 +297,24 @@ function DetailFieldRow({
   const showOverride =
     activePhase && (hasOverride || draftPhaseId === activePhase.id);
   const hasInheritedValue = inheritedValue !== undefined;
+  const [choosing, setChoosing] = useState(false);
+  const source = inheritedValue?.source;
+  const needsChoice =
+    source?.contextModeOverride === "hidden" && source.id !== activePhase?.id;
+  useLayoutEffect(() => {
+    setChoosing(false);
+  }, [
+    activePhase?.id,
+    source?.id,
+    inheritedValue?.value,
+    needsChoice,
+    showOverride,
+  ]);
   const inheritedPlain = hasInheritedValue
-    ? detailValueToPlainText(inheritedValue)
+    ? detailValueToPlainText(inheritedValue.value)
     : "";
   const overrideSeed = hasInheritedValue
-    ? inheritedValue === null
+    ? inheritedValue.value === null
       ? null
       : inheritedPlain
     : basePlain;
@@ -301,7 +328,10 @@ function DetailFieldRow({
             <button
               type="button"
               data-testid={`detail-field-override-add-${definition.id}`}
-              onClick={() => onUpsertOverride(definition.id, overrideSeed)}
+              onClick={() => {
+                if (needsChoice) setChoosing(true);
+                else onUpsertOverride(definition.id, overrideSeed);
+              }}
               className="rounded p-0.5 text-xs text-muted-foreground hover:bg-accent"
               title={t("codex.detail.overrideForPhase", {
                 label: activePhase.label,
@@ -309,6 +339,19 @@ function DetailFieldRow({
             >
               <Layers className="h-3 w-3" />
             </button>
+          )}
+          {choosing && needsChoice && !showOverride && (
+            <PhaseCopyNotice
+              onChoose={(choice) => {
+                setChoosing(false);
+                if (choice !== "cancel") {
+                  onUpsertOverride(
+                    definition.id,
+                    choice === "copy" ? overrideSeed : "",
+                  );
+                }
+              }}
+            />
           )}
           {!previewMode && activePhase && hasOverride && (
             <button
@@ -440,7 +483,7 @@ interface DetailsSectionProps {
   /** フェーズプレビュー中の解決済み detail 値（null = プレビューでない） */
   previewDetailValues?: ReadonlyMap<string, string | null> | null;
   /** アクティブ時点の Phase-owned 解決値（Base 値は含めない） */
-  activeResolvedDetailValues?: ReadonlyMap<string, string | null> | null;
+  activeResolvedDetailValues?: ReadonlyMap<string, ResolvedDetailValue> | null;
 }
 
 export function DetailsSection(props: DetailsSectionProps) {
@@ -454,7 +497,63 @@ function EntryDetailsSection({
   activeResolvedDetailValues = null,
 }: DetailsSectionProps) {
   const { t } = useTranslation();
+  const [loaded, setLoaded] = useState<CodexDetailDefinition[]>([]);
   const [definitions, setDefinitions] = useState<CodexDetailDefinition[]>([]);
+  const conflicts = useExternalWriteStore((s) => s.conflicts);
+  const phaseId = activePhase?.id;
+  useLayoutEffect(() => {
+    // 比較が終わる前に定義の再読が済んでも、削除・型変更で下書きの所有者を外さない。
+    const drafts = [...openExternalWriteTargets()]
+      .filter(({ dirty }) => dirty)
+      .map(({ key }) => ({ documentKey: key }));
+    setDefinitions((previous) => {
+      if (!drafts.length) return loaded;
+      const next = new Map(loaded.map((def) => [def.id, def]));
+      for (const def of previous) {
+        const current = next.get(def.id);
+        if (
+          current?.fieldType === def.fieldType &&
+          (def.fieldType !== "dropdown" ||
+            current.fieldConfig === def.fieldConfig)
+        )
+          continue;
+        const owners =
+          current?.fieldType === def.fieldType ? conflicts : drafts;
+        if (
+          owners.some(
+            ({ documentKey: key }) =>
+              key?.kind === "codex" &&
+              key.draftOnly &&
+              (key.id === `detail-value:${entry.id}:${def.id}` ||
+                (phaseId != null &&
+                  key.id === `detail-override:${phaseId}:${def.id}`)),
+          )
+        ) {
+          // 入力欄を残す場合も AI への切替には最新の状態と版を使う。
+          next.set(
+            def.id,
+            current
+              ? {
+                  ...def,
+                  includeInContext: current.includeInContext,
+                  version: current.version,
+                }
+              : def,
+          );
+        }
+      }
+      return [...next.values()];
+    });
+  }, [loaded, conflicts, entry.id, phaseId]);
+  const [byValueId, setByValueId] = useState<Map<string, string>>();
+  useLayoutEffect(() => {
+    if (!byValueId) return;
+    return registerDetailValues({
+      projectId: entry.projectId,
+      entryId: entry.id,
+      byValueId,
+    });
+  }, [entry.projectId, entry.id, byValueId]);
   const [valuesMap, setValuesMap] = useState<Map<string, string>>(new Map());
   const [valueVersions, setValueVersions] = useState(
     new Map<string, number | null>(),
@@ -480,27 +579,58 @@ function EntryDetailsSection({
     return override ? (override.value ?? null) : undefined;
   };
 
-  const load = useCallback(async () => {
-    setIsLoading(true);
-    const [defs, vals] = await Promise.all([
-      listDefinitionsByType(entry.projectId, entry.type),
-      listValuesByEntry(entry.id),
-    ]);
-    setDefinitions(defs);
-    const map = new Map<string, string>();
-    const versions = new Map<string, number>();
-    vals.forEach((v: DetailValueWithDefinition) => {
-      map.set(v.value.definitionId, v.value.value ?? "");
-      versions.set(v.value.definitionId, v.value.version);
-    });
-    setValuesMap(map);
-    setValueVersions(versions);
-    setIsLoading(false);
-  }, [entry.id, entry.projectId, entry.type]);
+  const latestLoad = useRef<symbol | null>(null);
+  const load = useCallback(
+    async (refresh = false) => {
+      const request = Symbol();
+      latestLoad.current = request;
+      if (!refresh) setIsLoading(true);
+      const result = await Promise.all([
+        listDefinitionsByType(entry.projectId, entry.type),
+        listValuesByEntry(entry.id),
+      ]).catch(() => null);
+      if (request !== latestLoad.current) return;
+      setIsLoading(false);
+      if (!result) {
+        toast.error(i18next.t("codex.store.loadFailed"));
+        return;
+      }
+      const [defs, vals] = result;
+      setLoaded(defs);
+      const map = new Map<string, string>();
+      const versions = new Map<string, number>();
+      const ids = new Map<string, string>();
+      vals.forEach((v: DetailValueWithDefinition) => {
+        ids.set(v.value.id, v.value.definitionId);
+        map.set(v.value.definitionId, v.value.value ?? "");
+        versions.set(v.value.definitionId, v.value.version);
+      });
+      setByValueId(ids);
+      setValuesMap(map);
+      setValueVersions(versions);
+    },
+    [entry.id, entry.projectId, entry.type],
+  );
 
   useEffect(() => {
     void load();
-  }, [load]);
+    const unsubscribe = subscribeExternalWrites((events) => {
+      if (
+        events.some(
+          (row) =>
+            row.projectId === entry.projectId &&
+            row.domain === "codex" &&
+            (row.opType.startsWith("detail.definition.") ||
+              (row.entityType === "codex_entry" && row.entityId === entry.id)),
+        )
+      )
+        void load(true);
+    });
+    return () => {
+      latestLoad.current = null;
+      unsubscribe();
+    };
+  }, [load, entry.id, entry.projectId]);
 
   const handleToggleContext = async (def: CodexDetailDefinition) => {
     const newVal = def.includeInContext === 1 ? 0 : 1;
@@ -511,9 +641,7 @@ function EntryDetailsSection({
         { baseVersion: def.version },
       );
       if (!updated) return;
-      setDefinitions((prev) =>
-        prev.map((d) => (d.id === def.id ? updated : d)),
-      );
+      setLoaded((prev) => prev.map((d) => (d.id === def.id ? updated : d)));
     } catch (error) {
       if (error instanceof DetailDefinitionVersionConflictError) {
         toast.error(t("codex.detail.editConflict"));

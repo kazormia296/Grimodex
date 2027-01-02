@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
+import { SessionActivity } from "./SessionActivity";
 import { cn } from "@/lib/utils";
 import type { SessionWithStats } from "../chatHistoryApi";
 import { listExtractionsBySession } from "../chatHistoryApi";
@@ -109,6 +110,7 @@ export function SessionCard({
           </span>
         </div>
 
+        <SessionActivity sessionId={session.id} />
         {/* First user message preview */}
         {session.firstUserMessage && (
           <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">

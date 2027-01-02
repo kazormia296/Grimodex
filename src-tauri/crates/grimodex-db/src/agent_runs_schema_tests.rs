@@ -12,7 +12,7 @@ use crate::agent_runs::{
     ResumeBlockReason, ResumeGate, RunRoute, RunStart, RunState, RunStatus, TerminalOutcome,
     ToolCallUpdate, UnfinishedRun,
 };
-use crate::mastra_memory::{message_write, MemoryMessageInput, MessageWriteCommand};
+use crate::mastra_memory::{message_write_with_owner, MemoryMessageInput, MessageWriteCommand};
 use crate::{test_support::current_schema_memory, Database};
 
 pub(crate) fn temp_workspace() -> std::path::PathBuf {
@@ -449,7 +449,10 @@ fn 保存の読み取りは不正な入力を拒む() {
 
 const EXECUTION_ID: &str = "execution";
 
+mod approval_recovery;
+mod author_discard;
 mod commit_evidence;
+mod detached_approval;
 
 fn ledger_entry(id: &str) -> LedgerEntry {
     LedgerEntry {
@@ -1315,6 +1318,7 @@ fn terminal_paths_clear_run_and_all_interaction_payloads() {
                 assert_eq!(
                     result.started,
                     RunState {
+                        message_cleanup_incomplete: false,
                         run_id: "new".into(),
                         version: 0,
                         status: "running".into()
@@ -1348,10 +1352,15 @@ fn terminal_paths_clear_run_and_all_interaction_payloads() {
                 )
                 .expect("recover");
                 let [result]: [RecoveryResult; 1] = recovered.try_into().expect("one run changed");
-                let RecoveryOutcome::Finalized { status } = result.outcome else {
+                let RecoveryOutcome::Finalized {
+                    status,
+                    message_cleanup_incomplete,
+                } = result.outcome
+                else {
                     panic!("expected finalized result: {result:?}");
                 };
                 RunState {
+                    message_cleanup_incomplete,
                     run_id: result.run_id,
                     version: result.version,
                     status,
@@ -3027,6 +3036,7 @@ fn 初期チェックポイントを開始時に保存して後続の更新を�
     assert_eq!(
         state,
         RunState {
+            message_cleanup_incomplete: false,
             run_id: "r".into(),
             version: 0,
             status: "running".into(),
@@ -3213,6 +3223,37 @@ fn 初期チェックポイントの書き込みに失敗すると開始も取�
         .is_none());
     agent_runs::start_run_with_checkpoint(&db, &run, &checkpoint, "digest")
         .expect("同じセッションで開始し直す");
+}
+
+#[test]
+fn mastraの読みと承認対象の台帳は回の完了時に空になる() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    let run = RunStart {
+        route: RunRoute::Mastra,
+        ..start("r", "s", "owner")
+    };
+    agent_runs::start_run(&db, &run).expect("start");
+    let read = LedgerEntry {
+        name: "get_scene".into(),
+        canonical_args: json!(null),
+        ..ledger_entry("read")
+    };
+    let write = LedgerEntry {
+        name: "delete_event".into(),
+        canonical_args: json!({"eventId":"event"}),
+        ..ledger_entry("write")
+    };
+    agent_runs::append_tool_calls(&db, "r", "owner", vec![read, write]).expect("append");
+    let (entries, ids) = ledger_and_audit_ids(&db, "r");
+    assert_eq!(ids, [EXECUTION_ID]);
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].canonical_args.is_null());
+    assert!(matches!(entries[0].execution_state, ExecutionState::Pending));
+    assert_eq!(entries[1].canonical_args, json!({"eventId":"event"}));
+    agent_runs::finish_run_without_messages(&db, "r", "owner", 0, TerminalOutcome::Completed)
+        .expect("finish");
+    assert!(ledger_and_audit_ids(&db, "r").0.is_empty());
 }
 
 #[test]
@@ -4379,7 +4420,7 @@ fn typed_reads_project_run_metadata_and_filter_owner_and_finalizing_lists() {
     }
 
     assert_eq!(
-        agent_runs::list_owners_with_active_runs(&db).expect("list owners"),
+        agent_runs::list_owners_to_recover(&db).expect("list owners"),
         ["approval-only", "finalizing-only", "live", "question-only"]
     );
     assert_eq!(
@@ -4642,6 +4683,7 @@ fn recovery_respects_owner_and_finalizing_evidence() {
                 run_id: "r3".into(),
                 version: 2,
                 outcome: RecoveryOutcome::Finalized {
+                    message_cleanup_incomplete: false,
                     status: "completed".into(),
                 },
             },
@@ -4858,6 +4900,7 @@ fn live_finalizing_recovery_checks_version_and_applies_message_evidence() {
             "completed",
             2,
             RecoveryOutcome::Finalized {
+                message_cleanup_incomplete: false,
                 status: "completed".into(),
             },
         ),
@@ -4993,9 +5036,53 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
         TerminalOutcome::Completed,
     )
     .expect("finish Mastra run");
-    message_write(
+    crate::mastra_memory::message_write_with_owner(
         &db,
         MessageWriteCommand::Save {
+            run_id: Some("mastra-active".into()),
+            turn_id: Some("turn".into()),
+            messages: vec![MemoryMessageInput {
+                id: "active-reply".into(),
+                thread_id: "mastra-active".into(),
+                role: "assistant".into(),
+                created_at: "2026-11-01T00:00:00Z".into(),
+                content: json!({
+                    "format": 2,
+                    "parts": [
+                        {"type": "reasoning", "reasoning": "snapshotthought"},
+                        {"type": "text", "text": "snapshotreply"}
+                    ]
+                }),
+                is_injected: false,
+                previously_stored: false,
+                observation_cycles: Default::default(),
+                expected_seed_digest: None,
+            }],
+        },
+        Some("owner"),
+    )
+    .expect("save active reply");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            r#"INSERT INTO mastra_memory_vectors(index_name,id,vector,message_id)
+                   VALUES ('idx','v',x'00','active-reply');
+               INSERT INTO mastra_observational_memory(id,scope,thread_id,resource_id,created_at,
+                   updated_at,origin_type,generation_count,active_observations,observed_message_ids_json)
+                   VALUES ('o','thread','mastra-active','resource','now','now','initial',0,
+                           'snapshotreply','["active-reply"]');"#,
+        )?;
+        assert!(conn
+            .prepare("SELECT 1 FROM chat_messages_fts WHERE chat_messages_fts MATCH 'snapshotreply'")?
+            .exists([])?);
+        Ok(())
+    })
+    .expect("index, vector and summary for active reply");
+    crate::mastra_memory::tests::start_memory_run(&db, "p", "s", "history");
+    message_write_with_owner(
+        &db,
+        MessageWriteCommand::Save {
+            run_id: Some("history".into()),
+            turn_id: Some("turn".into()),
             messages: vec![MemoryMessageInput {
                 id: "mastra-message".into(),
                 thread_id: "s".into(),
@@ -5018,8 +5105,14 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
                 expected_seed_digest: None,
             }],
         },
+        Some("owner"),
     )
     .expect("save synthetic Mastra message");
+    // 写しの検査では s は記憶の回のない会話として残す。
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM agent_runs WHERE run_id='history'", [])
+        .unwrap();
     agent_runs::start_run(&db, &start("r", "s", "owner")).expect("start");
     let ledger = LedgerEntry {
         canonical_args: json!({"body": SNAPSHOT_BODY_MARKERS[1]}),
@@ -5091,6 +5184,23 @@ pub(crate) fn assert_snapshot_body_bytes(path: &Path, present: bool) {
 
 pub(crate) fn assert_scrubbed_snapshot(path: &Path) {
     let conn = Connection::open(path).expect("read copy");
+    assert!(!conn
+        .prepare("PRAGMA foreign_key_check")
+        .expect("foreign keys")
+        .exists([])
+        .expect("check copied rows"));
+    assert!(!conn
+        .prepare(
+            "SELECT 1 FROM chat_messages WHERE id='active-reply' OR content LIKE '%snapshotreply%'
+             UNION ALL SELECT 1 FROM mastra_message_parts WHERE message_id='active-reply'
+                  OR parts_json LIKE '%snapshotthought%' OR parts_json LIKE '%snapshotreply%'
+             UNION ALL SELECT 1 FROM mastra_memory_vectors WHERE message_id='active-reply'
+             UNION ALL SELECT 1 FROM mastra_observational_memory WHERE thread_id='mastra-active'
+             UNION ALL SELECT 1 FROM chat_messages_fts WHERE chat_messages_fts MATCH 'snapshotreply'",
+        )
+        .expect("copied rows")
+        .exists([])
+        .expect("check active reply"));
     let (text, parts_json): (String, String) = conn
         .query_row(
             "SELECT m.content, p.parts_json FROM chat_messages m

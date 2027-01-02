@@ -4,6 +4,7 @@ import i18next from "@/lib/i18n";
 import { debugLog } from "@/lib/debugLog";
 import {
   deleteTreeSubtree,
+  withExternalTreeRefresh,
   type DeleteTreeSubtreePorts,
 } from "./deleteTreeSubtree";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -18,7 +19,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 function node(
   id: string,
   parentId: string | null,
-  nodeType: "folder" | "scene" = "scene",
+  nodeType: "folder" | "scene" | "note" = "scene",
 ): TreeNodeData {
   return {
     id,
@@ -114,6 +115,76 @@ describe("deleteTreeSubtree", () => {
       expect.objectContaining({ id: "scene" }),
       "content",
     );
+  });
+
+  it("章を削除する間は同期による再表示を待ち、同期中は章を削除しない", async () => {
+    const tree = ports([node("folder", null, "folder")]);
+    const deletion = deleteTreeSubtree("folder", tree);
+    const refresh = vi.fn(async () => {
+      expect(tree.current).toEqual([]);
+      const next = ports([node("next", null, "folder")]);
+      expect(await deleteTreeSubtree("next", next)).toBe(false);
+      expect(next.deletePersisted).not.toHaveBeenCalled();
+    });
+    const pending = withExternalTreeRefresh(refresh);
+    expect(refresh).not.toHaveBeenCalled();
+    await Promise.all([deletion, pending]);
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("保管中の親が一覧に無くても、移った項目と配下を残して並びを読み直す", async () => {
+    const tree = ports([
+      node("folder", null, "folder"),
+      node("scene", "folder"),
+      node("group", "archived", "folder"),
+      node("kept", "group"),
+    ]);
+    const moved = { ...node("group", null, "folder"), sortOrder: "Zz" };
+    tree.loadMovedNodes = vi.fn().mockResolvedValue([moved]);
+    vi.mocked(tree.deletePersisted).mockResolvedValue([
+      "folder",
+      "archived",
+      "scene",
+    ]);
+    await deleteTreeSubtree("folder", tree);
+    const kept = [moved, node("kept", "group")];
+    expect(tree.current).toEqual(kept);
+    expect(tree.captureTrash).toHaveBeenCalledTimes(1);
+    await tree.history[0]!.undo();
+    expect(tree.restorePersisted).toHaveBeenCalledTimes(2);
+    await tree.history[0]!.redo();
+    expect(tree.current).toEqual(kept);
+  });
+
+  it("削除直前に保管された場面をゴミ箱や取り消しに含めない", async () => {
+    const tree = ports([
+      node("folder", null, "folder"),
+      node("scene", "folder"),
+    ]);
+    tree.loadMovedNodes = vi.fn().mockResolvedValue([]);
+    vi.mocked(tree.deletePersisted).mockResolvedValue(["folder"]);
+    await deleteTreeSubtree("folder", tree);
+    expect(tree.current).toEqual([]);
+    expect(tree.captureTrash).not.toHaveBeenCalled();
+    await tree.history[0]!.undo();
+    expect(tree.restorePersisted).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["行が無い", () => Promise.resolve(null)],
+    ["行も本文も読めない", () => Promise.reject(new Error("read"))],
+  ])("保管行の控えが%s時は削除を始めない", async (_name, read) => {
+    const tree = ports([]);
+    tree.archivedScene = { ...node("s", null), archivedAt: "2026-01-01" };
+    tree.loadRestoreSnapshot = read;
+    vi.mocked(tree.loadSceneContent).mockImplementation(async () => {
+      await read();
+      return "";
+    });
+    await expect(deleteTreeSubtree("s", tree)).resolves.toBe(false);
+    expect(tree.notifyDeleteFailure).not.toHaveBeenCalled();
+    expect(tree.deletePersisted).not.toHaveBeenCalled();
+    expect(tree.history).toHaveLength(0);
   });
 
   it("does not change projection or history after an atomic deletion failure", async () => {
@@ -279,6 +350,35 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     };
   }
 
+  it("場面の控えには復元用の欄だけを選び、読み取り時の値があるときだけ添える", async () => {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("a", "folder"),
+      node("b", "folder"),
+    ]);
+    testPorts.loadRestoreSnapshot = async (id) =>
+      id === "a"
+        ? {
+            ...snapshot("本文"),
+            restoreState: {
+              intent: "狙い",
+              aliases: "[]",
+              contextMode: "always",
+              createdAt: "2026-01-01",
+              placedBeatPreview: "[]",
+              unplacedBeatPreview: "[]",
+            },
+          }
+        : null;
+    await deleteTreeSubtree("folder", testPorts);
+    const [[a], [b]] = vi.mocked(testPorts.captureTrash).mock.calls;
+    expect(a.sceneFields).toStrictEqual({ intent: "狙い", aliases: "[]" });
+    expect(b.sceneFields).toStrictEqual({
+      chronicleUnreadable: true,
+      aliasesUnreadable: true,
+    });
+  });
+
   it("単独の場面の控えに未配置ビートの文字列をそのまま渡す", async () => {
     const testPorts = ports([node("scene", null)]);
     const beats = '[ {"content":null} ]';
@@ -289,6 +389,71 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     await deleteTreeSubtree("scene", testPorts);
     expect(testPorts.captureTrash).toHaveBeenCalledWith(
       expect.objectContaining({ beats }),
+    );
+  });
+
+  it("単独の場面を削除したときの本文と未配置ビートの控えを確認する", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => snapshot("本文");
+    const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+    try {
+      await deleteTreeSubtree("scene", testPorts);
+
+      expect(testPorts.captureTrash).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ content: "本文", beats: "[]" }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "tree",
+        expect.stringMatching(/beat/i),
+        expect.stringContaining("scene"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("未配置ビートが空配列と読めた場面には読み取り不能の印を付けない", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => ({
+      ...snapshot("本文"),
+      restoreState: { unplacedBeatsDoc: "[]" },
+    });
+
+    await deleteTreeSubtree("scene", testPorts);
+
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({ beats: "[]", unplacedBeatsUnreadable: false }),
+    );
+  });
+
+  it("削除時に読めなかった未配置ビートが Redo で読めたら控えの印を消す", async () => {
+    const testPorts = ports([node("scene", null)]);
+    testPorts.loadRestoreSnapshot = async () => snapshot("本文");
+    vi.mocked(testPorts.cancelTrash).mockReturnValue(true);
+    await deleteTreeSubtree("scene", testPorts);
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({ beats: "[]", unplacedBeatsUnreadable: true }),
+    );
+
+    const command = testPorts.history[0]!;
+    await command.undo();
+    testPorts.loadRestoreSnapshot = async () => ({
+      ...snapshot("本文"),
+      restoreState: { unplacedBeatsDoc: "[null]" },
+    });
+    await command.redo();
+
+    // 次の Undo が止まると、Redo 時点の控えがゴミ箱に戻る。
+    vi.mocked(testPorts.captureTrash).mockClear();
+    vi.mocked(testPorts.restorePersisted).mockRejectedValueOnce(
+      new Error("stopped"),
+    );
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({
+        beats: "[null]",
+        unplacedBeatsUnreadable: false,
+      }),
     );
   });
 
@@ -309,7 +474,11 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     await deleteTreeSubtree("folder", testPorts);
     const captures = vi.mocked(testPorts.captureTrash).mock.calls;
     expect(captures.map(([capture]) => capture)).toMatchObject([
-      { node: { id: "a" }, content: "content" },
+      {
+        node: { id: "a" },
+        content: "content",
+        sceneFields: { chronicleUnreadable: true, aliasesUnreadable: true },
+      },
       { node: { id: "b" }, beats: "bad" },
       { node: { id: "c" }, beats: "[null]" },
     ]);
@@ -374,6 +543,76 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     warn.mockRestore();
   });
 
+  it.each([
+    { name: "メモの行", nodeType: "note" as const, folder: false },
+    { name: "章の中のメモの行", nodeType: "note" as const, folder: true },
+    { name: "場面の行と本文", nodeType: "scene" as const, folder: false },
+    {
+      name: "章の中の場面の行と本文",
+      nodeType: "scene" as const,
+      folder: true,
+    },
+  ])(
+    "$name を読めない時は、削除を始めずに知らせる",
+    async ({ nodeType, folder }) => {
+      const before = [
+        ...(folder ? [node("folder", null, "folder")] : []),
+        node("readable", folder ? "folder" : null),
+        node("target", folder ? "folder" : null, nodeType),
+      ];
+      const testPorts = ports(before);
+      const error = new Error("read");
+      testPorts.loadRestoreSnapshot = async (id) => {
+        if (id === "target") throw error;
+        return snapshot(id);
+      };
+      vi.mocked(testPorts.loadSceneContent).mockRejectedValue(error);
+
+      await expect(
+        deleteTreeSubtree(folder ? "folder" : "target", testPorts),
+      ).resolves.toBe(false);
+
+      expect(testPorts.deletePersisted).not.toHaveBeenCalled();
+      expect(testPorts.captureTrash).not.toHaveBeenCalled();
+      expect(testPorts.recordChange).not.toHaveBeenCalled();
+      expect(testPorts.history).toEqual([]);
+      expect(testPorts.current).toEqual(before);
+      expect(vi.mocked(testPorts.notifyDeleteFailure).mock.calls).toEqual([
+        [error],
+      ]);
+    },
+  );
+
+  it("章の行だけを読めない時と、行がもう無いメモは、今まで通り削除する", async () => {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("gone", "folder", "note"),
+    ]);
+    testPorts.loadRestoreSnapshot = async (id) => {
+      if (id === "folder") throw new Error("read");
+      return null;
+    };
+    await expect(deleteTreeSubtree("folder", testPorts)).resolves.toBe(true);
+    expect(testPorts.deletePersisted).toHaveBeenCalledWith("folder");
+    expect(testPorts.notifyDeleteFailure).not.toHaveBeenCalled();
+  });
+
+  it("やり直しでメモの行を読めない時は、前の控えのまま削除する", async () => {
+    const testPorts = ports([node("note", null, "note")]);
+    testPorts.loadRestoreSnapshot = vi.fn(async () => snapshot("first"));
+    await deleteTreeSubtree("note", testPorts);
+    await testPorts.history[0]!.undo();
+    vi.mocked(testPorts.loadRestoreSnapshot).mockRejectedValue(new Error("x"));
+    await testPorts.history[0]!.redo();
+    expect(testPorts.deletePersisted).toHaveBeenCalledTimes(2);
+    await testPorts.history[0]!.undo();
+    expect(testPorts.restorePersisted).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "note" }),
+      undefined,
+      snapshot("first"),
+    );
+  });
+
   it("puts the re-created row's token and references into the restored store nodes", async () => {
     const testPorts = ports([node("scene", null)]);
     testPorts.loadRestoreSnapshot = vi.fn(async () => snapshot("row"));
@@ -417,6 +656,43 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
       "generation-2",
       snapshot("generation-2"),
     );
+  });
+
+  it("やり直し時に前回の狙いと読み取りの印を控え、再登録にも使う", async () => {
+    const testPorts = ports([node("scene", null)]);
+    const previous = snapshot("前回");
+    previous.restoreState.aliases = '["別名"]';
+    previous.restoreState.chroniclePrecision = "exact";
+    const marked = {
+      intent: "前回",
+      chronicleUnreadable: true,
+      aliasesUnreadable: true,
+    };
+    testPorts.loadRestoreSnapshot = vi
+      .fn()
+      .mockResolvedValueOnce(previous)
+      .mockResolvedValueOnce(null);
+    vi.mocked(testPorts.cancelTrash).mockReturnValue(true);
+    await deleteTreeSubtree("scene", testPorts);
+    const command = testPorts.history[0]!;
+    await command.undo();
+    await command.redo();
+    expect(testPorts.captureTrash).toHaveBeenCalledTimes(2);
+    expect(
+      vi.mocked(testPorts.captureTrash).mock.calls[1][0].sceneFields,
+    ).toStrictEqual(marked);
+    vi.mocked(testPorts.captureTrash).mockClear();
+    vi.mocked(testPorts.restorePersisted).mockRejectedValueOnce(
+      new Error("stopped"),
+    );
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(testPorts.restorePersisted).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "scene" }),
+      "前回",
+      previous,
+    );
+    const [[capture]] = vi.mocked(testPorts.captureTrash).mock.calls;
+    expect(capture.sceneFields).toStrictEqual(marked);
   });
 
   it("keeps the older snapshot when the redo's re-read fails", async () => {

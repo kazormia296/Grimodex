@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipcContract.js";
+import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import type {
   CommandArgs,
   Envelope,
@@ -131,10 +132,22 @@ const { Backend } = createRequire(import.meta.url)(addon) as {
 type Location = Pick<MapNodePosition, "boardId" | "x" | "y">;
 interface MapApi {
   createBoard(projectId: string, title: string): Promise<{ id: string }>;
+  deleteBoard(id: string): Promise<Pick<HistoryEntry, "undo" | "redo">>;
   createSticky(
     input: Location & { title: string; body: string },
   ): Promise<{ sticky: MapSticky; position: MapNodePosition }>;
   getSticky(id: string): Promise<MapSticky | undefined>;
+  updateSticky(
+    id: string,
+    patch: { body?: string; colorSlot?: number },
+  ): Promise<MapSticky>;
+  promoteSticky(
+    stickyId: string,
+    positionId: string,
+    targetType: "note",
+    options: { projectId: string },
+  ): Promise<{ newEntityId: string; updatedPosition: MapNodePosition }>;
+  adoptSticky(stickyId: string): Promise<{ sticky: MapSticky }>;
   upsertNodePosition(
     input: Location & { nodeRefType: "scene"; treeNodeId: string },
   ): Promise<MapNodePosition>;
@@ -178,6 +191,7 @@ type History = {
 };
 
 let backend: NapiBackendLike;
+let workspacePath: string;
 let projectId: string;
 let sceneId: string;
 let api: MapApi;
@@ -236,12 +250,14 @@ beforeAll(async () => {
         '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
     }),
   );
+  workspacePath = seeded.path;
   projectId = seeded.projectId;
   ok(await route("open_workspace", { path: seeded.path }));
   expect(await activateThroughMain(backend, gate)).toEqual({
     status: "activated",
   });
   vi.stubGlobal("grimodex", {
+    listen: vi.fn(async () => () => {}),
     async invoke(command: string, args: CommandArgs = {}) {
       if (
         command === "map_write_bundle" &&
@@ -361,6 +377,112 @@ async function completeStickyExit(id: string) {
 
 const replay = (step: "undo" | "redo") => act(() => history()[step]());
 
+it("ボードを消して戻すと全 CASCADE 子の全列と付箋の印が一致する", async () => {
+  const { id } = await api.createBoard(projectId, "Capture");
+  const db = await openSqliteInChildProcess(
+    path.join(workspacePath, "grimodex.db"),
+  );
+  try {
+    await db
+      .prepare(
+        "INSERT INTO chat_sessions(id,project_id) VALUES ('session-capture',?)",
+      )
+      .run(projectId);
+    await db.exec(`
+      INSERT INTO chat_messages(id,session_id,role,content) VALUES ('msg-capture','session-capture','assistant','sample');
+      INSERT INTO map_ai_branches(id,board_id,prompt,session_id,model,token_usage)
+        VALUES ('branch-c','${id}','sample','session-capture','test',17);
+      INSERT INTO map_stickies(id,board_id,ai_branch_id,ai_derived,source_chat_message_id,body)
+        VALUES ('sticky-c','${id}','branch-c',1,'msg-capture','{"type":"doc","content":[]}');
+      INSERT INTO authorship_spans(id,sticky_id,from_pos,to_pos,source,chat_msg_id,trace_id) VALUES
+        ('ai-c','sticky-c',0,1,'ai','msg-capture','trace'), ('human-c','sticky-c',1,2,'human',NULL,NULL),
+        ('unknown-c','sticky-c',2,3,'unknown',NULL,NULL);
+      INSERT INTO chat_session_pinned_codex(id,session_id,sticky_id,with_children) VALUES ('pin-c','session-capture','sticky-c',1);
+      INSERT INTO map_node_positions(id,board_id,node_ref_type,sticky_id,ai_branch_id,x,y,pinned,z_index) VALUES
+        ('pos-c','${id}','sticky','sticky-c',NULL,1.25,-2.5,1,42), ('pos-b','${id}','ai_branch',NULL,'branch-c',0,1,0,1);
+      INSERT INTO map_edges(id,board_id,from_position_id,to_position_id,labels,forward_label,backward_label)
+        VALUES ('edge-c','${id}','pos-b','pos-c','["label"]','F','B');
+      INSERT INTO map_frames(id,board_id,x,y,width,height,z_index) VALUES ('frame-c','${id}',1,2,3,4,11);
+    `);
+    const tables = await db
+      .prepare(
+        `WITH RECURSIVE children(name) AS (
+      VALUES ('map_boards') UNION SELECT t.name FROM sqlite_schema t, pragma_foreign_key_list(t.name) fk
+        JOIN children ON children.name=fk."table" WHERE t.type='table' AND fk.on_delete='CASCADE'
+      ) SELECT name FROM children ORDER BY name`,
+      )
+      .all();
+    const snapshot = async () => {
+      const result: Record<string, unknown[]> = {};
+      for (const { name } of tables) {
+        const columns = (await db.prepare(`PRAGMA table_info(${name})`).all())
+          .map((column) => String(column.name))
+          .filter((key) => !["updated_at", "version"].includes(key));
+        result[String(name)] = await db
+          .prepare(`SELECT ${columns.join(",")} FROM ${name} ORDER BY id`)
+          .all();
+      }
+      return result;
+    };
+    const before = await snapshot();
+    const deleted = await api.deleteBoard(id);
+    const after = await snapshot();
+    for (const table of Object.keys(before))
+      expect(after[table].length, table).toBeLessThan(before[table].length);
+    await deleted.undo();
+    expect(await snapshot()).toEqual(before);
+    await deleted.redo();
+    expect(await snapshot()).toEqual(after);
+    await deleted.undo();
+    expect(await snapshot()).toEqual(before);
+  } finally {
+    await db.close();
+  }
+});
+
+it("AI 付箋の削除を戻すと印、枝、配置と線が戻り、編集後は消さない", async () => {
+  const { id: boardId } = await api.createBoard(projectId, "AI capture");
+  resetTrash(projectId);
+  const { branch, positions } = await api.createAiBranch(
+    boardId,
+    "prompt",
+    [],
+    [{ title: "Derived", body: doc("Derived") }],
+  );
+  const position = positions.find((p) => p.stickyId)!;
+  const id = position.stickyId!;
+  const before = await api.getSticky(id);
+  expect(before).toMatchObject({ aiDerived: 1, aiBranchId: branch.id });
+  const edges = await api.listUserEdges(boardId);
+  const canvas = await mountBoard(boardId, [`sticky:${id}`]);
+  selected.add(`sticky:${id}`);
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  await completeStickyExit(id);
+  await waitFor(() => expect(history().past).toHaveLength(1));
+  expect(await api.getSticky(id)).toBeUndefined();
+  await replay("undo");
+  expect(await api.getSticky(id)).toEqual(before);
+  expect(await api.listNodePositions(boardId)).toContainEqual(position);
+  expect(await api.listUserEdges(boardId)).toEqual(edges);
+  expect(
+    await rows("SELECT source FROM authorship_spans WHERE sticky_id=?", id),
+  ).toEqual([{ source: "ai" }]);
+  await api.updateSticky(id, { body: doc("edited") });
+  await replay("redo");
+  expect(await api.getSticky(id)).toMatchObject({
+    body: doc("edited"),
+    aiDerived: 1,
+  });
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  await completeStickyExit(id);
+  await waitFor(() => expect(history().past).toHaveLength(1));
+  await replay("undo");
+  expect(await api.getSticky(id)).toMatchObject({
+    body: doc("edited"),
+    aiDerived: 1,
+  });
+});
+
 it.each(["after bulk", "during branch deletion"] as const)(
   "bulk deletion replays when sticky exits finish %s",
   async (timing) => {
@@ -426,6 +548,8 @@ it.each(["after bulk", "during branch deletion"] as const)(
       });
       delayBranchDelete = () => waiting;
     }
+    // 削除の前の線（AI の枝の中の線を含む）。取り消しの後はこの id の集まりに戻る。
+    const beforeEdges = await api.listUserEdges(boardId);
     fireEvent.keyDown(canvas, { key: "Delete" });
     const completeExits = async () => {
       await completeStickyExit(a.sticky.id);
@@ -439,20 +563,25 @@ it.each(["after bulk", "during branch deletion"] as const)(
       try {
         await completeExits();
         await waitFor(() =>
-          expect(labels()).toEqual(["earlier", "Sticky削除", "Sticky削除"]),
+          expect(labels()).toEqual([
+            "earlier",
+            "複数削除",
+            "Sticky削除",
+            "Sticky削除",
+          ]),
         );
       } finally {
         releaseBranch!();
       }
     } else {
       await waitFor(() =>
-        expect(labels()).toEqual(["earlier", "AI Branch 削除", "複数削除"]),
+        expect(labels()).toEqual(["earlier", "複数削除", "AI Branch 削除"]),
       );
       await completeExits();
     }
     const removedLabels = early
-      ? ["Sticky削除", "Sticky削除", "AI Branch 削除", "複数削除"]
-      : ["AI Branch 削除", "複数削除", "Sticky削除", "Sticky削除"];
+      ? ["複数削除", "Sticky削除", "Sticky削除", "AI Branch 削除"]
+      : ["複数削除", "AI Branch 削除", "Sticky削除", "Sticky削除"];
     await waitFor(() =>
       expect(labels()).toEqual(["earlier", ...removedLabels]),
     );
@@ -462,11 +591,10 @@ it.each(["after bulk", "during branch deletion"] as const)(
     expect(await api.getSticky(b.sticky.id)).toBeUndefined();
 
     async function verifyUndo() {
-      if (!early) {
-        await replay("undo");
+      for (const label of [...removedLabels].reverse()) {
+        expect(history().past.at(-1)?.label).toBe(label);
         await replay("undo");
       }
-      await replay("undo");
       expect(history().past).toContain(earlier);
       expect(history().future[0]?.label).toBe("複数削除");
       expect(await api.listNodePositions(boardId)).toContainEqual(
@@ -483,18 +611,31 @@ it.each(["after bulk", "during branch deletion"] as const)(
           height: frame.height,
         }),
       ]);
-      expect(await api.listUserEdges(boardId)).toEqual([
-        expect.objectContaining({
-          id: live.id,
-          forwardLabel: live.forwardLabel,
-          backwardLabel: live.backwardLabel,
-        }),
-      ]);
-      await replay("undo");
-      if (early) {
-        await replay("undo");
-        await replay("undo");
-      }
+      const restored = await api.listUserEdges(boardId);
+      expect(restored.map((edge) => edge.id).sort()).toEqual(
+        beforeEdges.map((edge) => edge.id).sort(),
+      );
+      expect(restored).toEqual(
+        expect.arrayContaining(
+          beforeEdges.map(
+            ({
+              id,
+              fromPositionId,
+              toPositionId,
+              forwardLabel,
+              backwardLabel,
+            }) =>
+              expect.objectContaining({
+                id,
+                fromPositionId,
+                toPositionId,
+                forwardLabel,
+                backwardLabel,
+              }),
+          ),
+        ),
+      );
+      expect(restored).toEqual(expect.arrayContaining(removed.slice(0, 3)));
       expect(history().past).toEqual([earlier]);
       expect(history().future.map((entry) => entry.label)).toEqual(
         removedLabels,
@@ -564,7 +705,7 @@ it("replays edge creation with the labels saved before undo", async () => {
   ]);
 });
 
-it("skips redoing edge creation after bulk delete restores its sticky under a new position ID", async () => {
+it("replays edge creation after bulk delete restores the original sticky position ID", async () => {
   const { id: boardId } = await api.createBoard(projectId, "Missing endpoint");
   const a = await sticky(boardId, "Deleted endpoint");
   const b = await sticky(boardId, "Remaining endpoint");
@@ -588,7 +729,7 @@ it("skips redoing edge creation after bulk delete restores its sticky under a ne
   const [edge] = await api.listUserEdges(boardId);
   for (const id of [source, branchNode, `user:${edge.id}`]) selected.add(id);
 
-  // Hold the branch deletion so the sticky exit can push its entry before the bulk entry.
+  // Hold the branch deletion so the sticky exit can complete first.
   let releaseBranch!: () => void;
   const waiting = new Promise<void>((resolve) => {
     releaseBranch = resolve;
@@ -603,15 +744,18 @@ it("skips redoing edge creation after bulk delete restores its sticky under a ne
   } finally {
     releaseBranch();
   }
-  await waitFor(() => expect(history().past).toHaveLength(5));
-
-  await replay("undo"); // Bulk undo skips the selected edge.
+  await waitFor(() =>
+    expect(history().past.at(-1)?.label).toBe("AI Branch 削除"),
+  );
+  expect(history().past).toHaveLength(4);
+  await replay("undo");
   expect(await api.listUserEdges(boardId)).toEqual([]);
-  await replay("undo"); // Branch undo leaves the edge's endpoints unchanged.
-  await replay("undo"); // Sticky undo creates a new position.
+  await replay("undo");
+  expect(await api.listUserEdges(boardId)).toEqual([edge]);
   const positions = await api.listNodePositions(boardId);
-  expect(positions.find((p) => p.stickyId === a.sticky.id)?.id).toBeTruthy();
-  expect(positions.map((p) => p.id)).not.toContain(a.position.id);
+  expect(positions.find((p) => p.stickyId === a.sticky.id)?.id).toBe(
+    a.position.id,
+  );
   expect(history().past).toEqual([earlier, edgeCreation]);
   await replay("undo");
   const future = history().future;
@@ -620,16 +764,146 @@ it("skips redoing edge creation after bulk delete restores its sticky under a ne
   const warning = vi.spyOn(toast, "warning").mockImplementation(() => "");
   for (let cycle = 1; cycle <= 2; cycle++) {
     await replay("redo");
-    expect(await api.listUserEdges(boardId)).toEqual([]);
-    expect(flow.edges?.map((e) => e.id)).not.toContain(`user:${edge.id}`);
-    expect(warning).toHaveBeenCalledTimes(cycle);
-    expect(warning).toHaveBeenLastCalledWith(
-      "つなぐ先が無くなった線は戻せませんでした（1 本）。",
-    );
+    expect(await api.listUserEdges(boardId)).toEqual([
+      expect.objectContaining({
+        id: edge.id,
+        fromPositionId: a.position.id,
+        toPositionId: b.position.id,
+      }),
+    ]);
+    expect(flow.edges?.map((e) => e.id)).toContain(`user:${edge.id}`);
+    expect(warning).not.toHaveBeenCalled();
     expect(history().past).toEqual([earlier, edgeCreation]);
     expect(history().future).toEqual(future.slice(1));
     await replay("undo");
     expect(history().past).toEqual([earlier]);
     expect(history().future).toEqual(future);
   }
+});
+
+it.each(["body", "color"] as const)(
+  "取り消した付箋を%sの変更の後に昇格できる",
+  async (change) => {
+    const { id: boardId } = await api.createBoard(projectId, "Promote undo");
+    resetTrash(projectId);
+    const { sticky: card, position } = await sticky(boardId, "Promote me");
+    const id = card.id;
+    const canvas = await mountBoard(boardId, [`sticky:${id}`]);
+    selected.add(`sticky:${id}`);
+    fireEvent.keyDown(canvas, { key: "Delete" });
+    await completeStickyExit(id);
+    await waitFor(() => expect(history().past).toHaveLength(1));
+    await replay("undo");
+    expect(await api.getSticky(id)).toBeDefined();
+    if (change === "body") {
+      await api.updateSticky(id, { body: doc("edited") });
+    } else {
+      await api.updateSticky(id, { colorSlot: 3 });
+    }
+    await expect(
+      api.promoteSticky(id, position.id, "note", { projectId }),
+    ).resolves.toMatchObject({ newEntityId: expect.any(String) });
+    expect(await api.getSticky(id)).toBeUndefined();
+  },
+);
+
+it("取り消した付箋を枝から採用した後に昇格できる", async () => {
+  const { id: boardId } = await api.createBoard(projectId, "Adopt promote");
+  resetTrash(projectId);
+  const { positions } = await api.createAiBranch(
+    boardId,
+    "prompt",
+    [],
+    [{ title: "Derived", body: doc("Derived") }],
+  );
+  const position = positions.find((p) => p.stickyId)!;
+  const id = position.stickyId!;
+  const canvas = await mountBoard(boardId, [`sticky:${id}`]);
+  selected.add(`sticky:${id}`);
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  await completeStickyExit(id);
+  await waitFor(() => expect(history().past).toHaveLength(1));
+  await replay("undo");
+  expect(await api.getSticky(id)).toBeDefined();
+  await api.adoptSticky(id);
+  await expect(
+    api.promoteSticky(id, position.id, "note", { projectId }),
+  ).resolves.toMatchObject({ newEntityId: expect.any(String) });
+  expect(await api.getSticky(id)).toBeUndefined();
+});
+
+it("昇格の後のやり直しは断られ、線と配置は変わらない", async () => {
+  const { id: boardId } = await api.createBoard(projectId, "Promote redo");
+  resetTrash(projectId);
+  const { sticky: card, position } = await sticky(boardId, "Promoted");
+  const id = card.id;
+  const other = await sticky(boardId, "Other");
+  const edge = await line(position, other.position, "Kept");
+  const canvas = await mountBoard(boardId, [`sticky:${id}`]);
+  selected.add(`sticky:${id}`);
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  await completeStickyExit(id);
+  await waitFor(() => expect(history().past).toHaveLength(1));
+  await replay("undo");
+  expect(history().future).toHaveLength(1);
+  await api.promoteSticky(id, position.id, "note", { projectId });
+  const edgesBefore = await api.listUserEdges(boardId);
+  const positionsBefore = await api.listNodePositions(boardId);
+  await replay("redo");
+  expect(await api.getSticky(id)).toBeUndefined();
+  expect(await api.listUserEdges(boardId)).toEqual(edgesBefore);
+  expect(await api.listUserEdges(boardId)).toContainEqual(
+    expect.objectContaining({ id: edge.id }),
+  );
+  expect(await api.listNodePositions(boardId)).toEqual(positionsBefore);
+  // 版の衝突で断られた段は、履歴の既存の規則で外れる（全機能共通）。
+  expect(history().future).toHaveLength(0);
+});
+
+it("複数削除のやり直しが断られた時は、取り消しで戻した線が残る", async () => {
+  const { id: boardId } = await api.createBoard(
+    projectId,
+    "Bulk redo rejected",
+  );
+  resetTrash(projectId);
+  const left = await sticky(boardId, "Left");
+  const right = await sticky(boardId, "Right");
+  const edge = await line(left.position, right.position, "Kept until redo");
+  await api.upsertNodePosition({
+    boardId,
+    nodeRefType: "scene",
+    treeNodeId: sceneId,
+    x: 30,
+    y: 40,
+  });
+  const canvas = await mountBoard(
+    boardId,
+    [
+      `sticky:${left.sticky.id}`,
+      `sticky:${right.sticky.id}`,
+      `scene:${sceneId}`,
+    ],
+    [`user:${edge.id}`],
+  );
+  selected.add(`scene:${sceneId}`);
+  selected.add(`user:${edge.id}`);
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  await waitFor(() => expect(history().past).toHaveLength(1));
+  await replay("undo");
+  expect(await api.listUserEdges(boardId)).toHaveLength(1);
+  // 取り消しの後に配置を変え、やり直しを版の衝突にする。
+  await api.upsertNodePosition({
+    boardId,
+    nodeRefType: "scene",
+    treeNodeId: sceneId,
+    x: 500,
+    y: 600,
+  });
+  expect(history().future).toHaveLength(1);
+  const edgesBefore = await api.listUserEdges(boardId);
+  const positionsBefore = await api.listNodePositions(boardId);
+  await replay("redo");
+  expect(history().future).toHaveLength(0);
+  expect(await api.listUserEdges(boardId)).toEqual(edgesBefore);
+  expect(await api.listNodePositions(boardId)).toEqual(positionsBefore);
 });

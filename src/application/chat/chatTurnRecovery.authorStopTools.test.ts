@@ -210,13 +210,15 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     expect(tools.dropsToolCompletion(true)).toBe(false);
   });
 
-  it("提案と画面の操作は、stage と ui の道具の 4 つだけ", () => {
+  it("提案と画面の操作は、stage と ui の道具の 5 つだけ", () => {
     expect(new Set(PROPOSAL_AND_UI_TOOLS)).toEqual(
       new Set([
         "propose_scene_body",
         "run_app_command",
         "apply_layout_preset",
         "propose_setting_change",
+        "show_figure",
+        "show_page",
       ]),
     );
   });
@@ -226,6 +228,8 @@ describe("createAuthorStopToolRecords（作者停止の道具の記録）", () =
     "run_app_command",
     "apply_layout_preset",
     "propose_setting_change",
+    "show_figure",
+    "show_page",
   ])(
     "%s の成功は新しい行の列からだけ外し、失敗と通常の列は変えない",
     (name) => {

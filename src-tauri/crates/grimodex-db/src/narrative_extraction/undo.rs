@@ -27,8 +27,10 @@ use super::models::UndoCommitPayload;
 use super::nir_feed_canonical::{
     current_state, events_with_canonical_state, transitions_from_applied_states, FeedTransition,
 };
-use super::phase_operations::collect_phase_snapshot;
-use super::phase_snapshots::phase_version_in_project;
+use super::phase_operations::{
+    collect_phase_snapshot, ensure_definition_in_project, ensure_phase_id_available,
+};
+use super::phase_snapshots::{phase_snapshot_version, phase_version_in_project};
 use super::phase_undo::{
     reapply_detail_value_create_snapshot, reapply_phase_create_snapshot,
     reapply_semantic_binding_create_snapshot, restore_detail_value_patch, restore_phase_patch,
@@ -131,6 +133,12 @@ fn mutate_commit(
         let mut check_surfaces = false;
         let receipt = with_immediate_transaction(conn, |conn| {
             let commit = resolve_commit(conn, payload)?;
+            let plot_aggregate: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM narrative_apply_operations WHERE commit_id=?1 AND operation_kind=?2)",
+                params![commit.commit_id, super::plot_thread_operations::OP_KIND_PLOT_THREAD_AGGREGATE_CREATE],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!plot_aggregate, "NEX_PLOT_AGGREGATE_REPLAY_UNSUPPORTED: plot aggregate undo and redo are not supported");
             let request_hash = payload_fingerprint(
                 direction.idempotency_domain(),
                 &json!({
@@ -187,8 +195,19 @@ fn mutate_commit(
                     // journal の写しにすると、台帳の head と食い違って Undo が拒否される。
                     // Undo の直前の live の写しを、事象の before に使う。
                     let mut phase_before_undo = std::collections::BTreeMap::<String, Value>::new();
+                    let mut relation_categories = std::collections::BTreeMap::new();
                     for entity in &entities {
-                        if entity_kind(entity)? == "codex_phase" {
+                        if entity_kind(entity)? == "codex_relation" {
+                            let id = entity_id(entity)?;
+                            let pair = conn.query_row(
+                                "SELECT category, category_source FROM codex_relations WHERE project_id = ?1 AND id = ?2",
+                                rusqlite::params![payload.project_id, id],
+                                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+                            )?;
+                            if let (Some(category), Some(source)) = pair {
+                                relation_categories.insert(id, json!({"category": category, "categorySource": source}));
+                            }
+                        } else if entity_kind(entity)? == "codex_phase" {
                             let id = entity_id(entity)?;
                             phase_before_undo
                                 .insert(id.to_string(), collect_phase_snapshot(conn, id)?);
@@ -252,7 +271,14 @@ fn mutate_commit(
                             .get("opKind")
                             .and_then(Value::as_str)
                             .unwrap_or("create");
-                        if kind == "codex_entry" && op_kind == "patch" {
+                        if kind == "codex_relation" {
+                            // 分類は変更記録の写しとは別に保存する。
+                            if let Some(category) = relation_categories.remove(id) {
+                                row["relationCategory"] = category;
+                            } else if let Some(obj) = row.as_object_mut() {
+                                obj.remove("relationCategory");
+                            }
+                        } else if kind == "codex_entry" && op_kind == "patch" {
                             let live =
                                 live_codex_entry_record(conn, id, journal_recorded(entity))?;
                             let live_version = live
@@ -570,6 +596,7 @@ fn mutate_commit(
                                 conn,
                                 &payload.project_id,
                                 &snapshot,
+                                &entity["relationCategory"],
                                 &now,
                             )?,
                             "codex_detail_value" => {
@@ -1540,6 +1567,45 @@ fn preflight_redo_entity(
                     exists == 0,
                     "NEX_COMMIT_ENTRY_EDITED: entry '{entity_id}' still exists before redo"
                 );
+            }
+        }
+        "codex_phase" => {
+            let target = &entity["snapshot"];
+            anyhow::ensure!(
+                target["id"] == entity_id,
+                "phase journal snapshot id mismatch"
+            );
+            let expected_version = phase_snapshot_version(entity)?;
+            for item in target["detailOverrides"].as_array().into_iter().flatten() {
+                let definition_id = item["definitionId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("override missing definitionId"))?;
+                ensure_definition_in_project(conn, project_id, definition_id)?;
+            }
+            match entity
+                .get("opKind")
+                .and_then(Value::as_str)
+                .unwrap_or("create")
+            {
+                "create" => {
+                    anyhow::ensure!(
+                        phase_snapshot_version(target)? == expected_version,
+                        "phase create journal version mismatch"
+                    );
+                    ensure_phase_id_available(conn, entity_id)?;
+                }
+                "patch" => {
+                    // Undo 後の版と子を含む生の写しを照合する。Feed の digest は概要の mark を区別しない。
+                    let before = &entity["beforeSnapshot"];
+                    anyhow::ensure!(
+                        phase_version_in_project(conn, entity_id, project_id).optional()?
+                            == Some(expected_version)
+                            && collect_phase_snapshot(conn, entity_id)? == *before,
+                        "NEX_COMMIT_PHASE_EDITED: phase '{entity_id}' changed after undo"
+                    );
+                    super::phase_undo::ensure_no_external_phase_dependencies(conn, entity_id)?;
+                }
+                other => anyhow::bail!("unsupported phase journal operation '{other}'"),
             }
         }
         "codex_relation" => {

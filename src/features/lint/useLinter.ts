@@ -4,7 +4,7 @@ import type { Editor } from "@tiptap/react";
 import {
   buildOffsetMap,
   pmPosToStrOffset,
-  strOffsetToPmPos,
+  strRangeToPm,
   type LintBlock as OffsetLintBlock,
 } from "@/features/editor/offsetMap";
 import {
@@ -346,16 +346,15 @@ export function useLinter(
         useLintProjectStore.getState().requestJump(jump);
         return false;
       }
-      const from = strOffsetToPmPos(map, jump.range.start);
-      const to = strOffsetToPmPos(map, jump.range.end);
-      if (from == null || to == null) {
+      const range = strRangeToPm(map, jump.range);
+      if (!range) {
         jumpAttempted = true;
         return false;
       }
       editor
         .chain()
         .focus()
-        .setTextSelection({ from, to })
+        .setTextSelection({ from: range.from, to: range.to })
         .scrollIntoView()
         .run();
       jumpAttempted = true;

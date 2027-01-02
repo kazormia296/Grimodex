@@ -35,7 +35,8 @@ test("Electron main の pipeline 試験（vitest.electron-native.config.ts）が
     {
       cwd: repoRoot,
       encoding: "utf8",
-      timeout: 600_000,
+      // 全件は手元で約 670 秒（pipeline spec の増加）。CI の上限 600 秒に当たらないよう 900 秒にする。
+      timeout: 900_000,
       maxBuffer: 64 * 1024 * 1024,
       // vitest は CI で色を付け、`Test Files` と件数の間に色の符号が入る
       // （hosted の GitHub Actions で実測）。色を止め、残っても照合の前に除く。
@@ -48,5 +49,6 @@ test("Electron main の pipeline 試験（vitest.electron-native.config.ts）が
   assert.equal(result.error, undefined, String(result.error));
   assert.equal(result.status, 0, `vitest が失敗した\n${output}`);
   assert.match(output, /Test Files\s+\d+ passed/, output);
-  assert.doesNotMatch(output, /\bfailed\b/i, output);
+  // 見るのは vitest の集計の行だけ。試験が出す log の文（例：Failed query）は対象にしない。
+  assert.doesNotMatch(output, /^\s*(?:Test Files|Tests)\s.*\bfailed\b/m, output);
 });

@@ -16,6 +16,7 @@ const h = vi.hoisted(() => ({
   runPostEffect: vi.fn(),
   buildPseudoCommentPayload: vi.fn(),
   invoke: vi.fn(),
+  aiSettings: { model: "test-model" } as { model?: string } | undefined,
 }));
 
 // 疑似コメント生成後の scene 反映は listAnnotationsForScene（実物）→ invoke
@@ -42,7 +43,7 @@ vi.mock("@/features/license/gate", () => ({
 vi.mock("@/features/chat/store", () => ({
   useAiSettingsStore: {
     getState: () => ({
-      settings: { model: "test-model" },
+      settings: h.aiSettings,
       loadSettings: vi.fn(),
     }),
   },
@@ -80,6 +81,7 @@ import { PseudoCommentRunControl } from "./PseudoCommentRunControl";
 
 describe("PseudoCommentRunControl", () => {
   beforeEach(() => {
+    h.aiSettings = { model: "test-model" };
     h.runPostEffect.mockReset();
     h.buildPseudoCommentPayload.mockReset();
     h.invoke.mockReset();
@@ -122,6 +124,25 @@ describe("PseudoCommentRunControl", () => {
     expect(req.effect_type).toBe("pseudo_comment");
     expect(req.scope_type).toBe("scene");
     expect(req.scope_target_id).toBe("s1");
+  });
+
+  it("設定未読込時は空の記録モデルを使い、設定済みモデルを保つ", async () => {
+    useTreeStore.setState({ activeSceneId: "s1", projectId: "p1" });
+    h.aiSettings = undefined;
+    const { unmount } = render(
+      <PseudoCommentRunControl onCompleted={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /AIコメント/ }));
+    await waitFor(() => expect(h.runPostEffect).toHaveBeenCalled());
+    expect(h.runPostEffect.mock.calls[0][0].model).toBe("");
+    unmount();
+
+    h.runPostEffect.mockClear();
+    h.aiSettings = { model: "saved-model" };
+    render(<PseudoCommentRunControl onCompleted={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /AIコメント/ }));
+    await waitFor(() => expect(h.runPostEffect).toHaveBeenCalled());
+    expect(h.runPostEffect.mock.calls[0][0].model).toBe("saved-model");
   });
 
   it("保存された除外ノートの読者コメントは起動しない", async () => {

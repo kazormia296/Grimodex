@@ -1,3 +1,4 @@
+mod chronicle_reads;
 mod tree_reads;
 
 use super::tool_route_tests::{
@@ -743,10 +744,8 @@ async fn router_reads_hide_hidden_and_unknown_codex_data() {
             )
         })
         .collect();
-    assert_eq!(
-        tag_usage,
-        BTreeMap::from([("shared".to_string(), 3), ("hidden-only".to_string(), 0)])
-    );
+    // 付いている項目が全部 hidden か不明の値のタグは、名前も返さない。
+    assert_eq!(tag_usage, BTreeMap::from([("shared".to_string(), 3)]));
     for outcome in &outcomes[6..11] {
         no_leaks(&response_text(&outcome.1));
     }

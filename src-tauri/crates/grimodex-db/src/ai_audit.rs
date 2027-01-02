@@ -30,6 +30,7 @@ const EVENT_TYPES: &[&str] = &[
     "execution.started",
     "request.prepared",
     "request.dispatched",
+    "request.input.injected",
     "request.dispatch.claimed",
     "transport.attempt.started",
     "transport.attempt.finished",
@@ -486,7 +487,7 @@ fn redact_marker_values(mut input: String, marker: &str) -> String {
 
 fn redact_credential_headers(mut input: String) -> String {
     let mut line_start = 0usize;
-    while line_start < input.len() {
+    while let Some(first) = input[line_start..].chars().next() {
         let line_end = input[line_start..]
             .find(['\r', '\n'])
             .map(|relative| line_start + relative)
@@ -507,12 +508,10 @@ fn redact_credential_headers(mut input: String) -> String {
             let value_start = colon + 1;
             input.replace_range(value_start..line_end, " [REDACTED:credential]");
             line_start = value_start + " [REDACTED:credential]".len();
-            while line_start < input.len() && !matches!(input.as_bytes()[line_start], b'\r' | b'\n')
-            {
-                line_start += 1;
-            }
+        } else {
+            // A credential header can start after a diagnostic prefix on the same line.
+            line_start += first.len_utf8();
         }
-        line_start = (line_start + 1).min(input.len());
     }
     input
 }
@@ -821,6 +820,33 @@ fn validate_event(event: &AppendAiAuditEvent) -> anyhow::Result<()> {
             "request.prepared requires payload.credentialsExcluded=true"
         );
     }
+    if event.event_type == "request.input.injected" {
+        const MAX_INJECTED_INPUT_ID_CHARS: usize = 128;
+        anyhow::ensure!(
+            payload.keys().all(|key| matches!(
+                key.as_str(),
+                "captureState" | "appVersion" | "conversationId" | "inputId" | "turnId" | "midTurn"
+            )),
+            "request.input.injected has an unexpected payload key"
+        );
+        for key in ["conversationId", "inputId", "turnId"] {
+            let value = payload
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .with_context(|| format!("request.input.injected requires payload.{key}"))?;
+            if key == "inputId" {
+                anyhow::ensure!(
+                    value.chars().nth(MAX_INJECTED_INPUT_ID_CHARS).is_none(),
+                    "request.input.injected payload.inputId is too long"
+                );
+            }
+        }
+        anyhow::ensure!(
+            payload.get("midTurn").and_then(Value::as_bool) == Some(true),
+            "request.input.injected requires payload.midTurn=true"
+        );
+    }
     if let Some(redactions) = payload.get("redactions") {
         let redactions = redactions
             .as_array()
@@ -1058,7 +1084,8 @@ fn validate_ai_audit_lifecycle_transition(
                 "request.dispatch.claimed requires a durable request.dispatched event"
             );
         }
-        "transport.attempt.started"
+        "request.input.injected"
+        | "transport.attempt.started"
         | "transport.attempt.finished"
         | "response.partial"
         | "response.completed"
@@ -1196,6 +1223,7 @@ pub(crate) fn append_ai_audit_events_in_transaction(
     let scope_id = ai_audit_scope_id(project_id)?;
     let (mut sequence, mut prev_hash) = current_tail(conn, &scope_id)?;
     let mut inserted_count = 0usize;
+    let mut preceding_dispatch = None;
 
     for event in events {
         let mut stored = event.clone();
@@ -1244,6 +1272,12 @@ pub(crate) fn append_ai_audit_events_in_transaction(
             );
         }
         validate_ai_audit_lifecycle_transition(existing.as_ref(), event)?;
+        if event.event_type == "request.input.injected" {
+            anyhow::ensure!(
+                preceding_dispatch == Some(event.execution_id.as_str()),
+                "request.input.injected must immediately follow request.dispatched in the same batch"
+            );
+        }
 
         sequence += 1;
         let recorded_at = recorded_at_now_ms()?;
@@ -1288,6 +1322,9 @@ pub(crate) fn append_ai_audit_events_in_transaction(
         )?;
         prev_hash = hash;
         inserted_count += 1;
+        // 既存行の再送はこの batch で新たに書いた送信の証拠にはしない。
+        preceding_dispatch =
+            (event.event_type == "request.dispatched").then_some(event.execution_id.as_str());
     }
 
     Ok(AiAuditAppendResult {

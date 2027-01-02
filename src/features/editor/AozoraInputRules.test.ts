@@ -81,6 +81,33 @@ describe("aozora input rules", () => {
     editor.destroy();
   });
 
+  it("AI の印が付いた語を《》でルビにしても、印が残る", () => {
+    editor.commands.setContent({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "漢字",
+              marks: [
+                { type: "authorship", attrs: { source: "ai", model: "m1" } },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    editor.commands.setTextSelection(3);
+    typeText(editor, "《かんじ》");
+    const node = editor.state.doc.firstChild!.firstChild!;
+    expect(node.type.name).toBe("ruby");
+    expect(
+      node.marks.find((m) => m.type.name === "authorship")?.attrs,
+    ).toMatchObject({ source: "ai", model: "m1" });
+  });
+
   it("pipe ruby ｜base《reading》 → ruby node", () => {
     typeText(editor, "｜東雲《しののめ》");
     expect(rubyNodes(editor)).toEqual([

@@ -979,22 +979,69 @@ fn concurrent_resume_transitions_commit_once() {
     );
 }
 
-#[test]
-fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
-    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
-
+fn recording_fixture() -> Database {
+    use grimodex_db::agent_runs::{start_run, RunRoute, RunStart};
     let db = fixture();
-    set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
-    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
-        "operation": "save",
+    start_run(
+        &db,
+        &RunStart {
+            run_id: "run",
+            turn_id: "turn",
+            project_id: "p1",
+            chat_session_id: "s1",
+            route: RunRoute::Mastra,
+            mastra_memory_turn: true,
+            origin_user_message_id: "m1",
+            origin_assistant_message_id: Some("m2"),
+            model_provider_id: "fixture",
+            model_id: "fixture",
+            endpoint_hash: "fixture",
+            execution_owner: "owner",
+        },
+    )
+    .unwrap();
+    db
+}
+
+fn save_completion(db: &Database, content: Value) {
+    let request = serde_json::from_value(json!({
+        "operation": "save", "runId": "run", "turnId": "turn",
         "messages": [{
             "id": "m2", "threadId": "s1", "role": "assistant",
-            "createdAt": "2026-01-01T00:00:02.000Z",
-            "content": {"format": 2, "parts": [{"type": "text", "text": "finished"}], "metadata": {"finalized": true}}
+            "createdAt": "2026-01-01T00:00:02.000Z", "content": content
         }]
-    })).unwrap();
+    }))
+    .unwrap();
+    let result =
+        grimodex_db::mastra_memory::message_write_with_owner(db, request, Some("owner")).unwrap();
+    assert_eq!(result["messages"][0]["id"], "m2");
+}
+
+#[test]
+fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
+    let db = recording_fixture();
+    set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
     record_resume_mark(&db, resume_mark(ResumeMark::BeginResume)).unwrap();
-    message_write(&db, sdk_save).unwrap();
+    // 作者の本文が残る場合も、部品を本文に合わせた場合も、finalized だけでは再開の印を外さない。
+    for text in ["finished", "answer"] {
+        save_completion(
+            &db,
+            json!({"format": 2, "parts": [{"type": "text", "text": text}], "metadata": {"finalized": true}}),
+        );
+        assert_eq!(
+            scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+            Some("answer")
+        );
+        let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({"finalized": true, "resuming": true})
+        );
+    }
+    save_completion(
+        &db,
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer finished"}], "metadata": {"finalized": true}}),
+    );
     for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
         assert_refused(
             record_resume_mark(&db, resume_mark(kind)),
@@ -1007,8 +1054,116 @@ fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
     );
     assert_eq!(
         scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
-        Some("finished")
+        Some("answer finished")
     );
+}
+
+#[test]
+fn mastra_save_keeps_a_trimmed_author_text_when_its_parts_are_longer() {
+    let db = recording_fixture();
+    let completion =
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]});
+    save_completion(&db, completion.clone());
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author trims the reply");
+    save_completion(&db, completion);
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+}
+
+#[test]
+fn mastra_save_takes_the_completion_when_the_screen_text_is_its_prefix() {
+    let db = recording_fixture();
+    save_completion(
+        &db,
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}),
+    );
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer and the rest")
+    );
+}
+
+#[test]
+fn mastra_save_keeps_a_user_stopped_reply_as_the_author_stopped_it() {
+    let db = recording_fixture();
+    // The author's stop leaves only `stopped` on the row (no stop_reason).
+    set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
+    save_completion(
+        &db,
+        json!({"format": 2, "parts": [{"type": "text", "text": "answer and the rest"}]}),
+    );
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["stopped"], json!(true), "{metadata}");
+}
+
+#[test]
+fn mastra_save_does_not_let_a_completion_rewrite_the_author_stop_marks() {
+    let db = recording_fixture();
+    set_resume_metadata(&db, Some(r#"{"stopped":true}"#));
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author stopped the reply");
+    save_completion(
+        &db,
+        json!({
+            "format": 2,
+            "parts": [{"type": "text", "text": "answer and the rest"}],
+            "metadata": {"finalized": true, "stop_reason": "approval_timeout", "resuming": true}
+        }),
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["stopped"], json!(true), "{metadata}");
+    assert!(metadata.get("finalized").is_none(), "{metadata}");
+    assert!(metadata.get("stop_reason").is_none(), "{metadata}");
+    assert!(metadata.get("resuming").is_none(), "{metadata}");
+}
+
+#[test]
+fn mastra_save_of_a_trimmed_reply_keeps_its_metadata_and_drops_the_stop_marks() {
+    let db = recording_fixture();
+    set_resume_metadata(
+        &db,
+        Some(r#"{"stopped":true,"stop_reason":"approval_timeout","insertedToEditor":true}"#),
+    );
+    let completion = json!({
+        "format": 2,
+        "parts": [{"type": "text", "text": "answer and the rest"}],
+        "metadata": {"finalized": true}
+    });
+    // The completion arrives first and takes over the interrupted reply.
+    save_completion(&db, completion.clone());
+    // The author then trims the reply on screen; a later save must keep the trimmed text.
+    db.with_conn(|conn| {
+        conn.execute("UPDATE chat_messages SET content = 'answer' WHERE id = 'm2'", [])?;
+        Ok(())
+    })
+    .expect("author trims the reply");
+    save_completion(&db, completion);
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("answer")
+    );
+    let raw = scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'")
+        .expect("metadata is written");
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["insertedToEditor"], json!(true));
+    assert_eq!(metadata["finalized"], json!(true));
+    assert!(metadata.get("stop_reason").is_none(), "{metadata}");
+    assert!(metadata.get("stopped").is_none(), "{metadata}");
 }
 
 #[test]
@@ -1085,25 +1240,45 @@ fn results_are_counts_only() {
 
 /// D-11 (a): on an unrestricted profile the typed writers leave the same rows
 /// as the renderer's current generic SQL (the timestamp of the rename aside).
+/// Deleting the source of a summary also discards that summary.
 #[test]
 fn typed_writers_match_the_current_generic_sql_results() {
     type Generic = fn(&Database);
     type Typed = fn(&Database);
-    let cases: [(&str, Generic, Typed); 6] = [
+    fn generic_delete(db: &Database, ids: &[&str]) {
+        for id in ids {
+            db.execute_renderer(
+                "DELETE FROM chat_messages WHERE id = ?",
+                &[Value::from(*id)],
+                "run",
+            )
+            .expect("generic delete");
+        }
+    }
+    let cases: [(&str, Generic, Typed); 7] = [
         (
+            // m2 is the source of summary-1, so the typed deletion discards it too.
             "deleteMessage",
             |db| {
-                for id in ["m1", "m2"] {
-                    db.execute_renderer(
-                        "DELETE FROM chat_messages WHERE id = ?",
-                        &[Value::from(id)],
-                        "run",
-                    )
-                    .expect("generic delete");
-                }
+                generic_delete(db, &["m1", "m2"]);
+                db.execute_renderer(
+                    "DELETE FROM chat_summaries WHERE id = ?",
+                    &[Value::from("summary-1")],
+                    "run",
+                )
+                .expect("generic summary delete");
             },
             |db| {
                 delete_messages(db, delete_request("s1", &["m1", "m2"])).expect("typed delete");
+            },
+        ),
+        (
+            // Neither row is a source of summary-1, which stays.
+            "deleteMessage (outside the summary)",
+            |db| generic_delete(db, &["m1", "m3"]),
+            |db| {
+                delete_messages(db, delete_request("s1", &["m1", "m3"])).expect("typed delete");
+                assert_eq!(count(db, "SELECT count(*) FROM chat_summaries"), 1);
             },
         ),
         (
@@ -1366,6 +1541,24 @@ fn metadata_record_keeps_the_patch_key_order() {
 fn writer_source() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat_typed_writes.rs");
     let text = std::fs::read_to_string(path).expect("read chat_typed_writes.rs");
+    code_only(&text)
+}
+
+// The message delete helper moved to chat_typed_writes/observations.rs; the
+// writers call it, so the ordering test reads both files.
+fn writer_source_with_helper() -> String {
+    let text = [
+        concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat_typed_writes.rs"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat_typed_writes/observations.rs"),
+    ]
+    .iter()
+    .map(|path| std::fs::read_to_string(path).expect("read writer source"))
+    .collect::<Vec<_>>()
+    .join("\n");
+    code_only(&text)
+}
+
+fn code_only(text: &str) -> String {
     // Code only: drop `//` comment lines (doc comments included).
     text.lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -1393,7 +1586,7 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
 /// reproducible here.
 #[test]
 fn deletions_check_pending_attempts_inside_their_immediate_transaction() {
-    let source = writer_source();
+    let source = writer_source_with_helper();
     let helper = function_body(&source, "with_immediate_transaction").to_string();
     assert!(helper.contains("BEGIN IMMEDIATE"), "{helper}");
     let message_delete = function_body(&source, "delete_session_messages");

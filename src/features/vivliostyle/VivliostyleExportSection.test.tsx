@@ -7,6 +7,7 @@ import {
   waitFor,
   act,
 } from "@testing-library/react";
+import { toast } from "sonner";
 import { VivliostyleExportSection } from "./VivliostyleExportSection";
 import { resetVivliostyleRunStoreForTests } from "./runStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -36,6 +37,7 @@ vi.mock("@/features/project/projectStore", () => ({
 
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => currentProjectIdRef.value,
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 vi.mock("@/lib/tauri", async (importOriginal) => ({
@@ -55,7 +57,11 @@ vi.mock("@/lib/tauri", async (importOriginal) => ({
 }));
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    // 失敗の文に入れる値は、確かめられるように文字列へ出す
+    t: (key: string, params?: { error?: string }) =>
+      key === "export.dialog.exportFailed" ? `${key}: ${params?.error}` : key,
+  }),
 }));
 
 vi.mock("sonner", () => ({
@@ -91,9 +97,13 @@ const SCENE_DOC = JSON.stringify({
   ],
 });
 
+const sceneBodyRef = vi.hoisted(() => ({
+  value: undefined as string | undefined,
+}));
+
 vi.mock("./loadExportSources", () => ({
   loadVivliostyleExportSources: async () => ({
-    contentMap: { "scene-1": SCENE_DOC },
+    contentMap: { "scene-1": sceneBodyRef.value ?? SCENE_DOC },
     projectTitle: "テスト作品",
     projectLanguage: "ja",
   }),
@@ -134,6 +144,8 @@ beforeEach(() => {
   invokeMock.mockReset();
   listeners.clear();
   currentProjectIdRef.value = "project-a";
+  sceneBodyRef.value = undefined;
+  vi.mocked(toast.error).mockClear();
   // ビルド/プレビュー状態はグローバル store（タブ切替を跨いで生存）なので
   // テスト間で明示的に初期化する。
   resetVivliostyleRunStoreForTests();
@@ -192,6 +204,30 @@ describe("VivliostyleExportSection", () => {
     const css = files.find((f) => f.name === VIVLIOSTYLE_THEME_FILENAME);
     expect(css?.contents).toContain("@page");
   });
+
+  it.each([
+    ["書き出し", "vivliostyle-build", "vivliostyle_build"],
+    ["プレビュー", "vivliostyle-preview", "vivliostyle_preview_start"],
+  ])(
+    "描画できない場面があると、%sは題名を示して止まり、files を渡さない",
+    async (_, testId, command) => {
+      sceneBodyRef.value = '{"type":"doc","content":[null]}';
+      setupInvoke({ path: "/usr/bin/vivliostyle", version: "8.0.0" });
+      render(<VivliostyleExportSection />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId(testId)).toBeEnabled();
+      });
+      fireEvent.click(screen.getByTestId(testId));
+
+      await waitFor(() => {
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          "export.dialog.exportFailed: 第一話",
+        );
+      });
+      expect(invokeMock).not.toHaveBeenCalledWith(command, expect.anything());
+    },
+  );
 
   it("done イベントで save_output が自動 invoke され、保存ボタンは表示しない", async () => {
     setupInvoke({ path: "/usr/bin/vivliostyle", version: "8.0.0" });

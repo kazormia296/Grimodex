@@ -246,6 +246,31 @@ describe("structured repair root-object contract", () => {
     });
   });
 
+  it.each([false, true])(
+    "AI 停止中で段の指定がない統合は依頼文を作らない（差し替え %s）",
+    async (replace) => {
+      blockPolicyMock.mockReturnValue(true);
+      const readEvidence = vi.fn(() => observation.evidence);
+      const mentionSendText = vi.fn(async () => []);
+      await expect(
+        runEventSynthesisTask({
+          clusterRef: "cluster-1",
+          observations: [
+            {
+              ...observation,
+              get evidence() {
+                return readEvidence();
+              },
+            },
+          ],
+          ...(replace && { mentionSendText }),
+        }),
+      ).resolves.toEqual([]);
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(mentionSendText).not.toHaveBeenCalled();
+    },
+  );
+
   it("emits one skipped no-response receipt for policy-blocked supplied stages", async () => {
     blockPolicyMock.mockReturnValue(true);
     const observationStage = createStageExecutionContext({

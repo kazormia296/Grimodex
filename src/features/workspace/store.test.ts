@@ -545,6 +545,22 @@ describe("useWorkspaceStore", () => {
       expect(isQuiescenceLeaseActive()).toBe(false);
     });
 
+    it("切替確認の直後に別の回が始まったら静止を始めない", async () => {
+      let generation = 1;
+      const cancelPendingRetry = vi.fn();
+      registerActiveTurnStopper({
+        isActive: () => true,
+        scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+        cancelPendingRetry,
+        stop: vi.fn(),
+      });
+      const opening = useWorkspaceStore.getState().openWorkspace("replacement");
+      useChatStopConfirmStore.getState().request?.answer(true);
+      generation++;
+      await expect(opening).resolves.toBe("blocked");
+      expect(cancelPendingRetry).not.toHaveBeenCalled();
+    });
+
     it("stops the active turn before acquiring the lease and opening the Workspace", async () => {
       const order: string[] = [];
       let active = true;
@@ -2528,6 +2544,47 @@ describe("useWorkspaceStore", () => {
         useProjectStore.setState({ loadProject: originalLoadProject });
       }
     });
+
+    it.each(["editor", "welcome"] as const)(
+      "%s から同じ言語と方針で再試行できる",
+      async (view) => {
+        const original = useWorkspaceStore.getState();
+        const policy = '{"preset":"off"}';
+        const projectId = "sample";
+        useProjectStore.setState({ currentProjectId: projectId });
+        useWorkspaceStore.setState({
+          view,
+          openWorkspace: vi.fn().mockResolvedValue("opened"),
+          updateGlobalSettings: vi.fn().mockResolvedValue(true),
+        });
+        mockInvoke.mockRejectedValueOnce(new Error()).mockResolvedValueOnce({
+          path: "/sample",
+          projectId,
+        });
+        try {
+          await original.seedAndOpenSample("ja", policy);
+          expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+            i18next.t("common.error"),
+          );
+          if (view === "welcome")
+            expect(useWorkspaceStore.getState().error).toBeNull();
+          expect(useWorkspaceStore.getState().showSampleTour).toBe(false);
+          await original.seedAndOpenSample("ja", policy);
+          expect(mockInvoke).toHaveBeenNthCalledWith(
+            2,
+            "seed_sample_workspace",
+            {
+              language: "ja",
+              aiPolicy: policy,
+            },
+          );
+          expect(useWorkspaceStore.getState().showSampleTour).toBe(true);
+          expect(toast.error).toHaveBeenCalledOnce();
+        } finally {
+          useWorkspaceStore.setState(original);
+        }
+      },
+    );
 
     it("does not show the tour when sample seeding fails", async () => {
       mockInvoke.mockRejectedValueOnce(new Error("sample seed failed"));

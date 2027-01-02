@@ -11,12 +11,13 @@ import {
 } from "@/lib/editorAnalysisScheduler";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
+  getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import {
   listUnindexedBodyMentionScenes,
-  matcherHash,
+  readBodyMentionFingerprint,
   recordBodyMentionScans,
   type BodyMentionSceneRevision,
 } from "./bodyMentionIndexState";
@@ -39,6 +40,28 @@ const MAX_MATCHER_PASSES = 3;
 const CANCELLED_ATTEMPTS = 3;
 const failedScenes = new Set<string>();
 let running: ReturnType<typeof startOwnedRescan> | undefined;
+let reservation: AbortController | undefined;
+
+/**
+ * 項目の名前か別名が変わり得る書込みの後に、走査の足りない場面を補う予約。
+ * 呼び名の組が同じなら本文は読まないので、呼ぶ側で変わったかを確かめなくてよい。
+ * 走査中も予約は別に持ち、最後の項目読取りに間に合わなかった分を補う。
+ */
+export function scheduleMentionBackfill(projectId: string): void {
+  const workspace = getCurrentWorkspaceIdentity();
+  if (!workspace || projectId !== getCurrentProjectId()) return;
+  reservation?.abort();
+  const { controller } = startOwnedRescan(projectId, async ({ signal }) => {
+    await waitForTurn(signal, (finish) => {
+      const timer = setTimeout(finish, 2500);
+      return () => clearTimeout(timer);
+    });
+    if (running) await waitForScan(signal, running.promise);
+    if (reservation === controller) reservation = undefined;
+    if (!signal.aborted) void ensureMentionBackfillOnOpen(projectId, workspace);
+  });
+  reservation = controller;
+}
 
 function failureKey(
   owner: RescanOwner,
@@ -58,15 +81,26 @@ function hasDirtyDocuments(): boolean {
   return useEditorSessionStore.getState().dirtyDocumentIds.size !== 0;
 }
 
-function waitForEditorTurn(signal: AbortSignal): Promise<void> {
+// 静止と走査が同じ signal を購読するので、各待ちが自分の購読だけを外す。
+function waitForTurn(
+  signal: AbortSignal,
+  start: (finish: () => void) => (() => void) | void,
+): Promise<void> {
   return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
     const finish = () => {
-      unsubscribeDirty();
-      unsubscribeLease();
       signal.removeEventListener("abort", finish);
-      cancelEditorAnalysisTask(EDITOR_TASK_KEY);
+      cleanup?.();
       resolve();
     };
+    const cleanup = start(finish);
+    signal.addEventListener("abort", finish);
+  });
+}
+
+function waitForEditorTurn(signal: AbortSignal): Promise<void> {
+  if (!canScheduleQuiescenceMutation()) return Promise.resolve();
+  return waitForTurn(signal, (finish) => {
     const schedule = () => {
       if (hasDirtyDocuments()) return;
       scheduleEditorAnalysisTask({
@@ -85,9 +119,18 @@ function waitForEditorTurn(signal: AbortSignal): Promise<void> {
     const unsubscribeLease = subscribeQuiescenceLease((change) => {
       if (change.active) finish();
     });
-    signal.addEventListener("abort", finish, { once: true });
-    if (signal.aborted || !canScheduleQuiescenceMutation()) finish();
-    else schedule();
+    schedule();
+    return () => {
+      unsubscribeDirty();
+      unsubscribeLease();
+      cancelEditorAnalysisTask(EDITOR_TASK_KEY);
+    };
+  });
+}
+
+function waitForScan(signal: AbortSignal, pending: Promise<void>) {
+  return waitForTurn(signal, (finish) => {
+    void pending.then(finish);
   });
 }
 
@@ -97,33 +140,38 @@ async function waitForExplicitRescan(
   while (stillOwnsRescan(owner)) {
     const { generation, pending } = explicitRescanState();
     if (!pending) return generation;
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        owner.signal.removeEventListener("abort", finish);
-        resolve();
-      };
-      owner.signal.addEventListener("abort", finish, { once: true });
-      void pending.then(finish);
-    });
+    await waitForScan(owner.signal, pending);
   }
 }
 
 async function runBackfill(owner: RescanOwner): Promise<void> {
+  let previous: number | undefined;
   for (let pass = 0; pass < MAX_MATCHER_PASSES; pass++) {
     const generation = await waitForExplicitRescan(owner);
     if (generation === undefined) return;
+    // 明示の再走査に止められた分は、最後の書込みの後の予約が 1 回で補う。
+    if (previous !== undefined && generation !== previous && reservation)
+      return;
+    previous = generation;
     const isCurrent = () =>
       stillOwnsRescan(owner) && explicitRescanState().generation === generation;
     const assertCanWrite = () => {
       if (!isCurrent())
         throw new Error("自動走査の持ち主か項目の組が変わりました");
     };
-    const entries = await withRescanAdmission(owner, () =>
-      listCodexMatchTargets(owner.projectId),
-    );
+    const readMatcher = () =>
+      withRescanAdmission(owner, async () => {
+        const entries = await listCodexMatchTargets(owner.projectId);
+        const { projectId } = owner;
+        return {
+          entries,
+          fingerprint: await readBodyMentionFingerprint(projectId, entries),
+        };
+      });
+    const matcher = await readMatcher();
     if (!isCurrent()) continue;
-    if (!entries?.length) return;
-    const fingerprint = await matcherHash(entries);
+    if (!matcher?.entries.length) return;
+    const { entries, fingerprint } = matcher;
     const scenes = await withRescanAdmission(owner, () =>
       listUnindexedBodyMentionScenes(owner.projectId, fingerprint),
     );
@@ -149,7 +197,7 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
       const scans = [...batch];
       try {
         const written = await runWhenIdle(async () => {
-          await recordBodyMentionScans(owner.projectId, entries, scans);
+          await recordBodyMentionScans(owner.projectId, fingerprint, scans);
           return true;
         });
         // 静止で断られた束は手放さず、次の回で書く。
@@ -204,16 +252,13 @@ async function runBackfill(owner: RescanOwner): Promise<void> {
     await writeBatch();
     if (!stillOwnsRescan(owner)) return;
     if (!isCurrent()) continue;
-    const latest = await withRescanAdmission(owner, () =>
-      listCodexMatchTargets(owner.projectId),
-    );
+    const latest = await readMatcher();
     if (!latest) return;
-    const latestFingerprint = await matcherHash(latest);
-    if (isCurrent() && latestFingerprint === fingerprint) return;
+    if (isCurrent() && latest.fingerprint === fingerprint) return;
   }
 }
 
-/** 主窓で本文入力の準備を待った後、開いている作品の不足分を補う。 */
+/** 主窓の入力準備後、または項目を書いた窓で、開いている作品の不足分を補う。 */
 export function ensureMentionBackfillOnOpen(
   projectId: string,
   workspace: WorkspaceIdentity,
@@ -229,20 +274,14 @@ export function ensureMentionBackfillOnOpen(
   const previous = running;
   if (previous && stillOwnsRescan(previous.owner)) return previous.promise;
   previous?.controller.abort();
-  const run = startOwnedRescan(
+  running = startOwnedRescan(
     projectId,
-    async (owner) => {
-      // 前の持ち主が使った待ちと実行中の場面が終わってから、新しい持ち主が始める。
-      await previous?.promise;
-      await runBackfill(owner);
+    runBackfill,
+    previous?.promise,
+    (owner) => {
+      if (running?.owner === owner) running = undefined;
     },
     signal,
   );
-  const promise = run.promise
-    .catch(() => {})
-    .finally(() => {
-      if (running?.promise === promise) running = undefined;
-    });
-  running = { ...run, promise };
-  return promise;
+  return running.promise;
 }

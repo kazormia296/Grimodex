@@ -62,9 +62,9 @@ export function listTreeNodes(): TreeNodeData[] {
 }
 
 /** Persist and project a synopsis update through the Tree-owned command. */
-export function updateTreeSynopsis(
+export async function updateTreeSynopsis(
   id: string,
   synopsis: string,
 ): Promise<void> {
-  return useTreeStore.getState().updateSynopsis(id, synopsis);
+  await useTreeStore.getState().updateSynopsis(id, synopsis);
 }

@@ -3,9 +3,12 @@
 // the test does not depend on an earlier `build.mjs`. It is read by the real
 // lazy loader, and run by the real turn owner with Main's real audit sink.
 import fs from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { queryObjects } from "node:v8";
 
 import esbuild from "esbuild";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -24,7 +27,10 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "../../shared/sessionPlanTools.js";
 import { createPerCodePointTokenizer } from "../../shared/mastraRead/tokenizer.testSupport.js";
-import { createMastraAgentLoader } from "../mastraAgentLoader.js";
+import {
+  createMastraAgentLoader,
+  type MastraRoundTripInput,
+} from "../mastraAgentLoader.js";
 import { createMastraEnvPin } from "../mastraEnv.js";
 import { createMastraTurnOwner } from "../mastraTurnOwner.js";
 import {
@@ -132,6 +138,7 @@ function rig(
     async getAiSettings(): Promise<string> {
       return JSON.stringify({ provider: "anthropic" });
     },
+    abortChatStream: async () => true,
     async sendAgentMessage(args: unknown): Promise<string> {
       sends.push(args);
       return send(args);
@@ -186,6 +193,7 @@ const request = (
   chatSessionId: "s1",
   writerSessionId: "writer-session-1",
   projectId: "project-1",
+  projectLoaded: true,
   currentSceneId: null,
   chatMessageId: "message-1",
   userMessageId: "user-1",
@@ -224,6 +232,218 @@ const request = (
   },
   tools: [],
   ...extra,
+});
+
+describe("1 往復の Agent", () => {
+  const signal = new AbortController().signal;
+  const reply = {
+    blocks: [{ type: "text" as const, content: "r1" }],
+    stopReason: "end_turn",
+  };
+
+  function input(mode: MastraRoundTripInput["mode"]): MastraRoundTripInput {
+    return {
+      mode,
+      signal,
+      settingsProvider: "openai",
+      request: {
+        messages: [{ role: "user", content: "u1" }],
+        provider: mode === "stream" ? null : "openai",
+        model: mode === "stream" ? null : "fixture-model",
+        ...(mode === "stream" && { streamId: "stream" }),
+        endpointId: null,
+        apiVariant: null,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: null,
+          operationId: "operation",
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId: "fixture",
+        },
+      },
+      send: async () => reply,
+    };
+  }
+
+  async function exercise(mode: MastraRoundTripInput["mode"]) {
+    const runtime = await loader.load();
+    const { Agent } = runtime as typeof import("./agentRuntime.js");
+    const run = runtime.runRoundTrip;
+    expect.assert(run);
+    const first = input(mode);
+    const second = input(mode);
+    const failure = new Error("fixture");
+    const send = vi.fn(first.send).mockRejectedValueOnce(failure);
+    const call = vi.spyOn(Agent.prototype, mode);
+    try {
+      await expect(run({ ...first, send })).rejects.toBe(failure);
+      await expect(run({ ...second, send })).resolves.toBe(reply);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0][0]).toBe(first.request);
+      expect(send.mock.calls[1][0]).toBe(second.request);
+      expect(call).toHaveBeenCalledTimes(2);
+      const [a, b] = call.mock.contexts;
+      expect(a).not.toBe(b);
+      for (const agent of [a, b]) {
+        expect.assert(agent instanceof Agent);
+        expect(agent.hasOwnMemory()).toBe(false);
+        expect(await agent.listTools()).toEqual({});
+      }
+    } finally {
+      call.mockRestore();
+    }
+    return Agent;
+  }
+
+  it.each(["generate", "stream"] as const)(
+    "%s は回ごとに道具と記憶のない Agent を作り、成功・失敗の後に保持しない",
+    async (mode) => {
+      const Agent = await exercise(mode);
+      // spy と SDK の microtask が持つ参照を外してから、bundle を保持したまま数える。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(queryObjects(Agent, { format: "count" })).toBe(0);
+    },
+    60_000,
+  );
+
+  it.each(["generate", "stream"] as const)(
+    "%s は許可されない part を Native に送らず拒む",
+    async (mode) => {
+      const { runRoundTrip } = await loader.load();
+      expect.assert(runRoundTrip);
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const send = vi.fn(async () => reply);
+      try {
+        for (const messages of [
+          [
+            {
+              role: "user",
+              content: [{ type: "file", data: url, mediaType: "image/png" }],
+            },
+          ],
+          [{ role: "user", content: [{ type: "image", image: url }] }],
+          [{ role: "assistant", content: [{ type: "file", url }] }],
+          [{ role: "assistant", content: [{ type: "image", image: url }] }],
+          [{ role: "assistant", content: [{ type: "text", text: "x", url }] }],
+          [{ role: "user", content: "x", extra: url }],
+        ]) {
+          const invalid = {
+            ...input(mode),
+            request: {
+              ...input(mode).request,
+              messages,
+            } as unknown as MastraRoundTripInput["request"],
+            send,
+          };
+          await expect(runRoundTrip(invalid)).rejects.toThrow(
+            "MASTRA_SDK_MESSAGE_INVALID",
+          );
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    },
+  );
+
+  it("tool 往復と thinking を SDK 形式に作り直して渡す", async () => {
+    const runtime = await loader.load();
+    const { runRoundTrip } = runtime;
+    const { Agent } = runtime as typeof import("./agentRuntime.js");
+    expect.assert(runRoundTrip);
+    const call = vi.spyOn(Agent.prototype, "generate");
+    const send = vi.fn(async () => reply);
+    try {
+      await runRoundTrip({
+        ...input("generate"),
+        request: {
+          ...input("generate").request,
+          messages: [
+            { role: "user", content: "go" },
+            {
+              role: "assistant",
+              content: "thinking",
+              toolUses: [{ id: "call-1", name: "search", input: { q: "x" } }],
+              thinkingBlocks: [{ thinking: "reason", signature: "sig" }],
+            },
+            {
+              role: "tool_result",
+              toolUseId: "call-1",
+              content: "done",
+              isError: false,
+            },
+          ] as unknown as MastraRoundTripInput["request"]["messages"],
+        },
+        send,
+      });
+      expect(call.mock.calls[0]?.[0]).toEqual([
+        { role: "user", content: "go" },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "thinking" },
+            {
+              type: "tool-call",
+              toolCallId: "call-1",
+              toolName: "search",
+              input: { q: "x" },
+            },
+            {
+              type: "reasoning",
+              text: "reason",
+              providerOptions: { grimodex: { signature: "sig" } },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-1",
+              toolName: "search",
+              output: { type: "text", value: "done" },
+            },
+          ],
+        },
+      ]);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      call.mockRestore();
+    }
+  });
+
+  it("送信前の中断では送らない", async () => {
+    const { runRoundTrip } = await loader.load();
+    expect.assert(runRoundTrip);
+    const controller = new AbortController();
+    const send = vi.fn();
+    const result = runRoundTrip({
+      ...input("generate"),
+      signal: controller.signal,
+      send,
+    });
+    controller.abort();
+    await expect(result).rejects.toBe(controller.signal.reason);
+    expect(send).not.toHaveBeenCalled();
+  });
 });
 
 describe("the real Agent in the third bundle", () => {
@@ -411,11 +631,11 @@ describe("the real Agent in the third bundle", () => {
 });
 
 describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
-  it("matches the M4 and MP-5 shared names, and a tool outside it is refused by name", () => {
-    // 手順の読み（get_session_plan）と書込み（update_session_plan）を足した。それ以外の並びは変えない。
+  it("調べ役を含む共有の道具と手順の道具を許し、ほかの名前を断る", () => {
     expect([...MASTRA_AGENT_TOOL_ALLOWLIST]).toEqual([
       ...M4_READ_TOOL_NAMES,
       ...MASTRA_UI_TOOL_NAMES,
+      "run_research",
       SESSION_PLAN_READ_TOOL_NAME,
       SESSION_PLAN_UPDATE_TOOL_NAME,
       ...MASTRA_AGENT_WRITE_TOOL_NAMES,

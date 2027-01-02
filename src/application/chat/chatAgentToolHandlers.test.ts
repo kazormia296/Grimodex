@@ -41,21 +41,66 @@ vi.mock("./agentRunNotifyAvailability", () => ({
   },
 }));
 
+import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
   createAskUserToolHandler,
   createChatResearchSubagentHandler,
+  createResearchUsageRecorder,
   createChatTurnToolContext,
   createGuardedExecuteTool,
   withUiOperationLimit,
 } from "./chatAgentToolHandlers";
 
+it("records research usage once and ignores zero-request usage", () => {
+  const record = vi.fn();
+  const report = createResearchUsageRecorder(record, {
+    model: "model-at-turn-start",
+    provider: "provider-at-turn-start",
+    projectId: "project",
+    messageId: "assistant-message",
+    route: null,
+    estimatorFamily: "cjk_heuristic_v1",
+    language: "ja",
+  });
+  const usage = {
+    totalTokens: 7,
+    tokensIn: 4,
+    tokensOut: 3,
+    cost: 0.01,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    estimatedInputTokens: 4,
+    normalizedActualInputTokens: 4,
+    deltaInputTokens: 0,
+    requestCount: 1,
+  };
+  report({ ...usage, requestCount: 0 });
+  expect(record).not.toHaveBeenCalled();
+  report(usage);
+  expect(record).toHaveBeenCalledOnce();
+  expect(record).toHaveBeenCalledWith(
+    expect.objectContaining({
+      model: "model-at-turn-start",
+      provider: "provider-at-turn-start",
+      surface: "agent",
+      projectId: "project",
+      traceId: "assistant-message",
+      refId: "assistant-message",
+      tokensIn: 4,
+      tokensOut: 3,
+    }),
+  );
+});
+
 it("正規化した質問を保留を開く前に積み、不正な質問は積まない", () => {
   const checkpoint = vi.fn();
   const set = vi.fn();
-  const runtime = { register: vi.fn(), resolve: vi.fn(), cancel: vi.fn() };
+  const runtime = createChatUserQuestionRuntime();
   const input = {
     set,
     runtime,
+    projectId: "project",
+    sceneId: "scene",
     getSessionId: () => "session",
     dismissNote: "回答なし",
     checkpoint,
@@ -70,7 +115,7 @@ it("正規化した質問を保留を開く前に積み、不正な質問は積�
   expect(checkpoint).toHaveBeenCalledWith({
     kind: "question",
     toolUseId: "ask",
-    spec: set.mock.calls[0][0].pendingUserQuestion.spec,
+    spec: set.mock.calls[0][0].pendingUserQuestionBySession.get("session").spec,
   });
   expect(checkpoint.mock.invocationCallOrder[0]).toBeLessThan(
     set.mock.invocationCallOrder[0],
@@ -878,7 +923,11 @@ describe("createChatResearchSubagentHandler", () => {
 
 describe("createGuardedExecuteTool", () => {
   function setup(
-    overrides: { authorityThrows?: boolean; beforeFails?: boolean } = {},
+    overrides: {
+      authorityThrows?: boolean;
+      beforeFails?: boolean;
+      visible?: boolean;
+    } = {},
   ) {
     const calls: string[] = [];
     const executeTool = vi.fn<ExecuteTool>(async (name, id) => {
@@ -911,6 +960,7 @@ describe("createGuardedExecuteTool", () => {
       handleAskUserTool,
       runResearchSubagent,
       beforeExecute,
+      isSessionVisible: () => overrides.visible !== false,
       fullyInjectedIds: new Set(["injected-1"]),
       chatMessageId: "assistant-1",
     });
@@ -924,6 +974,16 @@ describe("createGuardedExecuteTool", () => {
       guarded,
     };
   }
+
+  it.each(["run_app_command", "apply_layout_preset"])(
+    "裏の会話から %s は実行できない",
+    async (name) => {
+      const s = setup({ visible: false });
+      const out = await s.guarded(name, "t1", {});
+      expect(s.executeTool).not.toHaveBeenCalled();
+      expect(out.error).toBe(`Tool not available this turn: ${name}`);
+    },
+  );
 
   it("checks the turn authority before anything else", async () => {
     const s = setup({ authorityThrows: true });

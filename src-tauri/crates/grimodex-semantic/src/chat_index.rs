@@ -199,6 +199,35 @@ pub fn upsert_chat_chunk(
     embedding_dim: usize,
     chunker_version: &str,
 ) -> Result<ChatUpsertOutcome> {
+    upsert_scoped_chat_chunk(
+        db,
+        message_id,
+        expected_hash,
+        embedding,
+        text,
+        crate::index::freshness::IndexSpec {
+            model: model_id,
+            dim: embedding_dim,
+            chunker: chunker_version,
+        },
+        None,
+    )
+}
+
+pub(crate) fn upsert_scoped_chat_chunk(
+    db: &Database,
+    message_id: &str,
+    expected_hash: &str,
+    embedding: &[u8],
+    text: &str,
+    spec: crate::index::freshness::IndexSpec<'_>,
+    owner: Option<(&str, &str)>,
+) -> Result<ChatUpsertOutcome> {
+    let crate::index::freshness::IndexSpec {
+        model: model_id,
+        dim: embedding_dim,
+        chunker: chunker_version,
+    } = spec;
     ensure!(
         embedding.len() == embedding_dim * 4,
         "embedding len {} != dim {} * 4 = {}",
@@ -221,7 +250,11 @@ pub fn upsert_chat_chunk(
             return Ok(ChatUpsertOutcome::SkippedMissing);
         };
 
-        if input.hash != expected_hash {
+        if input.hash != expected_hash
+            || owner.is_some_and(|(project, session)| {
+                input.project_id != project || input.session_id != session
+            })
+        {
             return Ok(ChatUpsertOutcome::SkippedHashMismatch);
         }
 
@@ -288,9 +321,15 @@ pub struct ChatIndexStatus {
     pub total_message_count: usize,
 }
 
-/// chat の index 充足状況を 1 回の `with_conn` で集計する。Embedder 不要の cheap
-/// クエリ。chat_message_chunks は project_id を非正規化済みなので indexed 集計は
-/// JOIN 不要。`indexed` は現 spec 一致行のみ (stale 除外)。
+/// 信号は検索時に現在行から読む。ベクトルの採用と補完は同じ作品・会話・役割・本文で判定する。
+pub(crate) fn chat_matches(
+    current: (&str, &str, &str, &str),
+    indexed: (&str, &str, &str, &str),
+) -> bool {
+    current == indexed
+}
+
+/// 元のメッセージを分母にし、移動後に残った他作品の索引で欠落を相殺させない。
 pub fn collect_chat_index_status(
     db: &Database,
     project_id: &str,
@@ -298,38 +337,59 @@ pub fn collect_chat_index_status(
     current_embedding_dim: usize,
     current_chunker_version: &str,
 ) -> Result<ChatIndexStatus> {
+    Ok(chat_inventory(
+        db,
+        project_id,
+        current_model_id,
+        current_embedding_dim,
+        current_chunker_version,
+    )?
+    .0)
+}
+
+pub(crate) fn chat_inventory(
+    db: &Database,
+    project_id: &str,
+    current_model_id: &str,
+    current_embedding_dim: usize,
+    current_chunker_version: &str,
+) -> Result<(ChatIndexStatus, Vec<String>)> {
     db.with_conn(|conn| {
-        let total_message_count: i64 = conn.query_row(
-            "SELECT COUNT(*)
-             FROM chat_messages cm
-             JOIN chat_sessions cs ON cs.id = cm.session_id
-             WHERE cs.project_id = ?
-               AND cm.role IN ('user', 'assistant')
-               AND TRIM(cm.content) <> ''",
-            params![project_id],
-            |row| row.get(0),
+        let mut stmt = conn.prepare(
+            "SELECT cm.content, cm.role, cm.session_id, c.session_id, c.role, c.text, cm.id
+             FROM chat_messages cm JOIN chat_sessions cs ON cs.id = cm.session_id
+             LEFT JOIN chat_message_chunks c ON c.message_id = cm.id AND c.project_id = cs.project_id
+               AND c.model_id = ?2 AND c.embedding_dim = ?3 AND c.chunker_version = ?4
+               AND typeof(c.embedding) = 'blob' AND length(c.embedding) = ?3 * 4
+             WHERE cs.project_id = ?1 AND cm.role IN ('user', 'assistant') ORDER BY cm.created_at",
         )?;
-
-        let indexed_message_count: i64 = conn.query_row(
-            "SELECT COUNT(*)
-             FROM chat_message_chunks
-             WHERE project_id = ?
-               AND model_id = ?
-               AND embedding_dim = ?
-               AND chunker_version = ?",
-            params![
-                project_id,
-                current_model_id,
-                current_embedding_dim as i64,
-                current_chunker_version,
-            ],
-            |row| row.get(0),
-        )?;
-
-        Ok(ChatIndexStatus {
-            indexed_message_count: indexed_message_count as usize,
-            total_message_count: total_message_count as usize,
-        })
+        let mut rows = stmt.query(params![
+            project_id, current_model_id, current_embedding_dim as i64, current_chunker_version
+        ])?;
+        let mut status = ChatIndexStatus {
+            indexed_message_count: 0,
+            total_message_count: 0,
+        };
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Ok(content) = row.get::<_, String>(0) else { continue };
+            let text = content.trim();
+            if text.is_empty() { continue; }
+            status.total_message_count += 1;
+            if let (Ok(session), Ok(role), Ok(indexed_text)) = (
+                row.get::<_, String>(3), row.get::<_, String>(4), row.get::<_, String>(5),
+            ) {
+                if chat_matches(
+                    (project_id, &row.get::<_, String>(2)?, &row.get::<_, String>(1)?, text),
+                    (project_id, &session, &role, &indexed_text),
+                ) {
+                    status.indexed_message_count += 1;
+                    continue;
+                }
+            }
+            pending.push(row.get(6)?);
+        }
+        Ok((status, pending))
     })
 }
 

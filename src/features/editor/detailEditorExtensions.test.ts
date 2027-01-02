@@ -64,7 +64,7 @@ const DETAIL_KEPT_EXTENSIONS = [
 
 /** EditorPane と同じ組み立て（mention の候補の popup つき）。 */
 const centralExtensions = () =>
-  getEditorExtensions({ setMentionPopup: () => {} });
+  getEditorExtensions({ scene: false, setMentionPopup: () => {} });
 
 function schemaShape(schema: Schema) {
   const attrs = (spec: { attrs?: Record<string, { default?: unknown }> }) =>
@@ -440,7 +440,7 @@ describe("打鍵（中央と同じ結果）", () => {
     typeText(detail, "｜漢字《かん》");
 
     expect(JSON.stringify(detail.getJSON())).toContain(
-      '"attrs":{"base":"漢字","annotation":"かん"}',
+      '"attrs":{"base":"漢字","annotation":"かん","baseAuthorship":null}',
     );
     detail.destroy();
   });

@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { createDocument } from "@tiptap/core";
 import { centralSchema } from "@/features/editor/document/readStoredBody";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
@@ -58,6 +59,12 @@ const snippetStoreStateMock = vi.hoisted(() => ({
 // SnippetDetailContent's `editor`-dependent useEffect re-fires every render
 // and resets the title state via setTitle(snippet.title).
 const stableEditor = {
+  get schema() {
+    return centralSchema();
+  },
+  get state() {
+    return { doc: createDocument(editorHtml, this.schema) };
+  },
   getHTML: () => editorHtml,
   getJSON: vi.fn(() => editorJson),
   // 写しと再読込は chain().setMeta().setContent().run() で当てる。

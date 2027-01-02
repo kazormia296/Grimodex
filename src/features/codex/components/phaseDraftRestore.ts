@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import i18next from "i18next";
 import { toast } from "sonner";
+import { summaryLF } from "@/../electron/shared/summaryDocument";
 import {
   holdDetachedDraft,
   takeDetachedDraft,
@@ -36,6 +37,12 @@ export interface PhaseDraft {
   retyped?: boolean;
   /** 破棄が未確定。閉じ直しても次の選択まで自動で送らない。 */
   needsChoice?: boolean;
+  /** 競合の保持とは別に、継承した欄の書き始めに選んだ扱い。 */
+  copyChoice?: "pending" | "copy" | "empty" | "notRequired";
+}
+
+export function canSavePhaseDraft(draft: PhaseDraft) {
+  return !draft.needsChoice && draft.copyChoice !== "pending";
 }
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
@@ -92,28 +99,52 @@ export function requestPhaseChoice(entryId: string, phaseId: string) {
   });
 }
 
-/** 書けた下書きを外す。書く間に打ち足された下書きは、書けた値を土台にする。 */
+/**
+ * 書けた下書きを外す。書く間に打ち足された下書きは `nextBase`（不明なら undefined）を土台にする。
+ * 打ち直しは改行の形を除いて比べる（欄の値は LF、写した文は CRLF のことがある）。
+ */
 export function settlePhaseDraft(
   drafts: Map<string, PhaseDraft>,
   phaseId: string,
   draft: PhaseDraft,
   snapshot: PhaseDraft,
+  nextBase: string | null | undefined,
 ): void {
   if (drafts.get(phaseId) !== draft) return;
   if (draft.value === snapshot.value && draft.edits === snapshot.edits) {
     drafts.delete(phaseId);
   } else {
-    draft.retyped = draft.value === snapshot.value;
-    draft.base = snapshot.value;
+    draft.retyped =
+      nextBase === undefined
+        ? true
+        : summaryLF(draft.value) === summaryLF(snapshot.value);
+    draft.base = nextBase;
     delete draft.keptBase;
   }
 }
 
 type HeldPhaseDraft = DetachedDraft<PhaseDraft["base"]> &
-  Pick<PhaseDraft, "keptBase" | "needsChoice" | "retyped">;
+  Pick<PhaseDraft, "keptBase" | "needsChoice" | "retyped" | "copyChoice">;
+
+/** 空から始めても、元の復元稿は上書きを外して開き直した時に取り出せる。 */
+export function deferPhaseCopy(
+  entryId: string,
+  phaseId: string,
+  field: PhaseDraftField,
+  draft: PhaseDraft,
+) {
+  const held = { ...draft, deferred: true };
+  holdDetachedDraft<PhaseDraft["base"]>(keyOf(entryId, phaseId, field), {
+    read: () => held,
+    status: () => "unsaved",
+    flush: async () => {},
+    cancel: () => {},
+  });
+}
 
 interface PhaseFieldHandle {
   drafts: Map<string, PhaseDraft>;
+  needsCopyChoice: boolean;
   autoSave: AutoSaveHandle & { schedule: () => boolean };
   canRestore: () => boolean;
   /** 戻した値を表示に入れる。 */
@@ -149,6 +180,7 @@ export function usePhaseDraftRestore(options: {
               status: () => {
                 const draft = drafts.get(phaseId);
                 if (!draft) return "clean";
+                if (draft.copyChoice === "pending") return "unsaved";
                 const status = autoSave.status();
                 // 読取り中に初めて打った欄は、予約を拒まれると AutoSave には載らない。
                 return status === "clean" && draft.needsChoice
@@ -175,6 +207,8 @@ export function usePhaseDraftRestore(options: {
     if (!activePhaseId) return;
     let active = true;
     for (const field of FIELDS) {
+      // 退避元の保存を待つ間に並びが変わっても、選択待ちは解除しない。
+      const initiallyHidden = latest.current.fields[field].needsCopyChoice;
       takeDetachedDraft<PhaseDraft["base"]>(
         keyOf(entryId, activePhaseId, field),
         () => ({
@@ -182,22 +216,35 @@ export function usePhaseDraftRestore(options: {
           isEdited: () =>
             edited.current.has(`${field}:${activePhaseId}`) ||
             latest.current.fields[field].drafts.has(activePhaseId),
-          restore: (held: HeldPhaseDraft) => {
+          restore: (held: HeldPhaseDraft & { deferred?: boolean }) => {
             const { value, base, keptBase, needsChoice, retyped } = held;
             const { fields, markDirty } = latest.current;
-            const { drafts, autoSave, show } = fields[field];
-            drafts.set(activePhaseId, {
+            const { drafts, autoSave, show, needsCopyChoice } = fields[field];
+            const draft: PhaseDraft = {
               value: value!,
               base,
               keptBase,
               needsChoice,
               retyped,
-              reservation: { scheduled: autoSave.schedule() },
-            });
-            show(value!);
-            markDirty(activePhaseId);
+              copyChoice:
+                held.copyChoice ??
+                (initiallyHidden || needsCopyChoice
+                  ? "pending"
+                  : "notRequired"),
+            };
+            if (held.deferred && !needsCopyChoice) {
+              deferPhaseCopy(entryId, activePhaseId, field, draft);
+              return;
+            }
+            drafts.set(activePhaseId, draft);
+            if (draft.copyChoice !== "pending") {
+              draft.reservation = { scheduled: autoSave.schedule() };
+              markDirty(activePhaseId);
+            }
+            show(draft.value);
             if (needsChoice) requestPhaseChoice(entryId, activePhaseId);
-            else void autoSave.flush().catch(() => {});
+            else if (canSavePhaseDraft(draft))
+              void autoSave.flush().catch(() => {});
           },
         }),
         () => active,

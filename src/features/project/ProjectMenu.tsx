@@ -1,4 +1,7 @@
-import { confirmStopActiveTurn } from "@/application/lifecycle/chatStopConfirm";
+import {
+  canProceedAfterChatStop,
+  confirmStopActiveTurn,
+} from "@/application/lifecycle/chatStopConfirm";
 import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { Check } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -70,7 +73,7 @@ export function ProjectMenuSection({
     if (guardInlineAiBeforeLeave()) return;
     // 生成中の応答があれば、静止の lease の前に中断を確認する（利用者の切替だけ）。
     const decision = confirmStopActiveTurn("switch", "project_switch");
-    if (decision !== true && !(await decision)) return;
+    if (decision !== true && !canProceedAfterChatStop(await decision)) return;
     await runProjectLoadWithFailureToast(() => loadProject(projectId));
   }
 

@@ -8,13 +8,13 @@
  * 画面の状態のうち store に無いもの（Settings の開閉、phone 幅か、フォーカス中のパネル）は、
  * 既存の DOM の印を読む。印が無いときは推測せず null（不明）で返す。
  */
-import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import { canExposeResolvedCodexIdentity } from "@/features/codex/context/codexVisibilityPolicy";
 import type { PanelId } from "@/features/layout/panelIds";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { canReadNodeForAi } from "@/features/tree/noteAiVisibility";
+import { getNode } from "@/features/tree/api";
 import {
   allPanelIds,
   builtinPresetName,
@@ -78,6 +78,19 @@ function readFocusedPanel(root: Document): PanelId | null {
   return null;
 }
 
+function canShowActiveScene(node: {
+  nodeType: string | null;
+  contextMode?: string | null;
+}): boolean {
+  return (
+    node.nodeType !== "note" ||
+    canExposeResolvedCodexIdentity(
+      node.contextMode ?? "mentioned",
+      "active-tab",
+    )
+  );
+}
+
 export function readUiState(
   root: Document | null = typeof document === "undefined" ? null : document,
 ): UiStateSnapshot {
@@ -95,9 +108,13 @@ export function readUiState(
   const settingsContent =
     root?.querySelector("[data-settings-category]") ?? null;
   const categoryAttr = settingsContent?.getAttribute("data-settings-category");
+  // 一覧に無いカテゴリは About と同じ値にする。特定のタブだけの値を作ると、
+  // 端末の認証記録の有無が AI に分かる。
   const settingsCategory =
-    settingsCategoryList().find((category) => category.id === categoryAttr)
-      ?.id ?? null;
+    settingsContent === null
+      ? null
+      : (settingsCategoryList().find((category) => category.id === categoryAttr)
+          ?.id ?? "about");
 
   let layoutPreset: UiStateSnapshot["layoutPreset"] = null;
   if (layout.activePresetId !== null) {
@@ -147,7 +164,7 @@ export function readUiState(
       category: settingsCategory,
     },
     activeScene:
-      sceneNode && !isNoteHiddenFromAi(sceneNode)
+      sceneNode && canShowActiveScene(sceneNode)
         ? { id: sceneNode.id, title: sceneNode.title }
         : null,
   };
@@ -156,8 +173,12 @@ export function readUiState(
 export async function readUiStateForAi(): Promise<UiStateSnapshot> {
   const state = readUiState();
   if (state.activeScene) {
-    if (!(await canReadNodeForAi(state.activeScene.id)))
+    try {
+      const saved = await getNode(state.activeScene.id, "ai");
+      if (saved && !canShowActiveScene(saved)) state.activeScene = null;
+    } catch {
       state.activeScene = null;
+    }
   }
   return state;
 }

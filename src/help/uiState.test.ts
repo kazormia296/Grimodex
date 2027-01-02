@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getUiStateTool } from "@/features/chat/agent/appHelpTools";
+import * as treeApi from "@/features/tree/api";
+import { useLicenseStore } from "@/features/license/store";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { buildDefaultLayoutState } from "@/features/layout/layoutStateUtils";
 import { useCompactNavigationStore } from "@/features/layout/adaptive/compactNavigationStore";
@@ -9,6 +12,7 @@ import type { TreeNodeData } from "@/features/tree/types";
 import { readUiState } from "./uiState";
 
 const SECRET = "SECRET-BODY-OR-KEY-31c9";
+const INITIAL_LICENSE = useLicenseStore.getState();
 
 /** get_ui_state が返してよいトップレベルの項目（allowlist）。増やすときはこの表を意識的に変える。 */
 const ALLOWED_KEYS = [
@@ -48,6 +52,7 @@ function sceneNode(id: string, title: string): TreeNodeData {
 
 beforeEach(() => {
   document.body.innerHTML = "";
+  useLicenseStore.setState(INITIAL_LICENSE, true);
   useLayoutStore.setState({
     layout: buildDefaultLayoutState({ allInactive: true }),
     activePresetId: null,
@@ -61,6 +66,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   document.body.innerHTML = "";
   window.history.replaceState({}, "", "/");
 });
@@ -97,10 +103,37 @@ describe("readUiState — allowlist", () => {
         activeSceneId: "n",
       });
       expect(readUiState().activeScene).toEqual(
-        contextMode === "hidden" || contextMode === "unknown"
+        contextMode === "hidden" ||
+          contextMode === "unknown" ||
+          contextMode === "suppress"
           ? null
           : { id: "n", title: "題" },
       );
+    },
+  );
+
+  it.each([
+    ["suppress", "always", false],
+    ["always", "suppress", false],
+    ["always", "always", true],
+  ] as const)(
+    "get_ui_state は画面が %s、保存が %s のノートの題を制限する",
+    async (contextMode, savedMode, visible) => {
+      const node = {
+        ...sceneNode("n", "資料の題"),
+        nodeType: "note",
+        contextMode,
+      } as const;
+      useTreeStore.setState({ nodes: [node], activeSceneId: node.id });
+      vi.spyOn(treeApi, "getNode").mockResolvedValue({
+        ...node,
+        contextMode: savedMode,
+      } as treeApi.TreeNode);
+      const result = await getUiStateTool();
+      expect(result.content).toMatchObject({
+        activeScene: visible ? { id: node.id, title: node.title } : null,
+      });
+      if (!visible) expect(JSON.stringify(result)).not.toContain(node.title);
     },
   );
 
@@ -157,7 +190,7 @@ describe("readUiState — DOM の印", () => {
     expect(state.settings.open).toBeNull();
   });
 
-  it("Settings の開閉とカテゴリを読む。未知のカテゴリ値は採らない", () => {
+  it("Settings の開閉とカテゴリを読む。一覧に無いカテゴリは About として返す", () => {
     document.body.innerHTML = `<div data-viewport-profile="wide"></div>`;
     expect(readUiState(document).settings).toEqual({
       open: false,
@@ -169,7 +202,37 @@ describe("readUiState — DOM の印", () => {
       category: "keys",
     });
     document.body.innerHTML = `<div data-viewport-profile="wide"><div data-settings-category="bogus"></div></div>`;
-    expect(readUiState(document).settings.category).toBeNull();
+    expect(readUiState(document).settings).toEqual({
+      open: true,
+      category: "about",
+    });
+  });
+
+  it("お礼のタブの状態は About と同じで、認証記録の有無で変わらない", async () => {
+    const stateFor = async (category: string, hasPriorActivation: boolean) => {
+      useLicenseStore.setState({
+        licensingEnabled: false,
+        status: "disabled",
+        hasPriorActivation,
+      });
+      document.body.innerHTML = `<div data-viewport-profile="wide"><div data-settings-category="${category}"></div></div>`;
+      return (await getUiStateTool()).content;
+    };
+    const thanks = await stateFor("license", true);
+    expect(thanks).toMatchObject({
+      settings: { open: true, category: "about" },
+    });
+    expect(thanks).toEqual(await stateFor("about", true));
+    expect(thanks).toEqual(await stateFor("about", false));
+  });
+
+  it("licensing が有効なときの License タブは license として返す", () => {
+    useLicenseStore.setState({ licensingEnabled: true });
+    document.body.innerHTML = `<div data-viewport-profile="wide"><div data-settings-category="license"></div></div>`;
+    expect(readUiState(document).settings).toEqual({
+      open: true,
+      category: "license",
+    });
   });
 
   it("phone 幅では配置ではなく表示中の画面を返す", () => {

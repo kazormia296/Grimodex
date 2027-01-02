@@ -1,8 +1,11 @@
+import { countDocRuby, parseDoc } from "@/../electron/shared/authorshipCount";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
+import { clipPreview } from "@/features/editor/beat/placedBeatPreview";
 import { buildUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
+import { sceneBeatRanges } from "@/features/attribution/sceneBeatRanges";
 
 const MAX_PREVIEW_BEATS = 8;
 const MAX_PREVIEW_CHARS = 60;
@@ -67,15 +70,28 @@ export interface SceneBodyDerivedSnapshot {
  * without issuing a second DB read immediately after save.
  */
 export function deriveSceneAiRatio(
-  snapshot: Pick<SceneBodyDerivedSnapshot, "charCount" | "authorshipSpans">,
+  snapshot: Pick<
+    SceneBodyDerivedSnapshot,
+    "charCount" | "authorshipSpans" | "contentJson"
+  >,
 ): number | undefined {
   let ai = 0;
   let unknown = 0;
+  const beatRanges = sceneBeatRanges(snapshot.contentJson);
   for (const span of snapshot.authorshipSpans) {
+    if (
+      beatRanges.some(([from, to]) => span.fromPos >= from && span.toPos <= to)
+    ) {
+      continue;
+    }
     const length = Math.max(0, span.toPos - span.fromPos);
     if (span.source === "ai") ai += length;
     else if (span.source === "unknown") unknown += length;
   }
+  // ルビは行に入らない（1 位置で何文字も表す）ので、親文字の分は本文から数えて足す。
+  const ruby = countDocRuby(parseDoc(snapshot.contentJson));
+  ai += ruby.ai;
+  unknown += ruby.unknown;
   const total = Math.max(snapshot.charCount, ai + unknown);
   return total > 0 ? Math.round((ai / total) * 100) : undefined;
 }
@@ -108,10 +124,10 @@ function mentionRole(value: unknown): MentionRole {
 function previewLine(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  return trimmed
-    .replace(/[\n\r\t]+/g, " ")
-    .trim()
-    .slice(0, MAX_PREVIEW_CHARS);
+  return clipPreview(
+    trimmed.replace(/[\n\r\t]+/g, " ").trim(),
+    MAX_PREVIEW_CHARS,
+  );
 }
 
 /**
@@ -134,7 +150,12 @@ export function deriveSceneBodySnapshot(
   const foreshadowBaseVersions: Record<string, number> = {};
   const annotationById = new Map<
     string,
-    { rangeStart: number; rangeEnd: number; texts: string[] }
+    {
+      rangeStart: number;
+      rangeEnd: number;
+      texts: string[];
+      lastParent: ProseMirrorNode | null;
+    }
   >();
   const beatMentionByKey = new Map<string, SceneBeatMentionInput>();
   const beatPovOverrides = new Set<string>();
@@ -156,6 +177,8 @@ export function deriveSceneBodySnapshot(
 
     if (node.isText && parent?.type.name !== "sceneBeat") {
       charCount += node.text?.length ?? 0;
+    } else if (nodeType === "ruby" && parent?.type.name !== "sceneBeat") {
+      charCount += String(node.attrs.base ?? "").length;
     }
 
     if (!includeSidecars) return true;
@@ -214,13 +237,24 @@ export function deriveSceneBodySnapshot(
           }
           foreshadowBaseVersions[foreshadowId] = baseVersion;
         }
-        foreshadowSetups.push({
-          id,
-          foreshadowId,
-          ...(baseVersion !== undefined && { baseVersion }),
-          fromPos: pos,
-          toPos,
-        });
+        // 太字などで分かれた印は、続いていれば 1 つの範囲にする。
+        const previous = foreshadowSetups.at(-1);
+        if (
+          previous?.id === id &&
+          previous.foreshadowId === foreshadowId &&
+          previous.baseVersion === baseVersion &&
+          previous.toPos === pos
+        ) {
+          previous.toPos = toPos;
+        } else {
+          foreshadowSetups.push({
+            id,
+            foreshadowId,
+            ...(baseVersion !== undefined && { baseVersion }),
+            fromPos: pos,
+            toPos,
+          });
+        }
       }
     }
 
@@ -261,21 +295,33 @@ export function deriveSceneBodySnapshot(
       }
     }
 
-    const annotation = node.marks.find(
+    // 入れ子の注釈は同じ文字に複数の印が付くので、印ごとにその注釈の範囲と文字を集める。
+    for (const annotation of node.marks.filter(
       (mark) => mark.type.name === "peAnnotation",
-    );
-    if (annotation) {
+    )) {
       const id = nullableString(annotation.attrs.annotationId);
       if (id) {
         const current = annotationById.get(id);
         if (current) {
+          // 段落が変わる所に改行を入れる（平文と同じ書き方）。段落の境をまたぐ引用を「段落」と書き換えない。
+          const previousParent = current.lastParent;
+          if (
+            previousParent &&
+            parent !== previousParent &&
+            (previousParent.type.name === "paragraph" ||
+              previousParent.type.name === "heading")
+          ) {
+            current.texts.push("\n");
+          }
           current.rangeEnd = toPos;
           current.texts.push(text);
+          current.lastParent = parent ?? null;
         } else {
           annotationById.set(id, {
             rangeStart: pos,
             rangeEnd: toPos,
             texts: [text],
+            lastParent: parent ?? null,
           });
         }
       }

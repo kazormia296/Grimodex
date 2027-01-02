@@ -2,6 +2,7 @@
 
 ## Status
 
+- **2027-01-02:** ユーザーの決定により、Packing（NIR の記録を AI の文脈に載せる機能）と、端末内の本文生成（それに付く会話の履歴の継続を含む）は、NIR-1 の完了の範囲から除く。Packing は次の版の前提からも外し、端末内の生成は版の後に撤去する（扱いは narrative-ir-nir1-implementation-plan.md の同日の追記のとおり）。
 - **Lifecycle:** Active mutable roadmap
 - **Last updated:** 2026-12-14（追記と、M5 の Epic P2・M6 の Epic F1 の State の更新：Status の「Order change (2026-12-14)」と各節の第一版の注記。以前の追記と、Current focus・Previous focus の文は変えていない）
 - **Current focus:** R-hook（#609）、D-final内部候補とcurrent-turn Human capture（#611）、C-queryの別process worker・Native owner・100 ms result lease（#610）は、確認基点のmaster `a153743b`（#629）時点でmasterに入っている。Graph先Scene本文の開示（C-body）、実Graph G-01〜G-08（C-product）、履歴の実authority、local生成送信、NIR-1全体受入れはHOLDで、製品Graph入口と送信は閉じている。C-resourceの受入れは、2026-10-13のCR-RECで [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録し、HOLDを解除済み。条件：CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreen（CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda）。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足はHOLDのまま。2 MiB／8 msは前提にせず、資源契約は防御用の上限へ簡素化した（2026-10-12にK1、`nir1-l6-l9-contract-proposal/6` の2行を確認）。次の工程は続行計画のWave 1（G0、K1、SPIKE、CR-1／CR-REC、CP-0、DT-1〜3、HP-1、契約K2〜K6の起案）。Graph公開とlocal生成公開のAND条件は維持する。[L6〜L9実行計画](nir1-l6-l9-execution-plan.md)の残HOLD表、[post-B実行計画](nir1-post-b-execution-plan.md)、[NIR-1続行計画の作業記録](nir1-continuation-2026-10.md)を参照。

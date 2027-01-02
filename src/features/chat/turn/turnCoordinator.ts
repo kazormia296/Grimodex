@@ -1,3 +1,4 @@
+import type { ChatMessage } from "../chatTypes";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 
 export type TurnSurface = "chat" | "agent";
@@ -43,12 +44,15 @@ export interface TurnControl {
   readonly surface: TurnSurface;
   readonly userMessageId: string;
   readonly assistantMessageId: string;
+  /** 表示を切り替えても、枠を解放するまでこの回が保持する。 */
+  rows?: { user: ChatMessage; assistant: ChatMessage };
   sessionId: string | null;
   transport: TurnTransport;
   transportStarted: boolean;
   aborted: boolean;
   stopCause?: ChatStopCause;
   authorStopRequested?: boolean;
+  stoppedBySceneReset?: boolean;
   stopReason?: "approval_timeout";
   /** Hold admission until captured authority is kept/cancelled or prior authority retired. */
   preTransportAdmissionPending: boolean;
@@ -114,71 +118,147 @@ function isTerminal(phase: TurnPhase): boolean {
 }
 
 export interface TurnCoordinator {
-  /** Claim the single active turn slot. A stale caller cannot replace it. */
   claim(control: TurnControl): boolean;
-  current(): TurnControl | null;
+  claimExclusive(control: TurnControl): boolean;
+  current(sessionId: string | null): TurnControl | null;
+  any(): TurnControl | null;
+  adopt(control: TurnControl, sessionId: string): boolean;
+  replace(previous: TurnControl, next: TurnControl): boolean;
   isCurrent(control: TurnControl): boolean;
   transition(control: TurnControl, phase: TurnPhase): boolean;
-  abort(control?: TurnControl, reason?: TurnControl["stopReason"]): boolean;
+  abort(control: TurnControl, reason?: TurnControl["stopReason"]): boolean;
   release(
     control: TurnControl,
     finalPhase?: Extract<TurnPhase, "completed" | "failed">,
   ): boolean;
 }
 
-/**
- * Owns active-turn identity without knowing about Zustand, IPC, or providers.
- * The store may still attach cleanup callbacks, but it no longer owns the
- * module-level request/control pointer itself.
- */
-export function createTurnCoordinator(): TurnCoordinator {
-  let active: TurnControl | null = null;
+export type KeyedTurnCoordinator = Pick<
+  TurnCoordinator,
+  "current" | "any" | "adopt" | "replace"
+> & {
+  [K in
+    | "claim"
+    | "claimExclusive"
+    | "isCurrent"
+    | "transition"
+    | "abort"
+    | "release"]: (
+    conversationId: string | null,
+    ...args: Parameters<TurnCoordinator[K]>
+  ) => ReturnType<TurnCoordinator[K]>;
+};
+
+// この窓の Mastra の回が先に終了しても、委譲先の書込み中は従来経路を開かない。
+let delegatedWrites = 0;
+export async function runDelegatedWrite<T>(
+  write: () => Promise<T>,
+): Promise<T> {
+  delegatedWrites++;
+  try {
+    return await write();
+  } finally {
+    delegatedWrites--;
+  }
+}
+
+export function createKeyedTurnCoordinator(): KeyedTurnCoordinator {
+  const slots = new Map<string | null, TurnControl>();
+  let exclusive: TurnControl | null = null;
+  const isCurrent = (id: string | null, control: TurnControl) =>
+    slots.get(id) === control;
+  const claim = (id: string | null, control: TurnControl) => {
+    if (slots.has(id)) return isCurrent(id, control);
+    if (exclusive || control.aborted || isTerminal(control.phase)) return false;
+    slots.set(id, control);
+    return true;
+  };
 
   return {
-    claim(control) {
-      if (active !== null && active !== control) return false;
-      active = control;
-      if (control.phase !== "preparing") control.phase = "preparing";
+    claim,
+    claimExclusive(id, control) {
+      // fallback は既に取った会話枠を手放さず、ほかの回がなければ排他にする。
+      if (delegatedWrites || control.aborted || isTerminal(control.phase))
+        return false;
+      if (slots.size && (slots.size !== 1 || !isCurrent(id, control)))
+        return false;
+      if (!claim(id, control)) return false;
+      exclusive = control;
       return true;
     },
-
-    current() {
-      return active;
-    },
-
-    isCurrent(control) {
-      // Identity remains current until release so Stop can flush the final
-      // buffered delta before invalidating the transport callbacks.
-      return active === control;
-    },
-
-    transition(control, phase) {
-      if (active !== control || control.aborted || isTerminal(control.phase)) {
+    current: (id) => slots.get(id) ?? null,
+    any: () => slots.values().next().value ?? null,
+    isCurrent,
+    adopt(control, sessionId) {
+      if (!isCurrent(null, control) || slots.has(sessionId) || control.aborted)
         return false;
-      }
+      slots.delete(null);
+      control.sessionId = sessionId;
+      slots.set(sessionId, control);
+      return true;
+    },
+    replace(previous, next) {
+      const id = previous.sessionId;
+      if (
+        !isCurrent(id, previous) ||
+        previous.aborted ||
+        previous === next ||
+        next.sessionId !== id ||
+        next.aborted ||
+        next.phase !== "preparing"
+      )
+        return false;
+      slots.set(id, next);
+      if (exclusive === previous) exclusive = next;
+      if (!isTerminal(previous.phase)) previous.phase = "completed";
+      return true;
+    },
+    transition(id, control, phase) {
+      if (
+        !isCurrent(id, control) ||
+        control.aborted ||
+        isTerminal(control.phase)
+      )
+        return false;
       if (!allowedTransitions[control.phase].includes(phase)) return false;
       control.phase = phase;
       return true;
     },
-
-    abort(control, reason) {
-      const target = control ?? active;
-      if (!target || active !== target || isTerminal(target.phase))
-        return false;
-      if (reason) target.stopReason ??= reason;
-      target.aborted = true;
-      target.phase = "aborted";
-      target.abortController.abort();
+    abort(id, control, reason) {
+      if (!isCurrent(id, control) || isTerminal(control.phase)) return false;
+      if (reason) control.stopReason ??= reason;
+      control.aborted = true;
+      control.phase = "aborted";
+      control.abortController.abort();
       return true;
     },
-
-    release(control, finalPhase = "completed") {
-      if (active !== control) return false;
+    release(id, control, finalPhase = "completed") {
+      if (!isCurrent(id, control)) return false;
       if (!isTerminal(control.phase)) {
         control.phase = control.aborted ? "aborted" : finalPhase;
       }
-      active = null;
+      slots.delete(id);
+      if (exclusive === control) exclusive = null;
       return true;
     },
+  };
+}
+
+export function createTurnCoordinator(): TurnCoordinator {
+  const slots = createKeyedTurnCoordinator();
+  return {
+    current: slots.current,
+    any: slots.any,
+    adopt: slots.adopt,
+    replace: slots.replace,
+    claim: (control) => slots.claim(control.sessionId, control),
+    claimExclusive: (control) =>
+      slots.claimExclusive(control.sessionId, control),
+    isCurrent: (control) => slots.isCurrent(control.sessionId, control),
+    transition: (control, phase) =>
+      slots.transition(control.sessionId, control, phase),
+    abort: (control, reason) => slots.abort(control.sessionId, control, reason),
+    release: (control, phase) =>
+      slots.release(control.sessionId, control, phase),
   };
 }

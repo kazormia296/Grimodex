@@ -10,8 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const {
   mockCreateForeshadowSetup,
-  mockSaveForeshadowAnchors,
-  mockSaveSceneContent,
+  mockPersistSceneBody,
   invokeMock,
   editorRef,
 } = vi.hoisted(() => {
@@ -20,8 +19,11 @@ const {
   };
   return {
     mockCreateForeshadowSetup: vi.fn(),
-    mockSaveForeshadowAnchors: vi.fn().mockResolvedValue([]),
-    mockSaveSceneContent: vi.fn().mockResolvedValue({ contentVersion: 1 }),
+    mockPersistSceneBody: vi.fn(async (_id, doc) => ({
+      contentVersion: 1,
+      contentJson: JSON.stringify(doc.toJSON()),
+      foreshadowRows: [],
+    })),
     invokeMock: vi.fn(),
     mockLoadSetups: vi.fn().mockResolvedValue(undefined),
     editorRef,
@@ -39,13 +41,12 @@ vi.mock("./api", async (importOriginal) => {
   };
 });
 
-vi.mock("./saveAnchors", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./saveAnchors")>()),
-  saveForeshadowAnchors: mockSaveForeshadowAnchors,
+vi.mock("@/features/editor/persistSceneBody", () => ({
+  persistSceneBody: mockPersistSceneBody,
 }));
 
 vi.mock("@/features/tree/api", () => ({
-  saveSceneContent: mockSaveSceneContent,
+  getSceneVersion: vi.fn().mockResolvedValue(0),
   loadSceneFull: vi.fn().mockResolvedValue({
     projectId: "p-1",
     version: 0,
@@ -96,6 +97,8 @@ vi.mock("drizzle-orm", () => ({
 }));
 
 import { toast } from "sonner";
+import { persistSceneBody } from "@/features/editor/persistSceneBody";
+import { setForeshadowBodyWriter } from "./authoritativeRows";
 import { useForeshadowStore } from "./foreshadowStore";
 import { createBodyTestEditor } from "./foreshadowBody.testSupport";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
@@ -104,6 +107,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 let unsubscribe: () => void;
 beforeEach(() => {
   publishCurrentProjectId("p-1");
+  setForeshadowBodyWriter(persistSceneBody);
   const editor = createBodyTestEditor();
   editorRef.current = editor;
   unsubscribe = onSceneVersionHandoff(
@@ -155,7 +159,7 @@ const INSERTED_NEW_CANDIDATE = {
 describe("adoptInsertedNewSetup when the version writer refuses", () => {
   beforeEach(() => {
     mockCreateForeshadowSetup.mockClear();
-    mockSaveSceneContent.mockClear();
+    mockPersistSceneBody.mockClear();
     vi.mocked(toast.success).mockClear();
     vi.mocked(toast.error).mockClear();
     invokeMock.mockReset();
@@ -185,7 +189,7 @@ describe("adoptInsertedNewSetup when the version writer refuses", () => {
         ([command]) => command === "revision_create",
       ),
     ).toHaveLength(1);
-    expect(mockSaveSceneContent).toHaveBeenCalledTimes(1);
+    expect(mockPersistSceneBody).toHaveBeenCalledTimes(1);
     expect(useForeshadowStore.getState().proposeResults["f-1"]).toEqual([]);
     expect(toast.success).toHaveBeenCalledTimes(1);
     expect(toast.error).not.toHaveBeenCalled();

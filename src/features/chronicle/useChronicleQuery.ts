@@ -5,6 +5,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
+import type { TreeNodeData } from "@/features/tree/types";
 import {
   listEventParticipantsForProject,
   listEventRelations,
@@ -20,6 +21,10 @@ import {
   type ChronicleScope,
   type ChronicleScopeKey,
 } from "./chronicleScope";
+import {
+  useChronicleTemporalInputs,
+  type ChronicleTemporalView,
+} from "./useChronicleTemporalInputs";
 
 export interface ChronicleQueryState {
   events: EventRow[];
@@ -36,6 +41,7 @@ export type ChronicleQueryStatus =
   | "error";
 
 export interface ChronicleQueryResult extends ChronicleQueryState {
+  temporal: ChronicleTemporalView;
   /** Exact owner of the displayed last-good snapshot. */
   snapshotScopeKey: ChronicleScopeKey | null;
   /**
@@ -60,6 +66,7 @@ export interface ChronicleQueryOptions {
   scope: ChronicleScope | null;
   /** Hidden keepalive panels defer all Chronicle reads until reactivated. */
   enabled: boolean;
+  nodes?: readonly TreeNodeData[];
   reloadKey: number;
   revisionCounter: number;
   /** Scope-local transient state must be reset before the next snapshot. */
@@ -133,6 +140,7 @@ function requestGenerationKey(args: {
 export function useChronicleQuery({
   scope,
   enabled,
+  nodes,
   reloadKey,
   revisionCounter,
   onScopeChanged,
@@ -361,9 +369,17 @@ export function useChronicleQuery({
     visibleSnapshot !== null &&
     visibleSnapshot.requestGeneration === requestGeneration &&
     matchingRequest?.status === "ready";
+  const temporal = useChronicleTemporalInputs(
+    scope,
+    enabled && isSnapshotFresh,
+    visibleSnapshot?.data.events ?? [],
+    visibleSnapshot?.data.relations ?? [],
+    nodes,
+  );
 
   return {
     ...(visibleSnapshot?.data ?? EMPTY_STATE),
+    temporal,
     snapshotScopeKey: visibleSnapshot?.scopeKey ?? null,
     requestGeneration,
     status,

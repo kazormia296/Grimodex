@@ -200,6 +200,7 @@ fn body_payload(scene: &str, tag: &str, updated_at: &str) -> SaveSceneBodyBundle
         annotation_anchors: vec![],
         beat_mentions: vec![],
         beat_pov_overrides: vec![],
+        removed_foreshadow_marks: None,
         doc_content_size: 0,
     }
 }
@@ -678,7 +679,14 @@ fn x15_feed_append_dispatch_follows_the_classification() -> Result<()> {
         for index in 0..8 {
             probe_scene(db, &format!("x15-probe-{index}"))?;
         }
-        Ok(())
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, version) VALUES
+                 ('x15-before', ?1, 'Before', 1), ('x15-after', ?1, 'After', 1)",
+                [PROJECT],
+            )?;
+            Ok(())
+        })
     })?;
     let before = graph(&fx.db)?;
     append_probe(&fx.db, &forward(vec![body_event("x15-probe-0")]))?;
@@ -742,6 +750,36 @@ fn x15_feed_append_dispatch_follows_the_classification() -> Result<()> {
         )]),
     )?;
     fx.expect_both_dirty("object key with an extra field")?;
+
+    // Exercise both mutations through the shared author-order notifier.
+    let human = |request: &str| {
+        serde_json::from_value(json!({
+            "requestId": request, "eventUid": format!("event-{request}"), "origin": "human",
+            "authorityRoute": "human-direct", "caller": "human-ui",
+            "controls": ["runtime-policy", "actor-context", "typed-writer", "occ", "change-event", "change-feed"]
+        }))
+    };
+    let order = crate::author_orders::create(
+        &fx.db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "x15-feed-session",
+            "before": {"kind": "event", "eventId": "x15-before"},
+            "after": {"kind": "event", "eventId": "x15-after"},
+            "seen": {"before": 1, "after": 1}
+        }))?,
+        human("x15-order-create")?,
+    )?;
+    fx.expect_both_dirty("author-order.create")?;
+    crate::author_orders::cancel(
+        &fx.db,
+        serde_json::from_value(json!({
+            "projectId": PROJECT, "sessionId": "x15-feed-session", "orderId": order["orderId"],
+            "rowVersion": order["rowVersion"], "seen": order["seen"]
+        }))?,
+        human("x15-order-cancel")?,
+    )?;
+    fx.expect_both_dirty("author-order.cancel")?;
+
     // Events the feed refuses leave both Indexes as they were.
     let before = graph(&fx.db)?;
     for bad in [
@@ -1531,13 +1569,17 @@ fn feed_writers_in(files: &[(String, String)]) -> (BTreeMap<String, usize>, BTre
 /// narrative one; the bodies now call the private `*_with_mode_*` helpers).
 /// `change_feed.rs` is the writer's own file, kept here as a fixed number so a
 /// new entry or call inside it is noticed.
-const FEED_APPEND_CALLERS: [(&str, usize); 25] = [
+/// `narrative_extraction/repository.rs` (1): the discard of an unreadable D4 proposal appends a component metadata delete (`/proposal`), never a Scene key, so it cannot write a body-only transaction.
+const FEED_APPEND_CALLERS: [(&str, usize); 27] = [
     ("agent_writes.rs", 4),
+    ("authorship_feed.rs", 1),
     ("chat_source_unlink_feed.rs", 1),
     ("chronicle.rs", 2),
     ("chronicle_bulk.rs", 1),
     ("codex_writes.rs", 1),
-    ("domain_writes.rs", 7),
+    // X1-5: author_orders::notify (create/cancel) is neither body-only nor declaration-only.
+    // Neither index reads narrative_author_orders, so dirtying B and Chronicle is conservative.
+    ("domain_writes.rs", 8),
     ("foreshadow.rs", 1),
     ("identity_correction.rs", 1),
     ("import/commit.rs", 1),
@@ -1548,6 +1590,7 @@ const FEED_APPEND_CALLERS: [(&str, usize); 25] = [
     ("narrative_extraction/commit.rs", 1),
     ("narrative_extraction/identity_correction_apply.rs", 1),
     ("narrative_extraction/mod.rs", 1),
+    ("narrative_extraction/repository.rs", 1),
     ("narrative_extraction/scene_body_declaration/writer.rs", 1),
     ("narrative_extraction/scene_scope.rs", 2),
     ("narrative_extraction/undo.rs", 4),
@@ -1561,7 +1604,8 @@ const FEED_APPEND_CALLERS: [(&str, usize); 25] = [
 
 /// Files that can name a Scene feed object key, and why each can or cannot
 /// write a body-only transaction.
-const SCENE_KEY_BUILDER_FILES: [(&str, &str); 16] = [
+const SCENE_KEY_BUILDER_FILES: [(&str, &str); 19] = [
+    ("authorship_fields.rs", "returns a Scene key to the caller; read only, no feed append"),
     ("chat_source_unlink_feed.rs", "the source links a chat deletion clears: Codex entry and snippet keys only, never a Scene key"),
     ("chronicle_bulk.rs", "Chronicle date paths, outside P_body"),
     ("domain_writes.rs", "tree_node_patch and the Codex rename propagation: body-only for body fields (hook-tested); AI tree plan and folders name structural paths or component keys"),
@@ -1578,6 +1622,11 @@ const SCENE_KEY_BUILDER_FILES: [(&str, &str); 16] = [
     ("scene_body.rs", "the body save: body-only (hook-tested)"),
     ("trash_bin.rs", "restore from the trash: mutation restore"),
     ("trash_bin/phases.rs", "restore of a Codex entry's phases from the trash: codex_phase keys only, never a Scene key"),
+    // A restored POV or location reference is a Scene metadata event (never a body path):
+    // its restore mutation is not body-only (transaction_is_scene_body_only), so the
+    // Graph Index is dirtied as for any other restore.
+    ("trash_bin/links/apply/references.rs", "restore of a scene POV or location reference from the trash: metadata paths only, mutation restore"),
+    ("trash_bin/links/history.rs", "matches Feed rows by object key to see whether a deleted link was reassigned; its only write is the undo journal snapshots; no append, so no event and no dirty mark"),
 ];
 
 fn production_files() -> Vec<(String, String)> {

@@ -886,3 +886,152 @@ fn enforces_human_context_lineage_rules() {
         "interpretation context entries must not carry a lineage marker"
     );
 }
+
+fn proposal_with_codex_links(links: serde_json::Value) -> serde_json::Value {
+    let corpus = fixture();
+    let case = case_by_id(&corpus, "non-secret-event");
+    let mut proposal = object(object(case, "input"), "proposalPayload").clone();
+    proposal["unresolvedMetadata"] = json!({
+        "participantSurfaces": ["太郎", "花子"],
+        "locationSurface": "港",
+        "temporalExpressions": ["1200年3月5日"],
+    });
+    proposal["codexLinks"] = links;
+    proposal
+}
+
+#[test]
+fn codex_links_accept_matching_surfaces_location_and_date() {
+    let proposal = proposal_with_codex_links(json!({
+        "participants": [
+            {"surface": "太郎", "codexId": "codex:taro"},
+            {"surface": "花子", "codexId": "codex:hanako"},
+        ],
+        "location": {"surface": "港", "codexId": "codex:port"},
+        "date": {
+            "surface": "1200年3月5日",
+            "year": 1200,
+            "month": 3,
+            "day": 5,
+            "dayNumber": 1,
+            "calendarVersion": 1,
+        },
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&proposal).is_ok());
+}
+
+#[test]
+fn codex_links_reject_unknown_surface_duplicate_id_and_mismatched_date() {
+    let unknown = proposal_with_codex_links(json!({
+        "participants": [{"surface": "次郎", "codexId": "codex:jiro"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&unknown).is_err());
+
+    let duplicate = proposal_with_codex_links(json!({
+        "participants": [
+            {"surface": "太郎", "codexId": "codex:same"},
+            {"surface": "花子", "codexId": "codex:same"},
+        ],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&duplicate).is_err());
+
+    let mismatched_date = proposal_with_codex_links(json!({
+        "date": {
+            "surface": "1200年3月5日",
+            "year": 1201,
+            "month": 3,
+            "day": 5,
+            "dayNumber": 1,
+            "calendarVersion": 1,
+        },
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&mismatched_date).is_err());
+
+    let empty = proposal_with_codex_links(json!({}));
+    assert!(validate_chronicle_scene_event_proposal_payload(&empty).is_err());
+}
+
+#[test]
+fn input_validation_rejects_codex_links_while_stored_read_accepts_them() {
+    use grimodex_core::narrative_ir::validate_chronicle_scene_event_proposal_payload_for_input;
+    let proposal = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "codex:taro"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&proposal).is_ok());
+    assert!(validate_chronicle_scene_event_proposal_payload_for_input(&proposal).is_err());
+    let plain = proposal_with_codex_links(json!(null));
+    let mut plain = plain;
+    plain.as_object_mut().expect("object").remove("codexLinks");
+    assert!(validate_chronicle_scene_event_proposal_payload_for_input(&plain).is_ok());
+}
+
+#[test]
+fn codex_links_reject_out_of_range_numbers_and_padded_ids() {
+    let date = |day_number: serde_json::Value, calendar_version: serde_json::Value| {
+        proposal_with_codex_links(json!({
+            "date": {
+                "surface": "1200年3月5日",
+                "year": 1200,
+                "month": 3,
+                "day": 5,
+                "dayNumber": day_number,
+                "calendarVersion": calendar_version,
+            },
+        }))
+    };
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(json!(1), json!(0))).is_ok());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(json!(1), json!(-1))).is_err());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(
+        json!(1),
+        json!(9007199254740991_i64)
+    ))
+    .is_ok());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(
+        json!(1),
+        json!(9007199254740992_i64)
+    ))
+    .is_err());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(
+        json!(9007199254740992_i64),
+        json!(0)
+    ))
+    .is_err());
+    assert!(validate_chronicle_scene_event_proposal_payload(&date(
+        json!(-9007199254740992_i64),
+        json!(0)
+    ))
+    .is_err());
+
+    let padded = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": " codex:taro"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&padded).is_err());
+    let feff_leading = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "\u{feff}codex:taro"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&feff_leading).is_err());
+    let feff_trailing = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "codex:taro\u{feff}"}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&feff_trailing).is_err());
+    let trailing_space = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "codex:taro "}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&trailing_space).is_err());
+    let long = proposal_with_codex_links(json!({
+        "participants": [{"surface": "太郎", "codexId": "x".repeat(129)}],
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&long).is_err());
+    let padded_location = proposal_with_codex_links(json!({
+        "location": {"surface": "港", "codexId": " codex:port"},
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&padded_location).is_err());
+    let feff_location = proposal_with_codex_links(json!({
+        "location": {"surface": "港", "codexId": "codex:port\u{feff}"},
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&feff_location).is_err());
+    let long_location = proposal_with_codex_links(json!({
+        "location": {"surface": "港", "codexId": "x".repeat(129)},
+    }));
+    assert!(validate_chronicle_scene_event_proposal_payload(&long_location).is_err());
+}

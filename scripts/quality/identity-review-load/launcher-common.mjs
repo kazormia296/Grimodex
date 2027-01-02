@@ -5,7 +5,7 @@
 // 出力は件数・ID・hash・path だけ。
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import {
   chmodSync,
@@ -23,6 +23,7 @@ import {
   setInterval,
   setTimeout,
 } from "node:timers";
+import { tsImport } from "tsx/esm/api";
 import {
   assertBuildProvenance,
   provenanceForRecord,
@@ -53,6 +54,20 @@ export const ROOT = path.resolve(import.meta.dirname, "../../..");
 export const APP_CLOSE_TIMEOUT_MS = 30_000;
 export const DEFAULT_OUTPUT = "/home/grimodex/identity-review-load-2026-11";
 const require = createRequire(import.meta.url);
+const {
+  MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV,
+  MASTRA_AGENT_TURN_CI_NONCE_ENV,
+  MASTRA_AGENT_TURN_CI_OWNER_TOKEN,
+  MASTRA_AGENT_TURN_CI_ENV_NAMES,
+  parseMastraAgentTurnCiSeam,
+} = await tsImport(
+  "../../../electron/main/mastraAgentTurnGate.ts",
+  import.meta.url,
+);
+const seamNames = [
+  MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV,
+  MASTRA_AGENT_TURN_CI_NONCE_ENV,
+];
 
 /**
  * promise に期限を付ける。期限が来たら onTimeout() の値で解決する（例外にしない）。期限前に reject したら、例外を変えずに reject。
@@ -98,10 +113,12 @@ export const FORBIDDEN_ENV_NAMES = Object.freeze([
   "ELECTRON_ENABLE_LOGGING",
   "ELECTRON_ENABLE_STACK_DUMPING",
 ]);
-export function findForbiddenEnv(env) {
+export function findForbiddenEnv(env, expected = null) {
   return Object.keys(env)
     .filter(
       (name) =>
+        (seamNames.includes(name) &&
+          (!expected || env[name] !== expected[name])) ||
         name.startsWith(FORBIDDEN_ENV_PREFIX) ||
         FORBIDDEN_ENV_NAMES.includes(name) ||
         (name === "RUST_LOG" &&
@@ -113,8 +130,16 @@ export function findForbiddenEnv(env) {
     .sort();
 }
 /** 立っていれば [precheck] で止める（値は出さず、名前だけ数える）。 */
-export function assertNoFakeAiEnv(env = process.env) {
-  const found = findForbiddenEnv(env);
+export function assertNoFakeAiEnv(env = process.env, expected = null) {
+  if (expected)
+    assert.ok(
+      MASTRA_AGENT_TURN_CI_ENV_NAMES.every(
+        (name) =>
+          typeof expected[name] === "string" && env[name] === expected[name],
+      ),
+      "[precheck] MASTRA_LAUNCH_ENV_MISMATCH",
+    );
+  const found = findForbiddenEnv(env, expected);
   assert.equal(
     found.length,
     0,
@@ -173,7 +198,7 @@ export function assertNoOverlappingJobs(
 }
 
 /**
- * 測定の Electron の env を組む（純関数）。bus・runtime dir は隔離したもの（busAddress・xdgDir）だけで、
+ * 測定の Electron の env を組む。bus・runtime dir は隔離したもの（busAddress・xdgDir）だけで、
  * 起動した人の本物の session の env（key の復号の helper にだけ渡す。real-env.mjs）は入れない。
  * plainTextRunRoot を渡したとき（本測定の B）に限り、safeStorage の basic_text を認める上書き
  * （electron-observer-b.mjs）の条件の env を立てる。
@@ -195,7 +220,7 @@ export function buildMeasureElectronEnv({
     !(plainTextRunRoot && blockDispatch),
     "[precheck] PLAIN_TEXT_KEYSTORE_AND_DISPATCH_BLOCK_EXCLUSIVE",
   );
-  return electronEnv({
+  const base = {
     ELECTRON_RENDERER_URL: rendererUrl,
     GRIMODEX_USER_DATA_DIR: userData,
     GRIMODEX_NODE_PATH: native,
@@ -210,6 +235,13 @@ export function buildMeasureElectronEnv({
         }
       : {}),
     ...(blockDispatch ? { GRIMODEX_IDL_BLOCK_DISPATCH: "1" } : {}),
+  };
+  if (!plainTextRunRoot && !blockDispatch) return electronEnv(base);
+  return electronEnv({
+    ...base,
+    CI: "true",
+    [MASTRA_AGENT_TURN_CI_OWNER_TOKEN_ENV]: MASTRA_AGENT_TURN_CI_OWNER_TOKEN,
+    [MASTRA_AGENT_TURN_CI_NONCE_ENV]: randomUUID(),
   });
 }
 
@@ -336,11 +368,11 @@ export function sameBuildProvenance(a, b) {
 export async function evaluateMain(
   app,
   fn,
-  { attempts = 3, delayMs = 300, onRetry = () => undefined } = {},
+  { attempts = 3, delayMs = 300, onRetry = () => undefined, arg } = {},
 ) {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await app.evaluate(fn);
+      return await app.evaluate(fn, arg);
     } catch (error) {
       const retryable =
         error instanceof Error &&
@@ -393,15 +425,14 @@ export async function runCell({
   // 宛先の標本（Electron の起動後に作る）。egressPolicy（実測定の許可リスト）があれば許可リスト以外を、
   // 無ければ loopback 以外をすべて数える。
   let egressSampler = null;
-  let firstProvenance = null;
   let sampler;
   let app;
   // 落ちた段の印（定型の token だけ。cell.failedPhase に残す。原因を後から読むため）。
   let phase = "setup";
   let pageRef = null;
   let evalRetries = 0;
-  const evalMain = (fn) =>
-    evaluateMain(app, fn, { onRetry: () => evalRetries++ });
+  const evalMain = (fn, arg) =>
+    evaluateMain(app, fn, { arg, onRetry: () => evalRetries++ });
   const started = Date.now();
   // kill されたとき（finally が走らない）も、隔離 userData の key と workRoot を消す。
   assert.ok(
@@ -425,7 +456,7 @@ export async function runCell({
   try {
     // build 物の出所が今の HEAD の source と一致すること（F2 の R2）。満たさなければ Electron を起動しない。
     // 照合の結果の全体（guard の file の path を含む）は比べるためだけに持ち、records には件数と digest だけを残す。
-    firstProvenance = d.assertBuildProvenance({ root: d.root });
+    const firstProvenance = d.assertBuildProvenance({ root: d.root });
     cell.buildProvenance = provenanceForRecord(firstProvenance);
     writeFileSync(
       path.join(userData, "legacy-keyring-migration-v1.json"),
@@ -461,8 +492,8 @@ export async function runCell({
     );
     // 本測定の B（plainTextKeyStore）は、basic_text の safeStorage を認める上書き（§17.6）を包んだ起動 script を使う。
     // 乾いた実行（blockDispatch）は、AI の外向きの命令を main の入口で拒否する層を包んだ同じ起動 script を使う。
-    const observer =
-      plainTextKeyStore || blockDispatch
+    const measureB = plainTextKeyStore || blockDispatch;
+    const observer = measureB
       ? path.join(import.meta.dirname, "electron-observer-b.mjs")
       : path.join(
           d.root,
@@ -490,7 +521,12 @@ export async function runCell({
       plainTextRunRoot: plainTextKeyStore ? runRoot : "",
       blockDispatch,
     });
-    assertNoFakeAiEnv(env);
+    const expected = measureB
+      ? Object.fromEntries(
+          MASTRA_AGENT_TURN_CI_ENV_NAMES.map((name) => [name, env[name]]),
+        )
+      : null;
+    assertNoFakeAiEnv(env, expected);
     phase = "launch";
     app = await d.launchElectron({
       args: [
@@ -505,20 +541,57 @@ export async function runCell({
       timeout: 60000,
     });
     // main の process.env にも偽 AI の env が無いこと（件数だけ）。
-    const mainEnv = await evalMain(() => ({
-      names: Object.keys(process.env),
-      rustLog: process.env.RUST_LOG ?? "",
-      nodeOptions: process.env.NODE_OPTIONS ?? "",
-    }));
-    assertNoFakeAiEnv({
-      ...Object.fromEntries(mainEnv.names.map((n) => [n, "1"])),
-      ...(mainEnv.names.includes("RUST_LOG")
-        ? { RUST_LOG: mainEnv.rustLog }
-        : {}),
-      ...(mainEnv.names.includes("NODE_OPTIONS")
-        ? { NODE_OPTIONS: mainEnv.nodeOptions }
-        : {}),
-    });
+    const mainEnv = await evalMain(
+      (_, names) => ({
+        names: Object.keys(process.env),
+        rustLog: process.env.RUST_LOG ?? "",
+        nodeOptions: process.env.NODE_OPTIONS ?? "",
+        seam: Object.fromEntries(
+          names.map((name) => [name, process.env[name]]),
+        ),
+      }),
+      expected ? MASTRA_AGENT_TURN_CI_ENV_NAMES : [],
+    );
+    assertNoFakeAiEnv(
+      {
+        ...Object.fromEntries(mainEnv.names.map((n) => [n, "1"])),
+        ...mainEnv.seam,
+        ...(mainEnv.names.includes("RUST_LOG")
+          ? { RUST_LOG: mainEnv.rustLog }
+          : {}),
+        ...(mainEnv.names.includes("NODE_OPTIONS")
+          ? { NODE_OPTIONS: mainEnv.nodeOptions }
+          : {}),
+      },
+      expected,
+    );
+    if (plainTextKeyStore) {
+      const { defaultUserDataDirectories } = await tsImport(
+        "../../../electron/main/userData.ts",
+        import.meta.url,
+      );
+      const launch = await evalMain(({ app }) => ({
+        isPackaged: app.isPackaged,
+        userDataDir: app.getPath("userData"),
+        homeDir: app.getPath("home"),
+        appDataDir: app.getPath("appData"),
+        roundTrips: globalThis.idlMastraRoundTrips?.(),
+      }));
+      assert.ok(
+        launch.roundTrips === 0 &&
+          parseMastraAgentTurnCiSeam({
+            ...launch,
+            env: expected,
+            defaultUserDataDirs: () =>
+              defaultUserDataDirectories({
+                ...launch,
+                env,
+                platform: process.platform,
+              }),
+          }).active,
+        "[precheck] MASTRA_LAUNCH_UNVERIFIED",
+      );
+    }
     // 拒否する層は、要求したときだけ有効で、有効でなければ page を動かす前に止める（fail-closed。要求しないときは無いこと）。
     const dispatchBlockActive = await evalMain(
       () => globalThis.idlDispatchBlock?.active === true,
@@ -629,6 +702,10 @@ export async function runCell({
         ok: call.completed === true && call.ok === true,
       })),
     };
+    if (plainTextKeyStore)
+      cell.mastraRoundTrips = await evalMain(() =>
+        globalThis.idlMastraRoundTrips(),
+      );
     // 止めた命令の件数（名前ごと）と、send_chat_message にリハーサルの応答で答えた件数。本物の handler に届いた AI の命令は
     // 上の ipc に出るので、ここは含まれない。
     if (blockDispatch)

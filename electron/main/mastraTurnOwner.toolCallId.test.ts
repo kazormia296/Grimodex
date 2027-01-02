@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../shared/agentToolFailure.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
   parseMastraAgentTurnStartResult,
@@ -19,6 +20,7 @@ import {
   type NetworkGuard,
 } from "./mastra/agentModel.testSupport.js";
 import type { AgentWireArgs, AgentWireToolUse } from "./mastra/agentWire.js";
+import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 
 const ui = vi.hoisted(() => ({
@@ -137,6 +139,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
           },
         ],
       }),
+    abortChatStream: async () => true,
     sendAgentMessage: async (args: AgentWireArgs) => {
       const turn: readonly AgentWireToolUse[] = options.responses
         ? (options.responses[sends.length] ?? [])
@@ -161,6 +164,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
     sessionWorkMain: options.sessionPlan?.sessionWorkMain,
   } as unknown as NapiBackendLike;
   const owner = createMastraTurnOwner({
+    approval: approvalFixture().approval,
     open: true,
     backend,
     appVersion: "test",
@@ -204,6 +208,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
       turnId,
       projectId,
       chatSessionId: "chat",
+      projectLoaded: true,
       writerSessionId: "writer",
       currentSceneId: "scene",
       chatMessageId: "message",
@@ -554,6 +559,21 @@ it("sends started and finished with the provider ID for each read after a write"
 });
 
 it.each(["ask_user", "apply_ai_tree_plan"] as const)(
+  "%s：引数を読めなかった呼び出しは、画面に何も出さずに断る",
+  async (name) => {
+    const unreadable = { id, name, input: {}, inputUnreadable: true };
+    const h = fixture([unreadable]);
+    const loop = await h.run();
+    expect(h.sendQuestion).not.toHaveBeenCalled();
+    expect(loop.toolCallRecords).toMatchObject([
+      { name, resultSummary: TOOL_INPUT_NOT_OBJECT_MESSAGE },
+    ]);
+    expect(h.sends).toHaveLength(2);
+    expect(JSON.stringify(h.sends)).not.toContain("inputUnreadable");
+  },
+);
+
+it.each(["ask_user", "apply_ai_tree_plan"] as const)(
   "%s: the renderer responds to separate UUIDs with the same provider ID",
   async (name) => {
     const { registerMastraAgentTurnResponder } = await vi.importActual<{
@@ -573,7 +593,7 @@ it.each(["ask_user", "apply_ai_tree_plan"] as const)(
               { question: `Q${i}`, kind: "single", options: ["A", "B"] },
             ],
           }
-        : { kind: "scaffold", ops: [{ op: "create" }] },
+        : scaffold,
     }));
     const outputs = [1, 2].map((i) =>
       ask
@@ -625,7 +645,7 @@ it.each(["ask_user", "apply_ai_tree_plan"] as const)(
     const unregister = await registerMastraAgentTurnResponder(
       turnId,
       () => {},
-      {},
+      { getSessionId: () => "session-1" },
     );
     try {
       const loop = await h.run();

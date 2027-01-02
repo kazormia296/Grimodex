@@ -5,8 +5,9 @@ import { treeNodes } from "../db/schema.js";
 import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { cmpKeys } from "../features/tree/fractionalIndex.js";
 import { orderNodesInReadingOrder } from "../features/tree/treeReadingOrder.js";
-import { prosemirrorToText } from "../lib/prosemirror.js";
+import { prosemirrorToSceneText } from "../lib/prosemirror.js";
 import { requireCoreProjectId } from "./readContext.js";
+import { readDocMentionNames } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
 
 /**
@@ -331,7 +332,8 @@ export async function getScene(
     scene.version === undefined
       ? await ctx.body.readSceneBody(id)
       : (scene.content ?? "");
-  const markdown = prosemirrorToText(rawContent);
+  const names = await readDocMentionNames(ctx, projectId, [rawContent]);
+  const markdown = prosemirrorToSceneText(rawContent, names);
   const content = { id, title: scene.title, content: markdown };
   const json = JSON.stringify(content);
   return {

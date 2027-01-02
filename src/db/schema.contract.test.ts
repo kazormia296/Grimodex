@@ -58,8 +58,15 @@ const RUST_ONLY_TABLES = new Set([
   "session_work_task_links",
   "narrative_structure_health_findings",
   "narrative_structure_health_changes",
+  "narrative_author_orders",
+  "narrative_codex_context_texts",
+  "narrative_codex_context_clear_marks",
   "codex_state_changes",
   "codex_state_captures",
+  "trash_link_snapshots",
+  "trash_pending_links",
+  "trash_restored_ids",
+  "plot_thread_plans",
   "chronicle_date_migration_events",
   "fts_meta",
   "codex_fts",
@@ -421,7 +428,9 @@ describe("schema contract", () => {
 
     expect(rustOnlyTableNames).toEqual([...RUST_ONLY_TABLES].sort());
     expect(
-      contractTableNames.filter((name) => !RUST_ONLY_TABLES.has(name)),
+      contractTableNames.filter(
+        (name) => name === "plot_thread_plans" || !RUST_ONLY_TABLES.has(name),
+      ),
     ).toEqual(drizzleTableNames);
 
     for (const [tableName, table] of Object.entries(drizzleTables)) {

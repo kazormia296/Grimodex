@@ -1,5 +1,7 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
+import { childLines, detailReference } from "../../chatSendContext";
+import { copyBodySource } from "../chatBodySources";
 import type { CodexContextEntry, CodexEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -39,7 +41,11 @@ import {
 } from "@/features/tree/treeStore";
 import type { Snippet } from "@/features/snippets/api";
 // 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import {
+  readSnippetBodyForAi,
+  readSnippetMentionIdsForAi,
+} from "@/features/trash-bin/snippetBodyReader";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -53,9 +59,12 @@ import {
   type ProjectContext,
 } from "../../contextBuilder";
 import type { NonSceneTurnContextRequest } from "../turnContextRequest";
+import type { ChatScope } from "@/features/chat/chatScope";
 import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
+import type { ChatSummary } from "../../chatTypes";
+import { collectConversationSummary } from "./conversationSummarySource";
 import {
   assertCodexContextModes,
   CodexContextReadError,
@@ -115,6 +124,9 @@ export interface CodexScopeBlocks {
 
 export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
+  completeSceneBodies?: (
+    context: NonSceneContextCollection,
+  ) => Promise<ReadonlySet<string>>;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexEntriesByIds: (
@@ -141,6 +153,7 @@ export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   listPinnedSnippets: (
     sessionId: string,
   ) => Promise<PinnedSnippetEntryWithData[]>;
+  listSummaries: (sessionId: string) => Promise<ChatSummary[]>;
   listContextDetails: (entryIds: string[]) => Promise<
     Array<{
       entryId: string;
@@ -184,6 +197,7 @@ export function createNonSceneContextSourceDeps(
     buildAggregatedScene: async () => null,
     listPinnedCodex: async () => [],
     listPinnedSnippets: async () => [],
+    listSummaries: async () => [],
     listContextDetails: async () => [],
     loadMapBoardMarkdown: async () => undefined,
     ...overrides,
@@ -253,12 +267,12 @@ function buildChildrenCtxForEntry(
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
   exposure?: InjectionExposureEvidence,
   focusMark?: (mark: string) => void,
-): string | undefined {
+) {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
   const budget = computeChildrenTokenBudget(preset, l4Budget);
   if (budget <= 0) return undefined;
-  const lines: string[] = [];
+  const lines = new Map<string, string>();
   let usedTokens = 0;
   const childIds =
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
@@ -282,14 +296,16 @@ function buildChildrenCtxForEntry(
     if (resolvedSummary.summaryUnreadable && includeSummary)
       focusMark?.(summary);
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
-    lines.push(line);
+    lines.set(descendant.id, line);
     usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     if (exposure && focusMark) exposure.focusChildren = childIds;
     else exposure?.children.set(entry.id, childIds);
   }
-  return lines.join("\n") || undefined;
+  return lines.size
+    ? { childrenContext: [...lines.values()].join("\n"), [childLines]: lines }
+    : undefined;
 }
 
 async function enrichWithCustomDetails<T extends CodexContext>(
@@ -323,7 +339,13 @@ async function enrichWithCustomDetails<T extends CodexContext>(
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
     }
-    values.push({ fieldName: detail.fieldName, value });
+    values.push({
+      fieldName: detail.fieldName,
+      value,
+      ...(detail.fieldType === "codex_reference" && {
+        [detailReference]: effectiveValue,
+      }),
+    });
     byEntryId.set(detail.entryId, values);
   }
   return entries.map((entry) => {
@@ -454,7 +476,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     withChildren: false,
     ...(aliases ? { aliases } : {}),
     ...(tags ? { tags } : {}),
-    ...(childrenContext ? { childrenContext } : {}),
+    ...childrenContext,
     ...(activePhase ? { phaseLabel: activePhase.label } : {}),
   };
   selectedPinned = (
@@ -539,6 +561,31 @@ async function buildResolvedCodexScopeBlocks(input: {
   return { selectedPinned, relatedMentioned, relationExpanded };
 }
 
+export function scopeForInput(input: {
+  threadFocus: { threadId: string; title: string } | null;
+  chatScope: ChatScope;
+  scopeAnchorId: string | null;
+}): NonSceneTurnContextRequest["scope"] {
+  if (input.threadFocus) {
+    return {
+      kind: "thread",
+      threadId: input.threadFocus.threadId,
+      title: input.threadFocus.title,
+    };
+  }
+  if (input.chatScope === "folder" && input.scopeAnchorId) {
+    return { kind: "folder", folderId: input.scopeAnchorId };
+  }
+  if (input.chatScope === "project") return { kind: "project" };
+  if (input.chatScope === "codex" && input.scopeAnchorId) {
+    return { kind: "codex", entryId: input.scopeAnchorId };
+  }
+  if (input.chatScope === "snippet" && input.scopeAnchorId) {
+    return { kind: "snippet", snippetId: input.scopeAnchorId };
+  }
+  return { kind: "global" };
+}
+
 /**
  * 場面以外の文脈の時点。Codex の範囲は最新、今の場面があればその場面、無ければ基点。
  * 通常の文脈と、送る前の関係の道の確認は、この式で同じ時点を決める。
@@ -563,10 +610,6 @@ export async function collectNonSceneContext(
   deps: NonSceneContextSourceDeps,
 ): Promise<NonSceneContextCollection> {
   const diagnostics: ContextDiagnostic[] = [];
-  const mentionedScenes = await deps.loadMentionedScenes(
-    request.projectId,
-    request.mentionedSceneIds,
-  );
   const allNodes = [...request.sourceSnapshot.treeNodes];
   const foreignNode = allNodes.find(
     (node) => node.projectId !== request.projectId,
@@ -649,6 +692,10 @@ export async function collectNonSceneContext(
       resolvedIndexContexts.resolvedById,
       resolvedIndexContexts.phasesByEntry,
     );
+  const mentionedScenes = await deps.loadMentionedScenes(
+    request.projectId,
+    request.mentionedSceneIds,
+  );
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);
@@ -1095,7 +1142,7 @@ export async function collectNonSceneContext(
       children: withChildren ? children : undefined,
       ...(aliases ? { aliases } : {}),
       ...(tags ? { tags } : {}),
-      ...(childrenContext ? { childrenContext } : {}),
+      ...childrenContext,
       ...(activePhase ? { phaseLabel: activePhase.label } : {}),
     };
   };
@@ -1107,20 +1154,11 @@ export async function collectNonSceneContext(
     return context ? [context] : [];
   });
 
-  let pinnedSnippets: PinnedSnippetContext[] = [];
-  if (request.sessionId) {
-    const snippetItems = await deps.listPinnedSnippets(request.sessionId);
-    pinnedSnippets = snippetItems.map((snippet) => ({
-      id: snippet.id,
-      title: snippet.title,
-      content: readSnippetBody(snippet.content) || snippet.title,
-    }));
-  }
-  if (snippetAnchor) {
-    pinnedSnippets = pinnedSnippets.filter(
-      (snippet) => snippet.id !== snippetAnchor?.id,
-    );
-  }
+  const snippets = request.sessionId
+    ? (await deps.listPinnedSnippets(request.sessionId)).filter(
+        (s) => s.id !== snippetAnchor?.id,
+      )
+    : [];
 
   const explicitlyVisibleIds = new Set([
     ...visiblePinnedIds,
@@ -1245,7 +1283,7 @@ export async function collectNonSceneContext(
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
-    return childrenContext ? { ...context, childrenContext } : context;
+    return childrenContext ? { ...context, ...childrenContext } : context;
   });
   const globalCodexEntries = await enrichWithCustomDetails(
     globalWithChildren,
@@ -1266,6 +1304,7 @@ export async function collectNonSceneContext(
     mapIdentityEligibleIndexEntries,
     { effectiveIndexEntries, excludedAutoIds },
   );
+  let activeSnippet: Snippet | undefined;
   let activeTabContent: BuildSystemPromptInput["activeTabContent"];
   try {
     if (visibleActiveTabCodexId) {
@@ -1292,17 +1331,11 @@ export async function collectNonSceneContext(
         request.scope.snippetId === request.activeTab.nodeId
       )
     ) {
-      const snippet = await deps.getSnippet(
+      activeSnippet = await deps.getSnippet(
         request.projectId,
         request.activeTab.nodeId,
       );
-      if (snippet) {
-        activeTabContent = {
-          type: "snippet",
-          title: snippet.title,
-          content: readSnippetBody(snippet.content) || snippet.title,
-        };
-      } else {
+      if (!activeSnippet) {
         diagnostics.push({
           source: "active-tab",
           severity: "warning",
@@ -1322,6 +1355,28 @@ export async function collectNonSceneContext(
     });
     activeTabContent = undefined;
   }
+  const names = await visibleMentionNames(
+    [...snippets, activeSnippet, snippetAnchor].flatMap((s) =>
+      readSnippetMentionIdsForAi(s?.content),
+    ),
+    indexEntries,
+    request.projectId,
+    [request.activeSceneId.trim() || null],
+  );
+  const pinnedSnippets: PinnedSnippetContext[] = snippets.map((snippet) => ({
+    id: snippet.id,
+    title: snippet.title,
+    content: readSnippetBodyForAi(snippet.content, names) || snippet.title,
+  }));
+  if (activeSnippet) {
+    activeTabContent = {
+      type: "snippet",
+      title: activeSnippet.title,
+      content:
+        readSnippetBodyForAi(activeSnippet.content, names) ||
+        activeSnippet.title,
+    };
+  }
   let focusSubject: BuildSystemPromptInput["focusSubject"];
   let scopeAnchor: NonSceneScopeAnchor | null = null;
   if (request.scope.kind === "thread") {
@@ -1330,6 +1385,7 @@ export async function collectNonSceneContext(
       name: request.scope.title,
       body: aggregatedScene?.content ?? "",
     };
+    if (aggregatedScene) copyBodySource(aggregatedScene, focusSubject);
   } else if (codexBlocks?.selectedPinned) {
     focusSubject = { kind: "codex", entry: codexBlocks.selectedPinned };
     scopeAnchor = {
@@ -1341,7 +1397,7 @@ export async function collectNonSceneContext(
     focusSubject = {
       kind: "snippet",
       name: snippetAnchor.title,
-      body: readSnippetBody(snippetAnchor.content),
+      body: readSnippetBodyForAi(snippetAnchor.content, names),
     };
     scopeAnchor = {
       kind: "snippet",
@@ -1350,13 +1406,19 @@ export async function collectNonSceneContext(
     };
   }
 
-  await recheckCodexContextModes(
-    request.projectId,
-    reads,
-    temporalAnchor,
-    deps,
+  const explicitIds = new Set([
+    ...selectionReasonById.keys(),
+    ...manualDirectChildIds,
+  ]);
+  if (focusSubject?.kind === "codex") explicitIds.add(focusSubject.entry.id);
+  if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
+  const conversationSummary = await collectConversationSummary(
+    request,
+    deps.listSummaries,
+    diagnostics,
+    contextDecisions,
   );
-  return {
+  const context: NonSceneContextCollection = {
     promptInput: {
       approvedCodexRanker,
       scene:
@@ -1390,6 +1452,7 @@ export async function collectNonSceneContext(
         request.sessionStableContextInitialized === true,
       focusSubject,
       activeTabContent,
+      conversationSummary,
       lang: project?.language ?? "ja",
       mapBoardMarkdown,
       mapBoardId:
@@ -1404,4 +1467,18 @@ export async function collectNonSceneContext(
     chapterOutlines: scopeOutlines,
     diagnostics,
   };
+  const bodyIds = await deps.completeSceneBodies?.(context);
+  if (temporalAnchor.kind !== "latest") {
+    for (const id of bodyIds ?? [])
+      if (!reads.has(id)) reads.set(id, new Set());
+  }
+  await recheckCodexContextModes(
+    request,
+    reads,
+    temporalAnchor,
+    deps,
+    explicitIds,
+    temporalAnchor.kind === "latest" ? bodyIds : undefined,
+  );
+  return context;
 }

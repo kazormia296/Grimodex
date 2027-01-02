@@ -427,6 +427,12 @@ export const AI_AUDIT_RENDERER_CALLSITES: readonly AiAuditRendererCallsite[] = [
     auditProperty: "pathId",
   },
   {
+    pathId: "codex_relation_classify",
+    sourceRef: "src/features/codex/relationClassify/classifyRelations.ts",
+    dispatchCall: "sendChatMessageWithThinking",
+    auditProperty: "pathId",
+  },
+  {
     pathId: "map_branch",
     sourceRef: "src/features/map/mapAiApi.ts",
     dispatchCall: "invokeSingleShotChat",
@@ -633,7 +639,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "synopsis:",
-    note: "本番ビルダー chatApi.buildSynopsisFromContentPrompt + runLiveSingleShot。非空テキストを assert。",
+    note: "本番ビルダー chatApi.buildSynopsisFromContentPrompt + runLiveSingleShot。非空テキストを assert。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "session_title",
@@ -648,7 +654,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "session_title:",
-    note: "本番ビルダー chatApi.buildSessionTitlePrompt + runLiveSingleShot。",
+    note: "本番ビルダー chatApi.buildSessionTitlePrompt + runLiveSingleShot。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "memory_observer",
@@ -708,7 +714,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "summarization:",
-    note: "本番ビルダー summarization.buildPrompt（実 ChatMessage[]）+ runLiveSingleShot。",
+    note: "本番ビルダー summarization.buildPrompt（実 ChatMessage[]）+ runLiveSingleShot。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "foreshadow_audit_chapter",
@@ -723,7 +729,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "foreshadow.auditChapter:",
-    note: "本番ビルダー foreshadow.buildAuditChapterPrompt + 本番パーサ extractJsonObject。candidates 形を assert。",
+    note: "本番ビルダー foreshadow.buildAuditChapterPrompt + 本番パーサ extractJsonObject。candidates 形を assert。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "plot_thread_propose",
@@ -738,7 +744,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "plot_thread_propose:",
-    note: "本番ビルダー plotThread.buildProposePlotThreadsPrompt + 本番パーサ extractJsonObject。threads 形を assert。",
+    note: "本番ビルダー plotThread.buildProposePlotThreadsPrompt + 本番パーサ extractJsonObject。threads 形を assert。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "chronicle_extract",
@@ -753,7 +759,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: chronicle_extract",
-    note: "Run surface / 旧一括抽出 façade。Stage AI は narrative_observation_extract / narrative_event_synthesize / narrative_structured_repair。cutover まで compatibility callsite を残す。",
+    note: "Run surface / 旧一括抽出 façade。Stage AI は narrative_observation_extract / narrative_event_synthesize / narrative_structured_repair。cutover まで compatibility callsite を残す。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_observation_extract",
@@ -769,7 +775,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_observation_extract",
-    note: "Window 単位の Event Observation。Source View ref（S0001…）のみ渡し、Project/Scene/Event DB ID は送らない。",
+    note: "Window 単位の Event Observation。Source View ref（S0001…）のみ渡し、Project/Scene/Event DB ID は送らない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_event_synthesize",
@@ -785,7 +791,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_event_synthesize",
-    note: "Cluster 単位の Event Hypothesis 合成。Observation ref と短い Evidence 表示のみ。",
+    note: "Cluster 単位の Event Hypothesis 合成。Observation ref と短い Evidence 表示のみ。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_entity_resolve",
@@ -801,7 +807,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_entity_resolve",
-    note: "Codex Entity Cluster の同定。不透明 Type／Entry Catalog Ref（T####／K####）と Source View Ref のみ渡し、実 DB Entry ID は送らない。",
+    note: "Codex Entity Cluster の同定。不透明 Type／Entry Catalog Ref（T####／K####）と Source View Ref のみ渡し、実 DB Entry ID は送らない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_relation_synthesize",
@@ -817,7 +823,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_relation_synthesize",
-    note: "Candidate Entity ペアの Relation Hypothesis 合成。Narrative Entity ID と Observation ref のみ。実 Codex Entry ID は送らない。",
+    note: "Candidate Entity ペアの Relation Hypothesis 合成。Narrative Entity ID と Observation ref のみ。実 Codex Entry ID は送らない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_state_synthesize",
@@ -833,7 +839,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_state_synthesize",
-    note: "State Track 統合。Narrative Entity ID と Observation ref のみ。実 Codex Entry ID は送らない。",
+    note: "State Track 統合。Narrative Entity ID と Observation ref のみ。実 Codex Entry ID は送らない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_phase_synthesize",
@@ -849,7 +855,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_phase_synthesize",
-    note: "Phase 境界ラベル提案。Persistence gate は決定的。実 Codex Phase / Entry ID は送らない。",
+    note: "Phase 境界ラベル提案。Persistence gate は決定的。実 Codex Phase / Entry ID は送らない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_detail_compose",
@@ -865,7 +871,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_detail_compose",
-    note: "Detail 値整形。dropdown は opaque optionRef のみ。clear≠inherit≠set を混同しない。",
+    note: "Detail 値整形。dropdown は opaque optionRef のみ。clear≠inherit≠set を混同しない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_temporal_attach",
@@ -881,7 +887,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_temporal_attach",
-    note: "時間表現の Attachment。候補 Temporal Node Ref のみ。実 Scene/Event ID・epoch day は送らない／採用しない。",
+    note: "時間表現の Attachment。候補 Temporal Node Ref のみ。実 Scene/Event ID・epoch day は送らない／採用しない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_temporal_synthesize",
@@ -897,7 +903,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_temporal_synthesize",
-    note: "時間関係候補。暦計算と STN Solver は決定的コード側。AI は関係候補のみ。",
+    note: "時間関係候補。暦計算と STN Solver は決定的コード側。AI は関係候補のみ。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_structured_repair",
@@ -913,7 +919,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_structured_repair",
-    note: "Observation／Synthesis の JSON 失敗時に最大 1 回だけ呼ぶ構造化修復 Path。",
+    note: "Observation／Synthesis の JSON 失敗時に最大 1 回だけ呼ぶ構造化修復 Path。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_plot_thread_synthesize",
@@ -929,7 +935,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_plot_thread_synthesize",
-    note: "Thread Development クラスタから 1 本のプロットスレッド候補（名前/種類/参加エンティティ）を提案。候補 Entity Ref のみ使用し、実 DB ID・PlotThreadCore の詳細構築は下流の決定的コンパイラが担う。",
+    note: "Thread Development クラスタから 1 本のプロットスレッド候補（名前/種類/参加エンティティ）を提案。候補 Entity Ref のみ使用し、実 DB ID・PlotThreadCore の詳細構築は下流の決定的コンパイラが担う。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_plot_development_classify",
@@ -945,7 +951,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_plot_development_classify",
-    note: "本文抜粋 1 箇所を ThreadAdvancement / materiality / centrality の固定語彙へ分類。決定的ゲート（shouldCreateMarkerCandidate 等）は変更しない。",
+    note: "本文抜粋 1 箇所を ThreadAdvancement / materiality / centrality の固定語彙へ分類。決定的ゲート（shouldCreateMarkerCandidate 等）は変更しない。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_plot_marker_assign",
@@ -961,7 +967,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_plot_marker_assign",
-    note: "決定的 assignMarkerRoles が確定した primaryPhase は変更せず、secondaryPhase / noteSuggestion のみを補う補助 Path。",
+    note: "決定的 assignMarkerRoles が確定した primaryPhase は変更せず、secondaryPhase / noteSuggestion のみを補う補助 Path。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_plot_relation_synthesize",
@@ -977,7 +983,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_plot_relation_synthesize",
-    note: "2 本のスレッド候補間の関係（branch/merge/intersection/dependency/causal-handoff）を提案。採否は決定的 evaluateThreadRelationGate が最終判定する。",
+    note: "2 本のスレッド候補間の関係（branch/merge/intersection/dependency/causal-handoff）を提案。採否は決定的 evaluateThreadRelationGate が最終判定する。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_foreshadow_signal_synthesize",
@@ -993,7 +999,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_foreshadow_signal_synthesize",
-    note: "本文抜粋 1 か所から setup 信号候補（種類/命題/関連 Entity Ref）を提案。決定的 foreshadowGates が最終採否。",
+    note: "本文抜粋 1 か所から setup 信号候補（種類/命題/関連 Entity Ref）を提案。決定的 foreshadowGates が最終採否。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_setup_payoff_link",
@@ -1009,7 +1015,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_setup_payoff_link",
-    note: "setup/payoff 信号ペアの bridgeKind と confidence を提案。reading-order gate は決定的コード側。",
+    note: "setup/payoff 信号ペアの bridgeKind と confidence を提案。reading-order gate は決定的コード側。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_foreshadow_global_reconcile",
@@ -1025,7 +1031,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_foreshadow_global_reconcile",
-    note: "スコープ内の ForeshadowThreadHypothesis 重複統合/除外を提案。bind proposal は proposalPlanner が決定的に生成。",
+    note: "スコープ内の ForeshadowThreadHypothesis 重複統合/除外を提案。bind proposal は proposalPlanner が決定的に生成。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_foreshadow_quality_evaluate",
@@ -1041,7 +1047,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_foreshadow_quality_evaluate",
-    note: "setup 強度/qualityIssue を評価。legacy deriveLabel との対応は lifecycle.ts が担う（critical_weak ≈ seeded + too-subtle）。",
+    note: "setup 強度/qualityIssue を評価。legacy deriveLabel との対応は lifecycle.ts が担う（critical_weak ≈ seeded + too-subtle）。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_role_classify",
@@ -1057,7 +1063,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_role_classify",
-    note: "Generic import: head/middle/tail サンプルから resource semantic role を分類。",
+    note: "Generic import: head/middle/tail サンプルから resource semantic role を分類。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_document_partition",
@@ -1073,7 +1079,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_document_partition",
-    note: "Generic import: blockId 一覧から manuscript partition proposal を生成。",
+    note: "Generic import: blockId 一覧から manuscript partition proposal を生成。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_custom_extract",
@@ -1089,7 +1095,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_custom_extract",
-    note: "Generic import: GenericExtractionSchema に従い表データから構造化レコードを抽出。",
+    note: "Generic import: GenericExtractionSchema に従い表データから構造化レコードを抽出。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_record_reconcile",
@@ -1105,7 +1111,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_record_reconcile",
-    note: "Generic import: 構造レコード候補の重複統合グループを提案。",
+    note: "Generic import: 構造レコード候補の重複統合グループを提案。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "foreshadow_propose_past_setups",
@@ -1120,7 +1126,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "foreshadow.proposePastSetups:",
-    note: "本番ビルダー foreshadow.buildProposePastSetupsPrompt + extractJsonObject。",
+    note: "本番ビルダー foreshadow.buildProposePastSetupsPrompt + extractJsonObject。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "foreshadow_evaluate_setup_strength",
@@ -1135,7 +1141,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "foreshadow.evaluateSetupStrength:",
-    note: "本番ビルダー foreshadow.buildEvaluateSetupStrengthPrompt + 本番パーサ safeParseAiEvaluation。",
+    note: "本番ビルダー foreshadow.buildEvaluateSetupStrengthPrompt + 本番パーサ safeParseAiEvaluation。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "beat_role",
@@ -1150,7 +1156,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "beat_role:",
-    note: "本番ビルダー inferMentionRoles.buildPrompt + extractJsonObject。results[].role を assert。",
+    note: "本番ビルダー inferMentionRoles.buildPrompt + extractJsonObject。results[].role を assert。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "codex_judgment",
@@ -1165,7 +1171,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: CANDIDATE_JUDGMENT_TEST,
     testName: "codex candidate judgment live E2E",
-    note: "本番ビルダー codexJudgment.buildCandidateJudgmentPrompt + 本番パーサ parseJudgmentResponse + runLiveSingleShot。形態素×LLM の LLM 半分（種別分類/別名検出）を実モデルで検証。",
+    note: "本番ビルダー codexJudgment.buildCandidateJudgmentPrompt + 本番パーサ parseJudgmentResponse + runLiveSingleShot。形態素×LLM の LLM 半分（種別分類/別名検出）を実モデルで検証。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "codex_yomi",
@@ -1180,7 +1186,22 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: CODEX_YOMI_TEST,
     testName: "codex yomi estimation live E2E",
-    note: "本番ビルダー codexYomi.buildYomiEstimationPrompt + 本番パーサ parseYomiResponse + runLiveSingleShot。漢字表記のひらがな読み推定を実モデルで検証。",
+    note: "本番ビルダー codexYomi.buildYomiEstimationPrompt + 本番パーサ parseYomiResponse + runLiveSingleShot。漢字表記のひらがな読み推定を実モデルで検証。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+  },
+  {
+    id: "codex_relation_classify",
+    label: "関係の名前を分類する",
+    surface: "codex/relationClassify/classifyRelations.ts classifyRelations",
+    layer: "single-shot",
+    transport: "send_chat_message",
+    auditOwner: "renderer-single-shot",
+    captureLevel: "full-observable",
+    auditTestRef: SINGLE_SHOT_AUDIT_TEST,
+    auditTestName: "AI audit path: codex_relation_classify",
+    verifier: "contract",
+    testRef: "src/features/codex/relationClassify/classifyRelations.test.ts",
+    testName: "確認した関係名と分類名だけを指定の送り先に送る",
+    note: "分類の確認画面で選んだ名前を一度だけ送り、応答を関係ごとに照合する。",
   },
   {
     id: "map_branch",
@@ -1195,7 +1216,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "map_branch:",
-    note: "本番 buildSystemPrompt/buildUserPrompt + 本番パーサ parseCards。doc 形・枚数を assert。VS(意外性ノブ)有効時は VS-on/off の構造多様性(LLM盲検A/B)+語彙を比較計測。",
+    note: "本番 buildSystemPrompt/buildUserPrompt + 本番パーサ parseCards。doc 形・枚数を assert。VS(意外性ノブ)有効時は VS-on/off の構造多様性(LLM盲検A/B)+語彙を比較計測。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "tree_scaffold",
@@ -1210,7 +1231,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "js-live",
     testRef: SINGLE_SHOT_TEST,
     testName: "tree_scaffold:",
-    note: "本番 buildSystemPrompt/buildUserPrompt + 本番パーサ parseTreePlan。ops 配列・create op を assert。",
+    note: "本番 buildSystemPrompt/buildUserPrompt + 本番パーサ parseTreePlan。ops 配列・create op を assert。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "ab_chat",
@@ -1225,7 +1246,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: ab_chat",
-    note: "各 A/B 枠を独立 execution とし、slot 固有 provider/model/prompt variant を保存する。",
+    note: "各 A/B 枠を独立 execution とし、slot 固有 provider/model/prompt variant を保存する。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "ai_connection_test",

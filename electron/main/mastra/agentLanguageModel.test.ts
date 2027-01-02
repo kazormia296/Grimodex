@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import type { LanguageModel } from "ai";
 import type { MastraModelConfig } from "@mastra/core/llm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // env の固定の前に Mastra が読む値の対照用（固定で除かれることを確かめる）。load の前に置く。
 process.env.OPENAI_API_KEY = "sk-test-dummy-openai";
@@ -143,6 +143,7 @@ interface Harness {
 function harness(
   script: (AgentWireResponse | (() => AgentWireResponse))[],
   priorToolUses?: readonly AgentWireToolUse[],
+  malformedToolCalls?: Set<string>,
 ): Harness {
   const sends: AgentWireArgs[] = [];
   const signals: (AbortSignal | undefined)[] = [];
@@ -174,6 +175,7 @@ function harness(
     originalTools: TOOLS,
     priorToolUses,
     providerIdsBySdkId: priorToolUses ? undefined : new Map(),
+    malformedToolCalls,
     observeResponse(response) {
       observed.push(response);
     },
@@ -296,6 +298,8 @@ describe("境界（注入だけ・未配線）", () => {
     "agentLanguageModel.ts",
     "agentModelPolicy.ts",
     "agentWire.ts",
+    // 調べ役の loop は owner の配線（mastraResearchTool.ts）が値で読む。同じ検査を当てる。
+    "researchSubagentLoop.ts",
   ].map((file) => ({
     file,
     text: fs.readFileSync(path.join(HERE, file), "utf8"),
@@ -354,9 +358,18 @@ describe("境界（注入だけ・未配線）", () => {
         "./mastra/authorMemorySettings.js",
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
+      // 記憶の turn 所有者の生成（index.ts の配線の helper）。値は Native 側の owner（runtime を含まない、pure の import）。
+      "mastraMemoryOwnerWiring.ts": ["./mastra/memoryRuntimeOwner.js"],
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
       // 回の登録は、曖昧な結果の理由の型だけを読む（下で型だけであることを固定する）。
       "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
+      // 段 5：送信の結果の型だけを読む（wire の型の import は型だけ。下の検査で固定）。
+      "mastraChatStream.ts": ["./mastra/agentWire.js"],
+      // 調べ役の配線：規則（agentLoopRules）と loop の実体（researchSubagentLoop）を値で読む。
+      "mastraResearchTool.ts": [
+        "./mastra/agentLoopRules.js",
+        "./mastra/researchSubagentLoop.js",
+      ],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {
@@ -554,6 +567,7 @@ describe("provider の会計（usage）と stopReason", () => {
     ["model_context_window_exceeded", "length"],
     ["refusal", "content-filter"],
     ["pause_turn", "other"],
+    ["missing_terminal", "other"],
     ["something_new", "other"],
   ])(
     "stopReason %s → finishReason %s（raw は wire の値のまま）",
@@ -568,27 +582,49 @@ describe("provider の会計（usage）と stopReason", () => {
   );
 });
 
-describe("対象外の provider は明示のエラー（送信も audit もしない）", () => {
-  it.each([
-    "ollama",
-    "openai-compatible",
-    "sakana",
-    "ai-novelist",
-    "cli",
-    null,
-    "",
-  ])("provider=%j", async (provider) => {
-    const h = harness([endStep()]);
-    const agent = makeAgent(h);
-    await expect(
-      agent.generate(USER, {
+describe("通常の Agent の提供元", () => {
+  it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
+    "native を明示した回は %s に送る",
+    async (provider) => {
+      const h = harness([endStep()]);
+      const apiVariant = provider === "ai-novelist" ? "v1" : null;
+      await makeAgent(h).generate(USER, {
         ...AGENT_CALL_OPTIONS,
-        providerOptions: providerOptions({ provider }),
-      }),
-    ).rejects.toThrow(/does not support provider/);
-    expect(h.sends.length).toBe(0);
-    expect(h.audit.events.length).toBe(0);
-  });
+        providerOptions: providerOptions({
+          provider,
+          apiVariant,
+          resolvedToolProtocol: "native",
+        }),
+      });
+      expect(h.sends).toMatchObject([{ provider, apiVariant }]);
+    },
+  );
+
+  it.each([
+    ["ollama", null],
+    ["openai-compatible", null],
+    ["sakana", null],
+    ["ai-novelist", "v1"],
+    ["unknown-provider", null],
+    ["ai-novelist", null],
+    ["cli", null],
+    [null, null],
+    ["", null],
+  ])(
+    "プロトコル省略時は %j / %j を監査・送信前に断る",
+    async (provider, apiVariant) => {
+      const h = harness([endStep()]);
+      const agent = makeAgent(h);
+      await expect(
+        agent.generate(USER, {
+          ...AGENT_CALL_OPTIONS,
+          providerOptions: providerOptions({ provider, apiVariant }),
+        }),
+      ).rejects.toThrow(/does not support provider/);
+      expect(h.sends.length).toBe(0);
+      expect(h.audit.events.length).toBe(0);
+    },
+  );
 
   it("Mastra が足した設定・未宣言の tool・添付は黙って落とさず投げる", async () => {
     const prompt: CallOptions["prompt"] = [
@@ -665,6 +701,40 @@ describe("audit の順序と 1 回ずつ", () => {
     expect(h.audit.count("fail")).toBe(0);
   });
 
+  const withPath = "system\n<codex_entries>甲と乙は友人。</codex_entries>";
+  const prompt = (system: string): CallOptions["prompt"] => [
+    { role: "system", content: system },
+    { role: "user", content: [{ type: "text", text: "質問" }] },
+  ];
+
+  it("道を添えた回と外した回の監査には、送った文だけを残す", async () => {
+    const h = harness([endStep()]);
+    for (const system of [withPath, "system"]) {
+      await h.model.doGenerate({
+        prompt: prompt(system),
+        providerOptions: providerOptions(),
+      });
+      const {
+        auditContext: _audit,
+        chatMessageId: _id,
+        ...sent
+      } = h.sends.at(-1)!;
+      expect(sent.messages).toEqual([
+        { role: "system", content: system },
+        { role: "user", content: "質問" },
+      ]);
+      const begin = h.audit.events.findLast((event) => event.type === "begin");
+      expect(begin).toEqual({ type: "begin", request: sent });
+      expect(JSON.stringify(begin)).not.toMatch(
+        /丙|entry-[abc]|resendDropped|relationPath|notice14|送り直しには/,
+      );
+      if (system !== withPath)
+        expect(JSON.stringify(begin)).not.toMatch(/甲|乙/);
+    }
+    expect(h.audit.count("begin")).toBe(2);
+    expect(h.sends).toHaveLength(2);
+  });
+
   it("begin が失敗したら send しない", async () => {
     const h = harness([endStep()]);
     const failing = {
@@ -673,17 +743,43 @@ describe("audit の順序と 1 回ずつ", () => {
         throw new Error("begin boom");
       },
     };
+    const send = vi.fn(async () => endStep());
     const { model } = createAgentLanguageModel({
       originalTools: TOOLS,
       audit: failing,
-      send: async () => endStep(),
+      send,
     });
     await expect(
       model.doGenerate({
-        prompt: [{ role: "user", content: [{ type: "text", text: "x" }] }],
+        prompt: prompt(withPath),
         providerOptions: providerOptions(),
       }),
     ).rejects.toMatchObject({ kind: "audit-failed" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("dispatched が失敗したら send しない", async () => {
+    const h = harness([endStep()]);
+    const error = new Error("dispatched boom");
+    const failing = {
+      ...h.audit,
+      dispatched: async () => {
+        throw error;
+      },
+    };
+    const send = vi.fn(async () => endStep());
+    const { model } = createAgentLanguageModel({
+      originalTools: TOOLS,
+      audit: failing,
+      send,
+    });
+    await expect(
+      model.doGenerate({
+        prompt: prompt(withPath),
+        providerOptions: providerOptions(),
+      }),
+    ).rejects.toMatchObject({ origin: error });
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("complete が失敗したら投げる（成功扱いにしない）。signal は send に届く", async () => {
@@ -905,6 +1001,66 @@ describe("再試行しない", () => {
     expect(fixedGenerate).toBe(1);
     expect(fixedStream).toBe(1);
   }, 60_000);
+});
+
+describe("object でない道具の引数", () => {
+  const withInput = (id: string, input: unknown) =>
+    toolStep(id, {
+      blocks: [
+        { type: "tool_use", id, name: "search_events", input },
+        {
+          type: "tool_use",
+          id: `${id}-next`,
+          name: "search_events",
+          input: {},
+        },
+      ] as AgentWireResponse["blocks"],
+    });
+  const call = (h: Harness) =>
+    h.model.doGenerate({
+      providerOptions: providerOptions(),
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    });
+
+  it.each([[["a"]], ["a"], [1], [null]])(
+    "印の集合を渡した回は {} で受け、監査にも {} を書く：%j",
+    async (input) => {
+      const marks = new Set(["old"]);
+      const h = harness(
+        [withInput("bad", input), toolStep("bad")],
+        undefined,
+        marks,
+      );
+      const first = await call(h);
+      expect(
+        first.content.flatMap((part) =>
+          part.type === "tool-call" ? [[part.toolCallId, part.input]] : [],
+        ),
+      ).toEqual([
+        ["bad", "{}"],
+        ["bad-next", "{}"],
+      ]);
+      expect([...marks]).toEqual(["bad"]);
+      const completed = h.audit.events.find(({ type }) => type === "complete");
+      expect(completed).toMatchObject({
+        completion: {
+          response: { blocks: [{ id: "bad", input: {} }, { input: {} }] },
+        },
+      });
+      expect(h.observed[0]).toMatchObject({
+        blocks: [{ id: "bad", input: {} }, { input: {} }],
+      });
+      // 次の応答では作り直す。
+      await call(h);
+      expect([...marks]).toEqual([]);
+    },
+  );
+
+  it("印の集合を渡さない呼び手（1 往復の枠など）は、応答の失敗にする", async () => {
+    const h = harness([withInput("bad", ["a"])]);
+    await expect(call(h)).rejects.toThrow();
+    expect(h.order).toEqual(["begin", "dispatched", "send", "fail"]);
+  });
 });
 
 describe("stopReason が tool_use 以外のとき tool を実行しない（現行の loop と同じ）", () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Dialog,
@@ -9,10 +9,17 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { parseChatMessageMetadata, type ChatMessage } from "../chatTypes";
+import { pageMessageText } from "../page/pageMessageText";
 import { stripToolProtocol } from "../toolProtocol";
 import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
 import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
 import "./messageStopReasonTranslations";
+
+const ChatFigureTranscriptText = lazy(() =>
+  import("../figure/ChatFigureTranscriptText").then((module) => ({
+    default: module.ChatFigureTranscriptText,
+  })),
+);
 
 interface AccessibleChatTranscriptDialogProps {
   messages: readonly ChatMessage[];
@@ -78,7 +85,7 @@ export function AccessibleChatTranscriptDialog({
           {messages.map((message) => {
             const isAssistant = message.role === "assistant";
             const content = isAssistant
-              ? stripToolProtocol(message.content)
+              ? pageMessageText(message, stripToolProtocol(message.content))
               : message.content;
             const approvalTimedOut =
               isAssistant &&
@@ -100,6 +107,11 @@ export function AccessibleChatTranscriptDialog({
                         .join("\n")
                     : content}
                 </p>
+                {isAssistant && (
+                  <Suspense fallback={null}>
+                    <ChatFigureTranscriptText metadata={message.metadata} />
+                  </Suspense>
+                )}
               </li>
             );
           })}

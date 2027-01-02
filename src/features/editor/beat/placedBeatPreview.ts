@@ -1,7 +1,17 @@
 import type { Node as PMNode } from "@tiptap/pm/model";
+import { beatRubyBase, extractBeatTextFromNode } from "./listPlacedBeats";
 
 const MAX_BEATS = 8;
 const MAX_CHARS_PER_BEAT = 60;
+
+/**
+ * UTF-16 で max 単位（既定は MAX_CHARS_PER_BEAT）まで切る。境界がサロゲートペアの途中になる時は
+ * ペアの直前で切る（対を欠いた値は、版の復元の JSON 検証を通らない）。
+ */
+export function clipPreview(text: string, max = MAX_CHARS_PER_BEAT): string {
+  const splitsPair = (text.codePointAt(max - 1) ?? 0) > 0xffff;
+  return text.slice(0, max - (splitsPair ? 1 : 0));
+}
 
 /**
  * Walk a serialized ProseMirror document JSON and extract placed-beat
@@ -14,12 +24,14 @@ const MAX_CHARS_PER_BEAT = 60;
  */
 type PmNodeJson = {
   type?: string;
+  attrs?: Record<string, unknown>;
   text?: string;
   content?: PmNodeJson[];
 };
 
 function getInlineText(node: PmNodeJson | undefined): string {
   if (!node) return "";
+  if (node.type === "ruby") return beatRubyBase(node.attrs);
   if (typeof node.text === "string") return node.text;
   if (!Array.isArray(node.content)) return "";
   let out = "";
@@ -33,7 +45,7 @@ function walk(node: PmNodeJson | undefined, items: string[]): void {
     const raw = getInlineText(node).trim();
     if (raw) {
       const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
-      items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
+      items.push(clipPreview(normalized));
     }
     return; // don't descend into sceneBeat children
   }
@@ -63,10 +75,10 @@ export function extractPlacedBeatPreviewFromDoc(doc: PMNode): string {
   doc.descendants((node) => {
     if (items.length >= MAX_BEATS) return false;
     if (node.type.name === "sceneBeat") {
-      const raw = node.textContent.trim();
+      const raw = extractBeatTextFromNode(node, () => "").trim();
       if (raw) {
         const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
-        items.push(normalized.slice(0, MAX_CHARS_PER_BEAT));
+        items.push(clipPreview(normalized));
       }
       return false;
     }

@@ -83,6 +83,7 @@ it("keeps the summary out of the extracted audit archive", async () => {
       breakdown: { chat: 0, inlineAi: 0, beat: 0, orphanChat: 0, unknownAi: 0 },
     }),
     buildLegacyEvidence: async (id) => createEmptyLegacyEvidenceCollection(id),
+    readChronicleAiEvents: async () => [],
   };
   const result = await buildAiAuditBundle(projectId, {
     generatedAt,

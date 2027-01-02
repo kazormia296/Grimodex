@@ -1,7 +1,10 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { usePhaseStore } from "./phaseStore";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { attachWrittenVersion } from "./writtenVersion";
+import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
+import { debugLog } from "@/lib/debugLog";
 
 vi.mock("./phaseApi", () => ({
   listPhasesByEntry: vi.fn(),
@@ -10,6 +13,7 @@ vi.mock("./phaseApi", () => ({
   updatePhase: vi.fn(),
   getPhase: vi.fn(),
   deletePhase: vi.fn(),
+  deletePhaseWithReceipt: vi.fn(),
   listDetailOverridesByPhaseIds: vi.fn(),
   upsertDetailOverride: vi.fn(),
   deleteDetailOverride: vi.fn(),
@@ -45,18 +49,24 @@ const mockGetPhase = vi.mocked(phaseApi.getPhase);
 const mockDeletePhase = vi.mocked(phaseApi.deletePhase);
 const mockPatchPhaseAggregate = vi.mocked(phaseApi.patchPhaseAggregate);
 
-const mockPhase: CodexEntryPhase = {
-  id: "phase-1",
-  entryId: "entry-1",
-  anchorNodeId: "scene-1",
-  label: "フェーズ1",
-  summaryOverride: "変化後のsummary",
-  contentOverride: null,
-  contextModeOverride: null,
-  version: 0,
-  createdAt: "2026-01-01T00:00:00Z",
-  updatedAt: "2026-01-01T00:00:00Z",
-};
+const mockPhase = attachNativeMutationMetadata(
+  {
+    id: "phase-1",
+    entryId: "entry-1",
+    anchorNodeId: "scene-1",
+    label: "フェーズ1",
+    summaryOverride: "変化後のsummary",
+    contentOverride: null,
+    contextModeOverride: null,
+    version: 0,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  } satisfies CodexEntryPhase,
+  { maintenanceTransactionId: "phase-root-tx" },
+);
+
+const withReceipt = (phase: CodexEntryPhase, id = "phase-root-tx") =>
+  attachNativeMutationMetadata(phase, { maintenanceTransactionId: id });
 
 const mockOverride: CodexPhaseDetailOverride = {
   phaseId: "phase-1",
@@ -87,6 +97,12 @@ const mockScene: TreeNodeData = {
 describe("phaseStore", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(phaseApi.deletePhaseWithReceipt).mockImplementation(
+      async (...args) => ({
+        deleted: await phaseApi.deletePhase(...args),
+        maintenanceTransactionId: "phase-delete-tx",
+      }),
+    );
     useGlobalHistoryStore.getState().clear();
     useExternalWriteStore.getState().clear();
     usePhaseStore.getState().resetForProject();
@@ -172,7 +188,7 @@ describe("phaseStore", () => {
         .mockReturnValueOnce(oldList.promise)
         .mockReturnValueOnce(authoritativeList.promise);
       mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
-      mockCreatePhase.mockResolvedValue(created);
+      mockCreatePhase.mockResolvedValue(withReceipt(created));
 
       const load = usePhaseStore.getState().loadPhasesForEntry("entry-1");
       await usePhaseStore.getState().createPhase({
@@ -243,7 +259,7 @@ describe("phaseStore", () => {
         .mockReturnValueOnce(older.promise)
         .mockResolvedValue([saved]);
       mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
-      mockUpdatePhase.mockResolvedValue(saved);
+      mockUpdatePhase.mockResolvedValue(withReceipt(saved));
 
       const load = usePhaseStore.getState().loadPhasesForEntry("entry-1");
       await usePhaseStore
@@ -268,7 +284,63 @@ describe("phaseStore", () => {
     });
   });
 
+  describe("受領がない更新・削除", () => {
+    it("更新は一覧を反映し、履歴を積まない", async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { [mockPhase.entryId]: [mockPhase] },
+      });
+      mockUpdatePhase.mockResolvedValue({ ...mockPhase, label: "更新" });
+
+      await usePhaseStore
+        .getState()
+        .updatePhase(mockPhase.id, { label: "更新" });
+
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [{ ...mockPhase, label: "更新" }],
+      );
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    });
+
+    it("削除は一覧を更新し、履歴を積まない", async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { [mockPhase.entryId]: [mockPhase] },
+      });
+      vi.mocked(phaseApi.deletePhaseWithReceipt).mockResolvedValueOnce({
+        deleted: true,
+      });
+
+      await usePhaseStore.getState().deletePhase(mockPhase.id);
+
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [],
+      );
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+    });
+  });
+
   describe("createPhase", () => {
+    const createdPhase = attachWrittenVersion(
+      withReceipt({ ...mockPhase }),
+      mockPhase.version,
+    );
+
+    it("受領がない作成は一覧と通知を反映し、履歴を積まない", async () => {
+      const errorSpy = vi.spyOn(debugLog, "error");
+      mockCreatePhase.mockResolvedValue({ ...mockPhase });
+
+      await usePhaseStore.getState().createPhase({
+        entryId: mockPhase.entryId,
+        label: mockPhase.label,
+      });
+
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [expect.objectContaining({ id: mockPhase.id })],
+      );
+      expect(useGlobalHistoryStore.getState().past).toHaveLength(0);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      errorSpy.mockRestore();
+    });
+
     it("フェーズを作成してstoreに追加する", async () => {
       mockCreatePhase.mockResolvedValue(mockPhase);
 
@@ -309,9 +381,54 @@ describe("phaseStore", () => {
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
     });
 
+    it("再生の作成が来歴エラーなら、その error を投げて履歴を進めない", async () => {
+      const failure = new Error("restoration provenance rejected");
+      mockCreatePhase
+        .mockResolvedValueOnce(createdPhase)
+        .mockRejectedValueOnce(failure);
+      mockDeletePhase.mockResolvedValue(true);
+      await usePhaseStore.getState().createPhase({
+        entryId: mockPhase.entryId,
+        label: mockPhase.label,
+      });
+      await useGlobalHistoryStore.getState().undo();
+      await expect(useGlobalHistoryStore.getState().redo()).rejects.toBe(
+        failure,
+      );
+
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(useGlobalHistoryStore.getState().future).toEqual([]);
+      expect(usePhaseStore.getState().phasesByEntry[mockPhase.entryId]).toEqual(
+        [],
+      );
+    });
+
+    it.each([summaryDocFromPlain("文D"), '{"type": "doc"}'])(
+      "作成のやり直しは段階の概要の保存値をそのまま送る（%#）",
+      async (summaryOverride) => {
+        mockCreatePhase.mockResolvedValue(
+          attachWrittenVersion(
+            withReceipt({ ...mockPhase, summaryOverride }),
+            mockPhase.version,
+          ),
+        );
+        mockDeletePhase.mockResolvedValue(true);
+        await usePhaseStore.getState().createPhase({
+          entryId: mockPhase.entryId,
+          label: mockPhase.label,
+          summaryOverride: "入力",
+        });
+        await useGlobalHistoryStore.getState().undo();
+        await useGlobalHistoryStore.getState().redo();
+        expect(mockCreatePhase.mock.calls[1][0].summaryOverride).toBe(
+          summaryOverride,
+        );
+      },
+    );
+
     it("redo で元の createdAt と updatedAt を復元する", async () => {
       mockCreatePhase
-        .mockResolvedValueOnce(mockPhase)
+        .mockResolvedValueOnce(createdPhase)
         .mockImplementation(async (input) => ({
           ...mockPhase,
           id: input.id,
@@ -328,6 +445,7 @@ describe("phaseStore", () => {
 
       expect(mockDeletePhase).toHaveBeenCalledWith(mockPhase.id, {
         expectedVersion: mockPhase.version,
+        replay: { origin: "undo", originalTransactionId: "phase-root-tx" },
       });
       expect(mockCreatePhase).toHaveBeenNthCalledWith(
         2,
@@ -337,6 +455,7 @@ describe("phaseStore", () => {
           createdAt: mockPhase.createdAt,
           updatedAt: mockPhase.updatedAt,
         }),
+        { replay: { origin: "redo", originalTransactionId: "phase-root-tx" } },
       );
       expect(
         useExternalWriteStore.getState().reloadNonce[
@@ -351,19 +470,19 @@ describe("phaseStore", () => {
 
     it("create と後続 update を跨ぐ undo/redo でも再作成 token を伝播する", async () => {
       mockCreatePhase
-        .mockResolvedValueOnce(mockPhase)
+        .mockResolvedValueOnce(createdPhase)
         .mockImplementation(async (input) => ({
           ...mockPhase,
           id: input.id,
           version: input.version ?? 0,
         }));
-      let persisted = { ...mockPhase };
+      let persisted: CodexEntryPhase = { ...mockPhase };
       mockUpdatePhase.mockImplementation(async (_id, patch, options) => {
-        persisted = {
+        persisted = withReceipt({
           ...persisted,
           ...patch,
           version: options.baseVersion + 1,
-        };
+        });
         return persisted;
       });
       mockDeletePhase.mockResolvedValue(true);
@@ -380,6 +499,7 @@ describe("phaseStore", () => {
 
       expect(mockDeletePhase).toHaveBeenLastCalledWith(mockPhase.id, {
         expectedVersion: 2,
+        replay: { origin: "undo", originalTransactionId: "phase-root-tx" },
       });
 
       await useGlobalHistoryStore.getState().redo();
@@ -387,11 +507,15 @@ describe("phaseStore", () => {
 
       expect(mockCreatePhase).toHaveBeenLastCalledWith(
         expect.objectContaining({ id: mockPhase.id, version: 3 }),
+        { replay: { origin: "redo", originalTransactionId: "phase-root-tx" } },
       );
       expect(mockUpdatePhase).toHaveBeenLastCalledWith(
         mockPhase.id,
         { label: "更新済み" },
-        { baseVersion: 3 },
+        {
+          baseVersion: 3,
+          replay: { origin: "redo", originalTransactionId: "phase-root-tx" },
+        },
       );
     });
   });
@@ -424,7 +548,10 @@ describe("phaseStore", () => {
         const written = row.version;
         afterWrite?.();
         afterWrite = null;
-        return attachWrittenVersion({ ...row }, written);
+        return attachNativeMutationMetadata(
+          attachWrittenVersion({ ...row }, written),
+          { maintenanceTransactionId: "phase-root-tx" },
+        );
       });
       mockDeletePhase.mockImplementation(async (_id, opts) => {
         if (!row) return false;
@@ -623,7 +750,7 @@ describe("phaseStore", () => {
         phasesByEntry: { "entry-1": [mockPhase] },
       });
       const updated = { ...mockPhase, label: "更新済み" };
-      mockUpdatePhase.mockResolvedValue(updated);
+      mockUpdatePhase.mockResolvedValue(withReceipt(updated));
 
       const result = await usePhaseStore
         .getState()
@@ -673,19 +800,19 @@ describe("phaseStore", () => {
       usePhaseStore.setState({
         phasesByEntry: { "entry-1": [mockPhase] },
       });
-      let persisted = { ...mockPhase };
+      let persisted: CodexEntryPhase = { ...mockPhase };
       mockUpdatePhase.mockImplementation(async (_id, patch, options) => {
         if (options.baseVersion !== persisted.version) {
           throw new Error(
             `stale ${options.baseVersion}, current ${persisted.version}`,
           );
         }
-        persisted = {
+        persisted = withReceipt({
           ...persisted,
           ...patch,
           version: options.baseVersion + 1,
-        };
-        return persisted;
+        });
+        return attachWrittenVersion(persisted, persisted.version);
       });
 
       await usePhaseStore.getState().updatePhase("phase-1", { label: "更新A" });
@@ -792,11 +919,9 @@ describe("phaseStore", () => {
         phasesByEntry: { "entry-1": [{ ...mockPhase, version: 2 }] },
       });
       mockUpdatePhase
-        .mockResolvedValueOnce({
-          ...mockPhase,
-          label: "更新済み",
-          version: 3,
-        })
+        .mockResolvedValueOnce(
+          withReceipt({ ...mockPhase, label: "更新済み", version: 3 }),
+        )
         .mockRejectedValueOnce(new PhaseVersionConflictError("phase-1"));
 
       await usePhaseStore
@@ -808,7 +933,10 @@ describe("phaseStore", () => {
       expect(mockUpdatePhase).toHaveBeenLastCalledWith(
         "phase-1",
         { label: mockPhase.label },
-        { baseVersion: 3 },
+        {
+          baseVersion: 3,
+          replay: { origin: "undo", originalTransactionId: "phase-root-tx" },
+        },
       );
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(useGlobalHistoryStore.getState().future).toEqual([]);
@@ -850,9 +978,9 @@ describe("phaseStore", () => {
       });
       const updated = { ...mockPhase, label: "更新" };
       mockUpdatePhase
-        .mockResolvedValueOnce({ ...updated, version: 1 })
-        .mockResolvedValueOnce({ ...mockPhase, version: 42 })
-        .mockResolvedValueOnce({ ...updated, version: 43 });
+        .mockResolvedValueOnce(withReceipt({ ...updated, version: 1 }))
+        .mockResolvedValueOnce(withReceipt({ ...mockPhase, version: 42 }))
+        .mockResolvedValueOnce(withReceipt({ ...updated, version: 43 }));
       mockDeletePhase.mockResolvedValue(true);
       mockCreatePhase.mockResolvedValueOnce(
         attachWrittenVersion({ ...updated, version: 40 }, 40),
@@ -880,6 +1008,7 @@ describe("phaseStore", () => {
       ]);
       expect(mockDeletePhase).toHaveBeenLastCalledWith(mockPhase.id, {
         expectedVersion: 43,
+        replay: { origin: "redo", originalTransactionId: "phase-delete-tx" },
       });
     });
 
@@ -888,11 +1017,13 @@ describe("phaseStore", () => {
         phasesByEntry: { "entry-1": [mockPhase] },
       });
       mockDeletePhase.mockResolvedValue(true);
-      mockCreatePhase.mockImplementation(async (input) => ({
-        ...mockPhase,
-        id: input.id,
-        version: input.version ?? 0,
-      }));
+      mockCreatePhase.mockImplementation(async (input) =>
+        withReceipt({
+          ...mockPhase,
+          id: input.id,
+          version: input.version ?? 0,
+        }),
+      );
 
       await usePhaseStore.getState().deletePhase("phase-1");
       await useGlobalHistoryStore.getState().undo();
@@ -904,16 +1035,23 @@ describe("phaseStore", () => {
           createdAt: mockPhase.createdAt,
           updatedAt: mockPhase.updatedAt,
         }),
+        {
+          replay: { origin: "undo", originalTransactionId: "phase-delete-tx" },
+        },
       );
 
       await useGlobalHistoryStore.getState().redo();
       expect(mockDeletePhase).toHaveBeenLastCalledWith("phase-1", {
         expectedVersion: 1,
+        replay: { origin: "redo", originalTransactionId: "phase-delete-tx" },
       });
 
       await useGlobalHistoryStore.getState().undo();
       expect(mockCreatePhase).toHaveBeenLastCalledWith(
         expect.objectContaining({ id: mockPhase.id, version: 2 }),
+        {
+          replay: { origin: "undo", originalTransactionId: "phase-delete-tx" },
+        },
       );
       expect(
         useExternalWriteStore.getState().reloadNonce[

@@ -23,6 +23,10 @@ import {
   buildAgentRunAdoptBatch,
   type AgentRunAdoptLedger,
 } from "./agentRunAdoptBatch.js";
+import {
+  MASTRA_APPROVAL_TOOLS,
+  mastraApprovalArgsTooLarge,
+} from "./agentApprovalProtectedTools.js";
 import { bindAdoptedCreateDigest } from "./agentRunAdoptedCreateDigest.js";
 import {
   releaseApprovalWaits,
@@ -81,6 +85,14 @@ type RunBackend = Required<
     | "agentRunUpdateToolCall"
   >
 >;
+type DetachedWrite = () => Promise<string> | undefined;
+type DetachedBackend = Pick<
+  NapiBackendLike,
+  | "agentRunOpenDetachedApproval"
+  | "agentRunDecideDetachedApproval"
+  | "agentRunInvalidateDetachedApproval"
+  | "agentRunExpireDetachedApproval"
+>;
 type InterruptedReadBackend = Pick<
   NapiBackendLike,
   | "agentRunGetRunView"
@@ -108,7 +120,12 @@ type ResumeGate =
 
 interface InterruptedRunScope {
   isCurrent(): boolean;
-  isDriving(runId: string, chatSessionId: string, turnId: string): boolean;
+  isDriving(
+    runId: string,
+    chatSessionId: string,
+    turnId?: string,
+    interruptedVersion?: number,
+  ): boolean;
   needsStopReplay(runId: string, version: number): boolean;
   read(method: keyof InterruptedReadBackend, payload: unknown): Promise<string>;
   assertCloseAdmission(): void;
@@ -143,18 +160,20 @@ interface InterruptedRunScope {
   ): void;
   close(
     input: { runId: string; version: number } & (
-      | { status: "discarded" }
+      | { status: "discarded"; discardMode?: "replyOnly" | "unfinished" }
       | { status: "cancelled"; minActivityAgeSecs?: number }
     ),
   ): Promise<"discarded" | "finished">;
 }
 
 type Backend = RunBackend &
+  DetachedBackend &
   InterruptedReadBackend &
   Pick<
     NapiBackendLike,
     | "agentRunTouchActivity"
     | "agentRunDiscard"
+    | "agentRunDiscardUnfinished"
     | "agentRunWriteCheckpoint"
     | "agentRunClaim"
   > &
@@ -175,10 +194,28 @@ interface RunBinding extends RunKey {
   chatSessionId: string;
 }
 
+export interface MastraRunOrigin {
+  request: string;
+  activeSceneId: string | null;
+  effectiveSceneId: string | null;
+  language: "ja" | "en";
+  limits: AgentRunStartW0["limits"];
+}
+
+type InitialCheckpoint =
+  | ReturnType<typeof buildInitialAgentRunCheckpoint>
+  | {
+      checkpoint: { format: "mastra-resume-1"; origin: MastraRunOrigin };
+      digest: string;
+    };
+
 interface StartInput extends RunBinding {
   route: "legacy" | "mastra";
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
+  mastraOrigin?: MastraRunOrigin;
+  /** 回の開始時の記憶設定。Native の経路識別とは別に Main 内だけで使う。 */
+  mastraMemoryEnabled?: boolean;
   userMessageId: string;
   userMessage?: string;
   w0?: AgentRunStartW0;
@@ -197,14 +234,44 @@ interface ExecutionInput extends RunKey {
 interface ResponseInput extends ExecutionInput {
   chatMessageId: string;
   model: string;
-  toolUses: readonly { id: string; name: string; input: unknown }[];
+  toolUses: readonly {
+    id: string;
+    name: string;
+    input: unknown;
+    /** 引数を読めなかった呼び出し。台帳に載せず、回を再開できない扱いにする。 */
+    inputUnreadable?: boolean;
+  }[];
   responseBlocks?: readonly Readonly<Record<string, unknown>>[];
 }
 
+type StartFailure = "write_failed" | "conversation_busy" | "other";
 type StartResult =
   | { kind: "recorded"; runId: string }
   | { kind: "not_recording" }
-  | { kind: "unrecorded" };
+  | { kind: "unrecorded"; cause: StartFailure };
+
+class NativeStartError extends Error {
+  constructor(
+    code: string,
+    readonly startFailure: StartFailure,
+  ) {
+    super(code);
+  }
+}
+
+// 競合の相手は開始エラーから推測せず、送信側で未終了の行を照合する。
+function startFailure(message: unknown): StartFailure {
+  if (typeof message !== "string") return "other";
+  if (/^AGENT_RUN_UNFINISHED_SESSION_EXISTS(?:\s|$)/u.test(message))
+    return "conversation_busy";
+  if (
+    message === "database or disk is full" ||
+    message === "attempt to write a readonly database" ||
+    message === "AGENT_RUN_WRITE_FAILED"
+  )
+    return "write_failed";
+  return "other";
+}
 type ResponseResult =
   | "recorded"
   | "marked_not_resumable"
@@ -270,9 +337,20 @@ type WorkspaceRecovery =
       code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
     };
 
+function ledgerArgs(run: TrackedRun, name: string, input: unknown) {
+  if (run.route === "legacy") return input;
+  return run.mastraMemoryEnabled &&
+    MASTRA_APPROVAL_TOOLS.has(name) &&
+    !mastraApprovalArgsTooLarge(name, input)
+    ? input
+    : null;
+}
+
 interface TrackedRun {
   binding: RunBinding;
+  route: StartInput["route"];
   mastraMemoryTurn: boolean;
+  mastraMemoryEnabled: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   checkpoint?: {
@@ -283,6 +361,9 @@ interface TrackedRun {
   };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
+  /** run の状態の再読は、承認の書込みの成否の根拠にならない。 */
+  detachedApprovalFailed?: true;
+  detachedApprovalPending?: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
   resumeAck?: ResumeAck;
@@ -294,6 +375,7 @@ interface Operation {
   startFingerprint: string;
   assistantMessageId: string;
   ready: Promise<TrackedRun | undefined>;
+  startFailure?: StartFailure;
   run?: TrackedRun;
   resumeEndpoint?: ResumeEndpoint;
 }
@@ -515,16 +597,21 @@ export function createAgentRunRecorder({
 
   async function native<T>(
     scope: Workspace,
-    method: keyof RunBackend | "agentRunWriteCheckpoint" | "agentRunClaim",
+    method:
+      | keyof RunBackend
+      | "agentRunWriteCheckpoint"
+      | "agentRunClaim"
+      | DetachedWrite,
     payload: unknown,
     id: string,
   ): Promise<T> {
     assertAvailable(scope);
     let result: T;
     try {
-      const call = backend[method];
-      if (!call) throw new Error("AGENT_RUN_RECORDER_FAILED");
-      result = JSON.parse(await call.call(backend, payload)) as T;
+      const pending =
+        typeof method === "function" ? method() : backend[method]?.(payload);
+      if (!pending) throw new Error("AGENT_RUN_RECORDER_FAILED");
+      result = JSON.parse(await pending) as T;
     } catch (error) {
       const message = error instanceof Error ? error.message : error;
       if (
@@ -542,6 +629,9 @@ export function createAgentRunRecorder({
       const code = parseAgentRunErrorCode(error) ?? "AGENT_RUN_RECORDER_FAILED";
       const logId = /^[A-Za-z0-9_-]{1,64}$/u.test(id) ? id : "invalid_id";
       logger?.warn(`${logId} ${code}`);
+      if (method === "agentRunStart" || method === "agentRunStartSuperseding") {
+        throw new NativeStartError(code, startFailure(message));
+      }
       // eslint-disable-next-line preserve-caught-error -- The Native error can contain payload data.
       throw new Error(code);
     }
@@ -736,11 +826,36 @@ export function createAgentRunRecorder({
     return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
   }
 
+  function writeDetachedApproval<T extends AgentRunState = AgentRunState>(
+    runId: string,
+    expectedVersion: number,
+    write: DetachedWrite,
+    opening = false,
+  ): Promise<T> {
+    return fromPort(runId, (scope, run) =>
+      mutate(run, async () => {
+        if (opening) run.detachedApprovalPending = true;
+        const state = await native<T>(scope, write, undefined, runId);
+        if (
+          state.status !== "running" ||
+          !isAgentRunReadVersion(state.version) ||
+          state.version !== expectedVersion + 1
+        )
+          throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+        run.detachedApprovalPending = opening;
+        return save(run, state);
+      }).catch((error: unknown) => {
+        run.detachedApprovalFailed = true;
+        throw error;
+      }),
+    );
+  }
+
   async function startRun(
     scope: Workspace,
     input: StartInput,
     binding: RunBinding,
-    initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>,
+    initialCheckpoint: InitialCheckpoint,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
     if (input.mastraMemoryTurn && input.route !== "mastra")
@@ -800,7 +915,9 @@ export function createAgentRunRecorder({
     if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
     const run: TrackedRun = {
       binding,
+      route: input.route,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
+      mastraMemoryEnabled: input.mastraMemoryEnabled === true,
       persistenceKey: {
         projectId: binding.projectId,
         chatSessionId: binding.chatSessionId,
@@ -808,10 +925,11 @@ export function createAgentRunRecorder({
         assistantMessageId: payload.originAssistantMessageId,
       },
       state,
-      checkpoint: initialCheckpoint && {
-        value: initialCheckpoint.checkpoint,
-        step: 1,
-      },
+      // Mastra の段 0 以降の更新は記憶側の取引だけが行う。
+      checkpoint:
+        initialCheckpoint && "v" in initialCheckpoint.checkpoint
+          ? { value: initialCheckpoint.checkpoint, step: 1 }
+          : undefined,
       issuedProvenance: new Map(),
       dirty: false,
       pendingTransitions: 0,
@@ -1149,9 +1267,29 @@ export function createAgentRunRecorder({
     return interruptKnown(scope, reason, senderId);
   }
 
-  async function quiesce(scope: Workspace) {
+  async function quiesce(scope: Workspace, reason?: InterruptReason) {
     scope.quiescing = true;
     heartbeat?.stop();
+    if (reason === "app_shutdown") {
+      // 同じ回の先行書込みだけを待ち、他の回の処理で終了期限を使い切る前に閉じる。
+      // 一件の失敗で他の回の終了を打ち切らず、未確定の回は interruptKnown で再照合する。
+      await Promise.allSettled(
+        [...scope.runs.values()]
+          .filter(
+            (run) =>
+              run.detachedApprovalPending && run.state.status === "running",
+          )
+          .map((run) =>
+            scheduleRun(
+              scope,
+              run,
+              "transition",
+              () => interruptRun(scope, run, reason),
+              enqueue,
+            ),
+          ),
+      );
+    }
     while (scope.pending.size > 0) {
       await Promise.allSettled(scope.pending);
     }
@@ -1159,7 +1297,7 @@ export function createAgentRunRecorder({
 
   function interruptForSwitch(scope: Workspace, reason: InterruptReason) {
     releaseApprovalWaits(() => approvalRuns?.closeAll());
-    scope.switching ??= quiesce(scope)
+    scope.switching ??= quiesce(scope, reason)
       .then(() => {
         if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
         return isEnabled() ? interruptKnown(scope, reason) : [];
@@ -1384,14 +1522,30 @@ export function createAgentRunRecorder({
       const scope = workspace;
       return {
         isCurrent: () => scope === workspace && !scope.quiescing && isEnabled(),
-        isDriving: (runId, chatSessionId, turnId) =>
-          scope.runs.has(runId) ||
-          [...scope.operations.values()].some(
+        isDriving(runId, chatSessionId, turnId, interruptedVersion) {
+          // 会話の新規送信は、元の回の再開・破棄待ちにも割り込ませない。
+          if (
+            turnId === undefined &&
+            (scope.tails.has(runId) || scope.resumeCleanup.has(runId))
+          )
+            return true;
+          // 中断の受領後も runs に残る。Native と同じ版だと確かめた時だけ除く。
+          const run = scope.runs.get(runId);
+          if (
+            run &&
+            (run.state.status !== "interrupted" ||
+              run.state.version !== interruptedVersion ||
+              run.dirty ||
+              run.pendingTransitions > 0)
+          )
+            return true;
+          return [...scope.operations.values()].some(
             ({ binding, ready }) =>
               binding.chatSessionId === chatSessionId &&
-              binding.operationId === turnId &&
+              (turnId === undefined || binding.operationId === turnId) &&
               scope.pending.has(ready),
-          ),
+          );
+        },
         needsStopReplay: (runId, version) =>
           scope.stopReplays.get(runId) === version,
         read(method, payload) {
@@ -1545,7 +1699,9 @@ export function createAgentRunRecorder({
           const { user, assistant } = checkpoint.value.origin;
           const run: TrackedRun = {
             binding,
+            route: "legacy",
             mastraMemoryTurn: false,
+            mastraMemoryEnabled: false,
             state: { runId, version: expectedVersion + 1, status },
             persistenceKey: {
               projectId,
@@ -1613,12 +1769,21 @@ export function createAgentRunRecorder({
           assertAdmission(scope);
           const { runId, version, status } = input;
           const discard = status === "discarded";
-          const write = discard
-            ? backend.agentRunDiscard
-            : backend.agentRunFinishFinalizing;
+          const write = !discard
+            ? backend.agentRunFinishFinalizing
+            : input.discardMode === "unfinished"
+              ? backend.agentRunDiscardUnfinished
+              : backend.agentRunDiscard;
           if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
-          const payload =
-            discard || input.minActivityAgeSecs === undefined
+          const payload = discard
+            ? {
+                runId,
+                version,
+                ...(input.discardMode === "replyOnly"
+                  ? { replyOnly: true }
+                  : {}),
+              }
+            : input.minActivityAgeSecs === undefined
               ? { runId, version }
               : {
                   runId,
@@ -1852,6 +2017,7 @@ export function createAgentRunRecorder({
       const run = workspace.operations.get(operationKey(key))?.run;
       if (
         !run?.mastraMemoryTurn ||
+        run.detachedApprovalFailed ||
         run.dirty ||
         run.pendingTransitions > 0 ||
         (run.state.status !== "running" && run.state.status !== waiting) ||
@@ -1864,25 +2030,42 @@ export function createAgentRunRecorder({
     },
     async start(input) {
       const scope = workspace;
-      if (scope.quiescing) return { kind: "unrecorded" };
+      const refused = { kind: "unrecorded", cause: "other" } as const;
+      if (scope.quiescing) return refused;
       if (!isEnabled()) return { kind: "not_recording" };
       const { w0, userMessage } = input;
-      let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
-      if (w0 !== undefined) {
+      let initialCheckpoint: InitialCheckpoint;
+      if (input.mastraOrigin !== undefined) {
+        if (
+          input.route !== "mastra" ||
+          !input.mastraMemoryTurn ||
+          input.supersede !== undefined ||
+          w0 !== undefined
+        )
+          return refused;
+        const checkpoint = {
+          format: "mastra-resume-1" as const,
+          origin: structuredClone(input.mastraOrigin),
+        };
+        initialCheckpoint = {
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        };
+      } else if (w0 !== undefined) {
         if (
           input.route !== "legacy" ||
           input.mastraMemoryTurn ||
           input.supersede !== undefined ||
           userMessage === undefined
         ) {
-          return { kind: "unrecorded" };
+          return refused;
         }
         initialCheckpoint = buildInitialAgentRunCheckpoint({
           ...input,
           w0,
           userMessage,
         });
-        if (!initialCheckpoint) return { kind: "unrecorded" };
+        if (!initialCheckpoint) return refused;
       }
       const { senderId, operationId, projectId, chatSessionId } = input;
       const fields = {
@@ -1890,6 +2073,7 @@ export function createAgentRunRecorder({
         chatSessionId,
         route: input.route,
         mastraMemoryTurn: input.mastraMemoryTurn ?? false,
+        mastraMemoryEnabled: input.mastraMemoryEnabled === true,
         userMessageId: input.userMessageId,
         assistantMessageId: input.assistantMessageId,
         providerId: input.providerId,
@@ -1927,30 +2111,32 @@ export function createAgentRunRecorder({
                 pending.run = run;
                 return run;
               })
-              .catch(() => undefined),
+              .catch((error: unknown) => {
+                if (error instanceof NativeStartError)
+                  pending.startFailure = error.startFailure;
+                return undefined;
+              }),
           ),
         };
         operation = pending;
         scope.operations.set(key, operation);
       }
-      if (operation.startFingerprint !== startFingerprint) {
-        return { kind: "unrecorded" };
-      }
+      if (operation.startFingerprint !== startFingerprint) return refused;
       // 開始待ちの通知は元の結果を共有し、確定済みの checkpoint 付き開始だけ再確認する。
       const replay =
         initialCheckpoint !== undefined && !scope.pending.has(operation.ready);
       const run = await operation.ready;
+      if (scope !== workspace) return refused;
+      if (!run)
+        return { kind: "unrecorded", cause: operation.startFailure ?? "other" };
       if (
-        !run ||
-        scope !== workspace ||
-        (replay &&
-          (scope.runs.get(run.state.runId) !== run ||
-            run.dirty ||
-            run.pendingTransitions > 0 ||
-            !activeStatuses.has(run.state.status)))
-      ) {
-        return { kind: "unrecorded" };
-      }
+        replay &&
+        (scope.runs.get(run.state.runId) !== run ||
+          run.dirty ||
+          run.pendingTransitions > 0 ||
+          !activeStatuses.has(run.state.status))
+      )
+        return refused;
       return { kind: "recorded", runId: run.state.runId };
     },
 
@@ -1980,18 +2166,44 @@ export function createAgentRunRecorder({
               chatMessageId !== run.persistenceKey.assistantMessageId
             )
               return "failed";
-            const validToolUses = toolUses.filter(
+            const withValidId = toolUses.filter(
               ({ id }) =>
                 typeof id === "string" && id !== "" && id === id.trim(),
             );
+            const idsAreValid = withValidId.length === toolUses.length;
+            const validToolUses = withValidId.filter(
+              ({ inputUnreadable }) => !inputUnreadable,
+            );
+            const isActive = async () => {
+              await prepare(scope, run);
+              return (
+                toolUses.length === 0 || activeStatuses.has(run.state.status)
+              );
+            };
+            const markNotResumable = () =>
+              writeState(scope, run, "agentRunMarkNotResumable", {
+                runId: run.state.runId,
+                expectedStatus: run.state.status,
+                reason: "ledger_write_failed",
+              });
             const previous = scope.executions.get(executionId);
             if (previous?.run === run && previous.recorded) {
               scope.executions.set(executionId, { run, recorded: false });
             }
+            // 引数を読めない呼び出しは、道具の入口で断られて実行されない。台帳に載せない代わりに、
+            // 再開できない印を先に書く（追記の直後に止まっても、その回を再開の対象にしない）。
+            const markFirst =
+              idsAreValid && validToolUses.length !== toolUses.length;
+            if (markFirst) {
+              if (!(await isActive())) return "failed";
+              await markNotResumable();
+            }
             let result: ResponseResult = "recorded";
             let binding: ExecutionBinding | undefined;
             try {
-              if (validToolUses.length === 0) {
+              if (run.route === "mastra" && !idsAreValid) {
+                result = "marked_not_resumable";
+              } else if (validToolUses.length === 0) {
                 await prepare(scope, run);
                 await addAudit(scope, run, executionId);
               } else {
@@ -1999,7 +2211,7 @@ export function createAgentRunRecorder({
                   ({ id, name, input }): AgentRunLedgerEntry => ({
                     toolCallId: id,
                     name,
-                    canonicalArgs: input,
+                    canonicalArgs: ledgerArgs(run, name, input),
                     argsDigest:
                       toolInputDigest(name, input) ??
                       sha256Hex(canonicalJson(input)),
@@ -2022,24 +2234,16 @@ export function createAgentRunRecorder({
                 return "failed";
               }
               result =
-                validToolUses.length === 0 ? "failed" : "marked_not_resumable";
+                validToolUses.length === 0 && !markFirst
+                  ? "failed"
+                  : "marked_not_resumable";
             }
             if (
               result === "marked_not_resumable" ||
               validToolUses.length !== toolUses.length
             ) {
-              await prepare(scope, run);
-              if (
-                toolUses.length > 0 &&
-                !activeStatuses.has(run.state.status)
-              ) {
-                return "failed";
-              }
-              await writeState(scope, run, "agentRunMarkNotResumable", {
-                runId: run.state.runId,
-                expectedStatus: run.state.status,
-                reason: "ledger_write_failed",
-              });
+              if (!(await isActive())) return "failed";
+              if (!markFirst) await markNotResumable();
             }
             if (
               result !== "failed" &&
@@ -2241,7 +2445,17 @@ export function createAgentRunRecorder({
 
     forgetAll,
 
-    openApproval(input) {
+    openApproval({ detached, ...input }) {
+      if (detached) {
+        return writeDetachedApproval<
+          AgentRunState & { interactionVersion: number }
+        >(
+          input.runId,
+          input.expectedVersion,
+          () => backend.agentRunOpenDetachedApproval?.(input),
+          true,
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2255,7 +2469,17 @@ export function createAgentRunRecorder({
       );
     },
 
-    decideApproval({ expectedVersion, ...input }) {
+    decideApproval({ expectedVersion, detached, ...input }) {
+      if (detached) {
+        return writeDetachedApproval(input.runId, expectedVersion, () =>
+          backend.agentRunDecideDetachedApproval?.({
+            ...input,
+            runVersion: expectedVersion,
+            executionId: detached.executionId,
+            toolCallId: detached.toolCallId,
+          }),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2267,7 +2491,21 @@ export function createAgentRunRecorder({
       );
     },
 
-    invalidateApproval({ expectedVersion, outcome, ...input }) {
+    invalidateApproval({ expectedVersion, outcome, detached, ...input }) {
+      if (detached) {
+        const method =
+          outcome === "expired"
+            ? "agentRunExpireDetachedApproval"
+            : "agentRunInvalidateDetachedApproval";
+        return writeDetachedApproval(input.runId, expectedVersion, () =>
+          backend[method]?.({
+            ...input,
+            runVersion: expectedVersion,
+            executionId: detached.executionId,
+            toolCallId: detached.toolCallId,
+          }),
+        );
+      }
       return fromPort(
         input.runId,
         (scope, run) =>
@@ -2373,6 +2611,7 @@ export function createAgentRunRecorder({
       return {
         kind: "recorded",
         runId: run.state.runId,
+        chatSessionId: run.binding.chatSessionId,
         isCurrent: () =>
           scope === workspace &&
           !scope.quiescing &&
@@ -2380,6 +2619,11 @@ export function createAgentRunRecorder({
           scope.runs.get(run.state.runId) === run &&
           !run.interruptRequested &&
           matchesExecution(run),
+        recordDetachedApprovalFailure() {
+          run.detachedApprovalFailed = true;
+          if (activeStatuses.has(run.state.status)) run.dirty = true;
+          logger?.warn(`${run.state.runId} AGENT_RUN_RECORDER_FAILED`);
+        },
         async transact(op) {
           assertAdmission(scope, run);
           if (transactions.getStore()) {

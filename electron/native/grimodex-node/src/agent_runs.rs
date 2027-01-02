@@ -1,5 +1,6 @@
 //! Main-only AgentRun operations and the Native workspace owner lock.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use grimodex_db::agent_runs::{
     RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, ToolCommitEvidence,
     UnfinishedRun,
 };
+use grimodex_db::mastra_memory::{message_write_with_owner, MessageWriteCommand};
 use grimodex_db::Database;
 use napi::{Env, JsObject, Result};
 use napi_derive::napi;
@@ -24,6 +26,10 @@ use crate::{
     memory_task::{pending_memory_work, pending_workspace_work, run_memory_payload},
     Backend,
 };
+
+/// この process で作った owner の id。Backend が 1 つであることは Native では保証しないため、
+/// process 全体で 1 つだけ持つ。DB と log には書かない。
+static PROCESS_OWNER_IDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub(crate) struct WorkspaceOwner {
     path: PathBuf,
@@ -50,6 +56,10 @@ impl WorkspaceOwner {
             return Ok(Arc::clone(owner));
         }
         let id = uuid::Uuid::new_v4().to_string();
+        PROCESS_OWNER_IDS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+            .insert(id.clone());
         let lock = db_runs::try_lock_owner(path, &id)?;
         let owner = Arc::new(Self {
             path: path.to_path_buf(),
@@ -58,6 +68,16 @@ impl WorkspaceOwner {
         });
         *current = Some(Arc::clone(&owner));
         Ok(owner)
+    }
+
+    fn takeover_owner(&self, db: &Database, run_id: &str) -> anyhow::Result<String> {
+        let previous = row_owner(db, run_id)?;
+        // 閉鎖できなかった承認を、再開や置き換えで引き継がない。
+        anyhow::ensure!(
+            previous == self.id || db_runs::get_pending_approval(db, run_id)?.is_none(),
+            "AGENT_RUN_UNFINISHED_SESSION_EXISTS"
+        );
+        Ok(previous)
     }
 
     fn lock_foreign_owner(&self, id: &str) -> anyhow::Result<Option<File>> {
@@ -309,6 +329,7 @@ struct BeginFinalizingPayload {
 struct RunVersionPayload {
     run_id: String,
     version: i64,
+    reply_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -540,6 +561,40 @@ struct InvalidateApprovalPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DetachedApprovalPayload {
+    run_id: String,
+    run_version: i64,
+    interaction_id: String,
+    interaction_version: i64,
+    execution_id: String,
+    tool_call_id: String,
+}
+
+impl DetachedApprovalPayload {
+    fn with_owner<'a>(&'a self, owner: &'a str) -> db_runs::DetachedApproval<'a> {
+        db_runs::DetachedApproval {
+            run_id: &self.run_id,
+            owner,
+            run_version: self.run_version,
+            interaction_id: &self.interaction_id,
+            interaction_version: self.interaction_version,
+            execution_id: &self.execution_id,
+            tool_call_id: &self.tool_call_id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideDetachedApprovalPayload {
+    #[serde(with = "ApprovalDecisionWire")]
+    decision: ApprovalDecision,
+    #[serde(flatten)]
+    target: DetachedApprovalPayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EvidencePayload {
     run_id: String,
     version: i64,
@@ -580,6 +635,8 @@ struct RecoverFinalizingPayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunStateWire {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    message_cleanup_incomplete: bool,
     run_id: String,
     version: i64,
     status: String,
@@ -591,6 +648,7 @@ impl From<RunState> for RunStateWire {
             run_id: state.run_id,
             version: state.version,
             status: state.status,
+            message_cleanup_incomplete: state.message_cleanup_incomplete,
         }
     }
 }
@@ -634,9 +692,18 @@ struct PendingApprovalWire {
 #[serde(remote = "RecoveryOutcome", tag = "outcome", rename_all = "snake_case")]
 enum RecoveryOutcomeWire {
     Interrupted,
-    Finalized { status: String },
+    Finalized {
+        status: String,
+        #[serde(
+            rename = "messageCleanupIncomplete",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        message_cleanup_incomplete: bool,
+    },
     NeedsStopMessageReplay,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -772,6 +839,33 @@ fn step_payload<T: DeserializeOwned + Serialize>(payload: Value) -> anyhow::Resu
 
 #[napi]
 impl Backend {
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_write(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || from_wire("payload", payload),
+            move |workspace, request| {
+                let owner = match &request {
+                    MessageWriteCommand::Save {
+                        run_id: Some(_), ..
+                    } => WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?,
+                    _ => None,
+                };
+                let result = message_write_with_owner(
+                    workspace.db(),
+                    request,
+                    owner.as_ref().map(|owner| owner.id.as_str()),
+                )?;
+                if let Some(count) = result.get("refusedNewMessages").and_then(Value::as_u64) {
+                    eprintln!("Mastra memory: refused new messages: {count}");
+                }
+                Ok(result)
+            },
+        ))
+    }
+
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_open(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input| {
@@ -845,7 +939,7 @@ impl Backend {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_start_superseding(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: SupersedingPayload| {
-            let old_owner = row_owner(db, &input.old_run_id)?;
+            let old_owner = owner.takeover_owner(db, &input.old_run_id)?;
             let result = db_runs::start_superseding_run(
                 db,
                 &input.old_run_id,
@@ -908,13 +1002,15 @@ impl Backend {
                 input.min_activity_age_secs,
             )?;
             Ok(match result.outcome {
-                RecoveryOutcome::Finalized { status } => {
-                    FinishFinalizingWire::Finished(RunStateWire {
-                        run_id: result.run_id,
-                        version: result.version,
-                        status,
-                    })
-                }
+                RecoveryOutcome::Finalized {
+                    status,
+                    message_cleanup_incomplete,
+                } => FinishFinalizingWire::Finished(RunStateWire {
+                    run_id: result.run_id,
+                    version: result.version,
+                    status,
+                    message_cleanup_incomplete,
+                }),
                 _ => FinishFinalizingWire::Recovery(result.into()),
             })
         })
@@ -942,14 +1038,52 @@ impl Backend {
     pub fn agent_run_discard(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, _, input: RunVersionPayload| {
             let owner = row_owner(db, &input.run_id)?;
-            db_runs::discard_run(db, &input.run_id, &owner, input.version).map(RunStateWire::from)
+            let state = if input.reply_only == Some(true) {
+                db_runs::discard_run_reply_only(db, &input.run_id, &owner, input.version)?
+            } else {
+                db_runs::discard_run(db, &input.run_id, &owner, input.version)?
+            };
+            Ok(RunStateWire::from(state))
         })
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_discard_unfinished(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || {
+                if payload.get("replyOnly").is_some() {
+                    return Err(anyhow::anyhow!("unknown field `replyOnly`").into());
+                }
+                from_wire::<RunVersionPayload>("payload", payload)
+            },
+            move |workspace, input| {
+                let _owner = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?;
+                let db = workspace.db();
+                let run = db_runs::get_run_status(db, &input.run_id)?
+                    .filter(|run| run.version == input.version)
+                    .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+                let owner_is_this_process = PROCESS_OWNER_IDS
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+                    .contains(&run.execution_owner);
+                db_runs::discard_unfinished_by_author(
+                    db,
+                    workspace.path(),
+                    &input.run_id,
+                    input.version,
+                    owner_is_this_process,
+                )
+                .map(RunStateWire::from)
+            },
+        ))
     }
 
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_claim(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: ClaimPayload| {
-            let old_owner = row_owner(db, &input.run_id)?;
+            let old_owner = owner.takeover_owner(db, &input.run_id)?;
             let gate = match &input.gate {
                 ClaimGatePayload::Allowed {} => ResumeGate::Allowed,
                 ClaimGatePayload::Blocked { detail } => ResumeGate::Blocked(*detail),
@@ -1149,6 +1283,80 @@ impl Backend {
         )
     }
 
+    /// Mastra の回を実行中のまま、承認待ちを開く。
+    #[napi(
+        ts_args_type = "payload: { runId: string; expectedVersion: number; interactionId: string; executionId: string; toolCallId: string; toolName: string; argsDigest: string; request: string; targetBasis?: ReadonlyArray<{ sourceKind: string; sourceId: string } & ({ version: string } | { contentHash: string })> | null }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_open_detached_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: OpenApprovalPayload| {
+            db_runs::open_detached_approval(
+                db,
+                &OpenApproval {
+                    run_id: &input.run_id,
+                    interaction_id: &input.interaction_id,
+                    owner: &owner.id,
+                    expected_version: input.expected_version,
+                    execution_id: &input.execution_id,
+                    tool_call_id: &input.tool_call_id,
+                    tool_name: &input.tool_name,
+                    args_digest: &input.args_digest,
+                    request: &input.request,
+                    target_basis: input.target_basis.as_deref(),
+                },
+            )
+            .map(OpenInteractionWire::from)
+        })
+    }
+
+    /// 切り出した承認待ちに作者の判断を記録する。
+    #[napi(
+        ts_args_type = "payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string; decision: 'approved' | 'rejected' }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_decide_detached_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(
+            env,
+            payload,
+            |db, owner, input: DecideDetachedApprovalPayload| {
+                db_runs::decide_detached_approval(
+                    db,
+                    &input.target.with_owner(&owner.id),
+                    input.decision,
+                )
+                .map(RunStateWire::from)
+            },
+        )
+    }
+
+    /// 対象が変わったため、切り出した承認待ちを無効にする。
+    #[napi(
+        ts_args_type = "payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_invalidate_detached_approval(
+        &self,
+        env: Env,
+        payload: Value,
+    ) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: DetachedApprovalPayload| {
+            db_runs::invalidate_detached_approval(db, &input.with_owner(&owner.id))
+                .map(RunStateWire::from)
+        })
+    }
+
+    /// 回を中断せず、切り出した承認待ちだけを期限切れにする。
+    #[napi(
+        ts_args_type = "payload: { runId: string; runVersion: number; interactionId: string; interactionVersion: number; executionId: string; toolCallId: string }",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn agent_run_expire_detached_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: DetachedApprovalPayload| {
+            db_runs::expire_detached_approval(db, &input.with_owner(&owner.id))
+                .map(RunStateWire::from)
+        })
+    }
+
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_get_pending_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, _, input: RunIdPayload| {
@@ -1177,9 +1385,10 @@ impl Backend {
                 .map(EvidencePayload::as_evidence)
                 .collect();
             let mut recovered = Vec::new();
-            for old_owner in db_runs::list_owners_with_active_runs(db)? {
+            for old_owner in db_runs::list_owners_to_recover(db)? {
                 if old_owner != owner.id {
-                    let result = db_runs::recover_owner(
+                    // 同じ process の旧 owner も、別の窓が lock を保持していれば回収できない。
+                    let result = db_runs::recover_other_process_owner(
                         db,
                         &owner.path,
                         &old_owner,
@@ -1270,7 +1479,11 @@ impl Backend {
         ts_args_type = "payload: { runId: string; executionId: string; toolCallId: string }",
         ts_return_type = "Promise<'committed' | 'not_found' | 'unknown'>"
     )]
-    pub fn agent_run_read_tool_commit_evidence(&self, env: Env, payload: Value) -> Result<JsObject> {
+    pub fn agent_run_read_tool_commit_evidence(
+        &self,
+        env: Env,
+        payload: Value,
+    ) -> Result<JsObject> {
         let state = Arc::clone(&self.state);
         let work = pending_workspace_work(
             &self.state,
@@ -1281,7 +1494,8 @@ impl Backend {
                 from_wire::<ReadToolCommitEvidencePayload>("payload", payload)
             },
             move |workspace, input| {
-                let Some(owner) = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?
+                let Some(owner) =
+                    WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?
                 else {
                     return Ok(ToolCommitEvidence::Unknown);
                 };
@@ -1295,7 +1509,11 @@ impl Backend {
             },
         );
         env.spawn_future(async move {
-            Ok(work.await.unwrap_or(ToolCommitEvidence::Unknown).as_str().to_owned())
+            Ok(work
+                .await
+                .unwrap_or(ToolCommitEvidence::Unknown)
+                .as_str()
+                .to_owned())
         })
     }
 

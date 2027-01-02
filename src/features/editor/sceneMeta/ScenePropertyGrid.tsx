@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { CalendarDays, ChevronDown, MapPin, User } from "lucide-react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import type { EventPrecision } from "@/db/schema";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
@@ -22,6 +24,18 @@ const FALLBACK_CALENDAR: ChronicleCalendar = {
 };
 
 type PickerKind = "pov" | "location" | "date";
+
+export function sceneRefPickerHandler(
+  t: TFunction,
+  save: (id: string | null) => Promise<boolean>,
+) {
+  return async (id: string | null) => {
+    const saved = await save(id);
+    if (id === null && saved === false) {
+      toast.error(t("mobileWorkspace.scenes.actionFailed"));
+    }
+  };
+}
 
 function PropertyRow({
   icon,
@@ -189,7 +203,9 @@ export function ScenePropertyGrid({ node }: { node: TreeNodeData }) {
         searchPlaceholder={t("editor.sceneDetail.searchCharacter")}
         entries={characters}
         value={node.povCharacterId ?? null}
-        onSelect={(id) => void updatePovCharacter(node.id, id)}
+        onSelect={sceneRefPickerHandler(t, (id) =>
+          updatePovCharacter(node.id, id),
+        )}
         dotColor={CHARACTER_DOT_COLOR}
       />
       <CodexRefPickerPopover
@@ -200,7 +216,7 @@ export function ScenePropertyGrid({ node }: { node: TreeNodeData }) {
         searchPlaceholder={t("editor.sceneDetail.searchLocation")}
         entries={locations}
         value={node.locationId ?? null}
-        onSelect={(id) => void updateLocation(node.id, id)}
+        onSelect={sceneRefPickerHandler(t, (id) => updateLocation(node.id, id))}
         dotColor={LOCATION_DOT_COLOR}
       />
       <SceneDatePopover

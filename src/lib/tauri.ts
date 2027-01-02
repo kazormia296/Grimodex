@@ -102,6 +102,7 @@ const CHAT_AGENT_IR_TIMEOUT_MS = 20_000;
 export type IpcInvokeErrorCode =
   | "AI_SETTINGS_CONFLICT"
   | "AI_KEY_DESTINATION_CHANGED"
+  | "EXTERNAL_MOUNT_WRITE_CONFLICT"
   | "WORKSPACE_SWITCHING"
   | "WORKSPACE_SAVE_UNSETTLED_PRE_NATIVE"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
@@ -208,8 +209,18 @@ export function isIpcLifecycleCancellation(error: unknown): boolean {
   return false;
 }
 
-function classifyLegacyIpcError(message: string): IpcInvokeFailureInfo {
+function classifyLegacyIpcError(
+  message: string,
+  command?: string,
+  kind?: "conflict",
+): IpcInvokeFailureInfo {
   const base = { message, outcome: "failed" as const };
+  if (
+    command === "external_mount_write_file" &&
+    (kind === "conflict" || message === "EXTERNAL_MOUNT_WRITE_CONFLICT")
+  ) {
+    return { ...base, code: "EXTERNAL_MOUNT_WRITE_CONFLICT", retryable: false };
+  }
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
   }
@@ -304,6 +315,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["get_model_capability_snapshot", IPC_TIMEOUT_MS],
   ["narrative_extraction_capture_workspace_binding", IPC_TIMEOUT_MS],
   ["chronicle_temporal_inputs_read", IPC_TIMEOUT_MS],
+  ["narrative_author_order_list", IPC_TIMEOUT_MS],
   ["validate_workspace_path", IPC_TIMEOUT_MS],
   ["list_backups", IPC_TIMEOUT_MS],
   ["list_system_fonts", IPC_TIMEOUT_MS],
@@ -314,6 +326,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["fts_search", IPC_TIMEOUT_MS],
   ["nir1_evidence_qualify", IPC_TIMEOUT_MS],
   ["nir1_pack_context", IPC_TIMEOUT_MS],
+  ["nir1_entity_relation_bulk_review_list", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_read", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_approved_codex_filter", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_read_current", IPC_TIMEOUT_MS],
@@ -379,6 +392,7 @@ const DERIVED_INDEX_COMMANDS = new Set([
 const AUDIT_EXPORT_READ_COMMANDS = new Set([
   "ai_audit_read_snapshot",
   "ai_audit_verify",
+  "chronicle_ai_event_list",
 ]);
 
 function sqlCodeOnly(sql: string): string | null {
@@ -785,7 +799,7 @@ async function invokeCommand<T = unknown>(
                   outcome: envelope.errorInfo.outcome,
                   details: envelope.errorInfo.details,
                 }
-              : classifyLegacyIpcError(envelope.error);
+              : classifyLegacyIpcError(envelope.error, cmd, envelope.kind);
             throw new IpcInvokeError(cmd, info);
           }
           lateBeginCleanup?.observeResult(envelope.value);

@@ -1,4 +1,5 @@
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { armNotificationReload } from "@/features/editor/document/reloadGuard";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { isInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { useExternalWriteStore } from "./externalWriteStore";
@@ -22,11 +23,17 @@ export function notifySameRendererDocumentWrite(
   notification: DocumentWriteNotification,
   options?: { inlineAiPending?: boolean },
 ): "conflict" | "reload" {
-  const dirty = useEditorSessionStore.getState().isDocumentDirty(documentKey);
+  const state = useEditorSessionStore.getState();
   const pending = options?.inlineAiPending ?? isInlineAiPending();
   const external = useExternalWriteStore.getState();
 
-  if (dirty || pending) {
+  if (
+    pending ||
+    state.isDocumentDirty(documentKey) ||
+    !armNotificationReload(documentKey, external.reloadNonce, () =>
+      useEditorSessionStore.getState().isDocumentDirty(documentKey),
+    )
+  ) {
     external.pushConflict({
       documentKey,
       sceneId: documentKey.id,

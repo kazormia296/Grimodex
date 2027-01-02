@@ -17,7 +17,11 @@ import { laneColorFor } from "./laneColor";
 import { EventDateFields } from "./EventDateFields";
 import { ChronicleDetailField } from "./ChronicleDetailField";
 import { CodexEntryPicker } from "./CodexEntryPicker";
-import { SceneLinkField, type SceneLinkMode } from "./SceneLinkField";
+import {
+  SceneLinkField,
+  type SceneLinkFieldProps,
+  type SceneLinkMode,
+} from "./SceneLinkField";
 import { lunarInfoForDay } from "./chronicleLunar";
 import {
   createEditorInstanceId,
@@ -32,6 +36,7 @@ import {
 import { SaveDeferredError } from "@/features/editor/document/saveErrors";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
@@ -67,6 +72,8 @@ export interface ChronicleInspectorProps {
   linkedSceneCount?: number;
   /** このイベントにリンク済みのシーン id（参照シーンの手動編集用）。 */
   linkedSceneIds?: string[];
+  linkedSceneLinks?: SceneLinkFieldProps["linkedSceneLinks"];
+  onSetSceneKind?: SceneLinkFieldProps["onSetKind"];
   /** シーンをこのイベントへリンク／解除する（未指定なら参照シーン節を出さない）。
    * mode=イベント優先ならこのイベントの日付/POV/場所をシーンへ同期する。 */
   onLinkScene?: (sceneId: string, mode: SceneLinkMode) => void;
@@ -171,9 +178,7 @@ export function DraftTextField({
     ),
   );
   const wasEventConflictedRef = useRef(false);
-  const externalReloadNonce = useExternalWriteStore(
-    (state) => state.reloadNonce[documentStateKey] ?? 0,
-  );
+  const externalReloadNonce = useExternalReloadNonce(documentKey);
   const seenExternalReloadRef = useRef(externalReloadNonce);
   if (value !== lastValueRef.current) {
     lastValueRef.current = value;
@@ -350,6 +355,8 @@ export function ChronicleInspector({
   isScene = false,
   linkedSceneCount = 0,
   linkedSceneIds = [],
+  linkedSceneLinks,
+  onSetSceneKind,
   onLinkScene,
   onUnlinkScene,
   onOpenScene,
@@ -685,6 +692,7 @@ export function ChronicleInspector({
                 endGranularity={event.endGranularity}
                 onPatch={onPatch}
                 lang={lang}
+                isEvent={!isScene}
                 requireDate={!isScene}
               />
             </div>
@@ -925,6 +933,8 @@ export function ChronicleInspector({
               key={`scene-link-${event.id}`}
               scenes={scenes}
               linkedSceneIds={linkedSceneIds}
+              linkedSceneLinks={linkedSceneLinks}
+              onSetKind={onSetSceneKind}
               onLink={onLinkScene}
               onUnlink={onUnlinkScene}
               onOpenScene={onOpenSceneById}

@@ -80,6 +80,7 @@ use crate::Database;
 
 #[cfg(test)]
 mod a3_axis_reason_tests;
+pub(super) mod bulk_confirm;
 mod project_reads;
 use project_reads::{load_a3_query_context, A3QueryOutcome, SceneScopes};
 #[cfg(feature = "native-current-human-capture")]
@@ -2507,7 +2508,7 @@ fn read_typed_revision_core_from(
     Ok(read_typed_revision_core_with_scope_authority(
         conn,
         project_id,
-        revision_id,
+        (revision_id, None),
         allow_draft,
         source,
         decision_read,
@@ -2751,7 +2752,7 @@ pub(crate) fn read_nir1_entity_relation_revision_historical(
 fn read_typed_revision_core_with_scope_authority<T>(
     conn: &Connection,
     project_id: &str,
-    revision_id: &str,
+    (revision_id, preloaded): (&str, Option<StoredNir1EntityRelationPayload>),
     allow_draft: bool,
     shared: ProjectReadSource<'_>,
     decision_read: DecisionRead,
@@ -2921,17 +2922,22 @@ fn read_typed_revision_core_with_scope_authority<T>(
     if !typed_run_matches_current_epoch(conn, project_id, &run_id, shared)? {
         return Ok(unavailable("revision-restore-invalidated"));
     }
-    let payload: StoredNir1EntityRelationPayload =
-        match read_stored_revision_document(conn, revision_id, STORED_PAYLOAD_SQL)? {
-            StoredDocument::Parsed(Ok(payload)) => payload,
-            StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
-                return Err(error)
-            }
-            StoredDocument::Parsed(Err(_)) | StoredDocument::Absent => {
-                return Ok(unavailable("revision-payload-invalid"))
-            }
-            StoredDocument::Missing => return Ok(unavailable("revision-not-found")),
-        };
+    // A review page also needs the stored anchors of unavailable approvals.
+    // Reuse its same-snapshot document, keeping all binding checks below.
+    let document = match preloaded {
+        Some(payload) => StoredDocument::Parsed(Ok(payload)),
+        None => read_stored_revision_document(conn, revision_id, STORED_PAYLOAD_SQL)?,
+    };
+    let payload = match document {
+        StoredDocument::Parsed(Ok(payload)) => payload,
+        StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
+            return Err(error)
+        }
+        StoredDocument::Parsed(Err(_)) | StoredDocument::Absent => {
+            return Ok(unavailable("revision-payload-invalid"))
+        }
+        StoredDocument::Missing => return Ok(unavailable("revision-not-found")),
+    };
     if payload.schema_version != 1
         || payload.kind != NIR1_ENTITY_RELATION_PROPOSAL_KIND
         || payload.producer != ENTITY_RELATION_PRODUCER
@@ -3163,7 +3169,7 @@ fn evaluate_disclosure(
     let result = read_typed_revision_core_with_scope_authority(
         conn,
         project_id,
-        revision_id,
+        (revision_id, None),
         false,
         shared.into(),
         decision_read,
@@ -4058,8 +4064,61 @@ struct A3RankedPhase<'phase, 'authority> {
     created_at_millis: i64,
 }
 
-fn is_a3_visible_context_mode(context_mode: &str) -> bool {
+pub(crate) fn is_a3_visible_context_mode(context_mode: &str) -> bool {
     matches!(context_mode, "always" | "mentioned")
+}
+
+/// Resolve an explicit stored phase, never the A3 `draft` selector.
+pub(super) fn a3_phase_context_mode_at_scene(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    phase_id: &str,
+    scene_id: &str,
+    mode: &str,
+) -> anyhow::Result<Option<String>> {
+    use super::retrieval_admission::{read_static_scope_authority, scene_axis};
+
+    let phases = load_a3_phases(conn, project_id, entry_id)?;
+    if phase_id == "draft" || matches!(phases.base_context_mode.as_str(), "hidden" | "suppress") {
+        return Ok(None);
+    }
+    let Some(authority) = read_static_scope_authority(conn, project_id)? else {
+        return Ok(None);
+    };
+    let Some(axis) = scene_axis::resolve(&authority, mode, scene_id)?.axis_used else {
+        return Ok(None);
+    };
+    let scene_ref = format!("scene:{scene_id}");
+    let Some(query) = authority.mappings.iter().find(|m| m.scene_ref == scene_ref) else {
+        return Ok(None);
+    };
+    let resolution = resolve_a3_phase_set(
+        &phases,
+        phase_id,
+        &authority,
+        query,
+        mode,
+        &axis,
+        &build_a3_story_status_index(&authority),
+    );
+    // A3 keeps applicable phases only after validating the target and axis.
+    let Some(target) = resolution.applicable.iter().find(|phase| phase.id == phase_id) else {
+        return Ok(None);
+    };
+    if let Some(mode) = &target.context_mode_override {
+        if !is_a3_visible_context_mode(mode) {
+            return Ok(None);
+        }
+        // At its own anchor, the field follows its phase, not a sibling created later.
+        if target.anchor_scene_id.as_deref() == Some(scene_id) {
+            return Ok(Some(mode.clone()));
+        }
+    }
+    Ok(resolution
+        .reason
+        .is_none()
+        .then_some(resolution.effective_context_mode))
 }
 
 fn resolve_a3_phase_set<'a>(

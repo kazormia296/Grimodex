@@ -1,3 +1,4 @@
+import { strToU8, zipSync } from "fflate";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
 vi.mock("@/features/codex/api", () => ({
@@ -30,6 +31,10 @@ vi.mock("@/features/codex/typeApi", () => ({
   ensureBuiltinTypes: vi.fn(),
   listCodexTypes: vi.fn(async () => []),
   createCodexType: vi.fn(),
+}));
+
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: vi.fn(),
 }));
 
 vi.mock("@/features/tree/api", () => ({
@@ -68,6 +73,8 @@ import {
   saveSceneContent,
   updateNode,
 } from "@/features/tree/api";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { db } from "@/db/client";
 import {
   importCodexEntries,
@@ -77,13 +84,19 @@ import {
   importMemoNote,
   fieldValueToProseMirror,
 } from "./importApi";
-import type {
-  ParsedCodexEntry,
-  ParsedSnippet,
-  ParsedChapter,
-  ParsedChatSession,
+import {
+  parseNovelcrafterZip,
+  type ParsedCodexEntry,
+  type ParsedSnippet,
+  type ParsedChapter,
+  type ParsedChatSession,
 } from "./novelcrafterParser";
 
+const destination = {
+  projectId: "default-project",
+  language: "ja",
+  workspace: null,
+};
 const mockCreateCodexEntry = vi.mocked(createCodexEntry);
 const mockUpdateCodexEntry = vi.mocked(updateCodexEntry);
 const mockDeleteCodexEntry = vi.mocked(deleteCodexEntry);
@@ -130,7 +143,7 @@ describe("importCodexEntries", () => {
     mockCreateCodexEntry.mockResolvedValue({} as never);
     mockUpdateCodexEntry.mockResolvedValue({} as never);
     mockDeleteCodexEntry.mockResolvedValue(undefined);
-    mockEnsureBuiltinTypes.mockResolvedValue(undefined);
+    mockEnsureBuiltinTypes.mockResolvedValue(false);
     mockListCodexTags.mockResolvedValue([]);
     mockCreateCodexTag.mockResolvedValue({
       id: "new-tag-id",
@@ -161,7 +174,7 @@ describe("importCodexEntries", () => {
       makeEntry(),
       makeEntry({ id: "entry-uuid-2", name: "ボブ" }),
     ];
-    const result = await importCodexEntries(entries);
+    const result = await importCodexEntries(destination, entries);
 
     expect(result.imported).toBe(2);
     expect(result.errors).toHaveLength(0);
@@ -183,7 +196,7 @@ describe("importCodexEntries", () => {
     mockResizeAndConvertToWebP.mockResolvedValue("data:image/webp;base64,abc");
     const entry = makeEntry({ thumbnail: new Uint8Array([1, 2, 3]) });
 
-    await importCodexEntries([entry]);
+    await importCodexEntries(destination, [entry]);
 
     expect(mockResizeAndConvertToWebP).toHaveBeenCalledTimes(1);
     expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
@@ -202,7 +215,7 @@ describe("importCodexEntries", () => {
     );
     const entry = makeEntry({ thumbnail: new Uint8Array([1, 2, 3]) });
 
-    const result = await importCodexEntries([entry]);
+    const result = await importCodexEntries(destination, [entry]);
 
     expect(result.imported).toBe(1);
     expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
@@ -222,7 +235,7 @@ describe("importCodexEntries", () => {
       makeEntry({ id: "entry-uuid-2", name: "成功エントリ" }),
     ];
 
-    const result = await importCodexEntries(entries);
+    const result = await importCodexEntries(destination, entries);
 
     expect(result.imported).toBe(1);
     expect(result.errors).toHaveLength(1);
@@ -236,7 +249,7 @@ describe("importCodexEntries", () => {
       name: "ロールバックエントリ",
     });
 
-    const result = await importCodexEntries([entry]);
+    const result = await importCodexEntries(destination, [entry]);
 
     expect(result.imported).toBe(0);
     expect(result.errors).toHaveLength(1);
@@ -258,7 +271,7 @@ describe("importCodexEntries", () => {
       name: "ロールバックエントリ",
     });
 
-    const result = await importCodexEntries([entry]);
+    const result = await importCodexEntries(destination, [entry]);
 
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain("update failed");
@@ -271,7 +284,7 @@ describe("importCodexEntries", () => {
     ];
     const progressCalls: { done: number; total: number }[] = [];
 
-    await importCodexEntries(entries, (p) =>
+    await importCodexEntries(destination, entries, (p) =>
       progressCalls.push({ done: p.done, total: p.total }),
     );
 
@@ -303,7 +316,7 @@ describe("importCodexEntries", () => {
     });
 
     // child が parent より前に並んでいる
-    await importCodexEntries([child, parent]);
+    await importCodexEntries(destination, [child, parent]);
 
     const createCalls = mockCreateCodexEntry.mock.calls;
     expect(createCalls).toHaveLength(2);
@@ -326,7 +339,7 @@ describe("importCodexEntries", () => {
     const entry = makeEntry({
       tagsCache: JSON.stringify([{ name: "Main Character", color: null }]),
     });
-    await importCodexEntries([entry]);
+    await importCodexEntries(destination, [entry]);
 
     // タグが存在しないので createCodexTag が呼ばれる
     expect(mockCreateCodexTag).toHaveBeenCalledWith(
@@ -360,7 +373,7 @@ describe("importCodexEntries", () => {
     const entry = makeEntry({
       tagsCache: JSON.stringify([{ name: "既存タグ", color: null }]),
     });
-    await importCodexEntries([entry]);
+    await importCodexEntries(destination, [entry]);
 
     expect(mockCreateCodexTag).not.toHaveBeenCalled();
     expect(mockSetEntryTags).toHaveBeenCalledWith(
@@ -387,7 +400,7 @@ describe("importCodexEntries", () => {
     } as never);
 
     const entry = makeEntry({ fields: { 身長: "170cm" } });
-    await importCodexEntries([entry]);
+    await importCodexEntries(destination, [entry]);
 
     expect(mockCreateDefinition).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -426,7 +439,7 @@ describe("importCodexEntries", () => {
     ] as never);
 
     const entry = makeEntry({ fields: { 身長: "170cm" } });
-    await importCodexEntries([entry]);
+    await importCodexEntries(destination, [entry]);
 
     expect(mockCreateDefinition).not.toHaveBeenCalled();
     expect(mockUpsertValue).toHaveBeenCalledWith(
@@ -451,7 +464,7 @@ describe("importSnippets", () => {
       makeSnippet(),
       makeSnippet({ id: "snippet-uuid-2", title: "2番目" }),
     ];
-    const result = await importSnippets(snippets);
+    const result = await importSnippets(destination, snippets);
 
     expect(result.imported).toBe(2);
     expect(result.errors).toHaveLength(0);
@@ -465,7 +478,7 @@ describe("importSnippets", () => {
       makeSnippet({ id: "snippet-uuid-2", title: "成功スニペット" }),
     ];
 
-    const result = await importSnippets(snippets);
+    const result = await importSnippets(destination, snippets);
 
     expect(result.imported).toBe(1);
     expect(result.errors).toHaveLength(1);
@@ -474,7 +487,7 @@ describe("importSnippets", () => {
 
   it("createSnippet に正しい引数を渡す", async () => {
     const snippet = makeSnippet();
-    await importSnippets([snippet]);
+    await importSnippets(destination, [snippet]);
 
     expect(mockCreateSnippet).toHaveBeenCalledWith(
       {
@@ -497,7 +510,7 @@ describe("importSnippets", () => {
     ];
     const progressCalls: { done: number; total: number }[] = [];
 
-    await importSnippets(snippets, (p) =>
+    await importSnippets(destination, snippets, (p) =>
       progressCalls.push({ done: p.done, total: p.total }),
     );
 
@@ -540,7 +553,7 @@ describe("importChapters", () => {
   }
 
   it("章とシーンを作成し、本文を createNode の同一 Native mutation に渡す", async () => {
-    const result = await importChapters([makeChapter()]);
+    const result = await importChapters(destination, [makeChapter()]);
 
     expect(result.imported).toBe(2); // chapter + scene
     expect(result.errors).toHaveLength(0);
@@ -569,11 +582,30 @@ describe("importChapters", () => {
     expect(mockSaveSceneContent).not.toHaveBeenCalled();
   });
 
+  it("Novelcrafter: fenced code 内の ## の後も本文を保存する", async () => {
+    const parsed = parseNovelcrafterZip(
+      zipSync({
+        "novel.md": strToU8(
+          "# Test\nby Demo\n\n## Chapter\n### First\nSTART\n\n```\n## COMMENT\ncode\n```\n\nEND-ONLY",
+        ),
+      }),
+    );
+    expect(await importChapters(destination, parsed.chapters)).toMatchObject({
+      errors: [],
+    });
+    const scene = mockCreateNode.mock.calls.find(
+      ([node]) => node.nodeType === "scene",
+    )?.[0];
+    expect(scene?.content).toContain("START");
+    expect(scene?.content).toContain("## COMMENT");
+    expect(scene?.content).toContain("END-ONLY");
+  });
+
   it("本文が空のシーンも空 body を createNode に同梱する", async () => {
     const chapter = makeChapter({
       scenes: [{ id: "scene-1", title: "メモ", body: "" }],
     });
-    await importChapters([chapter]);
+    await importChapters(destination, [chapter]);
     const sceneCall = mockCreateNode.mock.calls.find(
       ([data]) => data.nodeType === "scene",
     );
@@ -584,8 +616,37 @@ describe("importChapters", () => {
     expect(mockSaveSceneContent).not.toHaveBeenCalled();
   });
 
+  it("全部の場面を書き終えた後に、取り込みを始めた作品へ言及の照合を 1 回だけ予約する", async () => {
+    const schedule = vi.mocked(scheduleMentionBackfill);
+    const scene = (id: string) => ({ id, title: id, body: "朝が来た。" });
+    mockCreateNode.mockImplementation(async (node) => {
+      // 予約は、どの書込みよりも後。途中の 1 件の失敗では変わらない。
+      expect(schedule).not.toHaveBeenCalled();
+      if (node.id === "b") throw new Error("DB");
+      // 最後の書込みと同時に、画面の作品が替わる。
+      if (node.id === "d") publishCurrentProjectId("other");
+      return {} as never;
+    });
+    try {
+      const result = await importChapters(destination, [
+        makeChapter({ id: "one", scenes: [scene("a"), scene("b")] }),
+        makeChapter({ id: "two", scenes: [scene("c"), scene("d")] }),
+      ]);
+      expect(result.sceneIds).toEqual(["a", "c", "d"]);
+      expect(schedule.mock.calls).toEqual([[destination.projectId]]);
+    } finally {
+      publishCurrentProjectId(null);
+    }
+  });
+
+  it("場面を 1 つも書かなかった取り込みでは予約しない", async () => {
+    await importChapters(destination, [makeChapter({ scenes: [] })]);
+    expect(mockCreateNode).toHaveBeenCalledTimes(1);
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
+  });
+
   it("空入力のときはエラーなく0を返す", async () => {
-    const result = await importChapters([]);
+    const result = await importChapters(destination, []);
     expect(result.imported).toBe(0);
     expect(mockCreateNode).not.toHaveBeenCalled();
   });
@@ -600,7 +661,7 @@ describe("importChapters", () => {
         scenes: [{ id: "scene-2", title: "S2", body: "" }],
       }),
     ];
-    const result = await importChapters(chapters);
+    const result = await importChapters(destination, chapters);
     expect(result.errors[0]).toContain("失敗章");
     expect(result.imported).toBe(2); // chap-2 + scene-2
   });
@@ -617,8 +678,8 @@ describe("importMemoNote", () => {
     mockListNodes.mockResolvedValue([]);
   });
 
-  it("note ノードを作成し contextMode を suppress に設定する", async () => {
-    await importMemoNote("メモリ/脚注", "メモリ本文\n\n脚注本文");
+  it("contextMode が suppress の note ノードを、1 回の書込みで作成する", async () => {
+    await importMemoNote(destination, "メモリ/脚注", "メモリ本文\n\n脚注本文");
 
     expect(mockCreateNode).toHaveBeenCalledTimes(1);
     const arg = mockCreateNode.mock.calls[0]![0];
@@ -632,13 +693,11 @@ describe("importMemoNote", () => {
     expect(doc.content[1]!.content?.[0]?.text).toBe("脚注本文");
 
     // AI 文脈への自動注入を防ぐ contract — 退避メモの存在意義そのもの
-    expect(mockUpdateNode).toHaveBeenCalledWith(
-      "memo-1",
-      { contextMode: "suppress" },
-      expect.objectContaining({
-        writeContext: expect.objectContaining({ origin: "import" }),
-      }),
-    );
+    expect(arg.contextMode).toBe("suppress");
+    expect(mockCreateNode.mock.calls[0]![1]).toMatchObject({
+      writeContext: { origin: "import" },
+    });
+    expect(mockUpdateNode).not.toHaveBeenCalled();
   });
 
   it("既存ルートノードの末尾より後ろの sortOrder で追加する", async () => {
@@ -647,7 +706,7 @@ describe("importMemoNote", () => {
       { sortOrder: "a1" },
     ] as never);
 
-    await importMemoNote("t", "b");
+    await importMemoNote(destination, "t", "b");
 
     const arg = mockCreateNode.mock.calls[0]![0];
     // 未ソートの listNodes 結果でも最大キー "a5" の後ろに採番される
@@ -682,7 +741,7 @@ describe("importChatSessionsBatch", () => {
   }
 
   it("セッション1件 + メッセージ2件を挿入する", async () => {
-    const result = await importChatSessionsBatch([makeSession()]);
+    const result = await importChatSessionsBatch(destination, [makeSession()]);
 
     expect(result.imported).toBe(1);
     expect(result.errors).toHaveLength(0);
@@ -699,7 +758,7 @@ describe("importChatSessionsBatch", () => {
     const valuesSpy = vi.fn(async (_v: unknown) => undefined);
     mockDbInsert.mockReturnValue({ values: valuesSpy } as never);
 
-    await importChatSessionsBatch([
+    await importChatSessionsBatch(destination, [
       makeSession({ titleFromFrontmatter: true, title: "手書きタイトル" }),
     ]);
 
@@ -714,7 +773,7 @@ describe("importChatSessionsBatch", () => {
     const valuesSpy = vi.fn(async (_v: unknown) => undefined);
     mockDbInsert.mockReturnValue({ values: valuesSpy } as never);
 
-    await importChatSessionsBatch([makeSession()]);
+    await importChatSessionsBatch(destination, [makeSession()]);
 
     const sessionPayload = valuesSpy.mock.calls[0]?.[0] as {
       titleManual: number;

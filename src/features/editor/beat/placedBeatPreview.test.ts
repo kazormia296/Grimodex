@@ -1,6 +1,9 @@
+import { Schema } from "@tiptap/pm/model";
 import { describe, it, expect } from "vitest";
 import {
+  clipPreview,
   extractPlacedBeatPreview,
+  extractPlacedBeatPreviewFromDoc,
   extractPlacedBeatPreviewFromString,
 } from "./placedBeatPreview";
 
@@ -82,5 +85,35 @@ describe("extractPlacedBeatPreviewFromString", () => {
     expect(JSON.parse(extractPlacedBeatPreviewFromString(json))).toEqual([
       "from-string",
     ]);
+  });
+});
+
+describe("長さを指定した切り方", () => {
+  it("指定した長さの境界でもサロゲートペアの直前で切る", () => {
+    expect(clipPreview(`${"あ".repeat(9)}𠮷続き`, 10)).toBe("あ".repeat(9));
+    expect(clipPreview("あ".repeat(12), 10)).toBe("あ".repeat(10));
+  });
+});
+
+describe("60 文字の境界にある補助漢字", () => {
+  const schema = new Schema({
+    nodes: {
+      doc: { content: "sceneBeat+" },
+      sceneBeat: { content: "text*" },
+      text: {},
+    },
+  });
+
+  it.each([
+    [58, `${"あ".repeat(58)}𠮷`],
+    [59, "あ".repeat(59)],
+    [60, "あ".repeat(60)],
+  ])("先頭 %i 字の後の補助漢字は、文字の途中で切らない", (length, expected) => {
+    const json = doc([sceneBeat(`${"あ".repeat(length)}𠮷`)]);
+    const fromString = extractPlacedBeatPreviewFromString(JSON.stringify(json));
+    const fromDoc = extractPlacedBeatPreviewFromDoc(schema.nodeFromJSON(json));
+
+    expect(JSON.parse(fromString)).toEqual([expected]);
+    expect(JSON.parse(fromDoc)).toEqual([expected]);
   });
 });

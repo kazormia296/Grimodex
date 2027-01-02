@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import * as chatApi from "@/features/chat/chatApi";
+import { useChatStore } from "@/features/chat/chatStore";
 import { chatTurnMastraEngine } from "./chatTurnMastraEngine";
 import {
   damaged,
@@ -20,7 +21,7 @@ it.each([valid, damaged])(
     await h.send();
     expect(start).toHaveBeenCalledOnce();
     expect(h.summarize).toHaveBeenCalledOnce();
-    expect(h.classify).toHaveBeenCalledTimes(20);
+    expect(h.classify).toHaveBeenCalledTimes(21);
     expect(h.fallback).not.toHaveBeenCalled();
   },
 );
@@ -33,6 +34,19 @@ it("本体だけが有効なときも本体の停止理由を表示する", asyn
   expect(h.summarize).toHaveBeenCalledOnce();
   expect(h.toastError).toHaveBeenCalledWith(notice);
   expect(h.fallback).not.toHaveBeenCalled();
+});
+
+it("門が閉じていると本文提案は Mastra を開始せず旧経路で扱う", async () => {
+  const h = prepare(valid);
+  useChatStore.setState({
+    sessionAgentToolsSnapshot: snapshotAgentTools().filter(
+      ({ name }) => name === "propose_scene_body",
+    ),
+  });
+  await h.send();
+  expect(h.attempt).toHaveReturnedWith(null);
+  expect(start).not.toHaveBeenCalled();
+  expect(h.fallback).toHaveBeenCalledOnce();
 });
 
 it("製品の道具には Mastra で扱わないものがある", () => {
@@ -52,7 +66,7 @@ it.each([valid, null, damaged])(
     expect(h.attempt).toHaveReturnedWith(null);
     expect(start).not.toHaveBeenCalled();
     expect(h.getProject).toHaveBeenCalledTimes(1);
-    expect(h.classify).toHaveBeenCalledTimes(18);
+    expect(h.classify).toHaveBeenCalledTimes(19);
     expect(h.summarize).toHaveBeenCalledOnce();
     expect(h.fallback).toHaveBeenCalledOnce();
   },

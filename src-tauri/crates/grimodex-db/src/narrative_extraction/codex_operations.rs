@@ -25,8 +25,8 @@ use super::foreshadow_operations::{
 };
 use super::phase_operations::{OP_KIND_PHASE_CREATE, OP_KIND_PHASE_PATCH};
 use super::plot_thread_operations::{
-    OP_KIND_PLOT_BRANCH_CREATE, OP_KIND_PLOT_MARKER_CREATE, OP_KIND_PLOT_THREAD_CREATE,
-    OP_KIND_PLOT_THREAD_PATCH,
+    OP_KIND_PLOT_BRANCH_CREATE, OP_KIND_PLOT_MARKER_CREATE, OP_KIND_PLOT_THREAD_AGGREGATE_CREATE,
+    OP_KIND_PLOT_THREAD_CREATE, OP_KIND_PLOT_THREAD_PATCH,
 };
 use super::semantic_bindings::OP_KIND_SEMANTIC_BINDING_UPSERT;
 use super::temporal_constraints::OP_KIND_CONSTRAINT_CREATE;
@@ -269,6 +269,7 @@ pub(crate) fn ensure_operation_kind(kind: &str) -> anyhow::Result<()> {
                 | OP_KIND_STORY_ORDER_MATERIALIZE
                 | OP_KIND_PROJECTION_RECORD
                 | OP_KIND_PLOT_THREAD_CREATE
+                | OP_KIND_PLOT_THREAD_AGGREGATE_CREATE
                 | OP_KIND_PLOT_THREAD_PATCH
                 | OP_KIND_PLOT_MARKER_CREATE
                 | OP_KIND_PLOT_BRANCH_CREATE
@@ -391,7 +392,7 @@ pub(crate) fn apply_codex_entry_create(
     );
     let summary = normalize_summary_for_storage(
         payload.summary.as_deref().unwrap_or_default(),
-        &SummaryOrigin::Unmarked,
+        &SummaryOrigin::Text,
         None,
     );
     let content = payload

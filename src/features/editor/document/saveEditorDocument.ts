@@ -8,6 +8,7 @@ import {
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { beatsForBodySave } from "../beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
@@ -16,6 +17,7 @@ import type { AgentWriteResult } from "@/features/agent-writes/event";
 import { AlreadyNotifiedSaveError } from "./saveErrors";
 import type { LoadedEditorBinding } from "./types";
 import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 import {
   openOwnSaveCapture,
   type TimelapseDocumentRef,
@@ -175,18 +177,23 @@ export async function saveEditorDocument(
   services: EditorDocumentServices = defaultEditorDocumentServices,
   {
     sceneBodyBaseline,
+    removedForeshadowMarks,
     stagedProse,
     ...timelapseOptions
   }: TimelapseDocumentSaveOptions & {
     sceneBodyBaseline?: SceneBodyBaseline;
+    removedForeshadowMarks?: RemovedForeshadowMarks;
     stagedProse?: StagedProseSave;
   } = {},
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
     case "tree": {
-      const unplacedBeatsDoc =
+      const unplacedBeatsDoc = beatsForBodySave(
+        binding.id,
         stagedProse?.unplacedBeatsDoc ??
-        services.readUnplacedBeatsDoc(binding.id);
+          services.readUnplacedBeatsDoc(binding.id),
+        sceneBodyBaseline,
+      );
       const watch =
         !stagedProse &&
         binding.storage === "database" &&
@@ -216,6 +223,7 @@ export async function saveEditorDocument(
           binding.nodeType === "scene"
             ? { sceneBodyBaseline }
             : {}),
+          ...(removedForeshadowMarks && { removedForeshadowMarks }),
           unplacedBeatsDoc,
           ...(stagedProse && {
             proseStagingId: stagedProse.stagingId,

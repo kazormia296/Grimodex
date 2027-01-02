@@ -35,6 +35,104 @@ function textOf(doc: ProseMirrorNode): string {
 }
 
 describe("applyReplacementsToDoc", () => {
+  describe("旧名の全部がルビの時", () => {
+    const ai = { type: "authorship", attrs: { source: "ai", model: "m1" } };
+    const withRuby = (base: string) =>
+      editorWith({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "ruby",
+                attrs: { base, annotation: "きりしま" },
+                marks: [ai],
+              },
+              { type: "text", text: "は走った" },
+            ],
+          },
+        ],
+      });
+
+    it("読みを指定し直さない改名では、それぞれの読みを残す", () => {
+      const readings = ["きりしま", "あいつ"];
+      const editor = editorWith({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: readings.map((annotation) => ({
+              type: "ruby",
+              attrs: { base: "霧島", annotation },
+            })),
+          },
+        ],
+      });
+      const doc = editor.state.doc;
+      const spans = spansOf(doc, "霧島").map((span, i) => ({
+        ...span,
+        rubyReading: readings[i],
+      }));
+      const res = applyReplacementsToDoc(doc, spans, "榛名");
+      expect(res.doc.firstChild!.child(1).attrs).toMatchObject({
+        base: "榛名",
+        annotation: "あいつ",
+      });
+      expect(res.applied).toBe(2);
+      editor.destroy();
+    });
+
+    it("親文字とふりがなを書き換え、作者の印を継ぐ", () => {
+      const editor = withRuby("霧島");
+      const doc = editor.state.doc;
+      const res = applyReplacementsToDoc(
+        doc,
+        spansOf(doc, "霧島"),
+        "榛名",
+        "はるな",
+      );
+      expect(res).toMatchObject({ applied: 1, skipped: 0 });
+      const node = res.doc.firstChild!.firstChild!;
+      expect(node.attrs).toMatchObject({
+        base: "榛名",
+        annotation: "はるな",
+        baseAuthorship: null,
+      });
+      expect(node.marks[0]?.attrs).toMatchObject({ source: "ai", model: "m1" });
+      editor.destroy();
+    });
+
+    it("ふりがなが空なら、ルビを外して新しい名前だけにする", () => {
+      const editor = withRuby("霧島");
+      const doc = editor.state.doc;
+      const res = applyReplacementsToDoc(
+        doc,
+        spansOf(doc, "霧島"),
+        "ハルナ",
+        " ",
+      );
+      const node = res.doc.firstChild!.firstChild!;
+      expect(node.text).toBe("ハルナ");
+      expect(node.marks[0]?.attrs).toMatchObject({ source: "ai" });
+      editor.destroy();
+    });
+
+    it("名前の一部だけのルビは書き換えない", () => {
+      const editor = withRuby("霧島澪");
+      const doc = editor.state.doc;
+      const res = applyReplacementsToDoc(
+        doc,
+        spansOf(doc, "霧島"),
+        "榛名",
+        "はるな",
+      );
+      expect(res).toMatchObject({ applied: 0, skipped: 1 });
+      expect(textOf(res.doc)).toBe("霧島澪は走った");
+      editor.destroy();
+    });
+  });
+
   it("単一の旧名を新名に置換", () => {
     const editor = editorWith({
       type: "doc",
@@ -171,6 +269,62 @@ describe("applyReplacementsToDoc", () => {
     expect(
       applyReplacementsToDoc(doc, spansOf(doc, "アキラ"), "").applied,
     ).toBe(0);
+    editor.destroy();
+  });
+
+  it("チェック項目の中の名前は置換し、画像をまたぐ一致は飛ばして画像を残す", () => {
+    const image = {
+      src: "data:image/png;base64,AAAA",
+      alt: "地図",
+      title: "港の地図",
+    };
+    const editor = editorWith({
+      type: "doc",
+      content: [
+        {
+          type: "taskList",
+          content: [
+            {
+              type: "taskItem",
+              attrs: { checked: true },
+              content: [
+                {
+                  type: "paragraph",
+                  content: [{ type: "text", text: "アキラの荷物" }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "アキ" },
+            { type: "image", attrs: image },
+            { type: "text", text: "ラ" },
+          ],
+        },
+      ],
+    });
+    const doc = editor.state.doc;
+    const spans = spansOf(doc, "アキラ");
+    expect(spans).toHaveLength(2);
+
+    const res = applyReplacementsToDoc(doc, spans, "アキト");
+
+    expect(res.applied).toBe(1);
+    expect(res.skipped).toBe(1);
+    expect(() => res.doc.check()).not.toThrow();
+    const taskItem = res.doc.firstChild?.firstChild;
+    expect(taskItem?.type.name).toBe("taskItem");
+    expect(taskItem?.attrs.checked).toBe(true);
+    expect(taskItem?.textContent).toBe("アキトの荷物");
+    const split = res.doc.child(1);
+    expect(split.childCount).toBe(3);
+    expect(split.child(0).text).toBe("アキ");
+    expect(split.child(1).type.name).toBe("image");
+    expect(split.child(1).attrs).toMatchObject(image);
+    expect(split.child(2).text).toBe("ラ");
     editor.destroy();
   });
 });

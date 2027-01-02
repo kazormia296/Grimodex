@@ -340,6 +340,355 @@ async fn capture_wire(route: Route, args: &serde_json::Value) -> anyhow::Result<
     })
 }
 
+// 単発 live と共用する fixture。インラインの IPC には上限の指定がない。
+#[tokio::test]
+async fn openrouter_single_shot_and_inline_wire() -> anyhow::Result<()> {
+    #[derive(Deserialize, serde::Serialize)]
+    struct Message {
+        role: String,
+        content: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Case {
+        models: Vec<String>,
+        messages: Vec<Message>,
+        request_max_output_tokens: Option<u32>,
+        reasoning_enabled: Option<bool>,
+        reasoning_effort: Option<String>,
+        wire: serde_json::Value,
+    }
+    struct NoEvents;
+    impl emit::StreamEmitter for NoEvents {
+        fn emit(&self, channel: &str, _: serde_json::Value) {
+            panic!("送信前にイベントを受信: {channel}");
+        }
+    }
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../../../src/features/ai-verification/openRouterWire.json"
+    ))?;
+    for case in cases {
+        let messages: Vec<_> = case
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        for model in &case.models {
+            let settings = apply_provider_override(
+                AiSettings::default(),
+                Some(model),
+                Some(AiProvider::OpenRouter),
+                None,
+            );
+            for inline in [false, true] {
+                if inline && case.request_max_output_tokens.is_some() {
+                    continue;
+                }
+                let (mode, variant) = if inline {
+                    (
+                        AiNovelistMode::Completion,
+                        inline_effective_variant(&settings, None),
+                    )
+                } else {
+                    (AiNovelistMode::Chat, None)
+                };
+                let mut params = build_chat_params(
+                    &settings,
+                    DUMMY_API_KEY,
+                    build_ai_novelist_extra_body(&settings, variant.as_deref()),
+                    should_retry_429(&settings),
+                    mode,
+                    resolve_api_variant(variant.as_deref(), &settings, model),
+                    None,
+                    None,
+                    case.reasoning_enabled,
+                    case.reasoning_effort.clone(),
+                    None,
+                    None,
+                    None,
+                );
+                params.request_max_output_tokens = case.request_max_output_tokens;
+                let observer = Arc::new(StopBeforeSendObserver::default());
+                params.http_retry_observer = Some(observer.clone());
+                let mut expected = case.wire.clone();
+                expected["model"] = serde_json::json!(model);
+                expected["messages"] = serde_json::json!(case.messages);
+                let result = if inline {
+                    expected["stream"] = serde_json::json!(true);
+                    expected["usage"] = serde_json::json!({"include":true});
+                    send_chat_stream(&params, &messages, Arc::default(), &NoEvents, "inline-ai")
+                        .await
+                } else {
+                    send_chat(&params, &messages).await.map(|_| ())
+                };
+                let error = result.expect_err("送信前に止まらなかった");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("HTTP effective request audit failed before send"),
+                    "{error:#}"
+                );
+                assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+                let prepared = observer.prepared.lock().expect("送信前の記録");
+                assert_eq!(prepared.len(), 1);
+                assert_eq!(
+                    prepared[0].body.as_ref(),
+                    Some(&expected),
+                    "{model}, inline={inline}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// 直呼びの request_prepared で確認した形。送信側の変換を使わず、キーと道具の順も固定する。
+fn direct_after_limit_body(route: Route) -> serde_json::Value {
+    use serde_json::json;
+
+    let input = json!({"query":"scene", "limit":3, "kind":"character"});
+    let schema = json!({
+        "type":"object", "properties":{"query":{"type":"string"}, "limit":{"type":"number"}},
+        "required":["query"]
+    });
+    let cached = json!([
+        {"type":"text", "text":"segment-a", "cache_control":{"type":"ephemeral"}},
+        {"type":"text", "text":"segment-b", "cache_control":{"type":"ephemeral"}},
+        {"type":"text", "text":"volatile-tail"}
+    ]);
+    match route {
+        Route::Anthropic => json!({
+            "model":"claude-sonnet-4-6", "max_tokens":4096,
+            "messages":[
+                {"role":"user", "content":"hello"},
+                {"role":"assistant", "content":[
+                    {"type":"text", "text":"calling"},
+                    {"type":"tool_use", "id":"call_1", "name":"search_codex", "input":input}
+                ]},
+                {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"call_1",
+                    "content":"result text", "is_error":false}]},
+                {"role":"user", "content":"calls"}
+            ],
+            "tools":[
+                {"name":"get_scene", "description":"read", "input_schema":{"type":"object"}},
+                {"name":"search_codex", "description":"search", "input_schema":schema}
+            ],
+            "system":cached, "thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}
+        }),
+        Route::OpenaiResponses | Route::OpenrouterResponses => {
+            let openai = route == Route::OpenaiResponses;
+            let mut body = json!({
+                "model":if openai { "gpt-5.1" } else { "openai/gpt-5.1" },
+                "input":[
+                    {"role":"user", "content":"hello"},
+                    {"role":"assistant", "content":"calling"},
+                    {"type":"function_call", "call_id":"call_1", "name":"search_codex", "arguments":input.to_string()},
+                    {"type":"function_call_output", "call_id":"call_1", "output":"result text"},
+                    {"role":"user", "content":"calls"}
+                ],
+                "store":false, "instructions":"SYSTEM-FALLBACK",
+                "tools":[
+                    {"type":"function", "name":"get_scene", "description":"read", "parameters":{"type":"object"}},
+                    {"type":"function", "name":"search_codex", "description":"search", "parameters":schema}
+                ],
+                "include":["reasoning.encrypted_content"]
+            });
+            if openai {
+                body["reasoning"] = json!({"effort":"medium", "summary":"auto"});
+            }
+            body["max_output_tokens"] = json!(4096);
+            body
+        }
+        Route::OpenaiChat | Route::OpenrouterChat | Route::OpenrouterChatClaude => {
+            let (model, system) = match route {
+                Route::OpenaiChat => ("gpt-5.1", json!("SYSTEM-FALLBACK")),
+                Route::OpenrouterChat => ("google/gemini-2.5-pro", json!("SYSTEM-FALLBACK")),
+                _ => ("anthropic/claude-sonnet-4.5", cached),
+            };
+            let mut body = json!({
+                "model":model,
+                "messages":[
+                    {"role":"system", "content":system},
+                    {"role":"user", "content":"hello"},
+                    {"role":"assistant", "content":"calling", "tool_calls":[{
+                        "id":"call_1", "type":"function",
+                        "function":{"name":"search_codex", "arguments":input.to_string()}
+                    }]},
+                    {"role":"tool", "tool_call_id":"call_1", "content":"result text"},
+                    {"role":"user", "content":"calls"}
+                ],
+                "tools":[
+                    {"type":"function", "function":{
+                        "name":"search_codex", "description":"search", "parameters":schema
+                    }},
+                    {"type":"function", "function":{
+                        "name":"get_scene", "description":"read", "parameters":{"type":"object"}
+                    }}
+                ]
+            });
+            if route == Route::OpenaiChat {
+                body["max_completion_tokens"] = json!(4096);
+                body["reasoning_effort"] = json!("medium");
+            } else {
+                body["max_tokens"] = json!(4096);
+            }
+            body
+        }
+    }
+}
+
+#[tokio::test]
+async fn mastra_after_limit_matches_direct_chat_with_tools_bytes() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    for route in Route::ALL {
+        let mut args = sample_args(route, SAMPLE_INPUT, SAMPLE_SCHEMA);
+        args["messages"].as_array_mut().unwrap().push(json!({
+            "role":"user", "content":"calls"
+        }));
+        // 履歴で使った道具だけでなく未使用の定義も含めて比べる。
+        args["tools"].as_array_mut().unwrap().push(json!({
+            "name":"get_scene", "description":"read", "inputSchema":{"type":"object"}
+        }));
+        let expected = serde_json::to_string(&direct_after_limit_body(route))?;
+        let mastra = capture_wire(route, &args).await?;
+        assert!(
+            mastra.body == expected,
+            "{}: {}",
+            route.name(),
+            first_difference(&expected, &mastra.body)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_test_fixed_wire_by_provider() -> anyhow::Result<()> {
+    use AiProvider::*;
+    let mut settings = AiSettings::default();
+    settings.openai_compatible.base_url = "http://127.0.0.1:1/v1".into();
+    let text = "Reply with exactly: Connection OK";
+    let messages = serde_json::json!([{"role":"user", "content":text}]);
+    for (provider, variant) in [
+        (Anthropic, None),
+        (OpenAI, None),
+        (Sakana, None),
+        (OpenRouter, None),
+        (Ollama, None),
+        (OpenaiCompatible, None),
+        (AiNovelist, Some("legacy")),
+        (AiNovelist, Some("v1")),
+        (OpenAI, Some("responses")),
+        (Sakana, Some("responses")),
+        (OpenRouter, Some("responses")),
+        (OpenaiCompatible, Some("responses")),
+    ] {
+        let observer = StopBeforeSendObserver::default();
+        let result = test_connection_with_observer(
+            &provider,
+            "probe",
+            DUMMY_API_KEY,
+            settings.endpoints(),
+            variant,
+            Some(&observer),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+        let prepared = observer.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1, "{provider:?} {variant:?}");
+        let expected = if variant == Some("legacy") {
+            serde_json::json!({"model":"probe", "text":text, "length":32})
+        } else if matches!(provider, OpenAI | Sakana) {
+            serde_json::json!({"model":"probe", "messages":messages, "max_completion_tokens":1024})
+        } else {
+            serde_json::json!({"model":"probe", "messages":messages, "max_tokens":32})
+        };
+        assert_eq!(
+            prepared[0].body.as_ref(),
+            Some(&expected),
+            "{provider:?} {variant:?}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn connection_cases() -> [(AiProvider, Option<&'static str>, u32); 12] {
+    use AiProvider::*;
+    [
+        (Anthropic, None, 32),
+        (OpenAI, None, 1024),
+        (Sakana, None, 1024),
+        (OpenRouter, None, 32),
+        (Ollama, None, 32),
+        (OpenaiCompatible, None, 32),
+        (AiNovelist, Some("legacy"), 32),
+        (AiNovelist, Some("v1"), 32),
+        (OpenAI, Some("responses"), 1024),
+        (Sakana, Some("responses"), 1024),
+        (OpenRouter, Some("responses"), 32),
+        (OpenaiCompatible, Some("responses"), 32),
+    ]
+}
+
+#[tokio::test]
+async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
+    use AiProvider::*;
+    for (provider, variant, limit) in connection_cases() {
+        let mut settings = AiSettings {
+            provider,
+            model: "probe".into(),
+            openrouter_provider_pin: Some("chat-only".into()),
+            ..Default::default()
+        };
+        settings.openai_compatible.base_url = "http://127.0.0.1:1/v1".into();
+        settings.ai_novelist.multilingual_mode = Some(true);
+        let provider = &settings.provider;
+        let text = "Reply with exactly: Connection OK";
+        let messages = serde_json::json!([{"role":"user", "content":text}]);
+        let mut params = build_chat_params(
+            &settings,
+            DUMMY_API_KEY,
+            build_ai_novelist_extra_body(&settings, variant),
+            should_retry_429(&settings),
+            AiNovelistMode::Chat,
+            variant.map(str::to_owned),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        params.request_max_output_tokens = Some(limit);
+        configure_connection_test(&mut params);
+        assert!(!params.retry_429);
+        assert!(params.extra_body.is_none() && params.fusion.is_none());
+        assert!(params.openrouter_provider_pin.is_none());
+        let observer = Arc::new(StopBeforeSendObserver::default());
+        params.http_retry_observer = Some(observer.clone());
+        let result = send_connection_chat(&params, &[("user", text)]).await;
+        assert!(result.is_err());
+        assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
+        let prepared = observer.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1, "{provider:?} {variant:?}");
+        let expected = if variant == Some("legacy") {
+            serde_json::json!({"model":"probe", "text":text, "length":limit})
+        } else if matches!(provider, OpenAI | Sakana) {
+            serde_json::json!({"model":"probe", "messages":messages, "max_completion_tokens":limit})
+        } else {
+            serde_json::json!({"model":"probe", "messages":messages, "max_tokens":limit})
+        };
+        assert_eq!(
+            prepared[0].body.as_ref(),
+            Some(&expected),
+            "{provider:?} {variant:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Result<()> {
     use serde_json::{json, Value};
@@ -385,7 +734,9 @@ async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Res
                 } => {
                     thinking.push(json!({"thinking":content, "signature":signature}));
                 }
-                ResponseBlock::ToolUse { id, name, input } => {
+                ResponseBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     tools.push(json!({"id":id, "name":name, "input":input}));
                 }
                 _ => panic!("unexpected block"),
@@ -755,6 +1106,9 @@ async fn unread_args_do_not_change_wire_and_malformed_args_are_rejected() {
     let b = capture_wire(Route::Anthropic, &extra).await.unwrap();
     compare_wires(&a, &b).unwrap();
 
+    let mut null_tools = base.clone();
+    null_tools["tools"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<WireArgs>(null_tools).is_err());
     let mut args = base;
     args["messages"] = serde_json::json!("not an array");
     assert!(capture_wire(Route::Anthropic, &args).await.is_err());
@@ -834,4 +1188,141 @@ fn wire_args_mirror_matches_napi_agent_request() {
         napi_keys, mirror,
         "napi の AgentRequest の欄と、この試験の写し（READ_ARG_KEYS／IGNORED_ARG_KEYS／WireArgs）が違う"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 前の会話の行（2 つ目の system）の送り方
+//
+// 現行の経路は、行を別の system のまま（OpenAI 系）、または区画の外へ落として（区画の Anthropic）送る。
+// Mastra の経路は、行を本文に改行でつないだ 1 つの system で渡し、区画が使える時だけ末尾へ回す。
+// 両側の入力と、送る system の文字は、TS と同じ golden（reference-row-system/*.json）から読む。
+// ---------------------------------------------------------------------------
+
+/// 送る body の system の文字を、送られる順に並べて改行でつないだもの（区画の blocks は text ごと）。
+fn sent_system_text(wire: &Wire) -> String {
+    fn pieces_of(value: &serde_json::Value) -> Vec<String> {
+        match value {
+            serde_json::Value::String(text) => vec![text.clone()],
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    let body: serde_json::Value = serde_json::from_str(&wire.body).expect("body は JSON");
+    let mut pieces = Vec::new();
+    if let Some(system) = body.get("system") {
+        pieces.extend(pieces_of(system));
+    }
+    if let Some(instructions) = body.get("instructions") {
+        pieces.extend(pieces_of(instructions));
+    }
+    for message in body["messages"].as_array().into_iter().flatten() {
+        if message["role"] == "system" {
+            pieces.extend(pieces_of(&message["content"]));
+        }
+    }
+    pieces.join("\n")
+}
+
+/// system 以外の行（並び順も含む）。Chat の messages と、Responses の input の両方を読む。
+fn non_system_messages(wire: &Wire) -> Vec<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_str(&wire.body).expect("body は JSON");
+    let rows = body.get("messages").or_else(|| body.get("input"));
+    rows.and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] != "system")
+        .cloned()
+        .collect()
+}
+
+/// Anthropic の system の最後の塊（区画の後ろの tail）の text と、キャッシュの印の有無。
+fn last_system_block(wire: &Wire) -> Option<(String, bool)> {
+    let body: serde_json::Value = serde_json::from_str(&wire.body).expect("body は JSON");
+    let last = body["system"].as_array()?.last()?.clone();
+    let text = last["text"].as_str()?.to_string();
+    Some((text, last.get("cache_control").is_some()))
+}
+
+fn reference_row_goldens() -> Vec<(String, serde_json::Value)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../electron/main/mastra/__fixtures__/reference-row-system");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("reference-row-system の golden の場所が読めない")
+        .map(|entry| entry.expect("golden の項目").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "golden が 1 つも無い");
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("golden が読める");
+            let doc = serde_json::from_str(&text).expect("golden は JSON");
+            (path.display().to_string(), doc)
+        })
+        .collect()
+}
+
+/// golden の片側（current または adapter）を、送信の引数（send_agent_message の形）にする。
+fn reference_row_args(doc: &serde_json::Value, side: &str) -> serde_json::Value {
+    let part = &doc[side];
+    serde_json::json!({
+        "messages": part["messages"],
+        "tools": [],
+        "provider": doc["provider"],
+        "model": doc["model"],
+        "apiVariant": doc["apiVariant"],
+        "systemCacheSegments": part["systemCacheSegments"],
+        "systemVolatileTail": part["systemVolatileTail"],
+    })
+}
+
+#[tokio::test]
+async fn reference_row_golden_sends_same_system_text_on_both_sides() {
+    for (path, doc) in reference_row_goldens() {
+        let route = match doc["route"].as_str().expect("route") {
+            "openai-chat" => Route::OpenaiChat,
+            "openai-responses" => Route::OpenaiResponses,
+            "anthropic-plain" | "anthropic-cache" => Route::Anthropic,
+            "openrouter-claude-cache" => Route::OpenrouterChatClaude,
+            other => panic!("{path}: この試験で扱わない route（{other}）"),
+        };
+        let expected = doc["sentSystemText"].as_str().expect("sentSystemText");
+        // 現行の経路の期待は、golden に書かれていればその値（直接送信の側が別の形の間）。
+        let current_expected = doc["currentSentSystemText"].as_str().unwrap_or(expected);
+        let current = capture_wire(route, &reference_row_args(&doc, "current"))
+            .await
+            .unwrap_or_else(|error| panic!("{path}: 現行の経路の body（{error}）"));
+        let adapter = capture_wire(route, &reference_row_args(&doc, "adapter"))
+            .await
+            .unwrap_or_else(|error| panic!("{path}: Mastra の経路の body（{error}）"));
+        assert_eq!(
+            sent_system_text(&current),
+            current_expected,
+            "{path}: 現行の経路"
+        );
+        assert_eq!(
+            sent_system_text(&adapter),
+            expected,
+            "{path}: Mastra の経路"
+        );
+        assert_eq!(
+            non_system_messages(&current),
+            non_system_messages(&adapter),
+            "{path}: system 以外の行"
+        );
+        if doc["route"] == "anthropic-cache" {
+            let tail = doc["adapter"]["systemVolatileTail"]
+                .as_str()
+                .expect("anthropic-cache の tail");
+            assert_eq!(
+                last_system_block(&adapter),
+                Some((tail.to_string(), false)),
+                "{path}: 区画の後ろの塊は、キャッシュの印が無い 1 つの塊"
+            );
+        }
+    }
 }

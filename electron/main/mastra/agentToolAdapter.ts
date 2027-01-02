@@ -1,6 +1,6 @@
 import { jsonSchema } from "ai";
 import { createTool } from "@mastra/core/tools";
-import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
+import type { createDurableMemorySteps } from "./durableMemorySteps.js";
 import type { MastraAgentToolBinding } from "../../shared/agentToolBinding.js";
 
 import {
@@ -9,6 +9,7 @@ import {
   agentReadFailureLine,
   agentToolErrorKind,
   isAgentToolGuidanceError,
+  TOOL_INPUT_NOT_OBJECT_MESSAGE,
 } from "../../shared/agentToolFailure.js";
 import { formatToolResult } from "./agentLoopRules.js";
 
@@ -41,16 +42,16 @@ export function createMastraAgentTools(input: {
   readonly bindings: readonly MastraAgentToolBinding[];
   readonly logReadFailure?: (line: string) => void;
   readonly providerIdsBySdkId?: ReadonlyMap<string, string>;
+  readonly malformedToolCalls?: ReadonlySet<string>;
   readonly tokenBudget: number;
   readonly countTokens: (text: string) => number;
   readonly signal: AbortSignal;
   readonly isToolDeclared?: (name: string) => boolean;
   readonly isTurnStopped?: () => boolean;
-  readonly onSourceBasis?: (
-    toolCallId: string,
-    toolName: string,
-    basis: readonly AnalysisReadBasisEntryV1[],
-  ) => void;
+  readonly steps?: Pick<
+    ReturnType<typeof createDurableMemorySteps>,
+    "fill" | "canExecute" | "stopped"
+  >;
   readonly onToolStart?: (event: {
     readonly toolCallId: string;
     readonly toolName: string;
@@ -90,26 +91,37 @@ export function createMastraAgentTools(input: {
               context.abortSignal?.aborted === true ||
               input.signal.aborted ||
               input.isTurnStopped?.() === true;
-            if (isStopped()) return TURN_STOPPED_RESULT;
+            const stopped = () => {
+              input.steps?.stopped();
+              return TURN_STOPPED_RESULT;
+            };
+            if (isStopped()) return stopped();
             input.onToolStart?.({ toolCallId, toolName: name });
-            if (
+            const unavailable =
               binding === undefined ||
-              input.isToolDeclared?.(name) === false
-            ) {
-              const message = `Tool not available this turn: ${name}`;
+              input.isToolDeclared?.(name) === false ||
+              input.steps?.canExecute(toolCallId, name) === false;
+            if (unavailable || input.malformedToolCalls?.has(sdkId)) {
+              const message = unavailable
+                ? `Tool not available this turn: ${name}`
+                : TOOL_INPUT_NOT_OBJECT_MESSAGE;
               input.onToolResult?.({
                 toolCallId,
                 toolName: name,
                 tokens: 0,
                 summary: message,
               });
-              throw new Error(
-                truncatedToolError(
-                  message,
-                  input.tokenBudget,
-                  input.countTokens,
-                ),
+              const value = truncatedToolError(
+                message,
+                input.tokenBudget,
+                input.countTokens,
               );
+              if (input.steps)
+                await input.steps.fill(toolCallId, name, {
+                  type: "error-text",
+                  value,
+                });
+              throw new Error(value);
             }
 
             let result: Awaited<ReturnType<typeof binding.execute>>;
@@ -117,10 +129,10 @@ export function createMastraAgentTools(input: {
               result = await binding.execute(args, {
                 toolCallId,
                 signal: context.abortSignal ?? input.signal,
-                ...(input.onSourceBasis ? { includeSourceBasis: true } : {}),
+                ...(input.steps ? { includeSourceBasis: true } : {}),
               });
             } catch (error) {
-              if (isStopped()) return TURN_STOPPED_RESULT;
+              if (isStopped()) return stopped();
               let message: string;
               if (binding.readOnly !== true) {
                 message =
@@ -144,33 +156,52 @@ export function createMastraAgentTools(input: {
                 tokens: 0,
                 summary: message,
               });
+              const value =
+                binding.readOnly === true
+                  ? message
+                  : truncatedToolError(
+                      message,
+                      input.tokenBudget,
+                      input.countTokens,
+                    );
+              if (input.steps)
+                await input.steps.fill(toolCallId, name, {
+                  type: "error-text",
+                  value,
+                });
               // eslint-disable-next-line preserve-caught-error -- 読みの元の例外は SDK に渡さない。
-              if (binding.readOnly === true) throw new Error(message);
-              throw new Error(
-                truncatedToolError(
-                  message,
-                  input.tokenBudget,
-                  input.countTokens,
-                ),
-                { cause: error },
-              );
+              if (binding.readOnly === true) throw new Error(value);
+              throw new Error(value, { cause: error });
             }
 
-            if (isStopped()) return TURN_STOPPED_RESULT;
+            if (isStopped()) return stopped();
 
-            if (result.sourceBasis)
-              input.onSourceBasis?.(toolCallId, name, result.sourceBasis);
             const formatted = formatToolResult(
               { text: result.text, summary: result.summary },
               input.tokenBudget,
               input.countTokens,
             );
+            result.onDelivered?.(formatted.content);
             input.onToolResult?.({
               toolCallId,
               toolName: name,
-              tokens: result.tokensUsed,
+              // 切った時は、会話に積む文の分だけを数える。
+              tokens:
+                formatted.content === result.text
+                  ? result.tokensUsed
+                  : Math.min(
+                      result.tokensUsed,
+                      input.countTokens(formatted.content),
+                    ),
               summary: result.summary,
             });
+            if (input.steps)
+              await input.steps.fill(
+                toolCallId,
+                name,
+                formatted.content,
+                result,
+              );
             return formatted.content;
           },
         }),

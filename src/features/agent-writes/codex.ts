@@ -4,6 +4,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import {
   extractAiSpansFromPmJson,
@@ -272,6 +273,7 @@ export async function projectCodexWrite(
         })
       : undefined;
   const registerUndo = (): HistoryCommand | undefined => {
+    scheduleMentionBackfill(projectId);
     return pushCommittedWriteHistory(
       projectId,
       {
@@ -285,6 +287,7 @@ export async function projectCodexWrite(
         entityId,
       },
       async (isProjectCurrent) => {
+        scheduleMentionBackfill(projectId);
         await useCodexStore
           .getState()
           .loadEntries({ afterWrite: isProjectCurrent });

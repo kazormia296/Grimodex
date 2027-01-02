@@ -138,7 +138,7 @@
 
 問 137（V0〜V4）と問 138（V5・V6）は、2026-12-07 01:24〜01:26 に利用者が全て推奨の選択肢を選んだ（原文は contracts `f007b0705` の `user-confirmation-2026-11-26-integrator-s11-leftovers.md`。統合者が会話記録から機械的に取り出した）。確認の範囲は legacy 経路の再開の見え方だけで、旗を開けるかは範囲外。
 
-- **V0 再起動・切替・窓閉じの後も出し直す（確認済み）。** 止まった会話に「続ける」が出て、押すと承認カードがもう一度出る。承認すれば変更は 1 回だけ実行される。承認は使い回さない。A3 DR の表 5・14 の「旗の前に提示する」は、この問で提示済み。
+- **V0 再起動・切替・窓閉じの後も出し直す（確認済み）。** 止まった会話に「続ける」が出て、押すと承認カードがもう一度出る。承認すれば変更は 1 回だけ実行される。承認は使い回さない。A3 DR の表 5・14 の「旗の前に提示する」は、この問で提示済み。（12-30 18:40 の回答で置き換え：再起動で持ち主の消えた承認待ちは閉じ、状態だけ cancelled にし、request・target_basis は終端まで残す。引数の全文が台帳に無い行だけは空にする。）
 - **V1 実行できたか分からない時は、詳しい文言で止める（確認済み）。** カードは出さず、AI にも続けさせない。「この変更を実行できたか確認できませんでした。対象を開いて確かめてから、必要ならもう一度頼んでください。」（承認 DR 154 行の未決を、この文言で閉じる。持ち主は④）。
 - **V2 承認の後に落ちた回は、AI に未実行と返す（確認済み）。** AI が提案し直したら新しいカードが出る。「承認したのにもう一度聞かれる」ことがある。これは**残る制限として公開の説明に書く**（release notes の草稿 ④ に 1 行足した）。「同じカードをすぐ出す」（承認の記録の取引の変更を含む）は選ばれていないので、**承認の取引は変えない**。
 - **V3 対象が変わっていたら、カードを出さない（確認済み）。** 「対象が変わったため、この変更は実行しませんでした。」と出す。
@@ -215,6 +215,8 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 
 - 事実（Pub-G Gap の下調べ、Mastra が確認）：破棄の経路の計画は `assistantMessage: null`（`agentRunPreservation.ts`）で、`preserveInterruptedRun` は assistant 行に触れない。一方、Run の行（`RunView`）は `originUserMessageId` と `originAssistantMessageId` を持つ（`agentRunInterrupted.ts:406`。Native の `TurnPersistence` もこの id で行を読む）。
 - 決定（統合、2026-12-07）：**main の Run close が、計画に assistant 行の参照を入れる。** 行の特定を renderer の推測（「その会話の最新の部分保存の行」）に頼らない。担当は Mastra の main。第 8 節の 9b。Pub-G Gap の PR-2b（第 8 節の 9）が、この参照を使って `resuming` を外す。契約（行の metadata の限定的な書き換え）の追加は Pub-G Gap が統合を通して担当する。
+
+- 契約の追記：`agent_run_interrupted_content` の `next: "discard"` に限り、`scope: "user_and_assistant"` は `userMessage` と `assistantMessage: { id, createdAt, content }` を必須とする。返答本文は空白だけを認めず UTF-8 で 8 MiB 以下。この範囲以外では返答本文を返さず、`user_only` の `assistantMessage` は従来どおり部分保存行の参照または `null`。
 
 ### DR-A3R-13 `batch` の畳み込みと DR-A3R-11 の訂正（2026-12-07、6b の調査から）
 
@@ -424,6 +426,8 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 本文の提案で結果が無いか失敗の、確定の行は止める。
   - 「未実行」を返した回は、AI の応答が 1 回増える。
   - **Codex の項目の作成・更新**などの未対応の道具を含む回は、結果の有無に関係なく続けられない（5-3d のまま。今回は変えない）。**（作成・更新は DR-A3R-30 で置き換え済み。保存された受領は台帳と一致する場合に限り再利用する。）**この製品で AI に頼む書き換えの中心なので、見える残る制限の一覧の上の方に置き、旗を開ける前の V7 の測定でその回の割合を必ず出す。多ければ、旗の前に対応するかを利用者に伺う（統合の指示、2026-12-09）。
+
+- **実装済み（#1668）**：決定 1（依頼の前に止まった書換えは「未実行」の固定結果にして、AI に提案し直させる）。`electron/main/agentRunReconcileApproval.ts` の `fixed_unexecuted` の分岐。
 
 ### DR-A3R-24 5b：再開した回の注入の到着と、止める境界の移動（2026-12-09、コードの編集の前。DR-A3R-8 の決定 (2) を置き換える）
 
@@ -645,7 +649,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - renderer は未保存の編集を保存してから提案時の `base_version` と場面の版を 1 回照合し、不一致なら手動確認に回す。Electron の自動適用（`agent_apply_prose_stage`）では、同じ作品・場面の行が未確定で「あとで」の印がないことを先に確かめ、本文を組み立てた時に読んだ版を条件に、本文の保存と提案の確定（`accepted`、`prose.accept`）を同じ取引で行う。照合後に版の競合で拒まれた時は本文を読み直して当て直す（初回を含め 3 回まで。autoApplyProse.ts:113・208-225・296-346、sceneBodyBundleApi.ts:66-75、[DR-PAA-1〜4](prose-apply-atomic-draft.md)）。
 - 残る制限：
   1. 記録の旗が開いた時、**免除により Mastra の追記提案も既存の opt-in の自動反映の対象に加わる**。許可の 1 回限りが破れて増えた行も、`ai.autoAcceptBodyProposals` と `bodyWrite` が有効な作品を開いた時に未確定で「あとで」の印がなく、版などの条件を満たせば、個別の手動承認なしで本文に反映され得る。同じ場面の同じ版に対する提案を順に処理する場合、先の適用で版が進むと後の行は版が合わない。
-  2. 台帳の外なので、Mastra の 2 道具には consumed／committed の行が残らない（再開しないので使い道が無い）。
+  2. 台帳の外なので、Mastra の 2 道具には consumed／committed の行が残らない（再開しないので使い道が無い。2026-12-28 追記：途中で止まった返事の続きだけは Mastra の回でも再開するが、承認の許可は再開しない。この行は変えない）。
   3. この DR は Mastra の経路そのものを開けるものではない（旗 L、`mastraTurnReadBindings`、露出の記録は別。項目 5・7）。
 - 旗が閉じている間の挙動：不変。`createAgentLedgerSettle` は記録の旗が開いた時だけ作られ（ipc.ts:2121）、記録が無効なら `ledger` は `undefined` で `assertAdmitted` は呼ばれない。Mastra の許可は Mastra の経路が開いた時だけ発行される。
 - 保存の範囲・信頼境界：新しい欄・schema・IPC・契約・送信先は無い。`ConsumedCapability` に `issuer?: "mastra"` を型として足すだけ（main の内部）。信頼の表：`issuer` を書く＝main の `issueWriteCapabilities`（index.ts）だけ／持つ＝main の `agentAuthorityCapabilities` の record／読む＝台帳の `bindCapability`。画面・AI・MCP は書けず、読めない。
@@ -656,6 +660,10 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
     - 記録の旗が開くと、許可が無く Mastra の免除にも当たらず、空の route は `history-replay` でもないので、IPC 契約の検査より前に台帳の受付 `ledger?.assertAdmitted(canonicalArgs)` が `AGENT_LEDGER_RUN_UNAVAILABLE` で拒む（ipc.ts:2374、agentLedgerSettle.ts:158-168）。
   - 台帳との関係：記録の旗で拒否地点と理由は変わるが、**どちらでも人手の通常適用は通らない（コードの読み。実画面と同じ入力での往復は未確認。537 の spec で確認する）。** したがって **6 の対象外に人手を足す必要はない／足してはいけない**（新しい authority になる）。ただし「画面の人手の適用を通す」直しを将来入れる（Main が人手用の許可を発行する等）なら、その許可は台帳の `bound` を持たないので、記録の旗が開く前に台帳の免除の設計が要る。
   - 別件（A3 の外、製品の不具合の疑い）：AGENT_TOOL_COMMANDS への `apply_ai_tree_plan` の登録は #532（2026-08-16）。人手の通常適用の確認には、許可も `origin` も付けずに実際の画面から Main に渡る入力を使う。
+
+**追記（12-28）**：決定 2 と「残る制限」2 の「台帳の外」は、Mastra が直接発行する `issuer: "mastra"` の許可についての記述。Mastra の構成案（`apply_ai_tree_plan`）を承認したときは、`agentApprovalMainReads.ts` が `origin: "approval-exchange"` で `issuer` のない許可を発行する。記録が有効なら `agentLedgerSettle.ts` の `bindCapability` がこの許可を記録済みの呼び出しに束ね、画面からの `ai_tree_plan_apply` で同じ台帳行が `capabilityState: "consumed"`、`executionState: "committed"` になる。
+
+[実 addon の往復試験](../../electron/main/mastraRunRecord.pipeline.spec.ts)「承認した構成案を画面から一度だけ適用する」で、書込みは 1 回、同じ許可の再送は拒否、承認後・invoke 前に Stop した場合は書込み 0 回を確認した。
 
 ### DR-A3R-32 最後のまとめ調べ（`run_research`）で子が読んだ Codex の露出を束ねる
 

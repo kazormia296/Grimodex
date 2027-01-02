@@ -26,18 +26,29 @@ export type RenameSourceKind =
   | "scene-body" // tree_nodes.content (ProseMirror JSON)
   | "node-title" // tree_nodes.title (plain)
   | "node-synopsis" // tree_nodes.synopsis (plain)
-  | "codex-summary" // codex_entries.summary projected to plain text (B0)
+  | "codex-summary" // codex_entries.summary (plain text or document, scanned as plain text)
   | "codex-content" // codex_entries.content (ProseMirror JSON)
   | "codex-notes" // codex_entries.notes (ProseMirror JSON)
-  | "codex-detail" // codex_detail_values.value (plain, fieldType=text)
+  | "codex-detail" // codex_detail_values.value (ProseMirror JSON or legacy plain, fieldType=text)
   | "codex-relation-label"; // codex_relations.label (plain)
 
-/** Kinds whose underlying storage is a ProseMirror JSON document (need flattening). */
+/**
+ * Kinds whose underlying storage is a ProseMirror JSON document (need flattening).
+ * A legacy plain `codex-detail` has no `rawContent` and is rewritten as a string.
+ */
 export const PM_DOC_KINDS: ReadonlySet<RenameSourceKind> = new Set([
   "scene-body",
   "codex-content",
   "codex-notes",
+  "codex-detail",
 ]);
+
+export interface RubySpan {
+  /** Flat offsets of the ruby base into `RenameSourceText.text`. */
+  from: number;
+  to: number;
+  annotation: string;
+}
 
 export interface RenameSourceText {
   kind: RenameSourceKind;
@@ -57,15 +68,17 @@ export interface RenameSourceText {
   text: string;
   /**
    * Per-offset ruby flag, same length as `text`. Only set for flattened PM docs.
-   * A match overlapping a ruby atom cannot be rewritten as a plain text edit, so
-   * it is surfaced as `ruby: true` and excluded from apply.
+   * A match overlapping only part of a ruby base cannot be rewritten, so it is
+   * surfaced as `ruby: true` and excluded from apply.
    */
   isRubyByOffset?: boolean[];
+  /** ルビごとの親文字の範囲と、ふりがな。親文字の全部が旧名のルビは、改名で書き換えられる。 */
+  rubies?: RubySpan[];
   /**
    * For PM-doc kinds: the original ProseMirror JSON string. The apply layer
    * reconstructs the doc from this and applies the flat-offset spans to it
    * (the doc is quiescent between detect and apply because the preview is modal).
-   * Undefined for plain-text writes, including B0 summary forward/Undo.
+   * For summaries: the stored value, used for document edits and Undo.
    */
   rawContent?: string;
 }
@@ -79,8 +92,10 @@ export interface RenameOccurrence {
   before: string;
   hit: string;
   after: string;
-  /** Overlaps a ruby atom → not safely rewritable (excluded from apply). */
+  /** Overlaps only part of a ruby base → not rewritable (excluded from apply). */
   ruby: boolean;
+  /** 旧名がルビの親文字の全部の時だけ付く、今のふりがな。 */
+  rubyReading?: string;
 }
 
 export interface DetectRenameResult {
@@ -164,6 +179,9 @@ export function detectRenameOccurrences(
       // covering this position yields a different `hit` and is correctly skipped.
       if (hit.toLowerCase() !== oldLower) continue;
       const { before, after } = excerpt(source.text, m.from, m.to, contextLen);
+      const whole = source.rubies?.find(
+        (ruby) => ruby.from === m.from && ruby.to === m.to,
+      );
       occurrences.push({
         source,
         from: m.from,
@@ -171,7 +189,8 @@ export function detectRenameOccurrences(
         before,
         hit,
         after,
-        ruby: rubyOverlap(source.isRubyByOffset, m.from, m.to),
+        ruby: !whole && rubyOverlap(source.isRubyByOffset, m.from, m.to),
+        ...(whole ? { rubyReading: whole.annotation } : {}),
       });
     }
   }

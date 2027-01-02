@@ -186,7 +186,7 @@ fn previous_public_codex_index_survives_v56() -> anyhow::Result<()> {
     };
     assert_eq!(
         (from_schema, to_schema),
-        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 56)
+        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, SCHEMA_VERSION)
     );
     opened.database.with_conn(|conn| {
         for table in ["codex_state_changes", "codex_state_captures"] {
@@ -281,8 +281,8 @@ fn previous_release_phase_accepts_its_snapshot_version_after_migration() -> anyh
 #[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 56,
-        "Gate C1 migration target was SCHEMA 22; later schemas through 56 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
+        SCHEMA_VERSION, 62,
+        "スキーマの版を進めるときは公開版からの移行用データを確認する"
     );
     assert_eq!(
         LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 2,
@@ -678,6 +678,38 @@ fn committed_wal_frames_are_materialized_into_migration_snapshot() {
     let snapshot_path = latest_migration_snapshot(&workspace);
     assert_previous_release_snapshot_rows(&snapshot_path);
     assert_release_fixture_rows(&db_path);
+}
+
+#[test]
+fn previous_release_relation_has_no_category_after_migration_and_reopen() -> anyhow::Result<()> {
+    let workspace = temp_workspace("release-relation-category");
+    let path = seed_previous_release_workspace(&workspace);
+    assert_previous_release_fixture_shape(&path);
+    for first in [true, false] {
+        let opened = match migration_supervisor::open_or_migrate_workspace_db(&workspace)? {
+            WorkspaceOpenDbOutcome::Migrated {
+                from_schema: 2,
+                opened,
+                ..
+            } if first => opened,
+            WorkspaceOpenDbOutcome::Ready { opened, .. } if !first => opened,
+            other => panic!("unexpected relation migration outcome: {other:?}"),
+        };
+        opened.database.with_conn(|conn| {
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM codex_relations WHERE id = 'gate-a2-relation'
+                   AND relation_type = 'knows' AND label = 'Gate A2 relationship'
+                   AND category IS NULL AND category_source IS NULL",
+                )?
+                .exists([])?);
+            Ok(())
+        })?;
+        drop(opened);
+        assert_release_fixture_rows(&path);
+    }
+    fs::remove_dir_all(workspace)?;
+    Ok(())
 }
 
 #[test]

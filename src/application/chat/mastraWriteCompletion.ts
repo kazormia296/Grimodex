@@ -22,6 +22,7 @@ import { projectCodexWrite } from "@/features/agent-writes/codex";
 import { projectMastraForeshadowWrite } from "@/features/agent-writes/foreshadow";
 import { projectSnippetWrite } from "@/features/agent-writes/snippet";
 import { projectChronicleWrite } from "@/features/agent-writes/event";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { debugLog } from "@/lib/debugLog";
 import { listen } from "@/lib/tauri";
 
@@ -90,6 +91,28 @@ const operations = new Map<string, WriteOperation>([
   ],
 ]);
 
+type OwnerStickies = ReturnType<typeof createOwnerStickyMemory>;
+
+/** 回ごとの、削除する出来事の付箋の控え。書いた後の知らせを処理し終えたら捨てる。 */
+const heldStickies = new Map<string, Map<string, OwnerStickies>>();
+
+/**
+ * 出来事を削除する直前に、Main の依頼で付箋を控える。知らせを受けていない回では投げる。
+ * 付箋を読めない時は投げず（`capture` の決まり）、取り消しの時に知らせる。
+ */
+export async function holdEventStickies(
+  turnId: string,
+  projectId: string,
+  eventId: string,
+): Promise<void> {
+  const held = heldStickies.get(turnId);
+  if (!held) throw new Error("Mastra write receiver is not active");
+  const stickies = createOwnerStickyMemory(projectId);
+  // 先に置く。遅れて終わる前の控えで、やり直した控えを置き換えない。
+  held.set(eventId, stickies);
+  await stickies.capture(eventId, [{ kind: "chronicle-event", id: eventId }]);
+}
+
 export async function receiveMastraWriteCompletions(
   request: MastraAgentTurnStartRequest,
   isDispatched: () => boolean,
@@ -110,6 +133,7 @@ export async function receiveMastraWriteCompletions(
   let accepting = true;
   let pending = Promise.resolve();
   const applied = new Set<string>();
+  const stickies = new Map<string, OwnerStickies>();
 
   async function project(receipt: MastraAgentWriteCompletedEvent) {
     if (!isCurrent() || applied.has(receipt.undoId)) return;
@@ -206,6 +230,8 @@ export async function receiveMastraWriteCompletions(
           : row.op === "event.delete"
             ? "chronicle.agentHistoryDelete"
             : "chronicle.agentHistoryUpdate",
+        false,
+        row.op === "event.delete" ? stickies.get(targetId) : undefined,
       );
     }
     applied.add(undoId);
@@ -240,6 +266,7 @@ export async function receiveMastraWriteCompletions(
     stopProject();
     throw error;
   }
+  heldStickies.set(request.turnId, stickies);
 
   return async () => {
     accepting = false;
@@ -249,6 +276,7 @@ export async function receiveMastraWriteCompletions(
       // projection alive until receipts already accepted by this start settle.
       await pending;
     } finally {
+      heldStickies.delete(request.turnId);
       stopWorkspace();
       stopProject();
     }

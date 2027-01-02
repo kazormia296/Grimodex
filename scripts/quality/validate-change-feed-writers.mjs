@@ -264,6 +264,7 @@ const ELECTRON_MUTATING_ROUTES = [
   "agent_scene_event_link",
   "agent_scene_event_link_batch",
   "agent_scene_event_unlink",
+  "agent_scene_event_set_kind",
   "agent_event_relation_add",
   "agent_event_relation_remove",
   "event_create",
@@ -294,6 +295,7 @@ const ELECTRON_MUTATING_ROUTES = [
   "narrative_extraction_apply_commit",
   "narrative_extraction_undo_commit",
   "narrative_extraction_redo_commit",
+  "narrative_extraction_discard_unreadable_d4_proposal",
 ];
 
 const REQUIRED_RENDERER_AUTHORITY_COMMANDS = new Set([

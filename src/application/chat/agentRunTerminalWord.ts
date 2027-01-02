@@ -33,6 +33,19 @@ export function terminalWordForAgentLoop(
   return outputTruncated ? "output_truncated" : loopWords[stoppedReason];
 }
 
+/**
+ * 最後まで普通に答え終わった回か（上限で止めた後の普通の答えも含む）。
+ * 出力が途中で切れた回と、停止した回は含まない。
+ */
+export function isNormalEndWord(word: AgentRunStopWord): boolean {
+  return (
+    word === "completed" ||
+    word === "limit_calls" ||
+    word === "limit_tokens" ||
+    word === "limit_questions"
+  );
+}
+
 export function terminalWordForStop(stopCause: ChatStopCause | undefined) {
   return stopCause ?? "abandoned";
 }

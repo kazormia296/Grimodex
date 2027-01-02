@@ -18,13 +18,17 @@ mod c2zc_canonical_cutover;
 #[cfg(feature = "c2zc-fixture-builder")]
 pub mod c2zc_restore_fixture;
 pub mod change_feed;
+pub mod chronicle_ai_event_list;
 mod chronicle_approval_date;
 mod chronicle_duplicate_recheck;
 mod chronicle_event_hints;
 pub mod chronicle_event_origin;
+pub mod codex_relation_extraction_record;
 mod chronicle_operations;
 pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
+#[cfg_attr(not(test), allow(dead_code))] // 送信と抽出画面にはまだ接続しない内部経路。
+pub(crate) mod codex_context;
 pub use codex_carryover::{
     narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
     CodexCarryoverSourceResult,
@@ -105,6 +109,7 @@ pub use nir1_change_review_read::{
     Nir1ChangeReviewObjectChange, Nir1ChangeReviewRead, Nir1ChangeReviewResult, ObjectChange,
     CHANGE_REVIEW_PRIOR_SCAN_MAX,
 };
+pub use nir1_entity_relation::bulk_confirm::read_nir1_entity_relation_bulk_review_list;
 pub use nir1_entity_relation::{
     evaluate_nir1_entity_relation_disclosure, find_nir1_entity_relation_revision_run,
     nir1_entity_relation_revision_current_read_for_renderer,
@@ -178,7 +183,10 @@ pub use scene_scope::{
     NarrativeSceneScopeRegistryUpdatePayload, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
 };
-pub(crate) use scene_scope::{scene_scope_init_for_create, SceneCreateLineage, SceneScopeInit};
+pub(crate) use scene_scope::{
+    scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, scene_scope_init_for_create,
+    SceneCreateLineage, SceneScopeInit,
+};
 pub(crate) use scene_scope_default::write_main_line_project_default_in_tx;
 pub use scene_scope_default::{
     read_narrative_scope_project_default, update_narrative_scope_project_default,
@@ -211,6 +219,13 @@ pub use material_membership_root::{
 };
 mod models;
 mod nir_feed_canonical;
+mod phase_fields;
+pub use phase_fields::{
+    decode_phase_field_value, read_phase_field_definition, resolve_phase_field_option,
+    resolve_phase_field_value, PhaseFieldDefinition, PhaseFieldOption,
+    PhaseFieldOptionResolution, PhaseFieldOptionUnresolvedReason, PhaseFieldReadError,
+    PhaseFieldStoredValue,
+};
 mod phase_operations;
 mod phase_review;
 mod phase_snapshots;
@@ -303,6 +318,7 @@ mod scope_authority_runtime;
 mod semantic_bindings;
 mod semantic_epoch;
 mod semantic_index_diagnostics;
+mod sent_mentions;
 mod source_revision;
 #[cfg(test)]
 mod reprepare_cost_tests;
@@ -542,7 +558,13 @@ pub(crate) use semantic_index_diagnostics::{
 pub use verify_coverage::VerifyCoverageCheck;
 
 pub(crate) use foreshadow_operations::collect_aggregate_snapshot;
+#[cfg(test)]
+pub(crate) use foreshadow_operations::{
+    apply_patch as apply_foreshadow_patch_for_tests, PatchPayload as ForeshadowPatchForTests,
+    Payoff as ForeshadowPayoffForTests,
+};
 pub(crate) use foreshadow_undo::{
+    restore_foreshadow_scene_link,
     delete_snapshot_at_version, ensure_matches_snapshot as ensure_foreshadow_snapshot_matches,
     reapply_created_snapshot,
 };
@@ -807,6 +829,20 @@ pub fn narrative_extraction_get_run_review_bundle(
     payload: RunRefPayload,
 ) -> anyhow::Result<Value> {
     repository::get_run_review_bundle(db, payload.run_id, payload.project_id)
+}
+
+/// Removes one D4 proposal that can no longer be read. Whether it is
+/// unreadable is judged again inside the write transaction.
+///
+/// Human operation only: it records a Human origin, so no automated path (AI,
+/// MCP, background work) may call it. The caller is pinned by
+/// `d4_discard_is_called_only_from_this_entry`.
+pub fn narrative_extraction_discard_unreadable_d4_proposal(
+    db: &Database,
+    project_id: String,
+    proposal_id: String,
+) -> anyhow::Result<Value> {
+    repository::discard_unreadable_d4_proposal(db, project_id, proposal_id)
 }
 
 pub fn narrative_extraction_append_revision(

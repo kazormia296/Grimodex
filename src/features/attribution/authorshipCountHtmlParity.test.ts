@@ -30,7 +30,8 @@ const outsideSchema = new Set([
   "doc-non-array-content",
 ]);
 const docs = cases.flatMap(({ name, value }) => {
-  if (outsideSchema.has(name)) return [];
+  // ルビは比べない。旧 HTML の本文は、ふりがなも含めた文字をそのまま数える。
+  if (outsideSchema.has(name) || name.startsWith("ruby-")) return [];
   let doc: JSONContent | null;
   try {
     doc = JSON.parse(value);

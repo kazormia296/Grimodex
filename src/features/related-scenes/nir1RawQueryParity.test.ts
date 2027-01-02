@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSavedQueryText } from "@/lib/prosemirror";
 import { buildSemanticRecallQuery } from "@/features/chat/semanticRecall";
 
 const fixtures = JSON.parse(
@@ -18,7 +18,7 @@ describe("frozen Raw query parity at the Native boundary", () => {
   it.each(fixtures.cases)("$id", ({ content, queryUtf16, nativeQuery }) => {
     const query = buildSemanticRecallQuery({
       userMessage: "",
-      sceneBody: prosemirrorToText(content),
+      sceneBody: prosemirrorToSavedQueryText(content),
     });
     expect(
       Array.from({ length: query.length }, (_, index) =>

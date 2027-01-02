@@ -166,7 +166,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - run: pnpm install --frozen-lockfile
 
@@ -176,12 +176,12 @@ jobs:
         run: node scripts/ensure-electron-binary.mjs
 
       # release と同じ native の段（seam なしの worker の build と検査を含む）。build の env を足さない
-      - name: Build licensed native runtime, MCP sidecar, and seam-free graph worker
+      - name: Build freeware native runtime, MCP sidecar, and seam-free graph worker
         run: pnpm electron:native:release
 
       - name: Build Electron main, preload, and renderer
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=6144
         run: pnpm electron:build
 
       # secrets を使わない無署名の --dir の出力（A 案）。runner の証明書を拾わない

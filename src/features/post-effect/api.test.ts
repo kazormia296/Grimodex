@@ -38,7 +38,10 @@ vi.mock("@/features/editor/editorSessionStore", () => ({
 
 import {
   flushPendingSceneSaves,
+  onPostEffectDone,
+  onPostEffectError,
   runPostEffect,
+  runPostEffectMulti,
   startPostEffectRun,
 } from "./api";
 import { usePostEffectRunStore } from "./runStore";
@@ -46,6 +49,7 @@ import {
   registerSaveHandler,
   unregisterSaveHandler,
 } from "@/features/editor/editorSaveRegistry";
+import { changeUiLanguage } from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 // `@/lib/tauri` の listen はハンドラへ payload を**直接**渡す契約
@@ -289,6 +293,56 @@ describe("runPostEffect 自動 cleanup", () => {
     expect(beforeStart).toHaveBeenCalledTimes(1);
   });
 
+  it("非同期の最終確認中に対象が替われば起動せず購読を解除する", async () => {
+    let current = true;
+    mockInvoke.mockResolvedValue({ run_id: "r1", from_cache: false });
+    await expect(
+      runPostEffectMulti(
+        { ...baseReq, scope_type: "project", scenes: [] },
+        {
+          beforeStart: async () => {
+            await Promise.resolve();
+            current = false;
+          },
+          canDispatch: () => current,
+        },
+      ),
+    ).rejects.toThrow();
+    expect(mockInvoke).not.toHaveBeenCalled();
+    for (const s of subs) expect(s.unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("全体チェックの起動応答が作業場切替より遅れたら元の run にだけ中止を求める", async () => {
+    mockInvoke.mockImplementationOnce(async () => {
+      setCurrentWorkspaceIdentity({ path: "copy", openRevision: 2 });
+      return { run_id: "old", from_cache: false };
+    });
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await expect(
+      runPostEffect(baseReq, { canDispatch: () => true }),
+    ).rejects.toThrow("POST_EFFECT_WORKSPACE_CHANGED");
+    expect(mockInvoke).toHaveBeenLastCalledWith("abort_post_effect_run", {
+      runId: "old",
+      projectId: "p1",
+    });
+    for (const s of subs) expect(s.unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("IPC キュー待ち中に対象が替われば送信せず購読を解除する", async () => {
+    let current = true;
+    const send = vi.fn(() => ({ run_id: "r1", from_cache: false }));
+    mockInvoke.mockImplementation(async (_cmd, _args, guard) => {
+      current = false;
+      return !guard || guard.allow() ? send() : guard.cancelledValue;
+    });
+    await expect(
+      runPostEffect(baseReq, { canDispatch: (id) => current && id === "p1" }),
+    ).rejects.toThrow();
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    for (const s of subs) expect(s.unlisten).toHaveBeenCalledTimes(1);
+  });
+
   it("subscribe が部分失敗したら成功済み listener を解除して dispatch しない", async () => {
     mockListen.mockImplementation(
       async (channel: EventChannel, handler: Handler) => {
@@ -376,6 +430,114 @@ describe("runPostEffect run_id フィルタリング", () => {
 
   beforeEach(() => {
     usePostEffectRunStore.setState({ runs: {} });
+  });
+
+  describe("校閲の送信期限", () => {
+    const code = "send_deadline_exceeded";
+    const ja = "AI の返事が 30 分以内に終わらなかったため、打ち切りました";
+    const en =
+      "Stopped because the AI didn't finish replying within 30 minutes.";
+
+    afterEach(() => changeUiLanguage("ja"));
+
+    it.each([
+      ["ja", ja],
+      ["en", en],
+    ])(
+      "期限切れを runStore・通知・onError に同じ文で渡す（%s）",
+      async (language, error) => {
+        mockInvoke.mockResolvedValue({ run_id: "r1", from_cache: false });
+        const onError = vi.fn();
+        await runPostEffect(baseReq, { onError });
+        await changeUiLanguage(language);
+        const payload = Object.freeze({ run_id: "r1", error: code });
+        fireEvent("post_effect:error", payload);
+
+        const outcome = { kind: "error", error };
+        expect(usePostEffectRunStore.getState().runs.r1.outcome).toEqual(
+          outcome,
+        );
+        expect(mockNotify).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          outcome,
+        );
+        expect(onError).toHaveBeenCalledExactlyOnceWith({
+          run_id: "r1",
+          error,
+        });
+      },
+    );
+
+    it("全シーン失敗の error は期限切れの名前だけを替える", async () => {
+      const onError = vi.fn();
+      await onPostEffectError(onError);
+      const prefix = "全 3 シーンの解析に失敗しました。最初のエラー: ";
+      const payload = Object.freeze({ run_id: code, error: prefix + code });
+      fireEvent("post_effect:error", payload);
+      expect(onError).toHaveBeenCalledExactlyOnceWith({
+        run_id: code,
+        error: prefix + ja,
+      });
+    });
+
+    it("部分失敗の summary は期限切れの名前だけを替える", async () => {
+      const onDone = vi.fn();
+      await onPostEffectDone(onDone);
+      const prefix =
+        "1/3 シーンの解析に失敗しました（他 2 シーンは完了）。最初のエラー: ";
+      const payload = Object.freeze({
+        run_id: "r1",
+        annotation_count: 2,
+        summary: prefix + code,
+      });
+      fireEvent("post_effect:done", payload);
+      expect(onDone).toHaveBeenCalledExactlyOnceWith({
+        ...payload,
+        summary: prefix + ja,
+      });
+    });
+
+    it("対象外の文や別の識別子、null・未指定の summary は元のイベントのまま渡す", async () => {
+      const onError = vi.fn();
+      const onDone = vi.fn();
+      await onPostEffectError(onError);
+      await onPostEffectDone(onDone);
+      const messages = [
+        "中断されました",
+        "IMPACT_SOURCE_CHANGED",
+        `x${code}`,
+        `${code}_2`,
+        `${code}2`,
+      ];
+      for (const error of messages) {
+        const payload = { run_id: "r1", error };
+        fireEvent("post_effect:error", payload);
+        expect(onError.mock.lastCall?.[0]).toBe(payload);
+      }
+      for (const summary of [...messages, null, undefined]) {
+        const payload = {
+          run_id: "r1",
+          annotation_count: 0,
+          ...(summary === undefined ? {} : { summary }),
+        };
+        fireEvent("post_effect:done", payload);
+        expect(onDone.mock.lastCall?.[0]).toBe(payload);
+      }
+    });
+
+    it("run_id 確定前に届いた期限切れも翻訳して再生する", async () => {
+      const onError = vi.fn();
+      mockInvoke.mockImplementationOnce(async () => {
+        fireEvent("post_effect:error", { run_id: "r1", error: code });
+        expect(onError).not.toHaveBeenCalled();
+        return { run_id: "r1", from_cache: false };
+      });
+      await runPostEffect(baseReq, { onError });
+      expect(onError).toHaveBeenCalledExactlyOnceWith({
+        run_id: "r1",
+        error: ja,
+      });
+    });
   });
 
   it("他 run の done では terminal handler も cleanup も発火しない", async () => {

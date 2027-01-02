@@ -5,6 +5,7 @@ import {
   type StorageOrderBy,
 } from "@mastra/core/storage";
 import { parseStoredInstant } from "../../shared/parseStoredInstant.js";
+import { recalledMastraApprovalError } from "../agentApprovalProtectedTools.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
 type RecordKind = "record" | "threads" | "messages" | "observations";
@@ -97,6 +98,23 @@ function encodeObservationalFields(fields: Record<string, unknown>) {
   return JSON.parse(JSON.stringify(stored)) as Record<string, unknown>;
 }
 
+type MessageFilter = NonNullable<
+  Parameters<MemoryStorage["listMessages"]>[0]["filter"]
+>;
+
+/** N-API は Date を空の object として渡すので、期間の両端を文字列にする。 */
+function nativeDateRange({
+  start,
+  end,
+  ...bounds
+}: NonNullable<MessageFilter["dateRange"]>) {
+  return {
+    ...bounds,
+    ...(start === undefined ? {} : { start: isoDate(start) }),
+    ...(end === undefined ? {} : { end: isoDate(end) }),
+  };
+}
+
 function nativeOrderBy(orderBy: StorageOrderBy) {
   switch (orderBy.direction) {
     case undefined:
@@ -161,6 +179,20 @@ function omRecord(args: unknown[]): Record<string, unknown> {
     return { ...(second as Record<string, unknown>), id: first };
   }
   return { id: first, value: second };
+}
+
+/** 1 回の保存の呼びで書かなかった行の数。本文や ID は含まない。受け手が投げても保存の結果は変わらない。 */
+export interface MemorySaveOutcome {
+  /** 新しい行を断った（行が削除された、または回が受け付けない）。 */
+  refusedNewMessages: number;
+  /**
+   * 断りではなく、native が返さなかった行。本文が食い違う user の行や本文が空の行、
+   * 記憶の対象でない行、作者の入力の取込み中の行など。assistant の行で作者の本文を
+   * 残して部品と metadata だけを書いた場合は含まない。
+   */
+  skippedMessages: number;
+  /** 呼びが失敗した時の、その呼びの行数。 */
+  failedMessages: number;
 }
 
 /** Main-only adapter. Persistence and validation stay in the typed Native commands. */
@@ -237,9 +269,13 @@ export class NativeMemoryStorage extends MemoryStorage {
 
   private decodeMessages<T>(wire: string): T {
     const ids = this.providerIdsBySdkId;
-    const reserve = (call: unknown) => {
-      const id = isRecord(call) && call.toolCallId;
-      if (typeof id === "string" && ids && !ids.has(id)) ids.set(id, id);
+    const recall = (call: unknown) => {
+      if (!ids || !isRecord(call) || typeof call.toolCallId !== "string")
+        return;
+      const id = call.toolCallId;
+      if (!ids.has(id)) ids.set(id, id);
+      const refusal = recalledMastraApprovalError(call);
+      if (refusal) call.errorText = refusal;
     };
     return decode<T>(wire, "messages", (row) => {
       // SDK が過去の結果を再利用しないよう、別名は今回の呼出し側に付ける。
@@ -248,9 +284,9 @@ export class NativeMemoryStorage extends MemoryStorage {
         if (Array.isArray(content.parts))
           for (const part of content.parts)
             if (isRecord(part) && part.type === "tool-invocation")
-              reserve(part.toolInvocation);
+              recall(part.toolInvocation);
         if (Array.isArray(content.toolInvocations))
-          content.toolInvocations.forEach(reserve);
+          content.toolInvocations.forEach(recall);
       }
       if (
         typeof row.id === "string" &&
@@ -274,9 +310,14 @@ export class NativeMemoryStorage extends MemoryStorage {
     private readonly assertMessagesCanBeSaved?: () => void,
     private readonly turnHistory?: {
       readonly threadId: string;
-      readonly onUnavailable: () => void;
+      /** `null` の回は、昔の行を読まない（履歴は画面が渡す）。 */
+      readonly onUnavailable: (() => void) | null;
     },
     private readonly providerIdsBySdkId?: Map<string, string>,
+    private readonly getSaveRun?: () =>
+      | { runId: string; turnId: string }
+      | undefined,
+    private readonly onSaveOutcome?: (outcome: MemorySaveOutcome) => void,
   ) {
     super();
   }
@@ -385,6 +426,15 @@ export class NativeMemoryStorage extends MemoryStorage {
       orderBy?.direction === "DESC" &&
       typeof perPage === "number"
     ) {
+      const { onUnavailable } = this.turnHistory;
+      if (!onUnavailable)
+        return {
+          messages: [],
+          total: 0,
+          page: page ?? 0,
+          perPage,
+          hasMore: false,
+        };
       const { historyUnavailable, ...result } = this.decodeMessages<
         Page & { historyUnavailable?: true }
       >(
@@ -397,7 +447,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           perPage,
         }),
       );
-      if (historyUnavailable === true) this.turnHistory.onUnavailable();
+      if (historyUnavailable === true) onUnavailable();
       return result;
     }
     return this.decodeMessages<
@@ -412,7 +462,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(orderBy === undefined ? {} : { orderBy: nativeOrderBy(orderBy) }),
         ...(filter?.dateRange === undefined
           ? {}
-          : { dateRange: filter.dateRange }),
+          : { dateRange: nativeDateRange(filter.dateRange) }),
         ...(filter?.metadata === undefined
           ? {}
           : { metadata: filter.metadata }),
@@ -431,11 +481,11 @@ export class NativeMemoryStorage extends MemoryStorage {
 
   async saveMessages(args: Parameters<MemoryStorage["saveMessages"]>[0]) {
     this.assertMessagesCanBeSaved?.();
-    return this.decodeMessages<
-      Awaited<ReturnType<MemoryStorage["saveMessages"]>>
-    >(
-      await this.backend.memoryMessageWrite({
+    let wire: string;
+    try {
+      wire = await this.backend.memoryMessageWrite({
         operation: "save",
+        ...this.getSaveRun?.(),
         messages: args.messages.map((message) => {
           const isInjected = (
             message as typeof message & { isInjected?: boolean }
@@ -458,8 +508,40 @@ export class NativeMemoryStorage extends MemoryStorage {
             ...(isInjected === undefined ? {} : { isInjected }),
           };
         }),
-      }),
-    );
+      });
+    } catch (error) {
+      this.reportSaveOutcome({
+        refusedNewMessages: 0,
+        skippedMessages: 0,
+        failedMessages: args.messages.length,
+      });
+      throw error;
+    }
+    const saved =
+      this.decodeMessages<Awaited<ReturnType<MemoryStorage["saveMessages"]>>>(
+        wire,
+      );
+    if (this.onSaveOutcome) {
+      const { refusedNewMessages = 0 } = JSON.parse(wire) as {
+        refusedNewMessages?: number;
+      };
+      this.reportSaveOutcome({
+        refusedNewMessages,
+        skippedMessages:
+          args.messages.length - saved.messages.length - refusedNewMessages,
+        failedMessages: 0,
+      });
+    }
+    return saved;
+  }
+
+  /** 受け手の失敗で、保存の結果（戻り値・例外）を変えない。 */
+  private reportSaveOutcome(outcome: MemorySaveOutcome) {
+    try {
+      this.onSaveOutcome?.(outcome);
+    } catch (error) {
+      console.warn("memory save outcome listener failed", error);
+    }
   }
 
   async updateMessages(args: Parameters<MemoryStorage["updateMessages"]>[0]) {

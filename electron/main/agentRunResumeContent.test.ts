@@ -311,6 +311,8 @@ it.each([
   ["ask_user", false, false, false],
   ["apply_layout_preset", false, false, false],
   ["propose_setting_change", false, false, false],
+  ["show_figure", false, false, false],
+  ["show_page", false, false, false],
   ["unknown_tool", false, false, true],
 ] satisfies [string, boolean, boolean, boolean][])(
   "basis がない %s の結果（isError=%s）",

@@ -3,7 +3,7 @@ mod cases;
 mod other_routes;
 
 use super::*;
-use crate::mastra_memory::{message_write, resource_write, thread_write};
+use crate::mastra_memory::{message_write_with_owner, resource_write, thread_write};
 use crate::project_snapshots::{
     apply_project_snapshot_restore, build_canonical_restore_plan, create_project_snapshot,
     project_snapshot_restore_context, ApplyProjectSnapshotRestorePayload, CreateProjectSnapshotPayload,
@@ -63,13 +63,35 @@ impl<'a> Run<'a> {
 
     fn assistant(&self, id: &str, time: &str) -> RendererCanonicalWriteContext {
         let context = renderer_agent_context(id, &format!("{id}:event"));
-        let message_id = &context.provenance.as_ref().unwrap().chat_message_id;
-        message_write(self.0, serde_json::from_value(json!({
-            "operation":"save", "messages":[{
-                "id":message_id, "threadId":"thread", "role":"assistant", "createdAt":time,
-                "content":{"format":2, "content":id, "parts":[{"type":"text","text":id}]}
-            }]
-        })).unwrap()).unwrap();
+        let message_id = context
+            .provenance
+            .as_ref()
+            .unwrap()
+            .chat_message_id
+            .as_deref()
+            .unwrap();
+        crate::mastra_memory::tests::start_memory_run(self.0, PROJECT, "thread", id);
+        let saved = message_write_with_owner(
+            self.0,
+            serde_json::from_value(json!({
+                "operation":"save", "runId":id, "turnId":"turn", "messages":[{
+                    "id":message_id, "threadId":"thread", "role":"assistant", "createdAt":time,
+                    "content":{"format":2, "content":id, "parts":[{"type":"text","text":id}]}
+                }]
+            }))
+            .unwrap(),
+            Some("owner"),
+        )
+        .unwrap();
+        assert_eq!(saved["messages"][0]["id"], message_id);
+        crate::agent_runs::finish_run_without_messages(
+            self.0,
+            id,
+            "owner",
+            0,
+            crate::agent_runs::TerminalOutcome::Completed,
+        )
+        .unwrap();
         context
     }
 
@@ -143,9 +165,7 @@ impl<'a> Run<'a> {
         // 内容か出典の印が変わる行の版は進み、変わらない行の版は同じ。
         let version = before["version"].as_i64().unwrap();
         let changed = ["content", "summary", "name"].iter().any(|field| before[*field] != target.root[*field])
-            || spans_before != target.spans
-            // 控えに無い列は、復元で空になる。
-            || !before["sourceChatMessageId"].is_null();
+            || spans_before != target.spans;
         if changed {
             assert!(applied);
             assert!(self.version() > version, "{} <= {version}", self.version());
@@ -156,6 +176,8 @@ impl<'a> Run<'a> {
             assert_eq!(root[field], target.root[field], "{field}");
         }
         assert_eq!(self.spans(), target.spans);
+        // 今ある項目の会話への結び付きは、今の値のまま。
+        assert_eq!(root["sourceChatMessageId"], before["sourceChatMessageId"]);
     }
 
     fn ai(&self, id: &str, time: &str, fields: Value) -> Value {

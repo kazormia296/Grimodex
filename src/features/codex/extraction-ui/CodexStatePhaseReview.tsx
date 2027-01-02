@@ -33,6 +33,7 @@ export interface CodexStatePhaseReviewProps {
     readonly label: string;
   }[];
   readonly boundToStore?: boolean;
+  readonly applying?: boolean;
 }
 
 /**
@@ -46,6 +47,7 @@ export function CodexStatePhaseReview({
   onEvidenceClick,
   mappingCandidates = [],
   boundToStore = true,
+  applying = false,
 }: CodexStatePhaseReviewProps) {
   const storeProjection = useCodexStructureExtractionStore((s) => s.projection);
   const selectedBaseId = useCodexStructureExtractionStore(
@@ -165,8 +167,11 @@ export function CodexStatePhaseReview({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={safeCount === 0}
-              onClick={() => bulkApproveSafe()}
+              disabled={applying || safeCount === 0}
+              onClick={() => {
+                if (applying) return;
+                bulkApproveSafe();
+              }}
               data-testid="codex-state-phase-bulk-approve-safe"
             >
               安全な提案をまとめて承認
@@ -191,6 +196,7 @@ export function CodexStatePhaseReview({
           {baseDetailProposals.map((proposal) => (
             <BaseDetailProposalCard
               key={proposal.proposalId}
+              applying={applying}
               proposal={proposal}
               selected={proposal.proposalId === selectedProposalId}
               onSelect={() => handleSelect(proposal.proposalId, "base")}
@@ -204,6 +210,7 @@ export function CodexStatePhaseReview({
           {phaseProposals.map((proposal) => (
             <PhaseProposalCard
               key={proposal.proposalId}
+              applying={applying}
               proposal={proposal}
               selected={proposal.proposalId === selectedProposalId}
               onSelect={() => handleSelect(proposal.proposalId, "phase")}

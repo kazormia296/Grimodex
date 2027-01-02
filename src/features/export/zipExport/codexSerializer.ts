@@ -1,11 +1,18 @@
 import {
   renderCodexNotesMarkdown,
   renderPmDocToArchiveMarkdown,
+  renderStoredPmBodyForArchive,
+  type ArchiveMarkdownOptions,
 } from "../exportEngine";
+import {
+  isStoredHtml,
+  readStoredBody,
+} from "@/features/editor/document/readStoredBody";
+import { renderTitledBody } from "./bodyRenderError";
 import type { CodexEntry } from "@/features/codex/api";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { ZipExportSettings } from "./types";
-import { resolveUniqueSlug, slugifyTitle } from "./slug";
+import { reservePaths, slugifyTitle } from "./slug";
 
 function parseJsonArray(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -47,16 +54,46 @@ function buildFrontmatter(entry: CodexEntry): string {
   return lines.join("\n");
 }
 
+/** 保存済み HTML の本文は、画面と同じ読み方で doc にしてから写す。 */
+function renderCodexBody(raw: string, options: ArchiveMarkdownOptions): string {
+  return isStoredHtml(raw)
+    ? renderPmDocToArchiveMarkdown(JSON.stringify(readStoredBody(raw)), options)
+    : renderStoredPmBodyForArchive(raw, options);
+}
+
 export interface CodexFileEntry {
   path: string;
   content: string;
 }
 
+// Custom types can share the foreshadows directory, so plan both lists together.
+export function reserveCodexPaths(
+  paths: Set<string>,
+  entries: CodexEntry[],
+  foreshadows: { title: string }[],
+) {
+  const stems = reservePaths(
+    paths,
+    [
+      ...entries.map(
+        (e) =>
+          `codex/${slugifyTitle(e.type || "misc")}/${slugifyTitle(e.name)}`,
+      ),
+      ...foreshadows.map((f) => `codex/foreshadows/${slugifyTitle(f.title)}`),
+    ],
+    [".md"],
+  );
+  return {
+    codex: stems.slice(0, entries.length),
+    foreshadows: stems.slice(entries.length),
+  };
+}
+
 export function serializeCodexEntries(
   entries: CodexEntry[],
   settings: ZipExportSettings,
+  stems = reserveCodexPaths(new Set(), entries, []).codex,
 ): CodexFileEntry[] {
-  const usedByDir = new Map<string, Set<string>>();
   const files: CodexFileEntry[] = [];
   const markdownOptions = {
     rubyStyle: settings.rubyFormatForArchive,
@@ -65,18 +102,15 @@ export function serializeCodexEntries(
     strictLineBreaks: true,
   };
 
-  for (const entry of entries) {
-    const typeSlug = slugifyTitle(entry.type || "misc");
-    const used = usedByDir.get(typeSlug) ?? new Set<string>();
-    usedByDir.set(typeSlug, used);
-    const nameSlug = resolveUniqueSlug(entry.name, used);
-
-    const body = renderPmDocToArchiveMarkdown(entry.content, markdownOptions);
+  for (const [i, entry] of entries.entries()) {
+    const body = renderTitledBody(entry.name, () =>
+      renderCodexBody(entry.content, markdownOptions),
+    );
     const notes = renderCodexNotesMarkdown(entry.notes ?? "", markdownOptions);
     const notesSection = notes ? `\n## Notes\n\n${notes}\n` : "";
 
     files.push({
-      path: `codex/${typeSlug}/${nameSlug}.md`,
+      path: `${stems[i]}.md`,
       content: buildFrontmatter(entry) + body + notesSection,
     });
   }

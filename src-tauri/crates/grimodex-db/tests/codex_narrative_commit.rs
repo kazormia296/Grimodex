@@ -784,8 +784,7 @@ fn revision_payload_mismatch_is_rejected() {
     assert!(err.to_string().contains("NEX_PROPOSAL_PAYLOAD_MISMATCH"));
 }
 
-#[test]
-fn undo_deletes_relation_before_entries() {
+fn applied_relation() -> (Database, String) {
     let db = migrated_db();
     let items = [
         ("codex.entry.create", entry_create("entry-u1", "A", "ent:a")),
@@ -808,6 +807,176 @@ fn undo_deletes_relation_before_entries() {
         ),
     );
     let commit_id = applied["commitId"].as_str().unwrap().to_string();
+    (db, commit_id)
+}
+
+fn write_classification(db: &Database, source: &str, category: Option<&str>) -> anyhow::Result<()> {
+    use grimodex_db::codex_writes::renderer_codex_mutate_impl;
+    let version = db.execute(
+        "SELECT version FROM codex_relations WHERE id='rel-u'",
+        &[],
+        "all",
+    )?[0]["version"]
+        .clone();
+    let context = json!({
+        "requestId":uuid::Uuid::new_v4().to_string(),"eventUid":uuid::Uuid::new_v4().to_string(),
+        "origin":"human","authorityRoute":"human-direct","caller":"human-ui",
+        "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+    });
+    let result = renderer_codex_mutate_impl(
+        db,
+        serde_json::from_value(json!({
+            "operation":"relation.category.set","projectId":"project-1","sessionId":"sess",
+            "origin":"human","surface":"manual","requestId":context["requestId"],"eventUid":context["eventUid"],
+            "source":source,"items":[{"id":"rel-u","category":category,"baseVersion":version}]
+        }))?,
+        serde_json::from_value(context)?,
+    )?;
+    assert_eq!(result, json!({"appliedIds":["rel-u"],"skippedIds":[]}));
+    Ok(())
+}
+
+fn classification_replay(db: &Database, commit: &str, undo: bool) -> anyhow::Result<()> {
+    let payload = UndoCommitPayload {
+        project_id: "project-1".into(),
+        session_id: "sess".into(),
+        surface: None,
+        commit_id: Some(commit.into()),
+        request_id: Some(uuid::Uuid::new_v4().to_string()),
+    };
+    if undo {
+        assert_eq!(
+            narrative_extraction::narrative_extraction_undo_commit(db, payload)?["status"],
+            "undone"
+        );
+    } else {
+        assert_eq!(
+            narrative_extraction::narrative_extraction_redo_commit(db, payload)?["status"],
+            "redone"
+        );
+        assert!(db.execute("SELECT id FROM codex_relations WHERE (category IS NULL) <> (category_source IS NULL) OR category=''",&[],"all")?.is_empty());
+    }
+    Ok(())
+}
+
+fn assert_classification(
+    db: &Database,
+    name: Option<&str>,
+    source: Option<&str>,
+) -> anyhow::Result<()> {
+    let rows = db.execute(
+        "SELECT category,category_source FROM codex_relations WHERE id='rel-u'",
+        &[],
+        "all",
+    )?;
+    assert_eq!(
+        json!(rows),
+        json!([{"category":name,"category_source":source}])
+    );
+    Ok(())
+}
+
+#[test]
+fn relation_category_preserves_extraction_evidence_authority_and_contributions(
+) -> anyhow::Result<()> {
+    use narrative_extraction::codex_relation_extraction_record::codex_relation_extraction_record_ids;
+    let (db, _) = applied_relation();
+    let evidence = || -> anyhow::Result<_> {
+        Ok((
+            db.with_conn(|conn| codex_relation_extraction_record_ids(conn,"project-1"))?,
+            db.execute("SELECT * FROM narrative_field_authority ORDER BY entity_kind,entity_id,field_path",&[],"all")?,
+            db.execute("SELECT * FROM narrative_application_contributions WHERE target_object_identity='codex-relation:rel-u' ORDER BY field_path",&[],"all")?,
+        ))
+    };
+    let before = evidence()?;
+    assert_eq!(before.0, ["rel-u"]);
+    assert!(!before.2.is_empty());
+    write_classification(&db, "ai", Some("友人"))?;
+    assert_eq!(evidence()?, before);
+    write_classification(&db, "human", Some("家族"))?;
+    assert_eq!(evidence()?, before);
+    Ok(())
+}
+
+#[test]
+fn relation_category_replay_keeps_latest_pair_and_feed_lineage() -> anyhow::Result<()> {
+    for source in ["ai", "human"] {
+        let (db, commit) = applied_relation();
+        for (name, author) in [
+            (Some("友人"), source),
+            (Some("仲間"), "human"),
+            (None, "human"),
+        ] {
+            write_classification(&db, author, name)?;
+            classification_replay(&db, &commit, true)?;
+            let raw = db.execute(
+                "SELECT after_json FROM narrative_commit_journals WHERE commit_id=?1",
+                &[json!(commit)],
+                "all",
+            )?;
+            let journal: Value = serde_json::from_str(raw[0]["after_json"].as_str().unwrap())?;
+            let entity = journal["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["entityId"] == "rel-u")
+                .unwrap();
+            assert_eq!(entity.get("relationCategory").is_some(), name.is_some());
+            for key in ["snapshot", "beforeSnapshot"] {
+                assert!(entity[key].get("category").is_none());
+                assert!(entity[key].get("categorySource").is_none());
+            }
+            classification_replay(&db, &commit, false)?;
+            assert_classification(&db, name, name.map(|_| author))?;
+        }
+        classification_replay(&db, &commit, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn relation_category_replay_normalizes_valid_pairs_and_accepts_legacy_journals(
+) -> anyhow::Result<()> {
+    let (db, commit) = applied_relation();
+    for (pair, expected) in [
+        (None, None),
+        (Some(json!({"category":"友人"})), None),
+        (Some(json!({"categorySource":"human"})), None),
+        (
+            Some(json!({"category":"友人","categorySource":"other"})),
+            None,
+        ),
+        (Some(json!({"category":"　 ","categorySource":"ai"})), None),
+        (
+            Some(json!({"category":"あ".repeat(41),"categorySource":"ai"})),
+            None,
+        ),
+        (
+            Some(json!({"category":"a\u{200b}b","categorySource":"ai"})),
+            None,
+        ),
+        (
+            Some(json!({"category":" か\u{3099} ","categorySource":"ai"})),
+            Some("が"),
+        ),
+    ] {
+        classification_replay(&db, &commit, true)?;
+        edit_commit_entity(&db, &commit, "codex_relation", "rel-u", |entity| {
+            if let Some(value) = pair {
+                entity["relationCategory"] = value;
+            } else {
+                entity.as_object_mut().unwrap().remove("relationCategory");
+            }
+        });
+        classification_replay(&db, &commit, false)?;
+        assert_classification(&db, expected, expected.map(|_| "ai"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_deletes_relation_before_entries() {
+    let (db, commit_id) = applied_relation();
     let subjects = || {
         [
             HealthSubject::GenericSurface("entry-u1"),
@@ -931,7 +1100,7 @@ fn undo_deletes_relation_before_entries() {
             project_id: "project-1".to_string(),
             session_id: "sess".to_string(),
             surface: None,
-            commit_id: Some(commit_id),
+            commit_id: Some(commit_id.clone()),
             request_id: Some("schema20-second-undo".to_string()),
         },
     )
@@ -962,7 +1131,7 @@ fn undo_deletes_relation_before_entries() {
                   ORDER BY t.source_change_event_sequence, e.event_ordinal",
             )?;
             let rows = statement
-                .query_map([applied["commitId"].as_str().unwrap()], |row| {
+                .query_map([&commit_id], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1491,12 +1660,16 @@ fn record_apply_fill(db: &Database) -> String {
 
 // 概要の補完（kind は fill-if-empty か set）。
 fn record_apply_summary(db: &Database, kind: &str) -> String {
+    record_apply_summary_value(db, kind, "補完")
+}
+
+fn record_apply_summary_value(db: &Database, kind: &str, value: &str) -> String {
     let items = [(
         "codex.entry.patch",
         json!({
             "entryId": RECORD_ENTRY,
             "baseVersion": 3,
-            "summary": { "kind": kind, "value": "補完" },
+            "summary": { "kind": kind, "value": value },
             "narrativeEntityId": "ent:summary-record"
         }),
     )];
@@ -1573,6 +1746,16 @@ fn record_summary_times(entity: &Value, key: &str) -> Vec<Option<String>> {
 }
 
 fn record_edit_journal(db: &Database, commit: &str, edit: impl FnOnce(&mut Value)) {
+    edit_commit_entity(db, commit, "codex_entry", RECORD_ENTRY, edit);
+}
+
+fn edit_commit_entity(
+    db: &Database,
+    commit: &str,
+    kind: &str,
+    entity_id: &str,
+    edit: impl FnOnce(&mut Value),
+) {
     db.with_conn(|conn| {
         let (id, raw): (String, String) = conn.query_row(
             "SELECT id, after_json FROM narrative_commit_journals WHERE commit_id = ?1",
@@ -1584,9 +1767,7 @@ fn record_edit_journal(db: &Database, commit: &str, edit: impl FnOnce(&mut Value
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|entity| {
-                entity["entityKind"] == "codex_entry" && entity["entityId"] == RECORD_ENTRY
-            })
+            .find(|entity| entity["entityKind"] == kind && entity["entityId"] == entity_id)
             .expect("record entity");
         edit(entity);
         assert_eq!(
@@ -2048,17 +2229,37 @@ fn nex_summary_fill_preserves_nonempty_document_and_row() {
 }
 
 #[test]
-fn nex_summary_create_stores_plain_as_document_and_normalizes_imports() {
+fn nex_summary_form_create_and_fill_store_document_strings_as_text() {
+    let inputs = [
+        r#"{"type":"doc"}"#,
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#,
+    ];
+    let saved = inputs.map(|text| {
+        let created = migrated_db();
+        record_create_with_summary(&created, "summary-create", RECORD_ENTRY, text);
+        let filled = migrated_db();
+        record_seed_entry(&filled);
+        record_apply_summary_value(&filled, "fill-if-empty", text);
+        [record_raw_summary(&created), record_raw_summary(&filled)]
+    });
+    assert_eq!(
+        saved,
+        inputs.map(|text| {
+            let doc = summary_doc_from_plain(text);
+            [Some(doc.clone()), Some(doc)]
+        })
+    );
+}
+
+#[test]
+fn nex_summary_create_stores_input_as_document_text() {
     for text in [
         "補完",
         r#"{"type":"doc","content":[{"type":"heading","content":[{"type":"text","text":"補完","marks":[{"type":"bold"}],"attrs":{"extra":1}}]}]}"#,
     ] {
         let db = migrated_db();
         record_create_with_summary(&db, "summary-create", RECORD_ENTRY, text);
-        assert_eq!(
-            record_raw_summary(&db),
-            Some(summary_doc_from_plain("補完"))
-        );
+        assert_eq!(record_raw_summary(&db), Some(summary_doc_from_plain(text)));
     }
 }
 
@@ -2066,12 +2267,7 @@ fn nex_summary_create_stores_plain_as_document_and_normalizes_imports() {
 #[test]
 fn nex_summary_record_create_round_trips_a_formatted_summary() {
     let db = migrated_db();
-    let commit = record_create_with_summary(
-        &db,
-        "summary-record-doc",
-        RECORD_ENTRY,
-        RECORD_FORMATTED_FILL,
-    );
+    let commit = record_create_with_summary(&db, "summary-record-doc", RECORD_ENTRY, "補完");
     record_raw_summary_set(&db, RECORD_FORMATTED_FILL);
     record_insert_row(&db, "row-created-doc", RECORD_TIME);
     record_edit_journal(&db, &commit, |entity| {
@@ -2139,7 +2335,7 @@ fn nex_summary_record_chain_through_null_empty_formatted_and_plain_round_trips()
     record_seed_entry(&db);
     record_set_raw_summary(&db, Value::Null);
     record_chain_set(&db, "chain-empty", 3, "");
-    let second = record_chain_set(&db, "chain-doc", 4, RECORD_EMPTY_DOC);
+    let second = record_chain_set(&db, "chain-doc", 4, "");
     assert_eq!(record_raw_summary(&db).as_deref(), Some(""));
     record_raw_summary_set(&db, RECORD_EMPTY_DOC);
     record_edit_journal(&db, &second, |entity| {
@@ -2225,6 +2421,65 @@ fn nex_summary_record_refuses_undo_after_restore_and_later_edit_of_a_fill_and_ke
         entry_state(&db, RECORD_ENTRY),
         format!("復元の後の編集3|[]|v{current}")
     );
+}
+
+type RecordLiveRow = (String, i64, i64, String, Option<String>, Option<String>);
+
+fn record_live_rows_with_ids(db: &Database) -> Vec<RecordLiveRow> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, from_pos, to_pos, source, model, timestamp FROM authorship_spans
+              WHERE codex_entry_id = ?1 AND phase_id IS NULL AND detail_value_id IS NULL
+              ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([RECORD_ENTRY], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .expect("read live summary rows with ids")
+}
+
+#[test]
+fn nex_summary_record_feed_discontinuity_keeps_the_current_summary_row() {
+    let (db, commit, current) = edited_fill_after_restore();
+    record_insert_row(&db, "kept-row", RECORD_LATER);
+    record_edit_journal(&db, &commit, |entity| {
+        entity["version"] = json!(current);
+        entity["snapshot"]["authorshipSpans"] = json!([{
+            "fromPos": 0,
+            "toPos": 2,
+            "source": "ai",
+            "model": "__lane_summary__",
+            "chatMsgId": null,
+            "traceId": null,
+            "timestamp": RECORD_LATER,
+            "scope": "base"
+        }]);
+    });
+    let before_snapshot = &record_journal_entity(&db, &commit)["beforeSnapshot"]["authorshipSpans"];
+    let before_times = before_snapshot.as_array().expect("authorship span array");
+    assert!(before_times
+        .iter()
+        .all(|row| row["timestamp"] != RECORD_LATER));
+    let before = record_live_rows_with_ids(&db);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].0, "kept-row");
+    assert_refused(
+        record_undo(&db, &commit, "record-undo-keeps-row"),
+        &["NARRATIVE_CHANGE_FEED_DISCONTINUITY"],
+        "undo with a current summary row after a feed discontinuity",
+    );
+    assert_eq!(record_live_rows_with_ids(&db), before);
 }
 
 #[test]

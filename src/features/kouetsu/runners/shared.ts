@@ -6,6 +6,7 @@
  */
 
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import i18next from "i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
 import { useAiSettingsStore } from "@/features/chat/store";
@@ -34,9 +35,11 @@ export type KouetsuRunOutcome =
   // 実行/キャッシュ短絡で完了（summary は multi の部分失敗メッセージ）。
   | { ok: true; fromCache: boolean; count: number; summary?: string }
   // 起動 or 実行が失敗（ガードとは別。ビューはエラートーストを出す）。
-  | { ok: false; error: string }
+  | { ok: false; error: string; sourceChanged?: true }
   // 対象シーン 0 件。ビューは基本無反応（timeline のみ noScenesPlaced 表示）。
-  | { ok: true; skipped: true }
+  // 誤字は、全部の場面が読めない時もこれを返す（知らせは出した後）。
+  // 単発の誤字のみ、本文が空なら入口で案内する。
+  | { ok: true; skipped: true; emptyScene?: true }
   // policy/license ガードで拒否（ガードが既に toast 済み。ビューは無反応）。
   | { ok: true; blocked: true };
 
@@ -49,7 +52,9 @@ export const BLOCKED: KouetsuRunOutcome = { ok: true, blocked: true };
  * onRunStarted は backend が採番した run_id を run 起動直後に通知する。
  */
 export interface KouetsuRunHooks {
+  canDispatch?: (projectId: string) => boolean;
   onRunStarted?: (runId: string) => void;
+  beforeStart?: () => void | Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -80,7 +85,7 @@ export function commonParams() {
   return {
     projectId: useTreeStore.getState().projectId,
     lang: getCurrentProjectLanguage(),
-    model: useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini",
+    model: useAiSettingsStore.getState().settings?.model ?? "",
     customKouetsu: useSettingsStore
       .getState()
       .get("aiPrompt.custom.kouetsu", ""),
@@ -118,8 +123,10 @@ export async function launchSingle(
 ): Promise<KouetsuRunOutcome> {
   if (req.scope_target_id && (await blockHiddenNote(req.scope_target_id)))
     return BLOCKED;
+  if (hooks?.canDispatch && !hooks.canDispatch(req.project_id)) return SKIPPED;
   return new Promise((resolve) => {
     runPostEffect(req, {
+      canDispatch: hooks?.canDispatch,
       onDone: (e) => resolve(normalizeDone(e)),
       onError: (e) => resolve({ ok: false, error: e.error }),
     })
@@ -134,18 +141,44 @@ export async function launchSingle(
 }
 
 /** runPostEffectMulti を起動し、terminal イベントを待って outcome へ正規化する。 */
+function postEffectFailure(error: unknown): KouetsuRunOutcome {
+  const message = error instanceof Error ? error.message : String(error);
+  const sourceChanged =
+    message.includes("IMPACT_SOURCE_CHANGED") ||
+    (error instanceof Error && error.name === "ConsistencySourceChangedError");
+  return {
+    ok: false,
+    error: sourceChanged
+      ? i18next.t("codex.impactCheck.sourceChanged")
+      : d2aFailureText(error, String(error)),
+    ...(sourceChanged ? { sourceChanged: true } : {}),
+  };
+}
+
 export function launchMulti(
   req: StartPostEffectRunMultiRequest,
   hooks?: KouetsuRunHooks,
 ): Promise<KouetsuRunOutcome> {
+  if (hooks?.canDispatch && !hooks.canDispatch(req.project_id))
+    return Promise.resolve(SKIPPED);
   return new Promise((resolve) => {
+    let started = false;
+    let terminal: KouetsuRunOutcome | undefined;
+    const finish = (outcome: KouetsuRunOutcome) => {
+      if (started) resolve(outcome);
+      else terminal = outcome;
+    };
     runPostEffectMulti(req, {
-      onDone: (e) => resolve(normalizeDone(e)),
-      onError: (e) => resolve({ ok: false, error: e.error }),
+      canDispatch: hooks?.canDispatch,
+      beforeStart: hooks?.beforeStart,
+      onDone: (e) => finish(normalizeDone(e)),
+      onError: (e) => finish(postEffectFailure(e.error)),
     })
-      .then(({ runId }) => hooks?.onRunStarted?.(runId))
-      .catch((err) =>
-        resolve({ ok: false, error: d2aFailureText(err, String(err)) }),
-      );
+      .then(({ runId }) => {
+        started = true;
+        hooks?.onRunStarted?.(runId);
+        if (terminal) resolve(terminal);
+      })
+      .catch((err) => resolve(postEffectFailure(err)));
   });
 }

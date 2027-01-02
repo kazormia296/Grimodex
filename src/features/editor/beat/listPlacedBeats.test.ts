@@ -1,6 +1,18 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi } from "vitest";
 import { Editor } from "@tiptap/core";
+import { createElement } from "react";
+import { render } from "@testing-library/react";
+import { PlacedBeatList } from "../PlacedBeatList";
+import {
+  extractPlacedBeatPreview,
+  extractPlacedBeatPreviewFromDoc,
+} from "./placedBeatPreview";
+import {
+  buildSceneBeatIndex,
+  placedBeatPreviewFromIndex,
+} from "./sceneBeatIndex";
+import { extractUnplacedBeatPreview } from "./unplacedBeatPreview";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import {
   extractBeatTextFromJson,
@@ -217,6 +229,44 @@ describe("extractBeatTextFromNode / listPlacedBeats (live doc)", () => {
     });
     return editor;
   }
+
+  it("編集中と保存済みの一覧にルビの親文字を含める", () => {
+    const editor = new Editor({
+      extensions: getEditorExtensions({ setMentionPopup: vi.fn() }),
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "sceneBeat",
+            attrs: { id: "b1" },
+            content: [
+              { type: "ruby", attrs: { base: "朱音", annotation: "あかね" } },
+            ],
+          },
+        ],
+      },
+    });
+    expect.soft(listPlacedBeats(editor.state.doc)[0].instructions).toBe("朱音");
+    expect
+      .soft(listPlacedBeatsFromJson(editor.getJSON())[0].instructions)
+      .toBe("朱音");
+    const view = render(createElement(PlacedBeatList, { editor }));
+    expect.soft(view.queryByText("朱音")).not.toBeNull();
+    view.unmount();
+    const doc = editor.state.doc;
+    const preview = '["朱音"]';
+    expect.soft(extractPlacedBeatPreviewFromDoc(doc)).toBe(preview);
+    expect.soft(extractPlacedBeatPreview(editor.getJSON())).toBe(preview);
+    expect
+      .soft(placedBeatPreviewFromIndex(buildSceneBeatIndex(doc)))
+      .toBe(preview);
+    expect(
+      extractUnplacedBeatPreview([
+        { content: editor.getJSON().content![0].content! },
+      ]),
+    ).toBe(preview);
+    editor.destroy();
+  });
 
   it("live doc でも mention を @ラベル に展開する", () => {
     const editor = createEditorWithMentionBeat();

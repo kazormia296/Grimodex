@@ -153,6 +153,7 @@ export interface RelatedRuleScene {
 export interface RelatedScenesBeginResponse {
   readonly status: "raw-ready";
   readonly denseHits: readonly RelatedScenesRawHit[];
+  readonly repairSceneIds?: readonly string[];
   readonly ruleScenes: readonly RelatedRuleScene[];
   readonly snapshot: RelatedScenesSnapshot;
   /** Relative Native durations only. Never subtract from a renderer clock. */
@@ -244,12 +245,23 @@ export interface RelatedScenesGraphOnlyRow {
   };
 }
 
+/** Display only: no body excerpt, range or navigation handle. */
+export interface RelatedScenesGraphListRow {
+  readonly sceneId: string;
+  readonly sceneTitle: string;
+  readonly rank: number;
+  readonly reason: string;
+  readonly citations: RelatedScenesGraphOnlyRow["path"];
+}
+
 export type RelatedScenesGraphWaitResponse =
   | {
       readonly status: "available";
       readonly queryBinding: string;
       readonly pathAttachments: readonly RelatedScenesGraphPathAttachment[];
       readonly graphOnly: RelatedScenesGraphOnlyRow | null;
+      /** Up to three in rank order. Older Native responses omit the list. */
+      readonly graphOnlyList?: readonly RelatedScenesGraphListRow[];
     }
   | {
       readonly status: "unavailable";

@@ -16,9 +16,13 @@ import {
   listPinnedSnippetEntries,
   listPinnedStickyEntries,
 } from "@/features/chat/chatApi";
-import { prosemirrorToText, tiptapContentFromDb } from "@/lib/prosemirror";
+import { prosemirrorToSceneText, tiptapContentFromDb } from "@/lib/prosemirror";
 // 断片の本文を読む口（登録は起動時。chat の文脈と同じ文字になる）。
-import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
+import {
+  readSnippetBodyForAi,
+  readSnippetMentionIdsForAi,
+} from "@/features/trash-bin/snippetBodyReader";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
@@ -39,20 +43,25 @@ function clampBody(s: string): string {
 }
 
 /**
- * 断片の本文の文字。JSON の doc だけ今までの `prosemirrorToText`（段落ごとの改行）で、
- * 平文・HTML・doc でない JSON は `readSnippetBody`（HTML はタグを送らない）。
+ * 断片の本文の文字。JSON の doc だけ `prosemirrorToSceneText`（段落ごとの改行）で、
+ * それ以外は送信前に判定するまで、言及先の名前を付けない。
  */
-function snippetBodyForAi(raw: string): string {
+function snippetBodyForAi(raw: string | null | undefined) {
   const content = tiptapContentFromDb(raw);
-  return typeof content !== "string" && content.type === "doc"
-    ? prosemirrorToText(raw)
-    : readSnippetBody(raw);
+  if (typeof content !== "string" && content.type === "doc") {
+    return { body: clampBody(prosemirrorToSceneText(raw!)) || undefined };
+  }
+  return {
+    body: clampBody(readSnippetBodyForAi(raw, new Map())) || undefined,
+    snippetRaw: raw ?? undefined,
+  };
 }
 
 /**
  * 種・Spotlight の由来を送信直前の判定まで運ぶ。公開の `AiBranchSeed` に id は含めない。
  */
 export type AiBranchSeedSource = AiBranchSeed & {
+  snippetRaw?: string;
   codexEntryId?: string;
   treeNodeId?: string;
 };
@@ -99,7 +108,7 @@ export function collectAiBranchSeeds(
       // summary を主、空なら content の本文を fallback。
       const rawBody =
         summaryLineForAi(entry, useSettingsStore.getState().projectLanguage) ||
-        (entry.content ? prosemirrorToText(entry.content).trim() : "");
+        (entry.content ? prosemirrorToSceneText(entry.content).trim() : "");
       seeds.push({
         type: "codex",
         title: entry.name || "(無題)",
@@ -110,7 +119,9 @@ export function collectAiBranchSeeds(
       const id = n.id.slice("sticky:".length);
       const sticky = stickies.find((s) => s.id === id);
       if (!sticky) continue;
-      const body = sticky.body ? prosemirrorToText(sticky.body).trim() : "";
+      const body = sticky.body
+        ? prosemirrorToSceneText(sticky.body).trim()
+        : "";
       seeds.push({
         type: "sticky",
         title: sticky.title || sticky.previewText || "(Sticky)",
@@ -120,11 +131,10 @@ export function collectAiBranchSeeds(
       const id = n.id.slice("snippet:".length);
       const snippet = snippets.find((s) => s.id === id);
       if (!snippet) continue;
-      const body = snippet.content ? snippetBodyForAi(snippet.content) : "";
       seeds.push({
         type: "snippet",
         title: snippet.title || "(スニペット)",
-        body: body ? clampBody(body) : undefined,
+        ...snippetBodyForAi(snippet.content),
       });
     } else if (n.id.startsWith("ai_branch:")) {
       const id = n.id.slice("ai_branch:".length);
@@ -201,7 +211,7 @@ export async function fetchActiveSessionSpotlight(): Promise<
       if (isCodexContextModeHiddenFromAi(entry.contextMode)) continue;
       const rawBody =
         summaryLineForAi(entry, useSettingsStore.getState().projectLanguage) ||
-        (entry.content ? prosemirrorToText(entry.content).trim() : "");
+        (entry.content ? prosemirrorToSceneText(entry.content).trim() : "");
       out.push({
         type: "codex",
         title: entry.name || "(無題)",
@@ -211,16 +221,15 @@ export async function fetchActiveSessionSpotlight(): Promise<
     }
 
     for (const sn of snippetPins) {
-      const body = sn.content ? snippetBodyForAi(sn.content).trim() : "";
       out.push({
         type: "snippet",
         title: sn.title || "(スニペット)",
-        body: body ? clampBody(body) : undefined,
+        ...snippetBodyForAi(sn.content),
       });
     }
 
     for (const st of stickyPins) {
-      const body = st.content ? prosemirrorToText(st.content).trim() : "";
+      const body = st.content ? prosemirrorToSceneText(st.content).trim() : "";
       out.push({
         type: "sticky",
         title: st.title || "(Sticky)",
@@ -248,8 +257,14 @@ export class AiBranchHiddenCheckFailedError extends Error {
 }
 
 /** 由来の id を剥がして、公開の `AiBranchSeed` に戻す。 */
-function stripSource(seed: AiBranchSeedSource): AiBranchSeed {
-  const { codexEntryId: _codex, treeNodeId: _tree, ...rest } = seed;
+function stripSource(
+  seed: AiBranchSeedSource,
+  names: ReadonlyMap<string, string>,
+): AiBranchSeed {
+  const { codexEntryId: _codex, treeNodeId: _tree, snippetRaw, ...rest } = seed;
+  if (snippetRaw !== undefined) {
+    rest.body = clampBody(readSnippetBodyForAi(snippetRaw, names)) || undefined;
+  }
   return rest;
 }
 
@@ -371,9 +386,15 @@ export async function prepareAiBranchSendContext(input: {
 
   const isCodex = (s: AiBranchSeedSource) => s.type === "codex";
   const entryIds = new Set<string>();
+  const mentionIds = new Set<string>();
   for (const s of [...input.seeds, ...pins]) {
     if (isCodex(s) && s.codexEntryId) entryIds.add(s.codexEntryId);
+    if (s.snippetRaw) {
+      for (const id of readSnippetMentionIdsForAi(s.snippetRaw))
+        mentionIds.add(id);
+    }
   }
+  for (const id of mentionIds) entryIds.add(id);
 
   let openTreeIds: Set<string>;
   let hidden: Set<string>;
@@ -400,10 +421,18 @@ export async function prepareAiBranchSendContext(input: {
     return !!s.codexEntryId && !hidden.has(s.codexEntryId);
   };
 
+  const names = await visibleMentionNames(
+    [...mentionIds],
+    useCodexStore.getState().entries,
+    projectId,
+    [null],
+  );
+  for (const id of hidden) names.delete(id);
+  const prepare = (seed: AiBranchSeedSource) => stripSource(seed, names);
   return {
     projectCtx,
-    seeds: input.seeds.filter(sendable).map(stripSource),
-    spotlight: pins.filter(sendable).map(stripSource),
+    seeds: input.seeds.filter(sendable).map(prepare),
+    spotlight: pins.filter(sendable).map(prepare),
   };
 }
 

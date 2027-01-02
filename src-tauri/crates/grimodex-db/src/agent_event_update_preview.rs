@@ -369,6 +369,62 @@ mod tests {
         assert_eq!(event_update_state(&db, "author"), before);
     }
 
+    fn mixed_update() -> (Database, AgentEventUpdatePayload, AgentEventUpdateApproval) {
+        let db = fixture();
+        seed(
+            &db,
+            "UPDATE narrative_field_authority SET owner_kind = 'human'
+             WHERE entity_id = 'ai' AND field_path = '/title'",
+        );
+        let before = event_update_state(&db, "ai");
+        let patch = json!({"title": "New title", "note": "New note", "baseVersion": 3});
+        let result = agent_event_update_preview_gated(
+            &db,
+            json!({"projectId": "p", "eventId": "ai", "payload": patch}),
+            true,
+        );
+        let preview = serde_json::to_value(result).expect("preview");
+        assert_eq!(preview["updateApprovalEnabled"], true);
+        assert_eq!(preview["approvalFields"], fields_for("ai", &["/title"]));
+        assert_eq!(event_update_state(&db, "ai"), before);
+        (db, writer_payload("ai", 3, patch), approval("ai", &preview))
+    }
+
+    #[test]
+    fn open_gate_mixed_update_changes_neither_field_nor_version_without_approval() {
+        let (db, mut payload, approved) = mixed_update();
+        let before = event_update_state(&db, "ai");
+        let error = write_event_update_for_preview_test(&db, payload.clone(), "preview-test", true)
+            .expect_err("the author's title requires approval");
+        assert!(error.to_string().contains("touches a human-owned field"));
+        assert_eq!(event_update_state(&db, "ai"), before);
+
+        payload.human_approval = Some(approved);
+        write_event_update_for_preview_test(&db, payload, "preview-test", true)
+            .expect("approve both changes together");
+        let after = event_update_state(&db, "ai").0;
+        assert_eq!(after["eventData"]["title"], "New title");
+        assert_eq!(after["eventData"]["note"], "New note");
+        assert_eq!(after["eventData"]["version"], 4);
+    }
+
+    #[test]
+    fn open_gate_mixed_update_preserves_author_edits_after_approval() {
+        for edit in [
+            "UPDATE events SET title = 'Edited', version = version + 1 WHERE id = 'ai'",
+            "UPDATE events SET title = 'Edited' WHERE id = 'ai'",
+        ] {
+            let (db, mut payload, approved) = mixed_update();
+            payload.human_approval = Some(approved);
+            seed(&db, edit);
+            let edited = event_update_state(&db, "ai");
+            let error = write_event_update_for_preview_test(&db, payload, "preview-test", true)
+                .expect_err("approval predates the author's edit");
+            assert!(error.to_string().contains("NEX_APPROVAL_STALE"), "{error}");
+            assert_eq!(event_update_state(&db, "ai"), edited);
+        }
+    }
+
     fn fields_for(event: &str, paths: &[&str]) -> Value {
         json!(paths
             .iter()
@@ -484,18 +540,28 @@ mod tests {
         let before = before.0["eventData"].as_object().unwrap();
         let after = after["eventData"].as_object().unwrap();
         // The plan excludes only the writer bookkeeping columns version and updatedAt.
-        let changed = after
-            .iter()
-            .filter(|(key, value)| {
-                !matches!(key.as_str(), "version" | "updatedAt") && before[*key] != **value
+        // The snapshot omits NULL columns, so a key missing on either side counts as null.
+        let value_of = |map: &serde_json::Map<String, Value>, key: &str| {
+            map.get(key).cloned().unwrap_or(Value::Null)
+        };
+        let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let changed_keys: Vec<&String> = keys
+            .into_iter()
+            .filter(|key| {
+                !matches!(key.as_str(), "version" | "updatedAt")
+                    && value_of(before, key) != value_of(after, key)
             })
-            .count();
-        assert_eq!(planned.len(), changed);
+            .collect();
+        assert_eq!(
+            planned.len(),
+            changed_keys.len(),
+            "changed keys: {changed_keys:?}, planned: {planned:?}"
+        );
         for field in planned {
             let key = &field["path"].as_str().unwrap()[1..];
-            assert_eq!(field["before"], before[key], "{key}");
-            assert_eq!(field["after"], after[key], "{key}");
-            assert_ne!(before[key], after[key], "{key}");
+            assert_eq!(field["before"], value_of(before, key), "{key}");
+            assert_eq!(field["after"], value_of(after, key), "{key}");
+            assert_ne!(value_of(before, key), value_of(after, key), "{key}");
         }
         result
     }
@@ -648,6 +714,39 @@ mod tests {
     }
 
     #[test]
+    fn date_origin_row_is_planned_only_when_the_mark_changes() {
+        // A title-only edit leaves the date mark alone, so no date-origin row is planned.
+        let db = fixture();
+        assert_writer_matches_preview(
+            &db,
+            "author",
+            json!({"title": "Renamed"}),
+            &["/title"],
+            &[("/title", false)],
+        );
+
+        // Clearing the date of an app-provisional date removes the mark; the row shows the cleared value.
+        let db = fixture();
+        seed(
+            &db,
+            "UPDATE events SET date_origin = 'app-provisional' WHERE id = 'author'",
+        );
+        let result = assert_writer_matches_preview(
+            &db,
+            "author",
+            json!({"startTime": 40}),
+            &["/startTime"],
+            &[
+                ("/startTime", false),
+                ("/dateOrigin", true),
+            ],
+        );
+        let fields = &result["plannedState"]["fields"];
+        assert_eq!(fields[1]["before"], "app-provisional");
+        assert!(fields[1]["after"].is_null());
+    }
+
+    #[test]
     fn previews_date_inference_clearing_and_preserved_minutes() {
         let db = fixture();
         seed(
@@ -753,7 +852,10 @@ mod tests {
             "author",
             json!({"title": "New title"}),
             &["/title"],
-            &[("/title", false), ("/startGranularity", true)],
+            &[
+                ("/title", false),
+                ("/startGranularity", true),
+            ],
         );
         assert_eq!(result["touchedFields"], fields_for("author", &["/title"]));
         assert_eq!(result["plannedState"]["fields"][1]["after"], "time");
@@ -768,22 +870,19 @@ mod tests {
                 "UPDATE events SET start_minute = 30, end_time = 15, end_minute = 40,
                            end_granularity = 'time' WHERE id = 'legacy'",
             );
-            let result = assert_writer_matches_preview(
-                &db,
-                "legacy",
-                patch,
-                &["/title"],
-                &[
-                    ("/title", false),
-                    ("/startTime", true),
-                    ("/endTime", true),
-                    ("/startMinute", true),
-                    ("/endMinute", true),
-                    ("/startGranularity", true),
-                    ("/endGranularity", true),
-                    ("/precision", true),
-                ],
-            );
+            let expected_plan: &[(&str, bool)] = &[
+                ("/title", false),
+                ("/startTime", true),
+                ("/endTime", true),
+                ("/startMinute", true),
+                ("/endMinute", true),
+                ("/startGranularity", true),
+                ("/endGranularity", true),
+                ("/precision", true),
+                ("/dateOrigin", true),
+            ];
+            let result =
+                assert_writer_matches_preview(&db, "legacy", patch, &["/title"], expected_plan);
             assert_eq!(result["touchedFields"], fields_for("legacy", &["/title"]));
             let fields = &result["plannedState"]["fields"];
             assert!(fields[1]["before"].is_null());
@@ -802,14 +901,9 @@ mod tests {
         let result = assert_writer_matches_preview(
             &db,
             "legacy",
-            json!({"title": "Dated"}),
+            json!({"title": "Still undated"}),
             &[],
-            &[
-                ("/title", false),
-                ("/startTime", true),
-                ("/startGranularity", true),
-                ("/precision", true),
-            ],
+            &[("/title", false)],
         );
         assert_eq!(result["touchedFields"], fields_for("legacy", &["/title"]));
     }

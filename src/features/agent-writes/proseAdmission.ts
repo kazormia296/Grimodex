@@ -8,6 +8,16 @@ import {
 } from "./proseStagingStore";
 
 export type { ProseOwner };
+export type ProseSource = Readonly<{
+  sourceSurface?: string;
+  sourceSessionId?: string | null;
+}>;
+export type ProseCreation = Readonly<{
+  owner: ProseOwner;
+  sceneId: string;
+  sessionId: string;
+  start: number;
+}>;
 export type AutoFacts = Readonly<{
   enabled: boolean;
   appliable: boolean;
@@ -35,6 +45,7 @@ type AdmittedRow = {
   wait: ProseWait | undefined;
   checked?: { wait: ProseWait; sequence: number };
   claim?: AutoClaim;
+  manual?: boolean;
   unapplied?: boolean;
   inputOverlap?: boolean;
   possibleReadOverlap?: boolean;
@@ -42,6 +53,20 @@ type AdmittedRow = {
 
 function rowKey({ sceneId, stagingId }: ReadRow) {
   return JSON.stringify([sceneId, stagingId]);
+}
+
+function isCreatedRow(result: unknown, sceneId: string): result is ReadRow {
+  return (
+    typeof result === "object" &&
+    result !== null &&
+    "sceneId" in result &&
+    result.sceneId === sceneId &&
+    "stagingId" in result &&
+    typeof result.stagingId === "string" &&
+    result.stagingId.length > 0 &&
+    "status" in result &&
+    result.status === "proposed"
+  );
 }
 
 function contains(outer: ReadRange, inner: ReadRange): boolean {
@@ -72,6 +97,7 @@ type PublicationReads = {
   finished: Map<string, number>;
   pendingRelease: ProseWait[];
   unknown: Map<string, ReadCoverage>;
+  unknownCreations: Set<string>;
 };
 
 export function captureProseOwner(): ProseOwner | null {
@@ -100,6 +126,7 @@ export function captureProseOwner(): ProseOwner | null {
 export function createProseAdmission(current = captureProseOwner) {
   const publications = new Map<string, PublicationReads>();
   const reads = new Map<ProseRead, ReadCoverage>();
+  const creations = new Set<ProseCreation>();
   let readId = 0;
   // While unbound, only the last publication observed by admission is eligible.
   let lastBoundKey: string | null = null;
@@ -136,6 +163,7 @@ export function createProseAdmission(current = captureProseOwner) {
         finished: new Map(),
         pendingRelease: [],
         unknown: new Map(),
+        unknownCreations: new Set(),
       };
       publications.set(key, publication);
     }
@@ -306,6 +334,7 @@ export function createProseAdmission(current = captureProseOwner) {
     if (publication.input.get(wait.sceneId) === null) return "wait";
     if (
       !overlap &&
+      !row.manual &&
       !row.unapplied &&
       facts.enabled &&
       facts.appliable &&
@@ -331,11 +360,86 @@ export function createProseAdmission(current = captureProseOwner) {
     return true;
   }
 
+  function endUnknownCreation(
+    creation: ProseCreation,
+    publication: PublicationReads | undefined,
+  ) {
+    publication?.unknownCreations.add(
+      JSON.stringify([creation.sceneId, creation.sessionId]),
+    );
+    creations.delete(creation);
+    return !!publication;
+  }
+
   return {
     admit(owner: ProseOwner, sceneId: string, stagingId: string) {
       const publication = publicationFor(owner);
       if (publication)
         return admitRow(publication, owner, { sceneId, stagingId });
+    },
+    beginCreation(
+      owner: ProseOwner,
+      sceneId: string,
+      sessionId: string,
+    ): ProseCreation | undefined {
+      const start = nextSequence(owner);
+      if (start === undefined) return;
+      const creation = { owner: { ...owner }, sceneId, sessionId, start };
+      creations.add(creation);
+      return creation;
+    },
+    completeCreation(
+      creation: ProseCreation,
+      result: unknown,
+    ): ProseWait | undefined {
+      if (!creations.has(creation)) return;
+      const { owner, sceneId, start } = creation;
+      const boundKey = resume();
+      const publication = publicationFor(owner, true, boundKey);
+      if (!publication || boundKey === null || !isCreatedRow(result, sceneId)) {
+        endUnknownCreation(creation, publication);
+        return;
+      }
+      const key = rowKey(result);
+      let wait;
+      if (start > (publication.finished.get(key) ?? 0)) {
+        wait = admitRow(publication, owner, result);
+        if (wait) {
+          const row = publication.rows.get(key)!;
+          if (overlapsInput(publication, start, sceneId))
+            row.inputOverlap = true;
+          row.manual = true;
+        }
+      }
+      creations.delete(creation);
+      return wait;
+    },
+    failCreation(creation: ProseCreation) {
+      if (!creations.has(creation)) return false;
+      return endUnknownCreation(creation, publicationFor(creation.owner, true));
+    },
+    unresolvedCreations: () => creations.size,
+    /** 記録された出所で自動の候補を絞るだけで、権限の確認には使わない。 */
+    sourceAllowsAuto(owner: ProseOwner, sceneId: string, source: ProseSource) {
+      const publication = publicationFor(owner);
+      const { sourceSurface, sourceSessionId } = source;
+      return (
+        !!publication &&
+        sourceSurface === "mcp" &&
+        typeof sourceSessionId === "string" &&
+        sourceSessionId.length > 0 &&
+        !publication.unknownCreations.has(
+          JSON.stringify([sceneId, sourceSessionId]),
+        )
+      );
+    },
+    keepManual(owner: ProseOwner, sceneId: string, stagingId: string) {
+      const row = publicationFor(owner, true)?.rows.get(
+        rowKey({ sceneId, stagingId }),
+      );
+      if (!row) return false;
+      row.manual = true;
+      return true;
     },
     update,
     release(wait: ProseWait) {
@@ -379,7 +483,8 @@ export function createProseAdmission(current = captureProseOwner) {
       if (outcome === "finished")
         return finish(wait.owner, wait.sceneId, wait.stagingId);
       row.claim = undefined;
-      if (outcome === "unapplied" && !overlap) row.unapplied = true;
+      if (outcome === "unapplied" && !overlap && !row.manual)
+        row.unapplied = true;
       return true;
     },
     finish,
@@ -488,6 +593,9 @@ export function createProseAdmission(current = captureProseOwner) {
         if (id !== key) publications.delete(id);
       for (const read of reads.keys()) {
         if (proseOwnerKey(read.owner) !== key) reads.delete(read);
+      }
+      for (const creation of creations) {
+        if (proseOwnerKey(creation.owner) !== key) creations.delete(creation);
       }
       waits.discardStale();
     },

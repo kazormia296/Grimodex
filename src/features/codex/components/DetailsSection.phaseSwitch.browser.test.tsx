@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -231,6 +232,42 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     toPhaseB(view);
     await waitFor(() => expect(shown()).toBe("乙"));
     expect(writes()).toEqual([]);
+  });
+
+  it("空から始めた上書きで元に戻してから打つと、新しい文だけを保存する", async () => {
+    overrides.current = {};
+    const source = { id: phaseA.id, contextModeOverride: "hidden" };
+    const inherited = new Map([["def-1", { value: "前の口調", source }]]);
+    const field = () => (
+      <DetailsSection
+        entry={entry}
+        activePhase={phaseB}
+        activeResolvedDetailValues={inherited}
+      />
+    );
+    const view = render(field());
+    fireEvent.click(
+      await screen.findByTestId("detail-field-override-add-def-1"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "写さず、空から書く" }));
+    expect(writes()).toEqual([[phaseB.id, "def-1", "", { baseVersion: 7 }]]);
+    overrides.current = { [phaseB.id]: [override(phaseB.id, "")] };
+    view.rerender(field());
+    const input = await screen.findByTestId(TEST_ID);
+    expect(input).toHaveValue("");
+    await act(async () => {
+      input.focus();
+      document.execCommand("insertText", false, "一");
+      expect(input).toHaveValue("一");
+      document.execCommand("undo");
+      document.execCommand("undo");
+      expect(input).toHaveValue("");
+      document.execCommand("insertText", false, "二");
+      input.blur();
+    });
+    await waitFor(() =>
+      expect(writes()[1]).toEqual([phaseB.id, "def-1", "二", opts(7, "")]),
+    );
   });
 
   it("欄ごと閉じる場合も保存する", async () => {

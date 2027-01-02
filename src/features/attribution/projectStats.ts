@@ -5,12 +5,20 @@ import {
   codexEntries,
   snippets,
 } from "@/db/schema";
-import { inArray, eq, and, isNotNull } from "drizzle-orm";
+import { inArray, eq, and, isNotNull, like } from "drizzle-orm";
+import {
+  authorshipTotal,
+  countDoc,
+  countDocRuby,
+  parseDoc,
+} from "@/../electron/shared/authorshipCount";
 import type { AttributionStats } from "./attributionStats";
 
 export interface SceneAttributionStats extends AttributionStats {
   sceneId: string;
 }
+
+import { sceneBeatRanges } from "./sceneBeatRanges";
 
 /**
  * Load attribution stats for multiple scenes from the DB.
@@ -21,15 +29,39 @@ export async function loadProjectAttributionStats(
 ): Promise<Record<string, AttributionStats>> {
   if (sceneIds.length === 0) return {};
 
-  const [spans, nodes] = await Promise.all([
-    db
-      .select()
-      .from(authorshipSpans)
-      .where(inArray(authorshipSpans.nodeId, sceneIds)),
+  const spans = await db
+    .select()
+    .from(authorshipSpans)
+    .where(inArray(authorshipSpans.nodeId, sceneIds));
+  const contentSceneIds = [
+    ...new Set(
+      spans
+        .filter((span) => span.source === "ai" || span.source === "unknown")
+        .map((span) => span.nodeId)
+        .filter((id): id is string => id !== null),
+    ),
+  ];
+  const [nodes, contentNodes, rubyNodes] = await Promise.all([
     db
       .select({ id: treeNodes.id, charCount: treeNodes.charCount })
       .from(treeNodes)
       .where(inArray(treeNodes.id, sceneIds)),
+    contentSceneIds.length > 0
+      ? db
+          .select({ id: treeNodes.id, content: treeNodes.content })
+          .from(treeNodes)
+          .where(inArray(treeNodes.id, contentSceneIds))
+      : Promise.resolve([]),
+    // ルビの親文字は行に入らないので、ルビのある場面だけは本文から数える。
+    db
+      .select({ id: treeNodes.id, rubyContent: treeNodes.content })
+      .from(treeNodes)
+      .where(
+        and(
+          inArray(treeNodes.id, sceneIds),
+          like(treeNodes.content, '%"type":"ruby"%'),
+        ),
+      ),
   ]);
 
   const result: Record<string, AttributionStats> = {};
@@ -44,9 +76,35 @@ export async function loadProjectAttributionStats(
     };
   }
 
+  const beatRanges = new Map<string, [number, number][]>();
+  for (const node of contentNodes) {
+    beatRanges.set(node.id, sceneBeatRanges(node.content));
+  }
+
+  for (const node of rubyNodes) {
+    const stats = result[node.id];
+    const doc = parseDoc(node.rubyContent);
+    if (!stats || !doc) continue;
+    const ruby = countDocRuby(doc);
+    // ルビの親文字を数える前に保存した文字数も残っているので、分母も本文から数え直す。
+    stats.total = authorshipTotal(countDoc(doc));
+    stats.ai += ruby.ai;
+    stats.unknown += ruby.unknown;
+    for (const [model, length] of Object.entries(ruby.aiByModel)) {
+      stats.modelBreakdown[model] = (stats.modelBreakdown[model] ?? 0) + length;
+    }
+  }
+
   for (const span of spans) {
     const id = span.nodeId;
     if (!id || !result[id]) continue;
+    if (
+      beatRanges
+        .get(id)
+        ?.some(([from, to]) => span.fromPos >= from && span.toPos <= to)
+    ) {
+      continue;
+    }
     const len = span.toPos - span.fromPos;
     switch (span.source) {
       case "ai":
@@ -65,10 +123,8 @@ export async function loadProjectAttributionStats(
 
   for (const id of Object.keys(result)) {
     const r = result[id];
-    // treeNodes.charCount excludes sceneBeat-internal text, but
-    // authorshipSpans can still cover it. When ai+unknown exceed the
-    // body-only total, bump total so percentages stay <=100% across all
-    // consumers (UI rows, disclosure report, JSON/HTML/MD export).
+    // sceneBeat spans have already been removed, so only body spans can
+    // contribute to the display total.
     if (r.ai + r.unknown > r.total) r.total = r.ai + r.unknown;
     r.human = Math.max(0, r.total - r.ai - r.unknown);
   }

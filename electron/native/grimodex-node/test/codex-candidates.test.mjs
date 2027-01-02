@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import process from "node:process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -88,10 +89,6 @@ function mutationIdentity(
     originalTransactionId: null,
     undoJournalId: null,
   };
-}
-
-async function exec(sql, params = [], method = "run") {
-  return JSON.parse(await backend.dbExecute(sql, params, method)).rows;
 }
 
 function proseDoc(text) {
@@ -296,6 +293,47 @@ test("新 entity seed core から旧 CodexCandidate wire への投影は既存 c
   assert.equal(seedKyoto.features.occurrenceCount, legacyKyoto.count);
   assert.equal(seedKyoto.occurrences[0].sourceRef, legacyKyoto.firstSceneId);
   assert.match(legacyKyoto.context, new RegExp(seedKyoto.occurrences[0].quote));
+});
+
+test("候補の forAi は地の文での出現と文脈を返す", async () => {
+  await backend.treeNodeCreate({
+    ...mutationIdentity("fixture:scene-2"),
+    id: "scene-2",
+    projectId: "default-project",
+    parentId: null,
+    nodeType: "scene",
+    title: "第二場",
+    sortOrder: "a1",
+    content: JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "mention", attrs: { id: "a", label: "大阪" } },
+            { type: "text", text: "へ。大阪から" },
+            {
+              type: "mention",
+              attrs: { kind: "codex", id: "b", label: "奈良" },
+            },
+            { type: "text", text: "へ。" },
+          ],
+        },
+      ],
+    }),
+  });
+  const candidates = JSON.parse(
+    await backend.extractCodexCandidates("default-project", 1),
+  );
+  const osaka = candidates.find((c) => c.surface === "大阪");
+  assert.equal(osaka.count, 2);
+  assert.deepEqual(osaka.forAi, {
+    surface: "大阪",
+    lemma: "オオサカ",
+    count: 1,
+    context: "大阪から　へ。",
+  });
+  assert.equal(candidates.find((c) => c.surface === "奈良").forAi, null);
 });
 
 test("非日本語 project は解析せず空配列を返す", async () => {

@@ -7,10 +7,25 @@ import {
   screen,
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { events } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  KeepInterruptedError,
+  setUnseenWriteDelivery,
+} from "@/features/concurrency/keepConflictHold";
+import { claimCenterBody } from "@/features/editor/centerBodyClaims";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -46,6 +61,10 @@ vi.mock("@/features/codex/components/CodexContentEditor", () => ({
     />
   ),
 }));
+
+// 最初の一覧と詳細欄の表示は、混んだ機械だと Testing Library の既定では足りない。
+const UI_WAIT = { timeout: 10_000 };
+vi.setConfig({ testTimeout: 60_000 });
 
 const EVENT_ID = "event-1";
 const WORKSPACE = "/chronicle-conflict.gdx";
@@ -139,9 +158,13 @@ async function open() {
   });
   useProjectStore.setState({ currentProjectId: row.projectId });
   const view = render(<ChroniclePanel />);
-  await screen.findByText(row.title);
+  await screen.findByText(row.title, undefined, UI_WAIT);
   act(() => useChronicleStore.getState().setSelectedEventId(row.id));
-  const title = await screen.findByDisplayValue<HTMLInputElement>(row.title);
+  const title = await screen.findByDisplayValue<HTMLInputElement>(
+    row.title,
+    undefined,
+    UI_WAIT,
+  );
   vi.useFakeTimers();
   return { row, update, title, unmount: view.unmount };
 }
@@ -386,5 +409,204 @@ describe("出来事の詳細欄の外部編集の衝突", () => {
     await advance(4000);
     expect(update).toHaveBeenCalledTimes(1);
     expect(conflict()).toBeInTheDocument();
+  });
+});
+
+describe("帯の保持の途中に届く 2 件目（出来事）", () => {
+  const documentKey = { kind: "chronicle-event", id: EVENT_ID } as const;
+  const push = () =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey,
+      sceneId: EVENT_ID,
+      domain: "event",
+      opType: "event.update",
+      entityId: EVENT_ID,
+    });
+  const keep = () =>
+    act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+  /** 出来事の行を読むたびに、返す直前に呼ぶ。 */
+  function onEventRead(before: () => void) {
+    const bridge = Reflect.get(globalThis, "grimodex") as {
+      invoke: (command: string, args?: { sql?: string }) => Promise<unknown>;
+    };
+    const { invoke } = bridge;
+    bridge.invoke = async (command, args) => {
+      if (command === "db_execute" && args?.sql?.includes('from "events"'))
+        before();
+      return invoke(command, args);
+    };
+  }
+  let notify: MockInstance<typeof toast.error>;
+  beforeEach(() => {
+    notify = vi.spyOn(toast, "error");
+  });
+  afterEach(() => {
+    notify.mockRestore();
+    setUnseenWriteDelivery(null);
+  });
+
+  it.each(["先", "後"])(
+    "版の読みの間に書かれたら保持を取りやめ、書かない（通知が%s）",
+    async (order) => {
+      const { row } = await open();
+      fireEvent.click(screen.getByTestId("edit-body"));
+      act(() => push());
+      let eventRead = false;
+      onEventRead(() => {
+        if (eventRead) return;
+        Object.assign(row, { version: 3, detail: doc("2 件目") });
+        if (order === "先") push();
+        eventRead = true;
+      });
+      setUnseenWriteDelivery(() => async () => {
+        if (order === "後" && eventRead) push();
+      });
+      await keep();
+      await advance(5000);
+      fireEvent.click(screen.getByTestId("edit-body"));
+      await advance(5000);
+      expect(row.detail).toBe(doc("2 件目"));
+      expect(conflict()).toBeInTheDocument();
+      expect(notify).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  async function behindOwnTitle() {
+    const panel = await open();
+    const release = holdUpdate(panel.update);
+    fireEvent.change(panel.title, { target: { value: DRAFT } });
+    await advance(1000);
+    expect(panel.update).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("edit-body"));
+    act(() => push());
+    panel.row.detail = doc("1 件目");
+    setUnseenWriteDelivery(() => async () => {});
+    await keep();
+    return { ...panel, release };
+  }
+
+  it.each(["詳細が替わる", "通知だけ届く"])(
+    "順番待ちの間に%s時は書かず、1 回だけ知らせ、打っても書かない",
+    async (kind) => {
+      const { row, release } = await behindOwnTitle();
+      const outside = kind === "詳細が替わる" ? doc("2 件目") : row.detail;
+      row.detail = outside;
+      if (kind === "通知だけ届く") act(() => push());
+      await release();
+      await advance(10);
+      expect(notify).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByTestId("edit-body"));
+      await advance(6000);
+      expect(row.detail).toBe(outside);
+      expect(conflict()).toBeInTheDocument();
+      expect(notify).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("前に並ぶのが自分の題の保存だけなら保持で書く", async () => {
+    const { row, release } = await behindOwnTitle();
+    await release();
+    await advance(3000);
+    expect(row.detail).toBe(doc("下書き本文"));
+    expect(conflict()).not.toBeInTheDocument();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each(["2 件目", "打鍵", "無し"])(
+    "中央へ渡す直前の照合の間：%s",
+    async (during) => {
+      const { row } = await open();
+      row.version = 2;
+      const claim = claimCenterBody("chronicle-event", EVENT_ID);
+      const center = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(documentKey, center);
+      try {
+        await act(async () => claim.takeOver());
+        act(() => push());
+        let checks = 0;
+        setUnseenWriteDelivery(() => async () => {
+          if (++checks !== 2) return;
+          if (during === "2 件目") push();
+          if (during === "打鍵")
+            fireEvent.click(screen.getByTestId("edit-body"));
+        });
+        await keep();
+        expect(center).toHaveBeenCalledTimes(during === "無し" ? 1 : 0);
+        expect(checks).toBe(2);
+        if (during === "無し") expect(conflict()).not.toBeInTheDocument();
+        else expect(conflict()).toBeInTheDocument();
+      } finally {
+        unregister();
+        await act(async () => claim.release());
+      }
+    },
+  );
+
+  it("中央の保持が取りやめられた時は、帯を残して自動保存を止める", async () => {
+    const { update } = await open();
+    fireEvent.click(screen.getByTestId("edit-body"));
+    const claim = claimCenterBody("chronicle-event", EVENT_ID);
+    await act(async () => claim.takeOver());
+    act(() => push());
+    const center = vi.fn(async () => {
+      throw new KeepInterruptedError("center cancelled");
+    });
+    const unregister = registerStandaloneKeepMine(documentKey, center);
+    try {
+      await keep();
+      expect(center).toHaveBeenCalledTimes(1);
+      expect(conflict()).toBeInTheDocument();
+      await act(async () => claim.release());
+      update.mockClear();
+      fireEvent.click(screen.getByTestId("edit-body"));
+      await advance(6000);
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      await act(async () => claim.release());
+    }
+  });
+
+  it("保存の書込みの後に 2 件目が届いたら、保持を取りやめて帯を残し、次の打鍵で書かない", async () => {
+    const { update } = await open();
+    fireEvent.click(screen.getByTestId("edit-body"));
+    act(() => push());
+    const write = update.getMockImplementation()!;
+    update.mockImplementationOnce(async (payload) => {
+      const result = await write(payload);
+      push();
+      return result;
+    });
+    await keep();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(conflict()).toBeInTheDocument();
+    update.mockClear();
+    fireEvent.click(screen.getByTestId("edit-body"));
+    await advance(6000);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("中央へ渡す直前の照合の失敗と同時に帯が外れても、次の打鍵が保存される", async () => {
+    const { row } = await open();
+    row.version = 2;
+    const claim = claimCenterBody("chronicle-event", EVENT_ID);
+    await act(async () => claim.takeOver());
+    act(() => push());
+    let checks = 0;
+    setUnseenWriteDelivery(() => async () => {
+      if (++checks !== 2) return;
+      useExternalWriteStore.getState().shiftConflict(documentKey);
+      throw new Error("read failed");
+    });
+    await keep();
+    expect(checks).toBe(2);
+    expect(conflict()).not.toBeInTheDocument();
+    await act(async () => claim.release());
+    await advance(3000);
+    fireEvent.click(screen.getByTestId("edit-body"));
+    await advance(6000);
+    expect(row.detail).toBe(doc("下書き本文"));
   });
 });

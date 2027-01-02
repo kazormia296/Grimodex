@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { toast } from "sonner";
@@ -14,6 +22,15 @@ import {
 import { slugifyRelationType } from "../relationExpansion";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { CodexEntityRelationReviewDialog } from "../CodexEntityRelationReviewDialog";
+import { CodexRelationReading } from "../CodexRelationReading";
+import { subscribeCodexRelationsChanged } from "../codexRelationEvents";
+import { CODEX_CONNECTIONS_UI_ENABLED } from "../connections/connectionsAvailability";
+
+const RelationCategoryEditor = /* @__PURE__ */ lazy(() =>
+  import("../connections/RelationCategoryEditor")
+    .then((m) => ({ default: m.RelationCategoryEditor }))
+    .catch(() => ({ default: () => <></> })),
+);
 
 interface CodexTypedRelationsSectionProps {
   entry: CodexEntry;
@@ -42,6 +59,7 @@ export function CodexTypedRelationsSection({
   const { t } = useTranslation();
   const entries = useCodexStore((s) => s.entries);
   const [relations, setRelations] = useState<CodexRelationRow[]>([]);
+  const reloadId = useRef(0);
 
   const [targetId, setTargetId] = useState("");
   const [direction, setDirection] = useState<"outgoing" | "incoming">(
@@ -49,17 +67,25 @@ export function CodexTypedRelationsSection({
   );
   const [label, setLabel] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // 送信中の二重の受付を、描画の前に止める（state は同じ描画の中では更新されない）。
+  const submittingRef = useRef(false);
   const [reviewRelationId, setReviewRelationId] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
 
   const reload = useCallback(async () => {
+    const requestId = ++reloadId.current;
     const rows = await listCodexRelationsForEntry(entry.id);
+    if (requestId !== reloadId.current) return;
     setRelations(rows);
+    return rows;
   }, [entry.id]);
 
   useEffect(() => {
     void reload();
-  }, [reload]);
+    return subscribeCodexRelationsChanged(entry.projectId, () => {
+      void reload();
+    });
+  }, [entry.projectId, reload]);
 
   // Same-project entries excluding self, as relation targets.
   const targetOptions = useMemo(
@@ -70,6 +96,7 @@ export function CodexTypedRelationsSection({
     [entries, entry.projectId, entry.id],
   );
 
+  const target = targetOptions.find((option) => option.id === targetId);
   const resolveName = (id: string) =>
     entries.find((e) => e.id === id)?.name ?? id.slice(0, 8);
 
@@ -80,6 +107,7 @@ export function CodexTypedRelationsSection({
   };
 
   const handleAdd = async () => {
+    if (submittingRef.current) return;
     const trimmed = label.trim();
     if (!targetId) {
       toast.error(t("codex.relation.targetRequired"));
@@ -92,6 +120,7 @@ export function CodexTypedRelationsSection({
     const relationType = slugifyRelationType(trimmed);
     const fromCodexId = direction === "outgoing" ? entry.id : targetId;
     const toCodexId = direction === "outgoing" ? targetId : entry.id;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const dup = await findCodexRelationExact(
@@ -116,6 +145,7 @@ export function CodexTypedRelationsSection({
       setTargetId("");
       await reload();
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -160,6 +190,18 @@ export function CodexTypedRelationsSection({
                     )}
                     )
                   </span>
+                  {CODEX_CONNECTIONS_UI_ENABLED &&
+                    rel.projectId === entry.projectId && (
+                      <Suspense fallback={null}>
+                        <RelationCategoryEditor
+                          projectId={entry.projectId}
+                          id={rel.id}
+                          category={rel.category}
+                          source={rel.categorySource}
+                          onReload={reload}
+                        />
+                      </Suspense>
+                    )}
                 </div>
                 <button
                   type="button"
@@ -203,7 +245,7 @@ export function CodexTypedRelationsSection({
         className="space-y-1.5 rounded border border-dashed border-border/70 p-2"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!submitting) void handleAdd();
+          void handleAdd();
         }}
       >
         <SectionLabel>{t("codex.relation.addTitle")}</SectionLabel>
@@ -280,6 +322,13 @@ export function CodexTypedRelationsSection({
             {t("codex.relation.add")}
           </button>
         </div>
+        {target && (
+          <CodexRelationReading
+            from={direction === "outgoing" ? entry.name : target.name}
+            to={direction === "outgoing" ? target.name : entry.name}
+            label={label}
+          />
+        )}
       </form>
       <CodexEntityRelationReviewDialog
         entry={entry}

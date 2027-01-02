@@ -21,6 +21,7 @@ import {
   getCurrentWorkspaceIdentity,
   isSameWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
+import { isCurrentReviewWorkspace } from "./reviewWorkspace";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -30,6 +31,11 @@ import { CodexStructureFoldedDismissals } from "./CodexStructureFoldedDismissals
 import { CodexStructureCarryoverNote } from "./CodexStructureCarryoverNote";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
+import {
+  blocksEntityApply,
+  hasUnsavedEntityText,
+  useEntityDecisions,
+} from "./entityReviewEdits";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
 import { flushRelationDrafts, settleRelationEdits } from "./relationEditQueue";
 import { CodexStatePhaseReview } from "./extraction-ui/CodexStatePhaseReview";
@@ -198,6 +204,9 @@ export function CodexStructureExtractDialog({
   const [folderId, setFolderId] = useState(initialFolderId ?? "");
   const [analyzing, setAnalyzing] = useState(false);
   const [applying, setApplying] = useState(false);
+  const decidingEntity = useEntityDecisions(blocksEntityApply);
+  // タブを離れた後も、先に押した承認から適用中かどうかを確かめられるようにする。
+  const applyingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [reviewTab, setReviewTab] = useState<"entity" | "relation" | "states">(
     "entity",
@@ -399,6 +408,7 @@ export function CodexStructureExtractDialog({
   };
 
   const handleApply = async () => {
+    if (blocksEntityApply(useEntityDecisions.getState())) return;
     const projectId = getCurrentProjectId();
     if (!projectId || !projection || approvedCount === 0) return;
     const generation = generationRef.current;
@@ -407,8 +417,13 @@ export function CodexStructureExtractDialog({
     // 押した時に承認されていた項目（待った後に、外れていないかを比べる）と、その関係の内容の印。
     const pressedProjection =
       useCodexStructureExtractionStore.getState().projection;
+    // 切り替えの途中や、画面の内容を作った作業場でない時は、適用しない。
+    if (!pressedProjection || !isCurrentReviewWorkspace(pressedProjection)) {
+      return;
+    }
     const pressedApproved = approvedApplicableKeys(pressedProjection);
     const pressedRelationContents = approvedRelationContents(pressedProjection);
+    applyingRef.current = true;
     setApplying(true);
     setError(null);
     try {
@@ -430,6 +445,11 @@ export function CodexStructureExtractDialog({
         if (settlement === "timeout") {
           toast.error(t("codex.structureReview.relationReview.saveFailed"));
         }
+        return;
+      }
+      // 別のカードやタブで既に失敗した入力は、送信中の列には残っていない。
+      if (hasUnsavedEntityText()) {
+        toast.error(t("codex.structureReview.errorSave"));
         return;
       }
       // 待つ間に、押した時に承認されていた項目が 1 つでも外れていたら、取り込まず、画面も閉じない
@@ -459,6 +479,8 @@ export function CodexStructureExtractDialog({
       const currentEntries = await readCurrentCodexEntries(projectId).catch(
         () => [],
       );
+      // 読む間に作業場が替わった時も、適用も知らせもしない。
+      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
       const applied = await applyCodexStructureExtractionReview({
         projectId,
         entries: currentEntries,
@@ -472,11 +494,15 @@ export function CodexStructureExtractDialog({
           );
         },
       });
+      // 適用の途中で作業場が替わり、commit しなかった。知らせず、画面もそのままにする。
+      if (applied === null) return;
       // 全部が外れて何も取り込まなかったときは、承認し直せるように review を残す。
       if (applied === 0 && excludedCount > 0) return;
       toast.success(
         t("codex.structureReview.dialog.applied", { count: applied }),
       );
+      // commit の後に作業場が替わっていたら、いまの作業場の画面には触らない。
+      if (!isSameWorkspaceIdentity(pressedWorkspace)) return;
       void useCodexStore
         .getState()
         .loadEntries()
@@ -506,6 +532,7 @@ export function CodexStructureExtractDialog({
         );
       }
     } finally {
+      applyingRef.current = false;
       setApplying(false);
     }
   };
@@ -695,6 +722,8 @@ export function CodexStructureExtractDialog({
               {visibleReviewTab === "entity" ? (
                 <CodexEntityProposalReview
                   boundToStore
+                  applying={applying}
+                  isApplying={() => applyingRef.current}
                   onEvidenceClick={handleEvidenceClick}
                 />
               ) : visibleReviewTab === "relation" ? (
@@ -704,7 +733,7 @@ export function CodexStructureExtractDialog({
                   applying={applying}
                 />
               ) : (
-                <CodexStatePhaseReview boundToStore />
+                <CodexStatePhaseReview boundToStore applying={applying} />
               )}
             </>
           )}
@@ -744,7 +773,11 @@ export function CodexStructureExtractDialog({
             className="rounded bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50"
             onClick={() => void handleApply()}
             disabled={
-              approvedCount === 0 || !applyAllowed || analyzing || applying
+              approvedCount === 0 ||
+              !applyAllowed ||
+              analyzing ||
+              applying ||
+              decidingEntity
             }
             data-testid="codex-structure-apply"
           >

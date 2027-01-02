@@ -212,6 +212,8 @@ export const useSettingsStore = create<SettingsState>()((set, get) => ({
         project: { ...snapshot.layers.project },
         global: { ...snapshot.layers.global },
       };
+      // 旧共通の字下げは指定元の作品が分からないため、未設定の作品に引き継がない。
+      delete layers.legacy["export.paragraphIndent"];
       // デバウンス中の write-through を、まだ pending を反映していない
       // 永続ソースで上書きしない（設定ダイアログを開いた直後の loadAll で
       // 直前のトグルが巻き戻るレースの防止）。

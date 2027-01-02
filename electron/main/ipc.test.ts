@@ -2,15 +2,48 @@ import type {
   AgentAuthorityCapabilityGrant,
   LegacyRunRecording,
 } from "./ipc.js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MASTRA_AGENT_TOOL_ALLOWLIST } from "./mastra/agentRuntime.js";
-import { readFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import { approvalFixture } from "./mastraApproval.testSupport.js";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import {
+  generateConnectionTest,
+  MASTRA_AGENT_TOOL_ALLOWLIST,
+  runRoundTrip,
+} from "./mastra/agentRuntime.js";
+import * as mastraLoader from "./mastraAgentLoader.js";
+import * as mastraGate from "./mastraAgentTurnGate.js";
+import * as mastraEnv from "./mastraEnv.js";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createExternalMountManager } from "./externalMount.js";
+import { createProfileDataGuard } from "./profileDataGuard.js";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { IPC, NAPI_COMMANDS } from "../shared/ipcContract.js";
+import { IPC, NAPI_COMMANDS, WireErrorValue } from "../shared/ipcContract.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
+import { defaultEventCreatePrecision } from "../shared/chronicleEventDate.js";
+import { wrapBackendForProductJourneyAi } from "./productJourneyAi.js";
 import {
   MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
   type AgentEventUpdateApproval,
@@ -43,6 +76,7 @@ import {
   createAgentApprovalExchange,
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import * as agentLedgerSettle from "./agentLedgerSettle.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
@@ -172,6 +206,7 @@ async function issueAgentCapability(
   toolName: string,
   input: Record<string, unknown>,
   senderId: number,
+  model = "gpt-test",
 ): Promise<{
   capability?: string;
   requestId: string;
@@ -198,7 +233,7 @@ async function issueAgentCapability(
     {
       dbExecute,
       getAiSettings: vi.fn(async () =>
-        JSON.stringify({ provider: "openai", model: "gpt-test" }),
+        JSON.stringify({ provider: "openai", model }),
       ),
       sendAgentMessage,
     } as unknown as NapiBackendLike,
@@ -217,7 +252,7 @@ async function issueAgentCapability(
       messages: [{ role: "user", content: "write" }],
       tools: [{ name: toolName }],
       provider: "openai",
-      model: "gpt-test",
+      model,
       chatMessageId,
       auditContext: {
         expectedWorkspacePath: "/tmp/workspace",
@@ -540,7 +575,7 @@ describe("legacy の台帳更新", () => {
         >;
       };
       return {
-        ...issued.agentAuthorityCapabilities[key.toolCallId],
+        ...issued.agentAuthorityCapabilities?.[key.toolCallId],
         requestId: agentAuthorityRequestId({
           toolName,
           projectId: "p1",
@@ -578,6 +613,28 @@ describe("legacy の台帳更新", () => {
       register,
       send,
       issueWithoutLedger,
+      // 発行の可否とは別に、消費側が既発行の record をどう扱うかも固定する。
+      async mastraConsumerGrant() {
+        if (!approvalOnly.has(toolName)) {
+          const before = dbExecute.mock.calls.length;
+          const grant = await issueWithoutLedger({ issuer: "mastra" });
+          expect(dbExecute).toHaveBeenCalledTimes(before + 1);
+          return grant;
+        }
+        const call = { ...key, projectId: "p1", toolName };
+        const prepared = prepareAgentAuthorityCapability({
+          ...call,
+          issuer: "mastra",
+          senderId: sender.id,
+          chatMessageId: sendArgs.chatMessageId,
+          model: null,
+          modelInput: input,
+          canonicalInputDigest: agentToolInputDigest(toolName, input)!,
+          ttlMs: 60_000,
+        })!;
+        prepared.activate();
+        return { ...prepared.grant, requestId: agentAuthorityRequestId(call) };
+      },
       run,
     };
   }
@@ -1129,6 +1186,23 @@ describe("legacy の台帳更新", () => {
     expect(f.native).toHaveBeenCalledOnce();
   });
 
+  const approvalOnly = new Set([
+    "delete_event",
+    "remove_event_relation",
+    "apply_ai_tree_plan",
+  ]);
+  it.each(toolCases.filter(([name]) => approvalOnly.has(name)))(
+    "%s の応答時の許可は Mastra だけ発行しない",
+    async (name, method, input) => {
+      const f = fixture(name, input, method);
+      expect(
+        (await f.issueWithoutLedger({ issuer: "mastra" })).capability,
+      ).toBeUndefined();
+      expect(f.dbExecute).not.toHaveBeenCalled();
+      expect((await f.issueWithoutLedger()).capability).toBeTruthy();
+    },
+  );
+
   const delegatedTools = new Set(["apply_ai_tree_plan", "propose_scene_body"]);
   const delegatedCases = toolCases.filter(([tool]) => delegatedTools.has(tool));
   const unavailable = { ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" };
@@ -1138,7 +1212,7 @@ describe("legacy の台帳更新", () => {
     async (tool, method, input, wire) => {
       const f = fixture(tool, input, method);
       f.register(true);
-      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      const grant = await f.mastraConsumerGrant();
       expect(await f.run(grant, wire)).toMatchObject({ ok: true });
       expect(await f.run(grant, wire)).toMatchObject(unavailable);
       expect(f.native).toHaveBeenCalledOnce();
@@ -1152,7 +1226,7 @@ describe("legacy の台帳更新", () => {
       for (const enabled of [false, true]) {
         const f = fixture(tool, input, method, enabled);
         f.register(true);
-        const issue = () => f.issueWithoutLedger({ issuer: "mastra" });
+        const issue = () => f.mastraConsumerGrant();
         expect(await f.run(await issue(), wire)).toMatchObject({ ok: true });
         const recheck = tool === "apply_ai_tree_plan";
         expect(f.assertInvoke).toHaveBeenCalledTimes(recheck ? 2 : 1);
@@ -1177,9 +1251,8 @@ describe("legacy の台帳更新", () => {
     );
 
     async function issue(f: ReturnType<typeof fixture>) {
-      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      const grant = await f.mastraConsumerGrant();
       expect(grant.capability).toBeTruthy();
-      expect(f.dbExecute).toHaveBeenCalledOnce();
       f.dbExecute.mockClear();
       return grant;
     }
@@ -1406,7 +1479,7 @@ describe("legacy の台帳更新", () => {
     "Mastra 発行でも画面に委譲しない %s は台帳の入口で拒む",
     async (tool, method, input, wire) => {
       const f = fixture(tool, input, method);
-      const grant = await f.issueWithoutLedger({ issuer: "mastra" });
+      const grant = await f.mastraConsumerGrant();
       expect(await f.run(grant, wire)).toMatchObject(unavailable);
       expect(f.native).not.toHaveBeenCalled();
     },
@@ -1616,6 +1689,46 @@ describe("legacy の台帳更新", () => {
   });
 
   it.each([
+    { input: { title: "出来事" }, precision: "unknown" },
+    { input: { title: "出来事", startTime: 4 }, precision: "exact" },
+  ])(
+    "create_event の確度省略時は既定の $precision で dispatch する",
+    async ({ input, precision }) => {
+      const f = fixture("create_event", input, "agentEventCreate");
+      const wire = { ...input, precision };
+      expect(await f.run(await f.send(), wire)).toMatchObject({ ok: true });
+      expect(f.native.mock.calls[0][0]).toMatchObject(wire);
+    },
+  );
+
+  it("日付も確度もない create_event に exact を足しても dispatch しない", async () => {
+    const input = { title: "出来事" };
+    const f = fixture("create_event", input, "agentEventCreate");
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect(await f.run(grant, { ...input, precision: "exact" })).toMatchObject({
+      ok: false,
+    });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("update_event は視点人物と場所の空文字を Native に渡し、欠落は拒む", async () => {
+    const refs = { primaryCodexId: "", locationCodexId: "" };
+    const modelInput = { eventId: "e", ...refs };
+    const f = fixture("update_event", modelInput, "agentEventUpdate");
+    const wire = { eventId: "e", baseVersion: 1 };
+    expect(await f.run(await f.send(), { ...wire, ...refs })).toMatchObject({
+      ok: true,
+    });
+    expect(f.native.mock.calls[0][0]).toMatchObject(refs);
+
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect((await f.run(grant, wire)).ok).toBe(false);
+    expect(f.native).toHaveBeenCalledOnce();
+  });
+
+  it.each([
     ["値を変えた", { precision: "approx" }, { precision: "exact" }],
     ["落とした", { precision: "approx" }, {}],
     ["足した", {}, { precision: "exact" }],
@@ -1797,6 +1910,49 @@ describe("legacy の台帳更新", () => {
       expect(f.evidence).not.toHaveBeenCalled();
     },
   );
+});
+
+it("Main の再読込書込みは外部変更を残して競合を返す", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gmx-mount-ipc-"));
+  const profile = join(dir, "profile");
+  const root = join(dir, "mount");
+  const mount = createExternalMountManager(() => {}, {
+    profileDataGuard: createProfileDataGuard(() => profile),
+  });
+  onTestFinished(async () => {
+    await mount.disposeAll();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20 });
+  });
+  mkdirSync(profile);
+  mkdirSync(root);
+  const target = { rootId: "r", relPath: "scene.md" };
+  const file = join(root, target.relPath);
+  writeFileSync(file, "initial");
+  registerIpcRouter(null, mount.handlers);
+  const invoke = invokeHandler();
+  const event = { sender: { id: 7, isDestroyed: () => false } };
+  await expect(
+    invoke(event, "external_mount_register", {
+      rootId: target.rootId,
+      path: root,
+      label: "R",
+    }),
+  ).resolves.toMatchObject({ ok: true });
+  const read = await invoke(event, "external_mount_read_file", target);
+  if (!read.ok) throw new Error(read.error);
+  writeFileSync(file, "external\r\n");
+  await expect(
+    invoke(event, "external_mount_write_file", {
+      ...target,
+      content: read.value,
+      expectedContent: read.value,
+    }),
+  ).resolves.toEqual({
+    ok: false,
+    error: "EXTERNAL_MOUNT_WRITE_CONFLICT",
+    kind: "conflict",
+  });
+  expect(readFileSync(file, "utf8")).toBe("external\r\n");
 });
 
 describe("Gate A2 IPC router", () => {
@@ -2211,6 +2367,39 @@ describe("AgentRun 再開・破棄の IPC", () => {
 
 describe("プロット線の取り消し・やり直しの系譜", () => {
   it.each([
+    "create",
+    "update",
+    "delete",
+    "attach",
+    "detach",
+    "delete_snapshot",
+    "restore_snapshot",
+  ])(
+    "plot_thread_plan_%s は作者の操作に限り、AI の道具には公開しない",
+    (op) => {
+      const cmd = `plot_thread_plan_${op}`;
+      expect(
+        Object.values(AGENT_TOOL_COMMANDS).map((tool) => tool.command),
+      ).not.toContain(cmd);
+      const bind = (origin: string) =>
+        bindRendererAuthorityForIpc(
+          cmd,
+          {
+            payload: { requestId: "r", origin, authorityRoute: "human-direct" },
+          },
+          7,
+        ).payload;
+      expect(bind("human")).toMatchObject({
+        authorityRoute: "human-direct",
+        caller: "human-ui",
+      });
+      expect(bind("ai-apply")).not.toMatchObject({
+        authorityRoute: "human-direct",
+      });
+    },
+  );
+
+  it.each([
     ["plot_thread_update", "patch", "undo"],
     ["plot_thread_link_update", "patch", "redo"],
     ["plot_thread_branch_update", "patch", "undo"],
@@ -2355,6 +2544,46 @@ describe("応答に添える道具の許可", () => {
       senderId,
     );
   }
+
+  it("引数を読めなかった呼び出しには許可を出さない", async () => {
+    const result = await issue({
+      blocks: [
+        { ...block("bad"), input: {}, inputUnreadable: true },
+        block("good"),
+      ],
+    });
+    expect(Object.keys(result.agentAuthorityCapabilities!)).toEqual(["good"]);
+  });
+
+  it("引数を読めなかった事を、台帳の記録に伝える", async () => {
+    const recordResponse = vi.fn(async (_input: unknown) => "recorded");
+    await recordLegacyAgentResponse(
+      { recordResponse } as never,
+      senderId,
+      {
+        chatMessageId: "assistant-1",
+        auditContext: {
+          projectId,
+          executionId,
+          operationId: "turn",
+          pathId: "chat_agent_main",
+        },
+      },
+      {
+        blocks: [
+          { ...block("bad"), input: {}, inputUnreadable: true },
+          block("good"),
+        ],
+      },
+      "model",
+    );
+    expect(recordResponse.mock.calls[0]![0]).toMatchObject({
+      toolUses: [
+        { id: "bad", name: toolName, input: {}, inputUnreadable: true },
+        { id: "good", name: toolName, input },
+      ],
+    });
+  });
 
   const names = [
     "__proto__",
@@ -2505,6 +2734,7 @@ describe("承認の許可期限", () => {
         },
         {
           port,
+          acquireWait: () => () => undefined,
           onPending,
           setTimer: () => () => {},
           newId: () => interactionId,
@@ -2541,6 +2771,252 @@ describe("承認の許可期限", () => {
       }
     },
   );
+});
+
+describe("同じ応答の構成案の再読", () => {
+  async function plans(
+    op: "create" | "move" | "rename",
+    executionId = "reply",
+  ) {
+    const sender = { id: 719, isDestroyed: () => false };
+    const folder = { id: "F", version: 1, title: "Before", parent_id: null };
+    const scene = { id: "S", version: 3, title: "Scene", parent_id: null };
+    const common = {
+      senderId: sender.id,
+      projectId: "p1",
+      chatMessageId: "message",
+      model: "gpt-test",
+      toolName: "apply_ai_tree_plan",
+    };
+    const rename = {
+      ...common,
+      toolCallId: "call-1",
+      executionId: "reply",
+      modelInput: {
+        kind: "reorganize",
+        ops: [{ op: "rename", nodeId: folder.id, title: "Approved" }],
+      },
+    };
+    const next = {
+      ...common,
+      toolCallId: "call-2",
+      executionId,
+      modelInput: {
+        kind: "reorganize",
+        ops: [
+          op === "create"
+            ? {
+                op,
+                tempId: "tmp:new",
+                nodeType: "scene",
+                title: "New",
+                parentRef: folder.id,
+              }
+            : op === "move"
+              ? { op, nodeId: scene.id, newParentRef: folder.id }
+              : { op, nodeId: folder.id, title: "Next" },
+        ],
+      },
+    };
+    const requestId = agentAuthorityRequestId(rename);
+    const receipt = {
+      changeEventUid: requestId,
+      versions: [{ id: folder.id, version: 2 }],
+    };
+    const aiTreePlanApply = vi.fn(async () => {
+      folder.title = "Approved";
+      folder.version++;
+      return JSON.stringify(receipt);
+    });
+    const backend = {
+      dbExecute: async (sql: string, params: unknown) =>
+        sql.includes("FROM tree_nodes") && Array.isArray(params)
+          ? nativeDbReadResult(
+              [folder, scene].filter(({ id }) => params.includes(id)),
+            )
+          : policyRow(true, true),
+      aiTreePlanApply,
+    };
+    registerIpcRouter(backend as unknown as NapiBackendLike);
+    const port = new FakeAgentRunApprovalPort();
+    const runId = "run-tree";
+    port.createRunningRun(runId);
+    for (const call of [rename, next]) {
+      await port.appendToolCalls(runId, [
+        {
+          ...call,
+          name: call.toolName,
+          canonicalArgs: call.modelInput,
+          argsDigest: agentToolInputDigest(call.toolName, call.modelInput)!,
+          mainOwnedProvenanceId: "",
+          capabilityState: "not_issued",
+          executionState: "pending",
+        },
+      ]);
+    }
+    let decision: "approved" | "rejected" = "approved";
+    const onNextCard = vi.fn();
+    let pending = 0;
+    const exchange = createMainAgentApprovalExchange(
+      {
+        backend,
+        projectId: common.projectId,
+        sender,
+        identity: {
+          senderId: sender.id,
+          profileId: "profile",
+          callerId: "caller",
+          callerEpoch: 1,
+          workspaceId: "workspace",
+          sessionId: "session",
+        },
+        profile: {
+          isIssuedCallerIdentity: () => true,
+          restricted: false,
+          activating: false,
+          unavailable: false,
+        },
+      },
+      {
+        port,
+        acquireWait: () => () => {},
+        buildCard: buildAgentApprovalCard,
+        newId: () => `interaction-${++pending}`,
+        setTimer: () => () => {},
+        onPending(info) {
+          if (info.toolCallId === next.toolCallId)
+            onNextCard(exchange.getAwaiting(info)?.card);
+          exchange.resolve({ ...info, decision });
+        },
+      },
+    );
+    const first = await exchange.observeResponse(rename);
+    const later = await exchange.observeResponse(next);
+    if (!first || !later) throw new Error("構成案の観測に失敗");
+    const controller = new AbortController();
+    onTestFinished(() => controller.abort());
+    const run: Parameters<typeof first>[0] = {
+      runId,
+      transact: (op) => op(port.readRun(runId).version),
+    };
+    return {
+      folder,
+      scene,
+      receipt,
+      onNextCard,
+      later: () => later(run, controller.signal),
+      async rename(
+        outcome: "committed" | "rejected" | "failed" | "unused" = "committed",
+      ) {
+        decision = outcome === "rejected" ? "rejected" : "approved";
+        const result = await first(run, controller.signal);
+        expect(result.kind).toBe(decision);
+        decision = "approved";
+        if (result.kind !== "approved" || outcome === "unused") return;
+        if (outcome === "failed")
+          aiTreePlanApply.mockRejectedValueOnce(new Error("failed"));
+        const payload = agentCapabilityPayload(
+          { ...result.grant, requestId },
+          {
+            ...rename.modelInput,
+            sessionId: "session",
+            surface: "in-app-agent",
+            updatedAt: "2026-11-29T00:00:00Z",
+            model: rename.model,
+            traceId: null,
+            creates: [],
+            updates: [
+              {
+                id: folder.id,
+                placement: null,
+                title: "Approved",
+                baseVersion: 1,
+              },
+            ],
+            redo: false,
+            undoJournalId: null,
+            originalTransactionId: null,
+          },
+        );
+        const response = await invokeHandler()(
+          { sender },
+          "ai_tree_plan_apply",
+          { payload },
+        );
+        expect(aiTreePlanApply).toHaveBeenCalledOnce();
+        expect(response.ok).toBe(outcome === "committed");
+      },
+    };
+  }
+
+  it.each(["create", "move", "rename"] as const)(
+    "承認して実行した改名の後は同じ応答の %s を許す",
+    async (op) => {
+      const f = await plans(op);
+      await f.rename();
+      expect((await f.later()).kind).toBe("approved");
+      expect(JSON.stringify(f.onNextCard.mock.calls[0])).toContain("Approved");
+    },
+  );
+
+  const changed = { kind: "refused", reason: "target_changed" };
+  it.each(["識別子", "版"])(
+    "実行結果の%sが一致しない改名を反映しない",
+    async (field) => {
+      const f = await plans("create");
+      if (field === "識別子") f.receipt.changeEventUid = "other";
+      else f.receipt.versions[0].version++;
+      await f.rename();
+      expect(await f.later()).toEqual(changed);
+    },
+  );
+
+  it("承認した改名を反映したカードの表示中に作者が改名したら無効にする", async () => {
+    const f = await plans("move");
+    await f.rename();
+    f.onNextCard.mockImplementation(() => {
+      f.folder.title = "Author";
+    });
+    expect((await f.later()).kind).toBe("superseded");
+  });
+  it("作者による作成先の改名を拒む", async () => {
+    const f = await plans("create");
+    f.folder.title = "Approved";
+    expect(await f.later()).toEqual(changed);
+  });
+
+  it("同じ回でも別の応答で実行した改名を拒む", async () => {
+    const f = await plans("move", "another-reply");
+    await f.rename();
+    expect(await f.later()).toEqual(changed);
+  });
+
+  it.each(["rejected", "failed", "unused"] as const)(
+    "改名の呼び出しが %s なら同じ題への変化も拒む",
+    async (outcome) => {
+      const f = await plans("create");
+      await f.rename(outcome);
+      f.folder.title = "Approved";
+      expect(await f.later()).toEqual(changed);
+    },
+  );
+
+  it.each(["Author", "Before"])(
+    "実行後に作者が %s に改名したら拒む",
+    async (title) => {
+      const f = await plans("create");
+      await f.rename();
+      f.folder.title = title;
+      expect(await f.later()).toEqual(changed);
+    },
+  );
+
+  it("移動先の改名を実行しても移動対象の変化を拒む", async () => {
+    const f = await plans("move");
+    await f.rename();
+    f.scene.title = "Author";
+    expect(await f.later()).toEqual(changed);
+  });
 });
 
 describe("Agent approval capability exchange helpers", () => {
@@ -2886,6 +3362,7 @@ describe("Agent approval capability exchange helpers", () => {
       },
       {
         port,
+        acquireWait: () => () => undefined,
         onPending,
         setTimer: () => () => {},
         newId: () => "approval-reissue",
@@ -3435,6 +3912,7 @@ describe("Agent approval capability exchange helpers", () => {
     const controller = new AbortController();
     const exchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -3529,6 +4007,7 @@ describe("Agent approval capability exchange helpers", () => {
     ]);
     const secondExchange = createAgentApprovalExchange({
       port,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: () => true,
       inputDigest: (name, input) => agentToolInputDigest(name, input),
       readTarget: () => target,
@@ -6059,6 +6538,270 @@ describe("registerIpcRouter fail-soft logging", () => {
     });
   });
 
+  it("create と update の概要の出典は番兵の model を持ち、本文の出典と記録の model は実名を保つ", async () => {
+    const contentModel = (value: unknown) => {
+      const root = JSON.parse(String(value)) as {
+        content?: Array<{
+          content?: Array<{
+            marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+          }>;
+        }>;
+      };
+      return root.content?.[0]?.content?.[0]?.marks?.find(
+        (mark) => mark.type === "authorship",
+      )?.attrs?.model;
+    };
+    const document = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "AI text" }] },
+      ],
+    });
+    const senderId = 730;
+    const createGrant = await issueAgentCapability(
+      "create_codex_entry",
+      { type: "lore", name: "概要の出典", summary: "要約", content: "AI text" },
+      senderId,
+    );
+    const createPayload = bindRendererAuthorityForIpc(
+      "agent_codex_create",
+      {
+        payload: agentCapabilityPayload(createGrant, {
+          typeSlug: "lore",
+          name: "概要の出典",
+          entryId: createGrant.expectedEntityId,
+          summary: "要約",
+          content: document,
+        }),
+      },
+      senderId,
+    ).payload as Record<string, unknown>;
+    expect(createPayload.authorityRoute).toBe("interactive-agent-command");
+    expect(
+      (createPayload.authorshipSpans as Array<Record<string, unknown>>)[0],
+    ).toMatchObject({
+      fromPos: 0,
+      toPos: 2,
+      source: "ai",
+      model: "__lane_summary__",
+    });
+    expect(
+      (createPayload.authorshipSpans as Array<Record<string, unknown>>)[1]
+        ?.model,
+    ).toBe("gpt-test");
+    expect(createPayload.model).toBe("gpt-test");
+    expect(contentModel(createPayload.content)).toBe("gpt-test");
+
+    const updateSenderId = 731;
+    const updateGrant = await issueAgentCapability(
+      "update_codex_entry",
+      { id: "entry-1", summary: "要約" },
+      updateSenderId,
+    );
+    const updatePayload = bindRendererAuthorityForIpc(
+      "agent_codex_update",
+      {
+        payload: agentCapabilityPayload(updateGrant, {
+          entryId: "entry-1",
+          baseVersion: 1,
+          summary: "要約",
+        }),
+      },
+      updateSenderId,
+    ).payload as Record<string, unknown>;
+    expect(updatePayload.authorityRoute).toBe("interactive-agent-command");
+    expect(
+      (updatePayload.authorshipSpans as Array<Record<string, unknown>>)[0]
+        ?.model,
+    ).toBe("__lane_summary__");
+    expect(updatePayload.authorshipSpanLanes).toEqual(["summary"]);
+  });
+
+  it.each([
+    ["__lane_summary__", 732],
+    ["__lane_content__", 733],
+    ["__lane_other__", 734],
+  ])(
+    "予約の形のモデル名 %s は記録に使わず、作成の束ねは拒まない",
+    async (model, codexSenderId) => {
+      const contentModel = (value: unknown) => {
+        const root = JSON.parse(String(value)) as {
+          content?: Array<{
+            content?: Array<{
+              marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+            }>;
+          }>;
+        };
+        return root.content?.[0]?.content?.[0]?.marks?.find(
+          (mark) => mark.type === "authorship",
+        )?.attrs?.model;
+      };
+      const document = JSON.stringify({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", text: "AI text" }] },
+        ],
+      });
+      const grant = await issueAgentCapability(
+        "create_codex_entry",
+        {
+          type: "lore",
+          name: "概要の出典",
+          summary: "要約",
+          content: "AI text",
+        },
+        codexSenderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_create",
+        {
+          payload: agentCapabilityPayload(grant, {
+            typeSlug: "lore",
+            name: "概要の出典",
+            entryId: grant.expectedEntityId,
+            summary: "要約",
+            content: document,
+          }),
+        },
+        codexSenderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBeNull();
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", "__lane_content__"]);
+      expect(contentModel(payload.content)).toBeNull();
+
+      const snippetSenderId = codexSenderId + 10;
+      const snippetGrant = await issueAgentCapability(
+        "create_snippet",
+        { title: "予約名", content: "AI text" },
+        snippetSenderId,
+        model,
+      );
+      const snippetPayload = bindRendererAuthorityForIpc(
+        "agent_snippet_create",
+        {
+          payload: agentCapabilityPayload(snippetGrant, {
+            title: "予約名",
+            snippetId: snippetGrant.expectedEntityId,
+            content: document,
+          }),
+        },
+        snippetSenderId,
+      ).payload as Record<string, unknown>;
+      expect(snippetPayload.model).toBeNull();
+      expect(
+        (snippetPayload.authorshipSpans as Array<Record<string, unknown>>)[0]
+          ?.model,
+      ).toBe("__lane_content__");
+      expect(contentModel(snippetPayload.content)).toBeNull();
+    },
+  );
+
+  const oneLineDocument = (text: string) =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  const firstMarkModel = (value: unknown) => {
+    const root = JSON.parse(String(value)) as {
+      content?: Array<{
+        content?: Array<{
+          marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+        }>;
+      }>;
+    };
+    return root.content?.[0]?.content?.[0]?.marks?.find(
+      (mark) => mark.type === "authorship",
+    )?.attrs?.model;
+  };
+
+  it.each([
+    ["__lane_x", 750],
+    ["x__lane_a__", 751],
+    ["__LANE_SUMMARY__", 752],
+    [" __lane_a__ ", 753],
+    ["provider/__lane_a__", 754],
+  ])(
+    "予約の形に当たらないモデル名 %j は、そのまま記録に使う",
+    async (model, senderId) => {
+      const grant = await issueAgentCapability(
+        "create_codex_entry",
+        {
+          type: "lore",
+          name: "概要の出典",
+          summary: "要約",
+          content: "AI text",
+        },
+        senderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_create",
+        {
+          payload: agentCapabilityPayload(grant, {
+            typeSlug: "lore",
+            name: "概要の出典",
+            entryId: grant.expectedEntityId,
+            summary: "要約",
+            content: oneLineDocument("AI text"),
+          }),
+        },
+        senderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBe(model);
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", model]);
+      expect(firstMarkModel(payload.content)).toBe(model);
+    },
+  );
+
+  it.each([
+    ["__lane_summary__", 770],
+    ["__lane_content__", 771],
+    ["__lane_other__", 772],
+  ])(
+    "予約の形のモデル名 %s は更新の記録にも使わず、更新の束ねは拒まない",
+    async (model, senderId) => {
+      const grant = await issueAgentCapability(
+        "update_codex_entry",
+        { id: "entry-1", summary: "要約", content: "AI text" },
+        senderId,
+        model,
+      );
+      const payload = bindRendererAuthorityForIpc(
+        "agent_codex_update",
+        {
+          payload: agentCapabilityPayload(grant, {
+            entryId: "entry-1",
+            baseVersion: 1,
+            summary: "要約",
+            content: oneLineDocument("AI text"),
+          }),
+        },
+        senderId,
+      ).payload as Record<string, unknown>;
+      expect(payload.authorityRoute).toBe("interactive-agent-command");
+      expect(payload.model).toBeNull();
+      expect(
+        (payload.authorshipSpans as Array<Record<string, unknown>>).map(
+          (span) => span.model,
+        ),
+      ).toEqual(["__lane_summary__", "__lane_content__"]);
+      expect(payload.authorshipSpanLanes).toEqual(["summary", "content"]);
+      expect(firstMarkModel(payload.content)).toBeNull();
+    },
+  );
+
   it("keeps fenced code blocks schema-valid and tracks their authorship spans", async () => {
     const markdown = "```ts\nconst value = 1\n```";
     const grant = await issueAgentCapability(
@@ -6296,6 +7039,129 @@ describe("registerIpcRouter fail-soft logging", () => {
       provenance: null,
     });
   });
+
+  it.each(["phase.create", "phase.update", "phase.delete"])(
+    "assigns a Main-owned undo journal id to codex_mutate %s replay",
+    (operation) => {
+      const bound = bindRendererAuthorityForIpc("codex_mutate", {
+        payload: {
+          projectId: "p1",
+          requestId: `phase-${operation}-undo`,
+          eventUid: `phase-${operation}-event`,
+          origin: "undo",
+          operation,
+          undoJournalId: "renderer-forged-id",
+        },
+      });
+      const payload = bound.payload as {
+        undoJournalId?: string;
+        authorityRoute?: string;
+      };
+
+      expect(payload.undoJournalId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(payload.undoJournalId).not.toBe("renderer-forged-id");
+      expect(payload.authorityRoute).toBe("history-replay");
+    },
+  );
+
+  it("assigns a Main-owned journal id to redo replay and preserves its original transaction", () => {
+    const bound = bindRendererAuthorityForIpc("codex_mutate", {
+      payload: {
+        projectId: "p1",
+        requestId: "phase-redo",
+        eventUid: "phase-redo-event",
+        origin: "redo",
+        operation: "phase.create",
+        originalTransactionId: "original-phase-transaction",
+      },
+    });
+    const payload = bound.payload as {
+      undoJournalId?: string;
+      originalTransactionId?: string;
+      origin?: string;
+    };
+    expect(payload.origin).toBe("redo");
+    expect(payload.undoJournalId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(payload.originalTransactionId).toBe("original-phase-transaction");
+  });
+
+  it.each(["undo", "redo"])(
+    "独自項目の %s は元の取引を保ち、画面の指定によらず Main が一時 ID を発行する",
+    async (origin) => {
+      const codexMutate = vi.fn(async (_payload: unknown) => "{}");
+      registerIpcRouter({
+        codexMutate,
+      } as unknown as NapiBackendLike);
+      const payload = {
+        projectId: "p1",
+        requestId: `phase-details-${origin}`,
+        sessionId: "renderer-session",
+        eventUid: `phase-details-${origin}-event`,
+        operation: "phase.aggregate",
+        phaseId: "phase",
+        baseVersion: 1,
+        detailOverrides: [{ definitionId: "d1", value: null }],
+        origin,
+        originalTransactionId: "forward",
+      };
+      const dispatch = (command: string, input: unknown) =>
+        invokeHandler()({ sender: { id: 704 } }, command, { payload: input });
+      const supplied = { ...payload, undoJournalId: "renderer-id" };
+      const missing = await dispatch("codex_mutate", {
+        ...supplied,
+        originalTransactionId: undefined,
+      });
+      expect(missing).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("originalTransactionId"),
+      });
+      expect(codexMutate).not.toHaveBeenCalled();
+
+      for (const input of [supplied, payload]) {
+        codexMutate.mockClear();
+        expect((await dispatch("codex_mutate", input)).ok).toBe(true);
+        expect(codexMutate).toHaveBeenCalledTimes(1);
+        expect(codexMutate.mock.calls[0][0]).toMatchObject({
+          origin,
+          originalTransactionId: "forward",
+          authorityRoute: "history-replay",
+          undoJournalId: expect.stringMatching(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+          ),
+        });
+      }
+    },
+  );
+
+  it.each([
+    { origin: "human", operation: "phase.delete" },
+    { origin: "restore", operation: "phase.delete" },
+    { origin: "human", operation: "phase.aggregate" },
+    { origin: "undo", operation: "relation.create" },
+    { origin: "redo", operation: "detail.value.upsert" },
+    { origin: "undo", operation: "tag.create" },
+    { origin: "redo", operation: "type.create" },
+    { origin: "undo", operation: "entry.update" },
+  ])(
+    "does not assign a journal id to codex_mutate $origin/$operation",
+    ({ origin, operation }) => {
+      const bound = bindRendererAuthorityForIpc("codex_mutate", {
+        payload: {
+          projectId: "p1",
+          requestId: `phase-${origin}-${operation}`,
+          eventUid: `phase-${origin}-${operation}-event`,
+          origin,
+          operation,
+        },
+      });
+
+      expect(
+        (bound.payload as { undoJournalId?: unknown }).undoJournalId,
+      ).toBeNull();
+    },
+  );
 
   it("binds undo journal replay to the Main-owned history actor and direction", () => {
     const bound = bindRendererAuthorityForIpc("agent_apply_undo_journal", {
@@ -8511,6 +9377,7 @@ describe("NIR-1 router sender binding", () => {
     registerIpcRouter(
       {
         nir1EntityRelationRevisionRead: typedRead,
+        nir1EntityRelationBulkReviewList: typedRead,
       } as unknown as NapiBackendLike,
       {},
       undefined,
@@ -8552,6 +9419,26 @@ describe("NIR-1 router sender binding", () => {
       "nir1_entity_relation_revision_read",
       expect.objectContaining({ callerIdentity: identity }),
     );
+    const command = "nir1_entity_relation_bulk_review_list";
+    const page = {
+      expectedWorkspacePath: "/workspace-1",
+      projectId: "project-1",
+      cursor: null,
+      limit: 50,
+    };
+    expect(
+      await invokeHandler()({ sender: { id: 42 } }, command, page),
+    ).toEqual(envelope);
+    expect(typedRead).toHaveBeenLastCalledWith(page, JSON.stringify(identity));
+    for (const check of [
+      profileEgress.assertInvoke,
+      assertPlaintextPublication,
+    ]) {
+      expect(check).toHaveBeenCalledWith(
+        command,
+        expect.objectContaining({ callerIdentity: identity }),
+      );
+    }
   });
 
   it("runs typed prepare and target/current typed reads through D2a at both boundaries", async () => {
@@ -9020,6 +9907,935 @@ describe("NIR-1 router sender binding", () => {
     });
     expect(assertPlaintextPublication).toHaveBeenCalledOnce();
     expect(JSON.stringify(envelope)).not.toContain("__grimodexDbResultKind");
+  });
+
+  it("逐次経路は file 型 URL のある本文を Native に送らない", async () => {
+    let fetches = 0;
+    const server = createServer((_request, response) => {
+      fetches += 1;
+      response.end("fixture");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("server unavailable");
+    const nativeSend = vi.fn(async () => undefined);
+    registerIpcRouter(
+      {
+        getAiSettings: vi.fn(async () =>
+          JSON.stringify({ provider: "openai" }),
+        ),
+        sendChatMessageStream: nativeSend,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+      undefined,
+      { active: false },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { open: true, singleShotRoundTrip: vi.fn(runRoundTrip) } as never,
+    );
+
+    try {
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        {
+          streamId: "execution",
+          messages: [
+            {
+              role: "user",
+              content: "fixture",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+          auditContext: {
+            expectedWorkspacePath: "/workspace",
+            projectId: "project",
+            operationId: "operation",
+            executionId: "execution",
+            parentExecutionId: null,
+            pathId: "synopsis",
+          },
+        },
+      );
+
+      expect(envelope).toMatchObject({ ok: false });
+      expect(fetches).toBe(0);
+      expect(nativeSend).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it.each([false, true])(
+    "逐次経路の門 %s に応じて Native へ送る",
+    async (open) => {
+      const nativeSend = vi.fn(async (_args: unknown) => undefined);
+      const roundTrip = vi.fn(
+        async (input: Parameters<typeof runRoundTrip>[0]) => {
+          const response = await input.send(input.request, {
+            signal: input.signal,
+          });
+          expect(response).toEqual({ blocks: [], stopReason: "end_turn" });
+        },
+      );
+      registerIpcRouter(
+        {
+          getAiSettings: vi.fn(async () =>
+            JSON.stringify({ provider: "openai" }),
+          ),
+          sendChatMessageStream: nativeSend,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: vi.fn(() => "fixture") },
+        undefined,
+        { active: false },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { open, singleShotRoundTrip: roundTrip } as never,
+      );
+
+      const streamArgs = {
+        streamId: "execution",
+        messages: [{ role: "user", content: "fixture" }],
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId: "synopsis",
+        },
+      };
+      const envelope = await invokeHandler()(
+        { sender: { id: 42 } },
+        "send_chat_message_stream",
+        streamArgs,
+      );
+
+      expect(envelope).toEqual({ ok: true, value: null });
+      expect(roundTrip).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(nativeSend).toHaveBeenCalledOnce();
+      expect(nativeSend.mock.calls[0]?.[0]).toEqual(streamArgs);
+    },
+  );
+
+  it.each([false, true])(
+    "inline は門 %s で送信だけを切り替え、中断は同じ Native に渡す",
+    async (open) => {
+      vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(open);
+      const run = vi.fn(runRoundTrip);
+      const load = vi
+        .spyOn(mastraLoader, "loadMastraRoundTrip")
+        .mockReturnValue(run);
+      const settings = { provider: "ollama", model: "fixture-model" };
+      const stream = deferred<void>();
+      const sendInlineAiStream = vi.fn(() => stream.promise);
+      const abortInlineAiStream = vi.fn(async () => {
+        stream.resolve();
+        return true;
+      });
+      registerIpcRouter(
+        {
+          getAiSettings: async () => JSON.stringify(settings),
+          sendInlineAiStream,
+          abortInlineAiStream,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: () => "fixture" },
+      );
+      const streamId = "inline-execution";
+      const request = {
+        streamId,
+        messages: [{ role: "user", content: "本文" }],
+        provider: null,
+        model: null,
+        apiVariant: null,
+        endpointId: null,
+        auditContext: {
+          expectedWorkspacePath: "/workspace",
+          projectId: "project",
+          operationId: "operation",
+          executionId: streamId,
+          parentExecutionId: null,
+          pathId: "inline_ai_stream",
+        },
+      };
+      const invoke = invokeHandler();
+      const event = { sender: { id: 42 } };
+      const pending = invoke(event, "send_inline_ai_stream", request);
+      await vi.waitFor(() => expect(sendInlineAiStream).toHaveBeenCalledOnce());
+      expect(
+        await invoke(event, "abort_inline_ai_stream", { streamId }),
+      ).toEqual({
+        ok: true,
+        value: {
+          abortCommandAcknowledged: true,
+          transportTerminationObserved: true,
+        },
+      });
+      expect(abortInlineAiStream).toHaveBeenCalledExactlyOnceWith(streamId);
+      expect(await pending).toEqual({ ok: true, value: null });
+      expect(load).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(run).toHaveBeenCalledTimes(open ? 1 : 0);
+      expect(sendInlineAiStream).toHaveBeenCalledExactlyOnceWith(
+        request,
+        settings,
+        "fixture",
+      );
+    },
+  );
+
+  describe("単発送信の 1 往復", () => {
+    const args = {
+      messages: [{ role: "user", content: "fixture" }],
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      provider: "openai",
+      model: "fixture-model",
+      apiVariant: null,
+      endpointId: null,
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "synopsis",
+      },
+    };
+    const reply = {
+      blocks: [{ type: "text", content: "answer" }],
+      stopReason: "end_turn",
+      inputTokens: 5,
+      outputTokens: 2,
+      cost: 0.1,
+    };
+    function setup(open: boolean, journey = false) {
+      const gate = vi
+        .spyOn(mastraGate, "openMastraAgentTurnGate")
+        .mockReturnValueOnce(open)
+        .mockReturnValue(!open);
+      const run = vi.fn(runRoundTrip);
+      const load = vi
+        .spyOn(mastraLoader, "loadMastraRoundTrip")
+        .mockReturnValue(run);
+      const settings = {
+        provider: "anthropic",
+        openaiCompatibleEndpoints: [{ id: "selected" }],
+      };
+      const identity = {
+        profileId: "profile-1",
+        callerId: "caller",
+        callerEpoch: 2,
+        senderId: 42,
+        workspaceId: null,
+        sessionId: "session",
+      };
+      const send = vi
+        .fn<NapiBackendLike["sendChatMessage"]>()
+        .mockResolvedValue(JSON.stringify(reply));
+      const audit = vi.fn();
+      const key = vi.fn(() => "fixture");
+      const getAiSettings = vi.fn(async () => JSON.stringify(settings));
+      const backend = {
+        getAiSettings,
+        sendChatMessage: send,
+        aiAuditAppendBatch: audit,
+      } as unknown as NapiBackendLike;
+      registerIpcRouter(
+        wrapBackendForProductJourneyAi(backend, journey),
+        {},
+        { resolveApiKeyForRequest: key },
+        undefined,
+        { active: false },
+        {
+          restricted: false,
+          unavailable: false,
+          issueCallerIdentity: () => identity,
+          assertInvoke: vi.fn(),
+          assertPlaintextPublication: vi.fn(),
+          allowsBackendEvent: () => true,
+          assertExternalUrl: vi.fn(),
+          registerMainEgressParticipant: vi.fn(),
+        },
+      );
+      const handler = invokeHandler();
+      const invoke = (data: unknown = args) =>
+        handler({ sender: { id: 42 } }, "send_chat_message", data);
+      return {
+        invoke,
+        gate,
+        load,
+        run,
+        send,
+        audit,
+        settings,
+        key,
+        getAiSettings,
+        identity,
+      };
+    }
+
+    it("閉なら読込・env 固定なしで同じ引数を一度だけ渡す", async () => {
+      const pin = vi
+        .spyOn(mastraEnv, "applyMastraEnvPin")
+        .mockImplementation(() => {
+          throw new Error("unexpected env pin");
+        });
+      const { invoke, send, gate, load, settings, identity } = setup(false);
+      expect(await invoke()).toStrictEqual({ ok: true, value: reply });
+      expect(send).toHaveBeenCalledExactlyOnceWith(args, settings, "fixture");
+      expect(
+        Object.getOwnPropertyDescriptor(
+          send.mock.calls[0][0],
+          "callerIdentity",
+        ),
+      ).toStrictEqual({
+        value: identity,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+      expect(gate).toHaveBeenCalledOnce();
+      expect(load).not.toHaveBeenCalled();
+      expect(pin).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])(
+      "開閉 %s で接続先の照合値だけを外し、呼び出し元の情報は保つ",
+      async (open) => {
+        const { invoke, send, settings, identity } = setup(open);
+        Object.assign(settings.openaiCompatibleEndpoints[0], {
+          baseUrl: "https://example.org/v1",
+        });
+        const data = {
+          ...args,
+          provider: "openai-compatible",
+          endpointId: "selected",
+        };
+        expect(
+          await invoke({
+            ...data,
+            expectedOpenaiCompatibleBaseUrl: "https://example.org/v1",
+          }),
+        ).toStrictEqual({ ok: true, value: reply });
+        expect(send).toHaveBeenCalledExactlyOnceWith(data, settings, "fixture");
+        expect(send.mock.calls[0][0]).not.toHaveProperty(
+          "expectedOpenaiCompatibleBaseUrl",
+        );
+        expect(send.mock.calls[0][0]).toHaveProperty(
+          "callerIdentity",
+          identity,
+        );
+      },
+    );
+
+    it.each([
+      ["素", {}],
+      [
+        "thinking",
+        {
+          messages: [{ role: "system", content: "prefix" }, ...args.messages],
+          thinking: { type: "enabled", budgetTokens: 1024 },
+          systemCacheSegments: ["prefix"],
+          systemVolatileTail: null,
+        },
+      ],
+      ["出力上限", { requestMaxOutputTokens: 256 }],
+      [
+        "Ollama",
+        {
+          provider: "ollama",
+          expectedOllamaEndpoint: "http://localhost:11434",
+        },
+      ],
+      [
+        "A/B",
+        {
+          provider: "openai-compatible",
+          apiVariant: "responses",
+          endpointId: "selected",
+          auditContext: { ...args.auditContext, pathId: "ab_chat" },
+        },
+      ],
+    ] as const)("開なら %s の引数と監査情報を保つ", async (_, options) => {
+      const data = { ...args, ...options };
+      const {
+        invoke,
+        send,
+        run,
+        load,
+        gate,
+        settings,
+        key,
+        getAiSettings,
+        identity,
+        audit,
+      } = setup(true);
+      expect(await invoke(data)).toStrictEqual({ ok: true, value: reply });
+      expect(gate).toHaveBeenCalledOnce();
+      expect(load).toHaveBeenCalledExactlyOnceWith(true);
+      expect(run).toHaveBeenCalledOnce();
+      const [input] = run.mock.calls[0];
+      expect(input.mode).toBe("generate");
+      expect(input.signal.aborted).toBe(false);
+      expect(input.settingsProvider).toBe(settings.provider);
+      expect(getAiSettings).toHaveBeenCalledOnce();
+      expect(key).toHaveBeenCalledExactlyOnceWith(
+        settings,
+        data.provider,
+        data.endpointId,
+      );
+      expect(send).toHaveBeenCalledExactlyOnceWith(data, settings, "fixture");
+      const [received] = send.mock.calls[0];
+      expect(received).toBe(input.request);
+      expect(JSON.stringify(received)).toBe(JSON.stringify(data));
+      expect(Object.keys(input.request)).toEqual(Object.keys(data));
+      expect(
+        Object.getOwnPropertyDescriptor(received, "callerIdentity"),
+      ).toStrictEqual({
+        value: identity,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+      expect(input.request.auditContext).toBe(data.auditContext);
+      expect(audit).not.toHaveBeenCalled();
+    });
+
+    it("不正な message を Native へ送信しない", async () => {
+      let requests = 0;
+      const server = createServer((_request, response) => {
+        requests++;
+        response.end("not reached");
+      });
+      server.listen(0);
+      await once(server, "listening");
+      const address = server.address();
+      expect(address && typeof address !== "string").toBe(true);
+      const url = `http://127.0.0.1:${(address as { port: number }).port}/`;
+      const { invoke, send, run } = setup(true);
+      try {
+        for (const content of [
+          [{ type: "image", image: url }],
+          [{ type: "file", data: url, mediaType: "image/png" }],
+        ]) {
+          const result = await invoke({
+            ...args,
+            messages: [{ role: "user", content }],
+          });
+          expect(result).toMatchObject({ ok: false });
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(requests).toBe(0);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    });
+
+    it.each(["narrative_observation_extract", "narrative_event_synthesize"])(
+      "%s は Mastra を通って一度だけ送る",
+      async (pathId) => {
+        const { invoke, run, send, audit } = setup(true);
+        const data = {
+          ...args,
+          auditContext: { ...args.auditContext, pathId },
+        };
+        expect(await invoke(data)).toStrictEqual({ ok: true, value: reply });
+        expect(run).toHaveBeenCalledOnce();
+        expect(run.mock.calls[0][0].request.auditContext).toBe(
+          data.auditContext,
+        );
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0][0]).toBe(run.mock.calls[0][0].request);
+        expect(audit).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { blocks: [] },
+      { blocks: [{ type: "thinking", content: "thought", signature: "s" }] },
+    ])("本文のない応答もそのまま返す: $blocks", async ({ blocks }) => {
+      const { invoke, run, send } = setup(true);
+      const value = { ...reply, blocks };
+      send.mockResolvedValueOnce(JSON.stringify(value));
+      expect(await invoke()).toStrictEqual({ ok: true, value });
+      expect(run).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+    });
+
+    it.each([false, true])(
+      "開閉 %s で失敗の値と取消コードを保つ",
+      async (open) => {
+        const { invoke, send, gate, run, load } = setup(open);
+        const value = { reason: "busy" };
+        send
+          .mockRejectedValueOnce(new WireErrorValue(value, "busy"))
+          .mockRejectedValueOnce(new Error("IPC_DERIVED_CANCELLED: stopped"));
+        expect(await invoke()).toStrictEqual({
+          ok: false,
+          error: "busy",
+          errorValue: value,
+        });
+        const error = "IPC_DERIVED_CANCELLED: stopped";
+        expect(await invoke()).toStrictEqual({
+          ok: false,
+          error,
+          errorInfo: {
+            code: "IPC_DERIVED_CANCELLED",
+            message: error,
+            outcome: "failed",
+            retryable: true,
+          },
+        });
+        expect(gate).toHaveBeenCalledOnce();
+        expect(load).toHaveBeenCalledTimes(open ? 2 : 0);
+        expect(run).toHaveBeenCalledTimes(open ? 2 : 0);
+        expect(send).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it("読込や生成が失敗したら別の送信をしない", async () => {
+      const { invoke, load, run, send, gate } = setup(true);
+      load.mockImplementationOnce(() => {
+        throw new Error("load failed");
+      });
+      run.mockRejectedValueOnce(new Error("generate failed"));
+      expect(await invoke()).toEqual({ ok: false, error: "load failed" });
+      expect(await invoke()).toEqual({ ok: false, error: "generate failed" });
+      expect(gate).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("偽の AI を通し実送信は呼ばない", async () => {
+      const { invoke, run, send } = setup(true, true);
+      expect(await invoke()).toMatchObject({
+        ok: true,
+        value: { blocks: [{ type: "text", content: "Product Journey" }] },
+      });
+      expect(run).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { role: "user", content: [] },
+      { role: "user", content: "text", parts: [] },
+    ])("SDK にはテキスト形式の履歴だけを渡す: %o", async (message) => {
+      const { invoke, run, send } = setup(true);
+      expect(await invoke({ ...args, messages: [message] })).toMatchObject({
+        ok: false,
+      });
+      expect(run).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("本文の型を確認し、余分な key を拒む", async () => {
+      const invalid = setup(true);
+      expect(
+        await invalid.invoke({
+          ...args,
+          messages: [{ role: "user", content: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(invalid.run).not.toHaveBeenCalled();
+
+      const extraKey = setup(true);
+      expect(
+        await extraKey.invoke({
+          ...args,
+          messages: [{ role: "user", content: "text", parts: [] }],
+        }),
+      ).toMatchObject({ ok: false });
+      expect(extraKey.run).not.toHaveBeenCalled();
+      expect(extraKey.send).not.toHaveBeenCalled();
+    });
+
+    it("単発で file 型 URL のある本文を処理しない", async () => {
+      let fetches = 0;
+      const server = createServer((_request, response) => {
+        fetches += 1;
+        response.end("fixture");
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("server unavailable");
+      const fixture = setup(true);
+      try {
+        const result = await fixture.invoke({
+          ...args,
+          messages: [
+            {
+              role: "user",
+              content: "text",
+              parts: [
+                { type: "file", url: `http://127.0.0.1:${address.port}/file` },
+              ],
+            },
+          ],
+        });
+        expect(result).toMatchObject({ ok: false });
+        expect(fetches).toBe(0);
+        expect(fixture.run).not.toHaveBeenCalled();
+        expect(fixture.send).not.toHaveBeenCalled();
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      }
+    });
+  });
+
+  it("send_agent_message は開閉で送信先を選ぶ", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    const response = {
+      blocks: [{ type: "text", content: "answer" }],
+      stopReason: "end_turn",
+    };
+    const sendAgentMessage = vi
+      .fn<NonNullable<NapiBackendLike["sendAgentMessage"]>>()
+      .mockResolvedValue(JSON.stringify(response));
+    const gate = vi
+      .spyOn(mastraGate, "openMastraAgentTurnGate")
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false);
+    const load = vi
+      .spyOn(mastraLoader, "loadMastraRoundTrip")
+      .mockReturnValue(runRoundTrip);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [
+        { role: "user", content: "context" },
+        {
+          role: "assistant",
+          content: "Searching.",
+          toolUses: [{ id: "call", name: "search_codex", input: {} }],
+        },
+        {
+          role: "tool_result",
+          toolUseId: "call",
+          content: "found",
+          isError: false,
+        },
+      ],
+      tools: [],
+      thinking: { type: "enabled", budget_tokens: 1024 },
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    expect(await invoke(event, "send_agent_message", request)).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sendAgentMessage).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[0]?.[0]).toMatchObject({
+      messages: request.messages,
+    });
+    gate.mockReturnValue(false);
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const closedRequest = {
+      ...request,
+      messages: [{ role: "user", content: "closed" }],
+    };
+    expect(
+      await invokeHandler()(event, "send_agent_message", closedRequest),
+    ).toMatchObject({
+      ok: true,
+      value: response,
+    });
+    expect(load).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[1]?.[0]).toBe(closedRequest);
+  });
+
+  it("IPC 経由の停止要求が実行中の送信へ届く", async () => {
+    const settings = { provider: "openai", model: "fixture-model" };
+    let signal: AbortSignal | undefined;
+    const run = vi.fn<typeof runRoundTrip>(({ signal: current }) => {
+      signal = current;
+      return new Promise((_, reject) =>
+        current.addEventListener("abort", () => reject(current.reason), {
+          once: true,
+        }),
+      );
+    });
+    vi.spyOn(mastraGate, "openMastraAgentTurnGate").mockReturnValue(true);
+    vi.spyOn(mastraLoader, "loadMastraRoundTrip").mockReturnValue(run);
+    const abortChatStream = vi.fn(async () => true);
+    const sendAgentMessage = vi.fn(async () => "{}");
+    registerIpcRouter(
+      {
+        getAiSettings: async () => JSON.stringify(settings),
+        sendAgentMessage,
+        abortChatStream,
+      } as unknown as NapiBackendLike,
+      {},
+      { resolveApiKeyForRequest: () => "fixture" },
+    );
+    const request = {
+      messages: [{ role: "user", content: "context" }],
+      tools: [],
+      provider: "openai",
+      model: "fixture-model",
+      auditContext: {
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        operationId: "operation",
+        executionId: "execution",
+        parentExecutionId: null,
+        pathId: "context_creator",
+      },
+    };
+    const invoke = invokeHandler();
+    const event = { sender: { id: 42 } };
+    const pending = invoke(event, "send_agent_message", request);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    expect(
+      await invoke(event, "abort_chat_stream", { streamId: "execution" }),
+    ).toMatchObject({ ok: true });
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      error: AI_REQUEST_STOPPED_BY_USER,
+    });
+    expect(signal?.aborted).toBe(true);
+    expect(sendAgentMessage).not.toHaveBeenCalled();
+    expect(abortChatStream).toHaveBeenCalledWith("execution");
+  });
+
+  describe("接続テストの単発送信", () => {
+    const auditContext = {
+      expectedWorkspacePath: "/workspace",
+      projectId: null,
+      operationId: "operation",
+      executionId: "execution",
+      parentExecutionId: null,
+      pathId: "ai_connection_test",
+    };
+    const args = {
+      provider: "openai-compatible",
+      model: "probe",
+      apiVariant: "responses",
+      endpointId: "selected",
+      auditContext,
+    };
+    function setup(open = true) {
+      const gate = vi
+        .spyOn(mastraGate, "openMastraAgentTurnGate")
+        .mockReturnValueOnce(open)
+        .mockReturnValue(!open);
+      const load = vi.spyOn(mastraLoader, "loadMastraConnectionTest");
+      if (open) load.mockReturnValue(generateConnectionTest);
+      const settings = {
+        provider: "ollama",
+        model: "default",
+        openaiCompatibleEndpoints: [{ id: "selected" }],
+      };
+      const legacy = vi.fn(async () => "legacy");
+      const send = vi.fn(async () =>
+        JSON.stringify({ blocks: [], stopReason: "end_turn" }),
+      );
+      const key = vi.fn(() => "fixture");
+      registerIpcRouter(
+        {
+          getAiSettings: async () => JSON.stringify(settings),
+          testAiConnection: legacy,
+          sendChatMessage: send,
+        } as unknown as NapiBackendLike,
+        {},
+        { resolveApiKeyForRequest: key },
+      );
+      const invoke = (data: unknown, command = "test_ai_connection") =>
+        invokeHandler()({ sender: { id: 42 } }, command, data);
+      return { invoke, send, legacy, key, settings, gate, load };
+    }
+
+    it("門が閉なら Mastra を読み込まず固定の接続テストを使う", async () => {
+      const pin = vi
+        .spyOn(mastraEnv, "applyMastraEnvPin")
+        .mockImplementation(() => {
+          throw new Error("unexpected env pin");
+        });
+      const { invoke, send, legacy, settings, gate, load } = setup(false);
+      for (let i = 0; i < 2; i++) {
+        expect(await invoke(args)).toEqual({ ok: true, value: "legacy" });
+      }
+      expect(gate).toHaveBeenCalledOnce();
+      expect(legacy).toHaveBeenCalledTimes(2);
+      expect(legacy).toHaveBeenCalledWith(args, settings, "fixture");
+      expect(send).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(pin).not.toHaveBeenCalled();
+    });
+
+    it("門が開なら読み込みに失敗しても固定の接続テストへ戻らない", async () => {
+      const { invoke, legacy, send, gate, load } = setup();
+      load.mockImplementationOnce(() => {
+        throw new Error("missing model");
+      });
+      expect(await invoke(args)).toMatchObject({ ok: false });
+      expect(send).not.toHaveBeenCalled();
+      expect(await invoke(args)).toEqual({
+        ok: true,
+        value: "Connection successful",
+      });
+      expect(load).toHaveBeenCalledWith(true);
+      expect(gate).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["openai", 1024],
+      ["sakana", 1024],
+      ["openai-compatible", 32],
+      ["anthropic", 32],
+      ["ollama", 32],
+      ["openrouter", 32],
+      ["ai-novelist", 32],
+    ] as const)("%s は Mastra の固定文だけを送る", async (provider, limit) => {
+      const { invoke, send, legacy, key, settings } = setup();
+      const route = { ...args, provider };
+      const result = await invoke({
+        ...route,
+        messages: [{ role: "user", content: "renderer" }],
+        system: "renderer",
+        tools: [{ name: "renderer" }],
+        systemCacheSegments: ["renderer"],
+        systemVolatileTail: "renderer",
+        requestMaxOutputTokens: 999,
+      });
+      expect(legacy).not.toHaveBeenCalled();
+      expect(key).toHaveBeenCalledWith(settings, provider, "selected");
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        {
+          ...route,
+          messages: [
+            { role: "user", content: "Reply with exactly: Connection OK" },
+          ],
+          requestMaxOutputTokens: limit,
+        },
+        settings,
+        "fixture",
+      );
+      expect(result).toEqual({ ok: true, value: "Connection successful" });
+    });
+
+    it("Mastra の model に user 一件だけを渡す", async () => {
+      const adapter = await import("./mastra/agentLanguageModel.js");
+      const original = adapter.createMastraModel;
+      const create = vi.spyOn(adapter, "createMastraModel");
+      const generate = vi.fn();
+      try {
+        create.mockImplementationOnce((call, stats) => {
+          const model = original(call, stats);
+          generate.mockImplementation(model.doGenerate);
+          return { ...model, doGenerate: generate };
+        });
+        const { invoke } = setup();
+        await invoke({ ...args, prompt: "renderer", tools: ["renderer"] });
+        expect(generate).toHaveBeenCalledExactlyOnceWith({
+          prompt: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Reply with exactly: Connection OK" },
+              ],
+            },
+          ],
+          maxOutputTokens: 32,
+        });
+      } finally {
+        create.mockRestore();
+      }
+    });
+
+    it("接続テストと通常の単発送信で監査の経路を混用しない", async () => {
+      const { invoke, send, legacy } = setup();
+      expect(
+        await invoke({
+          ...args,
+          auditContext: { ...auditContext, pathId: "chat" },
+        }),
+      ).toMatchObject({ ok: false });
+      expect(
+        await invoke(
+          { ...args, messages: [{ role: "user", content: "renderer" }] },
+          "send_chat_message",
+        ),
+      ).toMatchObject({ ok: false });
+      expect(send).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
+    it("応答の本文と Native の失敗をそのまま返し、旧経路を呼ばない", async () => {
+      const { invoke, send, legacy } = setup();
+      send
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            blocks: [{ type: "text", content: "Connection OK" }],
+            stopReason: "end_turn",
+          }),
+        )
+        .mockRejectedValueOnce(new Error("Responses API error: busy"));
+      expect(await invoke(args)).toEqual({ ok: true, value: "Connection OK" });
+      expect(await invoke(args)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("Responses API error: busy"),
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(legacy).not.toHaveBeenCalled();
+    });
   });
 
   it("keeps every legacy AI family at dispatch zero, including route variants", async () => {
@@ -10331,6 +12147,184 @@ describe("get_model_capability_snapshot（PR-C2、読み取り専用の typed IP
   });
 });
 
+describe("開けない D4 提案の破棄: Human 専用の呼び口", () => {
+  const command = "narrative_extraction_discard_unreadable_d4_proposal";
+  const args = { projectId: "project-a", proposalId: "proposal-a" };
+
+  it("direct args を保持し、AI tool の command / allowlist に含めない", () => {
+    expect(bindRendererAuthorityForIpc(command, args)).toEqual(args);
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map((item) => item.command),
+    ).not.toContain(command);
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(command);
+  });
+
+  it.each([
+    { projectId: "project-a", proposalId: "" },
+    { projectId: 1, proposalId: "proposal-a" },
+  ])("main は不正な ID を Native 前に拒む: %j", async (invalid) => {
+    const discard = vi.fn(async () => "{}");
+    registerIpcRouter({
+      narrativeExtractionDiscardUnreadableD4Proposal: discard,
+    } as unknown as NapiBackendLike);
+    await expect(
+      invokeHandler()({ sender: { id: 911 } }, command, invalid),
+    ).resolves.toMatchObject({ ok: false });
+    expect(discard).not.toHaveBeenCalled();
+  });
+});
+
+describe("作者の前後関係", () => {
+  const create = "narrative_author_order_create";
+  const cancel = "narrative_author_order_cancel";
+  const list = "narrative_author_order_list";
+  const fields = {
+    before: { kind: "scene", sceneId: "s" },
+    after: { kind: "event", eventId: "e" },
+    seen: {
+      before: {
+        version: 0,
+        storyTimeOrder: null,
+        chronicleStartTime: 42,
+        chronicleStartMinute: null,
+        chronicleStartGranularity: "day",
+        chronicleEndTime: null,
+        chronicleEndMinute: null,
+        chronicleEndGranularity: "none",
+        chroniclePrecision: "exact",
+        queryIdentity: null,
+      },
+      after: 1,
+    },
+  };
+  const write = (command: string, input: object) =>
+    bindRendererAuthorityForIpc(command, {
+      payload: {
+        origin: "human",
+        projectId: "p",
+        requestId: "request",
+        sessionId: "session",
+        ...input,
+      },
+    });
+
+  it.each([create, cancel, list])("%s は Mastra の道具から呼べない", (cmd) => {
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(cmd);
+    expect(
+      Object.values(AGENT_TOOL_COMMANDS).map((tool) => tool.command),
+    ).not.toContain(cmd);
+  });
+
+  it.each([create, cancel])("%s は作者による操作だけを通す", async (cmd) => {
+    const input =
+      cmd === create
+        ? fields
+        : { orderId: "id", rowVersion: 0, seen: fields.seen };
+    const method = vi.fn(async () => "{}");
+    const backend = {
+      narrativeAuthorOrderCreate: method,
+      narrativeAuthorOrderCancel: method,
+    } as unknown as NapiBackendLike;
+    const run = (data: object) =>
+      NAPI_COMMANDS[cmd].run(backend, write(cmd, data), {} as never);
+    await run(input);
+    expect(method).toHaveBeenCalledWith(
+      expect.objectContaining({ ...input, authorityRoute: "human-direct" }),
+    );
+    for (const origin of ["ai-apply", "import", "undo", "restore", undefined]) {
+      await expect(
+        run({ ...input, origin, authorityRoute: "human-direct" }),
+      ).rejects.toThrow();
+    }
+    for (const seen of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, undefined]) {
+      await expect(
+        run({
+          ...input,
+          seen: { ...fields.seen, after: seen },
+        }),
+      ).rejects.toThrow();
+      if (cmd === cancel)
+        await expect(run({ ...input, rowVersion: seen })).rejects.toThrow();
+    }
+    for (const before of [
+      { ...fields.seen.before, version: -1 },
+      { ...fields.seen.before, chronicleStartTime: undefined },
+      { ...fields.seen.before, chronicleEndMinute: 1.5 },
+      { ...fields.seen.before, queryIdentity: { timeline: "x" } },
+      { ...fields.seen.before, title: "extra" },
+    ]) {
+      await expect(
+        run({ ...input, seen: { ...fields.seen, before } }),
+      ).rejects.toThrow();
+    }
+    if (cmd === create)
+      await expect(
+        run({ ...input, seen: { before: 0, after: 1 } }),
+      ).rejects.toThrow();
+    await expect(run({ ...input, semanticKey: "forged" })).rejects.toThrow();
+    expect(method).toHaveBeenCalledTimes(1);
+  });
+
+  it("一覧の省略指定は Main で真偽値に限り、未知の欄を拒む", async () => {
+    const method = vi.fn(async () => "[]");
+    registerIpcRouter({
+      narrativeAuthorOrderList: method,
+    } as unknown as NapiBackendLike);
+    const run = (args: object) =>
+      invokeHandler()({ sender: { id: 911 } }, list, {
+        projectId: "p",
+        ...args,
+      });
+    for (const args of [
+      { skipBrokenRows: "false" },
+      { skipBrokenRows: null },
+      { extra: true },
+    ]) {
+      await expect(run(args)).resolves.toMatchObject({ ok: false });
+    }
+    expect(method).not.toHaveBeenCalled();
+    await expect(run({ skipBrokenRows: true })).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(method).toHaveBeenCalledExactlyOnceWith("p", true);
+  });
+
+  it("場面と出来事の識別子、一覧の作品、Native の有無を検証する", async () => {
+    const method = vi.fn(async () => "[]");
+    const backend = {
+      narrativeAuthorOrderList: method,
+      narrativeAuthorOrderCreate: method,
+    } as unknown as NapiBackendLike;
+    for (const before of [
+      { kind: "scene", eventId: "s" },
+      { kind: "folder", sceneId: "s" },
+      { ...fields.before, extra: true },
+    ]) {
+      await expect(
+        NAPI_COMMANDS[create].run(
+          backend,
+          write(create, { ...fields, before }),
+          {} as never,
+        ),
+      ).rejects.toThrow();
+    }
+    await expect(
+      NAPI_COMMANDS[list].run(backend, { projectId: "" }, {} as never),
+    ).rejects.toThrow();
+    await expect(
+      NAPI_COMMANDS[list].run(backend, { projectId: "p" }, {} as never),
+    ).resolves.toEqual([]);
+    expect(method).toHaveBeenCalledExactlyOnceWith("p");
+    await expect(
+      NAPI_COMMANDS[list].run(
+        {} as NapiBackendLike,
+        { projectId: "p" },
+        {} as never,
+      ),
+    ).rejects.toThrow(/native method/);
+  });
+});
+
 describe("structure health decision: human-direct route only (A1)", () => {
   const command = "narrative_structure_health_decide";
   const fields = {
@@ -10442,4 +12436,611 @@ describe("structure health decision: what Native receives after Main binds (A4·
       untilMs: 1_000_000,
     });
   });
+});
+
+describe("Mastra の委譲（Stop の確認）", () => {
+  let agentModel: typeof import("./mastra/agentModel.testSupport.js");
+  let turnOwner: typeof import("./mastraTurnOwner.js");
+  let tokenizer: typeof import("../shared/mastraRead/tokenizer.testSupport.js");
+  let wire: typeof import("../shared/mastraAgentTurnWire.js");
+  let guard: Awaited<
+    ReturnType<
+      typeof import("./mastra/agentModel.testSupport.js").loadMastraForTest
+    >
+  >["guard"];
+
+  beforeAll(async () => {
+    agentModel = await import("./mastra/agentModel.testSupport.js");
+    turnOwner = await import("./mastraTurnOwner.js");
+    tokenizer = await import("../shared/mastraRead/tokenizer.testSupport.js");
+    wire = await import("../shared/mastraAgentTurnWire.js");
+    ({ guard } = await agentModel.loadMastraForTest());
+  }, 30_000);
+  afterAll(() => {
+    guard.restore();
+    expect(guard.external()).toEqual([]);
+  });
+
+  const turnId = "00000000-0000-4000-8000-00000000000a";
+  const projectId = "test-project";
+  const treeRow = { tempId: "tmp:s", nodeType: "scene", title: "test" };
+  const tree = {
+    id: "tree-1",
+    name: "apply_ai_tree_plan" as const,
+    input: {
+      kind: "scaffold",
+      ops: [{ op: "create", ...treeRow, parentRef: null }],
+    },
+  };
+
+  const body = {
+    id: "body-1",
+    name: "propose_scene_body" as const,
+    input: { sceneId: "scene", text: "本文", mode: "append" },
+  };
+  const bodyFields = {
+    sceneId: body.input.sceneId,
+    proposedContent: body.input.text,
+    mode: body.input.mode,
+  };
+
+  type Question =
+    import("../shared/mastraAgentTurnWire.js").MastraAgentTurnQuestionPayload;
+
+  function delegatedAuthority(question: Question) {
+    const { toolCallId, authorization } = question;
+    const { executionId, chatMessageId, mainOwnedProvenanceId, capability } =
+      authorization!;
+    return {
+      projectId,
+      requestId: agentAuthorityRequestId({
+        toolName: question.toolName,
+        projectId,
+        executionId,
+        toolCallId,
+      }),
+      origin: "ai-apply",
+      toolCallId,
+      executionId,
+      chatMessageId,
+      mainOwnedProvenanceId,
+      agentAuthorityCapability: capability,
+    };
+  }
+
+  function treePayload(question: Question) {
+    return {
+      ...question.args,
+      ...delegatedAuthority(question),
+      creates: [
+        {
+          ...treeRow,
+          id: "s",
+          parentId: null,
+          sortOrder: "a0",
+          synopsis: null,
+        },
+      ],
+      updates: [],
+    };
+  }
+
+  function delegatedFixture(
+    tool:
+      | typeof tree
+      | typeof body
+      | { id: string; name: "create_event"; input: Record<string, unknown> },
+  ) {
+    const callerIdentity = {
+      profileId: "profile",
+      callerId: "caller",
+      callerEpoch: 1,
+      senderId: 7,
+      workspaceId: "/fixture",
+      sessionId: "session",
+    };
+    const context = {
+      sender: Object.assign(new EventEmitter(), {
+        id: 7,
+        isDestroyed: (): boolean => false,
+      }),
+      win: Object.assign(new EventEmitter(), {
+        id: 70,
+        webContents: {},
+        isDestroyed: (): boolean => false,
+      }),
+      callerIdentity,
+    };
+    let sends = 0;
+    const delivery = deferred<Question>();
+    const policyRow = (knowledgeWrite: boolean) =>
+      JSON.stringify({
+        __grimodexDbResultKind: "read",
+        rows: [
+          {
+            ai_policy: JSON.stringify({
+              preset: "full",
+              toggles: {
+                chat: true,
+                bodyWrite: true,
+                structureWrite: true,
+                knowledgeWrite,
+                analysis: true,
+              },
+            }),
+          },
+        ],
+      });
+    const backend = {
+      aiAuditAppendBatch: async () => "{}",
+      getAiSettings: async () => '{"provider":"anthropic"}',
+      dbExecute: async () => policyRow(true),
+      abortChatStream: async () => true,
+      sendAgentMessage: async () => {
+        const call = sends++ === 0 ? tool : undefined;
+        return JSON.stringify(
+          call
+            ? {
+                blocks: [{ type: "tool_use", ...call }],
+                stopReason: "tool_use",
+              }
+            : {
+                blocks: [{ type: "text", content: "done" }],
+                stopReason: "end_turn",
+              },
+        );
+      },
+    } as unknown as NapiBackendLike;
+    const issueWriteCapabilities = vi.fn<
+      NonNullable<
+        Parameters<
+          typeof turnOwner.createMastraTurnOwner
+        >[0]["issueWriteCapabilities"]
+      >
+    >((sender, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        sender,
+        { ...args },
+        response,
+        backend,
+        identity as Parameters<
+          typeof issueAgentAuthorityCapabilitiesForSender
+        >[4],
+        defer,
+        { issuer: "mastra" },
+      ),
+    );
+    const profile = {
+      restricted: false,
+      unavailable: false,
+      activating: false,
+      isIssuedCallerIdentity: (identity: unknown) =>
+        identity === callerIdentity,
+    };
+    const bindWriteCapability = vi.fn(consumeAndBindAgentAuthorityCapability);
+    const owner = turnOwner.createMastraTurnOwner({
+      approval: approvalFixture().approval,
+      open: true,
+      backend,
+      appVersion: "test",
+      tokenizer: tokenizer.createPerCodePointTokenizer(),
+      secrets: { resolveApiKeyForRequest: () => "dummy" },
+      profile,
+      loadRuntime: () => import("./mastra/agentRuntime.js"),
+      issueWriteCapabilities,
+      agentAuthorityRequestId,
+      bindWriteCapability,
+      sendWriteCompleted: vi.fn(() => true),
+      sendQuestion: (_, question) => {
+        delivery.resolve(question);
+        return true;
+      },
+    });
+    function start() {
+      return owner.start(context, {
+        turnId,
+        projectId,
+        projectLoaded: true,
+        chatSessionId: "chat",
+        writerSessionId: "writer",
+        currentSceneId: "scene",
+        chatMessageId: "message",
+        userMessageId: "user",
+        messages: [
+          { role: "system", content: "system" },
+          { role: "user", content: "start" },
+        ],
+        route: {
+          provider: "anthropic",
+          model: "fixture",
+          endpointId: null,
+          apiVariant: null,
+          expectedOllamaEndpoint: null,
+          thinking: null,
+          effort: null,
+          reasoningEnabled: null,
+          reasoningEffort: null,
+          webSearch: null,
+        },
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+        fullyInjectedIds: [],
+        tools: [tool.name],
+        loop: {
+          tokenBudget: 10000,
+          maxToolCalls: 10,
+          maxUserQuestions: 8,
+          contextWindow: 32000,
+          requestMaxOutputTokens: 4096,
+          language: "ja",
+          fallbackSystem: "system",
+          controlMessages: {
+            callLimitMessage: "calls",
+            tokenBudgetMessage: "tokens",
+            userQuestionLimitMessage: "questions",
+          },
+        },
+      });
+    }
+    async function run() {
+      const result = await start();
+      expect(wire.parseMastraAgentTurnStartResult(result)?.status).toBe(
+        "completed",
+      );
+      if (result.status !== "completed" || !result.loopResult)
+        throw new Error("missing loop result");
+      return result.loopResult;
+    }
+    function stop() {
+      const result = owner.cancel(context, { turnId });
+      return result.status === "ok" && result.found;
+    }
+    registerIpcRouter(
+      backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      owner,
+    );
+    return {
+      backend,
+      policyRow,
+      run,
+      stop,
+      context,
+      owner,
+      question: delivery.promise,
+    };
+  }
+
+  async function delegatedTree() {
+    const h = delegatedFixture(tree);
+    const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
+    h.backend.aiTreePlanApply = writer;
+    registerIpcRouter(
+      h.backend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      h.owner,
+    );
+    const started = h.run();
+    onTestFinished(async () => {
+      if (h.stop()) await started;
+    });
+    const question = await Promise.race([
+      h.question,
+      started.then(() => {
+        throw new Error("委譲の前に回が終了しました");
+      }),
+    ]);
+    const payload = {
+      ...treePayload(question),
+      eventUid: "event",
+      originalTransactionId: null,
+      undoJournalId: null,
+      sessionId: "writer",
+      redo: false,
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    };
+    const apply = () =>
+      invokeHandler()({ sender: h.context.sender }, "ai_tree_plan_apply", {
+        payload: structuredClone(payload),
+      });
+    const read = vi.spyOn(h.backend, "dbExecute");
+    return { ...h, started, question, apply, read, writer };
+  }
+
+  it.each(["workspace の切替", "送信元の終了"])(
+    "方針を待つ間に%sで委譲が中断されたら書き込まない",
+    async (reason) => {
+      const h = await delegatedTree();
+      const policy = deferred<string>();
+      h.read.mockReturnValueOnce(policy.promise);
+      const pending = h.apply();
+      try {
+        expect(h.read).toHaveBeenCalledOnce();
+        expect(h.writer).not.toHaveBeenCalled();
+        if (reason === "workspace の切替") {
+          const aborted = expect(h.started).rejects.toThrow("workspace-switch");
+          const lease = await h.owner.quiesceForWorkspaceSwitch();
+          await lease.resume(true);
+          await aborted;
+        } else {
+          const aborted = expect(h.started).rejects.toThrow("sender-gone");
+          h.context.sender.emit("destroyed");
+          await aborted;
+        }
+      } finally {
+        policy.resolve(h.policyRow(true));
+      }
+      expect(await pending).toMatchObject({ ok: false });
+      expect(h.writer).not.toHaveBeenCalled();
+    },
+  );
+
+  it("委譲の結果を受けて終了した回の許可では書き込まない", async () => {
+    const h = await delegatedTree();
+    const { requestId, toolCallId } = h.question;
+    const answer = await h.owner.answer(h.context, {
+      requestId,
+      result: {
+        toolCallId,
+        name: tree.name,
+        content: null,
+        summary: "validation failed",
+        error: "validation failed",
+        tokensUsed: 0,
+      },
+    });
+    expect(answer.status).toBe("accepted");
+    expect((await h.started).stoppedReason).toBe("completed");
+    expect(await h.apply()).toMatchObject({ ok: false });
+    expect(h.writer).not.toHaveBeenCalled();
+  });
+
+  it("同じ許可で同時に委譲しても一度だけ書き込む", async () => {
+    const h = await delegatedTree();
+    const policy = deferred<string>();
+    h.read.mockReturnValue(policy.promise);
+    const both = Promise.all([h.apply(), h.apply()]);
+    try {
+      expect(h.read).toHaveBeenCalledTimes(2);
+      expect(h.writer).not.toHaveBeenCalled();
+    } finally {
+      policy.resolve(h.policyRow(true));
+    }
+    expect((await both).map((response) => response.ok).sort()).toEqual([
+      false,
+      true,
+    ]);
+    expect(h.writer).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "有効な回では一度だけ書き込む（書込み後の回答の方針確認に失敗: %s）",
+    async (fail) => {
+      const h = await delegatedTree();
+      expect(await h.apply()).toMatchObject({ ok: true });
+      expect(h.writer).toHaveBeenCalledOnce();
+      if (fail) h.read.mockRejectedValueOnce(new Error("policy unavailable"));
+      const { requestId, toolCallId } = h.question;
+      const answer = await h.owner.answer(h.context, {
+        requestId,
+        result: {
+          toolCallId,
+          name: tree.name,
+          content: { createdIds: ["s"], movedIds: [], renamedIds: [] },
+          undoId: "undo-tree",
+          summary: "applied",
+          tokensUsed: 1,
+        },
+      });
+      expect(answer.status).toBe("accepted");
+      const loop = await h.started;
+      expect(loop.stoppedReason).toBe(fail ? "aborted" : "completed");
+      expect(loop.toolCallRecords).toHaveLength(fail ? 0 : 1);
+      expect(await h.apply()).toMatchObject({ ok: false });
+      expect(h.writer).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([true, false])(
+    "propose_scene_body の委譲は有効な turn だけで書き込む（Stop: %s）",
+    async (stop) => {
+      const h = delegatedFixture(body);
+      const send = vi.spyOn(h.backend, "sendAgentMessage");
+      const writer = vi.fn(async () => "{}");
+      h.backend.agentProposeSceneBody = writer;
+      const started = h.run();
+      try {
+        const question = await h.question;
+        expect(question.args).toEqual(body.input);
+        expect(send.mock.calls[0]?.[0]).toMatchObject({
+          auditContext: { pathId: "chat_agent_main" },
+        });
+        const payload = {
+          ...delegatedAuthority(question),
+          ...bodyFields,
+        };
+        if (stop) expect(h.stop()).toBe(true);
+        const response = await invokeHandler()(
+          { sender: h.context.sender },
+          "agent_propose_scene_body",
+          { payload },
+        );
+        expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        if (!stop) {
+          expect(writer).toHaveBeenCalledWith(
+            expect.objectContaining({
+              ...bodyFields,
+              authorityRoute: "interactive-agent-command",
+              stagingId: expect.any(String),
+            }),
+          );
+        }
+        expect(response).toMatchObject(
+          stop
+            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            : { ok: true },
+        );
+      } finally {
+        h.stop();
+        await started;
+      }
+    },
+  );
+
+  it.each([
+    { input: { title: "未定" }, precision: "unknown" },
+    { input: { title: "未定", startGranularity: null }, precision: "unknown" },
+    { input: { title: "到着", startTime: 0 }, precision: "exact" },
+    { input: { title: "未定", precision: "approx" }, precision: "approx" },
+  ])(
+    "Mastra 経由と IPC 照合後のどちらでも、create_event の確度 $precision が保存処理に渡る（$input）",
+    async ({ input, precision }) => {
+      const grant = await issueAgentCapability("create_event", input, 7);
+      const h = delegatedFixture({
+        id: "event-1",
+        name: "create_event",
+        input,
+      });
+      const writer = vi.fn(async () =>
+        JSON.stringify({ entityId: "event", undoJournalId: "undo" }),
+      );
+      h.backend.agentEventCreate = writer;
+
+      // 従来は renderer が既定を補い、Mastra はモデル入力を直接受け取る。
+      const payload = agentCapabilityPayload(grant, {
+        precision: defaultEventCreatePrecision(input),
+        ...input,
+        eventId: grant.expectedEntityId,
+        sessionId: "writer",
+      });
+      const response = await invokeHandler()(
+        { sender: h.context.sender },
+        "agent_event_create",
+        { payload },
+      );
+      expect(response).toMatchObject({ ok: true });
+      expect(writer).toHaveBeenCalledOnce();
+      await h.run();
+      const expected = { ...input, precision };
+      expect(writer.mock.calls).toMatchObject([[expected], [expected]]);
+    },
+  );
+
+  it("Mastra の owner がいても従来の許可で propose_scene_body を書き込める", async () => {
+    const grant = await issueAgentCapability(body.name, body.input, 7);
+    const h = delegatedFixture(body);
+    const writer = vi.fn(async () => "{}");
+    h.backend.agentProposeSceneBody = writer;
+    const response = await invokeHandler()(
+      { sender: h.context.sender },
+      "agent_propose_scene_body",
+      { payload: agentCapabilityPayload(grant, bodyFields) },
+    );
+    expect(response).toMatchObject({ ok: true });
+    expect(writer).toHaveBeenCalledOnce();
+  });
+
+  it("apply_ai_tree_plan の委譲は画面の回答待ちに Stop してから呼ぶと失効した許可を拒む", async () => {
+    const h = await delegatedTree();
+    expect(h.stop()).toBe(true);
+    const response = await h.apply();
+    await h.started;
+    expect(h.writer).not.toHaveBeenCalled();
+    // Stop で許可が消え、方針の再読込みなしに consumeAgentAuthorityCapability が拒み、bindRendererAuthorityForIpc が経路を空にする。
+    expect(h.read).not.toHaveBeenCalled();
+    expect(response).toMatchObject({
+      ok: false,
+      error:
+        "invalid args `authorityRoute` for command `ai_tree_plan_apply`: expected a non-empty string",
+    });
+  });
+
+  it("apply_ai_tree_plan の委譲は方針の確認中に Stop されたら失効した許可を拒む", async () => {
+    const h = await delegatedTree();
+    const policy = deferred<string>();
+    h.read.mockReturnValueOnce(policy.promise);
+    const pending = h.apply();
+    try {
+      expect(h.read).toHaveBeenCalledOnce();
+      expect(h.stop()).toBe(true);
+      policy.resolve(h.policyRow(true));
+      const response = await pending;
+      expect(h.writer).toHaveBeenCalledTimes(0);
+      // Stop で承認交換の許可が取り消され、方針の読取り後に経路を束縛できない。
+      expect(response).toMatchObject({
+        ok: false,
+        error:
+          "invalid args `authorityRoute` for command `ai_tree_plan_apply`: expected a non-empty string",
+      });
+    } finally {
+      policy.resolve("{}");
+      h.stop();
+      await h.started;
+    }
+  });
+
+  it.each([true, false])(
+    "apply_ai_tree_plan の委譲は有効な turn だけで書き込む（Stop: %s）",
+    async (stop) => {
+      const h = delegatedFixture(tree);
+      const writer = vi.fn(async () => JSON.stringify({ versions: [] }));
+      h.backend.aiTreePlanApply = writer;
+      const started = h.run();
+      const payload = {
+        ...treePayload(await h.question),
+        eventUid: "event",
+        originalTransactionId: null,
+        undoJournalId: null,
+        sessionId: "writer",
+        redo: false,
+        updatedAt: "2026-12-04T00:00:00.000Z",
+      };
+      const policy = deferred<string>();
+      const read = vi.fn(() => policy.promise);
+      h.backend.dbExecute = read;
+      try {
+        const result = invokeHandler()(
+          { sender: h.context.sender },
+          "ai_tree_plan_apply",
+          { payload },
+        );
+        expect(read).toHaveBeenCalledOnce();
+        if (stop) expect(h.stop()).toBe(true);
+        policy.resolve(h.policyRow(true));
+        const response = await result;
+        expect(writer).toHaveBeenCalledTimes(stop ? 0 : 1);
+        expect(response).toMatchObject(
+          stop
+            ? { ok: false, error: expect.stringContaining("authorityRoute") }
+            : { ok: true },
+        );
+      } finally {
+        policy.resolve("{}");
+        h.stop();
+        await started;
+      }
+    },
+  );
 });

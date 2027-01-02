@@ -127,6 +127,11 @@
 
 ## 3. 判断（案）
 
+- DR-A3P4-1：Mastra の非終端 Run は起動所有者の追跡有無にかかわらず残りとして扱い、30 分未満は回収待ち・書換え禁止とする。信頼境界：Native の終端記録または DB 終端だけを解放証拠とする。
+- DR-A3P4-2：送信・続行・再生成は同じ interruption gate を通し、状態不明でも Mastra 限定にし、旧経路の書換え道具境界でも拒否する。信頼境界：renderer の印だけを認可根拠にしない。
+- DR-A3P4-3：保存 outcome は refused／failed を終端失敗、skipped のみを成功可能として owner が判定する。信頼境界：保存側の一回限りの集計結果を終端記録前に検証する。
+
+
 ### DR-A3-1 置き場所と authority（問 13、条件つきの承認）
 
 - grimodex-db に新しい module（`agent_runs.rs`）と、表 2 本（`agent_runs`、`agent_run_interactions`）を置く。Run、Interaction、途中再開の状態の唯一の正本にする。
@@ -404,6 +409,7 @@
   - **2026-12-24 追記。** 旗 M の回では「MP-9 の message への参照（`turn_id`、最後の段）と、未解決の 1 件だけ」という制限を改める。checkpoint には開始時の起点、各段で更新する `counts`（`tokensUsed`・`limitNoticeSend`）、記憶が新規作成した会話行の ID（`writtenMessageIds`）も持たせる。保存する項目と寿命は [DR-MP9-9 の改訂・追記](mastra-mp9-decisions.md#dr-mp9-9) を参照。
   - source の印は、MP-9 の parts が持つ（Mastra の担当）。
 - MP-9 と再入の実証が済むまでは、Mastra の Run は `resumable` を偽で記録する。
+  - **2026-12-28 追記（利用者の回答、2026-12-28）。** 途中で止まった Mastra の返事は、アプリの再起動の後も続けられるようにする。この追記は「返事の続き」だけを対象にし、承認待ちからの出し直し、保留中の問い合わせ、その回答は今のまま閉じる（復元しない）。質問・画面の操作・本文の提案の途中で止まった回は、今と同じく続けられない。段と台帳の正本は MP-9 と A3 の記録が持つ（[再入の決定](mastra-reentry-decisions.md)）。
 - W12 と DR-MP5-11 の改訂は、Mastra の担当の PR で行う。
 
 ### DR-A3-9 live の保留を伸ばさない
@@ -605,9 +611,18 @@ SessionTasks の材料に対応して、次を受入れの条件に入れる。
 - M4 の読み（利用者に明示して伺っていない。A3 に異論はない）：新しい送信で置き換える場合も残す。会話の削除と全履歴の削除では残さない。
 - PR 2 の表の定義は変えずに足りる。PR 4・5 で要る Native の追加：中断の行に message の ID を書いてから、同じ ID で冪等に保存する操作。会話への保存と Run の置き換えは同じ tx にならないので、保存に失敗したら破棄に進まない。
 - 非公開の判定は、claim の後の選り分け（DR-A3-6）だけでなく、帯の「破棄」と、新しい送信で置き換えるときの保存の前にも呼ぶ（M4 の指摘。残す量を減らす向き）。
-  - 作品の内容を返した tool の結果を、basis ですべて確かめられない回（basis の無い結果、途中の状態が無いか書けなかった回、CLI・Codex App Server・当面の Mastra の経路）は、依頼文だけを残す。成否だけを返す書換え、画面操作、ask_user の回答は数えない。画面を見せるときに含める。
-  - system prompt に注入した Codex が非公開になった場合を判定に含めるかは、PR 4・5 で決める。
-- 返答を残せない場合（途中の状態の書込みの失敗、予約の空の行、完了の保存の途中）の扱いは PR 4・5 で決め、画面で見える差があれば利用者に返す。
+  - 旧記述の「basis の無い結果があれば依頼文だけ」は利用者の回答ではなく設計側の読み。版の照合と、読んだ内容が今も公開されているかの照合を区別し、次の表に置き換える。注入した項目も道具で読んだ項目も判定する。
+
+| 破棄する回                                                                                             | 新たに残す内容                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 再開と共通の判定が `continue` または `strip` で、下記の例外に当たらない                                | 依頼文と途中の返答。場面やメモの変更、basis の欠落、公開のままの変更や段階未適用でのゴミ箱移動（今の削除に対応する記録がある場合）、未読の段階の非公開化を含む |
+| 非公開の項目・段階を読んだ、または公開にしていた段階が外れた                                           | 依頼文だけ                                                                                                                                                     |
+| 読んだ項目が完全に消えた、適用された段階が消えた、または段階が適用された項目がゴミ箱にある             | 依頼文だけ。削除前の公開状態が分からない。ゴミ箱の写しの段階 ID とは照合せず、再開の扱いは変えない                                                             |
+| 注入・道具・台帳の記録不足、照合不一致、削除の記録がない読んだ項目、現在値の読みや判定の失敗・期限切れ | 依頼文だけ                                                                                                                                                     |
+| 途中の状態がない・記録に失敗した、CLI・Codex App Server・当面の Mastra、応答前や本文が空白だけ         | 依頼文だけ。起点もない写しからの復元では何も残さない                                                                                                           |
+
+- 承認・質問の待ち、接続先などによる停止、保存中の中断にも同じ表を使う。残す返答は受信済みの応答本文だけで、元の ID・時刻と停止の印で保存する。空の予約行は更新し、確定済みの行は変更しない。部分保存は、元の文に続きがある場合だけ更新する。
+- 確認の前後で保存範囲が変われば保存も破棄もしない。再判定から書込みまでの間に非公開にした内容は残り得る。保存した行は通常の停止と同じく履歴・検索・想起・執筆記録・バックアップ・複製・書き出し・MCP の対象になる。
 
 ### DR-A3-22 段 B のレビューと、PR 4 の前に決めること（2026-11-28）
 
@@ -760,6 +775,8 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 合格条件：入口で旗が閉じている／受付を閉じている場合は Native の呼出しが 0 件で、回収の途中で旗が閉じると以後の呼出しが無い。`ownedByCaller` が偽の行だけに読み手が呼ばれ、証拠が一覧の版つきで 1 回の `agentRunRecover` に渡る。読み手が無い形では、証拠が空の `finalizingEvidence` で `agentRunRecover` が 1 回呼ばれる。読み手の例外・真偽でない値・欠けた真偽・null・状態無しの各形では、その Run の証拠だけが省かれ、他の Run の証拠は残り、`agentRunRecover` は 1 回呼ばれる（`{false,false}` は渡らない）。一覧・状態の読み・読み手・`agentRunRecover` の各段で workspace が変わると `workspace_changed` で、以後の呼出しが無い。回収の途中で切替が始まると、`agentRunInterrupt` は一覧の読みの後で、回収は `skipped(quiescing)`、状態の読みと `agentRunRecover` は呼ばれない。例外は、先頭が既知の符号ならその符号、未知の符号・他の文字列が先頭なら `AGENT_RUN_RECOVERY_FAILED` で、path が結果にも log にも出ない。4 種の結果と owner の失敗数が集計される。回収の最中の別の Run の `start` は、暫定の挙動として受け付けられ、live の Run の行と対応は変わらない。
 - **検証と範囲**：偽の backend の試験（`agentRunRecorder.test.ts`・`agentRunRecorder.exchange.test.ts`）が通る。偽の backend の `agentRunRecover` は Native の規則（証拠の突合せ・下限・owner の lock）を写さず、試験が確かめるのは recorder が渡す引数と結果の集計まで。実 Native を通す確認は、実 `.node` の pipeline spec（CI で動く）で後続の PR に足す。Rust・N-API・schema・IPC は変えない。製品の呼び手の配線・旗を開ける許可・起動量の測定は本節の外。
 
+- **実装済み（#1337、`electron/main/agentRunRecorder.ts`）**：(a) の再通知の照合は `startFingerprint` と `operation.ready` の共有（`start`）。(b) の `chatMessageId` の照合は `recordResponse` の中（違えば `failed`）。回収の入口は `recoverWorkspace`（`track(scope, recover(...))` で drain に登録し、`recover` の各 await の後に `recoverySkip` で確かめる）。
+
 ### DR-A3-28 4c の main 側：開始・終端の通知の route、切替の受け入れ判定と lease の配線、自分の owner の回収、recording の factory（2026-12-02）
 
 要件と合格条件の形で書く（DR-A3-23・24・26 の補足。schema・保存の範囲・外部への送信は変えない）。記録の旗と通知の旗はどちらも閉じたまま。製品の `index.ts` は `{ enabled: false }` を渡し続け、本 DR の時点では renderer に `agent_run_notify` の呼び手は無い（4c の renderer 側は DR-A3-29）。製品の挙動は変わらない。
@@ -839,7 +856,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 合格条件（旧い経路）：finalizing が最初の保存より前、finalized が最後の保存より後、両通知が reject しても保存される、再試行が成功した時だけ finalized、記録された切替・終了は保存 0 件で closed、開始結果が不明な切替・終了は従来どおり保存してそれぞれの語で closed、手動の Stop は保存、失敗は closed の語、旗が閉じていれば通知 0。
   - Mastra の回（技術判断（統合、2026-12-24））：finalizing・finalized とも、返事とユーザーの行の保存が両方成功した後に送る。保存に失敗した回を完了と書かないため。切替などで止まった回は、今の作りでは返事の行を停止の印つきで保存し、停止の原因の語で closed にする（上の旧い経路の「保存しない」とは異なる。旗を開ける前に扱いを確かめる）。
   - 未決の確認事項：予約行を持つ回の、記録された切替の停止後の会話上の見え方は、PR 5 の続ける／破棄と合わせて旗を開ける前に確かめる。
-- **(f) Run を作る対象**：agent 経路（`useAgentPath`）で Web 検索でない（`publicWebSearchPath` でない）private の turn のうち、会話の ID と workspace の識別を持つものだけ。通常の会話・CLI・Codex App Server・Web 検索は、hook が何もせず従来どおり。Mastra 経路の対象の回も、main が最初の送信の直前に start を出す（書換えの記録は 14 種だけ。旗は閉じている）。start を出していない turn の終端は何も送らない（Mastra から legacy へ fallback した turn は、legacy の最初の送信の直前に start を出す。Mastra の開始が同じ (sender, `operationId`) を既に recorder に登録していれば、DR-A3-27 (a) により legacy の `start` は `unrecorded` になり、その turn は (c) の規則で記録なしの従来どおりに進む。起案の時点では main に Mastra の `start` の呼び手は無かった。今は main が Mastra の回を最初の送信の前に登録する）。start は legacy の最初の送信の直前（権限の確認と `agent-running` への遷移の後）に 1 回だけ、`send_agent_message` に載せる provider・model・endpoint と同じ値（解決した route の値があればそれ、無ければ上書きの値）で出す。start の戻りの後に静止や中断で送れなくなっていれば、最初の送信を出さない（行の扱いは (e)）。対象を増やすのは保存範囲の拡大なので、別に伺う。
+- **(f) Run を作る対象**：agent 経路（`useAgentPath`）で Web 検索でない（`publicWebSearchPath` でない）private の turn のうち、会話の ID と workspace の識別を持つものだけ。通常の会話・CLI・Codex App Server・Web 検索は、hook が何もせず従来どおり。Mastra 経路の対象の回も、main が最初の送信の直前に start を出す（台帳には応答に含まれる全道具を実行の前に記録する。引数の全文を残す範囲は DR-A3-35。旗は閉じている）。start を出していない turn の終端は何も送らない（Mastra から legacy へ fallback した turn は、legacy の最初の送信の直前に start を出す。Mastra の開始が同じ (sender, `operationId`) を既に recorder に登録していれば、DR-A3-27 (a) により legacy の `start` は `unrecorded` になり、その turn は (c) の規則で記録なしの従来どおりに進む。起案の時点では main に Mastra の `start` の呼び手は無かった。今は main が Mastra の回を最初の送信の前に登録する）。start は legacy の最初の送信の直前（権限の確認と `agent-running` への遷移の後）に 1 回だけ、`send_agent_message` に載せる provider・model・endpoint と同じ値（解決した route の値があればそれ、無ければ上書きの値）で出す。start の戻りの後に静止や中断で送れなくなっていれば、最初の送信を出さない（行の扱いは (e)）。対象を増やすのは保存範囲の拡大なので、別に伺う。
   - 合格条件：Web 検索・非 agent・会話の ID なし・workspace なしで通知 0、start が最初の送信より前、start の欄が送信の値と一致、記録を持つ Mastra の回は、旧い経路と同じ口で終端を知らせる。
 - **(g) cts の上限**：現在 2466 行。上限（`policies/architecture/large-module-debt.json`）の 2467 行と runtime import 34 を増やさない。notifier の生成・hook・語の導出は別 module（`agentRunTurnWiring.ts`・`agentRunTerminalWord.ts`・`agentRunNotifier.ts`）に置き、cts の追加分は、既存の重複（payload の確定と usage の反映）を `chatTurnPayload.ts` へ移して相殺する。上限は緩めない（緩和は利用者に伺う）。
   - 合格条件：`validate:architecture` が上限を変えずに通る。`test:quality` の通過と起動時 graph の前後の比較は 4c の renderer 側の受入れ条件。
@@ -926,8 +943,8 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
   - main が本窓・sender・caller identity・workspace と会話の所属、Run の状態と保存済みかを照合し、現行の gate を通す。応答前の再開では checkpoint の応答・台帳・pending・claim 前の保存予定が空であることも確かめる。新しい operationId に束縛し直し、旧 capability を失効させる。再開後の新しい tool_use の発行元は main が受けた新しい応答（DR-A3-6、§5）。書換えと stage の旧呼出しは照会に限る。
   - 破棄は main の保存計画を受けて元の ID で会話へ保存し、main が保存の証拠を照合してから閉じる。保存失敗時は破棄しない。再開時も元の ID・createdAt を使う。終端の証拠は保存した行と Native の状態。
   - 露出の記録には項目 ID・版、適用 Phase の ID・版、tool または注入の経路を持たせる。注入した設定資料の保存は ID・版まで（本文なし。問 77-3(2)、Q6）。設計の「5-4 帰結」では、5-3d でこの記録を判定の入力に足す。応答を受けた後に中断した回も判定できるようになり、判定核は作り直さない。Phase の変更で親項目の版が上がらないため、親の版比較だけで判定しない。起点の場面を anchor にし、status・claim 前・claim 後の初回送信前・破棄の保存範囲を決める時点で判定する。判定と初回送信の間の hidden 化は原子的に閉じられない。
-  - 非公開になった項目または hidden になった Phase の内容を AI に露出した回（解除された項目または注入）は `blocked_hidden` とし、「続ける」を出さない。破棄はできる（確認済み、問 78-1、Q7）。露出した項目を公開していた Phase が外れた場合も `blocked_hidden` とする。公開 base の項目で tool の結果だけが露出し、その後 Phase だけが hidden になった回は続けられる（tool の結果には base の文しか出ていない）。露出した base 自体が hidden になった回は続けられない（`blocked_hidden`）。Phase の内容が露出しておらず、Phase だけが hidden になった場合も続けられる。注入記録や Codex の basis が足りないと `unverifiable`、一時的な読み失敗は `unavailable` として claim しない。削除や版の変更は結果の除外で扱う。「hidden にしてから削除した」履歴を判別できない限界は受け入れ済み（問 78-1）。画面では「項目または Phase」とする。
-  - 合格条件：未知の入力は続行に倒さない。`hidden_source_read` の永続化は claim を試みたときの `blocked_hidden` だけ。破棄は `continue`／`strip` のときだけ途中の返答を残す。tool_result の除外は tool_use との対を保って本文を固定文に置き換え、署名つき thinking は保持する。`unverifiable` の回を破棄するときは依頼文だけを残す。
+  - 非公開になった項目または hidden になった Phase の内容を AI に露出した回（解除された項目または注入）は `blocked_hidden` とし、「続ける」を出さない。破棄はできる（確認済み、問 78-1、Q7）。露出した項目を公開していた Phase が外れた場合も `blocked_hidden` とする。公開 base の項目で tool の結果だけが露出し、その後 Phase だけが hidden になった回は続けられる（tool の結果には base の文しか出ていない）。露出した base 自体が hidden になった回は続けられない（`blocked_hidden`）。Phase の内容が露出しておらず、Phase だけが hidden になった場合も続けられる。注入記録や Codex の露出の記録が足りないと `unverifiable`、一時的な読み失敗は `unavailable` として claim しない。削除や版の変更は結果の除外で扱う。「hidden にしてから削除した」履歴を判別できない限界は受け入れ済み（問 78-1）。画面では「項目または Phase」とする。
+  - 合格条件：未知の入力は続行に倒さない。`hidden_source_read` の永続化は claim を試みたときの `blocked_hidden` だけ。破棄は `continue`／`strip` のときだけ途中の返答を残す。ただし削除で公開状態を確かめられない場合は除く（DR-A3-21）。tool_result の除外は tool_use との対を保って本文を固定文に置き換え、署名つき thinking は保持する。`unverifiable` の回を破棄するときは依頼文だけを残す。
 
 - **15 項目の対応表**（設計第 2 版の統合案 1-3）：他 owner の 30 分の下限と再試行は確認済み（問 77-2、Q4）。帯が出るまでの説明は状態読みと回収の成立を踏まえ、文言は旗の前に別に伺う。Q13 は問 70-4 で回答済み。改訂で 5-3c を 5-3c1・5-3c2 に分ける。
 
@@ -986,6 +1003,7 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - 設計第 2 版の Q9 改訂案は送信・再生成を開始と同じ tx で置換する案 B としたが、問 78-2(b) に従い保存 → 破棄 → 入口の操作に改める。
   - **Q10 `ask_user` の再表示（確認済み、問 78-2(c)）。** checkpoint に質問を持たせる。PR 5 の最初の merge の条件にはしない。
   - **Q11 語なしの出口。** 画面が回を手放す場合は「中断」として記録し、「続ける／破棄」を選べる。挙動は問 78-2(d) で確認済み。5-1h(b) の技術判断として共有語表に `abandoned` を加え、main の `closed` 分岐で `renderer_lost`／`interrupted` に写す。Native の理由語は共用する。
+  - **Q11 の実装（#1412）**：画面が回を手放す出口は `abandoned`（中断）。語の表は `electron/shared/agentRunStopReason.ts`、renderer の `settleAbandoned` は `src/application/chat/chatAssistantRowReservation.ts`。
   - **Q12 legacy の台帳の settle（確認済み、問 78-2(e)）。** 旗を開ける前の必須とする。
   - **Q14 PR 5 の画面の範囲（確認済み、問 78-2(g)）。** 会話一覧の「中断」印、作品全体の一括破棄、mobile の帯、回収待ちの注記は PR 5 に含めない。
   - **Q16 再開後の provider 失敗（確認済み、問 78-3(a)）。** `interrupted` に戻し、依頼文を失わないよう checkpoint を保持する。
@@ -1013,7 +1031,7 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
 
 - **PR 5 の実装中の決定（2026-12-04）**：
   - **他 owner の `finalizing` の読み（統合の決定）。** 設計第 2 版 §3 の N-2 のとおり、停止の保存が未完の回を流し直すために、他 owner の `finalizing` でも、owner の lock が取れて活動の下限（問 77-2 の 30 分、同じ値）を過ぎた場合に限り、main が**停止の保存に要る起点の発言だけ**を読む。actor は main のまま、受信先・保存範囲は変えない。5-1a では拒んでいた（実装では専用の読みにする。範囲を広げない）。
-  - **暫定の上限（統合の了解。旗の前に実測して確定し、統合へ提示する。窓 1M の byte 換算は実測前の推測）。** checkpoint の Native の天井 8 MiB（digest は非空・256 byte 以内）、main の導出上限 `min(8 MiB, ceil(9 × tokenBudget) + 256 KiB)`、台帳 512 件・1 件の引数 256 KiB・合計 2 MiB、質問の回答 64 KiB、作者の発言 256 KiB、`agent_run_checkpoint` の 1 要求 1 MiB（通信は後続）。`start` の同じ回の入力は、ID 512 文字、mention の各配列 256 件、commandInstruction 64 KiB、要求全体 1 MiB、limits の受け入れ天井 10,000,000／512／64。超えた入力は切り詰めず、記録しない（生成と保存は続く）。
+  - **暫定の上限（統合の了解。旗の前に実測して確定し、統合へ提示する。窓 1M の byte 換算は実測前の推測）。** checkpoint の Native の天井 8 MiB（digest は非空・256 byte 以内）、main の導出上限 `min(8 MiB, ceil(9 × tokenBudget) + 256 KiB)`、台帳 512 件・1 件の引数 256 KiB（全文を残す引数にだけ掛ける。DR-A3-35）・合計 2 MiB、質問の回答 64 KiB、作者の発言 256 KiB、`agent_run_checkpoint` の 1 要求 1 MiB（通信は後続）。`start` の同じ回の入力は、ID 512 文字、mention の各配列 256 件、commandInstruction 64 KiB、要求全体 1 MiB、limits の受け入れ天井 10,000,000／512／64。超えた入力は切り詰めず、記録しない（生成と保存は続く）。起点（発言の全文）が上限を超えた回は、起点と段ごとの計数を控えず、再開の対象にしない。
   - **5-1e（W0）の技術判断。** 有効な route は作者の発言と同じ回の入力（`w0`）の無い開始を `unrecorded` にする。最初の注入の設定資料の ID・版は W0 に含めず、露出の記録（5-3d）で扱う。W0 は `chat_agent_main` の最初の送信の前に置く（履歴の要約の送信は従来どおり先行する）。終端した Run の再通知と、期限を過ぎて開始がまだ実行中の operation の再通知は `recorded` を返さない。開始の結果が分からないまま手動停止した回は `finalizing(author_stop)` → 保存 → `finalized` とし、保存せずに終わる回は checkpoint を消す終端を送らない（放棄の語は 5-1h の `abandoned` で扱う）。
   - **5-1f main の設計からの変更（安全側。統合へ事前に連絡。#1407）。** 設計は破損した checkpoint の保存範囲を none（残せるものが無い）としていたが、台帳だけの破損や起点 ID の不一致では作者の発言が残っているのに破棄してしまう。そこで、本文がありうるのに起点を確かめられない行は、content と close を `unavailable` にして何も破棄しない。none は本文が無いと確定した行（step 0、写しから戻した行）だけにする。限界：起点だけを読む経路を足すまで、その行は破棄できない。
   - **5-1g 編集再送・作者の発言の削除（統合了承、g2r 案 1）。** `agent_run_close_after_preserve` に任意の `historyCutMessageId` を足す。main が既存の呼出元・workspace・project・会話・Run の版と `interrupted` の `next: "discard"` を照合し、対象が同じ会話の user 行で起点と同じか以前だと Native が証明した場合に、保存せず既存の破棄で閉じる。保存の流し直しや回収を待つ回は対象外。
@@ -1124,7 +1142,53 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
 
 - **Mastra の経路を開ける前の必須**（2026-12-08、載せ替え後の点検の指摘。コードの読みで、再現はしていない）：Mastra の経路は、道具の記録と結果の受け取りを同じ turn の `toolCallId` だけで重複排除する（`mastraTurnOwner.ts`）。別の応答が同じ `toolCallId` で違う書き込みをすると、書き込みは成功するのに、2 件目の記録と `undoId` が会話に残らず、取り消しの案内が出ない（この直しの前は、2 件目の書き込み自体が拒まれていた）。Mastra の経路の gate は配布版では開かないので、この直しでは変えない。開ける前に、記録の鍵に応答の区別を加える。画面側の loop は呼び出しごとに記録を足すので当てはまらない。
 
+### DR-A3-33 Mastra の未終了の回を残して応答する（2026-12-24、統合の決定）
+
+- `conversation_busy` だけでは、別の窓で動く回と、前の起動から残った回を区別できない。main は実行中の会話、返却後の保存、記録器の処理中の回を先に除き、Native の未終了の行を作品・会話・回・版と所有者で照合する。現在の所有者の実行中・保存中、照合不能は送らない。中断の受領後にも記録器に残る行は、同じ版で駆動が終わったことを確かめる。回収の下限（30 分）は変えない。
+- 残り・中断の場合だけ、記憶を使う予定でも、画面から受けた今回の履歴で返答する。古い回に別の回の記憶・道具の結果を混ぜないため、記憶とその読書き、作品の書換え、計画の更新は渡さない。監査・利用の記録と送信前の方針確認は通常どおり。記憶の開始に失敗した他の理由からは送らない。
+- Mastra の中断がある会話への追記（送信・続行）では、従来の送信前の破棄確認に代えて、元の回と帯を残す。この時は Mastra の受付が成立しない場合にも通常の道具を渡す旧経路へ移らない。明示の破棄や履歴を変える操作は確認を経る。破棄後は新しい回で通常の開始を試みる。画面には内部の失敗符号をそのまま出さない。
+
+### DR-A3-34 Mastra の破棄は段の復元ではなく回の起点で照合する（2026-12-24、統合の決定）
+
+- Mastra は段を保存しても再開不可。従来は段が進むと、破棄にも再開用の控えが要求され、Native がそれを返さないため破棄できなかった。既存の `agentRunReadResumeState` に限り、中断した Mastra の行の `originOnly`（経路・作品・会話・ターン・両発言の ID）を回 ID・版・状態・所有の情報とともに返す。段・台帳・記憶・道具の引数・依頼文は返さない。新しい口・表・権限を設けない。
+- main は概要との一致を確かめる。途中の控えが壊れていても起点を照合できれば、発言を追加せず破棄できる。起点を確かめられない時は閉じず、読みと応答の判定は切り離す。画面に足すのは中断の起点の種類 `originRoute: "mastra"` だけ。再開や旧経路の依頼文保全には使わない。
+
+### DR-A3-35 台帳に全文を残す道具と記憶を使わない回（2026-12-31、統合の決定）
+
+2026-12-31 12:40 の 2 つの決定。
+
+1. **Mastra の回で引数の全文を残すのは、承認の対象の 3 道具だけ**（`delete_event`・`remove_event_relation`・`apply_ai_tree_plan`。`MASTRA_APPROVAL_TOOLS`）。台帳には応答に含まれる全道具を実行の前に記録するが、ほかの道具は名前・呼び出し ID・引数の照合用の値などだけで、`canonicalArgs` は null。1 件の引数の 256 KiB の上限は、全文を残す引数にだけ掛ける（Native が検査する）。合計と件数の上限は変えない。従来の経路は変えず、全道具の引数を残す。
+2. **記憶を使わない Mastra の回は、控えを残さない**（記憶の持ち主が無い回と、作品の記憶の設定が 3 つとも off の回）。上の 3 道具も台帳の引数は null で、段の控えも残さない（[DR-MP9-9](mastra-mp9-decisions.md#dr-mp9-9)）。
+   - 承認待ちの行が持つ対象の ID は、押した承認が読んだ時の対象に効くことを照合する最小の値で、続きから再開するための控えではない。
+   - 回が終端になると、`CLEAR_TERMINAL_INTERACTIONS_SQL` がその回の全ての行の `request`・`resolution`・`target_basis` を空にする。
+3. **同じ起動で閉じた作業場の、引数の全文が無い承認待ちは、次の起動まで残る**（統合の決定。コードは変えない）。
+   - 次の起動の回収が、その行を閉じて中身を空にする（`request`・`resolution` は空文字、`target_basis` は NULL）。
+   - この起動で作った owner の id の集合（`electron/native/grimodex-node/src/agent_runs.rs` の `PROCESS_OWNER_IDS`）に入った id は外さない。同じ起動の中で閉じた作業場の行は、開き直しても次の起動まで残る。
+   - 行が残っても、回は生きていると扱わない。回収で中断になり、開き直した作業場では `ownedByCaller` が false になる。試験は `electron/native/grimodex-node/test/agent-runs.test.mjs` の「an approval opened in this process survives workspace switches until the next process」（1620 行）と、`src-tauri/crates/grimodex-db/src/agent_runs_schema_tests/approval_recovery.rs` の `同じ起動で中断した回の承認待ちは次の起動まで残る`（359 行）。
+   - owner の取得が途中で失敗した id は、どの行にも書かれない。`WorkspaceOwner::acquire` は id を集合へ入れた後で `try_lock_owner(path, &id)?` を呼び、失敗はそこで返る（`electron/native/grimodex-node/src/agent_runs.rs` の 58〜63 行）。id を持つ `WorkspaceOwner` は lock の後にしか作られず（64 行）、行の owner はその `id` から書く。`try_lock_owner` は lock の file だけを開き、DB に触れない（`src-tauri/crates/grimodex-db/src/agent_runs.rs` の 2792 行）。失敗した id は集合に残るが、どの行にも無いので回収の対象に現れない。この点はコードの読みによる（専用の試験は無い）。
+
+4. **起点の発言が Native の上限（256 KiB、UTF-8 の byte 数）を超える回**は、起点と段ごとの計数を `checkpoint` に入れず、再開の対象にしない（`checkpoint` に `format`・`origin`・`counts` が無い形の検査）。生成と段の控えは続ける。試験は `electron/main/mastraMemorySaveOrder.pipeline.spec.ts` の「起点の発言の大きさ」の表（「上限超えで道具を呼ばない」の行）。
+
+**大きさで断った承認の呼び出しの印**。記憶を使う Mastra の回で、引数が 1 件の上限を超えて実行前に断った承認の呼び出しは、会話の道具の記録と記憶の部品の引数を `{"reason":"request_too_large","digest":"…"}` にする。`digest` は元の引数の照合値（正規形の SHA-256、小文字 hex 64 桁）。印として扱うのは、承認の 3 道具・失敗の状態・この鍵の形（キーはこの 2 つだけ）・照合値の形がそろう時だけ。監査の記録は応答の全文を残す。
+
+- 想起：保存した結果の照合値が、断りの固定文（日英）の照合値と一致する時に、固定文へ戻す。
+- 画面と会話の書き出し（ZIP の `chats/`）：引数を出さない。失敗の状態は、結果の文が断りの固定文であることで見る。
+
+### DR-A3-36 未完了の回を破棄するかは作者が決める（統合の決定）
+
+- 機械は持ち主の停止を判定しない。`running`・`waiting_user`・`waiting_approval` の回を破棄するかは作者が決める。最後の活動から **1,800 秒**の待ちは残す。`interrupted` の破棄は従来の入口で扱い、`finalizing` は対象にしない。
+- 鍵は生きている持ち主の回を拒むために使う。同じプロセスで作った持ち主の回と、この PC で持ち主の鍵を取れない回は拒む。鍵のファイルがなければ作って取得し、取引が終わるまで保持する。
+- 版と状態を照合して `discarded` にする。破棄後は、回の記録（検査点・手順・道具の記録・終端）への書込みを版と状態の照合で止める。会話の保存はこの照合の対象にしない。
+
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
+
+### DR-A3-33／34 の境界と終了
+
+| 区間 | 所有者・再入・停止 | 終了の証拠と残るもの |
+| --- | --- | --- |
+| 送信・後続の道具 | main の turn owner が同じ会話の並走を拒む。開始待ち・照合は既存の切替・取消・読取期限に従い、失敗を旧経路へ再送しない | 各送信は監査開始後。送信自体の決着まで枠を保持し、返却・中断は既存の終端処理を使う。記憶なしの継続で元の行は閉じない |
+| 継続の返却後 | 永続 Run は作らず、main が元の窓・発行済みの識別子・作品・会話・操作・応答を保持。保存待ちの会話を別窓にも渡さない | 元の窓の `finalizing` → `finalized` または `closed` で解放。窓の消滅・作業場の交替でも監視を解き、中断行は変更しない |
+| 帯・確認・破棄 | 画面の選択と main の窓・workspace を再検証。既存の読取期限と回ごとの終了待ちを使い、確認後も行と版を読み直す | Native が同一回・同一版の中断を `discarded` にした応答が完了の証拠。競合・期限切れでは成功とせず次の照会で確認する |
 
 ### 5-3a の途中経過の受付
 
@@ -1631,3 +1695,9 @@ PR 5 の画面を作る前に、次をユーザーに見せる。
   7. 失敗で終わるはずの回が保存の途中で落ちると、「途中で止まりました」と出る。
 - 案として示した点：発言の編集して再送と A/B の採用でも、同じ確認を出す（問 72-3 で回答済み。DR-A3-31）。
 - 訂正（2026-11-28、M4 の担当の指摘）：承認待ちで中断した回を再開するとカードが出直すのは、legacy の経路に限る。Mastra の経路の Run は、MP-9 と再入の実証が済むまで再開できない（DR-A3-8。実証の担当は Mastra）。次の利用者向けの本文で伝える。
+
+## 10. Mastra 旗 M 前提 4 の実装判断
+
+- DR-A3P-1：期限切れ後も、記録済みの Mastra Run に限り `finalized`／`closed` の遅延通知を処理し、DB の終端記録が成功した場合のみ受付から外す。メモリ上の期限だけでは生存判定しない。
+- DR-A3P-2：中断・未完了状態が `unknown` または DB 読取不能なら、legacy の変更系道具へフォールバックしない。破棄を作者が選べる経路は維持し、旗閉鎖時の通常送信は変えない。
+- DR-A3P-3：送信時点の実効道具定義に書換え／計画更新の道具が無い場合のみ Mastra 限定外の応答送信を許す。外部 MCP の変更能力を判定できない CLI は許可せず、中断状態の保留データは保持する。

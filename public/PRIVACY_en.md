@@ -1,11 +1,11 @@
 # Grimodex Privacy Notice
 
-Last updated: 2026-10-25
-Version: v2.0
+Last updated: 2027-01-02
+Version: v2.1
 
 This notice explains where the Grimodex desktop application and Web Editor trial store data and what is transmitted when the User configures AI. The Terms of Use control if this notice conflicts with them.
 
-This revision updates the shared policy version for re-consent to Terms of Use v2.0. It makes no material change to the storage, transmission, or processing practices described in this notice.
+This revision accompanies re-consent to Terms of Use v2.1 and clarifies that the free edition makes no license verification requests.
 
 Addendum of 2026-10-25: The storage location of unsent chat input drafts has been added to the "Storage locations" table. This only states storage on the User's device; it does not change what is transmitted or how data is processed.
 
@@ -101,7 +101,7 @@ The browser consent record does not include manuscripts, prompts, AI responses, 
 
 When the static Web Editor page is requested, its hosting provider may record standard connection information such as IP address, time, and User-Agent. The Web Editor does not send manuscript text to deliver the page.
 
-The Electron application may connect to external services for license verification, update checks, and semantic-search model downloads. These communications do not transmit manuscript text, although the destination may record standard connection information.
+The Electron application may connect to external services for update checks and semantic-search model downloads. The packaged app retrieves public model information (context length and capabilities) from GitHub (raw.githubusercontent.com) after launch and every 24 hours. Turn off "Auto-update model information" in the AI settings to stop this. The application makes no license verification requests. These communications do not transmit manuscript text, although the destination may record standard connection information.
 
 ## 7. User choices and deletion
 
@@ -110,6 +110,7 @@ The Electron application may connect to external services for license verificati
 - A downloaded handoff file must be deleted from the device or storage location where the User saved it.
 - Unsent chat input drafts in the Electron application are deleted when the User clears the input, deletes the conversation or work, or clears the chat history (when the chat history is cleared, text shown in the input at that moment is saved again as a draft for a new chat instead of being deleted; clearing the input deletes it). If a workspace folder was deleted first, quit the application and delete the `Local Storage` folder in the application profile (the user data folder). This may also delete other records stored there, such as display or consent records.
 - Reloading or closing the page removes a BYOK API key held in the Web Editor's runtime memory.
+- On a device where a license was previously activated, `license.json`, which contains the license key, remains in the app profile (user data folder). If you no longer need it, quit the app and delete the file. Editing is not affected.
 - Data already sent to a configured destination is governed by that destination's retention and deletion policy.
 
 ## 8. Contact

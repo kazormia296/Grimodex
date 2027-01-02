@@ -6,6 +6,7 @@ import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 
 const json = (value: unknown) => JSON.stringify(value);
+const getSaveRun = () => ({ runId: "run", turnId: "turn" });
 
 function mockedStorage(ids?: Map<string, string>) {
   const calls: Array<[string, unknown]> = [];
@@ -44,18 +45,82 @@ function mockedStorage(ids?: Map<string, string>) {
     undefined,
     undefined,
     ids,
+    getSaveRun,
   );
   return { calls, backend, storage };
 }
 
 describe("NativeMemoryStorage", () => {
+  it("保存の呼びごとに、断った数と書かなかった数を分けて知らせる", async () => {
+    const { backend } = mockedStorage();
+    const outcomes: unknown[] = [];
+    const storage = new NativeMemoryStorage(
+      backend,
+      "p1",
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
+      (outcome) => outcomes.push(outcome),
+    );
+    const row = (id: string) => ({
+      id,
+      threadId: "t1",
+      role: "assistant" as const,
+      createdAt: new Date(0),
+      content: { format: 2 as const, parts: [] },
+    });
+    vi.mocked(backend.memoryMessageWrite).mockResolvedValueOnce(
+      json({ messages: [], refusedNewMessages: 1 }),
+    );
+    await storage.saveMessages({ messages: [row("gone"), row("edited")] });
+    const failure = new Error("disk full");
+    vi.mocked(backend.memoryMessageWrite).mockRejectedValueOnce(failure);
+    await expect(
+      storage.saveMessages({ messages: [row("lost")] }),
+    ).rejects.toBe(failure);
+    expect(outcomes).toEqual([
+      { refusedNewMessages: 1, skippedMessages: 1, failedMessages: 0 },
+      { refusedNewMessages: 0, skippedMessages: 0, failedMessages: 1 },
+    ]);
+  });
+
+  it("受け手が投げても、保存の結果と例外は変わらない", async () => {
+    const { backend } = mockedStorage();
+    const storage = new NativeMemoryStorage(
+      backend,
+      "p1",
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
+      () => {
+        throw new Error("listener");
+      },
+    );
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(backend.memoryMessageWrite).mockResolvedValueOnce(
+      json({ messages: [] }),
+    );
+    await expect(storage.saveMessages({ messages: [] })).resolves.toMatchObject(
+      { messages: [] },
+    );
+    const failure = new Error("disk full");
+    vi.mocked(backend.memoryMessageWrite).mockRejectedValueOnce(failure);
+    await expect(storage.saveMessages({ messages: [] })).rejects.toBe(failure);
+  });
+
   it("only degrades the bound history list and keeps writes and other refusals terminal", async () => {
     const { backend } = mockedStorage();
     const onUnavailable = vi.fn();
-    const storage = new NativeMemoryStorage(backend, "p1", undefined, {
-      threadId: "t1",
-      onUnavailable,
-    });
+    const storage = new NativeMemoryStorage(
+      backend,
+      "p1",
+      undefined,
+      { threadId: "t1", onUnavailable },
+      undefined,
+      getSaveRun,
+    );
     const read = {
       threadId: "t1",
       resourceId: "r1",
@@ -198,6 +263,7 @@ describe("NativeMemoryStorage", () => {
       else await storage.updateMessages({ messages: [appended] });
       expect(backend.memoryMessageWrite).toHaveBeenCalledWith({
         operation,
+        ...(operation === "save" ? getSaveRun() : {}),
         messages: [
           expect.objectContaining({
             id: past.id,
@@ -518,6 +584,7 @@ describe("NativeMemoryStorage", () => {
         "messageWrite",
         {
           operation: "save",
+          ...getSaveRun(),
           messages: [{ ...messages[0], createdAt: "2026-11-27T00:00:00.000Z" }],
         },
       ],
@@ -807,6 +874,10 @@ describe("NativeMemoryStorage", () => {
     const native = new NativeMemoryStorage(
       backend as unknown as NapiMemoryBackendLike,
       "p1",
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
     );
     const memory = new InMemoryMemory({
       db: {
@@ -928,6 +999,10 @@ describe("NativeMemoryStorage", () => {
     const native = new NativeMemoryStorage(
       backend as unknown as NapiMemoryBackendLike,
       "p1",
+      undefined,
+      undefined,
+      undefined,
+      getSaveRun,
     );
     const memory = new InMemoryMemory({
       db: {

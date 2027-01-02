@@ -399,6 +399,8 @@ FTS5 トリグラムインデックスを使った横断検索。日本語対応
 ]
 ```
 
+Codex（設定資料）の検索は、1 回の検索で読む件数を 5,000 件までにする。その上限に達し、さらに候補が残っている時だけ、応答の 2 つ目の text block に英語の 1 文で打ち切りを知らせる。1 つ目の block（上の配列）の形は変わらない。
+
 ※ `excerpt` は一致箇所の抜粋ではない。scene はあらすじ、codex は `summary`、snippet は `tags_cache`、
 chat は本文の先頭 300 字。chat の `id` はメッセージの id で、`title` は会話の題名。
 scene の検索にノート（`node_type = 'note'`）は含まない。
@@ -416,6 +418,7 @@ Codex エントリの一覧を取得する。
 > `search_project` の Codex 検索、件数（`get_project_stats`・`list_codex_tags`）、作品全体の帰属集計、
 > `get_writing_context` が対象で、base の `context_mode` が `always`・`mentioned`・`suppress` でない項目と、
 > hidden でない不明な値の Phase 上書きを持つ項目を除く。
+> `list_codex_tags` は、除いた項目だけに付いたタグを返さない（どの項目にも付いていないタグは 0 件で返す）。
 > id 指定（`get_codex_entry` の `entry_id`、`update_codex_entry`）は base の `context_mode` だけで判定する。
 > hidden の `entry_id` を渡した応答は、存在しない id と同じ（汎用の internal error）。
 > 一覧と検索は、`suppress`・`mentioned`・`always` の項目を従来どおり返す。
@@ -627,7 +630,7 @@ Codex エントリの詳細を取得する。
       "tags": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "タグ名のリスト（既存のタグを置き換える）"
+        "description": "タグ名のリスト（既存のタグを置き換える。[] で全部外す。（[] を除き）名前がすべて空か空白だけのリストは拒否する）"
       }
     },
     "required": ["request_id", "entry_id", "base_version"]
@@ -848,7 +851,7 @@ Codex エントリの詳細を取得する。
 | `get_character_timeline` | R | o | 人物の作中経歴（primary/participant 関与イベントを作中順・secret 値による除外なし・各時点の ageAtEvent。存在しない・使えない codex_id は null）。任意の `scene_id` を受け付け、開示の場面（作者の開示場面を優先する。決め方は `list_events` と同じ）が読む順にあれば `revealScene: {id, title, revealedToReader?}` として返す。`revealedToReader` の判定と `revealSceneNote` は `list_events` と同じ。 |
 | `get_chronicle_state` | R | o | シーン作中時刻の世界状態スナップショット（全イベントを入力。現在地と前後は日時で決める（`grimodex-core` の `chronicle_order`）。**in-app と同一 JSON schema**・fixture で TS↔Rust drift を gate） |
 | `create_event` | W | o | 作中年表イベント作成（knowledgeWrite gate・tracked: change_event domain='event' + undo_journal surface='mcp'）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は開示の場面として保存する場面 ID。省略・空文字は未指定。 |
-| `update_event` | W | o | イベント更新（渡したフィールドのみ・project スコープ・tracked。XPROJ=他プロジェクト id は no-op→not found。**現在の主な人物・場所が AI に秘匿（hidden）の人物の出来事は、その欄を変更できない**〔ここでの hidden は、base が `always`・`mentioned`・`suppress` でないか、hidden でない不明な値の Phase 上書きを持つ人物。hidden の Phase だけの人物は含まない。他の欄の更新は通る。拒否は汎用の internal error〕）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は開示の場面として保存する場面 ID。省略は変更なし、空文字は解除。書き込みを許可された固定作品接続では、作者の欄（開示の場面を含む）も個別承認なしで更新できる。明示ロックは引き続き適用される。この行の開示の場面は `reveal_scene_id` の欄で、作者の開示場面（`events.author_reveal_scene_id`）とは別の欄。作者の開示場面は、`create_event` を含む MCP の道具に引数が無く、固定作品接続でも設定・変更・解除できない。作者の開示場面がある間は、`reveal_scene_id` を変えても読みの `revealScene` は変わらない。 |
+| `update_event` | W | o | イベント更新（渡したフィールドのみ・project スコープ・tracked。XPROJ=他プロジェクト id は no-op→not found。**現在の主な人物・場所が AI に秘匿（hidden）の人物の出来事は、その欄を変更できない**〔ここでの hidden は、base が `always`・`mentioned`・`suppress` でないか、hidden でない不明な値の Phase 上書きを持つ人物。hidden の Phase だけの人物は含まない。他の欄の更新は通る。拒否は汎用の internal error〕）。`secret` は廃止（`true` は拒否、`false` は無視）。視点人物（`primary_codex_id`）・場所（`location_codex_id`）・開示の場面（`reveal_scene_id`）は、省略すると変更せず、空文字で解除する。この 3 欄の `null` は欄名付きの `invalid args` で拒否する。作者が入力した値は `--all-projects` 接続では保持し、書き込みを許可された固定作品接続では個別承認なしで更新・解除できる。明示ロックはどちらの接続でも適用される。この行の開示の場面は `reveal_scene_id` の欄で、作者の開示場面（`events.author_reveal_scene_id`）とは別の欄。作者の開示場面は、`create_event` を含む MCP の道具に引数が無く、固定作品接続でも設定・変更・解除できない。作者の開示場面がある間は、`reveal_scene_id` を変えても読みの `revealScene` は変わらない。 |
 | `delete_event` | W | o | イベント削除（participants/scene/relation を cascade・削除前スナップショットを undo before に格納）作者の出来事の削除は拒否する。これとは別に、作者の開示場面（`events.author_reveal_scene_id`）がある出来事の削除も、固定作品接続を含めて拒否し、理由を `invalid_params` で返す。 |
 | `stamp_scene_event` | W | o | シーンにイベントを stamp（scene/event とも active project 必須） |
 | `unstamp_scene_event` | W | o | scene↔event の stamp 解除 |
@@ -863,7 +866,7 @@ Codex エントリの詳細を取得する。
 **書き込みの必須引数と再送**: `propose_scene_body` を除く 13 の書き込みは `request_id` が必須。
 `update_codex_entry`・`update_foreshadow`・`update_event`・`delete_event`・`set_event_participants` は
 `base_version`（読み取りか直前の書き込みが返した `version`）も必須で、古い版は失敗する。
-`create_event` は `start_time` と `precision`（`exact`／`approx`／`unknown`）も必須。
+`create_event` の日付必須は撤回し、日付なしなら開始・終了の日と分を省き、両粒度を `none` または省略として置き場に追加できる（`precision` は日付がある場合のみ必須。DR-CED-26）。
 `request_id` は同じ書き込みの再送にだけ使う。同じ内容の再送は前の結果を返し、内容が違う場合や
 元の要求が MCP でない場合は失敗する（元の書き込みの後に対象の状態が変わった場合も失敗することがある）。
 `create_event`・`update_event`・`set_event_participants` に秘匿の人物・場所（`update_event` の行と
@@ -1016,6 +1019,7 @@ MCP サーバーはこれを Markdown に変換して返す。
 
 | ProseMirror Node | Markdown 出力 |
 |-----------------|---------------|
+| `doc` のブロック間 | Codex エントリの `content` とスニペットの `doc` のみ空行で区切る。`notes`・シーン本文・執筆コンテキストは改行 1 つで区切る |
 | `paragraph` | テキスト + 改行 |
 | `heading` | `#` ~ `######` |
 | `bulletList` / `listItem` | `- ` |
@@ -1077,12 +1081,12 @@ Tauri 本体の path 例:
 | Linux (deb/rpm) | `/usr/bin/grimodex` |
 | Linux (AppImage) | AppImage ファイル自体（`Grimodex_x.y.z.AppImage`） |
 
-Electron sidecar は release packaging 前に必ず licensing feature 付きで build する。
+配布する Electron sidecar は、release packaging 前に licensing feature なしで release build する。
 
 ```bash
-# dev / beta（licensing feature なし）
+# dev（licensing feature なし、debug build）
 pnpm mcp:build
-# Electron product sidecar（licensing feature あり）
+# Electron product sidecar（licensing feature なし、release build）
 pnpm mcp:build:release
 # product N-API の feature 検証も含めた配布前 build
 pnpm electron:native:release
@@ -1216,7 +1220,7 @@ mcp_servers:
 dev で standalone bin を直に指す例。`mcp` サブコマンドを**付けない**点は Electron と
 同じだが、Electron product config では main が `--license-file` と `--profile-egress-file` を
 必ず付与する。次の例の 2 つの path は、実在するディレクトリの下の絶対 path にする。
-licensing feature を有効にして product parity を確認する場合は実在する絶対 license path を使う。
+licensing feature を付けた build の write gate を確認する場合は実在する絶対 license path を使う。
 
 ```json
 {
@@ -1338,6 +1342,10 @@ DB スキーマの詳細は `docs/Grimodex_統合DBスキーマ.md` を参照。
 
 ### ライセンスゲート (Phase 2 / 2026-06-11)
 
+このゲートは licensing feature を付けた build だけで働く。配布する MCP は licensing なしで、
+`license.json` の状態によらず書き込みを許す（`--readonly` と AI ポリシーの検査は変わらない）。
+以下は licensing を付けた build の動作を示す。
+
 write 系ツールはライセンス状態でも制限する（`--readonly` とは独立した別ゲート）。
 `GrimodexServer::ensure_license_allows_write()`（`server.rs`）が、14 の write ツール
 （`create_codex_entry` / `update_codex_entry` / `create_snippet` / `propose_scene_body`
@@ -1355,8 +1363,9 @@ write 系ツールはライセンス状態でも制限する（`--readonly` と�
   `--license-file` が絶対 path であることを検証する。Electron product は main が Backend と
   同じ `<userData>/license.json` を明示注入する。Tauri subcommand / dev で省略した場合だけ、
   `dirs::data_dir()` ＋ `grimodex_core::license::APP_IDENTIFIER` の従来 path に fallback する。
-- **fail-soft**: `licensing` feature 無効ビルド（ベータ）、`license.json` の欠損・破損、
-  パス解決不能はいずれも **許可側に倒す**（read は default = 試用初期状態を返すため）。
+- **fail-soft**: `licensing` feature 無効ビルド（無償版・開発版）は常に許可する。licensing を
+  付けた build でも、`license.json` の欠損・破損とパス解決不能は **許可側に倒す**
+  （read は default = 試用初期状態を返すため）。
 - **ゲート順序**: 各 write ツールの処理の中では、`--readonly`（call-time）→ `ensure_license_allows_write()`
   → 各ツールの AI ポリシー（`knowledgeWrite` / `bodyWrite`）の順に検査する。
 - **AI ポリシーを読めない場合**: ポリシーが壊れていれば `AI policy is invalid; write tools are disabled`、

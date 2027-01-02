@@ -22,6 +22,37 @@ export function rememberDiskContent(
   baselines.set(key, pending ? [...previous, next] : [next]);
 }
 
+/** 書き戻しの照合には走査用の古い読みを含めない。 */
+export function isCurrentDiskContent(
+  nodeId: string,
+  uri: string,
+  content: string,
+): boolean {
+  return baselines.get(keyOf(nodeId, uri))?.includes(lf(content)) ?? false;
+}
+
+/** 手元を残すときに確認した内容を、次の書込みで置き換える先頭に置く。 */
+export function acceptDiskContent(
+  nodeId: string,
+  uri: string,
+  content: string,
+): void {
+  const key = keyOf(nodeId, uri);
+  baselines.set(key, [lf(content), ...(baselines.get(key) ?? [])]);
+}
+
+export function moveDiskContent(
+  nodeId: string,
+  fromUri: string,
+  toUri: string,
+): void {
+  const from = keyOf(nodeId, fromUri);
+  const current = baselines.get(from);
+  if (!current) return;
+  baselines.delete(from);
+  baselines.set(keyOf(nodeId, toUri), current);
+}
+
 export function isKnownDiskContent(
   nodeId: string,
   sourceUri: string,
@@ -33,6 +64,10 @@ export function isKnownDiskContent(
     replaced.get(key) === text || (baselines.get(key)?.includes(text) ?? false)
   );
 }
+
+/** この起動の中で、場面の file の内容を読んだか書いたか。 */
+export const hasDiskContent = (nodeId: string, sourceUri: string): boolean =>
+  baselines.has(keyOf(nodeId, sourceUri));
 
 /** 走査の直前に呼ぶ。 */
 export const beginDiskScan = (): void => replaced.clear();

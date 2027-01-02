@@ -12,8 +12,11 @@ import {
 } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import i18next from "i18next";
+import { Activity } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import { replaceSummary, summaryText } from "./summaryField.testSupport";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -27,6 +30,8 @@ import {
   codexTags,
   codexTypes,
 } from "@/db/schema";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import {
   externalDocumentStateKey,
@@ -37,6 +42,7 @@ import {
   discardAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
 } from "@/hooks/useAutoSave";
+import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
 import {
   hasExternalEditConflictForId,
   hasExternalEditConflictForKind,
@@ -44,6 +50,7 @@ import {
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { BUILTIN_CODEX_TYPES, getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
+import * as detailApi from "../detailApi";
 import { usePhaseStore } from "../phaseStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 import { DetailsSection } from "./DetailsSection";
@@ -275,7 +282,11 @@ afterEach(async () => {
   setCurrentWorkspaceIdentity(null);
   Reflect.deleteProperty(window, "grimodex");
   db.close();
+  // 偽時計と一緒に描画の予約だけが消え、次の試験に開始待ちが残るのを防ぐ。
+  _resetEditorAnalysisSchedulerForTests();
   vi.useRealTimers();
+  // 偽時計に替える前に張られた本物のタイマーも消す。
+  _resetEditorAnalysisSchedulerForTests();
 });
 
 function field(id = fieldId) {
@@ -364,6 +375,616 @@ const expectedSaveFailure = expect.objectContaining({
   failures: expect.arrayContaining([
     expect.objectContaining({ stage: "autosave" }),
   ]),
+});
+
+async function deliverChange(
+  domain: string,
+  opType: string,
+  entityType: string,
+  entityId: string,
+) {
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  await act(() =>
+    processExternalEventsForTest(
+      [
+        {
+          id: 1,
+          sequence: 1,
+          timestamp: 1,
+          projectId: entry.projectId,
+          sessionId: "other",
+          eventUid: opType,
+          domain,
+          opType,
+          entityType,
+          entityId,
+          sceneId: null,
+          payload: "{}",
+          prevHash: "0",
+          hash: "1",
+        },
+      ],
+      entry.projectId,
+    ),
+  );
+}
+
+it("定義の作成は項目の行がなくても表示中の一覧に届く", async () => {
+  await mountDetails();
+  seedField(neighborId, "服装", 1);
+  await deliverChange(
+    "codex",
+    "detail.definition.create",
+    "detail",
+    neighborId,
+  );
+  expect(textEditor(neighborId).getText()).toBe(original);
+});
+
+const notifyEntry = () =>
+  deliverChange("codex", "entry.update", "codex_entry", entry.id);
+const notifyDefinition = () =>
+  deliverChange("codex", "detail.definition.update", "detail", fieldId);
+
+function renameField() {
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '話し方', version = version + 1 WHERE id = ?",
+  ).run(fieldId);
+}
+
+it("文字欄の自動保存は太字・段落・作者の印を保ち、続けて打っても開き直しても形が変わらない", async () => {
+  const formatted = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", marks: [{ type: "bold" }], text: "太字" },
+          {
+            type: "text",
+            marks: [
+              {
+                type: "authorship",
+                attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+              },
+            ],
+            text: "生成した文",
+          },
+        ],
+      },
+      {
+        type: "bulletList",
+        content: [
+          {
+            type: "listItem",
+            content: [
+              { type: "paragraph", content: [{ type: "text", text: "箇条" }] },
+            ],
+          },
+        ],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "次の段落" }] },
+    ],
+  };
+  externalValueWrite(fieldId, JSON.stringify(formatted));
+  const view = render(<DetailsSection entry={entry} />);
+  await screen.findByTestId(`detail-field-${fieldId}`);
+  const opened = textEditor().getJSON();
+  vi.useFakeTimers();
+  const append = (text: string) =>
+    act(() => {
+      const editor = textEditor();
+      editor.commands.insertContentAt(editor.state.doc.content.size - 1, text);
+    });
+
+  append("を追記");
+  await elapse();
+  const edited = textEditor().getJSON();
+  expect(JSON.parse(String(savedDetail()?.value))).toEqual(edited);
+  // 打った所の前は、開いた時のまま。
+  expect(edited.content?.slice(0, 2)).toEqual(opened.content?.slice(0, 2));
+  const marks = edited.content?.[0]?.content?.map((node) => node.marks);
+  expect(marks?.[0]).toEqual([expect.objectContaining({ type: "bold" })]);
+  expect(marks?.[1]).toEqual([
+    expect.objectContaining({
+      type: "authorship",
+      attrs: expect.objectContaining({
+        source: "ai",
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+    }),
+  ]);
+
+  append("、もう一度");
+  await elapse();
+  const saved = savedDetail();
+  expect(JSON.parse(String(saved?.value))).toEqual(textEditor().getJSON());
+  expect(banner()).not.toBeInTheDocument();
+
+  view.unmount();
+  vi.useRealTimers();
+  render(<DetailsSection entry={entry} />);
+  await screen.findByTestId(`detail-field-${fieldId}`);
+  expect(JSON.stringify(textEditor().getJSON())).toBe(saved?.value);
+  vi.useFakeTimers();
+  await elapse(10_000);
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(savedDetail()).toEqual(saved);
+});
+
+it("外の通知で隣の値だけが変わっても入力を残し、帯を出さず保存する", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote, neighborId);
+  await notifyEntry();
+  expect(banner()).toBeNull();
+  expect(textEditor().getText()).toBe(local);
+  expect(textEditor(neighborId).getText()).toBe(remote);
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc(local));
+  expect(savedDetail(neighborId)?.value).toBe(doc(remote));
+});
+
+it("項目の改名が波及しても値の変わらない欄は止めない", async () => {
+  await mountDetails();
+  typeDetail(local);
+  await deliverChange(
+    "codex",
+    "codex.renamePropagate",
+    "codex_entry",
+    entry.id,
+  );
+  expect(banner()).toBeNull();
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc(local));
+});
+
+it("外の通知で編集中の欄の名前だけが変われば帯を出さず、進んだ版で保存する", async () => {
+  await mountDetails();
+  typeDetail(local);
+  renameField();
+  externalDetailWrite(original);
+  await notifyDefinition();
+  expect(screen.getByText("話し方")).toBeInTheDocument();
+  expect(banner()).toBeNull();
+  expect(textEditor().getText()).toBe(local);
+  await elapse();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+  expect(savedDetail()?.value).toBe(doc(local));
+});
+
+it("帯のある欄自身の改名を反映し、一度の保持の後に帯を残さない", async () => {
+  await mountDetails();
+  await createConflict();
+  const existing = banner();
+  renameField();
+  await notifyDefinition();
+  expect(screen.getByText("話し方")).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBe(existing);
+  await expectKeepSaved();
+});
+
+it("外の通知で編集中の値が変われば保存を止め、一度の保持で書く", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote);
+  await notifyEntry();
+  expect(banner()).toBeInTheDocument();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  await expectKeepSaved();
+});
+
+it("項目の種類だけが変わり定義と値が残っても帯を出す", async () => {
+  await mountDetails();
+  typeDetail(local);
+  db.exec("UPDATE codex_entries SET type = 'location', version = version + 1");
+  await notifyEntry();
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(savedDetail()?.value).toBe(doc(original));
+});
+
+it("外の通知で値は同じでも型が変われば元の入力と帯を残す", async () => {
+  await mountDetails();
+  typeDetail(local);
+  db.exec("UPDATE codex_detail_definitions SET field_type = 'dropdown'");
+  await notifyDefinition();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("外の通知で初回入力中の項目が消えれば保存を止める", async () => {
+  deleteDetail();
+  await mountDetails("");
+  typeDetail(local);
+  db.exec("DELETE FROM codex_entries");
+  await deliverChange("codex", "entry.delete", "codex_entry", entry.id);
+  expect(banner()).toBeInTheDocument();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("外の通知で値を読めなければ帯を出し、入力を残す", async () => {
+  await mountDetails();
+  typeDetail(local);
+  read.mockImplementation(async (sql, params) => {
+    if (sql.includes("codex_detail_values")) throw new Error("読み取り失敗");
+    return readRows(sql, params);
+  });
+  await notifyEntry();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+async function startDelayedSave() {
+  const gate = deferred();
+  mutate.mockImplementationOnce(async (payload) => {
+    const result = persistDetail(payload);
+    await gate.promise;
+    return result;
+  });
+  typeDetail(local);
+  await elapse();
+  expect(savedDetail()).toMatchObject({ value: doc(local), version: 2 });
+  typeDetail("追記");
+  return () => act(async () => gate.resolve());
+}
+
+it("自動保存の応答待ちに同じ欄が外で変われば帯を出し、追記で上書きしない", async () => {
+  await mountDetails();
+  const finish = await startDelayedSave();
+  externalDetailWrite(remote);
+  await notifyEntry();
+  await finish();
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe("追記");
+  expect(savedDetail()).toMatchObject({ value: doc(remote), version: 3 });
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("自動保存の応答待ちに隣の通知が来ても自分の書込みで帯を出さない", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  const finish = await startDelayedSave();
+  externalDetailWrite(remote, neighborId);
+  await notifyEntry();
+  const duringSave = banner();
+  await finish();
+  expect(duringSave).toBeNull();
+  expect(banner()).toBeNull();
+  await elapse();
+  expect(savedDetail()?.value).toBe(doc("追記"));
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 2]);
+});
+
+async function startDelayedComparison() {
+  const gate = deferred();
+  // 保存側の値の読みは止めず、比較の定義読みだけを待たせる。
+  const getDefinition = detailApi.getDefinition;
+  const delayed = vi
+    .spyOn(detailApi, "getDefinition")
+    .mockImplementationOnce(async (id) => {
+      const result = await getDefinition(id);
+      await gate.promise;
+      return result;
+    });
+  await notifyEntry();
+  expect(delayed).toHaveBeenCalledExactlyOnceWith(fieldId);
+  delayed.mockRestore();
+  return () => act(async () => gate.resolve());
+}
+
+it.each([original, remote])(
+  "比較中に欄を外して戻すと、戻った時の値が変わった場合だけ帯を出す（%s）",
+  async (latest) => {
+    const view = await mountDetails();
+    typeDetail(local);
+    const finish = await startDelayedComparison();
+    await act(async () => view.unmount());
+    expect(mutate).not.toHaveBeenCalled();
+    externalDetailWrite(latest);
+    await act(async () => {
+      render(<DetailsSection entry={entry} />);
+    });
+    await finish();
+    await elapse();
+    expect(textEditor().getText()).toBe(local);
+    if (latest === original) {
+      expect(banner()).toBeNull();
+      expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+      expect(savedDetail()?.value).toBe(doc(local));
+    } else {
+      expect(banner()).toBeInTheDocument();
+      expect(mutate).not.toHaveBeenCalled();
+      await expectKeepSaved();
+    }
+  },
+);
+
+async function reopenHiddenField(latest: string) {
+  const details = (mode: "visible" | "hidden") => (
+    <Activity mode={mode}>
+      <DetailsSection entry={entry} />
+    </Activity>
+  );
+  const view = render(details("visible"));
+  await screen.findByTestId(`detail-field-${fieldId}`);
+  vi.useFakeTimers();
+  typeDetail(local);
+  const finish = await startDelayedComparison();
+  await act(async () => view.rerender(details("hidden")));
+  externalDetailWrite(latest);
+  await act(async () => view.rerender(details("visible")));
+  await finish();
+  await elapse();
+}
+
+it("比較中に欄を隠して再表示すると、値が違えば帯を出し保存しない", async () => {
+  await reopenHiddenField(remote);
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("比較中に欄を隠して再表示しても、同じ値なら帯を出さず最新の版で保存する", async () => {
+  await reopenHiddenField(original);
+  expect(banner()).toBeNull();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+  expect(savedDetail()?.value).toBe(doc(local));
+});
+
+it("外の通知の比較中は保存せず、次の通知の後に返った古い値は捨てる", async () => {
+  await mountDetails();
+  typeDetail(local);
+  const finish = await startDelayedComparison();
+  expect(banner()).toBeNull();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  externalDetailWrite(remote);
+  await notifyEntry();
+  expect(banner()).toBeInTheDocument();
+  await finish();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("項目の行で定義を再読し、入力を残したまま未編集の欄を更新する", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(remote);
+  externalDetailWrite(remote, neighborId);
+  db.prepare("UPDATE codex_detail_definitions SET name = ? WHERE id = ?").run(
+    "服装の変更",
+    neighborId,
+  );
+  await deliverChange("codex", "entry.update", "codex_entry", entry.id);
+  expect(screen.getByText("服装の変更")).toBeInTheDocument();
+  expect(banner()).toBeInTheDocument();
+  expect(banner(neighborId)).toBeNull();
+  expect(textEditor(neighborId).getText()).toBe(remote);
+  await elapse();
+  expect(textEditor().getText()).toBe(local);
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("帯のある欄も定義の再読後の版で AI への切替を反映し、入力を残す", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  await createConflict();
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '衣装' WHERE id = ?",
+  ).run(neighborId);
+  await deliverChange(
+    "codex",
+    "detail.definition.update",
+    "detail",
+    neighborId,
+  );
+  expect(screen.getByText("衣装")).toBeInTheDocument();
+  const toggle = screen.getByTestId(`detail-include-context-${fieldId}`);
+  expect(screen.getByText("口調")).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(toggle).toHaveAttribute(
+    "title",
+    i18next.t("codex.detail.aiContextDisabled"),
+  );
+  for (const enabled of [1, 0]) {
+    mutate.mockImplementationOnce((payload) => {
+      const result = db
+        .prepare(
+          "UPDATE codex_detail_definitions SET include_in_context = ?, version = version + 1 WHERE id = ? AND version = ?",
+        )
+        .run(
+          payload.includeInContext,
+          payload.definitionId,
+          payload.baseVersion,
+        );
+      return result.changes === 1
+        ? { ok: true }
+        : { ok: false, error: "detail definition version conflict" };
+    });
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(mutate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        operation: "detail.definition.update",
+        definitionId: fieldId,
+        includeInContext: enabled,
+        baseVersion: enabled ? 0 : 1,
+      }),
+    );
+    expect(
+      db
+        .prepare(
+          "SELECT include_in_context FROM codex_detail_definitions WHERE id = ?",
+        )
+        .get(fieldId)?.include_in_context,
+    ).toBe(enabled);
+    expect(toggle).toHaveAttribute(
+      "title",
+      i18next.t(
+        enabled
+          ? "codex.detail.aiContextEnabled"
+          : "codex.detail.aiContextDisabled",
+      ),
+    );
+    expect(textEditor().getText()).toBe(local);
+    expect(banner()).toBeInTheDocument();
+  }
+});
+
+it("定義の再読で型が変わった欄は帯の解決まで残し、未編集の改名と削除は反映する", async () => {
+  seedField(neighborId, "服装", 1);
+  seedField("removed", "髪型", 2);
+  await mountDetails();
+  await createConflict();
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '選択肢', field_type = 'dropdown' WHERE id = ?",
+  ).run(fieldId);
+  db.prepare(
+    "UPDATE codex_detail_definitions SET name = '衣装' WHERE id = ?",
+  ).run(neighborId);
+  db.exec("DELETE FROM codex_detail_definitions WHERE id = 'removed'");
+  await deliverChange("codex", "detail.definition.update", "detail", fieldId);
+  expect(screen.getByText("衣装")).toBeInTheDocument();
+  expect(screen.queryByTestId("detail-field-removed")).toBeNull();
+  expect(screen.getByText("口調")).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  await clickFieldAction(reloadId);
+  expect(screen.getByText("選択肢")).toBeInTheDocument();
+  expect(
+    screen.getByTestId(`detail-field-dropdown-${fieldId}`),
+  ).toBeInTheDocument();
+});
+
+it("初めて入力中の欄は定義の削除だけでも入力と帯を残す", async () => {
+  deleteDetail();
+  seedField(neighborId, "服装", 1);
+  await mountDetails("");
+  typeDetail(local);
+  db.prepare("DELETE FROM codex_detail_definitions WHERE id = ?").run(fieldId);
+  await deliverChange("codex", "detail.definition.delete", "detail", fieldId);
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  expect(banner(neighborId)).toBeNull();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  await clickFieldAction(reloadId);
+  expect(screen.queryByTestId(`detail-field-${fieldId}`)).toBeNull();
+});
+
+it("段階の上書き中に定義だけが削除されても帯と下書きを残す", async () => {
+  const phase = { id: "phase-1", label: "第一部", version: 1 };
+  db.prepare(
+    "INSERT INTO codex_entry_phases (id, entry_id, label, version) VALUES (?, ?, ?, ?)",
+  ).run(phase.id, entry.id, phase.label, phase.version);
+  db.prepare("INSERT INTO codex_phase_detail_overrides VALUES (?, ?, ?)").run(
+    phase.id,
+    fieldId,
+    original,
+  );
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  render(<DetailsSection entry={entry} activePhase={phase} />);
+  const inputId = `detail-field-override-input-${fieldId}`;
+  const input = await screen.findByTestId(inputId);
+  vi.useFakeTimers();
+  fireEvent.change(input, { target: { value: local } });
+  db.exec(
+    "DELETE FROM codex_phase_detail_overrides; DELETE FROM codex_detail_definitions",
+  );
+  await deliverChange("codex", "detail.definition.delete", "detail", fieldId);
+  expect(screen.queryByTestId(inputId)).toBe(input);
+  expect(input).toHaveValue(local);
+  expect(screen.getByTestId(bannerId)).toBeInTheDocument();
+  await elapse();
+  expect(mutate).not.toHaveBeenCalled();
+  await act(async () => {
+    fireEvent.click(screen.getByTestId(reloadId));
+  });
+  expect(screen.getByTestId("details-section-empty")).toBeInTheDocument();
+});
+
+it("定義を削除したら未編集の欄を外し、編集中の欄は帯と入力を残す", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  typeDetail(local);
+  db.exec(
+    "DELETE FROM codex_detail_values; DELETE FROM codex_detail_definitions",
+  );
+  await deliverChange("codex", "entry.update", "codex_entry", entry.id);
+  expect(screen.queryByTestId(`detail-field-${neighborId}`)).toBeNull();
+  expect(textEditor().getText()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  await clickFieldAction(reloadId);
+  expect(screen.getByTestId("details-section-empty")).toBeInTheDocument();
+});
+
+it("複数の欄のハイライトが描画待ちでも入力から2秒で保存する", async () => {
+  seedField(neighborId, "服装", 1);
+  await mountDetails();
+  await notifyEntry();
+  const frame = vi
+    .spyOn(globalThis, "requestAnimationFrame")
+    .mockReturnValue(0);
+  try {
+    typeDetail(local);
+    await elapse();
+    expect(frame).toHaveBeenCalled();
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(savedDetail()?.value).toBe(doc(local));
+  } finally {
+    frame.mockRestore();
+  }
+});
+
+it.each([
+  ["revision", "project.snapshot.restore", "project_snapshot"],
+  ["narrative", "narrative.commit.undo", "narrative_apply_commit"],
+  ["narrative", "narrative.commit.redo", "narrative_apply_commit"],
+])("%s の %s で値の変わった入力欄だけに帯を出す", async (domain, op, type) => {
+  seedField(neighborId, "服装", 1);
+  seedField("clean", "髪型", 2);
+  await mountDetails();
+  typeDetail(local);
+  typeDetail(local, neighborId);
+  externalDetailWrite(remote);
+  externalDetailWrite(original, neighborId);
+  externalDetailWrite(remote, "clean");
+  await deliverChange(domain, op, type, "snapshot");
+  expect(banner()).toBeInTheDocument();
+  expect(banner(neighborId)).toBeNull();
+  expect(banner("clean")).toBeNull();
+  expect(textEditor("clean").getText()).toBe(remote);
+  await elapse();
+  expect(textEditor().getText()).toBe(local);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(savedDetail(neighborId)?.value).toBe(doc(local));
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ definitionId: neighborId, baseVersion: 2 }),
+  );
+  await expectKeepSaved();
 });
 
 it("文字欄の自動保存が競合しても、保存待ちと再表示時の入力を残す", async () => {
@@ -1251,7 +1872,7 @@ async function openWithBothConflicts() {
   vi.useFakeTimers();
   await createConflict();
 
-  fireEvent.change(summary, { target: { value: "要約の下書き" } });
+  replaceSummary(summary, "要約の下書き");
   db.prepare(
     "UPDATE codex_entries SET summary = ?, version = version + 1 WHERE id = ?",
   ).run("外で保存した要約", entry.id);
@@ -1284,7 +1905,7 @@ it("同時に帯がある時、欄の保持は欄だけを書き、項目の帯�
   expect(mutate).toHaveBeenCalledTimes(2);
   expect(banner()).not.toBeInTheDocument();
   expect(itemBanner.getByTestId(keepId)).toBeInTheDocument();
-  expect(summary).toHaveValue("要約の下書き");
+  expect(summaryText(summary)).toBe("要約の下書き");
   expect(savedEntry()).toEqual(before);
   expect(updateEntry).not.toHaveBeenCalled();
 });
@@ -1300,11 +1921,14 @@ it("同時に帯がある時、項目の保持は要約だけを書き、欄の�
   await elapse(1000);
 
   expect(updateEntry).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ summary: "要約の下書き", baseVersion: 2 }),
+    expect.objectContaining({
+      summary: summaryDocFromPlain("要約の下書き"),
+      baseVersion: 2,
+    }),
   );
   expect(savedEntry()).toEqual({
     ...before,
-    summary: "要約の下書き",
+    summary: summaryDocFromPlain("要約の下書き"),
     version: 3,
   });
   expect(itemBanner.queryByTestId(keepId)).not.toBeInTheDocument();
@@ -1324,7 +1948,7 @@ it("同時に帯がある時、項目を再読み込みしても、欄の帯と�
   });
   await elapse();
 
-  expect(summary).toHaveValue("外で保存した要約");
+  expect(summaryText(summary)).toBe("外で保存した要約");
   expect(itemBanner.queryByTestId(reloadId)).not.toBeInTheDocument();
   expect(banner()).toBeInTheDocument();
   expect(textEditor().getText()).toBe(local);
@@ -1332,4 +1956,179 @@ it("同時に帯がある時、項目を再読み込みしても、欄の帯と�
   expect(savedEntry()).toEqual(before);
   expect(mutate).toHaveBeenCalledTimes(1);
   expect(updateEntry).not.toHaveBeenCalled();
+});
+
+async function keepErrors() {
+  const notify = vi.spyOn(toast, "error");
+  try {
+    await clickFieldAction(keepId);
+    return [...notify.mock.calls];
+  } finally {
+    notify.mockRestore();
+  }
+}
+
+async function expectKeepInterrupted(
+  expected: string,
+  writes = 0,
+  stored = doc(expected),
+) {
+  const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
+  const before = mutate.mock.calls.length;
+  const errors = await keepErrors();
+  expect(mutate).toHaveBeenCalledTimes(before + writes);
+  expect(savedDetail()?.value).toBe(stored);
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(errors).toEqual([
+    [
+      i18next.t("externalWrite.conflictBody"),
+      { id: `keep-interrupted:${externalDocumentStateKey(key)}` },
+    ],
+  ]);
+}
+
+async function expectKeepSaved() {
+  const before = mutate.mock.calls.length;
+  expect(await keepErrors()).toEqual([]);
+  expect(mutate).toHaveBeenCalledTimes(before + 1);
+  expect(savedDetail()?.value).toBe(doc(local));
+  expect(banner()).not.toBeInTheDocument();
+}
+
+it("帯の後に欄の値が変わると保持を止め、押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  externalDetailWrite("帯の後の値");
+  await expectKeepInterrupted("帯の後の値");
+  await expectKeepSaved();
+});
+
+it("自動保存の競合時に読めなければ土台と同じ値でも保持を止める", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(original);
+  mutate.mockImplementationOnce((payload) => {
+    read.mockRejectedValueOnce(new Error("読み取り失敗"));
+    return persistDetail(payload);
+  });
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  await expectKeepInterrupted(original);
+  await expectKeepSaved();
+});
+
+it("自動の送り直しも競合すると直前に読んだ欄の値と保持時の値を比べる", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(original);
+  mutate
+    .mockImplementationOnce(persistDetail)
+    .mockImplementationOnce((payload) => {
+      externalDetailWrite(remote);
+      return persistDetail(payload);
+    });
+  await elapse();
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(banner()).toBeInTheDocument();
+  await expectKeepInterrupted(remote);
+  await expectKeepSaved();
+});
+
+it("欄を開き直した後に値が変わると保持を止め、押し直すと保存する", async () => {
+  const view = await mountDetails();
+  await createConflict();
+  view.unmount();
+  await act(async () => {
+    render(<DetailsSection entry={entry} />, { reactStrictMode: true });
+  });
+  expect(banner()).toBeInTheDocument();
+  externalDetailWrite("開き直した後の値");
+  await expectKeepInterrupted("開き直した後の値");
+  await expectKeepSaved();
+});
+
+it("保持の書き込み中に欄の値が変わると通知し、押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalDetailWrite("保持中の値");
+    return persistDetail(payload);
+  });
+  await expectKeepInterrupted("保持中の値", 1);
+  await expectKeepSaved();
+});
+
+it("保持で読めなければ保存失敗だけを通知し、押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  const reason = "保持の読み取り失敗";
+  read.mockRejectedValueOnce(new Error(reason));
+  expect(await keepErrors()).toEqual([
+    [i18next.t("autoSave.failed", { reason })],
+  ]);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("保持中に続けて欄の値が変わると毎回通知し、変わらなくなると保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  for (const value of ["途中の値", "最後の値"]) {
+    mutate.mockImplementationOnce((payload) => {
+      externalDetailWrite(value);
+      return persistDetail(payload);
+    });
+    await expectKeepInterrupted(value, 1);
+  }
+  await expectKeepSaved();
+});
+
+it("保持の書き込みが競合以外で失敗しても押し直すと保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  mutate.mockReturnValueOnce({ ok: false, error: "書き込み失敗" });
+  const errors = await keepErrors();
+  expect(errors.map(([message]) => message)).not.toContain(
+    i18next.t("externalWrite.conflictBody"),
+  );
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(savedDetail()?.value).toBe(doc(remote));
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("帯の後に欄の版だけが進むと保持は新しい版で保存する", async () => {
+  await mountDetails();
+  await createConflict();
+  externalDetailWrite(remote);
+  await expectKeepSaved();
+  expect(mutate.mock.lastCall?.[0].baseVersion).toBe(3);
+});
+
+it("帯の後に空の文字欄の保存表現だけが変わっても保持で保存する", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalValueWrite(fieldId, "{}");
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  externalValueWrite(fieldId, "");
+  await expectKeepSaved();
+});
+
+it("読めずに出た帯の後に文字欄の値が空になると、保持は止め、押し直すと保存する", async () => {
+  await mountDetails();
+  typeDetail(local);
+  externalDetailWrite(original);
+  mutate.mockImplementationOnce((payload) => {
+    read.mockRejectedValueOnce(new Error("読み取り失敗"));
+    return persistDetail(payload);
+  });
+  await elapse();
+  expect(banner()).toBeInTheDocument();
+  externalValueWrite(fieldId, "");
+  await expectKeepInterrupted("", 0, "");
+  await expectKeepSaved();
 });

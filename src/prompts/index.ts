@@ -1,34 +1,16 @@
 import type { PromptLang } from "./shared/types";
 import { JA_CHAT_SYSTEM } from "./ja/chatSystem";
 import { JA_AGENT_CONTROL } from "./ja/agentControl";
-import { buildSummarizationPromptJa } from "./ja/summarization";
+import type { JA_LAZY_CATALOG } from "./ja/lazyCatalog";
 import { buildBeatSystemPromptJa, buildBeatUserPromptJa } from "./ja/beat";
 import { buildMentionRolesPromptJa } from "./ja/inferMentionRoles";
 import {
   buildInlineAiSystemPromptJa,
   buildInlineAiUserPromptJa,
 } from "./ja/inlineAi";
-import {
-  buildGenerateBeatsMessagesJa,
-  buildGenerateSynopsisMessagesJa,
-} from "./ja/beatGenerate";
-import {
-  buildProposePastSetupsPromptJa,
-  buildEvaluateSetupStrengthPromptJa,
-  buildAuditChapterPromptJa,
-  buildForeshadowReviewExtractionPromptJa,
-} from "./ja/foreshadow";
-import { buildProposePlotThreadsPromptJa } from "./ja/plotThread";
-import { buildPlotReviewExtractionPromptJa } from "./ja/plotThread";
-import {
-  buildSynopsisFromContentPromptJa,
-  buildSessionTitlePromptJa,
-} from "./ja/chatApi";
 // 校閲(postEffect) の指示文は起動時には読まない（`loadPostEffectPrompts` が使う時に読む）。
 // ここに静的な値の import を足すと、起動時の JS の graph に戻る。
 import type { JA_POST_EFFECT } from "./ja/postEffect";
-import { buildCandidateJudgmentPromptJa } from "./ja/cj";
-import { buildYomiEstimationPromptJa } from "./ja/codexYomi";
 // 英語の agentControl は静的のまま（送信の前段・予約量が英語を読めるように。D2）。
 // 英語の chatSystem も静的（遅延の目録と共有する依存を、共有 chunk に分けないため）。
 // 英語の残りの目録は、読込の時に取る（`./en/lazyCatalog`。`loadEnglishPrompts` だけが読む）。
@@ -38,9 +20,6 @@ import { EN_CHAT_SYSTEM } from "./en/chatSystem";
 const JA_CATALOG = {
   chatSystem: JA_CHAT_SYSTEM,
   agentControl: JA_AGENT_CONTROL,
-  summarization: {
-    buildPrompt: buildSummarizationPromptJa,
-  },
   beat: {
     buildSystemPrompt: buildBeatSystemPromptJa,
     buildUserPrompt: buildBeatUserPromptJa,
@@ -52,37 +31,31 @@ const JA_CATALOG = {
     buildSystemPrompt: buildInlineAiSystemPromptJa,
     buildUserPrompt: buildInlineAiUserPromptJa,
   },
-  beatGenerate: {
-    buildGenerateBeatsMessages: buildGenerateBeatsMessagesJa,
-    buildGenerateSynopsisMessages: buildGenerateSynopsisMessagesJa,
-  },
-  foreshadow: {
-    buildProposePastSetupsPrompt: buildProposePastSetupsPromptJa,
-    buildEvaluateSetupStrengthPrompt: buildEvaluateSetupStrengthPromptJa,
-    buildAuditChapterPrompt: buildAuditChapterPromptJa,
-    buildForeshadowReviewExtractionPrompt:
-      buildForeshadowReviewExtractionPromptJa,
-  },
-  plotThread: {
-    buildProposePlotThreadsPrompt: buildProposePlotThreadsPromptJa,
-    buildPlotReviewExtractionPrompt: buildPlotReviewExtractionPromptJa,
-  },
-  chatApi: {
-    buildSynopsisFromContentPrompt: buildSynopsisFromContentPromptJa,
-    buildSessionTitlePrompt: buildSessionTitlePromptJa,
-  },
-  codexJudgment: {
-    buildCandidateJudgmentPrompt: buildCandidateJudgmentPromptJa,
-  },
-  codexYomi: {
-    buildYomiEstimationPrompt: buildYomiEstimationPromptJa,
-  },
 };
 
 /** postEffect の各 system prompt を string 値に widen した形 (ja/en 共通)。 */
 export type PostEffectPrompts = { [K in keyof typeof JA_POST_EFFECT]: string };
 
-export type PromptCatalog = typeof JA_CATALOG;
+export type PromptCatalog = typeof JA_CATALOG & typeof JA_LAZY_CATALOG;
+
+let jaCatalog: PromptCatalog | null = null;
+let jaLoading: Promise<void> | null = null;
+
+/** 日本語の非同期用の目録を一度だけ読み、失敗した場合は次の呼出しで再試行する。 */
+export function loadJaPrompts(): Promise<void> {
+  if (jaCatalog) return Promise.resolve();
+  if (!jaLoading) {
+    jaLoading = import("./ja/lazyCatalog")
+      .then(({ JA_LAZY_CATALOG }) => {
+        jaCatalog = { ...JA_CATALOG, ...JA_LAZY_CATALOG };
+      })
+      .catch((error: unknown) => {
+        jaLoading = null;
+        throw error;
+      });
+  }
+  return jaLoading;
+}
 
 // 英語の目録は読込の後に入る（未読込の間は null）。残りの英語の本文は `./en/lazyCatalog`。
 let englishCatalog: PromptCatalog | null = null;
@@ -122,11 +95,15 @@ export function englishPromptsPending(lang: PromptLang | string): boolean {
   return lang === "en" && englishCatalog === null;
 }
 
-/** 非同期の入口の先頭で使う。英語以外（日本語を含む）は何も読まない。 */
+/** 非同期の入口で、作品の言語の目録だけを読む。 */
 export async function ensurePromptsForLanguage(
   lang: PromptLang | string,
 ): Promise<void> {
-  if (englishPromptsPending(lang)) await loadEnglishPrompts();
+  if (lang === "en") {
+    if (englishPromptsPending(lang)) await loadEnglishPrompts();
+  } else if (!jaCatalog) {
+    await loadJaPrompts();
+  }
 }
 
 const _warned = new Set<string>();
@@ -139,7 +116,6 @@ function warnUnknownLang(lang: string): void {
 }
 
 export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
-  if (lang === "ja") return JA_CATALOG;
   if (lang === "en") {
     if (englishCatalog) return englishCatalog;
     // 未読込の英語は ja で代用しない。読込は loadEnglishPrompts が行う。
@@ -147,7 +123,17 @@ export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
       "英語の指示文を読み込めていません。少し待ってからもう一度お試しください。",
     );
   }
-  warnUnknownLang(lang);
+  if (lang !== "ja") warnUnknownLang(lang);
+  if (jaCatalog) return jaCatalog;
+  throw new Error(
+    "日本語の指示文を読み込めていません。少し待ってからもう一度お試しください。",
+  );
+}
+
+/** エディタの同期ビルダーは日本語の遅延目録を必要としない。 */
+export function getEditorPrompts(lang: string): typeof JA_CATALOG {
+  if (lang === "en") return getPromptCatalog(lang);
+  if (lang !== "ja") warnUnknownLang(lang);
   return JA_CATALOG;
 }
 

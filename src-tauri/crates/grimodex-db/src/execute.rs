@@ -45,6 +45,8 @@ pub const RENDERER_TYPED_PAYLOAD_ERROR: &str = "RENDERER_SQL_TYPED_PAYLOAD";
 /// re-decide whether it carries IR text. Artifacts' `payload_json` and the
 /// typed review bundle are public surfaces by design and stay readable.
 const TYPED_PAYLOAD_PROTECTED_COLUMNS: &[(&str, &str)] = &[
+    ("narrative_codex_context_texts", "field_text"),
+    ("narrative_codex_context_texts", "field_digest"),
     ("narrative_proposals", "payload_json"),
     ("narrative_proposal_revisions", "payload_json"),
     (
@@ -507,7 +509,7 @@ fn build_clock_accessor_names(conn: &Connection) -> Option<HashSet<String>> {
     )
 }
 
-fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
+fn renderer_sql_rejection(ctx: AuthContext<'_>, origin: SqlOrigin) -> Option<String> {
     if !matches!(ctx.database_name, None | Some("main") | Some("temp")) {
         return Some("access to an attached database".to_string());
     }
@@ -564,6 +566,32 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
         return Some(reason);
     }
 
+    if matches!(ctx.action, AuthAction::Read { table_name, .. }
+        if table_name.eq_ignore_ascii_case("narrative_codex_context_texts")
+            || table_name.eq_ignore_ascii_case("narrative_codex_context_clear_marks"))
+    {
+        return Some("read from closed Codex context table".to_owned());
+    }
+
+    if matches!(ctx.action,
+        AuthAction::Read { table_name, .. }
+        | AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::Delete { table_name }
+        if table_name.eq_ignore_ascii_case("narrative_author_orders"))
+    {
+        return Some("access to closed author orders table".to_owned());
+    }
+
+    // 作者の年表は全列を取得してから表示用の項目を選ぶ。
+    if origin == SqlOrigin::McpGeneric
+        && matches!(ctx.action, AuthAction::Read { table_name, column_name }
+            if table_name.eq_ignore_ascii_case("events")
+                && column_name.eq_ignore_ascii_case("date_origin"))
+    {
+        return Some("read from events.date_origin".to_owned());
+    }
+
     // 構造の健全性の照合値・判断は通常モードの汎用 SQL でも閉じる。
     if matches!(ctx.action, AuthAction::Read { table_name, .. }
         if table_name.eq_ignore_ascii_case(grimodex_core::workspace_schema::STRUCTURE_HEALTH_FINDINGS)
@@ -577,6 +605,15 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
             || table_name.eq_ignore_ascii_case(grimodex_core::codex_state_storage::CODEX_STATE_CAPTURES))
     {
         return Some("read from protected codex state history table".to_owned());
+    }
+
+    if matches!(ctx.action,
+        AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+        if grimodex_core::workspace_schema::TRASH_LINK_TABLES.iter()
+            .any(|(name, _)| table_name.eq_ignore_ascii_case(name)))
+    {
+        return Some("access to protected trash links".to_owned());
     }
 
     if let Some(reason) = protected_writer_rejection(&ctx) {
@@ -925,6 +962,7 @@ fn untrusted_sql_needs_reserved_project_setting_guard(sql: &str) -> bool {
 
 fn with_untrusted_sql_policy<T, F>(
     conn: &mut Connection,
+    origin: SqlOrigin,
     clock_accessor_cache: &ClockAccessorCache,
     reserved_project_setting_guard_requested: bool,
     operation: F,
@@ -959,11 +997,16 @@ where
         clock_accessor_cache.ensure_read_view(conn);
         let allowed_clock_accessors = clock_accessor_cache.names(conn);
         let renderer_authorizer = move |ctx: AuthContext<'_>| {
+            // SQLite の認可は列単位。予定と同じ列の JSON は式の評価前に NULL とし、
+            // 公開できる scope の本文だけを型付きの復元確認から返す。件数は読める。
+            let private_aux = matches!(ctx.action, AuthAction::Read { table_name, column_name }
+                if table_name.eq_ignore_ascii_case("project_snapshot_aux")
+                    && column_name.eq_ignore_ascii_case("payload_json"));
             let profile_reason = renderer_profile_egress_sql_rejection(&ctx);
             let clock_reason = || clock_surface_rejection(&ctx, allowed_clock_accessors.as_ref());
             if let Some(reason) = profile_reason
                 .or_else(clock_reason)
-                .or_else(|| renderer_sql_rejection(ctx))
+                .or_else(|| renderer_sql_rejection(ctx, origin))
             {
                 if let Ok(mut denied) = denied_for_hook.lock() {
                     // A direct mutation of a protected parent may also trigger
@@ -980,6 +1023,8 @@ where
                     }
                 }
                 Authorization::Deny
+            } else if private_aux {
+                Authorization::Ignore
             } else {
                 Authorization::Allow
             }
@@ -1221,6 +1266,7 @@ impl Database {
                         });
                     let result = with_untrusted_sql_policy(
                         &mut conn,
+                        origin,
                         &self.clock_accessor_cache,
                         reserved_project_setting_guard_requested,
                         |conn| Self::execute_batch_tx_with_conn(conn, statements),
@@ -1569,6 +1615,7 @@ impl Database {
                         untrusted_sql_needs_reserved_project_setting_guard(sql);
                     let result = with_untrusted_sql_policy(
                         &mut conn,
+                        origin,
                         &self.clock_accessor_cache,
                         reserved_project_setting_guard_requested,
                         |conn| Self::execute_with_conn_result(conn, sql, params, method),
@@ -2854,6 +2901,7 @@ mod tests {
             "plot_threads",
             "plot_thread_scene_links",
             "plot_thread_branches",
+            "plot_thread_plans",
             "lint_ignored_diagnostics",
             "lint_term_dictionary",
             "narrative_consumer_freshness",
@@ -5375,10 +5423,16 @@ mod tests {
     fn session_work_delete_context_defaults_to_deny_between_statements() {
         let db = session_work_seeded_db();
         let mut conn = db.lock_conn().expect("lock test connection");
-        let error = with_untrusted_sql_policy(&mut conn, &db.clock_accessor_cache, false, |conn| {
-            Database::execute_with_conn_result(conn, "SELECT 1", &[], "all")?;
-            Ok(conn.execute("DELETE FROM session_work_plans", [])?)
-        })
+        let error = with_untrusted_sql_policy(
+            &mut conn,
+            SqlOrigin::Renderer,
+            &db.clock_accessor_cache,
+            false,
+            |conn| {
+                Database::execute_with_conn_result(conn, "SELECT 1", &[], "all")?;
+                Ok(conn.execute("DELETE FROM session_work_plans", [])?)
+            },
+        )
         .expect_err("a DELETE without statement context must be denied");
         assert_eq!(
             error.to_string(),
@@ -5722,8 +5776,12 @@ mod tests {
         let db = agent_record_seeded_db();
         {
             let mut conn = db.lock_conn().expect("lock test connection");
-            let error =
-                with_untrusted_sql_policy(&mut conn, &db.clock_accessor_cache, false, |conn| {
+            let error = with_untrusted_sql_policy(
+                &mut conn,
+                SqlOrigin::Renderer,
+                &db.clock_accessor_cache,
+                false,
+                |conn| {
                     Database::execute_with_conn_result(
                         conn,
                         "SELECT * FROM missing_test_table",
@@ -5732,8 +5790,9 @@ mod tests {
                     )
                     .expect_err("statement with missing target must fail");
                     Ok(conn.execute("DELETE FROM agent_runs", [])?)
-                })
-                .expect_err("a DELETE without statement context must be denied");
+                },
+            )
+            .expect_err("a DELETE without statement context must be denied");
             assert_eq!(
                 error.to_string(),
                 format!("{PROTECTED_WRITER_SQL_ERROR}: denied {AGENT_RECORD_MUTATION_REASON}")
@@ -5994,8 +6053,12 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (47, 58));
+        assert_eq!((closed, read_open), (54, 58));
         for name in [
+            "plot_thread_plans",
+            "narrative_author_orders",
+            "narrative_codex_context_texts",
+            "narrative_codex_context_clear_marks",
             CODEX_STATE_CHANGES,
             CODEX_STATE_CAPTURES,
             "agent_run_interactions",
@@ -6010,6 +6073,9 @@ mod tests {
             "session_work_plans",
             "session_work_tasks",
             "session_work_task_links",
+            "trash_link_snapshots",
+            "trash_restored_ids",
+            "trash_pending_links",
         ] {
             assert!(is_closed_table(name), "{name}");
         }

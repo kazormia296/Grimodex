@@ -94,11 +94,13 @@ WebKitGTK 起因の縦書きエンジンバグ6種（button縦書き拒否 / inl
 4. **APIキー（実装済み）**: product `.node` だけに `legacy-keyring-migration` を有効化し、初回
    window 作成前に main-only N-API で keyring（service名 `grimodex-*`）を読み、既存値を優先して
    safeStorage へ一括移行する。全暗号化・復号検証と atomic 保存に成功するまで marker を作らず、
-   旧 keyring は rollback 用に残す。ライセンスキーは同一 userData の `license.json` を継続利用する。
+   旧 keyring は rollback 用に残す。同一 userData の `license.json` はそのまま置き、配布版は
+   お礼の表示のために認証記録の有無だけを読む。
 5. **release feature（実装済み）**: `pnpm electron:native:release` は N-API を
-   `licensing,legacy-keyring-migration`、MCP を `licensing` 付きで build し、
-   `pnpm napi:verify:release` が両 capability と licensing DTO を package 前に検証する。通常の
-   dev N-API は両 release-only feature を有効化せず、OS keyring に触れない。
+   `legacy-keyring-migration` 付き・`licensing` なし、MCP を `licensing` なしで build し、
+   `pnpm napi:verify:release` が capability（`licensing` は false、`legacyKeyringMigration` は
+   true）、認証無効の DTO、`license.json` を作らないことを package 前に検証する。通常の
+   dev N-API は release-only feature を有効化せず、OS keyring に触れない。
 6. **Windows shell 移行（実装済み）**: release workflow は SHA-256 固定の最終公開 v0.10.4
    installer を Windows runner へ導入し、Tauri updater と同じ `/P /R /UPDATE /ARGS` で Electron
    NSIS を起動する。旧 exe/registry の消滅、新 uninstall 登録が1件だけであること、shortcut、

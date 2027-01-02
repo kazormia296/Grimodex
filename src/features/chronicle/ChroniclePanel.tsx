@@ -40,7 +40,9 @@ import {
   uiRemoveEventRelation,
   uiSetEventParticipants,
   uiLinkSceneEvent,
+  uiSetSceneEventKind,
   uiUnlinkSceneEvent,
+  type SceneEventLink,
 } from "@/features/agent-writes/event";
 import {
   uiMutateChronicleBulk,
@@ -56,7 +58,10 @@ import type { SceneLinkMode } from "./SceneLinkField";
 import { directCauses, directEffects } from "./causalTraversal";
 import { findCausalityConflicts, causalIssueEventIds } from "./eventCausality";
 import { findTwoPlacesConflicts, twoPlacesEventIds } from "./twoPlaces";
-import { effectiveDays } from "./chronicleAxis";
+import {
+  effectiveDays,
+  undatedEventIds as getUndatedEventIds,
+} from "./chronicleAxis";
 import {
   buildChronicleWorldGeometry,
   projectChronicleWorldGeometry,
@@ -92,6 +97,17 @@ import type { MarkerEvent } from "./EventMarker";
 import { ChronicleViewport } from "./ChronicleViewport";
 import { ChronicleToolbar } from "./ChronicleToolbar";
 import { ChronicleInspector } from "./ChronicleInspector";
+import { ChronicleTemporalView } from "./ChronicleTemporalView";
+import { ChronicleAuthorOrders } from "./ChronicleAuthorOrders";
+import { useChronicleAuthorOrders } from "./useChronicleAuthorOrders";
+import { CHRONICLE_TEMPORAL_VIEW_ENABLED } from "./chronicleTemporalViewFlag";
+import {
+  buildChronicleSceneOrder,
+  buildChronicleTemporalViewModel,
+  findChronicleAuthorOrderConflicts,
+  initialChronicleTemporalViewMode,
+  resolveChronicleTemporalMode,
+} from "./chronicleTemporalViewModel";
 import {
   ChronicleEventList,
   type ChronicleEventListItem,
@@ -179,6 +195,32 @@ function rollbackOptimisticEventPatch(
   // successful write that completed while it was pending.
   restored.version = Math.max(current.version, before.version);
   return restored;
+}
+
+function isEventDateClear(patch: Partial<EventRow>) {
+  return (
+    patch.startTime === null &&
+    patch.startMinute === null &&
+    patch.startGranularity === "none" &&
+    patch.endTime === null &&
+    patch.endMinute === null &&
+    patch.endGranularity === "none"
+  );
+}
+
+async function clearChronicleEventDate(eventId: string, baseVersion: number) {
+  const { eventResults } = await uiMutateChronicleBulk([
+    { kind: "eventClearDate", eventId, baseVersion },
+  ]);
+  const [result] = eventResults;
+  if (
+    result?.kind !== "eventClearDate" ||
+    result.eventId !== eventId ||
+    result.version == null
+  ) {
+    throw new Error(`Chronicle date clear returned no version: ${eventId}`);
+  }
+  return { version: result.version };
 }
 
 function absoluteChronicleDateFields(
@@ -383,18 +425,20 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             input.baseVersion,
             async (baseVersion) => {
               options?.onBaseVersion?.(baseVersion);
-              const result = await uiUpdateEvent(
-                {
-                  ...(input as Parameters<typeof uiUpdateEvent>[0]),
-                  baseVersion,
-                },
-                options?.preexistingDraft === true
-                  ? {
-                      suppressDocumentNotification: true,
-                      preexistingDraft: true,
-                    }
-                  : { suppressDocumentNotification: true },
-              );
+              const result = isEventDateClear(input)
+                ? await clearChronicleEventDate(input.eventId, baseVersion)
+                : await uiUpdateEvent(
+                    {
+                      ...(input as Parameters<typeof uiUpdateEvent>[0]),
+                      baseVersion,
+                    },
+                    options?.preexistingDraft === true
+                      ? {
+                          suppressDocumentNotification: true,
+                          preexistingDraft: true,
+                        }
+                      : { suppressDocumentNotification: true },
+                  );
               announcePersistedBinding(
                 { kind: "chronicle-event", id: input.eventId },
                 documentVersionOriginRef.current,
@@ -525,6 +569,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     setEvents,
     sceneLinks,
     relations,
+    temporal,
     participants,
     snapshotScopeKey,
     requestGeneration,
@@ -535,6 +580,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   } = useChronicleQuery({
     scope: chronicleScope,
     enabled: isActive && workspaceReady,
+    nodes,
     reloadKey,
     revisionCounter,
     onScopeChanged: resetProjectTransientState,
@@ -543,6 +589,24 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   });
   const chronicleSnapshotOwned =
     scopeKey !== null && snapshotScopeKey === scopeKey;
+  const [temporalModeState, setTemporalModeState] = useState<{
+    scopeKey: string | null;
+    mode: "date" | "beforeAfter";
+  } | null>(null);
+  const temporalViewMode =
+    temporalModeState?.scopeKey === scopeKey ? temporalModeState.mode : null;
+  const initialTemporalMode = initialChronicleTemporalViewMode(temporal.inputs);
+  useEffect(() => {
+    setTemporalModeState((current) =>
+      resolveChronicleTemporalMode(current, scopeKey, temporal.inputs),
+    );
+  }, [scopeKey, temporal.inputs]);
+  const setTemporalViewMode = useCallback(
+    (mode: "date" | "beforeAfter") => {
+      setTemporalModeState({ scopeKey, mode });
+    },
+    [scopeKey],
+  );
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
   // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
@@ -840,6 +904,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     () => [...events, ...sceneEventRows],
     [events, sceneEventRows],
   );
+  const provisionalEventIds = useMemo(
+    () =>
+      new Set(
+        temporal.inputs?.events
+          .filter((event) => event.dateOrigin === "app-provisional")
+          .map((event) => event.eventId) ?? [],
+      ),
+    [temporal.inputs],
+  );
 
   // 整合チェックの scene 取り込み方針:
   // - 2か所同時 / 年齢 = scene-event も対象（POV人物+場所+日付/本文年齢語を持つため有効）。
@@ -926,6 +999,53 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   resetViewportForProjectRef.current = viewport.resetForProject;
   const { view, trackW, trackElRef, rulerLevelRef, setTrackW, applyView } =
     viewport;
+
+  const temporalViewEnabled =
+    CHRONICLE_TEMPORAL_VIEW_ENABLED && temporal.inputs !== null;
+  const activeTemporalViewMode = temporalViewMode ?? initialTemporalMode;
+  const notifyActionFailed = useCallback(() => {
+    toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+  }, [t]);
+  const authorOrders = useChronicleAuthorOrders(
+    chronicleScope,
+    temporalViewEnabled,
+    temporal,
+    notifyActionFailed,
+  );
+  const authorOrderConflicts = useMemo(
+    () =>
+      temporalViewEnabled &&
+      activeTemporalViewMode === "beforeAfter" &&
+      temporal.inputs &&
+      authorOrders.orders?.length
+        ? findChronicleAuthorOrderConflicts(
+            temporal.inputs,
+            relations,
+            cal,
+            authorOrders.orders,
+          )
+        : new Set<string>(),
+    [
+      activeTemporalViewMode,
+      cal,
+      relations,
+      temporal.inputs,
+      temporalViewEnabled,
+      authorOrders.orders,
+    ],
+  );
+  const temporalLayout = useMemo(
+    () =>
+      temporalViewEnabled && temporal.inputs
+        ? buildChronicleTemporalViewModel(
+            temporal.inputs,
+            relations,
+            cal,
+            authorOrders.orders ?? [],
+          )
+        : null,
+    [cal, relations, temporal.inputs, temporalViewEnabled, authorOrders.orders],
+  );
 
   // 参加者（追加レーン所属）の eventId → codexId[]。
   const participantsByEvent = useMemo(() => {
@@ -1030,6 +1150,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       return out;
     });
   }, [renderEvents, entries, eff, scenedEventIds, participantsByEvent]);
+
+  const undatedEventIds = useMemo(
+    () => new Set(getUndatedEventIds(renderEvents)),
+    [renderEvents],
+  );
 
   const causalPairs = useMemo(
     () => causalConflictPairSet(causalConflicts),
@@ -1217,19 +1342,35 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     if (ids.length === 0) return;
     const id = ids[0];
     setSelectedEventId(id);
+    if (temporalViewEnabled && activeTemporalViewMode === "beforeAfter") return;
     const ed = eff.byId.get(id);
     if (ed) centerOnDay(ed.startDay);
-  }, [issueIds, eff, centerOnDay, setSelectedEventId]);
+  }, [
+    issueIds,
+    eff,
+    centerOnDay,
+    setSelectedEventId,
+    temporalViewEnabled,
+    activeTemporalViewMode,
+  ]);
 
   // 一覧クリック＝ナビゲーション（選択＋当該イベントをビュー中央へ寄せる）。
   // 暦軸/並び順どちらのモードでも ed.startDay へ寄せる（handleGotoConflict と同じ挙動）。
   const handleGotoEvent = useCallback(
     (id: string) => {
       setSelectedEventId(id);
+      if (temporalViewEnabled && activeTemporalViewMode === "beforeAfter")
+        return;
       const ed = eff.byId.get(id);
       if (ed) centerOnDay(ed.startDay);
     },
-    [eff, centerOnDay, setSelectedEventId],
+    [
+      eff,
+      centerOnDay,
+      setSelectedEventId,
+      temporalViewEnabled,
+      activeTemporalViewMode,
+    ],
   );
 
   // コンテキスト「原因/結果を選択」: 1 世代上/下（複数可）を選択し先頭へスクロール。
@@ -1321,7 +1462,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [rulerLevelRef],
   );
 
-  // 新しい出来事には常に日時を入れる（CED/1 の N5）。選んだ位置、ビュー中央、
+  // 日付表示では選んだ位置、ビュー中央の順で日時を決める。
   // どちらも無ければ年表と場面の最も後の日の翌日（確度は「不明」）。
   const createDatePatch = useCallback(
     (selectedDay: number | null) => {
@@ -1345,7 +1486,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [defaultCreateDay, createTimePatch, nodes, projectId],
   );
 
-  // 新規作成は「選択中の位置」（空白クリック/ダブルクリック由来）、無ければビュー中央へ置く。
   const handleAdd = useCallback(async () => {
     if (!projectId || creating) return;
     setCreating(true);
@@ -1359,7 +1499,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           title: t("chronicle.newEvent", "新しいイベント"),
           ...(primaryCodexId ? { primaryCodexId } : {}),
           ...(laneGroup ? { laneGroup } : {}),
-          ...createDatePatch(st.selectedDay),
+          // 前後表示の「追加」は日付を入れない。
+          ...(temporalViewEnabled && activeTemporalViewMode === "beforeAfter"
+            ? {}
+            : createDatePatch(st.selectedDay)),
         },
         chronicleCommandPorts,
       );
@@ -1378,6 +1521,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     setSelectedPosition,
     createDatePatch,
     chronicleCommandPorts,
+    temporalViewEnabled,
+    activeTemporalViewMode,
   ]);
 
   // id 指定の楽観パッチ（ドラッグ移動/伸縮/キーボード nudge で使う。handlePatch は選択中専用）。
@@ -2027,7 +2172,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         }
         return;
       }
-      return patchRealEvent(id, patch, options);
+      return patchRealEvent(
+        id,
+        isEventDateClear(patch) ? { ...patch, precision: "unknown" } : patch,
+        options,
+      );
     },
     [selected, projectId, t, chronicleCommandPorts, patchRealEvent],
   );
@@ -2260,6 +2409,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     },
     [selected, projectId, t, chronicleCommandPorts],
   );
+  const handleSetSceneKind = useCallback(
+    async (sceneId: string, kind: SceneEventLink["kind"]) => {
+      if (!selected || !projectId || isSceneEventId(selected.id)) return;
+      try {
+        await uiSetSceneEventKind(sceneId, selected.id, kind);
+      } catch {
+        toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+      }
+    },
+    [selected, projectId, t],
+  );
   const handleUnlinkScene = useCallback(
     async (sceneId: string) => {
       if (!selected || !projectId || isSceneEventId(selected.id)) return;
@@ -2304,6 +2464,32 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
 
   const n = renderEvents.length;
+  const beforeAfterLayout =
+    temporalViewEnabled && activeTemporalViewMode === "beforeAfter"
+      ? temporalLayout
+      : null;
+  const sceneOrder = useMemo(
+    () =>
+      beforeAfterLayout && temporal.inputs
+        ? buildChronicleSceneOrder(temporal.inputs, nodes)
+        : undefined,
+    [beforeAfterLayout, temporal.inputs, nodes],
+  );
+  // 出来事が無くても、登録した組や選べる場面があれば前後表示を出す。
+  const beforeAfterHasContent =
+    beforeAfterLayout !== null &&
+    ((authorOrders.orders?.length ?? 0) > 0 ||
+      authorOrders.loadFailed ||
+      (sceneOrder?.visible.length ?? 0) > 0 ||
+      authorRevealScenes.length > 1);
+  const emptyChronicle = (
+    <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
+      {t(
+        "chronicle.empty",
+        "イベントがまだありません。「追加」で作成できます。",
+      )}
+    </div>
+  );
 
   // ── ステータスバー（縦ライン位置＝ルーラー解像度依存 / 選択イベント開始終了＝設定解像度依存）──
   const rulerLevel = layout.ticks.level;
@@ -2400,6 +2586,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         onToggleInspector={() => setShowInspector((s) => !s)}
         onSetDensity={setDensity}
         onToggleLabels={() => setLabelsOn((s) => !s)}
+        temporalViewEnabled={temporalViewEnabled}
+        temporalViewMode={activeTemporalViewMode}
+        onSetTemporalViewMode={setTemporalViewMode}
       />
 
       {queryError && (
@@ -2472,12 +2661,34 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
             {t("chronicle.loadFailed", "年表を読み込めませんでした。")}
           </div>
-        ) : n === 0 ? (
-          <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
-            {t(
-              "chronicle.empty",
-              "イベントがまだありません。「追加」で作成できます。",
-            )}
+        ) : n === 0 && !beforeAfterHasContent ? (
+          emptyChronicle
+        ) : beforeAfterLayout ? (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <ChronicleTemporalView
+              key={`temporal:${scopeKey}`}
+              events={renderEvents}
+              provisionalEventIds={provisionalEventIds}
+              layout={beforeAfterLayout}
+              lanes={lanes}
+              selectedEventId={selectedEventId}
+              onSelectEvent={handleSelectEvent}
+              showEdges={showEdges}
+              sceneOrder={sceneOrder}
+              updateStoryTime={
+                chronicleInteractive && !locked ? updateStoryTime : undefined
+              }
+              empty={emptyChronicle}
+            />
+            <ChronicleAuthorOrders
+              key={scopeKey}
+              state={authorOrders}
+              events={events}
+              scenes={authorRevealScenes}
+              sceneTitles={new Map(scenes.map(({ id, title }) => [id, title]))}
+              conflictIds={authorOrderConflicts}
+              disabled={!chronicleInteractive}
+            />
           </div>
         ) : (
           <ChronicleViewport
@@ -2490,6 +2701,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             trackElRef={trackElRef}
             layout={layout}
             eventsById={eventsById}
+            undatedEventIds={undatedEventIds}
             selectedEventId={selectedEventId}
             selectedIds={selectedIdSet}
             activeLaneKey={activeLaneKey}
@@ -2550,6 +2762,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               isScene={selectedIsScene}
               linkedSceneCount={selectedSceneIds.length}
               linkedSceneIds={selectedSceneIds}
+              linkedSceneLinks={
+                temporal.inputs?.events.find((e) => e.eventId === selected.id)
+                  ?.linkedSceneLinks
+              }
+              onSetSceneKind={handleSetSceneKind}
               onLinkScene={handleLinkScene}
               onUnlinkScene={handleUnlinkScene}
               onOpenScene={

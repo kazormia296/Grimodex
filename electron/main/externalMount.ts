@@ -35,14 +35,16 @@
  * - `.md` ファイルのみ追跡（dir 変化は `unlinkDir`/`addDir` を購読しないことで無視。
  *   Rust でも dir-only イベントは FE 側で no-op になるため観測等価）。
  */
-import { lstat, readlink, realpath, stat } from "node:fs/promises";
+import { lstat, readlink, realpath, rename, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { watch as chokidarWatch } from "chokidar";
 
-import type {
-  CommandArgs,
-  ShellCommandHandlers,
+import {
+  type CommandArgs,
+  ExternalMountWriteConflict,
+  requireExternalMountWriteArgs,
+  type ShellCommandHandlers,
 } from "../shared/ipcContract.js";
 import {
   atomicWriteText,
@@ -252,13 +254,30 @@ export class ExternalMountManager {
     rootId: string,
     relPath: string,
     content: string,
-  ): Promise<void> {
+    expectedContent?: string,
+  ): Promise<string> {
     const root = this.lookupCanonical(rootId);
     await this.assertPathStaysLocal(path.join(root, relPath));
     const abs = await resolveUnderRoot(root, relPath);
     // SF-1: 書込みの直前に、解決した最終 path を検査する。
     await this.assertFileReachable(abs);
-    await atomicWriteText(abs, content);
+    if (expectedContent === undefined) return atomicWriteText(abs, content);
+
+    const checkContent = async () => {
+      if ((await readTextFile(abs)) !== expectedContent) {
+        throw new ExternalMountWriteConflict("EXTERNAL_MOUNT_WRITE_CONFLICT");
+      }
+    };
+    // 既に異なるときは一時ファイルも作らない。待ち行列や再試行中の変更は差し替え直前に拾う。
+    await checkContent();
+    return atomicWriteText(abs, content, {
+      renameDeps: {
+        rename: async (from, to) => {
+          await checkContent();
+          await rename(from, to);
+        },
+      },
+    });
   }
 
   async fileMtime(rootId: string, relPath: string): Promise<string> {
@@ -576,12 +595,9 @@ export class ExternalMountManager {
           requireStr(args, "relPath", "external_mount_read_file"),
         ),
       external_mount_write_file: async (args: CommandArgs) => {
-        await this.writeFile(
-          requireStr(args, "rootId", "external_mount_write_file"),
-          requireStr(args, "relPath", "external_mount_write_file"),
-          requireStr(args, "content", "external_mount_write_file"),
-        );
-        return null;
+        const { rootId, relPath, content, expectedContent } =
+          requireExternalMountWriteArgs(args);
+        return this.writeFile(rootId, relPath, content, expectedContent);
       },
       external_mount_file_mtime: async (args: CommandArgs) =>
         this.fileMtime(

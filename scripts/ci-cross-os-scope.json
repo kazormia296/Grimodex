@@ -18,6 +18,8 @@
     "evals/nir1-capacity/**",
     "evals/fixtures/narrative/**",
     "policies/narrative/**",
+    "electron/shared/readDomain/lib/mentionSpanCases.json",
+    "electron/shared/readDomain/features/codex/aiPhaseModeFold.json",
     "src/db/generated/schema-contract.json",
     "scripts/schema-seed-ja.sql",
     "scripts/schema-seed-en.sql",
@@ -26,6 +28,7 @@
     "src/features/ai-policy/policyDecisionVector.v2.fixture.json",
     "src/features/codex/context/fixtures/reading-order-parity.json",
     "src/features/chronicle/fixtures/event-append-ordinals.json",
+    "src/application/narrative-extraction/sentMentionCases.json",
     "src-tauri/resources/sample_project/**"
   ]
 }

@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { loadSceneContent } from "./api";
+import { toast } from "sonner";
 
 const generate = vi.hoisted(() => vi.fn(async () => "生成されたあらすじ"));
 const update = vi.hoisted(() => vi.fn(async () => undefined));
@@ -28,7 +29,7 @@ vi.mock("sonner", () => ({
   toast: { error: vi.fn(), warning: vi.fn(), success: vi.fn() },
 }));
 vi.mock("./api", () => ({ loadSceneContent: vi.fn(async () => "本文") }));
-vi.mock("@/lib/prosemirror", () => ({ prosemirrorToText: () => "本文" }));
+vi.mock("@/lib/prosemirror", () => ({ prosemirrorToSceneText: () => "本文" }));
 vi.mock("@/features/chat/chatApi", () => ({
   generateSynopsisFromContent: generate,
 }));
@@ -166,6 +167,22 @@ describe("SynopsisArea AI generation and the AI policy", () => {
     fireEvent.click(overwrite);
     await Promise.resolve();
     expect(generate).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("shows only the refusal when the policy turns off before the send", async () => {
+    setPolicy(policy(true));
+    vi.mocked(toast.error).mockClear();
+    generate.mockImplementationOnce(async () => {
+      act(() => setPolicy(policy(false)));
+      throw new Error("blocked");
+    });
+    render(<SynopsisArea nodeId="s1" />);
+    fireEvent.click(generateButton() as HTMLElement);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    expect(toast.error).not.toHaveBeenCalledWith(
+      "tree.synopsis.generateFailed",
+    );
     expect(update).not.toHaveBeenCalled();
   });
 

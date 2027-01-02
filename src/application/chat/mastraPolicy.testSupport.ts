@@ -6,6 +6,7 @@ import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import * as chatApi from "@/features/chat/chatApi";
 import { useChatStore } from "@/features/chat/chatStore";
+import type { ChatSummary } from "@/features/chat/chatTypes";
 import * as context from "@/features/chat/contextBuilder";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import * as projectApi from "@/features/project/api";
@@ -127,7 +128,7 @@ export function prepare(
     id: `summary-${id}`,
     sessionId: id,
     summary: "previous",
-    sourceMessageIds: [],
+    sourceMessageIds: ["source"],
     generation: 3,
     sourceMsgCount: 1,
     createdAt,
@@ -140,13 +141,31 @@ export function prepare(
   const failure = vi.spyOn(support, "chatFailure");
   const toastError = vi.spyOn(toast, "error").mockReturnValue("test");
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
-  const list = vi.spyOn(chatApi, "listSummaries").mockResolvedValue([summary]);
-  vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(4);
-  vi.spyOn(chatApi, "addSummary").mockResolvedValue({
-    ...summary,
-    id: `next-${id}`,
-    generation: 4,
-  });
+  // DB と同じく、会話の ID で絞り、保存した要約を次の読取りで返す。
+  const saved: ChatSummary[] = [summary];
+  const list = vi
+    .spyOn(chatApi, "listSummaries")
+    .mockImplementation(async (sessionId) =>
+      saved.filter((row) => row.sessionId === sessionId),
+    );
+  vi.spyOn(chatApi, "listMessages").mockResolvedValue(
+    useChatStore.getState().messages,
+  );
+  vi.spyOn(chatApi, "addSummary").mockImplementation(
+    async (sessionId, text, sourceMessageIds) => {
+      const next = {
+        ...summary,
+        sessionId,
+        id: `next-${id}`,
+        summary: text,
+        sourceMessageIds,
+        sourceMsgCount: sourceMessageIds.length,
+        generation: 4,
+      };
+      saved.push(next);
+      return next;
+    },
+  );
   vi.spyOn(chatApi, "markMessagesSummarized").mockResolvedValue(undefined);
   const summarize = vi
     .spyOn(chatApi, "sendChatMessageWithThinking")

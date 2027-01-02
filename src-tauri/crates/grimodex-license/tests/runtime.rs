@@ -218,7 +218,9 @@ fn get_is_idempotent_on_the_same_local_day() {
     let runtime = runtime(&dir);
 
     let first = get_license_state(&runtime).expect("first get");
-    let second = get_license_state(&runtime).expect("second get");
+    let second =
+        grimodex_license::get_license_state_with_prior_activation(&runtime).expect("second get");
+    assert_eq!(first, second);
     let file = read(runtime.path());
 
     assert_eq!(first.status, "trial");

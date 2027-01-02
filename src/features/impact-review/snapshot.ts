@@ -22,7 +22,7 @@ import {
 } from "@/db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
-import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { parseAliases } from "@/features/codex/codexMatcher";
 import type { CodexSnapshot, CodexSnapshotDetail, PhaseSnapshot } from "./diff";
@@ -31,6 +31,7 @@ import type { SqliteSourceRevisionGuard } from "@/features/post-effect/types";
 
 export interface CodexSnapshotResult {
   snapshot: CodexSnapshot;
+  includedDetails: ReadonlyMap<string, string>;
   summaryUnreadable: boolean;
   unreadablePhaseSummaryIds: ReadonlySet<string>;
   projectId: string;
@@ -46,6 +47,20 @@ export interface CodexSnapshotResult {
 type SnapshotRowKind = "entry" | "detail" | "phase" | "phase-detail";
 const nullText = sql<string | null>`NULL`;
 const missingFieldType = nullText.as("detail_field_type");
+
+function parseIncludedDetails(json: string | null): Map<string, string> {
+  try {
+    const details: unknown = JSON.parse(json ?? "{}");
+    return details !== null &&
+      typeof details === "object" &&
+      !Array.isArray(details) &&
+      Object.values(details).every((name) => typeof name === "string")
+      ? new Map(Object.entries(details))
+      : new Map();
+  } catch {
+    return new Map();
+  }
+}
 
 function rowKind(kind: SnapshotRowKind) {
   return sql<SnapshotRowKind>`${kind}`;
@@ -89,6 +104,11 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
+      includedDetails: sql<string | null>`(
+        SELECT json_group_object(d.id, d.name) FROM ${codexDetailDefinitions} d
+        WHERE d.project_id = codex_entries.project_id
+          AND d.type_slug = codex_entries.type AND d.include_in_context = 1
+      )`.as("included_details"),
     })
     .from(codexEntries)
     .where(eq(codexEntries.id, entryId));
@@ -117,12 +137,16 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
+      includedDetails: nullText,
     })
     .from(codexDetailValues)
+    .innerJoin(codexEntries, eq(codexDetailValues.entryId, codexEntries.id))
     .innerJoin(
       codexDetailDefinitions,
       and(
         eq(codexDetailValues.definitionId, codexDetailDefinitions.id),
+        eq(codexDetailDefinitions.projectId, codexEntries.projectId),
+        eq(codexDetailDefinitions.typeSlug, codexEntries.type),
         eq(codexDetailDefinitions.includeInContext, 1),
       ),
     )
@@ -154,6 +178,7 @@ export async function buildCodexSnapshot(
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
       fieldType: missingFieldType,
+      includedDetails: nullText,
     })
     .from(codexEntryPhases)
     .where(eq(codexEntryPhases.entryId, entryId));
@@ -182,16 +207,20 @@ export async function buildCodexSnapshot(
       phaseDetailName: sql<string | null>`${codexDetailDefinitions.name}`,
       phaseDetailValue: sql<string | null>`${codexPhaseDetailOverrides.value}`,
       fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
+      includedDetails: nullText,
     })
     .from(codexPhaseDetailOverrides)
     .innerJoin(
       codexEntryPhases,
       eq(codexPhaseDetailOverrides.phaseId, codexEntryPhases.id),
     )
+    .innerJoin(codexEntries, eq(codexEntryPhases.entryId, codexEntries.id))
     .innerJoin(
       codexDetailDefinitions,
       and(
         eq(codexPhaseDetailOverrides.definitionId, codexDetailDefinitions.id),
+        eq(codexDetailDefinitions.projectId, codexEntries.projectId),
+        eq(codexDetailDefinitions.typeSlug, codexEntries.type),
         eq(codexDetailDefinitions.includeInContext, 1),
       ),
     )
@@ -225,11 +254,14 @@ export async function buildCodexSnapshot(
     ) {
       return [];
     }
-    const value = detailValueToPlainText(row.detailValue);
+    const value = detailValueToPlainText(row.detailValue, {
+      includeRuby: false,
+    });
     return value.trim() === ""
       ? []
       : [
           {
+            definitionId: row.detailId,
             name: row.detailName,
             value,
             fieldType: row.fieldType ?? undefined,
@@ -274,9 +306,12 @@ export async function buildCodexSnapshot(
     }
     const phase = phaseRows.get(row.phaseId);
     if (!phase) continue;
-    const value = detailValueToPlainText(row.phaseDetailValue);
+    const value = detailValueToPlainText(row.phaseDetailValue, {
+      includeRuby: false,
+    });
     if (value.trim() !== "") {
       phase.details.push({
+        definitionId: row.phaseDetailId,
         name: row.phaseDetailName,
         value,
         fieldType: row.fieldType ?? undefined,
@@ -295,7 +330,7 @@ export async function buildCodexSnapshot(
   const phases: PhaseSnapshot[] = [...phaseRows].flatMap(([phaseId, phase]) => {
     const summary = summaryPlainOrNull(phase.summary ?? null);
     const contentPlain =
-      phase.content !== null ? extractPlainText(phase.content) : null;
+      phase.content !== null ? extractTextNodesOnly(phase.content) : null;
     const hasOverride =
       (summary !== null && summary.trim() !== "") ||
       (contentPlain !== null && contentPlain.trim() !== "") ||
@@ -317,7 +352,7 @@ export async function buildCodexSnapshot(
     name: entry.entryName,
     aliases: parseAliases(entry.aliases),
     summary: summaryPlain(entry.summary ?? ""),
-    contentPlain: extractPlainText(entry.content),
+    contentPlain: extractTextNodesOnly(entry.content),
     details,
     phases,
     visibilityProvenanceVersion: 1,
@@ -327,6 +362,7 @@ export async function buildCodexSnapshot(
 
   return {
     snapshot,
+    includedDetails: parseIncludedDetails(entry.includedDetails),
     summaryUnreadable: summaryForAi(entry.summary).unreadable,
     unreadablePhaseSummaryIds,
     projectId: entry.projectId,

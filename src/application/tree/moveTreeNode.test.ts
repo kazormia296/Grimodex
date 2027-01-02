@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { moveTreeNode, type MoveTreeNodePorts } from "./moveTreeNode";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
-import { cmpKeys } from "@/features/tree/fractionalIndex";
+import { cmpKeys, generateKeyBetween } from "@/features/tree/fractionalIndex";
 
 function node(id: string, sortOrder: string): TreeNodeData {
   return {
@@ -49,7 +49,86 @@ function harness(nodes: TreeNodeData[]): MoveTreeNodePorts & {
   };
 }
 
+const fromFolder = (): TreeNodeData => ({
+  ...node("from", "a0"),
+  nodeType: "folder",
+});
+
 describe("moveTreeNode", () => {
+  it.each([
+    ["移動先の兄弟と同じ鍵", "a0"],
+    ["使えない鍵", "02.md"],
+  ])("取り消しで%sは書き戻さず、元の順に並べる", async (_label, old) => {
+    const inParent = (id: string, sortOrder: string): TreeNodeData => ({
+      ...node(id, sortOrder),
+      parentId: "from",
+    });
+    // 使えない鍵は、移動の前にファイルと結び付いていた項目だけ採番し直す。
+    const moved: TreeNodeData = {
+      ...inParent("moved", old),
+      ...(old === "a0" ? {} : { sourceUri: "external-root://r/02.md" }),
+    };
+    const before =
+      old === "a0" ? inParent("first", "Zz") : inParent("first", "01.md");
+    const after =
+      old === "a0" ? inParent("last", "a1") : inParent("last", "03.md");
+    const ports = harness([fromFolder(), before, moved, after]);
+    await moveTreeNode("moved", null, undefined, ports);
+    // 移動した後に、元の兄弟の鍵が付け直される。
+    ports.applyNodes(
+      ports
+        .getNodes()
+        .map((n) =>
+          n.id === "first"
+            ? { ...n, sortOrder: "a0" }
+            : n.id === "last"
+              ? { ...n, sortOrder: "a1" }
+              : { ...n, sourceUri: null },
+        ),
+    );
+    await ports.history[0]!.undo();
+    const siblings = ports
+      .getNodes()
+      .filter((n) => n.parentId === "from")
+      .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder));
+    expect(siblings.map((n) => n.id)).toEqual(["first", "moved", "last"]);
+    const key = siblings[1]!.sortOrder;
+    expect(key).not.toBe(old);
+    expect(ports.persist).toHaveBeenLastCalledWith("moved", {
+      parentId: "from",
+      sortOrder: key,
+    });
+  });
+
+  it("外部フォルダと関係のない項目は、使えない形の鍵もそのまま書き戻す", async () => {
+    const ports = harness([
+      fromFolder(),
+      { ...node("first", "a0"), parentId: "from" },
+      { ...node("moved", "z0"), parentId: "from" },
+    ]);
+    await moveTreeNode("moved", null, undefined, ports);
+    await ports.history[0]!.undo();
+    expect(ports.persist).toHaveBeenLastCalledWith("moved", {
+      parentId: "from",
+      sortOrder: "z0",
+    });
+  });
+
+  it("監視中のファイルの場面は取り消しで元の鍵を書き戻す", async () => {
+    const linked: TreeNodeData = {
+      ...node("moved", "b.md"),
+      parentId: "from",
+      sourceUri: "external-root://r/b.md",
+    };
+    const ports = harness([fromFolder(), linked]);
+    await moveTreeNode("moved", null, undefined, ports);
+    await ports.history[0]!.undo();
+    expect(ports.persist).toHaveBeenLastCalledWith("moved", {
+      parentId: "from",
+      sortOrder: "b.md",
+    });
+  });
+
   it("移動を確定し、取り消しとやり直しの順を保つ", async () => {
     const ports = harness([node("a", "a0"), node("b", "a1")]);
 
@@ -77,6 +156,55 @@ describe("moveTreeNode", () => {
         "a0",
       ),
     ).toBe(-1);
+  });
+
+  // 保存側は、希望する値が同じ親で使われていれば、次に大きい値との間の値で保存する。
+  // store は保存された値を並びに使う。
+  it.each(["z", "a", "m", "tail"])("orders %s as stored", async (id) => {
+    const initial = [
+      node("z", "a1"),
+      node("a", "a1G"),
+      node("m", "a1O"),
+      node("tail", "a1V"),
+      node("next", "a2"),
+    ];
+    const ports = harness(initial);
+    const saved = new Map(initial.map((entry) => [entry.id, entry.sortOrder]));
+    vi.mocked(ports.persist).mockImplementation(async (target, patch) => {
+      const used = [...saved]
+        .filter(([other]) => other !== target)
+        .map(([, key]) => key)
+        .sort(cmpKeys);
+      const wanted = patch.sortOrder;
+      const next = used.find((key) => cmpKeys(key, wanted) > 0) ?? null;
+      const sortOrder = used.includes(wanted)
+        ? generateKeyBetween(wanted, next)
+        : wanted;
+      saved.set(target, sortOrder);
+      return { sortOrder };
+    });
+    const order = () =>
+      [...ports.currentNodes]
+        .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder))
+        .map((entry) => entry.id);
+    const storedOrder = () =>
+      [...saved].sort((a, b) => cmpKeys(a[1], b[1])).map(([key]) => key);
+    const shown = () =>
+      ports.currentNodes.find((entry) => entry.id === id)!.sortOrder;
+    const original = ["z", "a", "m", "tail", "next"];
+    expect(order()).toEqual(original);
+    await moveTreeNode(id, null, undefined, ports);
+    const moved = order();
+    expect(moved).toEqual([...original.filter((item) => item !== id), id]);
+    expect(storedOrder()).toEqual(moved);
+    await ports.history[0]!.undo();
+    expect(storedOrder()).toEqual(original);
+    expect(order()).toEqual(original);
+    expect(shown()).toBe(saved.get(id));
+    await ports.history[0]!.redo();
+    expect(order()).toEqual(moved);
+    expect(storedOrder()).toEqual(moved);
+    expect(shown()).toBe(saved.get(id));
   });
 
   it("passes null parent ids through to persistence", async () => {

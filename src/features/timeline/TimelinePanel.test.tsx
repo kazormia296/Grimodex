@@ -1,13 +1,19 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { toast } from "sonner";
 import { render, act, fireEvent } from "@testing-library/react";
 import { TimelinePanel } from "./TimelinePanel";
 import { useTimelineStore } from "./timelineStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { getDefaultStore } from "jotai";
+import { selectionAtom } from "./TimelinePlanShelf";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+vi.mock("sonner", () => ({
+  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
 
 const mockDeleteNodes = vi.fn();
 const mockOpenPinned = vi.fn();
@@ -891,6 +897,113 @@ describe("TimelinePanel – arrow key navigation (#3)", () => {
     expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s1"]);
   });
 
+  it("道具の釦に焦点がある時も左右キーで場面が移る", () => {
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    const { getByTestId } = render(<TimelinePanel />);
+    const button = getByTestId("timeline-panel").querySelector("button");
+    expect(button).not.toBeNull();
+    act(() => {
+      button!.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s2"]);
+  });
+
+  it("予定を選んだまま道具の釦で Delete を押しても、筋は削除されない", () => {
+    const before = usePlotThreadStore.getState();
+    const deleteThread = vi.fn(async () => {});
+    try {
+      usePlotThreadStore.setState({
+        plansReadable: true,
+        threads: [
+          {
+            id: "t1",
+            name: "旅",
+            projectId: "default-project",
+            color: "#2563eb",
+            description: null,
+            sortOrder: "a0",
+            startNodeId: null,
+            endNodeId: null,
+            version: 0,
+            createdAt: "",
+            updatedAt: "",
+          },
+        ] as never,
+        links: [],
+        branches: [],
+        plans: [
+          {
+            id: "p1",
+            threadId: "t1",
+            note: "案",
+            phaseType: null,
+            afterNodeId: null,
+            sortOrder: "a0",
+            version: 0,
+            createdAt: "",
+            updatedAt: "",
+          },
+        ] as never,
+        deleteThread,
+      } as never);
+      useTimelineStore.setState({
+        selectedNodeIds: ["s1"],
+        selectedPlotThreadId: "t1",
+      });
+      getDefaultStore().set(selectionAtom, {
+        id: "p1",
+        generation: useTimelineStore.getState().selectionGen,
+        confirming: false,
+      });
+      const { getByTestId } = render(<TimelinePanel />);
+      const tool = getByTestId("timeline-panel").querySelector("button");
+      act(() => {
+        tool!.focus();
+      });
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
+        );
+      });
+      expect(deleteThread).not.toHaveBeenCalled();
+    } finally {
+      getDefaultStore().set(selectionAtom, null);
+      usePlotThreadStore.setState({
+        threads: before.threads,
+        links: before.links,
+        branches: before.branches,
+        plans: before.plans,
+        plansReadable: before.plansReadable,
+        deleteThread: before.deleteThread,
+      });
+    }
+  });
+
+  it("幅の Splitter（role=separator）に焦点がある時は左右キーで場面が移らない", () => {
+    useTimelineStore.setState({ selectedNodeIds: ["s1"] });
+    const { getByTestId } = render(<TimelinePanel />);
+    const panel = getByTestId("timeline-panel");
+    const separator = document.createElement("div");
+    separator.setAttribute("role", "separator");
+    separator.tabIndex = 0;
+    panel.appendChild(separator);
+    act(() => {
+      separator.focus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+    });
+    expect(useTimelineStore.getState().selectedNodeIds).toEqual(["s1"]);
+    separator.remove();
+  });
+
   it("ArrowRight with no selection selects first scene", () => {
     const { getByTestId } = render(<TimelinePanel />);
     act(() => {
@@ -1316,5 +1429,111 @@ describe("TimelinePanel – Ctrl+矢印パン（ホイール/中ボタンのキ�
     panKey("ArrowRight");
     expect(viewport.scrollLeft).toBe(200);
     panel.removeChild(input);
+  });
+});
+
+describe("TimelinePanel – スレッド削除の失敗の知らせ", () => {
+  const DELETE_FAILED =
+    "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。";
+
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function pressDelete(): void {
+    act(() => {
+      getTestPanelFocus();
+    });
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Delete", bubbles: true }),
+      );
+    });
+  }
+  function getTestPanelFocus(): void {
+    document
+      .querySelector<HTMLElement>('[data-testid="timeline-panel"]')
+      ?.focus();
+  }
+
+  beforeEach(() => {
+    vi.mocked(toast.error).mockClear();
+  });
+
+  it("マーカーの無いスレッドの Delete が失敗したら、知らせを 1 回出し、選択を残す", async () => {
+    const threadSpy = vi
+      .spyOn(usePlotThreadStore.getState(), "deleteThread")
+      .mockRejectedValue(new Error("refused"));
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      showThreads: true,
+      selectedPlotThreadId: "t1",
+      selectedPlotLinkId: null,
+    });
+    render(<TimelinePanel />);
+    pressDelete();
+    await flush();
+    expect(threadSpy).toHaveBeenCalledWith("t1");
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(DELETE_FAILED);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
+    threadSpy.mockRestore();
+  });
+
+  it("マーカーの無いスレッドの Delete が成功したら、知らせを出さない", async () => {
+    const threadSpy = vi
+      .spyOn(usePlotThreadStore.getState(), "deleteThread")
+      .mockResolvedValue(undefined);
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      showThreads: true,
+      selectedPlotThreadId: "t1",
+      selectedPlotLinkId: null,
+    });
+    render(<TimelinePanel />);
+    pressDelete();
+    await flush();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBeNull();
+    threadSpy.mockRestore();
+  });
+
+  it("マーカーのあるスレッドの確認から「削除する」が失敗したら、知らせを 1 回出し、選択を残す", async () => {
+    const threadSpy = vi
+      .spyOn(usePlotThreadStore.getState(), "deleteThread")
+      .mockRejectedValue(new Error("refused"));
+    usePlotThreadStore.setState({
+      links: [
+        {
+          id: "l1",
+          threadId: "t1",
+          nodeId: "scene-x",
+          phaseType: "introduce",
+          note: null,
+          sortOrder: null,
+          semanticKey: "",
+          version: 0,
+        },
+      ] as never,
+    });
+    useTimelineStore.setState({
+      selectedNodeIds: [],
+      showThreads: true,
+      selectedPlotThreadId: "t1",
+      selectedPlotLinkId: null,
+    });
+    const { getByText } = render(<TimelinePanel />);
+    pressDelete();
+    await flush();
+    fireEvent.click(getByText("削除する"));
+    await flush();
+    expect(threadSpy).toHaveBeenCalledWith("t1");
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(DELETE_FAILED);
+    expect(useTimelineStore.getState().selectedPlotThreadId).toBe("t1");
+    threadSpy.mockRestore();
+    usePlotThreadStore.setState({ links: [] });
   });
 });

@@ -10,6 +10,10 @@ import type {
 } from "@/features/chat/types";
 import { BROWSER_DIRECT_AI_PROVIDERS } from "@/features/chat/browserProviderPolicy";
 import {
+  classifyStreamEnd,
+  hasStreamStopReason,
+} from "../../electron/shared/chatStreamEnd";
+import {
   AINOVERIST_BASE_URL,
   AINOVERIST_MODEL_CAPS,
   AINOVERIST_V1_BASE_URL,
@@ -155,7 +159,7 @@ export interface BrowserAiRequest {
 export type BrowserAiCompletion = AgentLLMResponse;
 
 export interface BrowserAiStreamDone {
-  stopReason: AgentLLMResponse["stopReason"] | "stopped";
+  stopReason: string;
   inputTokens?: number;
   outputTokens?: number;
   /** Internal transport evidence used when abort races provider completion. */
@@ -786,11 +790,11 @@ function isAiNovelistLegacy(request: {
 
 function parseAiNovelistLegacyResponse(
   result: Record<string, unknown>,
-): BrowserAiCompletion {
+): BrowserAiStreamDone & { blocks: ResponseBlock[] } {
   const data = result.data;
   let content = "";
   let usage: Record<string, unknown> = {};
-  let stopReason: AgentLLMResponse["stopReason"] = "end_turn";
+  let stopReason = "end_turn";
   if (Array.isArray(data)) {
     content = typeof data[0] === "string" ? data[0] : "";
   } else if (typeof data === "string") {
@@ -805,7 +809,8 @@ function parseAiNovelistLegacyResponse(
     content =
       choiceText ||
       (typeof object["0"] === "string" ? (object["0"] as string) : "");
-    stopReason = normalizeStopReason(first.finish_reason);
+    if (first.finish_reason != null)
+      stopReason = normalizeStreamStopReason(first.finish_reason);
     usage =
       object.usage && typeof object.usage === "object"
         ? (object.usage as Record<string, unknown>)
@@ -845,18 +850,25 @@ function requireBrowserAiRequest(request: BrowserAiRequest): void {
   }
 }
 
-function normalizeStopReason(value: unknown): AgentLLMResponse["stopReason"] {
-  if (value === "tool_use" || value === "tool_calls") return "tool_use";
-  if (value === "max_tokens" || value === "length") return "max_tokens";
-  return "end_turn";
+// 再生成の置き換えを判断するまで、未知の終了理由を end_turn に丸めない。
+function normalizeStreamStopReason(value: unknown): string {
+  if (value === "stop") return "end_turn";
+  if (value === "tool_calls") return "tool_use";
+  if (value === "length") return "max_tokens";
+  return typeof value === "string" ? value : "other";
 }
 
-export async function completeBrowserAiRequest(
+function normalizeStopReason(value: unknown): AgentLLMResponse["stopReason"] {
+  const reason = normalizeStreamStopReason(value);
+  return reason === "tool_use" || reason === "max_tokens" ? reason : "end_turn";
+}
+
+async function fetchBrowserAiCompletion(
   request: BrowserAiRequest,
-  signal?: AbortSignal,
-  onEffectiveRequest?: BrowserAiEffectiveRequestObserver,
-  receiptKind: BrowserAiEffectiveRequestKind = "single",
-): Promise<BrowserAiCompletion> {
+  signal: AbortSignal | undefined,
+  onEffectiveRequest: BrowserAiEffectiveRequestObserver | undefined,
+  receiptKind: BrowserAiEffectiveRequestKind,
+): Promise<Record<string, unknown>> {
   requireBrowserAiRequest(request);
   const headers = buildHeaders(request.provider, request.apiKey ?? "");
   const url = chatEndpoint(request.provider, request);
@@ -885,10 +897,27 @@ export async function completeBrowserAiRequest(
     throw createHttpFailure("AI request failed", resp, errMsg, url, "chat");
   }
 
-  const result = (await resp.json()) as Record<string, unknown>;
+  return (await resp.json()) as Record<string, unknown>;
+}
 
+export async function completeBrowserAiRequest(
+  request: BrowserAiRequest,
+  signal?: AbortSignal,
+  onEffectiveRequest?: BrowserAiEffectiveRequestObserver,
+  receiptKind: BrowserAiEffectiveRequestKind = "single",
+): Promise<BrowserAiCompletion> {
+  const result = await fetchBrowserAiCompletion(
+    request,
+    signal,
+    onEffectiveRequest,
+    receiptKind,
+  );
   if (isAiNovelistLegacy(request)) {
-    return parseAiNovelistLegacyResponse(result);
+    const response = parseAiNovelistLegacyResponse(result);
+    return {
+      ...response,
+      stopReason: normalizeStopReason(response.stopReason),
+    };
   }
 
   if (request.provider === "anthropic") {
@@ -939,7 +968,7 @@ export async function completeBrowserAiRequest(
 
 async function readSse(
   response: Response,
-  onData: (data: string) => void,
+  onData: (data: string) => boolean,
 ): Promise<void> {
   if (!response.body) {
     throw new Error("AI streaming response did not include a body");
@@ -949,13 +978,13 @@ async function readSse(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  const consumeEvent = (event: string): void => {
+  const consumeEvent = (event: string): boolean => {
     const data = event
       .split("\n")
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trimStart())
       .join("\n");
-    if (data) onData(data);
+    return !!data && onData(data);
   };
 
   while (true) {
@@ -966,7 +995,7 @@ async function readSse(
     buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     let boundary = buffer.indexOf("\n\n");
     while (boundary >= 0) {
-      consumeEvent(buffer.slice(0, boundary));
+      if (consumeEvent(buffer.slice(0, boundary))) return reader.cancel();
       buffer = buffer.slice(boundary + 2);
       boundary = buffer.indexOf("\n\n");
     }
@@ -975,20 +1004,55 @@ async function readSse(
   if (buffer.trim()) consumeEvent(buffer);
 }
 
+function hasStreamText(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0;
+}
+
+function hasAnthropicOutput(event: Record<string, unknown>): boolean {
+  if (event.type === "content_block_start") {
+    const block = event.content_block as Record<string, unknown> | undefined;
+    return (
+      block?.type === "tool_use" ||
+      block?.type === "server_tool_use" ||
+      (block?.type === "text" && hasStreamText(block.text))
+    );
+  }
+  if (event.type !== "content_block_delta") return false;
+  const delta = event.delta as Record<string, unknown> | undefined;
+  return (
+    (delta?.type === "text_delta" && hasStreamText(delta.text)) ||
+    (delta?.type === "input_json_delta" && hasStreamText(delta.partial_json))
+  );
+}
+
+function hasOpenAiOutput(delta: Record<string, unknown>): boolean {
+  const { content, tool_calls, function_call } = delta;
+  return (
+    hasStreamText(content) ||
+    (Array.isArray(content) &&
+      content.some(
+        (part) => part?.type === "text" && hasStreamText(part.text),
+      )) ||
+    (Array.isArray(tool_calls) && tool_calls.length > 0) ||
+    (function_call != null && typeof function_call === "object")
+  );
+}
+
 async function streamBrowserAiRequest(
   request: BrowserAiRequest,
   sink: BrowserAiStreamSink,
   signal: AbortSignal,
-  onProviderTerminal?: (payload: BrowserAiStreamDone) => void,
   onEffectiveRequest?: BrowserAiEffectiveRequestObserver,
 ): Promise<void> {
   requireBrowserAiRequest(request);
   if (isAiNovelistLegacy(request)) {
-    const response = await completeBrowserAiRequest(
-      request,
-      signal,
-      onEffectiveRequest,
-      "stream",
+    const response = parseAiNovelistLegacyResponse(
+      await fetchBrowserAiCompletion(
+        request,
+        signal,
+        onEffectiveRequest,
+        "stream",
+      ),
     );
     for (const block of response.blocks) {
       if (block.type === "text" || block.type === "thinking") {
@@ -1042,29 +1106,26 @@ async function streamBrowserAiRequest(
 
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
-  let stopReason: BrowserAiStreamDone["stopReason"] = "end_turn";
+  let stopReason: string | undefined;
+  let lateOutput = false;
   let finished = false;
-  let providerTerminalObserved = false;
-  const observeProviderTerminal = (): void => {
-    providerTerminalObserved = true;
-    onProviderTerminal?.({ stopReason, inputTokens, outputTokens });
-  };
-  const refreshProviderTerminal = (): void => {
-    if (providerTerminalObserved) {
-      onProviderTerminal?.({ stopReason, inputTokens, outputTokens });
-    }
-  };
-  const finish = (): void => {
+  const finish = (reason: string): void => {
     if (finished) return;
     finished = true;
-    if (!providerTerminalObserved) observeProviderTerminal();
-    sink.done({ stopReason, inputTokens, outputTokens });
+    sink.done({ stopReason: reason, inputTokens, outputTokens });
+  };
+  const onFailure = (): void => {
+    if (!stopReason) {
+      stopReason = "error";
+      finish(stopReason);
+    } else if (lateOutput && classifyStreamEnd(stopReason) === "normal") {
+      stopReason = "missing_terminal";
+    }
   };
 
-  await readSse(response, (data) => {
-    if (finished) return;
+  const onData = (data: string): void => {
     if (data === "[DONE]") {
-      finish();
+      finish(stopReason ?? "end_turn");
       return;
     }
 
@@ -1075,6 +1136,20 @@ async function streamBrowserAiRequest(
       return;
     }
 
+    const choice = (
+      event.choices as Record<string, unknown>[] | undefined
+    )?.[0];
+    const delta = (choice?.delta as Record<string, unknown> | undefined) ?? {};
+    if (stopReason) {
+      lateOutput ||=
+        request.provider === "anthropic"
+          ? hasAnthropicOutput(event)
+          : hasOpenAiOutput(delta);
+    }
+    if (event.type === "error" || event.error != null) {
+      onFailure();
+      return;
+    }
     if (request.provider === "anthropic") {
       const eventType = event.type;
       if (eventType === "message_start") {
@@ -1085,8 +1160,7 @@ async function streamBrowserAiRequest(
         if (typeof usage.input_tokens === "number") {
           inputTokens = usage.input_tokens;
         }
-      } else if (eventType === "content_block_delta") {
-        if (providerTerminalObserved) return;
+      } else if (eventType === "content_block_delta" && !stopReason) {
         const delta =
           (event.delta as Record<string, unknown> | undefined) ?? {};
         if (delta.type === "text_delta" && typeof delta.text === "string") {
@@ -1105,40 +1179,35 @@ async function streamBrowserAiRequest(
         if (typeof usage.output_tokens === "number") {
           outputTokens = usage.output_tokens;
         }
-        if (delta.stop_reason != null && !providerTerminalObserved) {
-          stopReason = normalizeStopReason(delta.stop_reason);
-          observeProviderTerminal();
-        } else {
-          refreshProviderTerminal();
+        if (!stopReason && hasStreamStopReason(delta.stop_reason)) {
+          stopReason = normalizeStreamStopReason(delta.stop_reason);
+        } else if (
+          delta.stop_reason === "error" ||
+          delta.stop_reason === "schema_enforcement_failed"
+        ) {
+          onFailure();
         }
       } else if (eventType === "message_stop") {
-        finish();
+        finish(stopReason ?? "end_turn");
       }
       return;
     }
 
-    const choices = (event.choices as Array<Record<string, unknown>>) ?? [];
-    const choice = choices[0];
     if (choice) {
-      const delta = (choice.delta as Record<string, unknown> | undefined) ?? {};
-      if (
-        !providerTerminalObserved &&
-        typeof delta.content === "string" &&
-        delta.content
-      ) {
-        sink.text(delta.content, "text");
-      }
-      const thinking = delta.reasoning_content ?? delta.reasoning;
-      if (
-        !providerTerminalObserved &&
-        typeof thinking === "string" &&
-        thinking
-      ) {
-        sink.text(thinking, "thinking");
-      }
-      if (choice.finish_reason != null && !providerTerminalObserved) {
-        stopReason = normalizeStopReason(choice.finish_reason);
-        observeProviderTerminal();
+      const reason = choice.finish_reason;
+      if (stopReason) {
+        if (reason === "error") onFailure();
+      } else {
+        if (typeof delta.content === "string" && delta.content) {
+          sink.text(delta.content, "text");
+        }
+        const thinking = delta.reasoning_content ?? delta.reasoning;
+        if (typeof thinking === "string" && thinking) {
+          sink.text(thinking, "thinking");
+        }
+        if (hasStreamStopReason(reason)) {
+          stopReason = normalizeStreamStopReason(reason);
+        }
       }
     }
     const usage = (event.usage as Record<string, unknown> | undefined) ?? {};
@@ -1148,9 +1217,29 @@ async function streamBrowserAiRequest(
     if (typeof usage.completion_tokens === "number") {
       outputTokens = usage.completion_tokens;
     }
-    refreshProviderTerminal();
-  });
-  finish();
+  };
+
+  // 終了理由の後も使用量や失敗を読むが、[DONE]・message_stop から先は EOF を待たない。
+  try {
+    await readSse(response, (data) => {
+      onData(data);
+      return finished;
+    });
+  } catch (error) {
+    if (finished) return;
+    if (!stopReason) throw error;
+    if (signal.aborted) {
+      sink.done({
+        stopReason,
+        inputTokens,
+        outputTokens,
+        providerTerminalObservedBeforeAbort: true,
+      });
+      return;
+    }
+    onFailure();
+  }
+  finish(stopReason ?? "missing_terminal");
 }
 
 export function createBrowserAiTransport(
@@ -1243,9 +1332,6 @@ export function createBrowserAiTransport(
       };
       activeStreams.set(streamId, active);
       let terminalObserved = false;
-      const providerTerminal: { value: BrowserAiStreamDone | null } = {
-        value: null,
-      };
       const terminalAwareSink: BrowserAiStreamSink = {
         text: (delta, blockType) => sink.text(delta, blockType),
         done: (payload) => {
@@ -1259,26 +1345,9 @@ export function createBrowserAiTransport(
           request,
           terminalAwareSink,
           controller.signal,
-          (payload) => {
-            providerTerminal.value = payload;
-          },
           options.onEffectiveRequest,
         );
       } catch (error) {
-        const terminal = providerTerminal.value;
-        if (terminal) {
-          if (!terminalObserved) {
-            terminalAwareSink.done(
-              controller.signal.aborted
-                ? {
-                    ...terminal,
-                    providerTerminalObservedBeforeAbort: true,
-                  }
-                : terminal,
-            );
-          }
-          return;
-        }
         if (controller.signal.aborted) {
           if (!terminalObserved) {
             terminalAwareSink.done({ stopReason: "stopped" });

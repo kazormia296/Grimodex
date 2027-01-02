@@ -40,6 +40,14 @@ import {
   InlineAiPhaseBodyBlockedError,
 } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
+import { resolveReadingForSurface } from "@/features/codex/reading";
+import {
+  applyRubyToRange,
+  removeRubyAt,
+  rubyTargetAtCoords,
+  type RubyTarget,
+} from "@/features/editor/rubyRange";
+import { useCodexReadingRegistrationPrompt } from "@/features/editor/useCodexReadingRegistrationPrompt";
 import type { ToolbarActions } from "@/features/editor/Toolbar";
 
 interface Position {
@@ -63,6 +71,87 @@ interface EditorContextMenuProps {
     clientY: number,
     target: EventTarget | null,
   ) => void;
+}
+
+/** 右クリックした所のルビか項目名と、項目名なら一意に決まる代表読み。 */
+function findRubyTarget(
+  editor: Editor,
+  event: MouseEvent,
+): (RubyTarget & { reading: string | null }) | null {
+  if (!editor.view?.dom) return null;
+  const entries = useCodexStore.getState().completionTargets;
+  const target = rubyTargetAtCoords(editor.view, event, entries);
+  if (!target) return null;
+  return {
+    ...target,
+    reading:
+      target.kind === "name"
+        ? resolveReadingForSurface(target.surface, entries)
+        : null,
+  };
+}
+
+/** 読みが登録されていない（または決められない）項目名に、ふりがなを打つ欄。 */
+function RubyReadingInput({
+  x,
+  y,
+  surface,
+  onSubmit,
+  onClose,
+}: Position & {
+  surface: string;
+  onSubmit: (reading: string) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const [reading, setReading] = useState("");
+  const ref = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    const onMouseDown = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) onClose();
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [onClose]);
+
+  return createPortal(
+    <form
+      ref={ref}
+      className="fixed z-50 flex items-center gap-2 rounded-md border border-border bg-popover p-2 text-xs shadow-md"
+      style={{ left: Math.min(x, window.innerWidth - 300 - 8), top: y }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (reading.trim()) onSubmit(reading);
+      }}
+      onKeyDown={(e) => {
+        // 変換中の Escape は IME のもの。
+        if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <span className="max-w-24 truncate">{surface}</span>
+      <input
+        // eslint-disable-next-line jsx-a11y/no-autofocus
+        autoFocus
+        type="text"
+        value={reading}
+        onChange={(e) => setReading(e.target.value)}
+        placeholder={t("editor.toolbar.rubyAnnotation")}
+        aria-label={t("editor.toolbar.rubyAnnotation")}
+        className="w-32 rounded border border-border bg-background px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
+      />
+      <button
+        type="submit"
+        disabled={!reading.trim()}
+        className="rounded bg-primary px-2 py-1 text-primary-foreground disabled:opacity-50"
+      >
+        {t("editor.contextMenu.applyReading")}
+      </button>
+    </form>,
+    document.body,
+  );
 }
 
 /**
@@ -107,6 +196,21 @@ export function EditorContextMenu({
    */
   const [singleMatchedCodex, setSingleMatchedCodex] =
     useState<CodexMatchTarget | null>(null);
+
+  /** 右クリックした所にあるルビか Codex の項目名。メニューを開いた時に決める。 */
+  const [rubyTarget, setRubyTarget] = useState<
+    (RubyTarget & { reading: string | null }) | null
+  >(null);
+  /** 読みが決まらない項目名に、ふりがなを打つ小さな入力欄。 */
+  const [readingInput, setReadingInput] = useState<
+    | (Position & {
+        editor: Editor;
+        document: string | null;
+        target: RubyTarget;
+      })
+    | null
+  >(null);
+  const promptReadingRegistration = useCodexReadingRegistrationPrompt();
 
   const activeSceneId = useSceneStore((s) => s.activeSceneId);
   const owner = treeNodeId === undefined ? activeSceneId : treeNodeId;
@@ -217,6 +321,7 @@ export function EditorContextMenu({
       setDisableState(disableSnapshot);
       setHasAuthorship(authorshipSnapshot);
       setSingleMatchedCodex(single);
+      setRubyTarget(findRubyTarget(editor, e));
       setContextTarget(e.target);
       const menu = {
         x: e.clientX,
@@ -472,6 +577,38 @@ export function EditorContextMenu({
     toolbarActionsRef?.current?.openRuby();
   };
 
+  const handleTargetRuby = () => {
+    const target = rubyTarget;
+    const point = pos;
+    close();
+    if (!editor || !target || !point) return;
+    if (target.kind === "ruby") {
+      removeRubyAt(editor.view, target);
+      editor.commands.focus();
+    } else if (target.reading) {
+      applyRubyToRange(editor.view, target, target.reading);
+      editor.commands.focus();
+    } else {
+      setReadingInput({
+        x: point.x,
+        y: point.y,
+        editor,
+        document: documentIdentity,
+        target,
+      });
+    }
+  };
+
+  const handleReadingSubmit = (reading: string) => {
+    const input = readingInput;
+    setReadingInput(null);
+    if (!input || input.editor.isDestroyed) return;
+    const { target } = input;
+    const applied = applyRubyToRange(input.editor.view, target, reading);
+    input.editor.commands.focus();
+    if (applied) promptReadingRegistration(target.surface, reading);
+  };
+
   const handleOpenSnippetPicker = () => {
     if (!pos) return;
     setSnippetPickerPos(pos);
@@ -583,7 +720,21 @@ export function EditorContextMenu({
       document.body,
     );
 
-  if (!pos && !lintDisableOpen) return snippetPickerNode || null;
+  // 文書・エディタが替わったら、前の文書の名前への入力欄は出さない。
+  const readingInputNode = readingInput?.editor === editor &&
+    readingInput.document === documentIdentity && (
+      <RubyReadingInput
+        x={readingInput.x}
+        y={readingInput.y}
+        surface={readingInput.target.surface}
+        onSubmit={handleReadingSubmit}
+        onClose={() => setReadingInput(null)}
+      />
+    );
+
+  if (!pos && !lintDisableOpen) {
+    return snippetPickerNode || readingInputNode || null;
+  }
 
   if (!pos) {
     // Menu already closed, picker still open.
@@ -620,6 +771,32 @@ export function EditorContextMenu({
             「{selectedText.slice(0, 30)}
             {selectedText.length > 30 ? "…" : ""}」
           </div>
+        )}
+
+        {/* ポインタの下のルビ・Codex の項目名。文字を選ばなくても使える。 */}
+        {rubyTarget && (
+          <>
+            <button
+              type="button"
+              data-testid="context-ruby-target"
+              className="px-3 py-1.5 text-sm text-left hover:bg-primary hover:text-primary-foreground"
+              onClick={handleTargetRuby}
+            >
+              {rubyTarget.kind === "ruby"
+                ? t("editor.contextMenu.removeRuby", {
+                    surface: rubyTarget.surface,
+                  })
+                : rubyTarget.reading
+                  ? t("editor.contextMenu.addRubyWithReading", {
+                      surface: rubyTarget.surface,
+                      reading: rubyTarget.reading,
+                    })
+                  : t("editor.contextMenu.addRuby", {
+                      surface: rubyTarget.surface,
+                    })}
+            </button>
+            <div className="my-1 border-t border-border" />
+          </>
         )}
 
         {/* Clipboard */}

@@ -1,3 +1,13 @@
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
+import {
+  canShowFigure,
+  chatToolAllowed,
+} from "@/../electron/shared/chatFigureTool";
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { SHOW_PAGE } from "@/../electron/shared/chatPageTool";
+import { getProjectRevision } from "@/application/project/currentProjectAuthority";
+import { getSessionMutationTail } from "@/application/chat/chatSessionAuthority";
+import { estimateContextWindowUsage } from "@/application/chat/chatTurnPayload";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type {
   InjectionExposureEvidence,
@@ -7,7 +17,16 @@ import { releasedCodexResolution } from "@/../electron/shared/readDomain/feature
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { markEnd, markStart } from "@/lib/perfLog";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { mentionIdsInDocs } from "@/lib/prosemirror";
+import {
+  copyBodySource,
+  joinBodies,
+  trimmedBody,
+} from "@/features/chat/context/chatBodySources";
+import { documentBody } from "@/features/chat/context/chatDocumentBody";
+import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
+import { db } from "@/db/client";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import {
   type ChatContextPreparationInput,
   type ChatContextPreparationPort,
@@ -19,8 +38,10 @@ import {
 import { createContextPlan } from "@/features/ai-context/types";
 import {
   buildSystemPrompt,
+  computeResponseReservation,
   countTokens,
   ensureTokenizer,
+  RequiredFocusBudgetError,
   type BuildSystemPromptInput,
   type ProjectContext,
   type SceneContext,
@@ -38,10 +59,7 @@ import { isElectron } from "@/lib/tauri";
 import { fetchChatRecall } from "@/features/chat/chatRecall";
 import { planChatContext } from "@/features/chat/context/chatContextPlanner";
 import { createDefaultContextPlannerDeps } from "@/features/chat/context/defaultContextPlannerDeps";
-import {
-  createNonSceneContextPlannerDeps,
-  planNonSceneChatContext,
-} from "@/features/chat/context/nonSceneContextPlanner";
+import { planNonSceneChatContext } from "@/features/chat/context/nonSceneContextPlanner";
 import {
   createNonSceneTurnContextRequest,
   createSceneTurnContextRequest,
@@ -53,11 +71,14 @@ import {
 import {
   collectSceneContext,
   createSceneContextSourceDeps,
+  noteContext,
   type SceneContextSourceDeps,
 } from "@/features/chat/context/sources/sceneContextSource";
 import {
+  collectNonSceneContext,
   createNonSceneContextSourceDeps,
   nonSceneTemporalAnchor,
+  scopeForInput,
   type NonSceneContextSourceDeps,
 } from "@/features/chat/context/sources/nonSceneContextSource";
 import type { ChatContextPlan } from "@/features/chat/context/types";
@@ -70,8 +91,13 @@ import {
   loadSceneContent,
   loadSceneContents,
   loadScenesFull,
+  type TreeNode,
+  type TreeNodeLite,
 } from "@/features/tree/api";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { awaitPendingSceneWriteStrict } from "@/features/tree/pendingSceneWrites";
+import { saveDocumentsForEntity } from "@/features/editor/editorSaveRegistry";
+import { flushAutoSavesForEntity } from "@/hooks/useAutoSave";
 import {
   listCodexContextMetadata,
   listCodexContextSnapshot,
@@ -91,9 +117,11 @@ import {
 import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import {
   canExposeResolvedCodexIdentity,
-  isCodexContextModeHiddenFromAi,
+  isNoteHiddenFromAi,
 } from "@/features/codex/context/codexVisibilityPolicy";
+import { isExcludedNoteNode } from "@/features/tree/noteAiVisibility";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { createEntryExclusionWatch } from "@/features/codex/context/codexExclusionCheck";
 import {
   computeGlobalSceneOrder,
   type SceneTimeIndex,
@@ -155,13 +183,20 @@ import {
   useRelationPathAttachmentStore,
 } from "@/features/chat/relationPath/relationPathAttachmentStore";
 import { RelationPathSendError } from "@/features/chat/relationPath/relationPathSendError";
-import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getWorkspaceBindingRevision,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+
+import { bindChatSendSources } from "@/features/chat/chatSendContext";
+import { chatSendSources } from "./chatSendSources";
 
 const PLOT_THREAD_MAX_MARKERS = 24;
 
 /** 送る前に採った、場面の組み立ての入力（同期の値だけ）。 */
 interface CapturedSceneSource {
   projectId: string;
+  noteScopeCurrent: () => boolean;
   sceneId: string;
   treeNodes: TreeNodeData[];
   temporalResolution: CapturedNonSceneContext["temporalResolution"];
@@ -175,6 +210,7 @@ interface CapturedSceneContext {
 }
 
 interface CapturedNonSceneContext {
+  noteScopeCurrent: () => boolean;
   scope: Exclude<ContextScopeTarget, { kind: "scene" }>;
   map: NonSceneTurnContextRequest["map"];
   activeTab: NonSceneTurnContextRequest["activeTab"];
@@ -285,55 +321,112 @@ function cloneTemporalResolution(): CapturedNonSceneContext["temporalResolution"
   };
 }
 
-/** AI から除外されたノートか（hidden と未知の値）。場面以外の node は対象外。 */
-function isHiddenNoteNode(node: {
-  nodeType: string;
-  contextMode?: string | null;
-}): boolean {
-  return (
-    node.nodeType === "note" &&
-    isCodexContextModeHiddenFromAi(node.contextMode ?? "mentioned")
-  );
+/** 保存された @ の ID は場面とノートで共用する。送信先の作品の木だけで種類を決める。 */
+function splitTreeMentions(
+  ids: readonly string[],
+  nodes: readonly TreeNodeData[],
+) {
+  const sceneIds: string[] = [];
+  const noteIds = new Set<string>();
+  if (ids.length) {
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    for (const id of new Set(ids)) {
+      const node = byId.get(id);
+      if (!node || node.archivedAt != null) continue;
+      if (node.nodeType === "scene") sceneIds.push(id);
+      if (node.nodeType === "note") noteIds.add(id);
+    }
+  }
+  return { sceneIds, noteIds };
 }
 
 /** AI に渡さないノートの ID と、その題。題は伏線の仕掛け先の照合に使う。 */
 interface HiddenNotes {
   ids: Set<string>;
   titles: Set<string>;
+  savedTitles: Map<string, string>;
+  unavailable: Set<string>;
+  restoredNodes: Map<string, TreeNodeData>;
 }
 
 /**
- * 送る前に保存の扱いを 1 回読み、AI に渡さないノートの ID と題を返す。画面の木の
- * 値も見て、どちらかが除外なら除外とする。保存の一覧が読めない時、または保存に
- * 無いノートは、除外として扱う。題は保存の行の題を使い、保存の行が無い時だけ
- * 画面の題で代える。
+ * hidden は画面と保存のどちらでも除外する。場面の「手動のみ」は書込みを待って
+ * 保存一覧で決め、書込み失敗・一覧の読取失敗・行の欠落時はそのノートを外す。
  */
 async function resolveHiddenNoteIds(
-  projectId: string,
+  input: ChatContextPreparationInput,
   screenNodes: readonly TreeNodeData[],
 ): Promise<HiddenNotes> {
   const notes = screenNodes.filter((node) => node.nodeType === "note");
-  const result: HiddenNotes = { ids: new Set(), titles: new Set() };
+  const result: HiddenNotes = {
+    ids: new Set(),
+    titles: new Set(),
+    savedTitles: new Map(),
+    unavailable: new Set(),
+    restoredNodes: new Map(),
+  };
   if (notes.length === 0) return result;
-  let savedById: Map<
-    string,
-    { nodeType: string; title: string; contextMode?: string | null }
-  > | null;
+  if (input.effectiveSceneId !== null || input.mentionedSceneIds.length) {
+    await Promise.all(
+      notes.map(async (node) => {
+        if (isNoteHiddenFromAi(node)) return;
+        if (
+          input.effectiveSceneId === null &&
+          !input.mentionedSceneIds.includes(node.id)
+        )
+          return;
+        try {
+          await awaitPendingSceneWriteStrict(node.id);
+        } catch {
+          result.unavailable.add(node.id);
+        }
+      }),
+    );
+  }
+  let savedById: Map<string, TreeNodeLite> | null;
   try {
-    const rows = await listNodes(projectId);
+    const rows = await listNodes(input.projectId);
     savedById = new Map(rows.map((row) => [row.id, row] as const));
   } catch {
     savedById = null;
   }
   for (const node of notes) {
     const saved = savedById?.get(node.id);
-    const excluded =
-      !saved ||
-      saved.nodeType !== "note" ||
-      isHiddenNoteNode(saved) ||
-      isHiddenNoteNode(node);
-    if (!excluded) continue;
+    const excludedOnScreen = isNoteHiddenFromAi(node);
+    if (
+      !excludedOnScreen &&
+      !result.unavailable.has(node.id) &&
+      saved?.nodeType === "note" &&
+      saved.projectId === input.projectId &&
+      saved.archivedAt == null &&
+      !isExcludedNoteNode(saved, input)
+    ) {
+      result.savedTitles.set(node.id, saved.title);
+      // 常時・言及の候補選びにも、古い「手動のみ」を引き継がない。
+      if (
+        input.effectiveSceneId !== null &&
+        node.contextMode === "suppress" &&
+        saved.contextMode !== "suppress"
+      ) {
+        result.restoredNodes.set(node.id, {
+          ...node,
+          contextMode: saved.contextMode,
+        });
+      }
+      continue;
+    }
     result.ids.add(node.id);
+    if (
+      saved?.nodeType !== "note" &&
+      !excludedOnScreen &&
+      (savedById ||
+        node.contextMode === "always" ||
+        node.id === input.effectiveSceneId ||
+        input.mentionedSceneIds.includes(node.id) ||
+        input.mentionedCodexIds.includes(node.id) ||
+        input.inputPinnedEntryIds.includes(node.id))
+    )
+      result.unavailable.add(node.id);
     const title = saved ? saved.title : node.title;
     if (title) result.titles.add(title);
   }
@@ -346,11 +439,11 @@ async function resolveHiddenNoteIds(
  */
 function redactHiddenNoteNodes(
   treeNodes: readonly TreeNodeData[],
-  hiddenNoteIds: ReadonlySet<string>,
+  { ids, restoredNodes }: HiddenNotes,
 ): TreeNodeData[] {
-  if (hiddenNoteIds.size === 0) return [...treeNodes];
+  if (!ids.size && !restoredNodes.size) return [...treeNodes];
   return treeNodes.map((node) =>
-    hiddenNoteIds.has(node.id)
+    ids.has(node.id)
       ? {
           ...node,
           title: "",
@@ -363,7 +456,7 @@ function redactHiddenNoteNodes(
           charCount: 0,
           contextMode: "hidden",
         }
-      : node,
+      : (restoredNodes.get(node.id) ?? node),
   );
 }
 
@@ -384,6 +477,81 @@ interface SceneContextLoad {
   excluded: boolean;
 }
 
+type ReadNote = (id: string) => Promise<TreeNode | undefined>;
+
+type BodyNames = (
+  bodies: Iterable<string>,
+) => Promise<ReadonlyMap<string, string>>;
+
+/** 今の場面の本文から自動選択するノートなど、後で確定する本文にも同じ判定を使う。 */
+function createBodyNames(
+  input: ChatContextPreparationInput,
+  treeNodes: readonly TreeNodeData[],
+  usedIds: Set<string>,
+): BodyNames {
+  const { projectId, effectiveSceneId, activeSceneId } = input;
+  const sceneId = (effectiveSceneId ?? activeSceneId).trim() || null;
+  const multipleSources =
+    input.mentionedSceneIds.length > 0 ||
+    (effectiveSceneId && treeNodes.some((node) => node.nodeType === "note"));
+  let visible: Promise<Map<string, string>> | undefined;
+  return async (bodies) => {
+    const ids = mentionIdsInDocs(bodies);
+    if (!ids.length) return new Map();
+    visible ??= readCodexNames(db, projectId)
+      .then(({ rows }) =>
+        visibleMentionNames(
+          multipleSources ? rows.map(({ id }) => id) : ids,
+          rows,
+          projectId,
+          [sceneId],
+        ),
+      )
+      .catch(() => new Map<string, string>());
+    const names = await visible;
+    const selected = new Map<string, string>();
+    for (const id of ids) {
+      const name = names.get(id);
+      if (!name) continue;
+      selected.set(id, name);
+      usedIds.add(id);
+    }
+    return selected;
+  };
+}
+
+/** 木の本文は作品を開いた時点の値。選んだノートだけ、保存後の行で除外も確かめ直す。 */
+async function readSavedNote(
+  id: string,
+  input: ChatContextPreparationInput,
+  current: () => boolean,
+) {
+  try {
+    if (input.purpose === "send") {
+      if (!current()) return;
+      await saveDocumentsForEntity("tree", id);
+      if (!current()) return;
+      await flushAutoSavesForEntity("tree", id);
+    }
+    await awaitPendingSceneWriteStrict(id);
+    if (!current()) return;
+    const row = await getNode(id);
+    if (
+      current() &&
+      row?.id === id &&
+      row.projectId === input.projectId &&
+      row.nodeType === "note" &&
+      row.archivedAt == null &&
+      !isExcludedNoteNode(row, input)
+    ) {
+      return row;
+    }
+  } catch {
+    // 保存できなかった時も、最後に読めた本文には戻らない。
+    return undefined;
+  }
+}
+
 /**
  * 今の場面の中身を、保存の値で読む。除外のノートは中身を読まず、空の場面を返す。
  * 保存が読めない・無い時、画面で既知のノートは除外として空で返す。それ以外は
@@ -391,12 +559,17 @@ interface SceneContextLoad {
  */
 async function fetchSceneContext(
   sceneId: string,
-  expectedProjectId: string,
+  input: ChatContextPreparationInput,
   screenNode: TreeNodeData | undefined,
+  readNote: ReadNote,
+  bodyNames: BodyNames,
 ): Promise<SceneContextLoad | null> {
   let node: Awaited<ReturnType<typeof getNode>>;
   try {
-    node = await getNode(sceneId);
+    node =
+      screenNode?.nodeType === "note"
+        ? await readNote(sceneId)
+        : await getNode(sceneId);
   } catch {
     node = undefined;
   }
@@ -406,28 +579,35 @@ async function fetchSceneContext(
     }
     return null;
   }
-  if (node.projectId && node.projectId !== expectedProjectId) {
+  if (node.projectId && node.projectId !== input.projectId) {
     throw new Error("scene context project mismatch");
   }
-  if (isHiddenNoteNode(node) || (screenNode && isHiddenNoteNode(screenNode))) {
+  if (
+    isExcludedNoteNode(node, input) ||
+    (screenNode && isNoteHiddenFromAi(screenNode))
+  ) {
     return { scene: excludedSceneContext(sceneId), excluded: true };
   }
   let content: Awaited<ReturnType<typeof loadSceneContent>>;
   try {
-    content = await loadSceneContent(sceneId);
+    content =
+      node.nodeType === "note" ? node.content : await loadSceneContent(sceneId);
   } catch {
     return null;
   }
   return {
-    scene: {
-      id: node.id,
-      title: node.title,
-      synopsis: node.synopsis ?? undefined,
-      intent: node.intent ?? undefined,
-      content: prosemirrorToText(content ?? ""),
-      contentJson: content ?? "",
-      storyTimeLabel: node.storyTimeLabel ?? null,
-    },
+    scene: documentBody(
+      {
+        id: node.id,
+        title: node.title,
+        synopsis: node.synopsis ?? undefined,
+        intent: node.intent ?? undefined,
+        contentJson: content ?? "",
+        storyTimeLabel: node.storyTimeLabel ?? null,
+      },
+      content ?? "",
+      await bodyNames([content ?? ""]),
+    ),
     excluded: false,
   };
 }
@@ -496,32 +676,6 @@ async function preparePublicWebContext(
   };
 }
 
-function scopeForInput(
-  input: Pick<
-    ChatContextPreparationSnapshotInput,
-    "threadFocus" | "chatScope" | "scopeAnchorId"
-  >,
-): Exclude<ContextScopeTarget, { kind: "scene" }> {
-  if (input.threadFocus) {
-    return {
-      kind: "thread",
-      threadId: input.threadFocus.threadId,
-      title: input.threadFocus.title,
-    };
-  }
-  if (input.chatScope === "folder" && input.scopeAnchorId) {
-    return { kind: "folder", folderId: input.scopeAnchorId };
-  }
-  if (input.chatScope === "project") return { kind: "project" };
-  if (input.chatScope === "codex" && input.scopeAnchorId) {
-    return { kind: "codex", entryId: input.scopeAnchorId };
-  }
-  if (input.chatScope === "snippet" && input.scopeAnchorId) {
-    return { kind: "snippet", snippetId: input.scopeAnchorId };
-  }
-  return { kind: "global" };
-}
-
 function preparedSceneResult(
   result: Awaited<ReturnType<typeof planChatContext>>,
   authority: ChatContextPreparationAuthority,
@@ -570,34 +724,138 @@ function preparedNonSceneResult(
   };
 }
 
+/** 言及・常時の重複と会話ごとの除外を解決した後、予算を計算する前に本文を入れる。 */
+async function fillSelectedNoteBodies(
+  context: { promptInput: BuildSystemPromptInput; stableCodexIds?: string[] },
+  request: SceneTurnContextRequest | NonSceneTurnContextRequest,
+  mentioned: ReadonlySet<string>,
+  readNote: ReadNote,
+  hidden: HiddenNotes,
+  bodyNames: BodyNames,
+) {
+  const { promptInput } = context;
+  const { unavailable } = hidden;
+  const scene = "sceneId" in request ? request.sourceSnapshot.scene : null;
+  const automatic = new Map(
+    promptInput.noteEntries?.map((note) => [note.id, note]),
+  );
+  const ids = new Set([...automatic.keys(), ...mentioned]);
+  if (!ids.size && !unavailable.size) return;
+  const always = new Set(promptInput.alwaysNoteIds);
+  const notes = await Promise.all(
+    [...ids].map(async (id) => {
+      if (hidden.ids.has(id)) return;
+      const note = automatic.get(id);
+      if (note && id === scene?.id && !mentioned.has(id)) {
+        return { note, content: scene.content };
+      }
+      const row = await readNote(id);
+      if (!row) {
+        unavailable.add(id);
+        return;
+      }
+      if (note && !mentioned.has(id)) return { row, note };
+      if (row.contextMode === "always") always.add(id);
+      else always.delete(id);
+      return { row };
+    }),
+  );
+  const names = await bodyNames(
+    notes.flatMap((item) => (item?.row ? [item.row.content] : [])),
+  );
+  promptInput.noteEntries = notes
+    .filter((item) => item !== undefined)
+    .map(({ note, row, content }) => {
+      if (!row) {
+        const current = { ...note, content };
+        copyBodySource(promptInput.scene, current);
+        return current;
+      }
+      return note
+        ? documentBody(note, row.content, names)
+        : noteContext(row, names);
+    });
+  promptInput.alwaysNoteIds = [...always];
+  if (context.stableCodexIds) {
+    context.stableCodexIds = context.stableCodexIds.filter(
+      (id) => !unavailable.has(id),
+    );
+    for (const note of promptInput.noteEntries) {
+      if (!automatic.has(note.id)) context.stableCodexIds.push(note.id);
+    }
+  }
+  const excluded = new Set(request.excludedAutoEntryIds);
+  for (const id of unavailable) {
+    if (id !== scene?.id && excluded.has(id)) continue;
+    (promptInput.contextDecisions ??= []).push({
+      key: `note:${id}`,
+      status: "unavailable",
+      reason: "missing-source",
+      tokensBefore: 0,
+      tokensAfter: 0,
+    });
+  }
+}
+
+/** 先に選んだ要約がある時は、それを使って読み直さない。 */
+const chosenSummaries = (input: ChatContextPreparationInput) => {
+  const summaries = input.omitUnboundedConversationContext
+    ? []
+    : input.conversationSummaries;
+  return summaries && { listSummaries: async () => [...summaries] };
+};
+
 async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
   authority: ChatContextPreparationAuthority,
+  renderPrompt: typeof buildSystemPrompt,
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   const sceneId = input.effectiveSceneId;
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
+  const bodyMentionIds = new Set<string>();
+  const bodyNames = createBodyNames(input, screenNodes, bodyMentionIds);
+  const screenNode = screenNodes.find((node) => node.id === sceneId);
+  const { sceneIds, noteIds } = splitTreeMentions(
+    input.mentionedSceneIds,
+    screenNodes,
+  );
+  const currentNoteMentioned = noteIds.has(sceneId);
+  const visibility = resolveHiddenNoteIds(input, screenNodes);
+  const readNote = async (id: string) => {
+    if ((await visibility).ids.has(id)) return;
+    return readSavedNote(id, input, captured.source.noteScopeCurrent);
+  };
   const [hiddenNotes, sceneLoad, project] = await Promise.all([
-    resolveHiddenNoteIds(input.projectId, screenNodes),
-    fetchSceneContext(
-      sceneId,
-      input.projectId,
-      screenNodes.find((node) => node.id === sceneId),
-    ),
+    visibility,
+    currentNoteMentioned
+      ? { scene: excludedSceneContext(sceneId), excluded: false }
+      : fetchSceneContext(sceneId, input, screenNode, readNote, bodyNames),
     fetchRequiredProjectContext(input.projectId),
   ]);
   const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
   if (!sceneLoad) throw new Error("required scene context is unavailable");
-  const sceneExcluded = sceneLoad.excluded || hiddenNoteIds.has(sceneId);
+  if (
+    sceneLoad.excluded &&
+    screenNode?.nodeType === "note" &&
+    !hiddenNoteIds.has(sceneId)
+  ) {
+    hiddenNoteIds.add(sceneId);
+    hiddenNoteTitles.add(screenNode.title);
+    hiddenNotes.unavailable.add(sceneId);
+  }
+  const sceneExcluded =
+    currentNoteMentioned || sceneLoad.excluded || hiddenNoteIds.has(sceneId);
   const scene = sceneExcluded ? excludedSceneContext(sceneId) : sceneLoad.scene;
   const sourceDeps = createProductionSceneSourceDeps({
+    bodyNames,
     projectId: captured.source.projectId,
     sceneId,
     excludedSceneId: sceneExcluded ? sceneId : null,
-    treeNodes: redactHiddenNoteNodes(screenNodes, hiddenNoteIds),
+    treeNodes: redactHiddenNoteNodes(screenNodes, hiddenNotes),
     temporalResolution: captured.source.temporalResolution,
     plotThreads: captured.source.plotThreads,
     hiddenNoteIds,
@@ -630,7 +888,7 @@ async function prepareCapturedScene(
     messages: input.messages,
     outgoingUserMessage: recallSeed,
     commandInstruction: input.commandInstruction,
-    mentionedSceneIds: input.mentionedSceneIds,
+    mentionedSceneIds: sceneIds,
     mentionedCodexIds: input.mentionedCodexIds,
     inputPinnedEntryIds: input.inputPinnedEntryIds,
     excludedAutoEntryIds: input.excludedAutoEntryIds,
@@ -643,23 +901,52 @@ async function prepareCapturedScene(
     trackRecallPromote: input.trackRecallPromote,
     sourceSnapshot: { scene, project },
   });
+  let sendSources: PreparedChatContext["sendSources"];
   const result = await prepareTurn(
     request,
     {
       scene: createDefaultContextPlannerDeps({
-        ...(AGENT_RUN_NOTIFY_ENABLED && exposure
-          ? { renderPrompt: exposure.renderPrompt }
-          : {}),
+        renderPrompt(args) {
+          const rendered = renderPrompt(args);
+          if (input.purpose === "send")
+            sendSources = chatSendSources(
+              request,
+              screenNodes,
+              noteIds,
+              hiddenNotes.savedTitles,
+              captured.source.noteScopeCurrent,
+              args,
+              renderPrompt,
+              rendered.contextPlan,
+            );
+          return rendered;
+        },
         collectRequiredSceneContext: (sourceRequest) =>
           collectSceneContext(
             sourceRequest,
-            input.omitUnboundedConversationContext
-              ? {
-                  ...sourceDeps,
-                  listSummaries: async () => [],
-                  fetchChatRecall: async () => [],
-                }
-              : sourceDeps,
+            {
+              ...sourceDeps,
+              ...(input.omitUnboundedConversationContext && {
+                fetchChatRecall: async () => [],
+              }),
+              ...chosenSummaries(input),
+              completeSceneBodies: async (context) => {
+                // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
+                if (currentNoteMentioned)
+                  context.promptInput.scene = excludedSceneContext("");
+                // request の不変コピーには送信用の出所を含めない。
+                copyBodySource(scene, context.promptInput.scene);
+                await fillSelectedNoteBodies(
+                  context,
+                  sourceRequest,
+                  noteIds,
+                  readNote,
+                  hiddenNotes,
+                  bodyNames,
+                );
+                return bodyMentionIds;
+              },
+            },
             AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
           ),
       }),
@@ -669,20 +956,28 @@ async function prepareCapturedScene(
       planNonScene: planNonSceneChatContext,
     },
   );
-  return preparedSceneResult(result, authority);
+  return bindChatSendSources(
+    preparedSceneResult(result, authority),
+    sendSources,
+  );
 }
 
 async function prepareCapturedNonScene(
   input: ChatContextPreparationInput,
   captured: CapturedNonSceneContext,
   authority: ChatContextPreparationAuthority,
+  renderPrompt: typeof buildSystemPrompt,
   exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
-  const { ids: hiddenNoteIds } = await resolveHiddenNoteIds(
-    input.projectId,
-    captured.sourceSnapshot.treeNodes,
+  const { treeNodes } = captured.sourceSnapshot;
+  const bodyMentionIds = new Set<string>();
+  const bodyNames = createBodyNames(input, treeNodes, bodyMentionIds);
+  const { sceneIds, noteIds } = splitTreeMentions(
+    input.mentionedSceneIds,
+    treeNodes,
   );
+  const hiddenNotes = await resolveHiddenNoteIds(input, treeNodes);
   const request = createNonSceneTurnContextRequest({
     requestId: input.requestId,
     purpose: input.purpose,
@@ -694,7 +989,7 @@ async function prepareCapturedNonScene(
     messages: input.messages,
     outgoingUserMessage: input.outgoingUserMessage,
     commandInstruction: input.commandInstruction,
-    mentionedSceneIds: input.mentionedSceneIds,
+    mentionedSceneIds: sceneIds,
     mentionedCodexIds: input.mentionedCodexIds,
     inputPinnedEntryIds: input.inputPinnedEntryIds,
     excludedAutoEntryIds: input.excludedAutoEntryIds,
@@ -715,37 +1010,73 @@ async function prepareCapturedNonScene(
       ...captured.sourceSnapshot,
       treeNodes: redactHiddenNoteNodes(
         captured.sourceSnapshot.treeNodes,
-        hiddenNoteIds,
+        hiddenNotes,
       ),
     },
   });
+  let sendSources: PreparedChatContext["sendSources"];
   const result = await prepareTurn(
     request,
     {
-      nonScene: createNonSceneContextPlannerDeps({
+      nonScene: {
         ensureTokenizer,
-        renderPrompt:
-          (AGENT_RUN_NOTIFY_ENABLED && exposure?.renderPrompt) ||
-          buildSystemPrompt,
+        renderPrompt(args) {
+          const rendered = renderPrompt(args);
+          if (input.purpose === "send")
+            sendSources = chatSendSources(
+              request,
+              treeNodes,
+              noteIds,
+              hiddenNotes.savedTitles,
+              captured.noteScopeCurrent,
+              args,
+              renderPrompt,
+              rendered.contextPlan,
+            );
+          return rendered;
+        },
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
+          bodyNames,
           AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
         ),
-      }),
+        collectContext: (sourceRequest, deps) =>
+          collectNonSceneContext(sourceRequest, {
+            ...deps,
+            ...chosenSummaries(input),
+            async completeSceneBodies(context) {
+              if (noteIds.size) {
+                await fillSelectedNoteBodies(
+                  context,
+                  sourceRequest,
+                  noteIds,
+                  (id) => readSavedNote(id, input, captured.noteScopeCurrent),
+                  hiddenNotes,
+                  bodyNames,
+                );
+              }
+              return bodyMentionIds;
+            },
+          }),
+      },
     },
     {
       planScene: planChatContext,
       planNonScene: planNonSceneChatContext,
     },
   );
-  return preparedNonSceneResult(result, authority);
+  return bindChatSendSources(
+    preparedNonSceneResult(result, authority),
+    sendSources,
+  );
 }
 
 async function loadMentionedScenes(
   ids: readonly string[],
   currentSceneId: string | null,
   treeNodes: readonly TreeNodeData[],
+  bodyNames: BodyNames,
 ): Promise<Array<{ id: string; title: string; content: string }>> {
   if (ids.length === 0) return [];
   const nodesById = new Map(treeNodes.map((node) => [node.id, node]));
@@ -762,9 +1093,14 @@ async function loadMentionedScenes(
   const contents = await loadSceneContents(
     candidates.map((candidate) => candidate.id),
   ).catch(() => new Map<string, string>());
+  const names = await bodyNames(contents.values());
   return candidates.flatMap((candidate) => {
-    const content = prosemirrorToText(contents.get(candidate.id) ?? "");
-    return content ? [{ ...candidate, content }] : [];
+    const scene = documentBody(
+      candidate,
+      contents.get(candidate.id) ?? "",
+      names,
+    );
+    return scene.content ? [scene] : [];
   });
 }
 
@@ -809,17 +1145,22 @@ function formatAggregatedSceneSynopsis(
   return beats ? `${base}\n${beats}` : base;
 }
 
+type SceneBody = { content: string };
+
 function formatAggregatedSceneWithBody(
   scene: TreeNodeData,
-  body: string,
+  body: SceneBody | undefined,
   activeSceneId: string | null,
-): string {
+): SceneBody {
   const header = `--- ${scene.title}${
     scene.id === activeSceneId ? " [current edit]" : ""
   } ---`;
   const synopsis = scene.synopsis?.trim();
   const synopsisLine = synopsis ? `Synopsis: ${synopsis}\n\n` : "";
-  return `${header}\n${synopsisLine}${body}`;
+  return joinBodies([
+    `${header}\n${synopsisLine}`,
+    body ? trimmedBody(body) : "",
+  ]);
 }
 
 function formatTopLevelScenesSection(
@@ -840,10 +1181,10 @@ function appendProjectGroupedParts(
   parentId: string | null,
   childrenByParent: Map<string | null, TreeNodeData[]>,
   guard: Set<string>,
-  parts: string[],
+  parts: (string | SceneBody)[],
   mode: "tier1" | "tier2" | "foldersOnly",
   activeSceneId: string | null,
-  bodyBySceneId: Map<string, string>,
+  bodyBySceneId: Map<string, SceneBody>,
   beatSectionBySceneId: Map<string, string>,
 ): void {
   const children = childrenByParent.get(parentId) ?? [];
@@ -861,7 +1202,7 @@ function appendProjectGroupedParts(
         mode === "tier1"
           ? formatAggregatedSceneWithBody(
               node,
-              (bodyBySceneId.get(node.id) ?? "").trim(),
+              bodyBySceneId.get(node.id),
               activeSceneId,
             )
           : formatAggregatedSceneSynopsis(
@@ -889,6 +1230,7 @@ function appendProjectGroupedParts(
 }
 
 async function buildAggregatedScene(input: {
+  bodyNames: BodyNames;
   projectId: string;
   anchorId: string;
   anchorTitle: string;
@@ -969,10 +1311,10 @@ async function buildAggregatedScene(input: {
 
   const buildProjectParts = (
     mode: "tier1" | "tier2" | "foldersOnly",
-    bodyBySceneId: Map<string, string>,
+    bodyBySceneId: Map<string, SceneBody>,
     beatSectionBySceneId: Map<string, string>,
-  ): string[] => {
-    const parts: string[] = [];
+  ) => {
+    const parts: (string | SceneBody)[] = [];
     appendProjectGroupedParts(
       null,
       buildChildrenByParentIndex(allNodes!),
@@ -997,10 +1339,11 @@ async function buildAggregatedScene(input: {
       );
       return new Map<string, string>();
     });
+    const names = await input.bodyNames(rawBodies.values());
     const bodyBySceneId = new Map(
       descendants.map((scene) => [
         scene.id,
-        prosemirrorToText(rawBodies.get(scene.id) ?? ""),
+        documentBody({}, rawBodies.get(scene.id) ?? "", names),
       ]),
     );
     const parts = isProjectGrouped
@@ -1008,15 +1351,21 @@ async function buildAggregatedScene(input: {
       : descendants.map((scene) =>
           formatAggregatedSceneWithBody(
             scene,
-            (bodyBySceneId.get(scene.id) ?? "").trim(),
+            bodyBySceneId.get(scene.id),
             activeSceneId,
           ),
         );
     if (parts.length === 0) return null;
-    const joined = `${tier1Preface}\n\n${parts.join("\n\n")}`;
+    const joined = joinBodies([tier1Preface, ...parts], "\n\n");
+    const aggregatedScene = {
+      id: anchorId,
+      title: anchorTitle,
+      content: joined.content,
+    };
+    copyBodySource(joined, aggregatedScene);
     return {
-      aggregatedScene: { id: anchorId, title: anchorTitle, content: joined },
-      aggregatedDetected: await detectFromJoined(joined),
+      aggregatedScene,
+      aggregatedDetected: await detectFromJoined(joined.content),
     };
   }
 
@@ -1396,6 +1745,7 @@ function buildPlotThreadScenes(
       .filter((marker) => !hiddenNoteIds.has(marker.nodeId))
       .slice(0, PLOT_THREAD_MAX_MARKERS)
       .map((marker) => ({
+        nodeId: marker.nodeId,
         title: titleById.get(marker.nodeId) ?? capture.unnamed,
         phaseLabel: marker.phaseLabel,
       })),
@@ -1429,14 +1779,15 @@ function captureTreeNodes(
         node.projectId === projectId ||
         (normalizeMissingProjectId && !node.projectId),
     )
-    .map((node) =>
-      normalizeMissingProjectId && !node.projectId
-        ? { ...node, projectId }
-        : { ...node },
-    );
+    .map((node) => ({
+      ...node,
+      projectId,
+      ...(node.nodeType === "note" ? { content: "" } : {}),
+    }));
 }
 
 function createProductionSceneSourceDeps(input: {
+  bodyNames: BodyNames;
   projectId: string;
   sceneId: string;
   /** 今の場面が「AI から除外」のノートなら、その ID。それ以外は null。 */
@@ -1500,7 +1851,12 @@ function createProductionSceneSourceDeps(input: {
     fetchChatRecall,
     loadMentionedScenes: (projectId, ids, currentSceneId) =>
       projectId === input.projectId
-        ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
+        ? loadMentionedScenes(
+            [...ids],
+            currentSceneId,
+            input.treeNodes,
+            input.bodyNames,
+          )
         : Promise.resolve([]),
     listCodexRelations,
     loadMapBoardMarkdown: (request, entries, visibility, exposure) =>
@@ -1542,6 +1898,14 @@ function createProductionSceneSourceDeps(input: {
   });
 }
 
+function captureNoteScope() {
+  const projectRevision = getProjectRevision();
+  const workspaceRevision = getWorkspaceBindingRevision();
+  return () =>
+    getProjectRevision() === projectRevision &&
+    getWorkspaceBindingRevision() === workspaceRevision;
+}
+
 function captureSceneContext(
   input: ChatContextPreparationSnapshotInput,
 ): CapturedSceneContext {
@@ -1565,6 +1929,7 @@ function captureSceneContext(
     },
     source: {
       projectId: input.projectId,
+      noteScopeCurrent: captureNoteScope(),
       sceneId,
       treeNodes,
       temporalResolution,
@@ -1577,6 +1942,7 @@ function captureSceneContext(
 function createProductionNonSceneSourceDeps(
   request: NonSceneTurnContextRequest,
   temporalResolution: CapturedNonSceneContext["temporalResolution"],
+  bodyNames: BodyNames,
   exposure?: InjectionExposureEvidence,
 ): NonSceneContextSourceDeps {
   return createNonSceneContextSourceDeps({
@@ -1607,17 +1973,20 @@ function createProductionNonSceneSourceDeps(
         [...ids],
         null,
         request.sourceSnapshot.treeNodes,
+        bodyNames,
       );
     },
     getSnippet,
     buildAggregatedScene: (input) =>
-      buildAggregatedScene(
-        AGENT_RUN_NOTIFY_ENABLED && exposure
-          ? { ...input, projectId: request.projectId, exposure }
-          : { ...input, projectId: request.projectId },
-      ),
+      buildAggregatedScene({
+        ...input,
+        projectId: request.projectId,
+        bodyNames,
+        ...(AGENT_RUN_NOTIFY_ENABLED && exposure ? { exposure } : {}),
+      }),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
+    listSummaries: chatApi.listSummaries,
     listContextDetails: listContextDetailsByEntryIds,
     loadMapBoardMarkdown: (sourceRequest, entries, visibility) =>
       loadMapBoardMarkdown(
@@ -1640,6 +2009,7 @@ function captureNonSceneContext(
   const plotState = usePlotThreadStore.getState();
   return {
     scope: scopeForInput(input),
+    noteScopeCurrent: captureNoteScope(),
     map: mapSelection(input),
     activeTab: focusedContextTab(),
     settings: contextSettings(),
@@ -1655,7 +2025,7 @@ function captureNonSceneContext(
   };
 }
 
-type CapturedPreparationSnapshot =
+type CapturedPreparationSnapshot = { figureSourceCurrent?: () => boolean } & (
   | {
       input: ChatContextPreparationSnapshotInput;
       authority: ChatContextPreparationAuthority;
@@ -1672,7 +2042,8 @@ type CapturedPreparationSnapshot =
       authority: ChatContextPreparationAuthority;
       kind: "non-scene";
       captured: CapturedNonSceneContext;
-    };
+    }
+);
 
 function capturePreparationSnapshot(
   input: ChatContextPreparationSnapshotInput,
@@ -1694,6 +2065,12 @@ function capturePreparationSnapshot(
             kind: "non-scene",
             captured: captureNonSceneContext(input),
           };
+  if ((CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) && input.privacy === "private") {
+    const revision = getProjectRevision();
+    const session = getSessionMutationTail();
+    captured.figureSourceCurrent = () =>
+      revision === getProjectRevision() && session === getSessionMutationTail();
+  }
   return { value: captured };
 }
 
@@ -1702,6 +2079,8 @@ function snapshotInput(
 ): ChatContextPreparationSnapshotInput {
   return {
     privacy: input.privacy,
+    showFigureAvailable: input.showFigureAvailable,
+    showPageAvailable: input.showPageAvailable,
     projectId: input.projectId,
     effectiveSceneId: input.effectiveSceneId,
     activeSceneId: input.activeSceneId,
@@ -1786,6 +2165,9 @@ async function prepareWithRelationPath(
   const path = input.relationPath!;
   const { id, target, resend } = path;
   const block = relationPathBlock(path.shownText);
+  const exclusionWatch = createEntryExclusionWatch(path.entryIds);
+  const unsettled = () => exclusionWatch.unsettled();
+  const pending = unsettled();
   await ensureTokenizer();
   const tokens = countTokens(block);
   const budget = {
@@ -1806,10 +2188,14 @@ async function prepareWithRelationPath(
       path: target.workspacePath,
       openRevision: target.workspaceOpenRevision,
     });
-  if (
-    !workspaceIdentity ||
-    !current() ||
-    !sameRelationPathTarget(target, {
+  // 未定で始めた送信は、自分で作成した会話だけを使える。
+  const { createdSessionId, preparedId, token } = input.pathSend ?? {};
+  const bound =
+    target.sessionId === null && createdSessionId && preparedId === id
+      ? { ...target, sessionId: createdSessionId }
+      : target;
+  const destination = workspaceIdentity &&
+    current() && {
       workspacePath: workspaceIdentity.workspaceKey,
       workspaceOpenRevision: workspaceIdentity.workspaceOpenRevision,
       projectId,
@@ -1817,8 +2203,23 @@ async function prepareWithRelationPath(
       chatScope,
       scopeAnchorId,
       sessionId,
-    })
-  ) {
+    };
+  const selection = useRelationPathAttachmentStore.getState();
+  if (!destination || !sameRelationPathTarget(bound, destination)) {
+    // 会話だけが未定のまま残った道は、既存の会話へ引き継がずに外す。
+    if (
+      destination &&
+      sessionId &&
+      bound.sessionId === null &&
+      sameRelationPathTarget(bound, { ...destination, sessionId: null }) &&
+      token !== undefined &&
+      selection.preparationToken === token &&
+      selection.attachment?.id === id &&
+      sameRelationPathTarget(selection.attachment.target, bound)
+    ) {
+      selection.reject(token, "missing");
+      throw new RelationPathSendError(true);
+    }
     debugLog.warn("relation-path", "target");
     throw new RelationPathSendError();
   }
@@ -1837,54 +2238,245 @@ async function prepareWithRelationPath(
         : captured.captured.temporalResolution,
     entryIds: path.entryIds,
     shown: path,
+    phaseUnsettled: exclusionWatch.phaseUnsettled,
   });
   if (!current()) {
     debugLog.warn("relation-path", "workspace");
     throw new RelationPathSendError();
   }
   const state = useRelationPathAttachmentStore.getState();
+  const stopUnconfirmed = () => {
+    const notified = token !== undefined && state.rejectPendingExclusion(token);
+    throw new RelationPathSendError(notified);
+  };
+  const exclusionStarted = exclusionWatch.changed();
+  // 外した後に何も選んでいなければ、途中の入れ替えより取り消しを優先する。
+  const cancelled = state.removedRetryToken === token && !state.attachment;
+  const replaced =
+    (!cancelled && state.replacementRetryToken === token) ||
+    (state.attachment && state.attachment.id !== id);
+  if (
+    pending ||
+    unsettled() ||
+    exclusionStarted ||
+    (check.kind === "unavailable" && (check.exclusionPending || replaced))
+  )
+    stopUnconfirmed();
+  // 入れ替えでは今回の印を保つ。明示的な取り消しや読込中の除外は古い確認より優先する。
+  if (
+    resend &&
+    (state.removedRetryToken === token || check.kind !== "unavailable") &&
+    (check.kind !== "ok" || state.preparationToken !== token)
+  ) {
+    // 確認より前に作った文脈にも、後から除外された項目が含まれ得る。
+    const rebuilt = await prepareCaptured(input, captured);
+    if (!current()) {
+      debugLog.warn("relation-path", "workspace");
+      throw new RelationPathSendError();
+    }
+    if (unsettled() || exclusionWatch.changed()) stopUnconfirmed();
+    if (token !== undefined) state.record(token, "resendDropped");
+    return rebuilt;
+  }
   if (check.kind === "ok") {
     let result;
     try {
       result = insertRelationPathBlock(prepared, block, tokens, check.lang);
     } catch {
       debugLog.warn("relation-path", "insert");
-      state.reject(id, "unavailable", resend);
-      throw new RelationPathSendError();
+      const notified =
+        token !== undefined && state.reject(token, "unavailable", resend);
+      throw new RelationPathSendError(notified);
     }
-    state.record(id, "included");
+    if (token !== undefined) state.record(token, "included");
     return result;
   }
-  if (resend && check.kind !== "unavailable") {
-    // 道は載せないので、確認より前に作った文脈は使わない。確認の間に AI から外れた項目を含めないよう、確認の後の時点で作り直す。
-    const rebuilt = await prepareCaptured(input, captured);
-    if (!current()) {
-      debugLog.warn("relation-path", "workspace");
-      throw new RelationPathSendError();
-    }
-    state.record(id, "resendDropped");
-    return rebuilt;
-  }
-  state.reject(id, check.kind === "changed" ? check : check.kind, resend);
-  throw new RelationPathSendError();
+  const notified =
+    token !== undefined &&
+    state.reject(token, check.kind === "changed" ? check : check.kind, resend);
+  throw new RelationPathSendError(notified);
 }
 
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
+  capturePendingRelationPathBinding() {
+    const previousId = useRelationPathAttachmentStore.getState().attachment?.id;
+    return (sessionId, source) => {
+      const state = useRelationPathAttachmentStore.getState();
+      if (state.attachment?.id !== previousId)
+        state.bindCreatedSession(null, sessionId, source);
+    };
+  },
+  beginRelationPathSend(id, attempt) {
+    const state = useRelationPathAttachmentStore.getState();
+    const token = state.begin(id, attempt.acceptedId === id);
+    if (token === undefined) return;
+    // 再試行だけが前回の準備の ID を持つ。作品の確認を待つ間も取り消せる。
+    if (attempt.preparedId === id) state.startRetryCheck(token);
+    attempt.token = token;
+    attempt.preparedId = id;
+    return {
+      bindCreatedSession: (sessionId, source) => {
+        if (
+          useRelationPathAttachmentStore.getState().preparationToken !==
+            token ||
+          !state.target ||
+          !sameRelationPathTarget(state.target, source)
+        )
+          return;
+        attempt.createdSessionId = sessionId;
+        state.bindCreatedSession(token, sessionId, source);
+      },
+      accept: () => {
+        const current = useRelationPathAttachmentStore.getState();
+        if (current.preparationToken !== token) return;
+        if (current.includedToken === token) attempt.acceptedId = id;
+        else if (!attempt.acceptedId) delete attempt.preparedId;
+        state.accept(token);
+      },
+      finish: () => state.finish(token),
+    };
+  },
   capture: capturePreparationSnapshot,
   prepare(input, snapshot) {
     const captured = resolveCapturedSnapshot(input, snapshot);
-    if (input.purpose === "send" && input.relationPath) {
-      const web = captured.kind === "public-web";
-      if (!web && input.route?.transport !== "codex-app-server")
-        return prepareWithRelationPath(input, captured);
-      useRelationPathAttachmentStore
-        .getState()
-        .record(input.relationPath.id, web ? "webSearch" : "codexTransport");
-    }
-    return prepareCaptured(input, captured);
+    if (
+      (CHAT_FIGURES_OPEN || CHAT_PAGES_OPEN) &&
+      input.purpose === "send" &&
+      input.privacy === "private" &&
+      input.mode === "agent" &&
+      input.agentToolsAvailable &&
+      input.sessionId &&
+      (!snapshot || captured.input.figureHistory) &&
+      (canShowFigure(input.route?.provider, input.route?.toolProtocol) ||
+        pageAvailable(input, captured.input))
+    )
+      return prepareWithFigure(input, captured);
+    return prepareBase(input, captured);
   },
   isAuthorityCurrent,
 };
+
+function pageAvailable(
+  input: ChatContextPreparationInput,
+  snapshot: ChatContextPreparationSnapshotInput,
+) {
+  return (
+    CHAT_PAGES_OPEN &&
+    snapshot.showPageAvailable === true &&
+    chatToolAllowed(SHOW_PAGE, input.route?.provider, input.route?.toolProtocol)
+  );
+}
+
+async function prepareWithFigure(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+) {
+  const current = captured.figureSourceCurrent;
+  if (!current?.()) return prepareBase(input, captured);
+  let attachment;
+  try {
+    const { prepareFigureAttachment } =
+      await import("@/features/chat/figure/prepareFigureAttachment");
+    const figure = await prepareFigureAttachment(
+      input,
+      captured.input.figureHistory,
+      current,
+      pageAvailable(input, captured.input),
+      CHAT_FIGURES_OPEN &&
+        (!captured.input.showPageAvailable ||
+          !!captured.input.showFigureAvailable),
+    );
+    if (figure) {
+      const block = relationPathBlock(figure.summary);
+      await ensureTokenizer();
+      attachment = { ...figure, block, tokens: countTokens(block) };
+    }
+  } catch {
+    // 図は任意の資料。確認できないときも通常の文脈を送る。
+  }
+  if (!attachment || !current()) return prepareBase(input, captured);
+  const budget = {
+    ...input.budget,
+    inputOverheadTokens:
+      (input.budget.inputOverheadTokens ?? 0) + attachment.tokens,
+  };
+  let prepared;
+  try {
+    prepared = await prepareBase({ ...input, budget }, captured);
+  } catch (error) {
+    if (!(error instanceof RequiredFocusBudgetError)) throw error;
+    return prepareBase(input, captured);
+  }
+  try {
+    if (!(await attachment.canInsert())) return prepareBase(input, captured);
+    const candidate = insertRelationPathBlock(
+      prepared,
+      attachment.block,
+      attachment.tokens,
+      attachment.lang,
+    );
+    if (figureFits(candidate, input, !!captured.input.figureHistory))
+      return candidate;
+  } catch {
+    // 任意の図を外し、予約で減らした資料も元の予算で選び直す。
+  }
+  return prepareBase(input, captured);
+}
+
+function figureFits(
+  context: PreparedChatContext,
+  { budget, route, messages }: ChatContextPreparationInput,
+  fromPreflight: boolean,
+) {
+  const { contextWindow, maxOutputTokens, inputOverheadTokens = 0 } = budget;
+  // 通常送信は履歴を絞った後に会話の枠を数える。再開は入力予約に含む。
+  const envelope = fromPreflight
+    ? (estimateContextWindowUsage({
+        route,
+        messages,
+        tools: [],
+        contextTokens: 0,
+        estimated: true,
+      })?.envelopeTokens ?? 0)
+    : 0;
+  const output =
+    budget.responseReservationTokens ??
+    computeResponseReservation(contextWindow, maxOutputTokens);
+  // 区切りや境界リマインダーも含め、差し込み後の送信表現で測る。
+  const system =
+    budget.deliveryMode === "cache" && context.cacheSegments?.length
+      ? context.cacheSegments.reduce(
+          (sum, segment) => sum + countTokens(segment),
+          countTokens(context.volatileTail ?? ""),
+        )
+      : countTokens(context.prompt);
+  const conversation =
+    context.layers.find(({ layer }) => layer === "CONVERSATION")?.used ?? 0;
+  const available = contextWindow - output - inputOverheadTokens - envelope;
+  return Math.max(context.totalTokens, system + conversation) <= available;
+}
+
+function prepareBase(
+  input: ChatContextPreparationInput,
+  captured: CapturedPreparationSnapshot,
+) {
+  if (input.purpose === "send" && input.relationPath) {
+    const { token, preparedId } = input.pathSend ?? {};
+    const state = useRelationPathAttachmentStore.getState();
+    // 受付済みでも、待機中に外した道や入れ替えた道には今回の印がない。
+    if (
+      preparedId !== input.relationPath.id ||
+      token !== state.preparationToken
+    )
+      return prepareCaptured(input, captured);
+    const web = captured.kind === "public-web";
+    if (!web && input.route?.transport !== "codex-app-server")
+      return prepareWithRelationPath(input, captured);
+    if (token !== undefined)
+      state.record(token, web ? "webSearch" : "codexTransport");
+  }
+  return prepareCaptured(input, captured);
+}
 
 function prepareCaptured(
   input: ChatContextPreparationInput,
@@ -1897,18 +2489,35 @@ function prepareCaptured(
     AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
       ? trackInjection()
       : undefined;
+  const render = exposure?.renderPrompt ?? buildSystemPrompt;
+  const figure =
+    CHAT_FIGURES_OPEN &&
+    captured.input.showFigureAvailable &&
+    canShowFigure(input.route?.provider, input.route?.toolProtocol);
+  const page = pageAvailable(input, captured.input);
+  const renderPrompt: typeof buildSystemPrompt =
+    (figure || page) && input.purpose === "send" && input.agentToolsAvailable
+      ? (args) =>
+          render({
+            ...args,
+            showFigureAvailable: !!figure,
+            showPageAvailable: !!page,
+          })
+      : render;
   const prepared =
     captured.kind === "scene"
       ? prepareCapturedScene(
           input,
           captured.captured,
           captured.authority,
+          renderPrompt,
           exposure,
         )
       : prepareCapturedNonScene(
           input,
           captured.captured,
           captured.authority,
+          renderPrompt,
           exposure,
         );
   if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
@@ -1916,19 +2525,14 @@ function prepareCaptured(
       try {
         const { collectInjectionExposure } =
           await import("@/features/chat/context/agentRunInjectionExposure");
-        return {
-          ...result,
-          injectionExposure: collectInjectionExposure(
-            exposure.evidence,
-            exposure.lastRender,
-          ),
-        };
+        result.injectionExposure = collectInjectionExposure(
+          exposure.evidence,
+          exposure.lastRender,
+        );
       } catch {
-        return {
-          ...result,
-          injectionExposure: { items: [], unrecorded: true },
-        };
+        result.injectionExposure = { items: [], unrecorded: true };
       }
+      return result;
     });
   }
   return prepared;

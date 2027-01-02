@@ -234,7 +234,7 @@ describe("詳細欄の記法", () => {
     expect(inline).toContainEqual(
       expect.objectContaining({
         type: "ruby",
-        attrs: { base: "親", annotation: "おや" },
+        attrs: { base: "親", annotation: "おや", baseAuthorship: null },
       }),
     );
     const marked = (name: string) =>
@@ -565,7 +565,7 @@ describe("詳細欄の打鍵の自動変換（中央と同じ設定）", () => {
     expect(inline).toContainEqual(
       expect.objectContaining({
         type: "ruby",
-        attrs: { base: "漢字", annotation: "かん" },
+        attrs: { base: "漢字", annotation: "かん", baseAuthorship: null },
       }),
     );
     expect(plain(savedJson(saved))).toBe("「」");

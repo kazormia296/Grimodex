@@ -13,6 +13,11 @@ import {
   type CodexApproval,
 } from "./ChatPanel";
 import { useChatStore } from "./chatStore";
+import { usePageRevision } from "./page/pageRevision";
+import { getProjectRevision } from "@/application/project/currentProjectAuthority";
+import { changeUiLanguage } from "@/lib/i18n";
+import { createChatUserQuestionRuntime } from "@/application/chat/chatUserQuestionRuntime";
+import { buildAskUserResult } from "./agent/askUser";
 import { useAiSettingsStore } from "./store";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useLayoutStore } from "@/features/layout/layoutStore";
@@ -129,7 +134,6 @@ vi.mock("./chatApi", () => {
     deleteSession: vi.fn(),
     listMessages: vi.fn(() => Promise.resolve([])),
     listSummaries: vi.fn(() => Promise.resolve([])),
-    getSummaryGeneration: vi.fn(() => Promise.resolve(1)),
     addMessage: vi.fn(() => Promise.resolve({})),
     saveMessagePrompt: vi.fn(() => Promise.resolve()),
     updateSessionTitle: vi.fn(() => Promise.resolve()),
@@ -242,6 +246,8 @@ function resetStore() {
     messages: [],
     streamingDraft: null,
     sessions: [],
+    pendingUserQuestionBySession: new Map(),
+    streamingSessionIds: new Set(),
     isStreaming: false,
     isLoadingSessions: false,
     isLoadingMessages: false,
@@ -284,6 +290,273 @@ describe("ChatPanel", () => {
         name: "Codex/Snippet を Spotlight",
       }),
     ).toBeDisabled();
+  });
+
+  async function showBWhileAWaits() {
+    const session = (await chatApi.getSessionForProject("A", "proj-1"))!;
+    const question = {
+      projectId: "proj-1",
+      sceneId: null,
+      sessionId: "A",
+      toolCallId: "ask",
+      dismissNote: "",
+      spec: {
+        questions: [
+          {
+            question: "どちらに進む？",
+            kind: "text" as const,
+            options: [],
+            allowFreeText: true,
+          },
+        ],
+      },
+    };
+    const sessions = [
+      { ...session, title: "会話A" },
+      { ...session, id: "B", title: "会話B" },
+    ];
+    vi.mocked(chatApi.listSessions).mockResolvedValue(sessions);
+    useChatStore.setState({
+      streamingSessionIds: new Set(["A"]),
+      isStreaming: false,
+      chatScope: "project",
+      activeSessionId: "B",
+      sessions,
+    });
+    const runtime = createChatUserQuestionRuntime();
+    runtime.register(question, vi.fn(), useChatStore.setState);
+    render(<ChatPanel />);
+    return runtime;
+  }
+
+  it.each([
+    ["ja", "別の会話が答えを待っています", "答えを待っている", "返事中"],
+    [
+      "en",
+      "Another conversation is waiting for an answer",
+      "Waiting for an answer",
+      "Replying",
+    ],
+  ])(
+    "別の会話の回答待ちを入力欄と一覧に示し、回答後に消す (%s)",
+    async (language, notice, label, replying) => {
+      await changeUiLanguage(language);
+      try {
+        const user = userEvent.setup();
+        const runtime = await showBWhileAWaits();
+        const input = screen.getByRole("textbox");
+        await waitFor(() => expect(input).toBeEnabled());
+        expect(input.parentElement?.previousElementSibling).toBe(
+          screen.getByText(notice),
+        );
+        await user.click(screen.getByRole("button", { name: "Sessions" }));
+        const title = await screen.findByText("会話A");
+        expect(title.parentElement).toHaveTextContent(label);
+        expect(screen.getByText("会話B").parentElement).not.toHaveTextContent(
+          label,
+        );
+        const answers = [
+          { questionIndex: 0, question: "どちらに進む？", text: "右" },
+        ];
+        act(() =>
+          runtime.resolve("A", buildAskUserResult("ask", { answers }, "")),
+        );
+        expect(screen.queryByText(notice)).toBeNull();
+        expect(title.parentElement).not.toHaveTextContent(label);
+        expect(title.parentElement).toHaveTextContent(replying);
+      } finally {
+        vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+        await act(() => changeUiLanguage("ja"));
+      }
+    },
+  );
+
+  it("質問は元の会話だけに表示し、別の会話からも一覧で回答待ちを確認できる", async () => {
+    const user = userEvent.setup();
+    await showBWhileAWaits();
+    const viewport = screen.getByTestId("chat-scroll-container");
+    expect(viewport).not.toHaveTextContent("どちらに進む？");
+    expect(viewport).not.toHaveTextContent("答えを待っている");
+    await user.click(screen.getByRole("button", { name: "Sessions" }));
+    const title = await screen.findByText("会話A");
+    expect(title.parentElement).toHaveTextContent("答えを待っている");
+    expect(screen.getByText("会話B").parentElement).not.toHaveTextContent(
+      "答えを待っている",
+    );
+    await user.click(title);
+    await waitFor(() =>
+      expect(useChatStore.getState().activeSessionId).toBe("A"),
+    );
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    expect(viewport).toHaveTextContent("答えを待っている");
+    expect(viewport).toHaveTextContent("どちらに進む？");
+    expect(screen.queryByText("別の会話が答えを待っています")).toBeNull();
+  });
+
+  it("回答待ちの返答では回が終わるまで再生成・挿入・抽出・スニペットを出さない", async () => {
+    const user = userEvent.setup();
+    const runtime = await showBWhileAWaits();
+    const showReply = (sessionId: string) =>
+      act(() =>
+        useChatStore.setState({
+          activeSessionId: sessionId,
+          isStreaming: sessionId === "A",
+          messages: [
+            {
+              id: `u${sessionId}`,
+              role: "user",
+              sessionId,
+              content: "質問です",
+              createdAt: "1",
+            },
+            {
+              id: sessionId,
+              role: "assistant",
+              sessionId,
+              content: `返答${sessionId}`,
+              createdAt: "2",
+            },
+          ],
+        }),
+      );
+    const expectReplyActions = async (id: string) => {
+      await user.click(screen.getByTestId(`message-actions-${id}`));
+      for (const action of [
+        "insert-to-editor",
+        "extract-codex-quick",
+        "save-snippet-quick",
+        "extract-codex-detailed",
+        "save-snippet-detailed",
+        "regenerate",
+      ]) {
+        expect(screen.getByTestId(`${action}-${id}`)).toBeInTheDocument();
+      }
+    };
+    showReply("B");
+    await expectReplyActions("B");
+    expect(screen.queryByTestId("delete-message-B")).toBeNull();
+    await user.keyboard("{Escape}");
+
+    showReply("A");
+    expect(screen.getByText("どちらに進む？")).toBeInTheDocument();
+    expect(screen.getByText("返答A")).toBeInTheDocument();
+    expect(screen.queryByTestId("insert-to-editor-A")).toBeNull();
+    expect(screen.queryByTestId("extract-codex-quick-A")).toBeNull();
+    expect(screen.queryByTestId("save-snippet-quick-A")).toBeNull();
+    expect(screen.queryByTestId("message-actions-A")).toBeNull();
+    expect(screen.queryByTestId("regenerate-A")).toBeNull();
+    await user.click(screen.getByTestId("message-actions-uA"));
+    expect(screen.getByTestId("message-actions-menu-uA")).toBeInTheDocument();
+    expect(screen.queryByTestId("edit-message-uA")).toBeNull();
+    expect(screen.queryByTestId("delete-message-uA")).toBeNull();
+    await user.keyboard("{Escape}");
+
+    act(() =>
+      runtime.resolve("A", buildAskUserResult("ask", { answers: [] }, "")),
+    );
+    expect(screen.queryByTestId("message-actions-wrapper-A")).toBeNull();
+    await act(async () => useChatStore.setState({ isStreaming: false }));
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    await expectReplyActions("A");
+    expect(screen.getByTestId("delete-message-A")).toBeInTheDocument();
+  });
+
+  it("別の会話の回答待ちでも回が終わるまで発言の編集を表示しない", async () => {
+    const user = userEvent.setup();
+    const runtime = await showBWhileAWaits();
+    vi.mocked(chatApi.listSessions).mockResolvedValue([]);
+    act(() =>
+      useChatStore.setState({
+        messages: [
+          {
+            id: "b",
+            role: "user",
+            sessionId: "B",
+            content: "別の発言",
+            createdAt: "1",
+          },
+        ],
+      }),
+    );
+    await user.click(await screen.findByTestId("message-actions-b"));
+    expect(screen.getByTestId("message-actions-menu-b")).toBeInTheDocument();
+    expect(screen.queryByTestId("edit-message-b")).toBeNull();
+    await user.keyboard("{Escape}");
+    act(() => {
+      runtime.resolve("A", buildAskUserResult("ask", { answers: [] }, ""));
+      useChatStore.setState({ isStreaming: false });
+    });
+    await user.click(screen.getByTestId("message-actions-b"));
+    expect(screen.getByTestId("edit-message-b")).toBeInTheDocument();
+  });
+
+  it("場面を移った後も作品履歴と検索結果に元の会話の回答待ちを示す", async () => {
+    const { ChatHistoryPanel } = await import("./ChatHistoryPanel");
+    const { useChatHistoryStore } = await import("./chatHistoryStore");
+    const session = (await chatApi.getSessionForProject("A", "proj-1"))!;
+    const previous = useChatHistoryStore.getState();
+    useChatStore.setState({
+      activeSessionId: "B",
+      activeSceneId: "other",
+      isStreaming: true,
+      sessions: [],
+      pendingUserQuestionBySession: new Map([
+        [
+          "A",
+          {
+            sessionId: "A",
+            projectId: "proj-1",
+            sceneId: "scene",
+            toolCallId: "ask",
+            spec: { questions: [] },
+            dismissNote: "",
+          },
+        ],
+      ]),
+    });
+    useChatHistoryStore.setState({
+      loadSessions: vi.fn(),
+      sessions: [
+        {
+          ...session,
+          title: "会話A",
+          msgCount: 1,
+          codexCount: 0,
+          snippetCount: 0,
+          firstUserMessage: null,
+        },
+      ],
+    });
+    const view = render(<ChatHistoryPanel />);
+    try {
+      expect(screen.getByText("答えを待っている")).toBeInTheDocument();
+      act(() =>
+        useChatHistoryStore.setState({
+          isSearchMode: true,
+          searchResults: [
+            {
+              sessionId: "A",
+              sessionTitle: "会話A",
+              nodeId: null,
+              snippetAnchorId: null,
+              codexAnchorId: null,
+              msgId: "u",
+              role: "user",
+              content: "発言",
+              highlightedContent: "発言",
+              createdAt: session.createdAt,
+              sessionUpdatedAt: session.updatedAt,
+            },
+          ],
+        }),
+      );
+      expect(screen.getByRole("button", { name: /会話A/ })).toHaveTextContent(
+        "答えを待っている",
+      );
+    } finally {
+      view.unmount();
+      useChatHistoryStore.setState(previous);
+    }
   });
 
   it("renders empty state when no messages", () => {
@@ -418,6 +691,55 @@ describe("ChatPanel", () => {
       useChatStore.setState({ sendMessage: originalSendMessage });
     }
   });
+
+  it.each(["拒否", "失敗"])(
+    "受付前の%sでは「直す」を残し、再送が受け付けられたら消す",
+    async (result) => {
+      const user = userEvent.setup();
+      const { sendMessage } = useChatStore.getState();
+      const message = {
+        id: "reply",
+        sessionId: "chat",
+        role: "assistant" as const,
+        content: "返答",
+        createdAt: "1",
+      };
+      const selection = {
+        message,
+        index: 0,
+        title: "図",
+        revision: getProjectRevision(),
+      };
+      const send = vi
+        .fn<typeof sendMessage>()
+        .mockImplementationOnce(async () => {
+          if (result === "失敗") throw new Error("送信失敗");
+        })
+        .mockImplementationOnce(async (_, __, options) => {
+          options?._onAccepted?.();
+        });
+      useChatStore.setState({
+        activeSessionId: message.sessionId,
+        messages: [message],
+        sendMessage: send,
+      });
+      usePageRevision.setState(selection, true);
+      try {
+        render(<ChatPanel />);
+        const input = screen.getByRole("textbox");
+        await user.type(input, "修正{Enter}");
+        await waitFor(() => expect(send).toHaveBeenCalledOnce());
+        expect(usePageRevision.getState()).toBe(selection);
+        await user.type(input, "{Enter}");
+        await waitFor(() => expect(input).toHaveValue(""));
+        expect(send.mock.calls[1][2]?.pageRevision?.(message)).toBe(0);
+        expect(usePageRevision.getState()).toBeNull();
+      } finally {
+        usePageRevision.setState(null, true);
+        act(() => useChatStore.setState({ sendMessage }));
+      }
+    },
+  );
 
   it("flushes every Codex phase or the exact Snippet before a scoped send", async () => {
     const codexSave = vi.fn(async () => {});
@@ -767,6 +1089,29 @@ describe("ChatPanel", () => {
 
     const strong = screen.getByText("太字テスト");
     expect(strong.tagName).toBe("STRONG");
+  });
+
+  it("裏の質問は表示中の返事の表示と新規会話を妨げない", async () => {
+    await showBWhileAWaits();
+    act(() =>
+      useChatStore.setState({
+        streamingSessionIds: new Set(["A", "B"]),
+        isStreaming: true,
+        messages: [
+          {
+            id: "reply",
+            sessionId: "B",
+            role: "assistant",
+            content: "返事",
+            createdAt: "1",
+          },
+        ],
+      }),
+    );
+    expect(screen.getByTestId("streaming-indicator")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "新しいセッションを作成" }),
+    ).toBeEnabled();
   });
 
   it("shows streaming indicator during response generation", () => {

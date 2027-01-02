@@ -3,7 +3,12 @@ import { toast } from "sonner";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
+import {
+  SCENE_RESTORE_KEYS,
+  type SceneRestoreFields,
+} from "@/features/trash-bin/types";
 import { debugLog, rootCause } from "@/lib/debugLog";
+import { planRestoreSortOrders } from "./restoreSortOrders";
 
 const REDO_CONTENT_CHANGED = "TREE_DELETE_REDO_CONTENT_CHANGED:";
 
@@ -33,6 +38,8 @@ interface TrashCapture {
   node: TreeNodeData;
   content: string;
   beats: string;
+  sceneFields?: SceneRestoreFields;
+  unplacedBeatsUnreadable: boolean;
   folderHintName: string | null;
   tempId: string;
 }
@@ -41,7 +48,14 @@ interface TreeNavigationAuthority {
   release(): void;
 }
 
+type TreeMovedFields = Pick<
+  TreeNodeData,
+  "id" | "parentId" | "sortOrder" | "updatedAt" | "version"
+>;
+
 export interface DeleteTreeSubtreePorts {
+  /** 見つからない場面の一覧から、確認後に読み直した行。 */
+  archivedScene?: TreeNodeData;
   guardPending(): boolean;
   tryAcquireNavigationAuthority(): TreeNavigationAuthority | null;
   getNodes(): readonly TreeNodeData[];
@@ -53,9 +67,12 @@ export interface DeleteTreeSubtreePorts {
    * Optional: without it an Undo restores the create fields only.
    */
   loadRestoreSnapshot?(id: string): Promise<TreeNodeRestoreSnapshot | null>;
-  deletePersisted(id: string): Promise<void>;
+  deletePersisted(id: string): Promise<readonly string[] | void>;
+  loadMovedNodes?(ids: readonly string[]): Promise<readonly TreeMovedFields[]>;
   flushPendingAutoSaves(id: string): Promise<void>;
   hasPendingOrFailedAutoSave(id: string): boolean;
+  /** 渡すと、開いている画面の入力だけで止める。閉じた画面の下書きは保存を試みて先へ進む。 */
+  hasUnsavedOpenEditor?(id: string): boolean;
   /** A sticky added or rewritten since the one read before the last delete. */
   hasChangedStickies(id: string): Promise<boolean>;
   /**
@@ -67,6 +84,7 @@ export interface DeleteTreeSubtreePorts {
     node: TreeNodeData,
     content?: string,
     snapshot?: TreeNodeRestoreSnapshot,
+    sortOrder?: string,
   ): Promise<TreeRestoredFields | void>;
   applyNodes(nodes: TreeNodeData[], activeSceneId: string): void;
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
@@ -75,6 +93,8 @@ export interface DeleteTreeSubtreePorts {
   /** Whether the Redo stack holds steps after this one. */
   hasLaterRedoSteps(command: HistoryCommand): boolean;
   closeTabs(id: string): void;
+  afterRestore?(): Promise<void>;
+  hasLinkSnapshot?(nodeId: string): boolean;
   captureTrash(input: TrashCapture): void;
   /**
    * Cancel a delayed Trash capture. Returns true when the capture was still
@@ -100,11 +120,13 @@ export type TreeRestoredFields = Partial<
   Pick<
     TreeNodeData,
     | "version"
+    | "sortOrder"
     | "updatedAt"
     | "povCharacterId"
     | "locationId"
     | "sourceUri"
     | "sourceMtime"
+    | "archivedAt"
   >
 >;
 
@@ -167,6 +189,155 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
   return result;
 }
 
+type PendingSavePorts = Pick<
+  DeleteTreeSubtreePorts,
+  | "flushPendingAutoSaves"
+  | "hasPendingOrFailedAutoSave"
+  | "hasUnsavedOpenEditor"
+>;
+
+/** 消す全部（章の中も含む）のうち、編集欄に保存待ちの入力が残る項目。 */
+export function pendingTextIds(
+  nodes: readonly TreeNodeData[],
+  rootIds: readonly string[],
+  ports: PendingSavePorts,
+): string[] {
+  const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
+  return [...ids].filter((id) => ports.hasPendingOrFailedAutoSave(id));
+}
+
+/** 編集欄に残る入力を順に書き終える。1 つでも書き終えられなければ、そこで false。 */
+export async function savePendingText(
+  ids: readonly string[],
+  ports: PendingSavePorts,
+): Promise<boolean> {
+  for (const id of ids) {
+    let failed = false;
+    try {
+      await ports.flushPendingAutoSaves(id);
+    } catch (error) {
+      failed = true;
+      debugLog.warn(
+        "tree",
+        "pending text not saved",
+        `${id}: ${rootCause(error)}`,
+      );
+    }
+    const blocked = ports.hasUnsavedOpenEditor
+      ? ports.hasUnsavedOpenEditor(id)
+      : failed || ports.hasPendingOrFailedAutoSave(id);
+    if (blocked) return false;
+  }
+  return true;
+}
+
+/**
+ * まとめての削除の前に、取り消しで本文まで入れ直せるかを全部の対象で確かめる。
+ * 行も本文も読めない項目が 1 つでもあれば、その失敗を返す。
+ */
+export async function findDeleteReadFailure(
+  nodes: readonly TreeNodeData[],
+  rootIds: readonly string[],
+  reads: {
+    checkRows(ids: readonly string[]): Promise<unknown>;
+    loadRestoreSnapshot(id: string): Promise<unknown>;
+    loadSceneContent(id: string): Promise<unknown>;
+  },
+): Promise<{ error: unknown } | null> {
+  const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
+  const targets = nodes.filter(
+    (node) =>
+      ids.has(node.id) && !node.archivedAt && node.nodeType !== "folder",
+  );
+  try {
+    await reads.checkRows(targets.map((node) => node.id));
+    return null;
+  } catch (error) {
+    // どの項目かと、場面の本文だけは読めるかを、下で 1 件ずつ調べる。
+    debugLog.warn("tree", "undo snapshots unreadable", rootCause(error));
+  }
+  for (const node of targets) {
+    try {
+      await reads.loadRestoreSnapshot(node.id);
+    } catch (error) {
+      debugLog.warn(
+        "tree",
+        "undo snapshot unreadable",
+        `${node.id}: ${rootCause(error)}`,
+      );
+      if (node.nodeType !== "scene") return { error };
+      try {
+        await reads.loadSceneContent(node.id);
+      } catch (contentError) {
+        return { error: contentError };
+      }
+    }
+  }
+  return null;
+}
+
+/** 削除結果に残った項目は、直下へ移した後の配置と版だけを読み直す。 */
+async function reflectDeletion(
+  ports: DeleteTreeSubtreePorts,
+  targets: ReadonlySet<string>,
+  deleted: ReadonlySet<string>,
+): Promise<void> {
+  const moved = new Set<string>();
+  const hiddenParent = [...deleted].some((id) => !targets.has(id));
+  for (const node of ports.getNodes()) {
+    if (deleted.has(node.id)) continue;
+    if (node.parentId && deleted.has(node.parentId)) moved.add(node.id);
+    // 既に画面でだけ直下に出していた行にも、新しい並び値を反映する。
+    if (hiddenParent && !node.parentId && !node.sourceUri) moved.add(node.id);
+  }
+  const placements = new Map<string, TreeMovedFields>();
+  let readFailed = false;
+  if (moved.size && ports.loadMovedNodes) {
+    try {
+      for (const row of await ports.loadMovedNodes([...moved])) {
+        placements.set(row.id, row);
+      }
+    } catch (error) {
+      readFailed = true;
+      debugLog.warn("tree", "moved nodes unreadable", rootCause(error));
+    }
+  }
+  const remaining = ports.getNodes().flatMap((node) => {
+    if (deleted.has(node.id)) return [];
+    const placement = placements.get(node.id);
+    if (placement) return { ...node, ...placement };
+    if (node.parentId && deleted.has(node.parentId)) {
+      // 直前に保管された場面は通常の一覧には出さない。
+      return readFailed && !node.sourceUri ? { ...node, parentId: null } : [];
+    }
+    return node;
+  });
+  const active = ports.getActiveSceneId();
+  const nextActive =
+    targets.has(active) && !remaining.some((node) => node.id === active)
+      ? (remaining.find((node) => node.nodeType === "scene")?.id ?? "")
+      : active;
+  ports.applyNodes(remaining, nextActive);
+  ports.recomputeSceneOrder(remaining);
+  for (const id of deleted) ports.closeTabs(id);
+}
+
+// 控えを読む間に同期で保管中の場面が削除対象に戻るのを防ぐ。
+const deletingFolders = new Set<Promise<boolean>>();
+let refreshingTrees = 0;
+
+export async function withExternalTreeRefresh<T>(
+  refresh: () => Promise<T>,
+): Promise<T> {
+  refreshingTrees++;
+  try {
+    if (deletingFolders.size) await Promise.allSettled(deletingFolders);
+    return await refresh();
+  } finally {
+    refreshingTrees--;
+  }
+}
+
 /**
  * Delete a subtree while preserving partial-failure, trash, and history
  * semantics. The command owns cross-feature ordering; stores only apply the
@@ -177,11 +348,21 @@ export async function deleteTreeSubtree(
   ports: DeleteTreeSubtreePorts,
 ): Promise<boolean> {
   if (ports.guardPending()) return false;
+  const folder = ports
+    .getNodes()
+    .some((node) => node.id === id && node.nodeType === "folder");
+  if (folder && refreshingTrees) {
+    toast.error(i18next.t("common.error"));
+    return false;
+  }
   const navigationAuthority = ports.tryAcquireNavigationAuthority();
   if (!navigationAuthority) return false;
+  const deletion = deleteTreeSubtreeWithAuthority(id, ports);
+  if (folder) deletingFolders.add(deletion);
   try {
-    return await deleteTreeSubtreeWithAuthority(id, ports);
+    return await deletion;
   } finally {
+    deletingFolders.delete(deletion);
     navigationAuthority.release();
   }
 }
@@ -193,18 +374,24 @@ async function deleteTreeSubtreeWithAuthority(
 ): Promise<boolean> {
   const nodes = [...ports.getNodes()];
   const targetIds = descendants(nodes, id);
-  const deletedNodes = nodes.filter((node) => targetIds.has(node.id));
+  const candidates = ports.archivedScene
+    ? [ports.archivedScene]
+    : nodes.filter((node) => targetIds.has(node.id) && !node.archivedAt);
   const previousActiveSceneId = ports.getActiveSceneId();
   const trackHistory = !ports.isReplaying();
   const contentSnapshots: Record<string, string> = {};
   const restoreSnapshots: Record<string, TreeNodeRestoreSnapshot> = {};
+  const unreadableSnapshots = new Set<string>();
 
   // Read what an Undo must put back. A failed read keeps the older snapshot
-  // (the redo path) or, on the first delete, falls back to the create fields.
+  // (the redo path). On the first delete a scene falls back to its body and the
+  // create fields; the failure is returned when the body of a scene or a note
+  // cannot be read at all, because an Undo would put it back empty.
   async function captureSnapshots(
     targets: readonly TreeNodeData[],
     keepOnFailure: boolean,
-  ): Promise<void> {
+  ): Promise<{ error: unknown } | null> {
+    let bodyFailure: { error: unknown } | null = null;
     for (const node of targets) {
       let snapshot: TreeNodeRestoreSnapshot | null = null;
       if (ports.loadRestoreSnapshot) {
@@ -212,9 +399,10 @@ async function deleteTreeSubtreeWithAuthority(
           snapshot = await ports.loadRestoreSnapshot(node.id);
         } catch (error) {
           snapshot = null;
-          // Fail open on purpose (an Undo must stay possible), but say so: this
-          // Undo restores the create fields only, so after a reload the node's
-          // other columns (including a note's context mode) are the defaults.
+          if (node.nodeType === "note") bodyFailure ??= { error };
+          // A scene or a folder stays deletable, but say so: this Undo restores
+          // the create fields only, so after a reload the node's other columns
+          // are the defaults.
           debugLog.warn(
             "tree",
             "undo snapshot unreadable",
@@ -222,7 +410,12 @@ async function deleteTreeSubtreeWithAuthority(
           );
         }
       }
-      if (snapshot) restoreSnapshots[node.id] = snapshot;
+      if (snapshot) {
+        restoreSnapshots[node.id] = snapshot;
+        unreadableSnapshots.delete(node.id);
+      } else if (ports.loadRestoreSnapshot) {
+        unreadableSnapshots.add(node.id);
+      }
       if (node.nodeType !== "scene") continue;
       if (snapshot) {
         contentSnapshots[node.id] = snapshot.content;
@@ -231,28 +424,37 @@ async function deleteTreeSubtreeWithAuthority(
       if (keepOnFailure && node.id in contentSnapshots) continue;
       try {
         contentSnapshots[node.id] = await ports.loadSceneContent(node.id);
-      } catch {
+      } catch (error) {
         contentSnapshots[node.id] = "";
+        bodyFailure ??= { error };
       }
     }
+    return bodyFailure;
   }
 
-  if (trackHistory) await captureSnapshots(deletedNodes, false);
+  const bodyFailure = trackHistory
+    ? await captureSnapshots(candidates, false)
+    : null;
+  if (ports.archivedScene && !restoreSnapshots[id]) return false;
+  if (bodyFailure) {
+    ports.notifyDeleteFailure(bodyFailure.error);
+    return false;
+  }
+  // 削除の直前の並び。Undo が並び値を付け直す時に、元の位置を決める。
+  let orderBefore: readonly TreeNodeData[] = nodes;
 
+  let deletedIds;
   try {
-    await ports.deletePersisted(id);
+    deletedIds = await ports.deletePersisted(id);
   } catch (error) {
     ports.notifyDeleteFailure(error);
     return false;
   }
-  const successfullyDeleted = targetIds;
-
-  const remaining = nodes.filter((node) => !successfullyDeleted.has(node.id));
-  const nextActive = successfullyDeleted.has(previousActiveSceneId)
-    ? (remaining.find((node) => node.nodeType === "scene")?.id ?? "")
-    : previousActiveSceneId;
-  ports.applyNodes(remaining, nextActive);
-  ports.recomputeSceneOrder(remaining);
+  const successfullyDeleted = deletedIds ? new Set(deletedIds) : targetIds;
+  const deletedNodes = candidates.filter((node) =>
+    successfullyDeleted.has(node.id),
+  );
+  await reflectDeletion(ports, targetIds, successfullyDeleted);
   if (successfullyDeleted.size === 0) return true;
 
   ports.recordChange({
@@ -261,21 +463,45 @@ async function deleteTreeSubtreeWithAuthority(
     partialFailure: false,
     previousActiveSceneId,
   });
-  for (const deletedId of successfullyDeleted) ports.closeTabs(deletedId);
   const trashTempIds = new Map<string, string>();
   const trashCaptures = new Map<string, Omit<TrashCapture, "tempId">>();
   function trashContent(nodeId: string) {
+    const snapshot = restoreSnapshots[nodeId];
+    const state = snapshot?.restoreState;
+    const beats = state?.unplacedBeatsDoc;
+    const unplacedBeatsUnreadable = beats == null;
+    if (unplacedBeatsUnreadable) {
+      debugLog.warn("tree", "unplaced beats unreadable", nodeId);
+    }
+    let sceneFields: SceneRestoreFields | undefined;
+    if (unreadableSnapshots.has(nodeId)) {
+      sceneFields = { chronicleUnreadable: true, aliasesUnreadable: true };
+      if (state?.intent !== undefined) sceneFields.intent = state.intent;
+    } else if (state) {
+      sceneFields = Object.fromEntries(
+        SCENE_RESTORE_KEYS.filter((key) => state[key] !== undefined).map(
+          (key) => [key, state[key]],
+        ),
+      );
+      if (snapshot.chronicleUnreadable) sceneFields.chronicleUnreadable = true;
+    }
     return {
       content: contentSnapshots[nodeId] ?? "",
-      beats: restoreSnapshots[nodeId]?.restoreState.unplacedBeatsDoc ?? "[]",
+      beats: beats ?? "[]",
+      sceneFields,
+      unplacedBeatsUnreadable,
     };
+  }
+  const outOfTrash = new Set<string>();
+  function enqueueCapture(capture: Omit<TrashCapture, "tempId">) {
+    const tempId = ports.makeTrashTempId(capture.node);
+    trashTempIds.set(capture.node.id, tempId);
+    outOfTrash.delete(capture.node.id);
+    ports.captureTrash({ ...capture, tempId });
   }
   if (trackHistory) {
     for (const node of deletedNodes) {
-      if (!successfullyDeleted.has(node.id) || node.nodeType !== "scene")
-        continue;
-      const tempId = ports.makeTrashTempId(node);
-      trashTempIds.set(node.id, tempId);
+      if (node.nodeType !== "scene") continue;
       const capture = {
         projectId: node.projectId,
         node,
@@ -287,7 +513,7 @@ async function deleteTreeSubtreeWithAuthority(
           null,
       };
       trashCaptures.set(node.id, capture);
-      ports.captureTrash({ ...capture, tempId });
+      enqueueCapture(capture);
     }
   }
 
@@ -297,8 +523,6 @@ async function deleteTreeSubtreeWithAuthority(
   // The nodes an Undo puts back into the store. A Redo refreshes them, so an
   // edit made between the Undo and the Redo is not lost by the next Undo.
   let undoNodes: TreeNodeData[] = deletedNodes;
-  // Scenes whose delayed Trash capture an Undo cancelled in time.
-  const outOfTrash = new Set<string>();
   // Put the restored nodes into the store. A complete Undo shows the active
   // Scene it started from; one that stopped half way shows only what came
   // back and leaves the active Scene alone unless that Scene is among them.
@@ -310,7 +534,8 @@ async function deleteTreeSubtreeWithAuthority(
       .map((node) => {
         const fields = restoredFields.get(node.id);
         return fields ? { ...node, ...fields } : node;
-      });
+      })
+      .filter((node) => !node.archivedAt);
     if (shown.length === 0) return;
     const shownIds = new Set(shown.map((node) => node.id));
     const restored = [
@@ -337,27 +562,51 @@ async function deleteTreeSubtreeWithAuthority(
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {
-        // The delayed Trash captures are cancelled up front, so a scene this
-        // Undo restores is not also written to the Trash. A scene whose
-        // capture was cancelled is in neither the Trash nor the database
-        // until it is restored (it stays so through a Redo, which does not
-        // capture again): if an Undo stops half way, those that were not
-        // restored are given back (below) instead of being lost.
-        for (const [nodeId, tempId] of trashTempIds) {
-          if (outOfTrash.has(nodeId)) continue;
-          if (ports.cancelTrash(tempId) === true) outOfTrash.add(nodeId);
+        // 受け取り ID は一つの記録にだけ結べるため、復元の確定まで元の保留を使う。
+        function cancelCapture(nodeId: string) {
+          const tempId = trashTempIds.get(nodeId);
+          if (tempId && !outOfTrash.has(nodeId) && ports.cancelTrash(tempId)) {
+            outOfTrash.add(nodeId);
+          }
+        }
+        for (const nodeId of trashTempIds.keys()) {
+          if (!ports.hasLinkSnapshot?.(nodeId)) cancelCapture(nodeId);
         }
         try {
+          // 再試行でも、まだ戻していない項目を今の兄弟に合わせて計画する。
+          const sortOrders = planRestoreSortOrders(
+            orderBefore,
+            undoNodes
+              .filter((node) => !restoredIds.has(node.id))
+              .map((node) => ({
+                ...node,
+                sourceUri:
+                  restoreSnapshots[node.id]?.sourceUri ?? node.sourceUri,
+              })),
+            ports.getNodes(),
+          );
           for (const node of parentsFirst(undoNodes)) {
             if (restoredIds.has(node.id)) continue;
             const content =
               node.nodeType === "scene" ? contentSnapshots[node.id] : undefined;
             const snapshot = restoreSnapshots[node.id];
-            const fields = snapshot
-              ? await ports.restorePersisted(node, content, snapshot)
-              : await ports.restorePersisted(node, content);
+            const sortOrder = sortOrders.get(node.id);
+            let fields: TreeRestoredFields | void;
+            if (sortOrder !== undefined && sortOrder !== node.sortOrder) {
+              fields = await ports.restorePersisted(
+                node,
+                content,
+                snapshot,
+                sortOrder,
+              );
+            } else {
+              fields = snapshot
+                ? await ports.restorePersisted(node, content, snapshot)
+                : await ports.restorePersisted(node, content);
+            }
             if (fields) restoredFields.set(node.id, fields);
             restoredIds.add(node.id);
+            if (ports.hasLinkSnapshot?.(node.id)) cancelCapture(node.id);
           }
         } catch (error) {
           // The database holds the nodes restored so far: show them, and put
@@ -366,17 +615,14 @@ async function deleteTreeSubtreeWithAuthority(
           for (const nodeId of [...outOfTrash]) {
             if (restoredIds.has(nodeId)) continue;
             const capture = trashCaptures.get(nodeId);
-            if (!capture) continue;
-            const tempId = ports.makeTrashTempId(capture.node);
-            trashTempIds.set(nodeId, tempId);
-            outOfTrash.delete(nodeId);
-            ports.captureTrash({ ...capture, tempId });
+            if (capture) enqueueCapture(capture);
           }
           throw error;
         }
         reflectRestored(true);
       } finally {
         navigationAuthority.release();
+        await ports.afterRestore?.();
       }
     },
     async redo() {
@@ -387,25 +633,24 @@ async function deleteTreeSubtreeWithAuthority(
       // live on in this history only. As in the Undo of a creation, the saves
       // finish before the navigation authority is taken.
       entry.retainOnVersionConflict = false;
+      const refuseUnsaved = () => {
+        // A save can succeed later, so the step stays for another Redo.
+        entry.retainOnVersionConflict = true;
+        toast.error(i18next.t("map.history.draftFlushFailed"));
+        return Object.assign(
+          new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
+          { historyNoticeHandled: true },
+        );
+      };
       for (const nodeId of descendants(ports.getNodes(), id)) {
-        let saved: boolean;
+        let saved = await savePendingText([nodeId], ports);
         let stickiesChanged = false;
         try {
-          await ports.flushPendingAutoSaves(nodeId);
-          saved = !ports.hasPendingOrFailedAutoSave(nodeId);
           if (saved) stickiesChanged = await ports.hasChangedStickies(nodeId);
         } catch {
           saved = false;
         }
-        if (!saved) {
-          // A save can succeed later, so the step stays for another Redo.
-          entry.retainOnVersionConflict = true;
-          toast.error(i18next.t("map.history.draftFlushFailed"));
-          throw Object.assign(
-            new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
-            { historyNoticeHandled: true },
-          );
-        }
+        if (!saved) throw refuseUnsaved();
         if (stickiesChanged) {
           throw refuseRedoForChangedContent(
             rootType,
@@ -414,6 +659,13 @@ async function deleteTreeSubtreeWithAuthority(
           );
         }
       }
+      // 後の項目を待つ間に、先に書き終えた項目へ打たれた分。
+      if (
+        pendingTextIds(ports.getNodes(), [id], ports).some(
+          ports.hasUnsavedOpenEditor ?? (() => true),
+        )
+      )
+        throw refuseUnsaved();
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {
@@ -421,22 +673,14 @@ async function deleteTreeSubtreeWithAuthority(
         const currentIds = descendants(current, id);
         const refreshed = recordedSubtree(
           current.filter((node) => currentIds.has(node.id)),
-          targetIds,
+          successfullyDeleted,
           id,
         );
         await captureSnapshots(refreshed, true);
-        // 取り消しの途中で積み直す控えにも、やり直し時点の本文と未配置ビートを使う。
-        for (const node of refreshed) {
-          const capture = trashCaptures.get(node.id);
-          if (!capture) continue;
-          trashCaptures.set(node.id, {
-            ...capture,
-            node,
-            ...trashContent(node.id),
-          });
-        }
+        let redoneIds;
         try {
-          await ports.deletePersisted(id);
+          redoneIds = await ports.deletePersisted(id);
+          orderBefore = current;
         } catch (error) {
           const message = rootCause(error);
           if (message.includes(REDO_CONTENT_CHANGED)) {
@@ -448,16 +692,22 @@ async function deleteTreeSubtreeWithAuthority(
           }
           throw error;
         }
+        // やり直しの削除が確定したら、今回の受け取り ID で印付きの控えを積む。
+        const removed = redoneIds ? new Set(redoneIds) : currentIds;
+        for (const node of refreshed) {
+          if (!removed.has(node.id)) continue;
+          const prior = trashCaptures.get(node.id);
+          if (!prior) continue;
+          const capture = { ...prior, node, ...trashContent(node.id) };
+          trashCaptures.set(node.id, capture);
+          if (unreadableSnapshots.has(node.id)) enqueueCapture(capture);
+        }
         restoredIds.clear();
         restoredFields.clear();
-        if (refreshed.length > 0) undoNodes = refreshed;
-        const next = current.filter((node) => !currentIds.has(node.id));
-        const active = currentIds.has(ports.getActiveSceneId())
-          ? (next.find((node) => node.nodeType === "scene")?.id ?? "")
-          : ports.getActiveSceneId();
-        ports.applyNodes(next, active);
-        ports.recomputeSceneOrder(next);
-        for (const deletedId of currentIds) ports.closeTabs(deletedId);
+        undoNodes = (refreshed.length ? refreshed : undoNodes).filter((node) =>
+          removed.has(node.id),
+        );
+        await reflectDeletion(ports, currentIds, removed);
       } finally {
         navigationAuthority.release();
       }

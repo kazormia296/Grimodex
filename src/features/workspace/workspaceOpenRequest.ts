@@ -19,6 +19,10 @@ type WorkspaceStoreSetter = (partial: Partial<WorkspaceState>) => void;
 
 let workspaceOpenRequestInFlight = false;
 
+export function notifySampleSetupFailure() {
+  toast.error(i18next.t("common.error"));
+}
+
 export function beginWorkspaceOpenRequest(
   path: string,
   setInProgress: (inProgress: boolean) => void,

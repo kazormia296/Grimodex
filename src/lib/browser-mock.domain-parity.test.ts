@@ -4,6 +4,7 @@ import {
   verifyChain,
   type EventForVerify,
 } from "@/features/timelapse/hashChain";
+import { requiredControlsForRoute } from "@/features/narrative-semantic-core/contracts/mutationAuthority";
 import { createBrowserMock, type PersistentBrowserMock } from "./browser-mock";
 import { withCanonicalWriterTestContext } from "./browser-mock.canonical-test-context";
 
@@ -2017,6 +2018,55 @@ describe("browser mock scene-event batch tracked write", () => {
       expect.objectContaining({ sceneIds: ["batch-new"] }),
     ]);
 
+    const pair = {
+      projectId: "default-project",
+      sessionId: "batch-session",
+      origin: "human",
+      surface: "manual",
+      eventId: "batch-event",
+      sceneId: "batch-new",
+    };
+    const kind = () =>
+      query(mock, "SELECT kind FROM scene_events WHERE scene_id = 'batch-new'");
+    expect(await kind()).toEqual([{ kind: "unclassified" }]);
+    await expect(
+      mock.invoke("agent_scene_event_set_kind", {
+        payload: {
+          ...pair,
+          requestId: "invalid-kind-authority",
+          kind: "touch",
+          authorityRoute: "interactive-agent-command",
+        },
+      }),
+    ).rejects.toThrow(/authority/);
+    await mock.invoke("agent_scene_event_set_kind", {
+      payload: { ...pair, requestId: "set-kind", kind: "touch" },
+    });
+    expect(await kind()).toEqual([{ kind: "touch" }]);
+    await mock.invoke("scene_event_unlink", {
+      payload: { ...pair, requestId: "remove-kind" },
+    });
+    for (const [journalId, expected] of [
+      ["remove-kind", "touch"],
+      ["set-kind", "unclassified"],
+    ]) {
+      await mock.invoke("agent_apply_undo_journal", {
+        payload: {
+          ...pair,
+          requestId: `undo-${journalId}`,
+          journalId,
+          direction: "undo",
+        },
+      });
+      expect(await kind()).toEqual([{ kind: expected }]);
+    }
+    expect(
+      await query(
+        mock,
+        "SELECT COUNT(*) AS changes FROM change_events WHERE op_type = 'event.scene-kind' AND entity_id = 'batch-event'",
+      ),
+    ).toEqual([{ changes: 2 }]);
+
     const beforeFailure = await query(
       mock,
       `SELECT
@@ -2292,4 +2342,129 @@ describe("browser mock scene-event batch tracked write", () => {
       ),
     ).toEqual([]);
   });
+});
+
+it("関係の分類は作者と AI の適用条件、通知、再送を区別する", async () => {
+  const mock = await createBrowserMock({
+    allowProtectedWriterTestFixtures: true,
+  });
+  try {
+    await run(
+      mock,
+      "INSERT INTO projects(id,title) VALUES ('cat-p','P'),('cat-q','Q')",
+    );
+    await run(
+      mock,
+      "INSERT INTO codex_entries (id,project_id,type) VALUES ('a','cat-p','character'), ('b','cat-p','character'), ('c','cat-q','character'),('d','cat-q','character')",
+    );
+    await run(
+      mock,
+      "INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id,label) VALUES ('r','cat-p','a','b','R'), ('s','cat-p','b','a','S'), ('t','cat-q','c','d','T')",
+    );
+    const item = (
+      id: string,
+      category: string | null = " か\u3099 ",
+      baseVersion = 1,
+    ) => ({ id, category, baseVersion });
+    const request = (source: string, items: ReturnType<typeof item>[]) => ({
+      projectId: "cat-p",
+      operation: "relation.category.set",
+      originalTransactionId: null,
+      undoJournalId: null,
+      sessionId: "sess",
+      requestId: crypto.randomUUID(),
+      eventUid: crypto.randomUUID(),
+      caller: "human-ui",
+      controls: requiredControlsForRoute("human-direct"),
+      authorityRoute: "human-direct",
+      surface: "manual",
+      origin: "human",
+      source,
+      items,
+    });
+    const write = (payload: Record<string, unknown>, cmd = "codex_mutate") =>
+      mock.invoke(cmd, { payload });
+    const first = request("ai", [
+      item("r"),
+      item("s", "S", 2),
+      item("missing"),
+    ]);
+    const result = { appliedIds: ["r"], skippedIds: ["s", "missing"] };
+    expect(await write(first)).toEqual(result);
+    expect(await write(first)).toEqual(result);
+    await expect(write({ ...first, source: "human" })).rejects.toThrow();
+    expect(await write(request("ai", [item("r")]))).toEqual({
+      appliedIds: [],
+      skippedIds: ["r"],
+    });
+    const rows = () =>
+      query(
+        mock,
+        "SELECT id, category, category_source, version FROM codex_relations WHERE project_id='cat-p' ORDER BY id",
+      );
+    expect((await rows())[0]).toEqual({
+      id: "r",
+      category: "が",
+      category_source: "ai",
+      version: 1,
+    });
+    for (const source of ["human", "ai"]) {
+      for (const bad of [
+        item("t"),
+        item("s"),
+        item("r", "\u200b"),
+        item("r", "   "),
+        item("r", "a".repeat(41)),
+      ]) {
+        await expect(
+          write(request(source, [item("s"), bad])),
+        ).rejects.toThrow();
+      }
+    }
+    await expect(write(request("ai", [item("s", null)]))).rejects.toThrow();
+    await expect(write(first, "agent_codex_mutate")).rejects.toThrow();
+    await expect(
+      write({ ...first, caller: "chat-tool-executor" }),
+    ).rejects.toThrow();
+    await expect(write({ ...first, controls: [] })).rejects.toThrow();
+    await expect(
+      write({ ...first, authorityRoute: "import-apply" }),
+    ).rejects.toThrow();
+    expect(
+      await query(
+        mock,
+        "SELECT COUNT(*) AS n FROM change_events WHERE project_id='cat-p'",
+      ),
+    ).toEqual([{ n: 1 }]);
+    for (let i = 0; i < 2; i++)
+      expect(
+        await write(request("human", [item("r"), item("s", "仲間")])),
+      ).toEqual({ appliedIds: ["r", "s"], skippedIds: [] });
+    expect((await rows())[0].category_source).toBe("human");
+    expect(await write(request("ai", [item("r", "友")]))).toEqual({
+      appliedIds: [],
+      skippedIds: ["r"],
+    });
+    await write(request("human", [item("s", null)]));
+    expect((await rows())[1]).toEqual({
+      id: "s",
+      category: null,
+      category_source: null,
+      version: 1,
+    });
+    expect(
+      await query(
+        mock,
+        "SELECT COUNT(*) AS n FROM change_events WHERE project_id='cat-p' AND op_type='relation.update'",
+      ),
+    ).toEqual([{ n: 4 }]);
+    expect(
+      await query(
+        mock,
+        "SELECT * FROM narrative_change_transactions WHERE project_id='cat-p'",
+      ),
+    ).toEqual([]);
+  } finally {
+    mock.close();
+  }
 });

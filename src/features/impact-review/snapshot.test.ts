@@ -8,6 +8,7 @@ import { computeCodexDiff, type CodexSnapshot } from "./diff";
 import { deriveImpactPending } from "./impactPending";
 import { narrowCandidateScenes } from "./narrowing";
 import { runImpactReview } from "./runImpactReview";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 
 const { mockInvoke } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
@@ -15,6 +16,13 @@ const { mockInvoke } = vi.hoisted(() => ({
 
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/codex/phaseApi", () => ({
+  listPhasesByEntry: vi.fn(
+    async (entryId: string) =>
+      usePhaseStore.getState().phasesByEntry[entryId] ?? [],
+  ),
+  listDetailOverridesByPhaseIds: vi.fn().mockResolvedValue([]),
+}));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
@@ -58,6 +66,7 @@ interface SnapshotProxyRow {
   phaseDetailName: string | null;
   phaseDetailValue: string | null;
   fieldType: string | null;
+  includedDetails: string | null;
 }
 
 const proxyColumns: Array<keyof SnapshotProxyRow> = [
@@ -83,6 +92,7 @@ const proxyColumns: Array<keyof SnapshotProxyRow> = [
   "phaseDetailName",
   "phaseDetailValue",
   "fieldType",
+  "includedDetails",
 ];
 
 function proxyRow(
@@ -248,7 +258,7 @@ describe("概要の保存値から影響度レビューの送信まで", () => {
           model: "m",
           promptVersion: "impact_review_v1.1",
           effectType: "impact_review",
-          codex: payload,
+          codex: req.scenes.map((scene) => scene.codex_payload_json),
           scene: "場面",
           scope: "impact:e:0b36861d",
         }),
@@ -400,6 +410,93 @@ describe("buildCodexSnapshot", () => {
     ]);
   });
 
+  it.each([null, "{", "[]", '{"a":null}'])(
+    "欄の定義データが %j なら空の Map として扱う",
+    async (includedDetails) => {
+      mockInvoke.mockResolvedValueOnce({
+        rows: [
+          proxyRow({
+            kind: "entry",
+            projectId: "project-1",
+            entryType: "character",
+            entryName: "アリス",
+            content: "{}",
+            contextMode: "mentioned",
+            sourceLineage: "lineage",
+            sourceSeq: "1",
+            includedDetails,
+          }),
+        ],
+      });
+      expect((await buildCodexSnapshot("entry-1"))?.includedDetails).toEqual(
+        new Map(),
+      );
+    },
+  );
+
+  it("ルビを含む本文・詳細と段階の上書きを、保存済みの平文からの変更としない", async () => {
+    const content = JSON.stringify({
+      type: "paragraph",
+      content: [
+        { type: "text", text: "新" },
+        { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+        { type: "text", text: "駅" },
+      ],
+    });
+    mockInvoke.mockResolvedValueOnce({
+      rows: [
+        proxyRow({
+          kind: "entry",
+          projectId: "p",
+          entryType: "place",
+          entryName: "駅",
+          content,
+          contextMode: "mentioned",
+          sourceLineage: "l",
+          sourceSeq: "1",
+        }),
+        proxyRow({
+          kind: "detail",
+          detailId: "d",
+          detailName: "場所",
+          detailValue: content,
+        }),
+        proxyRow({
+          kind: "phase",
+          phaseId: "a",
+          phaseLabel: "後",
+          phaseContent: content,
+        }),
+        proxyRow({
+          kind: "phase-detail",
+          phaseId: "a",
+          phaseDetailId: "d",
+          phaseDetailName: "場所",
+          phaseDetailValue: content,
+        }),
+      ],
+    });
+    const { snapshot } = (await buildCodexSnapshot("e"))!;
+    const details = [{ definitionId: "d", name: "場所", value: "新 駅" }];
+    const previous: CodexSnapshot = {
+      name: "駅",
+      summary: "",
+      aliases: [],
+      contentPlain: "新 駅",
+      details,
+      phases: [
+        {
+          phaseId: "a",
+          label: "後",
+          summary: null,
+          contentPlain: "新 駅",
+          details,
+        },
+      ],
+    };
+    expect(computeCodexDiff(previous, snapshot)).toEqual([]);
+  });
+
   it("runs the atomic snapshot query against the browser mock connection", async () => {
     const browser = await createBrowserMock({
       allowProtectedWriterTestFixtures: true,
@@ -452,6 +549,7 @@ describe("buildCodexSnapshot", () => {
           contextMode: "mentioned",
           sourceLineage: "5c469be051e34f31a95e0bf457806c56",
           sourceSeq: "42",
+          includedDetails: '{"detail-age":"年齢","detail-role":"役職"}',
         }),
         proxyRow({
           kind: "detail",
@@ -519,6 +617,10 @@ describe("buildCodexSnapshot", () => {
       },
       contextMode: "mentioned",
       hasRestrictedPhases: true,
+      includedDetails: new Map([
+        ["detail-age", "年齢"],
+        ["detail-role", "役職"],
+      ]),
       summaryUnreadable: false,
       unreadablePhaseSummaryIds: new Set(),
       snapshot: {
@@ -526,7 +628,14 @@ describe("buildCodexSnapshot", () => {
         aliases: ["アリー"],
         summary: "主人公。",
         contentPlain: "町に住んでいる。",
-        details: [{ name: "年齢", value: "15", fieldType: "text" }],
+        details: [
+          {
+            definitionId: "detail-age",
+            name: "年齢",
+            value: "15",
+            fieldType: "text",
+          },
+        ],
         phases: [
           {
             phaseId: "phase-secret",
@@ -535,6 +644,7 @@ describe("buildCodexSnapshot", () => {
             contentPlain: null,
             details: [
               {
+                definitionId: "detail-role",
                 name: "役職",
                 value: "reference-id",
                 fieldType: "codex_reference",

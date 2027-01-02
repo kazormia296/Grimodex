@@ -12,6 +12,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  screen,
   waitFor,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
@@ -19,7 +20,12 @@ import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  replaceSummary,
+  summaryText,
+} from "@/features/codex/components/summaryField.testSupport";
 
 const PROJECT_ID = "project-1";
 
@@ -44,6 +50,7 @@ const h = Object.assign(paneMockState, {
 });
 
 import { EditorPane } from "./EditorPane";
+import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import {
   createEditorInstanceId,
@@ -53,6 +60,9 @@ import type { LoadedEditorBinding } from "./document/types";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
+  draftScope,
+  retainEditorRecoveryDraft,
+  retainedDraftFor,
   registerPersistedBindingHandler,
   saveScene,
   unregisterPersistedBindingHandler,
@@ -67,6 +77,7 @@ import {
   UNTRACKED_PEER_BODY_SOURCE,
 } from "./inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { notifyOpenDocuments } from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
@@ -89,7 +100,11 @@ import { codexEntries, codexEntryPhases, events, snippets } from "@/db/schema";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasPendingOrFailedAutoSaveForDocument,
+} from "@/hooks/useAutoSave";
 
 type Kind = "codex" | "snippet" | "event";
 
@@ -188,7 +203,14 @@ function installBridge(kind: Kind) {
         }
         h.phase = { ...h.phase, version: base + 1 };
         h.overrides = args!.payload!.detailOverrides as typeof h.overrides;
-        return { ok: true, value: { version: base + 1 } };
+        // 本物の Native と同じく、書いた版と履歴の受領（取引の ID）を返す。
+        return {
+          ok: true,
+          value: {
+            version: base + 1,
+            maintenanceTransactionId: `phase-tx-${base}`,
+          },
+        };
       }
       if (
         cmd === "codex_mutate" &&
@@ -215,8 +237,14 @@ function installBridge(kind: Kind) {
         const held = h.holdReply;
         h.holdReply = null;
         if (held) await held;
-        // Rust と同じく、書いた版を返す。
-        return { ok: true, value: { version: version + 1 } };
+        // Rust と同じく、書いた版と履歴の受領を返す。
+        return {
+          ok: true,
+          value: {
+            version: version + 1,
+            maintenanceTransactionId: `phase-tx-${version}`,
+          },
+        };
       }
       if (command.test(cmd)) {
         const payload = args!.payload!;
@@ -495,18 +523,22 @@ async function type(editor: TiptapEditor, text: string) {
 
 /** 詳細欄の本文を運ばない保存を起こす。 */
 function changeField(d: Doc, detail: Detail, value: string, shown?: string) {
-  const el =
-    d.kind === "codex"
-      ? detail.view.getByTestId("codex-detail-summary")
-      : detail.view.getByDisplayValue(
-          shown ?? (d.kind === "snippet" ? "S" : "E"),
-        );
+  if (d.kind === "codex")
+    return replaceSummary(
+      detail.view.getByTestId("codex-detail-summary"),
+      value,
+    );
+  const el = detail.view.getByDisplayValue(
+    shown ?? (d.kind === "snippet" ? "S" : "E"),
+  );
   act(() => {
     fireEvent.change(el, { target: { value } });
   });
 }
 const field = (d: Doc) =>
-  h.row![d.kind === "codex" ? "summary" : "title"] as string;
+  d.kind === "codex"
+    ? summaryDisplay(h.row!.summary as string)
+    : (h.row!.title as string);
 
 const waitField = (d: Doc, value: string) =>
   waitFor(() => expect(field(d)).toBe(value), { timeout: 8_000 });
@@ -527,8 +559,7 @@ async function renameByBlur(detail: Detail, name: string) {
 /** 詳細欄の欄に今入っている値。 */
 function shownField(d: Doc, detail: Detail, value: string) {
   return d.kind === "codex"
-    ? (detail.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
-        .value
+    ? summaryText(detail.view.getByTestId("codex-detail-summary"))
     : (detail.view.getByDisplayValue(value) as HTMLInputElement).value;
 }
 
@@ -597,7 +628,7 @@ afterEach(async () => {
 
 const KINDS: Kind[] = ["codex", "snippet", "event"];
 
-describe("分割ペインで同期した Phase 本文の出所", () => {
+describe("分割ペインで同期した Phase 本文の出所", { timeout: 60_000 }, () => {
   const sourceText = "継承した本文";
   const baseText = "start.";
   const suffix = "[追記]";
@@ -639,9 +670,8 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
     return d;
   }
 
-  async function openPhase(d: Doc, groupIndex: 0 | 1, text: string) {
-    const before = h.editors.length;
-    render(
+  function renderPhase(d: Doc, groupIndex: 0 | 1 = 0) {
+    return render(
       <EditorPane
         nodeId={d.id}
         contentType="codex"
@@ -650,7 +680,26 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
         onFocus={() => {}}
       />,
     );
-    const editor = await editorAfter(before, text);
+  }
+
+  async function openPhase(
+    d: Doc,
+    groupIndex: 0 | 1,
+    text: string,
+    edit = true,
+  ) {
+    const before = h.editors.length;
+    renderPhase(d, groupIndex);
+    const needsChoice =
+      h.inheritedPhase?.contextModeOverride === "hidden" &&
+      h.inheritedPhase.contentOverride !== null &&
+      h.phase?.contentOverride === null;
+    const editor = await editorAfter(before, text, !needsChoice);
+    if (needsChoice && edit) {
+      fireEvent.click(editor.view.dom);
+      choose("copy");
+      await waitFor(() => expect(editor.isEditable).toBe(true));
+    }
     const key = h.titles
       .filter((props) => props.editor === editor)
       .at(-1)?.documentKey;
@@ -698,6 +747,406 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
     vi.restoreAllMocks();
     useInlineAiStore.getState().reset();
     usePhaseStore.getState().resetForProject();
+  });
+
+  const choose = (action: "copy" | "empty" | "cancel") =>
+    fireEvent.click(screen.getByText(i18next.t(`phase.${action}Action`)));
+
+  const notice = { name: i18next.t("phase.copyNotice") };
+
+  it("入力を待つ本文は貼り付けとツールバーの操作で選択を開く", async () => {
+    const d = seedPhase();
+    renderPhase(d);
+    const editor = await editorAfter(0, sourceText, false);
+    expect(fireEvent.paste(editor.view.dom)).toBe(false);
+    expect(screen.getByRole("dialog", notice)).toBeTruthy();
+    choose("cancel");
+    act(() => {
+      editor.chain().focus().toggleHeading({ level: 1 }).run();
+    });
+    expect(screen.getByRole("dialog", notice)).toBeTruthy();
+    expect(editor.isActive("heading")).toBe(false);
+    choose("cancel");
+    act(() => {
+      editor.chain().focus().toggleBold().run();
+    });
+    expect(screen.getByRole("dialog", notice)).toBeTruthy();
+    expect(editor.isActive("bold")).toBe(false);
+    expect(h.saves).toEqual([]);
+  });
+
+  it("上書き済みの本文は別の時期の公開設定を替えても取り消せる", async () => {
+    const d = seedPhase();
+    h.phase!.contentOverride = pmDoc(baseText);
+    const { editor } = await openPhase(d, 0, baseText);
+    await type(editor, suffix);
+    expect(editor.can().undo()).toBe(true);
+    const load = vi.spyOn(codexDocumentLoader, "loadCodexDocument");
+    await act(async () => {
+      const phases = usePhaseStore.getState().phasesByEntry[d.id];
+      usePhaseStore.setState({
+        phasesByEntry: {
+          [d.id]: phases.map((p) =>
+            p.id === "H" ? { ...p, contextModeOverride: "always" } : p,
+          ),
+        },
+      });
+    });
+    expect(load).not.toHaveBeenCalled();
+    expect(editor.state.doc.textContent).toBe(baseText + suffix);
+    act(() => {
+      editor.commands.undo();
+    });
+    expect(editor.state.doc.textContent).toBe(baseText);
+  });
+
+  it("表示中の本文の出所が非公開になった時だけ選択を求める", async () => {
+    const d = seedPhase("S");
+    const { editor } = await openPhase(d, 0, sourceText);
+    for (const mode of ["hidden", "always"]) {
+      h.inheritedPhase!.contextModeOverride = mode;
+      await act(async () => {
+        await usePhaseStore.getState().loadPhasesForEntry(d.id);
+      });
+      await waitFor(() => expect(editor.isEditable).toBe(mode !== "hidden"));
+      expect(!!screen.queryByRole("button", notice)).toBe(mode === "hidden");
+    }
+  });
+
+  it.each(["copy", "empty", "cancel"] as const)(
+    "自動解決した本文は入力の前に選ぶ：%s",
+    async (action) => {
+      const d = seedPhase();
+      h.row!.contextMode = "hidden";
+      useTreeStore.setState({ activeSceneId: "phase-anchor" });
+      const view = render(pane(d));
+      const editor = await editorAfter(0, sourceText, false);
+      expect(editor.isEditable).toBe(false);
+      fireEvent.compositionStart(editor.view.dom);
+      expect(screen.queryByRole("dialog", notice)).toBeNull();
+      fireEvent.compositionEnd(editor.view.dom);
+      fireEvent.click(editor.view.dom);
+      expect(screen.getByRole("dialog", notice)).toBeTruthy();
+      fireEvent.paste(editor.view.dom);
+      fireEvent.drop(editor.view.dom);
+      act(() => append(editor));
+      expect(editor.state.doc.textContent).toBe(sourceText);
+      await save(d);
+      expect(h.saves).toEqual([]);
+      const focus = vi.spyOn(editor.view, "focus");
+      choose(action);
+      if (action === "cancel") {
+        expect(editor.isEditable).toBe(false);
+        fireEvent.click(screen.getByRole("button", notice));
+        expect(screen.getByRole("dialog", notice)).toBeTruthy();
+        view.unmount();
+        await flushAllAutoSaves();
+        expect(h.saves).toEqual([]);
+        return;
+      }
+      await waitFor(() => expect(focus).toHaveBeenCalled());
+      expect(editor.isEditable).toBe(true);
+      const initial = action === "copy" ? sourceText : "";
+      expect(editor.state.doc.textContent).toBe(initial);
+      act(() => {
+        editor.commands.undo();
+      });
+      expect(editor.state.doc.textContent).toBe(initial);
+      if (action === "copy") await type(editor, suffix);
+      view.unmount();
+      await flushAllAutoSaves();
+      expect(h.phase!.contentOverride).toBeTypeOf("string");
+      expect(
+        editor.schema.nodeFromJSON(
+          JSON.parse(h.phase!.contentOverride as string),
+        ).textContent,
+      ).toBe(action === "copy" ? sourceText + suffix : "");
+    },
+  );
+
+  it("写した本文の保存予約中に次の通知が届いたら、段階の本文と未保存の印を保ち帯を出す", async () => {
+    h.Ribbon = (
+      await vi.importActual<typeof import("./EditorPaneRibbon")>(
+        "./EditorPaneRibbon",
+      )
+    ).EditorPaneRibbon;
+    onTestFinished(() => {
+      h.Ribbon = null;
+    });
+    const { editor, key } = await openPhase(seedPhase(), 0, sourceText);
+    const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+    expect(dirty()).toBe(true);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    Object.assign(h.phase!, { version: 1, contentOverride: pmDoc("外の文") });
+    await act(async () => {
+      notifyOpenDocuments(
+        {
+          id: 1,
+          sequence: 1,
+          timestamp: 1,
+          projectId: PROJECT_ID,
+          sessionId: "other",
+          eventUid: "phase-update",
+          domain: "codex",
+          opType: "phase.update",
+          entityType: "phase",
+          entityId: "P",
+          sceneId: null,
+          payload: "{}",
+          prevHash: "0",
+          hash: "1",
+        },
+        false,
+        () => true,
+      );
+    });
+    expect.soft(editor.getText()).toBe(sourceText);
+    expect.soft(dirty()).toBe(true);
+    expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  });
+
+  it.each(["replaceOne", "replaceAll"] as const)(
+    "時期指定の本文は選ぶまで %s を受けない",
+    async (command) => {
+      const d = seedPhase();
+      renderPhase(d);
+      const editor = await editorAfter(0, sourceText, false);
+      act(() => {
+        editor.commands.setFindQuery(sourceText);
+        editor.commands[command](suffix);
+      });
+      expect(editor.state.doc.textContent).toBe(sourceText);
+      expect(screen.getByRole("dialog", notice)).toBeTruthy();
+      await save(d);
+      expect(h.saves).toEqual([]);
+      choose("copy");
+      await waitFor(() => expect(editor.isEditable).toBe(true));
+      act(() => {
+        editor.commands[command](suffix);
+      });
+      await save(d);
+      expect(editor.state.doc.textContent).toBe(suffix);
+      expect(h.phase!.contentOverride).toContain(suffix);
+    },
+  );
+
+  async function promptDraft(d: Doc, phaseCopyChoice?: "pending" | "chosen") {
+    const key = { kind: "codex", id: d.id, phaseId: "P" } as const;
+    const scope = draftScope(useTreeStore.getState().projectId);
+    retainEditorRecoveryDraft(
+      key,
+      createEditorInstanceId("held"),
+      {
+        plainText: sourceText + suffix,
+        prosemirror: JSON.parse(pmDoc(sourceText + suffix)),
+      },
+      { scope, version: 0, phaseCopyChoice },
+    );
+    const view = await openDraftChoice(d);
+    return { key, scope, view };
+  }
+
+  async function openDraftChoice(d: Doc) {
+    const view = renderPhase(d);
+    // 面の読込みは、混んだ機械では既定の 1 秒に収まらない。
+    const restore = await waitFor(
+      () => {
+        const choice = (
+          h.titles.at(-1) as { loadFailure?: { choice?: React.ReactNode } }
+        )?.loadFailure?.choice;
+        expect(choice).toBeTruthy();
+        return choice;
+      },
+      { timeout: 10_000 },
+    );
+    render(restore);
+    return view;
+  }
+
+  async function restorePhase(d: Doc, phaseCopyChoice?: "pending" | "chosen") {
+    const result = await promptDraft(d, phaseCopyChoice);
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    return result;
+  }
+
+  it("復元の回答待ちに継承元が非公開になったら、写すまで退避元の保存を再試行しない", async () => {
+    const d = seedPhase("S");
+    const view = renderPhase(d);
+    const editor = await editorAfter(0, sourceText);
+    const key = { kind: "codex", id: d.id, phaseId: "P" } as const;
+    const scope = draftScope(useTreeStore.getState().projectId);
+    const update = vi
+      .spyOn(usePhaseStore.getState(), "updatePhase")
+      .mockRejectedValueOnce(new Error("save failed"));
+    act(() => append(editor));
+    view.unmount();
+    await waitFor(() => expect(update).toHaveBeenCalledOnce(), {
+      timeout: 10_000,
+    });
+
+    await openDraftChoice(d);
+    h.inheritedPhase!.contextModeOverride = "hidden";
+    await act(async () => {
+      await usePhaseStore.getState().loadPhasesForEntry(d.id);
+    });
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+    await screen.findByRole("dialog", notice, { timeout: 10_000 });
+    choose("cancel");
+    await expect(flushAllAutoSaves()).rejects.toThrow();
+    expect(update).toHaveBeenCalledOnce();
+    expect(h.phase!.contentOverride).toBeNull();
+    expect(retainedDraftFor(key, scope)?.plainText).toBe(sourceText + suffix);
+
+    fireEvent.click(screen.getByRole("button", notice));
+    choose("copy");
+    // 継承元の版を確認して、復元した本文を残す。
+    await act(async () => {
+      await keepMineInStandaloneEditor(key);
+      useExternalWriteStore.getState().shiftConflict(key);
+    });
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(h.phase!.contentOverride).toContain(sourceText + suffix);
+    expect(retainedDraftFor(key, scope)).toBeUndefined();
+  });
+
+  it("復元の回答待ちに継承元が非公開になったら、保存済みの本文も選択まで保存しない", async () => {
+    const d = seedPhase("S");
+    const { key } = await promptDraft(d);
+    h.inheritedPhase!.contextModeOverride = "hidden";
+    await act(async () => {
+      await usePhaseStore.getState().loadPhasesForEntry(d.id);
+    });
+    fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+    await waitFor(() => expect(h.titles.at(-1)?.documentKey).toEqual(key), {
+      timeout: 10_000,
+    });
+    const editor = h.editors[0] as TiptapEditor;
+    act(() => append(editor));
+    await save(d);
+    expect(h.phase!.contentOverride).toBeNull();
+    expect(editor.getText()).toBe(sourceText);
+    expect(editor.isEditable).toBe(false);
+    expect(screen.getByRole("dialog", notice)).toBeTruthy();
+  });
+
+  it.each(["cancel", "empty"] as const)(
+    "復元した本文を写さない選択でも元の下書きを取り出せる：%s",
+    async (action) => {
+      const d = seedPhase();
+      const { key, scope, view } = await restorePhase(d);
+      await screen.findByRole("dialog", notice);
+      await save(d);
+      expect(h.saves).toEqual([]);
+      choose(action);
+      if (action === "empty") {
+        const editor = h.editors[0] as TiptapEditor;
+        await waitFor(() => expect(editor.isEditable).toBe(true));
+        act(() => {
+          editor.commands.undo();
+        });
+        expect(editor.state.doc.textContent).toBe("");
+        await type(editor, "new");
+        await save(d);
+        expect(h.phase!.contentOverride).toContain("new");
+      }
+      view.unmount();
+      await flushAllAutoSaves();
+      expect(retainedDraftFor(key, scope)?.plainText).toBe(sourceText + suffix);
+      if (action === "cancel") expect(h.saves).toEqual([]);
+      else {
+        expect(h.phase!.contentOverride).toBeTypeOf("string");
+        expect(h.phase!.contentOverride).not.toContain(sourceText);
+      }
+    },
+  );
+
+  it("保存済みの上書きがある時は、退避した本文を写さずに保存済みの表示へ戻れる", async () => {
+    const d = seedPhase();
+    h.phase!.contentOverride = pmDoc("保存済み");
+    h.phase!.version = 2;
+    const { key, scope } = await restorePhase(d, "pending");
+    await screen.findByRole("dialog", notice);
+    choose("empty");
+    await save(d);
+    const editor = h.editors[0] as TiptapEditor;
+    expect(editor.state.doc.textContent).toBe("保存済み");
+    expect(h.saves).toEqual([]);
+    expect(retainedDraftFor(key, scope)?.plainText).toBe(sourceText + suffix);
+  });
+
+  it("写す選択を済ませた下書きは確認を繰り返さない", async () => {
+    const d = seedPhase();
+    await restorePhase(d, "chosen");
+    await editorAfter(0, sourceText + suffix);
+    expect(screen.queryByText(i18next.t("phase.copyNotice"))).toBeNull();
+  });
+
+  it("表示中の時期の上書きを消すと本文を選び直せる", async () => {
+    const d = seedPhase();
+    const { editor } = await openPhase(d, 0, sourceText);
+    await type(editor, suffix);
+    expect(await save(d)).toBe(true);
+    expect(h.phase!.contentOverride).toContain(suffix);
+    h.phase!.contentOverride = null;
+    await act(async () => {
+      await usePhaseStore.getState().loadPhasesForEntry(d.id);
+    });
+    await waitFor(() => expect(editor.state.doc.textContent).toBe(sourceText));
+    expect(editor.isEditable).toBe(false);
+    fireEvent.click(editor.view.dom);
+    choose("cancel");
+    await save(d);
+    expect(h.phase!.contentOverride).toBeNull();
+  });
+
+  it("継承元で本文の上書きが変わると表示と選択を取り直す", async () => {
+    const d = seedPhase();
+    renderPhase(d);
+    const editor = await editorAfter(0, sourceText, false);
+    fireEvent.click(editor.view.dom);
+    await clearInheritedBody();
+    await waitFor(() => expect(editor.state.doc.textContent).toBe(baseText));
+    expect(screen.queryByText(i18next.t("phase.copyNotice"))).toBeNull();
+    expect(editor.isEditable).toBe(true);
+    h.inheritedPhase!.contentOverride = pmDoc(sourceText);
+    await act(async () => {
+      await usePhaseStore.getState().loadPhasesForEntry(d.id);
+    });
+    await waitFor(() => expect(editor.state.doc.textContent).toBe(sourceText));
+    expect(editor.isEditable).toBe(false);
+    expect(h.saves).toEqual([]);
+  });
+
+  it("時期を並べ替えると本文とその出所を取り直す", async () => {
+    const d = seedPhase();
+    renderPhase(d);
+    const editor = await editorAfter(0, sourceText, false);
+    fireEvent.click(editor.view.dom);
+    expect(screen.getByRole("dialog", notice)).toBeTruthy();
+    act(() => {
+      const index = usePhaseStore.getState().sceneTimeIndex;
+      usePhaseStore.setState({
+        sceneTimeIndex: {
+          ...index,
+          revision: index.revision + 1,
+          readingOrder: new Map([
+            ["phase-anchor", 0],
+            ["source-anchor", 1],
+          ]),
+        },
+      });
+    });
+    await waitFor(() => expect(editor.state.doc.textContent).toBe(baseText));
+    expect(screen.queryByText(i18next.t("phase.copyNotice"))).toBeNull();
+    expect(editor.isEditable).toBe(true);
+    await type(editor, suffix);
+    expect(await save(d)).toBe(true);
+    expect(h.phase!.contentOverride).toContain(baseText + suffix);
+    expect(h.phase!.contentOverride).not.toContain(sourceText);
   });
 
   it("hidden の Phase 由来の全文を受け取ったペインはインライン AI への送信を止める", async () => {
@@ -793,12 +1242,13 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
   it("公開 Phase 由来の全文を受け取ったペインはインライン AI へ送れる", async () => {
     const d = seedPhase("S");
     const a = await openPhase(d, 0, sourceText);
+    await type(a.editor, suffix);
     await clearInheritedBody();
     const b = await openPhase(d, 1, baseText);
 
     await type(a.editor, suffix);
 
-    expect(b.editor.state.doc.textContent).toBe(sourceText + suffix);
+    expect(b.editor.state.doc.textContent).toBe(sourceText + suffix.repeat(2));
     expect(readLoadedPhaseBodySource(b.key)).toBe("S");
     expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
   });
@@ -815,8 +1265,7 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
     const a = await openPhase(d, 0, sourceText);
     loadWithoutSource.mockRestore();
     expect(readLoadedPhaseBodySource(a.key)).toBeUndefined();
-    const b = await openPhase(d, 1, sourceText);
-    await clearInheritedBody();
+    const b = await openPhase(d, 1, sourceText, false);
 
     await type(a.editor, suffix);
 
@@ -1903,8 +2352,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
   /** 項目の詳細欄（中央との本文の受け渡しを持つ実際の配線）を開く。 */
   async function openHost() {
     const view = render(<CodexHost />);
-    await waitFor(() =>
-      expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+    await waitFor(
+      () => expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+      { timeout: 10_000 },
     );
     await sleep(150);
     return view;
@@ -1941,6 +2391,11 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return opened;
   }
 
+  /**
+   * 保持を選ぶ。書込みは非同期で、中央を閉じた後は 1 秒の debounce も挟むので、
+   * 混んだ機械では、下の固定の待ちより後に終わる場合もある。書かれた値は、
+   * 呼び手が waitFor で待つ。
+   */
   async function keepMine(view: ReturnType<typeof render>) {
     const button = await waitFor(() => view.getByTestId("external-edit-keep"), {
       timeout: 8_000,
@@ -1971,7 +2426,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(summaryValue(view)).toBe("meta");
     typeSummary(view, "meta2");
     await keepMine(view);
-    expect(h.phase!.summaryOverride).toBe("meta2");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta2"), {
+      timeout: 10_000,
+    });
     expect(summaryValue(view)).toBe("meta2");
     expect(body()).toContain("[T1]");
   });
@@ -1985,7 +2442,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(summaryValue(view)).toBe("meta");
     typeSummary(view, "meta2");
     await keepMine(view);
-    expect(h.phase!.summaryOverride).toBe("meta2");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta2"), {
+      timeout: 10_000,
+    });
     expect(body()).toContain("[T1]");
   });
 
@@ -2000,7 +2459,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
       timeout: 8_000,
     });
     await keepMine(again);
-    expect(h.phase!.summaryOverride).toBe("meta");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta"), {
+      timeout: 10_000,
+    });
     expect(body()).toContain("[T1]");
   });
 

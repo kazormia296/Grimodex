@@ -419,6 +419,7 @@ export async function generateAiTreePlan(
 
   // N4: tree scaffold 生成の usage を台帳に記録する。
   void recordAiUsage({
+    projectId: input.auditAuthority.projectId,
     surface: "tree_scaffold",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

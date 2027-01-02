@@ -336,6 +336,174 @@ fn normalized(source: &str) -> String {
         .replace(" (", "(")
 }
 
+fn references_plot_thread_plans(source: &str, is_plot_threads: bool) -> bool {
+    for method in [
+        "apply_plan_history",
+        "with_plan_snapshot",
+        "undo_thread_delete",
+    ] {
+        if source.contains(&format!(".{method}")) || source.contains(&format!("::{method}")) {
+            return true;
+        }
+    }
+    if !source.contains("plans") {
+        return false;
+    }
+    let text = normalized(source);
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices("plans").any(|(at, name)| {
+        let before = &text[..at];
+        let after = &text[at + name.len()..];
+        if before.ends_with(ident) || after.starts_with(ident) {
+            return false;
+        }
+        if before.ends_with("mod ") {
+            return !is_plot_threads || !after.trim_start().starts_with(';');
+        }
+        before.ends_with("plot_threads::")
+            || after.starts_with(" as ")
+            || after.strip_prefix("::").is_some_and(|item| {
+                item.starts_with(['{', '*'])
+                    || matches!(
+                        item.split(|c| !ident(c)).next(),
+                        Some("create" | "update" | "delete" | "list" | "attach" | "detach")
+                    )
+            })
+    })
+}
+
+#[test]
+fn plot_thread_plan_writes_reject_references_and_imports() {
+    // Split the examples so this file remains subject to the same scan.
+    let module = "plans";
+    for method in [
+        "apply_plan_history",
+        "with_plan_snapshot",
+        "undo_thread_delete",
+    ] {
+        assert!(references_plot_thread_plans(
+            &format!("snapshot.{method}()"),
+            false
+        ));
+        assert!(references_plot_thread_plans(
+            &format!("Payload::{method}"),
+            false
+        ));
+    }
+    for source in [
+        // A path can name the module without calling a function.
+        format!("use crate::plot_threads :: {module};"),
+        // A grouped import leaves only bare names at the call sites.
+        format!("use super::{module} ::\n {{create, update}};"),
+        // A module alias changes the qualifier at the call site.
+        format!("use super::{module} as p; p::delete();"),
+        // A glob import also makes bare calls possible.
+        format!("use {module}::*; list();"),
+    ] {
+        assert!(references_plot_thread_plans(&source, false), "{source}");
+    }
+    for method in ["create", "update", "delete", "list", "attach", "detach"] {
+        for source in [
+            // Include reads: list returns the note too.
+            format!("{module} :: {method} ();"),
+            // A function passed as a value has no opening parenthesis.
+            format!("register({module}::{method});"),
+            // Reject the import itself, even before a bare call is added.
+            format!("use {module}::{method};"),
+            format!("use {module}::{method}; {method}();"),
+        ] {
+            assert!(references_plot_thread_plans(&source, false), "{source}");
+        }
+    }
+    let declaration = format!("pub mod {module};");
+    assert!(!references_plot_thread_plans(&declaration, true));
+    assert!(references_plot_thread_plans(&declaration, false));
+    let caller = format!("{declaration}\n{module}::list();");
+    assert!(references_plot_thread_plans(&caller, true));
+    for source in [
+        format!("other_{module}::create();"),
+        format!("{module}::list_items();"),
+        "create(); update(); delete(); list();".to_string(),
+    ] {
+        assert!(!references_plot_thread_plans(&source, false), "{source}");
+    }
+}
+
+/// 作者がゴミ箱から場面を戻した時に、消える前の位置へ返す呼出し（trash_bin/links/apply.rs）だけを通す。予定の中身は書かない。
+#[test]
+fn plot_thread_plan_writes_have_no_callers_outside_the_plans_module() -> anyhow::Result<()> {
+    use std::path::Path;
+    // The call path is assembled at run time so that this file is not itself a caller.
+    let module = "plans";
+    let plan_position_restore = format!("crate::plot_threads::{module}::restore_plan_position_in_tx(");
+
+    let db = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tauri = db.ancestors().nth(2).expect("src-tauri");
+    let root = tauri.parent().expect("repository root");
+    let plot_threads = db.join("src/plot_threads.rs");
+    let plans = db.join("src/plot_threads");
+    let allowed = [
+        plans.join("plans.rs"),
+        plans.join("plans/tests.rs"),
+        root.join("electron/native/grimodex-node/src/plot_thread_plans.rs"),
+    ];
+    for path in [
+        "src-tauri/crates/grimodex-mcp/src/plot_thread_plans.rs",
+        "src-tauri/crates/grimodex-db/src/agent_writes.rs",
+        "electron/native/grimodex-node/src/lib.rs",
+        "electron/native/grimodex-node/src/other/plot_thread_plans.rs",
+    ] {
+        assert!(!allowed.contains(&root.join(path)), "{path}");
+    }
+    let mut dirs = vec![
+        tauri.to_path_buf(),
+        root.join("electron/native/grimodex-node/src"),
+        root.join("electron/main/mastra"),
+    ];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some("target" | "node_modules")) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "ts")
+                && path.starts_with(root.join("electron/main/mastra"))
+            {
+                let source = std::fs::read_to_string(&path)?;
+                assert!(
+                    !source.contains("plot_thread_plan") && !source.contains("plotThreadPlan"),
+                    "{} references author plans",
+                    path.strip_prefix(root)?.display()
+                );
+            }
+            if !kind.is_file()
+                || path.extension().is_none_or(|ext| ext != "rs")
+                || allowed.contains(&path)
+            {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path)?;
+            let source = if path.ends_with("trash_bin/links/apply.rs") {
+                source.replace(&plan_position_restore, "")
+            } else {
+                source
+            };
+            assert!(
+                !references_plot_thread_plans(&source, path == plot_threads),
+                "{} references plot thread plans",
+                path.strip_prefix(root)?.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Every `UPDATE` of `change_events` in the (normalized) source, from `update`
 /// to the quote that ends the string it is written in. Also finds
 /// `UPDATE OR <conflict> change_events` and a quoted table name; an `UPDATE` it

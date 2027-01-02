@@ -3,9 +3,16 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { centralSchema } from "@/features/editor/document/readStoredBody";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { installSnippetBodyReader } from "@/features/trash-bin/snippetBodyText";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  waitFor,
+  fireEvent,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type React from "react";
+import { useProjectStore } from "@/features/project/projectStore";
 import { SnippetPanel } from "./SnippetPanel";
 import { useSnippetStore } from "./snippetStore";
 import type { Snippet } from "./api";
@@ -499,6 +506,46 @@ describe("SnippetPanel", () => {
     });
   });
 
+  it("作品の再公開で未確定の検索語を消し、再描画前の発火も無視する", ({
+    onTestFinished,
+  }) => {
+    const { projectPublication } = useProjectStore.getState();
+    onTestFinished(() => useProjectStore.setState({ projectPublication }));
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    render(<SnippetPanel />);
+    fireEvent.change(screen.getByTestId("snippet-search-input"), {
+      target: { value: "検索語" },
+    });
+    act(() => {
+      useProjectStore.setState({
+        projectPublication: {
+          ...projectPublication,
+          revision: projectPublication.revision + 1,
+        },
+      });
+      vi.advanceTimersByTime(300);
+    });
+    expect(useSnippetStore.getState().search).not.toHaveBeenCalled();
+    expect(screen.getByTestId("snippet-search-input")).toHaveValue("");
+  });
+
+  it("パネルを閉じると検索予約を取り消す", ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const panel = render(<SnippetPanel />);
+    fireEvent.change(screen.getByTestId("snippet-search-input"), {
+      target: { value: "検索語" },
+    });
+    panel.unmount();
+    vi.advanceTimersByTime(300);
+    expect(useSnippetStore.getState().search).not.toHaveBeenCalled();
+  });
+
   it("snippet items are draggable", () => {
     useSnippetStore.setState({
       entries: [fakeSnippet({ id: "snippet-1", title: "ドラッグ可能" })],
@@ -507,6 +554,70 @@ describe("SnippetPanel", () => {
     render(<SnippetPanel />);
     const item = screen.getByTestId("snippet-item-snippet-1");
     expect(item).toHaveAttribute("draggable", "true");
+  });
+
+  it("exports HTML as plain text while preserving the snippet payload on drag", () => {
+    const content =
+      '<p><span data-authorship="ai" data-timestamp="2026-01-01T00:00:00.000Z">朝の雨が上がった。</span>傘を閉じる。</p>';
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content })],
+    });
+    render(<SnippetPanel />);
+    const item = screen.getByTestId("snippet-item-snippet-1");
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    item.dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith(
+      "text/plain",
+      "朝の雨が上がった。傘を閉じる。",
+    );
+    expect(setData).toHaveBeenCalledWith(
+      "application/x-grimodex-snippet",
+      JSON.stringify({
+        id: "snippet-1",
+        content,
+        source: "human",
+        originalContent: null,
+        sourceChatMessageId: null,
+      }),
+    );
+  });
+
+  it("exports document JSON as plain text on drag", () => {
+    const content = JSON.stringify({
+      type: "doc",
+      content: ["一行目", "二行目"].map((text) => ({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      })),
+    });
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content })],
+    });
+    render(<SnippetPanel />);
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    screen.getByTestId("snippet-item-snippet-1").dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith("text/plain", "一行目\n二行目");
+  });
+
+  it("ドラッグの text/plain は平文のタグ例を残し、独自の形式は今のまま", () => {
+    const html = "<p> の閉じは </p>、強調は <em>x</em>";
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "snippet-1", content: html })],
+    });
+    render(<SnippetPanel />);
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true });
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData } });
+    screen.getByTestId("snippet-item-snippet-1").dispatchEvent(dragEvent);
+    expect(setData).toHaveBeenCalledWith("text/plain", html);
+    expect(setData).toHaveBeenCalledWith(
+      "application/x-grimodex-snippet",
+      expect.stringContaining(`"content":"${html}"`),
+    );
   });
 
   it("sets dataTransfer on drag start", () => {

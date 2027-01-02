@@ -29,6 +29,31 @@ import {
   type MastraUiToolName,
 } from "./mastraUiToolDefinitions.js";
 import { AGENT_SETTING_KEYS } from "./agentSettingCatalog.js";
+import {
+  RESEARCH_SUBAGENT_TOOL,
+  RESEARCH_SUBAGENT_TOOL_NAMES,
+} from "./researchToolDefinitions.js";
+import {
+  CHAT_FIGURE_FIXES,
+  CHAT_FIGURE_LIMITS,
+  parseStoredChatFigure,
+  type ChatFigure,
+} from "./chatFigure.js";
+import { SHOW_FIGURE } from "./chatFigureTool.js";
+import {
+  CHAT_PAGE_LIMITS,
+  PAGE_ERRORS,
+  PAGE_SUMMARY_FIX,
+  isChatPageTitle,
+  parseChatPageInput,
+  parseStoredChatPage,
+  type ChatPage,
+} from "./chatPage.js";
+import { PAGE_SHOWN, SHOW_PAGE } from "./chatPageTool.js";
+import {
+  isSourceChatMessageTool,
+  type SourceChatMessageToolName,
+} from "./sourceChatMessageTools.js";
 
 export const MASTRA_AGENT_WRITE_TOOL_NAMES = [
   "create_codex_entry",
@@ -75,7 +100,8 @@ export function isMastraAgentTurnCommand(
  * - `restricted`: the profile is restricted (3c's owner; before that the
  *   profile gate refuses `start` as an `old-external-ai` denial).
  * - `unsupported`: Main cannot run this turn (3b: there is no owner yet).
- * - `busy`: the session already has a turn, or a limit of turns is reached.
+ * - `busy`: duplicate turn/session or workspace switch in progress.
+ * - `capacity` (start only): sender or global turn limit reached.
  * - `sender-refused`: the sender, its window or the caller identity is not
  *   one Main issued.
  * - `invalid`: the request is not the exact wire below.
@@ -88,17 +114,39 @@ export const MASTRA_AGENT_TURN_REFUSAL_REASONS = [
   "sender-refused",
   "invalid",
 ] as const;
-export type MastraAgentTurnRefusalReason =
-  (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
+type CommonRefusalReason = (typeof MASTRA_AGENT_TURN_REFUSAL_REASONS)[number];
+export type MastraAgentTurnRefusalReason = CommonRefusalReason | "capacity";
 
-/** The providers the adapter handles (`electron/main/mastra/agentModelPolicy.ts`, U-6). */
-export const MASTRA_AGENT_TURN_PROVIDERS = [
+export const MASTRA_AGENT_TURN_BASE_PROVIDERS = [
   "anthropic",
   "openai",
   "openrouter",
 ] as const;
+export const MASTRA_AGENT_TURN_PROVIDERS = [
+  ...MASTRA_AGENT_TURN_BASE_PROVIDERS,
+  "ollama",
+  "openai-compatible",
+  "sakana",
+  "ai-novelist",
+] as const;
 export type MastraAgentTurnProvider =
   (typeof MASTRA_AGENT_TURN_PROVIDERS)[number];
+
+/** 通常の Agent だけが追加4件を使える。省略時は Native が Hermes を選ぶことがある。 */
+export function isMastraAgentTurnProvider(
+  provider: unknown,
+  resolvedToolProtocol: unknown,
+  apiVariant: unknown,
+  agentOff: boolean,
+): provider is MastraAgentTurnProvider {
+  const providers =
+    !agentOff &&
+    resolvedToolProtocol === "native" &&
+    (provider !== "ai-novelist" || apiVariant === "v1")
+      ? MASTRA_AGENT_TURN_PROVIDERS
+      : MASTRA_AGENT_TURN_BASE_PROVIDERS;
+  return providers.some((name) => name === provider);
+}
 
 /**
  * Bounds of a request, in UTF-16 code units (`string.length`) and counts.
@@ -117,7 +165,7 @@ export const MASTRA_AGENT_TURN_ROUTE_JSON_DEPTH_MAX = 6;
 export const MASTRA_AGENT_TURN_ROUTE_JSON_NODES_MAX = 512;
 
 /**
- * Tool names: 21 M4, seven shared UI and 13 main-owned write tools. Legacy bounds: 25 calls
+ * Tool names: shared reads, UI, writes and research. Legacy bounds: 25 calls
  * (`modelLimits.ts:1121-1124`), 8 default questions with an unbounded
  * override (`agentLoop.ts:32,66-77,156-158`),
  * `ja`/`en` (`chronicleReadContext.ts:27-33`), positive u32 output tokens
@@ -126,10 +174,14 @@ export const MASTRA_AGENT_TURN_ROUTE_JSON_NODES_MAX = 512;
  * result/text sizes have no hard cap in the inspected legacy sources, so the
  * text and result traversal caps below reuse this wire's existing total.
  */
+const MASTRA_AGENT_TURN_START_TOOL_NAMES: readonly string[] = [
+  ...M4_READ_TOOL_NAMES,
+  ...MASTRA_UI_TOOL_NAMES,
+  ...MASTRA_AGENT_WRITE_TOOL_NAMES,
+  RESEARCH_SUBAGENT_TOOL,
+];
 export const MASTRA_AGENT_TURN_TOOLS_MAX =
-  M4_READ_TOOL_NAMES.length +
-  MASTRA_UI_TOOL_NAMES.length +
-  MASTRA_AGENT_WRITE_TOOL_NAMES.length;
+  MASTRA_AGENT_TURN_START_TOOL_NAMES.length;
 export const MASTRA_AGENT_TURN_FULLY_INJECTED_IDS_MAX = 65_536;
 export const MASTRA_AGENT_TURN_LOOP_NUMBER_MAX = 1_000_000_000;
 export const MASTRA_AGENT_TURN_CONTEXT_NUMBER_MAX = Number.MAX_SAFE_INTEGER;
@@ -152,7 +204,16 @@ export const MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS = 30 * 60 * 1_000;
 export const MASTRA_AGENT_TURN_QUESTION_ID_UTF16_MAX = 200;
 export const MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX = 4_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX = 16_384;
+export const MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX = 60_000;
 export const MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX = 20;
+// 図は 40 項目・60 本の線。id も含めて文字列単体と全体の両方を制限する。
+const FIGURE_STRING_MAX = 8_192;
+const FIGURE_JSON_LIMITS = {
+  text: 65_536,
+  nodes: 512,
+  depth: 4,
+  array: CHAT_FIGURE_LIMITS.edges,
+};
 export const MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX = 20;
 export const MASTRA_AGENT_TURN_QUESTION_OPTION_UTF16_MAX = 500;
 export const MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX = 200;
@@ -166,11 +227,13 @@ export const MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX = 4_000;
 export const MASTRA_AGENT_TURN_ANSWER_TOKENS_MAX =
   MASTRA_AGENT_TURN_ANSWER_CONTENT_UTF16_MAX;
 
-const MASTRA_AGENT_TURN_START_TOOL_NAMES: readonly string[] = [
-  ...M4_READ_TOOL_NAMES,
-  ...MASTRA_UI_TOOL_NAMES,
-  ...MASTRA_AGENT_WRITE_TOOL_NAMES,
-];
+const PAGE_JSON_LIMITS = {
+  text:
+    MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX + CHAT_PAGE_LIMITS.htmlChars * 2,
+  nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
+  depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
+  array: CHAT_PAGE_LIMITS.refs,
+};
 const MASTRA_UI_TOOL_DEFINITION_MAP = new Map(
   createMastraUiToolDefinitions().map((tool) => [tool.name, tool]),
 );
@@ -228,6 +291,10 @@ export interface MastraAgentTurnLoopOptions {
   readonly requestMaxOutputTokens: number;
   readonly language: MastraAgentTurnLanguage;
   readonly controlMessages: MastraAgentTurnControlMessages;
+  readonly research?: {
+    readonly instructions: string;
+    readonly limitMessage: string;
+  };
   readonly fallbackSystem: string;
 }
 
@@ -284,10 +351,14 @@ export const MASTRA_AGENT_TURN_ROUTE_KEYS: readonly string[] = [
 ];
 
 export interface MastraAgentTurnStartRequest {
+  /** 通常の会話。道具なしの Agent 回とは区別する。 */
+  readonly agentOff?: true;
   /** The renderer's UUID of this turn; the key of its cancel. */
   readonly turnId: string;
   /** The chat session (`sessionIdForPersist ?? activeSessionId`); one turn per sender and session. */
   readonly chatSessionId: string;
+  /** 開始要求時の会話の表示状態。true のときだけ画面操作の道具を提示する。 */
+  readonly sessionVisible?: boolean;
   /** Renderer recorder session used as the native writerSessionId. */
   readonly writerSessionId: string;
   /**
@@ -297,10 +368,12 @@ export interface MastraAgentTurnStartRequest {
    * character) and never that the project exists; Native's foreign key
    * (`ai_audit_events.project_id` references `projects`) refuses an unknown
    * project at the first append, so such a turn ends with no row and no send.
-   * `"default-project"` is not a project: Main's owner refuses it as
-   * `unsupported`.
+   * Before publication `"default-project"` is only a placeholder; after
+   * publication it identifies the workspace's default project.
    */
   readonly projectId: string;
+  /** Renderer observed this project published in the captured workspace. */
+  readonly projectLoaded: boolean;
   /**
    * The scene the author has open, or `null` for none (an empty string from
    * the renderer is read as `null`). A claim too: the form is checked, the
@@ -324,13 +397,36 @@ export interface MastraAgentTurnStartRequest {
   /** The renderer sends only names; Main owns and resolves the definitions. */
   readonly tools: readonly (
     | M4ReadToolName
+    | typeof RESEARCH_SUBAGENT_TOOL
     | MastraUiToolName
     | MastraAgentWriteToolName
   )[];
 }
 
+/** Main から画面への内部の依頼。出典に使う返答の行を用意する。AI には見せない。 */
+export const RESERVE_REPLY_ROW = "reserve_reply_row";
+export interface ReserveReplyRowArgs {
+  readonly tool: SourceChatMessageToolName;
+}
+
+/** Main から画面への内部の依頼。削除する出来事の付箋を、取り消しのために控える。AI には見せない。 */
+export const HOLD_EVENT_STICKIES = "hold_event_stickies";
+export interface HoldEventStickiesArgs {
+  readonly eventId: string;
+}
+
+/** AI の道具ではない、Main から画面への依頼。返事は成功か失敗の文だけ。 */
+export type MastraAgentTurnScreenRequestName =
+  | typeof RESERVE_REPLY_ROW
+  | typeof HOLD_EVENT_STICKIES;
+const isScreenRequest = (
+  name: unknown,
+): name is MastraAgentTurnScreenRequestName =>
+  name === RESERVE_REPLY_ROW || name === HOLD_EVENT_STICKIES;
+
 export type MastraAgentTurnQuestionToolName =
   | MastraUiToolName
+  | MastraAgentTurnScreenRequestName
   | "apply_ai_tree_plan"
   | "propose_scene_body";
 
@@ -361,6 +457,8 @@ export interface MastraAgentTurnUiToolResult {
   readonly tokensUsed: number;
   readonly error?: string;
   readonly undoId?: string;
+  readonly figure?: ChatFigure;
+  readonly page?: ChatPage;
   readonly settingProposal?: {
     readonly id: string;
     readonly key: string;
@@ -397,6 +495,7 @@ export type MastraAgentTurnQuestionWireIssue =
   | "tool-call-id"
   | "tool-name"
   | "args"
+  | "body-too-long"
   | "deadline"
   | "result"
   | "refusal"
@@ -411,6 +510,7 @@ const START_KEYS = [
   "chatSessionId",
   "writerSessionId",
   "projectId",
+  "projectLoaded",
   "currentSceneId",
   "chatMessageId",
   "userMessageId",
@@ -441,6 +541,8 @@ const CONTROL_MESSAGE_KEYS = [
 
 export interface MastraAgentTurnCancelRequest {
   readonly turnId: string;
+  /** 省略時だけ停止。指定時は起点の会話の表示状態だけを更新する。 */
+  readonly sessionVisible?: boolean;
 }
 
 /** The answer of a start: a refusal, or (3c) the turn's own raw response. */
@@ -459,6 +561,7 @@ export type MastraAgentTurnStartResult =
       readonly response: Readonly<Record<string, unknown>>;
       /** Present on R2-b2 results; absent on older completed answers. */
       readonly loopResult?: MastraAgentTurnLoopResult;
+      readonly memorySaved?: boolean;
     }
   | {
       readonly status: "context-window-exceeded";
@@ -471,7 +574,7 @@ export type MastraAgentTurnCancelResult =
   | {
       readonly status: "refused";
       readonly command: "cancel";
-      readonly reason: MastraAgentTurnRefusalReason;
+      readonly reason: CommonRefusalReason;
     }
   | {
       readonly status: "ok";
@@ -497,6 +600,8 @@ export interface MastraAgentTurnToolCallRecord {
   readonly tokensUsed: number;
   readonly undoId?: string;
   readonly content?: unknown;
+  readonly figure?: ChatFigure;
+  readonly page?: ChatPage;
   readonly settingProposal?: Readonly<Record<string, unknown>>;
 }
 
@@ -530,9 +635,10 @@ export function mastraAgentTurnRefusalValue(
   command: MastraAgentTurnCommand,
   reason: MastraAgentTurnRefusalReason,
 ): MastraAgentTurnStartResult | MastraAgentTurnCancelResult {
-  return command === MASTRA_AGENT_TURN_START_COMMAND
-    ? { status: "refused", command: "start", reason }
-    : { status: "refused", command: "cancel", reason };
+  if (command === MASTRA_AGENT_TURN_START_COMMAND)
+    return { status: "refused", command: "start", reason };
+  if (reason === "capacity") throw new TypeError("Invalid cancel refusal");
+  return { status: "refused", command: "cancel", reason };
 }
 
 // ---------------------------------------------------------------------------
@@ -547,8 +653,10 @@ export type MastraAgentTurnWireIssue =
   | "forbidden-key"
   | "turn-id"
   | "chat-session-id"
+  | "session-visible"
   | "writer-session-id"
   | "project-id"
+  | "project-loaded"
   | "current-scene-id"
   | "chat-message-id"
   | "user-message-id"
@@ -732,13 +840,20 @@ function isBoundedJsonObject(value: unknown): boolean {
 
 function parseRoute(
   value: unknown,
+  agentOff: boolean,
 ): MastraAgentTurnParse<MastraAgentTurnRoute> {
   const entries = plainEntries(value);
   if (entries === null) return fail("route");
   const issue = keyIssue(entries, ROUTE_REQUIRED_KEYS, ROUTE_OPTIONAL_KEYS);
   if (issue !== null) return fail(issue === "missing-key" ? "route" : issue);
-  const provider = entries.get("provider");
-  if (!(MASTRA_AGENT_TURN_PROVIDERS as readonly unknown[]).includes(provider)) {
+  if (
+    !isMastraAgentTurnProvider(
+      entries.get("provider"),
+      entries.get("resolvedToolProtocol"),
+      entries.get("apiVariant"),
+      agentOff,
+    )
+  ) {
     return fail("provider");
   }
   const checks: ReadonlyArray<readonly [string, (value: unknown) => boolean]> =
@@ -786,7 +901,7 @@ function parseLoop(value: unknown): MastraAgentTurnParse<{
 }> {
   const entries = plainEntries(value);
   if (entries === null) return fail("loop");
-  const issue = keyIssue(entries, LOOP_KEYS, []);
+  const issue = keyIssue(entries, LOOP_KEYS, ["research"]);
   if (issue !== null) return fail(issue === "missing-key" ? "loop" : issue);
   for (const [key, maximum] of [
     ["tokenBudget", MASTRA_AGENT_TURN_CONTEXT_NUMBER_MAX],
@@ -826,9 +941,15 @@ function parseLoop(value: unknown): MastraAgentTurnParse<{
   if (controlIssue !== null) {
     return fail(controlIssue === "missing-key" ? "loop" : controlIssue);
   }
+  const messages = [...controlMessages.values()];
+  if (entries.has("research")) {
+    const research = plainEntries(entries.get("research"));
+    if (!research || !sameKeys(research, ["instructions", "limitMessage"]))
+      return fail("loop");
+    messages.push(...research.values());
+  }
   let textLength = 0;
-  for (const key of CONTROL_MESSAGE_KEYS) {
-    const message = controlMessages.get(key);
+  for (const message of messages) {
     if (
       typeof message !== "string" ||
       message.length > MASTRA_AGENT_TURN_CONTROL_MESSAGE_UTF16_MAX
@@ -892,22 +1013,31 @@ function parseMessages(
   return { ok: true, total };
 }
 
+function validSessionVisibility(
+  entries: ReadonlyMap<string, unknown>,
+): boolean {
+  return (
+    !entries.has("sessionVisible") ||
+    typeof entries.get("sessionVisible") === "boolean"
+  );
+}
+
 /**
  * Checks a start request: exact keys, a UUID turn ID, trimmed session IDs,
- * the scope fields (`projectId`, `currentSceneId`, `chatMessageId`,
- * `userMessageId`), text messages, a supported route, loop values, injected
- * IDs and declared M4 tool names. The returned value is the same object,
- * except that an empty
- * `currentSceneId` is read as `null` (a shallow copy with that one field
- * changed). Nothing else is copied or rewritten.
+ * the scope fields (`projectId`, boolean `projectLoaded`, `currentSceneId`,
+ * `chatMessageId`, `userMessageId`), text messages, a supported route, loop
+ * values, injected IDs and declared M4 tool names. The returned value is the
+ * same object, except that an empty `currentSceneId` is read as `null` (a
+ * shallow copy with that one field changed). Nothing else is rewritten.
  */
 export function parseMastraAgentTurnStartRequest(
   value: unknown,
 ): MastraAgentTurnParse<MastraAgentTurnStartRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, START_KEYS, []);
+  const issue = keyIssue(entries, START_KEYS, ["agentOff", "sessionVisible"]);
   if (issue !== null) return fail(issue);
+  if (!validSessionVisibility(entries)) return fail("session-visible");
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
   if (!isTrimmedId(entries.get("chatSessionId"))) {
     return fail("chat-session-id");
@@ -916,6 +1046,9 @@ export function parseMastraAgentTurnStartRequest(
     return fail("writer-session-id");
   }
   if (!isScopeId(entries.get("projectId"))) return fail("project-id");
+  if (typeof entries.get("projectLoaded") !== "boolean") {
+    return fail("project-loaded");
+  }
   const currentSceneId = entries.get("currentSceneId");
   // An empty string is "no scene" (the chat store's `activeSceneId` can be
   // empty); only a non-empty value is checked as an ID.
@@ -930,7 +1063,10 @@ export function parseMastraAgentTurnStartRequest(
   if (!isScopeId(entries.get("userMessageId"))) return fail("user-message-id");
   const messages = parseMessages(entries.get("messages"));
   if (!messages.ok) return messages;
-  const route = parseRoute(entries.get("route"));
+  const route = parseRoute(
+    entries.get("route"),
+    entries.get("agentOff") === true,
+  );
   if (!route.ok) return route;
   // The cache segments and the volatile tail are model-visible text too: they
   // count toward the same total as the messages.
@@ -995,6 +1131,8 @@ export function parseMastraAgentTurnStartRequest(
   const tools = entries.get("tools");
   if (
     !Array.isArray(tools) ||
+    (entries.has("agentOff") &&
+      (entries.get("agentOff") !== true || tools.length !== 0)) ||
     tools.length > MASTRA_AGENT_TURN_TOOLS_MAX ||
     tools.length !== Object.keys(tools).length
   ) {
@@ -1011,6 +1149,11 @@ export function parseMastraAgentTurnStartRequest(
     }
     toolNames.add(tool);
   }
+  if (
+    toolNames.has(RESEARCH_SUBAGENT_TOOL) !==
+    (loop.value.value.research !== undefined)
+  )
+    return fail("tools");
   if (currentSceneId === "") {
     return {
       ok: true,
@@ -1028,9 +1171,10 @@ export function parseMastraAgentTurnCancelRequest(
 ): MastraAgentTurnParse<MastraAgentTurnCancelRequest> {
   const entries = plainEntries(value);
   if (entries === null) return fail("not-object");
-  const issue = keyIssue(entries, ["turnId"], []);
+  const issue = keyIssue(entries, ["turnId"], ["sessionVisible"]);
   if (issue !== null) return fail(issue);
   if (!isMastraAgentTurnId(entries.get("turnId"))) return fail("turn-id");
+  if (!validSessionVisibility(entries)) return fail("session-visible");
   return { ok: true, value: value as MastraAgentTurnCancelRequest };
 }
 
@@ -1167,6 +1311,7 @@ type MastraUiToolSchema = ReturnType<
 function matchesMastraUiSchema(
   value: unknown,
   schema: MastraUiToolSchema,
+  figure: boolean,
 ): boolean {
   const entries = plainEntries(value);
   if (entries === null || schema.type !== "object") return false;
@@ -1199,7 +1344,10 @@ function matchesMastraUiSchema(
     if (field.type === "array") {
       return (
         Array.isArray(candidate) &&
-        candidate.length <= MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX &&
+        candidate.length <=
+          (figure
+            ? FIGURE_JSON_LIMITS.array
+            : MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX) &&
         candidate.length === Object.keys(candidate).length &&
         field.items !== undefined &&
         candidate.every((item) => matches(item, field.items!))
@@ -1208,7 +1356,10 @@ function matchesMastraUiSchema(
     if (field.type === "string") {
       return (
         typeof candidate === "string" &&
-        candidate.length <= MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX &&
+        candidate.length <=
+          (figure
+            ? FIGURE_STRING_MAX
+            : MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX) &&
         (!field.enum || field.enum.includes(candidate))
       );
     }
@@ -1223,6 +1374,12 @@ function hasMastraUiToolArgumentBounds(
 ): boolean {
   const entries = plainEntries(args);
   if (entries === null) return false;
+  if (toolName === RESERVE_REPLY_ROW) {
+    return sameKeys(entries, ["tool"]) && isSourceChatMessageTool(args.tool);
+  }
+  if (toolName === HOLD_EVENT_STICKIES) {
+    return sameKeys(entries, ["eventId"]) && isQuestionWireId(args.eventId);
+  }
   if (toolName === "apply_ai_tree_plan") {
     return (
       questionKeyIssue(entries, ["kind", "ops"]) === null &&
@@ -1238,7 +1395,9 @@ function hasMastraUiToolArgumentBounds(
       typeof args.sceneId === "string" &&
       args.sceneId.length <= MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX &&
       typeof args.text === "string" &&
-      (args.mode === undefined || args.mode === "append" || args.mode === "insert")
+      (args.mode === undefined ||
+        args.mode === "append" ||
+        args.mode === "insert")
     );
   }
   if (toolName === "get_app_help_index") {
@@ -1264,6 +1423,14 @@ function hasMastraUiToolArgumentBounds(
     return (
       typeof args.preset === "string" &&
       args.preset.length <= MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX
+    );
+  }
+  if (toolName === SHOW_FIGURE) {
+    return (
+      Array.isArray(args.nodes) &&
+      args.nodes.length <= CHAT_FIGURE_LIMITS.nodes &&
+      Array.isArray(args.edges) &&
+      args.edges.length <= CHAT_FIGURE_LIMITS.edges
     );
   }
   if (toolName === "propose_setting_change") {
@@ -1312,14 +1479,11 @@ export function parseMastraAgentTurnQuestionPayload(
 ): MastraAgentTurnQuestionParse<MastraAgentTurnQuestionPayload> {
   const entries = plainEntries(value);
   if (entries === null) return questionFail("not-object");
-  const issue = questionKeyIssue(entries, [
-    "turnId",
-    "requestId",
-    "toolCallId",
-    "toolName",
-    "args",
-    "deadlineAt",
-  ], ["authorization"]);
+  const issue = questionKeyIssue(
+    entries,
+    ["turnId", "requestId", "toolCallId", "toolName", "args", "deadlineAt"],
+    ["authorization"],
+  );
   if (issue !== null) return questionFail(issue);
   const turnId = entries.get("turnId");
   const requestId = entries.get("requestId");
@@ -1335,9 +1499,11 @@ export function parseMastraAgentTurnQuestionPayload(
   if (isWriteQuestion !== entries.has("authorization")) {
     return questionFail("args");
   }
+  const forScreen = isScreenRequest(toolName);
   if (
     !(MASTRA_UI_TOOL_NAMES as readonly unknown[]).includes(toolName) &&
-    !isWriteQuestion
+    !isWriteQuestion &&
+    !forScreen
   ) {
     return questionFail("tool-name");
   }
@@ -1362,26 +1528,53 @@ export function parseMastraAgentTurnQuestionPayload(
         isQuestionWireId(authEntries.get("expectedEntityId"))));
   if (
     !authValid ||
-    (isWriteQuestion
-      ? !hasMastraUiToolArgumentBounds(
-          toolName as MastraAgentTurnQuestionToolName,
-          args as Readonly<Record<string, unknown>>,
-        )
-      : !tool ||
-        !matchesMastraUiSchema(args, tool.inputSchema) ||
-        !hasMastraUiToolArgumentBounds(
-          toolName as MastraAgentTurnQuestionToolName,
-          args as Readonly<Record<string, unknown>>,
-        )) ||
-    !isBoundedQuestionJson(args, {
-      text: MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX,
-      nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
-      depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
-      array:
-        toolName === "apply_ai_tree_plan"
-          ? 200
-          : MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
-    })
+    (!isWriteQuestion &&
+      !forScreen &&
+      (!tool ||
+        (toolName === SHOW_PAGE
+          ? !parseChatPageInput(args).ok
+          : !matchesMastraUiSchema(
+              args,
+              tool.inputSchema,
+              toolName === SHOW_FIGURE,
+            )))) ||
+    !hasMastraUiToolArgumentBounds(
+      toolName as MastraAgentTurnQuestionToolName,
+      args as Readonly<Record<string, unknown>>,
+    )
+  ) {
+    return questionFail("args");
+  }
+  if (toolName === "propose_scene_body") {
+    const text = plainEntries(args)?.get("text");
+    if (
+      typeof text === "string" &&
+      text.length > MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX
+    ) {
+      return questionFail("body-too-long");
+    }
+  }
+  if (
+    !isBoundedQuestionJson(
+      args,
+      toolName === SHOW_PAGE
+        ? PAGE_JSON_LIMITS
+        : toolName === SHOW_FIGURE
+          ? FIGURE_JSON_LIMITS
+          : {
+              text:
+                MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX +
+                (toolName === "propose_scene_body"
+                  ? MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX
+                  : 0),
+              nodes: MASTRA_AGENT_TURN_QUESTION_JSON_NODES_MAX,
+              depth: MASTRA_AGENT_TURN_QUESTION_JSON_DEPTH_MAX,
+              array:
+                toolName === "apply_ai_tree_plan"
+                  ? 200
+                  : MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
+            },
+    )
   ) {
     return questionFail("args");
   }
@@ -1398,6 +1591,42 @@ export function parseMastraAgentTurnQuestionPayload(
   return { ok: true, value: value as MastraAgentTurnQuestionPayload };
 }
 
+function isStoredPage(value: unknown): value is ChatPage {
+  return (
+    parseStoredChatPage(value) !== null &&
+    isBoundedQuestionJson(value, PAGE_JSON_LIMITS)
+  );
+}
+
+function isStoredFigure(value: unknown): value is ChatFigure {
+  if (
+    !isBoundedQuestionJson(value, FIGURE_JSON_LIMITS) ||
+    !parseStoredChatFigure(value)
+  )
+    return false;
+  // parseStoredChatFigure は未知の欄を捨てる。wire は元のオブジェクトを渡すため余分な欄も拒む。
+  const figure = value as ChatFigure;
+  return (
+    Object.keys(figure).length === 6 &&
+    figure.nodes.every(
+      (node) =>
+        Object.keys(node).length === 3 &&
+        (node.codexId?.length ?? 0) <= FIGURE_STRING_MAX,
+    ) &&
+    figure.edges.every((edge) => Object.keys(edge).length === 4)
+  );
+}
+
+function isFigureFixes(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  const remaining = new Set<string>(Object.values(CHAT_FIGURE_FIXES));
+  if (value.length > remaining.size) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (!remaining.delete(value[i])) return false;
+  }
+  return true;
+}
+
 function isMastraAgentTurnUiToolResult(
   value: unknown,
 ): value is MastraAgentTurnUiToolResult {
@@ -1407,7 +1636,7 @@ function isMastraAgentTurnUiToolResult(
     questionKeyIssue(
       entries,
       ["toolCallId", "name", "content", "summary", "tokensUsed"],
-      ["error", "undoId", "settingProposal"],
+      ["error", "undoId", "settingProposal", "figure", "page"],
     ) !== null
   ) {
     return false;
@@ -1419,6 +1648,7 @@ function isMastraAgentTurnUiToolResult(
   if (
     !isQuestionWireId(entries.get("toolCallId")) ||
     (!(MASTRA_UI_TOOL_NAMES as readonly unknown[]).includes(name) &&
+      !isScreenRequest(name) &&
       name !== "apply_ai_tree_plan" &&
       name !== "propose_scene_body") ||
     !isBoundedQuestionJson(content, {
@@ -1442,6 +1672,55 @@ function isMastraAgentTurnUiToolResult(
   ) {
     return false;
   }
+  if (isScreenRequest(name)) {
+    return (
+      content === null &&
+      !["undoId", "settingProposal", "figure", "page"].some((key) =>
+        entries.has(key),
+      )
+    );
+  }
+  if (name === SHOW_PAGE) {
+    if (
+      entries.has("undoId") ||
+      entries.has("settingProposal") ||
+      entries.has("figure")
+    )
+      return false;
+    if (entries.has("error"))
+      return (
+        !entries.has("page") &&
+        content === null &&
+        summary === entries.get("error") &&
+        Object.values(PAGE_ERRORS).some((reason) => reason === summary)
+      );
+    const reply = plainEntries(content);
+    const fixes = reply?.get("fixes");
+    return (
+      summary === PAGE_SHOWN &&
+      reply !== null &&
+      sameKeys(reply, ["shown", "fixes"]) &&
+      reply.get("shown") === true &&
+      Array.isArray(fixes) &&
+      (fixes.length === 0 ||
+        (fixes.length === 1 && fixes[0] === PAGE_SUMMARY_FIX)) &&
+      isStoredPage(entries.get("page"))
+    );
+  }
+  if (entries.has("page")) return false;
+  if (name === SHOW_FIGURE) {
+    if (entries.has("undoId") || entries.has("settingProposal")) return false;
+    if (entries.has("error")) return !entries.has("figure");
+    const reply = plainEntries(content);
+    return (
+      reply !== null &&
+      sameKeys(reply, ["shown", "fixes"]) &&
+      reply.get("shown") === true &&
+      isFigureFixes(reply.get("fixes")) &&
+      isStoredFigure(entries.get("figure"))
+    );
+  }
+  if (entries.has("figure")) return false;
   if (entries.has("undoId") && !isQuestionWireId(entries.get("undoId"))) {
     return false;
   }
@@ -1515,9 +1794,7 @@ export function parseMastraAgentTurnAnswerResult(
 // The check of a result (the renderer's wrapper).
 // ---------------------------------------------------------------------------
 
-function isRefusalReason(
-  value: unknown,
-): value is MastraAgentTurnRefusalReason {
+function isRefusalReason(value: unknown): value is CommonRefusalReason {
   return (MASTRA_AGENT_TURN_REFUSAL_REASONS as readonly unknown[]).includes(
     value,
   );
@@ -1549,12 +1826,36 @@ function isToolCallRecord(
   const issue = keyIssue(
     entries,
     ["name", "params", "resultSummary", "tokensUsed"],
-    ["undoId", "settingProposal", "content"],
+    ["undoId", "settingProposal", "content", "figure", "page"],
   );
+  if (entries.get("name") === SHOW_PAGE) {
+    const params = plainEntries(entries.get("params"));
+    if (
+      !params ||
+      !sameKeys(params, ["kind", "title"]) ||
+      params.get("kind") !== "html" ||
+      (params.get("title") !== "" && !isChatPageTitle(params.get("title"))) ||
+      entries.has("content") ||
+      entries.has("undoId") ||
+      entries.has("settingProposal")
+    )
+      return false;
+    const page = entries.get("page");
+    if (
+      entries.has("page") &&
+      (entries.get("resultSummary") !== PAGE_SHOWN ||
+        !isStoredPage(page) ||
+        page.title !== params.get("title"))
+    )
+      return false;
+  } else if (entries.has("page")) return false;
   return (
     issue === null &&
     typeof entries.get("name") === "string" &&
     isSafePlainRecord(entries.get("params")) &&
+    (!entries.has("figure") ||
+      (entries.get("name") === SHOW_FIGURE &&
+        isStoredFigure(entries.get("figure")))) &&
     typeof entries.get("resultSummary") === "string" &&
     isNonNegativeFiniteNumber(entries.get("tokensUsed")) &&
     (!entries.has("undoId") || typeof entries.get("undoId") === "string") &&
@@ -1665,7 +1966,8 @@ export function parseMastraAgentTurnStartResult(
   if (entries.get("status") === "refused") {
     return sameKeys(entries, ["status", "command", "reason"]) &&
       entries.get("command") === "start" &&
-      isRefusalReason(entries.get("reason"))
+      (entries.get("reason") === "capacity" ||
+        isRefusalReason(entries.get("reason")))
       ? (value as MastraAgentTurnStartResult)
       : null;
   }
@@ -1675,16 +1977,17 @@ export function parseMastraAgentTurnStartResult(
     const loopResult = hasLoopResult
       ? parseMastraAgentTurnLoopResult(entries.get("loopResult"))
       : null;
-    return (hasLoopResult
-      ? loopResult !== null &&
-        sameKeys(entries, [
-          "status",
-          "turnId",
-          "executionId",
-          "response",
-          "loopResult",
-        ])
-      : sameKeys(entries, ["status", "turnId", "executionId", "response"])) &&
+    const hasMemorySaved = entries.has("memorySaved");
+    return (!hasLoopResult || loopResult !== null) &&
+      (!hasMemorySaved || typeof entries.get("memorySaved") === "boolean") &&
+      sameKeys(entries, [
+        "status",
+        "turnId",
+        "executionId",
+        "response",
+        ...(hasLoopResult ? ["loopResult"] : []),
+        ...(hasMemorySaved ? ["memorySaved"] : []),
+      ]) &&
       isMastraAgentTurnId(entries.get("turnId")) &&
       isTrimmedId(entries.get("executionId")) &&
       plainEntries(response) !== null
@@ -1827,7 +2130,30 @@ export interface MastraAgentTurnProgressUsage {
 
 const MASTRA_MEMORY_DEGRADATION_SOURCES = ["history"] as const;
 
+export interface MastraResearchUsage extends MastraAgentTurnUsage {
+  readonly cacheReadTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly estimatedInputTokens: number;
+  readonly normalizedActualInputTokens: number | null;
+  readonly deltaInputTokens: number | null;
+  readonly requestCount: number;
+}
+
+export type MastraResearchProgress = {
+  readonly kind: "research";
+  readonly totalCalls: number;
+  readonly maxCalls: number;
+} & (
+  | { readonly phase: "started" }
+  | {
+      readonly phase: "tool";
+      readonly toolName: (typeof RESEARCH_SUBAGENT_TOOL_NAMES)[number];
+    }
+  | { readonly phase: "finished"; readonly usage: MastraResearchUsage }
+);
+
 export type MastraAgentTurnProgressEvent =
+  | MastraResearchProgress
   | {
       /** Reply text to append: one provider response. */
       readonly kind: "response-text";
@@ -1921,12 +2247,65 @@ function parseProgressUsage(
   return value as MastraAgentTurnProgressUsage;
 }
 
+function validResearchUsage(value: unknown): boolean {
+  const usage = plainEntries(value);
+  const nullable = [
+    "tokensIn",
+    "tokensOut",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "normalizedActualInputTokens",
+  ];
+  const required = ["estimatedInputTokens", "totalTokens", "requestCount"];
+  if (
+    !usage ||
+    !sameKeys(usage, [...nullable, ...required, "cost", "deltaInputTokens"])
+  )
+    return false;
+  const cost = usage.get("cost");
+  const delta = usage.get("deltaInputTokens");
+  return (
+    required.every((key) => isNonNegativeSafeInteger(usage.get(key))) &&
+    nullable.every(
+      (key) =>
+        usage.get(key) === null || isNonNegativeSafeInteger(usage.get(key)),
+    ) &&
+    (cost === null || isNonNegativeFiniteNumber(cost)) &&
+    (delta === null || Number.isSafeInteger(delta))
+  );
+}
+
 function parseProgressEvent(
   value: unknown,
 ): MastraAgentTurnProgressEvent | null {
   const entries = plainEntries(value);
   if (entries === null) return null;
   const kind = entries.get("kind");
+  if (kind === "research") {
+    const keys = ["kind", "phase", "totalCalls", "maxCalls"];
+    const total = entries.get("totalCalls");
+    const max = entries.get("maxCalls");
+    if (
+      !isNonNegativeSafeInteger(total) ||
+      !isNonNegativeSafeInteger(max) ||
+      max === 0 ||
+      max > MASTRA_AGENT_TURN_LOOP_MAX_TOOL_CALLS
+    )
+      return null;
+    const phase = entries.get("phase");
+    const valid =
+      (phase === "started" && total === 0 && sameKeys(entries, keys)) ||
+      (phase === "tool" &&
+        total > 0 &&
+        sameKeys(entries, [...keys, "toolName"]) &&
+        RESEARCH_SUBAGENT_TOOL_NAMES.some(
+          (name) => name === entries.get("toolName"),
+        )) ||
+      (phase === "finished" &&
+        sameKeys(entries, [...keys, "usage"]) &&
+        validResearchUsage(entries.get("usage")));
+    return valid ? (value as MastraResearchProgress) : null;
+  }
   if (kind === "send-accepted") {
     if (
       keyIssue(

@@ -115,6 +115,7 @@ vi.mock("@/features/tree/api", () => ({
   treeWriteReceipt: vi.fn((result: unknown) => result),
   historyWriteContext: vi.fn(),
   loadSceneContent: vi.fn().mockResolvedValue(""),
+  loadSceneContents: vi.fn(),
   loadTreeNodeRestoreSnapshot: vi.fn().mockResolvedValue(null),
   findNodeIdBySourceUri: vi.fn().mockResolvedValue(null),
   saveSceneContent: vi.fn().mockResolvedValue(undefined),
@@ -131,6 +132,7 @@ vi.mock("@/features/settings/settingsStore", () => ({
   ),
 }));
 
+import { loadSceneContents } from "@/features/tree/api";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useGridStore } from "./gridStore";
@@ -157,12 +159,22 @@ function setNodes() {
   useTreeStore.setState({
     projectId: "proj-grid",
     nodes: [SCENE_1, SCENE_2] as never,
+    charCounts: {},
+    nodePreviews: {},
     deleteNodes: deleteNodesSpy as never,
   });
 }
 
 beforeEach(async () => {
   await i18n.changeLanguage("ja");
+  vi.mocked(loadSceneContents)
+    .mockReset()
+    .mockResolvedValue(
+      new Map([
+        [SCENE_1.id, ""],
+        [SCENE_2.id, ""],
+      ]),
+    );
   listEventsMock.mockReset();
   listEventsMock.mockResolvedValue([
     { id: "e1", authorRevealSceneId: SCENE_1.id, revealSceneId: null },
@@ -199,6 +211,18 @@ describe("GridPanel delete confirm (selected scenes with content)", () => {
       confirmed: CONFIRMED_IN_EXISTING_DIALOG,
       projectId: "proj-grid",
     });
+  });
+
+  it("confirms deletion when the only scene content is a placed frame", async () => {
+    useTreeStore.setState({
+      charCounts: { [SCENE_1.id]: 0, [SCENE_2.id]: 0 },
+      nodePreviews: {
+        [SCENE_1.id]: { placed: '["Frame text"]', unplaced: null },
+      },
+    });
+    const overlay = await openOverlayForTwoScenes();
+    expect(overlay).toHaveAttribute("data-blocking-confirm", "data-delete");
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
   });
 
   it("keeps the selection when the delete did not happen", async () => {
@@ -244,6 +268,87 @@ describe("GridPanel delete confirm (selected scenes with content)", () => {
     });
     await waitFor(() =>
       expect(document.querySelector("[data-blocking-confirm]")).toBeNull(),
+    );
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("GridPanel deletion of scenes saved with a zero count", () => {
+  beforeEach(() => {
+    useTreeStore.setState({
+      nodes: [SCENE_1, SCENE_2].map((n) => ({ ...n, charCount: 0 })) as never,
+      charCounts: { [SCENE_1.id]: 0, [SCENE_2.id]: 0 },
+    });
+  });
+
+  it("checks the selection in one batch and confirms a ruby-only scene", async () => {
+    const ruby = { type: "ruby", attrs: { base: "橋", annotation: "はし" } };
+    const body = JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [ruby] }],
+    });
+    vi.mocked(loadSceneContents).mockResolvedValue(
+      new Map([
+        [SCENE_1.id, body],
+        [SCENE_2.id, ""],
+      ]),
+    );
+    const overlay = await openOverlayForTwoScenes();
+    expect(loadSceneContents).toHaveBeenCalledExactlyOnceWith([
+      SCENE_1.id,
+      SCENE_2.id,
+    ]);
+    expect(within(overlay).getByText(/1件のシーン/)).toBeInTheDocument();
+    expect(within(overlay).getByText(/1 件あります/)).toBeInTheDocument();
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
+    fireEvent.click(within(overlay).getByRole("button", { name: "削除する" }));
+    expect(deleteNodesSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirms if the batch could not be read", async () => {
+    vi.mocked(loadSceneContents).mockRejectedValue(new Error("read failed"));
+    await openOverlayForTwoScenes();
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
+  });
+
+  it("deletes an empty selection only once when pressed twice during the read", async () => {
+    vi.mocked(loadSceneContents).mockResolvedValue(
+      new Map([
+        [SCENE_1.id, ""],
+        [SCENE_2.id, "{}"],
+      ]),
+    );
+    render(<GridPanel isActive />);
+    const button = screen.getByRole("button", { name: "選択の削除" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(deleteNodesSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(deleteNodesSpy).toHaveBeenCalledTimes(1));
+    expect(loadSceneContents).toHaveBeenCalledTimes(1);
+    expect(deleteNodesSpy).toHaveBeenCalledExactlyOnceWith([
+      SCENE_1.id,
+      SCENE_2.id,
+    ]);
+    expect(screen.queryByText("削除の確認")).toBeNull();
+  });
+
+  it("does not delete from a hidden panel after the read", async () => {
+    let finish!: (value: Map<string, string>) => void;
+    vi.mocked(loadSceneContents).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(<GridPanel isActive />);
+    fireEvent.click(screen.getByRole("button", { name: "選択の削除" }));
+    rerender(<GridPanel isActive={false} />);
+    await act(async () =>
+      finish(
+        new Map([
+          [SCENE_1.id, ""],
+          [SCENE_2.id, ""],
+        ]),
+      ),
     );
     expect(deleteNodesSpy).not.toHaveBeenCalled();
   });

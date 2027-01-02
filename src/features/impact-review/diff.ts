@@ -29,6 +29,7 @@ export interface ImpactChange {
 }
 
 export interface CodexSnapshotDetail {
+  definitionId?: string;
   name: string;
   value: string;
   fieldType?: string;
@@ -92,6 +93,10 @@ const FIELD_VALUE_CAP = 4000;
 function cmp(s: string): string {
   return s.replace(/\s+/g, "").normalize("NFKC");
 }
+
+/** computeCodexDiff が同じと扱う 2 つの値か。 */
+export const sameDiffText = (a: string, b: string): boolean =>
+  cmp(a) === cmp(b);
 
 function cap(s: string): string {
   return s.length > FIELD_VALUE_CAP ? s.slice(0, FIELD_VALUE_CAP) + "…" : s;
@@ -221,13 +226,15 @@ function diffPhases(
     const oldContent = bp?.contentPlain ?? "";
     const newContent = cp?.contentPlain ?? "";
     if (cmp(oldContent) !== cmp(newContent)) {
-      changes.push({
+      const change: ImpactChange = {
         field: "phase_content",
         name: null,
         phase: label,
         old: cap(oldContent),
         new: cap(newContent),
-      });
+      };
+      changes.push(change);
+      phaseSummaryIds?.set(change, phaseId);
     }
 
     const bDetail = new Map((bp?.details ?? []).map((d) => [d.name, d.value]));
@@ -244,13 +251,15 @@ function diffPhases(
       const ov = bDetail.get(name) ?? "";
       const nv = cDetail.get(name) ?? "";
       if (cmp(ov) !== cmp(nv)) {
-        changes.push({
+        const change: ImpactChange = {
           field: "phase_detail",
           name,
           phase: label,
           old: ov,
           new: nv,
-        });
+        };
+        changes.push(change);
+        phaseSummaryIds?.set(change, phaseId);
       }
     }
   }

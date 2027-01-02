@@ -91,6 +91,22 @@ describe("AliasesField", () => {
     expect(onChange).toHaveBeenCalledWith(["the apprentice"]);
   });
 
+  it("表示が同じ要素を並べ替えた後は、現在の順で元の値を削除する", () => {
+    const onChange = vi.fn();
+    const field = (values: (string | number)[]) => (
+      <AliasesField
+        label="別名"
+        aliases={values.map(String)}
+        values={values}
+        onChange={onChange}
+      />
+    );
+    const { rerender } = render(field(["1", 1, "別名"]));
+    rerender(field([1, "1", "別名"]));
+    fireEvent.click(screen.getByTestId("aliases-remove-1"));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith([1, "別名"]);
+  });
+
   it("does not add empty alias", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

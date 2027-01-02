@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -13,7 +14,10 @@ import {
   vi,
 } from "vitest";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
-import { summaryPlain } from "../shared/summaryDocument.js";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "../shared/summaryDocument.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 type Handler = (
@@ -64,6 +68,8 @@ vi.mock("@/features/timelapse/recorder", () => ({
     commit: vi.fn(),
     release: vi.fn(),
   }),
+  isTimelapseReplacementFenceActiveForDocument: () => false,
+  subscribeTimelapseReplacementFence: () => () => {},
   flushStrict: vi.fn(async () => {}),
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
@@ -104,7 +110,7 @@ const projectId = "default-project";
 let root: string | undefined;
 let backend: NapiBackendLike | undefined;
 let route: Route;
-let bridge: { invoke: Route };
+let bridge: { invoke: Route; listen: () => () => void };
 let history: () => {
   past: unknown[];
   future: unknown[];
@@ -121,17 +127,21 @@ let history: () => {
 type Seen = { version: number; type: string; summary: string | null };
 let codex: () => {
   entries: ({ id: string } & Seen)[];
-  create: (data: {
-    type: string;
-    name: string;
-    summary?: string;
-  }) => Promise<{ id: string }>;
+  create: (
+    data: { type: string; name: string; summary?: string },
+    options?: { summaryForm: "stored" },
+  ) => Promise<{ id: string }>;
+  updateText: (
+    id: string,
+    patch: { summary: string },
+    options?: { summaryForm: "stored" },
+  ) => Promise<{ persisted: boolean }>;
   update: (
     id: string,
     patch: { name: string } | { summary: string },
     options: { baseVersion: number },
   ) => Promise<{ persisted: boolean }>;
-  remove: (id: string) => Promise<void>;
+  remove: (id: string) => Promise<boolean>;
   loadEntries: () => Promise<void>;
   saveTypeAndSummary: (
     id: string,
@@ -188,11 +198,9 @@ beforeAll(async () => {
 
   const workspacePath = path.join(root, "workspace");
   ok(await route("open_workspace", { path: workspacePath }));
-  bridge = { invoke: route };
-  vi.stubGlobal(
-    "window",
-    Object.assign(new EventTarget(), { grimodex: bridge }),
-  );
+  // この試験は窓の間の通知を受けない。購読は解除の関数だけを返す。
+  bridge = { invoke: route, listen: () => () => {} };
+  vi.stubGlobal("grimodex", bridge);
   const { default: i18next } = await import("i18next");
   await i18next.init({ lng: "ja", fallbackLng: false, resources: {} });
 
@@ -336,6 +344,478 @@ it("undoes a Codex creation after redoing it", async () => {
   await expectLabel("codex_entries", id, null);
 });
 
+async function createStoredSummary(
+  summary: string,
+  origin: "human" | "import",
+) {
+  const { createCanonicalWriteContext } = await renderer(
+    "@/features/native-writes/writeContext",
+  );
+  const entryId = crypto.randomUUID();
+  const payload = {
+    ...createCanonicalWriteContext(origin),
+    entryId,
+    projectId,
+    surface: "manual",
+    typeSlug: "character",
+    name: `Summary ${entryId}`,
+    authorshipSpans: [],
+    summary,
+    summaryForm: "stored",
+  };
+  ok(await route("codex_create", { payload }));
+  const [row] = await query<{ summary: string }>(
+    "SELECT summary FROM codex_entries WHERE id = ?",
+    [entryId],
+  );
+  return row.summary;
+}
+
+it("保存値を指定して作成した項目の概要を同じ形で読み戻せる", async () => {
+  const document = summaryDocFromPlain("文D");
+  expect(await createStoredSummary(document, "human")).toBe(document);
+});
+
+it("復元で非正規の概要文書を渡しても、master と同じく作成が通り正規化して保存する", async () => {
+  const { restoreCodexEntry } = await renderer(
+    "@/features/trash-bin/restorers/codex",
+  );
+  const name = `復元 ${crypto.randomUUID()}`;
+  const result = await restoreCodexEntry(
+    {
+      subKind: "codex-entry",
+      payload: {
+        category: "character",
+        name,
+        body: "{}",
+        summary: '{"type": "doc"}',
+        contextMode: "mentioned",
+        childrenBudget: "compact",
+      },
+    },
+    { projectId },
+  );
+  expect(result).toMatchObject({ ok: true });
+  expect(
+    await query("SELECT summary FROM codex_entries WHERE name = ?", [name]),
+  ).toEqual([{ summary: "" }]);
+});
+
+function markedSummary() {
+  const attrs = {
+    source: "ai",
+    timestamp: "10:00",
+    model: "123",
+    chatMessageId: "message",
+    traceId: "trace",
+    toolName: "tool",
+    toolVersion: "1.0",
+    manualOverride: true,
+    originalLength: 2,
+  };
+  return JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "概要",
+            marks: [{ type: "authorship", attrs }],
+          },
+        ],
+      },
+    ],
+  });
+}
+
+it("項目の複製と別の作品からの複写で概要の出典が残る", async () => {
+  const source = await createStoredSummary(markedSummary(), "human");
+  expect(source).toBe(markedSummary());
+  for (const origin of ["human", "import"] as const) {
+    expect(await createStoredSummary(source, origin)).toBe(source);
+  }
+});
+
+it("非正規の概要を複製すると写しだけが正規形になり AI の印を保つ", async () => {
+  const { buildDuplicateCodexEntry } = await renderer(
+    "@/features/codex/buildDuplicateCodexEntry",
+  );
+  const id = await createCodex("複製元");
+  const raw = JSON.stringify(JSON.parse(markedSummary()), null, 2);
+  const fixture = await openSqliteInChildProcess(
+    path.join(root!, "workspace", "grimodex.db"),
+  );
+  try {
+    await fixture
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = ?")
+      .run(raw, id);
+  } finally {
+    await fixture.close();
+  }
+  const read = (entryId: string) =>
+    query("SELECT * FROM codex_entries WHERE id = ?", [entryId]);
+  const source = await read(id);
+  expect(source).toMatchObject([{ summary: raw }]);
+  const data = await buildDuplicateCodexEntry(projectId, id);
+  expect(data).toMatchObject({ summary: markedSummary() });
+  const copy = await codex().create(data, { summaryForm: "stored" });
+  expect(copy.id).not.toBe(id);
+  expect(await read(copy.id)).toMatchObject([{ summary: markedSummary() }]);
+  expect(await read(id)).toEqual(source);
+});
+
+async function expectMarkedSummaryAfterCRLF(
+  entry: { id: string; version: number },
+  save: (value: string, stored: boolean) => Promise<void>,
+) {
+  const { id } = entry;
+  const marked = JSON.parse(markedSummary());
+  marked.content = ["甲", "乙"].map((text) => ({
+    type: "paragraph",
+    content: [{ ...marked.content[0].content[0], text }],
+  }));
+  const summary = JSON.stringify(marked);
+  const invoke = vi.spyOn(bridge, "invoke");
+  try {
+    for (const [i, value] of [summary, "甲\r\n乙"].entries()) {
+      invoke.mockClear();
+      await save(value, i === 0);
+      const updates = invoke.mock.calls.filter(
+        ([cmd]) => cmd === "codex_update",
+      );
+      expect(updates).toHaveLength(1);
+      const payload = updates[0][1]?.payload;
+      expect(payload).toMatchObject({
+        entryId: id,
+        baseVersion: entry.version + i,
+        summary: value,
+      });
+      if (i === 0) expect(payload).toHaveProperty("summaryForm", "stored");
+      else expect(payload).not.toHaveProperty("summaryForm");
+      expect(
+        await query("SELECT summary, version FROM codex_entries WHERE id = ?", [
+          id,
+        ]),
+      ).toEqual([{ summary, version: entry.version + i + 1 }]);
+    }
+  } finally {
+    invoke.mockRestore();
+  }
+}
+
+it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
+  const id = await createCodex("改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  await expectMarkedSummaryAfterCRLF(entry, async (value, stored) => {
+    expect(
+      await codex().updateText(
+        id,
+        { summary: value },
+        stored ? { summaryForm: "stored" } : undefined,
+      ),
+    ).toMatchObject({ persisted: true });
+  });
+});
+
+it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の印を保つ", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { CodexDetailContent } = await renderer(
+    "@/features/codex/components/CodexDetailContent",
+  );
+  const tabs = await renderer("@/features/codex/components/DetailsTab");
+  const id = await createCodex("詳細欄の改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  // 入力だけを差し替え、保存形式と版の選択は詳細欄に任せる。
+  let change: (value: string) => void;
+  const tab = vi.spyOn(tabs, "DetailsTab").mockImplementation((props) => {
+    change = (props as { onSummaryChange: typeof change }).onSummaryChange;
+    return null;
+  });
+  const view = render(
+    createElement(CodexDetailContent, { entry, onDelete: vi.fn() }),
+  );
+  try {
+    await expectMarkedSummaryAfterCRLF(entry, async (value) => {
+      act(() => change(value));
+      await act(async () => flushAllAutoSaves());
+    });
+  } finally {
+    view.unmount();
+    tab.mockRestore();
+  }
+});
+
+it("詳細の文字欄を編集して保存し、開き直しても書式と AI の印が同じで、書き直さない", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { DetailsSection } = await renderer(
+    "@/features/codex/components/DetailsSection",
+  );
+  const { createDefinition } = await renderer("@/features/codex/detailApi");
+  const id = await createCodex("詳細の書式");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  const definitionId = "def-format";
+  await createDefinition({
+    id: definitionId,
+    projectId,
+    typeSlug: "character",
+    name: "口調",
+  });
+  const saved = () =>
+    query<{ value: string; version: number }>(
+      "SELECT value, version FROM codex_detail_values WHERE entry_id = ? AND definition_id = ?",
+      [id, definitionId],
+    );
+  const save = () => act(async () => flushAllAutoSaves());
+  const open = async () => {
+    const view = render(createElement(DetailsSection, { entry }));
+    const field = await view.findByTestId(`detail-field-${definitionId}`);
+    return { view, editor: field.querySelector(".ProseMirror").editor };
+  };
+
+  const ai = {
+    type: "authorship",
+    attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+  };
+  const first = await open();
+  try {
+    act(() =>
+      first.editor.commands.setContent({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "太字", marks: [{ type: "bold" }] },
+              { type: "text", text: "生成した文", marks: [ai] },
+            ],
+          },
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "次の段落" },
+              { type: "hardBreak" },
+              { type: "text", text: "改行の後" },
+            ],
+          },
+        ],
+      }),
+    );
+    await save();
+    const created = first.editor.getJSON();
+    expect(created.content).toHaveLength(2);
+    expect(created.content[0].content).toMatchObject([
+      { text: "太字", marks: [{ type: "bold" }] },
+      { text: "生成した文", marks: [ai] },
+    ]);
+    expect(await saved()).toEqual([
+      { value: JSON.stringify(created), version: 1 },
+    ]);
+
+    act(() =>
+      first.editor.commands.insertContentAt(
+        first.editor.state.doc.content.size - 1,
+        "、追記",
+      ),
+    );
+    await save();
+  } finally {
+    first.view.unmount();
+  }
+  const edited = await saved();
+  expect(edited).toEqual([
+    { value: JSON.stringify(first.editor.getJSON()), version: 2 },
+  ]);
+  expect(edited[0].value).toContain("改行の後");
+  expect(edited[0].value).toContain("、追記");
+
+  const second = await open();
+  try {
+    expect(JSON.stringify(second.editor.getJSON())).toBe(edited[0].value);
+    await save();
+    expect(await saved()).toEqual(edited);
+  } finally {
+    second.view.unmount();
+  }
+});
+
+it("名前の一括変更は、詳細の文書の文字だけを置き換え、書式と印を保って取り消せる", async () => {
+  const { createDefinition, upsertValue } = await renderer(
+    "@/features/codex/detailApi",
+  );
+  const { prepareRenamePropagation, applyRenamePropagation } = await renderer(
+    "@/features/codex/rename/renameEngine",
+  );
+  // 文書の JSON の key・属性の値と同じ語を名前にする。
+  const oldName = "authorship";
+  const newName = 'Ann "The\\Ace"';
+  const entryId = await createCodex(newName);
+  const ownerId = await createCodex("詳細の持ち主");
+  const mark = {
+    type: "authorship",
+    attrs: {
+      source: "ai",
+      model: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      traceId: null,
+      chatMessageId: null,
+      toolName: null,
+      toolVersion: null,
+      originalLength: null,
+      manualOverride: false,
+    },
+  };
+  const text = (value: string, ...marks: object[]) => ({
+    type: "text",
+    text: value,
+    ...(marks.length > 0 ? { marks } : {}),
+  });
+  const document = (first: object[], last: string) => ({
+    type: "doc",
+    content: [
+      { type: "paragraph", content: first },
+      { type: "paragraph", content: [text(last)] },
+    ],
+  });
+  const values = {
+    // 名前の途中から太字と印が始まる。
+    "def-rename-doc": JSON.stringify(
+      document(
+        [
+          text("友人は "),
+          text("author"),
+          text("ship", { type: "bold" }, mark),
+          text(" です", mark),
+        ],
+        "authorship と呼ぶ",
+      ),
+    ),
+    "def-rename-plain": "相手は authorship です",
+  };
+  for (const [definitionId, value] of Object.entries(values)) {
+    await createDefinition({
+      id: definitionId,
+      projectId,
+      typeSlug: "character",
+      name: definitionId,
+    });
+    await upsertValue(ownerId, definitionId, value, { raw: true });
+  }
+  const saved = async (definitionId: string) =>
+    (
+      await query<{ value: string }>(
+        "SELECT value FROM codex_detail_values WHERE entry_id = ? AND definition_id = ?",
+        [ownerId, definitionId],
+      )
+    )[0]!.value;
+
+  const args = { projectId, entryId, oldName, newName };
+  const { occurrences } = await prepareRenamePropagation(args);
+  const selected = occurrences.filter(
+    (occurrence: { source: { refId: string } }) =>
+      occurrence.source.refId === ownerId,
+  );
+  expect(
+    selected.map((occurrence: Record<string, string>) => [
+      occurrence.before,
+      occurrence.hit,
+      occurrence.after,
+    ]),
+  ).toEqual([
+    ["友人は ", oldName, " です\nauthorship と呼ぶ"],
+    ["友人は authorship です\n", oldName, " と呼ぶ"],
+    ["相手は ", oldName, " です"],
+  ]);
+  expect((await applyRenamePropagation({ ...args, selected })).applied).toBe(3);
+
+  expect(JSON.parse(await saved("def-rename-doc"))).toEqual(
+    document(
+      [text("友人は "), text(`${newName} です`, mark)],
+      `${newName} と呼ぶ`,
+    ),
+  );
+  expect(await saved("def-rename-plain")).toBe(`相手は ${newName} です`);
+
+  await history().undo();
+  for (const [definitionId, value] of Object.entries(values)) {
+    expect(await saved(definitionId)).toBe(value);
+  }
+});
+
+it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {
+  const { summaryDraftFromPlain, summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Summary", "初期値");
+  const marked = markedSummary();
+  for (const [draft, expected] of [
+    [summaryDraftFromPlain(""), ""],
+    [summaryDraftFromStored(marked), "概要"],
+    [summaryDraftFromPlain('{"type":"doc"}'), '{"type":"doc"}'],
+    [summaryDraftFromPlain("\ud800"), "�"],
+    [summaryDraftFromPlain(marked), marked],
+    [summaryDraftFromStored(marked), "概要"],
+  ]) {
+    expect(
+      await useCodexStore
+        .getState()
+        .updateText(id, { summary: draft }, { summaryForm: "stored" }),
+    ).toMatchObject({ persisted: true });
+    const [{ summary }] = await query<{ summary: string }>(
+      "SELECT summary FROM codex_entries WHERE id = ?",
+      [id],
+    );
+    expect(summaryPlain(summary)).toBe(expected);
+    expect(summaryDraftFromStored(summary)).toBe(draft);
+    if (expected === "概要")
+      expect(JSON.parse(summary)).toEqual(JSON.parse(marked));
+    if (!expected) expect(summary).toBe("");
+  }
+});
+
+it("生成した概要を保存し、全段落の AI の出典を同じ属性で読み戻せる", async () => {
+  const { summaryDraftFromStored } = await renderer(
+    "@/features/codex/components/summaryDraft",
+  );
+  const { useCodexStore } = await renderer("@/features/codex/codexStore");
+  const id = await createCodex("Generated summary");
+  const attrs = {
+    source: "ai",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    model: null,
+    chatMessageId: null,
+    traceId: null,
+    toolName: null,
+    toolVersion: null,
+    manualOverride: false,
+    originalLength: null,
+  };
+  const draft = JSON.stringify({
+    type: "doc",
+    content: ["甲", "乙"].map((text) => ({
+      type: "paragraph",
+      content: [{ type: "text", text, marks: [{ type: "authorship", attrs }] }],
+    })),
+  });
+  expect(
+    await useCodexStore
+      .getState()
+      .updateText(id, { summary: draft }, { summaryForm: "stored" }),
+  ).toMatchObject({ persisted: true });
+  const [{ summary }] = await query<{ summary: string }>(
+    "SELECT summary FROM codex_entries WHERE id = ?",
+    [id],
+  );
+  expect(summaryPlain(summary)).toBe("甲\n乙");
+  expect(summaryDraftFromStored(summary)).toBe(draft);
+});
+
 it("restores the stored summary even when replay sends display text", async () => {
   const raw = `{ "type": "doc", "content": [
     {"type":"paragraph","content":[{"type":"text","text":"概要"}]}
@@ -344,7 +824,7 @@ it("restores the stored summary even when replay sends display text", async () =
   const read = () =>
     query("SELECT summary FROM codex_entries WHERE id = ?", [id]);
   expect(
-    await codex().update(id, { summary: raw }, { baseVersion: 1 }),
+    await codex().update(id, { summary: "概要" }, { baseVersion: 1 }),
   ).toMatchObject({ persisted: true });
   // 別プロセスで旧形式の生値を項目と履歴の両方に置く。
   const fixture = await openSqliteInChildProcess(
@@ -627,4 +1107,44 @@ it("keeps a Codex entry that gained a child when its creation is undone", async 
   await saveCodex(child, "Kept child renamed");
   await codex().remove(child);
   await expectLabel("codex_entries", child, null);
+});
+
+it("古い一覧で改名欄を無変更で確定しても保存済みの名前と版を保つ", async () => {
+  const { createElement } = await renderer("react");
+  const { act, fireEvent, render, within } = await renderer(
+    "@testing-library/react/pure",
+  );
+  const { CodexManagementPanel } = await renderer(
+    "@/features/codex/CodexManagementPanel",
+  );
+  const { updateCodexEntry } = await renderer("@/features/codex/api");
+  const id = await createCodex("一覧の名前");
+  const view = render(createElement(CodexManagementPanel));
+  const invoke = vi.spyOn(bridge, "invoke");
+  try {
+    const list = within(view.getByTestId("codex-list-panel"));
+    const card = await list.findByTestId(`codex-entry-${id}`);
+    const saved = await updateCodexEntry(
+      projectId,
+      id,
+      { name: "保存済みの名前" },
+      { baseVersion: 1 },
+    );
+    expect(saved.version).toBe(2);
+    invoke.mockClear();
+    fireEvent.contextMenu(card);
+    fireEvent.click(view.getByTestId("entry-context-menu-rename"));
+    const input = list.getByDisplayValue("一覧の名前");
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(list.queryByDisplayValue("一覧の名前")).toBeNull();
+    expect(
+      await query("SELECT name, version FROM codex_entries WHERE id = ?", [id]),
+    ).toEqual([{ name: "保存済みの名前", version: 2 }]);
+    expect(invoke).not.toHaveBeenCalledWith("codex_update", expect.anything());
+  } finally {
+    view.unmount();
+    invoke.mockRestore();
+  }
 });

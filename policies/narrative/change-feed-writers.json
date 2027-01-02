@@ -79,6 +79,7 @@
         "project_snapshot_restore_context",
         "plot_thread_list",
         "plot_thread_list_links",
+        "plot_thread_plan_list",
         "foreshadow_list_with_labels",
         "foreshadow_list_open_for_context",
         "foreshadow_get_scene_info",
@@ -118,6 +119,8 @@
     ],
     "testFiles": [
       "electron/main/ipc.test.ts",
+      "electron/main/authorOrders.pipeline.spec.ts",
+      "src-tauri/crates/grimodex-db/src/author_orders_tests.rs",
       "electron/native/grimodex-node/test/agent-writes.test.mjs",
       "electron/native/grimodex-node/test/foreshadow.test.mjs",
       "src/features/concurrency/externalWriteFeed.test.ts",
@@ -1026,7 +1029,8 @@
         "narrative.extraction-task",
         "narrative.extraction-attempt",
         "narrative.extraction-artifact",
-        "narrative.stage-provenance"
+        "narrative.stage-provenance",
+        "narrative.codex-context-text"
       ],
       "scope": "project",
       "requiredIdentities": ["projectId"],
@@ -2452,6 +2456,72 @@
       "canonical": { "origin": "renderer", "opType": "plot.thread.delete" }
     },
     {
+      "id": "plot.plan.create.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "An author's unplaced plan is not narrative evidence or a scene marker.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
+        "symbol": "create"
+      },
+      "routes": [
+        { "surface": "electron-ipc", "name": "plot_thread_plan_create", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_create", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
+      ],
+      "writerIds": ["plot_threads.plan"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
+      "id": "plot.plan.update.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Editing an author's plan does not change narrative evidence.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
+        "symbol": "update"
+      },
+      "routes": [
+        { "surface": "electron-ipc", "name": "plot_thread_plan_update", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_update", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
+      ],
+      "writerIds": ["plot_threads.plan"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
+      "id": "plot.plan.delete.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Removing an author's plan does not delete narrative evidence.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/plot_threads/plans.rs",
+        "symbol": "delete"
+      },
+      "routes": [
+        { "surface": "electron-ipc", "name": "plot_thread_plan_delete", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_delete", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
+      ],
+      "writerIds": ["plot_threads.plan"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
       "id": "plot.marker.create.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
@@ -2472,9 +2542,11 @@
           "surface": "napi",
           "name": "plot_thread_link_create",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_attach", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_attach", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
-      "writerIds": ["plot_threads.aggregate"],
+      "writerIds": ["plot_threads.aggregate", "plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",
@@ -2538,9 +2610,11 @@
           "surface": "napi",
           "name": "plot_thread_link_delete",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_detach", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_detach", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
-      "writerIds": ["plot_threads.aggregate", "plot_threads.branch"],
+      "writerIds": ["plot_threads.aggregate", "plot_threads.branch", "plot_threads.plan"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",
@@ -2703,7 +2777,9 @@
           "surface": "napi",
           "name": "plot_thread_restore_snapshot",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_restore_snapshot", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_restore_snapshot", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
       "writerIds": ["plot_threads.aggregate", "plot_threads.branch"],
       "scope": "project",
@@ -2736,7 +2812,9 @@
           "surface": "napi",
           "name": "plot_thread_delete_snapshot",
           "module": "electron/native/grimodex-node/src/lib.rs"
-        }
+        },
+        { "surface": "electron-ipc", "name": "plot_thread_plan_delete_snapshot", "module": "electron/shared/ipcContract.ts" },
+        { "surface": "napi", "name": "plot_thread_plan_delete_snapshot", "module": "electron/native/grimodex-node/src/plot_thread_plans.rs" }
       ],
       "writerIds": ["plot_threads.aggregate", "plot_threads.branch"],
       "scope": "project",
@@ -2797,6 +2875,73 @@
       "scope": "project",
       "requiredIdentities": ["projectId", "requestId", "sessionId", "eventUid", "transactionId"],
       "canonical": { "origin": "renderer", "opType": "rule.revise" }
+    },
+    {
+      "id": "narrative.proposal.discard-unreadable",
+      "authorityRoute": "interpreter-projection",
+      "controls": [
+        "proposal-revision",
+        "decision",
+        "prepared-commit",
+        "application-id",
+        "source-basis-occ",
+        "field-authority",
+        "typed-writer",
+        "change-event",
+        "change-feed"
+      ],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "runtimeEvidence": {
+        "schemaVersion": 1,
+        "status": "verified",
+        "evidenceId": "d4-unreadable-proposal-discard-regressions",
+        "commands": [
+          "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --test d4_proposal_resume"
+        ],
+        "testFiles": ["src-tauri/crates/grimodex-db/tests/d4_proposal_resume.rs"],
+        "controls": [
+          "proposal-revision",
+          "decision",
+          "prepared-commit",
+          "application-id",
+          "source-basis-occ",
+          "field-authority",
+          "typed-writer",
+          "change-event",
+          "change-feed"
+        ]
+      },
+      "reason": "Removes one D4 review proposal whose current revision can no longer be read, after judging that again inside the write transaction. Applied proposals are refused. The canonical event and the feed row carry IDs and a fixed reason code only. Electron IPC and N-API routes reach this writer; the renderer UI does not call them yet.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/repository.rs",
+        "symbol": "discard_unreadable_d4_proposal"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "narrative_extraction_discard_unreadable_d4_proposal",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "narrative_extraction_discard_unreadable_d4_proposal",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": [
+        "projectId",
+        "requestId",
+        "sessionId",
+        "eventUid",
+        "transactionId"
+      ],
+      "canonical": {
+        "origin": "narrative",
+        "opType": "narrative.proposal.discard-unreadable"
+      }
     },
     {
       "id": "identity-correction.application.extraction",
@@ -3433,7 +3578,7 @@
           "module": "electron/native/grimodex-node/src/lib.rs"
         }
       ],
-      "writerIds": ["codex.entry","codex.relation","codex.phase","codex.detail"],
+      "writerIds": ["codex.entry","codex.relation","codex.phase","codex.detail","narrative.codex-context-clear-mark"],
       "scope": "project",
       "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
       "canonical": { "origin": "renderer", "opType": "codex.delete" }
@@ -3485,6 +3630,28 @@
       "canonical": { "origin": "agent", "opType": "codex.mutate" }
     },
     {
+      "id": "codex.relation.category.set.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event"],
+      "authorityVariants": [
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],"allowedCallers":["human-ui","manual-wrapper","typed-domain-api"]}
+      ],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "runtimeEvidence": { "status": "excluded", "reason": "non-backflow-invariant" },
+      "reason": "Relation categories notify readers but do not participate in relation snapshots, extraction revisions, context expansion or index inputs.",
+      "exclusionReason": "non-backflow-invariant",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/codex_writes.rs",
+        "symbol": "relation_category_set"
+      },
+      "routes": [],
+      "writerIds": ["codex.relation"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
       "id": "codex.mutate.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
@@ -3506,6 +3673,40 @@
       "scope": "project",
       "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
       "canonical": {"origin":"renderer","opType":"codex.mutate"}
+    },
+    {
+      "id": "chronicle.author-order.create.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "A human registers a directed order after checking both endpoint versions in the project.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/domain_writes.rs","symbol":"create"},
+      "routes": [
+        {"surface":"electron-ipc","name":"narrative_author_order_create","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"narrative_author_order_create","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","eventUid","transactionId"],
+      "canonical": {"origin":"renderer","opType":"author-order.create"}
+    },
+    {
+      "id": "chronicle.author-order.cancel.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "A human removes the seen project order and records its deletion in the same transaction.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/domain_writes.rs","symbol":"cancel"},
+      "routes": [
+        {"surface":"electron-ipc","name":"narrative_author_order_cancel","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"narrative_author_order_cancel","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","eventUid","transactionId"],
+      "canonical": {"origin":"renderer","opType":"author-order.cancel"}
     },
     {
       "id": "chronicle.event.create.renderer",
@@ -4261,6 +4462,46 @@
         "transactionId"
       ],
       "canonical": { "origin": "agent", "opType": "event.scene-link" }
+    },
+    {
+      "id": "agent.event.scene-kind-set",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "authorityVariants": [
+        {"authorityRoute":"human-direct","controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]}
+      ],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Changing a scene link kind affects the event's offpage status.",
+      "implementation": {"module":"src-tauri/crates/grimodex-db/src/agent_writes.rs","symbol":"agent_scene_event_set_kind_impl"},
+      "routes": [
+        {"surface":"electron-ipc","name":"agent_scene_event_set_kind","module":"electron/shared/ipcContract.ts"},
+        {"surface":"napi","name":"agent_scene_event_set_kind","module":"electron/native/grimodex-node/src/lib.rs"}
+      ],
+      "writerIds": ["chronicle.event"],
+      "scope": "project",
+      "requiredIdentities": ["projectId","requestId","sessionId","transactionId"],
+      "canonical": {"origin":"agent","opType":"event.scene-kind"},
+      "runtimeEvidence": {
+        "schemaVersion": 1,
+        "status": "verified",
+        "evidenceId": "scene-kind-set-regressions",
+        "commands": [
+          "pnpm test:electron --run electron/main/ipc.test.ts",
+          "pnpm exec vitest run --config vitest.electron-native.config.ts electron/main/deleteReferenceFeed.pipeline.spec.ts",
+          "pnpm test --run src/lib/browser-mock.canonical-writers.test.ts src/lib/browser-mock.domain-parity.test.ts",
+          "node scripts/quality/validate-change-feed-writers.mjs --require-runtime-coverage"
+        ],
+        "testFiles": [
+          "electron/main/ipc.test.ts",
+          "electron/main/deleteReferenceFeed.pipeline.spec.ts",
+          "electron/shared/ipcContract.test.ts",
+          "src/lib/browser-mock.canonical-writers.test.ts",
+          "src/lib/browser-mock.domain-parity.test.ts",
+          "scripts/quality/validate-change-feed-writers.test.mjs"
+        ],
+        "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+      }
     },
     {
       "id": "agent.event.scene-link-batch",

@@ -6,7 +6,13 @@ import { AGENT_RUN_TOOL_KIND, agentRunToolKind } from "./agentRunToolKind.js";
 const toolNames = Object.keys(AGENT_RUN_TOOL_EXPOSURE).sort();
 const writes = [...AGENT_APPROVAL_PROTECTED_TOOL_NAMES, "propose_scene_body"];
 const ask = ["ask_user"];
-const ui = ["run_app_command", "apply_layout_preset", "propose_setting_change"];
+const ui = [
+  "run_app_command",
+  "apply_layout_preset",
+  "propose_setting_change",
+  "show_figure",
+  "show_page",
+];
 const reads = toolNames.filter(
   (name) => ![...writes, ...ask, ...ui].includes(name),
 );

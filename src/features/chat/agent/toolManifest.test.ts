@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
 import { SESSION_PLAN_TOOL_NAMES } from "../../../../electron/shared/sessionPlanTools";
-import { AGENT_TOOL_MANIFEST, validateAgentToolManifest } from "./toolManifest";
+import {
+  AGENT_TOOL_MANIFEST,
+  MANIFEST_TOOL_NAMES,
+  validateAgentToolManifest,
+} from "./toolManifest";
+
+it("エージェントの名前と定義に関係の分類操作を含めない", () => {
+  expect(
+    JSON.stringify([MANIFEST_TOOL_NAMES, AGENT_TOOL_MANIFEST]),
+  ).not.toMatch(/relation[._-]categor/iu);
+});
 
 const golden = {
   read: [
@@ -46,7 +56,7 @@ const golden = {
     "set_event_participants",
     "add_event_relation",
   ],
-  stage: ["propose_scene_body"],
+  stage: ["propose_scene_body", "show_figure", "show_page"],
   destructive: ["delete_event", "remove_event_relation"],
   ui: ["run_app_command", "apply_layout_preset", "propose_setting_change"],
   plan: ["update_session_plan"],
@@ -59,8 +69,18 @@ describe("agent tool manifest safety metadata", () => {
     );
   });
 
-  it("keeps the 45 tool classifications and approval modes at the reviewed golden", () => {
-    expect(AGENT_TOOL_MANIFEST).toHaveLength(45);
+  it("keeps the 47 tool classifications and approval modes at the reviewed golden", () => {
+    expect(AGENT_TOOL_MANIFEST).toHaveLength(47);
+    for (const name of ["show_figure", "show_page"])
+      expect(AGENT_TOOL_MANIFEST).toContainEqual({
+        name,
+        capability: "write",
+        effect: "stage",
+        approvalMode: "none",
+        requiredPolicy: "chat",
+        allowedChannels: ["agent", "native"],
+        requiresUserConfirmation: false,
+      });
     for (const [effect, names] of Object.entries(golden)) {
       expect(
         AGENT_TOOL_MANIFEST.filter((tool) => tool.effect === effect)

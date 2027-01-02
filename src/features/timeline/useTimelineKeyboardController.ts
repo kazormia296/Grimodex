@@ -4,6 +4,8 @@ import type { TreeNodeData } from "@/features/tree/treeStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { afterThreadDelete } from "@/features/plot-threads/threadDeleteFailure";
+import { hasActivePlanSelection } from "./TimelinePlanShelf";
 import { useTimelineStore } from "./timelineStore";
 import { computeFitZoom, STEP_BASE, ZOOM_STEP } from "./timelineZoom";
 import { PAD_LEFT, PAD_RIGHT, SUBWAY_LABEL_GUTTER } from "./TimelineViewport";
@@ -59,13 +61,17 @@ export function useTimelineKeyboardController({
     function handlePlainKeyDown(e: KeyboardEvent) {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.shiftKey && e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
-      if (!containerRef.current?.contains(document.activeElement)) return;
       const active = document.activeElement as HTMLElement | null;
+      if (e.defaultPrevented || !containerRef.current?.contains(active)) return;
       if (
         active &&
         (active.tagName === "INPUT" ||
           active.tagName === "TEXTAREA" ||
-          active.isContentEditable)
+          active.tagName === "SELECT" ||
+          active.isContentEditable ||
+          active.closest(
+            '[role="separator"], [data-testid="plot-marker-inspector"]',
+          ))
       )
         return;
 
@@ -187,6 +193,11 @@ export function useTimelineKeyboardController({
             e.preventDefault();
             break;
           }
+          if (hasActivePlanSelection()) {
+            // 予定の削除は棚の操作だけが受け持つ。選ばれた筋を消さない。
+            e.preventDefault();
+            break;
+          }
           const ps = useTimelineStore.getState();
           if (ps.selectedPlotLinkId) {
             e.preventDefault();
@@ -218,8 +229,11 @@ export function useTimelineKeyboardController({
                 edgeCount,
               });
             } else {
-              clearSelection();
-              void plotThreads.deleteThread(threadId);
+              // 失敗した時だけ、外した選択を元に戻す（作者の新しい選択は上書きしない）。
+              const token = useTimelineStore.getState().clearSelectionKeeping();
+              afterThreadDelete(plotThreads.deleteThread(threadId), () =>
+                useTimelineStore.getState().restoreSelectionIfCleared(token),
+              );
             }
             break;
           }

@@ -7,25 +7,34 @@ import {
   RETIRED_SAVE_OP_TYPE,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import {
+  holdConflict,
+  KeepInterruptedError,
+} from "@/features/concurrency/keepConflictHold";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import {
   type DocumentKey,
   type EditorInstanceId,
 } from "@/features/editor/document/documentKey";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { captureReload } from "./document/reloadGuard";
 import { rootCause } from "@/lib/debugLog";
 
 interface Props {
   nodeId: string;
   documentKey?: DocumentKey | null;
   editorInstanceId?: EditorInstanceId;
-  onKeepMine?: () => void | Promise<void>;
+  /** 場面は本文と未配置ビートを 1 本の帯で扱うので、文を分ける。 */
+  isScene?: boolean;
+  /** false を返すと帯を残す（本文の読み直しを頼んだ時は、読込みの成功が帯を外す）。 */
+  onKeepMine?: () => void | Promise<void | false>;
   onReload?: () => void | Promise<void>;
 }
 
 export function ExternalEditConflictBanner({
   nodeId,
   documentKey,
+  isScene,
   onKeepMine,
   onReload,
 }: Props) {
@@ -40,7 +49,6 @@ export function ExternalEditConflictBanner({
         stateKey,
     ),
   );
-  const shiftConflict = useExternalWriteStore((s) => s.shiftConflict);
   const bumpReloadNonce = useExternalWriteStore((s) => s.bumpReloadNonce);
 
   if (!conflict) return null;
@@ -55,13 +63,19 @@ export function ExternalEditConflictBanner({
 
   const handleReload = async () => {
     if (guardInlineAiPending()) return;
+    // onReload 自体の待ちも、押した後に打てる時間に含める。
+    const consent =
+      documentKey && captureReload(documentKey, undefined, "reload");
+    if (documentKey && !consent) return;
     setResolving(true);
     try {
       await onReload?.();
+      const nonce = useExternalWriteStore.getState().reloadNonce[stateKey] ?? 0;
+      if (consent && !consent(nonce + 1)) return;
       // Reload completion is owned by the document surface. It clears dirty
       // and the conflict only after persisted content was actually applied;
       // doing so here would turn a failed/asynchronous reload into data loss.
-      bumpReloadNonce(document);
+      bumpReloadNonce(document, "user");
     } catch (error) {
       notifyResolveFailure(error);
     } finally {
@@ -69,13 +83,25 @@ export function ExternalEditConflictBanner({
     }
   };
 
+  // 保持が止まった時の知らせ。帯の文が替わった時は、帯（role="alert"）が自分で読まれる。
+  const notifyKeepInterrupted = () => {
+    if (!useExternalWriteStore.getState().conflicts.includes(conflict)) return;
+    const body = isScene
+      ? t("externalWrite.sceneConflictBody")
+      : t("externalWrite.conflictBody");
+    toast.error(body, { id: `keep-interrupted:${stateKey}` });
+  };
+
   const handleKeep = async () => {
     if (guardInlineAiPending()) return;
+    const held = holdConflict(document);
     setResolving(true);
     try {
-      await onKeepMine?.();
-      shiftConflict(document);
+      if ((await onKeepMine?.()) === false) return;
+      // 待つ間に 2 件目が届いて外せなかった時も、止まった時と同じ文を知らせる。
+      if (!held.release()) notifyKeepInterrupted();
     } catch (error) {
+      if (error instanceof KeepInterruptedError) notifyKeepInterrupted();
       notifyResolveFailure(error);
     } finally {
       setResolving(false);
@@ -92,7 +118,9 @@ export function ExternalEditConflictBanner({
       <p className="flex-1 text-amber-950 dark:text-amber-100">
         {conflict.opType === RETIRED_SAVE_OP_TYPE
           ? t("externalWrite.retiredSaveBody")
-          : t("externalWrite.conflictBody")}
+          : isScene
+            ? t("externalWrite.sceneConflictBody")
+            : t("externalWrite.conflictBody")}
       </p>
       <div className="flex shrink-0 gap-2">
         <button

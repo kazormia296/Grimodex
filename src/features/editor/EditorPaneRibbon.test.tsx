@@ -12,7 +12,9 @@ vi.mock("@/features/license/LicenseRestrictionBanner", () => ({
   LicenseRestrictionBanner: () => <div data-testid="license-warning" />,
 }));
 vi.mock("@/features/editor/ExternalEditConflictBanner", () => ({
-  ExternalEditConflictBanner: () => <div data-testid="conflict-warning" />,
+  ExternalEditConflictBanner: ({ isScene }: { isScene?: boolean }) => (
+    <div data-testid="conflict-warning" data-scene={String(!!isScene)} />
+  ),
 }));
 vi.mock("@/features/external-mount/components/FileBackedSceneBanner", () => ({
   FileBackedSceneBanner: () => <div data-testid="file-backed-banner" />,
@@ -23,7 +25,10 @@ vi.mock("@/features/editor/NoteContextControls", () => ({
 
 import { EditorPaneRibbon } from "./EditorPaneRibbon";
 
-function renderRibbon(isLockedByPeerDiff = false) {
+function renderRibbon(
+  isLockedByPeerDiff = false,
+  target: Partial<Parameters<typeof EditorPaneRibbon>[0]> = {},
+) {
   return render(
     <EditorPaneRibbon
       nodeId="scene-1"
@@ -40,6 +45,7 @@ function renderRibbon(isLockedByPeerDiff = false) {
       documentKey={{ kind: "tree", id: "scene-1", storage: "database" }}
       editorInstanceId={createEditorInstanceId("ribbon-test")}
       isLockedByPeerDiff={isLockedByPeerDiff}
+      {...target}
     />,
   );
 }
@@ -62,6 +68,25 @@ describe("EditorPaneRibbon Zen visibility", () => {
     expect(
       screen.queryByText("editor.ribbon.chronicleEventEditing"),
     ).toBeNull();
+  });
+});
+
+describe("EditorPaneRibbon の帯の文の区別", () => {
+  const tree = { kind: "tree", id: "scene-1", storage: "database" } as const;
+  const codex = { kind: "codex-entry", id: "c" } as never;
+  it.each([
+    ["場面", false, { isNote: false, documentKey: tree }, "true"],
+    ["場面（Zen）", true, { isNote: false, documentKey: tree }, "true"],
+    ["ノート", false, { isNote: true, documentKey: tree }, "false"],
+    ["設定資料", false, { isNote: false, documentKey: codex }, "false"],
+    ["読込み前", false, { isNote: false, documentKey: null }, "false"],
+  ])("%s", (_, zenMode, target, expected) => {
+    useCursorSettingsStore.setState({ zenMode });
+    renderRibbon(false, target);
+    expect(screen.getByTestId("conflict-warning")).toHaveAttribute(
+      "data-scene",
+      expected,
+    );
   });
 });
 

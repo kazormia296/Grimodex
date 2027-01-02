@@ -12,6 +12,11 @@ import { useTranslation } from "react-i18next";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useNodeBeatPreview, useTreeStore } from "@/features/tree/treeStore";
+import { loadSceneContents } from "@/features/tree/api";
+import {
+  hasSceneDeleteContent,
+  hasStoredDeleteContent,
+} from "@/features/tree/sceneDeleteConfirmation";
 import { StatusBadge } from "@/features/tree/StatusBadge";
 import {
   prepareUnplacedBeatsForGrid,
@@ -167,22 +172,36 @@ function GridSceneCardImpl({
   const rangeSelect = useGridStore((s) => s.rangeSelect);
   const clearSelection = useGridStore((s) => s.clearSelection);
 
-  function requestDelete() {
+  const checkingDelete = useRef(false);
+  async function requestDelete() {
     const { selectedSceneIds } = useGridStore.getState();
     const isMultiSelect =
       selectedSceneIds.has(scene.id) && selectedSceneIds.size > 1;
-    if (isMultiSelect) {
-      onRequestDeleteConfirm?.(Array.from(selectedSceneIds));
-    } else {
-      const needsConfirm = liveCharCount > 0 || !!scene.synopsis;
-      if (needsConfirm && onRequestDeleteConfirm) {
-        onRequestDeleteConfirm([scene.id]);
-      } else {
-        // 取りやめた時（確認のキャンセル）は選択を外さない。
-        void deleteNode(scene.id).then((done) => {
-          if (done) clearSelection();
-        });
-      }
+    if (onRequestDeleteConfirm) {
+      onRequestDeleteConfirm(
+        isMultiSelect ? Array.from(selectedSceneIds) : [scene.id],
+      );
+      return;
+    }
+    // 確認を開く親がない単独カードでは、空と確認できたときだけ削除できる。
+    if (
+      isMultiSelect ||
+      checkingDelete.current ||
+      hasSceneDeleteContent(liveCharCount, scene.synopsis, preview.placed)
+    )
+      return;
+    checkingDelete.current = true;
+    try {
+      const bodies = await loadSceneContents([scene.id]).catch(() => null);
+      if (
+        !mountedRef.current ||
+        sceneIdRef.current !== scene.id ||
+        hasStoredDeleteContent(bodies?.get(scene.id))
+      )
+        return;
+      if (await deleteNode(scene.id)) clearSelection();
+    } finally {
+      checkingDelete.current = false;
     }
   }
 

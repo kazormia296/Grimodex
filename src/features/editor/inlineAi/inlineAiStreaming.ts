@@ -11,7 +11,14 @@ import {
 import {
   readInlineAiBodySources,
   readInlineAiCodexSources,
+  readInlineSendSources,
+  type InlineMessages,
 } from "./inlineAiBodySources";
+import {
+  checkedSend,
+  notDispatched,
+  type SendAttempt,
+} from "@/features/ai-context/checkedSend";
 import {
   assertInlineAiBodySourcesReadable,
   assertInlineAiEntryAndPhaseReadable,
@@ -106,8 +113,35 @@ export async function sendInlineAiStream(
   signal?.throwIfAborted();
   const requireBinding = auditContext.pathId === "ab_inline";
   assertInlineAiPromptCanSend(messages, requireBinding);
+  const transport = await loadSingleShotTransport();
+  const sources = readInlineSendSources(messages[0]);
+  return checkedSend(sources, auditContext, (context, attempt) =>
+    startAuditedInlineStream(
+      messages,
+      context,
+      callbacks,
+      options,
+      transport,
+      attempt,
+    ),
+  );
+}
+
+async function startAuditedInlineStream(
+  messages: InlineMessages,
+  auditContext: AiAuditTransportContext,
+  callbacks: InlineAiStreamCallbacks,
+  options: Parameters<typeof sendInlineAiStream>[3],
+  {
+    resolveChatAuditRoute,
+    chatAuditRouteCoverage,
+  }: Awaited<ReturnType<typeof loadSingleShotTransport>>,
+  attempt?: SendAttempt<InlineMessages>,
+) {
+  const signal = options?.signal;
+  const requireBinding = auditContext.pathId === "ab_inline";
   const args: Record<string, unknown> = {
-    messages,
+    messages: attempt?.replacement ?? messages,
     thinking: null,
     effort: null,
     reasoningEnabled: null,
@@ -117,15 +151,14 @@ export async function sendInlineAiStream(
     provider: options?.provider ?? null,
     endpointId: options?.endpointId ?? null,
   };
-  const { resolveChatAuditRoute, chatAuditRouteCoverage } =
-    await loadSingleShotTransport();
   signal?.throwIfAborted();
   const inline = requireBinding || auditContext.pathId === "inline_ai_stream";
   let codexUnchanged: (() => boolean) | undefined;
   const codex = readInlineAiCodexSources(messages[0]);
   if (inline && !codex) throw new AiVisibilityUnconfirmedError();
   // 要約、または名前を出した言及がある時だけ、送信の直前に確かめる。
-  if (codex && (codex.summaries.size || codex.mentionIds?.length)) {
+  if (attempt) codexUnchanged = attempt.allow;
+  else if (codex && (codex.summaries.size || codex.mentionIds?.length)) {
     codexUnchanged = await confirmCodexSummaries(codex);
     signal?.throwIfAborted();
   }
@@ -399,6 +432,10 @@ export async function sendInlineAiStream(
     throw error;
   }
 
+  if (attempt && !(await attempt.confirm(audit))) {
+    releaseListeners();
+    return notDispatched;
+  }
   const bodyBlocked = Symbol("項目の本文の送出を拒否");
   let blockedReason: string | undefined;
   let codexBlocked = false;

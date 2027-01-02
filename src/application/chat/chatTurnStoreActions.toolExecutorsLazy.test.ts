@@ -133,15 +133,20 @@ afterEach(() => {
   pendingCompletedTurnPersistence.discard({ kind: "all" });
 });
 
+// 最初の送信は、動的な読み込みの分だけ長くかかる。
+const LOAD_WAIT = { timeout: 10_000 };
+vi.setConfig({ testTimeout: 30_000 });
+
 describe("toolExecutors の遅延読み込み中の chat 送信", () => {
   it.each(["停止", "会話切替", "作品切替"] as const)(
-    "%s後に読み込みが完了しても LLM と書き込み tool を呼ばない",
+    "%s後に読み込みが完了したら、会話の切替だけは元の回を続ける",
     async (transition) => {
       const loading = deferred<unknown>();
       mocked.loadToolExecutors.mockReturnValueOnce(loading.promise);
       const sending = useChatStore.getState().sendMessage("作者の発言");
-      await vi.waitFor(() =>
-        expect(mocked.loadToolExecutors).toHaveBeenCalledOnce(),
+      await vi.waitFor(
+        () => expect(mocked.loadToolExecutors).toHaveBeenCalledOnce(),
+        LOAD_WAIT,
       );
 
       if (transition === "停止") {
@@ -156,7 +161,16 @@ describe("toolExecutors の遅延読み込み中の chat 送信", () => {
       loading.resolve({});
       await sending;
 
-      expect(chatApi.sendAgentMessage).not.toHaveBeenCalled();
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(
+        transition === "会話切替" ? 1 : 0,
+      );
+      if (transition === "会話切替")
+        expect(chatApi.addMessage).toHaveBeenCalledWith(
+          session.id,
+          "assistant",
+          "response",
+          expect.anything(),
+        );
       expect(mocked.executeTool).not.toHaveBeenCalled();
       expect(mocked.executeReadOnlyTool).not.toHaveBeenCalled();
       expect(useChatStore.getState().isStreaming).toBe(false);
@@ -169,8 +183,9 @@ describe("toolExecutors の遅延読み込み中の chat 送信", () => {
       const loading = deferred<unknown>();
       mocked.loadToolExecutors.mockReturnValueOnce(loading.promise);
       const sending = useChatStore.getState().sendMessage("作者の発言");
-      await vi.waitFor(() =>
-        expect(mocked.loadToolExecutors).toHaveBeenCalledOnce(),
+      await vi.waitFor(
+        () => expect(mocked.loadToolExecutors).toHaveBeenCalledOnce(),
+        LOAD_WAIT,
       );
 
       if (transition === "停止") {
@@ -196,8 +211,9 @@ describe("toolExecutors の遅延読み込み中の chat 送信", () => {
     const loading = deferred<unknown>();
     mocked.loadToolExecutors.mockReturnValueOnce(loading.promise);
     const sending = useChatStore.getState().sendMessage("作者の発言");
-    await vi.waitFor(() =>
-      expect(mocked.loadToolExecutors).toHaveBeenCalledOnce(),
+    await vi.waitFor(
+      () => expect(mocked.loadToolExecutors).toHaveBeenCalledOnce(),
+      LOAD_WAIT,
     );
     loading.reject(new Error("tool chunk load failed"));
     await sending;

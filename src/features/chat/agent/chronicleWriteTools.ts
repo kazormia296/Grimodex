@@ -1,5 +1,13 @@
-import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { defaultEventCreatePrecision } from "@/../electron/shared/chronicleEventDate";
+import {
+  eventUpdateVersion,
+  readEventDetailFirstText,
+} from "@/../electron/shared/agentEventReads";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
+import {
+  agentWriteInputError,
+  legacyWriteOmissionError,
+} from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
 import {
@@ -32,6 +40,7 @@ import {
 import type { ToolResult } from "./agentTypes";
 import type { ChatToolRunContext } from "./chatTurnToolScope";
 import { agentToolLoopOf, type AgentToolLoop } from "./toolTurnCache";
+import { canResolveCodexEntry } from "./codexEntryReadContext";
 
 type ToolReturn = Omit<ToolResult, "toolCallId">;
 
@@ -88,21 +97,11 @@ function strArray(v: unknown): string[] {
 function optNum(v: unknown): number | null {
   return typeof v === "number" ? v : null;
 }
-/**
- * 出来事の詳細の読みを AI に案内する。全部の欄が渡らなかった詳細は、同じ読みを勧めない。
- * id は AI が渡した値のまま。
- */
 const readDetailFirst = (
   name: string,
   eventId: string,
   loop: AgentToolLoop,
-): ToolReturn =>
-  fail(
-    name,
-    loop.wasDetailCut(eventId)
-      ? `Event '${eventId}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. The author can change participants or delete it in the app; a model with a larger context window can read it in full. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`
-      : `Read event '${eventId}' with get_event_detail before changing its note or participants, or deleting it.`,
-  );
+): ToolReturn => fail(name, readEventDetailFirstText(eventId, loop));
 /** ループの中では、版が合わない失敗も詳細の読みへ案内する。 */
 const failEventWrite = (
   name: string,
@@ -113,19 +112,6 @@ const failEventWrite = (
   loop && isVersionConflictError(e)
     ? readDetailFirst(name, eventId, loop)
     : failFrom(name, e);
-
-/** 一覧だけを渡した出来事でも更新できる引数。ほかは詳細の読みが要る。 */
-const LIST_UPDATE_FIELDS = new Set([
-  "eventId",
-  "baseVersion",
-  "title",
-  "kind",
-  "primaryCodexId",
-  "startTime",
-  "startMinute",
-  "startGranularity",
-  "precision",
-]);
 
 /** 現在の project にある出来事なら対象。別 project・存在しない id は見つからない。 */
 async function visibleEventForWrite(eventId: string): Promise<EventRow | null> {
@@ -139,7 +125,29 @@ async function isEventVisibleForWrite(eventId: string): Promise<boolean> {
   return (await visibleEventForWrite(eventId)) !== null;
 }
 
+async function codexIdsAreResolvable(
+  ids: string[],
+  context?: ChatToolRunContext,
+): Promise<boolean> {
+  // 確かめる ID が無い時は、project の有無に関係なく通す（今まで通っていた形を保つ）。
+  if (ids.length === 0) return true;
+  const projectId = useTreeStore.getState().projectId;
+  return Boolean(
+    projectId &&
+    (
+      await Promise.all(
+        ids.map((id) =>
+          canResolveCodexEntry(projectId, context?.currentSceneId, id).catch(
+            () => false,
+          ),
+        ),
+      )
+    ).every(Boolean),
+  );
+}
+
 const NOT_FOUND = "Event not found";
+const CODEX_NOT_FOUND = "Entry not found";
 
 /** kind 文字列を正準 enum に正規化（不正は undefined）。EVENT_KINDS が正本。 */
 function coerceKind(v: unknown): EventKind | undefined {
@@ -172,29 +180,23 @@ export async function createEventTool(
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("create_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
+  const inputError =
+    agentWriteInputError("create_event", params) ??
+    legacyWriteOmissionError("create_event", params);
+  if (inputError) return fail("create_event", inputError);
   const title = str(params["title"]);
-  if (!title) return fail("create_event", "title is required");
-  if (
-    typeof params["startTime"] !== "number" ||
-    !Number.isFinite(params["startTime"])
-  ) {
-    return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
-  }
-  const precision = coercePrecision(params["precision"]);
-  if (!precision) {
-    return fail(
-      "create_event",
-      "precision is required and must be one of: exact, approx, unknown",
-    );
-  }
-  if (params["startGranularity"] !== undefined) {
-    const granularity = coerceGranularity(params["startGranularity"]);
-    if (!granularity || granularity === "none") {
-      return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
-    }
-  }
+  const precision =
+    coercePrecision(params.precision) ?? defaultEventCreatePrecision(params);
   if (!requestId?.trim()) {
     return fail("create_event", "request identity is required");
+  }
+  const codexIds = [
+    str(params["primaryCodexId"]),
+    str(params["locationCodexId"]),
+    ...strArray(params["participantCodexIds"]),
+  ].filter(Boolean);
+  if (!(await codexIdsAreResolvable(codexIds, context))) {
+    return fail("create_event", CODEX_NOT_FOUND);
   }
   try {
     const input: AgentEventCreateInput = {
@@ -209,7 +211,7 @@ export async function createEventTool(
       locationCodexId: params["locationCodexId"]
         ? str(params["locationCodexId"])
         : null,
-      startTime: params["startTime"],
+      startTime: optNum(params["startTime"]),
       endTime: optNum(params["endTime"]),
       startMinute: optNum(params["startMinute"]),
       endMinute: optNum(params["endMinute"]),
@@ -262,33 +264,19 @@ export async function updateEventTool(
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("update_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
+  const inputError = agentWriteInputError("update_event", params);
+  if (inputError) return fail("update_event", inputError);
   const eventId = str(params["eventId"]);
-  if (!eventId) return fail("update_event", "eventId is required");
-  if (
-    params["startTime"] !== undefined &&
-    (typeof params["startTime"] !== "number" ||
-      !Number.isFinite(params["startTime"]))
-  ) {
-    return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
-  }
-  if (params["startGranularity"] !== undefined) {
-    const granularity = coerceGranularity(params["startGranularity"]);
-    if (!granularity || granularity === "none") {
-      return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
-    }
-  }
-  const precision =
-    params["precision"] !== undefined
-      ? coercePrecision(params["precision"])
-      : undefined;
-  if (params["precision"] !== undefined && !precision) {
-    return fail(
-      "update_event",
-      "precision must be one of: exact, approx, unknown",
-    );
-  }
+  const precision = coercePrecision(params["precision"]);
   const visibleEvent = await visibleEventForWrite(eventId);
   if (!visibleEvent) return fail("update_event", NOT_FOUND);
+  const codexIds = [
+    str(params["primaryCodexId"]),
+    str(params["locationCodexId"]),
+  ].filter(Boolean);
+  if (!(await codexIdsAreResolvable(codexIds, context))) {
+    return fail("update_event", CODEX_NOT_FOUND);
+  }
   if (!requestId?.trim()) {
     return fail("update_event", "request identity is required");
   }
@@ -296,17 +284,19 @@ export async function updateEventTool(
   try {
     const input = {
       eventId,
-      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
+      baseVersion: visibleEvent.version,
       title: params["title"] ? str(params["title"]) : undefined,
       note: params["note"] !== undefined ? str(params["note"]) : undefined,
       kind:
         params["kind"] !== undefined ? coerceKind(params["kind"]) : undefined,
-      primaryCodexId: params["primaryCodexId"]
-        ? str(params["primaryCodexId"])
-        : undefined,
-      locationCodexId: params["locationCodexId"]
-        ? str(params["locationCodexId"])
-        : undefined,
+      primaryCodexId:
+        params["primaryCodexId"] != null
+          ? str(params["primaryCodexId"])
+          : undefined,
+      locationCodexId:
+        params["locationCodexId"] != null
+          ? str(params["locationCodexId"])
+          : undefined,
       startTime:
         params["startTime"] !== undefined
           ? (params["startTime"] as number)
@@ -335,15 +325,17 @@ export async function updateEventTool(
           ? str(params["revealSceneId"])
           : undefined,
     };
-    const needsDetail = Object.entries(input).some(
-      ([field, value]) => value !== undefined && !LIST_UPDATE_FIELDS.has(field),
-    );
-    if (needsDetail && loop) {
-      const fullVersion = loop.fullVersionFor(eventId);
-      if (fullVersion === undefined) {
+    if (loop) {
+      const version = eventUpdateVersion(
+        eventId,
+        input,
+        loop,
+        visibleEvent.version,
+      );
+      if (version === undefined) {
         return readDetailFirst("update_event", eventId, loop);
       }
-      input.baseVersion = fullVersion;
+      input.baseVersion = version;
     }
     const result = await agentUpdateEvent(
       input,
@@ -479,13 +471,16 @@ export async function setEventParticipantsTool(
   if (!requestId?.trim()) {
     return fail("set_event_participants", "request identity is required");
   }
+  const codexIds = strArray(params["codexEntryIds"]);
+  if (!(await codexIdsAreResolvable(codexIds, context))) {
+    return fail("set_event_participants", CODEX_NOT_FOUND);
+  }
   const loop = agentToolLoopOf(params);
   const fullVersion = loop?.fullVersionFor(eventId);
   if (loop && fullVersion === undefined) {
     return readDetailFirst("set_event_participants", eventId, loop);
   }
   try {
-    const codexIds = strArray(params["codexEntryIds"]);
     const baseVersion = fullVersion ?? visibleEvent.version;
     const result = await agentSetEventParticipants(eventId, codexIds, {
       baseVersion,

@@ -1,11 +1,18 @@
 /**
  * adapter の方針（Mastra 移行 MP-2）：対象 provider、usage の会計、stopReason の写像、再試行しない固定、error。
  *
- * - 対象は Anthropic・OpenAI・OpenRouter の 3 つ（U-6）。それ以外は明示のエラーで、
- *   turn 単位で legacy に落とす判断は呼び手（MP-3 の owner）が持つ。
+ * - 通常 Agent の native 明示時、記憶の要約・見直し、1 往復は 7 提供元。
  * - 再試行しない（GDX-POLICY-001：副作用を盲目的に再試行しない）。
  */
-import type { AgentWireResponse } from "./agentWire.js";
+import {
+  MASTRA_AGENT_TURN_BASE_PROVIDERS,
+  MASTRA_AGENT_TURN_PROVIDERS,
+} from "../../shared/mastraAgentTurnWire.js";
+import {
+  isBackgroundMemoryRole,
+  type BackgroundMemoryRole,
+} from "../../shared/mastraBackgroundConsent.js";
+import type { AgentRoute, AgentWireResponse } from "./agentWire.js";
 
 // ---- 再試行なしの固定 ------------------------------------------------------
 
@@ -28,6 +35,7 @@ export const AGENT_NO_RETRY_CONFIG = Object.freeze({
 
 /** `agent.generate(..., options)`／`agent.stream(..., options)` に展開する。tool は tool_use の順に逐次実行（S6 #15）。 */
 export const AGENT_CALL_OPTIONS = Object.freeze({
+  // 出来事の読みの記録（agentEventReads）も、1 つずつ動く事を前提にする。
   toolCallConcurrency: 1,
   // call 時の maxProcessorRetries は agent の値を上書きする（実測）。ここでも 0 に固定する。
   maxProcessorRetries: 0,
@@ -99,11 +107,7 @@ export type AgentModelErrorKind =
 
 // ---- provider ------------------------------------------------------------
 
-export const AGENT_SUPPORTED_PROVIDERS = [
-  "anthropic",
-  "openai",
-  "openrouter",
-] as const;
+export const AGENT_SUPPORTED_PROVIDERS = MASTRA_AGENT_TURN_PROVIDERS;
 export type AgentSupportedProvider = (typeof AGENT_SUPPORTED_PROVIDERS)[number];
 
 export function isSupportedAgentProvider(
@@ -112,14 +116,50 @@ export function isSupportedAgentProvider(
   return AGENT_SUPPORTED_PROVIDERS.some((name) => name === provider);
 }
 
-/** 対象外（ollama、openai-compatible、sakana、ai-novelist、cli、未解決の null）なら投げる。送信・audit の前に呼ぶ。 */
-export function assertSupportedAgentProvider(
-  provider: unknown,
-): AgentSupportedProvider {
+export type RoundTripProvider = AgentSupportedProvider;
+
+export function assertRoundTripProvider(provider: unknown): RoundTripProvider {
   if (isSupportedAgentProvider(provider)) return provider;
   throw new AgentModelError(
     "unsupported-provider",
-    `Mastra agent adapter does not support provider ${JSON.stringify(provider)}; supported: ${AGENT_SUPPORTED_PROVIDERS.join(", ")}`,
+    `Mastra round trip does not support provider ${JSON.stringify(provider)}`,
+  );
+}
+
+type ProviderRoute = Pick<AgentRoute, "resolvedToolProtocol" | "apiVariant">;
+type FixedRoute = { readonly memoryRole?: BackgroundMemoryRole };
+
+/** 省略時は Native が Hermes を選ぶことがある。固定経路の用途は Main だけが指定する。 */
+export function allowedAgentProviders(
+  route: Partial<ProviderRoute> & { readonly provider: unknown },
+  agentOff?: true,
+  fixed?: FixedRoute,
+): readonly AgentSupportedProvider[] {
+  const extended = fixed
+    ? isBackgroundMemoryRole(fixed.memoryRole)
+    : !agentOff && route.resolvedToolProtocol === "native";
+  return extended &&
+    (route.provider !== "ai-novelist" || route.apiVariant === "v1")
+    ? AGENT_SUPPORTED_PROVIDERS
+    : MASTRA_AGENT_TURN_BASE_PROVIDERS;
+}
+
+export function assertSupportedAgentProvider(
+  provider: unknown,
+  turn?: ProviderRoute,
+  fixed?: FixedRoute,
+  agentOff?: true,
+): AgentSupportedProvider {
+  const providers = allowedAgentProviders(
+    { ...turn, provider },
+    agentOff,
+    fixed,
+  );
+  const supported = providers.find((name) => name === provider);
+  if (supported) return supported;
+  throw new AgentModelError(
+    "unsupported-provider",
+    `Mastra agent adapter does not support provider ${JSON.stringify(provider)}; supported: ${providers.join(", ")}`,
   );
 }
 
@@ -155,7 +195,7 @@ const nonNegative = (value: number | null | undefined): number | undefined =>
  *   `prompt_tokens` に含まれるかは未確認。Rust の試験データは含む形だが、実機では確かめていない）。台帳・audit は生の値を使う。
  */
 export function wireToAgentUsage(
-  provider: AgentSupportedProvider,
+  provider: RoundTripProvider,
   response: Pick<
     AgentWireResponse,
     "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens"
@@ -195,7 +235,9 @@ export type AgentV4UnifiedFinishReason =
 /**
  * wire の stopReason → V4 の finishReason。raw は wire の値のまま保持する。
  * - tool_use → tool-calls、end_turn／stop_sequence → stop、max_tokens／length／model_context_window_exceeded → length、
- *   refusal → content-filter、既定は other（pause_turn ほか）。
+ *   refusal／content_filter → content-filter、既定は other（pause_turn ほか）。
+ * - error（提供元が途中で失敗した）も、途中で切れた応答として length にする。SDK は error で回ごと失敗にして
+ *   途中の本文を捨て、other では記憶の要約を送り直す。
  */
 export function wireStopReasonToFinishReason(stopReason: string): {
   unified: AgentV4UnifiedFinishReason;
@@ -211,8 +253,10 @@ export function wireStopReasonToFinishReason(stopReason: string): {
     case "max_tokens":
     case "length":
     case "model_context_window_exceeded":
+    case "error":
       return { unified: "length", raw: stopReason };
     case "refusal":
+    case "content_filter":
       return { unified: "content-filter", raw: stopReason };
     default:
       return { unified: "other", raw: stopReason };

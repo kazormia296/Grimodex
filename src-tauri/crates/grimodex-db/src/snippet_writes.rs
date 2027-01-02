@@ -100,6 +100,8 @@ pub struct SnippetUpdatePayload {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnippetDeletePayload {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collect_links: bool,
     pub request_id: String,
     pub session_id: String,
     pub event_uid: String,
@@ -282,22 +284,25 @@ fn validate_source_message(
     let Some(message_id) = message_id.filter(|value| !value.is_empty()) else {
         return Ok(());
     };
-    let owned = conn
-        .query_row(
-            "SELECT 1
-               FROM chat_messages message
-               JOIN chat_sessions session ON session.id = message.session_id
-              WHERE message.id = ?1 AND session.project_id = ?2",
-            rusqlite::params![message_id, project_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_some();
     anyhow::ensure!(
-        owned,
+        project_owns_message(conn, project_id, message_id)?,
         "Snippet source chat message is not in project '{project_id}'"
     );
     Ok(())
+}
+
+pub(crate) fn project_owns_message(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_messages message
+           JOIN chat_sessions session ON session.id = message.session_id
+          WHERE message.id = ?1 AND session.project_id = ?2)",
+        rusqlite::params![message_id, project_id],
+        |row| row.get(0),
+    )
 }
 
 fn validate_content_source(content_source: Option<&str>) -> anyhow::Result<()> {
@@ -534,6 +539,18 @@ pub fn create(db: &Database, payload: SnippetCreatePayload) -> anyhow::Result<Va
     })
 }
 
+pub(crate) fn restore_scene_in_tx(
+    conn: &rusqlite::Connection,
+    project: &str,
+    snippet: &str,
+    scene: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE snippets SET scene_id=?1 WHERE id=?2 AND project_id=?3 AND scene_id IS NULL",
+        [scene, snippet, project],
+    )
+}
+
 pub fn update(db: &Database, payload: SnippetUpdatePayload) -> anyhow::Result<Value> {
     validate_identity(&payload)?;
     anyhow::ensure!(
@@ -754,12 +771,31 @@ pub fn delete(db: &Database, payload: SnippetDeletePayload) -> anyhow::Result<Va
                 payload.base_version,
                 stored_version
             );
-            let deleted = conn.execute(
-                "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3",
-                rusqlite::params![payload.snippet_id, payload.project_id, payload.base_version],
-            )?;
-            anyhow::ensure!(deleted == 1, "Snippet version conflict during delete");
-            let before_json = before.to_string();
+            let links = (payload.collect_links && payload.authority_route == "human-direct")
+                .then(|| {
+                    crate::trash_bin::links::capture(
+                        conn,
+                        &payload.project_id,
+                        "snippet",
+                        &payload.snippet_id,
+                        &payload.request_id,
+                    )
+                })
+                .transpose()?;
+            // 利用回数は版を進めずに変わるため、削除した行から読む。
+            let usage_count = conn
+                .query_row(
+                    "DELETE FROM snippets WHERE id = ?1 AND project_id = ?2 AND version = ?3
+                     RETURNING usage_count",
+                    rusqlite::params![payload.snippet_id, payload.project_id, payload.base_version],
+                    |row| Ok(row.get_ref(0)?.as_i64().ok()),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("Snippet version conflict during delete"))?;
+            // 版に依存しない利用回数は変更フィードに含めず、削除の履歴だけに残す。
+            let mut journal_before = before.clone();
+            journal_before["usageCount"] = json!(usage_count);
+            let before_json = journal_before.to_string();
             insert_undo_journal_in_tx(
                 conn,
                 UndoJournalInsert {
@@ -799,13 +835,18 @@ pub fn delete(db: &Database, payload: SnippetDeletePayload) -> anyhow::Result<Va
                     timestamp,
                 },
             )?;
-            let response = serde_json::to_value(SnippetWriteResult {
+            let mut response = serde_json::to_value(SnippetWriteResult {
                 entity_id: payload.snippet_id.clone(),
                 version: payload.base_version,
                 change_event_uid: payload.event_uid.clone(),
                 undo_journal_id: payload.request_id.clone(),
                 maintenance_transaction_id,
             })?;
+            if let Some(links) = links {
+                response["linkSnapshot"] = links;
+            }
+            response["usageCount"] = json!(usage_count);
+            response["sourceChatMessageId"] = before["sourceChatMessageId"].clone();
             insert_idempotent_response(conn, &request, &payload.project_id, &response)?;
             Ok(response)
         })();
@@ -896,6 +937,37 @@ mod tests {
             scene_id: None,
             canonical_payload: None,
         }
+    }
+
+    #[test]
+    fn 削除と再送の応答に削除時点の利用回数と出典を添える() -> anyhow::Result<()> {
+        let db = database();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_sessions (id, project_id) VALUES ('chat', 'p1');
+                 INSERT INTO chat_messages (id, session_id, role, content)
+                 VALUES ('source', 'chat', 'assistant', '出典');",
+            )?;
+            Ok(())
+        })?;
+        let mut input = create_payload("{}");
+        input.source_chat_message_id = Some("source".into());
+        create(&db, input)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE snippets SET usage_count = 7 WHERE id = 'snippet-1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let payload: SnippetDeletePayload = serde_json::from_value(serde_json::to_value(
+            update_payload("delete-request", "delete-event", 1),
+        )?)?;
+        let result = delete(&db, payload.clone())?;
+        assert_eq!(result["usageCount"], 7);
+        assert_eq!(result["sourceChatMessageId"], "source");
+        assert_eq!(delete(&db, payload)?, result);
+        Ok(())
     }
 
     #[test]

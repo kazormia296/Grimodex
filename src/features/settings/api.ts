@@ -12,6 +12,13 @@ export const NATIVE_OWNED_PROJECT_SETTING_ERROR =
 export const TIMELAPSE_RESET_SEQUENCE_KEY = "timelapse.resetSequence";
 export const DEFERRED_PROSE_KEY_PREFIX = "editor.deferredProse.";
 
+/** 作品の中だけで使う値の鍵。設定の一覧、新しい作品の既定値、変更の履歴には出さない。 */
+export function isInternalProjectSettingKey(key: string): boolean {
+  return (
+    key.startsWith("internal.") || key.startsWith(DEFERRED_PROSE_KEY_PREFIX)
+  );
+}
+
 function assertMutableProjectSettingKey(key: string): void {
   if (key === SCAN_IMPORT_STATE_KEY || key === TIMELAPSE_RESET_SEQUENCE_KEY) {
     throw new Error(`${NATIVE_OWNED_PROJECT_SETTING_ERROR}: ${key}`);
@@ -30,7 +37,7 @@ function isRecordableProjectSettingKey(key: string): boolean {
   return (
     key !== "editor.tabState" &&
     key !== CODEX_PENDING_REAPPLY_SETTING_KEY &&
-    !key.startsWith(DEFERRED_PROSE_KEY_PREFIX) &&
+    !isInternalProjectSettingKey(key) &&
     !key.startsWith("timelapse.")
   );
 }
@@ -138,6 +145,14 @@ export async function setProjectSetting(
       target: [projectSettings.projectId, projectSettings.key],
       set: { value },
     });
+  recordProjectSettingChange(projectId, key, value);
+}
+
+export function recordProjectSettingChange(
+  projectId: string,
+  key: string,
+  value: string,
+): void {
   if (isRecordableProjectSettingKey(key)) {
     recordChangeEvent({
       domain: "settings",
@@ -201,7 +216,7 @@ export async function getAllProjectSettings(
     .where(eq(projectSettings.projectId, projectId));
   return Object.fromEntries(
     rows
-      .filter(({ key }) => !key.startsWith(DEFERRED_PROSE_KEY_PREFIX))
+      .filter(({ key }) => !isInternalProjectSettingKey(key))
       .map(({ key, value }) => [key, value]),
   );
 }

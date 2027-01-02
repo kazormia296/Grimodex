@@ -122,9 +122,13 @@ impl PostEffectAiClient for TauriPostEffectAiClient {
                     settings.active_openai_compatible_endpoint_id.as_deref(),
                 )?;
                 let detected_model = settings.model.clone();
-                let raw_response =
-                    grimodex_ai::call_post_effect_api_prepared(&settings, &api_key, &prepared)
-                        .await?;
+                let raw_response = grimodex_ai::call_post_effect_api_prepared(
+                    &settings,
+                    &api_key,
+                    &prepared,
+                    std::future::pending(),
+                )
+                .await?;
                 Ok(PostEffectAiOutput {
                     raw_response,
                     detected_model,

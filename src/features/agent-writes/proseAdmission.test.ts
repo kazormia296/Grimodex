@@ -1138,7 +1138,7 @@ it("provides one closed shared admission", () => {
   _resetProseAdmissionForTests();
 });
 
-it("keeps the admission without production callers", () => {
+it("keeps the admission to its listed production callers", () => {
   const files = execFileSync(
     "git",
     ["ls-files", "-z", "--", "src", "electron"],
@@ -1162,5 +1162,396 @@ it("keeps the admission without production callers", () => {
   expect(production.length).toBeGreaterThan(0);
   expect(files).toContain(control);
   expect(importsAdmission(control)).toBe(true);
-  expect(production.filter(importsAdmission)).toEqual([]);
+  expect(production.filter(importsAdmission)).toEqual([
+    "src/features/agent-writes/autoAcceptFeed.ts",
+    "src/features/agent-writes/prose.ts",
+    "src/features/chat/agent/toolExecutors.ts",
+    "src/features/concurrency/externalWriteFeed.ts",
+  ]);
+});
+
+const external = (sourceSessionId = "session") => ({
+  sourceSurface: "mcp",
+  sourceSessionId,
+});
+const proposed = { sceneId: "s", stagingId: "id", status: "proposed" };
+
+describe("prose creation", () => {
+  it.each([
+    ["null session", { sourceSurface: "mcp", sourceSessionId: null }],
+    ["empty session", external("")],
+    ["missing session", { sourceSurface: "mcp" }],
+    ["app", { sourceSurface: "in-app-agent", sourceSessionId: "session" }],
+    [
+      "app without session",
+      { sourceSurface: "in-app-agent", sourceSessionId: null },
+    ],
+    ["missing source", {}],
+    ["other surface", { ...external(), sourceSurface: "other" }],
+  ] as const)("checks the recorded source of a row (%s)", (_, source) => {
+    const queue = createProseAdmission(() => owner);
+    const wait = queue.admit(owner, "s", "id")!;
+    const allowed = queue.sourceAllowsAuto(owner, "s", external());
+    expect(allowed).toBe(true);
+    expect(queue.decide(wait, { ...auto, sourceAllowsAuto: allowed })).toBe(
+      "auto",
+    );
+    const facts = {
+      ...auto,
+      sourceAllowsAuto: queue.sourceAllowsAuto(owner, "s", source),
+    };
+    expect(facts.sourceAllowsAuto).toBe(false);
+    expect(queue.decide(wait, facts)).toBe("read");
+    const checked = queue.update(wait, "checked")!;
+    expect(queue.decide(checked, facts)).toBe("manual");
+    expect(queue.claimAuto(checked, facts)).toBeUndefined();
+  });
+
+  it("keeps a row manual for the rest of the publication", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    let wait = queue.admit(owner, "s", "id")!;
+    const other = queue.admit(owner, "s", "other")!;
+    const check = (decision: "read" | "manual") => {
+      expect(queue.decide(wait, auto)).toBe(decision);
+      expect(queue.claimAuto(wait, auto)).toBeUndefined();
+      expect(queue.decide(other, auto)).toBe("auto");
+    };
+    expect(queue.decide(wait, auto)).toBe("auto");
+    expect(queue.keepManual(owner, "s", "id")).toBe(true);
+    expect(queue.keepManual(owner, "s", "id")).toBe(true);
+    check("read");
+    wait = queue.update(wait, "checked")!;
+    check("manual");
+    expect(queue.admit(owner, "s", "id")).toBe(wait);
+    check("manual");
+    const read = queue.beginRead(owner, projectRange)!;
+    expect(queue.completeRead(read, projectRange, [proposed])).toEqual([wait]);
+    check("manual");
+    for (const change of ["newAttempt", "newDisplay", "release"] as const) {
+      if (change === "release") {
+        expect(queue.release(wait)).toBe(true);
+        wait = queue.admit(owner, "s", "id")!;
+      } else wait = queue.update(wait, change)!;
+      check("read");
+      wait = queue.update(wait, "checked")!;
+      check("manual");
+    }
+    queue.discardStale();
+    check("manual");
+    current = null;
+    queue.discardStale();
+    current = { ...owner };
+    check("manual");
+  });
+
+  it("keeps a claimed row manual after its attempt ends", () => {
+    const queue = createProseAdmission(() => owner);
+    const claim = queue.claimAuto(queue.admit(owner, "s", "id")!, auto)!;
+    expect(queue.recheckAuto(claim, auto)).toBe(true);
+    expect(queue.keepManual(owner, "s", "id")).toBe(true);
+    expect(queue.decide(claim.wait, auto)).toBe("running");
+    expect(queue.recheckAuto(claim, auto)).toBe(false);
+    expect(queue.settleAuto(claim, "unapplied")).toBe(true);
+    expect(queue.decisionMarks(owner, "s", "id").unapplied).toBe(false);
+    expect(queue.decide(claim.wait, auto)).toBe("read");
+    const wait = queue.admit(owner, "s", "other")!;
+    const other = queue.claimAuto(wait, auto)!;
+    expect(queue.settleAuto(other, "released")).toBe(true);
+    expect(queue.keepManual(wait.owner, wait.sceneId, wait.stagingId)).toBe(
+      true,
+    );
+    expect(queue.decide(other.wait, auto)).toBe("read");
+  });
+
+  it.each(["unseen", "finished", "other publication"])(
+    "ignores a manual request for a row that is not waiting (%s)",
+    (kind) => {
+      let current: ProseOwner | null = owner;
+      const queue = createProseAdmission(() => current);
+      const control = queue.admit(owner, "s", "control")!;
+      current = null;
+      expect(queue.keepManual(owner, "s", "control")).toBe(true);
+      current = owner;
+      expect(queue.decide(control, auto)).toBe("read");
+      if (kind !== "unseen") {
+        const wait = queue.admit(owner, "s", "id")!;
+        const claim = queue.claimAuto(wait, auto)!;
+        expect(queue.keepManual(owner, "s", "id")).toBe(true);
+        if (kind === "finished")
+          expect(queue.settleAuto(claim, "finished")).toBe(true);
+        else current = { ...owner, publication: 2 };
+      }
+      expect(queue.keepManual(owner, "s", "id")).toBe(false);
+      const fresh = queue.admit(current, "s", "id")!;
+      expect(queue.decide(fresh, auto)).toBe("auto");
+      expect(queue.release(fresh)).toBe(true);
+      expect(queue.keepManual(current, "s", "id")).toBe(true);
+      expect(queue.decide(queue.admit(current, "s", "id")!, auto)).toBe("read");
+      expect(queue.finish(current, "s", "id")).toBe(true);
+      expect(queue.decide(queue.admit(current, "s", "id")!, auto)).toBe("auto");
+    },
+  );
+
+  it("admits a created row once and keeps it manual", () => {
+    for (const delivered of [false, true]) {
+      const queue = createProseAdmission(() => owner);
+      const original = { ...owner };
+      const creation = queue.beginCreation(original, "s", "session")!;
+      original.publication++;
+      expect(queue.unresolvedCreations()).toBe(1);
+      expect(creation.owner).toEqual(owner);
+      let first;
+      if (delivered) {
+        const read = queue.beginRead(owner, projectRange)!;
+        [first] = queue.completeRead(read, projectRange, [proposed])!;
+        expect(queue.decide(first, auto)).toBe("auto");
+      }
+      const wait = queue.completeCreation(creation, proposed)!;
+      expect(wait).toBeDefined();
+      expect(queue.select(everyone)).toBe(wait);
+      if (first) expect(wait).toBe(first);
+      expect(queue.select((row) => row !== wait)).toBeUndefined();
+      expect(queue.unresolvedCreations()).toBe(0);
+      expect(queue.decide(wait, auto)).toBe("read");
+      const other = queue.admit(owner, "other", "id")!;
+      const sourceAllowsAuto = queue.sourceAllowsAuto(
+        owner,
+        "other",
+        external(),
+      );
+      expect(queue.decide(other, { ...auto, sourceAllowsAuto })).toBe("auto");
+    }
+  });
+
+  it.each([
+    ["other scene", { ...proposed, sceneId: "other" }],
+    ["empty id", { ...proposed, stagingId: "" }],
+    ["non-string id", { ...proposed, stagingId: 1 }],
+    ["other status", { ...proposed, status: "accepted" }],
+    ["null", null],
+    ["string", "proposed"],
+  ] as const)(
+    "records an unusable response as an unresolved result (%s)",
+    (_, result) => {
+      const queue = createProseAdmission(() => owner);
+      const creation = queue.beginCreation(owner, "s", "session")!;
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(true);
+      expect(queue.completeCreation(creation, result)).toBeUndefined();
+      expect(queue.select(everyone)).toBeUndefined();
+      expect(queue.unresolvedCreations()).toBe(0);
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(false);
+      expect(queue.sourceAllowsAuto(owner, "s", external("other"))).toBe(true);
+      expect(queue.sourceAllowsAuto(owner, "other", external())).toBe(true);
+    },
+  );
+
+  it("keeps an unresolved result until the publication ends", () => {
+    let current: ProseOwner | null = owner;
+    const queue = createProseAdmission(() => current);
+    const begin = () => queue.beginCreation(owner, "s", "session")!;
+    const check = () => {
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(false);
+      expect(queue.sourceAllowsAuto(owner, "other", external())).toBe(true);
+      expect(queue.sourceAllowsAuto(owner, "s", external("other"))).toBe(true);
+    };
+    expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(true);
+    expect(queue.failCreation(begin())).toBe(true);
+    check();
+    const read = queue.beginRead(owner, projectRange)!;
+    expect(queue.completeRead(read, projectRange, [])).toEqual([]);
+    check();
+    queue.admit(owner, "s", "other");
+    expect(queue.finish(owner, "s", "other")).toBe(true);
+    check();
+    expect(queue.completeCreation(begin(), proposed)).toBeDefined();
+    check();
+    expect(queue.failCreation(begin())).toBe(true);
+    current = null;
+    queue.discardStale();
+    current = owner;
+    check();
+    current = { ...owner, publication: 2 };
+    expect(queue.sourceAllowsAuto(current, "s", external())).toBe(true);
+    expect(queue.sourceAllowsAuto(owner, "other", external())).toBe(false);
+  });
+
+  it("settles concurrent creations independently", () => {
+    const queue = createProseAdmission(() => owner);
+    const first = queue.beginCreation(owner, "s", "session")!;
+    const second = queue.beginCreation(owner, "s", "session")!;
+    expect(queue.unresolvedCreations()).toBe(2);
+    expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(true);
+    expect(queue.completeCreation({ ...first }, proposed)).toBeUndefined();
+    expect(queue.failCreation({ ...second })).toBe(false);
+    expect(queue.unresolvedCreations()).toBe(2);
+    expect(queue.select(everyone)).toBeUndefined();
+    const wait = queue.completeCreation(first, proposed)!;
+    expect(wait).toBeDefined();
+    expect(queue.select(everyone)).toBe(wait);
+    expect(queue.failCreation(first)).toBe(false);
+    expect(queue.unresolvedCreations()).toBe(1);
+    expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(true);
+    expect(queue.failCreation(second)).toBe(true);
+    expect(
+      queue.completeCreation(second, { ...proposed, stagingId: "other" }),
+    ).toBeUndefined();
+    expect(queue.unresolvedCreations()).toBe(0);
+    expect(queue.select(everyone)).toBe(wait);
+    expect(queue.select((row) => row !== wait)).toBeUndefined();
+    expect(queue.nextSequence(owner)).toBe(second.start + 1);
+  });
+
+  it.each(["success", "failure", "invalid", "pending"])(
+    "keeps decisions for other rows independent of a creation (%s)",
+    (outcome) => {
+      let current: ProseOwner | null = owner;
+      const queue = createProseAdmission(() => current);
+      const admit = (id: string) => queue.admit(owner, "s", id)!;
+      const facts = () => {
+        const sourceAllowsAuto = queue.sourceAllowsAuto(
+          owner,
+          "s",
+          external("other"),
+        );
+        expect(sourceAllowsAuto).toBe(true);
+        return { ...auto, sourceAllowsAuto };
+      };
+      const rows = [admit("before")];
+      const claim = queue.claimAuto(admit("running"), facts())!;
+      const ending = queue.claimAuto(admit("ending"), facts())!;
+      const check = () => {
+        for (const row of rows) expect(queue.decide(row, facts())).toBe("auto");
+        expect(queue.recheckAuto(claim, facts())).toBe(true);
+      };
+      check();
+      const creation = queue.beginCreation(owner, "s", "session")!;
+      rows.push(admit("during"));
+      expect(queue.unresolvedCreations()).toBe(1);
+      check();
+      expect(queue.settleAuto(ending, "unapplied")).toBe(true);
+      expect(queue.decisionMarks(owner, "s", "ending").unapplied).toBe(true);
+      if (outcome === "success") {
+        const created = queue.completeCreation(creation, proposed)!;
+        expect(created).toBeDefined();
+        expect(queue.decide(created, auto)).toBe("read");
+      } else if (outcome !== "pending") {
+        if (outcome === "failure")
+          expect(queue.failCreation(creation)).toBe(true);
+        else expect(queue.completeCreation(creation, null)).toBeUndefined();
+        expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(false);
+      }
+      const remaining = outcome === "pending" ? 1 : 0;
+      expect(queue.unresolvedCreations()).toBe(remaining);
+      rows.push(admit("later"));
+      check();
+      current = null;
+      queue.discardStale();
+      current = owner;
+      queue.discardStale();
+      check();
+      for (const row of rows)
+        expect(queue.claimAuto(row, facts())).toBeDefined();
+      expect(queue.unresolvedCreations()).toBe(remaining);
+    },
+  );
+
+  it("does not readmit a row finished before the response", () => {
+    for (const readmit of [false, true]) {
+      const queue = createProseAdmission(() => owner);
+      const creation = queue.beginCreation(owner, "s", "session")!;
+      const read = queue.beginRead(owner, projectRange)!;
+      const [row] = queue.completeRead(read, projectRange, [proposed])!;
+      expect(queue.select(everyone)).toBe(row);
+      expect(queue.decide(row, auto)).toBe("auto");
+      if (readmit)
+        expect(queue.settleAuto(queue.claimAuto(row, auto)!, "finished")).toBe(
+          true,
+        );
+      else expect(queue.finish(owner, "s", "id")).toBe(true);
+      const fresh = readmit ? queue.admit(owner, "s", "id") : undefined;
+      expect(queue.completeCreation(creation, proposed)).toBeUndefined();
+      expect(queue.select(everyone)).toBe(fresh);
+      if (readmit) expect(queue.decide(fresh!, auto)).toBe("auto");
+      expect(queue.unresolvedCreations()).toBe(0);
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(true);
+      expect(queue.finish(owner, "s", "id")).toBe(true);
+      const next = queue.beginCreation(owner, "s", "session")!;
+      expect(queue.completeCreation(next, proposed)).toBeDefined();
+    }
+  });
+
+  it.each(["response", "failure"])(
+    "settles a creation during a temporary unbind (%s)",
+    (outcome) => {
+      let current: ProseOwner | null = owner;
+      const queue = createProseAdmission(() => current);
+      const creation = queue.beginCreation(owner, "s", "session")!;
+      expect(queue.unresolvedCreations()).toBe(1);
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(true);
+      current = null;
+      queue.discardStale();
+      expect(queue.beginCreation(owner, "s", "session")).toBeUndefined();
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(false);
+      if (outcome === "response")
+        expect(queue.completeCreation(creation, proposed)).toBeUndefined();
+      else expect(queue.failCreation(creation)).toBe(true);
+      expect(queue.unresolvedCreations()).toBe(0);
+      current = owner;
+      expect(queue.select(everyone)).toBeUndefined();
+      expect(queue.sourceAllowsAuto(owner, "s", external())).toBe(false);
+    },
+  );
+
+  it.each(["response", "failure"])(
+    "does not carry a creation into the next publication (%s)",
+    (outcome) => {
+      for (const discard of [false, true]) {
+        let current = owner;
+        const queue = createProseAdmission(() => current);
+        const creation = queue.beginCreation(owner, "s", "session")!;
+        expect(queue.unresolvedCreations()).toBe(1);
+        current = { ...owner, publication: 2 };
+        const fresh = queue.admit(current, "s", "id")!;
+        expect(queue.decide(fresh, auto)).toBe("auto");
+        expect(queue.beginCreation(owner, "s", "session")).toBeUndefined();
+        if (discard) queue.discardStale();
+        expect(queue.unresolvedCreations()).toBe(discard ? 0 : 1);
+        if (outcome === "response")
+          expect(queue.completeCreation(creation, proposed)).toBeUndefined();
+        else expect(queue.failCreation(creation)).toBe(false);
+        expect(queue.unresolvedCreations()).toBe(0);
+        expect(queue.select(everyone)).toBe(fresh);
+        expect(queue.select((row) => row !== fresh)).toBeUndefined();
+        const sourceAllowsAuto = queue.sourceAllowsAuto(
+          current,
+          "s",
+          external(),
+        );
+        expect(sourceAllowsAuto).toBe(true);
+        expect(queue.decide(fresh, { ...auto, sourceAllowsAuto })).toBe("auto");
+      }
+    },
+  );
+
+  it("keeps input made during a creation on the created row", () => {
+    for (const timing of ["during", "active", "before"]) {
+      const queue = createProseAdmission(() => owner);
+      if (timing === "before") {
+        queue.setSceneInputActive(owner, "s", true);
+        queue.setSceneInputActive(owner, "s", false);
+      }
+      const creation = queue.beginCreation(owner, "s", "session")!;
+      expect(queue.unresolvedCreations()).toBe(1);
+      if (timing !== "before") queue.setSceneInputActive(owner, "s", true);
+      if (timing === "during") queue.setSceneInputActive(owner, "s", false);
+      const wait = queue.completeCreation(creation, proposed)!;
+      expect(queue.readMarks(owner, "s", "id").inputOverlap).toBe(
+        timing !== "before",
+      );
+      expect(queue.decide(wait, auto)).toBe(
+        timing === "active" ? "wait" : "read",
+      );
+    }
+  });
 });

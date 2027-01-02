@@ -25,7 +25,12 @@ import { RRF_K } from "@/../electron/shared/readDomain/features/chat/rrfK";
  *   や未 index プロジェクトでは静かに空配列へフォールバックする。
  */
 
+export type SemanticRecallHitTransform = (
+  hits: readonly SemanticSearchHit[],
+) => Promise<SemanticSearchHit[]>;
+
 export interface SemanticRecallChunk {
+  indexKey?: SemanticSearchHit["indexKey"];
   sceneId: string;
   sceneTitle: string;
   chunkText: string;
@@ -194,17 +199,15 @@ export function selectSemanticRecallChunks(
   const gateScore = opts.gateScore ?? SEMANTIC_RECALL_TOP1_GATE;
   const maxChunks = opts.maxChunks ?? SEMANTIC_RECALL_MAX_CHUNKS;
   const maxChunkChars = opts.maxChunkChars ?? SEMANTIC_RECALL_MAX_CHUNK_CHARS;
-  return selectDenseRecallHitsWithPolicy(hits, {
-    excludeSceneIds: opts.excludeSceneIds,
-    minScore,
-    gateScore,
-    maxChunks,
-  }).map((h) => ({
-    sceneId: h.sceneId,
-    sceneTitle: h.sceneTitle,
-    chunkText: truncateChunk(h.chunkText, maxChunkChars),
-    score: h.score,
-  }));
+  return recallHitsToChunks(
+    selectDenseRecallHitsWithPolicy(hits, {
+      excludeSceneIds: opts.excludeSceneIds,
+      minScore,
+      gateScore,
+      maxChunks,
+    }),
+    maxChunkChars,
+  );
 }
 
 function truncateChunk(text: string, maxChunkChars: number): string {
@@ -218,6 +221,7 @@ function recallHitsToChunks(
   maxChunkChars: number,
 ): SemanticRecallChunk[] {
   return hits.map((hit) => ({
+    indexKey: hit.indexKey,
     sceneId: hit.sceneId,
     sceneTitle: hit.sceneTitle,
     chunkText: truncateChunk(hit.chunkText, maxChunkChars),
@@ -260,19 +264,17 @@ export function selectHybridRecallChunks(
   const maxChunks = opts.maxChunks ?? SEMANTIC_RECALL_MAX_CHUNKS;
   const maxChunkChars = opts.maxChunkChars ?? SEMANTIC_RECALL_MAX_CHUNK_CHARS;
   const rescueMargin = opts.rescueMargin ?? SEMANTIC_RECALL_RESCUE_MARGIN;
-  return selectHybridRecallHitsWithPolicy(denseHits, sparseSceneIdsRanked, {
-    excludeSceneIds: opts.excludeSceneIds,
-    minScore,
-    gateScore,
-    maxChunks,
-    rescueMargin,
-    rrfK: RRF_K,
-  }).map((h) => ({
-    sceneId: h.sceneId,
-    sceneTitle: h.sceneTitle,
-    chunkText: truncateChunk(h.chunkText, maxChunkChars),
-    score: h.score,
-  }));
+  return recallHitsToChunks(
+    selectHybridRecallHitsWithPolicy(denseHits, sparseSceneIdsRanked, {
+      excludeSceneIds: opts.excludeSceneIds,
+      minScore,
+      gateScore,
+      maxChunks,
+      rescueMargin,
+      rrfK: RRF_K,
+    }),
+    maxChunkChars,
+  );
 }
 
 /** Return the exact production hybrid selection before text truncation. */
@@ -341,6 +343,7 @@ export async function fetchSemanticRecall(args: {
   query: string;
   excludeSceneIds: string[];
   hybrid?: boolean;
+  transformHits?: SemanticRecallHitTransform;
   reranker?: {
     mode: "shadow" | "apply";
     requestId: string;
@@ -460,6 +463,7 @@ export async function fetchSemanticRecall(args: {
     rerankerStatus = "shadow";
   }
 
+  if (args.transformHits) injectedHits = await args.transformHits(injectedHits);
   const selected = recallHitsToChunks(injectedHits, params.maxChunkChars);
   // 注入判定の可観測性: 取得モード / 生ヒット数 / sparse 件数 / 注入数 / トップスコア。
   // 閾値・融合が実データに合っているかはこの行で見る。

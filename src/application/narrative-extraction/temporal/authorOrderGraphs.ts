@@ -12,6 +12,7 @@ import {
   type TemporalTimelineRef,
 } from "@/features/narrative-extraction/temporal/timeline";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
+import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 import {
   eventNodeId,
   invalidAdapterInputDiagnostic,
@@ -26,14 +27,14 @@ import {
   adaptEventTemporalRows,
   type EventTemporalDomainRow,
 } from "./eventTemporalAdapter";
-import { borrowedAxis, compareStartDates } from "./eventTimeAxisOrder";
+import { compareStartDates } from "./eventTimeAxisOrder";
+import { authorTimeAxis } from "./authorTimeAxis";
 import {
   adaptSceneTemporalRows,
   type SceneTemporalDomainRow,
 } from "./sceneTemporalAdapter";
 import { sceneTimeAxisOrder } from "./sceneTimeAxisOrder";
 import type { StoryOrderDomainRow } from "./storyOrderAdapter";
-import { timeAxisKey } from "./timeAxisKey";
 
 type End =
   | { readonly kind: "scene"; readonly sceneId: string }
@@ -130,7 +131,14 @@ function compare(
   let basis: Comparison["basis"] = "none";
   let kind: Comparison["kind"] = "undetermined";
   if ("sceneId" in before && "sceneId" in after) {
-    const [pair] = sceneTimeAxisOrder([before, after]);
+    const primaryIdentity = scopeDefaultAxes(MAIN_LINE_REFS);
+    const [pair] = sceneTimeAxisOrder(
+      [before, after].map((row) => ({
+        ...row,
+        queryIdentity:
+          timeline.kind === "primary" ? primaryIdentity : row.queryIdentity,
+      })),
+    );
     if (pair) {
       basis = "story-order";
       kind = pair[0] === before.sceneId ? "before" : "after";
@@ -157,7 +165,13 @@ function marks({
   const annotations: Annotation[] = [];
   if ("eventId" in before || "eventId" in after)
     annotations.push({ orderId, kind: "borrowed-time-axis" });
-  if (dateOrder === "after")
+  if (
+    dateOrder === "after" &&
+    [before, after].every(
+      (row) =>
+        ("sceneId" in row ? row.chroniclePrecision : row.precision) === "exact",
+    )
+  )
     annotations.push({ orderId, kind: "date-conflict" });
   if (
     [before, after].some(
@@ -215,6 +229,7 @@ async function adapt(
     projectId: input.projectId,
     timeline,
     calendar: input.adapterCalendar,
+    chronicleCalendar: input.chronicleCalendar,
   };
   const [scene, event] = await Promise.all([
     adaptSceneTemporalRows({ ...common, rows: [...scenes] }),
@@ -267,11 +282,6 @@ export async function buildAuthorOrderGraphs(
       ? scenes.get(end.sceneId)
       : events.get(end.eventId);
   }
-  function axis(row: Row) {
-    if ("sceneId" in row) return timeAxisKey(row.queryIdentity);
-    if (!borrowedAxis(row, identities)) return null;
-    return timeAxisKey(identities.get(row.linkedSceneIds[0])!);
-  }
 
   const groups = new Map<string, Candidate[]>();
   const undetermined: Undetermined[] = [];
@@ -283,8 +293,8 @@ export async function buildAuthorOrderGraphs(
       undetermined.push({ orderId, reason: "missing-end" });
       continue;
     }
-    const left = axis(before);
-    const right = axis(after);
+    const left = authorTimeAxis(before, identities);
+    const right = authorTimeAxis(after, identities);
     if (!left || !right) {
       undetermined.push({ orderId, reason: "no-axis" });
       continue;
@@ -343,7 +353,16 @@ export async function buildAuthorOrderGraphs(
       nodes,
       constraints: [
         ...constraints,
-        ...(await Promise.all(pairs.map(relation))),
+        ...(await Promise.all(
+          pairs
+            .filter(
+              ({ before }) =>
+                ("sceneId" in before
+                  ? before.chronicleEndGranularity
+                  : before.endGranularity) === "none",
+            )
+            .map(relation),
+        )),
       ],
       calendar: input.calendar,
       coverage: {

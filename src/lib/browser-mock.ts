@@ -16,10 +16,23 @@ import type {
   ReapproveAppliedProposalSkipReasonCode,
   ReapproveAppliedProposalsResult,
 } from "@/application/narrative-extraction/nativeApi";
+import { assertMutationAuthorityContext } from "@/features/narrative-semantic-core/contracts/mutationAuthority";
 import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
-import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { validateAiAuditInjectedInput } from "@/../electron/shared/aiAuditEvents";
+import {
+  CHRONICLE_EVENT_DATE_REQUIRED,
+  defaultEventCreatePrecision,
+  validEventCreateDates,
+} from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
+import { parseSourceUri } from "@/features/external-mount/sourceUri";
+import {
+  cmpKeys,
+  generateKeyBetween,
+  generateNKeysBetween,
+} from "@/features/tree/fractionalIndex";
+import { instantFrom } from "./time";
 import {
   resolveActiveOpenaiCompatibleEndpoint,
   type AiProvider,
@@ -170,8 +183,15 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "session_work_task_links",
   "narrative_structure_health_findings",
   "narrative_structure_health_changes",
+  "narrative_author_orders",
+  "narrative_codex_context_clear_marks",
+  "narrative_codex_context_texts",
   "codex_state_changes",
   "codex_state_captures",
+  "trash_link_snapshots",
+  "trash_pending_links",
+  "trash_restored_ids",
+  "plot_thread_plans",
   "fts_meta",
   "codex_fts",
   "codex_fts_dirty",
@@ -659,6 +679,7 @@ const AI_AUDIT_EVENT_TYPES = new Set([
   "execution.started",
   "request.prepared",
   "request.dispatched",
+  "request.input.injected",
   "transport.attempt.started",
   "transport.attempt.finished",
   "response.partial",
@@ -754,6 +775,7 @@ function validateBrowserAiAuditLifecycleTransition(
         );
       }
       return;
+    case "request.input.injected":
     case "transport.attempt.started":
     case "transport.attempt.finished":
     case "response.partial":
@@ -1048,6 +1070,9 @@ function validateBrowserAiAuditEvent(
     throw new Error(
       `events[${index}].payload.credentialsExcluded must be true`,
     );
+  }
+  if (event.eventType === "request.input.injected") {
+    validateAiAuditInjectedInput(event.payload);
   }
   const redactions = event.payload.redactions;
   if (redactions !== undefined) {
@@ -1603,6 +1628,7 @@ function migrateBrowserAiAuditLedger(db: Database): boolean {
 }
 
 const BROWSER_DOMAIN_MIGRATION_TABLES = [
+  "events",
   "scene_events",
   "plot_threads",
   "plot_thread_scene_links",
@@ -1615,7 +1641,13 @@ const BROWSER_DOMAIN_MIGRATION_TABLES = [
 ] as const;
 
 const BROWSER_DOMAIN_MIGRATION_COLUMNS = [
+  [
+    "events",
+    "date_origin",
+    "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+  ],
   ["scene_events", "incarnation_token", "TEXT NOT NULL DEFAULT ''"],
+  ["scene_events", "kind", "TEXT NOT NULL DEFAULT 'unclassified'"],
   ["plot_threads", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["plot_thread_scene_links", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["plot_thread_scene_links", "semantic_key", "TEXT NOT NULL DEFAULT ''"],
@@ -3490,6 +3522,7 @@ export async function createBrowserMock(
   function browserCanonicalWriteIdentity(
     payload: Record<string, unknown>,
     command: string,
+    typedPhaseReplay = false,
   ): BrowserCanonicalWriteIdentity {
     const projectId = browserCodexRequiredNonEmptyPayloadString(
       payload,
@@ -3516,18 +3549,20 @@ export async function createBrowserMock(
       "originalTransactionId",
       command,
     );
-    const undoJournalId = browserCanonicalNullableIdentity(
-      payload,
-      "undoJournalId",
-      command,
-    );
+    const undoJournalId =
+      typedPhaseReplay && !Object.hasOwn(payload, "undoJournalId")
+        ? null
+        : browserCanonicalNullableIdentity(payload, "undoJournalId", command);
     const replaysHistory = origin === "undo" || origin === "redo";
     if (
       replaysHistory !==
-      (originalTransactionId !== null && undoJournalId !== null)
+      (originalTransactionId !== null &&
+        (typedPhaseReplay || undoJournalId !== null))
     ) {
       throw new Error(
-        `${command}: undo/redo requires originalTransactionId and undoJournalId`,
+        typedPhaseReplay
+          ? `${command}: undo/redo requires originalTransactionId`
+          : `${command}: undo/redo requires originalTransactionId and undoJournalId`,
       );
     }
     return {
@@ -3589,12 +3624,16 @@ export async function createBrowserMock(
     };
   }
 
-  function loadBrowserCanonicalWriteReplay(input: {
+  interface BrowserReplayRequest {
     domain: string;
     identity: BrowserCanonicalWriteIdentity;
     requestHash: string;
     conflictMarker: string;
-  }): Record<string, unknown> | null {
+  }
+
+  function loadBrowserWriteResponse(
+    input: BrowserReplayRequest,
+  ): Record<string, unknown> | null {
     const ledger = queryOne(
       `SELECT project_id, payload_hash, tombstone_json
          FROM idempotency_requests
@@ -3618,6 +3657,14 @@ export async function createBrowserMock(
     } catch {
       throw new Error(`${input.conflictMarker}: committed receipt is invalid`);
     }
+    return response;
+  }
+
+  function loadBrowserCanonicalWriteReplay(
+    input: BrowserReplayRequest,
+  ): Record<string, unknown> | null {
+    const response = loadBrowserWriteResponse(input);
+    if (!response) return null;
     const receipt = browserCanonicalReceiptFromResponse(response);
     const tracked = queryOne(
       `SELECT 1 AS tracked
@@ -3848,6 +3895,17 @@ export async function createBrowserMock(
     );
   }
 
+  function requireBrowserReplayAfterRestore(
+    projectId: string,
+    sequence: number,
+  ) {
+    if (browserRestoreMarkerNewerThan(projectId, sequence)) {
+      throw new Error(
+        "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
+      );
+    }
+  }
+
   function insertBrowserNarrativeChange(input: {
     preparedEvent: PreparedBrowserTrackedChangeEvent;
     identity: BrowserCanonicalWriteIdentity;
@@ -3976,15 +4034,10 @@ export async function createBrowserMock(
           WHERE project_id = ? AND id = ?`,
         [input.identity.projectId, input.identity.originalTransactionId],
       );
-      if (
-        root &&
-        browserRestoreMarkerNewerThan(
+      if (root) {
+        requireBrowserReplayAfterRestore(
           input.identity.projectId,
           Number(root.sequence),
-        )
-      ) {
-        throw new Error(
-          "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
         );
       }
     }
@@ -4960,17 +5013,116 @@ export async function createBrowserMock(
     }
   }
 
+  function browserPhaseReplayEntity(
+    p: Record<string, unknown>,
+    identity: BrowserCanonicalWriteIdentity,
+    phaseId: string,
+  ) {
+    const { origin, projectId, originalTransactionId } = identity;
+    if (
+      (origin !== "undo" && origin !== "redo") ||
+      identity.undoJournalId !== null
+    ) {
+      return undefined;
+    }
+    const forward = queryOne(
+      `SELECT t.source_change_event_sequence, c.entity_type, c.op_type, c.event_uid
+         FROM narrative_change_transactions t JOIN change_events c
+           ON c.project_id = t.project_id AND c.event_uid = t.source_change_event_uid
+        WHERE t.id = ? AND t.project_id = ? AND t.cause_kind = 'forward'
+          AND c.domain = 'codex' AND c.entity_id = ?`,
+      [originalTransactionId, projectId, phaseId],
+    );
+    if (!forward) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not identify the same project entity",
+      );
+    }
+    const expected =
+      origin === "redo"
+        ? p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation
+        : p.operation === "phase.update" || p.operation === "phase.aggregate"
+          ? "phase.update"
+          : p.operation === "phase.create"
+            ? "phase.delete"
+            : "phase.create";
+    if (forward.entity_type !== "phase" || forward.op_type !== expected) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not match the forward phase operation",
+      );
+    }
+    if (
+      (p.operation === "phase.update" || p.operation === "phase.aggregate") &&
+      Object.hasOwn(p, "summaryOverride") &&
+      !queryOne(
+        `SELECT 1 FROM narrative_change_events e
+        WHERE e.project_id = ? AND e.canonical_change_event_uid = ? AND e.transaction_id = ?
+          AND json_extract(e.object_key_json, '$.kind') = 'codex-phase'
+          AND json_extract(e.object_key_json, '$.phaseId') = ?
+          AND EXISTS (SELECT 1 FROM json_each(e.changed_paths_json) WHERE value = '/summaryOverride')`,
+        [projectId, forward.event_uid, originalTransactionId, phaseId],
+      )
+    ) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not include /summaryOverride",
+      );
+    }
+    if (
+      p.operation === "phase.aggregate" &&
+      Object.hasOwn(p, "detailOverrides") &&
+      !queryOne(
+        `SELECT 1 FROM narrative_change_events e
+        WHERE e.project_id = ? AND e.canonical_change_event_uid = ? AND e.transaction_id = ?
+          AND json_extract(e.object_key_json, '$.kind') = 'codex-phase'
+          AND json_extract(e.object_key_json, '$.phaseId') = ?
+          AND EXISTS (SELECT 1 FROM json_each(e.changed_paths_json) WHERE value = '/detailOverrides')`,
+        [projectId, forward.event_uid, originalTransactionId, phaseId],
+      )
+    ) {
+      throw new Error(
+        "typed inverse Change Feed lineage does not include /detailOverrides",
+      );
+    }
+    // 復元より前の再生は、行や版の照合より先に断る。
+    requireBrowserReplayAfterRestore(
+      projectId,
+      Number(forward.source_change_event_sequence),
+    );
+    if (p.operation === "phase.create") {
+      const deleted = queryOne(
+        `SELECT e.before_version FROM narrative_change_object_heads h
+           JOIN narrative_change_events e ON e.project_id = h.project_id AND e.id = h.event_id
+          WHERE h.project_id = ? AND h.object_identity = ? AND e.mutation_kind = 'delete'`,
+        [
+          projectId,
+          browserNarrativeObjectIdentity({ kind: "codex-phase", phaseId }),
+        ],
+      )?.before_version;
+      if (
+        typeof deleted !== "number" ||
+        deleted < 0 ||
+        typeof p.version !== "number" ||
+        !Number.isSafeInteger(p.version) ||
+        p.version <= deleted
+      ) {
+        throw new Error(`phase '${phaseId}' version conflict`);
+      }
+    }
+    return { domain: "codex", entityId: phaseId };
+  }
+
   async function handleBrowserPhasePatch(
     p: Record<string, unknown>,
     identity: BrowserCanonicalWriteIdentity,
   ): Promise<Record<string, unknown>> {
-    const phaseId = String(p.phaseId);
+    const phaseId = browserCodexRequiredNonEmptyPayloadString(p, "phaseId");
     const projectId = identity.projectId;
     const sessionId = identity.sessionId;
     const surface = String(p.surface ?? "manual");
     const baseVersion = Number(p.baseVersion);
     const eventUid = identity.eventUid;
-    const undoJournalId = identity.undoJournalId ?? identity.requestId;
     const timestamp = Date.now();
     const now = new Date(timestamp).toISOString();
 
@@ -5011,8 +5163,17 @@ export async function createBrowserMock(
           db.run("COMMIT");
           return committed;
         }
+        const typedInverseEntity = browserPhaseReplayEntity(
+          p,
+          identity,
+          phaseId,
+        );
+        const undoJournalId = typedInverseEntity
+          ? null
+          : (identity.undoJournalId ?? identity.requestId);
         const before = loadBrowserPhaseAggregateSnapshot(phaseId, projectId);
         if (!before) {
+          if (typedInverseEntity) throw new Error("phase version conflict");
           throw new Error(
             `phase '${phaseId}' is not in project '${projectId}'`,
           );
@@ -5118,6 +5279,7 @@ export async function createBrowserMock(
           identity,
           requestHash,
           undoJournalId,
+          typedInverseEntity,
           occurredAt: now,
           events: [
             {
@@ -5673,6 +5835,7 @@ export async function createBrowserMock(
         eventId: snapshot.eventId,
         sceneIds: snapshot.sceneIds,
         linked: snapshot.linked,
+        ...(snapshot.kindChange ? { kindChange: true } : {}),
       };
     }
     if (snapshotKind === "relation") {
@@ -6128,9 +6291,11 @@ export async function createBrowserMock(
                   : "snippet.delete"
                 : "snippet.update"
             : isSceneEventBatch
-              ? direction === "undo"
-                ? "event.unstamp"
-                : "event.stamp"
+              ? canonicalDetails.kindChange
+                ? "event.scene-kind"
+                : canonicalDetails.linked
+                  ? "event.stamp"
+                  : "event.unstamp"
               : isEventRelation
                 ? parseBrowserEventRelationSnapshot(
                     direction === "undo"
@@ -8150,10 +8315,39 @@ export async function createBrowserMock(
     });
   }
 
-  function handleAgentCodexMutate(args: Record<string, unknown>) {
-    const p = nativeCodexPayload(args);
-    const operation = browserCodexRequiredPayloadString(p, "operation");
-    const identity = browserCanonicalWriteIdentity(p, "agent_codex_mutate");
+  function handleAgentCodexMutate(
+    command: string,
+    args: Record<string, unknown>,
+  ) {
+    const payload = nativeCodexPayload(args);
+    const operation = browserCodexRequiredPayloadString(payload, "operation");
+    const replay = payload.origin === "undo" || payload.origin === "redo";
+    const phase = [
+      "phase.create",
+      "phase.update",
+      "phase.delete",
+      "phase.aggregate",
+    ].includes(operation);
+    if (command === "agent_codex_mutate" && replay) {
+      throw new Error(`${command}: undo/redo is forbidden`);
+    }
+    if (
+      !replay &&
+      (phase || command === "agent_codex_mutate") &&
+      (payload.originalTransactionId != null || payload.undoJournalId != null)
+    ) {
+      throw new Error(
+        `${command}: forward writes forbid originalTransactionId and undoJournalId`,
+      );
+    }
+    const typedPhaseReplay = command === "codex_mutate" && replay && phase;
+    // Main が割り当てた一時 ID は Native も指紋・台帳には残さない。
+    const p = typedPhaseReplay ? { ...payload, undoJournalId: null } : payload;
+    const identity = browserCanonicalWriteIdentity(
+      p,
+      command,
+      typedPhaseReplay,
+    );
     if (
       operation === "tag.create" ||
       operation === "tag.update" ||
@@ -8163,6 +8357,9 @@ export async function createBrowserMock(
       operation === "type.delete"
     ) {
       return handleBrowserCodexCatalogMutation(p, operation, identity);
+    }
+    if (operation === "relation.category.set") {
+      return handleBrowserRelationCategories(command, p, identity);
     }
     if (
       operation === "relation.create" ||
@@ -8256,7 +8453,7 @@ export async function createBrowserMock(
             entryId,
             anchorNodeId,
             String(p.label ?? ""),
-            nativeNullable(p.summaryOverride) ?? null,
+            nullableBrowserString(operation, p, "summaryOverride"),
             nativeNullable(p.contentOverride) ?? null,
             nativeNullable(p.contextModeOverride) ?? null,
             version,
@@ -8607,6 +8804,168 @@ export async function createBrowserMock(
     });
   }
 
+  function handleBrowserRelationCategories(
+    command: string,
+    p: Record<string, unknown>,
+    identity: BrowserCanonicalWriteIdentity,
+  ) {
+    if (
+      command !== "codex_mutate" ||
+      p.authorityRoute !== "human-direct" ||
+      typeof p.caller !== "string" ||
+      !Array.isArray(p.controls) ||
+      identity.origin !== "human" ||
+      p.surface !== "manual" ||
+      identity.originalTransactionId !== null ||
+      identity.undoJournalId !== null
+    ) {
+      throw new Error("relation category requires a manual human write");
+    }
+    assertMutationAuthorityContext({
+      authorityRoute: p.authorityRoute,
+      origin: identity.origin,
+      caller: p.caller,
+      controls: p.controls,
+    });
+    const { source, items } = p;
+    if (
+      (source !== "ai" && source !== "human") ||
+      !Array.isArray(items) ||
+      items.length < 1 ||
+      items.length > 500
+    )
+      throw new Error("invalid relation categories");
+    const seen = new Set<string>();
+    const inputs = items.map((item: unknown) => {
+      if (!item || typeof item !== "object")
+        throw new Error("invalid category item");
+      const { id, baseVersion, category } = item as Record<string, unknown>;
+      if (
+        typeof id !== "string" ||
+        !id.trim() ||
+        seen.has(id) ||
+        typeof baseVersion !== "number" ||
+        !Number.isSafeInteger(baseVersion)
+      ) {
+        throw new Error("invalid relation identity");
+      }
+      seen.add(id);
+      if (source === "human" && category === null)
+        return { id, baseVersion, category, author: null };
+      if (typeof category !== "string") throw new Error("invalid category");
+      const name = category
+        .normalize("NFC")
+        .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      if (
+        !name ||
+        [...name].length > 40 ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u.test(name)
+      )
+        throw new Error("invalid category");
+      return { id, baseVersion, category: name, author: source };
+    });
+
+    function plan() {
+      const appliedIds: string[] = [];
+      const skippedIds: string[] = [];
+      const changes: typeof inputs = [];
+      for (const item of inputs) {
+        const { id, baseVersion, category, author } = item;
+        const live = queryOne(
+          "SELECT project_id, version, category, category_source FROM codex_relations WHERE id = ?",
+          [id],
+        );
+        if (live && live.project_id !== identity.projectId)
+          throw new Error("relation belongs to another project");
+        if (
+          !live ||
+          live.version !== baseVersion ||
+          (source === "ai" && live.category !== null)
+        ) {
+          if (source === "human") throw new Error("relation version conflict");
+          skippedIds.push(id);
+        } else {
+          appliedIds.push(id);
+          if (live.category !== category || live.category_source !== author)
+            changes.push(item);
+        }
+      }
+      return { appliedIds, skippedIds, changes };
+    }
+
+    return withAppendLedgerLock(async () => {
+      const domain = "agent_codex_mutate";
+      const requestHash = await browserCanonicalWriteFingerprint(domain, p);
+      const replay = loadBrowserWriteResponse({
+        domain,
+        identity,
+        requestHash,
+        conflictMarker: "CODEX_MUTATION_REQUEST_CONFLICT",
+      });
+      if (replay) return replay;
+      const { projectId, sessionId } = identity;
+      const timestamp = Date.now();
+      const { changes } = plan();
+      const events: PreparedBrowserTrackedChangeEvent[] = [];
+      let tail = readTimelapseTail(projectId);
+      for (const { id } of changes) {
+        const event = await prepareBrowserTrackedChangeEvent(
+          {
+            eventUid: crypto.randomUUID(),
+            projectId,
+            sceneId: null,
+            domain: "codex",
+            opType: "relation.update",
+            entityType: "relation",
+            entityId: id,
+            payload: "{}",
+            sessionId,
+            timestamp,
+          },
+          tail,
+        );
+        events.push(event);
+        tail = { sequence: event.sequence, hash: event.hash };
+      }
+      db.run("BEGIN IMMEDIATE");
+      try {
+        // ハッシュ計算中に対象が変わった場合は、古い通知を使わない。
+        const current = plan();
+        if (
+          current.changes.length !== changes.length ||
+          changes.some((item, i) => item !== current.changes[i])
+        ) {
+          throw new Error("relation category changed during event preparation");
+        }
+        for (const { category, author, id, baseVersion } of changes) {
+          db.run(
+            "UPDATE codex_relations SET category=?,category_source=? WHERE id=? AND project_id=? AND version=? AND (?='human' OR category IS NULL)",
+            [category, author, id, projectId, baseVersion, source],
+          );
+        }
+        for (const event of events)
+          insertPreparedBrowserTrackedChangeEvent(event);
+        const response = {
+          appliedIds: current.appliedIds,
+          skippedIds: current.skippedIds,
+        };
+        insertBrowserCanonicalWriteReceipt({
+          domain,
+          identity,
+          requestHash,
+          response,
+          now: new Date(timestamp).toISOString(),
+        });
+        db.run("COMMIT");
+        options.onDatabaseDirty?.();
+        return response;
+      } catch (error) {
+        db.run("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
   async function handleBrowserCodexRelationOrPhaseMutation(
     p: Record<string, unknown>,
     operation: string,
@@ -8659,6 +9018,9 @@ export async function createBrowserMock(
           db.run("COMMIT");
           return committed;
         }
+        const typedInverseEntity = isRelation
+          ? undefined
+          : browserPhaseReplayEntity(p, identity, entityId);
         let version = 0;
         let beforeVersion: number | null = null;
         const beforeState = isRelation
@@ -8776,7 +9138,7 @@ export async function createBrowserMock(
               entryId,
               anchorNodeId,
               String(p.label ?? ""),
-              nativeNullable(p.summaryOverride) ?? null,
+              nullableBrowserString(operation, p, "summaryOverride"),
               nativeNullable(p.contentOverride) ?? null,
               nativeNullable(p.contextModeOverride) ?? null,
               version,
@@ -8820,6 +9182,7 @@ export async function createBrowserMock(
           identity,
           requestHash,
           undoJournalId: identity.undoJournalId,
+          typedInverseEntity,
           occurredAt: now,
           events: [
             {
@@ -9156,7 +9519,11 @@ export async function createBrowserMock(
   type BrowserEventSnapshot = {
     eventData: Record<string, unknown>;
     participants: Array<{ codexEntryId: string; role: string | null }>;
-    sceneLinks: Array<{ sceneId: string; incarnationToken: string }>;
+    sceneLinks: Array<{
+      sceneId: string;
+      incarnationToken: string;
+      kind?: string;
+    }>;
     relations: {
       asCause: Array<{ projectId: string; effectEventId: string }>;
       asEffect: Array<{ projectId: string; causeEventId: string }>;
@@ -9259,12 +9626,13 @@ export async function createBrowserMock(
       role: browserEventNullableString(participant.role),
     }));
     const sceneLinks = queryAll(
-      `SELECT scene_id, incarnation_token
+      `SELECT scene_id, incarnation_token, kind
          FROM scene_events WHERE event_id = ? ORDER BY scene_id`,
       [eventId],
     ).map((link) => ({
       sceneId: String(link.scene_id),
       incarnationToken: String(link.incarnation_token),
+      ...(link.kind !== "unclassified" ? { kind: String(link.kind) } : {}),
     }));
     const asCause = queryAll(
       `SELECT project_id, effect_event_id FROM event_relations
@@ -9409,6 +9777,7 @@ export async function createBrowserMock(
       return {
         sceneId: raw.sceneId,
         incarnationToken: raw.incarnationToken,
+        ...(raw.kind !== undefined ? { kind: sceneEventKind(raw.kind) } : {}),
       };
     });
     return { ...(parsed as BrowserEventSnapshot), sceneLinks };
@@ -9692,9 +10061,9 @@ export async function createBrowserMock(
         throw new Error(`scene '${sceneId}' is not in project '${projectId}'`);
       }
       db.run(
-        `INSERT INTO scene_events (scene_id, event_id, incarnation_token)
-         VALUES (?, ?, ?)`,
-        [sceneId, eventId, incarnationToken],
+        `INSERT INTO scene_events (scene_id, event_id, incarnation_token, kind)
+         VALUES (?, ?, ?, ?)`,
+        [sceneId, eventId, incarnationToken, link.kind ?? "unclassified"],
       );
     }
     db.run(
@@ -9936,7 +10305,7 @@ export async function createBrowserMock(
     }
     const precision =
       payload.precision == null
-        ? "exact"
+        ? defaultEventCreatePrecision({ startTime, startGranularity })
         : browserCodexRequiredPayloadString(payload, "precision");
     const kind =
       payload.kind == null
@@ -9988,7 +10357,16 @@ export async function createBrowserMock(
         conflictMarker,
       });
       if (replay) return replay;
-      if (startTime === null || startGranularity === "none") {
+      if (
+        !validEventCreateDates({
+          startTime,
+          endTime,
+          startMinute,
+          endMinute,
+          startGranularity,
+          endGranularity,
+        })
+      ) {
         throw new Error(CHRONICLE_EVENT_DATE_REQUIRED);
       }
 
@@ -10106,9 +10484,9 @@ export async function createBrowserMock(
             laneGroup,
             locationCodexId,
             startTime,
-            endTime,
+            endGranularity === "none" ? null : endTime,
             startMinute,
-            endMinute,
+            endGranularity === "none" ? null : endMinute,
             startGranularity,
             endGranularity,
             precision,
@@ -10196,15 +10574,31 @@ export async function createBrowserMock(
     });
   }
 
+  function sceneEventKind(kind: unknown) {
+    if (kind === "draw" || kind === "touch" || kind === "unclassified")
+      return kind;
+    throw new Error("invalid scene event kind");
+  }
+
   async function handleAgentSceneEventMutation(
     args: Record<string, unknown>,
-    link: boolean,
+    action: "link" | "unlink" | "set_kind",
   ): Promise<Record<string, unknown>> {
-    const command = link
-      ? "agent_scene_event_link"
-      : "agent_scene_event_unlink";
+    const command = `agent_scene_event_${action}`;
+    const link = action !== "unlink";
     const payload = nativeCodexPayload(args);
     const identity = browserEventMutationIdentity(payload, command);
+    const kind =
+      action === "set_kind" ? sceneEventKind(payload.kind) : undefined;
+    if (
+      kind &&
+      (identity.origin !== "human" ||
+        payload.origin !== "human" ||
+        (payload.authorityRoute !== undefined &&
+          payload.authorityRoute !== "human-direct"))
+    ) {
+      throw new Error("invalid scene event kind authority");
+    }
     const sceneId = browserCodexRequiredNonEmptyPayloadString(
       payload,
       "sceneId",
@@ -10245,7 +10639,8 @@ export async function createBrowserMock(
         const stateMatches = link
           ? current?.linked === true &&
             current.incarnationToken ===
-              originalAfter.incarnationTokens?.[sceneId]
+              originalAfter.incarnationTokens?.[sceneId] &&
+            (!kind || current.kind === kind)
           : current?.linked === false;
         if (!stateMatches) {
           throw new Error(
@@ -10262,7 +10657,11 @@ export async function createBrowserMock(
         projectId: identity.projectId,
         sceneId,
         domain: "event",
-        opType: link ? "event.stamp" : "event.unstamp",
+        opType: kind
+          ? "event.scene-kind"
+          : link
+            ? "event.stamp"
+            : "event.unstamp",
         entityType: "event",
         entityId: eventId,
         payload: JSON.stringify({ sceneId, eventId, requestHash }),
@@ -10303,7 +10702,7 @@ export async function createBrowserMock(
           );
         }
         const existing = queryOne(
-          `SELECT incarnation_token FROM scene_events
+          `SELECT incarnation_token, kind FROM scene_events
             WHERE scene_id = ? AND event_id = ?`,
           [sceneId, eventId],
         );
@@ -10324,8 +10723,16 @@ export async function createBrowserMock(
             ? { [sceneId]: String(existing.incarnation_token) }
             : undefined,
         );
+        if (existing) before.kind = String(existing.kind);
         let afterToken: string | undefined;
-        if (link) {
+        if (kind) {
+          if (!existing) throw new Error("scene-event association not found");
+          afterToken = String(existing.incarnation_token);
+          db.run(
+            "UPDATE scene_events SET kind = ? WHERE scene_id = ? AND event_id = ? AND incarnation_token = ?",
+            [kind, sceneId, eventId, afterToken],
+          );
+        } else if (link) {
           afterToken = existing
             ? String(existing.incarnation_token)
             : crypto.randomUUID();
@@ -10354,6 +10761,11 @@ export async function createBrowserMock(
           link,
           afterToken ? { [sceneId]: afterToken } : undefined,
         );
+        if (link) after.kind = kind ?? before.kind ?? "unclassified";
+        if (kind) {
+          before.kindChange = true;
+          after.kindChange = true;
+        }
         const afterState = loadBrowserEventSnapshot(
           eventId,
           identity.projectId,
@@ -11451,6 +11863,96 @@ export async function createBrowserMock(
     });
   }
 
+  function readBrowserTemporalInputs(args: Record<string, unknown>) {
+    const command = "chronicle_temporal_inputs_read";
+    const projectId = requiredBrowserString(command, args, "projectId");
+    const workspace = requiredBrowserString(
+      command,
+      args,
+      "expectedWorkspacePath",
+    );
+    if (
+      Object.keys(args).length !== 2 ||
+      workspace !== activeBrowserWorkspacePath()
+    ) {
+      throw new Error(`${command}: invalid request or workspace changed`);
+    }
+    if (!queryOne("SELECT 1 FROM projects WHERE id = ?", [projectId])) {
+      throw new Error(`${command}: project not found`);
+    }
+
+    // chronicle_read.rs の LIVE_SCENE_SELECT と同じく、兄弟の順位をつないだ木順で読む。
+    const scenes = queryAll(
+      `WITH RECURSIVE siblings AS (
+         SELECT id, parent_id, node_type,
+                printf('%016x', row_number() OVER (PARTITION BY parent_id ORDER BY sort_order, id)) AS position
+           FROM tree_nodes WHERE project_id = ? AND archived_at IS NULL
+       ), live(id, node_type, path) AS (
+         SELECT id, node_type, position FROM siblings WHERE parent_id IS NULL
+         UNION ALL
+         SELECT child.id, child.node_type, live.path || child.position
+           FROM live JOIN siblings child ON child.parent_id = live.id WHERE live.node_type = 'folder'
+       )
+       SELECT n.id AS sceneId, n.story_time_order AS storyTimeOrder,
+              n.chronicle_start_time AS chronicleStartTime, n.chronicle_start_minute AS chronicleStartMinute,
+              n.chronicle_start_granularity AS chronicleStartGranularity,
+              n.chronicle_end_time AS chronicleEndTime, n.chronicle_end_minute AS chronicleEndMinute,
+              n.chronicle_end_granularity AS chronicleEndGranularity, n.chronicle_precision AS chroniclePrecision,
+              b.query_identity_json AS identityJson, n.version, n.updated_at AS updatedAt
+         FROM live JOIN tree_nodes n ON n.id = live.id
+         LEFT JOIN narrative_scene_scope_bindings b ON b.project_id = n.project_id AND b.scene_id = n.id
+        WHERE live.node_type = 'scene' ORDER BY live.path`,
+      [projectId],
+    ).map(({ sceneId, identityJson, ...scene }) => ({
+      ...scene,
+      sceneId: String(sceneId),
+      queryIdentity:
+        identityJson === null ? null : JSON.parse(String(identityJson)),
+    }));
+    const ranks = new Map(scenes.map((scene, i) => [scene.sceneId, i]));
+    const links = new Map<
+      string,
+      { sceneId: string; kind: ReturnType<typeof sceneEventKind> }[]
+    >();
+    for (const row of queryAll(
+      `SELECT l.event_id, l.scene_id, l.kind FROM scene_events l
+         JOIN events e ON e.id = l.event_id WHERE e.project_id = ?`,
+      [projectId],
+    )) {
+      const sceneId = String(row.scene_id);
+      if (!ranks.has(sceneId)) continue;
+      const eventId = String(row.event_id);
+      const group = links.get(eventId) ?? [];
+      group.push({ sceneId, kind: sceneEventKind(row.kind) });
+      links.set(eventId, group);
+    }
+    const events = queryAll(
+      `SELECT id AS eventId, ordinal, precision, start_time AS startTime, start_minute AS startMinute,
+              start_granularity AS startGranularity, end_time AS endTime, end_minute AS endMinute,
+              end_granularity AS endGranularity, version, created_at AS createdAt, updated_at AS updatedAt
+         FROM events WHERE project_id = ? ORDER BY ordinal, id`,
+      [projectId],
+    ).map((event) => {
+      const linkedSceneLinks = links.get(String(event.eventId)) ?? [];
+      linkedSceneLinks.sort(
+        (a, b) => ranks.get(a.sceneId)! - ranks.get(b.sceneId)!,
+      );
+      return {
+        ...event,
+        linkedSceneIds: linkedSceneLinks.map((link) => link.sceneId),
+        linkedSceneLinks,
+      };
+    });
+    const calendar = queryOne(
+      `SELECT days_per_year AS daysPerYear, season_boundaries AS seasonBoundaries,
+              start_year AS startYear, months, weekday_names AS weekdayNames, weekday_start_index AS weekdayStartIndex,
+              leap_rule AS leapRule, age_reckoning AS ageReckoning, reform, version, updated_at AS updatedAt
+         FROM project_calendar WHERE project_id = ?`,
+      [projectId],
+    );
+    return { projectId, scenes, events, calendar };
+  }
+
   function selectProjectCalendarRow(
     projectId: string,
   ): Record<string, unknown> | null {
@@ -11971,7 +12473,7 @@ export async function createBrowserMock(
 
   async function handleEntityTagsSet(
     args: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const command = "entity_tags_set";
     const payload = browserCommandPayload(command, args);
     const identity = browserCanonicalWriteIdentity(payload, command);
@@ -12023,7 +12525,7 @@ export async function createBrowserMock(
     );
     const conflictMarker = "ENTITY_TAGS_REQUEST_CONFLICT";
 
-    await withAppendLedgerLock(async () => {
+    return withAppendLedgerLock(async () => {
       if (
         loadBrowserTrackedWriteReplay({
           domain: command,
@@ -12033,7 +12535,7 @@ export async function createBrowserMock(
           conflictMarker,
         })
       ) {
-        return;
+        return null;
       }
       const occurredAt = updatedAt ?? new Date().toISOString();
       const parsedTimestamp = Date.parse(occurredAt);
@@ -12063,7 +12565,7 @@ export async function createBrowserMock(
           })
         ) {
           db.run("COMMIT");
-          return;
+          return null;
         }
         const owned = queryOne(
           `SELECT project_id FROM ${entityTable} WHERE id = ? AND project_id = ?`,
@@ -12110,10 +12612,15 @@ export async function createBrowserMock(
           );
         }
         if (entityKind === "codex") {
+          const previous = new Set(beforeTagIds);
+          const changed =
+            ["human", "undo", "redo"].includes(identity.origin) &&
+            (previous.size !== tagIds.length ||
+              tagIds.some((id) => !previous.has(id)));
           db.run(
-            `UPDATE codex_entries SET tags_cache = ?, updated_at = ?
+            `UPDATE codex_entries SET tags_cache = ?, updated_at = ?, version = version + ?
               WHERE id = ? AND project_id = ?`,
-            [tagsCache, updatedAt, entityId, projectId],
+            [tagsCache, updatedAt, Number(changed), entityId, projectId],
           );
         } else {
           db.run(
@@ -12183,6 +12690,9 @@ export async function createBrowserMock(
         });
         db.run("COMMIT");
         options.onDatabaseDirty?.();
+        return afterState.version !== beforeState.version
+          ? afterState.version
+          : null;
       } catch (error) {
         try {
           db.run("ROLLBACK");
@@ -22428,7 +22938,12 @@ export async function createBrowserMock(
     const action = requiredBrowserString(command, payload, "action");
     const baseVersion = requiredBrowserBaseVersion(command, payload);
     browserForeshadowMutationIdentity(payload, command);
-    if (action !== "delete" && action !== "reanchor" && action !== "reinsert") {
+    if (
+      action !== "delete" &&
+      action !== "discard" &&
+      action !== "reanchor" &&
+      action !== "reinsert"
+    ) {
       return { setupId: null, foreshadow: null };
     }
     const root = queryOne(
@@ -22436,7 +22951,7 @@ export async function createBrowserMock(
       [setupId],
     );
     const foreshadowId = root ? String(root.foreshadow_id) : null;
-    if (action === "delete") {
+    if (action === "delete" || action === "discard") {
       return runBrowserForeshadowChildWrite<Record<string, unknown>>({
         command,
         operation: "foreshadow.orphan.resolve",
@@ -22446,7 +22961,7 @@ export async function createBrowserMock(
         conflictMarker: "FORESHADOW_ORPHAN_RESOLVE_IDEMPOTENCY_CONFLICT",
         mutate: () => {
           const current = queryOne(
-            "SELECT foreshadow_id FROM foreshadow_setups WHERE id = ?",
+            "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE id = ?",
             [setupId],
           );
           if (!current) {
@@ -22458,6 +22973,11 @@ export async function createBrowserMock(
                 `/setups/${browserForeshadowJsonPointerSegment(setupId)}`,
               ],
             };
+          }
+          if (action === "discard" && Number(current.is_orphan) === 0) {
+            throw new Error(
+              "FORESHADOW_SETUP_NOT_ORPHANED: the setup is in the body",
+            );
           }
           db.run("DELETE FROM foreshadow_setups WHERE id = ?", [setupId]);
           const changed = db.getRowsModified() === 1;
@@ -24064,6 +24584,7 @@ export async function createBrowserMock(
 
   interface BrowserSceneEventLinkState {
     sceneId: string;
+    kind: string;
     linked: boolean;
     incarnationToken: string | null;
   }
@@ -24078,6 +24599,8 @@ export async function createBrowserMock(
     sceneIds: string[];
     linked: boolean;
     incarnationTokens?: Record<string, string>;
+    kind?: string;
+    kindChange?: boolean;
   }
 
   interface BrowserSceneEventLinkBatchState {
@@ -24093,12 +24616,13 @@ export async function createBrowserMock(
       eventId,
       sceneLinks: sceneIds.map((sceneId) => {
         const row = queryOne(
-          `SELECT incarnation_token FROM scene_events
+          `SELECT incarnation_token, kind FROM scene_events
             WHERE scene_id = ? AND event_id = ?`,
           [sceneId, eventId],
         );
         return {
           sceneId,
+          kind: String(row?.kind ?? "unclassified"),
           linked: Boolean(row),
           incarnationToken: row ? String(row.incarnation_token) : null,
         };
@@ -24210,6 +24734,10 @@ export async function createBrowserMock(
       eventId: parsed.eventId,
       sceneIds,
       linked: parsed.linked,
+      ...(parsed.kind !== undefined
+        ? { kind: sceneEventKind(parsed.kind) }
+        : {}),
+      ...(parsed.kindChange === true ? { kindChange: true } : {}),
       ...(incarnationTokens ? { incarnationTokens } : {}),
     };
   }
@@ -24251,7 +24779,9 @@ export async function createBrowserMock(
     for (const link of current.sceneLinks) {
       const valid = snapshot.linked
         ? link.linked &&
-          link.incarnationToken === snapshot.incarnationTokens?.[link.sceneId]
+          link.incarnationToken ===
+            snapshot.incarnationTokens?.[link.sceneId] &&
+          link.kind === (snapshot.kind ?? "unclassified")
         : !link.linked;
       if (!valid) {
         throw new Error(
@@ -24370,7 +24900,12 @@ export async function createBrowserMock(
     validateBrowserSceneEventLinkBatchScope(projectId, source);
     validateBrowserSceneEventLinkBatchSource(source);
 
-    if (source.linked && !target.linked) {
+    if (source.linked && target.linked && source.kind !== target.kind) {
+      db.run(
+        "UPDATE scene_events SET kind = ? WHERE scene_id = ? AND event_id = ?",
+        [target.kind ?? "unclassified", target.sceneIds[0], target.eventId],
+      );
+    } else if (source.linked && !target.linked) {
       for (const sceneId of source.sceneIds) {
         db.run(
           `DELETE FROM scene_events
@@ -24388,9 +24923,9 @@ export async function createBrowserMock(
       for (const sceneId of target.sceneIds) {
         const token = crypto.randomUUID();
         db.run(
-          `INSERT INTO scene_events (scene_id, event_id, incarnation_token)
-           VALUES (?, ?, ?)`,
-          [sceneId, target.eventId, token],
+          `INSERT INTO scene_events (scene_id, event_id, incarnation_token, kind)
+           VALUES (?, ?, ?, ?)`,
+          [sceneId, target.eventId, token, target.kind ?? "unclassified"],
         );
         if (db.getRowsModified() !== 1) {
           throw new Error(
@@ -24732,19 +25267,21 @@ export async function createBrowserMock(
     capturedTail: { sequence: number; hash: string };
   }
 
-  async function prepareBrowserTrackedChangeEvent(input: {
-    eventUid: string;
-    projectId: string;
-    sceneId: string | null;
-    domain: string;
-    opType: string;
-    entityType: string | null;
-    entityId: string | null;
-    payload: string;
-    sessionId: string;
-    timestamp: number;
-  }): Promise<PreparedBrowserTrackedChangeEvent> {
-    const capturedTail = readTimelapseTail(input.projectId);
+  async function prepareBrowserTrackedChangeEvent(
+    input: {
+      eventUid: string;
+      projectId: string;
+      sceneId: string | null;
+      domain: string;
+      opType: string;
+      entityType: string | null;
+      entityId: string | null;
+      payload: string;
+      sessionId: string;
+      timestamp: number;
+    },
+    capturedTail = readTimelapseTail(input.projectId),
+  ): Promise<PreparedBrowserTrackedChangeEvent> {
     const sequence = capturedTail.sequence + 1;
     const hash = bytesToHex(
       await computeEventHash({
@@ -25195,6 +25732,16 @@ export async function createBrowserMock(
     });
   }
 
+  function activeBrowserWorkspacePath(): string {
+    const settingsIdentity = handleGetGlobalSettings().lastActiveWorkspace;
+    return (
+      options.workspaceIdentity ??
+      (typeof settingsIdentity === "string" && settingsIdentity.trim()
+        ? settingsIdentity
+        : BROWSER_WORKSPACE_PATH)
+    );
+  }
+
   function assertBrowserTimelapseWorkspace(
     args: Record<string, unknown>,
   ): void {
@@ -25204,12 +25751,7 @@ export async function createBrowserMock(
     ) {
       throw new Error("expectedWorkspacePath is required");
     }
-    const settingsIdentity = handleGetGlobalSettings().lastActiveWorkspace;
-    const activeWorkspacePath =
-      options.workspaceIdentity ??
-      (typeof settingsIdentity === "string" && settingsIdentity.trim()
-        ? settingsIdentity
-        : BROWSER_WORKSPACE_PATH);
+    const activeWorkspacePath = activeBrowserWorkspacePath();
     if (args.expectedWorkspacePath !== activeWorkspacePath) {
       throw new Error(
         `TIMELAPSE_WORKSPACE_CHANGED: expected ${args.expectedWorkspacePath}, active ${activeWorkspacePath}`,
@@ -25944,6 +26486,17 @@ export async function createBrowserMock(
           executionStates.set(event.executionId, identity);
         }
 
+        if (event.eventType === "request.input.injected") {
+          const previous = preparedEvents.at(-1)?.event;
+          if (
+            previous?.eventType !== "request.dispatched" ||
+            previous.executionId !== event.executionId
+          ) {
+            throw new Error(
+              "request.input.injected must immediately follow request.dispatched in the same batch",
+            );
+          }
+        }
         sequence += 1;
         const recordedAt = Date.now();
         const hash = await browserAiAuditHash({
@@ -27013,6 +27566,22 @@ export async function createBrowserMock(
       payload,
       identity.origin,
     );
+    let contextMode: string | null = null;
+    if (Object.hasOwn(payload, "contextMode")) {
+      if (nodeType !== "note" || Object.hasOwn(payload, "restoreState")) {
+        throw new Error(
+          `${command}: contextMode is only accepted for a new note`,
+        );
+      }
+      contextMode = requiredBrowserString(command, payload, "contextMode");
+      if (
+        !["hidden", "suppress", "mentioned", "always"].includes(contextMode)
+      ) {
+        throw new Error(
+          `${command}: contextMode must be hidden, suppress, mentioned, or always`,
+        );
+      }
+    }
     const journalId = identity.undoJournalId ?? identity.requestId;
 
     return withAppendLedgerLock(async () => {
@@ -27090,8 +27659,9 @@ export async function createBrowserMock(
         db.run(
           `INSERT INTO tree_nodes
             (id, project_id, parent_id, node_type, title, sort_order, synopsis,
-             status, source_uri, source_mtime, content, created_at, updated_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             status, source_uri, source_mtime, content, created_at, updated_at, version,
+             context_mode)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             id,
             identity.projectId,
@@ -27107,6 +27677,7 @@ export async function createBrowserMock(
             now,
             now,
             version,
+            contextMode,
           ],
         );
         if (db.getRowsModified() !== 1) {
@@ -27290,6 +27861,87 @@ export async function createBrowserMock(
     });
   }
 
+  function browserMountOrder(
+    projectId: string,
+    rootId: string,
+    markerId: string,
+  ) {
+    const rows = queryAll(
+      `SELECT id, parent_id, sort_order, id=? AS marker,
+              id<>? AND instr(source_uri,?)=1 AS member
+         FROM tree_nodes WHERE project_id=? ORDER BY rowid`,
+      [markerId, markerId, `external-root://${rootId}/`, projectId],
+    );
+    const groups = new Map<SqlValue, typeof rows>();
+    for (const row of rows) {
+      const group = groups.get(row.parent_id) ?? [];
+      group.push(row);
+      groups.set(row.parent_id, group);
+    }
+    const order: [string, string][] = [];
+    for (const siblings of groups.values()) {
+      // 印の章は、同じ親の別の項目と同じ鍵の時だけ採番し直す。
+      const marker = siblings.find((row) => row.marker);
+      if (
+        marker &&
+        siblings.some(
+          (row) =>
+            !row.marker && !row.member && row.sort_order === marker.sort_order,
+        )
+      )
+        marker.member = 1;
+      if (!siblings.some((row) => row.member)) continue;
+      siblings.sort((a, b) =>
+        cmpKeys(String(a.sort_order), String(b.sort_order)),
+      );
+      let left: string | null = null;
+      const pending: string[] = [];
+      const assign = (right: string | null) => {
+        if (right !== null && left === right) return;
+        const keys = generateNKeysBetween(left, right, pending.length);
+        pending.forEach((id, i) => order.push([id, keys[i]]));
+        pending.length = 0;
+        left = right;
+      };
+      for (const row of siblings) {
+        if (row.member) pending.push(String(row.id));
+        else {
+          const key = String(row.sort_order);
+          if (!/^[A-Za-z0-9]+$/.test(key)) continue;
+          try {
+            generateKeyBetween(key, null);
+          } catch {
+            // ファイル名や旧形式のキーは区間の境界にはしない。
+            continue;
+          }
+          assign(key);
+        }
+      }
+      assign(null);
+    }
+    return order;
+  }
+
+  function removeBrowserMountSetting(projectId: string, rootId: string) {
+    const setting = queryOne(
+      "SELECT value FROM project_settings WHERE project_id=? AND key='external.roots'",
+      [projectId],
+    );
+    const roots: unknown = JSON.parse(String(setting?.value));
+    if (!Array.isArray(roots)) throw new Error("Invalid external roots");
+    const remaining = roots.filter(
+      (root) => !isRecord(root) || root.id !== rootId,
+    );
+    if (remaining.length === roots.length)
+      throw new Error("Mount not registered");
+    db.run(
+      "UPDATE project_settings SET value=? WHERE project_id=? AND key='external.roots'",
+      [JSON.stringify(remaining), projectId],
+    );
+    if (db.getRowsModified() !== 1)
+      throw new Error("Mount setting not updated");
+  }
+
   async function handleCanonicalTreeNodePatch(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -27369,7 +28021,46 @@ export async function createBrowserMock(
         throw new Error(`${command}: ${key} must be a string or null`);
       }
     }
-    const journalId = identity.undoJournalId ?? identity.requestId;
+    // sourceUri を null にする patch は 2 形だけ。解除は結び付きの 3 欄、
+    // 印の章でない行の通常の書込みは配置を足した 5 欄。どちらも結び付きの
+    // 3 欄は null に限り、sourceUri の空文字は受け付けない。
+    if (patch.sourceUri === "") throw new Error("Invalid mount detach patch");
+    const clearsSource = patch.sourceUri === null;
+    const detach =
+      clearsSource &&
+      Object.keys(patch).every((key) =>
+        ["sourceUri", "sourceMtime", "archivedAt"].includes(key),
+      );
+    if (
+      detach &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 3 ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
+    const unbindPlacement = clearsSource && !detach;
+    if (
+      unbindPlacement &&
+      (identity.origin !== "human" ||
+        payload.authorityRoute !== "human-direct" ||
+        Object.keys(patch).length !== 5 ||
+        !["parentId", "sortOrder"].every((key) => Object.hasOwn(patch, key)) ||
+        patch.sourceMtime !== null ||
+        patch.archivedAt !== null ||
+        payload.bumpVersion ||
+        payload.baseVersion !== undefined ||
+        payload.changeEvent !== undefined ||
+        payload.sourceDomain !== undefined ||
+        payload.opType !== undefined)
+    )
+      throw new Error("Invalid mount detach patch");
     return withAppendLedgerLock(async () => {
       const requestHash = await browserCanonicalWriteFingerprint(
         command,
@@ -27394,35 +28085,117 @@ export async function createBrowserMock(
         : payload.changeEvent
           ? "scene.content_update"
           : "tree.node.patch";
-      const timestamp =
-        isRecord(payload.changeEvent) &&
-        typeof payload.changeEvent.timestamp === "number"
-          ? payload.changeEvent.timestamp
-          : Date.parse(updatedAt) || Date.now();
-      const preparedEvent = await prepareBrowserTrackedChangeEvent({
-        eventUid: identity.eventUid,
-        projectId: identity.projectId,
-        sceneId: before.nodeType === "scene" ? nodeId : null,
-        domain: isRestore
-          ? "revision"
-          : payload.changeEvent
-            ? "editor"
-            : "tree",
-        opType: sourceDomain,
-        entityType: payload.changeEvent ? "tree_batch" : "tree_node",
-        entityId: nodeId,
-        payload: JSON.stringify(
-          payload.canonicalPayload ?? {
-            fields: Object.keys(patch).sort(),
-            before,
-            after: patch,
+      const source =
+        clearsSource && typeof before.sourceUri === "string"
+          ? parseSourceUri(before.sourceUri)
+          : null;
+      const isMarker =
+        before.nodeType === "folder" && source?.relPath === ".mount";
+      if (detach && !isMarker) throw new Error("Mount folder not found");
+      // 印の章の結び付きは、解除の形でだけ外せる。
+      if (!detach && isMarker) throw new Error("Invalid mount detach patch");
+      const memberOrder = () =>
+        detach && source
+          ? browserMountOrder(identity.projectId, source.rootId, nodeId)
+          : [];
+      const prepare = async (
+        id: string,
+        row: Record<string, unknown>,
+        writer: BrowserCanonicalWriteIdentity,
+        tail?: PreparedBrowserTrackedChangeEvent,
+        sortOrder?: string,
+      ) => {
+        const changes = sortOrder ? { ...patch, sortOrder } : patch;
+        let at = updatedAt;
+        if (detach && row.nodeType === "scene") {
+          const current = instantFrom(String(row.updatedAt));
+          const requested = instantFrom(at);
+          if (!requested) throw new Error("Invalid updatedAt");
+          if (
+            current &&
+            current.epochNanoseconds >= requested.epochNanoseconds
+          ) {
+            at = current.add({ nanoseconds: 1 }).toString();
+          }
+        }
+        const fields = Object.keys(changes).sort();
+        const audit = detach
+          ? {
+              fields,
+              before: Object.fromEntries(fields.map((key) => [key, row[key]])),
+              after: changes,
+            }
+          : (payload.canonicalPayload ?? { fields, before: row, after: patch });
+        const preparedEvent = await prepareBrowserTrackedChangeEvent(
+          {
+            eventUid: writer.eventUid,
+            projectId: writer.projectId,
+            sceneId: row.nodeType === "scene" ? id : null,
+            domain: isRestore
+              ? "revision"
+              : payload.changeEvent
+                ? "editor"
+                : "tree",
+            opType: sourceDomain,
+            entityType: payload.changeEvent ? "tree_batch" : "tree_node",
+            entityId: id,
+            payload: JSON.stringify(audit),
+            sessionId: writer.sessionId,
+            timestamp:
+              isRecord(payload.changeEvent) &&
+              typeof payload.changeEvent.timestamp === "number"
+                ? payload.changeEvent.timestamp
+                : Date.parse(at) || Date.now(),
           },
-        ),
-        sessionId: identity.sessionId,
-        timestamp,
-      });
-      db.run("BEGIN IMMEDIATE");
-      try {
+          tail && { sequence: tail.sequence, hash: tail.hash },
+        );
+        return {
+          nodeId: id,
+          before: row,
+          identity: writer,
+          updatedAt: at,
+          patch: changes,
+          preparedEvent,
+        };
+      };
+      // ハッシュ計算中は取引を開かず、確定時に対象の集合と各行を再照合する。
+      const order = memberOrder();
+      const marker = await prepare(
+        nodeId,
+        before,
+        identity,
+        undefined,
+        order.find(([id]) => id === nodeId)?.[1],
+      );
+      const members = [];
+      let tail = marker.preparedEvent;
+      for (const [id, sortOrder] of order) {
+        if (id === nodeId) continue;
+        const row = browserTreeNodeRow(id, identity.projectId);
+        if (!row) throw new Error("Mount member not found");
+        const member = await prepare(
+          id,
+          row,
+          {
+            ...identity,
+            requestId: crypto.randomUUID(),
+            eventUid: crypto.randomUUID(),
+          },
+          tail,
+          sortOrder,
+        );
+        members.push(member);
+        tail = member.preparedEvent;
+      }
+      const apply = ({
+        nodeId,
+        before,
+        identity,
+        updatedAt,
+        patch,
+        preparedEvent,
+      }: typeof marker) => {
+        const journalId = identity.undoJournalId ?? identity.requestId;
         const current = browserTreeNodeRow(nodeId, identity.projectId);
         if (!current || JSON.stringify(current) !== JSON.stringify(before)) {
           throw new Error(`tree node '${nodeId}' changed before patch`);
@@ -27547,11 +28320,37 @@ export async function createBrowserMock(
             },
           ],
         });
-        const response = browserTreeWriteResponse(row, {
+        return browserTreeWriteResponse(row, {
           changeEventUid: identity.eventUid,
           maintenanceTransactionId,
           undoJournalId: journalId,
         });
+      };
+      db.run("BEGIN IMMEDIATE");
+      try {
+        if (source && JSON.stringify(order) !== JSON.stringify(memberOrder())) {
+          throw new Error("Mount members changed before patch");
+        }
+        const response = apply(marker);
+        const stickyKeys = new Map<string, string>();
+        const moveFileStickies = (stickyNodeId: string) => {
+          const id = encodeURIComponent(stickyNodeId);
+          const from = `tree:file:${id}`;
+          const to = `tree:database:${id}`;
+          db.run(
+            `UPDATE editor_stickies SET document_key=?
+            WHERE project_id=? AND tree_node_id=? AND document_key=?`,
+            [to, identity.projectId, stickyNodeId, from],
+          );
+          stickyKeys.set(from, to);
+        };
+        if (unbindPlacement) moveFileStickies(nodeId);
+        for (const member of members) {
+          apply(member);
+          moveFileStickies(member.nodeId);
+        }
+        if (detach && source)
+          removeBrowserMountSetting(identity.projectId, source.rootId);
         insertBrowserCanonicalWriteReceipt({
           domain: command,
           identity,
@@ -27560,6 +28359,11 @@ export async function createBrowserMock(
           now: updatedAt,
         });
         db.run("COMMIT");
+        for (const sticky of editorStickyRows.values()) {
+          const key = stickyKeys.get(sticky.documentKey);
+          if (key && sticky.projectId === identity.projectId)
+            sticky.documentKey = key;
+        }
         options.onDatabaseDirty?.();
         return response;
       } catch (error) {
@@ -27675,12 +28479,12 @@ export async function createBrowserMock(
       )
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity '${granularity}' is invalid`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity '${granularity}' is invalid`,
       );
     }
     if (granularity === "none" && (day !== null || minute !== null)) {
       throw new Error(
-        `${command}: ${endpoint}Granularity none requires no day or minute`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity none requires no day or minute`,
       );
     }
     if (
@@ -27688,7 +28492,7 @@ export async function createBrowserMock(
       (day === null || minute !== null)
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity ${granularity} requires a day and no minute`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity ${granularity} requires a day and no minute`,
       );
     }
     if (
@@ -27696,7 +28500,7 @@ export async function createBrowserMock(
       (day === null || minute === null || minute < 0 || minute >= 24 * 60)
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity time requires a day and minute in range`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity time requires a day and minute in range`,
       );
     }
   }
@@ -27810,14 +28614,18 @@ export async function createBrowserMock(
       endGranularity,
     );
     if (endGranularity !== "none" && startGranularity === "none") {
-      throw new Error(`${command}: end endpoint requires a start endpoint`);
+      throw new Error(
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: end endpoint requires a start endpoint`,
+      );
     }
     if (startTime !== null && endTime !== null) {
       const startAbsolute =
         BigInt(startTime) * 1440n + BigInt(startMinute ?? 0);
       const endAbsolute = BigInt(endTime) * 1440n + BigInt(endMinute ?? 0);
       if (endAbsolute < startAbsolute) {
-        throw new Error(`${command}: end timestamp must not precede start`);
+        throw new Error(
+          `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: end timestamp must not precede start`,
+        );
       }
     }
 
@@ -28574,7 +29382,7 @@ export async function createBrowserMock(
         return handleAgentCodexDelete(args) as T;
       case "agent_codex_mutate":
       case "codex_mutate":
-        return handleAgentCodexMutate(args) as T;
+        return handleAgentCodexMutate(cmd, args) as T;
       case "agent_foreshadow_create":
         return (await handleAgentForeshadowCreate(args)) as T;
       case "agent_foreshadow_update":
@@ -28593,13 +29401,15 @@ export async function createBrowserMock(
         return (await handleAgentEventSetParticipants(args)) as T;
       case "agent_scene_event_link":
       case "scene_event_link":
-        return (await handleAgentSceneEventMutation(args, true)) as T;
+        return (await handleAgentSceneEventMutation(args, "link")) as T;
+      case "agent_scene_event_set_kind":
+        return (await handleAgentSceneEventMutation(args, "set_kind")) as T;
       case "agent_scene_event_link_batch":
       case "scene_event_link_batch":
         return (await handleAgentSceneEventLinkBatch(args)) as T;
       case "agent_scene_event_unlink":
       case "scene_event_unlink":
-        return (await handleAgentSceneEventMutation(args, false)) as T;
+        return (await handleAgentSceneEventMutation(args, "unlink")) as T;
       case "agent_event_relation_add":
       case "event_relation_add":
         return (await handleAgentEventRelationMutation(args, true)) as T;
@@ -28624,6 +29434,11 @@ export async function createBrowserMock(
         return (await handleAiAuditReadSnapshot(args)) as T;
       case "ai_audit_verify":
         return (await handleAiAuditVerify(args)) as T;
+      // The browser mock keeps no narrative apply records, so the audit list is empty.
+      case "chronicle_ai_event_list":
+        return [] as T;
+      case "chronicle_temporal_inputs_read":
+        return readBrowserTemporalInputs(args) as T;
       case "lint_ignore_list":
         return handleLintIgnoreList(args) as T;
       case "lint_ignore_list_scene":
@@ -28656,8 +29471,7 @@ export async function createBrowserMock(
         handleAuthorshipReplaceLane(args);
         return undefined as T;
       case "entity_tags_set":
-        await handleEntityTagsSet(args);
-        return undefined as T;
+        return (await handleEntityTagsSet(args)) as T;
       case "snippet_create":
         return (await handleSnippetWrite(args, "create")) as T;
       case "snippet_update":
@@ -29217,8 +30031,9 @@ export async function createBrowserMock(
       case "external_mount_register":
         return { dirs: [], files: [] } as T;
       case "external_mount_unregister":
-      case "external_mount_write_file":
         return undefined as T;
+      case "external_mount_write_file":
+        return new Date().toISOString() as T;
       case "external_mount_read_file":
         return "" as T;
       case "external_mount_scan":

@@ -47,6 +47,7 @@ mod nir1_local_send_policy;
 mod nir1_local_transport;
 mod nir1_prepared_request;
 mod nir1_startup_barrier;
+mod plot_thread_plans;
 mod post_effect_runtime;
 mod profile_activation;
 mod profile_egress;
@@ -1356,6 +1357,10 @@ mod narrative_freshness_restore_lock_tests {
         assert_eq!(
             value["events"][0]["linkedSceneIds"],
             serde_json::json!(["s"])
+        );
+        assert_eq!(
+            value["events"][0]["linkedSceneLinks"],
+            serde_json::json!([{"sceneId": "s", "kind": "unclassified"}])
         );
         serde_json::json!([
             value["scenes"][0]["version"],
@@ -3266,7 +3271,7 @@ fn finish_workspace_lifecycle_transition_admission(
             // participant leases remain visible until the task observes this
             // cancellation, so acquire_physical_exclusive cannot publish a
             // replacement over a live old-authority reader.
-            state.post_effect_abort.abort_all();
+            state.post_effect_dispatch.stop(state);
             state.semantic.semantic_cancel_background();
             let _ = state.related_scenes.stop_for_workspace_transition();
             let view = state
@@ -4483,7 +4488,7 @@ async fn finish_workspace_shutdown(state: Arc<AppState>) -> Result<()> {
     // Independent of the Core edge, so a poisoned Core cannot keep it open.
     state.workspace_lifecycle.nir1_startup_gate().close_for_shutdown();
     state.nir1_graph.close_for_shutdown();
-    state.post_effect_abort.abort_all();
+    state.post_effect_dispatch.stop(&state);
     state.semantic.semantic_cancel_background();
     let _ = state.related_scenes.stop_for_workspace_transition();
     // Keep the existing main-owned 30-second observation budget. Native retains
@@ -6013,6 +6018,7 @@ impl NativeAiEffectiveRequestConfiguration {
                 .map(str::to_string);
         let fusion = if matches!(params.provider, grimodex_ai::AiProvider::OpenRouter)
             && params.model == "openrouter/fusion"
+            && params.fusion.is_some()
         {
             let enabled = params.fusion.is_some_and(|fusion| fusion.enabled);
             let analysis_models = if enabled {
@@ -6480,6 +6486,28 @@ fn sanitize_native_ai_diagnostic(error: &anyhow::Error) -> String {
 
 fn native_ai_error_to_napi(error: anyhow::Error) -> Error {
     Error::from_reason(sanitize_native_ai_diagnostic(&error))
+}
+
+const CONNECTION_TEST_PATH: &str = "ai_connection_test";
+
+fn configure_single_shot(path: &str, params: &mut grimodex_ai::ChatParams<'_>) -> bool {
+    if path != CONNECTION_TEST_PATH {
+        return false;
+    }
+    grimodex_ai::configure_connection_test(params);
+    true
+}
+
+// 接続確認では指定した提供元を設定に反映してから variant を解決する。
+fn connection_settings(
+    mut settings: grimodex_ai::AiSettings,
+    provider: grimodex_ai::AiProvider,
+    model: String,
+    endpoint_id: Option<&str>,
+) -> grimodex_ai::AiSettings {
+    settings.provider = provider;
+    settings.model = model;
+    grimodex_ai::apply_provider_override(settings, None, None, endpoint_id)
 }
 
 /// `send_chat_message` / `send_chat_message_stream` の FE 引数 (camelCase)。
@@ -7846,14 +7874,19 @@ pub(crate) struct ProfileEgressStopRequests {
     chat: state::StreamQuiescence,
     inline: state::StreamQuiescence,
     post_effect: usize,
+    post_effect_epoch: u64,
     legacy: usize,
 }
 
 pub(crate) fn request_profile_egress_stop(state: &AppState) -> ProfileEgressStopRequests {
+    let chat = state.chat_streams.request_abort_all();
+    let inline = state.inline_ai_streams.request_abort_all();
+    let (post_effect, post_effect_epoch) = state.post_effect_dispatch.stop(state);
     ProfileEgressStopRequests {
-        chat: state.chat_streams.request_abort_all(),
-        inline: state.inline_ai_streams.request_abort_all(),
-        post_effect: state.post_effect_abort.abort_all(),
+        chat,
+        inline,
+        post_effect,
+        post_effect_epoch,
         legacy: state.profile_egress.cancel_legacy_dispatches(),
     }
 }
@@ -7862,10 +7895,10 @@ pub(crate) fn request_profile_egress_stop(state: &AppState) -> ProfileEgressStop
 /// transition, unless a profile stop must keep going (restricted with the
 /// stop unconfirmed, or unavailable). Only the stop barrier's own success
 /// clears it then (DR-DA2-20, R2).
-pub(crate) fn clear_post_effect_abort_after_workspace_transition(state: &AppState) {
+pub(crate) fn clear_post_effect_abort_after_workspace_transition(state: &AppState, epoch: u64) {
     state
         .profile_egress
-        .unless_stop_must_continue(|| state.post_effect_abort.clear_abort_all());
+        .unless_stop_must_continue(|| state.post_effect_dispatch.clear(state, epoch));
 }
 
 /// The stop barrier of a restricted profile: at startup, and as stage 5 of
@@ -7927,7 +7960,7 @@ pub(crate) async fn settle_profile_egress_bounded(
         }
     };
     // Only a confirmed stop withdraws the post-effect abort-all request.
-    state.post_effect_abort.clear_abort_all();
+    state.post_effect_dispatch.clear(state, requests.post_effect_epoch);
     debug_assert!(status.in_flight_stopped);
     profile_egress_status_json(
         status,
@@ -8196,7 +8229,8 @@ impl Backend {
         }
     }
 
-    /// Main/CI-only build gate. Packaging verifies both release-only features
+    /// Main/CI-only build gate. Packaging verifies the release feature set
+    /// (`legacy-keyring-migration` on, `licensing` and the eval features off)
     /// before electron-builder runs; this method is not registered in renderer
     /// IPC and contains no user data.
     #[napi]
@@ -8210,13 +8244,12 @@ impl Backend {
         .to_string())
     }
 
-    /// 常時exportするライセンス状態IPC。feature無効buildでは共有crateが
-    /// exact disabled DTOを返し、license.jsonには一切触れない。
+    /// 認証無効時も、お礼の表示用に端末の認証記録の有無だけを読み取る。
     #[napi]
     pub async fn get_license_state(&self) -> Result<String> {
         let runtime = Arc::clone(&self.state.license);
         napi::tokio::task::spawn_blocking(move || {
-            grimodex_license::get_license_state(&runtime)
+            grimodex_license::get_license_state_with_prior_activation(&runtime)
                 .and_then(|dto| serde_json::to_string(&dto).map_err(Into::into))
         })
         .await
@@ -11061,16 +11094,6 @@ impl Backend {
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
     #[napi(ts_return_type = "Promise<string>")]
-    pub fn memory_message_write(
-        &self,
-        env: Env,
-        payload: serde_json::Value,
-    ) -> Result<napi::JsObject> {
-        run_memory_payload(env, &self.state, payload, memory::message_write)
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_message_delete(
         &self,
         env: Env,
@@ -11509,6 +11532,25 @@ impl Backend {
         .await
     }
 
+    /// Read only relation IDs with an unchanged extraction contribution.
+    #[napi]
+    pub async fn codex_relation_extraction_record_ids(
+        &self,
+        project_id: String,
+    ) -> Result<String> {
+        use grimodex_db::narrative_extraction::codex_relation_extraction_record::codex_relation_extraction_record_ids;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let ids = db.with_read_transaction(|conn| {
+                    codex_relation_extraction_record_ids(conn, &project_id)
+                })?;
+                Ok(serde_json::to_string(&ids)?)
+            })
+        })
+        .await
+    }
+
     /// 年表の出来事の取り込み記録と今の出来事を比べる（作者本人の作品内の読み取り、DR-SRA1-S6-9）。
     /// 読み取り取引の中で比べ、書き込みの経路を持たない。結果が無い時は null を返す。
     #[napi]
@@ -11525,6 +11567,23 @@ impl Backend {
                     Ok(origin::chronicle_event_record_comparison(conn, &project_id, &event_id)?)
                 })?;
                 Ok(serde_json::to_string(&comparison)?)
+            })
+        })
+        .await
+    }
+
+    /// 年表の AI 抽出を通って取り込まれた出来事の一覧（AI 使用証拠監査 ZIP 用の作者本人の読み取り）。
+    /// 読み取り取引の中で読み、書き込みの経路を持たない。返すのは番号・種類・日時・取り消し済みかだけ。
+    #[napi]
+    pub async fn chronicle_ai_event_list(&self, project_id: String) -> Result<String> {
+        use grimodex_db::narrative_extraction::chronicle_ai_event_list as list;
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let events = db.with_read_transaction(|conn| {
+                    Ok(list::chronicle_ai_event_list(conn, &project_id)?)
+                })?;
+                Ok(serde_json::to_string(&events)?)
             })
         })
         .await
@@ -11588,7 +11647,7 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn entity_tags_set(&self, payload: serde_json::Value) -> Result<()> {
+    pub async fn entity_tags_set(&self, payload: serde_json::Value) -> Result<Option<i64>> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let payload: SetEntityTagsPayload = from_wire("payload", payload)?;
@@ -11736,8 +11795,8 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodeDeletePayload, context| {
-                domain_writes::tree_node_delete_with_authority(db, payload, Some(context))
+            |db, wire: agent_writes::RendererDeleteWire<TreeNodeDeletePayload>, context| {
+                domain_writes::tree_node_delete_wire_with_authority(db, wire, Some(context))
             },
         )
         .await
@@ -12058,6 +12117,7 @@ impl Backend {
                 database_file_identity.as_deref(),
             ));
         }
+        let post_effect_epoch = self.state.post_effect_dispatch.epoch();
         let state = Arc::clone(&self.state);
         let trace_enabled = native_workspace_open_trace_enabled();
         let trace_started_at = Instant::now();
@@ -12218,7 +12278,7 @@ impl Backend {
             // The transition has joined, activated, and released every
             // participant. Future post-effect launches may bind again; the
             // old detached runs remain cancelled in their own terminal path.
-            clear_post_effect_abort_after_workspace_transition(&self.state);
+            clear_post_effect_abort_after_workspace_transition(&self.state, post_effect_epoch);
             let wire = result?;
             let opened_ready = serde_json::from_str::<serde_json::Value>(&wire)
                 .ok()
@@ -12517,6 +12577,7 @@ impl Backend {
                 .unwrap_or_else(|| "lifecycle-not-admitted".to_owned());
             return restore_not_admitted_outcome(&self.state, &reason_code);
         }
+        let post_effect_epoch = self.state.post_effect_dispatch.epoch();
         // The transition admission must win before reading any owner state,
         // so a concurrent Restore reports the lifecycle rejection rather than
         // the ordinary Transition DB-access error. Once this exact owner is
@@ -12720,7 +12781,7 @@ impl Backend {
         }
 
         if result.is_ok() {
-            clear_post_effect_abort_after_workspace_transition(&self.state);
+            clear_post_effect_abort_after_workspace_transition(&self.state, post_effect_epoch);
             let recovery_revision = (lifecycle.status == WorkspaceLifecycleStatus::Ready
                 && lifecycle.activation
                     == workspace_lifecycle_view::WorkspaceLifecycleActivation::Ready)
@@ -12844,6 +12905,7 @@ impl Backend {
             .begin_workspace_operation()
             .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
         begin_workspace_lifecycle_recovery(&self.state).map_err(app_err_to_napi)?;
+        let post_effect_epoch = self.state.post_effect_dispatch.epoch();
         let state = Arc::clone(&self.state);
         let result = run_blocking(move || {
             let _physical_exclusive = state
@@ -12858,7 +12920,7 @@ impl Backend {
             result
         } else {
             lifecycle.map_err(app_err_to_napi)?;
-            clear_post_effect_abort_after_workspace_transition(&self.state);
+            clear_post_effect_abort_after_workspace_transition(&self.state, post_effect_epoch);
             result
         }
     }
@@ -14260,6 +14322,44 @@ impl Backend {
         serde_json::to_string(&receipt).map_err(|error| Error::from_reason(error.to_string()))
     }
 
+    /// Read one relation review page from the pinned workspace snapshot.
+    #[napi]
+    pub async fn nir1_entity_relation_bulk_review_list(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+            cursor: Option<String>,
+            limit: usize,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_entity_relation_bulk_review_list(
+                    conn,
+                    &request.project_id,
+                    request.cursor.as_deref(),
+                    request.limit,
+                )
+            })?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
+    }
+
     /// Re-open one typed NIR-1 Revision from the currently pinned workspace.
     /// The workspace path is an authority check only; the project and
     /// Revision identities are rechecked inside the same read transaction.
@@ -14841,7 +14941,7 @@ impl Backend {
             Arc::clone(&self.state),
             expected_workspace_path,
             move |runtime, request| {
-                runtime.semantic_search(
+                runtime.semantic_search_with_repairs(
                     request,
                     &project_id,
                     &query,
@@ -15199,9 +15299,30 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn semantic_index_status(&self, project_id: String) -> Result<String> {
+    pub async fn semantic_verify_recall(
+        &self,
+        expected_workspace_path: String,
+        project_id: String,
+        keys: serde_json::Value,
+    ) -> Result<String> {
+        let keys = serde_json::from_value(keys)
+            .map_err(|_| Error::from_reason("Invalid semantic recall keys"))?;
+        run_scoped_semantic_wire(
+            Arc::clone(&self.state),
+            expected_workspace_path,
+            move |runtime, request| runtime.verify_recall(request, &project_id, keys),
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn semantic_index_status(
+        &self,
+        project_id: String,
+        on_open: Option<bool>,
+    ) -> Result<String> {
         run_semantic_wire(Arc::clone(&self.state), move |runtime, request| {
-            runtime.semantic_index_status(request, &project_id)
+            runtime.scene_status(request, &project_id, on_open.unwrap_or(false))
         })
         .await
     }
@@ -15212,12 +15333,18 @@ impl Backend {
         expected_workspace_path: String,
         project_id: String,
         run_id: Option<String>,
+        on_open: Option<bool>,
     ) -> Result<String> {
         run_scoped_semantic_wire(
             Arc::clone(&self.state),
             expected_workspace_path,
             move |runtime, request| {
-                runtime.semantic_reindex_all(request, &project_id, run_id.as_deref())
+                runtime.reindex_scenes(
+                    request,
+                    &project_id,
+                    run_id.as_deref(),
+                    on_open.unwrap_or(false),
+                )
             },
         )
         .await
@@ -15487,6 +15614,49 @@ impl Backend {
                 Ok(serde_json::to_string(&rows)?)
             })
         })
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_create(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            grimodex_db::author_orders::create,
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_list(
+        &self,
+        project_id: String,
+        skip_broken_rows: Option<bool>,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _operation = state.begin_workspace_operation().map_err(AppError::Anyhow)?;
+            with_db_state(&state.ws, |db| {
+                Ok(grimodex_db::author_orders::list(
+                    db,
+                    &project_id,
+                    skip_broken_rows.unwrap_or(false),
+                )?
+                .to_string())
+            })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_author_order_cancel(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            grimodex_db::author_orders::cancel,
+        )
         .await
     }
 
@@ -15959,7 +16129,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            grimodex_db::agent_writes::renderer_codex_delete_impl,
+            agent_writes::renderer_codex_delete_wire_impl,
         )
         .await
     }
@@ -16129,10 +16299,10 @@ impl Backend {
     pub async fn agent_apply_undo_journal(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
-            let payload: agent_writes::AgentUndoJournalPayload = from_wire("payload", payload)?;
+            let payload: agent_writes::AgentUndoJournalWire = from_wire("payload", payload)?;
             with_db_state(&state.ws, |db| {
                 Ok(serde_json::to_string(
-                    &agent_writes::agent_undo_journal_impl(db, payload)?,
+                    &agent_writes::agent_undo_journal_wire_impl(db, payload)?,
                 )?)
             })
         })
@@ -16336,6 +16506,17 @@ impl Backend {
                     Some(context),
                 )
             },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn agent_scene_event_set_kind(&self, payload: serde_json::Value) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            agent_writes::agent_scene_event_set_kind_impl,
         )
         .await
     }
@@ -16902,6 +17083,38 @@ impl Backend {
             payload,
             narrative_extraction::narrative_extraction_append_revision_with_control,
         )
+        .await
+    }
+
+    #[napi]
+    pub async fn narrative_extraction_discard_unreadable_d4_proposal(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let project_id = payload
+            .get("projectId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid projectId"))?
+            .to_owned();
+        let proposal_id = payload
+            .get("proposalId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+            .ok_or_else(|| Error::from_reason("invalid proposalId"))?
+            .to_owned();
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_discard_unreadable_d4_proposal(
+                        db,
+                        project_id,
+                        proposal_id,
+                    )?,
+                )?)
+            })
+        })
         .await
     }
 
@@ -18200,12 +18413,23 @@ impl Backend {
             pin_chat_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
         let settings: grimodex_ai::AiSettings =
             from_wire("settings", settings).map_err(app_err_to_napi)?;
-        let settings_for_call = grimodex_ai::apply_provider_override(
-            settings,
-            req.model.as_deref(),
-            req.provider,
-            req.endpoint_id.as_deref(),
-        );
+        let settings_for_call = if audit_context.path_id == CONNECTION_TEST_PATH {
+            connection_settings(
+                settings,
+                req.provider
+                    .ok_or_else(|| Error::from_reason("missing provider"))?,
+                req.model
+                    .ok_or_else(|| Error::from_reason("missing model"))?,
+                req.endpoint_id.as_deref(),
+            )
+        } else {
+            grimodex_ai::apply_provider_override(
+                settings,
+                req.model.as_deref(),
+                req.provider,
+                req.endpoint_id.as_deref(),
+            )
+        };
         grimodex_ai::validate_expected_ollama_endpoint(
             &settings_for_call.provider,
             &settings_for_call.ollama_endpoint,
@@ -18268,6 +18492,7 @@ impl Backend {
             None,
         );
         params.request_max_output_tokens = req.request_max_output_tokens;
+        let connection_test = configure_single_shot(&audit_context.path_id, &mut params);
         attach_native_ai_http_observer(
             &mut params,
             &settings_for_call,
@@ -18289,6 +18514,8 @@ impl Backend {
                     _ = changes.changed() => anyhow::bail!("MASTRA_MEMORY_CONSENT_REQUIRED"),
                     response = grimodex_ai::send_background_memory_chat(&params, &msgs) => response,
                 }
+            } else if connection_test {
+                grimodex_ai::send_connection_chat(&params, &msgs).await
             } else {
                 grimodex_ai::send_chat(&params, &msgs).await
             }
@@ -18698,8 +18925,7 @@ impl Backend {
             .map_err(|e| Error::from_reason(format!("failed to serialize AI models: {e}")))
     }
 
-    /// 最小リクエストでAI接続を確認する。variant解決はテスト対象providerを設定へ
-    /// 反映してから行い、OpenAI互換endpointの既定variantを正しく選ぶ。
+    /// 起動時に門が閉じている場合（配布物を含む）の接続確認に使う。門が開いている場合は使わない。
     #[napi]
     pub async fn test_ai_connection(
         &self,
@@ -18712,15 +18938,12 @@ impl Backend {
         let audit_context = req.audit_context.clone();
         let audit_workspace =
             pin_native_ai_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
-        let mut settings: grimodex_ai::AiSettings =
-            from_wire("settings", settings).map_err(app_err_to_napi)?;
-        settings.provider = req.provider.clone();
-        settings.model = req.model.clone();
-        if let Some(endpoint_id) = req.endpoint_id.as_deref().filter(|id| !id.is_empty()) {
-            if settings.has_openai_compatible_endpoint(endpoint_id) {
-                settings.active_openai_compatible_endpoint_id = Some(endpoint_id.to_string());
-            }
-        }
+        let settings = connection_settings(
+            from_wire("settings", settings).map_err(app_err_to_napi)?,
+            req.provider.clone(),
+            req.model.clone(),
+            req.endpoint_id.as_deref(),
+        );
         let variant =
             grimodex_ai::resolve_api_variant(req.api_variant.as_deref(), &settings, &req.model);
         let route = NativeAiHttpAuditRoute {
@@ -18828,6 +19051,181 @@ mod native_ai_http_audit_tests {
             openrouter_provider_pin: None,
             fusion: None,
         }
+    }
+
+    #[test]
+    fn connection_test_keeps_the_selected_variant_and_endpoint() {
+        let mut settings = grimodex_ai::AiSettings {
+            model_api_variant: Some("responses".into()),
+            ..Default::default()
+        };
+        settings.openai_compatible_endpoints = serde_json::from_value(serde_json::json!([
+            {"id":"first", "label":"First", "baseUrl":"http://127.0.0.1:1"},
+            {"id":"other", "label":"Other", "baseUrl":"http://127.0.0.1:2", "apiVariant":"v1"}
+        ]))
+        .unwrap();
+        settings.active_openai_compatible_endpoint_id = Some("first".into());
+        let openai = connection_settings(
+            settings,
+            grimodex_ai::AiProvider::OpenAI,
+            "probe".into(),
+            None,
+        );
+        assert_eq!(
+            grimodex_ai::resolve_api_variant(None, &openai, &openai.model).as_deref(),
+            Some("responses")
+        );
+        let compatible = connection_settings(
+            openai,
+            grimodex_ai::AiProvider::OpenaiCompatible,
+            "probe".into(),
+            Some("other"),
+        );
+        assert_eq!(
+            compatible.endpoints().openai_compat_custom,
+            "http://127.0.0.1:2"
+        );
+        assert_eq!(
+            grimodex_ai::resolve_api_variant(None, &compatible, &compatible.model).as_deref(),
+            Some("v1")
+        );
+    }
+
+    #[test]
+    fn connection_test_only_disables_ai_novelist_retry_for_its_audit_path() {
+        let settings = grimodex_ai::AiSettings {
+            provider: grimodex_ai::AiProvider::AiNovelist,
+            model: "spiko".into(),
+            ..Default::default()
+        };
+        for (path, retry) in [("ai_connection_test", false), ("chat_nonstream", true)] {
+            let mut params = grimodex_ai::build_chat_params(
+                &settings,
+                "fixture",
+                Some(serde_json::json!({"multilingualmode":true})),
+                grimodex_ai::should_retry_429(&settings),
+                grimodex_ai::AiNovelistMode::Chat,
+                Some("legacy".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            params.request_max_output_tokens = Some(32);
+            let probe = configure_single_shot(path, &mut params);
+            assert_eq!(probe, !retry);
+            let audit = NativeAiEffectiveRequestConfiguration::from_params(&params);
+            assert_eq!(audit.retry_429, retry);
+            assert_eq!(audit.extra_body.is_some(), retry);
+            assert_eq!(audit.request_max_output_tokens, 32);
+        }
+    }
+
+    async fn serve_ai_novelist_429(
+        listener: &tokio::net::TcpListener,
+        attempts: &mut usize,
+    ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                anyhow::ensure!(
+                    reader.read_line(&mut headers).await? > 0,
+                    "incomplete HTTP request"
+                );
+            }
+            assert!(headers.starts_with("POST /api "));
+            let length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .expect("Content-Length")
+                .1
+                .trim()
+                .parse::<usize>()?;
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await?;
+            *attempts += 1;
+            socket
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\n\
+                      Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await?;
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_test_send_chat_message_ai_novelist_429() -> anyhow::Result<()> {
+        use grimodex_db::state::WorkspaceAuthority;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("grimodex-chat-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let database = Database::new(&workspace.join("grimodex.db"))?;
+        database.migrate()?;
+        let authority = WorkspaceAuthority::from_database_for_test(database, workspace.clone())?;
+        let backend = Backend {
+            state: Arc::new(AppState::new(
+                &root.to_string_lossy(),
+                &root.to_string_lossy(),
+            )?),
+        };
+        install_test_workspace(&backend.state, authority);
+        for (path, expected) in [("ai_connection_test", 1), ("chat_nonstream", 4)] {
+            let args = json!({
+                "provider": "ai-novelist", "model": "spiko", "apiVariant": "legacy",
+                "requestMaxOutputTokens": 32, "messages": [{"role":"user", "content":"probe"}],
+                "auditContext": {
+                    "expectedWorkspacePath": workspace, "operationId": "operation",
+                    "executionId": format!("execution-{path}"), "pathId": path,
+                },
+            });
+            let context = serde_json::from_value(args["auditContext"].clone())?;
+            let events = [
+                "execution.started",
+                "request.prepared",
+                "request.dispatched",
+            ]
+            .map(|kind| {
+                let payload = if kind == "request.prepared" {
+                    json!({"captureState":"complete", "credentialsExcluded":true,
+                        "request":{"messages":args["messages"]}})
+                } else {
+                    json!({"captureState":"complete"})
+                };
+                native_ai_transport_event(&context, 0, kind, kind, 1, payload)
+            });
+            active_workspace_snapshot(&backend.state.ws)?
+                .db()
+                .append_ai_audit_events_for_scope(None, &events)?;
+
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let settings = serde_json::to_value(grimodex_ai::AiSettings::default())?;
+            let send = grimodex_ai::AINOVERIST_MOCK_PORT.scope(
+                listener.local_addr()?.port(),
+                backend.send_chat_message(args, settings, String::new()),
+            );
+            let mut attempts = 0;
+            let result = tokio::select! {
+                result = send => result,
+                served = serve_ai_novelist_429(&listener, &mut attempts) => return served,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("{path} timed out"),
+            };
+            let error = result.unwrap_err();
+            assert!(error.reason.contains("429"), "{path}: {error}");
+            assert_eq!(attempts, expected, "{path}");
+        }
+        drop(backend);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

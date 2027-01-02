@@ -43,6 +43,7 @@ struct Event {
     start_granularity: String,
     end_granularity: String,
     changes_precision: bool,
+    has_date_origin: bool,
     valid: bool,
 }
 
@@ -86,6 +87,7 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
         start_granularity,
         end_granularity,
         changes_precision: row.get(9)?,
+        has_date_origin: row.get(10)?,
     })
 }
 
@@ -176,6 +178,7 @@ fn fill_project(
         }
         actions.push(AssignedProvisionalDate);
         columns.push("start_time");
+        columns.push("date_origin");
         for (changed, column) in [
             (e.start_minute.is_some(), "start_minute"),
             (e.start_granularity != "day", "start_granularity"),
@@ -188,7 +191,8 @@ fn fill_project(
         // I3 (orphan end) and I2 (placement) are one write for an event without a start day.
         conn.execute(
             "UPDATE events SET start_time = ?, start_minute = NULL, start_granularity = 'day',
-                    precision = 'unknown', end_time = NULL, end_minute = NULL, end_granularity = 'none'
+                    precision = 'unknown', end_time = NULL, end_minute = NULL, end_granularity = 'none',
+                    date_origin = 'app-provisional'
               WHERE id = ?", params![day, e.id],
         )?;
         report.changed.push(ChronicleDateChange {
@@ -204,7 +208,7 @@ fn fill_project(
 fn project_events(conn: &Connection, project: &str) -> Result<Vec<Event>> {
     let mut stmt = conn.prepare(
         "SELECT id, ordinal, created_at, start_time, end_time, start_minute, end_minute,
-                start_granularity, end_granularity, precision IS NOT 'unknown'
+                start_granularity, end_granularity, precision IS NOT 'unknown', date_origin IS NOT NULL
            FROM events WHERE project_id = ? ORDER BY id",
     )?;
     let events = stmt
@@ -303,10 +307,23 @@ pub(crate) fn update_date_repairs(
         return Ok(repairs);
     }
     let mut inputs = Vec::new();
+    let mut targets = ids.len();
     for event in project_events(conn, project)? {
         let mut row = provisional_row(&event);
         if ids.contains(event.id.as_str()) {
             anyhow::ensure!(event.valid, "invalid date repair target '{}'", event.id);
+            // 初回移行と違い、通常編集では旧記録も含めて日付なしを維持する。
+            if event.start.is_none()
+                && event.end.is_none()
+                && event.start_minute.is_none()
+                && event.end_minute.is_none()
+                && event.start_granularity == "none"
+                && event.end_granularity == "none"
+                && !event.has_date_origin
+            {
+                targets -= 1;
+                continue;
+            }
             if let Some(start) = event.repaired_start() {
                 repairs.insert(event.id, DateRepair::StartGranularity(start));
             } else {
@@ -323,7 +340,7 @@ pub(crate) fn update_date_repairs(
         }
         inputs.push(row);
     }
-    if repairs.len() < ids.len() {
+    if repairs.len() < targets {
         for date in project_dates(conn, project, &inputs)? {
             let day = date.start_time as i64;
             anyhow::ensure!(
@@ -333,7 +350,7 @@ pub(crate) fn update_date_repairs(
             repairs.insert(date.id, DateRepair::Provisional(day));
         }
     }
-    anyhow::ensure!(repairs.len() == ids.len(), "missing date repair target");
+    anyhow::ensure!(repairs.len() == targets, "missing date repair target");
     Ok(repairs)
 }
 

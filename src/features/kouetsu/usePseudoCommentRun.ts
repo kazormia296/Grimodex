@@ -77,9 +77,7 @@ export function usePseudoCommentRun({
     const projectId = useTreeStore.getState().projectId;
     const ov = resolveRoleSendOverride("post_effect_pseudo_comment");
     const model =
-      ov.model ??
-      useAiSettingsStore.getState().settings?.model ??
-      "gpt-4o-mini";
+      ov.model ?? useAiSettingsStore.getState().settings?.model ?? "";
     const customKouetsu = useSettingsStore
       .getState()
       .get("aiPrompt.custom.kouetsu", "");
@@ -100,6 +98,12 @@ export function usePseudoCommentRun({
         customKouetsu,
         { provider: ov.provider, endpointId: ov.endpointId },
       );
+      if (!payload.sceneText.trim()) {
+        if (projectId === useTreeStore.getState().projectId) {
+          toast.info(t("kouetsu.emptySceneNotSent"));
+        }
+        return;
+      }
       const prompts = await loadPostEffectPrompts(lang);
       if (await blockHiddenNote(sceneId)) return;
       const outcome = await new Promise<{

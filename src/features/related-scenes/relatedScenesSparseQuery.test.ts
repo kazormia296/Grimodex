@@ -373,4 +373,24 @@ describe("buildRelatedScenesSparseQuery：壊れた Codex の行と境界", () =
     const { query } = build(docJson);
     expect(query.split(" ").sort()).toEqual(["アリア", "セレネス"]);
   });
+  it("言及されていない項目の別名に数値があれば、従来の query に戻す（従来どおり全項目で例外）", () => {
+    const docJson = docText("千尋は藤原千尋の妹に会った。");
+    const other: CodexMatchTarget = {
+      ...entry("e2", "別人"),
+      aliases: '["別名", 1]',
+    };
+    const { body, query } = build(docJson, [entry("e1", "藤原千尋"), other]);
+    expect(query).toBe(buildSparseQuery(TAIL, body));
+  });
+
+  it("別名の null は従来どおり例外にならず、日本語の query で語を出す", () => {
+    const docJson = docText("千尋は藤原千尋の妹に会った。");
+    const nulled: CodexMatchTarget = {
+      ...entry("e1", "藤原千尋"),
+      aliases: '["千尋", null]',
+    };
+    const { body, query } = build(docJson, [nulled]);
+    expect(query).not.toBe(buildSparseQuery(TAIL, body));
+    expect(query.split(" ")).toContain("藤原千尋");
+  });
 });

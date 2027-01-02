@@ -1,8 +1,13 @@
 import type {
   CodexDeleteResult,
   DeletedCodexPhase,
+  CodexRestoreResult,
+  LinkSnapshot,
 } from "@/../electron/shared/ipcContract";
-import { summaryDisplay } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDisplay,
+  summaryLF,
+} from "@/../electron/shared/summaryDocument";
 import { db } from "@/db/client";
 import {
   codexEntries,
@@ -12,6 +17,7 @@ import {
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
+import { scheduleMentionBackfill } from "./mentionBackfill";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
 import { CodexEntryWriteUnverifiedError } from "./entryExclusion";
@@ -77,12 +83,12 @@ function nativeNullable(value: string | null | undefined): string | undefined {
 export type CodexEntry = typeof codexEntries.$inferSelect;
 export type NewCodexEntry = typeof codexEntries.$inferInsert;
 export type CodexEntryWriteResult = CodexEntry & {
-  __writeReceipt: CanonicalWriteReceipt;
+  __writeReceipt: CanonicalWriteReceipt & CodexRestoreResult;
 };
 
 function attachWriteReceipt(
   entry: CodexEntry,
-  receipt: CanonicalWriteReceipt,
+  receipt: CanonicalWriteReceipt & CodexRestoreResult,
 ): CodexEntryWriteResult {
   // The receipt is control-plane metadata, not a persisted Codex field. Keep
   // it directly accessible to history wiring without allowing object spreads,
@@ -96,7 +102,8 @@ function attachWriteReceipt(
   return entry as CodexEntryWriteResult;
 }
 
-interface NativeCodexWriteResult extends CanonicalWriteReceipt {
+interface NativeCodexWriteResult
+  extends CanonicalWriteReceipt, CodexRestoreResult {
   entityId: string;
   version: number;
   undoJournalId: string;
@@ -324,8 +331,10 @@ export async function createCodexEntry(
       >
     >,
   opts?: {
+    summaryForm?: "stored";
     suppressImeExport?: boolean;
     writeContext?: CanonicalWriteContext;
+    linkReceiptId?: string;
     /** Only the scan import passes this (see `runScanStagingMutation`). */
     scanStagingImport?: boolean;
   },
@@ -335,6 +344,7 @@ export async function createCodexEntry(
     const result = await invoke<NativeCodexWriteResult>("codex_create", {
       payload: {
         ...writeContext,
+        ...(opts?.linkReceiptId ? { linkReceiptId: opts.linkReceiptId } : {}),
         canonicalPayload: {
           type: data.type,
           name: data.name,
@@ -346,6 +356,9 @@ export async function createCodexEntry(
         typeSlug: data.type,
         name: data.name,
         summary: data.summary ?? null,
+        ...(opts && Object.hasOwn(opts, "summaryForm")
+          ? { summaryForm: opts.summaryForm }
+          : {}),
         content: data.content ?? null,
         aliases: data.aliases ?? null,
         excludedAliases: data.excludedAliases ?? null,
@@ -364,12 +377,16 @@ export async function createCodexEntry(
         ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
+    scheduleMentionBackfill(data.projectId);
     const created = await getCodexEntry(data.projectId, result.entityId);
     if (!created)
       throw new Error(`Codex entry ${result.entityId} was not created`);
     scheduleCodexIndex(created.id);
     if (!opts?.suppressImeExport) scheduleImeExportRefresh(data.projectId);
     return attachWriteReceipt(created, {
+      ...(result.brokenLinks ? { brokenLinks: result.brokenLinks } : {}),
+      ...(result.skippedLinks ? { skippedLinks: result.skippedLinks } : {}),
+      ...(result.linksExpired ? { linksExpired: true } : {}),
       changeEventUid: result.changeEventUid,
       maintenanceTransactionId: result.maintenanceTransactionId,
       undoJournalId: result.undoJournalId,
@@ -417,6 +434,7 @@ type CodexEntryUpdateData = Partial<
 function codexUpdateCanonicalPayload(
   current: CodexEntry,
   data: CodexEntryUpdateData,
+  hasSummaryForm: boolean,
 ): { fields: string[]; diffs?: Record<string, BodyDiff> } {
   const fields = Object.keys(data).sort();
   const diffs: Record<string, BodyDiff> = {};
@@ -427,15 +445,22 @@ function codexUpdateCanonicalPayload(
   if (data.summary !== undefined) {
     const diff = computeBodyDiff(
       summaryDisplay(current.summary),
-      summaryDisplay(data.summary),
+      hasSummaryForm
+        ? summaryDisplay(data.summary)
+        : summaryLF(data.summary ?? ""),
     );
     if (diff) diffs.summary = diff;
   }
   return Object.keys(diffs).length > 0 ? { fields, diffs } : { fields };
 }
 
-interface CodexEntryUpdateOptions {
+export interface CodexSaveBase {
   baseVersion?: number;
+  retryAfterTagChange?: () => Promise<number | undefined>;
+}
+
+interface CodexEntryUpdateOptions extends CodexSaveBase {
+  summaryForm?: "stored";
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
   /** Only the scan import passes this (see `runScanStagingMutation`). */
@@ -497,12 +522,19 @@ async function commitCodexEntryUpdate(
   }
   const baseVersion = opts?.baseVersion ?? current.version;
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
+  const hasSummaryForm =
+    opts !== undefined && Object.hasOwn(opts, "summaryForm");
   let result: NativeCodexWriteResult;
   try {
     result = await invoke<NativeCodexWriteResult>("codex_update", {
       payload: {
         ...writeContext,
-        canonicalPayload: codexUpdateCanonicalPayload(current, data),
+        canonicalPayload: codexUpdateCanonicalPayload(
+          current,
+          data,
+          hasSummaryForm,
+        ),
+        ...(hasSummaryForm ? { summaryForm: opts.summaryForm } : {}),
         projectId,
         surface: "manual",
         entryId: id,
@@ -513,6 +545,7 @@ async function commitCodexEntryUpdate(
         ...(data.summary !== undefined
           ? {
               summary:
+                hasSummaryForm ||
                 writeContext.authorityRoute === "history-replay"
                   ? data.summary
                   : nativeNullable(data.summary),
@@ -625,6 +658,9 @@ async function projectCodexEntryUpdate(
     data.excludedAliases !== undefined
   ) {
     followUp(() => void enqueueRescan(id));
+    // 上の走査は、この項目が出ている場面だけを急いで直す。新しい呼び名が
+    // ほかの場面に出る分と、走査中に続いた変更の分は、予約で補う。
+    followUp(() => scheduleMentionBackfill(projectId));
   }
 
   // 埋め込み対象 (name/aliases/summary/content) または索引に保存する種別の更新で再索引する。
@@ -670,8 +706,27 @@ function runCodexEntryWrite(
   data: CodexEntryUpdateData,
   opts?: CodexEntryUpdateOptions,
 ): Promise<CodexEntryWriteResult | CodexEntryUnverifiedMarker | undefined> {
-  const commit = (coverage: TimelapseCoverageProof | undefined) =>
-    commitCodexEntryUpdate(projectId, id, data, opts, coverage);
+  const commit = async (coverage: TimelapseCoverageProof | undefined) => {
+    try {
+      return await commitCodexEntryUpdate(projectId, id, data, opts, coverage);
+    } catch (error) {
+      // 同じ保存の capture を閉じる前に、版の拒否だけ一度送り直す。
+      if (!(error instanceof CodexVersionConflictError && error.nativeMismatch))
+        throw error;
+      // 再読できなければタグだけの変更とは確かめられず、元の版の拒否が残る。
+      const baseVersion = await opts
+        ?.retryAfterTagChange?.()
+        .catch(() => undefined);
+      if (baseVersion === undefined) throw error;
+      return commitCodexEntryUpdate(
+        projectId,
+        id,
+        data,
+        { ...opts, baseVersion },
+        coverage,
+      );
+    }
+  };
   const project = (committed: CodexUpdateCommit | null) =>
     projectCodexEntryUpdate(projectId, id, data, opts, committed);
 
@@ -741,9 +796,14 @@ function runCodexEntryWrite(
 export async function deleteCodexEntry(
   projectId: string,
   id: string,
-  opts?: { writeContext?: CanonicalWriteContext; baseVersion?: number },
+  opts?: {
+    writeContext?: CanonicalWriteContext;
+    baseVersion?: number;
+    collectLinks?: boolean;
+  },
 ): Promise<
   | (CanonicalWriteReceipt & {
+      linkSnapshot?: LinkSnapshot;
       deletedEntry?: CodexEntry;
       deletedPhases?: DeletedCodexPhase[] | "unreadable";
       deletedStickies?: CodexDeleteResult["deletedStickies"];
@@ -759,12 +819,15 @@ export async function deleteCodexEntry(
     const remove = async () => {
       chatPersistenceDeletionGuard.assertDeletionAllowed();
       const existing = await getCodexEntry(projectId, id);
+      // 通常削除で対象が既に無ければ、書かずに一覧だけ同期する。
+      if (!existing && !opts?.writeContext) return undefined;
       const baseVersion = opts?.baseVersion ?? existing?.version;
       if (baseVersion === undefined) return undefined;
       const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
       const result = await invoke<CodexDeleteResult>("codex_delete", {
         payload: {
           ...writeContext,
+          ...(opts?.collectLinks ? { collectLinks: true } : {}),
           canonicalPayload: {
             name: existing?.name ?? null,
             type: existing?.type ?? null,
@@ -776,6 +839,8 @@ export async function deleteCodexEntry(
         },
       });
       notifyCodexAnchorDeletedIfRegistered(id);
+      // 重なっていた長い名前が無くなると、短い名前が新しく当たる場面がある。
+      scheduleMentionBackfill(projectId);
       scheduleImeExportRefresh(projectId);
       const phases = result.deletedPhases;
       return {
@@ -791,6 +856,7 @@ export async function deleteCodexEntry(
           )
             ? phases
             : ("unreadable" as const),
+        linkSnapshot: result.linkSnapshot,
         deletedStickies: result.deletedStickies,
         deletedStickiesUnreadable: result.deletedStickiesUnreadable,
         ...(existing?.version === baseVersion

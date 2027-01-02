@@ -1,4 +1,7 @@
-import { captureSnippetDeletion } from "@/features/trash-bin/captureHooks";
+import {
+  cancelPendingTrash,
+  captureSnippetDeletion,
+} from "@/features/trash-bin/captureHooks";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import i18next from "i18next";
 import { useSnippetStore, setSnippetEditConflictHandler } from "./snippetStore";
@@ -48,12 +51,17 @@ vi.mock(
   }),
 );
 
+vi.mock("@/features/trash-bin/restoreLinks", () => ({
+  afterLinkRestore: vi.fn(),
+}));
+
 vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
   return {
     ...actual,
     captureSnippetDeletion: vi.fn(actual.captureSnippetDeletion),
+    cancelPendingTrash: vi.fn(actual.cancelPendingTrash),
   };
 });
 
@@ -496,6 +504,26 @@ describe("snippetStore", () => {
       expect(useSnippetStore.getState().entries).toEqual([]);
     });
 
+    // 窓の中の本物の切替では Timelapse の門が断片の作成を断るため、現在の作品の
+    // 差し替えで模す。
+    it("保存の応答の前に作品が替わったら、一覧と全体の Undo に入らない", async () => {
+      const write = deferred<snippetApi.SnippetWriteResult>();
+      mockCreateSnippet.mockReturnValueOnce(write.promise);
+      publishCurrentProjectId("default-project");
+      try {
+        const created = useSnippetStore.getState().create(data);
+        publishCurrentProjectId("other-project");
+        write.resolve(fakeWriteSnippet(data));
+        await created;
+      } finally {
+        publishCurrentProjectId(null);
+      }
+
+      expect(useSnippetStore.getState().entries).toEqual([]);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
     it("確定後の読み直しが失敗した作成も、取り消しとやり直しは確定した行の id と作品で実行される", async () => {
       const row = fakeSnippet({ ...data, id: committed.id });
       mockCreateSnippet.mockResolvedValueOnce(committed);
@@ -830,6 +858,7 @@ describe("snippetStore", () => {
       expect(mockDeleteSnippet).toHaveBeenCalledWith(
         "default-project",
         "snippet-1",
+        { collectLinks: true },
       );
       expect(useSnippetStore.getState().entries).toHaveLength(1);
       expect(useSnippetStore.getState().entries[0].id).toBe("snippet-2");
@@ -861,6 +890,58 @@ describe("snippetStore", () => {
       expect(stickyMemory.capture).toHaveBeenCalledTimes(1);
       expect(order(stickyMemory.capture)).toBeLessThan(
         order(mockApplyUndoJournal),
+      );
+    });
+
+    it("取り消しの成功時に保留を解除し、直近の控えを参照する", async () => {
+      const linkSnapshot = { receiptId: "first", count: 1, unreadable: 0 };
+      useSnippetStore.setState({ entries: [fakeSnippet()] });
+      mockDeleteSnippet.mockResolvedValueOnce({
+        ...TEST_WRITE_RECEIPT,
+        linkSnapshot,
+      });
+      mockGetSnippet.mockResolvedValue(fakeSnippet());
+      await useSnippetStore.getState().remove("snippet-1");
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      mockApplyUndoJournal.mockRejectedValueOnce(new Error("busy"));
+      await expect(command.undo()).rejects.toThrow("busy");
+      expect(cancelPendingTrash).not.toHaveBeenCalled();
+      await command.undo();
+      expect(cancelPendingTrash).toHaveBeenCalledTimes(1);
+      expect(mockApplyUndoJournal).toHaveBeenLastCalledWith(
+        TEST_WRITE_RECEIPT.undoJournalId,
+        "undo",
+        { linkReceiptId: "first" },
+      );
+      mockApplyUndoJournal.mockResolvedValueOnce({
+        linkSnapshot: { ...linkSnapshot, receiptId: "next" },
+      });
+      await command.redo();
+      expect(mockApplyUndoJournal).toHaveBeenLastCalledWith(
+        TEST_WRITE_RECEIPT.undoJournalId,
+        "redo",
+        { collectLinks: true },
+      );
+      await command.undo();
+      expect(mockApplyUndoJournal).toHaveBeenLastCalledWith(
+        TEST_WRITE_RECEIPT.undoJournalId,
+        "undo",
+        { linkReceiptId: "next" },
+      );
+    });
+
+    it("削除の応答にある利用回数と出典をゴミ箱の控えに渡す", async () => {
+      useSnippetStore.setState({
+        entries: [fakeSnippet({ usageCount: 1, sourceChatMessageId: "old" })],
+      });
+      mockDeleteSnippet.mockResolvedValue({
+        ...TEST_WRITE_RECEIPT,
+        usageCount: 5,
+        sourceChatMessageId: null,
+      });
+      await useSnippetStore.getState().remove("snippet-1");
+      expect(captureSnippetDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ usageCount: 5, sourceChatMessageId: null }),
       );
     });
 

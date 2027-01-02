@@ -2,7 +2,7 @@ import { sendChatMessageWithThinking } from "@/features/chat/chatApi";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
-import { getPromptCatalog } from "@/prompts/index";
+import { getEditorPrompts } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { DocumentKey } from "../document/documentKey";
@@ -48,7 +48,7 @@ function isValidRole(value: unknown): value is MentionRole {
 }
 
 function buildPrompt(input: RoleInferenceInput, lang: string): string {
-  return getPromptCatalog(lang).inferMentionRoles.buildPrompt(input);
+  return getEditorPrompts(lang).inferMentionRoles.buildPrompt(input);
 }
 
 /**
@@ -102,6 +102,7 @@ export async function inferMentionRoles(
     responseText = result.text;
     // N4: 役割推論呼び出しの usage を台帳に記録する。
     void recordAiUsage({
+      projectId: auditAuthority.projectId,
       surface: "beat_role",
       tokensIn: result.inputTokens,
       tokensOut: result.outputTokens,

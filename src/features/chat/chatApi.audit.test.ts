@@ -95,6 +95,7 @@ vi.mock("@/features/ai-audit/api", () => ({
 
 import { sendAgentMessage, sendChatMessageStream } from "./chatApi";
 import { startChatMessageStream } from "./chatStreamTransport";
+import { sendCliChatStream, startCliChatStream } from "./cliApi";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useAiSettingsStore } from "./store";
 import { debugLog } from "@/lib/debugLog";
@@ -211,6 +212,28 @@ describe("chat and Agent audit contracts", () => {
           pathId,
         }),
       }),
+      expect.anything(),
+    );
+  });
+
+  it("引数を読めなかった印は、道具の入口にだけ渡し、監査に残さない", async () => {
+    const call = { type: "tool_use", id: "bad", name: "search", input: {} };
+    invokeMock.mockResolvedValueOnce({
+      blocks: [{ ...call, inputUnreadable: true }, call],
+      stopReason: "tool_use",
+      inputTokens: 1,
+      outputTokens: 1,
+    } as never);
+    const response = await sendAgentMessage([], [], {
+      projectId: "project",
+      pathId: "chat_agent_main",
+    });
+    expect(response.blocks).toEqual([{ ...call, inputUnreadable: true }, call]);
+    expect(completeMock).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        response: expect.objectContaining({ blocks: [call, call] }),
+      }),
     );
   });
 
@@ -238,6 +261,7 @@ describe("chat and Agent audit contracts", () => {
     await vi.waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith(
         "send_agent_message",
+        expect.anything(),
         expect.anything(),
       ),
     );
@@ -389,33 +413,93 @@ describe("chat and Agent audit contracts", () => {
     expect(failMock).not.toHaveBeenCalled();
   });
 
-  it("道を添えた回も監査の開始に失敗したら送信しない", async () => {
-    beginMock.mockRejectedValueOnce(new Error("audit unavailable"));
-    await expect(
-      sendChatMessageStream(
-        [
-          {
-            role: "system",
-            content: "<codex_entries>甲と乙は友人。</codex_entries>",
-          },
-          { role: "user", content: "質問" },
-        ],
+  describe.each([
+    ["chat_stream_non_agent", "send_chat_message_stream"],
+    ["cli_chat_stream", "send_cli_chat_stream"],
+    ["chat_agent_main", "send_agent_message"],
+  ] as const)("関係の道の監査（%s）", (pathId, command) => {
+    const withPath = "system\n<codex_entries>甲と乙は友人。</codex_entries>";
+    const messages = (system: string) => [
+      { role: "system" as const, content: system },
+      { role: "user" as const, content: "質問" },
+    ];
+    const cli = pathId === "cli_chat_stream";
+    const send = (system: string) => {
+      const context = {
+        projectId: "project-1",
+        pathId,
+        operationId: "turn-stream",
+      };
+      const callbacks = {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      };
+      if (cli)
+        return sendCliChatStream(
+          { cli: "codex", prompt: `${system}\n質問` },
+          context,
+          callbacks,
+        );
+      if (pathId === "chat_agent_main")
+        return sendAgentMessage(messages(system), [], context);
+      return sendChatMessageStream(
+        messages(system),
         undefined,
-        {
-          onTextDelta: vi.fn(),
-          onThinkingDelta: vi.fn(),
-          onDone: vi.fn(),
-          onError: vi.fn(),
-        },
-        {
-          projectId: "project-1",
-          pathId: "chat_stream_non_agent",
-          operationId: "turn-stream",
-        },
-      ),
-    ).rejects.toThrow();
-    expect(beginMock).toHaveBeenCalledOnce();
-    expect(invokeMock).not.toHaveBeenCalled();
+        callbacks,
+        context,
+      );
+    };
+
+    it("道を添えた回も監査の開始に失敗したら送信しない", async () => {
+      beginMock.mockRejectedValueOnce(new Error("audit unavailable"));
+      await expect(send(withPath)).rejects.toThrow("audit unavailable");
+      expect(beginMock).toHaveBeenCalledOnce();
+      expect(dispatchMock).not.toHaveBeenCalled();
+      expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    it("道を添えた回と外した回の監査には、送った文だけを残す", async () => {
+      for (const [index, system] of [withPath, "system"].entries()) {
+        await send(system);
+        const context = { systemCacheSegments: null, systemVolatileTail: null };
+        const prompt = `${system}\n質問`;
+        expect(invokeMock).toHaveBeenLastCalledWith(
+          command,
+          expect.objectContaining(
+            cli
+              ? { payload: { cli: "codex", prompt } }
+              : { messages: messages(system), ...context },
+          ),
+          ...(command === "send_agent_message" ? [expect.anything()] : []),
+        );
+        const [audit] = beginMock.mock.calls[index];
+        expect(audit.request).toEqual(
+          expect.objectContaining(
+            cli
+              ? { messages: [{ role: "user", content: prompt }] }
+              : { messages: messages(system), modelVisibleContext: context },
+          ),
+        );
+        expect(JSON.stringify(audit)).not.toMatch(
+          /丙|entry-[abc]|resendDropped|relationPath|notice14|送り直しには/,
+        );
+        if (system !== withPath)
+          expect(JSON.stringify(audit)).not.toMatch(/甲|乙/);
+        if (pathId !== "chat_agent_main") {
+          listeners.get(cli ? "cli:stream-done" : "chat:stream-done")?.({
+            streamId: "execution",
+            stop_reason: "end_turn",
+          });
+        }
+        await vi.waitFor(() =>
+          expect(completeMock).toHaveBeenCalledTimes(index + 1),
+        );
+      }
+      expect(beginMock).toHaveBeenCalledTimes(2);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    });
   });
 
   it("AI audit path: chat_stream_non_agent", async () => {
@@ -720,6 +804,64 @@ describe("chat and Agent audit contracts", () => {
       }),
     );
   });
+
+  it.each([
+    ["chat", "missing_terminal"],
+    ["cli", "missing_terminal"],
+    ["chat", "error"],
+    ["cli", "error"],
+  ])(
+    "%s は %s でも受信した本文だけを渡し、監査にも終了理由を残す",
+    async (channel, stopReason) => {
+      const callbacks = {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      };
+      const stream =
+        channel === "cli"
+          ? await startCliChatStream(
+              { cli: "claude", prompt: "質問" },
+              { projectId: "project-1", pathId: "cli_chat_stream" },
+              callbacks,
+            )
+          : await startChatMessageStream(
+              [{ role: "user", content: "質問" }],
+              undefined,
+              callbacks,
+              { projectId: "project-1", pathId: "chat_stream_non_agent" },
+            );
+      const streamId = stream.executionId;
+      listeners.get(`${channel}:stream-chunk`)?.({
+        streamId,
+        block_type: "text",
+        delta: "本文",
+      });
+      listeners.get(`${channel}:stream-done`)?.({
+        streamId,
+        stop_reason: stopReason,
+      });
+      const info = { stopReason };
+      expect(await stream.result).toMatchObject({
+        status: "completed",
+        text: "本文",
+        info,
+      });
+      expect(callbacks.onTextDelta).toHaveBeenCalledExactlyOnceWith("本文");
+      expect(callbacks.onDone).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining(info),
+      );
+      expect(callbacks.onError).not.toHaveBeenCalled();
+      expect(completeMock).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.objectContaining({
+          response: { text: "本文", thinking: "", ...info },
+          usage: expect.objectContaining(info),
+        }),
+      );
+    },
+  );
 
   it("detaches projections without stopping or dropping pending audited history", async () => {
     const old = {

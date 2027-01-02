@@ -516,6 +516,49 @@ describe("deriveChronicleSnapshot — unresolved causal", () => {
 });
 
 describe("deriveChronicleSnapshot — offpage (D1)", () => {
+  it("回想のほかに描写の場面がある出来事は承認直後から本文未描写の背景に入らない", () => {
+    const event = mkEvent({ id: "fire", title: "点火", startTime: 1 });
+    const snap = deriveChronicleSnapshot(
+      input({
+        anchor: stamped("a5", 5),
+        events: [event],
+        sceneEvents: [
+          { sceneId: "B", eventId: event.id, kind: "touch" },
+          { sceneId: "A", eventId: event.id, kind: "unclassified" },
+        ],
+      }),
+    );
+    expect(snap.offpage).toEqual([]);
+    expect(renderChronicleSnapshot(snap, "ja")).not.toContain(
+      "本文未描写の背景:",
+    );
+  });
+
+  it("触れるだけの既知の出来事を含め、描く・未分類が混ざるものと未来は除く", () => {
+    const snap = deriveChronicleSnapshot(
+      input({
+        anchor: stamped("a5", 5),
+        events: ["touch", "draw", "unclassified", "future"].map((id, i) =>
+          mkEvent({
+            id,
+            title: id,
+            startTime: i === 3 ? 6 : i,
+            ordinal: `a${i === 3 ? 6 : i}`,
+          }),
+        ),
+        sceneEvents: [
+          { sceneId: "s1", eventId: "touch", kind: "touch" },
+          { sceneId: "s2", eventId: "touch", kind: "touch" },
+          { sceneId: "s1", eventId: "draw", kind: "touch" },
+          { sceneId: "s2", eventId: "draw", kind: "draw" },
+          { sceneId: "s1", eventId: "unclassified", kind: "unclassified" },
+          { sceneId: "s1", eventId: "future", kind: "touch" },
+        ],
+      }),
+    );
+    expect(snap.offpage.map((e) => e.eventId)).toEqual(["touch"]);
+  });
+
   it("未 stamp event を kind 優先・日付降順で最大3件", () => {
     const events = [
       mkEvent({ id: "on", title: "オンページ", startTime: 1, ordinal: "a1" }),

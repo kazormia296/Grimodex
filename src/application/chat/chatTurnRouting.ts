@@ -25,6 +25,75 @@ import {
   parseWebSearchControls,
 } from "@/features/chat/webSearchConfig";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { debugLog, errorDetail } from "@/lib/debugLog";
+
+// 未指定だけが返事の経路を継承する。明示した宛先が無効なら代替しない。
+function resolveSessionTitleRole(): ResolvedChatTurnRoute | null | undefined {
+  try {
+    const role = resolveRolePathConfig("session_title");
+    if (!role) return undefined;
+    const { settings } = useAiSettingsStore.getState();
+    if (!settings) return null;
+    const route = resolveChatTurnRoute({
+      surface: "chat",
+      activeSettings: settings,
+      activeApiVariant:
+        settings.provider === "openai-compatible"
+          ? null
+          : settings.modelApiVariant,
+      role: { ...role, apiVariant: role.variant },
+      taskEffort: getEffortForTask("session_title"),
+    });
+    if (role.endpointId && role.endpointId !== route.resolvedEndpointId)
+      return null;
+    return route;
+  } catch (error) {
+    // 題名用の設定（出力上限など）が不正でも、返事の送信は止めない。
+    debugLog.warn(
+      "ChatStore",
+      "resolve session title role",
+      errorDetail(error),
+    );
+    return null;
+  }
+}
+
+function snapshotTitleRoute(
+  route: ResolvedChatTurnRoute | null,
+  isTitleRoleCurrent?: () => boolean,
+) {
+  if (!route) return null;
+  try {
+    // 経路の freeze は浅い。返事の経路を使う場合も、接続先一覧の書換えに追従しない。
+    return {
+      ...route,
+      effectiveSettings: structuredClone(route.effectiveSettings),
+      isTitleRoleCurrent,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 明示ロールは今すぐ控え、未指定のときだけ preflight で確定した返事の経路を控える。
+export function captureSessionTitleRole() {
+  const route = resolveSessionTitleRole();
+  if (route === undefined) return snapshotTitleRoute;
+  if (!route) return () => null;
+  const titleRoute = snapshotTitleRoute(route, () => {
+    const now = resolveSessionTitleRole();
+    return (
+      !!now &&
+      now.providerOverride === route.providerOverride &&
+      now.provider === route.provider &&
+      now.model === route.model &&
+      now.apiVariant === route.apiVariant &&
+      now.endpointId === route.endpointId &&
+      now.resolvedEndpointId === route.resolvedEndpointId
+    );
+  });
+  return () => titleRoute;
+}
 
 export function getChatApiVariant(model: string): string | undefined {
   const { settings, models } = useAiSettingsStore.getState();
@@ -442,6 +511,7 @@ type TurnConversationState = Pick<
 export interface CapturedTurnConversation {
   turnProjectId: string;
   turnSessionId: string | null;
+  sentAgent?: boolean;
   chatScope: ChatState["chatScope"];
   scopeAnchorId: ChatState["scopeAnchorId"];
   threadFocusOverride: ChatState["threadFocusOverride"];
@@ -456,18 +526,20 @@ export function isTurnConversationCurrent(
   captured: CapturedTurnConversation,
 ): boolean {
   const currentProjectId = current.activeProjectId ?? fallbackProjectId();
+  // 送信済みの Agent は開始時の focus を使い、場面以外の会話では場面移動も許す。
+  const { sentAgent, chatScope, turnSessionId } = captured;
   const sameThreadFocus =
+    sentAgent ||
     current.threadFocusOverride?.threadId ===
-    captured.threadFocusOverride?.threadId;
-  const sameScene = current.activeSceneId === captured.activeSceneId;
+      captured.threadFocusOverride?.threadId;
   const sameTemporalAnchor =
-    captured.effectiveSceneId !== null
-      ? captured.turnSessionId !== null || sameScene
-      : sameScene;
+    (sentAgent && chatScope !== "scene") ||
+    current.activeSceneId === captured.activeSceneId ||
+    (captured.effectiveSceneId !== null && turnSessionId !== null);
   return (
     currentProjectId === captured.turnProjectId &&
-    current.activeSessionId === captured.turnSessionId &&
-    current.chatScope === captured.chatScope &&
+    current.activeSessionId === turnSessionId &&
+    current.chatScope === chatScope &&
     current.scopeAnchorId === captured.scopeAnchorId &&
     sameThreadFocus &&
     sameTemporalAnchor

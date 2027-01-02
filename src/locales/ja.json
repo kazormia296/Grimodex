@@ -122,6 +122,7 @@
     "fix": {
       "disablesRemoved": "Fix 適用により {{count}} 件の Lint 無効化が削除されました",
       "disablesRemovedBulk": "一括 Fix 適用により {{count}} 件の Lint 無効化が削除されました",
+      "partialRuby": "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。",
       "sceneOpenRequired": "Fix はシーンを開いてから適用できます"
     },
     "export": {
@@ -294,7 +295,9 @@
     "done": "完了",
     "more": "他 {{count}} 件",
     "unitScenes": "シーン",
-    "unitCodex": "Codex"
+    "unitCodex": "Codex",
+    "unreadableScenes": "本文を読み取れないため、次の場面は確認していません：{{scenes}}",
+    "unreadableScene": "この場面の本文を読み取れないため、確認できません"
   },
   "mobileWorkspace": {
     "navigation": {
@@ -478,6 +481,8 @@
     "doneSuccess": "すべてのエントリのインポートが完了しました。",
     "errorTitle": "一部のエントリでエラーが発生しました",
     "failed": "インポートを完了できませんでした。途中まで取り込まれている可能性があるため、内容を確認してから再試行してください。",
+    "stoppedBySwitch": "取り込みの途中で作品が切り替わったため、止めました。途中までの分は「{{title}}」に入っています。",
+    "createdNotOpened": "新しい作品「{{title}}」は作りましたが、切り替えられなかったため、取り込みませんでした。空の作品が一覧に残っています。",
     "cancel": "キャンセル",
     "close": "閉じる",
     "noFile": "ファイルが選択されていません",
@@ -529,6 +534,8 @@
       "success": "インポート完了: フォルダ {{folders}} / シーン {{scenes}}（{{imported}} ノード）",
       "warnings": {
         "emptyBody": "{{file}}: 本文が空です",
+        "bodyLineCountMismatch": "{{file}}: 本文の行数が見出しの記載（{{declared}}行）と異なります。ファイル内の{{actual}}行を読み込みました。",
+        "bodyEndedAtHeading": "{{file}}: 【{{heading}}】から後ろは、本文に入れませんでした。続きの文が入っていないか、元のファイルで確かめてください。",
         "missingEpisodeFile": "目次 episode {{num}} に対応する {{file}} がありません",
         "titleMismatch": "episode {{num}}: 目次タイトル「{{tocTitle}}」とファイルタイトル「{{fileTitle}}」が異なります（ファイル側を採用）",
         "episodeNotInToc": "{{file}} が目次に見つかりません — ツリー末尾に追加します"
@@ -543,6 +550,7 @@
       "folderOrZip": "フォルダ / ZIP",
       "folderOrZipHint": "Markdownファイルを含むZIP",
       "headingRule": "見出し: # タイトル / ## 章 / ### シーン（2段のみの場合は # 章 / ## シーン）",
+      "prefaceNotice": "最初の章より前の文を、最初の場面の先頭に入れます。",
       "pickFolder": "フォルダを選択…",
       "pickFolderBrowser": "フォルダを選択（ブラウザ）",
       "noFiles": "Markdownファイルが見つかりません",
@@ -789,6 +797,9 @@
       "showStickiesDesc": "本文の上に置いた表示専用付箋を表示します。本文・エクスポート・AIコンテキストには影響しません。",
       "codexCompletion": "Codex入力補完",
       "codexCompletionDesc": "Codexの項目名と別名を入力中に候補表示し、Tabで確定します。IME変換中は動作しません。",
+      "rubySection": "ルビ",
+      "autoRuby": "自動ルビ",
+      "autoRubyDesc": "読みの登録された Codex の項目名・別名を本文で打つと、そのシーンで最初の所にルビを付けます。貼り付けた文や AI の文には付けません。作品ごとの設定です。",
       "codexReadingPrompt": "手動ルビを Codex の読みとして登録するか確認",
       "codexReadingPromptDesc": "Codexの項目名・別名に読みがない場合、手動で設定したルビを読みとして登録するか確認します。",
       "codexPopoverOnCaret": "キャレットで Codex ポップオーバーを表示",
@@ -1162,6 +1173,12 @@
       "toolProtocolDesc": "Agent のツール呼び出し形式。auto は model 名に hermes を含む場合のみ Hermes 形式（本文 <tool_call>）として解釈。Qwen 等は hermes を明示選択。",
       "toolProtocolAuto": "auto（推奨）",
       "connectionSettingsConflict": "ほかの画面で接続設定が変わったため、保存しませんでした。内容を確かめて、もう一度操作してください。",
+      "saveConflict": {
+        "title": "この変更はまだ保存されていません",
+        "body": "ほかの画面で接続設定が変わりました。今の設定を表示してから、入力し直してください。",
+        "action": "入力を取り消して今の設定を表示",
+        "hint": "このボタンは、保存済みの API キーや接続先を消しません。"
+      },
       "modelInfoAutoUpdate": "モデル情報の自動更新",
       "modelInfoAutoUpdateDesc": "新しいモデルの文脈長や機能の情報を、配布版では raw.githubusercontent.com（GitHub）から、起動のしばらく後と、起動中は 24 時間ごとに取得します（失敗したときは、同じ周期の中で最大 3 回まで試みます。開発用の起動では取得しません）。取得するのは公開のモデル情報だけで、原稿・設定・API キーは送りません。オフにすると、取得した情報を削除し、アプリに同梱の情報だけを使います。",
       "modelInfoAutoUpdateSaveFailed": "モデル情報の自動更新の設定を保存できませんでした: {{message}}",
@@ -1347,7 +1364,8 @@
       "exportFail": "エクスポートに失敗しました",
       "rebuildMentionCache": "Codex 言及キャッシュを再構築",
       "scanning": "スキャン中…",
-      "running": "実行中…"
+      "running": "実行中…",
+      "exportUnreadableAliases": "別名を読み取れない項目が {{count}} 件あります。その別名は、保存されている文字列のまま書き出しました。"
     },
     "codex": {
       "titleFontSection": "タイトルの見た目",
@@ -1425,7 +1443,6 @@
         "description": "規約ではない、開発者からの言葉"
       },
       "licensingEnabled": "ライセンス機構あり",
-      "licensingDisabled": "ライセンス機構なし（ベータ）",
       "npmPackages": "npm パッケージ",
       "rustCrates": "Rust クレート"
     },
@@ -1516,6 +1533,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "固有名詞候補の判定",
         "codex_yomi": "読み推定",
+        "codex_relation_classify": "関係の名前を分類する",
         "plot_thread_extract": "プロットスレッド抽出",
         "chronicle_extract": "作中年表 出来事抽出",
         "narrative_observation_extract": "Narrative Observation 抽出",
@@ -1666,6 +1684,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "この場面には本文が無いため、AI に送りませんでした",
     "triage": {
       "openSuffix": "件の指摘がOpenです",
       "noOpen": "Open の指摘はありません",
@@ -1761,6 +1780,7 @@
       "donePartial": "完了（一部シーン失敗）— 指摘 {{count}} 件",
       "cached": "キャッシュから再利用 — 前回から内容が変わっていないため送信していません",
       "failed": "失敗: {{error}}",
+      "sendDeadlineExceeded": "AI の返事が 30 分以内に終わらなかったため、打ち切りました",
       "abort": "中止",
       "aborting": "中止中…",
       "abortFailed": "中止要求に失敗しました",
@@ -1994,6 +2014,22 @@
     "toolAuthorizationRequired": "このツールの実行には許可が必要です。",
     "toolInputUnsupported": "ツールの入力形式または項目に問題があります。",
     "title": "AIチャット",
+    "relationPath": {
+      "add": "次の送信に添える",
+      "heading": "次の送信に添える内容",
+      "timing": "関係には時期の情報がないので、今の場面より後の関係も出ます",
+      "reply": "AI の返答には名前が残ることがあります",
+      "remove": "添えるのをやめる",
+      "notice6": "前に選んだ内容と入れ替えました",
+      "notice7": "内容か、AI への出し方の設定が変わったので、送らずにもう一度表示します",
+      "notice8": "「AI から除外」の項目を通るため、AI に渡せません",
+      "notice9": "選んだつながりが見つかりません。もう一度調べてください",
+      "notice10": "内容を確かめられませんでした。もう一度お試しください",
+      "notice11": "送信はしていません",
+      "notice12": "Web検索を使う送信には添えません",
+      "notice13": "今の「Codex 実行方式」では、1 回だけに限れないため添えません",
+      "notice14": "送り直しには、選んだつながりを添えませんでした"
+    },
     "generating": "生成中…",
     "agentContinue": "続行",
     "agentContinueHint": "上限で打ち切られました。新しい予算で続きを実行します。",
@@ -2067,6 +2103,9 @@
     "reasoningEffortLocked": "このモデルは effort を変更できません",
     "promptCopied": "プロンプト全文をコピーしました",
     "copyFailed": "コピーに失敗しました",
+    "sendQueue": "順番待ち",
+    "cancelQueuedMessage": "取り消す",
+    "missingTerminal": "この返事は、最後まで届いたことを確認できませんでした。途中で切れているかもしれません。",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",
@@ -2160,6 +2199,9 @@
       "clear": "スレッド focus を解除"
     },
     "sessions": "Sessions",
+    "replying": "返事中",
+    "waitingForAnswer": "答えを待っている",
+    "otherSessionWaitingForAnswer": "別の会話が答えを待っています",
     "newSession": "新しいセッションを作成",
     "fallbackSceneTitle": "このシーン",
     "searching": "検索中…",
@@ -2176,6 +2218,7 @@
     "agentFailed": "エージェント実行に失敗しました: {{message}}",
     "rateLimited": "レート制限に達しました。10秒後に再試行します…",
     "sendFailed": "送信に失敗しました: {{message}}",
+    "contextLimitExceeded": "AI に送れる量の上限を超えました。新しい会話で続けるか、添える内容を減らしてください。",
     "ollamaMetadataUnavailable": "Ollamaモデル「{{model}}」のコンテキストとツール能力を /api/show で確認できませんでした。Ollamaの起動状態を確認し、モデルを再ロードしてから再試行してください。",
     "ollamaModelUnavailable": "Ollamaモデル「{{model}}」は設定中のエンドポイントにインストールされていません。インストール済みモデルを選択して再試行してください。",
     "sendCancelledScopeChanged": "送信先が変更されたため、下書きを保持したまま送信を中止しました。",
@@ -2328,10 +2371,15 @@
       "childViaParent": "{{name}} 由来",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} 件を非注入",
+      "decisionListHeading": "{{count}} 件を除外・一部省略",
       "decisionSummaryTitle": "コンテキスト選択の詳細",
       "decisionUnavailable": "取得不可",
       "decisionTrimmed": "予算により除外",
+      "decisionShortened": "予算により前を省略",
       "decisionExcluded": "ポリシーにより対象外",
+      "decisionNotInSummary": "送る要約に入っていません",
+      "olderReplies_one": "古い返答 {{count}} 件",
+      "olderReplies_other": "古い返答 {{count}} 件",
       "decisionMore": "他 {{count}} 件",
       "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
@@ -2551,6 +2599,7 @@
       "judging": "評価中…",
       "judgeFailed": "AI 評価に失敗しました",
       "judgeNoResult": "AIから有効な評価結果を取得できませんでした。モデル設定を確認して再試行してください。",
+      "judgeNothingToEvaluate": "AI で評価できる候補がありません",
       "acceptAlias": "「{{name}}」の別名として登録",
       "acceptNew": "別名にせず新規エントリとして作成",
       "aliasHint": "「{{name}}」の別名?",
@@ -2571,6 +2620,7 @@
     "lore": "設定・世界観",
     "aliasPlaceholder": "別名...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "保存されている別名を読み取れません。ここで別名を編集すると、元の内容は新しい一覧に置き換わります。",
     "addAlias": "別名",
     "kicker": "Codex",
     "untitled": "名称未設定",
@@ -2685,6 +2735,7 @@
       "targetRequired": "対象エントリを選択してください",
       "directionOutgoing": "このエントリ → 対象",
       "directionIncoming": "対象 → このエントリ",
+      "reading": "{{to}}は{{from}}の{{label}}",
       "labelPlaceholder": "関係ラベル（例: 親友）",
       "labelRequired": "ラベルを入力してください",
       "duplicate": "同じ関係が既に存在します",
@@ -2754,6 +2805,7 @@
       "backfillTitle": "読みの一括推定",
       "backfillDesc": "漢字を含む表記のうち読み未設定のものを AI が推定して登録します。IME 変換辞書・ルビ・五十音ソートに使われます。AI に秘匿（hidden）の項目は対象外です。",
       "backfillRun": "未設定の読みを一括推定",
+      "backfillReload": "読み直しが必要です。再読み込み",
       "backfillRunning": "推定中… ({{done}}/{{total}})",
       "backfillNone": "推定が必要な表記はありません",
       "backfillDone": "{{count}} 件の読みを登録しました",
@@ -2846,6 +2898,7 @@
       "updateFailed": "Codexエントリの更新に失敗しました",
       "editConflict": "この項目は別のウィンドウで更新されたため保存できませんでした。最新を読み込んでから編集し直してください。",
       "deleteFailed": "Codexエントリの削除に失敗しました",
+      "deleteSnapshotUnavailable": "ゴミ箱の記録を読み取れないため、削除を元に戻せません",
       "filterFailed": "フィルタの適用に失敗しました",
       "agentHistoryCreate": "Agent: Codex作成",
       "agentHistoryUpdate": "Agent: Codex更新"
@@ -2893,13 +2946,16 @@
       "ambiguousWarning": "同名または別名が一致する別の Codex 項目が存在します。どの項目を指すか自動判別できないため、既定ではすべてオフにしています。内容を確認のうえ個別に選択してください。",
       "selectAll": "すべて選択",
       "deselectAll": "すべて解除",
-      "rubyExcluded": "（ルビは対象外）",
+      "rubyExcluded": "（名前の一部だけのルビは対象外）",
+      "rubyReading": "ルビの付いた名前のふりがな",
+      "rubyReadingHint": "空にすると、ルビを外して新しい名前だけにします。",
       "selectedCount": "{{selected}} / {{total}} 件を選択中",
       "applyButton": "{{count}} 件を反映",
       "applying": "反映中…",
       "applyStale": "対象が更新されていたため、改名の反映は行われていません（何も書き換えていません）。名前をいったん別の名前に変えてから戻すと、もう一度候補を出せます。",
       "fileChanged": "ファイルがアプリの外で変更されているため、次のシーンには反映していません：{{titles}}",
       "fileNotWritten": "次のシーンは、ファイルに書き戻せませんでした：{{titles}}",
+      "summaryLeftUnchanged": "次の項目の概要は、書式が特殊なため、古い名前のまま残しました：{{titles}}",
       "applyFailed": "改名の反映の結果を確認できませんでした。本文などが書き換わっているかもしれません。内容を確認してください。",
       "draftSaveFailed": "名前は変更しましたが、未保存の内容を保存できなかったため、本文などの旧名の置き換えは行いません。",
       "kindSceneBody": "本文",
@@ -3648,6 +3704,7 @@
     },
     "store": {
       "evaluateFailed": "AI評価の取得に失敗しました",
+      "setupsHidden": "この伏線の Setup は「AI から除外」のノートだけにあるため、AI に送りません。AI を使う時は、そのノートの「AI コンテキスト設定」を変えてください。",
       "createSuccess": "伏線として登録しました",
       "updateFailed": "伏線の更新に失敗しました",
       "adoptDone": "採用しました",
@@ -3751,7 +3808,72 @@
     "pickupFailed": "復元に失敗しました",
     "pickupSuccess": "復元しました",
     "brokenLinkWarning": "復元しましたが一部のリンクが切れています",
+    "linksNotSaved": "この記録は紐づけを保存していないため、紐づけは戻りません",
+    "linksExpired": "紐づけの保存期限を過ぎていたため戻せません",
+    "linksOnCopy": "紐づけはゴミ箱から復元した写しの側に付いています",
+    "versionsRestored": "版の履歴は {{versions}} 件のうち {{restored}} 件を戻しました",
+    "linkCount": "{{kind}} {{count}} 件",
+    "linkSeparator": "、",
+    "linkKinds": {
+      "chronicle": "作中日付",
+      "aliases": "別名",
+      "stickies": "付箋",
+      "phases": "フェーズ",
+      "folder": "フォルダ",
+      "povCharacter": "視点",
+      "location": "場所",
+      "parent": "親エントリ",
+      "category": "タイプ",
+      "phaseAnchor": "アンカーシーン",
+      "sourceChatMessage": "チャットメッセージ",
+      "scene": "シーン",
+      "payoffScene": "回収シーン",
+      "phaseValues": "フェーズのフィールドの値",
+      "board": "ボード",
+      "setups": "Setup",
+      "detail": "フィールドの値",
+      "relation": "関係",
+      "tag": "タグ",
+      "scenePin": "シーンのピン",
+      "quickPin": "Codexのピン留め",
+      "dismissed": "非表示にした関連候補",
+      "participant": "出来事の参加レーン",
+      "foreshadow": "伏線",
+      "spotlight": "Spotlight",
+      "anchor": "会話の起点",
+      "reveal": "開示シーン",
+      "authorReveal": "作者の開示場面",
+      "unknown": "紐づけ",
+      "label": "ラベル",
+      "payoffs": "回収",
+      "payoffSupport": "仕込みと回収の対応",
+      "codexLink": "Codexの紐づけ",
+      "plot": "プロットスレッド",
+      "sceneEvent": "出来事の参照シーン",
+      "snippetScene": "スニペットのシーン",
+      "chatSession": "シーンの会話",
+      "mapPosition": "マップの位置",
+      "mapEdge": "マップの線",
+      "versions": "版の履歴",
+      "eventPrimary": "出来事の主人物",
+      "eventLocation": "出来事の場所",
+      "childEntry": "子エントリ"
+    },
+    "linkReasons": {
+      "pending": "{{items}}：相手はゴミ箱にあります。相手を復元した時に結びます",
+      "limit": "{{items}}は、保存の上限を超えたため戻していません",
+      "expired": "{{items}}は、保存期限を過ぎていたため戻していません",
+      "notFound": "{{items}}は、相手が見つからないため戻していません",
+      "notRestored": "{{items}}は戻していません",
+      "notSaved": "{{items}}は、控えがないため戻していません",
+      "missing": "{{items}}は、相手が削除されていたため戻していません",
+      "mismatch": "{{items}}は、相手の作品や種類が違うため戻していません",
+      "occupied": "{{items}}は、すでに指定があるため戻していません",
+      "unreadable": "{{items}}は、控えを読み取れなかったため戻していません",
+      "withheld": "{{items}}は、コンテキストの設定に合わせるため戻していません"
+    },
     "restoredHiddenWarning": "一部の情報を戻せなかったため、「AI から除外」の設定で復元しました。内容を確認してください",
+    "restoredExcludedWarning": "同じ項目の今の設定に合わせて、「AI から除外」の設定で復元しました。内容を確認してください",
     "noDropTarget": "拾い上げ先が開いていません",
     "copyToClipboard": "クリップボードにコピー",
     "copied": "コピーしました",
@@ -3909,7 +4031,8 @@
       "moved": "移動"
     },
     "errors": {
-      "deleteFailed": "ノード削除に失敗しました"
+      "deleteFailed": "ノード削除に失敗しました",
+      "revealCycle": "フォルダの親子関係が壊れているため、この場面をツリーに表示できません。"
     },
     "applyScopeDefaultToChapter": "この章の未設定の場面に既定を当てる"
   },
@@ -4190,6 +4313,13 @@
       "linearMode": "リニアモード",
       "linearModeUnavailable": "リニアモードは本文タブでのみ使えます"
     },
+    "autoRuby": {
+      "askTitle": "「{{surface}}」のふりがなを登録しますか？",
+      "askOne": "別名の「{{reading}}」を読みとして登録し、ルビを付けます。",
+      "askMany": "読みとして登録し、ルビに使う別名：",
+      "use": "登録する",
+      "decline": "使わない"
+    },
     "contextMenu": {
       "cut": "カット",
       "copy": "コピー",
@@ -4201,6 +4331,10 @@
       "searchSnippet": "スニペットを検索…",
       "noSnippet": "スニペットがありません",
       "setRuby": "ルビを付ける…",
+      "addRuby": "「{{surface}}」にルビを付ける",
+      "addRubyWithReading": "「{{surface}}」にルビを付ける（{{reading}}）",
+      "removeRuby": "「{{surface}}」のルビを外す",
+      "applyReading": "付ける",
       "addToCodex": "コデックスに追加",
       "semanticLink": "既存の Codex エントリにリンク…",
       "registerAsExcludedAlias": "「{{name}}」の除外エイリアスに登録",
@@ -4347,6 +4481,19 @@
       "title": "Synopsis",
       "intentLabel": "狙い（このシーンで達成したいこと）",
       "intentSaveFailed": "狙いの保存に失敗しました",
+      "unsaved": {
+        "quoted": "「{{text}}」",
+        "synopsis": {
+          "choose": "保存できていないあらすじがあります。どちらを使うか選んでください。",
+          "use": "保存できていないあらすじを使う",
+          "keepSaved": "保存済みのあらすじのままにする"
+        },
+        "intent": {
+          "choose": "保存できていない狙いがあります。どちらを使うか選んでください。",
+          "use": "保存できていない狙いを使う",
+          "keepSaved": "保存済みの狙いのままにする"
+        }
+      },
       "intentPlaceholder": "このシーンで読者に届けたいこと・達成したい効果",
       "povLabel": "POV",
       "generateFromBeats": "ビートからSynopsisを生成",
@@ -4395,6 +4542,8 @@
     "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
     "proposalSaveNotConfirmed": "本文の保存を確認できず、この提案は表示を見送りました。場面を開き直すと表示される場合があります。",
     "proposalSavePaused": "本文の保存を続けて確認できないため、この場面では提案の表示を止めました。場面を開き直すと再開します。",
+    "proposalSaveConfirmed": "本文の保存を確認できました。残っている提案は、場面を開き直すと表示されます。",
+    "proposalSaveConfirmedUnavailable": "本文の保存を確認できました。本文が変わったため、残っていた提案は表示できません。",
     "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
     "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
     "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
@@ -4613,11 +4762,13 @@
     "exportHtml": "HTML",
     "exportProjectReportTitle": "プロジェクト全体の帰属レポートを書き出す",
     "exportAiAuditBundle": "AI使用証拠監査ZIP",
-    "exportAiAuditBundleTitle": "現在本文の帰属、導入後のforward実行ledger、DBに残存する旧形式証拠のうちAI由来を構造的に確認できる選択済み証拠を書き出します。監査導入前の完全な履歴ではありません。完全なプロンプト・文脈・応答・他シーン本文や、モデルに渡した秘密情報を含み得るため、共有前に全ファイルを確認してください",
+    "exportAiAuditBundleTitle": "現在本文の帰属、導入後の forward 実行 ledger、DB に残存する旧形式証拠を書き出します。監査導入前の完全な履歴ではありません。AI が触れていない資料や、AI に非公開の資料の本文も入ります。入る主な場所は、意味検索の索引、編集の記録、AI の処理の記録（索引づくりで読んだ本文と並べ替え候補の本文）です。ほかのファイルに入ることもあります。題名や名前も含みます。直す前の文や消した文も残ることがあります。完全なプロンプト・文脈・応答・他シーン本文や、モデルに渡した秘密情報を含み得るため、共有前に全ファイルを確認してください",
+    "exportAiAuditBundleContentScope": "AI使用証拠監査ZIP には、AI が触れていない資料や、AI に非公開の資料の本文も入ります。",
     "aiAudit": {
       "aiRunning": "AIの実行中なので、書き出せません。終わってからもう一度書き出してください。",
       "verificationFailed": "監査ZIPは書き出しましたが、ハッシュチェーンの整合性確認に失敗しました。ZIP内のREADMEとmanifestを確認してください。",
-      "exportFailed": "AI使用監査ZIPを書き出せませんでした。"
+      "exportFailed": "AI使用監査ZIPを書き出せませんでした。",
+      "chronicleAiEventsStatement": "この一覧は、年表の AI 抽出を通って取り込まれた出来事を示します。取り込む前に手で直した内容も含みます。以前の版（2.0.10 まで）の抽出で作った出来事は入りません。"
     },
     "knowledgeAiChars": "Codex/Snippet AI: {{chars}}字",
     "aiUsageLocations": "AI 使用箇所",
@@ -4777,6 +4928,10 @@
     "updateFailed": "Phaseの更新に失敗しました",
     "deleteFailed": "Phaseの削除に失敗しました",
     "updateMissing": "保存できませんでした。このPhaseは削除済みか、見つかりません。",
+    "copyNotice": "この内容は、AI に見せない時期に書いたものです",
+    "copyAction": "写す",
+    "emptyAction": "写さず、空から書く",
+    "cancelAction": "やめる",
     "editConflict": "このPhaseは別のウィンドウで更新されたため保存できませんでした。最新を読み込んでから編集し直してください。",
     "history": {
       "created": "Phase作成",
@@ -4878,7 +5033,8 @@
         "map_source_links": "マップの出所の参照",
         "snippet_source_message": "スニペットの元のチャットメッセージ",
         "analysis_run_links": "分析の実行との関連",
-        "analysis_annotations": "分析の注釈"
+        "analysis_annotations": "分析の注釈",
+        "plot_thread_plans": "プロットの予定"
       }
     }
   },
@@ -5290,6 +5446,7 @@
   },
   "externalWrite": {
     "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
+    "sceneConflictBody": "この場面の本文か未配置ビートが、ほかの場所（別の AI セッション、MCP、ほかの画面）で変更されました。再読み込みすると、本文と未配置ビートの保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
     "retiredSaveBody": "前の画面で保存できていなかった変更が、いま保存されました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにその変更を上書きすることがあります。",
     "keepMine": "編集中の内容を保持",
     "reload": "DB から再読み込み",
@@ -5321,6 +5478,23 @@
     }
   },
   "externalMount": {
+    "missingScenes": {
+      "notice_one": "外部フォルダでファイルが見つからなくなったシーンが {{count}} 件あります。",
+      "notice_other": "外部フォルダでファイルが見つからなくなったシーンが {{count}} 件あります。",
+      "view": "シーンを見る",
+      "keep": "アプリの中に残す",
+      "dismiss": "知らせを閉じる",
+      "kept_one": "{{count}} 件のシーンをアプリの中に残しました。",
+      "kept_other": "{{count}} 件のシーンをアプリの中に残しました。",
+      "title": "見つからなくなったシーン",
+      "trash": "要らないシーンはここで削除できます。削除したシーンはゴミ箱に入ります。",
+      "noTrash": "要らないシーンはここで削除できます。ゴミ箱を使わない設定のため、削除したシーンはゴミ箱に入りません。",
+      "delete": "削除",
+      "close": "閉じる",
+      "empty": "見つからなくなったシーンはありません。",
+      "returnedOne": "見つからなくなっていたシーン「{{title}}」が戻りました。本文はファイルの内容です。前の本文はリビジョン履歴にあります。",
+      "returnedMany": "見つからなくなっていたシーン {{count}} 件が戻りました。本文はファイルの内容です。前の本文は、それぞれのリビジョン履歴にあります。"
+    },
     "title": "外部 MD ルート",
     "description": "Markdown ファイルのフォルダをマウントします。ファイルと双方向同期し、Git 管理は外部で行います。",
     "remove": "マウントを解除",
@@ -5338,8 +5512,10 @@
     "keepLocal": "編集中の内容を保持",
     "reload": "ファイルから再読み込み",
     "removeConfirmTitle": "マウントを解除しますか？",
-    "removeConfirmBody": "「{{label}}」のマウントを解除すると、関連するシーンと注釈データ（帰属・伏線など）が完全に削除されます。ディスク上の Markdown ファイル自体は削除されません。",
-    "removeConfirmAction": "解除して削除",
+    "removeConfirmBody": "『{{label}}』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。ファイルに書き出していない編集は、先に書き出します。解除でファイルが削除されることはありません。",
+    "removeConfirmBodyUnreachable": "『{{label}}』のマウントを解除します。シーンはフォルダから切り離した普通のシーンとして残ります。フォルダに接続できないため、ファイルには書き出さずに解除します。本文はアプリに残りますが、ファイルは古いままになることがあります。解除でファイルが削除されることはありません。",
+    "removeConfirmArchived": "アーカイブされていたシーン（ファイルが外で削除された物など）も、一覧に出ます。",
+    "removeConfirmAction": "マウントを解除",
     "addTitle": "外部 MD ルートを追加",
     "path": "フォルダパス",
     "pathPlaceholder": "/path/to/novel",
@@ -5349,6 +5525,8 @@
     "toast": {
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
+      "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
+      "writeConflict": "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -5769,6 +5947,7 @@
   "license": {
     "writeBlocked": "ライセンスが有効でないため編集できません（閲覧・検索・エクスポートは引き続き利用できます）",
     "settings": {
+      "betaThanks": "Grimodex のベータテストにご協力いただき、ありがとうございました。",
       "statusLabel": "ライセンス状態",
       "status": {
         "trial": "試用中 — 残り {{days}} 日（使った日だけ数えます）",
@@ -6136,6 +6315,7 @@
       "reject": "不採用"
     },
     "correlation": {
+      "unreadableAliases": "次の項目の別名を読み取れないため、相関図を作れません：{{items}}。項目を開いて、別名を確かめてください。",
       "noTargetCharacters": "対象キャラクターがありません",
       "defaultBoardTitle": "人物相関図"
     },
@@ -6161,6 +6341,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。",
     "autoArrange": "重要度順に整列",
     "history": {
       "addThread": "スレッド追加",
@@ -6186,6 +6367,13 @@
     "unnamed": "（無名）",
     "discussInChat": "このスレッドを AI で相談",
     "marker": "マーカー",
+    "plan": "予定",
+    "planShelf": "予定の棚",
+    "addPlan": "予定を追加",
+    "phaseUndecided": "未定",
+    "deletePlan": "予定を削除",
+    "deletePlanConfirmTitle": "予定の削除",
+    "planSaveFailed": "予定の保存に失敗しました",
     "thread": "スレッド",
     "name": "名前",
     "color": "色",
@@ -6248,6 +6436,13 @@
       "title": "プロットスレッド候補レビュー",
       "hint": "AI が提案したプロットスレッド候補をレビューします（プレビュー機能）。",
       "empty": "レビュー待ちの提案はまだありません。",
+      "dropped": {
+        "duplicateMarker": "同じ場面の参照を 1 つにまとめた",
+        "unknownReason": "理由を確かめられませんでした",
+        "sceneUnavailable": "場面を確かめられない",
+        "emptyRefs": "根拠の参照が空のため、この候補を外しました。",
+        "createNewExistingMarker": "同じ印が既にあるため、新しく作らず外しました。"
+      },
       "markerCount": "マーカー {{n}} 件",
       "blocked": "要確認",
       "binding": {
@@ -6288,7 +6483,14 @@
       "unknownThread": "（不明なスレッド）"
     }
   },
+  "phaseSourcePicker": {
+    "choices": "出典候補",
+    "confirm": "確定",
+    "emptyQuote": "引用が空です",
+    "noScene": "場面がありません"
+  },
   "chronicle": {
+    "undatedColumn": "日付なし",
     "newEvent": "新しいイベント",
     "untitled": "無題のイベント",
     "detail": {
@@ -6307,6 +6509,12 @@
     "noProject": "プロジェクトを開いてください",
     "zoomIn": "拡大",
     "zoomOut": "縮小",
+    "temporalMode": "日付／前後",
+    "temporalDate": "日付",
+    "temporalBeforeAfter": "前後",
+    "temporalStorage": "置き場",
+    "sceneOrder": "場面の順",
+    "sceneOrderUnset": "作中順未設定",
     "unassigned": "未割当",
     "viewportLabel": "作中年表",
     "scrollbarLabel": "作中年表の水平スクロール",
@@ -6397,6 +6605,10 @@
     "pull": "シーンから取込",
     "pullHint": "参照シーンの作中時間をこのイベントへ取り込む",
     "linkedScenes": "参照シーン",
+    "sceneLinkKind": "結びの種類",
+    "sceneLinkDraw": "描く",
+    "sceneLinkTouch": "触れる",
+    "sceneLinkUnclassified": "未分類",
     "linkScene": "シーンを追加",
     "linkSceneSearch": "シーンを検索…",
     "noLinkedScenes": "参照シーンなし",
@@ -6430,6 +6642,7 @@
     "startTime": "開始",
     "endTime": "終了",
     "precisionLabel": "日付の確度",
+    "dateOriginLabel": "日付の由来",
     "sceneDate": "作中日付",
     "primaryCodex": "主人物",
     "none": "なし",
@@ -6602,6 +6815,9 @@
       "exact": "確定",
       "approx": "おおよそ",
       "unknown": "不明"
+    },
+    "dateOrigin": {
+      "provisional": "アプリが仮に入れた日付"
     },
     "a11yLoaded": "年表を読み込みました（{{count}}件）",
     "a11yZoomLevel": "ズーム: {{unit}}単位"
@@ -6850,10 +7066,27 @@
   "narrativeMaintenance": {
     "title": "構造の健全性",
     "shortLabel": "健全性",
+    "blockedCandidate": {
+      "heading": "この候補は止めています",
+      "line": "この候補の参照が、ほかの候補と衝突し、作者が決めるまで保留されています。",
+      "count": "衝突した参照：{{count}} 件",
+      "unknown": "保留の理由を確かめられませんでした。元の候補をもう一度確認してください。"
+    },
     "openPreview": "構造の健全性（プレビュー）",
     "previewNote": "開いたときの作品の状態を数えて見せます。自動では何も直さず、AI は使いません。判断は、押したときだけ記録されます。",
     "modeLabel": "モード",
     "principles": "この画面は作品の本文や設定を変えません。再解析はせず、注意への判断を記録するだけです。",
+    "unreadableProposal": {
+      "reasons": {
+        "payload": "本文が読めないため、開けません。",
+        "envelopeMissing": "付帯情報が無いため、開けません。",
+        "envelopeBroken": "付帯情報が壊れているため、開けません。",
+        "revision": "版が見つからないため、開けません。",
+        "fallback": "理由を確かめられませんでした。"
+      },
+      "discardLabel": "この提案を破棄",
+      "discardConfirmation": "この提案を破棄します。元に戻せません。"
+    },
     "inbox": {
       "loading": "数えています…",
       "noProject": "作品が読み込まれていないため、数えられません。",

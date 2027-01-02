@@ -1,4 +1,7 @@
 import type { Tiktoken } from "tiktoken/lite/init";
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { PAGE_INSTRUCTION } from "@/../electron/shared/chatPageTool";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import i18next from "@/lib/i18n";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
@@ -20,7 +23,7 @@ import { createContextPlan } from "@/features/ai-context/types";
 import type { ApprovedCodexRanker } from "./context/approvedCodexRank";
 import { wrapDataLayer, wrapPromptLayer } from "./context/promptLayer";
 export { escapeReservedTags, wrapDataLayer } from "./context/promptLayer";
-import { sanitizeSceneContent } from "./context/sceneContent";
+import { sceneBodySections } from "./context/sceneContent";
 export { sanitizeSceneContent } from "./context/sceneContent";
 import type {
   ContextDecision,
@@ -304,12 +307,10 @@ export interface BuildSystemPromptInput {
   }>;
   /** 執筆言語（project.language）。省略時は "ja" にフォールバック */
   lang?: string;
-  /**
-   * Agent モード（Tool Use ループ）として組み立てる場合 true。
-   * baseText の直後に `agentInstruction` を挟み、
-   * 「事前注入を起点にしてツールは深掘り用」という運用前提を LLM に明示する。
-   */
+  /** Agent モードでは事前注入を優先し、今回の道具に応じた指示を L0 に加える。 */
   agentMode?: boolean;
+  showFigureAvailable?: boolean;
+  showPageAvailable?: boolean;
   /**
    * ユーザーがプロジェクトごとに設定する、チャット用の追記カスタム指示
    * (project_settings: aiPrompt.custom.chat)。L0 baseText 末尾に追記され、
@@ -356,7 +357,7 @@ export interface BuildSystemPromptInput {
     /** 現在シーンがこの糸で踏む段階ラベル (局所化済・複数可)。 */
     currentPhases: string[];
     /** 同じ糸の他シーン (局所化済タイトル＋段階ラベル)。 */
-    markers: Array<{ title: string; phaseLabel: string }>;
+    markers: Array<{ nodeId?: string; title: string; phaseLabel: string }>;
   }>;
   /**
    * 作中年表 (Chronicle) スナップショット: 現在シーンの作中時刻における派生状態
@@ -919,15 +920,14 @@ function trimFocusText(text: string, targetTokens: number): string {
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     const candidate = `${chars.slice(0, mid).join("")}…`;
-    if (countTokens(candidate) <= targetTokens) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
+    if (countTokens(candidate) <= targetTokens) lo = mid;
+    else hi = mid - 1;
   }
   if (lo === 0) return "";
   return `${chars.slice(0, lo).join("")}…`;
 }
+
+export class RequiredFocusBudgetError extends Error {}
 
 function trimRequiredFocus(
   text: string,
@@ -937,9 +937,10 @@ function trimRequiredFocus(
 ): string {
   if (countTokens(text) <= targetTokens) return text;
   const minimumTokens = countTokens(minimumText);
-  if (!minimumText.trim() || targetTokens < minimumTokens) {
-    throw new Error("required focus context exceeds the available budget");
-  }
+  if (!minimumText.trim() || targetTokens < minimumTokens)
+    throw new RequiredFocusBudgetError(
+      "required focus context exceeds the available budget",
+    );
   if (targetTokens === minimumTokens) return minimumText;
 
   const suffix = text.startsWith(minimumText)
@@ -1116,9 +1117,7 @@ function buildSystemPromptWithActiveTokenMode(
   input: BuildSystemPromptInput,
 ): SystemPromptResult {
   const s = getChatSystemPrompts(input.lang ?? "ja");
-  // 伏線ブロックのラベルは catalog (lang 対応) だが、括弧/引用符/件 のタイポグラフィは
-  // 従来ハードコード日本語だった。en では straight quote / 半角括弧 / 件なし にする
-  // (ja は byte 不変 = 既存プロンプトキャッシュ温存)。
+  // 伏線の引用符・括弧・件数は英語だけ切り替え、日本語のキャッシュを維持する。
   const isEnLang = input.lang?.startsWith("en") ?? false;
   const fsQuote = (t: string) => (isEnLang ? `"${t}"` : `「${t}」`);
   const fsParen = (t: string) => (isEnLang ? `(${t})` : `（${t}）`);
@@ -1126,14 +1125,15 @@ function buildSystemPromptWithActiveTokenMode(
   const layers: LayerBreakdown[] = [];
 
   // Application policy (L0)。Agent モード時は agentInstruction を付加。
-  const baseText = input.agentMode
+  let baseText = input.agentMode
     ? `${s.baseText}\n\n${s.agentInstruction}`
     : s.baseText;
+  if (CHAT_FIGURES_OPEN && input.agentMode && input.showFigureAvailable)
+    baseText += `\n\n${s.figureInstruction}`;
+  if (CHAT_PAGES_OPEN && input.agentMode && input.showPageAvailable)
+    baseText += `\n\n${PAGE_INSTRUCTION[input.lang === "en" ? "en" : "ja"]}`;
   let fixedPolicyText = "";
-  // Author/project instructions are intentional instructions, not reference
-  // data. Keep them outside <project_info> and give them a separate trim slot
-  // so a large but valid project configuration cannot make every request
-  // overflow the window.
+  // 作者の指示は資料の <project_info> と分けて、独立した枠で長さを調整する。
   const authorPolicyLines: string[] = [];
   if (input.project?.styleGuide?.trim()) {
     authorPolicyLines.push(
@@ -1340,25 +1340,9 @@ function buildSystemPromptWithActiveTokenMode(
     }
     if (lines.length > 1) l3Text += lines.join("\n");
   }
-  if (input.scene.content) {
-    l3Text += `${s.headers.sceneBody}\n${sanitizeSceneContent(input.scene.content)}`;
-  }
-  // @scene メンションされたシーン本文を per-message pin として注入。
-  // 現在シーンと同一 id は重複させないよう除外する (呼び出し側でも除外想定)。
-  if (input.mentionedScenes && input.mentionedScenes.length > 0) {
-    const blocks: string[] = [s.headers.mentionedScenes];
-    for (const ms of input.mentionedScenes) {
-      if (ms.id === input.scene.id) continue;
-      const body = sanitizeSceneContent(ms.content ?? "");
-      blocks.push(
-        `${s.headers.mentionedSceneHeader}${ms.title}${s.headers.mentionedSceneBody}${body}`,
-      );
-    }
-    // ヘッダ + 少なくとも 1 件のブロックが揃ったときのみ追記
-    if (blocks.length > 1) {
-      l3Text += blocks.join("\n\n");
-    }
-  }
+  const bodies = sceneBodySections(input, s);
+  l3Text += bodies.text;
+  const sectionEnd = l3Text.length;
   const tab = input.activeTabContent;
   if (tab) {
     const typeLabel = tab.type === "codex" ? "Codex" : "Snippet";
@@ -1844,8 +1828,8 @@ function buildSystemPromptWithActiveTokenMode(
   };
 
   let trimmedLayers: string[] | undefined;
+  let sceneDecisions: ContextDecision[] = [];
 
-  // Apply trimToFit if contextWindow and conversationTokens are both provided
   if (
     input.contextWindow !== undefined &&
     input.conversationTokens !== undefined
@@ -1853,9 +1837,8 @@ function buildSystemPromptWithActiveTokenMode(
     const responseReservation =
       input.outputReservationTokens ??
       computeResponseReservation(input.contextWindow, input.maxOutputTokens);
-    // タグラッパーと境界リマインダーは trim 後に付加されるため、その分を
-    // 予算から先に差し引く。定数文字列なので countTokens はキャッシュヒットする。
-    // 空レイヤーはラッパーを出さないので非空レイヤーぶんだけ予約する。
+    // タグラッパーと境界リマインダーは trim 後に付加されるため、予算から先に差し引く。
+    // 定数文字列なので countTokens はキャッシュヒットする。空レイヤーの分は予約しない。
     const wrapperOverhead = (tag: string) =>
       countTokens(`\n<${tag}>\n\n</${tag}>`);
     // Every rendered route is measured again below. Reserve fixed wrappers for
@@ -1917,18 +1900,31 @@ function buildSystemPromptWithActiveTokenMode(
     });
     effectiveL1 = result.trimmedTexts.l1Text;
     effectiveL2 = result.trimmedTexts.l2Text;
-    effectiveL3 = trimActiveTabMark(result.trimmedTexts.l3Text, tab);
+    effectiveFocusText = result.trimmedTexts.focusText ?? "";
+    // trimRequiredFocus は主題の先頭を残し、末尾に「…」を 1 文字足す。
+    const threadEnd =
+      input.focusSubject?.kind === "thread" && effectiveFocusText !== focusText
+        ? Math.max(
+            0,
+            input.focusSubject.body.trimEnd().length -
+              (focusText.length - effectiveFocusText.length) -
+              1,
+          )
+        : undefined;
+    const keptL3 = result.trimmedTexts.l3Text;
+    const tabLength = l3Text.length - sectionEnd;
+    bodies.capture?.(l3Text, tabLength, keptL3, threadEnd);
+    sceneDecisions =
+      bodies.trimmed?.(effectiveL3, tabLength, keptL3, countTokens) ?? [];
+    effectiveL3 = trimActiveTabMark(keptL3, tab);
     effectiveL5 = result.trimmedTexts.l5Text;
     effectiveL6 = result.trimmedTexts.l6Text;
     effectiveRag = result.trimmedTexts.ragText ?? "";
     effectivePlotThread = result.trimmedTexts.plotThreadScenesText ?? "";
     effectiveChronicle = result.trimmedTexts.chronicleSnapshotText ?? "";
     effectiveEpisodic = result.trimmedTexts.episodicText ?? "";
-    effectiveFocusText = result.trimmedTexts.focusText ?? "";
     effectiveAuthorPolicyText = result.trimmedTexts.authorPolicyText ?? "";
-    if (result.trimmedLayers.length > 0) {
-      trimmedLayers = result.trimmedLayers;
-    }
+    if (result.trimmedLayers.length > 0) trimmedLayers = result.trimmedLayers;
   }
 
   /** Materialize the exact provider-facing representation for one selected L4
@@ -2129,7 +2125,11 @@ function buildSystemPromptWithActiveTokenMode(
   const contextPlan = createContextPlan({
     requestId: input.contextRequestId ?? "context-builder:l4",
     items: selectedL4Items,
-    decisions: [...(input.contextDecisions ?? []), ...l4Decisions],
+    decisions: [
+      ...(input.contextDecisions ?? []),
+      ...sceneDecisions,
+      ...l4Decisions,
+    ],
     usage: l4PlanUsage,
   });
 

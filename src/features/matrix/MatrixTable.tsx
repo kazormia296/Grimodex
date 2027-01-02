@@ -1,7 +1,23 @@
-import { useRef, useState, useCallback, useEffect } from "react";
+import {
+  useRef,
+  useState,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+} from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createPortal } from "react-dom";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { isEntryExclusionPending } from "@/features/codex/entryExclusion";
 import { gridBeatScope } from "@/features/editor/beat/gridBeatMutationQueue";
+import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
+import { watchBeatSceneDeletion } from "./watchBeatSceneDeletion";
+import {
+  beatFieldColumn,
+  finishBeatDrafts,
+  getBeatDraft,
+  releaseBeatDraft,
+} from "./beatDraft";
 import { MatrixCell } from "./MatrixCell";
 import { SceneCellMenu } from "./menu/SceneCellMenu";
 import { ChapterCellMenu } from "./menu/ChapterCellMenu";
@@ -36,7 +52,7 @@ interface ContextMenuState {
 }
 
 interface PopoverState {
-  beat: { sceneId: string; field: string } | null;
+  beat: { sceneId: string; column: string | undefined; field: string } | null;
   x: number;
   y: number;
   rowIndex: number;
@@ -131,6 +147,55 @@ export function MatrixTable({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [popover, setPopover] = useState<PopoverState | null>(null);
 
+  // 表示用の行・列は絞り込みや再読込でも消える。明示的な非表示と削除だけを見る。
+  const beat = popover?.beat;
+  const hiddenColumnIds = useMatrixStore((s) => s.hiddenColumnIds);
+  if (beat?.column && hiddenColumnIds.includes(beat.column)) setPopover(null);
+  // 列を隠すと、その列の稿は欄の取外しでは残さず解放する（基点の離脱と再表示は残す）。
+  useEffect(() => {
+    finishBeatDrafts((f) =>
+      hiddenColumnIds.includes(beatFieldColumn(f) as string),
+    );
+  }, [hiddenColumnIds]);
+  // Matrix を外す（画面切替など）時は、入力中の稿を解放する。
+  useEffect(() => () => finishBeatDrafts(() => true), []);
+
+  useLayoutEffect(() => {
+    if (!beat) return;
+    const { field, sceneId, column } = beat;
+    // 開き直した稿には、配信待ちの親と削除行を含む監視を引き継ぐ。
+    if (getBeatDraft(field)?.stopWatching) return;
+    function deleted() {
+      const draft = getBeatDraft(field);
+      if (draft) releaseBeatDraft(field, draft);
+      else setPopover(null);
+    }
+    const stopTree = watchBeatSceneDeletion(field, sceneId, deleted);
+    // 項目の削除も再読込を経る。検索に依存しない一覧と対象の変更を照合する。
+    const stopCodex =
+      column &&
+      useCodexStore.subscribe((next, prev) => {
+        if (
+          next.completionTargets !== prev.completionTargets &&
+          isEntryExclusionPending(column) &&
+          prev.completionTargets.some((e) => e.id === column) &&
+          !next.completionTargets.some((e) => e.id === column)
+        ) {
+          deleted();
+        }
+      });
+    function stop() {
+      stopTree();
+      if (stopCodex) stopCodex();
+    }
+    return () => {
+      // 保存失敗後に欄を離れても、開き直せなくなった稿は解放する。
+      const draft = getBeatDraft(field);
+      if (draft) draft.stopWatching = stop;
+      else stop();
+    };
+  }, [beat]);
+
   function closeAll() {
     setContextMenu(null);
     setPopover(null);
@@ -198,11 +263,12 @@ export function MatrixTable({
     y: number,
     initialText: string,
   ) {
+    if (isPanelWindow()) return;
     const sceneId = rows[rowIdx].node.id;
     const column = columns[colIdx]?.key;
     const field = JSON.stringify([gridBeatScope(sceneId), column]);
     setPopover({
-      beat: { sceneId, field },
+      beat: { sceneId, column, field },
       x,
       y,
       rowIndex: rowIdx,

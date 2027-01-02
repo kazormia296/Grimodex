@@ -1,10 +1,11 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
-    codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
+    codex_fts_has_entry_id, has_author_reveal_scene_column,
+    has_current_schema_checkpoint_invariants, has_v53_common_invariants,
     has_v54_schema_checkpoint_invariants, has_v55_codex_fts, has_v55_schema_checkpoint_invariants,
-    has_author_reveal_scene_column, has_v56_checkpoint_invariants_without_author_column,
-    CODEX_FTS_DIRTY_TRIGGERS,
-    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
+    has_v56_checkpoint_invariants_without_author_column, has_v57_checkpoint_invariants,
+    has_v58_checkpoint_invariants, CODEX_FTS_DIRTY_TRIGGERS, LEGACY_CODEX_FTS_TRIGGERS,
+    STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -13,6 +14,40 @@ use super::codex_relation_keys::build_codex_relation_semantic_key;
 use super::Database;
 
 mod identity_correction_v53;
+
+pub(crate) const LEGACY_DUPLICATE_TAG: &str = "#dup:";
+
+// 公開版の表と構造スナップショットは、同じ列順で自然キーを補う。
+// 同じ組の行は消さずに残し、2 件目からは接尾辞を付けてキーを一意に保つ。
+pub(crate) fn legacy_semantic_key_columns(table: &str) -> Option<&'static [&'static str]> {
+    match table {
+        "plot_thread_scene_links" => Some(&["thread_id", "node_id", "phase_type"]),
+        "plot_thread_branches" => Some(&["from_thread_id", "to_thread_id", "at_node_id", "kind"]),
+        "foreshadow_setups" => Some(&["foreshadow_id", "scene_id", "from_pos", "to_pos"]),
+        _ => None,
+    }
+}
+
+fn backfill_legacy_semantic_keys(conn: &Connection, table: &str) -> anyhow::Result<()> {
+    let columns =
+        legacy_semantic_key_columns(table).context("unknown legacy semantic key table")?;
+    let natural_key = columns.join(" || '|' || ");
+    conn.execute_batch(&format!(
+        "UPDATE {table}
+            SET semantic_key = {natural_key}
+          WHERE semantic_key = '' OR semantic_key IS NULL;
+         UPDATE {table}
+            SET semantic_key = semantic_key || '{LEGACY_DUPLICATE_TAG}' || id
+          WHERE id IN (
+            SELECT id FROM {table} a
+             WHERE EXISTS (
+               SELECT 1 FROM {table} b
+                WHERE b.semantic_key = a.semantic_key AND b.rowid < a.rowid
+             )
+          );"
+    ))?;
+    Ok(())
+}
 
 enum ConvergedPreviousFinalize {
     Finalized,
@@ -509,15 +544,52 @@ impl Database {
     }
 
     pub fn migrate(&self) -> anyhow::Result<()> {
-        self.migrate_impl(false)
+        self.migrate_impl(false)?;
+        self.retry_discarded_messages();
+        Ok(())
+    }
+
+    // 後片付けだけは控えを残して次の open に回す。移行と必須の復旧は対象外。
+    fn retry_discarded_messages(&self) {
+        if let Err(error) = self.try_retry_discarded_messages() {
+            tracing::warn!(
+                reason = crate::agent_runs::cleanup_failure_kind(&error),
+                "discarded run cleanup deferred"
+            );
+        }
+        if let Err(error) = self.try_discard_stale_summaries() {
+            tracing::warn!(
+                reason = crate::agent_runs::cleanup_failure_kind(&error),
+                "stale chat summary cleanup deferred"
+            );
+        }
+    }
+
+    fn try_discard_stale_summaries(&self) -> anyhow::Result<()> {
+        crate::chat_observations::discard_stale_summaries(&mut *self.lock_conn()?)
+    }
+
+    fn try_retry_discarded_messages(&self) -> anyhow::Result<()> {
+        let mut conn = self.lock_conn()?;
+        if conn
+            .prepare(
+                "SELECT 1 FROM agent_runs WHERE status='discarded' AND checkpoint IS NOT NULL",
+            )?
+            .exists([])?
+        {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            crate::agent_runs::retry_discarded(&tx)?;
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Open-time operational recovery for a DB that already satisfies the
     /// current schema checkpoint. Must not run schema DDL — Gate A requires
     /// upgrades to go through the shadow migration supervisor instead.
     pub(crate) fn recover_open_time_state_without_schema_ddl(&self) -> anyhow::Result<()> {
-        let conn = self.lock_conn()?;
-        Self::recover_interrupted_post_effect_runs(&conn)?;
+        Self::recover_interrupted_post_effect_runs(&*self.lock_conn()?)?;
+        self.retry_discarded_messages();
         Ok(())
     }
 
@@ -535,13 +607,14 @@ impl Database {
             current <= SCHEMA_VERSION,
             "workspace schema version {current} is newer than supported version {SCHEMA_VERSION}"
         );
+        // context_mode が無い版 56 と復元候補は、差分移行でなく全移行で列を補う。
+        let has_context_mode = || {
+            conn.prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
+                .exists([])
+        };
         if current == SCHEMA_VERSION
             && has_current_schema_checkpoint_invariants(&conn)?
-            // 復元候補では checkpoint の対象外の列のうち context_mode を確認し、欠けていれば全移行で補う。
-            && (!force_full
-                || conn
-                    .prepare("SELECT 1 FROM pragma_table_info('tree_nodes') WHERE name='context_mode'")?
-                    .exists([])?)
+            && (!force_full || has_context_mode()?)
         {
             Self::recover_interrupted_post_effect_runs(&conn)?;
             return Ok(());
@@ -549,6 +622,7 @@ impl Database {
 
         if !force_full
             && current == grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
+            && has_context_mode()?
             && grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible(
                 &conn,
             )?
@@ -572,16 +646,30 @@ impl Database {
             }
         }
 
-        // 版 56 の腕は、述語 has_v56_checkpoint_invariants_without_author_column と同じ版 56 に固定している。
-        // SCHEMA_VERSION を上げる時は、この腕と述語を見直す。
-        if (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
+        if (current == 56
+            && has_context_mode()?
+            && has_v56_checkpoint_invariants_without_author_column(&conn)?)
+            || (current == 57 && has_context_mode()? && has_v57_checkpoint_invariants(&conn)?)
+            || (matches!(current, 58..=61)
+                && has_context_mode()?
+                && has_v56_checkpoint_invariants_without_author_column(&conn)?
+                && (!has_author_reveal_scene_column(&conn)?
+                    || has_v58_checkpoint_invariants(&conn)?))
+            || (current == 59
+                && has_context_mode()?
+                && grimodex_core::workspace_schema::has_v59_checkpoint_invariants(&conn)?)
+            || (current == 55 && has_v55_schema_checkpoint_invariants(&conn)?)
             || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
             || (current == 53 && has_v53_common_invariants(&conn)?)
-            || (current == SCHEMA_VERSION
+            || (matches!(current, 59 | SCHEMA_VERSION)
+                && has_context_mode()?
                 && has_v56_checkpoint_invariants_without_author_column(&conn)?
-                && !has_author_reveal_scene_column(&conn)?)
+                && (!has_author_reveal_scene_column(&conn)?
+                    || !grimodex_core::workspace_schema::has_trash_link_storage(&conn)?
+                    || (current == SCHEMA_VERSION
+                        && !grimodex_core::workspace_schema::has_plot_thread_plan_storage(&conn)?)))
         {
-            // v56 で作者の開示場面の列だけが欠けた場合も、既存行を変える旧移行を通さない。
+            // 作者の開示場面、ゴミ箱の表、プロットの予定は既存の行を保つ差分移行で追加する。
             let upgrade = conn.savepoint()?;
             Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
@@ -1910,7 +1998,9 @@ impl Database {
                 depth_hint          INTEGER,
                 source_map_edge_id  TEXT,
                 created_at          TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
+                updated_at          TEXT NOT NULL DEFAULT (datetime('now')),
+                category            TEXT,
+                category_source     TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human'))
             );
             CREATE INDEX IF NOT EXISTS idx_codex_relations_project
                 ON codex_relations(project_id);
@@ -2647,6 +2737,7 @@ impl Database {
                                    CHECK(end_granularity IN ('none','season','year','month','day','time')),
                 precision        TEXT NOT NULL DEFAULT 'exact'
                                    CHECK(precision IN ('exact','approx','unknown')),
+                date_origin TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional'),
                 kind             TEXT NOT NULL DEFAULT 'generic'
                                    CHECK(kind IN ('generic','birth','death')),
                 secret           INTEGER NOT NULL DEFAULT 0,
@@ -2707,6 +2798,13 @@ impl Database {
         )?;
         // 出来事の詳細（リッチテキスト = ProseMirror JSON）。既存 DB へは素 ALTER で追加。
         Self::add_column_if_missing(&conn, "events", "detail", "TEXT")?;
+        // 承認で仮の日付を使った由来（既定 NULL）。補完の日付の書込みより前に欄を揃える。
+        Self::add_column_if_missing(
+            &conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
 
         // 出来事への参加 codex（多対多）。主参加は events.primary_codex_id。
         // src/db/schema.ts の eventParticipants とミラー。
@@ -2728,6 +2826,7 @@ impl Database {
                 scene_id  TEXT NOT NULL REFERENCES tree_nodes(id) ON DELETE CASCADE,
                 event_id  TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
                 incarnation_token TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'unclassified',
                 PRIMARY KEY (scene_id, event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_scene_events_event
@@ -3166,36 +3265,10 @@ impl Database {
             "semantic_key",
             "TEXT NOT NULL DEFAULT ''",
         )?;
-        // Backfill semantic keys. Duplicate groups get `#dup:{id}` suffix so we
-        // never delete legacy rows while keeping keys unique for new writers.
+        backfill_legacy_semantic_keys(&conn, "plot_thread_scene_links")?;
+        backfill_legacy_semantic_keys(&conn, "plot_thread_branches")?;
         conn.execute_batch(
-            "UPDATE plot_thread_scene_links
-                SET semantic_key = thread_id || '|' || node_id || '|' || phase_type
-              WHERE semantic_key = '' OR semantic_key IS NULL;
-             UPDATE plot_thread_scene_links
-                SET semantic_key = semantic_key || '#dup:' || id
-              WHERE id IN (
-                SELECT id FROM plot_thread_scene_links a
-                 WHERE EXISTS (
-                   SELECT 1 FROM plot_thread_scene_links b
-                    WHERE b.semantic_key = a.semantic_key
-                      AND b.rowid < a.rowid
-                 )
-              );
-             UPDATE plot_thread_branches
-                SET semantic_key = from_thread_id || '|' || to_thread_id || '|' || at_node_id || '|' || kind
-              WHERE semantic_key = '' OR semantic_key IS NULL;
-             UPDATE plot_thread_branches
-                SET semantic_key = semantic_key || '#dup:' || id
-              WHERE id IN (
-                SELECT id FROM plot_thread_branches a
-                 WHERE EXISTS (
-                   SELECT 1 FROM plot_thread_branches b
-                    WHERE b.semantic_key = a.semantic_key
-                      AND b.rowid < a.rowid
-                 )
-              );
-             CREATE INDEX IF NOT EXISTS idx_plot_thread_links_semantic_key
+            "CREATE INDEX IF NOT EXISTS idx_plot_thread_links_semantic_key
                 ON plot_thread_scene_links(semantic_key);
              CREATE INDEX IF NOT EXISTS idx_plot_thread_branches_semantic_key
                 ON plot_thread_branches(semantic_key);
@@ -3256,21 +3329,9 @@ impl Database {
 
             UPDATE foreshadow_setups
                SET role = 'unspecified'
-             WHERE role IS NULL OR role = '';
-            UPDATE foreshadow_setups
-               SET semantic_key = foreshadow_id || '|' || scene_id || '|' || from_pos || '|' || to_pos
-             WHERE semantic_key IS NULL OR semantic_key = '';
-            UPDATE foreshadow_setups
-               SET semantic_key = semantic_key || '#dup:' || id
-             WHERE id IN (
-                SELECT id FROM foreshadow_setups a
-                 WHERE EXISTS (
-                    SELECT 1 FROM foreshadow_setups b
-                     WHERE b.semantic_key = a.semantic_key
-                       AND b.rowid < a.rowid
-                 )
-             );",
+             WHERE role IS NULL OR role = '';",
         )?;
+        backfill_legacy_semantic_keys(&conn, "foreshadow_setups")?;
         // 回収の子表は版 14 で導入した。親からの補完はそれより前の版に限る。
         if current < 14 {
             conn.execute_batch(
@@ -5062,6 +5123,16 @@ impl Database {
         Ok(())
     }
 
+    pub(super) fn add_codex_relation_category_columns(conn: &Connection) -> anyhow::Result<()> {
+        Self::add_column_if_missing(conn, "codex_relations", "category", "TEXT")?;
+        Self::add_column_if_missing(
+            conn,
+            "codex_relations",
+            "category_source",
+            "TEXT NULL CHECK (category_source IS NULL OR category_source IN ('ai', 'human'))",
+        )
+    }
+
     // Runs inside the caller's migration savepoint, including the schema stamp.
     fn finish_schema_upgrade(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
@@ -5081,11 +5152,34 @@ impl Database {
             crate::codex_fts::rebuild_codex_fts(conn)?;
         }
         conn.execute_batch(grimodex_core::codex_state_storage::CODEX_STATE_V56_DDL)?;
+        conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_CODEX_CONTEXT_V57_DDL)?;
+        conn.execute_batch(grimodex_core::workspace_schema::NARRATIVE_AUTHOR_ORDERS_V58_DDL)?;
+        Self::add_column_if_missing(
+            conn,
+            "events",
+            "date_origin",
+            "TEXT NULL CHECK (date_origin IS NULL OR date_origin = 'app-provisional')",
+        )?;
         Self::add_column_if_missing(
             conn,
             "events",
             "author_reveal_scene_id",
             "TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL",
+        )?;
+        for (_, ddl) in grimodex_core::workspace_schema::TRASH_LINK_TABLES {
+            conn.execute_batch(ddl)?;
+        }
+        Self::add_column_if_missing(
+            conn,
+            "scene_events",
+            "kind",
+            "TEXT NOT NULL DEFAULT 'unclassified'",
+        )?;
+        Self::add_codex_relation_category_columns(conn)?;
+        conn.execute_batch(&grimodex_core::workspace_schema::plot_thread_plans_ddl())?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_plot_thread_plans_thread
+                ON plot_thread_plans(thread_id, sort_order, id)",
         )?;
         // Install the per-table clock triggers after all schema additions.
         crate::write_clock::install_write_clock_in_tx(conn)?;
@@ -11064,6 +11158,52 @@ pub(crate) fn drop_clock_trigger_for_full_migration(conn: &Connection) -> anyhow
 }
 
 #[cfg(test)]
+pub(crate) fn table_digests_for_test(
+    conn: &Connection,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    table_digests(conn, false)
+}
+
+#[cfg(test)]
+fn table_digests(
+    conn: &Connection,
+    omit_author_column: bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    projected_digests(conn, |table, name| {
+        !(omit_author_column && table == "events" && name == "author_reveal_scene_id")
+    })
+}
+
+#[cfg(test)]
+fn projected_digests(
+    conn: &Connection,
+    include: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    use grimodex_core::write_clock::quote_identifier;
+    use sha2::{Digest, Sha256};
+    let mut result = std::collections::BTreeMap::new();
+    let mut tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    for table in tables.query_map([], |row| row.get::<_, String>(0))? {
+        let table = table?;
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {}", quote_identifier(&table)))?;
+        let mut digest = Sha256::new();
+        let columns = stmt
+            .column_names()
+            .enumerate()
+            .filter_map(|(i, name)| include(&table, name).then_some(i))
+            .collect::<Vec<_>>();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for &i in &columns {
+                digest.update(format!("{:?}\n", row.get_ref(i)?));
+            }
+        }
+        result.insert(table, digest.finalize().into());
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
 pub(crate) fn strip_author_column_for_test(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch("ALTER TABLE events DROP COLUMN author_reveal_scene_id;")?;
     Ok(())
@@ -11088,6 +11228,10 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    mod author_orders;
+    mod codex_context;
+    mod trash_links;
 
     fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
         let mut stmt =
@@ -11116,7 +11260,7 @@ mod tests {
     fn assert_empty_v56(conn: &Connection) -> anyhow::Result<()> {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
-            56
+            grimodex_core::SCHEMA_VERSION
         );
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         for table in ["codex_state_changes", "codex_state_captures"] {
@@ -11167,10 +11311,10 @@ mod tests {
     #[test]
     fn a_version_56_db_without_the_author_column_takes_the_differential_upgrade(
     ) -> anyhow::Result<()> {
-        fn assert_untouched(conn: &Connection) -> anyhow::Result<()> {
+        fn assert_untouched(conn: &Connection, version: i32) -> anyhow::Result<()> {
             assert_eq!(
                 conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?,
-                56
+                version
             );
             let (mode, payoffs, role): (Option<String>, i64, String) = conn.query_row(
                 "SELECT context_mode,
@@ -11193,6 +11337,7 @@ mod tests {
             db.migrate()?;
             db.with_conn(|conn| {
                 strip_author_column_for_test(conn)?;
+                codex_context::strip_context_tables(conn)?;
                 conn.execute_batch(
                     "INSERT INTO projects (id) VALUES ('p');
                      INSERT INTO tree_nodes (id, project_id, node_type, sort_order, context_mode)
@@ -11206,11 +11351,11 @@ mod tests {
                 )?;
                 assert!(has_v56_checkpoint_invariants_without_author_column(conn)?);
                 assert!(!has_current_schema_checkpoint_invariants(conn)?);
-                assert_untouched(conn)
+                assert_untouched(conn, 56)
             })?;
             migrate(&db)?;
             db.with_conn(|conn| {
-                assert_untouched(conn)?;
+                assert_untouched(conn, grimodex_core::SCHEMA_VERSION)?;
                 assert!(has_current_schema_checkpoint_invariants(conn)?);
                 Ok(())
             })?;
@@ -11535,14 +11680,16 @@ mod tests {
                                 trigger_name: "grimodex_clock_codex_state_changes_au",
                                 ..
                             },
-                        )
-                        | (
+                        ) => Authorization::Deny,
+                        (
                             Failure::Stamp,
                             AuthAction::Pragma {
                                 pragma_name: "user_version",
-                                pragma_value: Some("56"),
+                                pragma_value: Some(value),
                             },
-                        ) => Authorization::Deny,
+                        ) if value == grimodex_core::SCHEMA_VERSION.to_string() => {
+                            Authorization::Deny
+                        }
                         _ => Authorization::Allow,
                     }
                 }))?;
@@ -16158,6 +16305,76 @@ mod tests {
             Ok(())
         })
         .expect("verify upgraded codex_relations");
+    }
+
+    #[test]
+    fn relation_category_upgrade_preserves_existing_relation_and_version() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE codex_relations DROP COLUMN category_source;
+                 ALTER TABLE codex_relations DROP COLUMN category;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO codex_entries (id, project_id) VALUES ('a','p'), ('b','p');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, semantic_key, version, updated_at)
+                 VALUES ('r','p','a','b','Friend','key',7,'original');",
+            )?;
+            conn.pragma_update(None, "user_version", 61)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM codex_relations WHERE id='r' AND project_id='p'
+                   AND from_codex_id='a' AND to_codex_id='b' AND label='Friend'
+                   AND semantic_key='key' AND version=7 AND updated_at='original'
+                   AND category IS NULL AND category_source IS NULL",
+                )?
+                .exists([])?);
+            let error = conn
+                .execute("UPDATE codex_relations SET category_source='other'", [])
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn scene_event_kind_upgrades_existing_links_without_replacing_them() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE scene_events DROP COLUMN kind;
+                 INSERT INTO projects (id) VALUES ('p');
+                 INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('s','p','scene');
+                 INSERT INTO events (id, project_id, title, ordinal, created_at, updated_at)
+                 VALUES ('e','p','E','a0',datetime('now'),datetime('now'));
+                 INSERT INTO scene_events (scene_id,event_id,incarnation_token) VALUES ('s','e','original');",
+            )?;
+            conn.pragma_update(None, "user_version", grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            assert!(conn
+                .prepare(
+                    "SELECT 1 FROM scene_events WHERE scene_id='s' AND event_id='e'
+                AND incarnation_token='original' AND kind='unclassified'"
+                )?
+                .exists([])?);
+            Ok(())
+        })
     }
 
     #[test]

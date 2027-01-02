@@ -2,6 +2,7 @@ import { getSchema } from "@tiptap/core";
 import i18next from "@/lib/i18n";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { eq } from "drizzle-orm";
+import { toast } from "sonner";
 import { db } from "@/db/client";
 import { codexDetailValues, codexDetailDefinitions } from "@/db/schema";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
@@ -23,6 +24,8 @@ import { listNodes, loadSceneContents } from "@/features/tree/api";
 import { listCodexEntriesForRename, listCodexMatchTargets } from "../api";
 import { listCodexRelations } from "../codexRelationApi";
 import { useCodexStore } from "../codexStore";
+import { getDetailTextSchema } from "../detailTextSchema";
+import { scheduleMentionBackfill } from "../mentionBackfill";
 import { enqueueRescan } from "../mentionRescanQueue";
 import type { CodexMatchTarget } from "../codexMatcher";
 import {
@@ -31,6 +34,7 @@ import {
   type DetectRenameResult,
   type RenameOccurrence,
   type RenameSourceText,
+  type RubySpan,
 } from "./detectOccurrences";
 import {
   applyReplacementsToDoc,
@@ -44,11 +48,15 @@ import {
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { publishForeshadowsMovedWithBody } from "@/features/foreshadow/authoritativeRows";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
+import { isDetailDocument } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
+import { replaceSummaryText, SummaryHeldError } from "./replaceSummaryText";
 
 /**
  * Rename propagation engine (Item C apply layer).
@@ -96,6 +104,20 @@ function getDocSchema(): Schema {
   return cachedSchema;
 }
 
+/**
+ * 詳細の文書は、欄の編集器と同じ schema で組み直し、欄に無い属性を保存値に足さない。
+ * 欄の schema で読めない文書（言及など）だけ、本文の schema で読む。
+ */
+function detailSchemaFor(json: string): Schema {
+  const schema = getDetailTextSchema();
+  try {
+    ProseMirrorNode.fromJSON(schema, JSON.parse(json));
+    return schema;
+  } catch {
+    return getDocSchema();
+  }
+}
+
 /** ProseMirror content can be stored as a JSON string or an already-parsed object. */
 function toJsonString(raw: unknown): string | null {
   if (raw == null) return null;
@@ -109,6 +131,7 @@ function toJsonString(raw: unknown): string | null {
 interface Flat {
   text: string;
   isRubyByOffset: boolean[];
+  rubies: RubySpan[];
 }
 
 function flattenJson(
@@ -118,8 +141,19 @@ function flattenJson(
 ): Flat | null {
   try {
     const doc = ProseMirrorNode.fromJSON(schema, JSON.parse(jsonStr));
-    const { text, flatIsRuby } = flattenDocForCodex(doc);
-    return { text, isRubyByOffset: flatIsRuby };
+    const { text, flatIsRuby, flatPmPos } = flattenDocForCodex(doc);
+    const rubies: RubySpan[] = [];
+    for (let from = 0; from < text.length; ) {
+      let to = from + 1;
+      if (flatIsRuby[from]) {
+        while (to < text.length && flatPmPos[to] === flatPmPos[from]) to++;
+        const annotation: unknown = doc.nodeAt(flatPmPos[from])?.attrs
+          .annotation;
+        rubies.push({ from, to, annotation: String(annotation ?? "") });
+      }
+      from = to;
+    }
+    return { text, isRubyByOffset: flatIsRuby, rubies };
   } catch (e) {
     // Never swallow silently: a skipped source would make the preview undercount
     // ("N件" reported with a scene missing) with no signal. The schema is the
@@ -175,13 +209,14 @@ export async function gatherRenameSources(
           refLabel: label,
           text: flat.text,
           isRubyByOffset: flat.isRubyByOffset,
+          rubies: flat.rubies,
           rawContent: json,
         });
       }
     }
   }
 
-  // B0: summary offsets, forward and Undo all use the same display text.
+  // 概要は表示文字で検出し、文書の置換と取り消しには保存値を使う。
   const entries = await listCodexEntriesForRename(projectId);
   for (const e of entries) {
     if (e.summary) {
@@ -191,6 +226,7 @@ export async function gatherRenameSources(
         baseVersion: e.version,
         refLabel: e.name,
         text: summaryPlain(e.summary),
+        rawContent: e.summary,
       });
     }
     for (const [kind, raw] of [
@@ -207,6 +243,7 @@ export async function gatherRenameSources(
           refLabel: e.name,
           text: flat.text,
           isRubyByOffset: flat.isRubyByOffset,
+          rubies: flat.rubies,
           rawContent: json,
         });
       }
@@ -231,13 +268,30 @@ export async function gatherRenameSources(
     .where(eq(codexDetailDefinitions.projectId, projectId));
   for (const r of detailRows) {
     if (r.fieldType !== "text" || !r.value) continue;
-    sources.push({
-      kind: "codex-detail",
+    const source = {
+      kind: "codex-detail" as const,
       refId: r.entryId,
       baseVersion: r.version,
       refLabel: r.fieldName,
       detailDefinitionId: r.definitionId,
-      text: r.value,
+    };
+    if (!isDetailDocument(r.value)) {
+      sources.push({ ...source, text: r.value });
+      continue;
+    }
+    // 文書は文字だけを探す。JSON の key や属性の値は名前ではない。
+    const flat = flattenJson(
+      r.value,
+      detailSchemaFor(r.value),
+      `codex-detail ${r.entryId}/${r.definitionId}`,
+    );
+    if (!flat) continue;
+    sources.push({
+      ...source,
+      text: flat.text,
+      isRubyByOffset: flat.isRubyByOffset,
+      rubies: flat.rubies,
+      rawContent: r.value,
     });
   }
 
@@ -337,8 +391,10 @@ export interface ApplyRenameParams {
   entryId: string;
   oldName: string;
   newName: string;
-  /** User-confirmed occurrences (caller filters out ruby + unchecked rows). */
+  /** User-confirmed occurrences (caller filters out partial-ruby + unchecked rows). */
   selected: RenameOccurrence[];
+  /** 未指定なら各行の読みを残す。空文字ならルビを外して新しい名前だけにする。 */
+  rubyReading?: string;
 }
 
 /**
@@ -347,7 +403,8 @@ export interface ApplyRenameParams {
 export async function applyRenamePropagation(
   params: ApplyRenameParams,
 ): Promise<{ applied: number }> {
-  const { projectId, entryId, oldName, newName, selected } = params;
+  const { projectId, entryId, oldName, newName, selected, rubyReading } =
+    params;
   if (!newName || selected.length === 0) return { applied: 0 };
 
   const schema = getDocSchema();
@@ -358,7 +415,7 @@ export async function applyRenamePropagation(
     { source: RenameSourceText; spans: FlatSpan[] }
   >();
   for (const occ of selected) {
-    if (occ.ruby) continue; // ruby spans aren't rewritable
+    if (occ.ruby) continue; // partial ruby spans aren't rewritable
     const s = occ.source;
     const key = `${s.kind}:${s.refId}:${s.detailDefinitionId ?? ""}`;
     let g = groups.get(key);
@@ -366,7 +423,7 @@ export async function applyRenamePropagation(
       g = { source: s, spans: [] };
       groups.set(key, g);
     }
-    g.spans.push({ from: occ.from, to: occ.to });
+    g.spans.push(occ);
   }
   await dropChangedSceneFiles(groups);
 
@@ -379,19 +436,38 @@ export async function applyRenamePropagation(
   // the propagated rename.
   const liveNew = new Map<string, { key: DocumentKey; content: object }>();
   const liveOld = new Map<string, { key: DocumentKey; content: object }>();
+  const heldSummaryTitles: string[] = [];
   let applied = 0;
 
   for (const { source, spans } of groups.values()) {
     let oldValue: string;
     let newValue: string;
 
-    if (PM_DOC_KINDS.has(source.kind) && source.rawContent) {
+    if (
+      source.kind === "codex-summary" &&
+      source.rawContent &&
+      source.rawContent !== source.text
+    ) {
+      oldValue = source.rawContent;
+      try {
+        const result = replaceSummaryText(oldValue, spans, newName);
+        if (result.applied === 0) continue;
+        newValue = result.value;
+        applied += result.applied;
+      } catch (error) {
+        if (!(error instanceof SummaryHeldError)) throw error;
+        heldSummaryTitles.push(
+          source.refId === entryId ? newName : source.refLabel,
+        );
+        continue;
+      }
+    } else if (PM_DOC_KINDS.has(source.kind) && source.rawContent) {
       oldValue = source.rawContent;
       const doc = ProseMirrorNode.fromJSON(
-        schema,
-        JSON.parse(source.rawContent),
+        source.kind === "codex-detail" ? detailSchemaFor(oldValue) : schema,
+        JSON.parse(oldValue),
       );
-      const res = applyReplacementsToDoc(doc, spans, newName);
+      const res = applyReplacementsToDoc(doc, spans, newName, rubyReading);
       if (res.applied === 0) continue;
       const nextJson = res.doc.toJSON();
       newValue = JSON.stringify(nextJson);
@@ -425,7 +501,15 @@ export async function applyRenamePropagation(
     undoUpdates.push(buildRenameUndoUpdate(source, oldValue));
   }
 
-  if (forward.length === 0) return { applied: 0 };
+  const reportHeldSummaries = () => {
+    if (heldSummaryTitles.length === 0) return;
+    const titles = heldSummaryTitles.join(" / ");
+    toast.error(i18next.t("codex.rename.summaryLeftUnchanged", { titles }));
+  };
+  if (forward.length === 0) {
+    reportHeldSummaries();
+    return { applied: 0 };
+  }
 
   const resync = async (
     live: Map<string, { key: DocumentKey; content: object }>,
@@ -446,6 +530,9 @@ export async function applyRenamePropagation(
     // forward／undo／redo は同じ行を書くので、対象は forward の更新から集めれば足りる。
     const conflicted = new Set<string>();
     if (getCurrentProjectId() === projectId) {
+      for (const { kind, refId } of forward) {
+        if (kind === "scene-body") scheduleCommittedSceneIndex(refId);
+      }
       for (const { key, notification } of collectRenameWriteTargets(
         forward,
         treeStorageOf,
@@ -467,6 +554,7 @@ export async function applyRenamePropagation(
     // Re-establish body-mention rows/highlights stripped by the rename commit's
     // own enqueueRescan (which ran with the NEW name before the prose existed).
     void enqueueRescan(entryId);
+    scheduleMentionBackfill(projectId);
   };
 
   const summary = JSON.stringify({ entryId, oldName, newName, applied });
@@ -592,6 +680,7 @@ export async function applyRenamePropagation(
             originalUndoJournalId = undoJournalId;
           }
           setInverseVersions(forward, undoUpdates, result);
+          publishForeshadowsMovedWithBody(result);
           return result;
         },
         project: async () => {
@@ -622,6 +711,7 @@ export async function applyRenamePropagation(
             },
           });
           setInverseVersions(undoUpdates, forward, result);
+          publishForeshadowsMovedWithBody(result);
           return result;
         },
         project: async () => {
@@ -635,6 +725,7 @@ export async function applyRenamePropagation(
   const runUndo = () => withSceneFiles(forward, undoUpdates, commitUndo);
 
   await runForward();
+  reportHeldSummaries();
 
   if (!useGlobalHistoryStore.getState().isReplaying) {
     useGlobalHistoryStore.getState().push({

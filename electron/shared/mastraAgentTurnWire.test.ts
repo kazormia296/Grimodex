@@ -9,10 +9,20 @@ import {
   AGENT_WIRE_ARG_KEYS,
   type AgentAdapterOwnedKey,
 } from "../main/mastra/agentWire.js";
+import { allowedAgentProviders } from "../main/mastra/agentModelPolicy.js";
 import { M4_READ_TOOL_NAMES } from "./agentReadToolDefinitions.js";
-import { MASTRA_UI_TOOL_NAMES } from "./mastraUiToolDefinitions.js";
-import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "./mastraWriteToolDefinitions.js";
 import {
+  createMastraUiToolDefinitions,
+  MASTRA_UI_TOOL_NAMES,
+} from "./mastraUiToolDefinitions.js";
+import {
+  createMastraWriteToolDefinitions,
+  MASTRA_AGENT_WRITE_TOOL_NAMES,
+} from "./mastraWriteToolDefinitions.js";
+import { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools.js";
+import {
+  HOLD_EVENT_STICKIES,
+  RESERVE_REPLY_ROW,
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
@@ -20,8 +30,10 @@ import {
   MASTRA_AGENT_TURN_ANSWER_CONTENT_UTF16_MAX,
   MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
   MASTRA_AGENT_TURN_QUESTION_ARRAY_MAX,
+  MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX,
   MASTRA_AGENT_TURN_QUESTION_OPTIONS_MAX,
   MASTRA_AGENT_TURN_QUESTION_TEXT_UTF16_MAX,
+  MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX,
   MASTRA_AGENT_TURN_TOOLS_MAX,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   MASTRA_AGENT_TURN_CONTROL_MESSAGE_UTF16_MAX,
@@ -123,6 +135,7 @@ function start(overrides: Record<string, unknown> = {}) {
     chatSessionId: "session-1",
     writerSessionId: "writer-session-1",
     projectId: "project-1",
+    projectLoaded: true,
     currentSceneId: "scene-1",
     chatMessageId: "message-1",
     userMessageId: "user-1",
@@ -139,6 +152,185 @@ function start(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+describe("調べ役の要求と進捗", () => {
+  const tools = ["run_research"];
+  const research = { instructions: "read", limitMessage: "limit" };
+  it("道具と二つの文を対にして Agent の回だけで受ける", () => {
+    expect(issueOf(start())).toBeNull();
+    expect(issueOf(start({ tools, loop: loop({ research }) }))).toBeNull();
+    expect(issueOf(start({ tools }))).not.toBeNull();
+    expect(issueOf(start({ loop: loop({ research }) }))).not.toBeNull();
+    expect(
+      issueOf(start({ agentOff: true, tools, loop: loop({ research }) })),
+    ).not.toBeNull();
+    for (const value of [
+      null,
+      undefined,
+      {},
+      { instructions: "read" },
+      { ...research, task: "extra" },
+    ]) {
+      expect(
+        issueOf(start({ tools, loop: loop({ research: value }) })),
+      ).not.toBeNull();
+    }
+  });
+
+  it.each(["instructions", "limitMessage"])(
+    "%s の型と単独・合計の長さを調べる",
+    (key) => {
+      const check = (text: unknown, fallbackSystem = "system") =>
+        issueOf(
+          start({
+            tools,
+            loop: loop({
+              research: { ...research, [key]: text },
+              fallbackSystem,
+            }),
+          }),
+        );
+      const max = "x".repeat(MASTRA_AGENT_TURN_CONTROL_MESSAGE_UTF16_MAX);
+      expect(check(max)).toBeNull();
+      expect(check(0)).not.toBeNull();
+      expect(check(max + "x")).not.toBeNull();
+      const system = "s".repeat(
+        MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX - max.length,
+      );
+      expect(check("", system)).toBeNull();
+      expect(check(max, system)).not.toBeNull();
+    },
+  );
+
+  it("開始・読み・終了で許された鍵だけを受け、終了だけは使用量を要する", () => {
+    const usage = {
+      tokensIn: 1,
+      tokensOut: null,
+      cost: 0.1,
+      cacheReadTokens: null,
+      cacheWriteTokens: 0,
+      totalTokens: 3,
+      requestCount: 1,
+      normalizedActualInputTokens: 1,
+      estimatedInputTokens: 5,
+      deltaInputTokens: -4,
+    };
+    const started = {
+      kind: "research",
+      phase: "started",
+      totalCalls: 0,
+      maxCalls: 5,
+    };
+    const tool = {
+      ...started,
+      phase: "tool",
+      totalCalls: 1,
+      toolName: "get_ui_state",
+    };
+    const finished = { ...started, phase: "finished", totalCalls: 1 };
+    for (const event of [
+      started,
+      tool,
+      { ...tool, toolName: "get_codex_entry" },
+      { ...finished, usage },
+      {
+        ...finished,
+        usage: {
+          ...usage,
+          normalizedActualInputTokens: null,
+          deltaInputTokens: null,
+        },
+      },
+    ]) {
+      expect(parseMastraAgentTurnProgressPayload(progress(event)).ok).toBe(
+        true,
+      );
+    }
+    for (const event of [
+      { ...started, task: "extra" },
+      { ...started, usage },
+      { ...started, maxCalls: 0 },
+      { ...started, phase: "other" },
+      { ...started, toolName: "get_ui_state" },
+      { ...tool, usage },
+      { ...tool, toolName: "run_research" },
+      { ...tool, toolName: "ask_user" },
+      { ...tool, toolName: "other" },
+      { ...tool, totalCalls: -1 },
+      finished,
+      { ...finished, usage, toolName: "get_ui_state" },
+      { ...finished, usage: { ...usage, text: "extra" } },
+      ...[
+        { tokensIn: -1 },
+        { cost: Infinity },
+        { tokensOut: "1" },
+        { requestCount: null },
+        { totalTokens: 1.5 },
+      ].map((invalid) => ({ ...finished, usage: { ...usage, ...invalid } })),
+    ])
+      expect(parseMastraAgentTurnProgressPayload(progress(event)).ok).toBe(
+        false,
+      );
+  });
+});
+
+it("Agent オフの明示は true と道具なしの組だけ受ける", () => {
+  expect(parseMastraAgentTurnStartRequest(start({ agentOff: true })).ok).toBe(
+    true,
+  );
+  for (const extra of [
+    { agentOff: "true" },
+    { agentOff: true, tools: ["list_chapters"] },
+  ]) {
+    expect(parseMastraAgentTurnStartRequest(start(extra)).ok).toBe(false);
+  }
+});
+
+it.each(["anthropic", "openai", "openrouter"])(
+  "Agent オフでも %s を受ける",
+  (provider) => {
+    expect(issueOf(start({ agentOff: true, route: route({ provider }) }))).toBe(
+      null,
+    );
+  },
+);
+
+it.each(["ollama", "openai-compatible", "sakana", "ai-novelist"])(
+  "Agent オフでは native でも %s を断る",
+  (provider) => {
+    const request = start({
+      agentOff: true,
+      route: route({
+        provider,
+        apiVariant: provider === "ai-novelist" ? "v1" : null,
+        resolvedToolProtocol: "native",
+      }),
+    });
+    expect(issueOf(request)).toBe("provider");
+  },
+);
+
+it.each(MASTRA_AGENT_TURN_PROVIDERS)(
+  "%s の通常 Agent の受付は Main の提供元方針に従う",
+  (provider) => {
+    for (const protocol of ["native", "hermes", undefined] as const) {
+      for (const apiVariant of [null, "legacy", "v1", "v2", "responses"]) {
+        const selection = {
+          provider,
+          apiVariant,
+          ...(protocol && { resolvedToolProtocol: protocol }),
+        };
+        const allowed = allowedAgentProviders(selection).includes(provider);
+        expect(
+          issueOf(start({ route: route(selection) })),
+          JSON.stringify(selection),
+        ).toBe(allowed ? null : "provider");
+      }
+    }
+    const invalid = route({ provider, resolvedToolProtocol: "auto" });
+    expect(issueOf(start({ route: invalid }))).not.toBeNull();
+  },
+);
 
 function question(overrides: Record<string, unknown> = {}) {
   return {
@@ -227,23 +419,36 @@ describe("the commands and the refusal set", () => {
     ).toEqual({ status: "refused", command: "cancel", reason: "gate-closed" });
   });
 
-  it("supports the three providers of the adapter", () => {
+  it("閉じた図の定義を拒み、Mastra UI の全定義は従来の bytes のまま", () => {
+    const golden = readFileSync(
+      new URL(
+        "../../src/features/chat/agent/__fixtures__/legacyReadGolden/definitions.agent-tools.bytes.txt",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const names = new Set<string>(MASTRA_UI_TOOL_NAMES);
+    const lines = golden
+      .trimEnd()
+      .split("\n")
+      .filter((line) => names.has(JSON.parse(line).name));
+    expect(
+      createMastraUiToolDefinitions().map((tool) => JSON.stringify(tool)),
+    ).toEqual(lines);
+    expect(issueOf(start({ tools: ["show_figure"] }))).toBe("tools");
+    expect(issueOf(start({ tools: ["show_page"] }))).toBe("tools");
+  });
+
+  it("supports the seven providers of the adapter", () => {
     expect(MASTRA_AGENT_TURN_PROVIDERS).toEqual([
       "anthropic",
       "openai",
       "openrouter",
+      "ollama",
+      "openai-compatible",
+      "sakana",
+      "ai-novelist",
     ]);
-    // The adapter's own list is the authority; a drift fails here.
-    const policy = readFileSync(
-      new URL("../main/mastra/agentModelPolicy.ts", import.meta.url),
-      "utf8",
-    );
-    const listed = /AGENT_SUPPORTED_PROVIDERS = \[([^\]]*)\]/u.exec(
-      policy,
-    )?.[1];
-    expect(
-      listed?.match(/"([a-z]+)"/gu)?.map((name) => name.slice(1, -1)),
-    ).toEqual([...MASTRA_AGENT_TURN_PROVIDERS]);
   });
 
   it("the route's keys are the adapter's route keys (the wire does not drift from AgentWireArgs)", () => {
@@ -275,13 +480,23 @@ describe("parseMastraAgentTurnStartRequest", () => {
     if (parsed.ok) expect(parsed.value).toBe(request);
   });
 
-  it("accepts null segments and tail, the three providers and the optional route keys", () => {
+  it("開始時の表示状態は省略または boolean だけを受ける", () => {
+    for (const sessionVisible of [false, true]) {
+      expect(issueOf(start({ sessionVisible }))).toBeNull();
+    }
+    for (const sessionVisible of [undefined, null, 1, "false"]) {
+      expect(issueOf(start({ sessionVisible }))).toBe("session-visible");
+    }
+  });
+
+  it("accepts null segments and tail, all supported providers and the optional route keys", () => {
     for (const provider of MASTRA_AGENT_TURN_PROVIDERS) {
       expect(
         issueOf(
           start({
             route: route({
               provider,
+              apiVariant: provider === "ai-novelist" ? "v1" : null,
               requestMaxOutputTokens: 4096,
               resolvedToolProtocol: "native",
               thinking: { type: "enabled", budget: 1024 },
@@ -309,6 +524,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
       "chatSessionId",
       "writerSessionId",
       "projectId",
+      "projectLoaded",
       "currentSceneId",
       "chatMessageId",
       "userMessageId",
@@ -446,8 +662,17 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
-  it('does not refuse "default-project" in the parser: the owner does (a form check only)', () => {
+  it('leaves "default-project" admission to the owner', () => {
     expect(issueOf(start({ projectId: "default-project" }))).toBeNull();
+    expect(
+      issueOf(start({ projectId: "default-project", projectLoaded: false })),
+    ).toBeNull();
+  });
+
+  it("requires a boolean projectLoaded without coercion", () => {
+    for (const projectLoaded of [null, undefined, 0, 1, "true", {}, []]) {
+      expect(issueOf(start({ projectLoaded }))).toBe("project-loaded");
+    }
   });
 
   it("requires a trimmed, bounded, control-free, non-empty chatMessageId", () => {
@@ -495,7 +720,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ userMessageId: "user-1" }))).toBeNull();
   });
 
-  it("the start request has fourteen exact required keys", () => {
+  it("the start request has fifteen exact required keys", () => {
     const wire = readFileSync(
       new URL("./mastraAgentTurnWire.ts", import.meta.url),
       "utf8",
@@ -503,7 +728,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     const keys = /const START_KEYS = \[([^\]]*)\]/u
       .exec(wire)?.[1]
       ?.match(/"([A-Za-z]+)"/gu);
-    expect(keys).toHaveLength(14);
+    expect(keys).toHaveLength(15);
     expect(Object.keys(start()).sort()).toEqual(
       keys?.map((key) => key.slice(1, -1)).sort(),
     );
@@ -1002,10 +1227,7 @@ describe("parseMastraAgentTurnStartRequest", () => {
     expect(issueOf(start({ route: missing }))).toBe("route");
     expect(issueOf(start({ route: route({ extra: 1 }) }))).toBe("unknown-key");
     for (const provider of [
-      "ollama",
-      "openai-compatible",
-      "sakana",
-      "ai-novelist",
+      "unknown-provider",
       "cli",
       "",
       null,
@@ -1098,13 +1320,28 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
-  it("allows only distinct M4, MP-5 UI and MP-6 write tool names", () => {
+  it("読み・画面・書込み・調べ役の名前は重複なく指定できる", () => {
     expect(issueOf(start({ tools: [...M4_READ_TOOL_NAMES] }))).toBeNull();
     expect(issueOf(start({ tools: [...MASTRA_UI_TOOL_NAMES] }))).toBeNull();
     expect(
       issueOf(start({ tools: [...MASTRA_AGENT_WRITE_TOOL_NAMES] })),
     ).toBeNull();
-    expect(MASTRA_AGENT_TURN_TOOLS_MAX).toBe(43);
+    expect(MASTRA_AGENT_TURN_TOOLS_MAX).toBe(44);
+    expect(
+      issueOf(
+        start({
+          tools: [
+            ...M4_READ_TOOL_NAMES,
+            ...MASTRA_UI_TOOL_NAMES,
+            ...MASTRA_AGENT_WRITE_TOOL_NAMES,
+            "run_research",
+          ],
+          loop: loop({
+            research: { instructions: "read", limitMessage: "limit" },
+          }),
+        }),
+      ),
+    ).toBeNull();
     expect(issueOf(start({ tools: ["get_scene"] }))).toBeNull();
     expect(issueOf(start({ tools: ["not_a_tool"] }))).toBe("tools");
     expect(issueOf(start({ tools: ["get_scene", "get_scene"] }))).toBe("tools");
@@ -1243,6 +1480,25 @@ describe("parseMastraAgentTurnStartRequest", () => {
 });
 
 describe("parseMastraAgentTurnCancelRequest", () => {
+  it("表示の通知には真偽値だけを受け付け、停止と混同しない", () => {
+    for (const sessionVisible of [false, true]) {
+      const value = { turnId: TURN_ID, sessionVisible };
+      expect(parseMastraAgentTurnCancelRequest(value)).toEqual({
+        ok: true,
+        value,
+      });
+      expect(parseMastraAgentTurnCancelRequest({ ...value, extra: 1 }).ok).toBe(
+        false,
+      );
+    }
+    for (const sessionVisible of [undefined, null, 1, "false"]) {
+      expect(
+        parseMastraAgentTurnCancelRequest({ turnId: TURN_ID, sessionVisible })
+          .ok,
+      ).toBe(false);
+    }
+  });
+
   it("accepts exactly a UUID turnId", () => {
     const request = { turnId: TURN_ID };
     const parsed = parseMastraAgentTurnCancelRequest(request);
@@ -1397,6 +1653,72 @@ describe("MP-5 UI question and answer wire", () => {
     ).toEqual({ ok: false, issue: "args" });
   });
 
+  it("返答の行の依頼は、出典を使う 2 つの道具の名前だけを受け付ける", () => {
+    const parse = (args: unknown, extra: Record<string, unknown> = {}) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({ toolName: RESERVE_REPLY_ROW, args, ...extra }),
+      );
+    for (const tool of SOURCE_CHAT_MESSAGE_TOOLS)
+      expect(parse({ tool })).toMatchObject({ ok: true });
+    for (const args of [
+      {},
+      { tool: "update_event" },
+      { tool: null },
+      { tool: "create_snippet", content: "本文" },
+    ])
+      expect(parse(args)).toEqual({ ok: false, issue: "args" });
+    expect(
+      parse({ tool: "create_snippet" }, { authorization: {} }),
+    ).toMatchObject({ ok: false });
+    // AI に見せる道具には含めない。
+    expect(MASTRA_UI_TOOL_NAMES).not.toContain(RESERVE_REPLY_ROW);
+    expect(MASTRA_AGENT_WRITE_TOOL_NAMES).not.toContain(RESERVE_REPLY_ROW);
+  });
+
+  it("付箋の控えの依頼は、出来事の ID だけを受け付ける", () => {
+    const parse = (args: unknown, extra: Record<string, unknown> = {}) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({ toolName: HOLD_EVENT_STICKIES, args, ...extra }),
+      );
+    expect(parse({ eventId: "event-1" })).toMatchObject({ ok: true });
+    for (const args of [
+      {},
+      { eventId: "" },
+      { eventId: " event-1" },
+      { eventId: 1 },
+      { eventId: "event-1", note: "本文" },
+    ])
+      expect(parse(args)).toEqual({ ok: false, issue: "args" });
+    expect(parse({ eventId: "event-1" }, { authorization: {} })).toMatchObject({
+      ok: false,
+    });
+    // AI に見せる道具には含めない。
+    expect(MASTRA_UI_TOOL_NAMES).not.toContain(HOLD_EVENT_STICKIES);
+    expect(MASTRA_AGENT_WRITE_TOOL_NAMES).not.toContain(HOLD_EVENT_STICKIES);
+  });
+
+  it.each([
+    ["返答の行", RESERVE_REPLY_ROW],
+    ["付箋の控え", HOLD_EVENT_STICKIES],
+  ])("%sの返事は、成功か失敗の文だけを持つ", (_, name) => {
+    const parse = (fields: Record<string, unknown>) =>
+      parseMastraAgentTurnAnswerRequest({
+        requestId: REQUEST_ID,
+        result: {
+          toolCallId: "call-1",
+          name,
+          content: null,
+          summary: "",
+          tokensUsed: 0,
+          ...fields,
+        },
+      }).ok;
+    expect(parse({})).toBe(true);
+    expect(parse({ error: "row failed" })).toBe(true);
+    expect(parse({ content: {} })).toBe(false);
+    expect(parse({ undoId: "undo" })).toBe(false);
+  });
+
   it("carries a Main grant for tree and staged scene-body questions", () => {
     const authorization = {
       capability: "cap-1",
@@ -1420,6 +1742,65 @@ describe("MP-5 UI question and answer wire", () => {
           toolName: "propose_scene_body",
           args: { sceneId: "scene-1", text: "Proposal" },
           authorization: { ...authorization, extra: true },
+        }),
+      ),
+    ).toEqual({ ok: false, issue: "args" });
+  });
+
+  it("limits apply_ai_tree_plan argument keys and values to 16,384 UTF-16 units in total", () => {
+    const parse = (title: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "apply_ai_tree_plan",
+          args: { kind: "scaffold", ops: [{ op: "create", title }] },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+    const fixedText = ["kind", "scaffold", "ops", "op", "create", "title"].join(
+      "",
+    );
+    const title = "x".repeat(16_384 - fixedText.length);
+    expect(parse(title).ok).toBe(true);
+    expect(parse(`${title}x`)).toEqual({ ok: false, issue: "args" });
+  });
+
+  it("allows 60,000 UTF-16 units of body text and reports a body-specific overflow", () => {
+    const parseBody = (text: string) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "propose_scene_body",
+          args: {
+            sceneId: "s".repeat(MASTRA_AGENT_TURN_QUESTION_FIELD_UTF16_MAX),
+            text,
+            mode: "append",
+          },
+          authorization: {
+            capability: "cap-1",
+            executionId: "execution-1",
+            chatMessageId: "message-1",
+            mainOwnedProvenanceId: "provenance-1",
+          },
+        }),
+      );
+
+    const body = '日🌸\n\\"'.repeat(10_000);
+    expect(body).toHaveLength(60_000);
+    expect(parseBody(body).ok).toBe(true);
+    expect(MASTRA_AGENT_TURN_PROPOSE_BODY_TEXT_UTF16_MAX).toBe(60_000);
+    expect(parseBody(`${body}あ`)).toEqual({
+      ok: false,
+      issue: "body-too-long",
+    });
+    expect(
+      parseMastraAgentTurnQuestionPayload(
+        question({
+          toolName: "ask_user",
+          args: { questions: [{ question: "x".repeat(16_385), kind: "text" }] },
         }),
       ),
     ).toEqual({ ok: false, issue: "args" });
@@ -1524,6 +1905,14 @@ describe("MP-5 UI question and answer wire", () => {
 });
 
 describe("the results", () => {
+  it("上限の拒否は開始応答だけで受け取る", () => {
+    const refused = { status: "refused", command: "start", reason: "capacity" };
+    expect(parseMastraAgentTurnStartResult(refused)).toBe(refused);
+    expect(
+      parseMastraAgentTurnCancelResult({ ...refused, command: "cancel" }),
+    ).toBeNull();
+  });
+
   it("accepts a refusal for each reason and the completed value", () => {
     for (const reason of MASTRA_AGENT_TURN_REFUSAL_REASONS) {
       const refused = { status: "refused", command: "start", reason };
@@ -1540,6 +1929,13 @@ describe("the results", () => {
       response: { blocks: [], stopReason: "end_turn" },
     };
     expect(parseMastraAgentTurnStartResult(completed)).toBe(completed);
+    for (const memorySaved of [false, true]) {
+      const result = { ...completed, memorySaved };
+      expect(parseMastraAgentTurnStartResult(result)).toBe(result);
+    }
+    expect(
+      parseMastraAgentTurnStartResult({ ...completed, memorySaved: 1 }),
+    ).toBeNull();
     const completedWithLoop = { ...completed, loopResult: loopResult() };
     expect(parseMastraAgentTurnStartResult(completedWithLoop)).toBe(
       completedWithLoop,
@@ -2120,4 +2516,15 @@ describe("parseMastraAgentTurnProgressPayload", () => {
       ),
     ).toMatchObject({ ok: false, issue: "progress-event" });
   });
+});
+
+it("書込みと画面の道具に関係の分類操作を含めない", () => {
+  expect(
+    JSON.stringify([
+      MASTRA_AGENT_WRITE_TOOL_NAMES,
+      MASTRA_UI_TOOL_NAMES,
+      createMastraWriteToolDefinitions(),
+      createMastraUiToolDefinitions(),
+    ]),
+  ).not.toMatch(/relation[._-]categor/iu);
 });

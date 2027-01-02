@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use super::{
     add_tasks, agent_raise_expects_write, agent_set_task_status, main_record_task_link,
     read_session_plan, reorder_tasks, validate_id, LinkKind, LinkOutcome, LinkRecord, NewTask,
-    Result, SessionWorkError, ToolEffect, WorkTaskStatus,
+    Result, SessionPlan, SessionWorkError, ToolEffect, WorkTaskStatus,
 };
 use crate::Database;
 
@@ -26,6 +26,9 @@ struct Request<'a> {
 )]
 enum Operation<'a> {
     ReadPlan {},
+    ProposalCandidate {},
+    ResolveStaleApprovalLinks {},
+    ResolvePendingAnswerLinks {},
     RecordTaskLink {
         task_id: &'a str,
         kind: &'a str,
@@ -96,6 +99,33 @@ pub fn session_work_main(db: &Database, payload: Value) -> Result<Value> {
                 })
                 .collect::<Vec<_>>();
             return Ok(json!({"planId":plan.plan_id, "version":plan.version, "tasks":tasks}));
+        }
+        Operation::ProposalCandidate {} => {
+            let Some(plan) = read_session_plan(db, project_id, chat_session_id)? else {
+                return Ok(Value::Null);
+            };
+            // 計画が無い時と、計画はあるが候補が一つに決まらない時を区別する。
+            let task_id = SessionPlan::proposal_candidate(&plan.tasks).map(|task| &task.task_id);
+            return Ok(json!({"taskId": task_id}));
+        }
+        Operation::ResolveStaleApprovalLinks {} => {
+            let count = super::write::immediate(db, |tx| {
+                super::read::require_session(tx, project_id, chat_session_id)?;
+                SessionPlan::main_resolve_stale_approval_links(tx, project_id, chat_session_id)
+            })?;
+            return Ok(json!(count));
+        }
+        Operation::ResolvePendingAnswerLinks {} => {
+            let count = super::write::immediate(db, |tx| {
+                super::read::require_session(tx, project_id, chat_session_id)?;
+                SessionPlan::main_resolve_pending_answer_links(
+                    tx,
+                    project_id,
+                    chat_session_id,
+                    None,
+                )
+            })?;
+            return Ok(json!(count));
         }
         Operation::RecordTaskLink {
             task_id,
@@ -190,7 +220,7 @@ pub fn session_work_main(db: &Database, payload: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_work::{add_tasks, author_close_plan, NewTask};
+    use crate::session_work::{add_tasks, author_close_plan, NewTask, StoredLinkValue};
 
     fn fixture() -> Database {
         let db = crate::test_support::current_schema_memory().unwrap();
@@ -244,6 +274,80 @@ mod tests {
             session_work_main(&db, add),
             Err(SessionWorkError::InvalidInput)
         ));
+    }
+
+    #[test]
+    fn proposal_and_cleanup_reject_invalid_or_foreign_scope_and_caller_selection() {
+        let db = fixture();
+        for op in [
+            "proposal_candidate",
+            "resolve_stale_approval_links",
+            "resolve_pending_answer_links",
+        ] {
+            let request = json!({"op":op, "projectId":"p", "chatSessionId":"chat"});
+            for (key, value) in [
+                ("projectId", json!(1)),
+                ("chatSessionId", json!("")),
+                ("chatSessionId", json!("a".repeat(257))),
+                ("planId", json!("other")),
+                ("taskId", json!("t")),
+                ("outcome", json!("failed")),
+                ("answeredQuestionId", json!("question")),
+            ] {
+                let mut input = request.clone();
+                input[key] = value;
+                assert!(matches!(
+                    session_work_main(&db, input),
+                    Err(SessionWorkError::InvalidInput)
+                ));
+            }
+            let mut foreign = request;
+            foreign["projectId"] = json!("other-project");
+            assert!(matches!(
+                session_work_main(&db, foreign),
+                Err(SessionWorkError::NotFound)
+            ));
+        }
+    }
+
+    #[test]
+    fn proposal_excludes_waiting_tasks_until_scoped_cleanup() {
+        let db = fixture();
+        let call = |chat: &str, mut input: Value| {
+            input["projectId"] = json!("p");
+            input["chatSessionId"] = json!(chat);
+            session_work_main(&db, input).unwrap()
+        };
+        let candidate = || call("chat", json!({"op":"proposal_candidate"}));
+        let cleanup = |chat| call(chat, json!({"op":"resolve_stale_approval_links"}));
+        assert_eq!(candidate(), Value::Null);
+        call(
+            "chat",
+            json!({"op":"update_plan_agent", "update":{"kind":"add_tasks", "planId":"plan", "tasks":[
+                {"taskId":"a", "title":"A", "expectsWrite":false}, {"taskId":"b", "title":"B", "expectsWrite":false}
+            ]}}),
+        );
+        for id in ["a", "b"] {
+            call(
+                "chat",
+                json!({"op":"set_task_status_agent", "taskId":id, "expectedTaskVersion":0, "status":"in_progress"}),
+            );
+        }
+        assert_eq!(candidate(), json!({"taskId":null}));
+        call(
+            "chat",
+            json!({"op":"record_task_link", "taskId":"a", "kind":"tool_call", "refId":"lost", "effect":"stage", "outcome":"pending_approval"}),
+        );
+        assert_eq!(cleanup("other"), 0);
+        assert_eq!(candidate(), json!({"taskId":"b"}));
+        assert_eq!(cleanup("chat"), 1);
+        assert_eq!(cleanup("chat"), 0);
+        assert_eq!(candidate(), json!({"taskId":null}));
+        let plan = read_session_plan(&db, "p", "chat").unwrap().unwrap();
+        assert_eq!(
+            plan.tasks[0].links[0].outcome,
+            Some(StoredLinkValue::Known(LinkOutcome::Failed))
+        );
     }
 
     #[test]

@@ -39,6 +39,7 @@ import {
 } from "@/features/project/projectStore";
 import {
   externalDocumentStateKey,
+  useExternalReloadNonce,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
@@ -70,7 +71,7 @@ import { useImeDiagnostics } from "@/features/editor/useImeDiagnostics";
 import { useCharacterFade } from "@/features/editor/useCharacterFade";
 import { useTateChuYoko } from "@/features/editor/useTateChuYoko";
 import { useShowInvisibles } from "@/features/editor/useShowInvisibles";
-import { useCodexCompletion } from "@/features/editor/codexCompletion/useCodexCompletion";
+import { useCodexTypingAids } from "@/features/editor/useCodexTypingAids";
 import { useEditorViewReady } from "@/features/editor/useEditorViewReady";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
@@ -105,6 +106,7 @@ import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useRequestedEditorFocus } from "@/features/editor/useRequestedEditorFocus";
+import { revealJumpTarget, selectAndReveal } from "./revealJumpTarget";
 import { createSplitLineage } from "./document/splitLineage";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -142,8 +144,11 @@ import {
   AlreadyNotifiedSaveError,
   INLINE_AI_SAVE_BLOCKED_MESSAGE,
 } from "@/features/editor/document/saveErrors";
-import { useEditorPaneSave } from "./useEditorPaneSave";
+import { useEditorPaneSave, useSceneLoading } from "./useEditorPaneSave";
 import { useEditorPaneTipTap } from "./useEditorPaneTipTap";
+import { useEditorPaneFocusHandoff } from "./useEditorPaneFocusHandoff";
+import { useEditorPanePhaseCopy } from "./useEditorPanePhaseCopy";
+import { phaseStructureKey, pendingPhaseCopy } from "./phaseBodyCopy";
 import {
   useEditorPaneDocumentLoad,
   type EditorCursorState,
@@ -239,15 +244,13 @@ export function EditorPane({
   // -scrollLeft when vertical) — see editorLayout.getLogicalScrollOffset.
   const savedEditorStateRef = useRef<Map<string, EditorCursorState>>(new Map());
   // Pending cursor/scroll restore for lazy application on next editor focus.
-  // Set when the scene switch was triggered from the Scenes panel (no focus steal).
   // Cleared either when consumed by onFocus or when a new scene starts loading.
   // scrollOffset=null は「無効（縦横トグルで軸が変わった等）— スクロールは
   // 復元しない」。0 を無効値に使うと onFocus 復元が先頭へのジャンプになる。
   const pendingCursorRestoreRef = useRef<EditorCursorState | null>(null);
-  // count 系 state (charCount/beat) は EditorStatsFooter に分離済み。本体に
-  // 置くとタイピング休止ごとの stat 更新で 2200 行ペイン全体が再レンダー
+  // count 系 state (charCount/beat) は EditorStatsFooter に分離済み。本体に置くとタイピング休止ごとの stat 更新で 2200 行ペイン全体が再レンダー
   // されるため、footer が editor の update イベントを自前購読して再計算する。
-  const [isSceneContentLoading, setIsSceneContentLoading] = useState(true);
+  const sceneLoading = useSceneLoading();
   const workspaceViewportProfile = useWorkspaceViewportProfile();
   const phoneWorkspace = workspaceViewportProfile === "phone";
   const zenMode = useCursorSettingsStore((s) => s.zenMode);
@@ -312,19 +315,7 @@ export function EditorPane({
   const codexPhases = usePhaseStore((s) =>
     isCodexMode ? (s.phasesByEntry[nodeId] ?? null) : null,
   );
-  // Content/summary edits do not require a full editor reload, but structural
-  // changes can change the active write target at the same scene. Keep the
-  // dependency narrow so create/delete/re-anchor reruns resolution without an
-  // autosave feedback loop on every phase body update.
-  const codexPhaseStructureKey =
-    codexPhases === null
-      ? "unloaded"
-      : codexPhases
-          .map(
-            (phase) =>
-              `${phase.id}\u0000${phase.anchorNodeId ?? ""}\u0000${phase.createdAt}`,
-          )
-          .join("\u0001");
+  const codexPhaseStructureKey = phaseStructureKey(codexPhases);
   const phaseResolutionSceneId = useTreeStore((s) =>
     isCodexMode ? s.activeSceneId : null,
   );
@@ -477,11 +468,10 @@ export function EditorPane({
   const activeDocumentStateKey = documentTargetKey
     ? externalDocumentStateKey(documentTargetKey)
     : null;
-  const externalReloadNonce = useExternalWriteStore((state) =>
-    activeDocumentStateKey
-      ? (state.reloadNonce[activeDocumentStateKey] ?? 0)
-      : 0,
-  );
+  // 改名や作品復元の宛先にも、再読を待っている間は同じ鍵を登録する。
+  // タブの自動選択先ではなく、実際に表示した段階が通知を受け取る。
+  const externalReloadNonce = useExternalReloadNonce(documentTargetKey);
+
   const hasExternalConflict = useExternalWriteStore((state) =>
     activeDocumentStateKey
       ? state.conflicts.some(
@@ -536,7 +526,7 @@ export function EditorPane({
     externalReloadNonce,
   ]);
   const inputProjectionReady =
-    !isSceneContentLoading &&
+    !sceneLoading.loading &&
     activeLoadedDocumentKey !== null &&
     loadedInputProjectionKey === inputTargetProjectionKey &&
     loadedInputScopeKey === effectiveInputScopeKey;
@@ -620,6 +610,7 @@ export function EditorPane({
     loadedDocumentKeyRef,
     loadedTimelapseDescriptorRef,
     inputProjectionReadyRef,
+    setReloadHold: sceneLoading.setReloadHold,
     inputProjectionKeyRef,
     splitLineage,
     beginApplyingExternalUpdate,
@@ -705,11 +696,20 @@ export function EditorPane({
   const loadedFenceProjectId = inputProjectionReady ? loadedProjectId : null;
   const editorReadOnly = useLicenseEditableSync(
     editor,
-    readOnly || !inputProjectionReady,
+    readOnly || !inputProjectionReady || sceneLoading.reloadHold,
     documentLeaseKey,
     loadedFenceProjectId,
   );
-  const editorWritable = inputProjectionReady && !editorReadOnly;
+  const phaseCopyNotice = useEditorPanePhaseCopy(
+    editor,
+    editorReadOnly || readOnly ? null : documentLeaseKey,
+    isDocumentCurrent,
+    editorInstanceIdRef.current,
+    documentSession,
+    schedule,
+  );
+  const copyLocked = pendingPhaseCopy(documentLeaseKey);
+  const editorWritable = inputProjectionReady && !editorReadOnly && !copyLocked;
   editorWritableRef.current = editorWritable;
   /** Editor handle safe for PM view access (plugins, dom listeners, dispatch). */
   const mountedEditor =
@@ -746,7 +746,7 @@ export function EditorPane({
       loadedInputScopeKey !== effectiveInputScopeKey ||
       !writableMountedEditor ||
       editorReadOnly ||
-      isSceneContentLoading
+      sceneLoading.loading
     ) {
       if (
         !foregroundInputProjection ||
@@ -799,7 +799,7 @@ export function EditorPane({
     groupIndex,
     inputProjectionAuthority,
     inputTargetProjectionKey,
-    isSceneContentLoading,
+    sceneLoading.loading,
     loadedInputProjectionKey,
     loadedInputScopeKey,
     writableMountedEditor,
@@ -890,11 +890,7 @@ export function EditorPane({
     };
   }, [mountedEditor]);
 
-  // Register the primary editor in global store (for ChatPanel inserts).
-  // The right group of a split registers into its own slot.
-  // Standalone mounts (Codex panel wide mode, identified by phaseIdOverride)
-  // are NOT the primary scene editor and must not claim this slot — otherwise
-  // two groupIndex=0 panes fight over it and chat inserts misroute.
+  // 広い Codex はグループ 0 を共用するが、チャットの挿入先にもタブの焦点要求の受け手にもしない。
   const setGlobalEditor = useEditorStore((s) => s.setEditor);
   const setRightEditor = useEditorStore((s) => s.setRightEditor);
   useLayoutEffect(() => {
@@ -941,7 +937,7 @@ export function EditorPane({
   // 同シーン内の伏線ジャンプ要求を処理する。
   // クロスシーンは switchScene の consumeJump に任せる（タイミング統一のため）。
   useEffect(() => {
-    if (!editor || !navigationSceneId || isSceneContentLoading) return;
+    if (!editor || !navigationSceneId || sceneLoading.loading) return;
     const consumePendingJump = () => {
       const jump = useForeshadowNavStore.getState().pendingJump;
       if (!jump || jump.sceneId !== navigationSceneId) return;
@@ -951,17 +947,7 @@ export function EditorPane({
         .consumeJump(navigationSceneId);
       if (!consumed) return;
       pendingCursorRestoreRef.current = null;
-      const docSize = editor.state.doc.content.size;
-      if (consumed.toPos > docSize) {
-        editor.chain().focus().scrollIntoView().run();
-        return;
-      }
-      editor
-        .chain()
-        .focus()
-        .setTextSelection({ from: consumed.fromPos, to: consumed.toPos })
-        .scrollIntoView()
-        .run();
+      selectAndReveal(editor, consumed);
     };
     consumePendingJump();
     const unsubscribe = useForeshadowNavStore.subscribe((state, prev) => {
@@ -970,7 +956,7 @@ export function EditorPane({
       consumePendingJump();
     });
     return unsubscribe;
-  }, [editor, isSceneContentLoading, navigationSceneId]);
+  }, [editor, sceneLoading.loading, navigationSceneId]);
 
   // 同シーン内のセマンティック検索結果ジャンプ要求を処理する。phone では
   // hidden 済みの secondary が owner になった時も、既存 pending を拾う。
@@ -980,18 +966,14 @@ export function EditorPane({
       pendingCursorRestoreRef.current = null;
       const range = findChunkInDoc(editor.state.doc, consumed.chunkText);
       if (!range) {
-        editor.chain().focus().run();
+        revealJumpTarget(editor);
         return;
       }
       const docSize = editor.state.doc.content.size;
       const from = Math.min(range.from, Math.max(0, docSize - 1));
       const to = Math.min(range.to, Math.max(0, docSize - 1));
-      editor
-        .chain()
-        .focus()
-        .setTextSelection({ from, to })
-        .scrollIntoView()
-        .run();
+      editor.chain().setTextSelection({ from, to }).run();
+      revealJumpTarget(editor);
     },
     [editor],
   );
@@ -999,7 +981,7 @@ export function EditorPane({
     sceneId: navigationSceneId,
     ready:
       Boolean(editor) &&
-      !isSceneContentLoading &&
+      !sceneLoading.loading &&
       prevSceneIdRef.current === navigationSceneId,
     applyJump: applySemanticJump,
   });
@@ -1008,7 +990,7 @@ export function EditorPane({
     sceneId: navigationSceneId,
     ready:
       Boolean(editor) &&
-      !isSceneContentLoading &&
+      !sceneLoading.loading &&
       prevSceneIdRef.current === navigationSceneId,
     captureState: () => {
       const currentEditor = editorRef.current;
@@ -1027,13 +1009,16 @@ export function EditorPane({
     },
   });
 
-  const focusLoadedEditor = useCallback(() => {
-    editorRef.current?.chain().focus().run();
-  }, []);
+  const focusLoadedEditor = useEditorPaneFocusHandoff(
+    editorRef,
+    inputProjectionAuthority === "workspace" ? writableMountedEditor : null,
+    groupIndex,
+  );
   useRequestedEditorFocus({
     groupIndex,
     ready:
-      !isSceneContentLoading &&
+      phaseIdOverride === undefined &&
+      !sceneLoading.loading &&
       prevSceneIdRef.current === nodeId &&
       (!phoneWorkspace ||
         (treeActiveSceneId === nodeId && phoneEditorOwnerGroup === groupIndex)),
@@ -1336,7 +1321,7 @@ export function EditorPane({
   useCharacterFade(mountedEditor);
   useTateChuYoko(mountedEditor);
   useShowInvisibles(mountedEditor);
-  useCodexCompletion(mountedEditor, !isEntryMode && !readOnly);
+  useCodexTypingAids(mountedEditor, activeNode, !isEntryMode && !readOnly);
   useAttribution(dbNativeEditor);
 
   // インライン AI コマンドの起動を1箇所に集約する。slash メニュー(下の
@@ -1433,7 +1418,6 @@ export function EditorPane({
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
   });
-
   const loadFailure = useEditorPaneDocumentLoad({
     documentSession,
     editor,
@@ -1466,11 +1450,12 @@ export function EditorPane({
     loadedTimelapseDescriptorRef,
     deferredPeerPersistRef,
     splitLineage,
+    schedule,
     flush,
     cancel,
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
-    setIsSceneContentLoading,
+    setIsSceneContentLoading: sceneLoading.setLoading,
     setLoadedProjection,
     setChronicleEventTitle,
   });
@@ -1544,7 +1529,7 @@ export function EditorPane({
     loadFailure,
     // 読込失敗の文書の種類は、このペインの種類（contentType）と同じ。ツリー以外は場面を持ち主にしない。
     loadFailureIsTree: !isEntryMode,
-    isSceneContentLoading,
+    isSceneContentLoading: sceneLoading.loading,
     sceneId: nodeId,
     documentKey: activeLoadedDocumentKey,
     isDocumentCurrent,
@@ -1735,7 +1720,7 @@ export function EditorPane({
       }
       data-editor-loaded-document-kind={activeLoadedDocumentKey?.kind ?? ""}
       data-editor-loaded-projection-key={loadedInputProjectionKey}
-      data-editor-document-loading={isSceneContentLoading ? "true" : "false"}
+      data-editor-document-loading={sceneLoading.loading ? "true" : "false"}
       data-editor-input-authority={inputProjectionAuthority}
       data-editor-input-group={String(groupIndex)}
       data-editor-input-scope-key={effectiveInputScopeKey}
@@ -1785,6 +1770,7 @@ export function EditorPane({
           isLockedByPeerDiff={isLockedByPeerDiff}
           onReloadExternalEdit={handleReloadExternalEdit}
         />
+        {phaseCopyNotice}
         <EditorPaneViewport
           isPanelVisible={!phoneWorkspace && isPanelVisible}
           sceneMetaPanelWidth={sceneMetaPanelWidth}
@@ -1800,7 +1786,7 @@ export function EditorPane({
           editor={editor}
           getStatsSceneId={getStatsSceneId}
           isEntryMode={isEntryMode}
-          isSceneContentLoading={isSceneContentLoading}
+          isSceneContentLoading={sceneLoading.loading}
           showAttribution={showAttribution}
           aiRatio={aiRatio}
           isSaving={isSaving}

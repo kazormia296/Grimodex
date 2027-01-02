@@ -9,7 +9,8 @@ fn utf16_len(s: &str) -> i64 {
     utf16_text_len(s)
 }
 
-fn walk_pm_text_len(node: &serde_json::Value) -> i64 {
+/// UTF-16 length of the text nodes under one block, without Markdown separators.
+pub fn walk_pm_text_len(node: &serde_json::Value) -> i64 {
     if node.get("type").and_then(|v| v.as_str()) == Some("text") {
         return node
             .get("text")

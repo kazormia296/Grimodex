@@ -1,4 +1,6 @@
-export class CodexContextReadError extends Error {}
+export class CodexContextReadError extends Error {
+  readonly notified?: boolean;
+}
 
 export function isCodexContextReadError(error: unknown): boolean {
   return (

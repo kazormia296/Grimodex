@@ -118,7 +118,7 @@ legacy の送信（`send_agent_message`）で、応答の記録が成功した�
 
 3-4① の呼び手による `main.cjs` の増分は 84,230 byte（4,345,932 → 4,430,162、gzip -9 で +16,977）。外部の依存は足していない。増えるのは呼び手と、main の対象の読み口・承認カードの builder（旗は閉じたままだが、bundler は定数を畳まないので取り込まれる）。
 
-追記（2026-12-09）：この呼び手は年表の列挙 3 つを schema の module から読んでいて、bundle に既にある drizzle-orm と temporal-polyfill が main の起動時の読み込みに入っていた（`mastraTurnOwner.bundle.test.ts` が落ちる。「外部の依存は足していない」は、起動時の読み込みについては誤りだった）。列挙の値を `agentApprovalEventPreview.ts` に写し、元の定義との一致を `agentApprovalEventPreview.test.ts` で固定した。直した後は、起動時の読み込みから禁止の依存へ入る静的な辺は無い。
+追記（2026-12-09）：この呼び手は年表の列挙 3 つを schema の module から読んでいて、bundle に既にある drizzle-orm と temporal-polyfill が main の起動時の読み込みに入っていた（`mastraTurnOwner.bundle.test.ts` が落ちる。「外部の依存は足していない」は、起動時の読み込みについては誤りだった）。列挙の値を `electron/shared/chronicleEventValues.ts` に置き、schema の定義との一致を `chronicleEventValues.test.ts` で固定した（2027-01-02 に、書き込みの引数の検査と共有する置き場へ移した）。直した後は、起動時の読み込みから禁止の依存へ入る静的な辺は無い。
 
 ### legacy の旧い発行の停止と、交換由来の許可の必須（A2 の実接続 3-4②）
 
@@ -165,7 +165,7 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - **信頼しない入力：** provider／model の tool name・arguments・approval 表明、renderer の state／target version／project 値、復元した `approved` resolution、Mastra の `resumeData`。これらだけで認可しない。
 - **対象内の攻撃：** renderer executor の直接呼出し、偽造・再利用・二重決定、承認中の対象／project／policy 変更、読めない版、Stop／workspace 切替後の遅い answer、再起動後の承認 replay、tree plan basis 上限超過。
 - **対象外：** MCP AWA/1-2、Task Grant の永続化・範囲変更、製品公開、画面操作 3 本への新たな承認、stage 提案作成。本文の提案の適用（accept）と、`ai.autoAcceptBodyProposals`（作品ごと、初期 off、bodyWrite の方針が on のときだけ。ADR 008 §3 が維持する opt-in）による自動適用は、承認なしで本文を書き換える今の動きのまま対象外（2026-11-28、利用者の回答「今のまま」）。A4 の実装は対象外だが、A4 完了前に write path を開けない。ボタンで作者が始める AI 生成（結果をそのまま適用する構成の再編を含む）も対象外のまま（2026-11-28、利用者の回答「対象外のまま」、contracts の問 42）。
-- **受け入れる残り：** main は承認 IPC の呼び手が人かどうかを区別できない。乗っ取られた renderer は範囲外とする（ADR 008 の 2026-11-23 追補 §6）。Mastra 経路の Run は当面 `resumable=false` のため、再起動後の承認の出し直しは legacy 経路だけである。承認待ちは turn の中の待ちなので、今の製品の経路では生成中の turn がアプリ全体で 1 つ（`turnCoordinator.ts`）のため、待つ間はほかの会話にも送れない。新しい経路（旗 L）では main の turn の slot と renderer の IPC の同時実行の枠を持ち続け、枠が埋まるとほかの処理と workspace の切替が待つ。どちらも 30 分で中断する。旗 L は、承認待ちからの出し直しと、生成の途中からの再開の両方がそろってから開ける（2026-11-28、contracts の問 42。切り替えの許可ではない）。
+- **受け入れる残り：** main は承認 IPC の呼び手が人かどうかを区別できない。乗っ取られた renderer は範囲外とする（ADR 008 の 2026-11-23 追補 §6）。Mastra 経路の Run は当面 `resumable=false` のため、再起動後の承認の出し直しは legacy 経路だけである（2026-12-28 追記：途中で止まった返事の続きは、Mastra の回でも再起動の後に続けられるようにする。承認の出し直しは変えない。[再入の決定](mastra-reentry-decisions.md)）。承認待ちは turn の中の待ちなので、今の製品の経路では生成中の turn がアプリ全体で 1 つ（`turnCoordinator.ts`）のため、待つ間はほかの会話にも送れない。新しい経路（旗 L）では main の turn の slot と renderer の IPC の同時実行の枠を持ち続け、枠が埋まるとほかの処理と workspace の切替が待つ。どちらも 30 分で中断する。旗 L は、承認待ちからの出し直しと、生成の途中からの再開の両方がそろってから開ける（2026-11-28、contracts の問 42。切り替えの許可ではない）。
 - **必須防御／受入れ：** 承認前 capability なし、renderer と main の二重 gate、交換直前の digest／project／policy／basis 再検証、one-shot 消費、読めない basis と stale basis の拒否、保存 resolution を認可に使わない、Stop が pending を取消すこと、workspace／profile 切替・quit・timeout で Run を中断して pending を残すこと、30 分で live wait が終わること。どれかの負試験が欠ける状態では A2 を完了扱いにしない。
 - 新しい data recipient、secret の送信先、永続保存範囲は提案しない。承認要求・判断・`target_basis` は A3 Interaction 内に限定する。
 

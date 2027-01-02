@@ -90,13 +90,7 @@ function makeFixture(
     : defaultTarget;
   const observed = Object.hasOwn(options, "observed")
     ? options.observed!
-    : initialTarget
-      ? {
-          basis: initialTarget.basis,
-          baseVersions: initialTarget.baseVersions,
-          expected: initialTarget.expected,
-        }
-      : null;
+    : initialTarget;
   const request: AgentApprovalRequest = {
     senderId: 11,
     projectId: "project-1",
@@ -118,6 +112,7 @@ function makeFixture(
   const revoked = vi.fn();
   const dependencies: AgentApprovalExchangeDependencies<TestGrant> = {
     port,
+    acquireWait: () => vi.fn(),
     isOwnerLive: options.isOwnerLive,
     isPolicyAllowed: options.isPolicyAllowed ?? vi.fn(() => true),
     inputDigest: options.inputDigest ?? vi.fn(() => "digest-1"),
@@ -206,6 +201,43 @@ function makeFixture(
     },
   };
 }
+
+it.each([true, false])(
+  "回答後の列待ちは切り出しだけ。受付時刻は動かさない: %s",
+  async (detached) => {
+    let now = 0;
+    const f = makeFixture({ now: () => now });
+    if (detached) f.port.createRunningRun("run-1", "run-1", "mastra");
+    await f.appendToolCall();
+    const beforeApproval = vi.fn(async () => {
+      expect(f.dependencies.readTarget).toHaveBeenCalledOnce();
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      now += 40_000;
+    });
+    const completion = f.exchange.request({
+      ...f.request,
+      run: {
+        ...f.request.run,
+        ...(detached && { detached: true }),
+        recordDetachedApprovalFailure: vi.fn(),
+        beforeApproval,
+      },
+    });
+    await f.pendingEntered;
+    expect(beforeApproval).not.toHaveBeenCalled();
+    expect(
+      f.exchange.resolve({
+        interactionId: f.pendingInfo!.interactionId,
+        senderId: f.request.senderId,
+        projectId: f.request.projectId,
+        decision: "approved",
+      }),
+    ).toBe("accepted");
+    await expect(completion).resolves.toMatchObject({ kind: "approved" });
+    expect(beforeApproval).toHaveBeenCalledTimes(detached ? 1 : 0);
+    expect(f.activationTtls).toEqual([detached ? 20_000 : 60_000]);
+  },
+);
 
 async function participantApproval() {
   const sqlite = new DatabaseSync(":memory:");
@@ -1774,11 +1806,6 @@ describe("agent approval exchange", () => {
   it.each(["basis", "baseVersions", "expected"] as const)(
     "refuses when the observed target %s changes before opening",
     async (changed) => {
-      const observed = {
-        basis: defaultTarget.basis,
-        baseVersions: defaultTarget.baseVersions,
-        expected: defaultTarget.expected,
-      };
       const freshTarget: AgentApprovalTarget = {
         ...defaultTarget,
         ...(changed === "basis"
@@ -1799,7 +1826,7 @@ describe("agent approval exchange", () => {
               }),
       };
       const f = makeFixture({
-        observed,
+        observed: defaultTarget,
         readTarget: vi.fn(() => freshTarget),
       });
       await f.appendToolCall();
@@ -2119,7 +2146,11 @@ describe("agent approval exchange", () => {
     const f = makeFixture({
       toolName,
       input,
-      target: { ...defaultTarget, baseVersions: null },
+      target: {
+        ...defaultTarget,
+        baseVersions: null,
+        ...(toolName === "apply_ai_tree_plan" && { treeStateHash: "tree" }),
+      },
     });
     await f.appendToolCall();
     const openApproval = vi.spyOn(f.port, "openApproval");
@@ -2149,6 +2180,7 @@ describe("agent approval exchange", () => {
   ] as const)("tree plan version rule: %s", async (_label, ops, accepted) => {
     const target: AgentApprovalTarget = {
       summary: "Apply tree plan",
+      treeStateHash: "tree",
       basis: null,
       baseVersions: null,
       expected: null,
@@ -2175,6 +2207,152 @@ describe("agent approval exchange", () => {
     });
     await expect(completion).resolves.toMatchObject({ kind: "approved" });
   });
+
+  async function treeApproval(op: "create" | "move") {
+    const sqlite = new DatabaseSync(":memory:");
+    onTestFinished(() => sqlite.close());
+    sqlite.exec(`
+      CREATE TABLE tree_nodes (id TEXT, project_id TEXT, version INTEGER, title TEXT, parent_id TEXT);
+      INSERT INTO tree_nodes VALUES
+        ('scene', 'project-1', 5, 'Scene', 'from'),
+        ('from', 'project-1', 1, 'From', NULL),
+        ('to', 'project-1', 1, 'To', NULL);
+    `);
+    const readTarget = createAgentApprovalTargetReader({
+      async readDb(sql, params) {
+        return {
+          rows: sqlite
+            .prepare(sql)
+            .all(...(params as never[]))
+            .map((row) => Object.values(row)),
+        };
+      },
+    });
+    const toolName = "apply_ai_tree_plan";
+    const input = {
+      kind: "reorganize",
+      ops: [
+        op === "move"
+          ? { op, nodeId: "scene", newParentRef: "to" }
+          : {
+              op,
+              tempId: "tmp:new",
+              nodeType: "scene",
+              title: "New scene",
+              parentRef: "to",
+            },
+      ],
+    };
+    const observed = await readTarget({
+      projectId: "project-1",
+      toolName,
+      modelInput: input,
+    });
+    expect(observed?.baseVersions).toEqual(
+      op === "move" ? [{ id: "scene", version: 5 }] : null,
+    );
+    const f = makeFixture({
+      toolName,
+      input,
+      readTarget,
+      observed,
+      buildCard: buildAgentApprovalCard,
+    });
+    await f.appendToolCall();
+    return { f, sqlite };
+  }
+
+  it("承認を開く前に移動先の題が変わったら構成案を開かない", async () => {
+    const { f, sqlite } = await treeApproval("move");
+    sqlite.exec("UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'");
+    const open = vi.spyOn(f.port, "openApproval");
+    await expect(
+      Promise.race([f.exchange.request(f.request), f.pendingEntered]),
+    ).resolves.toEqual({ kind: "refused", reason: "target_changed" });
+    expect(open).not.toHaveBeenCalled();
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+  });
+
+  it("承認を開く前に作成先が消えたら読み取り不能として拒む", async () => {
+    const { f, sqlite } = await treeApproval("create");
+    sqlite.exec("DELETE FROM tree_nodes WHERE id = 'to'");
+    await expect(
+      Promise.race([f.exchange.request(f.request), f.pendingEntered]),
+    ).resolves.toEqual({ kind: "refused", reason: "target_unreadable" });
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+  });
+
+  it.each(["観測側", "再読側", "両側"])(
+    "%sで treeStateHash が欠けた構成案は開かない",
+    async (missing) => {
+      const { f } = await treeApproval("move");
+      const observed = { ...f.request.observed! };
+      const target = { ...observed };
+      if (missing !== "再読側")
+        Reflect.deleteProperty(observed, "treeStateHash");
+      if (missing !== "観測側") Reflect.deleteProperty(target, "treeStateHash");
+      const exchange = createAgentApprovalExchange({
+        ...f.dependencies,
+        readTarget: () => target,
+      });
+      const open = vi.spyOn(f.port, "openApproval");
+      await expect(
+        Promise.race([
+          exchange.request({ ...f.request, observed }),
+          f.pendingEntered,
+        ]),
+      ).resolves.toEqual({ kind: "refused", reason: "target_changed" });
+      expect(open).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "移動先の改名",
+      "move",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'",
+    ],
+    ["移動先の削除", "move", "DELETE FROM tree_nodes WHERE id = 'to'"],
+    [
+      "作成先の改名",
+      "create",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'to'",
+    ],
+    [
+      "移動先の移動",
+      "move",
+      "UPDATE tree_nodes SET parent_id = 'from' WHERE id = 'to'",
+    ],
+    [
+      "対象の改名",
+      "move",
+      "UPDATE tree_nodes SET title = 'Changed' WHERE id = 'scene'",
+    ],
+    [
+      "対象の移動",
+      "move",
+      "UPDATE tree_nodes SET parent_id = NULL WHERE id = 'scene'",
+    ],
+  ] as const)(
+    "版が同じでも承認待ち中の%sで構成案を無効にする",
+    async (_, op, change) => {
+      const { f, sqlite } = await treeApproval(op);
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      sqlite.exec(change);
+      f.exchange.resolve({
+        interactionId: "interaction-1",
+        senderId: 11,
+        projectId: "project-1",
+        decision: "approved",
+      });
+      await expect(completion).resolves.toEqual({ kind: "superseded" });
+      expect(f.port.readInteraction("interaction-1")?.status).toBe(
+        "superseded",
+      );
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+    },
+  );
 
   it("supersedes changed input, disabled policy, or changed target basis", async () => {
     const changedDigest = vi
@@ -2275,6 +2453,7 @@ describe("agent approval exchange", () => {
     };
     const target: AgentApprovalTarget = {
       summary: "Apply the tree plan",
+      treeStateHash: "tree",
       basis: [{ sourceKind: "tree_node", sourceId: "node-1", version: "v1" }],
       baseVersions: [{ id: "node-1", version: 1 }],
       expected: null,
@@ -2339,12 +2518,11 @@ describe("agent approval exchange", () => {
     const reordered = makeFixture({
       input: { eventId: "event-1", title: "Updated" },
       observed: {
+        ...defaultTarget,
         basis: [
           { sourceKind: "event", sourceId: "event-2", version: "v2" },
           { sourceKind: "event", sourceId: "event-1", version: "v1" },
         ],
-        baseVersions: defaultTarget.baseVersions,
-        expected: defaultTarget.expected,
       },
       readTarget: reorderedTarget,
     });
@@ -2853,6 +3031,66 @@ describe("agent approval exchange", () => {
         reason: "port_failed",
       });
       expect(prepare).not.toHaveBeenCalled();
+      expect(f.activated).toEqual([]);
+    },
+  );
+
+  it("checks the Run version returned by the approval decision", async () => {
+    const f = makeFixture();
+    await f.appendToolCall();
+    const completion = f.exchange.request(f.request);
+    await f.pendingEntered;
+    const base = f.runVersion;
+    const decide = f.port.decideApproval.bind(f.port);
+    const decision = vi
+      .spyOn(f.port, "decideApproval")
+      .mockImplementationOnce(async (input) => ({
+        ...(await decide(input)),
+        version: input.expectedVersion + 2,
+      }));
+    f.exchange.resolve({
+      interactionId: "interaction-1",
+      senderId: 11,
+      projectId: "project-1",
+      decision: "approved",
+    });
+    const outcome = await completion;
+    expect(decision).toHaveBeenCalledOnce();
+    expect({ outcome, version: f.runVersion, activated: f.activated }).toEqual({
+      outcome: { kind: "refused", reason: "port_failed" },
+      version: base,
+      activated: [],
+    });
+  });
+
+  it.each([0, -1, 1.5])(
+    "refuses an approval decision with a Run version delta of %s",
+    async (delta) => {
+      const f = makeFixture();
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      const base = f.runVersion;
+      const decide = f.port.decideApproval.bind(f.port);
+      const decision = vi
+        .spyOn(f.port, "decideApproval")
+        .mockImplementationOnce(async (input) => ({
+          ...(await decide(input)),
+          version: input.expectedVersion + delta,
+        }));
+      f.exchange.resolve({
+        interactionId: "interaction-1",
+        senderId: 11,
+        projectId: "project-1",
+        decision: "approved",
+      });
+      await expect(completion).resolves.toEqual({
+        kind: "refused",
+        reason: "port_failed",
+      });
+      expect(decision).toHaveBeenCalledOnce();
+      expect(f.runVersion).toBe(base);
+      expect(f.activationTtls).toEqual([]);
       expect(f.activated).toEqual([]);
     },
   );

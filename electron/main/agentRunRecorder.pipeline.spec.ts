@@ -1,4 +1,9 @@
-import { execFile } from "node:child_process";
+import {
+  execFile,
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -7,9 +12,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { AgentApprovalBeginResult } from "../shared/agentApprovalWire.js";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
 import { summaryPlain } from "../shared/summaryDocument.js";
-import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import {
+  AGENT_APPROVAL_FIXED_TEXT_LOCALES,
+  AGENT_RUN_FIXED_TEXT_LOCALES,
+} from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
@@ -26,9 +35,12 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import { deferred } from "../test-fixtures/deferred.js";
@@ -70,6 +82,7 @@ import type {
   AgentAuditRequest,
   AgentWireResponse,
 } from "./mastra/agentWire.js";
+import { approvalFixture as mastraApprovalFixture } from "./mastraApproval.testSupport.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -96,6 +109,14 @@ vi.mock("electron", () => ({
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("./windows.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./windows.js")>()),
   getWindow: ipc.getWindow,
@@ -154,9 +175,12 @@ async function openFixture({
   w0,
   binding,
   approvalRuns,
+  mastraMemoryEnabled,
 }: {
   approvalRuns?: Parameters<typeof createAgentRunRecorder>[0]["approvalRuns"];
   route?: TurnFixture["route"];
+  /** 回の開始時の記憶設定。mastra の回で記憶が無効なら、承認の対象の引数を台帳に残さない（legacy は記憶に関係なく残す）。 */
+  mastraMemoryEnabled?: boolean;
   projectId?: string;
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
@@ -203,6 +227,7 @@ async function openFixture({
     chatSessionId: "chat",
     operationId: "turn",
     route,
+    mastraMemoryEnabled,
     userMessageId: "user-message",
     assistantMessageId: "assistant-message",
     providerId: "fixture-provider",
@@ -375,6 +400,7 @@ async function checkReopenedDeletion(
   { native, appData, workspacePath, turn, runId }: Fixture,
   eventId: string,
   committed: boolean,
+  memoryEnabled: boolean,
 ) {
   expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
     "closed",
@@ -388,7 +414,15 @@ async function checkReopenedDeletion(
   );
   const { stdout } = await promisify(execFile)(
     process.execPath,
-    [probe, ADDON, appData, workspacePath, turn.chatSessionId, eventId],
+    [
+      probe,
+      ADDON,
+      appData,
+      workspacePath,
+      turn.chatSessionId,
+      eventId,
+      "delete_event",
+    ],
     { timeout: 30_000, killSignal: "SIGKILL" },
   );
   const {
@@ -404,7 +438,7 @@ async function checkReopenedDeletion(
       receipt: string;
       changePayload: string | null;
     }[];
-    counts: { remaining: number; deletions: number };
+    counts: { remaining: number; writes: number };
   };
   expect(unfinished).toMatchObject({
     runId,
@@ -416,7 +450,8 @@ async function checkReopenedDeletion(
   if (!call) throw new Error("missing tool call after reopening");
   expect(call).toMatchObject({
     name: "delete_event",
-    canonicalArgs: { eventId },
+    // 記憶が無効な回の台帳は引数を残さない。決着は引数ではなく requestId と受領の記録で決める。
+    canonicalArgs: memoryEnabled ? { eventId } : null,
     executionState: "pending",
     mainOwnedProvenanceId: expect.stringMatching(/\S/),
   });
@@ -451,7 +486,82 @@ async function checkReopenedDeletion(
     expect(matching).toEqual([]);
   }
   expect(counts).toEqual(
-    committed ? { remaining: 0, deletions: 1 } : { remaining: 1, deletions: 0 },
+    committed ? { remaining: 0, writes: 1 } : { remaining: 1, writes: 0 },
+  );
+}
+
+async function checkReopenedWrite(
+  { native, appData, workspacePath, turn, runId }: Fixture,
+  toolName: "remove_event_relation" | "apply_ai_tree_plan",
+  targetId: string,
+  committed: boolean,
+) {
+  expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
+    "closed",
+  );
+  backend = undefined;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      path.resolve(
+        __dirname,
+        "../test-fixtures/inspect-reopened-event-deletion.cjs",
+      ),
+      ADDON,
+      appData,
+      workspacePath,
+      turn.chatSessionId,
+      targetId,
+      toolName,
+    ],
+    { timeout: 30_000, killSignal: "SIGKILL" },
+  );
+  const { run, ledger, receipts, counts } = JSON.parse(stdout) as {
+    run: { runId: string; projectId: string; resumable: boolean };
+    ledger: AgentRunLedgerEntry[];
+    receipts: { requestId: string; changePayload: string | null }[];
+    counts: { remaining: number; writes: number };
+  };
+  expect(run).toMatchObject({
+    runId,
+    projectId: turn.projectId,
+    resumable: false,
+  });
+  expect(ledger).toHaveLength(1);
+  const [call] = ledger;
+  if (!call) throw new Error("missing tool call after reopening");
+  expect(call).toMatchObject({
+    name: toolName,
+    canonicalArgs: null,
+    executionState: "pending",
+    mainOwnedProvenanceId: expect.stringMatching(/\S/),
+  });
+  // 開き直した台帳から requestId を作り直し、受領の記録で決着を確かめる。
+  const requestId = agentAuthorityRequestId({
+    toolName: call.name,
+    projectId: run.projectId,
+    executionId: call.executionId,
+    toolCallId: call.toolCallId,
+  });
+  const matching = receipts.filter((row) => row.requestId === requestId);
+  if (committed) {
+    expect(matching).toHaveLength(1);
+    expect(JSON.parse(matching[0]!.changePayload ?? "null")).toMatchObject({
+      authorityEvidence: {
+        validated: true,
+        provenance: {
+          requestId,
+          mainOwnedProvenanceId: call.mainOwnedProvenanceId,
+          toolCallId: call.toolCallId,
+          executionId: call.executionId,
+        },
+      },
+    });
+  } else {
+    expect(matching).toEqual([]);
+  }
+  expect(counts).toEqual(
+    committed ? { remaining: 0, writes: 1 } : { remaining: 1, writes: 0 },
   );
 }
 
@@ -470,6 +580,136 @@ async function saveTurnMessages(
     );
   }
 }
+
+/** 画面の AI が概要つきの項目を作る。許可の発行から create まで、実際の Main の経路を通す。 */
+async function createCodexEntryThroughMain(
+  { native, turn, openResult, workspacePath }: Fixture,
+  { name, summary }: { name: string; summary: string },
+) {
+  const { projectId, senderId, assistantMessageId: chatMessageId } = turn;
+  const profile = await createProfileEgressGate(native);
+  profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+  const sender = { id: senderId, isDestroyed: () => false };
+  const identity = profile.issueCallerIdentity(senderId);
+  registerIpcRouter(native, {}, undefined, undefined, undefined, profile);
+  const registration = ipc.handle.mock.calls.findLast(
+    ([channel]) => channel === IPC.invoke,
+  );
+  if (!registration) throw new Error("Missing IPC handler");
+  const [, route] = registration;
+  await saveTurnMessages(native, turn);
+
+  const executionId = "execution-summary-create";
+  const toolCallId = "call-summary-create";
+  const response = (await issueAgentAuthorityCapabilitiesForSender(
+    senderId,
+    {
+      chatMessageId,
+      model: "gpt-test",
+      auditContext: { projectId, executionId, pathId: "chat_agent_main" },
+    },
+    {
+      blocks: [
+        {
+          type: "tool_use",
+          id: toolCallId,
+          name: "create_codex_entry",
+          input: { type: "character", name, summary },
+        },
+      ],
+    },
+    native,
+    identity,
+  )) as AgentWireResponse;
+  const grant = response.agentAuthorityCapabilities?.[toolCallId];
+  if (!grant?.expectedEntityId) {
+    throw new Error("Missing Codex create capability");
+  }
+  const requestId = agentAuthorityRequestId({
+    toolName: "create_codex_entry",
+    projectId,
+    executionId,
+    toolCallId,
+  });
+  const result = await route({ sender }, "agent_codex_create", {
+    payload: {
+      projectId,
+      requestId,
+      eventUid: `${requestId}:event`,
+      origin: "ai-apply",
+      sessionId: "writer-session",
+      toolCallId,
+      executionId,
+      chatMessageId,
+      mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+      agentAuthorityCapability: grant.capability,
+      surface: null,
+      entryId: grant.expectedEntityId,
+      typeSlug: "character",
+      name,
+      summary,
+      content: null,
+      canonicalPayload: { type: "character", name, parentId: null },
+    },
+  });
+  expect(result).toMatchObject({ ok: true });
+  return {
+    entryId: grant.expectedEntityId,
+    /** renderer の bridge と同じ形で Main の handler を呼ぶ。 */
+    invoke: (command: string, args?: Record<string, unknown>) =>
+      route({ sender }, command, args ?? {}),
+  };
+}
+
+type KnowledgeRow = {
+  ai: number;
+  total: number;
+  modelBreakdown: Record<string, number>;
+};
+
+/**
+ * 統計画面が使う renderer の module。specifier を literal にしないのは、
+ * `tsc -p electron/tsconfig.json` に renderer の tree を読ませないため。
+ */
+interface AttributionModules {
+  "@/features/attribution/projectStats": {
+    loadKnowledgeAttributionStats(
+      projectId: string,
+    ): Promise<Record<string, KnowledgeRow>>;
+  };
+  "@/features/attribution/knowledgeSummaryRead": {
+    loadKnowledgeSummaryAdjust(projectId: string): Promise<unknown>;
+  };
+  "@/features/attribution/knowledgeSummaryStats": {
+    mergeKnowledgeSummaryStats(
+      base: Record<string, KnowledgeRow>,
+      adjust: unknown,
+    ): Record<string, KnowledgeRow>;
+  };
+}
+
+function renderer<K extends keyof AttributionModules>(
+  specifier: K,
+): Promise<AttributionModules[K]> {
+  return import(/* @vite-ignore */ specifier) as Promise<AttributionModules[K]>;
+}
+
+type McpClientModule = {
+  launchProductJourneyMcpClient(options: {
+    binaryPath: string;
+    workspacePath: string;
+    projectId: string;
+    argsPrefix: string[];
+    spawnProcess: (
+      command: string,
+      args: string[],
+      options: SpawnOptions,
+    ) => ChildProcess;
+  }): Promise<{
+    callTool(name: string): Promise<{ content: { text: string }[] }>;
+    close(): Promise<void>;
+  }>;
+};
 
 describe("agent_run_notify against the real Native addon", () => {
   it.each([
@@ -844,6 +1084,135 @@ describe("AgentRun recorder against the real Native addon", () => {
     expect(summaryPlain(rows[0].summary)).toBe("Second update");
   });
 
+  it("実 Native の create は、概要の出典の行を作らず、概要の印に実モデル名を残す", async () => {
+    const fixture = await openFixture();
+    const { native } = fixture;
+    const { entryId } = await createCodexEntryThroughMain(fixture, {
+      name: "実Nativeの概要",
+      summary: "要約",
+    });
+    const { rows: spanRows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT model FROM authorship_spans WHERE codex_entry_id = ?",
+        [entryId],
+        "all",
+      ),
+    ) as { rows: unknown[] };
+    expect(spanRows).toEqual([]);
+    const { rows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT summary FROM codex_entries WHERE id = ?",
+        [entryId],
+        "all",
+      ),
+    ) as { rows: { summary: string }[] };
+    const summaryDocument = JSON.parse(rows[0]!.summary) as {
+      content?: Array<{
+        content?: Array<{
+          text?: string;
+          marks?: Array<{ type?: string; attrs?: Record<string, unknown> }>;
+        }>;
+      }>;
+    };
+    const mark = summaryDocument.content?.[0]?.content?.[0]?.marks?.find(
+      (candidate) => candidate.type === "authorship",
+    );
+    expect(mark?.attrs).toMatchObject({ source: "ai", model: "gpt-test" });
+  });
+
+  it("画面の AI が作った項目の概要は、統計画面の集計で 1 回だけ数える", async () => {
+    const fixture = await openFixture({ projectId: "summary-attribution" });
+    const { projectId } = fixture.turn;
+    const { entryId, invoke } = await createCodexEntryThroughMain(fixture, {
+      name: "集計の項目",
+      summary: "要約の本文",
+    });
+    // 画面の読みは、preload の bridge を Main の handler に向けてそのまま動かす。
+    (globalThis as Record<string, unknown>).window = {
+      grimodex: { invoke },
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => true,
+    };
+    onTestFinished(() => {
+      delete (globalThis as Record<string, unknown>).window;
+    });
+    const { loadKnowledgeAttributionStats } = await renderer(
+      "@/features/attribution/projectStats",
+    );
+    const { loadKnowledgeSummaryAdjust } = await renderer(
+      "@/features/attribution/knowledgeSummaryRead",
+    );
+    const { mergeKnowledgeSummaryStats } = await renderer(
+      "@/features/attribution/knowledgeSummaryStats",
+    );
+
+    const knowledge = mergeKnowledgeSummaryStats(
+      await loadKnowledgeAttributionStats(projectId),
+      await loadKnowledgeSummaryAdjust(projectId),
+    );
+
+    expect(Object.keys(knowledge)).toEqual([`codex:${entryId}`]);
+    expect(knowledge[`codex:${entryId}`]).toMatchObject({
+      ai: 5,
+      total: 5,
+      modelBreakdown: { "gpt-test": 5 },
+    });
+  });
+
+  // MCP の binary を GRIMODEX_MCP_PATH で渡さない環境では飛ばす（CI は渡さない）。
+  // MCP の数え方は、CI では grimodex-mcp の共有の表の試験で確かめる。
+  it.skipIf(!process.env.GRIMODEX_MCP_PATH)(
+    "画面の AI が作った項目の概要は、MCP の全体集計で 1 回だけ数える（GRIMODEX_MCP_PATH が無いと飛ばす）",
+    async () => {
+      const fixture = await openFixture({ projectId: "summary-attribution" });
+      await createCodexEntryThroughMain(fixture, {
+        name: "集計の項目",
+        summary: "要約の本文",
+      });
+      const home = path.join(root!, "mcp-home");
+      await mkdir(home);
+      const specifier = "../scripts/product-journey-mcp-client.mjs";
+      const { launchProductJourneyMcpClient } = (await import(
+        /* @vite-ignore */ specifier
+      )) as McpClientModule;
+      const client = await launchProductJourneyMcpClient({
+        binaryPath: process.env.GRIMODEX_MCP_PATH!,
+        workspacePath: fixture.workspacePath,
+        projectId: fixture.turn.projectId,
+        argsPrefix: [
+          "--readonly",
+          "--profile-egress-file",
+          path.join(home, "profile-egress.json"),
+        ],
+        spawnProcess: (command, args, options) =>
+          spawn(command, args, {
+            ...options,
+            env: {
+              ...process.env,
+              HOME: home,
+              XDG_DATA_HOME: home,
+              APPDATA: home,
+              USERPROFILE: home,
+            },
+          }),
+      });
+      try {
+        const { content } = await client.callTool("get_attribution_report");
+        const report = JSON.parse(content[0]!.text) as {
+          total_char_count: number;
+          by_source: unknown[];
+        };
+        expect(report.by_source).toEqual([
+          { source: "ai", char_count: 5, span_count: 1 },
+        ]);
+        expect(report.total_char_count).toBe(5);
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it("opens and decides a recorded tool call through the real approval exchange", async () => {
     const { native, recorder, turn, runId, status } = await openFixture({
       toolInputDigest: agentToolInputDigest,
@@ -884,6 +1253,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     const controller = new AbortController();
     const exchange = createAgentApprovalExchange({
       port: recorder,
+      acquireWait: () => () => undefined,
       inputDigest: agentToolInputDigest,
       isPolicyAllowed: () => true,
       readTarget: () => target,
@@ -932,6 +1302,271 @@ describe("AgentRun recorder against the real Native addon", () => {
       await request;
     }
   });
+
+  it.each(
+    (["remove_event_relation", "apply_ai_tree_plan"] as const).flatMap(
+      (toolName) =>
+        (["rollback", "after"] as const).map((interruptAt) => ({
+          toolName,
+          interruptAt,
+        })),
+    ),
+  )(
+    "approved $toolName with memory off, settles after reopening (interrupted $interruptAt)",
+    async ({ toolName, interruptAt }) => {
+      const relation = toolName === "remove_event_relation";
+      const fixture = await openFixture({
+        route: "mastra",
+        projectId: randomUUID(),
+        toolInputDigest: agentToolInputDigest,
+        mastraMemoryEnabled: false,
+      });
+      const { native, recorder, turn, openResult, workspacePath, runId } =
+        fixture;
+      const { projectId, senderId } = turn;
+      const seedWrite = (id: string) =>
+        bindCanonicalAuthorityContext(
+          {
+            projectId,
+            requestId: `agent-tool:seed-${id}`,
+            sessionId: "seed-session",
+            executionId: `seed-execution-${id}`,
+            mainOwnedProvenanceId: `seed-provenance-${id}`,
+          },
+          "interactive-agent-command",
+        );
+      const causeId = "approval-cause";
+      const effectId = "approval-effect";
+      if (relation) {
+        for (const id of [causeId, effectId]) {
+          await native.agentEventCreate({
+            ...seedWrite(id),
+            eventId: id,
+            title: id,
+            startTime: 0,
+          });
+        }
+        await native.agentEventRelationAdd({
+          ...seedWrite("relation"),
+          causeEventId: causeId,
+          effectEventId: effectId,
+        });
+      }
+      const sceneId = "approval-scene";
+      if (!relation) {
+        // 人が作った題は AI の構成案で直せないので、AI が作った場面を用意する。
+        const scene = { id: sceneId, nodeType: "scene", title: "title" };
+        await native.aiTreePlanApply!({
+          ...seedWrite("scene"),
+          origin: "ai-apply",
+          eventUid: "approval-scene-create",
+          surface: "in-app-agent",
+          kind: "scaffold",
+          updatedAt: new Date().toISOString(),
+          model: turn.modelId,
+          traceId: "approval-scene-create",
+          creates: [
+            {
+              ...scene,
+              tempId: "tmp:scene",
+              parentId: null,
+              sortOrder: "a0",
+              synopsis: null,
+            },
+          ],
+          updates: [],
+          ops: [
+            {
+              op: "create",
+              tempId: "tmp:scene",
+              parentRef: null,
+              nodeType: "scene",
+              title: "title",
+              synopsis: null,
+              pos: {},
+            },
+          ],
+          redo: false,
+          originalTransactionId: null,
+          undoJournalId: null,
+        });
+      }
+      const sceneVersion = async () => {
+        const { rows } = JSON.parse(
+          await native.dbExecute(
+            "SELECT version FROM tree_nodes WHERE id = ?",
+            [sceneId],
+            "all",
+          ),
+        ) as { rows: { version: number }[] };
+        return rows[0]!.version;
+      };
+      const baseVersion = relation ? 0 : await sceneVersion();
+      const targetId = relation ? causeId : sceneId;
+      const modelInput: Record<string, unknown> = relation
+        ? { causeEventId: causeId, effectEventId: effectId }
+        : {
+            kind: "reorganize",
+            ops: [{ op: "rename", nodeId: sceneId, title: "approved title" }],
+          };
+
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const call = {
+        senderId,
+        projectId,
+        executionId: "write-execution",
+        toolCallId: "write-call",
+        toolName,
+        modelInput,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+      };
+      await recordToolCall(fixture, call, modelInput);
+      const run = recorder.resolveRun(call);
+      if (run.kind !== "recorded") throw new Error("expected a recorded Run");
+      const pending = deferred<AgentApprovalPendingInfo>();
+      const exchange = createMainAgentApprovalExchange(
+        {
+          backend: native,
+          profile,
+          identity: profile.issueCallerIdentity(senderId),
+          sender: { id: senderId, isDestroyed: () => false },
+          projectId,
+        },
+        {
+          port: recorder,
+          acquireWait: () => () => undefined,
+          onPending: pending.resolve,
+          setTimer: () => () => {},
+          newId: randomUUID,
+        },
+      );
+      const openApproval = await exchange.observeResponse(call);
+      if (!openApproval) throw new Error("承認対象を読み取れませんでした");
+      const controller = new AbortController();
+      const outcome = openApproval(run, controller.signal);
+      onTestFinished(async () => {
+        controller.abort();
+        await outcome;
+      });
+      const opened = await Promise.race([pending.promise, outcome]);
+      if (!("toolName" in opened))
+        throw new Error(`承認を開けませんでした (${opened.kind})`);
+      expect(
+        exchange.resolve({
+          senderId,
+          projectId,
+          interactionId: opened.interactionId,
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const approval = await outcome;
+      if (approval.kind !== "approved")
+        throw new Error(`expected approval, got ${approval.kind}`);
+      const { grant } = approval;
+
+      const command = relation
+        ? "agent_event_relation_remove"
+        : "ai_tree_plan_apply";
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId: grant.executionId,
+        toolCallId: call.toolCallId,
+      });
+      const context = {
+        projectId,
+        requestId,
+        sessionId: "writer-session",
+        origin: "ai-apply",
+        toolCallId: call.toolCallId,
+        executionId: grant.executionId,
+        chatMessageId: grant.chatMessageId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        agentAuthorityCapability: grant.capability,
+      };
+      const payload = relation
+        ? {
+            ...modelInput,
+            ...context,
+            eventUid: `${requestId}:event`,
+            originalTransactionId: null,
+            undoJournalId: null,
+          }
+        : {
+            ...modelInput,
+            ...context,
+            surface: "in-app-agent",
+            model: turn.modelId,
+            traceId: requestId,
+            redo: false,
+            updatedAt: new Date().toISOString(),
+            creates: [],
+            updates: [
+              {
+                id: sceneId,
+                baseVersion,
+                placement: null,
+                title: "approved title",
+              },
+            ],
+          };
+      const bound = await consumeAndBindAgentAuthorityCapability(
+        command,
+        payload,
+        senderId,
+        native,
+      );
+      if (!bound) throw new Error("expected a Main-bound write");
+      const write = () =>
+        NAPI_COMMANDS[command]!.run(
+          native,
+          { payload: bound },
+          { backend: native, shell: {} },
+        );
+      if (interruptAt === "rollback") {
+        // 承認の後に対象の版を進め、書き込みを版の不一致で取り消させる。
+        if (relation) {
+          await native.agentEventUpdate({
+            ...seedWrite("bump"),
+            eventId: causeId,
+            baseVersion: 1,
+            title: "bumped",
+          });
+        } else {
+          await native.treeNodePatch!(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                requestId: "approval-scene-bump",
+                sessionId: "author",
+                nodeId: sceneId,
+                baseVersion,
+                bumpVersion: true,
+                patch: { synopsis: "bumped" },
+                updatedAt: new Date().toISOString(),
+              },
+              "human-direct",
+            ),
+          );
+        }
+        await expect(write()).rejects.toThrow(/version/i);
+      } else {
+        await write();
+      }
+      // 書き込みの返信は記録器へ渡さず、workspace を閉じる。
+      expect(await readLedger(native, runId)).toEqual([
+        expect.objectContaining({ canonicalArgs: null }),
+      ]);
+      await checkReopenedWrite(
+        fixture,
+        toolName,
+        targetId,
+        interruptAt === "after",
+      );
+    },
+  );
 
   it.each([
     "allowed",
@@ -1016,6 +1651,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         },
         {
           port: recorder,
+          acquireWait: () => () => undefined,
           onPending: notify,
           newId: () => "tree-approval",
           setTimer: () => () => {},
@@ -1144,29 +1780,51 @@ describe("AgentRun recorder against the real Native addon", () => {
   it.each([
     {
       changeRelation: true,
+      memoryEnabled: true,
       outcome: "preserves the event when a child changes",
     },
-    { changeRelation: false, outcome: "deletes once and replays the receipt" },
+    {
+      changeRelation: false,
+      memoryEnabled: true,
+      outcome: "deletes once and replays the receipt",
+    },
     {
       interruptAt: "before",
+      memoryEnabled: true,
       outcome:
         "leaves the event intact when the workspace closes before dispatch",
     },
     {
       interruptAt: "rollback",
       changeRelation: true,
+      memoryEnabled: true,
       outcome: "keeps a rolled-back deletion unapplied after reopening",
     },
     {
       interruptAt: "after",
+      memoryEnabled: true,
       outcome:
         "retains proof of a committed deletion when the writer result is lost",
     },
+    {
+      interruptAt: "rollback",
+      changeRelation: true,
+      memoryEnabled: false,
+      outcome:
+        "with memory off, keeps a rolled-back deletion unapplied after reopening",
+    },
+    {
+      interruptAt: "after",
+      memoryEnabled: false,
+      outcome:
+        "with memory off, retains proof of a committed deletion when the writer result is lost",
+    },
   ])("approved delete_event $outcome", async (testCase) => {
-    const { changeRelation, interruptAt } = testCase;
+    const { changeRelation, interruptAt, memoryEnabled } = testCase;
     const fixture = await openFixture({
       route: interruptAt ? "mastra" : "legacy",
       toolInputDigest: agentToolInputDigest,
+      mastraMemoryEnabled: memoryEnabled,
     });
     const { native, recorder, turn, openResult, workspacePath } = fixture;
     const { projectId, senderId } = turn;
@@ -1240,6 +1898,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     });
     const exchange = createAgentApprovalExchange({
       port: recorder,
+      acquireWait: () => () => undefined,
       isPolicyAllowed: (request) =>
         isAgentToolPolicyAllowed(
           native,
@@ -1375,7 +2034,12 @@ describe("AgentRun recorder against the real Native addon", () => {
             /version conflict: relations/,
           );
         }
-        await checkReopenedDeletion(fixture, eventId, interruptAt === "after");
+        await checkReopenedDeletion(
+          fixture,
+          eventId,
+          interruptAt === "after",
+          memoryEnabled,
+        );
         return;
       }
       const state = async () =>
@@ -2419,13 +3083,19 @@ describe("AgentRun recorder against the real Native addon", () => {
             executionId,
             chatMessageId: turn.assistantMessageId,
             model: turn.modelId,
-            toolUses: ["", " \t", " padded", "padded ", "tool-call"].map(
-              (id) => ({
-                id,
-                name: "update_fixture",
-                input: { title: "Revised" },
-              }),
-            ),
+            toolUses: [
+              "",
+              " \t",
+              " padded",
+              "padded ",
+              "unreadable",
+              "tool-call",
+            ].map((id) => ({
+              id,
+              name: "update_fixture",
+              input: { title: "Revised" },
+              inputUnreadable: id === "unreadable",
+            })),
           }),
         ).toBe(result);
         expect(mark).toHaveBeenCalledOnce();
@@ -2451,6 +3121,44 @@ describe("AgentRun recorder against the real Native addon", () => {
       }
     },
   );
+
+  it("marks the Run before recording the readable calls of a response with an unreadable one", async () => {
+    const { native, recorder, turn, runId, status } = await openFixture();
+    const executionId = "execution";
+    const mark = vi.spyOn(native, "agentRunMarkNotResumable");
+    const append = vi.spyOn(native, "agentRunAppendToolCalls");
+    try {
+      expect(await status()).toMatchObject({ resumable: true });
+      expect(
+        await recorder.recordResponse({
+          ...turn,
+          executionId,
+          chatMessageId: turn.assistantMessageId,
+          model: turn.modelId,
+          toolUses: ["unreadable", "tool-call"].map((id) => ({
+            id,
+            name: "update_fixture",
+            input: { title: "Revised" },
+            inputUnreadable: id === "unreadable",
+          })),
+        }),
+      ).toBe("recorded");
+      expect(mark).toHaveBeenCalledOnce();
+      expect(mark.mock.invocationCallOrder[0]).toBeLessThan(
+        append.mock.invocationCallOrder[0]!,
+      );
+    } finally {
+      mark.mockRestore();
+      append.mockRestore();
+    }
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({ toolCallId: "tool-call", executionId }),
+    ]);
+    expect(await status()).toMatchObject({
+      resumable: false,
+      notResumableReason: "ledger_write_failed",
+    });
+  });
 
   it("interrupts active and incomplete finalizing Runs before a workspace switch", async () => {
     const { native, recorder, turn, status, startAnotherRun } =
@@ -2600,7 +3308,7 @@ it.each(
   async ({ entry, toolName, scenario }) => {
     const fixture = await openFixture({
       route: entry === "Mastra" ? "mastra" : "legacy",
-      // Mastra の開始はサンプルの default-project を拒む。
+      // 確定した default-project も使えるが、ここでは試験ごとに作品を分ける。
       projectId: randomUUID(),
       toolInputDigest: agentToolInputDigest,
     });
@@ -2630,6 +3338,8 @@ it.each(
         startTime: 0,
       });
     }
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const isSceneLink =
       toolName === "stamp_scene_event" || toolName === "unstamp_scene_event";
     const sceneId = "approval-scene";
@@ -2707,6 +3417,11 @@ it.each(
     ipc.getWindow.mockReturnValue(win);
     ipc.fromWebContents.mockReturnValue(win);
     const identity = profile.issueCallerIdentity(senderId);
+    const mainApproval =
+      entry === "Mastra" &&
+      (toolName === "remove_event_relation" || toolName === "delete_event")
+        ? mastraApprovalFixture()
+        : undefined;
     const fromApproval = scenario !== "通常の grant";
     const denied = scenario !== "承認" && fromApproval;
     const response: AgentWireResponse = {
@@ -2721,14 +3436,20 @@ it.each(
       stopReason: "tool_use",
     };
     let dispatched = false;
+    // 方針の読みは呼出しの順で分ける。Mastra の承認では、窓の先頭で開く前の確認（先）と消費時の再読（後）。
     const consumePolicyReads = vi.fn();
+    const openPolicyReads = vi.fn();
+    let postDispatchReads = 0;
     const dbExecute: NapiBackendLike["dbExecute"] = async (...args) => {
       const result = await native.dbExecute(...args);
       if (
         dispatched &&
         args[0] === "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1"
       ) {
-        consumePolicyReads(args[1]);
+        const isWindowStart =
+          mainApproval !== undefined && postDispatchReads === 0;
+        if (mainApproval !== undefined) postDispatchReads += 1;
+        (isWindowStart ? openPolicyReads : consumePolicyReads)(args[1]);
         if (scenario === "方針の読み取り中に workspace 切替") {
           profile.observeBackendEvent?.("workspace:opened", {
             path: path.join(workspacePath, "switched"),
@@ -2751,6 +3472,22 @@ it.each(
     });
 
     let issuedExecutionId: string | undefined;
+    const checkApproval = async (
+      approval: AgentApprovalBeginResult,
+      executionId: string,
+    ) => {
+      if (approval.kind !== "approved")
+        throw new Error(`承認が成立しませんでした (${approval.kind})`);
+      expect(await readLedger(native, runId)).toEqual([
+        expect.objectContaining({
+          executionId,
+          toolCallId,
+          capabilityState: "issued",
+          mainOwnedProvenanceId: approval.grant.mainOwnedProvenanceId,
+        }),
+      ]);
+      return approval.grant;
+    };
     const grantFor = async (executionId: string) => {
       issuedExecutionId = executionId;
       const call = {
@@ -2791,6 +3528,7 @@ it.each(
         { backend: native, profile, identity, sender, projectId },
         {
           port: recorder,
+          acquireWait: () => () => undefined,
           onPending: pending.resolve,
           setTimer: () => () => {},
           newId: randomUUID,
@@ -2815,17 +3553,7 @@ it.each(
           decision: "approved",
         }),
       ).toBe("accepted");
-      const approval = await outcome;
-      if (approval.kind !== "approved")
-        throw new Error(`承認が成立しませんでした (${approval.kind})`);
-      expect(await readLedger(native, runId)).toEqual([
-        expect.objectContaining({
-          executionId,
-          toolCallId,
-          capabilityState: "issued",
-          mainOwnedProvenanceId: approval.grant.mainOwnedProvenanceId,
-        }),
-      ]);
+      const grant = await checkApproval(await outcome, executionId);
       if (scenario === "承認後の方針変更") {
         const { rows: projects } = JSON.parse(
           await native.dbExecute(
@@ -2860,7 +3588,7 @@ it.each(
           ),
         );
       }
-      return approval.grant;
+      return grant;
     };
 
     const forged = { ...modelInput, expected: { forged: true } };
@@ -2876,14 +3604,36 @@ it.each(
             secrets: { resolveApiKeyForRequest: () => "fixture" },
             appVersion: "0.0.0-test",
             sendWriteCompleted: () => true,
-            issueWriteCapabilities: async (_senderId, args, modelResponse) => ({
-              ...modelResponse,
-              agentAuthorityCapabilities: {
-                [toolCallId]: await grantFor(args.auditContext!.executionId),
-              },
-            }),
+            sendQuestion: (_, question) => {
+              if (question.toolName !== HOLD_EVENT_STICKIES) return false;
+              queueMicrotask(
+                () =>
+                  void invoke(
+                    { sender },
+                    MASTRA_AGENT_TURN_ANSWER_COMMAND,
+                    screenAnswer(question),
+                  ),
+              );
+              return true;
+            },
+            approval: mainApproval && { ...mainApproval.approval, recorder },
+            issueWriteCapabilities: async (_senderId, args, modelResponse) =>
+              mainApproval
+                ? modelResponse
+                : {
+                    ...modelResponse,
+                    agentAuthorityCapabilities: {
+                      [toolCallId]: await grantFor(
+                        args.auditContext!.executionId,
+                      ),
+                    },
+                  },
             agentAuthorityRequestId,
-            bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+            bindWriteCapability: (...args) => {
+              // 交換中の方針確認とは別に、消費時の再読だけを数える。
+              dispatched = true;
+              return consumeAndBindAgentAuthorityCapability(...args);
+            },
             loadRuntime: async () => ({
               createMastraAgentRuntime: () => ({
                 async runTurn(input) {
@@ -2907,6 +3657,15 @@ it.each(
                   });
                   const handle = await input.audit.begin(prepared);
                   await input.audit.dispatched(handle);
+                  if (mainApproval) {
+                    // owner が応答を観測する前に実 Run の台帳に呼び出しを載せる。
+                    const executionId = handle.auditContext.executionId;
+                    await recordToolCall(
+                      fixture,
+                      { executionId, toolCallId, toolName },
+                      modelInput,
+                    );
+                  }
                   const reply = await input.send(
                     {
                       ...prepared,
@@ -2931,17 +3690,33 @@ it.each(
                   );
                   if (!binding)
                     throw new Error("Mastra の書き込みツールが見つかりません");
-                  dispatched = true;
+                  if (!mainApproval) dispatched = true;
                   const context = { toolCallId, signal: input.signal };
                   const result = await binding.execute(forged, context);
-                  const grant = reply.agentAuthorityCapabilities?.[toolCallId];
+                  let grant = reply.agentAuthorityCapabilities?.[toolCallId];
+                  if (mainApproval) {
+                    expect(grant).toBeUndefined();
+                    expect(mainApproval.begin).toHaveBeenCalledTimes(1);
+                    grant = await checkApproval(
+                      await mainApproval.begin.mock.results[0]!.value,
+                      handle.auditContext.executionId,
+                    );
+                    issuedExecutionId = grant.executionId;
+                  }
                   if (!grant) throw new Error("Missing Mastra write grant");
                   expect(JSON.parse(result.text)).toMatchObject({
                     undoJournalId: requestIdFor(grant.executionId),
                   });
                   await expect(
                     binding.execute(forged, context),
-                  ).rejects.toThrow(/WRITE_CAPABILITY_MISSING/);
+                  ).rejects.toThrow(
+                    // 削除した出来事は読んだ記録からも外すので、読みの案内で断る。
+                    toolName === "delete_event"
+                      ? /get_event_detail/
+                      : mainApproval
+                        ? AGENT_APPROVAL_FIXED_TEXT_LOCALES.ja.notOpened
+                        : /WRITE_CAPABILITY_MISSING/,
+                  );
                 },
               }),
             }),
@@ -3049,9 +3824,17 @@ it.each(
         { relationCount: denied ? 0 : 1, journalCount: denied ? 0 : 1 },
       ]);
     }
-    expect(consumePolicyReads).toHaveBeenCalledTimes(fromApproval ? 1 : 0);
-    if (fromApproval)
+    // Mastra の回で削除をもう一度呼ぶと、窓を開く前に読みの案内で断るので、方針は読まない。
+    const secondRead =
+      fromApproval && !(mainApproval && toolName === "delete_event");
+    expect(consumePolicyReads).toHaveBeenCalledTimes(secondRead ? 1 : 0);
+    if (secondRead)
       expect(consumePolicyReads).toHaveBeenCalledWith([projectId]);
+    // Mastra の承認（表示する窓がある）だけ、承認を開く前に一回の確認の読みがある。
+    const windowOpenRead = mainApproval !== undefined && scenario === "承認";
+    expect(openPolicyReads).toHaveBeenCalledTimes(windowOpenRead ? 1 : 0);
+    if (windowOpenRead)
+      expect(openPolicyReads).toHaveBeenCalledWith([projectId]);
     expect(mutation).toHaveBeenCalledTimes(denied ? 0 : 1);
     if (denied) return;
     const [payload] = mutation.mock.calls[0]!;
@@ -3085,6 +3868,16 @@ it.each(
 );
 
 describe("AgentRun approval port contract against Native", () => {
+  it("returns the next Run version on approval", async () => {
+    const { recorder, approval, pending } = await approvalFixture();
+    await recorder.openApproval(approval);
+    const decided = await recorder.decideApproval({
+      ...pending,
+      decision: "approved",
+    });
+    expect(decided.version).toBe(pending.expectedVersion + 1);
+  });
+
   it("stores a null resolution when an approval is superseded", async () => {
     const { native, recorder, runId, approval, pending } =
       await approvalFixture();

@@ -10,6 +10,8 @@ import {
   calcExportStats,
 } from "@/features/export/ExportTree";
 import type { ExportTreeState } from "@/features/export/ExportTree";
+import { SceneBodyRenderError } from "@/features/export/exportEngine";
+import { exportFailedText } from "@/features/export/exportFailedText";
 import type { TateChuYokoPolicy } from "@/features/editor/tateChuYokoPolicy";
 import { currentCodexMentionResolver } from "@/features/codex/mentionNameResolver";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -121,19 +123,37 @@ export function VivliostyleExportSection() {
   // プレビューはビルド実行中でも押せる（files は押下時点のスナップショット）。
   const canPreview = sceneCount > 0 && cliAvailable && sources !== null;
 
-  /** build / preview 共通の入力ファイル組み立て（呼出し時点のスナップショット）。 */
+  /**
+   * build / preview 共通の入力ファイル組み立て（呼出し時点のスナップショット）。
+   * 組めない時は、理由（場面の題名）を知らせて null。
+   */
   function assembleFiles() {
     if (!sources) return null;
-    const html = buildVivliostyleHtml({
-      nodes,
-      contentMap: sources.contentMap,
-      checkedIds: treeState.checkedIds,
-      projectTitle: sources.projectTitle,
-      projectLanguage: sources.projectLanguage,
-      // 縦中横の対象 run は執筆側の editor.tateChuYoko 設定に合わせる。
-      tateChuYokoPolicy: tateChuYokoPolicy as TateChuYokoPolicy,
-      resolveMentionName: currentCodexMentionResolver(),
-    });
+    let html: string;
+    try {
+      html = buildVivliostyleHtml({
+        nodes,
+        contentMap: sources.contentMap,
+        checkedIds: treeState.checkedIds,
+        projectTitle: sources.projectTitle,
+        projectLanguage: sources.projectLanguage,
+        // 縦中横の対象 run は執筆側の editor.tateChuYoko 設定に合わせる。
+        tateChuYokoPolicy: tateChuYokoPolicy as TateChuYokoPolicy,
+        resolveMentionName: currentCodexMentionResolver(),
+      });
+    } catch (err) {
+      const scene =
+        err instanceof SceneBodyRenderError
+          ? nodes.find((n) => n.id === err.sceneId)
+          : undefined;
+      toast.error(
+        exportFailedText(
+          t,
+          scene ? scene.title : d2aFailureText(err, String(err)),
+        ),
+      );
+      return null;
+    }
     return [
       { name: VIVLIOSTYLE_HTML_FILENAME, contents: html },
       {

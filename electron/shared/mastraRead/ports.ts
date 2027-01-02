@@ -216,6 +216,10 @@ export type CoreReadContext = Pick<
   CoreReadPorts,
   "getDb" | "getTreeState" | "body" | "countTokens"
 > & {
+  readonly visibleCodexNames?: (
+    projectId: string,
+    ids: readonly string[],
+  ) => Promise<ReadonlyMap<string, string>>;
   readonly native: Pick<
     CoreNativeReads,
     "fts" | "foreshadowOpen" | "foreshadowListWithLabels"
@@ -370,6 +374,11 @@ export interface CoreChronicleData {
   getCalendar(projectId: string): Promise<CalendarRow | null>;
 }
 
+/** 画面は従来の配列、Main の AI 読み取りは壊れた行の件数も返す。 */
+export type ChronicleAuthorOrderList =
+  | unknown[]
+  | { orders: unknown[]; skippedBroken: number };
+
 /**
  * The ports of the chronicle read tools. Its own type and not a widening of
  * `CoreReadContext`: those tools need no database and no body reader, and a
@@ -381,6 +390,8 @@ export type CoreChronicleReadContext = Pick<
   "getTreeState" | "countTokens" | "getUiLanguage"
 > & {
   readonly chronicle: CoreChronicleData;
+  /** 作者向けの応答は直接返さず、年表の道具で公開できる組に絞る。 */
+  listAuthorOrders?(projectId: string): Promise<ChronicleAuthorOrderList>;
   readonly resultTokenCap?: number;
 };
 

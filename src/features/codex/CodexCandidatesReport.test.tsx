@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
-import { render, screen, waitFor, cleanup } from "@testing-library/react";
+import { act, render, screen, waitFor, cleanup } from "@testing-library/react";
+import { toast } from "sonner";
+import en from "@/locales/en.json";
+import ja from "@/locales/ja.json";
 import userEvent from "@testing-library/user-event";
 
 const projectIdRef = vi.hoisted(() => ({ current: "p1" }));
@@ -35,7 +38,7 @@ vi.mock("./CodexStructureExtractDialog", () => ({
   ),
 }));
 vi.mock("sonner", () => ({
-  toast: { error: vi.fn(), success: vi.fn() },
+  toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() },
 }));
 
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -91,6 +94,60 @@ beforeEach(() => {
 });
 
 afterEach(() => cleanup());
+
+describe("CodexCandidatesReport: AI で評価", () => {
+  it("評価できる候補がない時の文言が日英にある", () => {
+    expect(ja.codex.candidates.judgeNothingToEvaluate).toBe(
+      "AI で評価できる候補がありません",
+    );
+    expect(en.codex.candidates.judgeNothingToEvaluate).toBe(
+      "There are no candidates to evaluate with AI",
+    );
+  });
+
+  async function startJudging() {
+    mockExtract.mockResolvedValue([candidate("港")]);
+    let finish!: () => void;
+    mockJudge.mockImplementationOnce(
+      (_candidates, _entries, options) =>
+        new Promise((resolve) => {
+          finish = () => {
+            options?.onNoSendableCandidates?.();
+            resolve(new Map());
+          };
+        }),
+    );
+    const user = userEvent.setup();
+    const { unmount } = render(<CodexCandidatesReport />);
+    await user.click(await screen.findByTestId("codex-candidates-toggle"));
+    const button = screen.getByTestId("codex-candidates-judge");
+    await user.click(button);
+    expect(button).toBeDisabled();
+    return { button, finish: () => act(async () => finish()), unmount };
+  }
+
+  it("評価できる候補がなければ一度だけ知らせ、ボタンを戻す", async () => {
+    const { button, finish } = await startJudging();
+    await finish();
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith(
+      ja.codex.candidates.judgeNothingToEvaluate,
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(button).toBeEnabled();
+  });
+
+  it.each(["作品の切替", "画面を閉じた"])(
+    "%s後は知らせない",
+    async (action) => {
+      const { finish, unmount } = await startJudging();
+      if (action === "作品の切替") projectIdRef.current = "p2";
+      else unmount();
+      await finish();
+      expect(toast.info).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+});
 
 describe("CodexCandidatesReport relational terms", () => {
   it("shows the alias button for an alias hint on a non-relational term but not on a relational one", async () => {

@@ -1,15 +1,15 @@
 {
   "version": "full-workload-allocation/1",
-  "registryDigest": "sha256:c59286b4823990b2344fc6e1fa57ac9ac44e4ed77a61b7bb4c313f5f7ff80a1d",
+  "registryDigest": "sha256:bcb060dc7b5658560a422b3f4cbb1b4d4b00d3436eb6f098f18ce01b243154c8",
   "maxParallelTasks": 1,
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "ebf999a5bacf46690829f01c4a1f4b728467eff91af6462ed5866ff535e7bd2d"
+      "sha256": "8cc204616de46e916f93f4032ebc2376a0515a91e58922a609c42b6df40f5c0c"
     },
     {
       "path": "scripts/local-ci-registry.json",
-      "sha256": "558f228e5ace2eb0197ab1bfa28d53be633e964755ff5533c33c1d15029fa254"
+      "sha256": "172862dab1b8957c914c0bdf7b8c4900bcf3a49d6aadc653d4b0fb08070d0e3a"
     },
     {
       "path": "scripts/local-ci-full-admission.mjs",
@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "d8ec3a997f45fe162ef475f00ab6e3f366c3d2b7e9cdb1e6e8251b711322c36a"
+      "sha256": "aeae45537c7e0c6f8aabb524fb4c818abfc225a2ce43613851e8cad3c93da0cf"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "8434c290bf87322eeb61f5758a6db39f9e94d1ee693de196452fb62825fd26b8"
+      "sha256": "f26ee4ecb4e24a1337548ed7fdefc8ada63237621c9f6163d8cf6a0aef9b1e1e"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -53,15 +53,15 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "2fcdb1f424480363fa206237059c0d9b623c8359a8e60cad1d19bfc4cac33298"
+      "sha256": "ba3c4bc1b5bf2909c43b37e43cc9895bc320ca042f22949c9284decb88640d00"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
-      "sha256": "627130901880af04db574489237c3d0841def2a378b75a03028094c55a8317ae"
+      "sha256": "69b17783f1cf932ce84dfbe1fb374705036fcf2a2894d0383170c675a3abdd06"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.lock",
-      "sha256": "62f69497bbac04f52bee51cabf14b42a33ab934eb4fe00794cf776e425a722b2"
+      "sha256": "fed1b40ab208009e5ca7072169f7de0ed213264bef968a6ba065f286cd2c4272"
     },
     {
       "path": "electron/native/grimodex-node/package.json",
@@ -101,7 +101,7 @@
     },
     {
       "path": "electron/scripts/product-journey-harness.mjs",
-      "sha256": "c0e0da632611f5e2491c2b53439f8a122952779bdc090a4749eaef6b573301b2"
+      "sha256": "7bae32315f3e3d2b9b3b9b5c538e36de4e74cff9bc2ae45b34da4ab8549d917a"
     },
     {
       "path": "electron/scripts/product-journey-catalog.mjs",
@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "b761d05490b6499e1e2f83856daabdf30f5da41f907c270315e9307ef53f9ac5"
+      "sha256": "59682708729903f1f941da9d4f7ad59466b5744d352ac4a16516647b2bd6e892"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",
@@ -4848,7 +4848,7 @@
     },
     {
       "id": "native.check",
-      "commandDigest": "f0ae25c9de59c36f4de1f672549f09419d0215dae2dd77b8b62aca8bebbadcf8",
+      "commandDigest": "bcb231b98d8fc45b49a105085e6919e42dbd1d818780ad4bf28ab59cb55a292a",
       "timeoutMs": 900000,
       "terms": [
         {
@@ -4911,7 +4911,7 @@
     },
     {
       "id": "native.clippy",
-      "commandDigest": "eb344c7df1d0a7c9b83e05f883961e599ee894d0dc5a82e729dc9a920f8dada0",
+      "commandDigest": "e444dfd3cf764b26de48365cb80c6cc5aa8a7ff4abed6867ac035a4ff60d4022",
       "timeoutMs": 900000,
       "terms": [
         {
@@ -4958,7 +4958,7 @@
     },
     {
       "id": "native.tests",
-      "commandDigest": "a05602569a6c53accecce4e730c607abdc4ea2d0e58f2fc313ac73849bccc9b2",
+      "commandDigest": "87ba28f608396eec6a20a166dc783befeb9d93cd71dd21cabd71c82321795850",
       "timeoutMs": 900000,
       "terms": [
         {

@@ -3,17 +3,15 @@ import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import {
-  englishPromptsPending,
-  ensurePromptsForLanguage,
-  getPromptCatalog,
-} from "@/prompts/index";
+import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { getProject } from "@/features/project/api";
-import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
-import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import {
+  aiAuditContextForOperation,
+  type AiOperationAuthority,
+} from "@/features/ai-audit/projectScope";
 
 export interface ProposeThreadsRequest {
   scenes: Array<{
@@ -112,6 +110,7 @@ export function isNewPlotThreadExtractionPipelinePreferred(): boolean {
  */
 export async function proposePlotThreads(
   req: ProposeThreadsRequest,
+  operation: AiOperationAuthority,
 ): Promise<PlotThreadProposal[]> {
   if (isNewPlotThreadExtractionPipelinePreferred()) return [];
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return [];
@@ -122,12 +121,13 @@ export async function proposePlotThreads(
 
   let lang = "ja";
   try {
-    const project = await getProject(useTreeStore.getState().projectId);
+    const project = await getProject(operation.projectId);
     lang = project?.language ?? "ja";
   } catch {
     // ignore — 既定 ja
   }
 
+  await ensurePromptsForLanguage(lang);
   const sceneTexts = nonEmpty
     .map(
       (s) =>
@@ -143,7 +143,6 @@ export async function proposePlotThreads(
     .getState()
     .get("aiPrompt.custom.plotThread", "");
 
-  if (englishPromptsPending(lang)) await ensurePromptsForLanguage(lang);
   const prompt = getPromptCatalog(
     lang,
   ).plotThread.buildProposePlotThreadsPrompt({
@@ -156,7 +155,7 @@ export async function proposePlotThreads(
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+      ...aiAuditContextForOperation(operation, "plot_thread_propose"),
       pathId: "plot_thread_propose",
     },
     undefined,
@@ -168,6 +167,7 @@ export async function proposePlotThreads(
     ov.endpointId,
   );
   void recordAiUsage({
+    projectId: operation.projectId,
     surface: "plot_thread_extract",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

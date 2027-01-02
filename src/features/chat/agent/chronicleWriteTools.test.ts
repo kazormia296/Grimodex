@@ -4,6 +4,17 @@ import i18next from "@/lib/i18n";
 import { IpcInvokeError } from "@/lib/tauri";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
+const codexVisibility = vi.hoisted(() => ({
+  canResolveCodexEntry: vi.fn(
+    async (
+      _projectId: string,
+      _sceneId: string | null | undefined,
+      id: string,
+    ) => id !== "hidden" && id !== "missing",
+  ),
+}));
+vi.mock("./codexEntryReadContext", () => codexVisibility);
+
 const m = vi.hoisted(() => ({
   agentCreateEvent: vi.fn(async (_input: Record<string, unknown>) => ({
     id: "e-new",
@@ -20,9 +31,10 @@ const m = vi.hoisted(() => ({
 vi.mock("@/features/agent-writes/event", () => m);
 
 // write-by-id は現在 project の出来事を対象にする。
+const treeState = vi.hoisted(() => ({ projectId: "p1" as string | null }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
-    getState: () => ({ projectId: "p1", nodes: [], activeSceneId: "s1" }),
+    getState: () => ({ ...treeState, nodes: [], activeSceneId: "s1" }),
   },
 }));
 const apiMock = vi.hoisted(() => ({
@@ -80,6 +92,10 @@ import { invalidateChronicleToolCache } from "./chronicleToolCache";
 
 beforeEach(() => {
   for (const fn of Object.values(m)) fn.mockClear();
+  codexVisibility.canResolveCodexEntry.mockClear();
+  codexVisibility.canResolveCodexEntry.mockImplementation(
+    async (_projectId, _sceneId, id) => id !== "hidden" && id !== "missing",
+  );
   apiMock.listEvents.mockClear();
   apiMock.listSceneEventsForProject.mockClear();
   // ターン内共有キャッシュをテスト間で持ち越さない（runAgentLoop の毎ターン破棄相当）。
@@ -87,22 +103,69 @@ beforeEach(() => {
 });
 
 describe("createEventTool", () => {
+  // 引数の欄が空・null で届いた呼び出しも {} になる。必須の引数が無いので、ここで断る。
   it("title 必須", async () => {
     const r = await createEventTool({});
     expect(r.error).toBe("title is required");
     expect(m.agentCreateEvent).not.toHaveBeenCalled();
   });
 
+  it.each([{}, { startGranularity: "none", endGranularity: "none" }])(
+    "日付なしなら確度も省略して作成できる: %j",
+    async (fields) => {
+      const result = await createEventTool(
+        { title: "未定", ...fields },
+        "create",
+      );
+      expect(result.error).toBeUndefined();
+      expect(m.agentCreateEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          startTime: null,
+          endTime: null,
+          precision: "unknown",
+          ...fields,
+        }),
+      );
+    },
+  );
+
+  it("日付ありで確度を省略したら exact で作成する", async () => {
+    const input = { title: "到着", startTime: 0 };
+    const result = await createEventTool(input, "create");
+    expect(result.error).toBeUndefined();
+    expect(m.agentCreateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ ...input, precision: "exact" }),
+    );
+  });
+
+  it("日付なしでも明示した確度を変えない", async () => {
+    await createEventTool({ title: "未定", precision: "exact" }, "create");
+    expect(m.agentCreateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ precision: "exact" }),
+    );
+  });
+
   it.each([
-    [{ title: "dated" }, CHRONICLE_EVENT_DATE_REQUIRED],
-    [{ title: "dated", startTime: 1 }, "precision is required"],
+    [
+      { title: "undated", startGranularity: "day" },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+    [{ title: "undated", endTime: 1 }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [
+      { title: "undated", endGranularity: "day" },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+    [{ title: "undated", startMinute: 0 }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [{ title: "undated", endMinute: 0 }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [{ title: "undated", precision: "certain" }, "precision"],
+    [{ title: "dated", startTime: 1, precision: null }, "precision"],
     [
       { title: "dated", startTime: "1", precision: "exact" },
       CHRONICLE_EVENT_DATE_REQUIRED,
     ],
     [
       { title: "dated", startTime: 1, precision: "certain" },
-      "precision is required",
+      "precision must be one of",
     ],
     [
       {
@@ -113,10 +176,60 @@ describe("createEventTool", () => {
       },
       CHRONICLE_EVENT_DATE_REQUIRED,
     ],
-  ])("必須日時・確度と粒度を検証する: %j", async (input, error) => {
+  ])("日時・確度と粒度の整合を検証する: %j", async (input, error) => {
     const result = await createEventTool(input);
     expect(result.error).toContain(error);
     expect(m.agentCreateEvent).not.toHaveBeenCalled();
+  });
+
+  it.each(["primaryCodexId", "locationCodexId", "participantCodexIds"])(
+    "hidden %s は Entry not found で拒否する",
+    async (field) => {
+      const params = {
+        title: "戴冠",
+        startTime: 12,
+        precision: "exact",
+        [field]: field === "participantCodexIds" ? ["hidden"] : "hidden",
+      };
+      const hidden = await createEventTool(params, "hidden-create-request");
+      const missing = await createEventTool(
+        {
+          ...params,
+          [field]: field === "participantCodexIds" ? ["missing"] : "missing",
+        },
+        "missing-create-request",
+      );
+      expect(hidden.error).toBe("Entry not found");
+      expect(hidden.error).toBe(missing.error);
+      expect(m.agentCreateEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("codex ID を付けない create_event は、project が無くても従来どおり通す", async () => {
+    treeState.projectId = null;
+    try {
+      const result = await createEventTool(
+        { title: "戴冠", startTime: 12, precision: "exact" },
+        "no-project-create-request",
+      );
+      expect(result.error).toBeUndefined();
+      expect(m.agentCreateEvent).toHaveBeenCalled();
+    } finally {
+      treeState.projectId = "p1";
+    }
+  });
+
+  it("見える codex ID は create_event で使える", async () => {
+    await createEventTool(
+      {
+        title: "戴冠",
+        startTime: 12,
+        precision: "exact",
+        primaryCodexId: "visible",
+      },
+      "visible-create-request",
+    );
+    expect(m.agentCreateEvent).toHaveBeenCalled();
   });
 
   it("入力を parse して agentCreateEvent を呼び id を返す", async () => {
@@ -170,14 +283,13 @@ describe("createEventTool", () => {
     expect(m.agentCreateEvent.mock.calls[0]?.[0]).not.toHaveProperty("secret");
   });
 
-  it("不正 kind は generic に丸める", async () => {
-    await createEventTool(
+  it("不正 kind は書く前に断る", async () => {
+    const result = await createEventTool(
       { title: "x", kind: "bogus", startTime: 1, precision: "exact" },
       "event-invalid-kind-request",
     );
-    expect(m.agentCreateEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "generic" }),
-    );
+    expect(result.error).toBe("kind must be one of: generic, birth, death");
+    expect(m.agentCreateEvent).not.toHaveBeenCalled();
   });
 
   it("agentCreateEvent の例外は error として返す（throw しない）", async () => {
@@ -219,6 +331,78 @@ describe("update/delete", () => {
   });
 
   it.each([
+    ["title", "string"],
+    ["note", "string"],
+    ["kind", "string"],
+    ["primaryCodexId", "string"],
+    ["locationCodexId", "string"],
+    ["endTime", "number"],
+    ["startMinute", "number"],
+    ["endMinute", "number"],
+    ["startGranularity", "string"],
+    ["endGranularity", "string"],
+    ["precision", "string"],
+    ["revealSceneId", "string"],
+  ])(
+    "update_event は %s が null なら他の変更も書かない",
+    async (field, type) => {
+      const result = await updateEventTool(
+        {
+          eventId: "e1",
+          [field]: null,
+          [field === "title" ? "note" : "title"]: "変更",
+        },
+        "event-update-request",
+      );
+      expect(result.error).toBe(
+        `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+      );
+      expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("update_event は null だけの更新でも入力順によらず最初の欄を返す", async () => {
+    const result = await updateEventTool(
+      { eventId: "e1", locationCodexId: null, primaryCodexId: null },
+      "event-update-request",
+    );
+    expect(result.error).toBe(
+      "invalid args `primaryCodexId` for command `agent_event_update`: expected a string",
+    );
+    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ primaryCodexId: "", locationCodexId: "" }, "", ""],
+    [{}, undefined, undefined],
+    [{ primaryCodexId: "c1", locationCodexId: "l1" }, "c1", "l1"],
+  ])(
+    "update_event は視点人物と場所の消去と未指定を区別する: %j",
+    async (refs, primaryCodexId, locationCodexId) => {
+      await updateEventTool({ eventId: "e1", ...refs }, "event-update-request");
+      expect(m.agentUpdateEvent.mock.calls[0]?.[0]).toMatchObject({
+        primaryCodexId,
+        locationCodexId,
+      });
+    },
+  );
+
+  it("update_event は作者の視点人物の解除を拒まれたら権限エラーを返す", async () => {
+    const denial =
+      "NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field";
+    m.agentUpdateEvent.mockRejectedValueOnce(new Error(denial));
+    const result = await updateEventTool(
+      { eventId: "e1", primaryCodexId: "" },
+      "event-update-request",
+    );
+    expect(m.agentUpdateEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ eventId: "e1", primaryCodexId: "" }),
+      { requestId: "event-update-request" },
+    );
+    expect(result.error).toBe(denial);
+  });
+
+  it.each([
     [{ eventId: "e1", startTime: null }, CHRONICLE_EVENT_DATE_REQUIRED],
     [
       { eventId: "e1", startGranularity: "none" },
@@ -230,6 +414,26 @@ describe("update/delete", () => {
     expect(result.error).toContain(error);
     expect(m.agentUpdateEvent).not.toHaveBeenCalled();
   });
+  it("update_event は hidden codex ID を missing と同じ文で拒否し visible ID を許可する", async () => {
+    const hidden = await updateEventTool(
+      { eventId: "e1", locationCodexId: "hidden" },
+      "hidden-update-request",
+    );
+    const missing = await updateEventTool(
+      { eventId: "e1", locationCodexId: "missing" },
+      "missing-update-request",
+    );
+    expect(hidden.error).toBe("Entry not found");
+    expect(hidden.error).toBe(missing.error);
+    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+
+    await updateEventTool(
+      { eventId: "e1", locationCodexId: "visible" },
+      "visible-update-request",
+    );
+    expect(m.agentUpdateEvent).toHaveBeenCalled();
+  });
+
   it("project 内 event lookup で得た version を CAS base に渡す", async () => {
     await updateEventTool(
       { eventId: "e1", title: "updated" },
@@ -349,6 +553,26 @@ describe("scene stamp/unstamp", () => {
 });
 
 describe("participants / relations", () => {
+  it("hidden participants use the missing-ID message while visible IDs pass", async () => {
+    const hidden = await setEventParticipantsTool(
+      { eventId: "e1", codexEntryIds: ["hidden"] },
+      "hidden-participants-request",
+    );
+    const missing = await setEventParticipantsTool(
+      { eventId: "e1", codexEntryIds: ["missing"] },
+      "missing-participants-request",
+    );
+    expect(hidden.error).toBe("Entry not found");
+    expect(hidden.error).toBe(missing.error);
+    expect(m.agentSetEventParticipants).not.toHaveBeenCalled();
+
+    await setEventParticipantsTool(
+      { eventId: "e1", codexEntryIds: ["visible"] },
+      "visible-participants-request",
+    );
+    expect(m.agentSetEventParticipants).toHaveBeenCalled();
+  });
+
   it("set_event_participants allows a secret event by id", async () => {
     await setEventParticipantsTool(
       {

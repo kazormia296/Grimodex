@@ -8,13 +8,13 @@ import {
   vi,
 } from "vitest";
 import initSqlJs, { type Database } from "sql.js";
-import type { MastraAgentTurnStartRequest } from "@/../electron/shared/mastraAgentTurnWire";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   cancelMastraAgentTurn,
   startMastraAgentTurn,
 } from "@/lib/mastraAgentTurn";
+import { holdEventStickies } from "./mastraWriteCompletion";
 
 const mock = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -26,6 +26,26 @@ const mock = vi.hoisted(() => ({
   foreshadow: vi.fn(),
   snippet: vi.fn(),
   subscribe: vi.fn(),
+  executeTool: vi.fn(),
+  chronicleTool: vi.fn(),
+  legacyWrite: vi.fn(),
+  stickies: vi.fn(),
+}));
+vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
+  createOwnerStickyMemory: mock.stickies,
+}));
+vi.mock("@/features/chat/agent/toolExecutors", () => ({
+  executeTool: mock.executeTool,
+}));
+vi.mock("@/features/chat/agent/chronicleWriteTools", () => ({
+  createEventTool: mock.chronicleTool,
+  updateEventTool: mock.chronicleTool,
+  deleteEventTool: mock.chronicleTool,
+  stampSceneEventTool: mock.chronicleTool,
+  unstampSceneEventTool: mock.chronicleTool,
+  setEventParticipantsTool: mock.chronicleTool,
+  addEventRelationTool: mock.chronicleTool,
+  removeEventRelationTool: mock.chronicleTool,
 }));
 vi.mock("@/lib/shell", () => ({ isElectron: () => true }));
 vi.mock("@/lib/tauri", () => ({
@@ -42,21 +62,36 @@ vi.mock("@/features/timelapse/recorder", () => ({
 }));
 vi.mock("@/features/agent-writes/event", () => ({
   projectChronicleWrite: mock.project,
+  agentCreateEvent: mock.legacyWrite,
+  agentUpdateEvent: mock.legacyWrite,
+  agentDeleteEvent: mock.legacyWrite,
+  agentLinkSceneEvent: mock.legacyWrite,
+  agentUnlinkSceneEvent: mock.legacyWrite,
+  agentSetEventParticipants: mock.legacyWrite,
+  agentAddEventRelation: mock.legacyWrite,
+  agentRemoveEventRelation: mock.legacyWrite,
 }));
 
 vi.mock("@/features/agent-writes/codex", () => ({
   projectCodexWrite: mock.codex,
+  agentCreateCodexEntry: mock.legacyWrite,
+  agentUpdateCodexEntry: mock.legacyWrite,
 }));
 vi.mock("@/features/agent-writes/foreshadow", () => ({
   projectMastraForeshadowWrite: mock.foreshadow,
+  agentCreateForeshadow: mock.legacyWrite,
+  agentUpdateForeshadow: mock.legacyWrite,
 }));
 vi.mock("@/features/agent-writes/snippet", () => ({
   projectSnippetWrite: mock.snippet,
+  agentCreateSnippet: mock.legacyWrite,
 }));
-const request: Omit<MastraAgentTurnStartRequest, "writerSessionId"> = {
+const request: Parameters<typeof startMastraAgentTurn>[0] = {
   turnId: "8f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a",
   projectId: "p",
+  projectLoaded: true,
   chatSessionId: "session",
+  sessionVisible: true,
   chatMessageId: "m",
   userMessageId: "user",
   currentSceneId: null,
@@ -126,6 +161,12 @@ const cases = [
   ["event.relation_remove", "agent_event_relation_remove", "Update"],
 ];
 
+const receiptTypes: Record<string, [domain: string, entityKind: string]> = {
+  entry: ["codex", "codex_entry"],
+  tree: ["grid", "tree_batch"],
+  prose: ["prose", "prose_staging"],
+};
+
 function insertReceipt(
   id: string,
   op = "event.update",
@@ -135,8 +176,8 @@ function insertReceipt(
   fields: readonly string[] = [],
   resultVersion = 1,
 ) {
-  const domain = op.startsWith("entry.") ? "codex" : op.split(".")[0];
-  const kind = domain === "codex" ? "codex_entry" : domain;
+  const prefix = op.split(".")[0];
+  const [domain, kind] = receiptTypes[prefix] ?? [prefix, prefix];
   database.run("INSERT INTO undo_journal VALUES (?,?,?,?,?,?,?)", [
     id,
     project,
@@ -159,6 +200,17 @@ function insertReceipt(
       fields,
     }),
   ]);
+}
+
+/** 外から終わらせる待ち。 */
+function pending() {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 function deliver(id: string) {
@@ -226,6 +278,36 @@ afterEach(() => {
 });
 
 describe("Mastra の完了通知", () => {
+  it("Main の書込み13種は重複通知でも投影だけを行い、画面で再実行しない", async () => {
+    const operations = [
+      ...cases.map(([op]) => op),
+      "entry.create",
+      "entry.update",
+      "foreshadow.create",
+      "foreshadow.update",
+      "snippet.create",
+    ];
+    for (const op of operations) insertReceipt(op, op);
+    onStart = () => {
+      for (const op of operations) {
+        deliver(op);
+        deliver(op);
+      }
+    };
+    await expect(startMastraAgentTurn(request)).resolves.toMatchObject({
+      kind: "completed",
+    });
+    expect(mock.project).toHaveBeenCalledTimes(8);
+    expect(mock.codex).toHaveBeenCalledTimes(2);
+    expect(mock.foreshadow).toHaveBeenCalledTimes(2);
+    expect(mock.snippet).toHaveBeenCalledOnce();
+    expect(mock.executeTool).not.toHaveBeenCalled();
+    expect(mock.chronicleTool).not.toHaveBeenCalled();
+    expect(mock.legacyWrite).not.toHaveBeenCalled();
+    const commands = mock.invoke.mock.calls.map(([command]) => command);
+    expect(commands).not.toContainEqual(expect.stringMatching(/^agent_/));
+  });
+
   it("開始窓の全8操作を順に1度ずつ反映して、終了後の通知は捨てる", async () => {
     for (const [op] of cases) insertReceipt(op, op);
     onStart = () => {
@@ -241,9 +323,91 @@ describe("Mastra の完了通知", () => {
         command,
         { entityId: "target", undoJournalId: op },
         "chronicle.agentHistory" + label,
+        false,
+        undefined,
       ]),
     );
     expect(mock.remove).toHaveBeenCalledOnce();
+  });
+
+  it("削除の前に控えた付箋を、その出来事の削除の反映にだけ渡す", async () => {
+    const order: string[] = [];
+    const memory = {
+      capture: vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        order.push("控えた");
+      }),
+    };
+    mock.stickies.mockReturnValue(memory);
+    const hold = (turnId: string, eventId: string) =>
+      holdEventStickies(turnId, "p", eventId);
+    await expect(hold(request.turnId, "target")).rejects.toThrow();
+
+    insertReceipt("edit", "event.update");
+    insertReceipt("gone", "event.delete");
+    const held = pending();
+    nativeEnd = held.promise;
+    onStart = () => {
+      void hold(request.turnId, "target").then(() => {
+        order.push("知らせた");
+        deliver("edit");
+        deliver("gone");
+        held.resolve();
+      }, held.reject);
+    };
+    await startMastraAgentTurn(request);
+    expect(order).toEqual(["控えた", "知らせた"]);
+    expect(mock.stickies).toHaveBeenCalledExactlyOnceWith("p");
+    expect(memory.capture).toHaveBeenCalledExactlyOnceWith("target", [
+      { kind: "chronicle-event", id: "target" },
+    ]);
+    expect(mock.project.mock.calls.map((call) => call[4])).toEqual([
+      undefined,
+      memory,
+    ]);
+    // 回が終われば捨て、別の回にも渡さない。
+    await expect(hold(request.turnId, "target")).rejects.toThrow();
+  });
+
+  it("遅れて終わる前の控えは、やり直した控えを置き換えない", async () => {
+    const slow = pending();
+    const first = { capture: () => slow.promise };
+    const second = { capture: async () => {} };
+    mock.stickies.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    insertReceipt("gone", "event.delete");
+    const held = pending();
+    nativeEnd = held.promise;
+    onStart = () => {
+      void (async () => {
+        const late = holdEventStickies(request.turnId, "p", "target");
+        await holdEventStickies(request.turnId, "p", "target");
+        slow.resolve();
+        await late;
+        deliver("gone");
+      })().then(held.resolve, held.reject);
+    };
+    await startMastraAgentTurn(request);
+    expect(mock.project).toHaveBeenCalledOnce();
+    expect(mock.project.mock.calls[0]![4]).toBe(second);
+  });
+
+  it("別の出来事や別の回のために控えた付箋は渡さない", async () => {
+    mock.stickies.mockReturnValue({ capture: async () => {} });
+    insertReceipt("gone", "event.delete");
+    const held = pending();
+    nativeEnd = held.promise;
+    onStart = () => {
+      void (async () => {
+        await holdEventStickies(request.turnId, "p", "other");
+        await expect(
+          holdEventStickies("other-turn", "p", "target"),
+        ).rejects.toThrow();
+        deliver("gone");
+      })().then(held.resolve, held.reject);
+    };
+    await startMastraAgentTurn(request);
+    expect(mock.project).toHaveBeenCalledOnce();
+    expect(mock.project.mock.calls[0]![4]).toBeUndefined();
   });
 
   it("renderer 自身が処理する構成変更と本文提案だけでは通知を購読しない", async () => {
@@ -254,6 +418,23 @@ describe("Mastra の完了通知", () => {
     });
     expect(mock.listen).not.toHaveBeenCalled();
     expect(mock.project).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["apply_ai_tree_plan", "tree.aiScaffold"],
+    ["apply_ai_tree_plan", "tree.aiReorganize"],
+    ["propose_scene_body", "prose.propose"],
+  ] as const)("購読中も %s の %s を再投影しない", async (tool, op) => {
+    // 本文提案には通常の完了通知がないため、照合可能な履歴と通知を模擬する。
+    insertReceipt("renderer", op);
+    onRead = vi.fn();
+    onStart = () => deliver("renderer");
+    await startMastraAgentTurn({ ...request, tools: ["update_event", tool] });
+    expect(onRead).toHaveBeenCalledOnce();
+    expect(mock.project).not.toHaveBeenCalled();
+    expect(mock.codex).not.toHaveBeenCalled();
+    expect(mock.foreshadow).not.toHaveBeenCalled();
+    expect(mock.snippet).not.toHaveBeenCalled();
   });
 
   it("作成の完了は、作成が書いた版を projectCodexWrite の writtenVersion へ渡す", async () => {
@@ -472,6 +653,8 @@ describe("Mastra の完了通知", () => {
       "agent_event_update",
       { entityId: "target", undoJournalId: "valid" },
       "chronicle.agentHistoryUpdate",
+      false,
+      undefined,
     );
   });
 
@@ -501,6 +684,8 @@ describe("Mastra の完了通知", () => {
       "agent_event_update",
       { entityId: "target", undoJournalId: "committed" },
       "chronicle.agentHistoryUpdate",
+      false,
+      undefined,
     );
   });
 

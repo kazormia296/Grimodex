@@ -1,4 +1,16 @@
 import { db } from "@/db/client";
+import { toast } from "sonner";
+import {
+  getCurrentProjectId,
+  getProjectRevision,
+} from "@/application/project/currentProjectAuthority";
+import { flushQuiescenceParticipantsForScopes } from "@/application/lifecycle/quiescenceParticipants";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+  runAuthoritativeMutation,
+} from "@/features/concurrency/mutationAuthority";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import {
   mapBoards,
   mapNodePositions,
@@ -32,7 +44,6 @@ import type {
   MapNodePositionRecord,
   ColorByAxis,
 } from "./types";
-import { DEFAULT_SHOW } from "./types";
 import { DEFAULT_PALETTE_ID, DEFAULT_COLOR_SLOT } from "@/lib/stickyPalettes";
 import { seedAuthorshipMarksJson } from "@/features/attribution/seedAuthorshipMarks";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
@@ -40,6 +51,7 @@ import { computeDocDiff, type BodyDiff } from "@/features/timelapse/bodyDiff";
 import { invoke } from "@/lib/tauri";
 import i18next from "@/lib/i18n";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
 import {
   createCanonicalHistoryWriteLease,
@@ -70,7 +82,7 @@ export function recordMapEvent(
   });
 }
 
-export { DEFAULT_SHOW } from "./types";
+export { DEFAULT_SHOW, parseShowConfig } from "./types";
 
 type MapRowTable =
   | typeof mapBoards
@@ -137,15 +149,6 @@ export function createMapHistoryWriteLease(
     originalTransactionId: receipt.maintenanceTransactionId,
     undoJournalId,
   });
-}
-
-export function parseShowConfig(json: string): ShowFlags {
-  try {
-    const parsed = JSON.parse(json) as Partial<ShowFlags>;
-    return { ...DEFAULT_SHOW, ...parsed };
-  } catch {
-    return { ...DEFAULT_SHOW };
-  }
 }
 
 export function serializeShowConfig(show: ShowFlags): string {
@@ -283,8 +286,167 @@ export async function renameBoard(
   );
 }
 
-export async function deleteBoard(id: string): Promise<void> {
-  await db.delete(mapBoards).where(eq(mapBoards.id, id));
+interface CaptureReceipt extends CanonicalWriteReceipt {
+  captured: string;
+  skippedCount: number;
+  missingEdgeCount: number;
+  branchFailed: boolean;
+}
+
+export interface MapDeletion {
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+}
+
+async function deleteMapRows(
+  boardId: string | undefined,
+  stickyIds: string[],
+  positionIds: string[],
+): Promise<MapDeletion> {
+  const projectId = getCurrentProjectId();
+  const revision = getProjectRevision();
+  const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+  const whole = !stickyIds.length && !positionIds.length;
+  const check = () => {
+    if (
+      !isCurrentMutationAuthority(authority) ||
+      getProjectRevision() !== revision
+    )
+      throw new Error("version conflict: Map project changed");
+  };
+  const write = async (context: CanonicalWriteContext, captured?: string) => {
+    check();
+    const result = await runAuthoritativeMutation(authority, async () => {
+      if (!boardId) {
+        const table = stickyIds.length ? mapStickies : mapNodePositions;
+        const [row] = await db
+          .select({ boardId: table.boardId })
+          .from(table)
+          .where(eq(table.id, stickyIds[0] ?? positionIds[0]));
+        if (!row) throw new Error("version conflict: Map target missing");
+        boardId = row.boardId;
+      }
+      if (context.origin !== "undo") {
+        const ids = whole
+          ? (
+              await db
+                .select({ id: mapStickies.id })
+                .from(mapStickies)
+                .where(eq(mapStickies.boardId, boardId))
+            ).map((s) => s.id)
+          : stickyIds;
+        const positions = db
+          .select({ id: mapNodePositions.id })
+          .from(mapNodePositions)
+          .where(
+            or(
+              inArray(mapNodePositions.stickyId, ids),
+              inArray(mapNodePositions.id, positionIds),
+            ),
+          );
+        const edges = await db
+          .select({ id: mapEdges.id })
+          .from(mapEdges)
+          .where(
+            whole
+              ? eq(mapEdges.boardId, boardId)
+              : or(
+                  inArray(mapEdges.fromPositionId, positions),
+                  inArray(mapEdges.toPositionId, positions),
+                ),
+          );
+        try {
+          await flushQuiescenceParticipantsForScopes([
+            ...ids.map((entityId) => ({ kind: "map-sticky", entityId })),
+            ...edges.flatMap(({ id }) =>
+              ["forwardLabel", "backwardLabel"].map((field) => ({
+                kind: "map-edge-label",
+                entityId: `map-edge-label:user:${id}:${field}`,
+              })),
+            ),
+          ]);
+        } catch {
+          toast.error(i18next.t("map.history.draftFlushFailed"));
+          throw Object.assign(
+            new Error("version conflict: Map draft flush failed"),
+            {
+              historyNoticeHandled: true,
+              mapDraftFlushFailed: true,
+            },
+          );
+        }
+      }
+      check();
+      return invoke<CaptureReceipt>("map_write_bundle", {
+        payload: {
+          ...context,
+          projectId,
+          boardId,
+          kind:
+            context.origin === "undo" ? "restore-capture" : "delete-capture",
+          ...(captured === undefined
+            ? {
+                targetType: whole ? "board" : "selection",
+                stickyIds,
+                positionIds,
+              }
+            : { captured }),
+        },
+      });
+    });
+    check();
+    if (result.status === "stale")
+      throw new Error("version conflict: Map write suspended");
+    return result.value;
+  };
+  const first = await write(createMapWriteContext());
+  if (!first.captured) throw new Error("Map capture unavailable");
+  const undo = createMapHistoryWriteLease("undo", first);
+  const redo = createMapHistoryWriteLease("redo", first);
+  return {
+    async undo() {
+      const { skippedCount, missingEdgeCount, branchFailed } = await write(
+        undo.acquire(),
+        first.captured,
+      );
+      undo.committed();
+      if (missingEdgeCount)
+        toast.warning(
+          i18next.t("map.toast.aiBranchConnectionsMissing", {
+            count: missingEdgeCount,
+          }),
+        );
+      if (skippedCount > missingEdgeCount) {
+        const notify = branchFailed ? toast.error : toast.warning;
+        notify(i18next.t("snapshot.restoreError"), {
+          description: i18next.t("trashBin.count", {
+            count: skippedCount - missingEdgeCount,
+          }),
+        });
+      }
+    },
+    async redo() {
+      try {
+        await write(redo.acquire(), first.captured);
+        redo.committed();
+      } catch (error) {
+        if (
+          stickyIds.length &&
+          isVersionConflictError(error) &&
+          error instanceof Error &&
+          !("historyNoticeHandled" in error)
+        ) {
+          toast.error(i18next.t("map.history.stickyRedoDeleteBlocked"));
+          Object.assign(error, { historyNoticeHandled: true });
+        }
+        throw error;
+      }
+    },
+  };
+}
+
+export function deleteBoard(id: string): Promise<MapDeletion> {
+  return deleteMapRows(id, [], []);
 }
 
 export type BoardEntityCounts = {
@@ -595,9 +757,13 @@ export async function setNodePinned(
   return updateNodePosition(positionId, { pinned: pinned ? 1 : 0 });
 }
 
-export async function deleteNodePosition(id: string): Promise<void> {
-  await db.delete(mapNodePositions).where(eq(mapNodePositions.id, id));
-  recordMapEvent("position.delete", id, {});
+export function deleteNodePosition(
+  id: string | string[],
+  boardId?: string,
+): Promise<MapDeletion> {
+  const ids = typeof id === "string" ? [id] : id;
+  if (!ids.length) throw new Error("Map position selection is empty");
+  return deleteMapRows(boardId, [], ids);
 }
 
 // ── Stickies ───────────────────────────────────────────────────────────────
@@ -634,6 +800,26 @@ export function extractPreviewText(bodyJson: string): string {
 
 export async function listStickies(boardId: string): Promise<MapSticky[]> {
   return db.select().from(mapStickies).where(eq(mapStickies.boardId, boardId));
+}
+
+/** 付箋の作品の印（span）の行。ゴミ箱の控えに入れるため、削除の前に読む。 */
+export async function listStickyAuthorshipSpans(stickyId: string) {
+  const rows = await db
+    .select({
+      source: authorshipSpans.source,
+      fromPos: authorshipSpans.fromPos,
+      toPos: authorshipSpans.toPos,
+      model: authorshipSpans.model,
+      timestamp: authorshipSpans.timestamp,
+      chatMsgId: authorshipSpans.chatMsgId,
+      traceId: authorshipSpans.traceId,
+    })
+    .from(authorshipSpans)
+    .where(eq(authorshipSpans.stickyId, stickyId));
+  return rows.map((row) => ({
+    ...row,
+    source: row.source as "human" | "ai" | "unknown",
+  }));
 }
 
 export async function getSticky(id: string): Promise<MapSticky | undefined> {
@@ -746,9 +932,11 @@ export async function deleteStickyRow(id: string, guard?: SQL): Promise<void> {
   await db.delete(mapStickies).where(and(eq(mapStickies.id, id), guard));
 }
 
-export async function deleteSticky(id: string): Promise<void> {
-  await deleteStickyRow(id);
-  recordMapEvent("sticky.delete", id, {});
+export function deleteSticky(
+  id: string,
+  boardId?: string,
+): Promise<MapDeletion> {
+  return deleteMapRows(boardId, [id], []);
 }
 
 /**
@@ -977,6 +1165,7 @@ export async function promoteSticky(
     },
   });
   if (targetType === "codex") {
+    scheduleMentionBackfill(options.projectId);
     scheduleImeExportRefresh(options.projectId);
   }
 
@@ -1689,6 +1878,7 @@ export async function promoteFrame(
       updatedAt: now,
     },
   });
+  scheduleMentionBackfill(options.projectId);
   scheduleImeExportRefresh(options.projectId);
 
   return { newEntityId: codexId };

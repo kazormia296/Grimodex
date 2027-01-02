@@ -23,10 +23,16 @@ import {
   codexPhaseDetailOverrides,
   codexTypes,
 } from "@/db/schema";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
-import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
+import {
+  discardDetachedDrafts,
+  latestDetachedDraft,
+} from "@/hooks/detachedDrafts";
 import {
   discardAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
@@ -44,6 +50,10 @@ import { usePhaseStore } from "../phaseStore";
 import { DetailsSection } from "./DetailsSection";
 import { DetailsTab } from "./DetailsTab";
 import * as detailValueSave from "./useDetailValueSave";
+
+vi.mock("@/features/concurrency/externalWriteCodexFanOut", () => ({
+  fanOutCodexChanges: vi.fn(),
+}));
 
 const sqlite = process.getBuiltinModule("node:sqlite");
 const entry = {
@@ -174,10 +184,9 @@ beforeEach(() => {
     db.exec(`CREATE TABLE ${getTableName(table)} (${columns.join(",")})`);
   }
   for (const item of [entry, otherEntry]) {
-    db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(
-      item.id,
-      item.projectId,
-    );
+    db.prepare(
+      "INSERT INTO codex_entries (id, project_id, type) VALUES (?, ?, ?)",
+    ).run(item.id, item.projectId, item.type);
   }
   db.prepare(
     `INSERT INTO codex_detail_definitions
@@ -289,6 +298,152 @@ const expectedSaveFailure = expect.objectContaining({
   failures: expect.arrayContaining([
     expect.objectContaining({ stage: "autosave" }),
   ]),
+});
+
+function notify(
+  opType = "phase.update",
+  entityType = "phase",
+  entityId = phaseId,
+  valueId?: string,
+) {
+  registerExternalWriteProjectors({
+    reloadForeshadows: vi.fn(),
+    bumpChronicleRevision: vi.fn(),
+    reloadPlotThreads: vi.fn(),
+    reloadLabels: vi.fn(),
+    reloadProjects: vi.fn(),
+  });
+  const event = {
+    id: 1,
+    sequence: 1,
+    timestamp: 1,
+    projectId: entry.projectId,
+    sessionId: "other",
+    eventUid: opType,
+    domain: "codex",
+    opType,
+    entityType,
+    entityId,
+    sceneId: null,
+    payload: "{}",
+    prevHash: "0",
+    hash: "1",
+  };
+  // 値の保存では、値の行とその持ち主への通知がこの順で届く。
+  const events = valueId
+    ? [
+        {
+          ...event,
+          eventUid: "detail.value.upsert",
+          opType: "detail.value.upsert",
+          entityType: "detail",
+          entityId: valueId,
+        },
+        { ...event, id: 2, sequence: 2 },
+      ]
+    : [event];
+  return act(() => processExternalEventsForTest(events, entry.projectId));
+}
+
+it("段階の通知で隣だけ変われば上書きの入力を残し、新しい版で一度だけ保存する", async () => {
+  seedNeighbor();
+  await mountDetails();
+  typeValue();
+  externalWrite(remote, neighborId);
+  await notify();
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeNull();
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([2]);
+  expect(savedValue()).toBe(local);
+  expect(savedValue(neighborId)).toBe(remote);
+});
+
+it("段階の通知で編集中の上書きだけに帯を出し、一度の保持で保存する", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite();
+  await notify("phase.update", "phase", otherPhase);
+  expect(banner()).toBeNull();
+  await notify();
+  expect(banner()).toBeInTheDocument();
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+  await choose("keep");
+  expect(savedValue()).toBe(local);
+  expect(banner()).toBeNull();
+});
+
+it("定義の通知で上書きの名前だけ変われば帯を出さずに表示を更新する", async () => {
+  await mountDetails();
+  typeValue();
+  db.exec("UPDATE codex_detail_definitions SET name = '話し方'");
+  await notify("detail.definition.update", "detail", fieldId);
+  expect(screen.getByText("話し方")).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeNull();
+  await blur();
+  expect(savedValue()).toBe(local);
+});
+
+it.each([original, null])(
+  "段階の通知で上書きが消えれば入力と帯を残す（元の値: %s）",
+  async (value) => {
+    if (value === null) externalWrite(null);
+    await mountDetails(value ?? "");
+    typeValue();
+    db.exec("DELETE FROM codex_phase_detail_overrides");
+    bumpVersion();
+    await notify();
+    expect(input()).toHaveValue(local);
+    expect(banner()).toBeInTheDocument();
+    await blur();
+    expect(mutate).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["phase.delete", "phase", phaseId, "codex_entry_phases"],
+  ["entry.delete", "codex_entry", entry.id, "codex_entries"],
+])("%s で上書きの親が消えたら入力と帯を残す", async (op, kind, id, table) => {
+  await mountDetails();
+  typeValue();
+  db.exec(`DELETE FROM ${table}`);
+  await notify(op, kind, id);
+  expect(input()).toHaveValue(local);
+  expect(banner()).toBeInTheDocument();
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+});
+
+it("上書きの比較中の blur は保存せず、新しい通知と前後した古い変更は採用しない", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite();
+  const list = phaseApi.listDetailOverridesByPhase;
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const delayed = vi
+    .spyOn(phaseApi, "listDetailOverridesByPhase")
+    .mockImplementationOnce(async (id) => {
+      const result = await list(id);
+      await gate;
+      return result;
+    });
+  await notify();
+  expect(delayed).toHaveBeenCalledWith(phaseId);
+  await blur();
+  expect(mutate).not.toHaveBeenCalled();
+  expect(banner()).toBeNull();
+  externalWrite(original);
+  await notify();
+  await act(async () => finish());
+  expect(banner()).toBeNull();
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([3]);
+  expect(savedValue()).toBe(local);
 });
 
 it("033-1: 版が土台と同じでも対象欄の DB の値が変わっていれば書かない", async () => {
@@ -555,6 +710,51 @@ async function conflict() {
   expect(banner()).toBeInTheDocument();
 }
 
+async function mountWithValues() {
+  seedNeighbor();
+  const insert = db.prepare(
+    "INSERT INTO codex_detail_values (id, entry_id, definition_id, version) VALUES (?, ?, ?, 1)",
+  );
+  insert.run("value-a", entry.id, fieldId);
+  insert.run("value-b", entry.id, neighborId);
+  return mountDetails();
+}
+
+async function releaseAfterNotification(valueId?: string) {
+  await conflict();
+  const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
+  const held = holdConflict(key);
+  if (valueId) await notify("entry.update", "codex_entry", entry.id, valueId);
+  else await notify();
+  expect(mutate).not.toHaveBeenCalled();
+  return act(() => held.release());
+}
+
+it("上書きの保持中に同じ項目の別の欄の値が届いても取りやめない", async () => {
+  await mountWithValues();
+  expect(await releaseAfterNotification("value-b")).toBe(true);
+  expect(banner()).toBeNull();
+});
+
+it.each([
+  ["同じ欄の値", "value-a"],
+  ["未登録の値", "unknown"],
+  ["段階", undefined],
+])("上書きの保持中に%sの通知が届くと取りやめる", async (_, valueId) => {
+  await mountWithValues();
+  expect(await releaseAfterNotification(valueId)).toBe(false);
+  expect(banner()).toBeInTheDocument();
+});
+
+it("閉じた画面でだけ読んだ値の通知は上書きの保持を取りやめる", async () => {
+  const view = await mountWithValues();
+  view.unmount();
+  db.exec("DELETE FROM codex_detail_values");
+  await mountDetails();
+  expect(await releaseAfterNotification("value-b")).toBe(false);
+  expect(banner()).toBeInTheDocument();
+});
+
 it("同じ欄の競合では直下の帯を出し、打ち足しや流しでも書き直さない", async () => {
   await mountDetails();
   await conflict();
@@ -690,6 +890,7 @@ it.each(["段階", "項目"])(
     await usePhaseStore.getState().loadPhasesForEntry(otherEntry.id);
     const view = await mountDetails();
     await conflict();
+    const errors = vi.spyOn(toast, "error");
     view.rerender(
       <PhaseDetails
         item={target === "段階" ? entry : otherEntry}
@@ -698,6 +899,7 @@ it.each(["段階", "項目"])(
     );
     expect(await screen.findByTestId(fieldTestId())).toHaveValue(original);
     expect(banner()).not.toBeInTheDocument();
+    expect(errors).not.toHaveBeenCalled();
     view.rerender(<PhaseDetails />);
     // 欄の初回描画ではなく、退避した下書きが戻った描画を待つ。
     await waitFor(() => {
@@ -751,7 +953,7 @@ it("選択の上書きも競合し、保持と再読み込みを選べる", asyn
   expect(await saveOutcome()).toBeUndefined();
 });
 
-it("欄の競合を項目・場面の守りに数えず、保持は段階の帯と要約の下書きを残す", async () => {
+async function mountDetailsTab() {
   const scene = {
     id: sceneId,
     projectId: entry.projectId,
@@ -773,6 +975,46 @@ it("欄の競合を項目・場面の守りに数えず、保持は段階の帯�
     />,
   );
   await screen.findByTestId(fieldTestId());
+}
+
+it.each(["通常", "比較中"])(
+  "DetailsTab で外から段階が消えると上書きの未保存入力を退避して知らせる（%s）",
+  async (timing) => {
+    const { default: i18next } = await import("i18next");
+    await mountDetailsTab();
+    const errors = vi.spyOn(toast, "error");
+    typeValue();
+    db.exec(
+      "DELETE FROM codex_phase_detail_overrides; DELETE FROM codex_entry_phases",
+    );
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const readPhase = vi.spyOn(phaseApi, "getPhase");
+    if (timing === "比較中") {
+      readPhase.mockReturnValueOnce(gate.then(() => undefined));
+    }
+    await notify("phase.delete");
+    expect(readPhase).toHaveBeenCalledWith(phaseId);
+    expect(screen.queryByTestId(fieldTestId())).toBeNull();
+    expect(screen.queryByTestId(bannerId)).toBeNull();
+    const draft = latestDetachedDraft(
+      `codex:${entry.id}:override:${phaseId}:${fieldId}`,
+    );
+    expect(draft?.status()).toBe("unsaved");
+    expect(draft?.read().value).toMatchObject({ value: local });
+    expect(errors).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("codex.detail.editConflict"),
+    );
+    await act(async () => finish());
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(mutate).not.toHaveBeenCalled();
+  },
+);
+
+it("欄の競合を項目・場面の守りに数えず、保持は段階の帯と要約の下書きを残す", async () => {
+  await mountDetailsTab();
   await conflict();
   expect(hasExternalEditConflictForId(entry.id)).toBe(false);
   expect(hasExternalEditConflictForKind("tree", { includeLegacy: true })).toBe(
@@ -816,4 +1058,252 @@ it("競合でない失敗は通知して下書きを残し、次の流しで再�
   expect(savedValue()).toBe(local);
   expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
   expect(mutate).toHaveBeenCalledTimes(2);
+});
+
+async function keepErrors() {
+  const notify = vi.spyOn(toast, "error");
+  try {
+    await choose("keep");
+    return [...notify.mock.calls];
+  } finally {
+    notify.mockRestore();
+  }
+}
+
+async function expectKeepInterrupted(
+  expected: string | null | undefined,
+  writes = 0,
+) {
+  const { default: i18next } = await import("i18next");
+  const { externalDocumentStateKey } =
+    await import("@/features/concurrency/externalWriteStore");
+  const key = useExternalWriteStore.getState().conflicts[0].documentKey!;
+  const before = mutate.mock.calls.length;
+  const errors = await keepErrors();
+  expect(mutate).toHaveBeenCalledTimes(before + writes);
+  expect(savedValue()).toBe(expected);
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(errors).toEqual([
+    [
+      i18next.t("externalWrite.conflictBody"),
+      { id: `keep-interrupted:${externalDocumentStateKey(key)}` },
+    ],
+  ]);
+}
+
+async function expectKeepSaved() {
+  const before = mutate.mock.calls.length;
+  expect(await keepErrors()).toEqual([]);
+  expect(mutate).toHaveBeenCalledTimes(before + 1);
+  expect(savedValue()).toBe(local);
+  expect(banner()).not.toBeInTheDocument();
+}
+
+it("帯の後に段階の欄が空文字から null に変わると保持を止め、押し直すと保存する", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite("");
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  externalWrite(null);
+  await expectKeepInterrupted(null);
+  await expectKeepSaved();
+});
+
+it("自動保存の競合時に段階を読めなければ土台と同じ値でも保持を止める", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite(original);
+  const readPhase = phaseApi.getPhase;
+  vi.spyOn(phaseApi, "getPhase")
+    .mockImplementationOnce(readPhase)
+    .mockRejectedValueOnce(new Error("読み取り失敗"));
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  await expectKeepInterrupted(original);
+  await expectKeepSaved();
+});
+
+it.each(["変更なし", "変更あり"])(
+  "段階の欄を開き直して保持すると退避した値と比べる（%s）",
+  async (change) => {
+    const view = await mountDetails();
+    await conflict();
+    view.unmount();
+    await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+    render(<PhaseDetails />);
+    await waitFor(() => expect(banner()).toBeInTheDocument());
+    expect(input()).toHaveValue(local);
+    if (change === "変更あり") {
+      externalWrite("開き直した後の値");
+      await expectKeepInterrupted("開き直した後の値");
+    }
+    await expectKeepSaved();
+  },
+);
+
+it("保持の書き込み中に段階の欄が変わると通知し、押し直すと保存する", async () => {
+  await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite("保持中の値");
+    return persist(payload);
+  });
+  await expectKeepInterrupted("保持中の値", 1);
+  await expectKeepSaved();
+});
+
+it("保持の競合後に段階を読み直せなければ次の保持で欄の変化を確かめる", async () => {
+  await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite("保持中の値");
+    const readPhase = phaseApi.getPhase;
+    vi.spyOn(phaseApi, "getPhase")
+      .mockImplementationOnce(readPhase)
+      .mockRejectedValueOnce(new Error("読み直し失敗"));
+    return persist(payload);
+  });
+  await expectKeepInterrupted("保持中の値", 1);
+  await expectKeepInterrupted("保持中の値");
+  await expectKeepSaved();
+});
+
+it("保持で段階を読めなければ保存失敗だけを通知し、押し直すと保存する", async () => {
+  const { default: i18next } = await import("i18next");
+  await mountDetails();
+  await conflict();
+  const reason = "保持の読み取り失敗";
+  vi.spyOn(phaseApi, "getPhase").mockRejectedValueOnce(new Error(reason));
+  expect(await keepErrors()).toEqual([
+    [i18next.t("autoSave.failed", { reason })],
+  ]);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(savedValue()).toBe(remote);
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("保持中に続けて段階の欄が変わると毎回通知し、変わらなくなると保存する", async () => {
+  await mountDetails();
+  await conflict();
+  for (const value of ["途中の値", "最後の値"]) {
+    mutate.mockImplementationOnce((payload) => {
+      externalWrite(value);
+      return persist(payload);
+    });
+    await expectKeepInterrupted(value, 1);
+  }
+  await expectKeepSaved();
+});
+
+it("段階の保持の書き込みが競合以外で失敗しても押し直すと保存する", async () => {
+  const { default: i18next } = await import("i18next");
+  await mountDetails();
+  await conflict();
+  mutate.mockReturnValueOnce({ ok: false, error: "書き込み失敗" });
+  const errors = await keepErrors();
+  expect(errors.map(([message]) => message)).not.toContain(
+    i18next.t("externalWrite.conflictBody"),
+  );
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedValue()).toBe(remote);
+  expect(banner()).toBeInTheDocument();
+  await expectKeepSaved();
+});
+
+it("帯の後に段階の要約だけが変わると保持は新しい版で保存する", async () => {
+  await mountDetails();
+  await conflict();
+  db.prepare(
+    "UPDATE codex_entry_phases SET summary_override = ?, version = version + 1 WHERE id = ?",
+  ).run("外の要約", phaseId);
+  await expectKeepSaved();
+  expect(mutate.mock.lastCall?.[0].baseVersion).toBe(3);
+  expect(savedPhase().summary_override).toBe("外の要約");
+});
+
+it("保持の読みで明示の空の段階の行が消えると、値が同じでも書かずに止め、押し直すと保存する", async () => {
+  await mountDetails();
+  typeValue();
+  externalWrite(null);
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  db.prepare(
+    "DELETE FROM codex_phase_detail_overrides WHERE phase_id = ? AND definition_id = ?",
+  ).run(phaseId, fieldId);
+  bumpVersion();
+  await expectKeepInterrupted(undefined);
+  await expectKeepSaved();
+});
+
+it("保持の読みで行が消えてから明示の空の行が戻ると、値が同じでも書かずに止め、押し直すと保存する", async () => {
+  db.prepare(
+    "UPDATE codex_phase_detail_overrides SET value = NULL WHERE phase_id = ? AND definition_id = ?",
+  ).run(phaseId, fieldId);
+  await mountDetails("");
+  typeValue();
+  db.prepare(
+    "DELETE FROM codex_phase_detail_overrides WHERE phase_id = ? AND definition_id = ?",
+  ).run(phaseId, fieldId);
+  bumpVersion();
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  db.prepare("INSERT INTO codex_phase_detail_overrides VALUES (?, ?, ?)").run(
+    phaseId,
+    fieldId,
+    null,
+  );
+  bumpVersion();
+  await expectKeepInterrupted(null);
+  await expectKeepSaved();
+});
+
+it("保持の書き込み中の打ち足しが競合以外で失敗しても、押し直しは変更なしとして止めず保存する", async () => {
+  const { default: i18next } = await import("i18next");
+  await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    typeValue("打ち足し");
+    return persist(payload);
+  });
+  mutate.mockReturnValueOnce({ ok: false, error: "書き込み失敗" });
+  const errors = await keepErrors();
+  // 押し直しは、最初の押下の処理（ボタンの処理中の解除）が終わってから行う。
+  await waitFor(() => expect(actionButton("keep")).toBeEnabled());
+  expect(errors.map(([message]) => message)).not.toContain(
+    i18next.t("externalWrite.conflictBody"),
+  );
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(savedValue()).toBe(local);
+  expect(banner()).toBeInTheDocument();
+  const before = mutate.mock.calls.length;
+  expect(await keepErrors()).toEqual([]);
+  expect(mutate).toHaveBeenCalledTimes(before + 1);
+  expect(savedValue()).toBe("打ち足し");
+  expect(banner()).not.toBeInTheDocument();
+});
+
+it("保持の競合後の読み直し中に段階の欄が外れると、競合の通知を出さずに止める", async () => {
+  const { default: i18next } = await import("i18next");
+  const view = await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite("保持中の値");
+    const readPhase = phaseApi.getPhase;
+    vi.spyOn(phaseApi, "getPhase")
+      .mockImplementationOnce(readPhase)
+      .mockImplementationOnce(async (id) => {
+        view.unmount();
+        return readPhase(id);
+      });
+    return persist(payload);
+  });
+  const errors = await keepErrors();
+  expect(errors.map(([message]) => message)).not.toContain(
+    i18next.t("externalWrite.conflictBody"),
+  );
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedValue()).toBe("保持中の値");
 });

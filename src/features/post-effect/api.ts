@@ -3,6 +3,7 @@
  * 命名は設計書 §Tauri コマンド（想定）に合わせる。
  */
 
+import i18next from "i18next";
 import { invoke, listen } from "@/lib/tauri";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -64,6 +65,7 @@ export async function startPostEffectRun(
 async function invokePostEffectStart(
   command: "start_post_effect_run" | "start_post_effect_run_multi",
   req: StartPostEffectRunRequest | StartPostEffectRunMultiRequest,
+  canDispatch?: PostEffectRunCallbacks["canDispatch"],
 ): Promise<StartPostEffectRunResult> {
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   if (!workspaceIdentity) {
@@ -71,11 +73,23 @@ async function invokePostEffectStart(
       "POST_EFFECT_WORKSPACE_UNAVAILABLE: no renderer workspace identity",
     );
   }
-  const result = await invoke<StartPostEffectRunResult>(command, {
-    expectedWorkspacePath: workspaceIdentity.path,
-    args: req,
-  });
+  const args = { expectedWorkspacePath: workspaceIdentity.path, args: req };
+  // beforeStart の非同期処理の後と、IPC キューを出る瞬間の両方で照合する。
+  const allow = canDispatch && (() => canDispatch(req.project_id));
+  if (allow && !allow()) throw new DOMException("", "AbortError");
+  const result = allow
+    ? await invoke<StartPostEffectRunResult | null>(command, args, {
+        allow,
+        cancelledValue: null,
+      })
+    : await invoke<StartPostEffectRunResult>(command, args);
+  if (result === null) throw new DOMException("", "AbortError");
   if (!isCurrentWorkspaceIdentity(workspaceIdentity)) {
+    if (allow && !result.from_cache) {
+      void abortPostEffectRun(result.run_id, req.project_id).catch(
+        () => undefined,
+      );
+    }
     throw new Error(
       "POST_EFFECT_WORKSPACE_CHANGED: renderer workspace changed during start",
     );
@@ -239,16 +253,28 @@ export async function onPostEffectPartial(
   return listen<PostEffectPartialEvent>("post_effect:partial", handler);
 }
 
+function localizeSendDeadline(message: string): string {
+  return message.replace(/\bsend_deadline_exceeded\b/g, () =>
+    i18next.t("kouetsu.progressToast.sendDeadlineExceeded"),
+  );
+}
+
 export async function onPostEffectDone(
   handler: (e: PostEffectDoneEvent) => void,
 ) {
-  return listen<PostEffectDoneEvent>("post_effect:done", handler);
+  return listen<PostEffectDoneEvent>("post_effect:done", (e) => {
+    const summary = e.summary && localizeSendDeadline(e.summary);
+    handler(summary === e.summary ? e : { ...e, summary });
+  });
 }
 
 export async function onPostEffectError(
   handler: (e: PostEffectErrorEvent) => void,
 ) {
-  return listen<PostEffectErrorEvent>("post_effect:error", handler);
+  return listen<PostEffectErrorEvent>("post_effect:error", (e) => {
+    const error = localizeSendDeadline(e.error);
+    handler(error === e.error ? e : { ...e, error });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +282,8 @@ export async function onPostEffectError(
 // ---------------------------------------------------------------------------
 
 export interface PostEffectRunCallbacks {
+  /** renderer 内だけの同期判定。起動要求の DTO には含めない。 */
+  canDispatch?: (projectId: string) => boolean;
   /** Last async guard before the backend start request is dispatched. */
   beforeStart?: () => void | Promise<void>;
   onProgress?: (e: PostEffectProgressEvent) => void;
@@ -284,7 +312,9 @@ export async function runPostEffect(
   req: StartPostEffectRunRequest,
   callbacks: PostEffectRunCallbacks,
 ): Promise<{ runId: string; cleanup: () => void }> {
-  return runPostEffectInternal(callbacks, () => startPostEffectRun(req), {
+  const start = () =>
+    invokePostEffectStart("start_post_effect_run", req, callbacks.canDispatch);
+  return runPostEffectInternal(callbacks, start, {
     projectId: req.project_id,
     effectType: req.effect_type,
     scopeType: req.scope_type,
@@ -303,7 +333,13 @@ export async function runPostEffectMulti(
   req: StartPostEffectRunMultiRequest,
   callbacks: PostEffectRunCallbacks,
 ): Promise<{ runId: string; cleanup: () => void }> {
-  return runPostEffectInternal(callbacks, () => startPostEffectRunMulti(req), {
+  const start = () =>
+    invokePostEffectStart(
+      "start_post_effect_run_multi",
+      req,
+      callbacks.canDispatch,
+    );
+  return runPostEffectInternal(callbacks, start, {
     projectId: req.project_id,
     effectType: req.effect_type,
     scopeType: req.scope_type,

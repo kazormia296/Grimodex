@@ -1,9 +1,55 @@
+import { createHash } from "node:crypto";
 import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
+import { AGENT_APPROVAL_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
+import {
+  isMastraRefusedApprovalArgs,
+  MASTRA_APPROVAL_TOOLS,
+} from "../shared/mastraRefusedApprovalArgs.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
 
 /** Main-owned list; renderer tool classifications never authorize this set. */
 export const AGENT_APPROVAL_PROTECTED_TOOLS: ReadonlySet<string> =
   new Set<string>(AGENT_APPROVAL_PROTECTED_TOOL_NAMES);
+
+export { MASTRA_APPROVAL_TOOLS };
+export type { MastraRefusedApprovalArgs } from "../shared/mastraRefusedApprovalArgs.js";
+
+export function mastraApprovalArgsTooLarge(
+  name: string,
+  input: unknown,
+): boolean {
+  if (!MASTRA_APPROVAL_TOOLS.has(name)) return false;
+  // N-API は絶対値が 2^53 を超える整数を f64 で渡す。serde_json の .0 と指数表記で増える分も見込む。
+  let extraBytes = 0;
+  const json = JSON.stringify(input, (_, value: unknown) => {
+    if (typeof value === "number") {
+      const n = Math.abs(value);
+      if (n > 2 ** 53 && n < 1e21)
+        extraBytes +=
+          n < 1e16
+            ? 2
+            : Math.max(0, n.toExponential().length - String(n).length);
+    }
+    return value;
+  });
+  return (
+    Buffer.byteLength(json, "utf8") + extraBytes >
+    AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES
+  );
+}
+
+/** Native は失敗の文も JSON の照合値で保存する。印だけでは固定文に戻さない。 */
+export function recalledMastraApprovalError(call: Record<string, unknown>) {
+  const { toolName, state, args, errorText } = call;
+  if (state !== "output-error" || !isMastraRefusedApprovalArgs(toolName, args))
+    return;
+  return Object.values(AGENT_APPROVAL_FIXED_TEXT_LOCALES).find(
+    ({ tooLarge }) =>
+      errorText ===
+      `sha256:${createHash("sha256").update(JSON.stringify(tooLarge)).digest("hex")}`,
+  )?.tooLarge;
+}
 
 export const AGENT_APPROVAL_VERSIONED_TOOLS: ReadonlySet<string> = new Set([
   "update_codex_entry",
@@ -59,7 +105,10 @@ export function agentApprovalExpectedKind(
   }
 }
 
-function hasFields(value: unknown, fields: readonly string[]): boolean {
+function hasFields(
+  value: unknown,
+  fields: readonly string[],
+): value is Record<string, unknown> {
   return (
     value !== null &&
     typeof value === "object" &&
@@ -154,6 +203,8 @@ export function agentApprovalRequiresBodyWrite(
 }
 
 export interface AgentApprovalObservation {
+  /** 構成案の再読専用。台帳の basis や Native の版には含めない。 */
+  readonly treeStateHash?: string;
   readonly basis: readonly AnalysisReadBasisEntryV1[] | null;
   readonly baseVersions:
     | readonly { readonly id: string; readonly version: number }[]

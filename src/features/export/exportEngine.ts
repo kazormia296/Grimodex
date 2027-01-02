@@ -14,6 +14,10 @@ import type {
   TateChuYokoExportStyle,
 } from "./types";
 import { defaultRubyStyle, defaultEmphasisDotsStyle } from "./types";
+import {
+  isPlainSnippetWithBlockStart,
+  isStoredHtml,
+} from "@/features/editor/document/readStoredBody";
 import { renderRubyText } from "./rubyFormats";
 import {
   tateChuYokoRunAllowed,
@@ -530,9 +534,23 @@ function renderList(node: PMNode, ctx: RenderCtx, task = false): string {
 }
 
 function renderTable(node: PMNode, ctx: RenderCtx): string {
-  if (ctx.settings.format !== "markdown") return "";
   const rows = node.content ?? [];
   if (rows.length === 0) return "";
+  if (ctx.settings.format !== "markdown") {
+    const html = ctx.settings.format === "html";
+    const lines = rows.map((row) => {
+      const cells = (row.content ?? []).map((cell) => {
+        const content = renderNode(cell, ctx).replace(/\n$/, "");
+        // セル内の改行やタブは行・列の区切りと混同しないようにする。
+        if (!html) return content.replace(/[\t\r\n]+/g, " ");
+        const tag = cell.type === "tableHeader" ? "th" : "td";
+        return `<${tag}>${content}</${tag}>`;
+      });
+      return html ? `<tr>${cells.join("")}</tr>` : cells.join("\t");
+    });
+    const body = lines.join("\n") + "\n";
+    return html ? `<table>\n${body}</table>\n` : body;
+  }
   const rendered = rows.map((row) => {
     const cells = (row.content ?? []).map((cell) =>
       (cell.content ?? [])
@@ -699,14 +717,45 @@ function renderSceneBreak(settings: ExportSettings): string {
   }
 }
 
+/**
+ * 本文を描画できなかった場面。書き出しは、この場面を欠けたまま成功にしない。
+ * 題名は呼び手（書き出しの画面）が {@link sceneId} から引く。
+ */
+export class SceneBodyRenderError extends Error {
+  readonly sceneId: string;
+  constructor(sceneId: string) {
+    super(`scene body cannot be rendered: ${sceneId}`);
+    this.name = "SceneBodyRenderError";
+    this.sceneId = sceneId;
+  }
+}
+
+/** 場面の本文が読めるか。空の値は本文を書いていない場面で、他は doc の JSON だけを読める。 */
+export function isReadableBody(body: string | null | undefined): boolean {
+  if (!body || body === "{}") return true;
+  try {
+    return JSON.parse(body)?.type === "doc";
+  } catch {
+    return false;
+  }
+}
+
+/** 読めない JSON・描画で例外になる本文は投げる。呼び手が止めるか空にするかを決める。 */
 function renderSceneContent(
   contentJson: string | undefined,
   ctx: RenderCtx,
 ): string {
   if (!contentJson || contentJson === "{}") return "\n";
+  return renderNode(JSON.parse(contentJson) as PMNode, ctx);
+}
+
+/** 描画できない本文を空の行にする（外部ファイルの書き戻し・比較が使う）。 */
+function renderSceneContentOrBlank(
+  contentJson: string | undefined,
+  ctx: RenderCtx,
+): string {
   try {
-    const doc = JSON.parse(contentJson) as PMNode;
-    return renderNode(doc, ctx);
+    return renderSceneContent(contentJson, ctx);
   } catch {
     return "\n";
   }
@@ -742,7 +791,8 @@ export function renderPmDocToMarkdown(
   contentJson: string,
   options: ArchiveMarkdownOptions = {},
 ): string {
-  return renderPmDocToArchiveMarkdown(contentJson, options);
+  const ctx = archiveMarkdownContext(options);
+  return renderSceneContentOrBlank(contentJson, ctx).trimEnd() + "\n";
 }
 
 /** Archive-oriented markdown: plain ruby/emphasis formats, no HTML. */
@@ -856,16 +906,36 @@ export function renderArchiveBodyFromDb(
   raw: string | null | undefined,
   options: ArchiveMarkdownOptions = {},
 ): string {
-  if (raw == null || raw === "") return "\n";
-  const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "{}") return "\n";
-
-  if (trimmed.startsWith("{")) {
-    return renderPmDocToArchiveMarkdown(raw, options);
+  // 画面の断片と同じ規則（先頭の空白も含めて判定する）：保存された HTML だけを HTML として読み、それ以外は文字をそのまま出す。
+  const text = raw ?? "";
+  if (isStoredHtml(text) && !isPlainSnippetWithBlockStart(text)) {
+    return htmlToPlainText(text).trimEnd() + "\n";
   }
+  return renderStoredPmBodyForArchive(raw, options);
+}
 
-  const body = trimmed.startsWith("<") ? htmlToPlainText(raw) : raw;
-  return body.trimEnd() + "\n";
+/**
+ * doc の JSON は Markdown にする。描画できない時は投げる（写しが欠けたまま成功しない）。
+ * doc でない本文（「{」で始まる平文など）は、画面の読み方と同じく平文で、文字をそのまま出す。
+ */
+export function renderStoredPmBodyForArchive(
+  raw: string | null | undefined,
+  options: ArchiveMarkdownOptions = {},
+): string {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "" || trimmed === "{}") return "\n";
+  if (isPmDocJson(trimmed)) {
+    return renderPmDocToArchiveMarkdown(trimmed, options);
+  }
+  return raw!.trimEnd() + "\n";
+}
+
+function isPmDocJson(raw: string): boolean {
+  try {
+    return (JSON.parse(raw) as { type?: unknown } | null)?.type === "doc";
+  } catch {
+    return false;
+  }
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -1010,6 +1080,11 @@ export interface GenerateExportInput {
   htmlWrapper?: (body: string, title: string, lang: string) => string;
   /** html format 限定: 段落を実 `<p>` で包む。{@link RenderCtx.htmlParagraphs} 参照。 */
   htmlParagraphs?: boolean;
+  /**
+   * 本文を描画できない場面の扱い。`"refuse"`（既定）は {@link SceneBodyRenderError}
+   * を投げて書き出しを止める。`"blank"` はその場面を空の行として続ける（下見が使う）。
+   */
+  unrenderableBody?: "refuse" | "blank";
 }
 
 /**
@@ -1028,6 +1103,7 @@ export function generateExport(input: GenerateExportInput): string {
     resolveMentionName,
     htmlWrapper,
     htmlParagraphs = false,
+    unrenderableBody = "refuse",
   } = input;
 
   const resolvedRuby: RubyStyle =
@@ -1123,7 +1199,13 @@ export function generateExport(input: GenerateExportInput): string {
         settings.sceneTitle !== "none" && !suppressTitle
           ? renderSceneTitle(block.node.title, block.folderDepth, settings)
           : "";
-      const content = renderSceneContent(contentMap[block.node.id], ctx);
+      let content: string;
+      try {
+        content = renderSceneContent(contentMap[block.node.id], ctx);
+      } catch {
+        if (unrenderableBody === "blank") content = "\n";
+        else throw new SceneBodyRenderError(block.node.id);
+      }
 
       if (prevKind === "scene") {
         // シーン→シーン: 区切りを挿入

@@ -2641,6 +2641,7 @@ pub struct AppState {
     /// post-effect run_id 単位の中止レジストリ。start/multi/abort が同じ Backend
     /// インスタンス上で共有し、並走runの一方だけを中止する。
     pub post_effect_abort: grimodex_post_effect::PostEffectAbortRegistry,
+    pub(crate) post_effect_dispatch: crate::post_effect_runtime::dispatch::Supervisor,
     /// `<app_data>/license.json` を正本とする共有ライセンスruntime。通常の
     /// 開発/ベータbuildではfeature無効だが、IPC surfaceは常時公開する。
     pub license: Arc<grimodex_license::LicenseRuntime>,
@@ -2884,6 +2885,7 @@ impl AppState {
             agent_sends: StreamAbortRegistry::new(),
             inline_ai_streams: StreamAbortRegistry::new(),
             post_effect_abort: grimodex_post_effect::PostEffectAbortRegistry::new(),
+            post_effect_dispatch: Default::default(),
             license: Arc::new(grimodex_license::LicenseRuntime::new(
                 dir.join("license.json"),
             )),

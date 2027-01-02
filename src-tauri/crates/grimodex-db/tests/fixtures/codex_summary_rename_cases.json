@@ -1,0 +1,25 @@
+{
+  "cases": [
+    {
+      "name": "mark の境目・node の途中・node の全部・無印・改行・空の段落",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"友人の Al\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":9007199254740993}}]},{\"type\":\"text\",\"text\":\"ice と \"},{\"type\":\"text\",\"text\":\"Alice\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\",\"timestamp\":null,\"model\":null,\"chatMessageId\":null,\"traceId\":null,\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":null}}]},{\"type\":\"hardBreak\"},{\"type\":\"text\",\"text\":\"x Alice y\"}]},{\"type\":\"paragraph\"},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"the Alice note\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":14}}]}]}]}",
+      "newName": "Bobby",
+      "spans": [
+        { "from": 4, "to": 9 },
+        { "from": 12, "to": 17 },
+        { "from": 20, "to": 25 },
+        { "from": 33, "to": 38 }
+      ],
+      "applied": 4,
+      "expected": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"友人の \",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":9007199254740993}}]},{\"type\":\"text\",\"text\":\"Bobby\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":9007199254740993}}]},{\"type\":\"text\",\"text\":\" と \"},{\"type\":\"text\",\"text\":\"Bobby\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\",\"timestamp\":null,\"model\":null,\"chatMessageId\":null,\"traceId\":null,\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":null}}]},{\"type\":\"hardBreak\"},{\"type\":\"text\",\"text\":\"x Bobby y\"}]},{\"type\":\"paragraph\"},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"the \",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":14}}]},{\"type\":\"text\",\"text\":\"Bobby\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":14}}]},{\"type\":\"text\",\"text\":\" note\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":14}}]}]}]}"
+    },
+    {
+      "name": "概要の全部が旧名",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Alice\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":null}}]}]}]}",
+      "newName": "Bobby",
+      "spans": [{ "from": 0, "to": 5 }],
+      "applied": 1,
+      "expected": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Bobby\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"synthetic\",\"chatMessageId\":\"chat-1\",\"traceId\":\"trace-1\",\"toolName\":null,\"toolVersion\":null,\"manualOverride\":false,\"originalLength\":null}}]}]}]}"
+    }
+  ]
+}

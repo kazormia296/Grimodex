@@ -1,4 +1,7 @@
+import { CHAT_PAGES_OPEN } from "@/../electron/shared/chatPageAvailability";
+import { CHAT_FIGURES_OPEN } from "@/../electron/shared/chatFigureAvailability";
 import type { AgentToolDefinition } from "./agentTypes";
+import { RESEARCH_TOOL_DEFINITION } from "@/../electron/shared/researchToolDefinitions";
 import { READ_ONLY_TOOL_NAMES } from "./toolManifest";
 import { CHAT_AGENT_IR_ENABLED } from "./chatAgentIrAvailability";
 import { CHAT_AGENT_IR_QUERY_UTF16_MAX } from "@/../electron/shared/chatAgentIrWire";
@@ -132,22 +135,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
   mastraUiTool("get_ui_state"),
 
   // ── サブエージェント委譲 ──────────────────────────────────────────────────
-  {
-    name: "run_research",
-    description:
-      "Delegate a focused, read-only research sub-task to a sub-agent that has its OWN fresh tool-call budget and context. The sub-agent investigates on its own and returns a concise written summary of its findings (not raw data), so a deep investigation costs you only ONE tool call instead of many. Use this for self-contained read-only investigations that would otherwise burn through your own budget — e.g. 'gather every appearance, trait, and relationship of character X across all scenes', 'survey all open foreshadowing and summarize what is still unresolved and where'. The sub-agent can ONLY read (search/list/get over Codex, scenes, foreshadowing, snippets); it CANNOT write, propose body text, ask the user, or spawn further sub-agents. Give it a clear, self-contained task and the entry/scene ids it should start from. Prefer this over making many read calls yourself for a single investigation; do NOT use it for trivial one-shot lookups.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        task: {
-          type: "string",
-          description:
-            "A clear, self-contained research instruction for the sub-agent, including any starting entry/scene ids and exactly what to find and summarize.",
-        },
-      },
-      required: ["task"],
-    },
-  },
+  RESEARCH_TOOL_DEFINITION,
 
   // ── ユーザーへの質問 ──────────────────────────────────────────────────────
   mastraUiTool("ask_user"),
@@ -157,6 +145,8 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
   mastraUiTool("apply_layout_preset"),
   // ── 設定変更の提案（write・確認あり。設定は変えず、カードを出すだけ）────────
   mastraUiTool("propose_setting_change"),
+  ...(CHAT_FIGURES_OPEN ? [mastraUiTool("show_figure")] : []),
+  ...(CHAT_PAGES_OPEN ? [mastraUiTool("show_page")] : []),
 ];
 
 /** Deterministic tool list: name order + sorted schema keys. */
@@ -169,8 +159,7 @@ export function snapshotAgentTools(): AgentToolDefinition[] {
   return structuredClone(getDeterministicAgentTools());
 }
 
-/** リサーチ・サブエージェント委譲ツールの名前。chatStore が intercept する。 */
-export const RESEARCH_SUBAGENT_TOOL = "run_research";
+export { RESEARCH_SUBAGENT_TOOL } from "@/../electron/shared/researchToolDefinitions";
 
 /**
  * リサーチ・サブエージェントに渡せる読み取り専用ツールの名前。

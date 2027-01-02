@@ -8,7 +8,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { flushSync } from "react-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { awaitPendingAuthoritativeMutations } from "@/features/concurrency/mutationAuthority";
@@ -22,6 +30,7 @@ import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18n from "@/lib/i18n";
+import { installBrowserMock } from "@/lib/tauri";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { AdaptiveWorkspaceShell } from "./AdaptiveWorkspaceShell";
@@ -104,6 +113,17 @@ vi.mock("@/features/commandCenter/CommandCenterResultsPanel", () => ({
   },
 }));
 
+// 削除の確認は件数を数えてから開く。1 回目の数え上げは BrowserMock の読込みと DB の
+// 作成を含み、混んだ機械では確認を待つ上限を超えるので、先に済ませる。
+// IPC の 10 秒の上限にかからないように、mock はここで直接作って差し込む
+// （指定は lib/tauri が試験で遅延生成する時と同じ）。
+beforeAll(async () => {
+  const { createBrowserMock } = await import("@/lib/browser-mock");
+  installBrowserMock(
+    await createBrowserMock({ allowProtectedWriterTestFixtures: true }),
+  );
+}, 120_000);
+
 beforeEach(async () => {
   await i18n.changeLanguage("ja");
   getCodexEntry.mockReset();
@@ -162,6 +182,11 @@ afterEach(() => {
   useExternalWriteStore.getState().clear();
   useCompactNavigationStore.getState().reset();
 });
+
+// 件数を数える部品は最初に使う時に読み込む。その時間を、確認を待つ時間に入れない。
+beforeAll(async () => {
+  await import("@/features/tree/deleteRevealCount");
+}, 60_000);
 
 describe("ConnectedMobileWorkspaceSurface", () => {
   it("keeps the phone projection unchanged when scene creation fails", async () => {
@@ -247,7 +272,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       await screen.findByRole(
         "button",
         { name: "削除する" },
-        { timeout: 5000 },
+        { timeout: 10_000 },
       ),
     );
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
@@ -255,7 +280,7 @@ describe("ConnectedMobileWorkspaceSurface", () => {
       ["scene-1"],
       expect.objectContaining({ confirmed: CONFIRMED_IN_EXISTING_DIALOG }),
     );
-  });
+  }, 60_000);
 
   it("creates a phone scene with history but without desktop rename/reveal intent", async () => {
     const createNode = vi.fn().mockResolvedValue({

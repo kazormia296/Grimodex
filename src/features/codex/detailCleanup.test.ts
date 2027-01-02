@@ -10,17 +10,20 @@ import type { CodexDetailDefinition } from "./detailApi";
 vi.mock("./detailApi", () => ({
   listDefinitionsByType: vi.fn(),
   listValuesByDefinitionIds: vi.fn(),
+  listPhaseOverrideValuesByDefinitionIds: vi.fn(async () => []),
   deleteDefinition: vi.fn(),
 }));
 
 import {
   listDefinitionsByType,
   listValuesByDefinitionIds,
+  listPhaseOverrideValuesByDefinitionIds,
   deleteDefinition,
 } from "./detailApi";
 
 const mockListDefs = vi.mocked(listDefinitionsByType);
 const mockListValues = vi.mocked(listValuesByDefinitionIds);
+const mockListOverrides = vi.mocked(listPhaseOverrideValuesByDefinitionIds);
 const mockDelete = vi.mocked(deleteDefinition);
 
 const makeDefinition = (
@@ -89,6 +92,59 @@ describe("detailValueToPlainText", () => {
     expect(detailValueToPlainText("{}")).toBe("");
   });
 
+  it("太字や作者の印で分かれた文字の間に空白を入れず、段落・箇条・改行は空白で区切る", () => {
+    const paragraph = (...content: object[]) => ({
+      type: "paragraph",
+      content,
+    });
+    const text = (value: string, ...marks: string[]) => ({
+      type: "text",
+      text: value,
+      marks: marks.map((type) => ({ type })),
+    });
+    const document = JSON.stringify({
+      type: "doc",
+      content: [
+        paragraph(
+          text("彼は"),
+          text("強い", "bold"),
+          text("剣", "authorship"),
+          text("士", "italic", "authorship"),
+          { type: "hardBreak" },
+          text("と"),
+          { type: "ruby", attrs: { base: "東京", annotation: "とうきょう" } },
+          text("で呼ばれる"),
+        ),
+        {
+          type: "bulletList",
+          content: ["甲", "乙"].map((value) => ({
+            type: "listItem",
+            content: [paragraph(text(value))],
+          })),
+        },
+        paragraph(text(" 次の\n段落 ")),
+      ],
+    });
+    expect(detailValueToPlainText(document)).toBe(
+      "彼は強い剣士 と東京で呼ばれる 甲 乙 次の 段落",
+    );
+  });
+
+  it("JSON に見える平文は、文書でなければ値のまま返す", () => {
+    for (const value of ["[1]", '{"a":1}', '["甲","乙"]']) {
+      expect(detailValueToPlainText(value)).toBe(value);
+      expect(isDetailValueEmpty(value)).toBe(false);
+    }
+    expect(detailValueToPlainText("[]")).toBe("");
+  });
+
+  it("前後に空白のある文書と、種類の無い node も、文字だけを返す", () => {
+    expect(detailValueToPlainText(`\u3000${FILLED_DOC}\n`)).toBe("180cm");
+    expect(
+      detailValueToPlainText('{"content":[{"type":"text","text":"甲"}]}'),
+    ).toBe("甲");
+  });
+
   it("passes raw strings (dropdown values, reference ids) through unchanged", () => {
     expect(detailValueToPlainText("主人公")).toBe("主人公");
     expect(detailValueToPlainText("entry-abc-123")).toBe("entry-abc-123");
@@ -120,6 +176,25 @@ describe("listEmptyDetailFields", () => {
 
     expect(result.map((d) => d.id)).toEqual(["def-b", "def-c"]);
     expect(mockListValues).toHaveBeenCalledWith(["def-a", "def-b", "def-c"]);
+  });
+
+  it("keeps a field whose only value is a non-empty stage override", async () => {
+    const defA = makeDefinition("def-a", "外見");
+    const defB = makeDefinition("def-b", "性格");
+    mockListDefs.mockResolvedValue([defA, defB]);
+    mockListValues.mockResolvedValue([
+      { definitionId: "def-a", value: EMPTY_DOC },
+    ]);
+    mockListOverrides.mockResolvedValue([
+      { definitionId: "def-a", value: FILLED_DOC },
+      { definitionId: "def-b", value: EMPTY_DOC },
+    ]);
+
+    const result = await listEmptyDetailFields("proj-1", "character");
+
+    // def-a は基本の値が空でも、段階の上書きに値があるので未入力に数えない
+    expect(result.map((d) => d.id)).toEqual(["def-b"]);
+    expect(mockListOverrides).toHaveBeenCalledWith(["def-a", "def-b"]);
   });
 
   it("keeps a definition used by any entry even if another entry is empty", async () => {

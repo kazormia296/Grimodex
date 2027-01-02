@@ -19,6 +19,7 @@ import type {
   NewMapFrame,
 } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
+import { formatNameList } from "@/lib/nameList";
 import { listCodexEntriesForContext } from "@/features/codex/api";
 import { buildCrossReferenceReportForProject } from "@/features/codex/crossReference";
 import { listCodexRelations } from "@/features/codex/codexRelationApi";
@@ -183,6 +184,16 @@ export async function generateCorrelationBoard(
   // 2. cross-reference(本文全文 × rust matcher)。重いが一度きり。
   onProgress?.({ phase: "cross-reference" });
   const report = await buildCrossReferenceReportForProject(projectId);
+  const unreadable = [
+    ...new Set(report.filter((e) => e.unavailable).map((e) => e.entryName)),
+  ];
+  if (unreadable.length > 0) {
+    throw new Error(
+      i18next.t("map.correlation.unreadableAliases", {
+        items: formatNameList(unreadable),
+      }),
+    );
+  }
 
   // 3. 共起ペア列挙。
   const sceneSets = transposeToSceneSets(report);

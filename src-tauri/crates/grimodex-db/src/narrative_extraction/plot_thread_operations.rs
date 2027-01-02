@@ -1,10 +1,12 @@
 //! Plot thread domain operations for narrative apply commits.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::codex_operations::{CommitMap, PatchFieldString};
+use super::codex_operations::{CommitMap, PatchFieldString, PlotThreadBinding};
+
+pub(crate) const OP_KIND_PLOT_THREAD_AGGREGATE_CREATE: &str = "plot.thread.aggregate.create";
 
 pub(crate) const OP_KIND_PLOT_THREAD_CREATE: &str = "plot.thread.create";
 pub(crate) const OP_KIND_PLOT_THREAD_PATCH: &str = "plot.thread.patch";
@@ -13,6 +15,82 @@ pub(crate) const OP_KIND_PLOT_BRANCH_CREATE: &str = "plot.branch.create";
 
 const PHASE_TYPES: [&str; 5] = ["introduce", "develop", "turn", "climax", "resolve"];
 const BRANCH_KINDS: [&str; 2] = ["branch", "merge"];
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PlotAggregate {
+    pub thread_id: String,
+    pub hypothesis_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub markers: Vec<AggregateMarker>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct AggregateMarker {
+    pub marker_id: String,
+    pub scene_id: String,
+    pub phase_type: String,
+    pub note: Option<String>,
+    pub semantic_key: String,
+}
+
+pub(super) fn parse_plot_aggregate(payload: &Value) -> anyhow::Result<PlotAggregate> {
+    serde_json::from_value(payload.clone()).map_err(|_| {
+        anyhow::anyhow!(
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid plot.thread.aggregate.create payload"
+        )
+    })
+}
+
+pub(super) fn apply_plot_aggregate_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    aggregate: PlotAggregate,
+    commit_map: &mut CommitMap,
+    now: &str,
+) -> anyhow::Result<(PlotThreadTxResult, Vec<PlotThreadTxResult>)> {
+    // 準備後に増えた筋も含め、この取引で確定した末尾の次に置く。
+    let tail: Option<String> = conn.query_row(
+        "SELECT MAX(sort_order) FROM plot_threads WHERE project_id = ?1",
+        [project_id],
+        |row| row.get(0),
+    )?;
+    let sort_order = crate::domain_writes::generate_n_keys_between(tail.as_deref(), None, 1)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing plot thread order"))?;
+    let thread = PlotThreadCreatePayload {
+        thread_id: aggregate.thread_id,
+        hypothesis_id: aggregate.hypothesis_id,
+        name: aggregate.name,
+        description: aggregate.description,
+        color: None,
+        sort_order,
+    };
+    let root = apply_plot_thread_create_in_tx(conn, project_id, &thread, now)?;
+    commit_map.insert_plot_thread_binding(PlotThreadBinding {
+        hypothesis_id: thread.hypothesis_id.clone(),
+        plot_thread_id: thread.thread_id,
+        source: "created".into(),
+    });
+    let mut markers = Vec::with_capacity(aggregate.markers.len());
+    for marker in aggregate.markers {
+        let payload = PlotMarkerCreatePayload {
+            marker_id: marker.marker_id,
+            hypothesis_id: thread.hypothesis_id.clone(),
+            thread_id: None,
+            scene_id: marker.scene_id,
+            phase_type: marker.phase_type,
+            note: marker.note,
+            semantic_key: Some(marker.semantic_key),
+        };
+        markers.push(apply_plot_marker_create_in_tx(
+            conn, project_id, &payload, commit_map, now,
+        )?);
+    }
+    Ok((root, markers))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -18,8 +18,16 @@ use grimodex_post_effect::{
     PostEffectAiRequest, PostEffectAiResolvedRoute, PostEffectRuntime,
 };
 
-use crate::profile_egress::ProfileDispatchPermit;
+use grimodex_post_effect::send::PostEffectReject;
+use napi_derive::napi;
+use serde_json::Value;
+
+use crate::profile_egress::{CallerIdentity, ProfileDispatchPermit};
 use crate::state::AppState;
+use crate::Backend;
+
+pub(crate) mod dispatch;
+mod results;
 
 /// DB/event/abort state を同じ Backend instanceへ束縛する runtime。
 #[derive(Clone)]
@@ -84,6 +92,15 @@ impl NodePostEffectRuntime {
             dispatch: Some(dispatch),
         })
     }
+}
+
+fn rejection(error: PostEffectReject) -> napi::Error {
+    if let PostEffectReject::Database(error) = error {
+        return crate::app_err_to_napi(error);
+    }
+    napi::Error::from_reason(
+        serde_json::json!({ "kind": error.kind(), "message": error.message() }).to_string(),
+    )
 }
 
 impl PostEffectRuntime for NodePostEffectRuntime {
@@ -165,24 +182,11 @@ impl NodePostEffectAiClient {
     }
 
     fn resolve_api_key(&self, settings: &grimodex_ai::AiSettings) -> anyhow::Result<String> {
-        use grimodex_ai::AiProvider;
-
-        // Tauri keyring resolverはこの2 providerでストアに触れない。main側の
-        // snapshot取得が失敗していても、不要なsecret errorは観測しない。
-        if matches!(settings.provider, AiProvider::Ollama | AiProvider::Cli) {
-            return Ok(String::new());
-        }
-        if let Some(error) = &self.api_key_error {
-            anyhow::bail!(error.clone());
-        }
-        if let Some(key) = &self.api_key {
-            return Ok(key.clone());
-        }
-        // ローカルLLM等のkey無しendpointを許容する既存契約。
-        if matches!(settings.provider, AiProvider::OpenaiCompatible) {
-            return Ok(String::new());
-        }
-        anyhow::bail!("No API key configured for {}", settings.provider)
+        grimodex_post_effect::send::dispatch::resolve_api_key(
+            settings,
+            self.api_key.as_deref(),
+            self.api_key_error.as_deref(),
+        )
     }
 }
 
@@ -224,9 +228,13 @@ impl PostEffectAiClient for NodePostEffectAiClient {
                 }
                 let api_key = self.resolve_api_key(&settings)?;
                 let detected_model = settings.model.clone();
-                let raw_response =
-                    grimodex_ai::call_post_effect_api_prepared(&settings, &api_key, &prepared)
-                        .await?;
+                let raw_response = grimodex_ai::call_post_effect_api_prepared(
+                    &settings,
+                    &api_key,
+                    &prepared,
+                    std::future::pending(),
+                )
+                .await?;
                 Ok(PostEffectAiOutput {
                     raw_response,
                     detected_model,

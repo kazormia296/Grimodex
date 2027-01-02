@@ -60,6 +60,8 @@ function mkRelation(
     version: 1,
     depthHint: null,
     sourceMapEdgeId: null,
+    category: null,
+    categorySource: null,
     createdAt: T,
     updatedAt: T,
     ...partial,

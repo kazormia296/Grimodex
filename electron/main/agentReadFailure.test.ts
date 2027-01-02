@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   M4_READ_TOOL_NAMES,
@@ -50,6 +51,7 @@ const request = {
   chatSessionId: "chat",
   writerSessionId: "writer",
   projectId: "project",
+  projectLoaded: true,
   currentSceneId: null,
   chatMessageId: "message",
   userMessageId: "user",
@@ -121,6 +123,7 @@ async function bindingFor(name: (typeof M4_READ_TOOL_NAMES)[number]) {
     tokenizer: createPerCodePointTokenizer(),
     toolDefinitions: createM4ReadToolDefinitions(),
     resultTokenCap: 2000,
+    eventReads: createAgentToolLoop(),
   });
   expect(dbExecute).toHaveBeenCalledTimes(2);
   // 各道具本体の失敗を調べる試験では、その手前の木と作品モードの再読を通す。
@@ -409,6 +412,7 @@ async function turn(
         return JSON.stringify({ insertedCount: batch.length });
       },
       getAiSettings: async () => JSON.stringify({ provider: "anthropic" }),
+      abortChatStream: async () => true,
       sendAgentMessage: send,
       dbExecute: async (sql: string) => {
         if (sql.includes("ai_policy"))

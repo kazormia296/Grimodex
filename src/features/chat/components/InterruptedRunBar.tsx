@@ -8,6 +8,7 @@ import {
   type InterruptedConversation,
 } from "@/application/chat/agentRunInterruptionStore";
 import { useLicenseWriteRestricted } from "@/features/license/gate";
+import { canDiscardUnreadableRun } from "@/lib/agentRunResumeApi";
 import { useInterruptedRun } from "../useInterruptedRun";
 import { checkAgentRunEntry } from "@/application/chat/agentRunInterruptionEntry";
 import { useChatStore } from "../chatStore";
@@ -23,7 +24,7 @@ interface SelectedRun {
 
 export default function InterruptedRunBar() {
   const { t } = useTranslation();
-  const interruption = useInterruptedRun();
+  const interruption = useInterruptedRun(true);
   const saving = useAgentRunInterruptionStore((state) => state.saving);
   const resume = useAgentRunInterruptionStore((state) => state.resume);
   const retrySave = useAgentRunInterruptionStore((state) => state.retrySave);
@@ -43,9 +44,66 @@ export default function InterruptedRunBar() {
   );
   if (!interruption) return null;
   const { run, selection, isResuming } = interruption;
+  if (!("phase" in run)) {
+    const discardable = canDiscardUnreadableRun(run);
+    return (
+      <section
+        role="region"
+        className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
+      >
+        <h3 className="font-medium">
+          {t(
+            discardable
+              ? "agentRunInterrupt.title"
+              : "agentRunInterrupt.previousRunUnverified",
+          )}
+        </h3>
+        <p className="text-muted-foreground">
+          {t(
+            discardable
+              ? "agentRunInterrupt.unreadableDiscard"
+              : "agentRunInterrupt.stateUnavailable",
+          )}
+        </p>
+        {!discardable && (
+          <p className="text-muted-foreground">
+            {t("agentRunInterrupt.checkAgainHint")}
+          </p>
+        )}
+        <button
+          type="button"
+          disabled={saving}
+          className="mt-1 text-xs underline disabled:opacity-50"
+          onClick={() => {
+            if (!discardable) {
+              void useAgentRunInterruptionStore.getState().refresh();
+              return;
+            }
+            void checkAgentRunEntry("discard", useChatStore.getState, () => {
+              const state = useAgentRunInterruptionStore.getState();
+              const current = state.byConversation.get(selection.key);
+              return (
+                state.selection === selection &&
+                canDiscardUnreadableRun(current) &&
+                current.runId === run.runId &&
+                current.version === run.version
+              );
+            });
+          }}
+        >
+          {t(
+            discardable
+              ? "agentRunInterrupt.discard"
+              : "agentRunInterrupt.checkAgain",
+          )}
+        </button>
+      </section>
+    );
+  }
   const canResume = run.phase === "resumable";
   const restrictedKey = JSON.stringify([selection.key, run.runId]);
   const waitingForSave = run.phase === "waiting_for_save_replay";
+  const waitingForRecovery = run.phase === "waiting_for_recovery";
   const expanded =
     opened?.selection === selection &&
     opened.runId === run.runId &&
@@ -53,6 +111,11 @@ export default function InterruptedRunBar() {
   let message;
   if (isResuming) {
     message = "agentRunInterrupt.resuming";
+  } else if (waitingForRecovery) {
+    message =
+      run.userMessageComplete || run.runStatus === "finalizing"
+        ? "agentRunInterrupt.recoveryHint"
+        : "agentRunInterrupt.discardUnsavedRequest";
   } else if (saving && waitingForSave) {
     message = "agentRunInterrupt.savingStoppedTurn";
   } else if (run.phase === "blocked" || run.phase === "not_resumable") {
@@ -72,9 +135,24 @@ export default function InterruptedRunBar() {
       className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
     >
       <h3 id={headingId} className="font-medium">
-        {t("agentRunInterrupt.title")}
+        {t(
+          waitingForRecovery
+            ? "agentRunInterrupt.previousRunUnverified"
+            : "agentRunInterrupt.title",
+        )}
       </h3>
       <p className="text-muted-foreground">{t(message)}</p>
+      {run.phase === "not_resumable" &&
+        run.reason?.kind === "not_resumable" &&
+        run.reason.code === "route_unsupported" && (
+          <p className="text-muted-foreground">
+            {t(
+              run.originRoute === "mastra" && run.userMessageComplete === false
+                ? "agentRunInterrupt.discardUnsavedRequest"
+                : "agentRunInterrupt.rewriteUnavailable",
+            )}
+          </p>
+        )}
       {canResume && licenseRestricted && (
         <p id={licenseReasonId} className="text-muted-foreground">
           {t("agentRunInterrupt.reason.license_restricted")}
@@ -135,7 +213,7 @@ export default function InterruptedRunBar() {
           {t("agentRunInterrupt.resume")}
         </button>
       )}
-      {!waitingForSave && (
+      {!waitingForSave && (!waitingForRecovery || run.canDiscardUnfinished) && (
         <button
           type="button"
           disabled={saving || isResuming}
@@ -147,6 +225,11 @@ export default function InterruptedRunBar() {
               return (
                 state.selection === selection &&
                 typeof current === "object" &&
+                "runId" in current &&
+                "version" in current &&
+                (!waitingForRecovery ||
+                  (current.status === "found" &&
+                    current.canDiscardUnfinished === true)) &&
                 current.runId === run.runId &&
                 current.version === run.version
               );
@@ -156,7 +239,7 @@ export default function InterruptedRunBar() {
           {t("agentRunInterrupt.discard")}
         </button>
       )}
-      {run.contentAvailable && !isResuming && (
+      {!waitingForRecovery && run.contentAvailable && !isResuming && (
         <>
           <button
             type="button"

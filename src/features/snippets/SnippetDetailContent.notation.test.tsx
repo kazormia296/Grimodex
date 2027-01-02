@@ -339,6 +339,8 @@ describe("断片の詳細欄の記法", () => {
     const editor = currentEditor();
 
     typeAtStart();
+    // 保存前に消すと元の平文のままなので、いったん保存してから消す。
+    await flush();
     act(() => {
       currentEditor().commands.deleteRange({ from: 1, to: 1 + TYPED.length });
     });
@@ -677,6 +679,8 @@ describe("断片の元に戻す", () => {
     act(() => {
       typeText(currentEditor(), TYPED);
     });
+    // 保存した入力を戻した時は、戻した本文も保存される。
+    await flush();
 
     act(() => pressHistoryKey(currentEditor(), "z"));
     await flush();

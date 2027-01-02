@@ -16,12 +16,15 @@ vi.mock("@/features/ai-policy/policyGuard", () => ({
 
 // N4: recordAiUsage は db.insert 経由で invoke("db_execute") を発火する。
 // このテストの invoke は bare vi.fn() なので drizzle proxy がハングする。
-// 台帳記録はここでの検証対象外なので no-op にして切り離す。
+// 台帳への引数だけを確認し、DB への書き込みは切り離す。
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
 }));
 
 import { invoke } from "@/lib/tauri";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 
 let nextChatResponse: unknown;
@@ -44,6 +47,35 @@ beforeEach(() => {
     activeWorkspacePath: "/workspace",
     workspaceSwitchInProgress: false,
   });
+});
+
+it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+  const { generateAiBranchCards } = await import("./mapAiApi");
+  const original = useProjectStore.getState().currentProjectId;
+  const treeId = useTreeStore.getState().projectId;
+  const originalInvoke = mockInvoke.getMockImplementation()!;
+  mockInvoke.mockImplementation(async (command: string) => {
+    if (command === "send_chat_message") {
+      useProjectStore.setState({ currentProjectId: "p2" });
+      useTreeStore.setState({ projectId: "p2" });
+    }
+    return originalInvoke(command);
+  });
+  mockChatResponse({
+    blocks: [{ type: "text", content: "## 案\n本文" }],
+    stopReason: "end_turn",
+  });
+  try {
+    useProjectStore.setState({ currentProjectId: "p1" });
+    useTreeStore.setState({ projectId: "p1" });
+    await generateAiBranchCards("テスト", 1);
+    expect(recordAiUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "p1" }),
+    );
+  } finally {
+    useProjectStore.setState({ currentProjectId: original });
+    useTreeStore.setState({ projectId: treeId });
+  }
 });
 
 describe("generateAiBranchCards — LLM レスポンスのパース", () => {

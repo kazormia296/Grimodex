@@ -89,6 +89,7 @@ const START = {
   chatSessionId: "session-1",
   writerSessionId: "writer-session-1",
   projectId: "project-1",
+  projectLoaded: true,
   currentSceneId: "scene-1",
   chatMessageId: "message-1",
   userMessageId: "user-1",
@@ -671,7 +672,7 @@ describe("with the gate open (3b: the checks run, a start is not run)", () => {
       { ...START, chatSessionId: "" },
       { ...START, chatSessionId: undefined },
       { ...START, turnId: "turn-1" },
-      { ...START, route: { ...START.route, provider: "ollama" } },
+      { ...START, route: { ...START.route, provider: "unknown-provider" } },
       { ...START, messages: [{ role: "user", content: [{ type: "image" }] }] },
       // what is Main's, sent by the renderer
       { ...START, capability: "c" },
@@ -889,6 +890,15 @@ describe("with the gate open (3b: the checks run, a start is not run)", () => {
       answer: vi.fn(async () => ({ status: "refused", reason: "no-pending" })),
     };
     const open = await rig({ launch: activeLaunch(), owner });
+    expect(
+      valueOf(
+        await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, {
+          ...START,
+          sessionVisible: "true",
+          tools: ["run_app_command", "apply_layout_preset"],
+        }),
+      ),
+    ).toEqual(REFUSED("start", "invalid"));
     const { userMessageId: _user, ...missingUser } = START;
     expect(
       valueOf(await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, missingUser)),

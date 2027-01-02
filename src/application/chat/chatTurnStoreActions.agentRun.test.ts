@@ -14,6 +14,7 @@ import { runAgentLoop } from "@/features/chat/agent/agentLoop";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 import { executeTool } from "@/features/chat/agent/toolExecutors";
 import { useChatStore } from "@/features/chat/chatStore";
+import * as routes from "@/features/chat/turn/resolveTurnRoute";
 import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -26,6 +27,7 @@ import { pendingCompletedTurnPersistence } from "./pendingCompletedTurnPersisten
 const gate = vi.hoisted(() => ({
   enabled: true,
   runAgentLoop: vi.fn(),
+  usage: vi.fn(),
 }));
 const invokeAgent = vi.hoisted(() => vi.fn());
 const invokeCheckpoint = vi.hoisted(() =>
@@ -71,7 +73,7 @@ vi.mock("@/features/project/api", async (importOriginal) => ({
   getProject: async () => ({ id: "project", title: "作品", language: "ja" }),
 }));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
-  recordAiUsage: async () => {},
+  recordAiUsage: gate.usage,
 }));
 
 const session = {
@@ -137,11 +139,13 @@ beforeEach(() => {
   });
   useChatStore.setState({
     activeSceneId: "scene",
+    threadFocusOverride: null,
     activeProjectId: session.projectId,
     activeSessionId: session.id,
     sessions: [session],
     messages: [],
     chatScope: "scene",
+    scopeAnchorId: null,
     agentMode: true,
     ragEnabled: false,
     refreshContextLayers,
@@ -212,6 +216,10 @@ describe("AgentRun の開始から保存まで", () => {
           requestMaxOutputTokens: 32_000,
         }),
       );
+      // 窓 1,050,000 から、出力の 32,000 を引いた分の 30%。
+      expect(vi.mocked(runAgentLoop).mock.calls[0]![0].tokenBudget).toBe(
+        305_400,
+      );
     } finally {
       useWorkspaceStore.setState({ activeWorkspacePath: workspace });
     }
@@ -244,6 +252,467 @@ describe("AgentRun の開始から保存まで", () => {
     );
   });
 
+  async function expectSaved(text: string) {
+    const rows = await Promise.all(
+      vi.mocked(chatApi.addMessage).mock.results.map(({ value }) => value),
+    );
+    expect(rows).toMatchObject([
+      { sessionId: session.id, role: "user", content: "作者の発言" },
+      { sessionId: session.id, role: "assistant", content: text },
+    ]);
+    return rows;
+  }
+
+  function startQuestion() {
+    const create = vi.spyOn(routes, "createTurnControl");
+    vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
+      stopReason: "tool_use",
+      blocks: [
+        { type: "text", content: "途中" },
+        {
+          type: "tool_use",
+          name: "ask_user",
+          id: "ask",
+          input: { questions: [{ question: "質問" }] },
+        },
+      ],
+    });
+    const sending = useChatStore.getState().sendMessage("作者の発言");
+    const waiting = () =>
+      useChatStore.getState().pendingUserQuestionBySession.has(session.id);
+    const ready = async () => {
+      await vi.waitFor(() => expect(waiting()).toBe(true));
+      expect(useChatStore.getState().isStreaming).toBe(true);
+      return create.mock.results[0]!.value as ReturnType<
+        typeof routes.createTurnControl
+      >;
+    };
+    return { sending, waiting, ready };
+  }
+
+  it.each([
+    "会話",
+    "場面",
+    "スコープ",
+    "focus",
+    "プロジェクト",
+    "別会話で停止",
+    "再読込",
+  ])("送信中の質問を残して切り替え、元の会話で続ける（%s）", async (change) => {
+    const other = { ...session, id: "other" };
+    vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+    vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+      id === session.id ? session : other,
+    );
+    if (change === "focus")
+      useChatStore.setState({
+        threadFocusOverride: { threadId: "t", title: "注視" },
+      });
+    const { ready, sending, waiting } = startQuestion();
+    try {
+      const turn = await ready();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().messages.at(-1)?.content).toBe("途中"),
+      );
+      const chat = useChatStore.getState();
+      if (change === "場面") chat.setActiveSceneId("scene-2");
+      else if (change === "スコープ") chat.setChatScope("project");
+      else if (change === "プロジェクト") chat.setActiveProjectId("project-2");
+      else await chat.selectSession(other.id);
+      if (change === "プロジェクト") {
+        expect(useChatStore.getState().activeProjectId).toBe(session.projectId);
+        expect(useChatStore.getState().activeSessionId).toBe(session.id);
+      } else {
+        expect(useChatStore.getState().activeSessionId).not.toBe(session.id);
+        expect(useChatStore.getState().messages).toEqual([]);
+      }
+      if (change === "別会話で停止") chat.stopGeneration();
+      expect(waiting()).toBe(true);
+      expect(turn.aborted).toBe(false);
+      if (change === "場面") chat.setActiveSceneId("scene");
+      if (change === "スコープ") chat.setChatScope("scene");
+      if (change === "プロジェクト") chat.setActiveProjectId(session.projectId);
+      await chat.selectSession(session.id);
+      expect(useChatStore.getState().activeSessionId).toBe(session.id);
+      expect(useChatStore.getState().messages).toMatchObject([
+        { role: "user", content: "作者の発言" },
+        { role: "assistant", content: "途中" },
+      ]);
+      chat.resolveUserQuestion({
+        answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
+      });
+      expect(waiting()).toBe(false);
+      if (change === "再読込") useChatStore.setState({ messages: [] });
+      await sending;
+      expect(turn.aborted).toBe(false);
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
+      const saved = await expectSaved("途中\n\n応答");
+      if (change !== "再読込")
+        expect(useChatStore.getState().messages).toMatchObject(saved);
+    } finally {
+      if (waiting()) useChatStore.getState().stopGeneration();
+      await sending;
+    }
+  });
+
+  it.each(["project", "folder"] as const)(
+    "%s の質問待ちで場面を替えたまま答えても、発言・回答・返答を保存して表示する",
+    async (chatScope) => {
+      const nodeId = chatScope === "folder" ? "folder" : null;
+      const owner = { ...session, nodeId };
+      vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+      vi.mocked(chatApi.getSessionForProject).mockResolvedValue(owner);
+      useChatStore.setState({
+        chatScope,
+        scopeAnchorId: nodeId,
+        sessions: [owner],
+      });
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        await ready();
+        useChatStore.getState().setActiveSceneId("scene-2");
+        expect(useChatStore.getState()).toMatchObject({
+          activeSceneId: "scene-2",
+          activeSessionId: session.id,
+        });
+        expect(waiting()).toBe(true);
+        const answer = {
+          answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
+        };
+        useChatStore.getState().resolveUserQuestion(answer);
+        await sending;
+        const saved = await expectSaved("途中\n\n応答");
+        const { metadata } = vi.mocked(chatApi.addMessage).mock.calls[1][3]!;
+        expect(JSON.parse(metadata!)).toMatchObject({
+          tool_calls: [
+            { name: "ask_user", resultSummary: JSON.stringify(answer) },
+          ],
+        });
+        expect(useChatStore.getState().messages).toMatchObject([
+          saved[0],
+          { ...saved[1], metadata },
+        ]);
+        expect(waiting()).toBe(false);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
+  it("保存中に別会話へ移っても元の返答の使用量を記録し、一覧の元の会話だけに題名を付ける", async () => {
+    const origin = { ...session, titleManual: 0 };
+    const other = { ...session, id: "other" };
+    useChatStore.setState({ sessions: [origin] });
+    vi.mocked(chatApi.getSessionForProject).mockResolvedValue(origin);
+    const update = vi
+      .spyOn(chatApi, "updateSessionTitleIfAutomatic")
+      .mockResolvedValue(true);
+    const title = vi
+      .spyOn(chatApi, "generateSessionTitle")
+      .mockResolvedValue("題");
+    const add = vi.mocked(chatApi.addMessage);
+    const save = add.getMockImplementation()!;
+    add.mockImplementationOnce(async (...args) => {
+      useChatStore.setState({
+        activeSessionId: other.id,
+        sessions: [other, origin],
+        messages: [],
+      });
+      return save(...args);
+    });
+    await useChatStore.getState().sendMessage("作者の発言");
+    const [, assistant] = await expectSaved("応答");
+    expect(gate.usage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        surface: "agent",
+        projectId: session.projectId,
+        refId: assistant.id,
+        traceId: assistant.id,
+      }),
+    );
+    expect(title).toHaveBeenCalledOnce();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().sessions).toEqual([
+        other,
+        { ...origin, title: "題" },
+      ]),
+    );
+    expect(update).toHaveBeenCalledExactlyOnceWith(session.id, "題");
+    expect(useChatStore.getState().messages).toEqual([]);
+  });
+
+  it.each([session.id, "other"])(
+    "回答待ちに表示中の会話（%s）の行は編集できず、回答後に元の回を保存する",
+    async (sessionId) => {
+      gate.enabled = false;
+      const remove = vi
+        .spyOn(chatApi, "deleteMessages")
+        .mockResolvedValue(undefined);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        if (sessionId !== session.id) {
+          vi.mocked(chatApi.getSessionForProject).mockResolvedValueOnce({
+            ...session,
+            id: sessionId,
+          });
+          vi.spyOn(chatApi, "listMessages")
+            .mockResolvedValue([])
+            .mockResolvedValueOnce([
+              {
+                sessionId,
+                id: "u",
+                role: "user",
+                content: "発言",
+                createdAt: "1",
+              },
+              {
+                sessionId,
+                id: "a",
+                role: "assistant",
+                content: "返答",
+                createdAt: "2",
+              },
+            ]);
+          await useChatStore.getState().selectSession(sessionId);
+        }
+        const chat = useChatStore.getState();
+        expect(chat.messages).toMatchObject([
+          { sessionId, role: "user" },
+          { sessionId, role: "assistant" },
+        ]);
+        for (const row of chat.messages)
+          expect(chat.editUserMessage(row.id)).toEqual({ content: "" });
+        expect(remove).not.toHaveBeenCalled();
+        expect(useChatStore.getState().messages).toBe(chat.messages);
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        if (sessionId !== session.id) await chat.selectSession(session.id);
+        chat.resolveUserQuestion({
+          answers: [{ questionIndex: 0, question: "質問", text: "回答" }],
+        });
+        await sending;
+        const saved = await expectSaved("途中\n\n応答");
+        expect(useChatStore.getState().messages).toMatchObject(saved);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
+  it.each(["author_stop", "project_switch"] as const)(
+    "元の会話の読込み中に停止した回は保存した行だけを重ねる（%s）",
+    async (cause) => {
+      const loading = deferred();
+      const other = { ...session, id: "other" };
+      vi.mocked(chatApi.getSessionForProject).mockImplementation(async (id) =>
+        id === session.id ? session : other,
+      );
+      const list = vi.spyOn(chatApi, "listMessages").mockResolvedValue([]);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        const chat = useChatStore.getState();
+        await chat.selectSession(other.id);
+        list.mockImplementationOnce(async () => {
+          await loading.promise;
+          return [];
+        });
+        const returning = chat.selectSession(session.id);
+        await vi.waitFor(() => expect(list).toHaveBeenCalledWith(session.id));
+        expect(turn.rows).toBeDefined();
+        chat.stopGeneration(cause);
+        await sending;
+        expect(turn.aborted).toBe(true);
+        const saved = cause === "author_stop" ? await expectSaved("途中") : [];
+        if (cause === "project_switch")
+          expect(chatApi.addMessage).not.toHaveBeenCalled();
+        loading.resolve();
+        await returning;
+        expect(useChatStore.getState()).toMatchObject({
+          activeSessionId: session.id,
+          messages: saved,
+          isLoadingMessages: false,
+        });
+      } finally {
+        loading.resolve();
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
+  it("回答待ちの回の行を直接削除できない", async () => {
+    gate.enabled = false;
+    const remove = vi
+      .spyOn(chatApi, "deleteMessages")
+      .mockResolvedValue(undefined);
+    const { ready, sending } = startQuestion();
+    try {
+      await ready();
+      const chat = useChatStore.getState();
+      for (const row of chat.messages) await chat.deleteMessage(row.id);
+      expect(remove).not.toHaveBeenCalled();
+      expect(useChatStore.getState().messages).toHaveLength(2);
+    } finally {
+      useChatStore.getState().stopGeneration();
+      await sending;
+    }
+  });
+
+  it.each([
+    ["codex", "codex", "entry.delete"],
+    ["snippet", "snippet", "snippet.delete"],
+    ["folder", "tree", "tree.node.delete"],
+  ] as const)(
+    "%s の質問は別会話を表示中も起点の外部削除で止まる",
+    async (chatScope, domain, opType) => {
+      const { reloadExternalLists } =
+        await import("@/features/concurrency/externalWriteListReloads");
+      const { registerExternalWriteProjectors } =
+        await import("@/application/externalWrites/externalWriteProjectors");
+      registerExternalWriteProjectors({
+        reloadForeshadows: vi.fn(),
+        bumpChronicleRevision: vi.fn(),
+        reloadPlotThreads: vi.fn(),
+        reloadLabels: vi.fn(),
+        reloadProjects: vi.fn(),
+      });
+      const owner = {
+        ...session,
+        nodeId: chatScope === "folder" ? "anchor" : null,
+        codexAnchorId: chatScope === "codex" ? "anchor" : null,
+        snippetAnchorId: chatScope === "snippet" ? "anchor" : null,
+      };
+      vi.mocked(chatApi.getSessionForProject).mockResolvedValue(owner);
+      useChatStore.setState({
+        chatScope,
+        scopeAnchorId: "anchor",
+        sessions: [owner],
+      });
+      const remove = (entityId: string) =>
+        reloadExternalLists(new Set([domain]), session.projectId, () => true, [
+          {
+            id: 1,
+            eventUid: "event",
+            projectId: session.projectId,
+            sessionId: "external",
+            sequence: 1,
+            domain,
+            opType,
+            entityType: chatScope,
+            entityId,
+            sceneId: null,
+            payload: JSON.stringify({ deletedIds: [entityId] }),
+            timestamp: 1,
+            prevHash: "0",
+            hash: "1",
+          },
+        ]);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.get(session.id)
+            ?.sceneId,
+        ).toBeNull();
+        useChatStore.getState().setChatScope("project");
+        await remove("other");
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        await remove("anchor");
+        expect(waiting()).toBe(false);
+        expect(turn.aborted).toBe(true);
+      } finally {
+        if (waiting()) useChatStore.getState().stopGeneration();
+        await sending;
+      }
+    },
+  );
+
+  it.each(["tree.node.delete", "tree.aiPlanUndo", "grid"])(
+    "外部削除で focus 中の起点が消えた時だけ質問と回を閉じる（%s）",
+    async (opType) => {
+      const { processExternalEventsForTest } =
+        await import("@/features/concurrency/externalWriteFeed");
+      const { registerExternalWriteProjectors } =
+        await import("@/application/externalWrites/externalWriteProjectors");
+      registerExternalWriteProjectors({
+        reloadForeshadows: vi.fn(),
+        bumpChronicleRevision: vi.fn(),
+        reloadPlotThreads: vi.fn(),
+        reloadLabels: vi.fn(),
+        reloadProjects: vi.fn(),
+      });
+      const reload = (id: string) =>
+        processExternalEventsForTest(
+          [
+            {
+              id: 1,
+              eventUid: "event",
+              projectId: session.projectId,
+              sessionId: "external",
+              sequence: 1,
+              domain: opType === "grid" ? "grid" : "tree",
+              opType,
+              entityType:
+                opType === "tree.aiPlanUndo" ? "tree_plan" : "tree_node",
+              entityId: "parent",
+              sceneId: null,
+              payload: JSON.stringify(
+                opType === "tree.aiPlanUndo"
+                  ? { affectedIds: [id] }
+                  : { deletedIds: ["parent", id] },
+              ),
+              timestamp: 1,
+              prevHash: "0",
+              hash: "1",
+            },
+          ],
+          session.projectId,
+        );
+      const tree = useTreeStore.getState();
+      useTreeStore.setState({
+        activeSceneId: "scene",
+        nodes: [
+          { id: "scene", nodeType: "scene" } as (typeof tree.nodes)[number],
+        ],
+        reloadTreeOrThrow: vi.fn().mockResolvedValue(undefined),
+      });
+      useChatStore.setState({
+        threadFocusOverride: { threadId: "t", title: "注視" },
+      });
+      // 描画フレームが来る前に削除が通知されても、受け取った本文は回に残る。
+      vi.stubGlobal("requestAnimationFrame", () => 1);
+      const { ready, sending, waiting } = startQuestion();
+      try {
+        const turn = await ready();
+        useChatStore.getState().setActiveSceneId("other");
+        await reload("other");
+        expect(waiting()).toBe(true);
+        expect(turn.aborted).toBe(false);
+        if (opType !== "tree.node.delete")
+          useTreeStore.setState({
+            reloadTreeOrThrow: async () =>
+              useTreeStore.setState({ activeSceneId: "fallback", nodes: [] }),
+          });
+        await reload("scene");
+        expect(waiting()).toBe(false);
+        expect(turn.aborted).toBe(true);
+      } finally {
+        if (useChatStore.getState().pendingUserQuestionBySession?.size)
+          useChatStore.getState().stopGeneration();
+        await sending;
+        vi.unstubAllGlobals();
+        useTreeStore.setState(tree);
+      }
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
+      await expectSaved("途中");
+    },
+  );
+
   it("結果、質問、回答、計数を順に送り、遅い通知も次の送信より先に通す", async () => {
     const firstCut = deferred();
     invokeCheckpoint.mockImplementationOnce(() => firstCut.promise);
@@ -263,9 +732,10 @@ describe("AgentRun の開始から保存まで", () => {
     const sending = useChatStore.getState().sendMessage("作者の発言");
     try {
       await vi.waitFor(() =>
-        expect(useChatStore.getState().pendingUserQuestion?.toolCallId).toBe(
-          "ask",
-        ),
+        expect(
+          useChatStore.getState().pendingUserQuestionBySession.get(session.id)
+            ?.toolCallId,
+        ).toBe("ask"),
       );
       useChatStore.getState().dismissUserQuestion();
       await vi.waitFor(() => expect(invokeCheckpoint).toHaveBeenCalledOnce());
@@ -487,7 +957,7 @@ describe("AgentRun の開始から保存まで", () => {
 
   it.each([
     ["完了", ["finalizing", "finalized"], ["user", "assistant"]],
-    ["例外", ["closed"], []],
+    ["例外", ["closed"], ["user"]],
     ["手動停止の保存成功", ["finalizing", "finalized"], ["user"]],
     ["手動停止の保存失敗", ["finalizing"], ["user", "user"]],
     ["プロジェクト切替", ["closed"], ["user"]],

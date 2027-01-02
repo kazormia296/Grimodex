@@ -13,7 +13,10 @@ import {
   countFoldersInTree,
   countScenesInTree,
 } from "../markdownParser";
-import type { MarkdownParseResult } from "../markdownParser";
+import {
+  ImportParsePreviewStep,
+  type MarkdownPreview,
+} from "../wizard/ImportParsePreviewStep";
 import {
   importChapters,
   importTree,
@@ -38,7 +41,14 @@ import {
 } from "../importShared";
 
 import type { MarkdownImportMode } from "../importTypes";
+import {
+  importPrepareFailedMessage,
+  importStoppedMessage,
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
   collectMarkdownFromDir,
   type CollectedFile,
@@ -86,7 +96,7 @@ export function MarkdownImportFlow({
   const { t } = useTranslation();
   const [mode, setMode] = useState<MarkdownImportMode>(markdownMode);
   const [phase, setPhase] = useState<SimpleImportPhase>("idle");
-  const [parsed, setParsed] = useState<MarkdownParseResult | null>(null);
+  const [parsed, setParsed] = useState<MarkdownPreview | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
   const [applyMetadata, setApplyMetadata] = useState(false);
@@ -114,7 +124,7 @@ export function MarkdownImportFlow({
     });
   }, [importTarget]);
 
-  const showPreview = useCallback((result: MarkdownParseResult) => {
+  const showPreview = useCallback((result: MarkdownPreview) => {
     setParsed(result);
     setPhase("preview");
   }, []);
@@ -140,7 +150,7 @@ export function MarkdownImportFlow({
       setPhase("analyzing");
       try {
         const text = await file.text();
-        showPreview(parseMarkdownSingle(text));
+        showPreview({ ...parseMarkdownSingle(text), fileName: file.name });
       } catch {
         toast.error(t("import.invalidMarkdown"));
         setPhase("idle");
@@ -269,12 +279,15 @@ export function MarkdownImportFlow({
     setPhase("importing");
     setErrors([]);
 
+    let destination: ImportDestination;
     try {
-      await prepareImportTarget(importTarget, {
+      destination = await prepareImportTarget(importTarget, {
         title: parsed.projectTitle,
       });
-    } catch {
-      toast.error(t("project.create.failed"));
+    } catch (error) {
+      if (!(error instanceof ProjectCreateDeclinedError)) {
+        toast.error(importPrepareFailedMessage(t, error));
+      }
       setPhase("preview");
       return;
     }
@@ -283,19 +296,23 @@ export function MarkdownImportFlow({
     try {
       if (importTarget === "currentProject" && applyMetadata) {
         try {
-          await importProjectMetadata({ title: parsed.projectTitle });
+          await importProjectMetadata(destination, {
+            title: parsed.projectTitle,
+          });
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           allErrors.push(String(err));
         }
       }
 
       const importResult =
         parsed.chapters.length > 0
-          ? await importChapters(parsed.chapters, setProgress)
-          : await importTree(parsed.tree, setProgress);
+          ? await importChapters(destination, parsed.chapters, setProgress)
+          : await importTree(destination, parsed.tree, setProgress);
 
       allErrors.push(...importResult.errors);
       await applyScopeDefaultAfterImport(
+        destination,
         applyScopeDefault,
         importResult.sceneIds,
       );
@@ -320,9 +337,10 @@ export function MarkdownImportFlow({
       );
       setPhase("done");
     } catch (error) {
-      setErrors([...allErrors, String(error)]);
+      const stopped = importStoppedMessage(t, error, destination);
+      setErrors([...allErrors, stopped ?? String(error)]);
       setProgress(null);
-      toast.error(t("import.failed"));
+      toast.error(stopped ?? t("import.failed"));
       onFailedChange?.(true);
       setPhase("failed");
     }
@@ -456,20 +474,11 @@ export function MarkdownImportFlow({
 
       {phase === "preview" && parsed && (
         <>
-          <div className="rounded-md border border-border p-4 text-sm">
-            <p className="mb-2 font-medium">{t("import.preview")}</p>
-            <ul className="space-y-1 text-muted-foreground">
-              <li>
-                {t("import.kakuyomu.title")}: {parsed.projectTitle}
-              </li>
-              <li>
-                {t("import.chapters")}: {folderCount}
-              </li>
-              <li>
-                {t("import.scenes")}: {sceneCount}
-              </li>
-            </ul>
-          </div>
+          <ImportParsePreviewStep
+            markdown={parsed}
+            folderCount={folderCount}
+            sceneCount={sceneCount}
+          />
           {importTarget === "newProject" ? (
             <p className="text-xs text-muted-foreground">
               {t("import.target.newProjectMetadataHint")}

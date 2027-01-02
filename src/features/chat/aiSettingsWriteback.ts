@@ -31,7 +31,12 @@ export function captureAiSettingsBaseline(
   };
 }
 
-function showConflict() {
+export function notifyAiSaveFailure(): false {
+  toast.error(i18next.t("common.saveFailed"));
+  return false;
+}
+
+export function showAiSettingsConflict() {
   toast.error(i18next.t("settings.ai.connectionSettingsConflict"), {
     id: "ai-connection-settings-conflict",
   });
@@ -39,7 +44,7 @@ function showConflict() {
 
 export function handleAiKeyDestinationChanged(error: unknown): boolean {
   if (!hasIpcErrorCode(error, AI_KEY_DESTINATION_CHANGED)) return false;
-  showConflict();
+  showAiSettingsConflict();
   return true;
 }
 
@@ -75,8 +80,15 @@ export function queueAiSettingsWriteback(
             await publish(confirmed, isLatest, false);
           throw error;
         }
-        showConflict();
-        if (isLatest()) confirmed = await api.getAiSettings();
+        showAiSettingsConflict();
+        if (isLatest()) {
+          // 競合は通知済み。読み直せない場合も保存成功として扱わない。
+          try {
+            confirmed = await api.getAiSettings();
+          } catch {
+            return false;
+          }
+        }
         saved = false;
       }
       if (isLatest() && confirmed) await publish(confirmed, isLatest, !saved);

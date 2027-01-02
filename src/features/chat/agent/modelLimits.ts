@@ -1095,14 +1095,15 @@ export function resolveModelCapabilities(
   };
 }
 
-/** ツール結果のトークン予算 = コンテキスト上限の30%（最低2,000） */
-export function getToolTokenBudgetForContext(contextWindow: number): number {
-  return Math.max(2_000, Math.floor(contextWindow * 0.3));
-}
-
-export function getToolTokenBudget(model: string): number {
-  const { contextWindow } = getModelCapabilities(model);
-  return getToolTokenBudgetForContext(contextWindow);
+/** ツール結果のトークン予算 = 窓から出力の予約を引いた分の30%（最低2,000） */
+export function getToolTokenBudgetForContext(
+  contextWindow: number,
+  responseReservationTokens: number,
+): number {
+  return Math.max(
+    2_000,
+    Math.floor((contextWindow - responseReservationTokens) * 0.3),
+  );
 }
 
 /**

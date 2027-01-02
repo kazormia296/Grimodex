@@ -216,9 +216,14 @@ snippet ヘルパは `lint/lintIgnoreStore.ts:extractContext` / `LinterPanel.tsx
 ### 5.4 帰属(attribution)
 
 置換は新規生成でなく**既存テキストの一部差し替え**。**既存スパンの authorship を保持**する
-(出自を捏造しない)。`tr.replaceWith` 前に置換範囲の authorship mark を読み、置換後に同じ mark を
-再適用(`useInlineAiDiff.ts:185-203` パターン)。人間の地の文は human のまま、AI 生成箇所なら ai のまま。
+(出自を捏造しない)。新しい名前の作者の印は、**覆う範囲の文字の印を `mergeAuthorship`
+(`src/features/attribution/mergedAuthorship.ts`)で 1 つに決めて付ける**。規則は AI＞不明＞人で、
+覆う範囲に AI の文字が 1 字でもあれば新しい名前の全体が AI、無くて不明があれば不明、どちらも無ければ人。
+印の無い範囲には印を足さない。出どころ以外の書式（太字など）は置換位置の 1 文字目の書式のまま
+(`marksForReplacement`、`applyReplacementsToDoc.ts`)。ただし作者の印を付ける時は、同居できない書式
+（inline code など。schema の excludes で判定）を外す。覆う範囲に作者の印が無い時は、書式をそのまま残す。
 新 source 種別や `manualOverride` は触らない。
+(2027-01-01 改訂：旧記述の「置換後に同じ mark を再適用」は、混在した範囲を 1 つの印に決める規則に置き換えた。)
 
 ### 5.5 offset→PM pos 契約(ブロッキング gate・検証済)
 
@@ -233,7 +238,12 @@ block 境界(`\n`)のみ収集。@mention atom は `isText`/`isBlock`/ruby の�
 破壊することは構造的に不可能。Item A(mention)と Item C(地の文)は完全に別基質。
 
 **ruby 注意**: ruby の base テキストは matcher 対象になり得る(`getDocText:20`)。ruby 内一致は
-text node でなく `base` attr の書き換えが必要なので個別扱い(または初版では skip して別行で警告)。
+text node でなく `base` attr の書き換えが必要なので個別扱い。
+
+- **親文字の全部が旧名のルビ**: 書き換える。確認画面に新しい名前のふりがなの欄を出し（今の
+  ふりがなを入れておく）、親文字とふりがなを一緒に直す。欄が空なら、ルビを外して新しい名前だけにする。
+  作者の印はルビのものを継ぎ、文字ごとの印の控え（`baseAuthorship`）は親文字が変わるので捨てる。
+- **名前の一部だけのルビ**: 書き換えず、読み取り専用の行で見せる。
 
 ---
 

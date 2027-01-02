@@ -32,7 +32,7 @@ interface EditorPaneRibbonProps {
   chronicleEventTitle: string;
   documentKey: DocumentKey | null;
   editorInstanceId: EditorInstanceId;
-  onKeepExternalEdit?: () => void | Promise<void>;
+  onKeepExternalEdit?: () => void | Promise<void | false>;
   onReloadExternalEdit?: () => void | Promise<void>;
   /** 同じ本文のもう片側が AI の差分を出していて、この画面は読むだけ。 */
   isLockedByPeerDiff?: boolean;
@@ -59,6 +59,7 @@ export function EditorPaneRibbon({
 }: EditorPaneRibbonProps) {
   const { t } = useTranslation();
   const zenMode = useCursorSettingsStore((state) => state.zenMode);
+  const isScene = documentKey?.kind === "tree" && !isNote;
 
   // 打っても入らない理由が分かるよう、Zen でも出す。
   const peerDiffNotice = isLockedByPeerDiff ? (
@@ -79,6 +80,7 @@ export function EditorPaneRibbon({
           nodeId={nodeId}
           documentKey={documentKey}
           editorInstanceId={editorInstanceId}
+          isScene={isScene}
           onKeepMine={onKeepExternalEdit}
           onReload={onReloadExternalEdit}
         />
@@ -95,6 +97,7 @@ export function EditorPaneRibbon({
         nodeId={nodeId}
         documentKey={documentKey}
         editorInstanceId={editorInstanceId}
+        isScene={isScene}
         onKeepMine={onKeepExternalEdit}
         onReload={onReloadExternalEdit}
       />

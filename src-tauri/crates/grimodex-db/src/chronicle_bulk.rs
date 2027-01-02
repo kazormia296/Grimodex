@@ -14,14 +14,15 @@ use sha2::{Digest, Sha256};
 
 use grimodex_core::chronicle_time::{
     require_event_date, validate_canonical_chronicle_date_range, ChronicleDateRange,
-    ChronicleTimestamp,
+    ChronicleTimestamp, CHRONICLE_EVENT_DATE_REQUIRED,
 };
 
 use crate::agent_writes::canonical_payload_with_authority_context;
 use crate::agent_writes::{
     apply_event_snapshot, chronicle_event_transition_input, collect_event_snapshot,
-    delete_event_cascade, ensure_event_delete_allowed, removed_via_for_authority_route,
-    validate_renderer_chronicle_context, RendererCanonicalWriteContext,
+    delete_event_cascade, ensure_event_delete_allowed, rebind_snapshot_scene_links,
+    removed_via_for_authority_route, validate_renderer_chronicle_context,
+    RendererCanonicalWriteContext, SceneLinkTokens,
 };
 use crate::canonical_feed_snapshots::canonical_scene_snapshot;
 use crate::change_events::{append_change_events_in_tx, AppendChangeEvent};
@@ -63,6 +64,7 @@ pub enum ChronicleBulkOperation {
         event_id: String,
         base_version: i64,
     },
+    #[serde(deserialize_with = "deserialize_event_clear_date")]
     EventClearDate {
         event_id: String,
         base_version: i64,
@@ -102,6 +104,29 @@ pub enum ChronicleBulkOperation {
         end_minute: Option<i64>,
         end_granularity: String,
     },
+}
+
+// EventClearDate は日時を持たない。余分な日時が serde で捨てられて消去に化けるのを防ぐ。
+fn deserialize_event_clear_date<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(String, i64), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ClearDate {
+        event_id: String,
+        base_version: i64,
+        #[serde(flatten)]
+        fields: BTreeMap<String, Value>,
+    }
+    let clear = ClearDate::deserialize(deserializer)?;
+    for (key, value) in clear.fields {
+        match key.as_str() {
+            "startTime" | "startMinute" | "endTime" | "endMinute" if value.is_null() => {}
+            "startGranularity" | "endGranularity" if value == "none" => {}
+            _ => return Err(serde::de::Error::custom(CHRONICLE_EVENT_DATE_REQUIRED)),
+        }
+    }
+    Ok((clear.event_id, clear.base_version))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -160,6 +185,8 @@ struct BulkDateFields {
     end_granularity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     precision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date_origin: Option<String>,
 }
 
 impl BulkEventFields {
@@ -188,6 +215,7 @@ struct BulkEventRecord {
     end_minute: Option<i64>,
     end_granularity: String,
     precision: String,
+    date_origin: Option<String>,
     updated_at: String,
     version: i64,
 }
@@ -785,7 +813,7 @@ fn load_event_records(
             "SELECT id, primary_codex_id, lane_group,
                     start_time, start_minute, start_granularity,
                     end_time, end_minute, end_granularity,
-                    updated_at, version, precision
+                    updated_at, version, precision, date_origin
                FROM events
               WHERE project_id = ? AND id IN ({placeholders})"
         );
@@ -808,6 +836,7 @@ fn load_event_records(
                     updated_at: row.get(9)?,
                     version: row.get(10)?,
                     precision: row.get(11)?,
+                    date_origin: row.get(12)?,
                 })
             },
         )?;
@@ -906,6 +935,7 @@ impl BulkEventRecord {
             end_minute: self.end_minute,
             end_granularity: self.end_granularity.clone(),
             precision: None,
+            date_origin: self.date_origin.clone(),
         }
     }
 }
@@ -913,7 +943,10 @@ impl BulkEventRecord {
 fn event_fields(record: &BulkEventRecord, kind: &str) -> anyhow::Result<BulkEventFields> {
     match kind {
         "eventClearDate" | "eventSetDate" => Ok(BulkEventFields::Date {
-            date: record.date_fields(),
+            date: BulkDateFields {
+                precision: (kind == "eventClearDate").then(|| record.precision.clone()),
+                ..record.date_fields()
+            },
             updated_at: record.updated_at.clone(),
             version: record.version,
         }),
@@ -1020,6 +1053,129 @@ fn event_state_version(state: &BulkEventState) -> anyhow::Result<Option<i64>> {
     }
 }
 
+/// 出来事の版を進める書き込みと同じ取引で、一括編集の履歴が持つその版も付け替える。
+pub(crate) fn rebind_bulk_event_version(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    previous: i64,
+    next: i64,
+) -> anyhow::Result<()> {
+    let versions = BTreeMap::from([(event_id.to_string(), (previous, next))]);
+    rebind_bulk_states(conn, project_id, &versions, &BTreeMap::new())
+}
+
+/// 複数の出来事の版と場面の更新時刻を、履歴を 1 回読むだけで付け替える。
+/// `versions` は出来事の id → (旧, 新)、`scene_times` は場面の id → (旧, 新)。
+pub(crate) fn rebind_bulk_states(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    versions: &BTreeMap<String, (i64, i64)>,
+    scene_times: &BTreeMap<String, (String, String)>,
+) -> anyhow::Result<()> {
+    let mut ids = versions.keys().chain(scene_times.keys());
+    let (Some(first), second) = (ids.next(), ids.next()) else {
+        return Ok(());
+    };
+    let only = second.is_none().then_some(first.as_str());
+    rewrite_bulk_journals(conn, project_id, only, |side| {
+        let mut changed = false;
+        for state in &mut side.events {
+            let Some(&(previous, next)) = versions.get(&state.event_id) else {
+                continue;
+            };
+            if !matches!(event_state_version(state), Ok(Some(version)) if version == previous) {
+                continue;
+            }
+            if let Some(fields) = state.fields.as_mut() {
+                fields.set_version(next);
+            }
+            if let Some(snapshot) = state.snapshot.as_mut() {
+                set_event_snapshot_version(snapshot, next)?;
+            }
+            if state.last_version == previous {
+                state.last_version = next;
+            }
+            changed = true;
+        }
+        for state in &mut side.scenes {
+            match scene_times.get(&state.scene_id) {
+                Some((previous, next)) if state.updated_at == *previous => {
+                    state.updated_at.clone_from(next);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// 場面との紐づけを作り直した時に、一括編集の履歴が持つ出来事の写しの識別子も付け替える。
+pub(crate) fn rebind_bulk_scene_links(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    tokens: &SceneLinkTokens,
+) -> anyhow::Result<()> {
+    rewrite_bulk_journals(conn, project_id, Some(event_id), |side| {
+        let mut changed = false;
+        for state in &mut side.events {
+            if state.event_id == event_id {
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    changed |= rebind_snapshot_scene_links(snapshot, tokens);
+                }
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// 一括編集の履歴の両側に `edit` を当て、変えた側だけを書き戻す。`only` があれば、その id を含む行だけを読む。
+/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
+fn rewrite_bulk_journals(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    only: Option<&str>,
+    mut edit: impl FnMut(&mut ChronicleBulkSnapshot) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    // 履歴の JSON の中と同じ書き方の id で探す。
+    let only = only.map(serde_json::to_string).transpose()?;
+    let rows = conn
+        .prepare(
+            "SELECT id, before_json, after_json FROM undo_journal
+              WHERE project_id = ?1 AND entity_kind = ?2
+                AND (?3 IS NULL OR instr(before_json, ?3) > 0 OR instr(after_json, ?3) > 0)",
+        )?
+        .query_map(
+            rusqlite::params![project_id, BULK_ENTITY_KIND, only],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    [row.get_ref(1)?, row.get_ref(2)?]
+                        .map(|value| value.as_str().ok().map(str::to_owned)),
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (journal_id, sides) in rows {
+        for (column, raw) in ["before_json", "after_json"].into_iter().zip(sides) {
+            let Some(mut side) =
+                raw.and_then(|raw| serde_json::from_str::<ChronicleBulkSnapshot>(&raw).ok())
+            else {
+                continue;
+            };
+            if edit(&mut side)? {
+                conn.execute(
+                    &format!("UPDATE undo_journal SET {column} = ?1 WHERE id = ?2"),
+                    rusqlite::params![serde_json::to_string(&side)?, journal_id],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn update_event_to_fields(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -1029,10 +1185,39 @@ fn update_event_to_fields(
 ) -> anyhow::Result<i64> {
     let next = checked_next_version(expected_version)?;
     // A repaired lane carries its date on both journal sides; old lane journals omit it.
-    let (date, lane, updated_at) = match &*target {
+    let (date, lane, updated_at, target_date_origin) = match &*target {
         BulkEventFields::Date {
             date, updated_at, ..
-        } => (Some(date), None, updated_at),
+        } => {
+            let date_changed: bool = conn.query_row(
+                "SELECT start_time IS NOT ?1 OR start_minute IS NOT ?2
+                        OR end_time IS NOT ?3 OR end_minute IS NOT ?4
+                        OR start_granularity != ?5 OR end_granularity != ?6
+                   FROM events WHERE id = ?7 AND project_id = ?8",
+                rusqlite::params![
+                    date.start_time,
+                    date.start_minute,
+                    date.end_time,
+                    date.end_minute,
+                    date.start_granularity,
+                    date.end_granularity,
+                    event_id,
+                    project_id,
+                ],
+                |row| row.get(0),
+            )?;
+            let current_date_origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![event_id, project_id],
+                |row| row.get(0),
+            )?;
+            let target_date_origin = if date_changed && date.date_origin == current_date_origin {
+                None
+            } else {
+                date.date_origin.clone()
+            };
+            (Some(date), None, updated_at, target_date_origin)
+        }
         BulkEventFields::Lane {
             date,
             primary_codex_id,
@@ -1043,6 +1228,7 @@ fn update_event_to_fields(
             date.as_ref(),
             Some((primary_codex_id.as_deref(), lane_group.as_deref())),
             updated_at,
+            date.as_ref().and_then(|date| date.date_origin.clone()),
         ),
     };
     let (primary, group) = lane.unwrap_or_default();
@@ -1051,11 +1237,12 @@ fn update_event_to_fields(
             "UPDATE events SET start_time = ?1, start_minute = ?2, start_granularity = ?3,
                 end_time = ?4, end_minute = ?5, end_granularity = ?6, precision = COALESCE(?7, precision),
                 primary_codex_id = CASE WHEN ?8 THEN ?9 ELSE primary_codex_id END,
-                lane_group = CASE WHEN ?8 THEN ?10 ELSE lane_group END, updated_at = ?11, version = ?12
-              WHERE id = ?13 AND project_id = ?14 AND version = ?15",
+                lane_group = CASE WHEN ?8 THEN ?10 ELSE lane_group END, updated_at = ?11, version = ?12,
+                date_origin = ?13
+              WHERE id = ?14 AND project_id = ?15 AND version = ?16",
             rusqlite::params![date.start_time, date.start_minute, date.start_granularity,
                 date.end_time, date.end_minute, date.end_granularity, date.precision,
-                lane.is_some(), primary, group, updated_at, next, event_id, project_id, expected_version],
+                lane.is_some(), primary, group, updated_at, next, target_date_origin, event_id, project_id, expected_version],
         )?
     } else {
         conn.execute(
@@ -1252,12 +1439,15 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     // two events deleted by the same action can be restored safely.
     let mut removed_event_ids = Vec::new();
     let mut association_restores = Vec::new();
+    // 版を進めた出来事の (戻した状態が持っていた版, 書いた版)。版は下で書き換わるので先に控える。
+    let mut advanced_versions = BTreeMap::new();
     for (index, (target_state, current_state)) in
         target.events.iter_mut().zip(&current.events).enumerate()
     {
         if let (Some(target_fields), Some(current_fields)) =
             (target_state.fields.as_mut(), current_state.fields.as_ref())
         {
+            let restored = target_fields.version();
             let next = update_event_to_fields(
                 conn,
                 project_id,
@@ -1266,21 +1456,26 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
                 target_fields,
             )?;
             target_state.last_version = next;
+            advanced_versions.insert(target_state.event_id.clone(), (restored, next));
             continue;
         }
         match (&mut target_state.snapshot, &current_state.snapshot) {
             (Some(target_snapshot), Some(current_snapshot)) => {
+                let restored = event_snapshot_version(target_snapshot)?;
                 let expected = event_snapshot_version(current_snapshot)?;
                 let next = checked_next_version(expected)?;
                 apply_event_snapshot(conn, project_id, target_snapshot, Some(next), false)?;
                 set_event_snapshot_version(target_snapshot, next)?;
                 target_state.last_version = next;
+                advanced_versions.insert(target_state.event_id.clone(), (restored, next));
             }
             (Some(target_snapshot), None) => {
+                let restored = event_snapshot_version(target_snapshot)?;
                 let next = checked_next_version(current_state.last_version)?;
                 apply_event_snapshot(conn, project_id, target_snapshot, Some(next), false)?;
                 set_event_snapshot_version(target_snapshot, next)?;
                 target_state.last_version = next;
+                advanced_versions.insert(target_state.event_id.clone(), (restored, next));
                 association_restores.push(index);
             }
             (None, Some(current_snapshot)) => {
@@ -1309,8 +1504,12 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     }
 
     let mut scene_scope_refresh_events = Vec::new();
+    // 場面の (戻した状態が持っていた更新時刻, 書いた更新時刻)。
+    let mut advanced_scenes = BTreeMap::new();
     for (target_state, current_state) in target.scenes.iter_mut().zip(&current.scenes) {
-        target_state.updated_at = fresh_updated_at(&current_state.updated_at)?;
+        let next = fresh_updated_at(&current_state.updated_at)?;
+        let restored = std::mem::replace(&mut target_state.updated_at, next.clone());
+        advanced_scenes.insert(target_state.scene_id.clone(), (restored, next));
         scene_scope_refresh_events.extend(update_scene_to_state(
             conn,
             project_id,
@@ -1336,6 +1535,13 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     if updated != 1 {
         anyhow::bail!("chronicle bulk journal state update failed");
     }
+    // 戻した状態を指していた版と更新時刻を、単独の履歴と一括の履歴で付け替える。今の履歴は書き戻した後が対象。
+    crate::agent_writes::rebind_replayed_histories(
+        conn,
+        project_id,
+        &advanced_versions,
+        &advanced_scenes,
+    )?;
     let after_event_feed = collect_full_event_feed_states(conn, project_id, &feed_event_ids)?;
     let after_scene_feed = collect_full_scene_feed_states(conn, project_id, &feed_scene_ids)?;
     let mut events = narrative_feed_events_with_full_event_states(
@@ -1371,6 +1577,20 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
     }
     if payload.operations.is_empty() {
         anyhow::bail!("chronicle bulk operations must not be empty");
+    }
+    // 再送の結果は経路をまたいで共有されるので、読み出す前に消去の権限を検査する。
+    if payload
+        .operations
+        .iter()
+        .any(|op| matches!(op, ChronicleBulkOperation::EventClearDate { .. }))
+    {
+        anyhow::ensure!(
+            payload.operations.len() == 1
+                && renderer_context
+                    .as_ref()
+                    .is_some_and(|context| context.authority_route == "human-direct"),
+            CHRONICLE_EVENT_DATE_REQUIRED
+        );
     }
     if serde_json::to_vec(&payload)?.len() > MAX_CHRONICLE_BULK_PAYLOAD_BYTES {
         anyhow::bail!("chronicle bulk payload exceeds the 8 MiB limit");
@@ -1535,7 +1755,7 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         }
                         let kind = match operation {
                             ChronicleBulkOperation::EventDelete { .. } => "eventDelete",
-                            ChronicleBulkOperation::EventClearDate { .. } => anyhow::bail!(grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED),
+                            ChronicleBulkOperation::EventClearDate { .. } => "eventClearDate",
                             ChronicleBulkOperation::EventSetLane { .. } => "eventSetLane",
                             ChronicleBulkOperation::EventSetDate { .. } => "eventSetDate",
                             _ => unreachable!(),
@@ -1580,6 +1800,23 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                             ) => {
                                 *next_primary = primary_codex_id.clone();
                                 *next_group = lane_group.clone();
+                                *updated_at = fresh_updated_at(&record.updated_at)?;
+                                *version = next_version;
+                            }
+                            (
+                                ChronicleBulkOperation::EventClearDate { .. },
+                                BulkEventFields::Date { date, updated_at, version },
+                            ) => {
+                                *date = BulkDateFields {
+                                    start_time: None,
+                                    start_minute: None,
+                                    start_granularity: "none".into(),
+                                    end_time: None,
+                                    end_minute: None,
+                                    end_granularity: "none".into(),
+                                    precision: Some("unknown".into()),
+                                    date_origin: None,
+                                };
                                 *updated_at = fresh_updated_at(&record.updated_at)?;
                                 *version = next_version;
                             }
@@ -1716,6 +1953,9 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
             let mut repair_ids = BTreeSet::new();
             if crate::agent_writes::is_forward_chronicle_edit(renderer_context.as_ref()) {
                 for state in &after.events {
+                    if state.kind == "eventClearDate" {
+                        continue;
+                    }
                     let record = &event_records[&state.event_id];
                     let (start, granularity) = match &state.fields {
                         Some(BulkEventFields::Lane { .. }) => (record.start_time, &record.start_granularity),
@@ -1748,12 +1988,43 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                     end_minute: range.end.minute,
                     end_granularity: range.end.granularity.into(),
                     precision: Some(repair.precision().unwrap_or(&record.precision).into()),
+                    date_origin: match repair {
+                        crate::chronicle_date_migration::DateRepair::Provisional(_) => {
+                            Some("app-provisional".into())
+                        }
+                        crate::chronicle_date_migration::DateRepair::StartGranularity(_) => {
+                            record.date_origin.clone()
+                        }
+                    },
                 };
                 for (state, value) in [(old, previous), (new, assigned)] {
                     match &mut state.fields {
                         Some(BulkEventFields::Lane { date, .. }) => *date = Some(value),
                         Some(BulkEventFields::Date { date, .. }) => *date = value,
                         None => anyhow::bail!("missing bulk fields for date assignment"),
+                    }
+                }
+            }
+
+            for state in &mut after.events {
+                let Some(record) = event_records.get(&state.event_id) else {
+                    continue;
+                };
+                let date = match &mut state.fields {
+                    Some(BulkEventFields::Date { date, .. }) => Some(date),
+                    Some(BulkEventFields::Lane { date, .. }) => date.as_mut(),
+                    None => None,
+                };
+                if let Some(date) = date {
+                    let changed = date.start_time != record.start_time
+                        || date.start_minute != record.start_minute
+                        || date.start_granularity != record.start_granularity
+                        || date.end_time != record.end_time
+                        || date.end_minute != record.end_minute
+                        || date.end_granularity != record.end_granularity
+                        || date.precision.as_deref().is_some_and(|precision| precision != record.precision);
+                    if changed && date.date_origin == record.date_origin {
+                        date.date_origin = None;
                     }
                 }
             }
@@ -1824,6 +2095,52 @@ pub fn agent_chronicle_bulk_mutate_with_authority_impl(
                         )?;
                         if let Some(repair) = date_repairs.get(event_id) {
                             repair.record_authority(conn, &payload.project_id, event_id, &now)?;
+                        }
+                        // 消去は人が決めた空欄なので、日付の欄の持ち主を人にする。
+                        // 残すと、AI が承認なしで同じ欄に日付を入れ直せてしまう。
+                        if state.kind == "eventClearDate" {
+                            crate::narrative_extraction::record_human_field_write(
+                                conn,
+                                &payload.project_id,
+                                "event",
+                                event_id,
+                                crate::narrative_extraction::TEMPORAL_FIELD_PATHS,
+                                &now,
+                            )?;
+                        } else if renderer_context
+                            .as_ref()
+                            .is_some_and(|context| context.authority_route == "human-direct")
+                        {
+                            // 作者が動かした出来事を、AI が承認なしで動かし直せないようにする。
+                            // AI の一括も同じ関数を通るので、作者の画面からの操作に限る。
+                            let record = &event_records[event_id];
+                            let moved = match &state.fields {
+                                Some(BulkEventFields::Date { date, .. }) => Some(date),
+                                _ => None,
+                            };
+                            crate::agent_writes::record_human_event_edit(
+                                conn,
+                                &payload.project_id,
+                                event_id,
+                                date_repairs.contains_key(event_id),
+                                |path| {
+                                    moved.is_some_and(|date| match path {
+                                        "/startTime" => date.start_time != record.start_time,
+                                        "/startMinute" => date.start_minute != record.start_minute,
+                                        "/startGranularity" => {
+                                            date.start_granularity != record.start_granularity
+                                        }
+                                        "/endTime" => date.end_time != record.end_time,
+                                        "/endMinute" => date.end_minute != record.end_minute,
+                                        "/endGranularity" => {
+                                            date.end_granularity != record.end_granularity
+                                        }
+                                        // まとめ編集は確度を受け取らない。
+                                        _ => false,
+                                    })
+                                },
+                                &now,
+                            )?;
                         }
                         state.last_version = version;
                         event_results.push(BulkEventResult {
@@ -2048,6 +2365,549 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    fn clear_payload(project: &str, id: &str) -> AgentChronicleBulkPayload {
+        AgentChronicleBulkPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            project_id: project.into(),
+            session_id: "session".into(),
+            surface: Some("manual".into()),
+            operations: vec![ChronicleBulkOperation::EventClearDate {
+                event_id: id.into(),
+                base_version: 1,
+            }],
+        }
+    }
+
+    fn human_context(payload: &AgentChronicleBulkPayload) -> RendererCanonicalWriteContext {
+        serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": uuid::Uuid::new_v4().to_string(),
+            "authorityRoute": "human-direct", "origin": "human", "caller": "human-ui",
+            "controls": ["runtime-policy", "actor-context", "typed-writer", "occ", "change-event", "change-feed"]
+        })).unwrap()
+    }
+
+    #[test]
+    fn clear_date_rejects_agent_and_import_even_on_human_retry() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, id, _) = setup(&db);
+        let payload = clear_payload(&project, &id);
+        let apply = |context| {
+            agent_chronicle_bulk_mutate_with_authority_impl(&db, payload.clone(), context)
+        };
+        let agent =
+            crate::agent_writes::tests::renderer_agent_context(&payload.request_id, "agent");
+        let import: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "import", "origin": "import",
+            "authorityRoute": "import-apply", "caller": "import-session",
+            "controls": ["import-policy", "source-package-evidence", "typed-writer", "occ", "change-event", "change-feed"]
+        }))?;
+        let projection = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "projection", "origin": "ai-apply",
+            "authorityRoute": "interpreter-projection", "caller": "interpreter",
+            "controls": ["proposal-revision", "decision", "prepared-commit", "application-id",
+                         "source-basis-occ", "field-authority", "typed-writer"]
+        }))?;
+        assert!(apply(Some(projection)).is_err());
+        for committed in [false, true] {
+            if committed {
+                apply(Some(human_context(&payload)))?;
+            }
+            for context in [Some(agent.clone()), Some(import.clone()), None] {
+                assert_eq!(
+                    apply(context).unwrap_err().to_string(),
+                    grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_date_rejects_human_bulk_and_malformed_dates() {
+        let db = test_db();
+        let (project, _, other, id, _) = setup(&db);
+        let mut payload = clear_payload(&project, &id);
+        payload.operations.push(set_event_day(other, 1));
+        let context = human_context(&payload);
+        assert_eq!(
+            agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))
+                .unwrap_err()
+                .to_string(),
+            grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED
+        );
+        for invalid in [
+            json!({"startTime": 1, "startGranularity": "none"}),
+            json!({"endTime": 2, "endGranularity": "day"}),
+            json!({"startGranularity": "time"}),
+            json!({"endGranularity": "day"}),
+            json!({"startMinute": 0}),
+            json!({"endMinute": 0}),
+        ] {
+            let mut raw = serde_json::to_value(clear_payload(&project, &id)).unwrap();
+            raw["operations"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(
+                serde_json::from_value::<AgentChronicleBulkPayload>(raw).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_date_rejects_history_replay_and_restore_routes() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, id, _) = setup(&db);
+        let payload = clear_payload(&project, &id);
+        let replay: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "replay", "origin": "undo",
+            "authorityRoute": "history-replay", "caller": "undo-redo-command",
+            "controls": history_replay_controls()
+        }))?;
+        let restore: RendererCanonicalWriteContext = serde_json::from_value(json!({
+            "requestId": payload.request_id, "eventUid": "restore", "origin": "import",
+            "authorityRoute": "restore-or-migration", "caller": "restore-session",
+            "controls": ["import-policy", "source-package-evidence", "typed-writer", "occ", "change-event", "change-feed"]
+        }))?;
+        for context in [replay, restore] {
+            let result = agent_chronicle_bulk_mutate_with_authority_impl(
+                &db,
+                payload.clone(),
+                Some(context),
+            );
+            assert!(result.is_err(), "消去は履歴の再生・復元の経路では拒むこと");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_date_makes_temporal_fields_human_owned() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, normal, _, _) = setup(&db);
+        let payload =
+            serde_json::from_value(serde_json::to_value(clear_payload(&project, &normal))?)?;
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+        let temporal = crate::narrative_extraction::TEMPORAL_FIELD_PATHS;
+        let (human, total): (i64, i64) = db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT owner_kind FROM narrative_field_authority
+                 WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2 AND field_path = ?3",
+            )?;
+            let mut human = 0;
+            for path in temporal {
+                let owner: String = stmt.query_row(
+                    rusqlite::params![project, normal, path],
+                    |row| row.get(0),
+                )?;
+                if owner == "human" {
+                    human += 1;
+                }
+            }
+            Ok((human, temporal.len() as i64))
+        })?;
+        assert_eq!(
+            human, total,
+            "消去の後、日付の欄はすべて人の持ち主であること"
+        );
+        Ok(())
+    }
+
+    /// すべての欄を AI の持ち主にする。
+    fn own_by_ai(db: &Database, project: &str, event: &str) -> anyhow::Result<()> {
+        db.with_conn(|conn| {
+            for path in crate::agent_writes::EVENT_AUTHORITY_FIELDS {
+                conn.execute(
+                    "INSERT INTO narrative_field_authority (project_id, entity_kind, entity_id,
+                         field_path, owner_kind, explicit_lock, version, updated_at)
+                     VALUES (?1, 'event', ?2, ?3, 'ai', 0, 0, 'fixture')",
+                    rusqlite::params![project, event, path],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 欄ごとの持ち主とロック。
+    fn owners(db: &Database, event: &str) -> anyhow::Result<Vec<(String, String, bool)>> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT field_path, owner_kind, explicit_lock FROM narrative_field_authority
+                  WHERE entity_kind = 'event' AND entity_id = ?1 ORDER BY field_path",
+            )?;
+            let rows = stmt
+                .query_map([event], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+
+    fn bulk_payload(project: &str, operation: ChronicleBulkOperation) -> AgentChronicleBulkPayload {
+        AgentChronicleBulkPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            project_id: project.into(),
+            session_id: "session".into(),
+            surface: Some("manual".into()),
+            operations: vec![operation],
+        }
+    }
+
+    fn set_event_lane(event_id: &str, codex_id: &str) -> ChronicleBulkOperation {
+        ChronicleBulkOperation::EventSetLane {
+            event_id: event_id.into(),
+            base_version: 1,
+            primary_codex_id: Some(codex_id.into()),
+            lane_group: Some("group-a".into()),
+        }
+    }
+
+    /// 承認なしの AI の更新。
+    fn update_as_ai(
+        db: &Database,
+        project: &str,
+        event: &str,
+        base_version: i64,
+        fields: Value,
+    ) -> anyhow::Result<Value> {
+        let request = uuid::Uuid::new_v4().to_string();
+        let mut payload = json!({
+            "projectId": project, "sessionId": "session", "surface": "in-app-agent",
+            "eventId": event, "baseVersion": base_version,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        crate::agent_writes::agent_event_update_with_authority_impl(
+            db,
+            serde_json::from_value(payload)?,
+            crate::agent_writes::tests::renderer_agent_context(
+                &request,
+                &format!("{request}:event"),
+            ),
+        )
+    }
+
+    fn undo_event_write(db: &Database, project: &str, result: &Value) -> anyhow::Result<()> {
+        crate::agent_writes::agent_undo_journal_impl(
+            db,
+            crate::agent_writes::AgentUndoJournalPayload {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                project_id: project.into(),
+                session_id: "session".into(),
+                journal_id: result["undoJournalId"].as_str().unwrap().into(),
+                direction: "undo".into(),
+                authority_route: "history-replay".into(),
+                origin: "undo".into(),
+                caller: "undo-redo-command".into(),
+                controls: history_replay_controls(),
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn human_date_move_makes_ai_date_update_need_approval() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _, event, _) = setup(&db);
+        own_by_ai(&db, &project, &event)?;
+        let payload = bulk_payload(&project, set_event_day(event.clone(), 1));
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+
+        let error = update_as_ai(&db, &project, &event, 2, json!({ "startTime": 40 }))
+            .expect_err("作者が動かした日付は、承認なしでは変えられないこと");
+        assert!(
+            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
+            "{error}"
+        );
+        let start: i64 = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT start_time FROM events WHERE id = ?1",
+                [&event],
+                |r| r.get(0),
+            )?)
+        })?;
+        assert_eq!(start, 30);
+        Ok(())
+    }
+
+    #[test]
+    fn human_lane_move_makes_ai_lane_update_need_approval() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, codex, _, event, _) = setup(&db);
+        own_by_ai(&db, &project, &event)?;
+        let payload = bulk_payload(&project, set_event_lane(&event, &codex));
+        let context = human_context(&payload);
+        agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+
+        let error = update_as_ai(&db, &project, &event, 2, json!({ "laneGroup": "group-b" }))
+            .expect_err("作者が動かした並びは、承認なしでは変えられないこと");
+        assert!(
+            error.to_string().contains("NEX_FIELD_AUTHORITY_DENIED"),
+            "{error}"
+        );
+        let lane: String = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT lane_group FROM events WHERE id = ?1",
+                [&event],
+                |r| r.get(0),
+            )?)
+        })?;
+        assert_eq!(lane, "group-a");
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_moves_outside_the_human_route_keep_ownership() -> anyhow::Result<()> {
+        let routes = ["agent", "import", "none"];
+        for (route, lane) in routes.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+            let db = test_db();
+            let (project, codex, _, event, _) = setup(&db);
+            own_by_ai(&db, &project, &event)?;
+            let before = owners(&db, &event)?;
+            let operation = if lane {
+                set_event_lane(&event, &codex)
+            } else {
+                set_event_day(event.clone(), 1)
+            };
+            let mut payload = bulk_payload(&project, operation);
+            let context = match route {
+                "agent" => {
+                    payload.surface = Some("in-app-agent".into());
+                    Some(crate::agent_writes::tests::renderer_agent_context(
+                        &payload.request_id,
+                        &format!("{}:event", payload.request_id),
+                    ))
+                }
+                "import" => Some(serde_json::from_value(json!({
+                    "requestId": payload.request_id, "eventUid": "import", "origin": "import",
+                    "authorityRoute": "import-apply", "caller": "import-session",
+                    "controls": ["import-policy", "source-package-evidence", "typed-writer",
+                                 "occ", "change-event", "change-feed"]
+                }))?),
+                _ => None,
+            };
+            agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, context)?;
+
+            assert_eq!(owners(&db, &event)?, before, "{route}, lane: {lane}");
+            update_as_ai(&db, &project, &event, 2, json!({ "title": "AI" }))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn human_bulk_moves_record_the_same_owners_as_a_single_edit() -> anyhow::Result<()> {
+        // 日付の移動、並びの移動、値の変わらない日付の移動、日付の欄を全部変える移動、
+        // 日付の足りない行（粒度だけ無い行と、終わりだけある行）の並びの移動。
+        for case in [
+            "date",
+            "lane",
+            "same-date",
+            "all-dates",
+            "lane-no-granularity",
+            "lane-end-only",
+        ] {
+            let db = test_db();
+            let (project, codex, single, bulk, _) = setup(&db);
+            for event in [&single, &bulk] {
+                own_by_ai(&db, &project, event)?;
+                db.with_conn(|conn| {
+                    // 機械が入れた日付と、作者がロックした日付。変わらない限り触らない。
+                    conn.execute(
+                        "UPDATE narrative_field_authority SET owner_kind = 'system'
+                          WHERE entity_id = ?1 AND field_path IN
+                                ('/startTime', '/startGranularity', '/precision')",
+                        [event],
+                    )?;
+                    conn.execute(
+                        "UPDATE narrative_field_authority SET explicit_lock = 1
+                          WHERE entity_id = ?1 AND field_path IN ('/endTime', '/endGranularity')",
+                        [event],
+                    )?;
+                    let setup = match case {
+                        "all-dates" => {
+                            "UPDATE narrative_field_authority SET owner_kind = 'system'
+                              WHERE entity_id = ?1 AND field_path IN
+                                    ('/startMinute', '/endTime', '/endMinute', '/endGranularity')"
+                        }
+                        "lane-no-granularity" => {
+                            "UPDATE events SET start_granularity = 'none' WHERE id = ?1"
+                        }
+                        "lane-end-only" => {
+                            "UPDATE events SET start_time = NULL, start_minute = NULL,
+                                    start_granularity = 'none' WHERE id = ?1"
+                        }
+                        _ => return Ok(()),
+                    };
+                    conn.execute(setup, [event])?;
+                    Ok(())
+                })?;
+            }
+            let (operation, fields) = match case {
+                "date" => (
+                    ChronicleBulkOperation::EventSetDate {
+                        event_id: bulk.clone(),
+                        base_version: 1,
+                        start_time: 20,
+                        start_minute: Some(75),
+                        start_granularity: "time".into(),
+                        end_time: Some(22),
+                        end_minute: Some(90),
+                        end_granularity: "time".into(),
+                    },
+                    json!({ "startMinute": 75, "endTime": 22 }),
+                ),
+                "all-dates" => (
+                    ChronicleBulkOperation::EventSetDate {
+                        event_id: bulk.clone(),
+                        base_version: 1,
+                        start_time: 30,
+                        start_minute: None,
+                        start_granularity: "day".into(),
+                        end_time: Some(31),
+                        end_minute: None,
+                        end_granularity: "day".into(),
+                    },
+                    json!({
+                        "startTime": 30, "startGranularity": "day",
+                        "endTime": 31, "endGranularity": "day",
+                    }),
+                ),
+                "lane" | "lane-no-granularity" | "lane-end-only" => (
+                    set_event_lane(&bulk, &codex),
+                    json!({ "primaryCodexId": codex, "laneGroup": "group-a" }),
+                ),
+                _ => (
+                    ChronicleBulkOperation::EventSetDate {
+                        event_id: bulk.clone(),
+                        base_version: 1,
+                        start_time: 20,
+                        start_minute: Some(60),
+                        start_granularity: "time".into(),
+                        end_time: Some(21),
+                        end_minute: Some(90),
+                        end_granularity: "time".into(),
+                    },
+                    json!({ "startTime": 20, "startMinute": 60, "endTime": 21, "endMinute": 90 }),
+                ),
+            };
+            let mut edit = json!({
+                "projectId": project, "sessionId": "session", "surface": "manual",
+                "eventId": single, "baseVersion": 1,
+            });
+            edit.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let single_result =
+                crate::agent_writes::agent_event_update_impl(&db, serde_json::from_value(edit)?)?;
+            let payload = bulk_payload(&project, operation);
+            let context = human_context(&payload);
+            let bulk_result =
+                agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+
+            let recorded = owners(&db, &single)?;
+            assert!(
+                recorded.contains(&("/title".into(), "human".into(), false))
+                    && recorded.contains(&("/precision".into(), "system".into(), false)),
+                "{case}: {recorded:?}"
+            );
+            assert_eq!(owners(&db, &bulk)?, recorded, "{case}");
+            if case == "all-dates" {
+                let human_dates = recorded
+                    .iter()
+                    .filter(|(path, owner, _)| {
+                        owner == "human"
+                            && crate::narrative_extraction::TEMPORAL_FIELD_PATHS
+                                .contains(&path.as_str())
+                    })
+                    .count();
+                assert_eq!(human_dates, 6, "{recorded:?}");
+            }
+
+            undo_event_write(&db, &project, &single_result)?;
+            undo_event_write(&db, &project, &bulk_result)?;
+            assert_eq!(owners(&db, &single)?, recorded, "{case}: undo");
+            assert_eq!(owners(&db, &bulk)?, recorded, "{case}: undo");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_date_human_undo_restores_range_precision_and_origin() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, normal, provisional, _) = setup(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE id = ?1",
+                [&provisional],
+            )?;
+            Ok(())
+        })?;
+        let empty = json!({
+            "startTime": null, "startMinute": null, "startGranularity": "none",
+            "endTime": null, "endMinute": null, "endGranularity": "none"
+        });
+        for id in [&normal, &provisional] {
+            let read = || {
+                db.with_conn(|conn| {
+                    let records =
+                        load_event_records(conn, &project, &BTreeSet::from([id.clone()]))?;
+                    let record = &records[id];
+                    Ok((
+                        serde_json::to_value(record.date_fields())?,
+                        record.precision.clone(),
+                        record.version,
+                    ))
+                })
+            };
+            let before = read()?;
+            let mut raw = serde_json::to_value(clear_payload(&project, id))?;
+            if id == &provisional {
+                raw["operations"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(empty.as_object().unwrap().clone());
+            }
+            let payload = serde_json::from_value(raw)?;
+            let context = human_context(&payload);
+            let result =
+                agent_chronicle_bulk_mutate_with_authority_impl(&db, payload, Some(context))?;
+            assert_eq!(read()?, (empty.clone(), "unknown".into(), 2));
+            for direction in ["undo", "redo"] {
+                crate::agent_writes::agent_undo_journal_impl(
+                    &db,
+                    crate::agent_writes::AgentUndoJournalPayload {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        project_id: project.clone(),
+                        session_id: "session".into(),
+                        journal_id: result["undoJournalId"].as_str().unwrap().into(),
+                        direction: direction.into(),
+                        authority_route: "history-replay".into(),
+                        origin: direction.into(),
+                        caller: "undo-redo-command".into(),
+                        controls: history_replay_controls(),
+                    },
+                )?;
+                if direction == "undo" {
+                    assert_eq!(read()?, (before.0.clone(), before.1.clone(), 3));
+                } else {
+                    assert_eq!(read()?, (empty.clone(), "unknown".into(), 4));
+                }
+            }
+            crate::agent_writes::agent_event_update_impl(
+                &db,
+                serde_json::from_value(json!({
+                    "projectId": project, "eventId": id, "sessionId": "session", "surface": "manual",
+                    "baseVersion": 4, "title": "After"
+                }))?,
+            )?;
+            assert_eq!(read()?, (empty.clone(), "unknown".into(), 5));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3156,13 +4016,132 @@ mod tests {
     }
 
     #[test]
+    fn bulk_same_date_keeps_date_origin() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, _deleted, edited, _) = setup(&db);
+        // Put the event on the day the operation will set, and mark that date provisional.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET start_time = 30, start_minute = NULL, start_granularity = 'day',
+                        end_time = NULL, end_minute = NULL, end_granularity = 'none',
+                        date_origin = 'app-provisional'
+                 WHERE id = ?1",
+                [&edited],
+            )?;
+            Ok(())
+        })?;
+        agent_chronicle_bulk_mutate_impl(
+            &db,
+            AgentChronicleBulkPayload {
+                request_id: "bulk-same-date".into(),
+                project_id: project.clone(),
+                session_id: "session".into(),
+                surface: Some("manual".into()),
+                operations: vec![set_event_day(edited.clone(), 1)],
+            },
+        )?;
+        db.with_conn(|conn| {
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [&edited],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin.as_deref(), Some("app-provisional"));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_replays_date_origin_for_date_edits_and_deleted_events() -> anyhow::Result<()> {
+        let db = test_db();
+        let (project, _, deleted, edited, _) = setup(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET date_origin = 'app-provisional' WHERE project_id = ?1",
+                [&project],
+            )?;
+            Ok(())
+        })?;
+        let result = agent_chronicle_bulk_mutate_impl(
+            &db,
+            AgentChronicleBulkPayload {
+                request_id: "bulk-dates".into(),
+                project_id: project.clone(),
+                session_id: "session".into(),
+                surface: Some("manual".into()),
+                operations: vec![
+                    ChronicleBulkOperation::EventDelete {
+                        event_id: deleted.clone(),
+                        base_version: 1,
+                    },
+                    set_event_day(edited.clone(), 1),
+                ],
+            },
+        )?;
+        db.with_conn(|conn| {
+            let origin: Option<String> = conn.query_row(
+                "SELECT date_origin FROM events WHERE id = ?1",
+                [&edited],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, None);
+            Ok(())
+        })?;
+        let journal = result["undoJournalId"].as_str().unwrap();
+        let after_json: String = db.with_conn(|conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT after_json FROM undo_journal WHERE id = ?1",
+                [journal],
+                |row| row.get(0),
+            )?)
+        })?;
+        let after_json: Value = serde_json::from_str(&after_json)?;
+        let edited_after = after_json["events"]
+            .as_array()
+            .and_then(|events| events.iter().find(|event| event["eventId"] == edited))
+            .expect("edited event in after journal");
+        assert_eq!(edited_after["fields"]["dateOrigin"], Value::Null);
+        for (direction, expected) in [("undo", Some("app-provisional")), ("redo", None)] {
+            crate::agent_writes::agent_undo_journal_impl(
+                &db,
+                crate::agent_writes::AgentUndoJournalPayload {
+                    request_id: format!("bulk-dates-{direction}"),
+                    project_id: project.clone(),
+                    session_id: "session".into(),
+                    journal_id: journal.into(),
+                    direction: direction.into(),
+                    authority_route: "history-replay".into(),
+                    origin: direction.into(),
+                    caller: "undo-redo-command".into(),
+                    controls: history_replay_controls(),
+                },
+            )?;
+            db.with_conn(|conn| {
+                let origin = |id: &str| {
+                    conn.query_row("SELECT date_origin FROM events WHERE id = ?1", [id], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                };
+                assert_eq!(origin(&edited)?.as_deref(), expected);
+                if direction == "undo" {
+                    assert_eq!(origin(&deleted)?.as_deref(), Some("app-provisional"));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_full_event_update_journal_remains_replayable() {
-        // N4a では EventSetLane が開始日 22 を日単位で補う。redo はその記録値を復元する。
+        // 行の移動で補完せず、旧形式の履歴でも日付なしを再現する。
         let db = test_db();
         let (project_id, codex_id, _event_delete_id, event_id, _scene_id) = setup(&db);
-        let before_snapshot = db
+        let mut before_snapshot = db
             .with_conn(|conn| collect_event_snapshot(conn, &event_id))
             .expect("legacy before snapshot");
+        before_snapshot["eventData"]["dateOrigin"] = json!("app-provisional");
         // 過去の「日付をまとめて消す」操作が残した状態を作る。変更の記録がまだ無い時点で
         // 日時なしにし、その後で日付に触れない操作を追跡して journal を得る。
         db.with_conn(|conn| {
@@ -3194,6 +4173,23 @@ mod tests {
         let after_snapshot = db
             .with_conn(|conn| collect_event_snapshot(conn, &event_id))
             .expect("legacy after snapshot");
+        assert!(after_snapshot["eventData"]["dateOrigin"].is_null());
+        let journal_after: String = db
+            .with_conn(|conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT after_json FROM undo_journal WHERE id = ?1",
+                    [result["undoJournalId"].as_str().expect("journal id")],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read journal after");
+        let journal_after: Value =
+            serde_json::from_str(&journal_after).expect("parse journal after");
+        let moved = journal_after["events"]
+            .as_array()
+            .and_then(|events| events.iter().find(|event| event["eventId"] == event_id))
+            .expect("moved event journal state");
+        assert!(moved["fields"]["date"].is_null());
 
         let legacy_before = ChronicleBulkSnapshot {
             events: vec![BulkEventState {
@@ -3257,6 +4253,10 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(restored, (Some(20), "time".to_string(), 3));
+            assert_eq!(
+                collect_event_snapshot(conn, &event_id)?["eventData"]["dateOrigin"],
+                "app-provisional"
+            );
             Ok(())
         })
         .expect("verify legacy replay");
@@ -3285,7 +4285,8 @@ mod tests {
                 rusqlite::params![event_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            assert_eq!(redone, (Some(22), "day".to_string(), 4));
+            assert_eq!(redone, (None, "none".to_string(), 4));
+            assert!(collect_event_snapshot(conn, &event_id)?["eventData"]["dateOrigin"].is_null());
             Ok(())
         })
         .expect("verify legacy redo");

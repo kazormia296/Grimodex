@@ -53,6 +53,17 @@ describe("settings api", () => {
     await deleteProjectSetting("default-project", key);
     expect(mockRecordChangeEvent).not.toHaveBeenCalled();
   });
+  it("言及の走査の印と世代は、履歴と既定値に渡す一括取得には出ない", async () => {
+    for (const key of [
+      "internal.codex.bodyMentionIndex.v3",
+      "internal.codex.bodyMentionGeneration",
+    ]) {
+      await setProjectSetting("default-project", key, "value");
+      expect(await getProjectSetting("default-project", key)).toBe("value");
+    }
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+    expect(await getAllProjectSettings("default-project")).toEqual({});
+  });
   it("returns null for missing key", async () => {
     expect(await getSetting("no.such.key")).toBeNull();
   });

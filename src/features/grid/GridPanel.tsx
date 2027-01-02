@@ -14,6 +14,7 @@ import { gridCollisionDetection } from "./gridCollisionDetection";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { CONFIRMED_IN_EXISTING_DIALOG } from "@/features/tree/deleteConfirmGate";
+import { useSceneDeleteRequest } from "@/features/tree/useSceneDeleteRequest";
 import {
   revealNotice,
   type RevealCount,
@@ -108,7 +109,6 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const pinsByScene = useSceneCodexPinsStore((s) => s.pinsByScene);
 
   const {
-    nodeById,
     chapters,
     looseScenes,
     orderedColumns,
@@ -126,6 +126,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
   const [manageLabelsOpen, setManageLabelsOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<{
     ids: string[];
+    count: number;
     reveal: RevealCount | null;
     projectId: string;
   } | null>(null);
@@ -186,31 +187,18 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
 
   // Bulk delete handler
   const countRequest = useRevealCountRequest();
-  const handleDeleteScenes = useCallback(
-    (ids: string[]) => {
-      const charCounts = useTreeStore.getState().charCounts;
-      const anyHasContent = ids.some((id) => {
-        const n = nodeById.get(id);
-        return n && ((charCounts[id] ?? n.charCount ?? 0) > 0 || !!n.synopsis);
+  const showDeleteConfirm = useCallback(
+    (ids: string[], nonEmpty: ReadonlySet<string>) => {
+      countRequest(ids, (counted) => {
+        setDeleteConfirm({ ids, count: nonEmpty.size, ...counted });
       });
-      if (anyHasContent) {
-        // 既存の確認を開く前に、開示場面の件数を数える。
-        countRequest(ids, (counted) => {
-          setDeleteConfirm({
-            ids,
-            reveal: counted.reveal,
-            projectId: counted.projectId,
-          });
-        });
-      } else {
-        // 件数の確認はゲートで決める（件数 0 なら確認なし）。
-        // 取りやめた時（確認のキャンセル）は選択を外さない。
-        void deleteNodes(ids).then((done) => {
-          if (done) clearSelection();
-        });
-      }
     },
-    [nodeById, clearSelection, deleteNodes, countRequest],
+    [countRequest],
+  );
+  const handleDeleteScenes = useSceneDeleteRequest(
+    showDeleteConfirm,
+    clearSelection,
+    isActive && isPresent,
   );
 
   const sensors = useSensors(
@@ -379,7 +367,7 @@ export function GridPanel({ isActive = true }: SlotPanelProps = {}) {
                 {t(
                   "scenes.deleteConfirmBody",
                   "{{count}}件のシーンに本文またはsynopsisがあります。削除してもよいですか？",
-                  { count: visibleConfirm.ids.length },
+                  { count: visibleConfirm.count },
                 )}
                 {revealNotice(visibleConfirm.reveal, t)
                   ? ` ${revealNotice(visibleConfirm.reveal, t)}`

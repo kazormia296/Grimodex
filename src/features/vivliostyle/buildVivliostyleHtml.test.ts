@@ -73,6 +73,40 @@ function build(
   });
 }
 
+describe("buildVivliostyleHtml — 描画できない場面", () => {
+  it.each([
+    ["描画できない doc", '{"type":"doc","content":[null]}'],
+    ["読めない JSON", "{not json"],
+    ["doc でない JSON", '{"name":"x"}'],
+    ["平文", "平文の本文"],
+  ])("%s の場面は、場面の id を持つ例外で止める", (_, body) => {
+    expect(() =>
+      build({
+        contentMap: { s1: pmDoc(["最初の段落。"]), s2: body },
+      }),
+    ).toThrow(expect.objectContaining({ sceneId: "s2" }));
+  });
+
+  it("本文を読めていない場面（key が無い）も止める", () => {
+    expect(() =>
+      build({ contentMap: { s1: pmDoc(["最初の段落。"]) } }),
+    ).toThrow(expect.objectContaining({ sceneId: "s2" }));
+  });
+
+  it("本文を書いていない場面と、選んでいない場面は止めない", () => {
+    const out = build({
+      contentMap: { s1: pmDoc(["最初の段落。"]), s2: "" },
+    });
+    expect(out).toContain("最初の段落。");
+    expect(
+      build({
+        contentMap: { s1: pmDoc(["最初の段落。"]) },
+        checkedIds: new Set(["f1", "s1"]),
+      }),
+    ).toContain("最初の段落。");
+  });
+});
+
 describe("buildVivliostyleHtml — 文書シェル", () => {
   it("DOCTYPE / lang / charset / title を持つ完全な HTML を出す", () => {
     const out = build();

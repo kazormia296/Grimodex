@@ -33,8 +33,13 @@ import type {
   PinnedStickyEntryWithData,
 } from "../chatApi";
 import type { LayerBreakdown } from "../contextBuilder";
-import { codexContextSummary, type ChatContextPlan } from "../context/types";
+import {
+  codexContextSummary,
+  MISSING_FROM_SUMMARY,
+  type ChatContextPlan,
+} from "../context/types";
 import type { ContextWindowUsage } from "@/features/ai-context/contextWindowUsage";
+import type { ContextDecision } from "@/features/ai-context/types";
 import { PromptPreviewModal } from "./PromptPreviewModal";
 import { ContextCreatorButton } from "./ContextCreatorButton";
 import { ContextCreatorDialog } from "./ContextCreatorDialog";
@@ -149,6 +154,17 @@ interface ContextBarProps {
   cacheInvalidatedReason?: "model" | "instructions" | "budget" | null;
   onDismissCacheInvalidated?: () => void;
 }
+
+const isSceneDecision = ({ key }: ContextDecision) => key.startsWith("scene:");
+
+const isMissingReplies = ({ reason }: ContextDecision) =>
+  reason === MISSING_FROM_SUMMARY;
+
+/** 場面の前を切って、末尾を送った行。本文を全部切った時は含まない。 */
+const isShortenedScene = (decision: ContextDecision) =>
+  isSceneDecision(decision) &&
+  decision.status === "trimmed" &&
+  decision.tokensAfter > 0;
 
 export function ContextBar({
   previewAuthorityKey,
@@ -412,8 +428,14 @@ export function ContextBar({
 
   async function handleCreatorSearch(
     instruction: string,
+    signal: AbortSignal,
   ): Promise<SuggestedEntry[]> {
-    return runContextCreator(instruction, pinnedIds, creatorFallbackRoute);
+    return runContextCreator(
+      instruction,
+      pinnedIds,
+      creatorFallbackRoute,
+      signal,
+    );
   }
 
   async function handleCreatorAddSelected(
@@ -473,23 +495,37 @@ export function ContextBar({
     .sort((left, right) => {
       const statusOrder = { unavailable: 0, trimmed: 1, excluded: 2 } as const;
       return (
+        // 一覧は 8 件までなので、送っていない返答と場面を先に出す。
+        Number(isMissingReplies(right)) - Number(isMissingReplies(left)) ||
+        Number(isSceneDecision(right)) - Number(isSceneDecision(left)) ||
         statusOrder[left.status as keyof typeof statusOrder] -
           statusOrder[right.status as keyof typeof statusOrder] ||
         left.key.localeCompare(right.key) ||
         left.reason.localeCompare(right.reason)
       );
     });
-  const omittedDecisionCounts = {
-    unavailable: omittedDecisions.filter(
-      (decision) => decision.status === "unavailable",
-    ).length,
-    trimmed: omittedDecisions.filter(
-      (decision) => decision.status === "trimmed",
-    ).length,
-    excluded: omittedDecisions.filter(
-      (decision) => decision.status === "excluded",
-    ).length,
+  const decisionLabels = {
+    unavailable: t("chat.context.decisionUnavailable"),
+    shortened: t("chat.context.decisionShortened"),
+    trimmed: t("chat.context.decisionTrimmed"),
+    excluded: t("chat.context.decisionExcluded"),
   };
+  // 送っていない返答は 1 行にまとめて数を出すので、上の件数の内訳には入れない。
+  const decisionLabel = (decision: ContextDecision) =>
+    isMissingReplies(decision)
+      ? t("chat.context.decisionNotInSummary")
+      : isShortenedScene(decision)
+        ? decisionLabels.shortened
+        : decisionLabels[decision.status as keyof typeof decisionLabels];
+  // 同じ言葉になる言語（英語の前の省略と除外）では、件数を 1 つにまとめる。
+  const omittedDecisionCounts = [...new Set(Object.values(decisionLabels))]
+    .map((label) => ({
+      label,
+      count: omittedDecisions.filter(
+        (decision) => decisionLabel(decision) === label,
+      ).length,
+    }))
+    .filter(({ count }) => count > 0);
 
   return (
     <>
@@ -570,15 +606,15 @@ export function ContextBar({
                     onClick={(event) => event.stopPropagation()}
                     onKeyDown={(event) => event.stopPropagation()}
                     className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
-                    aria-label={t("chat.context.decisionSummary", {
+                    aria-label={t("chat.context.decisionListHeading", {
                       count: omittedDecisions.length,
                     })}
-                    title={t("chat.context.decisionSummary", {
+                    title={t("chat.context.decisionListHeading", {
                       count: omittedDecisions.length,
                     })}
                   >
                     <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
-                    {t("chat.context.decisionSummary", {
+                    {t("chat.context.decisionListHeading", {
                       count: omittedDecisions.length,
                     })}
                   </button>
@@ -593,26 +629,15 @@ export function ContextBar({
                   <div className="mb-2 text-xs font-medium text-foreground">
                     {t("chat.context.decisionSummaryTitle")}
                   </div>
-                  <div className="mb-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-                    {omittedDecisionCounts.unavailable > 0 && (
-                      <span>
-                        {t("chat.context.decisionUnavailable")}:{" "}
-                        {omittedDecisionCounts.unavailable}
-                      </span>
-                    )}
-                    {omittedDecisionCounts.trimmed > 0 && (
-                      <span>
-                        {t("chat.context.decisionTrimmed")}:{" "}
-                        {omittedDecisionCounts.trimmed}
-                      </span>
-                    )}
-                    {omittedDecisionCounts.excluded > 0 && (
-                      <span>
-                        {t("chat.context.decisionExcluded")}:{" "}
-                        {omittedDecisionCounts.excluded}
-                      </span>
-                    )}
-                  </div>
+                  {omittedDecisionCounts.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                      {omittedDecisionCounts.map(({ label, count }) => (
+                        <span key={label}>
+                          {label}: {count}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <ul className="max-h-64 space-y-1.5 overflow-y-auto text-[11px]">
                     {omittedDecisions.slice(0, 8).map((decision, index) => (
                       <li
@@ -620,22 +645,28 @@ export function ContextBar({
                         className="rounded bg-muted/60 px-2 py-1.5"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <code className="break-all text-foreground">
-                            {decision.key}
-                          </code>
+                          {isMissingReplies(decision) ? (
+                            <span className="text-foreground">
+                              {t("chat.context.olderReplies", {
+                                count: decision.count ?? 0,
+                              })}
+                            </span>
+                          ) : (
+                            <code className="break-all text-foreground">
+                              {decision.key}
+                            </code>
+                          )}
                           <span className="shrink-0 text-muted-foreground">
-                            {decision.status === "unavailable"
-                              ? t("chat.context.decisionUnavailable")
-                              : decision.status === "trimmed"
-                                ? t("chat.context.decisionTrimmed")
-                                : t("chat.context.decisionExcluded")}
+                            {decisionLabel(decision)}
                           </span>
                         </div>
-                        <div className="mt-0.5 break-all text-muted-foreground">
-                          {decision.reason} · {decision.tokensBefore}
-                          {" → "}
-                          {decision.tokensAfter} tokens
-                        </div>
+                        {!isMissingReplies(decision) && (
+                          <div className="mt-0.5 break-all text-muted-foreground">
+                            {decision.reason} · {decision.tokensBefore}
+                            {" → "}
+                            {decision.tokensAfter} tokens
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>

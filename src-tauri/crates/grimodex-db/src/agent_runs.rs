@@ -18,14 +18,16 @@ use crate::Database;
 
 mod commit_evidence;
 mod mastra_steps;
+mod message_cleanup;
 pub use commit_evidence::{read_tool_commit_evidence, ToolCommitEvidence};
 #[cfg(any(test, feature = "native-current-human-capture"))]
-pub(crate) use mastra_steps::record_written_message;
+pub(crate) use mastra_steps::{allows_new_message, record_written_message};
 pub use mastra_steps::{
     close_mastra_step, fill_mastra_step, open_mastra_step, persist_mastra_step, read_mastra_step,
     read_open_mastra_step, MastraStepCall, MastraStepFill, MastraStepOpen, MastraStepRead,
     MastraStepReceipt, MastraStepWrite,
 };
+pub(crate) use message_cleanup::{cleanup_failure_kind, retry_discarded};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveStatus {
@@ -129,6 +131,8 @@ impl NotResumableReason {
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RunState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_cleanup_incomplete: bool,
     pub run_id: String,
     pub version: i64,
     pub status: String,
@@ -140,6 +144,7 @@ impl RunState {
             run_id: run_id.into(),
             version,
             status: status.into(),
+            message_cleanup_incomplete: false,
         }
     }
 }
@@ -321,6 +326,7 @@ fn read_owned_state(conn: &Connection, run_id: &str) -> Result<Option<(String, R
                 Ok((
                     row.get(0)?,
                     RunState {
+                        message_cleanup_incomplete: false,
                         run_id: run_id.into(),
                         version: row.get(1)?,
                         status: row.get(2)?,
@@ -374,7 +380,11 @@ pub fn interrupt_run(
     reason: InterruptReason,
 ) -> Result<RunState> {
     immediate(db, |tx| {
-        interrupt_in_tx(tx, run_id, owner, expected.sql(), version, reason)
+        let state = interrupt_in_tx(tx, run_id, owner, expected.sql(), version, reason)?;
+        if expected == ActiveStatus::Running && reason == InterruptReason::AppShutdown {
+            close_unresumable_approvals(tx, owner, Some(run_id))?;
+        }
+        Ok(state)
     })
 }
 
@@ -477,13 +487,20 @@ pub fn get_finalizing(db: &Database, run_id: &str, owner: &str) -> Result<Option
     })
 }
 
-pub fn list_owners_with_active_runs(db: &Database) -> Result<Vec<String>> {
+/// status='pending' は部分索引を使えるよう literal で書く。
+pub(crate) const OWNERS_TO_RECOVER_SQL: &str = "SELECT execution_owner FROM agent_runs
+      WHERE status IN ('running','waiting_user','waiting_approval','finalizing')
+     UNION
+     SELECT r.execution_owner
+       FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+      WHERE i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
+        AND r.status='interrupted'
+     ORDER BY execution_owner";
+
+/// 進行中の回を持つ owner と、中断した回に承認待ちが残る owner。
+pub fn list_owners_to_recover(db: &Database) -> Result<Vec<String>> {
     db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT execution_owner FROM agent_runs
-              WHERE status IN ('running','waiting_user','waiting_approval','finalizing')
-              ORDER BY execution_owner",
-        )?;
+        let mut stmt = conn.prepare(OWNERS_TO_RECOVER_SQL)?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
@@ -643,6 +660,18 @@ pub fn get_run_view(db: &Database, run_id: &str, caller: Option<&str>) -> Result
     })
 }
 
+// 破棄の照合には回の列だけを使う。壊れた控えや段の内容を復元しない。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MastraDiscardOrigin {
+    route: &'static str,
+    project_id: String,
+    chat_session_id: String,
+    turn_id: String,
+    origin_user_message_id: String,
+    origin_assistant_message_id: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeState {
@@ -654,6 +683,8 @@ pub struct ResumeState {
     checkpoint_digest: Option<String>,
     checkpoint: Option<Value>,
     ledger: Vec<LedgerEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_only: Option<MastraDiscardOrigin>,
 }
 
 /// 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。
@@ -661,7 +692,8 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT version,status,execution_owner,checkpoint_step,checkpoint_digest,route,
-                    not_resumable_reason,checkpoint,tool_call_ledger
+                    not_resumable_reason,checkpoint,tool_call_ledger,project_id,chat_session_id,
+                    turn_id,origin_user_message_id,origin_assistant_message_id
                FROM agent_runs WHERE run_id=?1",
         )?;
         let mut rows = stmt.query([run_id])?;
@@ -677,6 +709,18 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
 
         let route: String = row.get(5)?;
         let reason: Option<String> = row.get(6)?;
+        let origin_only = if route == RunRoute::Mastra.sql() && status == "interrupted" {
+            Some(MastraDiscardOrigin {
+                route: RunRoute::Mastra.sql(),
+                project_id: row.get(9)?,
+                chat_session_id: row.get(10)?,
+                turn_id: row.get(11)?,
+                origin_user_message_id: row.get(12)?,
+                origin_assistant_message_id: row.get(13)?,
+            })
+        } else {
+            None
+        };
         let (checkpoint, ledger) =
             if route == RunRoute::Mastra.sql() || reason.as_deref() == Some("restored_from_copy") {
                 (None, Vec::new())
@@ -703,9 +747,14 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
             status,
             owned_by_caller,
             checkpoint_step: row.get(3)?,
-            checkpoint_digest: row.get(4)?,
+            checkpoint_digest: if origin_only.is_some() {
+                None
+            } else {
+                row.get(4)?
+            },
             checkpoint,
             ledger,
+            origin_only,
         })
     })
 }
@@ -895,6 +944,12 @@ pub struct TurnPersistence {
     pub history_cut_allowed: Option<bool>,
 }
 
+// 保存状態の確認と、控えを使えない回の破棄で同じ印を見る。
+const PARTIAL_REPLY_SQL: &str = "CASE WHEN json_valid(m.metadata) THEN COALESCE(
+    json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
+    OR json_extract(m.metadata,'$.resuming') = 1, 0
+) ELSE 0 END";
+
 pub fn read_turn_persistence(
     db: &Database,
     request: TurnPersistenceRequest,
@@ -902,14 +957,10 @@ pub fn read_turn_persistence(
     // 履歴の文字列順と時刻の前後が一致する場合だけ、別の発言を起点より前と認める。
     db.with_conn(|conn| {
         Ok(conn.query_row(
-            "WITH scoped_session AS (
+            &format!("WITH scoped_session AS (
                  SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
              ), scoped_assistant AS (
-                 SELECT m.content, m.metadata,
-                        CASE WHEN json_valid(m.metadata) THEN COALESCE(
-                            json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
-                            OR json_extract(m.metadata,'$.resuming') = 1, 0
-                        ) ELSE 0 END AS partial
+                 SELECT m.content, m.metadata, {PARTIAL_REPLY_SQL} AS partial
                  FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?4 AND m.role='assistant'
              )
@@ -939,7 +990,7 @@ pub fn read_turn_persistence(
                        AND (unixepoch(cut.created_at) <> unixepoch(origin.created_at)
                            OR (instr(cut.created_at, '.') > 0 AND instr(origin.created_at, '.') > 0))
                    ))
-             ) END",
+             ) END"),
             params![
                 request.project_id,
                 request.chat_session_id,
@@ -1110,6 +1161,8 @@ fn finish_finalizing_in_tx(
     owner: &str,
     version: i64,
 ) -> Result<RunState> {
+    let message_cleanup_incomplete =
+        message_cleanup::finish(tx, run_id, false, false)? != message_cleanup::Outcome::Complete;
     let status = tx
         .query_row(
             "UPDATE agent_runs SET status=finalizing_target_status,
@@ -1124,7 +1177,10 @@ fn finish_finalizing_in_tx(
         .optional()?;
     let status = require_match(tx, run_id, owner, status)?;
     clear_terminal_payloads(tx, run_id)?;
-    Ok(RunState::new(run_id, version + 1, &status))
+    Ok(RunState {
+        message_cleanup_incomplete,
+        ..RunState::new(run_id, version + 1, &status)
+    })
 }
 
 pub fn finish_finalizing(
@@ -1148,7 +1204,7 @@ pub fn finish_run_without_messages(
         "AGENT_RUN_INVALID_TERMINAL_TARGET"
     );
     immediate(db, |tx| {
-        finish_without_messages_in_tx(tx, run_id, owner, "running", version, outcome)
+        finish_without_messages_in_tx(tx, run_id, owner, "running", version, outcome, false)
     })
 }
 
@@ -1159,22 +1215,86 @@ fn finish_without_messages_in_tx(
     expected: &str,
     version: i64,
     outcome: TerminalOutcome,
+    reply_only: bool,
 ) -> Result<RunState> {
     let (status, reason) = outcome.sql();
+    let cleanup = message_cleanup::finish(tx, run_id, status == "discarded", reply_only)?;
     require_cas(
         tx,
         run_id,
         owner,
         tx.execute(
             "UPDATE agent_runs SET status=?1,terminal_reason=?2,
-                checkpoint=NULL,checkpoint_digest=NULL,checkpoint_step=0,tool_call_ledger='[]',
+                checkpoint=CASE WHEN ?7 THEN checkpoint END,
+                checkpoint_digest=CASE WHEN ?7 THEN checkpoint_digest END,
+                checkpoint_step=0,tool_call_ledger='[]',
                 version=version+1,activity_at=datetime('now'),updated_at=datetime('now')
           WHERE run_id=?3 AND execution_owner=?4 AND status=?5 AND version=?6",
-            params![status, reason, run_id, owner, expected, version],
+            params![
+                status,
+                reason,
+                run_id,
+                owner,
+                expected,
+                version,
+                cleanup == message_cleanup::Outcome::Retry
+            ],
         )?,
     )?;
     clear_terminal_payloads(tx, run_id)?;
-    Ok(RunState::new(run_id, version + 1, status))
+    Ok(RunState {
+        message_cleanup_incomplete: cleanup != message_cleanup::Outcome::Complete,
+        ..RunState::new(run_id, version + 1, status)
+    })
+}
+
+pub fn discard_unfinished_by_author(
+    db: &Database,
+    workspace: &Path,
+    run_id: &str,
+    version: i64,
+    owner_is_this_process: bool,
+) -> Result<RunState> {
+    const EXPECTED: &[&str] = &["running", "waiting_user", "waiting_approval"];
+    let (owner, _) = db
+        .with_conn(|conn| read_owned_state(conn, run_id))?
+        .filter(|(_, run)| run.version == version && EXPECTED.contains(&run.status.as_str()))
+        .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+    ensure!(!owner_is_this_process, "AGENT_RUN_OWNER_LOCK_BUSY");
+    let _lock =
+        acquire_owner_lock(workspace, &owner, true)?.context("AGENT_RUN_OWNER_LOCK_BUSY")?;
+    immediate(db, |tx| {
+        discard_inactive_in_tx(tx, run_id, &owner, EXPECTED, version)
+    })
+}
+
+fn discard_inactive_in_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    owner: &str,
+    expected: &[&str],
+    version: i64,
+) -> Result<RunState> {
+    // 作者の破棄は活動時刻を問わない（回収の下限は回収側だけが持つ）。鍵と書込み権を取ってから
+    // 版・持ち主・状態を照合し、該当した状態で CAS する。
+    let status = tx
+        .query_row(
+            "SELECT status FROM agent_runs WHERE run_id=?1 AND execution_owner=?2 AND version=?3",
+            params![run_id, owner, version],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|status| expected.contains(&status.as_str()))
+        .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+    finish_without_messages_in_tx(
+        tx,
+        run_id,
+        owner,
+        &status,
+        version,
+        TerminalOutcome::DiscardedByAuthor,
+        false,
+    )
 }
 
 pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Result<RunState> {
@@ -1186,6 +1306,26 @@ pub fn discard_run(db: &Database, run_id: &str, owner: &str, version: i64) -> Re
             "interrupted",
             version,
             TerminalOutcome::DiscardedByAuthor,
+            false,
+        )
+    })
+}
+
+pub fn discard_run_reply_only(
+    db: &Database,
+    run_id: &str,
+    owner: &str,
+    version: i64,
+) -> Result<RunState> {
+    immediate(db, |tx| {
+        finish_without_messages_in_tx(
+            tx,
+            run_id,
+            owner,
+            "interrupted",
+            version,
+            TerminalOutcome::DiscardedByAuthor,
+            true,
         )
     })
 }
@@ -1224,6 +1364,7 @@ pub fn start_superseding_run(
             "interrupted",
             old_version,
             TerminalOutcome::SupersededByNewTurn,
+            false,
         )?;
         insert_run(tx, new_run, &ResumeRoutes::Released)?;
         Ok(SupersedingRunResult {
@@ -1477,6 +1618,18 @@ fn validate_tool_call_key(execution_id: &str, tool_call_id: &str) -> Result<()> 
 const MAX_LEDGER_ENTRY_ARGS_BYTES: usize = 256 * 1024;
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 
+fn pending_tool_call(tx: &Transaction<'_>, run_id: &str) -> Result<Option<(String, bool)>> {
+    Ok(tx
+        .query_row(
+            "SELECT i.tool_call_id, i.kind='approval' AND r.route='mastra' AND r.status='running'
+               FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+              WHERE i.run_id=?1 AND i.status='pending'",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub fn append_tool_calls(
     db: &Database,
     run_id: &str,
@@ -1490,14 +1643,11 @@ pub fn append_tool_calls(
             .execution_id
             .as_str();
         let mut ledger = read_ledger(tx, run_id, owner, true)?;
-        let pending_tool_call_id: Option<String> = tx
-            .query_row(
-                "SELECT tool_call_id FROM agent_run_interactions
-                  WHERE run_id=?1 AND status='pending'",
-                [run_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let pending = pending_tool_call(tx, run_id)?;
+        let detached_execution = match &pending {
+            Some((id, true)) => Some(latest_tool_call(&ledger, id, true)?.execution_id.as_str()),
+            _ => None,
+        };
         let mut tool_call_ids: HashSet<_> = ledger
             .iter()
             .filter(|entry| entry.execution_id == execution_id)
@@ -1510,7 +1660,11 @@ pub fn append_tool_calls(
                 "AGENT_RUN_TOOL_CALL_BATCH_EXECUTION_MISMATCH"
             );
             ensure!(
-                pending_tool_call_id.as_deref() != Some(entry.tool_call_id.as_str()),
+                pending
+                    .as_ref()
+                    .is_none_or(|(id, _)| *id != entry.tool_call_id)
+                    || detached_execution.is_some_and(|pending_id| pending_id != execution_id
+                        && !matches!(entry.capability_state, CapabilityState::AwaitingApproval)),
                 "AGENT_RUN_PENDING_INTERACTION_EXISTS"
             );
             ensure!(
@@ -1644,6 +1798,16 @@ pub fn update_tool_call(db: &Database, update: ToolCallUpdate<'_>) -> Result<()>
             .iter_mut()
             .find(|entry| entry.execution_id == execution_id && entry.tool_call_id == tool_call_id)
             .context("AGENT_RUN_UNKNOWN_TOOL_CALL_ID")?;
+        // 切り出した待ちの目印を、決着より先に消したり別の実行に移したりしない。
+        if matches!(capability_state, Some(CapabilityState::AwaitingApproval))
+            || (matches!(entry.capability_state, CapabilityState::AwaitingApproval)
+                && (capability_state.is_some() || execution_state.is_some()))
+        {
+            ensure!(
+                !matches!(pending_tool_call(tx, run_id)?, Some((id, true)) if id == tool_call_id),
+                "AGENT_RUN_PENDING_INTERACTION_EXISTS"
+            );
+        }
         ensure!(
             main_owned_provenance_id.is_some()
                 || capability_state.is_some()
@@ -1787,7 +1951,7 @@ fn open_interaction_target(
     execution_id: &str,
     tool_call_id: &str,
     args_digest: &str,
-    tool_name: Option<&str>,
+    approval: Option<(&str, bool)>,
 ) -> Result<(String, String)> {
     let target = tx.query_row(
         "SELECT root_run_id,chat_session_id FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
@@ -1802,23 +1966,32 @@ fn open_interaction_target(
     ensure!(!exists, "AGENT_RUN_PENDING_INTERACTION_EXISTS");
     validate_tool_call_key(execution_id, tool_call_id)?;
     let ledger = read_ledger(tx, run_id, owner, false)?;
-    let entry = latest_tool_call(&ledger, tool_call_id)?;
+    let entry = latest_tool_call(&ledger, tool_call_id, matches!(approval, Some((_, true))))?;
     ensure!(
         entry.execution_id == execution_id,
         "AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH"
     );
     ensure!(
-        entry.args_digest == args_digest && tool_name.is_none_or(|name| entry.name == name),
+        entry.args_digest == args_digest && approval.is_none_or(|(name, _)| entry.name == name),
         "AGENT_RUN_TOOL_CALL_MISMATCH"
     );
     Ok(target)
 }
 
-fn latest_tool_call<'a>(ledger: &'a [LedgerEntry], tool_call_id: &str) -> Result<&'a LedgerEntry> {
+fn latest_tool_call<'a>(
+    ledger: &'a [LedgerEntry],
+    tool_call_id: &str,
+    detached: bool,
+) -> Result<&'a LedgerEntry> {
+    // 期限切れの行も awaiting_approval に残る。次の待ちは新しい実行の行に結び付く。
     ledger
         .iter()
-        .rev()
-        .find(|entry| entry.tool_call_id == tool_call_id)
+        .rfind(|entry| {
+            entry.tool_call_id == tool_call_id
+                && (!detached
+                    || (matches!(entry.capability_state, CapabilityState::AwaitingApproval)
+                        && matches!(entry.execution_state, ExecutionState::Pending)))
+        })
         .context("AGENT_RUN_UNKNOWN_TOOL_CALL_ID")
 }
 
@@ -1981,6 +2154,36 @@ pub struct OpenApproval<'a> {
 }
 
 pub fn open_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunState> {
+    open_approval_in_mode(db, approval, false)
+}
+
+pub fn open_detached_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunState> {
+    open_approval_in_mode(db, approval, true)
+}
+
+fn advance_detached_version(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    owner: &str,
+    version: i64,
+) -> Result<()> {
+    require_cas(
+        tx,
+        run_id,
+        owner,
+        tx.execute(
+            "UPDATE agent_runs SET version=version+1 WHERE run_id=?1 AND execution_owner=?2
+           AND route='mastra' AND status='running' AND version=?3",
+            params![run_id, owner, version],
+        )?,
+    )
+}
+
+fn open_approval_in_mode(
+    db: &Database,
+    approval: &OpenApproval<'_>,
+    detached: bool,
+) -> Result<RunState> {
     ensure!(
         approval.request.len() <= MAX_INTERACTION_REQUEST_BYTES,
         "AGENT_RUN_REQUEST_TOO_LARGE"
@@ -1994,19 +2197,28 @@ pub fn open_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunSt
             approval.execution_id,
             approval.tool_call_id,
             approval.args_digest,
-            Some(approval.tool_name),
+            Some((approval.tool_name, detached)),
         )?;
-        require_cas(
-            tx,
-            approval.run_id,
-            approval.owner,
-            tx.execute(
-                "UPDATE agent_runs SET status='waiting_approval',version=version+1,
-                    activity_at=datetime('now'),updated_at=datetime('now')
-              WHERE run_id=?1 AND execution_owner=?2 AND status='running' AND version=?3",
-                params![approval.run_id, approval.owner, approval.expected_version],
-            )?,
-        )?;
+        if detached {
+            advance_detached_version(
+                tx,
+                approval.run_id,
+                approval.owner,
+                approval.expected_version,
+            )?;
+        } else {
+            require_cas(
+                tx,
+                approval.run_id,
+                approval.owner,
+                tx.execute(
+                    "UPDATE agent_runs SET status='waiting_approval',version=version+1,
+                        activity_at=datetime('now'),updated_at=datetime('now')
+                  WHERE run_id=?1 AND execution_owner=?2 AND status='running' AND version=?3",
+                    params![approval.run_id, approval.owner, approval.expected_version],
+                )?,
+            )?;
+        }
         tx.execute(
             "INSERT INTO agent_run_interactions
                 (interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,args_digest,request,target_basis,status)
@@ -2017,7 +2229,11 @@ pub fn open_approval(db: &Database, approval: &OpenApproval<'_>) -> Result<RunSt
         Ok(RunState::new(
             approval.run_id,
             approval.expected_version + 1,
-            "waiting_approval",
+            if detached {
+                "running"
+            } else {
+                "waiting_approval"
+            },
         ))
     })
 }
@@ -2034,58 +2250,76 @@ pub struct PendingApproval {
 }
 
 pub fn get_pending_approval(db: &Database, run_id: &str) -> Result<Option<PendingApproval>> {
-    db.with_conn(|conn| {
-        let pending = conn
-            .query_row(
-                "SELECT i.interaction_id,i.version,i.tool_call_id,i.tool_name,i.args_digest,
-                        i.target_basis,r.tool_call_ledger
+    db.with_conn(|conn| read_pending_approval(conn, run_id))
+}
+
+fn read_pending_approval(conn: &Connection, run_id: &str) -> Result<Option<PendingApproval>> {
+    let pending = conn
+        .query_row(
+            "SELECT i.interaction_id,i.version,i.tool_call_id,i.tool_name,i.args_digest,
+                        i.target_basis,r.tool_call_ledger,r.route='mastra',r.status
                    FROM agent_run_interactions i JOIN agent_runs r
                      ON r.run_id=i.run_id AND r.root_run_id=i.root_run_id
                   WHERE i.run_id=?1 AND i.kind='approval' AND i.status='pending'",
-                [run_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((
-            interaction_id,
-            version,
-            tool_call_id,
-            tool_name,
-            args_digest,
-            target_basis,
-            ledger,
-        )) = pending
-        else {
-            return Ok(None);
-        };
-        let ledger: Vec<LedgerEntry> = serde_json::from_str(&ledger)?;
-        let execution_id = latest_tool_call(&ledger, &tool_call_id)?
-            .execution_id
-            .clone();
-        validate_tool_call_key(&execution_id, &tool_call_id)?;
-        Ok(Some(PendingApproval {
-            interaction_id,
-            version,
-            execution_id,
-            tool_call_id,
-            tool_name,
-            args_digest,
-            target_basis: target_basis
-                .as_deref()
-                .map(decode_target_basis)
-                .transpose()?,
-        }))
-    })
+            [run_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, bool>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        interaction_id,
+        version,
+        tool_call_id,
+        tool_name,
+        args_digest,
+        target_basis,
+        ledger,
+        mastra,
+        status,
+    )) = pending
+    else {
+        return Ok(None);
+    };
+    let ledger: Vec<LedgerEntry> = serde_json::from_str(&ledger)?;
+    let entry = match status.as_str() {
+        "running" => {
+            ensure!(mastra, "AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+            latest_tool_call(&ledger, &tool_call_id, true)?
+        }
+        // 中断後は従来の待ちも残る。目印がない旧形式は従来の規則で読む。
+        "interrupted" | "finalizing" if mastra => latest_tool_call(&ledger, &tool_call_id, true)
+            .or_else(|_| latest_tool_call(&ledger, &tool_call_id, false))?,
+        _ => latest_tool_call(&ledger, &tool_call_id, false)?,
+    };
+    ensure!(
+        entry.name == tool_name && entry.args_digest == args_digest,
+        "AGENT_RUN_TOOL_CALL_MISMATCH"
+    );
+    let execution_id = entry.execution_id.clone();
+    validate_tool_call_key(&execution_id, &tool_call_id)?;
+    Ok(Some(PendingApproval {
+        interaction_id,
+        version,
+        execution_id,
+        tool_call_id,
+        tool_name,
+        args_digest,
+        target_basis: target_basis
+            .as_deref()
+            .map(decode_target_basis)
+            .transpose()?,
+    }))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2118,17 +2352,53 @@ impl ApprovalInvalidation {
     }
 }
 
+pub struct DetachedApproval<'a> {
+    pub run_id: &'a str,
+    pub owner: &'a str,
+    pub run_version: i64,
+    pub interaction_id: &'a str,
+    pub interaction_version: i64,
+    pub execution_id: &'a str,
+    pub tool_call_id: &'a str,
+}
+
 fn close_approval(
     db: &Database,
     run_id: &str,
     owner: &str,
     run_version: i64,
-    interaction_id: &str,
-    interaction_version: i64,
+    interaction: (&str, i64),
+    detached_key: Option<(&str, &str)>,
     outcome: (&str, Option<&str>),
 ) -> Result<RunState> {
+    let (interaction_id, interaction_version) = interaction;
     let (status, resolution) = outcome;
     immediate(db, |tx| {
+        if let Some((execution_id, tool_call_id)) = detached_key {
+            advance_detached_version(tx, run_id, owner, run_version)?;
+            let pending = read_pending_approval(tx, run_id)?
+                .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+            ensure!(
+                pending.interaction_id == interaction_id && pending.version == interaction_version,
+                "AGENT_RUN_VERSION_OR_STATUS_MISMATCH"
+            );
+            ensure!(
+                pending.execution_id == execution_id && pending.tool_call_id == tool_call_id,
+                "AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH"
+            );
+        } else {
+            require_cas(
+                tx,
+                run_id,
+                owner,
+                tx.execute(
+                    "UPDATE agent_runs SET status='running',version=version+1,
+                    activity_at=datetime('now'),updated_at=datetime('now')
+              WHERE run_id=?1 AND execution_owner=?2 AND status='waiting_approval' AND version=?3",
+                    params![run_id, owner, run_version],
+                )?,
+            )?;
+        }
         require_cas(
             tx,
             run_id,
@@ -2136,28 +2406,14 @@ fn close_approval(
             tx.execute(
                 "UPDATE agent_run_interactions SET status=?1,resolution=?2,version=version+1
               WHERE interaction_id=?3 AND run_id=?4 AND kind='approval' AND status='pending'
-                AND version=?5 AND EXISTS (SELECT 1 FROM agent_runs WHERE run_id=?4
-                AND execution_owner=?6 AND status='waiting_approval' AND version=?7)",
+                AND version=?5",
                 params![
                     status,
                     resolution,
                     interaction_id,
                     run_id,
-                    interaction_version,
-                    owner,
-                    run_version
+                    interaction_version
                 ],
-            )?,
-        )?;
-        require_cas(
-            tx,
-            run_id,
-            owner,
-            tx.execute(
-                "UPDATE agent_runs SET status='running',version=version+1,
-                    activity_at=datetime('now'),updated_at=datetime('now')
-              WHERE run_id=?1 AND execution_owner=?2 AND status='waiting_approval' AND version=?3",
-                params![run_id, owner, run_version],
             )?,
         )?;
         Ok(RunState::new(run_id, run_version + 1, "running"))
@@ -2178,8 +2434,8 @@ pub fn decide_approval(
         run_id,
         owner,
         run_version,
-        interaction_id,
-        interaction_version,
+        (interaction_id, interaction_version),
+        None,
         ("resolved", Some(decision.sql())),
     )
 }
@@ -2198,10 +2454,45 @@ pub fn invalidate_approval(
         run_id,
         owner,
         run_version,
-        interaction_id,
-        interaction_version,
+        (interaction_id, interaction_version),
+        None,
         (invalidation.sql(), None),
     )
+}
+
+fn close_detached_approval(
+    db: &Database,
+    target: &DetachedApproval<'_>,
+    outcome: (&str, Option<&str>),
+) -> Result<RunState> {
+    close_approval(
+        db,
+        target.run_id,
+        target.owner,
+        target.run_version,
+        (target.interaction_id, target.interaction_version),
+        Some((target.execution_id, target.tool_call_id)),
+        outcome,
+    )
+}
+
+pub fn decide_detached_approval(
+    db: &Database,
+    target: &DetachedApproval<'_>,
+    decision: ApprovalDecision,
+) -> Result<RunState> {
+    close_detached_approval(db, target, ("resolved", Some(decision.sql())))
+}
+
+pub fn invalidate_detached_approval(
+    db: &Database,
+    target: &DetachedApproval<'_>,
+) -> Result<RunState> {
+    close_detached_approval(db, target, (ApprovalInvalidation::Superseded.sql(), None))
+}
+
+pub fn expire_detached_approval(db: &Database, target: &DetachedApproval<'_>) -> Result<RunState> {
+    close_detached_approval(db, target, (ApprovalInvalidation::Expired.sql(), None))
 }
 
 fn validate_resolution(resolution: &str) -> Result<()> {
@@ -2263,9 +2554,14 @@ pub struct FinalizingEvidence<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum RecoveryOutcome {
     Interrupted,
-    Finalized { status: String },
+    Finalized {
+        status: String,
+        message_cleanup_incomplete: bool,
+    },
     NeedsStopMessageReplay,
-    Skipped { reason: &'static str },
+    Skipped {
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -2287,6 +2583,7 @@ fn recover_run_in_tx(
         run_id,
         version,
         status,
+        ..
     } = run;
     let (version, outcome) = match (status.as_str(), evidence) {
         ("finalizing", None) => (
@@ -2303,6 +2600,7 @@ fn recover_run_in_tx(
                 finished.version,
                 RecoveryOutcome::Finalized {
                     status: finished.status,
+                    message_cleanup_incomplete: finished.message_cleanup_incomplete,
                 },
             )
         }
@@ -2369,6 +2667,63 @@ pub fn recover_finalizing(
     })
 }
 
+/// 終了時は中断した一回だけ、旧 owner の回収時は中断済みの回も含めて閉じる。
+/// 承認は状態だけ cancelled にし、request と target_basis は終端まで残す。引数の全文が
+/// 台帳に無く再開できない行だけは、中断と同じく空にする。
+fn close_unresumable_approvals(
+    tx: &Transaction<'_>,
+    owner: &str,
+    run_id: Option<&str>,
+) -> Result<()> {
+    let pending = {
+        let mut stmt = tx.prepare(
+            "SELECT i.interaction_id,i.tool_call_id,r.tool_call_ledger
+               FROM agent_run_interactions i JOIN agent_runs r ON r.run_id=i.run_id
+              WHERE i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
+                AND r.status='interrupted' AND r.execution_owner=?1
+                AND (?2 IS NULL OR r.run_id=?2)",
+        )?;
+        let rows = stmt.query_map(params![owner, run_id], |row| {
+            // 台帳は生のバイト列で読む。文字列でない値は、下で中身が壊れたものとして扱う。
+            // 読込そのものの失敗は、ここの ? で取引ごと失敗させる。
+            let ledger = match row.get_ref(2)? {
+                rusqlite::types::ValueRef::Text(bytes) => Some(bytes.to_vec()),
+                _ => None,
+            };
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, ledger))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (interaction_id, tool_call_id, ledger) in pending {
+        // 台帳の中身が壊れている（文字列でない・UTF-8 でない・JSON として読めない・項目が無い・
+        // 引数が null）行は、再開できないものとして空にする。
+        let has_args = ledger.is_some_and(|bytes| {
+            serde_json::from_slice::<Vec<LedgerEntry>>(&bytes).is_ok_and(|entries| {
+                latest_tool_call(&entries, &tool_call_id, true)
+                    .or_else(|_| latest_tool_call(&entries, &tool_call_id, false))
+                    .is_ok_and(|entry| !entry.canonical_args.is_null())
+            })
+        });
+        let changed = if has_args {
+            tx.execute(
+                "UPDATE agent_run_interactions SET version=version+1,status='cancelled'
+                  WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
+                [&interaction_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL,
+                        version=version+1,status='cancelled'
+                  WHERE interaction_id=?1 AND status='pending' AND kind='approval'",
+                [&interaction_id],
+            )?
+        };
+        ensure!(changed == 1, "AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+    }
+    Ok(())
+}
+
+/// 承認待ちを引き継ぐ場合の回収。起動・作品切替で旧 owner を回収する場合は下の関数を使う。
 /// Hold the owner's lock until the recovery transaction has committed or rolled back.
 pub fn recover_owner(
     db: &Database,
@@ -2376,6 +2731,42 @@ pub fn recover_owner(
     owner: &str,
     min_activity_age_secs: u32,
     finalizing_evidence: &[FinalizingEvidence<'_>],
+) -> Result<Vec<RecoveryResult>> {
+    recover_locked_owner(
+        db,
+        workspace,
+        owner,
+        min_activity_age_secs,
+        finalizing_evidence,
+        false,
+    )
+}
+
+/// 起動・作品切替時の旧 owner の回収。lock を取れた時だけ、承認待ちを同じ取引で閉じる。
+pub fn recover_other_process_owner(
+    db: &Database,
+    workspace: &Path,
+    owner: &str,
+    min_activity_age_secs: u32,
+    finalizing_evidence: &[FinalizingEvidence<'_>],
+) -> Result<Vec<RecoveryResult>> {
+    recover_locked_owner(
+        db,
+        workspace,
+        owner,
+        min_activity_age_secs,
+        finalizing_evidence,
+        true,
+    )
+}
+
+fn recover_locked_owner(
+    db: &Database,
+    workspace: &Path,
+    owner: &str,
+    min_activity_age_secs: u32,
+    finalizing_evidence: &[FinalizingEvidence<'_>],
+    close_approvals: bool,
 ) -> Result<Vec<RecoveryResult>> {
     let Some(_lock) = acquire_owner_lock(workspace, owner, true)? else {
         return Ok(Vec::new());
@@ -2386,22 +2777,30 @@ pub fn recover_owner(
                 "SELECT run_id,version,status,COALESCE(finalizing_target_status='cancelled',0)
                    FROM agent_runs WHERE execution_owner=?1 AND status IN
                     ('running','waiting_user','waiting_approval','finalizing')
-                    AND unixepoch(activity_at)<=unixepoch('now')-?2
+                    AND (unixepoch(activity_at)<=unixepoch('now')-?2 OR (?3 AND agent_runs.status!='finalizing' AND EXISTS (
+                        SELECT 1 FROM agent_run_interactions i WHERE i.run_id=agent_runs.run_id
+                          AND i.status='pending' AND i.kind='approval' AND i.resolution IS NULL
+                    )))
                   ORDER BY run_id",
             )?;
-            let rows = stmt.query_map(params![owner, min_activity_age_secs], |row| {
-                Ok((
-                    RunState {
-                        run_id: row.get(0)?,
-                        version: row.get(1)?,
-                        status: row.get(2)?,
-                    },
-                    row.get::<_, bool>(3)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![owner, min_activity_age_secs, close_approvals],
+                |row| {
+                    Ok((
+                        RunState {
+                            message_cleanup_incomplete: false,
+                            run_id: row.get(0)?,
+                            version: row.get(1)?,
+                            status: row.get(2)?,
+                        },
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        rows.into_iter()
+        let results = rows
+            .into_iter()
             .map(|(run, cancelled_target)| {
                 let evidence = if run.status == "finalizing" {
                     finalizing_evidence
@@ -2419,7 +2818,11 @@ pub fn recover_owner(
                     InterruptReason::AppShutdown,
                 )
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if close_approvals {
+            close_unresumable_approvals(tx, owner, None)?;
+        }
+        Ok(results)
     })
 }
 
@@ -2491,6 +2894,10 @@ pub fn scrub_snapshot_copy(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result<bool> {
+    scrub_copy(conn, true)
+}
+
+pub(crate) fn scrub_copy(conn: &mut Connection, clean_messages: bool) -> Result<bool> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs')",
         [],
@@ -2499,8 +2906,22 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
     if !exists {
         return Ok(false);
     }
+    // 匿名の写しでも、出典の解除だけを巻き戻せるようにする。
+    let disposable = clean_messages
+        && conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))? == "off";
+    if disposable {
+        conn.pragma_update(None, "journal_mode", "MEMORY")?;
+    }
     conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = tx.total_changes();
+    let pending = if clean_messages {
+        message_cleanup::scrub_copy(&tx)?
+    } else {
+        Default::default()
+    };
+    let messages_changed = tx.total_changes() != before;
     let runs = tx.execute(
         "UPDATE agent_runs SET checkpoint=NULL,checkpoint_step=0,checkpoint_digest=NULL,
                 tool_call_ledger='[]',
@@ -2517,6 +2938,10 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
                       OR resumable != 0 OR not_resumable_reason IS NOT 'restored_from_copy'))",
         [],
     )?;
+    // 写しにも、破棄済みの空行を取り除くための ID だけを引き継ぐ。
+    for (run, ids) in pending.discarded {
+        mastra_steps::retain_message_ids(&tx, &run, ids)?;
+    }
     let interactions = tx.execute(
         "UPDATE agent_run_interactions SET request='',resolution='',target_basis=NULL
           WHERE request != '' OR resolution IS NOT '' OR target_basis IS NOT NULL",
@@ -2540,6 +2965,20 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
     } else {
         0
     };
+    // 本文を空にした行が残る回は、写しでは破棄した回にして記憶の履歴から外す。
+    // 途中の行を消した後に状態を変える。
+    for (run, ids) in pending.emptied {
+        tx.execute(CLEAR_TERMINAL_INTERACTIONS_SQL, [&run])?;
+        tx.execute(
+            "UPDATE agent_runs SET status='discarded',terminal_reason='discarded_by_author'
+              WHERE run_id=?1",
+            [&run],
+        )?;
+        mastra_steps::retain_message_ids(&tx, &run, ids)?;
+    }
     tx.commit()?;
-    Ok(runs != 0 || interactions != 0 || steps != 0)
+    if disposable {
+        conn.pragma_update(None, "journal_mode", "OFF")?;
+    }
+    Ok(messages_changed || runs != 0 || interactions != 0 || steps != 0)
 }

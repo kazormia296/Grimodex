@@ -1,7 +1,7 @@
-import { useRef, useState, useCallback, useLayoutEffect } from "react";
+import { useId, useRef, useState, useCallback, useLayoutEffect } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
-import { Plugin, Selection } from "@tiptap/pm/state";
+import { Plugin, Selection, TextSelection } from "@tiptap/pm/state";
 import type { Fragment } from "@tiptap/pm/model";
 import { GripVertical, MoreVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -32,6 +32,7 @@ import {
 } from "./pendingForeshadowRefresh";
 import {
   isUnplacedBeatLoading,
+  setBeatComposing,
   useUnplacedBeatLoading,
 } from "./beat/unplacedBeatLoad";
 
@@ -39,8 +40,8 @@ import {
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
 
 /**
- * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄の表示を合わせる。
- * 読込みでは、DB の基点と一致する表示だけを直す。
+ * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）と読込みに、欄の表示を合わせる。
+ * 読込みでは、未保存の編集が無い時だけ直す（unplacedBeatsStore の followLoadedBeats）。
  * 打った文がある欄は、置き場の中身に合わせる編集の対象にしない（呼び手が除く）。
  *
  * - 置き場へは書き戻さない（emitUpdate: false）。
@@ -60,6 +61,23 @@ function followStoredContent(editor: TiptapEditor, next: Fragment) {
       .setMeta("preventUpdate", true);
     // 打っていない欄は caret を先頭へ。末尾のままだと、文が @ で終わる時にこの面にも候補が開く。
     if (!editor.isFocused) tr.setSelection(Selection.atStart(tr.doc));
+    else {
+      // 居る欄は caret を保つ。変わった所より前はそのまま、後ろは長さの差だけずらす。
+      const start = shown.content.findDiffStart(next) ?? 0;
+      const end = shown.content.findDiffEnd(next) ?? { a: start, b: start };
+      const overlap = Math.max(0, start - Math.min(end.a, end.b));
+      const move = (pos: number) =>
+        pos - 1 <= start
+          ? pos
+          : Math.max(pos, 1 + end.a + overlap) + end.b - end.a;
+      const { anchor, head } = editor.state.selection;
+      tr.setSelection(
+        TextSelection.between(
+          tr.doc.resolve(move(anchor)),
+          tr.doc.resolve(move(head)),
+        ),
+      );
+    }
     editor.view.dispatch(tr);
     resetEditorHistory(editor.view);
   }
@@ -138,6 +156,8 @@ export function UnplacedBeatItem({
   const keepsOwnTextRef = useRef(false);
   // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
   const typedInCompositionRef = useRef(false);
+  // 変換中の印は欄ごとに付ける。別の欄が外れても、この欄の印は付いたままになる。
+  const fieldId = useId();
   const followRef = useRef<(phase?: "end" | "idle") => void>(() => {});
   const settleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const resumeComposition = () => {
@@ -197,6 +217,7 @@ export function UnplacedBeatItem({
       handleDOMEvents: {
         compositionstart: () => {
           if (!settleTimer.current) typedInCompositionRef.current = false;
+          setBeatComposing(sceneId, true, fieldId);
           return resumeComposition();
         },
         compositionupdate: resumeComposition,
@@ -206,6 +227,7 @@ export function UnplacedBeatItem({
           settleTimer.current = setTimeout(() => {
             settleTimer.current = undefined;
             followRef.current("end");
+            setBeatComposing(sceneId, false, fieldId);
           }, 30);
           return false;
         },
@@ -253,9 +275,10 @@ export function UnplacedBeatItem({
     return () => {
       clearTimeout(settleTimer.current);
       settleTimer.current = undefined;
+      setBeatComposing(sceneId, false, fieldId);
       remove();
     };
-  }, [sceneId, beat.id, editor]);
+  }, [sceneId, beat.id, editor, fieldId]);
 
   useLicenseEditableSync(editor, locked);
 

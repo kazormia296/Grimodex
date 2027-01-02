@@ -5,6 +5,7 @@ import {
   clearedSessionScopeState,
   enqueueSessionMutation,
   invalidateSessionScopeAuthority,
+  isCapturedWorkspaceCurrent,
   isSameCapturedSession,
   isSessionListLoadAuthorityCurrent,
   isSessionMutationAuthorityCurrent,
@@ -15,6 +16,10 @@ import {
   requestedSessionListScopeKey,
   type SessionListLoadAuthority,
 } from "./chatSessionAuthority";
+import { trackDeletionsDuringLoad } from "./chatPendingEditDeletion";
+import { restoreSummarizedRows } from "./chatSummaryRestore";
+import { splitStaleSummaries } from "@/features/chat/conversationHistory";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
@@ -27,6 +32,9 @@ import { scopeSessionKeysEqual } from "@/features/chat/chatScope";
 import { purgeChatInputDrafts } from "@/features/chat/chatInputDraftPurge";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { isTreeNavigationLeaseActive } from "@/lib/chatNavigationGuard";
+import { streamBlocksChatSelection } from "./chatScopeStoreActions";
+import { overlayAgentRows } from "./chatTurnUserRow";
+import type { TurnCoordinator } from "@/features/chat/turn/turnCoordinator";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { useAiSettingsStore } from "@/features/chat/store";
 
@@ -64,6 +72,7 @@ interface ChatSessionRepository {
 }
 
 interface ChatSessionActionRuntime {
+  activeTurn?: TurnCoordinator["current"];
   snapshotAgentTools: () => ChatState["sessionAgentToolsSnapshot"];
   resetRecallPromote: () => void;
   hasPendingCompletedTurnPersistence: () => boolean;
@@ -118,6 +127,26 @@ export function createChatSessionStoreActions(
 
   return {
     clearProjectChatHistory: (projectId: string) => {
+      const { activeSessionId } = get();
+      const hasOtherTurn = () => {
+        const { streamingSessionIds, pendingUserQuestionBySession } = get();
+        for (const id of streamingSessionIds) {
+          if (id !== activeSessionId) return true;
+        }
+        for (const pending of pendingUserQuestionBySession.values()) {
+          if (
+            pending.projectId === projectId &&
+            pending.sessionId !== activeSessionId
+          )
+            return true;
+        }
+        return false;
+      };
+      if (hasOtherTurn()) {
+        return Promise.reject(
+          new Error("Chat history clear authority changed"),
+        );
+      }
       // Admission must close synchronously with the confirmed user action.
       // Otherwise a new turn can start before the first await and recreate a
       // session that the destructive DELETE is about to remove.
@@ -137,11 +166,18 @@ export function createChatSessionStoreActions(
         try {
           if (
             authority.projectId !== projectId ||
+            hasOtherTurn() ||
             !isSessionMutationAuthorityCurrent(authority, get())
           ) {
             failStaleAuthority();
           }
 
+          // 終了を待つ対象に回答待ちの回自身も含まれるため、先に解決する。
+          if (
+            get().pendingUserQuestionBySession.get(activeSessionId)
+              ?.projectId === projectId
+          )
+            get()._cancelPendingUserQuestion(activeSessionId);
           await flushStrictQuiescence(undefined, {
             transition: quiescenceLease.transition,
           });
@@ -165,7 +201,6 @@ export function createChatSessionStoreActions(
           }
 
           invalidateSessionScopeAuthority();
-          get()._cancelPendingUserQuestion();
           runtime.resetRecallPromote();
           set({
             ...clearedSessionScopeState(),
@@ -192,7 +227,7 @@ export function createChatSessionStoreActions(
       if (blockSessionMutation()) return;
       if (PROFILE_ACTIVATION_UI_ENABLED && refuseNewConversation()) return;
       const invocationState = get();
-      if (invocationState.isStreaming) return;
+      if (streamBlocksChatSelection(invocationState)) return;
       const authority = captureSessionMutationAuthority(invocationState);
       const ref = invocationState.sessions.find(
         (session) => session.id === invocationState.activeSessionId,
@@ -201,7 +236,7 @@ export function createChatSessionStoreActions(
       return enqueueSessionMutation(async () => {
         const queuedState = get();
         if (
-          queuedState.isStreaming ||
+          streamBlocksChatSelection(queuedState) ||
           !isSessionMutationAuthorityCurrent(authority, queuedState) ||
           queuedState.activeSessionId !== (ref?.id ?? null)
         ) {
@@ -217,7 +252,7 @@ export function createChatSessionStoreActions(
             scopeKey.snippetAnchorId,
           );
           if (
-            get().isStreaming ||
+            streamBlocksChatSelection(get()) ||
             session.projectId !== projectId ||
             !isSessionTargetForAuthority(session, authority) ||
             !isSessionMutationAuthorityCurrent(authority, get()) ||
@@ -277,7 +312,7 @@ export function createChatSessionStoreActions(
       // closes it until the target authority is fully committed.
       if (!canScheduleQuiescenceMutation()) return false;
       const invocationState = get();
-      if (invocationState.isStreaming) return false;
+      if (streamBlocksChatSelection(invocationState)) return false;
       const capturedActiveSessionId = invocationState.activeSessionId;
       const sessionAuthority = captureSessionMutationAuthority(invocationState);
       const requestedScopeKey = requestedSessionListScopeKey(
@@ -308,7 +343,7 @@ export function createChatSessionStoreActions(
         }
         const currentBeforePublish = get();
         if (
-          currentBeforePublish.isStreaming ||
+          streamBlocksChatSelection(currentBeforePublish) ||
           currentBeforePublish.activeSessionId !== capturedActiveSessionId
         ) {
           set({ isLoadingSessions: false });
@@ -342,7 +377,7 @@ export function createChatSessionStoreActions(
         }
         const currentBeforeFailure = get();
         if (
-          currentBeforeFailure.isStreaming ||
+          streamBlocksChatSelection(currentBeforeFailure) ||
           currentBeforeFailure.activeSessionId !== capturedActiveSessionId
         ) {
           set({ isLoadingSessions: false });
@@ -362,7 +397,7 @@ export function createChatSessionStoreActions(
     selectSession: async (sessionId: string | null) => {
       if (blockSessionMutation()) return;
       const invocationState = get();
-      if (invocationState.isStreaming) return;
+      if (streamBlocksChatSelection(invocationState)) return;
       const authority = captureSessionMutationAuthority(invocationState);
       const capturedSession =
         sessionId === null
@@ -377,15 +412,12 @@ export function createChatSessionStoreActions(
         return;
       }
       const { projectId } = authority;
+      const loadedProjectId = getLoadedProjectId();
       return enqueueSessionMutation(async () => {
         const generation = nextSessionSelectionGeneration();
+        if (getLoadedProjectId() !== loadedProjectId) return;
         if (!isSessionMutationAuthorityCurrent(authority, get())) return;
-        // Session changes are destructive to the visible turn. Stop is an
-        // explicit user action; selection must not stop and immediately tear
-        // down a stream whose final persistence is still in flight.
-        if (get().isStreaming) return;
-        if (!isSessionMutationAuthorityCurrent(authority, get())) return;
-        get()._cancelPendingUserQuestion();
+        if (streamBlocksChatSelection(get())) return;
         runtime.resetRecallPromote();
         if (sessionId === null) {
           set({
@@ -405,6 +437,8 @@ export function createChatSessionStoreActions(
           });
           return;
         }
+        // 読込み中に作者停止の保存が終わると、回の枠は解放される。
+        const turn = runtime.activeTurn?.(sessionId);
         set({
           isLoadingMessages: true,
           activeSessionId: sessionId,
@@ -413,19 +447,20 @@ export function createChatSessionStoreActions(
           agentContinuation: null,
           subAgentProgress: null,
         });
+        const ownsSelection = () =>
+          isSessionSelectionGenerationCurrent(generation) &&
+          isSessionMutationAuthorityCurrent(authority, get()) &&
+          get().activeSessionId === sessionId;
+        const isCurrent = () =>
+          ownsSelection() && getLoadedProjectId() === loadedProjectId;
+        const deletions = trackDeletionsDuringLoad(get, isCurrent);
         try {
-          if (!isSessionMutationAuthorityCurrent(authority, get())) return;
+          if (!isCurrent()) return;
           const session = await repository.getSessionForProject(
             sessionId,
             projectId,
           );
-          if (
-            !isSessionSelectionGenerationCurrent(generation) ||
-            !isSessionMutationAuthorityCurrent(authority, get()) ||
-            get().activeSessionId !== sessionId
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
           if (
             !session ||
             !isSessionTargetForAuthority(session, authority) ||
@@ -434,21 +469,27 @@ export function createChatSessionStoreActions(
           ) {
             throw new Error("chat session scope mismatch");
           }
-          if (!isSessionMutationAuthorityCurrent(authority, get())) return;
-          const [messages, summaries] = await Promise.all([
+          const [saved, savedSummaries] = await Promise.all([
             repository.listMessages(sessionId),
             repository.listSummaries(sessionId),
           ]);
-          if (
-            !isSessionSelectionGenerationCurrent(generation) ||
-            !isSessionMutationAuthorityCurrent(authority, get()) ||
-            get().activeSessionId !== sessionId
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
+          // 元の行が削除された要約は使わず、残った行を要約前の表示にする。
+          const usable = splitStaleSummaries(savedSummaries);
+          const { kept: summaries } = usable;
+          const messages = restoreSummarizedRows(saved, usable, saved);
+          const rows =
+            turn?.request.projectId === projectId &&
+            turn.sessionId === sessionId &&
+            (!turn.aborted || turn.stopCause === "author_stop") &&
+            isCapturedWorkspaceCurrent(turn.request.workspace)
+              ? turn.rows
+              : undefined;
           set({
             activeSessionId: sessionId,
-            messages,
+            messages: deletions.apply(
+              rows ? overlayAgentRows(messages, rows) : messages,
+            ),
             isLoadingMessages: false,
             summaryCount: summaries.length,
             maxSummaryGeneration:
@@ -463,13 +504,7 @@ export function createChatSessionStoreActions(
             threadFocusOverride: null,
           });
         } catch (error) {
-          if (
-            !isSessionSelectionGenerationCurrent(generation) ||
-            !isSessionMutationAuthorityCurrent(authority, get()) ||
-            get().activeSessionId !== sessionId
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
           set({
             activeSessionId: null,
             messages: [],
@@ -478,6 +513,12 @@ export function createChatSessionStoreActions(
           if (isIpcLifecycleCancellation(error)) return;
           runtime.notifyError(runtime.translate("chat.loadMessagesFailed"));
           runtime.reportError("selectSession", error);
+        } finally {
+          deletions.release();
+          // 読込み済みの作品だけが替わった場合も、履歴に触れずに待機を終える。
+          if (get().isLoadingMessages && ownsSelection()) {
+            set({ isLoadingMessages: false });
+          }
         }
       });
     },
@@ -492,7 +533,7 @@ export function createChatSessionStoreActions(
       if (blockSessionMutation()) return;
       if (PROFILE_ACTIVATION_UI_ENABLED && refuseNewConversation()) return;
       const invocationState = get();
-      if (invocationState.isStreaming) return;
+      if (streamBlocksChatSelection(invocationState)) return;
       const authority = captureSessionMutationAuthority(invocationState);
       if (
         !isSessionTargetForAuthority(
@@ -509,7 +550,7 @@ export function createChatSessionStoreActions(
       }
       return enqueueSessionMutation(async () => {
         if (
-          get().isStreaming ||
+          streamBlocksChatSelection(get()) ||
           !isSessionMutationAuthorityCurrent(authority, get())
         ) {
           return;
@@ -523,7 +564,7 @@ export function createChatSessionStoreActions(
             snippetAnchorId,
           );
           if (
-            get().isStreaming ||
+            streamBlocksChatSelection(get()) ||
             !isSessionTargetForAuthority(session, authority) ||
             !isSessionMutationAuthorityCurrent(authority, get())
           ) {
@@ -616,7 +657,16 @@ export function createChatSessionStoreActions(
     deleteSession: async (sessionId: string) => {
       if (blockSessionMutation()) return;
       const invocationState = get();
-      if (invocationState.isStreaming) return;
+      const busy = () => {
+        const state = get();
+        return (
+          state.isStreaming ||
+          state.streamingSessionIds.has(sessionId) ||
+          state.pendingUserQuestionBySession.has(sessionId) ||
+          !!runtime.activeTurn?.(sessionId)
+        );
+      };
+      if (busy()) return;
       const authority = captureSessionMutationAuthority(invocationState);
       const capturedSession = invocationState.sessions.find(
         (session) => session.id === sessionId,
@@ -628,10 +678,7 @@ export function createChatSessionStoreActions(
         return;
       }
       return enqueueSessionMutation(async () => {
-        if (
-          get().isStreaming ||
-          !isSessionMutationAuthorityCurrent(authority, get())
-        ) {
+        if (busy() || !isSessionMutationAuthorityCurrent(authority, get())) {
           return;
         }
         try {
@@ -641,6 +688,7 @@ export function createChatSessionStoreActions(
             projectId,
           );
           if (
+            busy() ||
             !ownedSession ||
             !isSameCapturedSession(ownedSession, capturedSession) ||
             !isSessionTargetForAuthority(ownedSession, authority) ||
@@ -660,7 +708,7 @@ export function createChatSessionStoreActions(
               );
           }
           if (
-            get().isStreaming ||
+            busy() ||
             !isSessionMutationAuthorityCurrent(authority, get()) ||
             blockSessionMutation()
           ) {

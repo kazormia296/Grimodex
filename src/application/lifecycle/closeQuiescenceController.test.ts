@@ -30,6 +30,9 @@ import {
   getQuiescenceDiagnostics,
 } from "./quiescenceDiagnostics";
 
+// 動的な読み込みを挟む結果も、混んだ環境で待てるようにする。
+const waitFor = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
+
 afterEach(() => {
   useChatStopConfirmStore.getState().request?.answer(false);
   registerActiveTurnStopper({ isActive: () => false, stop: () => {} });
@@ -57,8 +60,63 @@ describe("createCloseQuiescenceController", () => {
     expect(request?.kind).toBe("close");
     request?.answer(true);
 
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(stop).toHaveBeenCalledExactlyOnceWith("window_close");
+  });
+
+  it("終了確認の直後に別の回が始まったら静止を始めない", async () => {
+    let generation = 1;
+    const cancelPendingRetry = vi.fn();
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+      cancelPendingRetry,
+      stop: vi.fn(),
+    });
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      onFailure: vi.fn(),
+    });
+    controller.handleCloseRequest({ preventDefault: vi.fn() });
+    useChatStopConfirmStore.getState().request?.answer(true);
+    generation++;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cancelPendingRetry).not.toHaveBeenCalled();
+  });
+
+  it("再確認の描画待ちに終了要求が取り消されたら、次の要求に持ち越さない", async () => {
+    let generation = 1;
+    const stop = vi.fn();
+    registerActiveTurnStopper({
+      isActive: () => true,
+      scope: () => ({ sessionId: "a", generation, hasOtherTurn: false }),
+      stop,
+    });
+    const close = vi.fn(async () => {});
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: vi.fn(async () => {}),
+      close,
+      onFailure: vi.fn(),
+    });
+    const send = (phase: "request" | "continue" | "cancel") =>
+      controller.handleCloseRequest({
+        request: { requestId: 1, phase },
+        preventDefault: vi.fn(),
+      });
+    send("request");
+    send("continue");
+    generation++;
+    useChatStopConfirmStore.getState().request!.answer(true);
+    const pending = confirmStopActiveTurn("close");
+    send("cancel");
+    expect(await pending).toBe(false);
+    expect(useChatStopConfirmStore.getState().request).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
   });
 
   it("asks again after a declined close without flushing or closing", async () => {
@@ -121,7 +179,7 @@ describe("createCloseQuiescenceController", () => {
     expect(useChatStopConfirmStore.getState().request).toBe(request);
 
     request?.answer(true);
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(order).toEqual(["stop", "flush", "close"]);
   });
 
@@ -162,7 +220,7 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
 
     expect(confirmClose).toHaveBeenCalledOnce();
     expect(useChatStopConfirmStore.getState().request).toBeNull();
@@ -184,7 +242,7 @@ describe("createCloseQuiescenceController", () => {
     expect(isQuiescenceLeaseActive()).toBe(false);
 
     controller.cancel();
-    await vi.waitFor(() => expect(canScheduleQuiescenceMutation()).toBe(true));
+    await waitFor(() => expect(canScheduleQuiescenceMutation()).toBe(true));
     genesis.complete();
     await Promise.resolve();
     await Promise.resolve();
@@ -210,7 +268,7 @@ describe("createCloseQuiescenceController", () => {
     expect(close).not.toHaveBeenCalled();
     genesis.complete();
 
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(failure).not.toHaveBeenCalled();
     expect(getQuiescenceDiagnostics()).toEqual([]);
   });
@@ -230,7 +288,7 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(failure).toHaveBeenCalledOnce());
 
     expect(failure.mock.calls[0]?.[0]).toBeInstanceOf(Error);
     expect(failure.mock.calls[0]?.[1]).toBe("genesis-prelude");
@@ -277,7 +335,7 @@ describe("createCloseQuiescenceController", () => {
       controller.handleCloseRequest({ preventDefault: vi.fn() });
       expect(retry).not.toHaveBeenCalled();
       genesis.fail(new Error("first failure"), 42);
-      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      await waitFor(() => expect(close).toHaveBeenCalledOnce());
       expect(flush).toHaveBeenCalledOnce();
       expect(onFailure).not.toHaveBeenCalled();
       expect(getQuiescenceDiagnostics()).toMatchObject([
@@ -314,7 +372,7 @@ describe("createCloseQuiescenceController", () => {
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
 
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(changes.at(-1)).toMatchObject({
       active: false,
       releaseDisposition: "renderer-teardown",
@@ -341,7 +399,7 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     controller.cancel();
 
     expect(changes.at(-1)).toMatchObject({
@@ -370,11 +428,11 @@ describe("createCloseQuiescenceController", () => {
     try {
       expect(autoSave.schedule()).toBe(true);
       controller.handleCloseRequest({ preventDefault: vi.fn() });
-      await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
       expect(close).not.toHaveBeenCalled();
 
       releaseSave();
-      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      await waitFor(() => expect(close).toHaveBeenCalledOnce());
       expect(isQuiescenceLeaseActive()).toBe(false);
     } finally {
       autoSave.cancel();
@@ -403,10 +461,10 @@ describe("createCloseQuiescenceController", () => {
     expect(firstPrevent).toHaveBeenCalledOnce();
     expect(close).not.toHaveBeenCalled();
     expect(canScheduleQuiescenceMutation()).toBe(false);
-    await vi.waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true));
+    await waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true));
 
     release();
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(secondPrevent).not.toHaveBeenCalled();
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
@@ -435,7 +493,7 @@ describe("createCloseQuiescenceController", () => {
     expect(flush).not.toHaveBeenCalled();
 
     projectLease.release();
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(flush).toHaveBeenCalledOnce();
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
@@ -463,7 +521,7 @@ describe("createCloseQuiescenceController", () => {
     expect(hydrateRead).toHaveBeenCalledOnce();
 
     workspaceLease.release();
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(flush).toHaveBeenCalledOnce();
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
@@ -484,7 +542,7 @@ describe("createCloseQuiescenceController", () => {
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
 
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(lateRead).not.toHaveBeenCalled();
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
@@ -502,7 +560,7 @@ describe("createCloseQuiescenceController", () => {
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
 
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(flush).toHaveBeenCalledOnce();
     // The controller released its own holder; the other window still owns one.
     expect(isQuiescenceLeaseActive()).toBe(true);
@@ -528,7 +586,7 @@ describe("createCloseQuiescenceController", () => {
       expect(flush).not.toHaveBeenCalled();
 
       lifecycleLease.release();
-      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      await waitFor(() => expect(close).toHaveBeenCalledOnce());
       expect(flush).toHaveBeenCalledOnce();
       expect(isQuiescenceLeaseActive()).toBe(false);
     },
@@ -551,7 +609,7 @@ describe("createCloseQuiescenceController", () => {
       });
 
       controller.handleCloseRequest({ preventDefault: vi.fn() });
-      await vi.waitFor(() => expect(flush).toHaveBeenCalledOnce());
+      await waitFor(() => expect(flush).toHaveBeenCalledOnce());
       const lifecycleLease = acquireQuiescenceLease(reason);
 
       releaseFlush();
@@ -560,7 +618,7 @@ describe("createCloseQuiescenceController", () => {
       expect(close).not.toHaveBeenCalled();
 
       lifecycleLease.release();
-      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      await waitFor(() => expect(close).toHaveBeenCalledOnce());
       expect(isQuiescenceLeaseActive()).toBe(false);
     },
   );
@@ -582,7 +640,7 @@ describe("createCloseQuiescenceController", () => {
     expect(close).not.toHaveBeenCalled();
 
     dataDeleteLease.release();
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(flush).toHaveBeenCalledOnce();
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
@@ -625,12 +683,12 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(failure).toHaveBeenCalledOnce());
     expect(close).not.toHaveBeenCalled();
     expect(canScheduleQuiescenceMutation()).toBe(false);
 
     controller.retry();
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
 
@@ -660,11 +718,11 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(failure).toHaveBeenCalledOnce());
 
     controller.retry();
 
-    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(2));
     expect(persistenceRead).toHaveBeenCalledOnce();
     expect(isQuiescenceLeaseActive()).toBe(false);
   });
@@ -678,7 +736,7 @@ describe("createCloseQuiescenceController", () => {
       onFailure: strictFailure,
     });
     strictController.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(strictFailure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(strictFailure).toHaveBeenCalledOnce());
     expect(strictFailure.mock.calls[0]?.[1]).toBe("strict-quiescence");
     expect(getQuiescenceDiagnostics()).toEqual([
       {
@@ -697,7 +755,7 @@ describe("createCloseQuiescenceController", () => {
       onFailure: nativeFailure,
     });
     nativeController.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(nativeFailure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(nativeFailure).toHaveBeenCalledOnce());
     expect(nativeFailure.mock.calls[0]?.[1]).toBe("native-close");
   });
 
@@ -713,7 +771,7 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.discardAndClose();
-    await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(failure).toHaveBeenCalledOnce());
     expect(failure.mock.calls[0]?.[1]).toBe("native-close");
   });
 
@@ -729,7 +787,7 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(failure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(failure).toHaveBeenCalledOnce());
     expect(failure).toHaveBeenCalledTimes(1);
     expect(failure.mock.calls[0]?.[0]).toBe(revoked.proxy);
     expect(failure.mock.calls[0]?.[1]).toBe("strict-quiescence");
@@ -751,7 +809,7 @@ describe("createCloseQuiescenceController", () => {
     });
 
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true));
+    await waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true));
 
     controller.cancel();
 
@@ -796,7 +854,7 @@ describe("createCloseQuiescenceController", () => {
       onFailure,
     });
     controller.handleCloseRequest({ preventDefault: vi.fn() });
-    await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
     expect(isQuiescenceLeaseActive()).toBe(true);
 
     const workspaceLease = acquireQuiescenceLease("workspace-open");
@@ -805,7 +863,7 @@ describe("createCloseQuiescenceController", () => {
     expect(close).not.toHaveBeenCalled();
 
     workspaceLease.release();
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(isQuiescenceLeaseActive()).toBe(true);
     expect(discard).not.toHaveBeenCalled();
 
@@ -854,9 +912,9 @@ describe("createCloseQuiescenceController", () => {
         },
       });
       controller.discardAndClose();
-      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      await waitFor(() => expect(close).toHaveBeenCalledOnce());
       if (failure === "IPC failure") {
-        await vi.waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
+        await waitFor(() => expect(onFailure).toHaveBeenCalledOnce());
         expect(controller.allowDiscardUnload()).toBe(false);
       }
       if (failure === "Main veto")

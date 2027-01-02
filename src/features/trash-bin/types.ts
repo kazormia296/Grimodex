@@ -5,7 +5,10 @@
  * 構造アイテム (`scene` / `codex-entry` / ...) は Phase 4-5 で追加。
  */
 
-import type { DeletedCodexPhase } from "../../../electron/shared/ipcContract.js";
+import type {
+  DeletedCodexPhase,
+  DeletedSnippetFields,
+} from "../../../electron/shared/ipcContract.js";
 
 export type TrashKind = "text-fragment" | "structure-item";
 
@@ -27,6 +30,16 @@ export interface TrashSpan {
   chatMessageId: string | null;
   traceId: string | null;
   timestamp: string | null;
+  /**
+   * ルビの親文字の span にだけ付く読み（ルビの annotation）。
+   * 古い版の記録には無い。読みの無い span には欄を書かない。
+   */
+  ruby?: string;
+  /**
+   * 親文字の中で作者の印が混ざるルビの、文字ごとの元の印（ルビの baseAuthorship）。
+   * 混ざらないルビと、古い版の記録には無い。
+   */
+  rubyAuthorship?: unknown[];
 }
 
 export interface TextFragmentPayload {
@@ -49,13 +62,43 @@ export interface TrashStickyPayload {
   zIndex: number;
 }
 
-export interface ScenePayload {
+export const SCENE_RESTORE_KEYS = [
+  "intent",
+  "chronicleStartTime",
+  "chronicleStartMinute",
+  "chronicleStartGranularity",
+  "chronicleEndTime",
+  "chronicleEndMinute",
+  "chronicleEndGranularity",
+  "chroniclePrecision",
+  "aliases",
+  "excludedAliases",
+] as const;
+
+export interface SceneRestoreFields {
+  intent?: string;
+  chronicleStartTime?: number;
+  chronicleStartMinute?: number;
+  chronicleStartGranularity?: string;
+  chronicleEndTime?: number;
+  chronicleEndMinute?: number;
+  chronicleEndGranularity?: string;
+  chroniclePrecision?: string;
+  chronicleUnreadable?: true;
+  aliasesUnreadable?: true;
+  aliases?: string;
+  excludedAliases?: string;
+}
+
+export interface ScenePayload extends SceneRestoreFields {
   originalId: string;
   stickies?: TrashStickyPayload[];
   title: string;
   body: string; // ProseMirror JSON を JSON.stringify したもの
   /** unplacedBeatsDoc (JSON 配列) を生のまま保持 */
   beats: string;
+  /** 未配置ビートを読めず、beats に代わりの "[]" を入れた場合のみ。 */
+  unplacedBeatsUnreadable?: true;
   povCharacterId: string | null;
   folderHintId: string | null;
   folderHintName: string | null;
@@ -102,6 +145,8 @@ export interface CodexEntryPayload {
   aliases: string | null; // schema は JSON 文字列で保持
   excludedAliases: string | null;
   readings?: string | null;
+  tagsCache?: string | null;
+  sourceChatMessageId?: string | null;
   icon: string | null;
   notes: string | null;
   contextMode: string;
@@ -114,7 +159,7 @@ export interface CodexEntryPayload {
 }
 
 // 設計書 §16.4: Snippet 削除のスナップショット。
-export interface SnippetPayload {
+export interface SnippetPayload extends DeletedSnippetFields {
   originalId: string;
   stickies?: TrashStickyPayload[];
   title: string;
@@ -140,6 +185,19 @@ export interface MapStickyPayload {
   y: number;
   pinned: boolean;
   zIndex: number;
+  /** 控えの鍵。AI 由来の付箋かどうか（0/1）。所属の枝は、戻す時に今の板に有る時だけ戻す。 */
+  aiDerived: number;
+  aiBranchId: string | null;
+  /** 付箋単位の span の行。鍵が無い古い控えは、本文の AI・不明の印から行を作る（印が無ければ人として戻す）。 */
+  authorshipSpans: {
+    source: "human" | "ai" | "unknown";
+    fromPos: number;
+    toPos: number;
+    model: string | null;
+    timestamp: string | null;
+    chatMsgId: string | null;
+    traceId: string | null;
+  }[];
 }
 
 // 設計書 §16.6: Foreshadow 削除のスナップショット。
@@ -207,6 +265,7 @@ export interface TrashItemData {
  * `addItem` の入力。永続 ID / `charCount` / `isInteresting` は store/API 側で計算。
  */
 export interface TrashItemInput {
+  linkReceiptId?: string;
   projectId: string;
   kind: TrashKind;
   subKind: TrashSubKind;

@@ -1,16 +1,18 @@
 // @vitest-environment happy-dom
 import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bindExistingCodexEntityProposal,
   createNewBindCodexEntityProposal,
 } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexIdentityRuleExcludedError } from "./extraction/blockedReasons";
@@ -604,6 +606,220 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
         status: "approved",
       }),
     );
+  });
+
+  describe("今の Codex を読む間の作業場", () => {
+    beforeEach(() => {
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
+      vi.mocked(decideCodexStructureProposal).mockClear();
+      toastMocks.error.mockClear();
+    });
+    afterEach(() => setCurrentWorkspaceIdentity(null));
+
+    /** 承認を押し、今の Codex の読みを meanwhile の後に終える。 */
+    async function approveWhileReading(meanwhile: () => void) {
+      publish([bindProposal({ status: "deferred" })]);
+      let finish!: () => void;
+      const readEntries = vi.fn(
+        () =>
+          new Promise<never[]>((resolve) => {
+            finish = () => resolve([]);
+          }),
+      );
+      render(<CodexEntityProposalReview readEntries={readEntries} />);
+      fireEvent.click(screen.getByRole("button", { name: "承認" }));
+      expect(readEntries).toHaveBeenCalledTimes(1);
+      meanwhile();
+      await act(async () => finish());
+    }
+
+    it.each([
+      { label: "別の path", next: { path: "/copy", openRevision: 1 } },
+      { label: "開き直し", next: { path: "/w", openRevision: 2 } },
+    ])("替わったら（$label）、承認を送らず、知らせない", async ({ next }) => {
+      await approveWhileReading(() => setCurrentWorkspaceIdentity(next));
+      expect(decideCodexStructureProposal).not.toHaveBeenCalled();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+    });
+
+    it("作業場の切替で中止した後は、戻って押し直せる", async () => {
+      await approveWhileReading(() => setCurrentWorkspaceIdentity(null));
+      setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
+      const approve = screen.getByRole("button", { name: "承認" });
+      expect(approve).toBeEnabled();
+      await act(async () =>
+        screen.getByRole("button", { name: "拒否" }).click(),
+      );
+      expect(decideCodexStructureProposal).toHaveBeenCalledExactlyOnceWith({
+        proposalId: "bind-1",
+        status: "rejected",
+      });
+    });
+
+    it("同じなら、承認を 1 回送る", async () => {
+      await approveWhileReading(() => {});
+      expect(decideCodexStructureProposal).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("再描画の前に同じ行や一括の入口に来ても判断を重ねず、入力も受け付けない", async () => {
+    publish([bindProposal(), reviewProposal()]);
+    vi.mocked(decideCodexStructureProposal).mockClear();
+    const readEntries = vi.fn(async () => {
+      const row = within(
+        screen.getByTestId("codex-entity-proposal-card-bind-1"),
+      );
+      for (const name of ["承認", "拒否", "保留"]) {
+        row.getByRole("button", { name }).click();
+      }
+      screen.getByTestId("codex-bulk-approve-safe").click();
+      fireEvent.change(screen.getByTestId("codex-entity-name-input"), {
+        target: { value: "後の入力" },
+      });
+      return [];
+    });
+    render(<CodexEntityProposalReview readEntries={readEntries} />);
+    await act(async () =>
+      screen.getAllByRole("button", { name: "承認" })[0].click(),
+    );
+    expect(readEntries).toHaveBeenCalledTimes(1);
+    expect(bulkApproveSafeCodexStructureProposals).not.toHaveBeenCalled();
+    expect(decideCodexStructureProposal).toHaveBeenCalledExactlyOnceWith({
+      proposalId: "bind-1",
+      status: "approved",
+      entries: [],
+    });
+    expect(screen.getByTestId("codex-entity-name-input")).toHaveValue("リク");
+  });
+
+  it("一括承認の再描画前と開き直し後も対象行の判断を止め、失敗後は戻す", async () => {
+    publish([reviewProposal(), bindProposal({ status: "deferred" })]);
+    const decide = vi.mocked(decideCodexStructureProposal).mockClear();
+    const reject = (id: string) =>
+      within(screen.getByTestId(`codex-entity-proposal-card-${id}`)).getByRole(
+        "button",
+        { name: "拒否" },
+      );
+    let fail!: () => void;
+    vi.mocked(bulkApproveSafeCodexStructureProposals).mockImplementationOnce(
+      () =>
+        new Promise((_, rejectBulk) => {
+          fail = () => rejectBulk(new Error("save failed"));
+          reject("proposal-1").click();
+        }),
+    );
+    const view = render(<CodexEntityProposalReview />);
+    fireEvent.click(screen.getByTestId("codex-bulk-approve-safe"));
+    view.unmount();
+    render(<CodexEntityProposalReview />);
+    expect.soft(reject("proposal-1")).toBeDisabled();
+    expect.soft(reject("bind-1")).toBeEnabled();
+    await act(async () => fail());
+    expect(decide).not.toHaveBeenCalled();
+    expect(reject("proposal-1")).toBeEnabled();
+  });
+
+  it.each(["送信失敗", "中止"])(
+    "個別承認の%sの後に全操作を戻し、保留を受け付ける",
+    async (outcome) => {
+      publish([reviewProposal()]);
+      const decide = vi.mocked(decideCodexStructureProposal).mockClear();
+      if (outcome === "中止") decide.mockResolvedValueOnce(false);
+      else decide.mockRejectedValueOnce(new Error("send failed"));
+      render(<CodexEntityProposalReview />);
+      await act(async () =>
+        screen.getByRole("button", { name: "承認" }).click(),
+      );
+      for (const name of ["承認", "拒否", "保留"]) {
+        expect(screen.getByRole("button", { name })).toBeEnabled();
+      }
+      expect(screen.getByTestId("codex-entity-name-input")).toBeEnabled();
+      expect(screen.getByTestId("codex-entity-summary-input")).toBeEnabled();
+      expect(screen.getByTestId("codex-bulk-approve-safe")).toBeEnabled();
+      await act(async () =>
+        screen.getByRole("button", { name: "保留" }).click(),
+      );
+      expect(decide).toHaveBeenCalledTimes(2);
+      expect(decide).toHaveBeenLastCalledWith({
+        proposalId: "proposal-1",
+        status: "deferred",
+      });
+    },
+  );
+
+  it("別行の判断と根拠への移動は許し、全対象が判断中の間だけ一括を止める", async () => {
+    publish([reviewProposal(), bindProposal()]);
+    const onEvidenceClick = vi.fn();
+    const decide = vi.mocked(decideCodexStructureProposal).mockClear();
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    decide
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishSecond = resolve;
+          }),
+      );
+    render(<CodexEntityProposalReview onEvidenceClick={onEvidenceClick} />);
+    const [first, second] = screen.getAllByRole("button", { name: "拒否" });
+    const bulk = screen.getByTestId("codex-bulk-approve-safe");
+    fireEvent.click(first);
+    fireEvent.click(second);
+    fireEvent.click(screen.getByTestId("codex-evidence-quote-anchor-1"));
+    expect(onEvidenceClick).toHaveBeenCalledTimes(1);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(bulk).toBeDisabled();
+    await act(async () => finishFirst());
+    expect(first).toBeEnabled();
+    expect(second).toBeDisabled();
+    expect(bulk).toBeEnabled();
+    await act(async () => finishSecond());
+    expect(second).toBeEnabled();
+    expect(bulk).toBeEnabled();
+  });
+
+  it("抽出が替わると同じ ID でも押せて、古い承認の終了では新しい判断を解除しない", async () => {
+    publish([bindProposal()]);
+    let finishOld!: () => void;
+    let finishNew!: () => void;
+    const readEntries = () =>
+      new Promise<never[]>((resolve) => {
+        finishOld = () => resolve([]);
+      });
+    const decide = vi.mocked(decideCodexStructureProposal).mockClear();
+    render(<CodexEntityProposalReview readEntries={readEntries} />);
+    const reject = screen.getByRole("button", { name: "拒否" });
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    expect(reject).toBeDisabled();
+    act(() =>
+      useCodexStructureExtractionStore.getState().setProjection({
+        ...projection([bindProposal()]),
+        runId: "run-2",
+        catalog,
+      }),
+    );
+    expect(reject).toBeEnabled();
+    decide.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishNew = resolve;
+        }),
+    );
+    fireEvent.click(reject);
+    await act(async () => finishOld());
+    expect(decide).toHaveBeenCalledExactlyOnceWith({
+      proposalId: "bind-1",
+      status: "rejected",
+    });
+    expect(reject).toBeDisabled();
+    await act(async () => finishNew());
+    expect(reject).toBeEnabled();
   });
 
   it("解析の後に本文か Codex が変わって承認できないときは、内部の文でなく直し方を知らせる（ほかの失敗は従来どおり）", async () => {

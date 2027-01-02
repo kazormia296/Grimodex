@@ -47,6 +47,10 @@ fn replay_context(origin: NarrativeChangeOrigin, receipt: &Value) -> RendererCan
 
 fn wire(context: &RendererCanonicalWriteContext, fields: Value) -> Value {
     let mut value = serde_json::to_value(context).expect("serialize test context");
+    // `contextMode` の null は、メモの作成の口が断る。指定が無い時は欄ごと外す。
+    if value["contextMode"].is_null() {
+        value.as_object_mut().unwrap().remove("contextMode");
+    }
     value["projectId"] = json!(PROJECT);
     value["sessionId"] = json!(SESSION);
     value["surface"] = json!("manual");
@@ -1035,6 +1039,485 @@ fn a_foreshadow_stays_writable_after_its_linked_entry_is_removed() -> Result<()>
     Ok(())
 }
 
+fn restore_linked_item(db: &Database, kind: &str, body: Value, receipt: &Value) -> Result<String> {
+    crate::trash_bin::create(
+        db,
+        dto(json!({
+            "id": "trashed", "projectId": PROJECT, "kind": "structure-item", "subKind": kind,
+            "previewText": "title", "payload": body.to_string(), "charCount": 0,
+            "isInteresting": true, "linkReceiptId": receipt["receiptId"],
+        })),
+    )?;
+    let result = crate::trash_bin::restore(
+        db,
+        dto(json!({
+            "requestId": "restore-trashed", "sessionId": SESSION,
+            "projectId": PROJECT, "itemId": "trashed",
+        })),
+    )?;
+    assert!(result.broken_links.is_empty(), "{:?}", result.broken_links);
+    Ok(result.new_id)
+}
+
+#[test]
+fn 場面の復元と取り消しで開示の指定と権限を保ち出来事を編集できる() -> Result<()> {
+    for undo in [false, true] {
+        let db = db()?;
+        create_node(&db, "scene", "scene", None, "a0")?;
+        create_event(&db, "event", json!({"revealSceneId": "scene"}))?;
+        let context = human();
+        let author = dto(wire(
+            &context,
+            json!({
+                "eventId": "event", "baseVersion": stamp(&db, "events", "event")?.0,
+                "authorRevealSceneId": "scene",
+            }),
+        ));
+        agent_event_update_with_authority_impl(&db, author, context)?;
+        let event = || db.with_conn(|conn| collect_event_snapshot(conn, "event"));
+        let authority = || {
+            db.execute(
+                "SELECT * FROM narrative_field_authority WHERE project_id = ?1
+                 ORDER BY entity_kind, entity_id, field_path",
+                &[json!(PROJECT)],
+                "all",
+            )
+        };
+        let mut expected = event()?;
+        // 開示の欄を戻すと、普通の編集と同じく版と更新日時が進む。
+        let advance = |expected: &mut Value| -> Result<()> {
+            let version = expected["eventData"]["version"].as_i64().expect("version");
+            expected["eventData"]["version"] = json!(version + 1);
+            expected["eventData"]["updatedAt"] = event()?["eventData"]["updatedAt"].clone();
+            Ok(())
+        };
+        let remove = |context: RendererCanonicalWriteContext| {
+            tree::tree_node_delete_wire_with_authority(
+                &db,
+                dto(wire(
+                    &context,
+                    json!({"nodeId": "scene", "collectLinks": true, "canonicalPayload": {"id": "scene"}}),
+                )),
+                Some(context),
+            )
+        };
+        let deleted = remove(human())?;
+        let before = authority()?;
+        assert!(!before.is_empty());
+        let receipt = &deleted["sceneLinkSnapshots"][0];
+        assert_eq!(receipt["sceneId"], "scene");
+        assert_eq!(receipt["count"], 2);
+        let scene = if undo {
+            let recreate = |receipt: &Value| -> Result<()> {
+                let context = replay_context(NarrativeChangeOrigin::Undo, &deleted);
+                tree::tree_node_create_wire_with_authority(
+                    &db,
+                    dto(wire(
+                        &context,
+                        json!({
+                            "id": "scene", "nodeType": "scene", "title": "scene", "sortOrder": "a0",
+                            "content": DOC, "linkReceiptId": receipt["receiptId"],
+                            "canonicalPayload": {"parentId": null, "sortOrder": "a0", "title": "scene"},
+                        }),
+                    )),
+                    Some(context),
+                )?;
+                Ok(())
+            };
+            recreate(receipt)?;
+            advance(&mut expected)?;
+            assert_eq!(event()?, expected);
+            assert_eq!(authority()?, before);
+            let redo = remove(replay_context(NarrativeChangeOrigin::Redo, &deleted))?;
+            let next = &redo["sceneLinkSnapshots"][0];
+            assert_eq!(next["count"], 2);
+            assert_ne!(next["receiptId"], receipt["receiptId"]);
+            assert!(event()?["eventData"]["authorRevealSceneId"].is_null());
+            recreate(next)?;
+            "scene".to_string()
+        } else {
+            restore_linked_item(
+                &db,
+                "scene",
+                json!({"originalId": "scene", "title": "scene", "body": DOC, "beats": "[]"}),
+                receipt,
+            )?
+        };
+        advance(&mut expected)?;
+        expected["eventData"]["revealSceneId"] = json!(scene);
+        expected["eventData"]["authorRevealSceneId"] = json!(scene);
+        assert_eq!(event()?, expected);
+        assert_eq!(authority()?, before);
+        edit_event(&db, "event", human(), "manual")?;
+        delete_event(&db, "event")?;
+        patch_node(&db, &scene, json!({"title": "Edited"}))?;
+        delete_node(&db, &scene)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn 画面を介さない取り消しでは開示の指定を件数で返す() -> Result<()> {
+    let db = db()?;
+    create_node(&db, "scene", "scene", None, "a0")?;
+    create_event(&db, "event", json!({"revealSceneId": "scene"}))?;
+    let context = human();
+    agent_event_update_with_authority_impl(
+        &db,
+        dto(wire(
+            &context,
+            json!({
+                "eventId": "event", "baseVersion": stamp(&db, "events", "event")?.0,
+                "authorRevealSceneId": "scene",
+            }),
+        )),
+        context,
+    )?;
+    let context = human();
+    let deleted = tree::tree_node_delete_wire_with_authority(
+        &db,
+        dto(wire(
+            &context,
+            json!({"nodeId":"scene", "collectLinks":true}),
+        )),
+        Some(context),
+    )?;
+    let context = replay_context(NarrativeChangeOrigin::Undo, &deleted);
+    let result = tree::tree_node_create_wire_with_authority(
+        &db,
+        dto(wire(
+            &context,
+            json!({
+                "id":"scene", "nodeType":"scene", "title":"scene", "sortOrder":"a0",
+                "content":DOC, "linkReceiptId":deleted["sceneLinkSnapshots"][0]["receiptId"],
+            }),
+        )),
+        None,
+    )?;
+    let event = db.with_conn(|conn| collect_event_snapshot(conn, "event"))?;
+    assert!(event["eventData"]["authorRevealSceneId"].is_null());
+    assert!(event["eventData"]["revealSceneId"].is_null());
+    assert_eq!(
+        result["skippedLinks"],
+        json!([
+            {"kind":"authorReveal","reason":"notRestored","count":1},
+            {"kind":"reveal","reason":"notRestored","count":1},
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn 項目の復元と取り消しの後に出来事と伏線と関係と詳細値を編集できる() -> Result<()> {
+    for undo in [false, true] {
+        let db = db()?;
+        create_codex(&db, "character", human())?;
+        let context = human();
+        renderer_codex_create_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId": "peer", "typeSlug": "character", "name": "Peer", "authorshipSpans": [],
+                }),
+            )),
+            context,
+        )?;
+        let mutate = |fields: Value| {
+            let context = human();
+            crate::codex_writes::renderer_codex_mutate_impl(
+                &db,
+                dto(wire(&context, fields)),
+                context,
+            )
+        };
+        mutate(json!({
+            "operation": "relation.create", "relationId": "link", "fromCodexId": "peer",
+            "toCodexId": "codex", "label": "Friends", "directionality": "symmetric",
+        }))?;
+        mutate(json!({
+            "operation": "detail.definition.create", "definitionId": "field",
+            "typeSlug": "character", "name": "Hobby",
+        }))?;
+        mutate(json!({
+            "operation": "detail.value.upsert", "entryId": "codex", "definitionId": "field",
+            "value": "Sport", "valueId": "value",
+        }))?;
+        create_event(&db, "event", json!({"participantCodexIds": ["codex"]}))?;
+        create_foreshadow(&db)?;
+        let mut link = foreshadow_context();
+        link["foreshadowId"] = json!("f");
+        link["codexId"] = json!("codex");
+        link["baseVersion"] = json!(foreshadow_version(&db)?);
+        crate::foreshadow::link_codex(&db, dto(link))?;
+        let context = human();
+        let fields = wire(
+            &context,
+            json!({
+                "entryId": "codex", "baseVersion": stamp(&db, "codex_entries", "codex")?.0,
+                "collectLinks": true,
+            }),
+        );
+        let deleted = renderer_codex_delete_wire_impl(&db, dto(fields.clone()), context.clone())?;
+        // ゴミ箱に記録する前の再送は、空の段階・付箋を返さない。
+        assert!(renderer_codex_delete_wire_impl(&db, dto(fields), context)
+            .unwrap_err()
+            .to_string()
+            .contains("CODEX_DELETE_SNAPSHOT_UNAVAILABLE"));
+        let receipt = &deleted["linkSnapshot"];
+        assert_eq!(receipt["count"], 4);
+        let entry = if undo {
+            let context = replay_context(NarrativeChangeOrigin::Undo, &deleted);
+            renderer_codex_create_wire_impl(
+                &db,
+                dto(wire(
+                    &context,
+                    json!({
+                        "entryId": "codex", "typeSlug": "character", "name": "Codex",
+                        "authorshipSpans": [], "linkReceiptId": receipt["receiptId"],
+                    }),
+                )),
+                context,
+            )?;
+            "codex".to_string()
+        } else {
+            restore_linked_item(
+                &db,
+                "codex-entry",
+                json!({"originalId": "codex", "category": "character", "name": "Codex", "contextMode": "mentioned"}),
+                receipt,
+            )?
+        };
+        let (relation, version) = db.with_conn(|conn| {
+            let event = collect_event_snapshot(conn, "event")?;
+            assert_eq!(event["participants"][0]["codexEntryId"], entry);
+            let f =
+                crate::canonical_feed_snapshots::canonical_foreshadow_snapshot(conn, PROJECT, "f")?;
+            assert_eq!(f["codexEntryIds"], json!([entry]));
+            let detail = crate::canonical_feed_snapshots::canonical_codex_detail_snapshot(
+                conn, PROJECT, &entry, "field",
+            )?;
+            assert_eq!(detail["value"], "Sport");
+            let relation: String = conn.query_row(
+                "SELECT id FROM codex_relations WHERE from_codex_id = 'peer' AND to_codex_id = ?1",
+                [&entry],
+                |r| r.get(0),
+            )?;
+            let edge = crate::canonical_feed_snapshots::canonical_codex_relation_snapshot(
+                conn, PROJECT, &relation,
+            )?;
+            for (key, row) in [
+                (
+                    json!({"kind": "codex-relation", "relationId": relation}),
+                    &edge,
+                ),
+                (
+                    json!({"kind": "codex-detail-value", "valueId": detail["id"]}),
+                    &detail,
+                ),
+            ] {
+                let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+                let head = crate::narrative_extraction::change_feed::previous_event_after_state(
+                    conn, PROJECT, &identity,
+                )?;
+                assert_eq!(
+                    head,
+                    Some((
+                        row["version"].as_i64(),
+                        Some(narrative_snapshot_digest(row)?)
+                    ))
+                );
+            }
+            Ok((relation, detail["version"].clone()))
+        })?;
+        assert_foreshadow_head_matches_row(&db)?;
+        edit_event(&db, "event", human(), "manual")?;
+        delete_event(&db, "event")?;
+        let mut patch = foreshadow_context();
+        patch["title"] = json!("Edited");
+        patch["baseVersion"] = json!(foreshadow_version(&db)?);
+        crate::foreshadow::update(&db, "f".into(), dto(patch))?;
+        let mut remove = foreshadow_context();
+        remove["id"] = json!("f");
+        remove["baseVersion"] = json!(foreshadow_version(&db)?);
+        crate::foreshadow::delete(&db, dto(remove))?;
+        mutate(json!({"operation": "relation.delete", "relationId": relation}))?;
+        mutate(json!({
+            "operation": "detail.value.upsert", "entryId": entry, "definitionId": "field",
+            "value": "Reading", "baseVersion": version,
+        }))?;
+        let context = human();
+        renderer_codex_update_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId": entry, "baseVersion": stamp(&db, "codex_entries", &entry)?.0, "name": "Edited",
+                }),
+            )),
+            context,
+        )?;
+        let context = human();
+        renderer_codex_delete_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId": entry, "baseVersion": stamp(&db, "codex_entries", &entry)?.0,
+                }),
+            )),
+            context,
+        )?;
+        assert!(db
+            .execute(
+                "SELECT id FROM codex_detail_values WHERE entry_id = ?1",
+                &[json!(entry)],
+                "all"
+            )?
+            .is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn 新しい相手に結んだ関係をやり直しでも控える() -> Result<()> {
+    let db = db()?;
+    create_codex(&db, "character", human())?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO codex_entries(id, project_id, type) VALUES ('peer',?1,'character')",
+            [PROJECT],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_relations(id,project_id,from_codex_id,to_codex_id,label)
+                      VALUES ('r',?1,'codex','peer','Friends')",
+            [PROJECT],
+        )?;
+        Ok(())
+    })?;
+    let remove = |context: RendererCanonicalWriteContext| {
+        renderer_codex_delete_wire_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId":"codex", "baseVersion":stamp(&db,"codex_entries","codex")?.0,
+                    "collectLinks":true,
+                }),
+            )),
+            context,
+        )
+    };
+    let deleted = remove(human())?;
+    let peer = db.with_conn(|conn| {
+        let receipt =
+            crate::trash_bin::links::capture(conn, PROJECT, "codex-entry", "peer", "journal")?;
+        conn.execute("DELETE FROM codex_entries WHERE id='peer'", [])?;
+        Ok(receipt)
+    })?;
+    let new_id = restore_linked_item(
+        &db,
+        "codex-entry",
+        json!({
+            "originalId":"peer", "category":"character", "name":"Peer", "contextMode":"mentioned",
+        }),
+        &peer,
+    )?;
+    let mut current = deleted.clone();
+    for _ in 0..2 {
+        let context = replay_context(NarrativeChangeOrigin::Undo, &deleted);
+        renderer_codex_create_wire_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId":"codex", "name":"Codex", "typeSlug":"character", "authorshipSpans":[],
+                    "linkReceiptId":current["linkSnapshot"]["receiptId"],
+                }),
+            )),
+            context,
+        )?;
+        assert_eq!(
+            db.execute(
+                "SELECT to_codex_id FROM codex_relations WHERE id='r'",
+                &[],
+                "get"
+            )?[0]["to_codex_id"],
+            new_id
+        );
+        current = remove(replay_context(NarrativeChangeOrigin::Redo, &deleted))?;
+        assert_eq!(current["linkSnapshot"]["count"], 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn 削除で読めない関連を数えて出来事の編集を続けられる() -> Result<()> {
+    let db = db()?;
+    create_codex(&db, "character", human())?;
+    create_event(&db, "event", json!({"participantCodexIds": ["codex"]}))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE event_participants SET role = x'FF' WHERE event_id='event'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_relations (id,project_id,from_codex_id,to_codex_id)
+             VALUES (x'FF',?1,'codex','codex'),(CAST(x'FF' AS TEXT),?1,'codex','codex')",
+            [PROJECT],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+             VALUES ('field', ?1, 'character', 'Hobby')",
+            [PROJECT],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+             VALUES ('detail', 'codex', 'field', x'FF')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let context = human();
+    let fields = wire(
+        &context,
+        json!({
+            "entryId": "codex", "baseVersion": stamp(&db, "codex_entries", "codex")?.0,
+            "collectLinks": true,
+        }),
+    );
+    let deleted = renderer_codex_delete_wire_impl(&db, dto(fields), context)?;
+    assert_eq!(deleted["linkSnapshot"]["count"], 0);
+    assert_eq!(deleted["linkSnapshot"]["unreadable"], 4);
+    edit_event(&db, "event", human(), "manual")?;
+    Ok(())
+}
+
+#[test]
+fn 収集の指定がない削除では控えを作らない() -> Result<()> {
+    let db = db()?;
+    create_codex(
+        &db,
+        "character",
+        tests::renderer_agent_context("create", "create"),
+    )?;
+    let deleted = delete_codex(&db, tests::renderer_agent_context("delete", "delete"))?;
+    assert!(deleted.get("linkSnapshot").is_none());
+    create_node(&db, "scene", "scene", None, "a0")?;
+    assert!(delete_node(&db, "scene")?
+        .get("sceneLinkSnapshots")
+        .is_none());
+    create_snippet(&db, "snippet", None)?;
+    edit_and_delete_snippet(&db, "snippet")?;
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM trash_link_snapshots", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(count, 0);
+        Ok(())
+    })
+}
+
 #[path = "chat_source_unlink_feed_tests.rs"]
 mod chat_source_unlink_feed_tests;
 
@@ -1043,3 +1526,151 @@ mod schema_cascade_feed_pin_tests;
 
 #[path = "schema_cascade_feed_run_tests.rs"]
 mod schema_cascade_feed_run_tests;
+
+#[test]
+fn 一括編集の後に項目を削除して復元しても一括編集を取り消してやり直せる() -> Result<()> {
+    for undo in [false, true] {
+        let db = db()?;
+        create_codex(&db, "character", human())?;
+        create_event(&db, "event", json!({"participantCodexIds": ["codex"]}))?;
+        let bulk = crate::chronicle_bulk::agent_chronicle_bulk_mutate_impl(
+            &db,
+            dto(json!({
+                "requestId": "bulk", "projectId": PROJECT, "sessionId": SESSION, "surface": "manual",
+                "operations": [{
+                    "kind": "eventSetDate", "eventId": "event",
+                    "baseVersion": stamp(&db, "events", "event")?.0,
+                    "startTime": 30, "startGranularity": "day", "endGranularity": "none",
+                }],
+            })),
+        )?;
+        let start = |db: &Database| -> Result<i64> {
+            db.with_conn(|conn| {
+                Ok(
+                    conn.query_row("SELECT start_time FROM events WHERE id='event'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+        };
+        let context = human();
+        let deleted = renderer_codex_delete_wire_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "entryId": "codex", "baseVersion": stamp(&db, "codex_entries", "codex")?.0,
+                    "collectLinks": true,
+                }),
+            )),
+            context,
+        )?;
+        let receipt = &deleted["linkSnapshot"];
+        if undo {
+            let context = replay_context(NarrativeChangeOrigin::Undo, &deleted);
+            renderer_codex_create_wire_impl(
+                &db,
+                dto(wire(
+                    &context,
+                    json!({
+                        "entryId": "codex", "typeSlug": "character", "name": "Codex",
+                        "authorshipSpans": [], "linkReceiptId": receipt["receiptId"],
+                    }),
+                )),
+                context,
+            )?;
+        } else {
+            restore_linked_item(
+                &db,
+                "codex-entry",
+                json!({"originalId": "codex", "category": "character", "name": "Codex", "contextMode": "mentioned"}),
+                receipt,
+            )?;
+        }
+        journal(&db, &bulk, "undo")?;
+        assert_eq!(start(&db)?, 10);
+        journal(&db, &bulk, "redo")?;
+        assert_eq!(start(&db)?, 30);
+        journal(&db, &bulk, "undo")?;
+        assert_eq!(start(&db)?, 10);
+    }
+    Ok(())
+}
+
+#[test]
+fn 削除と復元の間と前の編集を取り消してやり直しても復元した開示は保たれる() -> Result<()> {
+    let db = db()?;
+    create_node(&db, "scene", "scene", None, "a0")?;
+    create_event(&db, "event", json!({"revealSceneId": "scene"}))?;
+    let retitle = |title: &str| -> Result<Value> {
+        let context = human();
+        agent_event_update_with_authority_impl(
+            &db,
+            dto(wire(
+                &context,
+                json!({
+                    "eventId": "event", "baseVersion": stamp(&db, "events", "event")?.0,
+                    "title": title,
+                }),
+            )),
+            context,
+        )
+    };
+    let earlier = retitle("前の編集")?;
+    let context = human();
+    let deleted = tree::tree_node_delete_wire_with_authority(
+        &db,
+        dto(wire(
+            &context,
+            json!({"nodeId":"scene", "collectLinks":true}),
+        )),
+        Some(context),
+    )?;
+    let between = retitle("間の編集")?;
+    // 一括編集の写しと、読めない行。
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            r#"INSERT INTO undo_journal(id,project_id,surface,entity_kind,entity_id,op_kind,
+                 before_json,after_json,base_version,result_version) VALUES
+               ('bulk','reference-feed','manual','chronicle_bulk','bulk','update',
+                '{"events":[{"kind":"eventDelete","eventId":"event","snapshot":{"eventData":{"id":"event","revealSceneId":null},"participants":[]},"lastVersion":0}],"scenes":[]}',
+                NULL,0,0),
+               ('broken','reference-feed','manual','event','event','update','{','{',99,99);"#,
+        )?)
+    })?;
+    let new_id = restore_linked_item(
+        &db,
+        "scene",
+        json!({"originalId": "scene", "title": "scene", "body": DOC}),
+        &deleted["sceneLinkSnapshots"][0],
+    )?;
+    let reveal = |sql: &str| -> Result<Option<String>> {
+        db.with_conn(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
+    };
+    let current = "SELECT reveal_scene_id FROM events WHERE id='event'";
+    assert_eq!(reveal(current)?.as_deref(), Some(new_id.as_str()));
+    assert_eq!(
+        reveal(
+            "SELECT json_extract(before_json,'$.events[0].snapshot.eventData.revealSceneId')
+               FROM undo_journal WHERE id='bulk'"
+        )?
+        .as_deref(),
+        Some(new_id.as_str())
+    );
+
+    for (edit, direction) in [
+        (&between, "undo"),
+        (&between, "redo"),
+        (&between, "undo"),
+        (&earlier, "undo"),
+        (&earlier, "redo"),
+    ] {
+        journal(&db, edit, direction)?;
+        assert_eq!(
+            reveal(current)?.as_deref(),
+            Some(new_id.as_str()),
+            "{direction}"
+        );
+    }
+    Ok(())
+}

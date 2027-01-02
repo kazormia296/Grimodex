@@ -13,6 +13,7 @@ vi.mock("./api", () => ({
 
 vi.mock("@/application/project/currentProjectAuthority", () => ({
   getCurrentProjectId: () => "p1",
+  subscribeCurrentProjectChange: () => () => false,
 }));
 
 vi.mock("@/features/settings/api", () => ({
@@ -98,6 +99,24 @@ describe("loadTree activeSceneId", () => {
 
     expect(useTreeStore.getState().activeSceneId).toBe("scene-b");
     expect(mockLoadBatchAiRatio).toHaveBeenCalledExactlyOnceWith(["scene-b"]);
+  });
+
+  it("保管済みの親が一覧にない作品でも、普通の場面とノートを直下に表示する", async () => {
+    mockListNodes.mockResolvedValue([
+      { ...sceneNode("scene-b", "a0"), parentId: "archived" },
+      { ...sceneNode("note", "a1"), parentId: "archived", nodeType: "note" },
+      { ...sceneNode("group", "a2"), parentId: "archived", nodeType: "folder" },
+      { ...sceneNode("child", "a0"), parentId: "group" },
+    ]);
+    await useTreeStore.getState().loadTree("p1");
+    expect(
+      useTreeStore.getState().nodes.map((n) => [n.id, n.parentId]),
+    ).toEqual([
+      ["scene-b", null],
+      ["note", null],
+      ["group", null],
+      ["child", "group"],
+    ]);
   });
 
   it("keeps scene bodies out of store but loads note content", async () => {

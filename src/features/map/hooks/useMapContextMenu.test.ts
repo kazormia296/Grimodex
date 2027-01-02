@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { useMapContextMenu } from "./useMapContextMenu";
 import type { MapNodePositionRecord } from "../types";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 vi.mock("../mapApi", () => ({
   setNodePinned: vi.fn().mockResolvedValue(null),
@@ -30,6 +31,7 @@ function makeDefaultInput(overrides = {}) {
     projectId: "proj-1",
     positions: [] as MapNodePositionRecord[],
     nodes: [],
+    refreshDeletedRows: vi.fn(),
     setPositions: vi.fn(),
     setStickies: vi.fn(),
     setDeletingStickyIds: vi.fn(),
@@ -80,6 +82,8 @@ describe("useMapContextMenu — sticky 削除 (2-phase delete)", () => {
       treeNodeId: "scene-abc",
     } as unknown as MapNodePositionRecord;
     mockFindPosByNodeId.mockReturnValue(scenePos);
+    const deletion = { undo: vi.fn(), redo: vi.fn() };
+    vi.mocked(deleteNodePosition).mockResolvedValueOnce(deletion);
 
     const input = makeDefaultInput();
     const { result } = renderHook(() => useMapContextMenu(input));
@@ -97,7 +101,13 @@ describe("useMapContextMenu — sticky 削除 (2-phase delete)", () => {
       await result.current.handleRemoveFromBoard();
     });
 
-    expect(deleteNodePosition).toHaveBeenCalledWith("pos-scene-1");
+    expect(deleteNodePosition).toHaveBeenCalledWith("pos-scene-1", "board-1");
+    const entry = useGlobalHistoryStore.getState().past.at(-1)!;
+    await entry.undo();
+    await entry.redo();
+    expect(deletion.undo).toHaveBeenCalledOnce();
+    expect(deletion.redo).toHaveBeenCalledOnce();
+    expect(input.refreshDeletedRows).toHaveBeenCalledTimes(3);
     expect(input.setDeletingStickyIds).not.toHaveBeenCalled();
   });
 

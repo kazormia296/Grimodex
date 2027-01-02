@@ -171,6 +171,7 @@
           "command": "pnpm",
           "args": ["exec", "tsc", "--noEmit"],
           "id": "frontend.typecheck",
+          "env": { "NODE_OPTIONS": "--max-old-space-size=6144" },
           "after": ["bootstrap.workspace-build"]
         },
         {
@@ -484,14 +485,14 @@
           "slots": 4
         },
         {
-          "label": "Check release-only native features",
+          "label": "Check release native configuration",
           "command": "cargo",
           "args": [
             "check",
             "--manifest-path",
             "electron/native/grimodex-node/Cargo.toml",
             "--features",
-            "licensing,legacy-keyring-migration"
+            "legacy-keyring-migration"
           ],
           "id": "native.check",
           "after": ["bootstrap.install"],
@@ -502,7 +503,7 @@
           }
         },
         {
-          "label": "Clippy release-only native features",
+          "label": "Clippy release native configuration",
           "command": "cargo",
           "args": [
             "clippy",
@@ -510,7 +511,7 @@
             "electron/native/grimodex-node/Cargo.toml",
             "--all-targets",
             "--features",
-            "licensing,legacy-keyring-migration",
+            "legacy-keyring-migration",
             "--",
             "-D",
             "warnings"
@@ -524,14 +525,14 @@
           }
         },
         {
-          "label": "Test release-only native features",
+          "label": "Test release native configuration",
           "command": "cargo",
           "args": [
             "test",
             "--manifest-path",
             "electron/native/grimodex-node/Cargo.toml",
             "--features",
-            "licensing,legacy-keyring-migration"
+            "legacy-keyring-migration"
           ],
           "id": "native.tests",
           "after": ["bootstrap.install"],
@@ -1417,7 +1418,7 @@
     },
     "electron-macos-codex": {
       "releaseOnly": true,
-      "reason": "Requires a macOS runner for Codex launch tests and the licensed MCP build; retained in manual and release Full CI."
+      "reason": "Requires a macOS runner for Codex launch tests and the MCP build; retained in manual and release Full CI."
     },
     "electron-native": {
       "localStage": "electron-native"

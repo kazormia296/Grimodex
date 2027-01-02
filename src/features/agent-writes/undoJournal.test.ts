@@ -78,6 +78,31 @@ describe("applyUndoJournal request identity lease", () => {
     expect(nextUndo).not.toBe(firstUndo);
   });
 
+  it("やり直しで収集した受け取り ID を次の取り消しで指定する", async () => {
+    const linkSnapshot = { receiptId: "receipt", count: 1, unreadable: 0 };
+    const undoJournalId = "journal-links";
+    const result = { undoJournalId, linksExpired: true, skippedLinks: [] };
+    (invoke as Mock)
+      .mockResolvedValueOnce({ undoJournalId, linkSnapshot })
+      .mockResolvedValueOnce(result);
+    const redo = await applyUndoJournal(undoJournalId, "redo", {
+      collectLinks: true,
+    });
+    expect(redo?.linkSnapshot).toEqual(linkSnapshot);
+    expect((invoke as Mock).mock.calls[0][1].payload).toMatchObject({
+      direction: "redo",
+      collectLinks: true,
+    });
+    const undo = await applyUndoJournal(undoJournalId, "undo", {
+      linkReceiptId: redo?.linkSnapshot?.receiptId,
+    });
+    expect(undo).toEqual(result);
+    expect((invoke as Mock).mock.calls[1][1].payload).toMatchObject({
+      direction: "undo",
+      linkReceiptId: "receipt",
+    });
+  });
+
   it("respects and retains an explicit requestId until success", async () => {
     (invoke as Mock).mockRejectedValueOnce(new Error("retry me"));
     await expect(
