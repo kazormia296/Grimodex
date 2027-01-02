@@ -753,7 +753,10 @@ export async function resumeAgentRun(
         totalTokens = prepared.totalTokens;
         const agentControl = getAgentControlPrompts(language);
         const currentLimits = {
-          tokenBudget: getToolTokenBudgetForContext(route.contextWindow),
+          tokenBudget: getToolTokenBudgetForContext(
+            route.contextWindow,
+            route.outputBudget.responseReservationTokens,
+          ),
           maxToolCalls: getAgentToolCallBudgetForContext(route.contextWindow),
         };
         const continuation =

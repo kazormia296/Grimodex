@@ -1,7 +1,7 @@
 //! Foreshadow tools: list_open_foreshadows, get_foreshadow_detail (read);
 //! create_foreshadow, update_foreshadow (write, knowledgeWrite-gated).
 
-use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
+use grimodex_db::foreshadow::is_visible_to_ai;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use schemars;
@@ -299,19 +299,10 @@ pub async fn update_foreshadow(
         ));
     }
     let project_id = server.project_id();
-    let visible: bool = server
-        .conn
-        .lock()
-        .map_err(internal_err)?
-        .query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM foreshadows f
-                 WHERE f.project_id = ?1 AND f.id = ?2 AND {FORESHADOW_VISIBLE_TO_AI})"
-            ),
-            [&project_id, &id],
-            |row| row.get(0),
-        )
-        .map_err(internal_err)?;
+    let visible = {
+        let conn = server.conn.lock().map_err(internal_err)?;
+        is_visible_to_ai(&conn, &project_id, &id).map_err(internal_err)?
+    };
     if !visible {
         return Err(internal_err("foreshadow not found in project"));
     }
@@ -705,6 +696,33 @@ mod tests {
             })
             .unwrap();
         assert_eq!(title, "Renamed");
+    }
+
+    #[tokio::test]
+    async fn update_foreshadow_rechecks_visibility_before_replay() {
+        let server = placed_foreshadow("suppress");
+        let params = || UpdateForeshadowParams {
+            request_id: "same-update".into(),
+            ..rename("f1", 0)
+        };
+        let first = update_foreshadow(&server, params()).await.unwrap();
+        let replay = update_foreshadow(&server, params()).await.unwrap();
+        assert_eq!(result_json(&first), result_json(&replay));
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'n1'",
+                [],
+            )
+            .unwrap();
+        let missing = update_foreshadow(&server, rename("missing", 0))
+            .await
+            .unwrap_err();
+        let denied = update_foreshadow(&server, params()).await.unwrap_err();
+        assert_eq!(denied, missing);
+        assert_eq!(denied.message, "internal error");
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 import { instantEpochMilliseconds } from "../../lib/time.js";
+import { isNoteHiddenFromAi } from "../codex/context/codexVisibilityPolicy.js";
 import { toBool, toDate, toNullableDate } from "./coerce.js";
 import { deriveLabel } from "./deriveLabel.js";
 import { normalizeForeshadowRow } from "./normalizeForeshadowRow.js";
@@ -21,6 +22,58 @@ import {
  * caller (the renderer's `readOpenForeshadowWire`, Main's typed read) fetches
  * the wire and the shared core builds the tool's answer from it.
  */
+
+export interface ForeshadowPlacement {
+  readonly isOrphan: boolean | null;
+  readonly nodeProjectId: string | null;
+  readonly archivedAt: string | null;
+  readonly nodeType: string | null;
+  readonly contextMode: string | null;
+}
+
+export function isForeshadowHiddenFromAi(
+  placements: readonly ForeshadowPlacement[],
+  projectId: string,
+): boolean {
+  let excluded = false;
+  for (const placement of placements) {
+    // LEFT JOIN: is_orphan は NOT NULL。ここでの null は仕掛けがない伏線。
+    if (placement.isOrphan === null) continue;
+    if (placement.nodeType === null || isNoteHiddenFromAi(placement)) {
+      excluded = true;
+    } else if (
+      !placement.isOrphan &&
+      placement.archivedAt === null &&
+      placement.nodeProjectId === projectId
+    ) {
+      return false;
+    }
+  }
+  return excluded;
+}
+
+export function indexForeshadowPlacements(
+  rows: readonly (ForeshadowPlacement & {
+    foreshadowId: string;
+    sceneId: string | null;
+  })[],
+) {
+  const placements = new Map<string, ForeshadowPlacement[]>();
+  const setupSceneIds = new Set<string>();
+  for (const row of rows) {
+    if (
+      row.sceneId !== null &&
+      row.archivedAt === null &&
+      !isNoteHiddenFromAi(row)
+    ) {
+      setupSceneIds.add(row.sceneId);
+    }
+    const list = placements.get(row.foreshadowId);
+    if (list) list.push(row);
+    else placements.set(row.foreshadowId, [row]);
+  }
+  return { placements, setupSceneIds };
+}
 
 export function normalizeSetupRow(raw: unknown): ForeshadowSetupRow {
   const row = (raw ?? {}) as Record<string, unknown>;
@@ -241,6 +294,7 @@ const OPEN_WIRE = "foreshadow_list_open_for_context";
  */
 export function openForeshadowsFromWire(
   wire: unknown,
+  setupSceneIds?: ReadonlySet<string>,
 ): OpenForeshadowForContext[] {
   if (typeof wire !== "object" || wire === null || Array.isArray(wire)) {
     throw new Error(`${OPEN_WIRE}: the result is not an object`);
@@ -274,10 +328,21 @@ export function openForeshadowsFromWire(
     if (typeof (record.foreshadowId ?? record.foreshadow_id) !== "string") {
       throw new Error(`${OPEN_WIRE}: a setup row has no string foreshadow_id`);
     }
+    if (setupSceneIds) {
+      const sceneId = record.sceneId ?? record.scene_id;
+      if (typeof sceneId !== "string" || !sceneId) {
+        throw new Error("foreshadow_list_with_labels: invalid scene_id");
+      }
+    }
   }
+  const labels = (setups as unknown[]).map(normalizeSetupLabelInput);
   return buildOpenForeshadowsForContext(
     (foreshadows as unknown[]).map(normalizeForeshadowRow),
-    (setups as unknown[]).map(normalizeSetupLabelInput),
+    setupSceneIds
+      ? labels.filter(
+          (s) => s.sceneId !== undefined && setupSceneIds.has(s.sceneId),
+        )
+      : labels,
   );
 }
 
@@ -287,8 +352,11 @@ export type ForeshadowListRow = Pick<
 > & { settled?: true };
 
 /** Builds the agent's minimal list from the project-wide foreshadow wire. */
-export function foreshadowsForListFromWire(wire: unknown): ForeshadowListRow[] {
-  const sorted = openForeshadowsFromWire(wire);
+export function foreshadowsForListFromWire(
+  wire: unknown,
+  setupSceneIds?: ReadonlySet<string>,
+): ForeshadowListRow[] {
+  const sorted = openForeshadowsFromWire(wire, setupSceneIds);
   const rows = (wire as { foreshadows: unknown[] }).foreshadows.map(
     normalizeForeshadowRow,
   );

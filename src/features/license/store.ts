@@ -39,6 +39,11 @@ export interface LicenseStoreState extends LicenseStateDto {
   revalidate: () => Promise<void>;
 }
 
+// Zustand は部分更新のため、次の応答で省略された認証記録を残さない。
+function stateFromDto(dto: LicenseStateDto) {
+  return { hasPriorActivation: false, ...dto, initialized: true };
+}
+
 export const useLicenseStore = create<LicenseStoreState>()((set) => ({
   licensingEnabled: false,
   status: "disabled",
@@ -54,7 +59,7 @@ export const useLicenseStore = create<LicenseStoreState>()((set) => ({
       const dto = await invoke<LicenseStateDto>("get_license_state");
       // refresh はローカル時計ベースの状態。license_stale でも「未確認」
       // のまま = 制限はまだ発動しない（§3 validate-first）。
-      set({ ...dto, initialized: true, staleConfirmed: false });
+      set({ ...stateFromDto(dto), staleConfirmed: false });
     } catch (error) {
       // fail-soft: 取得失敗でゲートを閉じない。既得状態（または fail-open の
       // 初期値）を維持する。
@@ -62,27 +67,26 @@ export const useLicenseStore = create<LicenseStoreState>()((set) => ({
     }
   },
   applyState: (dto) => {
-    set({ ...dto, initialized: true, staleConfirmed: false });
+    set({ ...stateFromDto(dto), staleConfirmed: false });
   },
   applyValidatedState: (dto) => {
     set({
-      ...dto,
-      initialized: true,
+      ...stateFromDto(dto),
       staleConfirmed: dto.status === "license_stale",
     });
   },
   activate: async (key) => {
     const dto = await invoke<LicenseStateDto>("activate_license", { key });
-    set({ ...dto, initialized: true, staleConfirmed: false });
+    set({ ...stateFromDto(dto), staleConfirmed: false });
   },
   deactivate: async () => {
     const dto = await invoke<LicenseStateDto>("deactivate_license");
-    set({ ...dto, initialized: true, staleConfirmed: false });
+    set({ ...stateFromDto(dto), staleConfirmed: false });
   },
   revalidate: async () => {
     try {
       const dto = await invoke<LicenseStateDto>("revalidate_license");
-      set({ ...dto, initialized: true, staleConfirmed: false });
+      set({ ...stateFromDto(dto), staleConfirmed: false });
     } catch (error) {
       // 手動再検証の失敗 = validate 試行を経た確認。stale 表示中なら
       // ここから制限が確定する（§3）。ただし D2a の拒否（unavailable など）

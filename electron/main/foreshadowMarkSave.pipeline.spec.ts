@@ -122,6 +122,16 @@ interface RendererModules {
       baseVersion: number,
       projectId: string,
     ): Promise<unknown>;
+    createForeshadowSetup(
+      data: {
+        id: string;
+        foreshadowId: string;
+        sceneId: string;
+        fromPos: number;
+        toPos: number;
+      },
+      baseVersion: number,
+    ): Promise<unknown>;
     setSetupStrength(
       setupId: string,
       strength: "strong",
@@ -162,7 +172,13 @@ interface RendererModules {
     saveEditorDocument(
       binding: TreeBinding,
       doc: ProseMirrorNode,
+      services?: undefined,
+      options?: { removedForeshadowMarks?: unknown },
     ): Promise<{ binding: TreeBinding }>;
+  };
+  "@/features/editor/document/shownForeshadowMarks": {
+    recordShownForeshadowMarks(editor: Editor): void;
+    removedForeshadowMarks(editor: Editor, doc: ProseMirrorNode): unknown;
   };
   "@/features/editor/document/sceneSidecars": {
     loadSceneSidecars(sceneId: string, projectId: string): Promise<unknown>;
@@ -364,11 +380,20 @@ const setup = (id: string, version?: number): Run["marks"] => [
   ],
 ];
 
-async function save(binding: TreeBinding, next: ProseMirrorNode) {
+async function save(
+  binding: TreeBinding,
+  next: ProseMirrorNode,
+  removedForeshadowMarks?: unknown,
+) {
   const { saveEditorDocument } = await renderer(
     "@/features/editor/document/saveEditorDocument",
   );
-  const result = await saveEditorDocument(binding, next);
+  const result = await saveEditorDocument(
+    binding,
+    next,
+    undefined,
+    removedForeshadowMarks ? { removedForeshadowMarks } : {},
+  );
   const [stored] = await rows<{ content: string }>(
     "SELECT content FROM tree_nodes WHERE id = ?",
     [binding.id],
@@ -596,6 +621,80 @@ it("一括変更で名前の長さが変わっても、印は同じ文字に付�
   );
   editor.destroy();
   expect(await position()).toEqual({ from_pos: 9, is_orphan: 0 });
+});
+
+it("行から付けた印は、作者が消して保存した時だけ孤立し、取り消すと戻る", async () => {
+  const id = "scene-row-marks";
+  const text = "銀の鍵を拾い、赤い糸を結ぶ。";
+  let binding = await save(await scene(id), doc({ text }));
+  const api = await renderer("@/features/foreshadow/api");
+  const place = async (name: string, fromPos: number) => {
+    const { version } = (await foreshadow(name)) as { version: number };
+    await api.createForeshadowSetup(
+      {
+        id: `setup-${name}`,
+        foreshadowId: name,
+        sceneId: id,
+        fromPos,
+        toPos: fromPos + 1,
+      },
+      version,
+    );
+  };
+  await place("row-key", 3);
+  await place("row-thread", 10);
+
+  const sidecars = await renderer("@/features/editor/document/sceneSidecars");
+  const shown = await renderer(
+    "@/features/editor/document/shownForeshadowMarks",
+  );
+  const editor = new Editor({ extensions, content: doc({ text }).toJSON() });
+  sidecars.applySceneSidecars(
+    editor,
+    id,
+    await sidecars.loadSceneSidecars(id, PROJECT),
+    () => false,
+  );
+  shown.recordShownForeshadowMarks(editor);
+  // 開いた後に、印の無い行ができた。
+  await place("row-later", 1);
+
+  const saveShown = async () => {
+    const { doc: next } = editor.state;
+    binding = await save(
+      binding,
+      next,
+      shown.removedForeshadowMarks(editor, next),
+    );
+    shown.recordShownForeshadowMarks(editor);
+  };
+  const orphans = async () =>
+    Object.fromEntries(
+      (
+        await rows<{ foreshadow_id: string; is_orphan: number }>(
+          "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE scene_id = ?",
+          [id],
+        )
+      ).map((row) => [row.foreshadow_id, row.is_orphan]),
+    );
+
+  editor.commands.deleteRange({ from: 3, to: 4 });
+  await saveShown();
+  expect(await orphans()).toEqual({
+    "row-key": 1,
+    "row-thread": 0,
+    "row-later": 0,
+  });
+
+  editor.commands.undo();
+  await saveShown();
+  expect(await orphans()).toEqual({
+    "row-key": 0,
+    "row-thread": 0,
+    "row-later": 0,
+  });
+  expect(await setupRows("row-key")).toEqual([{ from_pos: 3, is_orphan: 0 }]);
+  editor.destroy();
 });
 
 it("移した回収は、移す前の場面の残りの印では戻らない", async () => {

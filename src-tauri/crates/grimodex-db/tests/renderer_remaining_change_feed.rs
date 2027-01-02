@@ -236,6 +236,7 @@ fn scene_feed_digest_is_continuous_across_temporal_and_body_writers() {
             annotation_anchors: vec![],
             beat_mentions: vec![],
             beat_pov_overrides: vec![],
+            removed_foreshadow_marks: None,
             doc_content_size: 2,
         },
     )

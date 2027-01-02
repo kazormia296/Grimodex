@@ -95,6 +95,35 @@ fn open_list_follows_the_setup_placement_cases() -> Result<()> {
 }
 
 #[test]
+fn open_list_counts_match_the_in_app_context() -> Result<()> {
+    let (database, _) = seeded()?;
+    database.execute(
+        "UPDATE foreshadow_setups SET strength = 'subtle' WHERE scene_id = 'excluded-note'",
+        &[],
+        "run",
+    )?;
+    let wire = grimodex_db::foreshadow::list_open_for_context(&database, "project".into())?;
+    let app = serde_json::to_value(wire)?;
+    let setups = app["setups"].as_array().unwrap();
+    database.with_conn(|conn| {
+        for include_settled in [false, true] {
+            for item in list_open_foreshadows(conn, "project", include_settled)? {
+                let count = setups
+                    .iter()
+                    .filter(|s| s["foreshadow_id"] == item.id && s["is_orphan"] == 0)
+                    .count();
+                assert_eq!(count as i64, item.setup_count, "{}", item.id);
+                if item.id == "excluded-note-and-scene" || item.id == "suppress-note" {
+                    assert_eq!(item.setup_count, 1);
+                    assert_eq!(item.derived_label, "seeded");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn detail_follows_the_setup_placement_cases() -> Result<()> {
     let (database, fixture) = seeded()?;
     database.with_conn(|conn| {

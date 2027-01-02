@@ -373,6 +373,18 @@ describe("Mastra memory processors", () => {
         });
       const observer = role("memory_observer");
       const reflector = role("memory_reflector");
+      // 引数が object でない道具を返した要約は、応答の失敗にする。
+      send.mockResolvedValueOnce({
+        blocks: [{ type: "tool_use", id: "call", name: "x", input: "x" }],
+        stopReason: "tool_use",
+      } as never);
+      await expect(
+        observer.doGenerate({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        }),
+      ).rejects.toThrow(/malformed tool_use block/);
+      send.mockClear();
+      guard.mockClear();
       const memory = new Memory(
         createMastraMemoryConfiguration({
           enabled: true,

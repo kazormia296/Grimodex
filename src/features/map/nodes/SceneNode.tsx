@@ -8,7 +8,11 @@ import { NodeBranchToolbar } from "./NodeBranchToolbar";
 import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSave,
+  flushSynopsisOnClose,
   schedulePendingSynopsisSave,
+  synopsisSaveKey,
+  type SaveSynopsis,
+  unsavedSynopsisOf,
 } from "@/features/editor/pendingSynopsisSaves";
 import { toast } from "sonner";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
@@ -33,7 +37,7 @@ export interface SceneNodeData {
     title: string,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  onSynopsisChange?: (synopsis: string) => void | Promise<void>;
+  onSynopsisChange?: SaveSynopsis;
   onOpen?: () => void;
   onBranchFrom?: (dir: "left" | "right") => void;
   [key: string]: unknown;
@@ -531,54 +535,52 @@ function SynopsisEditor({
   d: SceneNodeData;
   selected: boolean;
   borderColor: string;
-  onCommit: (synopsis: string) => Promise<void>;
+  onCommit: SaveSynopsis;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const [value, setValue] = useState(d.synopsis ?? "");
+  const saveKey = synopsisSaveKey(nodeId);
+  const saved = d.synopsis ?? null;
+  /** 欄を開いた時の項目の値と、その時に見せた、まだ書けていない入力。 */
+  const [{ base, unsaved }] = useState(() => ({
+    base: saved,
+    unsaved: unsavedSynopsisOf(saveKey, saved),
+  }));
+  const [value, setValue] = useState(unsaved ?? saved ?? "");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const cancelledRef = useRef(false);
   const dirtyRef = useRef(false);
   const saveOwnerRef = useRef(Symbol(`map-scene-synopsis:${nodeId}`));
-  const saveKey = `map-scene-synopsis\u0000${nodeId}`;
+  const openSaveKeyRef = useRef<string | null>(null);
   const statusColor =
     STATUS_COLORS[d.status ?? "outline"] ?? STATUS_COLORS.outline;
   const statusCode = STATUS_CODES[d.status ?? "outline"] ?? "OU";
 
   useEffect(() => {
+    const owner = saveOwnerRef.current;
     textareaRef.current?.focus();
+    openSaveKeyRef.current = saveKey;
     return () => {
+      openSaveKeyRef.current = null;
       // React cleanup cannot await. The shared synopsis registry starts the
       // pending write immediately and exposes it to strict quiescence.
-      void flushPendingSynopsisSave(saveKey).catch(() => {});
+      void flushSynopsisOnClose(saveKey, owner).catch(() => {});
     };
   }, [saveKey]);
 
-  const commit = useCallback(async () => {
-    if (cancelledRef.current) return;
-    if (!dirtyRef.current) {
-      onCancel();
-      return;
-    }
-    try {
-      await flushPendingSynopsisSave(saveKey);
-    } catch {
-      textareaRef.current?.focus();
-    }
-  }, [onCancel, saveKey]);
-
-  const handleChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      const v = e.target.value;
-      setValue(v);
+  const schedule = useCallback(
+    (text: string, compare = false) => {
       dirtyRef.current = true;
       schedulePendingSynopsisSave({
         key: saveKey,
         owner: saveOwnerRef.current,
-        value: v,
+        value: text,
         delayMs: 2000,
-        persist: async (synopsis) => {
-          await onCommit(synopsis);
+        persist: async (...args) => {
+          if ((await onCommit(...args)) === false)
+            throw new Error("There is no row to save");
+        },
+        onSaved: () => {
           dirtyRef.current = false;
         },
         onError: () => {
@@ -586,9 +588,41 @@ function SynopsisEditor({
             t("tree.synopsis.saveFailed", "Synopsis の保存に失敗しました"),
           );
         },
+        isOpen: () => openSaveKeyRef.current === saveKey,
+        base,
+        shown: unsaved,
+        compare,
       });
     },
-    [onCommit, saveKey, t],
+    [base, onCommit, saveKey, t, unsaved],
+  );
+
+  const commit = useCallback(async () => {
+    if (cancelledRef.current) return;
+    if (!dirtyRef.current) {
+      if (
+        unsaved === undefined ||
+        unsaved !== unsavedSynopsisOf(saveKey, saved)
+      ) {
+        onCancel();
+        return;
+      }
+      schedule(unsaved, true);
+    }
+    try {
+      await flushPendingSynopsisSave(saveKey);
+      onCancel();
+    } catch {
+      textareaRef.current?.focus();
+    }
+  }, [onCancel, saved, saveKey, schedule, unsaved]);
+
+  const handleChange = useCallback(
+    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      setValue(e.target.value);
+      schedule(e.target.value);
+    },
+    [schedule],
   );
 
   return (
@@ -757,8 +791,8 @@ export const SceneNode = memo(function SceneNode({
   );
 
   const handleSynopsisCommit = useCallback(
-    async (synopsis: string) => {
-      await d.onSynopsisChange?.(synopsis);
+    async (...args: Parameters<SaveSynopsis>) => {
+      if ((await d.onSynopsisChange?.(...args)) === false) return false;
       setEditMode("none");
     },
     [d],

@@ -47,6 +47,10 @@ fn replay_context(origin: NarrativeChangeOrigin, receipt: &Value) -> RendererCan
 
 fn wire(context: &RendererCanonicalWriteContext, fields: Value) -> Value {
     let mut value = serde_json::to_value(context).expect("serialize test context");
+    // `contextMode` の null は、メモの作成の口が断る。指定が無い時は欄ごと外す。
+    if value["contextMode"].is_null() {
+        value.as_object_mut().unwrap().remove("contextMode");
+    }
     value["projectId"] = json!(PROJECT);
     value["sessionId"] = json!(SESSION);
     value["surface"] = json!("manual");

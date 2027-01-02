@@ -553,6 +553,19 @@ pub struct SceneBeatMentionInput {
     pub role: String,
 }
 
+/// Foreshadow marks the author took off in the editor that sends the save: they
+/// were on the text it last loaded or saved, and are on none of it now.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemovedForeshadowMarks {
+    pub setup_ids: Vec<String>,
+    /// Foreshadows whose payoff mark was taken off.
+    pub foreshadow_ids: Vec<String>,
+}
+
+const MAX_REMOVED_FORESHADOW_MARKS: usize = 10_000;
+const MAX_REMOVED_FORESHADOW_ID_LENGTH: usize = 512;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SaveSceneBodyBundlePayload {
@@ -586,6 +599,10 @@ pub struct SaveSceneBodyBundlePayload {
     pub beat_mentions: Vec<SceneBeatMentionInput>,
     pub beat_pov_overrides: Vec<String>,
     pub doc_content_size: i64,
+    /// Absent from saves that do not know what the author removed. Skipped when
+    /// absent, so the request fingerprint of those saves stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_foreshadow_marks: Option<RemovedForeshadowMarks>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -741,6 +758,21 @@ fn validate_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> 
         .any(|codex_id| codex_id.is_empty())
     {
         anyhow::bail!("invalid beat POV override");
+    }
+    if let Some(removed) = &payload.removed_foreshadow_marks {
+        anyhow::ensure!(
+            payload.origin == NarrativeChangeOrigin::Human,
+            "removedForeshadowMarks is only for the author's own saves"
+        );
+        for ids in [&removed.setup_ids, &removed.foreshadow_ids] {
+            anyhow::ensure!(
+                ids.len() <= MAX_REMOVED_FORESHADOW_MARKS
+                    && ids.iter().all(|id| {
+                        !id.is_empty() && id.chars().count() <= MAX_REMOVED_FORESHADOW_ID_LENGTH
+                    }),
+                "invalid removedForeshadowMarks"
+            );
+        }
     }
     Ok(())
 }
@@ -902,6 +934,10 @@ fn write_scene_body_bundle(
     stage_step: ProseStageStep,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
     validate_payload(&payload)?;
+    anyhow::ensure!(
+        payload.removed_foreshadow_marks.is_none() || matches!(stage_step, ProseStageStep::None),
+        "removedForeshadowMarks is only for the author's own saves"
+    );
     // A recorder session and caller-proposed canonical event UID are transport
     // metadata, not the durable identity of a domain request. A renderer may
     // restart between an ambiguous commit and its retry; replay the receipt in
@@ -1280,11 +1316,15 @@ fn write_scene_body_bundle(
                 // The payoff mark left the body: keep where the payoff lives and
                 // empty only its text position, so a reopened scene does not put
                 // the mark on whatever text now sits at the old range.
-                for foreshadow_id in stored_content
+                let removed_marks = payload.removed_foreshadow_marks.as_ref();
+                let mut removed_payoffs = stored_content
                     .as_deref()
                     .map(|content| mark_ids(content, "foreshadowPayoff", "foreshadowId"))
-                    .unwrap_or_default()
-                {
+                    .unwrap_or_default();
+                if let Some(removed) = removed_marks {
+                    removed_payoffs.extend(removed.foreshadow_ids.iter().cloned());
+                }
+                for foreshadow_id in removed_payoffs {
                     if marked_payoffs.contains(&foreshadow_id) {
                         continue;
                     }
@@ -1305,13 +1345,20 @@ fn write_scene_body_bundle(
                 }
                 // A body that has text but no setup mark at all may never have
                 // received its marks, so it only speaks for the setups whose mark
-                // the stored body carried: this save removed those.
-                let speaks_for_all = !valid_setup_ids.is_empty() || payload.doc_content_size <= 2;
-                let removed_setups = stored_content
+                // the stored body carried: this save removed those. An editor that
+                // lists what it removed speaks for those too, and never for a
+                // setup whose mark it did not show. Ids of other scenes match no
+                // row below.
+                let speaks_for_all = payload.doc_content_size <= 2
+                    || (removed_marks.is_none() && !valid_setup_ids.is_empty());
+                let mut removed_setups = stored_content
                     .as_deref()
                     .filter(|content| !speaks_for_all && content.contains("foreshadowSetup"))
                     .map(|content| mark_ids(content, "foreshadowSetup", "setupId"))
                     .unwrap_or_default();
+                if let Some(removed) = removed_marks {
+                    removed_setups.extend(removed.setup_ids.iter().cloned());
+                }
                 if speaks_for_all || !removed_setups.is_empty() {
                     let valid: HashSet<&str> = valid_setup_ids
                         .iter()
@@ -1941,6 +1988,7 @@ mod tests {
                 role: "actor".into(),
             }],
             beat_pov_overrides: vec!["c1".into()],
+            removed_foreshadow_marks: None,
             doc_content_size: 20,
         }
     }

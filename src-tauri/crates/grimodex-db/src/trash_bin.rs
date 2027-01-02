@@ -792,6 +792,7 @@ fn restore_codex_in_tx(
             source_chat_message(conn, project_id, payload, &mut broken_links)?,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
     *phase_events = phases::restore_in_tx(
         conn,
         project_id,
@@ -1713,6 +1714,47 @@ mod tests {
             )?;
             assert_eq!(rows[0]["readings"], Value::Null);
         }
+        Ok(())
+    }
+
+    fn body_mention_generation(db: &Database) -> Option<String> {
+        let rows = db
+            .execute(
+                "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                &[
+                    json!(PROJECT),
+                    json!(grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY),
+                ],
+                "all",
+            )
+            .expect("read the body mention generation");
+        rows.first()
+            .and_then(|row| row["value"].as_str())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn only_restoring_a_codex_entry_renews_the_body_mention_generation() -> anyhow::Result<()> {
+        let db = test_db();
+        create(&db, scene_structure_payload("scene"))?;
+        restore(&db, restore_request("scene"))?;
+        assert_eq!(body_mention_generation(&db), None);
+
+        let fields = json!({"name": "霞", "category": "lore"});
+        create(
+            &db,
+            structure_payload("first", "codex-entry", fields.clone()),
+        )?;
+        restore(&db, restore_request("first"))?;
+        let first = body_mention_generation(&db);
+        assert!(first.is_some());
+        restore(&db, restore_request("first"))?;
+        assert_eq!(body_mention_generation(&db), first, "replay");
+
+        create(&db, structure_payload("second", "codex-entry", fields))?;
+        restore(&db, restore_request("second"))?;
+        let second = body_mention_generation(&db);
+        assert!(second.is_some() && second != first);
         Ok(())
     }
 

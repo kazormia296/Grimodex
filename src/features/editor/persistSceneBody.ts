@@ -60,7 +60,12 @@ import {
 } from "./sceneBodySaveRetry";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
-import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
+import {
+  readBodyMentionFingerprint,
+  recordBodyMentionScans,
+} from "@/features/codex/bodyMentionIndexState";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
+import { rescanMatcherGuard } from "@/features/codex/mentionRescanSource";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import {
   getCurrentWorkspaceIdentity,
@@ -94,6 +99,7 @@ import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
 } from "@/features/timelapse/documentCoverage";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 
 export interface BodyMentionScanRequest {
   projectId: string;
@@ -110,6 +116,8 @@ export interface PersistedSceneBody {
   rebasedBaseVersion?: number;
   proseReverted?: true;
   foreshadowRows: ForeshadowRow[];
+  /** この保存で伝えた、消した伏線の印。伝えない保存では付かない。 */
+  removedForeshadowMarks?: RemovedForeshadowMarks;
 }
 
 export interface PersistSceneBodyOptions {
@@ -138,6 +146,8 @@ export interface PersistSceneBodyOptions {
    * （推測した identity では hold の key が step の key と食い違いうるため）。
    */
   writer?: "editor-autosave";
+  /** 作者がその画面で消した伏線の印。作者の通常の保存でだけ送る。 */
+  removedForeshadowMarks?: RemovedForeshadowMarks;
   /**
    * 未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。読めない列は原文を
    * 渡し、更新しない。通常は editor の保存は呼ぶ時点の共有の置き場から、
@@ -331,23 +341,59 @@ async function runBodyMentionScan(sceneId: string): Promise<void> {
     markStart("editor.postSave.bodyMention");
     try {
       if (!isBodyMentionScanAuthoritative(current)) return;
-      const allEntries = await listCodexMatchTargets(current.projectId);
+      // 作業場の切り替え中は読み取り IPC を追加できない。その前に始めた走査が言及の行を
+      // 更新できるよう、項目と世代の読み取りを同時に送る。
+      const entriesRead = listCodexMatchTargets(current.projectId);
+      const [allEntries, fingerprint] = await Promise.all([
+        entriesRead,
+        readBodyMentionFingerprint(current.projectId, entriesRead),
+      ]);
       if (allEntries.length === 0 || !isBodyMentionScanAuthoritative(current)) {
         return;
       }
+      // 補いの走査は場面だけを見るので、ノートは前提を付けずに書く。
+      if (
+        useTreeStore
+          .getState()
+          .nodes?.find((node) => node.id === current.sceneId)?.nodeType ===
+        "note"
+      ) {
+        await upsertSceneBodyMentions(
+          current.sceneId,
+          current.docJsonStr,
+          allEntries,
+        );
+        return;
+      }
+      // 読んだ後に別の窓が本文か項目を書いていたら、その新しい行を古い結果で置き換えない。
+      const revision = {
+        version: current.sceneVersion,
+        updatedAt: current.sceneUpdatedAt,
+      };
+      const matcherGuard = rescanMatcherGuard(current.projectId, allEntries);
       await upsertSceneBodyMentions(
         current.sceneId,
         current.docJsonStr,
         allEntries,
+        undefined,
+        revision,
+        matcherGuard,
       );
       if (!isBodyMentionScanAuthoritative(current)) return;
-      await recordBodyMentionScans(current.projectId, allEntries, [
-        {
-          sceneId: current.sceneId,
-          version: current.sceneVersion,
-          updatedAt: current.sceneUpdatedAt,
-        },
-      ]);
+      const recorded = await recordBodyMentionScans(
+        current.projectId,
+        fingerprint,
+        [{ sceneId: current.sceneId, ...revision }],
+        matcherGuard,
+      );
+      // 書かなかった分は、次の保存の走査が控えていなければ、補いの走査を 1 回予約する。
+      if (
+        !recorded &&
+        !pendingBodyMentionScans.has(current.sceneId) &&
+        isBodyMentionScanAuthoritative(current)
+      ) {
+        scheduleMentionBackfill(current.projectId);
+      }
     } catch (error) {
       if (
         !isIpcLifecycleCancellation(error) &&
@@ -538,6 +584,15 @@ export async function persistSceneBody(
   // 非チェーンの saveSceneContentInner を使う — 公開 saveSceneContent を呼ぶと
   // 同一チェーンへの自己 await でデッドロックする。file-backed scene は
   // schema 依存 cascade をスキップする既存挙動を維持 (単位は content のみ)。
+  const removedForeshadowMarks =
+    nativeSnapshot &&
+    options.writer === "editor-autosave" &&
+    options.origin !== "ai-apply" &&
+    options.proseStagingId === undefined &&
+    !options.proseRevertStagingId &&
+    !isFileBacked
+      ? options.removedForeshadowMarks
+      : undefined;
   const commitScene = (coverage?: TimelapseCoverageProof) =>
     serializeSceneWrite<SceneCommit>(id, async () => {
       if (canDispatch && !canDispatch()) return SCENE_BODY_NOT_DISPATCHED;
@@ -578,6 +633,7 @@ export async function persistSceneBody(
           ...(options.baseVersion !== undefined && {
             baseVersion: options.baseVersion,
           }),
+          ...(removedForeshadowMarks && { removedForeshadowMarks }),
         };
         options.beforeStagedProseSend?.();
         let bundledPreviews;
@@ -896,5 +952,6 @@ export async function persistSceneBody(
     ...(rebasedBaseVersion !== undefined && { rebasedBaseVersion }),
     ...(proseReverted && { proseReverted }),
     foreshadowRows,
+    ...(removedForeshadowMarks && { removedForeshadowMarks }),
   };
 }

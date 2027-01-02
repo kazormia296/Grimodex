@@ -138,6 +138,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
           },
         ],
       }),
+    abortChatStream: async () => true,
     sendAgentMessage: async (args: AgentWireArgs) => {
       const turn: readonly AgentWireToolUse[] = options.responses
         ? (options.responses[sends.length] ?? [])

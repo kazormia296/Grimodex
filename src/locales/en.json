@@ -295,7 +295,9 @@
     "done": "Done",
     "more": "+{{count}} more",
     "unitScenes": "scenes",
-    "unitCodex": "codex"
+    "unitCodex": "codex",
+    "unreadableScenes": "These scenes weren't checked because their text couldn't be read: {{scenes}}",
+    "unreadableScene": "This scene can't be checked because its text couldn't be read."
   },
   "mobileWorkspace": {
     "navigation": {
@@ -1452,7 +1454,6 @@
         "description": "Not a terms document — words from the developer (Japanese only)"
       },
       "licensingEnabled": "Licensing enabled",
-      "licensingDisabled": "No licensing (beta)",
       "npmPackages": "npm Packages",
       "rustCrates": "Rust Crates"
     },
@@ -1789,6 +1790,7 @@
       "donePartial": "Done with some scene failures — {{count}} findings",
       "cached": "Reused cached result — nothing has changed since the last run",
       "failed": "Failed: {{error}}",
+      "sendDeadlineExceeded": "Stopped because the AI didn't finish replying within 30 minutes.",
       "abort": "Abort",
       "aborting": "Aborting…",
       "abortFailed": "Failed to request abort",
@@ -2379,10 +2381,15 @@
       "childViaParent": "via {{name}}",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} not included",
+      "decisionListHeading": "{{count}} excluded or shortened",
       "decisionSummaryTitle": "Context decisions",
       "decisionUnavailable": "Unavailable",
       "decisionTrimmed": "Trimmed by budget",
+      "decisionShortened": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
+      "decisionNotInSummary": "Not in the summary sent",
+      "olderReplies_one": "{{count}} older reply",
+      "olderReplies_other": "{{count}} older replies",
       "decisionMore": "and {{count}} more",
       "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
       "heading": "Context"
@@ -3711,6 +3718,7 @@
     },
     "store": {
       "evaluateFailed": "Failed to get AI evaluation",
+      "setupsHidden": "This foreshadow's setups are only in notes excluded from AI, so it isn't sent to AI. To use AI on it, change those notes' AI Context Settings.",
       "createSuccess": "Registered as foreshadow",
       "updateFailed": "Failed to update foreshadow",
       "adoptDone": "Adopted",
@@ -5950,6 +5958,7 @@
   "license": {
     "writeBlocked": "Editing is locked without a valid license (reading, search, and export remain available)",
     "settings": {
+      "betaThanks": "Thank you for helping us beta test Grimodex.",
       "statusLabel": "License status",
       "status": {
         "trial": "Trial — {{days}} days left (only days you write count)",

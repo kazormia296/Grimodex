@@ -9,6 +9,7 @@ import type { ChatScope } from "@/features/chat/chatScope";
 import type {
   ChatMessage,
   ChatSession,
+  ChatSummary,
   MessageRole,
 } from "@/features/chat/chatTypes";
 import type { ChatContextPlan } from "@/features/chat/context/types";
@@ -422,6 +423,7 @@ export interface ChatState {
     purpose?: ContextPlanningPurpose;
     /** Exact conversation snapshot for this turn; defaults to current store messages. */
     conversationMessages?: ChatMessage[];
+    conversationSummaries?: readonly ChatSummary[];
     /** Current composer text used by turn-scoped recall and diagnostics. */
     outgoingUserMessage?: string;
     /** One-turn instruction captured with the same immutable request. */

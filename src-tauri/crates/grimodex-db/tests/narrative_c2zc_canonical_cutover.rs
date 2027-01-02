@@ -1675,6 +1675,7 @@ fn mutate_scene_source(db: &Database) {
             annotation_anchors: vec![],
             beat_mentions: vec![],
             beat_pov_overrides: vec![],
+            removed_foreshadow_marks: None,
             doc_content_size: 12,
         },
     )

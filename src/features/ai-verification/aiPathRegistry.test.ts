@@ -161,6 +161,12 @@ function scanInvokedAiCommands(
   commandNames: readonly string[] = Object.keys(AI_TRANSPORT_COMMANDS),
 ): Set<string> {
   const found = new Set<string>();
+  // 行ごとに作ると遅いので、走査の前に 1 度だけ作る。
+  // invoke("cmd" / invoke<T>("cmd" の形のみを AI 呼び出しとみなす。
+  // [^(]* は <T> ジェネリクス（括弧を含まない）も飲み込むため両形を網羅。
+  const patterns = commandNames.map(
+    (cmd) => [cmd, new RegExp(`invoke[^(]*\\(\\s*"${cmd}"`)] as const,
+  );
   const walk = (dir: string) => {
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
       if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
@@ -176,12 +182,8 @@ function scanInvokedAiCommands(
       for (const rawLine of text.split("\n")) {
         // 行コメントを除去（文字列内の // は雑だが安全側）。
         const line = rawLine.replace(/\/\/.*$/, "");
-        for (const cmd of commandNames) {
-          // invoke("cmd" / invoke<T>("cmd" の形のみを AI 呼び出しとみなす。
-          // [^(]* は <T> ジェネリクス（括弧を含まない）も飲み込むため両形を網羅。
-          if (new RegExp(`invoke[^(]*\\(\\s*"${cmd}"`).test(line)) {
-            found.add(cmd);
-          }
+        for (const [cmd, pattern] of patterns) {
+          if (pattern.test(line)) found.add(cmd);
         }
       }
     }

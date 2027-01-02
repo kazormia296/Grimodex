@@ -56,7 +56,12 @@ const response = (index: number) => ({
   stopReason: "tool_use",
 });
 
-type Phase = "first" | "policy" | "begin" | "dispatched" | "native";
+/** 停止と行き違いに届く応答の使用量。 */
+const lateUsage = { inputTokens: 3, outputTokens: 2 };
+
+type Phase = "first" | "policy" | "begin" | "dispatched" | "native" | "issue";
+/** 2 回目の応答が最後まで届く段。記憶つきの回で確かめる。 */
+const isReceived = (phase: Phase) => phase === "native" || phase === "issue";
 
 function setup(
   phase: Phase,
@@ -67,8 +72,8 @@ function setup(
   const h = fixture(
     writes,
     "",
-    phase === "native" ? memoryRun(memoryOpened) : {},
-    phase === "native" ? memoryOn() : {},
+    isReceived(phase) ? memoryRun(memoryOpened) : {},
+    isReceived(phase) ? memoryOn() : {},
   );
   const entered = deferred<void>();
   const release = deferred<void>();
@@ -106,11 +111,19 @@ function setup(
   const send = h.backend.sendAgentMessage!;
   const replies: unknown[] = [];
   h.backend.sendAgentMessage = async (...args) => {
-    const raw = await send(...args);
-    if (phase === "native" && h.sends() === 2) await hold();
+    let raw = await send(...args);
+    if (isReceived(phase) && h.sends() === 2) {
+      if (phase === "native") await hold();
+      raw = JSON.stringify({ ...JSON.parse(raw), ...lateUsage });
+    }
     replies.push(JSON.parse(raw));
     return raw;
   };
+  const issue = h.issueWriteCapabilities.getMockImplementation()!;
+  h.issueWriteCapabilities.mockImplementation(async (...args) => {
+    if (phase === "issue" && h.sends() === 2) await hold();
+    return issue(...args);
+  });
   const started = h.start();
   async function stop(force = false) {
     await Promise.race([
@@ -195,8 +208,7 @@ it.each([
   const h = setup("first", undefined, [...rows]);
   await expect(h.started).rejects.toMatchObject({
     name: "MastraTurnCancelled",
-    message:
-      "MASTRA_AGENT_TURN_CANCELLED: the turn was stopped before dispatch",
+    message: "MASTRA_AGENT_TURN_CANCELLED: the turn was stopped by the user",
   });
   expect(h.audit()).toEqual([]);
   expect(h.sends()).toBe(0);
@@ -215,6 +227,7 @@ it.each([
   ["S2-a", "begin"],
   ["S2-b", "dispatched"],
   ["S2-c", "native"],
+  ["S2-d", "issue"],
 ] as const)(
   "%s: Stop during %s returns only the completed execution",
   async (_, phase) => {
@@ -234,22 +247,28 @@ it.each([
             "execution.started",
             "request.prepared",
             ...(phase === "begin" ? [] : ["request.dispatched"]),
-            "execution.cancelled",
+            // 停止と行き違いに届いた応答は、使った量を監査に残す。
+            ...(isReceived(phase)
+              ? ["response.completed", "execution.succeeded"]
+              : ["execution.cancelled"]),
           ].map((type) => [b, type])),
     ]);
+    if (isReceived(phase))
+      expect(h.events.at(-1)!.payload).toMatchObject({ usage: lateUsage });
     expect(h.owner.slotsInUse()).toBe(0);
-    expect(h.sends()).toBe(phase === "native" ? 2 : 1);
+    expect(h.sends()).toBe(isReceived(phase) ? 2 : 1);
+    const late = { ...response(1), ...lateUsage };
     expect(h.replies).toEqual(
-      phase === "native" ? [response(0), response(1)] : [response(0)],
+      isReceived(phase) ? [response(0), late] : [response(0)],
     );
-    // B never reaches the issuer, so it cannot even queue a deferred grant.
+    // Only a stop during the issue lets B reach the issuer; its tool never runs.
     expect(h.issueWriteCapabilities.mock.calls.map(([, , raw]) => raw)).toEqual(
-      [response(0)],
+      phase === "issue" ? [response(0), late] : [response(0)],
     );
     expect(h.writer).toHaveBeenCalledOnce();
     expect(h.sendWriteCompleted).toHaveBeenCalledOnce();
     // 段の経路を通ったこと：記憶が有効な native の回だけ、信頼された Run で段を開く。
-    if (phase === "native") {
+    if (isReceived(phase)) {
       expect(h.memoryOpened.map(({ runId }) => runId)).toContain("trusted-run");
     } else {
       expect(h.memoryOpened).toEqual([]);

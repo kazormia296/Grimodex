@@ -1,3 +1,4 @@
+import type { ContextDecision } from "@/features/ai-context/types";
 import type { getChatSystemPrompts } from "@/prompts";
 import type { BuildSystemPromptInput } from "../contextBuilder";
 import {
@@ -61,9 +62,41 @@ export function sceneBodySections(
   }
   const mentioned = joinBodies(parts);
   const text = header + current.content + mentioned.content;
-  if (input.tokenCountingMode !== "exact") return { text };
+  /** 今の場面の本文を切った時だけ、画面に出す記録を返す。挙げた場面とタブの量は入れない。 */
+  const trimmed = (
+    l3: string,
+    tabLength: number,
+    kept: string,
+    countTokens: (text: string) => number,
+  ): ContextDecision[] => {
+    const before = current.content;
+    const start =
+      l3.length - tabLength - mentioned.content.length - before.length;
+    const headOf = (value: string) =>
+      value.match(s.trimMarkers.l3.bodyHeaderRegex)?.[1].length ?? 0;
+    // 切る範囲は、見出しの後ろから、残した末尾の前まで。見出しが無ければ全部を切っている。
+    const from = kept ? headOf(l3) : 0;
+    const to = l3.length - (kept.length - headOf(kept));
+    const after =
+      kept === l3
+        ? before
+        : before.slice(0, Math.max(0, from - start)) +
+          before.slice(Math.max(0, to - start));
+    if (after === before) return [];
+    return [
+      {
+        key: `scene:${input.scene.title.trim() || input.scene.id}`,
+        status: "trimmed",
+        reason: "budget-priority",
+        tokensBefore: countTokens(before),
+        tokensAfter: countTokens(after),
+      },
+    ];
+  };
+  if (input.tokenCountingMode !== "exact") return { text, trimmed };
   return {
     text,
+    trimmed,
     capture(l3: string, tabLength: number, kept: string, threadEnd?: number) {
       const total = current.content.length + mentioned.content.length;
       let cut = 0;

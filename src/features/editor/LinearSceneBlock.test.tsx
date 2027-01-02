@@ -113,6 +113,10 @@ vi.mock("@/features/attribution/api", async (original) => ({
 vi.mock("@/features/editor/useCodexHighlight", () => ({
   useCodexHighlight: vi.fn(),
 }));
+vi.mock("@/features/foreshadow/saveAnchors", async (original) => ({
+  ...(await original<typeof import("@/features/foreshadow/saveAnchors")>()),
+  loadForeshadowAnchors: async () => [],
+}));
 vi.mock("@/features/attribution/useAttribution", () => ({
   useAttribution: vi.fn(),
 }));
@@ -581,6 +585,7 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
             storage: "database",
           },
           writer: "editor-autosave",
+          removedForeshadowMarks: { setupIds: [], foreshadowIds: [] },
           unplacedBeatsDoc: "[]",
         },
       );
@@ -870,6 +875,7 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
         storage: "database",
       },
       writer: "editor-autosave",
+      removedForeshadowMarks: { setupIds: [], foreshadowIds: [] },
       unplacedBeatsDoc: "[]",
     });
 

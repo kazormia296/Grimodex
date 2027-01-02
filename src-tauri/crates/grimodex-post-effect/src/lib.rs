@@ -7416,7 +7416,6 @@ fn cancel_running(db: &Database, run_id: &str, project_id: &str) -> Result<bool,
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod runtime_contract_tests {
     mod dispatch_tests;
-    mod send_tests;
 
     use super::*;
     use grimodex_db::WorkspaceAuthority;

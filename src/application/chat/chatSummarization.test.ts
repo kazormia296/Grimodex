@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
+import { countTokens } from "@/features/chat/contextBuilder";
+import { useSettingsStore } from "@/features/settings/settingsStore";
+import { debugLog } from "@/lib/debugLog";
+import { getPromptCatalog } from "@/prompts/index";
 import { sendableHistory } from "./chatAssistantRowReservation";
 import { maybeRunSummarization } from "./chatSummarization";
 import type { ChatState } from "./chatStoreTypes";
@@ -474,6 +478,165 @@ describe("maybeRunSummarization", () => {
     chat.reply("作り直した要約");
     await chat.run();
     expect(chat.sentSummaries()).toEqual(["作り直した要約"]);
+  });
+
+  describe("1 回の依頼に入れる量", () => {
+    const use = (customMaxContext?: number) => {
+      const { settings } = useAiSettingsStore.getState();
+      onTestFinished(() => useAiSettingsStore.setState({ settings }));
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openai-compatible",
+          model: "unlisted-model",
+          openaiCompatibleEndpoints: [
+            {
+              id: "local",
+              label: "local",
+              baseUrl: "http://localhost:1",
+              customMaxContext,
+            },
+          ],
+          activeOpenaiCompatibleEndpointId: "local",
+        },
+      });
+    };
+    const sources = (chat: ReturnType<typeof conversation>) =>
+      chat.add.mock.calls.map((call) => call[2]);
+
+    it("要約するモデルに収まる古い側だけを頼み、続きは次の送信で要約する", async () => {
+      use(20_000);
+      const chat = conversation([], 3_000);
+      for (const name of ["4", "5", "6", "7", "8"]) chat.next(name);
+      const folded: number[] = [];
+      for (let send = 1; send <= 6; send++) {
+        const asked = chat.ask.mock.calls.length;
+        chat.reply(`要約${send}`);
+        await chat.run();
+        expect(chat.ask.mock.calls.length - asked).toBeLessThanOrEqual(1);
+        folded.push(foldedIds(chat.rows()).length);
+      }
+      const all = sources(chat).flat();
+      expect(sources(chat).length).toBeGreaterThan(1);
+      // 古い側から順に、重なりなく要約する。
+      expect(all).toEqual(
+        [...new Set(all)].sort((a, b) => Number(a[0]) - Number(b[0])),
+      );
+      expect(folded[0]).toBeLessThan(folded.at(-1)!);
+      expect(all).toHaveLength(folded.at(-1)!);
+    });
+
+    it("1 つだけで収まらない返答は、間を省いてそれだけを頼み、行の順と世代の順をそろえる", async () => {
+      use(20_000);
+      const chat = conversation([], 10);
+      for (const name of ["4", "5", "6"]) chat.next(name);
+      const long = "1-assistant";
+      chat.fold(
+        chat
+          .rows()
+          .map((row) =>
+            row.id === long
+              ? { ...row, content: `始まり${text(40_000)}終わり` }
+              : row,
+          ),
+      );
+      const rowIds = ids(chat.rows());
+      for (let send = 1; send <= 3; send++) {
+        chat.reply(`要約${send}`);
+        const sent = ids(
+          sendableHistory(await chat.run()).filter((row) => !row.isSummarized),
+        );
+        expect(chat.ask).toHaveBeenCalledTimes(send);
+        // 要約より前に、要約していない返答を並べない。
+        const before = sent.slice(0, sent.indexOf(`summary-${send}`));
+        expect(before.filter((id) => id.endsWith("-assistant"))).toEqual([]);
+      }
+      expect(sources(chat)[1]).toEqual([long]);
+      expect(sources(chat).flat()).toEqual(
+        rowIds.filter((id) => sources(chat).flat().includes(id)),
+      );
+      const prompt = chat.ask.mock.calls[1]![0][0]!.content;
+      expect(countTokens(prompt)).toBeLessThanOrEqual((20_000 - 4_096) * 0.9);
+      expect(prompt).toContain("始まり");
+      expect(prompt).toContain(getPromptCatalog("ja").summarization.omitted);
+      expect(prompt).toContain("終わり");
+      expect(
+        chat.rows().find(({ id }) => id === long)!.content.length,
+      ).toBeGreaterThan(40_000);
+    });
+
+    it("前の要約だけで収まらない時は、要約を頼まない", async () => {
+      use(20_000);
+      const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+      const chat = conversation([savedSummary("old", 1, text(40_000))]);
+      const sent = await chat.run();
+      expect(chat.ask).not.toHaveBeenCalled();
+      // 会話の中身は記録しない。
+      expect(warn.mock.calls).toEqual([
+        ["ChatStore", "summarization skipped: no saved reply fits"],
+      ]);
+      expect(ids(sent)).toEqual(ids(chat.rows()));
+    });
+
+    it("文脈の大きさが分からないモデルでは、控えめな量だけを頼む", async () => {
+      use();
+      const unknown = conversation([], 1_000);
+      for (const name of ["4", "5", "6", "7"]) unknown.next(name);
+      unknown.reply("要約");
+      await unknown.run();
+      const limited = sources(unknown)[0]!.length;
+      vi.restoreAllMocks();
+
+      use(200_000);
+      const known = conversation([], 1_000);
+      for (const name of ["4", "5", "6", "7"]) known.next(name);
+      known.reply("要約");
+      await known.run();
+      expect(limited).toBeGreaterThan(0);
+      expect(limited).toBeLessThan(sources(known)[0]!.length);
+    });
+
+    it("設定を読む前は、大きさが分からないモデルと同じ量だけを頼む", async () => {
+      const first = async () => {
+        const chat = conversation([], 1_000);
+        for (const name of ["4", "5", "6", "7"]) chat.next(name);
+        chat.reply("要約");
+        await chat.run();
+        const [ids] = sources(chat);
+        vi.restoreAllMocks();
+        return ids;
+      };
+      use();
+      const unknown = await first();
+      useAiSettingsStore.setState({ settings: null });
+      expect(await first()).toEqual(unknown);
+    });
+
+    it("会話のモデルではなく、要約の役のモデルの大きさで決める", async () => {
+      const first = async () => {
+        const chat = conversation([], 1_000);
+        for (const name of ["4", "5", "6", "7"]) chat.next(name);
+        chat.reply("要約");
+        await chat.run();
+        const [ids] = sources(chat);
+        vi.restoreAllMocks();
+        return ids!.length;
+      };
+      use(200_000);
+      const own = await first();
+      const { cache } = useSettingsStore.getState();
+      onTestFinished(() => useSettingsStore.setState({ cache }));
+      useSettingsStore.setState({
+        cache: {
+          ...cache,
+          "aiModel.role.cheap": "gpt-4",
+          "aiModel.roleProviders": JSON.stringify({
+            cheap: { provider: "openai" },
+          }),
+        },
+      });
+      expect(await first()).toBeLessThan(own);
+    });
   });
 
   it("元の行数が 0 の要約は、そのまま使う", async () => {

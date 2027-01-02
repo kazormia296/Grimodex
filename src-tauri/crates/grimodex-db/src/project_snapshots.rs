@@ -3782,6 +3782,13 @@ pub fn apply_project_snapshot_restore(
                 delete_for_project(&transaction, table, sql, &payload.project_id)?;
             }
         }
+        // 言及の行は本文の範囲が持ち、項目の行を消した時にも消える。
+        if scopes.contains(&RestoreScope::Body) || scopes.contains(&RestoreScope::Codex) {
+            grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(
+                &transaction,
+                &payload.project_id,
+            )?;
+        }
         if scopes.contains(&RestoreScope::Snippet) {
             delete_for_project(
                 &transaction,

@@ -744,6 +744,88 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         "SELECT id,source_chat_message_id FROM codex_entries WHERE project_id=? AND name='Fixture character'",
     },
   ] as const;
+  it("返事をしない送り先への送信は、停止で接続が閉じ、回が取り消しで終わる", async () => {
+    const projectId = randomUUID();
+    const chatSessionId = randomUUID();
+    await db
+      .prepare(
+        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+      )
+      .run(projectId, "Silent destination", sampleProjectId);
+    await db
+      .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
+      .run(chatSessionId, projectId);
+    const server = createServer();
+    await new Promise<void>((resolve, reject) =>
+      server.once("error", reject).listen(0, "127.0.0.1", resolve),
+    );
+    const savedSettings = JSON.parse(await native.getAiSettings!());
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("missing test port");
+      const ollamaEndpoint = `http://127.0.0.1:${address.port}`;
+      await native.saveAiSettings!({ ...savedSettings, ollamaEndpoint });
+      send = (...args) => native.sendAgentMessage!(...args);
+      const received = once(server, "request", {
+        signal: AbortSignal.timeout(30_000),
+      });
+      const base = startRequest();
+      const request = startRequest({
+        projectId,
+        chatSessionId,
+        route: {
+          ...base.route,
+          provider: "ollama",
+          model: "synthetic",
+          expectedOllamaEndpoint: ollamaEndpoint,
+          resolvedToolProtocol: "native",
+        },
+      });
+      const turn = invoke(request);
+      const [incoming, response] = (await Promise.race([
+        received,
+        turn.then((answer) => {
+          throw new Error(`no request: ${JSON.stringify(answer)}`);
+        }),
+      ])) as [IncomingMessage, ServerResponse];
+      const closed = once(response, "close", {
+        signal: AbortSignal.timeout(30_000),
+      });
+      incoming.resume();
+      expect(incoming.url).toBe("/v1/chat/completions");
+      expect(response.destroyed).toBe(false);
+
+      const settled = expect(turn).rejects.toThrow(
+        "MASTRA_AGENT_TURN_CANCELLED",
+      );
+      expect(
+        ok(
+          (await route("mastra_agent_turn_cancel", {
+            turnId: request.turnId,
+          })) as Envelope,
+        ),
+      ).toMatchObject({ status: "ok", found: true });
+      await closed;
+      await settled;
+      expect(response.writableEnded).toBe(false);
+      const kinds = (await ledger(native, workspacePath, projectId)).map(
+        ({ eventType }) => eventType,
+      );
+      expect(kinds).toContain("transport.attempt.started");
+      expect(kinds.filter((type) => type.startsWith("execution."))).toEqual([
+        "execution.started",
+        "execution.cancelled",
+      ]);
+      expect(kinds).not.toContain("response.completed");
+      expect(owner.slotsInUse()).toBe(0);
+    } finally {
+      await native.saveAiSettings!(savedSettings);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("発行後に knowledgeWrite が無効になると書込みと履歴を作らない", async () => {
     const { name, input, query } = writers[0];
     const projectId = randomUUID();

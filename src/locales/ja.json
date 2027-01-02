@@ -295,7 +295,9 @@
     "done": "完了",
     "more": "他 {{count}} 件",
     "unitScenes": "シーン",
-    "unitCodex": "Codex"
+    "unitCodex": "Codex",
+    "unreadableScenes": "本文を読み取れないため、次の場面は確認していません：{{scenes}}",
+    "unreadableScene": "この場面の本文を読み取れないため、確認できません"
   },
   "mobileWorkspace": {
     "navigation": {
@@ -1438,7 +1440,6 @@
         "description": "規約ではない、開発者からの言葉"
       },
       "licensingEnabled": "ライセンス機構あり",
-      "licensingDisabled": "ライセンス機構なし（ベータ）",
       "npmPackages": "npm パッケージ",
       "rustCrates": "Rust クレート"
     },
@@ -1775,6 +1776,7 @@
       "donePartial": "完了（一部シーン失敗）— 指摘 {{count}} 件",
       "cached": "キャッシュから再利用 — 前回から内容が変わっていないため送信していません",
       "failed": "失敗: {{error}}",
+      "sendDeadlineExceeded": "AI の返事が 30 分以内に終わらなかったため、打ち切りました",
       "abort": "中止",
       "aborting": "中止中…",
       "abortFailed": "中止要求に失敗しました",
@@ -2365,10 +2367,15 @@
       "childViaParent": "{{name}} 由来",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} 件を非注入",
+      "decisionListHeading": "{{count}} 件を除外・一部省略",
       "decisionSummaryTitle": "コンテキスト選択の詳細",
       "decisionUnavailable": "取得不可",
       "decisionTrimmed": "予算により除外",
+      "decisionShortened": "予算により前を省略",
       "decisionExcluded": "ポリシーにより対象外",
+      "decisionNotInSummary": "送る要約に入っていません",
+      "olderReplies_one": "古い返答 {{count}} 件",
+      "olderReplies_other": "古い返答 {{count}} 件",
       "decisionMore": "他 {{count}} 件",
       "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
@@ -3691,6 +3698,7 @@
     },
     "store": {
       "evaluateFailed": "AI評価の取得に失敗しました",
+      "setupsHidden": "この伏線の Setup は「AI から除外」のノートだけにあるため、AI に送りません。AI を使う時は、そのノートの「AI コンテキスト設定」を変えてください。",
       "createSuccess": "伏線として登録しました",
       "updateFailed": "伏線の更新に失敗しました",
       "adoptDone": "採用しました",
@@ -5909,6 +5917,7 @@
   "license": {
     "writeBlocked": "ライセンスが有効でないため編集できません（閲覧・検索・エクスポートは引き続き利用できます）",
     "settings": {
+      "betaThanks": "Grimodex のベータテストにご協力いただき、ありがとうございました。",
       "statusLabel": "ライセンス状態",
       "status": {
         "trial": "試用中 — 残り {{days}} 日（使った日だけ数えます）",

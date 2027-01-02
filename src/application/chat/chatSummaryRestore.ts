@@ -1,16 +1,18 @@
 import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
 import {
+  inheritsEarlierSummaries,
   splitStaleSummaries,
   summaryMarkerId,
 } from "@/features/chat/conversationHistory";
+import { debugLog } from "@/lib/debugLog";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 
-const isMarker = (row: ChatMessage): boolean =>
+const isSummaryMarker = (row: ChatMessage): boolean =>
   "summary_id" in parseMetadataRecord(row.metadata);
 
 /** 要約で畳んだ行か、要約の印の行があるか。 */
 export function hasSummarizedRows(messages: readonly ChatMessage[]): boolean {
-  return messages.some((row) => !!row.isSummarized || isMarker(row));
+  return messages.some((row) => !!row.isSummarized || isSummaryMarker(row));
 }
 
 type Usable = ReturnType<typeof splitStaleSummaries<ChatSummary>>;
@@ -39,7 +41,7 @@ export function restoreSummarizedRows(
   const savedRows = new Map(saved?.map((row) => [row.id, row]));
   const uncovered = isUncovered(usable);
   const gone = (row: ChatMessage) =>
-    isMarker(row)
+    isSummaryMarker(row)
       ? !markers.has(row.id)
       : saved !== null && uncovered(row) && !savedRows.has(row.id);
   const restored = (row: ChatMessage) =>
@@ -52,15 +54,17 @@ export function restoreSummarizedRows(
     .map((row) => (restored(row) ? { ...row, isSummarized: 0 } : row));
 }
 
+interface SummaryRepository {
+  listSummaries: (sessionId: string) => Promise<ChatSummary[]>;
+  listMessages: (sessionId: string) => Promise<ChatMessage[]>;
+}
+
 /**
  * 会話の要約を読み、使ってよい要約と、一覧を今の保存に合わせる関数を返す。戻す行がありうる
  * 時だけ、保存済みの行も読む。要約を読めない時は例外にする。
  */
 export async function readUsableSummaries(
-  repository: {
-    listSummaries: (sessionId: string) => Promise<ChatSummary[]>;
-    listMessages: (sessionId: string) => Promise<ChatMessage[]>;
-  },
+  repository: SummaryRepository,
   sessionId: string,
   shown: readonly ChatMessage[],
 ) {
@@ -70,7 +74,66 @@ export async function readUsableSummaries(
     : null;
   return {
     ...usable,
+    saved,
     restore: (rows: ChatMessage[]) =>
       restoreSummarizedRows(rows, usable, saved),
+  };
+}
+
+/**
+ * 一覧にある要約の行だけで、畳んだ行の内容を全部送れるか。要約の行は元の行の直後に入るので、最後の
+ * 要約の行より後ろで畳んだ行は入っていない。別の窓で元の行が削除された要約も使わない。
+ */
+function markersCoverFoldedRows(
+  shown: readonly ChatMessage[],
+  saved: readonly ChatMessage[] | null,
+): boolean {
+  const last = shown.map(isSummaryMarker).lastIndexOf(true);
+  const savedIds = new Set((saved ?? shown).map(({ id }) => id));
+  return (
+    shown.some(
+      (row) => isSummaryMarker(row) && inheritsEarlierSummaries(row.content),
+    ) &&
+    shown.every(
+      (row, index) =>
+        !row.isSummarized || (index < last && savedIds.has(row.id)),
+    )
+  );
+}
+
+/**
+ * 送る文に使う要約と、畳んだ行のうち、その要約に入っていない行を原文に戻す関数を返す。要約を
+ * 読めない時は 1 度だけ読み直し、それでも読めなければ、畳んだ行を全部原文に戻して要約を使わない。
+ * 畳んだ行の内容が一覧の要約の行に全部ある時は、その行を送るので戻さない。保存済みの行を読めない
+ * 時は、一覧の行をそのまま使う。画面の一覧と、保存した印は変えない。畳んだ行が無ければ読まない。
+ */
+export async function readSentSummaries(
+  repository: SummaryRepository,
+  sessionId: string | null | undefined,
+  shown: readonly ChatMessage[],
+): Promise<{
+  summaries?: readonly ChatSummary[];
+  restore: (rows: ChatMessage[]) => ChatMessage[];
+}> {
+  if (!sessionId || !hasSummarizedRows(shown))
+    return { restore: (rows) => rows };
+  const read = () => readUsableSummaries(repository, sessionId, shown);
+  const usable = await read()
+    .catch(read)
+    .catch(() => null);
+  if (usable)
+    return {
+      summaries: usable.kept,
+      restore: (rows) =>
+        restoreSummarizedRows(rows, usable, usable.saved ?? rows),
+    };
+  debugLog.warn("ChatStore", "conversation summaries unavailable");
+  const saved = await repository.listMessages(sessionId).catch(() => null);
+  if (markersCoverFoldedRows(shown, saved))
+    return { summaries: [], restore: (rows) => rows };
+  return {
+    summaries: [],
+    restore: (rows) =>
+      restoreSummarizedRows(rows, { kept: [], stale: [] }, saved ?? rows),
   };
 }

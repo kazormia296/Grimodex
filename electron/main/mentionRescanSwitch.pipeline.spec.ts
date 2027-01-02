@@ -101,9 +101,13 @@ interface RendererModules {
     ): Promise<void>;
   };
   "@/features/codex/bodyMentionIndexState": {
-    recordBodyMentionScans(
+    readBodyMentionFingerprint(
       projectId: string,
       entries: unknown[],
+    ): Promise<string>;
+    recordBodyMentionScans(
+      projectId: string,
+      fingerprint: string,
       scans: { sceneId: string; version: number; updatedAt: string }[],
     ): Promise<void>;
   };
@@ -338,7 +342,7 @@ it("照合の間に保存された場面の行を、古い本文で消さない"
   const { upsertSceneBodyMentions } = await renderer(
     "@/features/editor/beat/bodyMentionApi",
   );
-  const { recordBodyMentionScans } = await renderer(
+  const { readBodyMentionFingerprint, recordBodyMentionScans } = await renderer(
     "@/features/codex/bodyMentionIndexState",
   );
   await open(source);
@@ -385,8 +389,9 @@ it("照合の間に保存された場面の行を、古い本文で消さない"
     );
     const { version, updated_at: updatedAt } = saved!;
     const entries = await listCodexMatchTargets(PROJECT);
+    const fingerprint = await readBodyMentionFingerprint(PROJECT, entries);
     await upsertSceneBodyMentions(sceneId, content, entries);
-    await recordBodyMentionScans(PROJECT, entries, [
+    await recordBodyMentionScans(PROJECT, fingerprint, [
       { sceneId, version, updatedAt },
     ]);
     // 古い本文の書き込みは、版が違うので行を足しも消しもしない。やり直しの

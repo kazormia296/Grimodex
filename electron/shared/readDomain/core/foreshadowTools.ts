@@ -5,6 +5,8 @@ import type { CoreReadContext, CoreReadDb } from "../../mastraRead/ports.js";
 import { foreshadows, foreshadowSetups, treeNodes } from "../db/schema.js";
 import {
   foreshadowsForListFromWire,
+  indexForeshadowPlacements,
+  isForeshadowHiddenFromAi,
   openForeshadowsFromWire,
 } from "../features/foreshadow/readRows.js";
 import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
@@ -45,40 +47,25 @@ async function intentReader(
  * full foreshadow by id, including its `notes`.
  */
 
-export interface ForeshadowPlacement {
-  readonly isOrphan: boolean | null;
-  readonly nodeProjectId: string | null;
-  readonly archivedAt: string | null;
-  readonly nodeType: string | null;
-  readonly contextMode: string | null;
-}
-
-export function isForeshadowHiddenFromAi(
-  placements: readonly ForeshadowPlacement[],
-  projectId: string,
-): boolean {
-  let excluded = false;
-  for (const placement of placements) {
-    // LEFT JOIN: is_orphan は NOT NULL。ここでの null は仕掛けがない伏線。
-    if (placement.isOrphan === null) continue;
-    if (placement.nodeType === null || isNoteHiddenFromAi(placement)) {
-      excluded = true;
-    } else if (
-      !placement.isOrphan &&
-      placement.archivedAt === null &&
-      placement.nodeProjectId === projectId
-    ) {
-      return false;
-    }
-  }
-  return excluded;
-}
+export {
+  isForeshadowHiddenFromAi,
+  type ForeshadowPlacement,
+} from "../features/foreshadow/readRows.js";
 
 export async function readAiVisibleForeshadowIds(
   db: CoreReadDb,
   projectId: string,
   foreshadowId?: string,
 ): Promise<ReadonlySet<string>> {
+  return (await readAiForeshadowVisibility(db, projectId, foreshadowId))
+    .visible;
+}
+
+async function readAiForeshadowVisibility(
+  db: CoreReadDb,
+  projectId: string,
+  foreshadowId?: string,
+) {
   const inProject = eq(foreshadows.projectId, projectId);
   const rows = await db
     .select({
@@ -88,6 +75,7 @@ export async function readAiVisibleForeshadowIds(
       archivedAt: treeNodes.archivedAt,
       nodeType: treeNodes.nodeType,
       contextMode: treeNodes.contextMode,
+      sceneId: foreshadowSetups.sceneId,
     })
     .from(foreshadows)
     .leftJoin(
@@ -100,17 +88,12 @@ export async function readAiVisibleForeshadowIds(
         ? inProject
         : and(inProject, eq(foreshadows.id, foreshadowId)),
     );
-  const placements = new Map<string, ForeshadowPlacement[]>();
-  for (const row of rows) {
-    const list = placements.get(row.foreshadowId);
-    if (list) list.push(row);
-    else placements.set(row.foreshadowId, [row]);
-  }
+  const { placements, setupSceneIds } = indexForeshadowPlacements(rows);
   const visible = new Set<string>();
   for (const [id, list] of placements) {
     if (!isForeshadowHiddenFromAi(list, projectId)) visible.add(id);
   }
-  return visible;
+  return { visible, setupSceneIds };
 }
 
 const foreshadowNotFound = (): CoreToolResult => ({
@@ -138,10 +121,12 @@ export async function listOpenForeshadows(
   }
   const projectId = requireCoreProjectId(ctx);
   if (params["includeSettled"] === true) {
-    const all = foreshadowsForListFromWire(
-      await ctx.native.foreshadowListWithLabels({ projectId }),
+    const wire = await ctx.native.foreshadowListWithLabels({ projectId });
+    const { visible, setupSceneIds } = await readAiForeshadowVisibility(
+      ctx.getDb(),
+      projectId,
     );
-    const visible = await readAiVisibleForeshadowIds(ctx.getDb(), projectId);
+    const all = foreshadowsForListFromWire(wire, setupSceneIds);
     const rows = all.filter((row) => visible.has(row.id));
     const readIntent = await intentReader(ctx, projectId, rows);
     const content = rows.map(

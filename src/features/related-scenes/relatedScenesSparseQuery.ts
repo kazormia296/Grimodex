@@ -30,7 +30,7 @@ const SPARSE_MIN_TERM_CODEPOINTS = 3;
 export interface RelatedScenesSparseQueryArgs {
   /** `buildSemanticRecallQuery` の結果（本文の末尾）。戻すときに使う。 */
   tailQuery: string;
-  /** `prosemirrorToText` の結果。戻すとき、および docJson が読めないときに使う。 */
+  /** `prosemirrorToSavedQueryText` の結果。戻すとき、および docJson が読めないときに使う。 */
   body: string;
   /** `loadSceneContent` の結果（ProseMirror の JSON 文字列）。ルビの base を拾うために使う。 */
   docJson: string;
