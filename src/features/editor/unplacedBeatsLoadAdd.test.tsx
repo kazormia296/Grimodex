@@ -105,6 +105,7 @@ import {
   draftScope,
   retainEditorRecoveryDraft,
   saveDocument,
+  saveScene,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import * as registry from "./inlineAi/editorDocumentRegistry";
@@ -2650,19 +2651,69 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
       const kept = remaining[remaining.length - 1];
       expect(kept.id).not.toBe(target.id);
       act(() =>
-        useUnplacedBeatsStore
-          .getState()
-          .setBeats(
-            ID,
-            remaining.map((beat) =>
-              beat.id === kept.id ? { ...beat, content: [{ type: "text", text: "changed" }] } : beat,
-            ),
+        useUnplacedBeatsStore.getState().setBeats(
+          ID,
+          remaining.map((beat) =>
+            beat.id === kept.id
+              ? { ...beat, content: [{ type: "text", text: "changed" }] }
+              : beat,
           ),
+        ),
       );
       await finish();
       expect(
         textOf(current().find(({ id }) => id === kept.id) as UnplacedBeat),
       ).toBe("changed");
+    },
+  );
+
+  it.each(["成功", "失敗"] as const)(
+    "保存の途中に閉じ、同じ場面を開き直して列を動かしても、本文へ置いた字を列へ戻す（保存の%s）",
+    async (result) => {
+      const change = edit("打ったビート");
+      const view = render(pane(mode));
+      await editable(view.container);
+      const editor = editorIn(view.container);
+      act(() => void change(editor));
+      const [target] = current();
+      const finish = await holdBodySave(result);
+      act(() => void placeBeatAtEnd(editor, ID, target));
+      closeWithoutSaving();
+      view.unmount();
+      const again = render(pane(mode));
+      await finish();
+      await editable(again.container);
+      await loaded();
+      await flush().catch(() => undefined);
+      expect(placedInDb().map(([id]) => id)).not.toContain(target.id);
+      expect(current().map(({ id }) => id)).toContain(target.id);
+      expect(beatsInDb()).toEqual(current());
+    },
+  );
+
+  it.each(["成功", "失敗"] as const)(
+    "閉じた後に要求された保存が並んでいても、置いたビートを本文と列の両方に入れない（保存の%s）",
+    async (result) => {
+      const change = edit("打ったビート");
+      const view = render(pane(mode));
+      await editable(view.container);
+      const editor = editorIn(view.container);
+      act(() => void change(editor));
+      const [target] = current();
+      const finish = await holdBodySave(result, () => saveScene(ID));
+      act(() => void placeBeatAtEnd(editor, ID, target));
+      const second = saveScene(ID).catch(() => undefined);
+      closeWithoutSaving();
+      view.unmount();
+      await finish();
+      await second;
+      await flush().catch(() => undefined);
+      const places = [
+        ...placedInDb().map(([id]) => id),
+        ...beatsInDb().map(({ id }: UnplacedBeat) => id),
+      ].filter((id) => id === target.id);
+      expect(places).toHaveLength(1);
+      expect(beatsInDb()).toEqual(current());
     },
   );
 

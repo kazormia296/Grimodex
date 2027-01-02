@@ -3,6 +3,7 @@ import {
   type DocumentKey,
   type EditorInstanceId,
 } from "@/features/editor/document/documentKey";
+import { currentDocumentMutationSettled } from "@/features/editor/document/documentSaveCoordinator";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { loadSceneFull } from "@/features/tree/api";
 import {
@@ -17,7 +18,12 @@ import {
   keepBeatsThroughLoad,
   loadUnplacedBeatDoc,
 } from "./unplacedBeatLoad";
-import { allowBeatDiscard, useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import { toInlineBeats } from "./inlineBeatContent";
+import {
+  allowBeatDiscard,
+  type UnplacedBeat,
+  useUnplacedBeatsStore,
+} from "./unplacedBeatsStore";
 
 /**
  * 「保存せずに閉じる」で、その場面に未保存の画面がもう無ければ、未配置の列の編集も捨てる。置き場は場面で
@@ -74,7 +80,8 @@ async function discardAfterSave(
   // 捨てた画面の保存が失敗していても、後で書き直さない。
   resolveRetiringEditorSave(key, instanceId);
   // 別の画面が未保存の間は捨てない。
-  if (isShared() || !onlyAdded()) return;
+  if (isShared()) return;
+  if (!onlyAdded()) return restoreMissingBeats(sceneId, closed.rows);
   // 結果が決まった後に列を読み直す。書けた時は書いた列（基点）に、失敗した時は DB の列に揃える。
   // 閉じた後に足した行は残し、捨てる編集（閉じた画面の本文から列へ戻すはずの字）だけを外す。
   if (getUnplacedBeatBasis(sceneId) !== closed.basis) {
@@ -86,6 +93,35 @@ async function discardAfterSave(
   keepAddedWhile(addedSinceClose, () =>
     loadUnplacedBeatDoc(sceneId, version, unplacedBeatsDoc),
   );
+}
+
+/**
+ * 閉じた後に画面の列が変わっていた時は、置き換えずに、捨てた画面の本文から列へ戻るはずの字だけを足す。
+ * DB にあり、閉じた時にも手元になかった行（本文へ置いたビート）が対象。変わった行や消した行は触らない。
+ */
+async function restoreMissingBeats(
+  sceneId: string,
+  closedRows: readonly { id: string }[],
+): Promise<void> {
+  const { unplacedBeatsDoc } = await loadSceneFull(sceneId);
+  const saved = JSON.parse(unplacedBeatsDoc) as unknown;
+  if (!Array.isArray(saved)) return;
+  const current = useUnplacedBeatsStore.getState().sceneBeats[sceneId] ?? [];
+  const readable = saved.filter(
+    (beat): beat is UnplacedBeat =>
+      beat != null &&
+      typeof beat === "object" &&
+      typeof (beat as { id?: unknown }).id === "string",
+  );
+  const missing = toInlineBeats(readable).filter(
+    ({ id }) =>
+      !closedRows.some((row) => row.id === id) &&
+      !current.some((row) => row.id === id),
+  );
+  if (missing.length === 0) return;
+  useUnplacedBeatsStore
+    .getState()
+    .setBeats(sceneId, [...current, ...missing], "load");
 }
 
 /** 読み直しの間、残す行を登録する。読み直しが終わったら登録を外す。 */
@@ -103,6 +139,10 @@ function runningSave(
   key: DocumentKey,
   sceneId: string,
 ): Promise<unknown> | null {
+  // 閉じた後に要求された保存も、文書の保存の順番の末尾に並んでいる。その末尾まで待つ。
+  // 待っていない保存が後で走ると、捨てた字を書き戻した列と本文が一緒に入るため。
+  const queued = currentDocumentMutationSettled(key);
+  if (queued) return queued;
   if (!hasRetiringSave(key)) return runningBodySave(sceneId);
   return new Promise<void>((resolve) => {
     const stop = subscribeAutoSaveUnsavedState(() => {
