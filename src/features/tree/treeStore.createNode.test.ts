@@ -65,6 +65,7 @@ vi.mock("@/features/timelapse/recorder", () => ({
 import {
   createNode as createPersistedNode,
   deleteNode as deletePersistedNode,
+  updateNode as updatePersistedNode,
 } from "./api";
 
 // 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
@@ -454,6 +455,9 @@ describe("createNode interaction intent", () => {
       .getState()
       .createNode({ nodeType: "scene", parentId: null });
 
+    vi.mocked(updatePersistedNode).mockResolvedValueOnce({
+      title: created!.title,
+    } as never);
     await useTreeStore.getState().updateNodeTitle(created!.id, created!.title);
     await useTreeStore.getState().setStatus(created!.id, "draft");
 

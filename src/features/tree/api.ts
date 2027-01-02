@@ -703,7 +703,10 @@ export async function createNode(
         | "sourceMtime"
         | "content"
       >
-    >,
+    > & {
+      /** AI への渡し方。メモの作成だけが渡せる。 */
+      contextMode?: "hidden" | "suppress" | "mentioned" | "always";
+    },
   options: {
     writeContext?: CanonicalWriteContext;
     /** Scene storage identity used by external-file replacement fences. */

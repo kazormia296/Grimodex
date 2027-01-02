@@ -678,7 +678,7 @@ describe("importMemoNote", () => {
     mockListNodes.mockResolvedValue([]);
   });
 
-  it("note ノードを作成し contextMode を suppress に設定する", async () => {
+  it("contextMode が suppress の note ノードを、1 回の書込みで作成する", async () => {
     await importMemoNote(destination, "メモリ/脚注", "メモリ本文\n\n脚注本文");
 
     expect(mockCreateNode).toHaveBeenCalledTimes(1);
@@ -693,13 +693,11 @@ describe("importMemoNote", () => {
     expect(doc.content[1]!.content?.[0]?.text).toBe("脚注本文");
 
     // AI 文脈への自動注入を防ぐ contract — 退避メモの存在意義そのもの
-    expect(mockUpdateNode).toHaveBeenCalledWith(
-      "memo-1",
-      { contextMode: "suppress" },
-      expect.objectContaining({
-        writeContext: expect.objectContaining({ origin: "import" }),
-      }),
-    );
+    expect(arg.contextMode).toBe("suppress");
+    expect(mockCreateNode.mock.calls[0]![1]).toMatchObject({
+      writeContext: { origin: "import" },
+    });
+    expect(mockUpdateNode).not.toHaveBeenCalled();
   });
 
   it("既存ルートノードの末尾より後ろの sortOrder で追加する", async () => {

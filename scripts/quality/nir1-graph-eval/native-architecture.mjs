@@ -860,7 +860,7 @@ export function stripJsComments(source) {
 }
 
 /** E-10: the capability object the release check asserts (squashed). */
-const RELEASE_CAPABILITIES = `licensing: true, legacyKeyringMigration: true, nir1FinalRequestEval: false, ${NODE_CAPABILITY_FLAG}: false,`;
+const RELEASE_CAPABILITIES = `licensing: false, legacyKeyringMigration: true, nir1FinalRequestEval: false, ${NODE_CAPABILITY_FLAG}: false,`;
 
 export function checkBuildCapabilities(sources) {
   const violations = [];

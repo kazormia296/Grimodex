@@ -1,8 +1,15 @@
-import type { SceneResult } from "../../mastraPostEffectResults.js";
-
 type Row = Record<string, unknown>;
+type Rows = Row[];
+export type SceneResult =
+  | { findings: Rows }
+  | { issues: Rows }
+  | { violations: Rows }
+  | { pairs: Rows }
+  | { judgments: Rows }
+  | { comments: Rows }
+  | { lenses: Rows };
 
-export function isObject(value: unknown): value is Row {
+function isObject(value: unknown): value is Row {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -48,27 +55,73 @@ function valueType(value: unknown) {
   return typeof value === "boolean" ? "bool" : typeof value;
 }
 
-export function optionalStrings(row: Row, keys: string[]) {
-  return keys.every((key) => row[key] == null || typeof row[key] === "string");
+const commonStrings = [
+  "found_text",
+  "found_context",
+  "reason",
+  "confidence",
+  "severity",
+];
+const findings = {
+  key: "findings",
+  strings: ["title", "note", "relation", "cause_scene_id"],
+  required: "title",
+} as const;
+const replies = {
+  consistency: {
+    key: "violations",
+    strings: [
+      "source_field",
+      "source_excerpt",
+      "detail_name",
+      "expected_value",
+    ],
+    required: "entry_id",
+  },
+  intra_scene_consistency: { key: "pairs", strings: [], required: null },
+  typo_detection: {
+    key: "issues",
+    strings: ["suggestion", "category"],
+    required: "found_text",
+  },
+  review: findings,
+  intent_drift: findings,
+  timeline_consistency: findings,
+  impact_review: { key: "judgments", strings: [], required: "found_text" },
+  pseudo_comment: { key: "comments", strings: [], required: "content" },
+  meta_structure: {
+    key: "lenses",
+    strings: ["finding"],
+    required: "lens_type",
+  },
+} as const;
+
+function copyRow(value: unknown, strings: readonly string[]): Row {
+  const row = isObject(value) ? { ...value } : {};
+  for (const field of strings) {
+    if (row[field] != null && typeof row[field] !== "string") delete row[field];
+  }
+  return row;
 }
 
-// send/candidates.rs の valid_row と同じ形に絞り、重複排除・位置計算は Rust に残す。
-export function parseRows(
+// valid_row が受け取れる形にだけ整える。行の採否、重複排除、位置計算は Rust に残す。
+export function parseKouetsuReply(
+  effect: keyof typeof replies,
   raw: string,
-  key: "findings" | "lenses" | "judgments",
-  valid: (row: Row) => boolean,
-): Row[] {
+): SceneResult {
+  const { key, strings, required } = replies[effect];
   const parsed = parseJson(raw);
   if (!isObject(parsed)) {
     throw new Error(
       `LLM 出力の構造が不正: LLM 出力のルートが Object ではありません (root=${valueType(parsed)})`,
     );
   }
-  if (!Object.keys(parsed).length) return [];
-  const rows = parsed[key];
+  const keys = Object.keys(parsed);
+  const rows = keys.length ? parsed[key] : [];
   if (rows == null) {
+    const actual = keys.map((name) => JSON.stringify(name)).join(", ");
     throw new Error(
-      `LLM 出力の構造が不正: LLM 出力に期待キー '${key}' がありません`,
+      `LLM 出力の構造が不正: LLM 出力に期待キー '${key}' がありません (実在キー: [${actual}])`,
     );
   }
   if (!Array.isArray(rows)) {
@@ -76,33 +129,34 @@ export function parseRows(
       `LLM 出力の構造が不正: LLM 出力の '${key}' が Array ではありません (type=${valueType(rows)})`,
     );
   }
-  for (const row of rows) {
-    if (
-      !isObject(row) ||
-      !optionalStrings(row, [
-        "found_text",
-        "found_context",
-        "reason",
-        "confidence",
-        "severity",
-      ]) ||
-      !valid(row)
+  const fields = [...commonStrings, ...strings];
+  const normalized = rows.map((value: unknown) => {
+    const row = copyRow(value, fields);
+    if (key === "pairs") {
+      for (const side of ["a", "b"]) {
+        const anchor = copyRow(row[side], ["found_context"]);
+        if (typeof anchor.found_text !== "string") anchor.found_text = "";
+        row[side] = anchor;
+      }
+    } else if (
+      typeof row[required] !== "string" &&
+      !(key === "findings" && typeof row.found_text === "string")
     ) {
-      throw new Error("invalid_result");
+      row[required] = "";
     }
-  }
-  return rows;
-}
-
-export function parseFindings(raw: string) {
-  const findings = parseRows(
-    raw,
-    "findings",
-    (row) =>
-      (typeof row.title === "string" || typeof row.found_text === "string") &&
-      optionalStrings(row, ["title", "note", "relation", "cause_scene_id"]),
-  );
-  return { findings } satisfies SceneResult;
+    if (
+      key === "judgments" &&
+      row.contradiction_score != null &&
+      !Number.isFinite(row.contradiction_score)
+    ) {
+      delete row.contradiction_score;
+    }
+    if (key === "lenses" && row.metrics != null && !isObject(row.metrics)) {
+      delete row.metrics;
+    }
+    return row;
+  });
+  return { [key]: normalized } as SceneResult;
 }
 
 type Outcome = { savedCount: number } | { error: unknown };

@@ -13,6 +13,7 @@ import {
   Activity,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import type { LicenseStateDto } from "@/features/license/types";
 import {
   ZEN_BACKGROUND_DEFAULTS,
   ZEN_BACKGROUND_DEFAULT_SHADER_PROPS,
@@ -38,6 +39,13 @@ export interface CategoryDef {
   Icon: LucideIcon;
 }
 
+export function licenseCategoryMode(state: LicenseStateDto) {
+  if (state.licensingEnabled) return "manage";
+  return state.status === "disabled" && state.hasPriorActivation === true
+    ? "thanks"
+    : null;
+}
+
 export const SETTINGS_CATEGORIES: CategoryDef[] = [
   { id: "project", label: "Project", Icon: FolderOpen },
   { id: "ai", label: "AI", Icon: Bot },
@@ -49,7 +57,6 @@ export const SETTINGS_CATEGORIES: CategoryDef[] = [
   { id: "map", label: "Map", Icon: Network },
   { id: "linter", label: "Linter", Icon: CheckSquare },
   { id: "usage", label: "Usage", Icon: Activity },
-  // License は licensing 無効ビルドでは CategoryNav が非表示にする (設計書 §9.1)
   { id: "license", label: "License", Icon: KeyRound },
   { id: "about", label: "About", Icon: Info },
 ];

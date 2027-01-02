@@ -269,6 +269,7 @@ fn body_payload(id: &str, base: i64, text: &str) -> SaveSceneBodyBundlePayload {
         annotation_anchors: vec![],
         beat_mentions: vec![],
         beat_pov_overrides: vec![],
+        removed_foreshadow_marks: None,
         doc_content_size: 2 + text.chars().count() as i64,
     }
 }

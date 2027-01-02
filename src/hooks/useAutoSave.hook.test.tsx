@@ -7,6 +7,9 @@ import {
   flushAllAutoSaves,
   flushAutoSavesForKind,
   hasPendingOrFailedAutoSaveForDocument,
+  hasPendingOrFailedAutoSaveForEntity,
+  hasUnsavedOpenEditorForEntity,
+  pauseClosedDraftsForEntity,
   registerAutoSaveForQuiesce,
   useAutoSave,
   flushDetachedAutoSaves,
@@ -231,6 +234,71 @@ describe("useAutoSave callback freshness", () => {
     expect(codexSave).not.toHaveBeenCalled();
 
     codex.unmount();
+  });
+
+  it("閉じた画面の下書きを止めた時に、走っている途中の保存の終わりを待てる", async () => {
+    let finish!: () => void;
+    const save = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const closed = renderHook(() =>
+      useAutoSave(save, 100, {
+        documentKey: () => ({ kind: "tree", id: "s", storage: "database" }),
+      }),
+    );
+    const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
+    act(() => closed.result.current.schedule());
+    closed.unmount();
+    await settle();
+    const stopped = vi.fn();
+    const waiting = pauseClosedDraftsForEntity("tree", "s").then(stopped);
+    await settle();
+    expect(stopped).not.toHaveBeenCalled();
+    finish();
+    await waiting;
+    expect(save).toHaveBeenCalledOnce();
+  });
+
+  it("項目の下書きを、開いている画面と閉じた画面で分けて数え、閉じた分だけを止める", async () => {
+    const item = (id: string) => ({
+      documentKey: () => ({ kind: "tree", id, storage: "database" }) as const,
+    });
+    const closedSave = vi.fn().mockRejectedValue(new Error("offline"));
+    const openSave = vi.fn().mockResolvedValue(undefined);
+    const otherSave = vi.fn().mockRejectedValueOnce(new Error("offline"));
+    const closed = renderHook(() => useAutoSave(closedSave, 100, item("s")));
+    const open = renderHook(() => useAutoSave(openSave, 100, item("s")));
+    const other = renderHook(() => useAutoSave(otherSave, 100, item("other")));
+    const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
+    try {
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(false);
+      act(() => closed.result.current.schedule());
+      act(() => other.result.current.schedule());
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(true);
+      closed.unmount();
+      other.unmount();
+      await settle();
+      expect(closedSave).toHaveBeenCalledOnce();
+      expect(hasPendingOrFailedAutoSaveForEntity("tree", "s")).toBe(true);
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(false);
+
+      await pauseClosedDraftsForEntity("tree", "s");
+      act(() => open.result.current.schedule());
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(true);
+      const flushed = flushAllAutoSaves();
+      await expect(flushed).rejects.toThrow("paused");
+      expect(closedSave).toHaveBeenCalledOnce();
+      expect(openSave).toHaveBeenCalledOnce();
+      expect(otherSave).toHaveBeenCalledTimes(2);
+      expect(hasPendingOrFailedAutoSaveForEntity("tree", "s")).toBe(true);
+      expect(hasPendingOrFailedAutoSaveForEntity("tree", "other")).toBe(false);
+    } finally {
+      discardAllAutoSaves();
+      open.unmount();
+    }
   });
 
   it("explicit document reload discards a failed unmounted AutoSave before global retry", async () => {

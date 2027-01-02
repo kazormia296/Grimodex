@@ -3097,7 +3097,8 @@ pub struct TreeNodeCreatePayload {
 }
 
 /// DR-UND-1: columns of a deleted tree node that `tree_node_create` does not
-/// write, restored by a delete's Undo. Nested under `restoreState` so an
+/// write (`contextMode` is also accepted there, but only for a new note),
+/// restored by a delete's Undo. Nested under `restoreState` so an
 /// ordinary create cannot pass them by mistake and an unknown key is rejected
 /// (`deny_unknown_fields`) instead of silently dropped. `null` and a missing
 /// key both mean "leave the column as the INSERT wrote it" (the INSERT's
@@ -3170,6 +3171,23 @@ pub struct TreeNodeCreateWire {
     /// fingerprint of every other create is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_scan_staging: bool,
+    /// 新しく作るメモの AI への渡し方。メモの作成だけが渡せて、行と一緒に書く。
+    /// 無い時は直列化しないので、ほかの作成の fingerprint は変わらない。
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_mode: Option<String>,
+}
+
+/// 欄がある時は文字列だけを受ける（`null` は「指定なし」とみなさずに断る）。
+fn present_string<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
+}
+
+fn is_context_mode(mode: &str) -> bool {
+    matches!(mode, "hidden" | "suppress" | "mentioned" | "always")
 }
 
 /// `restoreState` wire key -> `tree_nodes` column, for the columns an Undo of a
@@ -3302,7 +3320,7 @@ impl TreeNodeRestoreState {
         self.validate_chronicle_group()?;
         if let Some(mode) = self.context_mode.as_deref() {
             anyhow::ensure!(
-                matches!(mode, "hidden" | "suppress" | "mentioned" | "always"),
+                is_context_mode(mode),
                 "restoreState.contextMode must be hidden, suppress, mentioned, or always"
             );
         }
@@ -4324,6 +4342,7 @@ pub fn tree_node_create_with_authority(
             restore_state: None,
             link_receipt_id: None,
             require_scan_staging: false,
+            context_mode: None,
         },
         renderer_context,
     )
@@ -4342,7 +4361,18 @@ pub fn tree_node_create_wire_with_authority(
         restore_state,
         link_receipt_id,
         require_scan_staging,
+        context_mode,
     } = wire;
+    if let Some(mode) = context_mode.as_deref() {
+        anyhow::ensure!(
+            payload.node_type == "note" && restore_state.is_none(),
+            "contextMode is only accepted for a new note"
+        );
+        anyhow::ensure!(
+            is_context_mode(mode),
+            "contextMode must be hidden, suppress, mentioned, or always"
+        );
+    }
     if let Some(restore_state) = restore_state.as_ref() {
         // Only the Undo of a delete may use it (that Undo Journal's op_kind is
         // checked against the target below). Redo of a create, and every
@@ -4521,8 +4551,9 @@ pub fn tree_node_create_wire_with_authority(
             &tx,
             "INSERT INTO tree_nodes
               (id, project_id, parent_id, node_type, title, sort_order, synopsis, status,
-               source_uri, source_mtime, content, char_count, created_at, updated_at, version, archived_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
+               source_uri, source_mtime, content, char_count, created_at, updated_at, version, archived_at,
+               context_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
             &[
                 Value::String(payload.id.clone()),
                 Value::String(payload.project_id.clone()),
@@ -4545,6 +4576,7 @@ pub fn tree_node_create_wire_with_authority(
                 Value::String(now.clone()),
                 Value::from(version),
                 archived_at.map_or(Value::Null, Value::String),
+                context_mode.map_or(Value::Null, Value::String),
             ],
             "run",
         )?;

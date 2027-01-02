@@ -3616,6 +3616,31 @@ describe("useChatStore", () => {
       ]);
     });
 
+    it("作り直しの置き換えの間に設定を替えても、消えた元の返答を一覧に残さない", async () => {
+      const { settings } = useAiSettingsStore.getState();
+      onTestFinished(() => useAiSettingsStore.setState({ settings }));
+      const gate = deferred<void>();
+      const deleting = deferred<void>();
+      vi.mocked(chatApi.deleteMessage).mockImplementationOnce(() => {
+        deleting.resolve();
+        return gate.promise;
+      });
+      mockStreamResponse("新回答");
+      const regeneration = chat().regenerate("A3");
+      await deleting.promise;
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, model: "other/model" },
+      });
+      gate.resolve();
+      await regeneration;
+      expect(chat().messages.map(({ content }) => content)).toEqual([
+        "Aの依頼",
+        "Aの返答",
+        "Aの別の依頼",
+        "新回答",
+      ]);
+    });
+
     it.each([false, true])(
       "編集の削除に失敗したら送信せず、元の一覧にだけ行を戻す（再選択=%s）",
       async (reselect) => {

@@ -92,3 +92,68 @@ pub async fn send(
     };
     Ok(serde_json::to_string(&result)?)
 }
+
+#[tokio::test]
+async fn exact_bytes_without_retry_or_redirect() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    for status in ["429 Too Many Requests", "307 Temporary Redirect", "200 OK"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let settings = AiSettings {
+            provider: AiProvider::Ollama,
+            ollama_endpoint: endpoint.clone(),
+            ..Default::default()
+        };
+        let prepared = prepare_post_effect_request(&settings, "system", None, "scene")?;
+        let body = serde_json::to_string_pretty(&prepared.body)?;
+        let server = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut len = None;
+            loop {
+                let mut line = String::new();
+                anyhow::ensure!(reader.read_line(&mut line).await? > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = Some(n.trim().parse::<usize>()?);
+                }
+            }
+            let mut bytes = vec![0; len.unwrap()];
+            reader.read_exact(&mut bytes).await?;
+            assert_eq!(bytes, body.as_bytes());
+            let reply = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+            let response = format!("HTTP/1.1 {status}\r\nLocation: {endpoint}/redirect\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            socket.write_all(response.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let request = send(
+            &settings,
+            prepared.route,
+            "fixture-key",
+            body.clone(),
+            std::future::pending(),
+        );
+        let (result, served) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, server)
+        })
+        .await?;
+        served?;
+        if status == "200 OK" {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&result?)?["blocks"][0]["content"],
+                "ok"
+            );
+        } else {
+            assert!(result.unwrap_err().to_string().contains(&status[..3]));
+        }
+        assert_eq!(
+            listener.into_std()?.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    Ok(())
+}

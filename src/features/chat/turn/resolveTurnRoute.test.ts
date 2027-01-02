@@ -320,7 +320,7 @@ describe("resolveChatTurnRoute", () => {
   );
 
   it.each([null, "responses"] as const)(
-    "Responses 設定 %s で gpt-6 の Agent は 128k 以上の窓に推論分を予約する",
+    "Responses 設定 %s で gpt-6 は、会話も Agent も 128k 以上の窓に推論分を予約する",
     (activeApiVariant) => {
       const model = "gpt-6.2-sol";
       const resolve = (surface: "agent" | "chat", contextWindow: number) => {
@@ -348,9 +348,10 @@ describe("resolveChatTurnRoute", () => {
         });
       };
       expect(resolve("agent", 127_999).wireOutputTokens).toBe(4_096);
+      expect(resolve("chat", 127_999).wireOutputTokens).toBe(4_096);
       const chat = resolve("chat", 128_000);
       expect(chat.apiVariant).toBe(activeApiVariant);
-      expect(chat.outputBudget.requestMaxOutputTokens).toBe(4_096);
+      expect(chat.outputBudget.requestMaxOutputTokens).toBe(32_000);
       const agent = resolve("agent", 128_000);
       expect(agent.contextWindowSource).toBe("registry");
       expect(agent.effectiveSettings.modelApiVariant).toBe(activeApiVariant);
@@ -372,7 +373,7 @@ describe("resolveChatTurnRoute", () => {
           },
           (text) => text.length,
         ).usage;
-      expect(usage(chat, 95_968).remainingTokens).toBe(27_904);
+      expect(usage(chat, 95_968).remainingTokens).toBe(0);
       expect(usage(agent, 95_968).remainingTokens).toBe(0);
       expect(() => usage(agent, 95_969)).toThrow(ContextWindowExceededError);
       // 道具の結果を予算まで使った後も、約 67,000 の入力を送れる。
@@ -648,6 +649,42 @@ describe("resolveChatTurnRoute", () => {
       remainingTokens: 120_316,
     });
   });
+
+  it.each([
+    { thinkingEnabled: true, maxCompletionTokens: 64_000, expected: 32_000 },
+    { thinkingEnabled: true, maxCompletionTokens: 16_000, expected: 16_000 },
+    { thinkingEnabled: false, maxCompletionTokens: 64_000, expected: 4_096 },
+  ])(
+    "OpenRouter の一覧にある推論モデルの出力の上限（推論 $thinkingEnabled、最大 $maxCompletionTokens）は $expected",
+    ({ thinkingEnabled, maxCompletionTokens, expected }) => {
+      const model = "vendor/reasoner";
+      registerDynamicModelCaps("openrouter", [
+        {
+          id: model,
+          name: model,
+          contextLength: 131_072,
+          maxCompletionTokens,
+          supportedParameters: ["reasoning"],
+        },
+      ]);
+      const route = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model,
+          thinkingEnabled,
+        },
+        taskEffort: "medium",
+      });
+      expect(route.contextWindow).toBe(131_072);
+      expect(route.thinking.reasoningEnabled).toBe(thinkingEnabled);
+      expect(route.outputBudget).toMatchObject({
+        requestMaxOutputTokens: expected,
+        responseReservationTokens: expected,
+      });
+    },
+  );
 
   it("resolves identical bare model ids in their provider namespaces", () => {
     registerDynamicModelCaps(

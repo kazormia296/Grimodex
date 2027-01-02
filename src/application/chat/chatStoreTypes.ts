@@ -382,8 +382,6 @@ export interface ChatState {
       mentionedSceneIds?: string[];
       mentionedCodexIds?: string[];
       commandInstruction?: string;
-      /** 会話の system の行（前の会話への参照）を並べない。 */
-      omitSystemRows?: boolean;
     },
   ) => Promise<string>;
   /** ChatInput の入力中テキスト getter を登録 / 解除(null で解除)。

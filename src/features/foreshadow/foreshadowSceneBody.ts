@@ -6,13 +6,16 @@ import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
   handOffSceneVersion,
   readOpenSceneBodies,
 } from "@/features/editor/sceneVersionHandoff";
+import { resolveAnnotationRange } from "@/features/post-effect/resolveAnnotationRange";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { loadSceneFull, saveSceneContent } from "@/features/tree/api";
+import { listTreeNodes } from "@/features/tree/treeProjection";
 import { rootCause } from "@/lib/debugLog";
 import { publishAuthoritativeForeshadowRows } from "./authoritativeRows";
 import {
@@ -134,6 +137,69 @@ export function insertForeshadowText(
   if (!inserted || !tr.docChanged)
     throw new Error("Foreshadow insertion failed");
   return tr.doc;
+}
+
+/** 設置の印を付ける本文。開いていない場面は、保存済みの本文を読む。 */
+export async function prepareSetupBody(
+  sceneId: string,
+  projectId: string,
+): Promise<SceneBody> {
+  const body = await prepareForeshadowBody(sceneId, projectId);
+  const node = listTreeNodes().find(({ id }) => id === sceneId);
+  // 外部の file の本文は伏線の印を持たない。
+  if (body.state || !node || isFileBackedNode(node.sourceUri)) return body;
+  const { readStoredSceneState } =
+    await import("@/features/editor/document/storedSceneState");
+  return { ...body, state: readStoredSceneState(body.content) };
+}
+
+/** AI が引用した文の範囲。何か所もある時は、AI の概算の位置に一番近い所。 */
+export function findQuotedRange(
+  body: SceneBody,
+  quote: string,
+  hint: { from: number; to: number },
+) {
+  const { doc, schema } = body.state ?? {};
+  if (!doc || !schema?.marks.foreshadowSetup) return null;
+  return resolveAnnotationRange(doc, {
+    rangeStart: hint.from,
+    rangeEnd: hint.to,
+    textSnapshot: quote,
+  });
+}
+
+/**
+ * 設置の印を本文に付ける。範囲が無ければ外す。別の設置の印がある文には付けない
+ * （同じ種類の印は重ねられず、付けると元の設置が孤立になる）。
+ */
+export async function writeSetupBody(
+  body: SceneBody,
+  row: ForeshadowRow,
+  setupId: string,
+  range?: { from: number; to: number },
+) {
+  const mark = body.state?.schema.marks.foreshadowSetup?.create({
+    setupId,
+    foreshadowId: row.id,
+    baseVersion: row.version,
+  });
+  if (!body.state || !mark) return;
+  const { tr, doc } = body.state;
+  if (range) {
+    let covered = false;
+    doc.nodesBetween(range.from, range.to, (node) => {
+      covered ||= node.marks.some(({ type }) => type === mark.type);
+    });
+    if (covered) return;
+    tr.addMark(range.from, range.to, mark);
+  } else {
+    doc.descendants((node, pos) => {
+      for (const found of node.marks)
+        if (found.type === mark.type && found.attrs.setupId === setupId)
+          tr.removeMark(pos, pos + node.nodeSize, found);
+    });
+  }
+  if (tr.docChanged) await writeForeshadowBody(body, tr.doc, [row]);
 }
 
 export async function writePayoffBody(body: SceneBody, row: ForeshadowRow) {

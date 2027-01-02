@@ -8,6 +8,7 @@ import type { SceneBodyDerivedSnapshot } from "./sceneBodySnapshot";
 import { normalizeForeshadowRow } from "@/features/foreshadow/normalizeForeshadowRow";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import type { TimelapseCoverageProof } from "@/features/timelapse/documentCoverage";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 
 export interface SaveSceneBodyBundlePayload extends SceneBodyDerivedSnapshot {
   sceneId: string;
@@ -25,6 +26,8 @@ export interface SaveSceneBodyBundlePayload extends SceneBodyDerivedSnapshot {
   /** Durable proof that every live-editor step through `contentJson` is queued. */
   timelapseDocStepCoverage?: TimelapseCoverageProof;
   includeSidecars: boolean;
+  /** Marks the author took off this editor. Absent: native keeps its older rule. */
+  removedForeshadowMarks?: RemovedForeshadowMarks;
   /** Loaded scene version for editor OCC; omitted by headless writers. */
   baseVersion?: number;
   /** Renderer-wide monotonic tree token for the authoritative content row. */

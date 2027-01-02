@@ -8,9 +8,12 @@ import {
   _resetPendingSynopsisSavesForTests,
   cancelPendingSynopsisSave,
   flushPendingSynopsisSaves,
+  flushPendingSynopsisSavesForNode,
   hasPendingSynopsisSaveForNode,
   schedulePendingSynopsisSave,
+  INTENT_SAVE_KEY,
   subscribePendingSynopsisSaves,
+  supersedeClosedSynopsisFailures,
 } from "./pendingSynopsisSaves";
 
 function deferred<T>(): {
@@ -246,6 +249,54 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
     expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(true);
     cancelPendingSynopsisSave("tree-synopsis\u0000scene-1", owner);
     expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(false);
+  });
+
+  it("1 つの項目の待ちを、どの欄の分も書き終え、失敗した欄があれば伝える", async () => {
+    const write = (key: string, persist: (value: string) => Promise<void>) =>
+      schedulePendingSynopsisSave({
+        key,
+        owner: Symbol(key),
+        value: key,
+        persist,
+      });
+    const saved = vi.fn().mockResolvedValue(undefined);
+    const other = vi.fn().mockResolvedValue(undefined);
+    write("custom-inline-synopsis\u0000scene-1", () =>
+      Promise.reject(new Error("disk")),
+    );
+    write("tree-synopsis\u0000scene-1", saved);
+    write("tree-synopsis\u0000scene-2", other);
+    await expect(flushPendingSynopsisSavesForNode("scene-1")).rejects.toThrow(
+      "disk",
+    );
+    expect(saved).toHaveBeenCalledOnce();
+    expect(other).not.toHaveBeenCalled();
+    expect(hasPendingSynopsisSaveForNode("scene-2")).toBe(true);
+  });
+
+  it("新しい値を書けた時は、閉じた欄に残る同じ欄の失敗だけを捨てる", async () => {
+    const fail = (key: string, open: boolean) =>
+      schedulePendingSynopsisSave({
+        key,
+        owner: Symbol(key),
+        value: "古い入力",
+        persist: () => Promise.reject(new Error("disk")),
+        isOpen: () => open,
+      });
+    const pending = hasPendingSynopsisSaveForNode;
+    fail("tree-synopsis\u0000closed", false);
+    fail("tree-synopsis\u0000open", true);
+    fail(`${INTENT_SAVE_KEY}\u0000intent`, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    for (const id of ["closed", "open", "intent"])
+      supersedeClosedSynopsisFailures(id, "synopsis");
+    expect(["closed", "open", "intent"].map(pending)).toEqual([
+      false,
+      true,
+      true,
+    ]);
+    supersedeClosedSynopsisFailures("intent", "intent");
+    expect(pending("intent")).toBe(false);
   });
 
   it("does not let a throwing observer disturb the save", async () => {

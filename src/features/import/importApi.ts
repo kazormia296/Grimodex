@@ -26,7 +26,7 @@ import {
   createCodexType,
 } from "@/features/codex/typeApi";
 import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
-import { createNode, listNodes, updateNode } from "@/features/tree/api";
+import { createNode, listNodes } from "@/features/tree/api";
 import {
   assertImportDestinationCurrent,
   assertImportWorkspaceCurrent,
@@ -258,7 +258,7 @@ export async function importMemoNote(
 
   const content = fieldValueToProseMirror(body);
   assertImportDestinationCurrent(destination);
-  const node = await createNode(
+  await createNode(
     {
       id: crypto.randomUUID(),
       projectId: destination.projectId,
@@ -266,13 +266,8 @@ export async function importMemoNote(
       title,
       sortOrder,
       content,
+      contextMode: "suppress",
     },
-    { writeContext: createCanonicalWriteContext("import") },
-  );
-  assertImportWorkspaceCurrent(destination);
-  await updateNode(
-    node.id,
-    { contextMode: "suppress" },
     { writeContext: createCanonicalWriteContext("import") },
   );
 }

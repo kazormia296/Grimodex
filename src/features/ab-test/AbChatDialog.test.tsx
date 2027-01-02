@@ -504,7 +504,11 @@ describe("チャット比較の実行直前の照合", () => {
       expect(mocks.error).not.toHaveBeenCalled();
     });
 
-    it("前の会話への参照の行は、開く時も組み直す時も入れない", async () => {
+    it("前の会話の題名と番号の行を、両方の AI に 1 回だけ送る", async () => {
+      const link = i18next.t("chat.linkedSessionReference", {
+        title: "灰色の塔の結末",
+        sessionId: "chat-before",
+      });
       const before = useChatStore.getState();
       onTestFinished(() =>
         useChatStore.setState({
@@ -518,7 +522,7 @@ describe("チャット比較の実行直前の照合", () => {
         ragEnabled: false,
         messages: (
           [
-            ["system", "前の会話への参照"],
+            ["system", link],
             ["user", "前の依頼"],
             ["assistant", "前の返答"],
           ] as const
@@ -537,17 +541,19 @@ describe("チャット比較の実行直前の照合", () => {
       const built = await Promise.all(
         build.mock.results.map(({ value }) => value),
       );
-      for (const text of [
-        ...built,
-        JSON.stringify(mocks.dispatch.mock.calls),
-      ]) {
-        expect(text).toContain("前の返答");
-        expect(text).not.toContain("前の会話への参照");
-      }
-      // 外へ送らない複写には、送信と同じく入る。
-      expect(
-        await useChatStore.getState().buildPromptForCopy("続き"),
-      ).toContain("[system]\n前の会話への参照");
+      // 送る文は、同じ入力の複写（ふつうの送信と同じ中身）と同じ。
+      const [draft, options] = build.mock.calls[0];
+      const copy = await useChatStore
+        .getState()
+        .buildPromptForCopy(draft, options);
+      expect(built).toEqual([copy, copy]);
+      expect(mocks.dispatch.mock.calls.map(([messages]) => messages)).toEqual([
+        [{ role: "user", content: copy }],
+        [{ role: "user", content: copy }],
+      ]);
+      expect(copy.split(`[system]\n${link}\n`)).toHaveLength(2);
+      expect(copy.split("灰色の塔の結末")).toHaveLength(2);
+      expect(copy).toContain("前の返答");
     });
 
     it("各枠で実行後の保存状態と文脈を照合する", async () => {
@@ -1274,7 +1280,6 @@ describe("チャット比較の実行直前の照合", () => {
       mentionedSceneIds: ["other"],
       mentionedCodexIds: [entry.id],
       commandInstruction: expect.any(String),
-      omitSystemRows: true,
     });
     act(() => {
       editor.commands.setContent("後の下書き");
