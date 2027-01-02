@@ -11,10 +11,9 @@
  * resolved once per send by `resolveRequiredAiKeyAndSettings`.
  *
  * Aborts are of two kinds (DR-MP3-6):
- * - `user-stop` (a cancel): the turn does not begin another step. This route has
- *   one step, so a cancel before the dispatch row ends the turn as
- *   `execution.cancelled`; after it, the send in flight finishes as it does
- *   today (a stop that does not cut a provider call).
+ * - `user-stop` (a cancel): the turn does not begin another step, and the send
+ *   in flight is cut by its execution ID (DR-MP4C2-9). A response that arrives
+ *   in spite of the stop is only audited.
  * - `forced` (restricted, workspace switch, quit, sender gone): the owner closes
  *   admission, races the turn with the abort so its caller settles at once,
  *   and writes the ambiguous terminal of the execution (once; the sink holds
@@ -33,6 +32,7 @@ import {
   type SecretsResolver,
 } from "../shared/ipcContract.js";
 import { AgentToolGuidanceError } from "../shared/agentToolFailure.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { SingleShotRoundTrip } from "./mastraSingleShot.js";
 import {
@@ -312,10 +312,10 @@ class MastraTurnAborted extends Error {
   }
 }
 
-/** A stop the user asked for, before the dispatch. */
+/** A stop the user asked for. */
 class MastraTurnCancelled extends Error {
   constructor() {
-    super("MASTRA_AGENT_TURN_CANCELLED: the turn was stopped before dispatch");
+    super("MASTRA_AGENT_TURN_CANCELLED: the turn was stopped by the user");
     this.name = "MastraTurnCancelled";
   }
 }
@@ -596,7 +596,12 @@ interface Turn {
   closeWord: "provider_error" | "context_window_exceeded";
   closeAttempts: number;
   userStop: boolean;
+  /** 実行中の送信の通信を切る。送信が片付いたら外す。 */
   stopStream?: () => void;
+  /** 停止の後に届いた応答の実行 ID。監査にだけ残し、回には渡さない。 */
+  stoppedResponse?: string;
+  /** Native へ渡した最後の送信の実行 ID。停止の監査で、送信の前と途中を分ける。 */
+  sentExecutionId?: string;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
   policyDamage?: MastraAiPolicyDamaged;
@@ -1280,6 +1285,7 @@ export function createMastraTurnOwner(
         // A forced abort already closed the execution: the late completion is dropped.
         if (turn.forcedCause !== null) return;
         await inner.complete(handle, completion);
+        if (turn.stoppedResponse === handle.executionId) assertLive(turn);
         turn.followUpSendPending = false;
         turn.completed = {
           executionId: handle.executionId,
@@ -1288,7 +1294,12 @@ export function createMastraTurnOwner(
       },
       async fail(handle, error) {
         if (error instanceof MastraTurnCancelled) {
-          await inner.cancel(handle, { reason: "user-stop" });
+          await inner.cancel(handle, {
+            reason:
+              turn.sentExecutionId === handle.executionId
+                ? "user-stop-during-send"
+                : "user-stop",
+          });
         } else if (error instanceof MastraTurnAborted) {
           await inner.ambiguous(handle, { cause: error.cause2 });
         } else {
@@ -1564,7 +1575,16 @@ export function createMastraTurnOwner(
     sameResponseDone: Set<string> | undefined,
     onDelta?: (delta: string) => void,
   ): AgentSend => {
-    return async (args: AgentWireArgs) => {
+    /** 停止に数えるのは、Native が停止の印だけを返した失敗。ほかの失敗は、そのまま伝える。 */
+    const assertNotStopMark = (error: unknown): void => {
+      if (
+        turn.userStop &&
+        error instanceof Error &&
+        error.message === AI_REQUEST_STOPPED_BY_USER
+      )
+        assertActionLive(turn);
+    };
+    const receive = async (args: AgentWireArgs): Promise<AgentWireResponse> => {
       assertActionLive(turn);
       // Native does not take the caller identity here: a legacy permit, and the
       // identity was checked just above (DR-MP3-5). Never forwarded.
@@ -1576,22 +1596,23 @@ export function createMastraTurnOwner(
         throw new Error("MASTRA_AGENT_TURN_FAILED");
       // The adapter has finished the audit appends, and the turn is still live.
       announceSendAccepted();
+      const { executionId } = args.auditContext;
       // The slot is held until Native's own settle, whoever stopped waiting.
-      let response: AgentWireResponse;
       if (onDelta) {
         if (args.tools.length || args.webSearch)
           throw new Error("MASTRA_AGENT_TURN_FAILED");
         const stop = new AbortController();
         turn.stopStream = () => stop.abort();
+        turn.sentExecutionId = executionId;
         try {
-          response = await trackNativeSend(turn, () =>
+          const response = await trackNativeSend(turn, () =>
             sendMastraChatStream(
               chatStreams,
               backend,
               {
                 ...nativeArgs,
                 callerIdentity: turn.identity,
-                streamId: args.auditContext.executionId,
+                streamId: executionId,
               },
               settings,
               apiKey,
@@ -1599,20 +1620,43 @@ export function createMastraTurnOwner(
               onDelta,
             ),
           );
+          // 停止で切れた途中の本文は、届いた応答に数えない。
+          if (turn.userStop && response.stopReason === "stopped")
+            assertActionLive(turn);
+          return response;
+        } catch (error) {
+          assertNotStopMark(error);
+          throw error;
         } finally {
           turn.stopStream = undefined;
-          if (turn.userStop) assertActionLive(turn);
         }
-      } else {
-        const send = backend.sendAgentMessage;
-        if (typeof send !== "function") {
-          throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
-        }
+      }
+      const send = backend.sendAgentMessage;
+      if (typeof send !== "function") {
+        throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
+      }
+      turn.stopStream = () => {
+        turn.stopStream = undefined;
+        void backend.abortChatStream(executionId).catch(() => undefined);
+      };
+      turn.sentExecutionId = executionId;
+      try {
         const raw = await trackNativeSend(turn, () =>
           send.call(backend, nativeArgs, settings, apiKey),
         );
-        response = JSON.parse(raw) as AgentWireResponse;
+        return JSON.parse(raw) as AgentWireResponse;
+      } catch (error) {
+        assertNotStopMark(error);
+        throw error;
+      } finally {
+        turn.stopStream = undefined;
       }
+    };
+    /** 届いた応答を、段の記録・承認・書込みの許可へ渡す。 */
+    const admit = async (
+      args: AgentWireArgs,
+      response: AgentWireResponse,
+    ): Promise<AgentWireResponse> => {
       // D65: the whole response is known here, before any of its calls runs. A
       // `done` that shares the response with a proposal is refused; the proposal runs.
       // Only while the plan tools are open: with the flag closed this is not run.
@@ -1708,6 +1752,21 @@ export function createMastraTurnOwner(
         }
       }
       return withCapabilities as AgentWireResponse;
+    };
+    return async (args: AgentWireArgs) => {
+      const response = await receive(args);
+      // 停止の後に届いた応答は、使った量を監査に残すために返す。回は監査の後に止まる。
+      const keepForAudit = () => {
+        turn.stoppedResponse = args.auditContext.executionId;
+        return response;
+      };
+      if (turn.userStop && turn.forcedCause === null) return keepForAudit();
+      try {
+        return await admit(args, response);
+      } catch (error) {
+        if (error instanceof MastraTurnCancelled) return keepForAudit();
+        throw error;
+      }
     };
   };
 
@@ -2454,9 +2513,9 @@ export function createMastraTurnOwner(
       .workspaceId;
     if (
       backend === null ||
+      typeof backend.abortChatStream !== "function" ||
       (request.agentOff
         ? typeof backend.sendChatMessageStream !== "function" ||
-          typeof backend.abortChatStream !== "function" ||
           request.tools.length !== 0 ||
           request.route.webSearch !== null ||
           request.route.resolvedToolProtocol === "hermes" ||
@@ -4224,7 +4283,7 @@ export function createMastraTurnOwner(
       turn.sessionVisible = request.sessionVisible;
       return { status: "ok", turnId: request.turnId, found: true };
     }
-    // 通常の会話だけは、実行中の逐次送信もここで止める。
+    // 実行中の送信は、応答を待たずにここで切る。
     turn.userStop = true;
     turn.stopStream?.();
     turn.approval?.close("stopped");

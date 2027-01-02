@@ -138,6 +138,7 @@ function rig(
     async getAiSettings(): Promise<string> {
       return JSON.stringify({ provider: "anthropic" });
     },
+    abortChatStream: async () => true,
     async sendAgentMessage(args: unknown): Promise<string> {
       sends.push(args);
       return send(args);

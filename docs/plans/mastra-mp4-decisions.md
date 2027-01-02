@@ -1924,7 +1924,7 @@ Q4・C-6（DR-MP4-52）の回答を受けて、4c-1 を次の PR 列に分ける
 
 **(2) 継ぎ目の形（R2-a。DR-MP4-28 の案 A の実装）。** 順序は `buildAuditRequest → prepareSend → audit.begin → buildWireArgs（同じ prepared request）→ dispatched → send → audit.complete → observeResponse → Mastra へ返す`。`request.prepared` と wire は全 send で bytes 一致する（4c-1a で実測した send の位置での変形のずれを避ける）。`prepareSend` が throw した send は audit の行を残さない。closure は runTurn の引数で渡し、runtime の生成時には持たせない（DR-MP3-28）。両 closure は**同期専用**で、戻りが Promise なら `TypeError`（fail-closed）。`observeResponse` には複製を deep readonly で渡す（audit 済みの応答を書き換えさせない）。`observeResponse` の同期の throw は turn を失敗にする（audit の complete は残る。規則側の失敗を成功扱いにしない）。
 
-**(3) send の間の user-stop。** 既存の cancel エラーでなく、**`stoppedReason: "aborted"` と途中の text を持つ集約結果**として返す。legacy の `runAgentLoop` が同じ形を返し、Q4 (d)（結果と進捗の wire。Stop 時の途中 text）に含まれるため。進行中の Native send は切らない。 注：調べ役についてはこの扱いを改め、[調べ役の判断記録](mastra-research-subagent-decisions.md) に従って、停止時に進行中の Native send もすぐ切れる形にしてからつなぐ。
+**(3) send の間の user-stop。** 既存の cancel エラーでなく、**`stoppedReason: "aborted"` と途中の text を持つ集約結果**として返す。legacy の `runAgentLoop` が同じ形を返し、Q4 (d)（結果と進捗の wire。Stop 時の途中 text）に含まれるため。進行中の Native send は [DR-MP4C2-9](mastra-mp4c2-decisions.md) に従って切る。 注：調べ役についてはこの扱いを改め、[調べ役の判断記録](mastra-research-subagent-decisions.md) に従って、停止時に進行中の Native send もすぐ切れる形にしてからつなぐ。
 
 **(4) 窓超過の型付きエラーの運び方（Q4 (d) の解釈。ユーザーが異議を述べたら変える）。** main が `ContextWindowExceededError` を throw すると、今の経路は `message` だけが renderer へ届く（`usage`・`overflowTokens` が落ちる）ので、renderer が legacy と同じ ContextBar の更新を出せない。新しい IPC は足さず、R2-b の結果 wire の終端 variant と W2 の進捗 event に `usage`・`overflowTokens`・`cacheDowngradeReason` を載せる。新しい authority・保存範囲は無い。
 
@@ -1978,7 +1978,7 @@ DR-MP4-53 の PR 列の残りのうち 3 本が master に入った。いずれ�
 **R2-b2（#1116）：loop 規則の結線と、複数 send の集約結果。**
 
 - owner は R3 の `agentLoopRules`（import の無い pure module。試験で固定）で回数・予算・上限を数える。上限の制御 message は一度だけ足し、finalize の入力に入れてから数える。以後の send の tools は空。
-- send の間の user-stop は、2 本目以降の `prepareSend`（audit の `begin` の前）で sentinel を投げ、`stoppedReason: "aborted"` の集約結果で返す。進行中の Native send は切らない。1 本目の前の Stop は cancelled のまま。2 本目以降で窓超過と Stop が競合した場合も aborted。terminal は turn で一度。
+- send の間の user-stop は、2 本目以降の `prepareSend`（audit の `begin` の前）で sentinel を投げ、`stoppedReason: "aborted"` の集約結果で返す。進行中の Native send は [DR-MP4C2-9](mastra-mp4c2-decisions.md) に従って切る。1 本目の前の Stop は cancelled のまま。2 本目以降で窓超過と Stop が競合した場合も aborted。terminal は turn で一度。
 - tool 結果の token は `onToolResult` で受け、非負の安全な整数でなければ失敗にする。
 - wire は足すだけ（`finalText`、start 結果の任意の `loopResult`。旧形も受理）。
 - legacy との意図した差は 1 点：tool batch を応答の観測時に数える（上限が batch の途中で来る場合だけ owner が先に数える）。

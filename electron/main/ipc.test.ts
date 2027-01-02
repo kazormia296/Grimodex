@@ -12535,6 +12535,7 @@ describe("Mastra の委譲（Stop の確認）", () => {
       aiAuditAppendBatch: async () => "{}",
       getAiSettings: async () => '{"provider":"anthropic"}',
       dbExecute: async () => policyRow(true),
+      abortChatStream: async () => true,
       sendAgentMessage: async () => {
         const call = sends++ === 0 ? tool : undefined;
         return JSON.stringify(
