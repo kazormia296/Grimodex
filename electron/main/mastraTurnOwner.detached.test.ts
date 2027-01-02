@@ -37,6 +37,19 @@ vi.mock("../shared/agentEventReads.js", async (original) =>
   ),
 );
 
+/** 引数の検査が断る文。null の時は本物の検査を使う。 */
+const inputCheck = vi.hoisted(() => ({ error: null as string | null }));
+vi.mock("../shared/agentWriteNormalization.js", async (original) => {
+  const actual =
+    await original<typeof import("../shared/agentWriteNormalization.js")>();
+  return {
+    ...actual,
+    agentWriteInputError: (
+      ...args: Parameters<typeof actual.agentWriteInputError>
+    ) => inputCheck.error ?? actual.agentWriteInputError(...args),
+  };
+});
+
 afterEach(() => vi.useRealTimers());
 const pending =
   "この書き換えは作者の承認待ちで、まだ実行されていません。同じ書き換えをもう一度出してはいけません。この結果に依らない手順を先に進めてください。結果は後で知らせます。";
@@ -827,6 +840,24 @@ it("詳細を読んでいない出来事の削除は、切り出さず、承認�
       ],
     },
   });
+  expect(h.begin).not.toHaveBeenCalled();
+  expect(h.links).not.toHaveBeenCalled();
+  h.notIssued();
+});
+
+it("引数の検査で断った削除は、切り出さず、承認も頼まない", async () => {
+  inputCheck.error = "eventId is required";
+  onTestFinished(() => void (inputCheck.error = null));
+  const h = setup();
+  await expect(h.start()).resolves.toMatchObject({
+    loopResult: {
+      stoppedReason: "completed",
+      toolCallRecords: [{ resultSummary: inputCheck.error }],
+    },
+  });
+  expect(h.work).not.toHaveBeenCalledWith(
+    expect.objectContaining({ op: "proposal_candidate" }),
+  );
   expect(h.begin).not.toHaveBeenCalled();
   expect(h.links).not.toHaveBeenCalled();
   h.notIssued();
