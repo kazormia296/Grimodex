@@ -138,7 +138,6 @@ fn mutate_commit(
                 params![commit.commit_id, super::plot_thread_operations::OP_KIND_PLOT_THREAD_AGGREGATE_CREATE],
                 |row| row.get(0),
             )?;
-            anyhow::ensure!(!plot_aggregate, "NEX_PLOT_AGGREGATE_REPLAY_UNSUPPORTED: plot aggregate undo and redo are not supported");
             let request_hash = payload_fingerprint(
                 direction.idempotency_domain(),
                 &json!({
@@ -161,7 +160,7 @@ fn mutate_commit(
                 UndoDirection::Redo => require_narrative_redo_allowed(conn)?,
             }
             let (journal_id, journal_after) = load_journal_after(conn, &commit.commit_id)?;
-            let entities = journal_entities(&journal_after)?;
+            let mut entities = journal_entities(&journal_after)?;
             check_surfaces = entities.iter().any(|entity| {
                 entity["entityKind"] == "codex_entry"
                     && !entity["opKind"].as_str().is_some_and(journal_op_kind_is_bind)
@@ -177,6 +176,12 @@ fn mutate_commit(
                 .cloned()
                 .unwrap_or(Value::Null);
 
+            if plot_aggregate {
+                super::plot_thread_operations::preflight_plot_aggregate(
+                    conn, &payload.project_id, parsed_receipt.as_ref(), &mut entities,
+                    matches!(direction, UndoDirection::Redo),
+                )?;
+            }
             let receipt = match direction {
                 UndoDirection::Undo => {
                     anyhow::ensure!(
@@ -186,8 +191,10 @@ fn mutate_commit(
                     );
 
                     // Preflight: refuse if any committed entity diverged.
-                    for entity in &entities {
-                        preflight_undo_entity(conn, &payload.project_id, entity)?;
+                    if !plot_aggregate {
+                        for entity in &entities {
+                            preflight_undo_entity(conn, &payload.project_id, entity)?;
+                        }
                     }
 
                     // phase は commit の後に、詳細定義・シーンの削除で値・anchor が変わりうる
@@ -229,10 +236,16 @@ fn mutate_commit(
                     )?;
                     // 写しの形が違う種類の Undo の事象の before は、適用の取引が記録した after。
                     // 今の行にすると、台帳の連続性の検査が、適用の後の書き込みを止められなくなる。
+                    // やり直した筋の版と並び順は、最初の適用時とは異なる。
+                    let applied_transaction = if plot_aggregate && commit.status == STATUS_REDONE {
+                        parsed_receipt.as_ref().and_then(|r| r["maintenanceTransactionId"].as_str())
+                    } else {
+                        original_transaction_id.as_deref()
+                    };
                     let mut feed_transitions = transitions_from_applied_states(
                         conn,
                         &payload.project_id,
-                        original_transaction_id.as_deref(),
+                        applied_transaction,
                         &entities,
                     )?;
 
@@ -471,8 +484,10 @@ fn mutate_commit(
 
                     // Preflight: current state must still match the post-Undo expectation
                     // before we re-apply after-snapshots (especially patch summary/aliases).
-                    for entity in &entities {
-                        preflight_redo_entity(conn, &payload.project_id, entity)?;
+                    if !plot_aggregate {
+                        for entity in &entities {
+                            preflight_redo_entity(conn, &payload.project_id, entity)?;
+                        }
                     }
                     if let Some(run_id) = commit.run_id.as_deref() {
                         if current_chronicle_run_spec_for_run(conn, &payload.project_id, run_id)? {
@@ -966,6 +981,9 @@ fn mutate_commit(
                             obj.insert("version".to_string(), Value::from(replay_version));
                             obj.insert("snapshot".to_string(), live_snapshot);
                         }
+                        if plot_aggregate {
+                            row["snapshot"]["version"] = replay_version.into();
+                        }
                         after_entities.push(row);
                         restored.push(json!({
                             "entityKind": entity_kind,
@@ -1017,10 +1035,15 @@ fn mutate_commit(
                         canonical_append.inserted_count == 1,
                         "NEX_CHANGE_EVENT_CORRELATION_FAILED: canonical redo event was not appended"
                     );
-                    let mut maintenance_events = events_from_journal_entities(
-                        &after_entities,
-                        NarrativeChangeCauseKind::Redo,
-                    )?;
+                    let mut maintenance_events = if plot_aggregate {
+                        let mut transitions = transitions_from_applied_states(
+                            conn, &payload.project_id, None, &after_entities,
+                        )?;
+                        record_canonical_states_after(conn, &payload.project_id, &after_entities, &mut transitions)?;
+                        events_with_canonical_state(&after_entities, NarrativeChangeCauseKind::Redo, &transitions)?
+                    } else {
+                        events_from_journal_entities(&after_entities, NarrativeChangeCauseKind::Redo)?
+                    };
                     maintenance_events.extend(scene_scope_refresh_events);
                     let maintenance_transaction = if maintenance_events.is_empty() {
                         None
