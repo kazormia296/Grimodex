@@ -5689,7 +5689,7 @@ function requireSnippetWriterPayload(
         `invalid args \`contentSource\` for command \`${command}\`: expected human, ai, or null`,
       );
     }
-    return payload;
+    return requireScanStagingFlag(payload, command);
   }
 
   const baseVersion = requireSafeInteger(payload, "baseVersion", command);

@@ -1,3 +1,4 @@
+import { snippetSource } from "@/features/snippets/snippetSource";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -623,7 +624,7 @@ export function EditorContextMenu({
       setSnippetPickerPos(null);
       return;
     }
-    const source = (snippet.contentSource as "ai" | "human") ?? "human";
+    const source = snippetSource(snippet);
     const success = useEditorStore
       .getState()
       .insertFromSnippet(

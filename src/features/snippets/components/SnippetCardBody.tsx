@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { snippetSource } from "@/features/snippets/snippetSource";
 import type { Snippet } from "@/features/snippets/api";
 import { exportPlainText } from "@/features/export/exportPlainText";
 
@@ -19,7 +20,8 @@ export function SnippetCardBody({ snippet }: { snippet: Snippet }) {
           <span className="rounded-full bg-purple-500/20 px-1.5 py-0.5 text-[10px] text-purple-400">
             AI
           </span>
-        ) : snippet.contentSource === "human" ? (
+        ) : snippet.contentSource === "human" &&
+          snippetSource(snippet) === "human" ? (
           <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
             Human
           </span>

@@ -456,7 +456,8 @@
       "kakuyomu": "Kakuyomu",
       "markdown": "Markdown",
       "scan": "Grimodex Scan",
-      "novel": "AI Novelist"
+      "novel": "AI Novelist",
+      "ai": "AI import"
     },
     "wizard": {
       "sourceHint": "Choose the import format (preview).",
@@ -527,6 +528,88 @@
       "importButton": "Import Scan as new project",
       "success": "Scan import complete: {{scenes}} scenes / {{codex}} Codex / {{findings}} findings",
       "failed": "Scan import failed. The staging project was discarded."
+    },
+    "ai": {
+      "description": "AI reads your files or folders and sorts them into prose, Codex entries, notes, and snippets. You review what is sent and what was found before anything is saved.",
+      "dropzone": "Drop files or a ZIP, or click to choose",
+      "dropzoneHint": "Text, Markdown, HTML, JSON, CSV, TSV, or a ZIP of those",
+      "pickFolder": "Choose a folder",
+      "noFiles": "No files that can be imported were found.",
+      "readFailed": "The files could not be read.",
+      "needsProject": "Open a project before analyzing with AI.",
+      "policyOff": "AI analysis is turned off for this project.",
+      "confirmTitle": "What will be sent to the AI",
+      "confirmSummary": "{{files}} files, {{chars}} characters in total, in at most {{sends}} requests.",
+      "recipient": "Sent to: {{recipient}}",
+      "confirmNote": "Nothing is sent until you press Start analysis. File names and the full text may be sent. Uncheck any file you do not want to send. Retrying a failed part adds requests.",
+      "language": "Project language",
+      "languageJa": "Japanese",
+      "languageEn": "English",
+      "chars": "{{chars}} characters",
+      "roleOf": "How to treat {{path}}",
+      "role": {
+        "auto": "Let AI decide",
+        "manuscript": "Prose",
+        "settings": "Reference material",
+        "notes": "Ideas and notes",
+        "snippets": "Fragments",
+        "mixed": "A mixture",
+        "ignore": "Do not analyze"
+      },
+      "skipped_one": "{{count}} file will not be read",
+      "skipped_other": "{{count}} files will not be read",
+      "skipReason": {
+        "unsupported": "Unsupported format",
+        "unreadable": "Unknown text encoding",
+        "empty": "Empty",
+        "too-large": "Too large",
+        "zip-with-others": "Choose a ZIP file on its own"
+      },
+      "pickAgain": "Choose again",
+      "start": "Start analysis",
+      "stop": "Stop",
+      "classifying": "Identifying the files",
+      "analyzingNote": "If you stop, the rest is not sent and the reply to the current request is discarded.",
+      "stoppedBySwitch": "The analysis stopped because the project or workspace changed. Nothing was saved.",
+      "someFailed_one": "{{count}} part could not be analyzed.",
+      "someFailed_other": "{{count}} parts could not be analyzed.",
+      "someFailedNote": "Retrying sends only the failed parts again.",
+      "piece": {
+        "classify": "Identifying files",
+        "partition": "Finding chapters and scenes",
+        "extract": "Extracting items"
+      },
+      "invalidReply": "the AI reply could not be read",
+      "notSent": "not sent",
+      "retry": "Retry failed parts",
+      "continueWithout": "Review what was found",
+      "discard": "Discard",
+      "projectTitle": "Project title",
+      "defaultTitle": "Imported project",
+      "reviewNote": "Only checked items are saved, to a new project. Prose and notes keep the characters of the original files. Only descriptions marked AI were written by AI.",
+      "kind": {
+        "scenes": "Prose",
+        "codex": "Codex",
+        "notes": "Notes",
+        "snippets": "Snippets"
+      },
+      "selectedCount": "{{count}} of {{total}}",
+      "include": "Import \"{{title}}\"",
+      "titleOf": "Name of \"{{title}}\"",
+      "typeOf": "Type of \"{{title}}\"",
+      "source": "{{path}} (lines {{start}}–{{end}})",
+      "aliases": "Aliases: {{aliases}}",
+      "aiWritten": "AI",
+      "wholeFile": "Whole file ({{chars}} characters not extracted)",
+      "untitledScene": "Scene {{number}}",
+      "notesFolder": "Imported notes",
+      "save": "Import {{count}} into a new project",
+      "saved": "Imported: {{scenes}} scenes / {{codex}} Codex / {{notes}} notes / {{snippets}} snippets",
+      "savedNotOpened": "Saved, but the project could not be opened. Open it from the project list.",
+      "saveFailed": "Could not save. The unfinished project does not appear in your project list.",
+      "saveUnknown": "Could not confirm whether the import was saved. Restart the app and check the project list before importing again.",
+      "encodingCheck": "Check that this reads correctly: {{text}}",
+      "skippedByAi": "AI judged it unrelated"
     },
     "tagMappingTitle": "Tag → CodexType Mapping",
     "tagMappingSubtitle": "Optionally map tags to CodexTypes. Tags without a mapping are kept as-is.",
@@ -2560,7 +2643,10 @@
         "approvalLostOnApply": "This relation was changed, so its approval was removed. Approve it again, then apply."
       },
       "relationCard": {
-        "directionality": { "directed": "Directed", "symmetric": "Symmetric" },
+        "directionality": {
+          "directed": "Directed",
+          "symmetric": "Symmetric"
+        },
         "unresolvedEndpoints": "Both endpoint Bindings are unresolved",
         "appliedReadonly": "Applied (read-only)",
         "approve": "Approve",
@@ -3989,7 +4075,8 @@
       "sourceChat": "Source chat: {{id}}",
       "sourceAi": "AI",
       "sourceHuman": "Human",
-      "sourceManual": "Manual"
+      "sourceManual": "Manual",
+      "sourceUnknown": "Unknown source"
     },
     "store": {
       "loadFailed": "Failed to load snippets",

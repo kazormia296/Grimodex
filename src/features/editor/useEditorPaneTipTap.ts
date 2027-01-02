@@ -1,3 +1,4 @@
+import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { useRef, useMemo } from "react";
 import { useEditor } from "@tiptap/react";
 import { getEditorExtensions } from "@/features/editor/extensions";
@@ -266,7 +267,7 @@ export function useEditorPaneTipTap({
             } = JSON.parse(snippetData) as {
               id: string;
               content: string;
-              source: "ai" | "human";
+              source: AuthorshipSource;
               originalContent: string | null;
               sourceChatMessageId?: string | null;
             };

@@ -2232,6 +2232,30 @@ fn stored_summary_form<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+/// A summary document whose every text is marked as written by the AI.
+fn is_ai_written_summary(value: &str) -> bool {
+    fn visit(node: &Value, texts: &mut usize) -> bool {
+        if node["type"] == "text" {
+            *texts += 1;
+            return node["marks"].as_array().is_some_and(|marks| {
+                let mut sources = marks
+                    .iter()
+                    .filter(|mark| mark["type"] == "authorship")
+                    .map(|mark| &mark["attrs"]["source"])
+                    .peekable();
+                sources.peek().is_some() && sources.all(|source| source == "ai")
+            });
+        }
+        node["content"]
+            .as_array()
+            .is_none_or(|children| children.iter().all(|child| visit(child, texts)))
+    }
+    let mut texts = 0;
+    is_summary_document(value)
+        && serde_json::from_str::<Value>(value).is_ok_and(|doc| visit(&doc, &mut texts))
+        && texts > 0
+}
+
 enum SummaryWriter {
     Ai,
     Unmarked,
@@ -2250,7 +2274,9 @@ impl SummaryWriter {
             return Ok(Self::Text);
         };
         anyhow::ensure!(
-            !(create && require_scan_staging)
+            // A staging import takes text. Its one document form is a summary
+            // the AI wrote, which must not be counted as the author's.
+            (!(create && require_scan_staging) || summary.is_some_and(is_ai_written_summary))
                 && context.authority_route != "interactive-agent-command"
                 && !is_renderer_replay(Some(context)),
             "summaryForm is not accepted for this write"

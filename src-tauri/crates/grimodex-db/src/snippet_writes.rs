@@ -58,6 +58,11 @@ pub struct SnippetCreatePayload {
     pub source_chat_message_id: Option<String>,
     #[serde(default)]
     pub canonical_payload: Option<Value>,
+    /// An import's write into its own unpublished project (see
+    /// `scan_staging_authority`). Not serialized when false, so the request
+    /// fingerprint of every other create is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_scan_staging: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -463,6 +468,13 @@ pub fn create(db: &Database, payload: SnippetCreatePayload) -> anyhow::Result<Va
             }
             validate_project_exists(conn, &payload.project_id)?;
             validate_scene(conn, &payload.project_id, payload.scene_id.as_deref())?;
+            if payload.require_scan_staging {
+                crate::scan_staging_authority::require_scan_staging(
+                    conn,
+                    &payload.project_id,
+                    &[("tree_nodes", payload.scene_id.as_deref())],
+                )?;
+            }
             validate_source_message(
                 conn,
                 &payload.project_id,
@@ -907,6 +919,7 @@ mod tests {
             scene_id: None,
             source_chat_message_id: None,
             canonical_payload: None,
+            require_scan_staging: false,
         }
     }
 

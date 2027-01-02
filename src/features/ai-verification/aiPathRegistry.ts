@@ -1084,7 +1084,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_role_classify",
-    note: "Generic import: head/middle/tail サンプルから resource semantic role を分類。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "Generic import: ファイルの先頭と末尾の見本から役割を分類。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_document_partition",
@@ -1100,7 +1100,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_document_partition",
-    note: "Generic import: blockId 一覧から manuscript partition proposal を生成。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "Generic import: 候補の行番号から原稿の章・場面の境界を選ぶ（本文は返さない）。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_custom_extract",
@@ -1116,7 +1116,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "contract",
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: generic_import_custom_extract",
-    note: "Generic import: GenericExtractionSchema に従い表データから構造化レコードを抽出。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+    note: "Generic import: 行番号付きの資料から Codex・ノート・スニペット等の候補を抽出。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "generic_import_record_reconcile",

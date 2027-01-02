@@ -515,6 +515,7 @@ fn repair_integrity_chains_from_a_canonical_snippet_feed_head() {
             scene_id: None,
             source_chat_message_id: Some("canonical-snippet-message".to_string()),
             canonical_payload: None,
+            require_scan_staging: false,
         },
     )
     .expect("canonical Snippet create with local source");

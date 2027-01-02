@@ -3,6 +3,7 @@
  * 断片の削除（`snippetStore.remove`）からごみ箱への退避と、エディタへ戻すまで。
  * 本文は JSON のほか、平文と保存済み HTML（中央の保存形式）がある。
  */
+import { originalContent } from "@/features/import/ai/aiImportContent";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -397,6 +398,12 @@ describe("戻した文字は、断片の source を保つ", () => {
       expect(new Set(result.sources)).toEqual(new Set([restored]));
     },
   );
+
+  it("取り込んだ断片（本文の印が unknown）は、列が human でも human で入れない", async () => {
+    await removeSnippet(originalContent(["台詞"], "text"), "human");
+    const result = restoredLines(enqueue.mock.calls[0]![0]);
+    expect(new Set(result.sources)).toEqual(new Set(["unknown"]));
+  });
 
   // 退避の中身は JSON の文字列で残るので、型の外の形も読み戻る。
   it.each([

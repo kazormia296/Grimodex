@@ -1,8 +1,9 @@
+import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import DiffMatchPatch from "diff-match-patch";
 
 export interface AttributedSegment {
   text: string;
-  source: "ai" | "human";
+  source: AuthorshipSource;
 }
 
 const dmp = new DiffMatchPatch();

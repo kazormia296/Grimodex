@@ -31,6 +31,7 @@ describe("英語の指示文の遅延読込", () => {
     const codexRelationClassify =
       await import("@/prompts/en/codexRelationClassify");
     const codexYomi = await import("@/prompts/en/codexYomi");
+    const genericImport = await import("@/prompts/en/genericImport");
     const chatSystem = await import("@/prompts/en/chatSystem");
     const agentControl = await import("@/prompts/en/agentControl");
 
@@ -70,6 +71,12 @@ describe("英語の指示文の遅延読込", () => {
         codexRelationClassify.buildRelationClassifyPromptEn,
       "codexYomi.buildYomiEstimationPrompt":
         codexYomi.buildYomiEstimationPromptEn,
+      "genericImport.buildRoleClassifyPrompt":
+        genericImport.buildImportRoleClassifyPromptEn,
+      "genericImport.buildPartitionPrompt":
+        genericImport.buildImportPartitionPromptEn,
+      "genericImport.buildExtractPrompt":
+        genericImport.buildImportExtractPromptEn,
     };
 
     const en = prompts.getPromptCatalog("en");

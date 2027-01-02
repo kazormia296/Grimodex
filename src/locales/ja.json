@@ -455,7 +455,8 @@
       "kakuyomu": "カクヨム",
       "markdown": "Markdown",
       "scan": "Grimodex Scan",
-      "novel": "AIのべりすと"
+      "novel": "AIのべりすと",
+      "ai": "AIで振り分け"
     },
     "target": {
       "label": "インポート先",
@@ -515,6 +516,88 @@
       "importButton": "Scanを新規プロジェクトへ取り込む",
       "success": "Scan取り込み完了: シーン {{scenes}} / Codex {{codex}} / 指摘 {{findings}}",
       "failed": "Scan取り込みに失敗しました。仮プロジェクトは破棄されました。"
+    },
+    "ai": {
+      "description": "ファイルやフォルダの内容をAIが読み取り、本文・Codex・ノート・スニペットに振り分けます。取り込む前に、送る内容と見つかった候補を確認できます。",
+      "dropzone": "ファイルまたはZIPをドロップ、またはクリックして選択",
+      "dropzoneHint": "テキスト、Markdown、HTML、JSON、CSV、TSV、またはそれらを入れたZIP",
+      "pickFolder": "フォルダを選ぶ",
+      "noFiles": "取り込めるファイルが見つかりませんでした。",
+      "readFailed": "ファイルを読み込めませんでした。",
+      "needsProject": "AIで解析するには、先に作品を開いてください。",
+      "policyOff": "この作品では、AIによる分析がオフになっています。",
+      "confirmTitle": "AIに送る内容",
+      "confirmSummary": "{{files}} 件のファイル、合計 {{chars}} 文字を、最大 {{sends}} 回に分けて送ります。",
+      "recipient": "送り先: {{recipient}}",
+      "confirmNote": "「解析を始める」を押すまで、何も送りません。ファイル名と本文の全体が送られることがあります。送りたくないファイルはチェックを外してください。失敗した部分を再試行すると、送る回数が増えます。",
+      "language": "作品の言語",
+      "languageJa": "日本語",
+      "languageEn": "英語",
+      "chars": "{{chars}} 文字",
+      "roleOf": "{{path}} の扱い",
+      "role": {
+        "auto": "AIが判定",
+        "manuscript": "本文",
+        "settings": "設定資料",
+        "notes": "構想・メモ",
+        "snippets": "断片",
+        "mixed": "いろいろ混在",
+        "ignore": "解析しない"
+      },
+      "skipped_one": "読み込まないファイル: {{count}} 件",
+      "skipped_other": "読み込まないファイル: {{count}} 件",
+      "skipReason": {
+        "unsupported": "対応していない形式です",
+        "unreadable": "文字コードを判別できません",
+        "empty": "中身がありません",
+        "too-large": "大きすぎます",
+        "zip-with-others": "ZIPは単独で選んでください"
+      },
+      "pickAgain": "選び直す",
+      "start": "解析を始める",
+      "stop": "中止",
+      "classifying": "ファイルの種類を判定しています",
+      "analyzingNote": "中止すると、残りは送りません。送信済みの分の返事は捨てます。",
+      "stoppedBySwitch": "作品またはワークスペースが切り替わったため、解析を中止しました。何も保存していません。",
+      "someFailed_one": "{{count}} か所を解析できませんでした。",
+      "someFailed_other": "{{count}} か所を解析できませんでした。",
+      "someFailedNote": "再試行すると、失敗した部分だけをもう一度送ります。",
+      "piece": {
+        "classify": "種類の判定",
+        "partition": "章と場面の区切り",
+        "extract": "項目の抽出"
+      },
+      "invalidReply": "AIの返事を読み取れませんでした",
+      "notSent": "送信しませんでした",
+      "retry": "失敗した部分を再試行",
+      "continueWithout": "このまま候補を見る",
+      "discard": "破棄",
+      "projectTitle": "作品名",
+      "defaultTitle": "取り込んだ作品",
+      "reviewNote": "チェックした項目だけを、新しい作品に保存します。本文やメモの文字は元のファイルのままです。「AI」の印がある説明だけをAIが書きました。",
+      "kind": {
+        "scenes": "本文",
+        "codex": "Codex",
+        "notes": "ノート",
+        "snippets": "スニペット"
+      },
+      "selectedCount": "{{total}} 件中 {{count}} 件",
+      "include": "「{{title}}」を取り込む",
+      "titleOf": "「{{title}}」の名前",
+      "typeOf": "「{{title}}」の種別",
+      "source": "{{path}}（{{start}}〜{{end}} 行）",
+      "aliases": "別名: {{aliases}}",
+      "aiWritten": "AI",
+      "wholeFile": "ファイル全体（未抽出 {{chars}} 文字）",
+      "untitledScene": "場面 {{number}}",
+      "notesFolder": "取り込んだノート",
+      "save": "{{count}} 件を新しい作品に取り込む",
+      "saved": "取り込みました: 本文 {{scenes}} / Codex {{codex}} / ノート {{notes}} / スニペット {{snippets}}",
+      "savedNotOpened": "保存しましたが、作品を開けませんでした。作品の一覧から開いてください。",
+      "saveFailed": "保存できませんでした。作りかけの作品は一覧に出ません。",
+      "saveUnknown": "保存の結果を確かめられませんでした。アプリを再起動して作品の一覧を見て、必要なら取り込み直してください。",
+      "encodingCheck": "文字化けしていないか確認してください: {{text}}",
+      "skippedByAi": "AIが作品外と判定"
     },
     "tagMappingTitle": "タグ → CodexType マッピング",
     "tagMappingSubtitle": "タグをCodexTypeとして使用する場合は設定してください。設定しないタグはそのまま残ります。",
@@ -2546,7 +2629,10 @@
         "approvalLostOnApply": "内容を直したため、この関係の承認が外れています。承認し直してから、もう一度適用してください"
       },
       "relationCard": {
-        "directionality": { "directed": "一方向", "symmetric": "双方向" },
+        "directionality": {
+          "directed": "一方向",
+          "symmetric": "双方向"
+        },
         "unresolvedEndpoints": "両端 Binding 未解決",
         "appliedReadonly": "適用済み（編集不可）",
         "approve": "承認",
@@ -3956,7 +4042,8 @@
       "sourceChat": "抽出元チャット: {{id}}",
       "sourceAi": "AI",
       "sourceHuman": "人手",
-      "sourceManual": "手動"
+      "sourceManual": "手動",
+      "sourceUnknown": "出どころ不明"
     },
     "store": {
       "loadFailed": "スニペットの読み込みに失敗しました",
