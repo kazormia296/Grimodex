@@ -1774,6 +1774,7 @@
       "donePartial": "完了（一部シーン失敗）— 指摘 {{count}} 件",
       "cached": "キャッシュから再利用 — 前回から内容が変わっていないため送信していません",
       "failed": "失敗: {{error}}",
+      "sendDeadlineExceeded": "AI の返事が 30 分以内に終わらなかったため、打ち切りました",
       "abort": "中止",
       "aborting": "中止中…",
       "abortFailed": "中止要求に失敗しました",

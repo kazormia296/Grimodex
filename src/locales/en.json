@@ -1788,6 +1788,7 @@
       "donePartial": "Done with some scene failures — {{count}} findings",
       "cached": "Reused cached result — nothing has changed since the last run",
       "failed": "Failed: {{error}}",
+      "sendDeadlineExceeded": "Stopped because the AI didn't finish replying within 30 minutes.",
       "abort": "Abort",
       "aborting": "Aborting…",
       "abortFailed": "Failed to request abort",
