@@ -806,6 +806,36 @@ describe("persistSceneBody — DB-native scene", () => {
     );
   });
 
+  it("項目と指紋の読み取りを同時に始める", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    let reply!: () => void;
+    h.listCodexMatchTargets.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = () => resolve(h.state.codexEntries);
+        }),
+    );
+    h.state.fingerprint = "before";
+    try {
+      await persistSceneBody("scene-1", fakeDoc);
+      await vi.waitFor(() =>
+        expect(h.listCodexMatchTargets).toHaveBeenCalledOnce(),
+      );
+      h.state.fingerprint = "later";
+      reply();
+      await vi.waitFor(() =>
+        expect(h.recordBodyMentionScans).toHaveBeenCalledOnce(),
+      );
+    } finally {
+      h.state.fingerprint = "fingerprint";
+    }
+    expect(h.recordBodyMentionScans).toHaveBeenCalledWith(
+      "proj-1",
+      "before",
+      expect.any(Array),
+    );
+  });
+
   it("does not mark a scene as scanned when its text cannot be matched", async () => {
     h.state.codexEntries = [{ id: "codex-1" }];
     h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);

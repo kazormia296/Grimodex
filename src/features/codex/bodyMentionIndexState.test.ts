@@ -117,6 +117,25 @@ describe("body mention index state", () => {
     }
   });
 
+  it("項目の読みを渡すと、その返事より前の世代で指紋を作る", async () => {
+    const key = "internal.codex.bodyMentionGeneration";
+    await db
+      .insert(projectSettings)
+      .values({ projectId: PROJECT_ID, key, value: "first" });
+    let reply!: () => void;
+    const reading = new Promise<typeof entries>((resolve) => {
+      reply = () => resolve(entries);
+    });
+    const fingerprint = readBodyMentionFingerprint(PROJECT_ID, reading);
+    await db
+      .update(projectSettings)
+      .set({ value: "second" })
+      .where(eq(projectSettings.key, key));
+    reply();
+
+    expect(await fingerprint).toBe(await matcherHash(entries, "first"));
+  });
+
   it("does not accept an eighty-percent partial scan as complete", async () => {
     for (let i = 1; i <= 5; i += 1) await insertScene(`scene-${i}`);
 

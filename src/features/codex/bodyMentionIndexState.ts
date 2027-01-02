@@ -110,15 +110,17 @@ async function loadState(
 /**
  * 走査の前提（項目の組と、項目を入れ直した世代）の指紋。本文を走査する前に読み、
  * 印を書く時に渡す。走査の途中で項目が入れ直されたら、その印は今の指紋と合わない。
+ * 項目の読みの Promise を渡すと、その返事を待たずに世代を読み始める。
  */
 export async function readBodyMentionFingerprint(
   projectId: string,
-  entries: readonly CodexMatchTarget[],
+  entries: readonly CodexMatchTarget[] | Promise<readonly CodexMatchTarget[]>,
 ): Promise<string> {
-  return matcherHash(
+  const [targets, generation] = await Promise.all([
     entries,
-    await readSetting(projectId, BODY_MENTION_GENERATION_KEY),
-  );
+    readSetting(projectId, BODY_MENTION_GENERATION_KEY),
+  ]);
+  return matcherHash(targets, generation);
 }
 
 async function saveState(
