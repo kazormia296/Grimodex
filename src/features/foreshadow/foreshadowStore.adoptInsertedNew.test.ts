@@ -72,6 +72,10 @@ vi.mock("@/lib/editorAnalysisScheduler", async (original) => ({
   ...(await original<object>()),
   scheduleEditorAnalysisTask: vi.fn(),
 }));
+vi.mock("@/features/codex/api", async (original) => ({
+  ...(await original<object>()),
+  listCodexMatchTargets: vi.fn().mockResolvedValue([]),
+}));
 vi.mock("@/features/semantic-search/sceneIndexAfterSave", () => ({
   scheduleCommittedSceneIndex: vi.fn(),
 }));
@@ -112,6 +116,7 @@ vi.mock("i18next", () => ({
   default: { t: (key: string, fallback: string) => fallback ?? key },
 }));
 
+import "@/features/editor/persistSceneBody";
 import { toast } from "sonner";
 import {
   useForeshadowStore,
@@ -123,11 +128,13 @@ import { createBodyTestEditor } from "./foreshadowBody.testSupport";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 
 const history = () => useGlobalHistoryStore.getState();
 let unsubscribe: () => void;
 beforeEach(() => {
   publishCurrentProjectId("p-1");
+  useTreeStore.setState({ projectId: "p-1" });
   const editor = createBodyTestEditor();
   editorRef.current = editor;
   history().clear();
@@ -277,7 +284,10 @@ describe("adoptInsertedNewSetup", () => {
     editor
       .chain()
       .selectAll()
-      .setMark("authorship", { source: "human" })
+      .setMark("authorship", {
+        source: "human",
+        timestamp: "2026-01-01T00:00:00Z",
+      })
       .setTextSelection(2)
       .run();
     const end = 2 + INSERTED_NEW_CANDIDATE.suggestedText.length;
@@ -364,6 +374,24 @@ describe("adoptInsertedNewSetup", () => {
 
     const results = useForeshadowStore.getState().proposeResults["f-1"] ?? [];
     expect(results).toHaveLength(0);
+  });
+
+  it("送信前に作品が切り替わったら、元に戻っても発行せず設置も消さない", async () => {
+    const allowed: boolean[] = [];
+    invokeMock.mockImplementation(async (cmd, _args, guard) => {
+      if (cmd !== "save_scene_body_bundle") return;
+      publishCurrentProjectId("p-2");
+      allowed.push(guard.allow());
+      publishCurrentProjectId("p-1");
+      allowed.push(guard.allow());
+      return guard.cancelledValue;
+    });
+    await adopt();
+    expect(allowed).toEqual([false, false]);
+    expect(readScene).toHaveBeenCalledTimes(1);
+    expect(mockDeleteSetup).not.toHaveBeenCalled();
+    expect(mockCreateRevision).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith("採用に失敗しました");
   });
 
   it("準備の直後に版が進んだら設置を作らない", async () => {

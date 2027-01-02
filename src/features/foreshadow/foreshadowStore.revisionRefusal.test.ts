@@ -97,6 +97,8 @@ vi.mock("drizzle-orm", () => ({
 }));
 
 import { toast } from "sonner";
+import { persistSceneBody } from "@/features/editor/persistSceneBody";
+import { setForeshadowBodyWriter } from "./authoritativeRows";
 import { useForeshadowStore } from "./foreshadowStore";
 import { createBodyTestEditor } from "./foreshadowBody.testSupport";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
@@ -105,6 +107,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 let unsubscribe: () => void;
 beforeEach(() => {
   publishCurrentProjectId("p-1");
+  setForeshadowBodyWriter(persistSceneBody);
   const editor = createBodyTestEditor();
   editorRef.current = editor;
   unsubscribe = onSceneVersionHandoff(

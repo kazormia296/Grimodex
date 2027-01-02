@@ -2066,6 +2066,9 @@ describe("伏線の本文保存と版の引継ぎ", () => {
         }
         if (command === "db_execute") {
           const { sql } = args as { sql: string };
+          if (sql.startsWith('select "version" from "tree_nodes"')) {
+            return { ok: true, value: { rows: [{ version: row.version }] } };
+          }
           if (
             sql.includes('from "tree_nodes" where "tree_nodes"."id" = ?') &&
             sql.startsWith('select "id",')

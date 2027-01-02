@@ -26,7 +26,10 @@ import {
   getSceneForeshadowBaseVersions,
   saveForeshadowAnchors,
 } from "@/features/foreshadow/saveAnchors";
-import { publishAuthoritativeForeshadowRows } from "@/features/foreshadow/foreshadowStore";
+import {
+  publishAuthoritativeForeshadowRows,
+  setForeshadowBodyWriter,
+} from "@/features/foreshadow/authoritativeRows";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { saveAnnotationAnchors } from "@/features/post-effect/syncAnnotations";
 import { extractBeatMentions } from "@/features/editor/beat/extractBeatMentions";
@@ -955,3 +958,5 @@ export async function persistSceneBody(
     ...(removedForeshadowMarks && { removedForeshadowMarks }),
   };
 }
+
+setForeshadowBodyWriter(persistSceneBody);

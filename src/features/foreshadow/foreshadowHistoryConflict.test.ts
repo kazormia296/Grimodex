@@ -145,9 +145,10 @@ vi.mock("./foreshadowSceneBody", () => ({
   })),
   assertSceneVersionCurrent: vi.fn(),
   insertForeshadowText: vi.fn(() => ({})),
-  writeForeshadowBody: vi.fn(async () => {
+  writeInsertedBody: vi.fn(async (_body, _before, change) => {
+    publishAuthoritativeForeshadowRows([change.row ?? change.deleted]);
     await h.saveSceneContent();
-    return { version: 2 };
+    return { version: 2, after: {} };
   }),
   writePayoffBody: vi.fn(async () => {}),
 }));

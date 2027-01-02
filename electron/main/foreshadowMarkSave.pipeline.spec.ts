@@ -487,6 +487,7 @@ it.each([
     extensions: [...extensions!, AuthorshipMark],
     content: before.toJSON(),
   });
+  const bodySchema = editor.schema;
   editor.commands.setTextSelection(1);
   const { useEditorStore } = await renderer("@/features/editor/editorStore");
   const { useTreeStore } = await renderer("@/features/tree/treeStore");
@@ -567,7 +568,7 @@ it.each([
       "SELECT content FROM tree_nodes WHERE id = ?",
       [id],
     );
-    const stored = editor.schema.nodeFromJSON(JSON.parse(content));
+    const stored = bodySchema.nodeFromJSON(JSON.parse(content));
     expect(stored.textContent).toBe(
       (inserted ? "追加" : "") + before.textContent,
     );
