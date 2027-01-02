@@ -453,20 +453,21 @@ pub(crate) fn parent_payoff_values(
 }
 
 /// 親の回収の値が変わった時、移行で作った写しの legacy-payoff 行を消す。
-/// 結びの付いた行（foreshadow_setup_payoff_links）は対象にしない。id が完全に一致する行だけに触る。
+/// 復元を繰り返しても写しの番号は元のまま。結びのある行と別の伏線の行には触れない。
 pub(crate) fn drop_legacy_payoff_row(conn: &Connection, foreshadow_id: &str) -> anyhow::Result<()> {
-    let legacy_id = format!("legacy-payoff:{foreshadow_id}");
-    let linked: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM foreshadow_setup_payoff_links WHERE payoff_id = ?1",
-        params![legacy_id],
-        |row| row.get(0),
-    )?;
-    if linked > 0 {
-        return Ok(());
-    }
     conn.execute(
-        "DELETE FROM foreshadow_payoffs WHERE id = ?1 AND foreshadow_id = ?2",
-        params![legacy_id, foreshadow_id],
+        "DELETE FROM foreshadow_payoffs WHERE foreshadow_id = ?1
+           AND id IN (
+             WITH RECURSIVE originals(id, project_id) AS (
+               SELECT id, project_id FROM foreshadows WHERE id=?1 UNION
+               SELECT m.original_id, m.project_id FROM trash_restored_ids m
+                 JOIN originals o ON m.new_id=o.id AND m.project_id=o.project_id
+                WHERE m.kind='foreshadow'
+             ) SELECT 'legacy-payoff:' || id FROM originals
+           )
+           AND NOT EXISTS (SELECT 1 FROM foreshadow_setup_payoff_links
+                            WHERE payoff_id = foreshadow_payoffs.id)",
+        [foreshadow_id],
     )?;
     Ok(())
 }

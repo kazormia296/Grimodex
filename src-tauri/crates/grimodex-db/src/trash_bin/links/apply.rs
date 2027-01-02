@@ -686,6 +686,12 @@ impl Owner<'_> {
                 if let Some(reason) = self.peer("tree_nodes", scene)? {
                     return Ok(Some(reason));
                 }
+                if name == "payoffs"
+                    && row["isPrimary"] == 1
+                    && history::payoff_released(conn, project, id, None)?
+                {
+                    return Ok(Some(NOT_RESTORED));
+                }
                 let mut child = row.clone();
                 let now = Utc::now().timestamp_millis();
                 child["foreshadowId"] = json!(id);

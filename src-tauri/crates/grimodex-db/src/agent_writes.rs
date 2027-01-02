@@ -7011,6 +7011,29 @@ fn replay_foreshadow_delete_in_tx(
     let snapshot: Value = serde_json::from_str(raw)?;
     match direction {
         "undo" => {
+            // 復元先の子は元の番号を保つ。親を作る前に、この削除の取り消しだけを断る。
+            for (field, table) in [
+                ("setups", "foreshadow_setups"),
+                ("payoffs", "foreshadow_payoffs"),
+            ] {
+                let Some(children) = snapshot[field].as_array() else {
+                    continue;
+                };
+                let mut moved = conn.prepare(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table} c JOIN foreshadows f ON f.id=c.foreshadow_id
+                      WHERE c.id=?1 AND c.foreshadow_id<>?2 AND f.project_id=?3)"
+                ))?;
+                for child in children {
+                    if let Some(id) = child["id"].as_str() {
+                        let conflict: bool =
+                            moved.query_row([id, &row.entity_id, project_id], |r| r.get(0))?;
+                        anyhow::ensure!(
+                            !conflict,
+                            "foreshadow version conflict during journal restore"
+                        );
+                    }
+                }
+            }
             let now = chrono::Utc::now().to_rfc3339();
             let replay_version = crate::narrative_extraction::reapply_created_snapshot(
                 conn,
