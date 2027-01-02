@@ -222,6 +222,8 @@ async function productRequest(
     "toolChoice",
     "effort",
     "thinking",
+    "systemCacheSegments",
+    "systemVolatileTail",
   ])
     expect(args[key] ?? null, key).toBeNull();
   const reasoning = lunaWire.find(
