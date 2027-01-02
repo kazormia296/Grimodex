@@ -88,9 +88,23 @@ const proposal = {
 };
 const strength = {
   setupId: "setup-1",
+  sceneId: "scene-1",
   foreshadowIntent: "鍵が終盤の文箱に対応することの伏線",
-  setupExcerpt:
-    "落とし物の鍵を朱音は帳場へ届けそびれ、返却期限の札ごと筆箱に入れて帰った。",
+  content: JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "落とし物の鍵を朱音は帳場へ届けそびれ、返却期限の札ごと筆箱に入れて帰った。",
+            marks: [{ type: "foreshadowSetup", attrs: { setupId: "setup-1" } }],
+          },
+        ],
+      },
+    ],
+  }),
 };
 const plotScenes = [
   {

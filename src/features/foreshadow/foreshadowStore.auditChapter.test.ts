@@ -1,15 +1,19 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginNoteExclusion } from "@/features/tree/noteAiVisibility";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { publishTreeNodeMutation } from "@/lib/treeNodeMutationRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useForeshadowStore } from "./foreshadowStore";
 import { normalizeForeshadowRow } from "./normalizeForeshadowRow";
 
 const h = vi.hoisted(() => ({
   placements: vi.fn(),
+  save: vi.fn(),
+  bodies: vi.fn(),
+  mentioned: vi.fn(),
   project: vi.fn(),
   send: vi.fn(),
   codex: vi.fn(),
@@ -20,11 +24,12 @@ vi.mock("@/db/client", async () => {
   return { db: createCoreReadDb(h.placements) };
 });
 vi.mock("@/features/tree/api", () => ({
-  loadSceneContents: async () => new Map([["scene", "監査対象の本文"]]),
+  loadSceneContents: h.bodies,
 }));
+vi.mock("@/features/editor/editorSaveRegistry", () => ({ saveScene: h.save }));
 vi.mock("@/features/project/api", () => ({ getProject: h.project }));
 vi.mock("@/features/codex/rustMatcher", () => ({
-  findMentionedEntriesAsync: async () => [],
+  findMentionedEntriesAsync: h.mentioned,
 }));
 vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   visibleCodexForAi: h.codex,
@@ -63,6 +68,7 @@ beforeEach(() => {
   setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 1 });
   useTreeStore.setState({
     projectId: "p",
+    activeSceneId: undefined,
     nodes: [
       { id: "scene", nodeType: "scene", parentId: "chapter", title: "場面" },
       { id: "note", nodeType: "note", contextMode: "mentioned" },
@@ -76,6 +82,10 @@ beforeEach(() => {
   useForeshadowStore.setState({ items: [item("visible")] });
   h.placements.mockReset().mockResolvedValue({ rows: [visible] });
   h.project.mockReset().mockResolvedValue(null);
+  h.bodies
+    .mockReset()
+    .mockResolvedValue(new Map([["scene", "監査対象の本文"]]));
+  h.mentioned.mockReset().mockResolvedValue([]);
   h.codex.mockImplementation(async (ids) => ({
     ids,
     suppressed: [],
@@ -116,6 +126,192 @@ it("全件が除外でも既存伏線を (なし) として監査する", async 
   h.placements.mockResolvedValue({ rows: [hidden] });
   await audit();
   expect(prompt()).toContain("[既存登録済み伏線（除外リスト）]\n(なし)");
+});
+
+it("編集中の除外ノートの保存で更新時刻が進んでも監査できる", async () => {
+  const saved = "2027-01-02T00:00:00.000Z";
+  useTreeStore.setState(({ nodes }) => ({
+    activeSceneId: "other",
+    nodes: nodes.map((n) => ({
+      ...n,
+      projectId: "p",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+    })),
+  }));
+  h.save.mockImplementationOnce(async () =>
+    publishTreeNodeMutation({
+      workspacePath: "workspace",
+      workspaceOpenRevision: 1,
+      projectId: "p",
+      nodeId: "other",
+      updatedAt: saved,
+    }),
+  );
+  await audit();
+  expect(h.save).toHaveBeenCalledExactlyOnceWith("other");
+  expect(
+    useTreeStore.getState().nodes.find((n) => n.id === "other")?.updatedAt,
+  ).toBe(saved);
+  expect(prompt()).toContain("id=visible");
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+describe("本文中のビート", () => {
+  const marks = [{ type: "foreshadowSetup", attrs: { setupId: "s" } }];
+  const beat = {
+    type: "sceneBeat",
+    content: [
+      { type: "text", text: "構成" },
+      { type: "text", text: "メモ", marks },
+    ],
+  };
+  const body = (...content: unknown[]) =>
+    new Map([["scene", JSON.stringify({ type: "doc", content })]]);
+
+  it("構成メモは渡さず、生成した本文と、ビートの中だけに Setup がある既存の伏線は渡す", async () => {
+    h.bodies.mockResolvedValue(
+      body(beat, {
+        type: "generatedProseBlock",
+        content: [
+          beat,
+          { type: "paragraph", content: [{ type: "text", text: "生成文" }] },
+        ],
+      }),
+    );
+    await audit();
+    expect(prompt()).toContain("order=0 ---\n生成文");
+    expect(prompt()).not.toContain("構成");
+    expect(prompt()).toContain("id=visible, title=残す題, intent=残す意図");
+    expect(h.mentioned.mock.calls[0][0]).not.toContain("構成");
+  });
+
+  it("章の本文がビートだけなら、空の章と同じに送らない", async () => {
+    h.bodies.mockResolvedValue(body(beat));
+    await audit();
+    expect(h.send).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useForeshadowStore.getState().auditResults.chapter).toEqual([]);
+  });
+
+  describe("旧形式の HTML の本文", () => {
+    const broken = '<div data-type="scene-beat">構成メモ<p>壊れた本文</p>';
+    const scene = (id: string, title: string, sortOrder: string) => ({
+      id,
+      parentId: "chapter",
+      nodeType: "scene" as const,
+      title,
+      sortOrder,
+    });
+    const unreadable = () =>
+      useForeshadowStore.getState().auditUnreadableScenes.chapter;
+
+    beforeEach(() => {
+      useTreeStore.setState({
+        nodes: [
+          scene("scene", "場面名", "a"),
+          scene("broken", "壊れた場面名", "b"),
+        ] as never,
+      });
+    });
+
+    it("ビートを渡さず、本文だけを渡す", async () => {
+      h.bodies.mockResolvedValue(
+        new Map([
+          [
+            "scene",
+            '<p>前の文</p><div class="scene-beat" data-type="scene-beat">構成メモ</div><p>後の文</p>',
+          ],
+        ]),
+      );
+      await audit();
+      expect(prompt()).toContain("前の文\n後の文");
+      expect(prompt()).not.toContain("構成メモ");
+      expect(h.mentioned.mock.calls[0][0]).not.toContain("構成メモ");
+      expect(unreadable()).toEqual([]);
+    });
+
+    it("読み取れない場面だけを渡さず、0 件でも名前を残し、直した後の監査で消す", async () => {
+      h.bodies.mockResolvedValue(
+        new Map([
+          ["scene", "<p>読める本文</p>"],
+          ["broken", broken],
+        ]),
+      );
+      await audit();
+      expect(prompt()).toContain("読める本文");
+      for (const text of ["構成メモ", "壊れた本文", "壊れた場面名", "broken"])
+        expect(prompt()).not.toContain(text);
+      expect(unreadable()).toEqual(["壊れた場面名"]);
+      expect(toast.error).not.toHaveBeenCalled();
+
+      h.bodies.mockResolvedValue(new Map([["broken", "<p>直した本文</p>"]]));
+      await audit();
+      expect(unreadable()).toEqual([]);
+    });
+
+    it.each([
+      ["どの場面でも見せられる", null, true],
+      ["読み取れない場面でだけ見せられない", "broken", false],
+    ])(
+      "項目の名前は、渡さない場面も含めて見せてよいかを決める: %s",
+      async (_, hiddenAt, shown) => {
+        const mention =
+          '意図<span data-type="mention" data-id="entry">@旧名</span>';
+        useForeshadowStore.setState({
+          items: [item("visible", "題", mention)],
+        });
+        useCodexStore.setState({
+          entries: [{ id: "entry", name: "言及の現名", summary: "項目の概要" }],
+        } as never);
+        h.mentioned.mockImplementation(async (_text, entries) => entries);
+        h.codex.mockImplementation(async (ids, { sceneId }) => ({
+          ids: sceneId === hiddenAt ? [] : ids,
+          suppressed: [],
+          summaries: new Map(),
+        }));
+        h.bodies.mockResolvedValue(
+          new Map([
+            ["scene", "<p>読める本文</p>"],
+            ["broken", broken],
+          ]),
+        );
+        await audit();
+        const text = prompt();
+        expect(text.includes("intent=意図@言及の現名")).toBe(shown);
+        expect(text.includes("- 言及の現名: 項目の概要")).toBe(shown);
+        expect(text.includes("言及の現名")).toBe(shown);
+      },
+    );
+
+    it("作品を替えると、確認していない場面の名前を消す", async () => {
+      h.bodies.mockResolvedValue(new Map([["scene", broken]]));
+      await audit();
+      expect(unreadable()).toEqual(["場面名"]);
+      useForeshadowStore.getState().resetForProject();
+      expect(unreadable()).toBeUndefined();
+    });
+
+    it("全部の場面を読み取れなければ送らず、名前だけを残す", async () => {
+      h.bodies.mockResolvedValue(
+        new Map([
+          ["scene", broken],
+          ["broken", broken],
+        ]),
+      );
+      await audit();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(unreadable()).toEqual(["場面名", "壊れた場面名"]);
+    });
+
+    it("本文の読み込みの失敗は、読み取れない場面にしない", async () => {
+      h.bodies.mockRejectedValue(new Error("read failed"));
+      await audit();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledOnce();
+      expect(unreadable()).toBeUndefined();
+    });
+  });
 });
 
 it("判定を読めなければ送らず、監査の失敗を通知して実行中の印を外す", async () => {

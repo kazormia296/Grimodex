@@ -24,6 +24,7 @@ export interface AiEvalRoute {
   requestMatch?: Readonly<
     Record<string, typeof matched | ReturnType<typeof excluded>>
   >;
+  proofRef?: string;
   note: string;
 }
 
@@ -258,9 +259,12 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
     sourceRef: "scripts/quality/identity-review-load/run-measure-b.mjs",
     via: "scripts/quality/identity-review-load/launcher-common.mjs",
     pathIds: ["codex_judgment"],
-    route: "product-direct",
+    route: "mastra",
     followsProduct: "must-switch",
-    note: "製品の Codex 候補判定を起動し、名簿による負荷を測る。",
+    proofRef: "scripts/quality/identity-review-load/run-measure-b.test.mjs",
+    proof:
+      "Codex 候補判定の送信ごとに Mastra の実往復を照合し、途中の直送も拒む",
+    note: "製品の Codex 候補判定を起動し、送信ごとに Mastra の往復を照合する。",
   },
   {
     sourceRef: "scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs",

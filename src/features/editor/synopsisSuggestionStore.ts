@@ -19,7 +19,6 @@ import {
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 
 interface Proposal {
   toastId: string;
@@ -86,6 +85,8 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
       if (!node || node.projectId !== owner.projectId) return;
       let hidden = false;
       try {
+        // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+        const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
         const rawContent = await loadSceneContent(id);
         const content = prosemirrorToSceneText(rawContent);
         if (!content?.trim()) {

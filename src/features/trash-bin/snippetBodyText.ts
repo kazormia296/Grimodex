@@ -17,7 +17,7 @@ import {
   codexMentionText,
   isCodexMentionAttrs,
 } from "@/features/codex/context/codexMentionText";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import { registerSnippetBodyReader } from "./snippetBodyReader";
 
 export function snippetBodyText(raw: string | null | undefined): string {

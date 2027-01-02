@@ -37,6 +37,50 @@
       {"type":"paragraph","content":[{"type":"text","text":"z"}]}
     ]}
   },
+  "blocks": {
+    "input": {"type":"doc","content":[
+      {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"abcdef"}]},
+      {"type":"blockquote","content":[{"type":"bulletList","content":[
+        {"type":"listItem","content":[{"type":"paragraph"}]},
+        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"😀"}]}]}
+      ]}]},
+      {"type":"horizontalRule"},
+      {"type":"paragraph","content":[{"type":"text","text":"Z"}]}
+    ]},
+    "rows": [{"from":0,"to":9,"source":"ai"}],
+    "outcomes": ["New"],
+    "candidate": {"type":"doc","content":[
+      {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"abcdef","marks":[{"type":"authorship","attrs":{"source":"ai","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]}]},
+      {"type":"blockquote","content":[{"type":"bulletList","content":[
+        {"type":"listItem","content":[{"type":"paragraph"}]},
+        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"😀","marks":[{"type":"authorship","attrs":{"source":"ai","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]}]}]}
+      ]}]},
+      {"type":"horizontalRule"},
+      {"type":"paragraph","content":[{"type":"text","text":"Z","marks":[{"type":"authorship","attrs":{"source":"ai","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]}]}
+    ]}
+  },
+  "after-rule": {
+    "input": {"type":"doc","content":[
+      {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"abcdef"}]},
+      {"type":"blockquote","content":[{"type":"bulletList","content":[
+        {"type":"listItem","content":[{"type":"paragraph"}]},
+        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"😀"}]}]}
+      ]}]},
+      {"type":"horizontalRule"},
+      {"type":"paragraph","content":[{"type":"text","text":"Z"}]}
+    ]},
+    "rows": [{"from":8,"to":9,"source":"ai"}],
+    "outcomes": ["New"],
+    "candidate": {"type":"doc","content":[
+      {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"abcdef"}]},
+      {"type":"blockquote","content":[{"type":"bulletList","content":[
+        {"type":"listItem","content":[{"type":"paragraph"}]},
+        {"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"😀"}]}]}
+      ]}]},
+      {"type":"horizontalRule"},
+      {"type":"paragraph","content":[{"type":"text","text":"Z","marks":[{"type":"authorship","attrs":{"source":"ai","timestamp":null,"model":null,"chatMessageId":null,"traceId":null,"toolName":null,"toolVersion":null,"manualOverride":false,"originalLength":null}}]}]}
+    ]}
+  },
   "basic": {
     "input": {"type":"doc","content":[{"type":"paragraph","content":[
       {"type":"text","text":"ab"},{"type":"text","text":"X","marks":[{"type":"code"}]},{"type":"text","text":"cdZ"}

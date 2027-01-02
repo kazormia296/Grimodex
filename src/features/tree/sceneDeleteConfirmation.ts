@@ -1,5 +1,5 @@
 import type { JSONContent } from "@tiptap/core";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 
 export function hasSceneDeleteContent(
   charCount: number,

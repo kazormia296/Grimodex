@@ -5,7 +5,7 @@
  */
 import { isStoredBodyHtml } from "@/../electron/shared/readDomain/lib/storedBodyHtml";
 import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 
 export type SnippetBodyReader = (raw: string | null | undefined) => string;
 

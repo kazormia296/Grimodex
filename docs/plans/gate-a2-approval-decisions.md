@@ -118,7 +118,7 @@ legacy の送信（`send_agent_message`）で、応答の記録が成功した�
 
 3-4① の呼び手による `main.cjs` の増分は 84,230 byte（4,345,932 → 4,430,162、gzip -9 で +16,977）。外部の依存は足していない。増えるのは呼び手と、main の対象の読み口・承認カードの builder（旗は閉じたままだが、bundler は定数を畳まないので取り込まれる）。
 
-追記（2026-12-09）：この呼び手は年表の列挙 3 つを schema の module から読んでいて、bundle に既にある drizzle-orm と temporal-polyfill が main の起動時の読み込みに入っていた（`mastraTurnOwner.bundle.test.ts` が落ちる。「外部の依存は足していない」は、起動時の読み込みについては誤りだった）。列挙の値を `agentApprovalEventPreview.ts` に写し、元の定義との一致を `agentApprovalEventPreview.test.ts` で固定した。直した後は、起動時の読み込みから禁止の依存へ入る静的な辺は無い。
+追記（2026-12-09）：この呼び手は年表の列挙 3 つを schema の module から読んでいて、bundle に既にある drizzle-orm と temporal-polyfill が main の起動時の読み込みに入っていた（`mastraTurnOwner.bundle.test.ts` が落ちる。「外部の依存は足していない」は、起動時の読み込みについては誤りだった）。列挙の値を `electron/shared/chronicleEventValues.ts` に置き、schema の定義との一致を `chronicleEventValues.test.ts` で固定した（2027-01-02 に、書き込みの引数の検査と共有する置き場へ移した）。直した後は、起動時の読み込みから禁止の依存へ入る静的な辺は無い。
 
 ### legacy の旧い発行の停止と、交換由来の許可の必須（A2 の実接続 3-4②）
 

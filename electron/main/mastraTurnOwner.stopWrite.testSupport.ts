@@ -61,6 +61,12 @@ export const records = writes.map(({ id, name, input }, i) => {
   };
 });
 
+export const agentEventCreateInput = {
+  title: "A",
+  startTime: 1,
+  startGranularity: "day",
+};
+
 interface FixtureCall {
   id: string;
   name: MastraAgentTurnStartRequest["tools"][number];
@@ -77,6 +83,7 @@ export function fixture(
       | "memoryOwner"
       | "memoryRunRecorder"
       | "loadRuntime"
+      | "loadReadBindings"
       | "approval"
       | "sendQuestion"
     >
@@ -170,6 +177,7 @@ export function fixture(
       );
     },
     agentForeshadowCreate: writer,
+    agentEventCreate: writer,
   } as unknown as NapiBackendLike;
   const issueWriteCapabilities = vi.fn<
     NonNullable<MastraTurnOwnerOptions["issueWriteCapabilities"]>

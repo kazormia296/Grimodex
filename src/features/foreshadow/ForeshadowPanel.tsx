@@ -177,7 +177,7 @@ function SetupRow({
           type="button"
           data-testid={`foreshadow-setup-evaluate-${setup.id}`}
           onClick={() => onEvaluate(setup)}
-          disabled={isEvaluating}
+          disabled={setup.isOrphan || isEvaluating}
           className={`${setup.isOrphan ? "ml-auto " : ""}flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50`}
           title={t("foreshadow.evaluate.button", "AI評価")}
         >
@@ -757,14 +757,7 @@ export function ForeshadowPanel() {
                           setup={setup}
                           evaluatingSetupIds={evaluatingSetupIds}
                           codexLinkDirtyAt={item.codexLinkDirtyAt}
-                          onEvaluate={(s) =>
-                            void evaluateSetup(
-                              s.id,
-                              item.id,
-                              "",
-                              item.intent ?? "",
-                            )
-                          }
+                          onEvaluate={(s) => void evaluateSetup(s.id, item.id)}
                           onReanchor={() =>
                             void reanchorSetup(setup.id, item.id)
                           }

@@ -50,23 +50,22 @@ fn rows<'a>(case: &'a Value, key: &'static str) -> Vec<LegacyRow<'a>> {
 #[test]
 fn exact_candidates_and_outcomes_for_each_storage_field() {
     let cases = cases();
-    assert_eq!(cases.as_object().unwrap().len(), 2);
+    assert_eq!(cases.as_object().unwrap().len(), 4);
     for (name, field, key) in FIELDS {
-        let c = &cases[name];
-        let (candidate, results) = project(
-            field,
-            key,
-            Some("1"),
-            None,
-            &c["input"].to_string(),
-            &rows(c, key),
-        );
-        assert_eq!(
-            json!(results.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>()),
-            c["outcomes"],
-            "{key}"
-        );
-        assert_eq!(candidate, Ok(Some(c["candidate"].clone())), "{key}");
+        for id in [name, "blocks", "after-rule"] {
+            let c = &cases[id];
+            let raw = c["input"].to_string();
+            if id == "blocks" {
+                assert_eq!(c["rows"][0]["to"], crate::pm_text::pm_doc_text_len(&raw));
+            }
+            let (candidate, results) = project(field, key, Some("1"), None, &raw, &rows(c, key));
+            assert_eq!(
+                json!(results.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>()),
+                c["outcomes"],
+                "{id} {key}"
+            );
+            assert_eq!(candidate, Ok(Some(c["candidate"].clone())), "{id} {key}");
+        }
     }
 }
 
@@ -149,14 +148,20 @@ fn duplicate_keys_hold_the_whole_document_before_values_are_lost() {
 
 #[test]
 fn document_hold_reason_distinguishes_unsupported_from_invalid() {
-    let quote = r#"{"type":"doc","content":[{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}]}"#;
+    let beat =
+        r#"{"type":"doc","content":[{"type":"sceneBeat","content":[{"type":"text","text":"A"}]}]}"#;
+    assert_eq!(
+        body(beat, &[row(0, 1)]),
+        (Err(Held::Unsupported), vec![Outcome::DocumentHeld])
+    );
+    let link = paragraph(r#"{"type":"text","text":"A","marks":[{"type":"link"}]}"#);
     let invalid = r#"{"type":"doc","content":[{"type":"text","text":"A"}]}"#;
-    assert_document_held(quote, Held::Unsupported);
+    assert_document_held(&link, Held::Unsupported);
     assert_document_held(invalid, Held::Invalid);
 }
 
 #[test]
-fn nested_quotes_are_unsupported_and_only_depth_limited_inputs_skip_validation() {
+fn nested_quotes_are_accepted_and_only_depth_limited_inputs_skip_validation() {
     // doc・段落・text で深さ5。引用ごとに object と content 配列で +2、marks 配列で +1。
     for (quotes, marks, within_limit) in [
         (64, "", false), // 点検例: serde_json の上限も超える
@@ -171,7 +176,21 @@ fn nested_quotes_are_unsupported_and_only_depth_limited_inputs_skip_validation()
         let para =
             format!(r#"{{"type":"paragraph","content":[{{"type":"text","text":"AB"{marks}}}]}}"#);
         let doc = |tail| format!(r#"{{"type":"doc","content":[{open}{para}{close}{tail}]}}"#);
-        assert_document_held(&doc(""), Held::Unsupported);
+        if within_limit {
+            for (_, field, key) in FIELDS {
+                let mut span = row(0, 2);
+                span.range.field = Some(key);
+                let (candidate, outcomes) = project(field, key, Some("1"), None, &doc(""), &[span]);
+                assert_eq!(outcomes, [Outcome::New], "{quotes} {key}");
+                assert!(matches!(candidate, Ok(Some(_))));
+                assert_eq!(
+                    project(field, key, Some("1"), None, &doc(""), &[]),
+                    (Ok(None), vec![])
+                );
+            }
+        } else {
+            assert_document_held(&doc(""), Held::Unsupported);
+        }
         assert_document_held(
             &doc(r#",{"type":"text","text":"C"}"#),
             if within_limit {
@@ -221,6 +240,11 @@ fn split_emoji_is_a_document_limit_not_a_syntax_or_structure_error() {
 
 #[test]
 fn unreadable_scalars_do_not_bypass_field_or_depth_rules() {
+    // 診断用 JSON では level も 0 になるが、構造不正ではない。
+    assert_document_held(
+        r#"{"type":"doc","content":[{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"\ud800"}]}]}"#,
+        Held::Unsupported,
+    );
     let mention = paragraph(r#"{"type":"mention","attrs":{"id":"\ud800"}}"#);
     for (_, field, key) in FIELDS {
         let reason = if field == Field::Body {
