@@ -70,7 +70,9 @@ function isRuntimeModule(value: unknown): value is MastraAgentRuntimeModule {
     typeof value === "object" &&
     value !== null &&
     typeof (value as { createMastraAgentRuntime?: unknown })
-      .createMastraAgentRuntime === "function"
+      .createMastraAgentRuntime === "function" &&
+    (!("prepareLocalGeneration" in value) ||
+      typeof value.prepareLocalGeneration === "function")
   );
 }
 

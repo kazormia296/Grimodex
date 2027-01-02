@@ -38,6 +38,7 @@ import {
   type MastraAgentToolBinding,
 } from "./agentToolAdapter.js";
 import { deriveAgentMaxSteps } from "./agentLoopRules.js";
+import { createLocalTurn } from "./localGenerationTurn.js";
 import { createRoundTripContextModel } from "./roundTripContextModel.js";
 import { toSdkMessages } from "./toSdkMessages.js";
 import {
@@ -284,6 +285,7 @@ export async function generateConnectionTest(
 export interface MastraAgentRuntimeModule {
   readonly generateConnectionTest?: typeof generateConnectionTest;
   readonly runRoundTrip?: typeof runRoundTrip;
+  readonly prepareLocalGeneration?: typeof prepareLocalGeneration;
   createMastraAgentRuntime(
     options?: MastraAgentRuntimeOptions,
   ): MastraAgentRuntime;
@@ -461,6 +463,19 @@ async function createAgent(
   const agent = new Agent(config);
   agent.__setLogger(logger);
   return { agent, threadOptions, authorMemoryContext, storage };
+}
+
+// Native の開始前に、記憶も道具もない一回限りの Agent を準備する。
+export function prepareLocalGeneration(_features: Record<string, never> = {}) {
+  return createLocalTurn(async (model) => {
+    const { agent } = await createAgent(
+      model,
+      "",
+      createMastraLogger(() => undefined),
+      new Map(),
+    );
+    return agent;
+  });
 }
 
 export type MastraRoundTripInput = Parameters<
