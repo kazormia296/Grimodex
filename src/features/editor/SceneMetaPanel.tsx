@@ -1,10 +1,11 @@
-import { Suspense, lazy } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { X } from "lucide-react";
 import type { Editor } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtension";
 import { SynopsisHeader } from "@/features/editor/SynopsisHeader";
-import { BeatsHeader } from "@/features/editor/BeatsHeader";
+import { Button } from "@/components/ui/button";
+import { PanelLoadingSkeleton } from "@/features/layout/PanelLoadingSkeleton";
 import { ScenePropertyGrid } from "@/features/editor/sceneMeta/ScenePropertyGrid";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -26,6 +27,21 @@ const SceneInterpretationMount = lazy(() =>
     default: m.SceneInterpretationMount,
   })),
 );
+
+type BeatsModule = typeof import("./BeatsHeader");
+let loadedBeats: BeatsModule | undefined;
+let pendingBeats: Promise<BeatsModule | null> | undefined;
+
+// 分割ペインと開き直しで取得を共有し、失敗だけをキャッシュから外す。
+function loadBeats() {
+  return (pendingBeats ??= import("./BeatsHeader").then(
+    (mod) => (loadedBeats = mod),
+    () => {
+      pendingBeats = undefined;
+      return null;
+    },
+  ));
+}
 
 interface SceneMetaPanelProps {
   sceneId: string;
@@ -50,6 +66,20 @@ export function SceneMetaPanel({
   const { t } = useTranslation();
   const node = useTreeStore((s) => s.nodes.find((n) => n.id === sceneId));
   const isScene = node?.nodeType === "scene";
+  const [beats, setBeats] = useState<BeatsModule | null | undefined>(
+    () => loadedBeats,
+  );
+  useEffect(() => {
+    if (beats !== undefined) return;
+    let current = true;
+    void loadBeats().then((mod) => {
+      if (current) setBeats(mod);
+    });
+    return () => {
+      current = false;
+    };
+  }, [beats]);
+
   return (
     <div
       data-testid="scene-meta-panel"
@@ -89,11 +119,23 @@ export function SceneMetaPanel({
         </Suspense>
       )}
       <SynopsisHeader sceneId={sceneId} editor={editor} />
-      <BeatsHeader
-        sceneId={sceneId}
-        editor={editor}
-        setMentionPopup={setMentionPopup}
-      />
+      {beats ? (
+        <beats.BeatsHeader
+          sceneId={sceneId}
+          editor={editor}
+          setMentionPopup={setMentionPopup}
+        />
+      ) : beats === undefined ? (
+        <PanelLoadingSkeleton />
+      ) : (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => setBeats(undefined)}
+        >
+          {t("common.retry")}
+        </Button>
+      )}
       {isScene && node && isElectron() && (
         <Suspense fallback={null}>
           <SceneInterpretationMount

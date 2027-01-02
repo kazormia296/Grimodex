@@ -47,7 +47,7 @@ import {
 } from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
 import { mentionIdsInDocs } from "@/lib/prosemirror";
-import { documentBody } from "../chatBodySources";
+import { documentBody } from "../chatDocumentBody";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -1217,6 +1217,7 @@ export async function collectSceneContext(
     request,
     deps.listSummaries,
     diagnostics,
+    contextDecisions,
   );
   deps.markStart(
     `buildSceneCtx.conversationTokenize.${request.messages.length}`,

@@ -34,7 +34,6 @@ import {
   recordChatMessagesDeleteFrom,
 } from "@/features/timelapse/captureChat";
 import type { CodexEntry } from "@/features/codex/api";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import type { LayerBreakdown } from "./contextBuilder";
 import { scheduleChatIndex } from "@/features/semantic-search/scheduler";
 import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload";
@@ -166,7 +165,7 @@ export type { ChatMessageResult };
 export async function sendAgentMessage(
   messages: AgentMessagePayload[],
   tools: AgentToolDefinition[],
-  { sendSources, onRebuilt, ...auditContext }: ChatSendContext,
+  { sendSources, onSendAccepted, ...auditContext }: ChatSendContext,
   thinkingParams?: ThinkingParams,
   systemCacheSegments?: string[],
   apiVariant?: string | null,
@@ -227,7 +226,7 @@ export async function sendAgentMessage(
         signal,
         allowDispatch,
         attempt,
-        onRebuilt,
+        onSendAccepted,
       );
       if (typeof response === "symbol") return response;
       await auditRuntime.completeAiAuditExecution(audit, {
@@ -916,6 +915,7 @@ export async function listPinnedStickyEntries(
     .filter((id): id is string => id !== null);
   if (ids.length === 0) return [];
 
+  const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
   const entries = await db
     .select()
     .from(mapStickies)

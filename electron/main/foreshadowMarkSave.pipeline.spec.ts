@@ -138,9 +138,27 @@ interface RendererModules {
       baseVersion: number,
     ): Promise<Row>;
   };
+  "@/features/foreshadow/foreshadowSceneBody": {
+    prepareForeshadowBody(...args: unknown[]): Promise<unknown>;
+  };
+  "@/features/attribution/AuthorshipMark": {
+    AuthorshipMark: NonNullable<typeof extensions>[number];
+  };
+  "@/features/editor/editorStore": {
+    useEditorStore: { getState(): { setEditor(editor: Editor | null): void } };
+  };
+  "@/features/editor/sceneVersionHandoff": {
+    onSceneVersionHandoff(
+      id: string,
+      receive: () => void,
+      read: () => { editor: Editor; version: number; dirty: boolean },
+    ): () => void;
+  };
   "@/features/foreshadow/foreshadowStore": {
     useForeshadowStore: {
+      setState(state: { proposeResults: Record<string, object[]> }): void;
       getState(): {
+        adoptInsertedNewSetup(id: string, index: number): Promise<void>;
         load(projectId: string): Promise<void>;
         loadSetups(foreshadowId: string): Promise<void>;
         removeSetup(setupId: string, foreshadowId: string): Promise<void>;
@@ -162,6 +180,10 @@ interface RendererModules {
   };
   "@/features/tree/treeStore": {
     useTreeStore: {
+      getState(): {
+        activeSceneId: string | null;
+        setActiveScene(id: string | null): void;
+      };
       setState(state: {
         projectId?: string;
         nodes?: { id: string; nodeType: "scene" | "note" }[];
@@ -407,6 +429,323 @@ const setupRows = (id: string) =>
     "SELECT from_pos, is_orphan FROM foreshadow_setups WHERE foreshadow_id = ?",
     [id],
   );
+
+it.each([
+  "成功",
+  "準備直後に場面を更新",
+  "作成後に場面を更新",
+  "本文を拒否",
+  "作成後に伏線を更新して本文を拒否",
+])("本文に挿入して採用：%s", async (mode) => {
+  const id = `adopt-${mode}`;
+  const other = `${id}-other`;
+  const hidden = `${id}-hidden`;
+  const target = `${id}-target`;
+  const api = await renderer("@/features/foreshadow/api");
+  await foreshadow(target);
+  await foreshadow(other);
+  const before = doc(
+    { text: "前" },
+    { text: "設置", marks: setup(other, 0) },
+    {
+      text: "回収",
+      marks: [["foreshadowPayoff", { foreshadowId: other, baseVersion: 0 }]],
+    },
+  );
+  const binding = await save(await scene(id), before);
+  await api.createForeshadowSetup(
+    {
+      id: `setup-${hidden}`,
+      foreshadowId: hidden,
+      sceneId: id,
+      fromPos: 1,
+      toPos: 2,
+    },
+    (await foreshadow(hidden)).version,
+  );
+  const { useForeshadowStore: store } = await renderer(
+    "@/features/foreshadow/foreshadowStore",
+  );
+  await store.getState().load(PROJECT);
+  store.setState({
+    proposeResults: {
+      [target]: [
+        {
+          sceneId: id,
+          kind: "inserted_new",
+          suggestedText: "追加",
+          predictedStrength: "subtle",
+          rationale: "予兆",
+        },
+      ],
+    },
+  });
+  const { AuthorshipMark } = await renderer(
+    "@/features/attribution/AuthorshipMark",
+  );
+  const editor = new Editor({
+    extensions: [...extensions!, AuthorshipMark],
+    content: before.toJSON(),
+  });
+  const bodySchema = editor.schema;
+  editor.commands.setTextSelection(1);
+  const { useEditorStore } = await renderer("@/features/editor/editorStore");
+  const { useTreeStore } = await renderer("@/features/tree/treeStore");
+  const { onSceneVersionHandoff } = await renderer(
+    "@/features/editor/sceneVersionHandoff",
+  );
+  const previous = useTreeStore.getState().activeSceneId;
+  useTreeStore.getState().setActiveScene(id);
+  useEditorStore.getState().setEditor(editor);
+  const stop = onSceneVersionHandoff(id, vi.fn(), () => ({
+    editor,
+    version: binding.loadedVersion,
+    dirty: false,
+  }));
+  const body = await renderer("@/features/foreshadow/foreshadowSceneBody");
+  const prepare = body.prepareForeshadowBody;
+  const create = api.createForeshadowSetup;
+  const advance = () =>
+    save(binding, before, { setupIds: [], foreshadowIds: [] });
+  const handler = mocks.handlers.get(IPC.invoke)!;
+  let created = false;
+  let refused = false;
+  const preparation = vi
+    .spyOn(body, "prepareForeshadowBody")
+    .mockImplementationOnce(async (...args) => {
+      const ready = await prepare(...args);
+      if (mode === "準備直後に場面を更新") await advance();
+      return ready;
+    });
+  const creation = vi
+    .spyOn(api, "createForeshadowSetup")
+    .mockImplementationOnce(async (...args) => {
+      const result = await create(...args);
+      created = true;
+      if (mode === "作成後に場面を更新") await advance();
+      if (mode === "作成後に伏線を更新して本文を拒否") {
+        const [{ version }] = await rows<Row>(
+          "SELECT version FROM foreshadows WHERE id = ?",
+          [target],
+        );
+        await api.updateForeshadow(target, { title: "改題" }, version, PROJECT);
+      }
+      return result;
+    });
+  if (mode.endsWith("本文を拒否")) {
+    // DB の版は動かさず、古い版を送って実際の保存を断らせる。
+    mocks.handlers.set(IPC.invoke, async (event, cmd, args, ...rest) => {
+      if (cmd === "save_scene_body_bundle") {
+        const { payload } = args as { payload: object };
+        const reply = (await handler(
+          event,
+          cmd,
+          { payload: { ...payload, baseVersion: binding.loadedVersion - 1 } },
+          ...rest,
+        )) as Envelope;
+        refused = !reply.ok;
+        return reply;
+      }
+      return handler(event, cmd, args, ...rest);
+    });
+  }
+  try {
+    await store.getState().adoptInsertedNewSetup(target, 0);
+    expect(preparation).toHaveBeenCalledOnce();
+    expect(created).toBe(mode !== "準備直後に場面を更新");
+    expect(refused).toBe(mode.endsWith("本文を拒否"));
+  } finally {
+    mocks.handlers.set(IPC.invoke, handler);
+    preparation.mockRestore();
+    creation.mockRestore();
+    stop();
+    useEditorStore.getState().setEditor(null);
+    useTreeStore.getState().setActiveScene(previous);
+    editor.destroy();
+  }
+  async function check(inserted: boolean) {
+    const [{ content }] = await rows<{ content: string }>(
+      "SELECT content FROM tree_nodes WHERE id = ?",
+      [id],
+    );
+    const stored = bodySchema.nodeFromJSON(JSON.parse(content));
+    expect(stored.textContent).toBe(
+      (inserted ? "追加" : "") + before.textContent,
+    );
+    const positions: number[] = [];
+    stored.descendants((node, pos) => {
+      if (node.marks.some((mark) => mark.attrs.foreshadowId === other))
+        positions.push(pos, pos + node.nodeSize);
+    });
+    const start = inserted ? 4 : 2;
+    expect(positions).toEqual([start, start + 2, start + 2, start + 4]);
+    expect(
+      await rows(
+        `SELECT s.from_pos, s.to_pos, f.payoff_from_pos, f.payoff_to_pos, s.is_orphan
+        FROM foreshadow_setups s JOIN foreshadows f ON s.foreshadow_id = f.id WHERE f.id = ?`,
+        [other],
+      ),
+    ).toEqual([
+      {
+        from_pos: start,
+        to_pos: start + 2,
+        payoff_from_pos: start + 2,
+        payoff_to_pos: start + 4,
+        is_orphan: 0,
+      },
+    ]);
+    expect(await setupRows(hidden)).toEqual([{ from_pos: 1, is_orphan: 0 }]);
+    expect(await setupRows(target)).toHaveLength(
+      inserted || mode.startsWith("作成後") ? 1 : 0,
+    );
+  }
+  await check(mode === "成功");
+  if (mode === "成功") {
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await useGlobalHistoryStore.getState().undo();
+    await check(false);
+    await useGlobalHistoryStore.getState().redo();
+    await check(true);
+  }
+});
+
+it.each([
+  { move: "採用の前に別の場面へ移した", id: "moved-before" },
+  { move: "採用の後に別の場面へ移した", id: "moved-after" },
+  { move: "移していない", id: "not-moved" },
+])(
+  "$move回収は、挿入して採用・取り消し・やり直し・次の保存の後も同じ場面にある",
+  async ({ id }) => {
+    const elsewhere = `${id}-elsewhere`;
+    await foreshadow(id);
+    const payoff = async () => {
+      const [row] = await rows<{
+        payoff_scene_id: string;
+        payoff_from_pos: number;
+        payoff_to_pos: number;
+        version: number;
+      }>(
+        `SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, version
+          FROM foreshadows WHERE id = ?`,
+        [id],
+      );
+      return row!;
+    };
+    const marked = async (text: string) =>
+      doc(
+        { text: "前" },
+        {
+          text,
+          marks: [
+            [
+              "foreshadowPayoff",
+              { foreshadowId: id, baseVersion: (await payoff()).version },
+            ],
+          ],
+        },
+      );
+    const binding = await save(await scene(id), await marked("回収"));
+    const destination = await scene(elsewhere);
+    const move = async () =>
+      save(destination, await marked("移した回収"), {
+        setupIds: [],
+        foreshadowIds: [],
+      });
+    if (id === "moved-before") await move();
+
+    const { useForeshadowStore: store } = await renderer(
+      "@/features/foreshadow/foreshadowStore",
+    );
+    await store.getState().load(PROJECT);
+    store.setState({
+      proposeResults: {
+        [id]: [
+          {
+            sceneId: id,
+            kind: "inserted_new",
+            suggestedText: "追加",
+            predictedStrength: "subtle",
+            rationale: "予兆",
+          },
+        ],
+      },
+    });
+    const { AuthorshipMark } = await renderer(
+      "@/features/attribution/AuthorshipMark",
+    );
+    const stored = async () => {
+      const [row] = await rows<{ content: string; version: number }>(
+        "SELECT content, version FROM tree_nodes WHERE id = ?",
+        [id],
+      );
+      return row!;
+    };
+    const editor = new Editor({
+      extensions: [...extensions!, AuthorshipMark],
+      content: JSON.parse((await stored()).content),
+    });
+    const bodySchema = editor.schema;
+    editor.commands.setTextSelection(1);
+    const { useEditorStore } = await renderer("@/features/editor/editorStore");
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { onSceneVersionHandoff } = await renderer(
+      "@/features/editor/sceneVersionHandoff",
+    );
+    const previous = useTreeStore.getState().activeSceneId;
+    useTreeStore.getState().setActiveScene(id);
+    useEditorStore.getState().setEditor(editor);
+    const stop = onSceneVersionHandoff(id, vi.fn(), () => ({
+      editor,
+      version: binding.loadedVersion,
+      dirty: false,
+    }));
+    try {
+      await store.getState().adoptInsertedNewSetup(id, 0);
+    } finally {
+      stop();
+      useEditorStore.getState().setEditor(null);
+      useTreeStore.getState().setActiveScene(previous);
+      editor.destroy();
+    }
+    expect(await setupRows(id)).toHaveLength(1);
+    const expectPayoff = async (sceneId: string, from: number, to: number) =>
+      expect(await payoff()).toMatchObject({
+        payoff_scene_id: sceneId,
+        payoff_from_pos: from,
+        payoff_to_pos: to,
+      });
+    if (id !== "moved-before") await expectPayoff(id, 4, 6);
+    if (id === "moved-after") {
+      await move();
+      await store.getState().load(PROJECT);
+    }
+
+    const check = async (inserted: boolean) => {
+      if (id !== "not-moved") await expectPayoff(elsewhere, 2, 7);
+      else if (inserted) await expectPayoff(id, 4, 6);
+      else await expectPayoff(id, 2, 4);
+      expect(await setupRows(id)).toHaveLength(inserted ? 1 : 0);
+    };
+    await check(true);
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await useGlobalHistoryStore.getState().undo();
+    await check(false);
+    await useGlobalHistoryStore.getState().redo();
+    await check(true);
+
+    const { content, version } = await stored();
+    await save(
+      { ...binding, loadedVersion: version },
+      bodySchema.nodeFromJSON(JSON.parse(content)),
+      { setupIds: [], foreshadowIds: [] },
+    );
+    await check(true);
+  },
+);
 
 it("版の属性が無い印（公開版で保存した形）のまま保存できる", async () => {
   await foreshadow("legacy-setup");

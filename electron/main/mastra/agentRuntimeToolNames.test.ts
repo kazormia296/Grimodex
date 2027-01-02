@@ -92,8 +92,8 @@ it("toolNames の省略時は送信と監査に binding 順の定義だけを渡
 
 it.each([
   {
-    toolNames: ["search_events", "search_codex", "run_research"],
-    outside: "run_research",
+    toolNames: ["search_events", "search_codex", "unknown_tool"],
+    outside: "unknown_tool",
   },
   { toolNames: ["search_events"], outside: "search_codex" },
 ])(

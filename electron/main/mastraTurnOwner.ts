@@ -71,7 +71,10 @@ import {
 } from "../shared/mastraWriteToolDefinitions.js";
 import { NAPI_COMMANDS, type CommandArgs } from "../shared/ipcContract.js";
 import type { AgentToolRequestIdInput } from "../shared/agentToolRequestId.js";
-import { normalizeMastraAgentWriteInput } from "../shared/agentWriteNormalization.js";
+import {
+  agentWriteInputError,
+  normalizeMastraAgentWriteInput,
+} from "../shared/agentWriteNormalization.js";
 import type {
   MastraAgentTurnCitation,
   MastraAgentTurnLoopResult,
@@ -109,6 +112,11 @@ import {
   type MastraUiToolName,
 } from "../shared/mastraUiToolDefinitions.js";
 import type * as MastraTurnReadBindings from "./mastraTurnReadBindings.js";
+import {
+  RESEARCH_SUBAGENT_TOOL,
+  RESEARCH_TOOL_DEFINITION,
+} from "../shared/researchToolDefinitions.js";
+import { createResearchTool } from "./mastraResearchTool.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
 import {
   allowedAgentProviders,
@@ -149,6 +157,7 @@ import {
   noteEventWrite,
   writesReadEvent,
 } from "./mastraEventWriteReads.js";
+import { fieldAuthorityRefusalText } from "../shared/agentFieldAuthorityRefusalText.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   resolveStaleApprovalLinks,
@@ -606,7 +615,7 @@ interface Turn {
   closeWord: "provider_error" | "context_window_exceeded";
   closeAttempts: number;
   userStop: boolean;
-  /** 実行中の送信の通信を切る。送信が片付いたら外す。 */
+  /** 親の送信または実行中の調べ役を止める。終了時に外す。 */
   stopStream?: () => void;
   /** 停止の後に届いた応答の実行 ID。監査にだけ残し、回には渡さない。 */
   stoppedResponse?: string;
@@ -641,6 +650,16 @@ interface Turn {
   slotReleased: boolean;
   detach: () => void;
 }
+
+export type ResearchTurn = Pick<
+  Turn,
+  | "turnId"
+  | "currentSceneId"
+  | "handle"
+  | "controller"
+  | "stopStream"
+  | "backgroundExecutions"
+>;
 
 interface PendingQuestion {
   readonly turn: Turn;
@@ -1647,6 +1666,19 @@ export function createMastraTurnOwner(
     if (turn.finished) await closeTurnRow(turn);
   }
 
+  async function sendNativeAgent(
+    turn: Turn,
+    backend: MastraTurnBackend,
+    args: Omit<AgentWireArgs, "callerIdentity">,
+    settings: unknown,
+    apiKey: string,
+  ): Promise<AgentWireResponse> {
+    const raw = await trackNativeSend(turn, () =>
+      backend.sendAgentMessage!(args, settings, apiKey),
+    );
+    return JSON.parse(raw) as AgentWireResponse;
+  }
+
   const sendFor = (
     turn: Turn,
     backend: MastraTurnBackend,
@@ -1712,8 +1744,7 @@ export function createMastraTurnOwner(
           turn.stopStream = undefined;
         }
       }
-      const send = backend.sendAgentMessage;
-      if (typeof send !== "function") {
+      if (typeof backend.sendAgentMessage !== "function") {
         throw new Error("IPC_BACKEND_UNAVAILABLE: sendAgentMessage");
       }
       turn.stopStream = () => {
@@ -1722,10 +1753,13 @@ export function createMastraTurnOwner(
       };
       turn.sentExecutionId = executionId;
       try {
-        const raw = await trackNativeSend(turn, () =>
-          send.call(backend, nativeArgs, settings, apiKey),
+        return await sendNativeAgent(
+          turn,
+          backend,
+          nativeArgs,
+          settings,
+          apiKey,
         );
-        return JSON.parse(raw) as AgentWireResponse;
       } catch (error) {
         assertNotStopMark(error);
         throw error;
@@ -2587,6 +2621,8 @@ export function createMastraTurnOwner(
     if (
       typeof model !== "string" ||
       model.trim() === "" ||
+      request.tools.includes(RESEARCH_SUBAGENT_TOOL) !==
+        !!request.loop.research ||
       !allowedAgentProviders(request.route, request.agentOff).includes(provider)
     ) {
       return refusal("invalid");
@@ -2687,6 +2723,11 @@ export function createMastraTurnOwner(
         // D62: a request that names a plan tool is refused while the flag is closed;
         // while it is open, main presents the two tools itself (below).
         if (!planToolsOpen) return refusal("invalid");
+        continue;
+      }
+      if (name === RESEARCH_SUBAGENT_TOOL) {
+        toolDefinitions.push(RESEARCH_TOOL_DEFINITION);
+        readToolDefinitions.push(RESEARCH_TOOL_DEFINITION);
         continue;
       }
       const readToolName = M4_READ_TOOL_NAMES.find(
@@ -2982,7 +3023,7 @@ export function createMastraTurnOwner(
       }
       if (!tokenizerReady) return refusal("unsupported");
       let readBindingsModule: typeof MastraTurnReadBindings | null = null;
-      if (readToolNames.length > 0) {
+      if (readToolDefinitions.length > 0) {
         const loaded = await Promise.race([
           loadReadBindings().then(
             (module) => ({ module }),
@@ -3159,6 +3200,7 @@ export function createMastraTurnOwner(
         tokensUsed: number,
         outcome: ApprovalLinkOutcome,
         result: Parameters<typeof mastraApprovalText>[1],
+        fieldRefusal: string | null,
       ) => {
         const write = writeToolResults.get(key);
         writeToolResults.delete(key);
@@ -3178,7 +3220,8 @@ export function createMastraTurnOwner(
             ? `${call.name} completed`
             : outcome === "unknown"
               ? "MASTRA_AGENT_WRITE_RESULT_INVALID"
-              : mastraApprovalText(request.loop.language, result),
+              : (fieldRefusal ??
+                mastraApprovalText(request.loop.language, result)),
         };
       };
       const executeWrite = async (
@@ -3193,10 +3236,17 @@ export function createMastraTurnOwner(
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
         if (turn.missingExposure || (turn.recordingRefused && !needsApproval))
           throw new Error(MASTRA_WRITE_REFUSED);
+        // 承認を求める前、許可を使う前に断る。
+        const inputError = agentWriteInputError(
+          name,
+          args as Record<string, unknown>,
+        );
+        if (inputError) throw new Error(inputError);
         assertEventDetailRead(name, args, eventReads);
         const approval = turn.approval;
         let exchange: DetachedSettlement | undefined;
         let nativeFailure: ReturnType<typeof detachedNativeFailure> | undefined;
+        let fieldRefusal: string | null = null;
         let settlement:
           | ((outcome: ApprovalLinkOutcome) => Promise<void>)
           | undefined;
@@ -3541,6 +3591,14 @@ export function createMastraTurnOwner(
                 // AI 向けの固定文に変換される前に、Native 自身の断りを識別する。
                 return write.catch((error: unknown) => {
                   nativeFailure = detachedNativeFailure(command, error);
+                  if (
+                    name === "remove_event_relation" &&
+                    error instanceof Error
+                  )
+                    fieldRefusal = fieldAuthorityRefusalText(
+                      error.message,
+                      request.loop.language,
+                    );
                   throw error;
                 });
               },
@@ -3656,6 +3714,7 @@ export function createMastraTurnOwner(
                       nativeFailure === "failed"
                         ? { kind: "executionFailed" }
                         : exchange?.result,
+                      fieldRefusal,
                     );
                     await record(outcome).catch(linkFailed);
                   };
@@ -3808,8 +3867,60 @@ export function createMastraTurnOwner(
             ),
           ]
         : [];
+      const route = request.route as unknown as AgentRoute;
+      const isTurnStopped = () => {
+        if (turn.finished) return true;
+        try {
+          assertActionLive(turn);
+          return false;
+        } catch {
+          return true;
+        }
+      };
+      const readBindings = [...(turnReadBindings?.bindings ?? [])];
+      if (request.loop.research) {
+        readBindings.push(
+          createResearchTool({
+            turn,
+            request,
+            runtime,
+            readContext,
+            requestUiTool,
+            isTurnStopped,
+            route: { ...route, webSearch: null },
+            createReads: readBindingsModule!.createTurnReadBindings,
+            progress: progress.send,
+            sink: createMainAgentAuditSink({
+              backend,
+              appVersion: options.appVersion,
+              projectId: turn.projectId,
+              operationId: turn.turnId,
+              expectedWorkspacePath: workspacePath,
+              pathId: "agent_research_subagent",
+            }),
+            assertActionLive: () => assertActionLive(turn),
+            async assertSendAllowed() {
+              await assertTurnAuthority(turn, backend);
+              turn.assertCurrentMemoryRun?.();
+            },
+            send({ callerIdentity: _identity, ...args }) {
+              assertActionLive(turn);
+              return sendNativeAgent(
+                turn,
+                backend,
+                args,
+                credentials.settings,
+                credentials.apiKey,
+              );
+            },
+            async abortInFlight(id) {
+              await backend.abortChatStream(id);
+            },
+          }),
+        );
+      }
       const bindings = [
-        ...(turnReadBindings?.bindings ?? []),
+        ...readBindings,
         ...uiToolBindings,
         ...writeToolBindings,
         ...sessionPlanBindings,
@@ -3821,7 +3932,7 @@ export function createMastraTurnOwner(
         agentOff: request.agentOff,
         instructions: split.instructions,
         messages: split.messages,
-        route: request.route as unknown as AgentRoute,
+        route,
         systemCacheSegments: request.systemCacheSegments,
         systemVolatileTail: request.systemVolatileTail,
         send: sendFor(
@@ -3923,15 +4034,7 @@ export function createMastraTurnOwner(
         isToolDeclared: (name) =>
           declaredToolNames.has(name) &&
           (turn.sessionVisible || !isUiOperationTool(name)),
-        isTurnStopped: () => {
-          if (turn.finished) return true;
-          try {
-            assertActionLive(turn);
-            return false;
-          } catch {
-            return true;
-          }
-        },
+        isTurnStopped,
         maxToolCalls: request.loop.maxToolCalls,
         maxUserQuestions: request.loop.maxUserQuestions,
         tokenBudget: request.loop.tokenBudget,
@@ -4175,13 +4278,18 @@ export function createMastraTurnOwner(
           if (recordIndex !== undefined) {
             const record = toolCallRecords[recordIndex];
             if (record && record.name === toolName) {
+              const row = uiResult?.summary ?? summary;
+              const refusal =
+                !writeResult && writeToolNames.some((name) => name === toolName)
+                  ? fieldAuthorityRefusalText(row, request.loop.language)
+                  : null;
               toolCallRecords[recordIndex] = {
                 ...record,
                 params: refusedApprovalArgs.get(toolCallId) ?? record.params,
                 resultSummary:
                   turn.recordingRefused && summary === MASTRA_WRITE_REFUSED
                     ? MASTRA_WRITE_REFUSED_SUMMARY
-                    : (uiResult?.summary ?? summary),
+                    : (refusal ?? row),
                 tokensUsed: uiResult?.tokensUsed ?? tokens,
                 ...(uiResult?.undoId ? { undoId: uiResult.undoId } : {}),
                 ...(writeResult ? { content: writeResult.content } : {}),
@@ -4288,7 +4396,7 @@ export function createMastraTurnOwner(
               return runTurn({
                 ...runtimeInput,
                 toolDefinitions: readToolDefinitions,
-                bindings: turnReadBindings?.bindings ?? [],
+                bindings: readBindings,
               });
             }
             const runId = turn.recordingStarted?.runId ?? memoryRunId;

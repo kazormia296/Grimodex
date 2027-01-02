@@ -3,7 +3,6 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useTreeStore } from "./treeStore";
 import { loadSceneContent } from "./api";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import {
   captureSynopsisOwner,
@@ -51,6 +50,8 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
         (owner.projectId !== node.projectId || !isCurrentSynopsisOwner(owner))
       )
         throw new Error();
+      // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+      const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
       const rawContent = await loadSceneContent(nodeId);
       const content = prosemirrorToSceneText(rawContent);
       if (!content?.trim()) {

@@ -1,5 +1,5 @@
 import { loadSceneContent } from "@/features/tree/api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSavedQueryText } from "@/lib/prosemirror";
 import { semanticSearch } from "@/features/semantic-search/api";
 import {
   buildSemanticRecallQuery,
@@ -187,7 +187,7 @@ export async function fetchNir1RelatedPastScenes(
     // source-write barrier. Native independently checks the same saved query.
     const json = await loadSceneContent(sceneId);
     if (stopIfContextChanged()) return output("cancelled", "invalidated");
-    const body = prosemirrorToText(json ?? "");
+    const body = prosemirrorToSavedQueryText(json ?? "");
     const query = buildSemanticRecallQuery({
       userMessage: "",
       sceneBody: body,

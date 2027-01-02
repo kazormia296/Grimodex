@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
+import {
+  en,
+  ja,
+  refusals,
+  otherFailures,
+} from "@/../electron/test-fixtures/fieldAuthorityRefusal";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "@/../electron/shared/agentRunFixedTextLocales";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { enqueueIpc } from "@/lib/ipcQueue";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
@@ -8,6 +16,12 @@ import { beginTimelapseGenesisBarrier } from "@/features/timelapse/genesisBarrie
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import { executeTool } from "./toolExecutors";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
+import { canonicalAgentToolInputDigest } from "@/../electron/main/agentToolInputDigest";
+import {
+  emptyIdCases,
+  GRANT,
+  nullInputCases,
+} from "@/../electron/shared/agentWriteNullInput.testSupport";
 
 const m = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -31,7 +45,9 @@ vi.mock("../contextBuilder", () => ({
   ensureTokenizer: async () => {},
 }));
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
-vi.mock("@/lib/i18n", () => ({ default: { t: (key: string) => key } }));
+vi.mock("@/lib/i18n", () => ({
+  default: { language: "ja", t: (key: string) => key },
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: () => false,
 }));
@@ -391,6 +407,21 @@ function run(name: string, turn = context(), params = fixtures[name][1]) {
   return executeTool(name, "call", params, grant, turn);
 }
 
+it.each([
+  ["update_codex_entry", "name"],
+  ["update_foreshadow", "title"],
+  ["update_event", "title"],
+] as const)("%s は空の %s を書く前に断る", async (name, field) => {
+  const result = await executeTool(
+    name,
+    "call",
+    { ...fixtures[name][1], [field]: " " },
+    grant,
+  );
+  expect(result.error).toBe(`${field} must not be empty`);
+  expect(m.invoke).not.toHaveBeenCalled();
+});
+
 type Guard = { allow(): boolean; cancelledValue: unknown };
 function dispatch(
   name: string,
@@ -444,6 +475,58 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+it.each([...nullInputCases, ...emptyIdCases])(
+  "$tool の $field の null・空文字の扱い（$input）",
+  async ({ tool, input, legacy }) => {
+    dispatch(tool, async () => {});
+    const result = await executeTool(tool, "call", input, grant, context());
+    const refused = legacy !== null && legacy !== GRANT;
+    expect(result.error ?? null).toBe(refused ? legacy : null);
+    expect(sent).toHaveBeenCalledTimes(refused ? 0 : 1);
+    if (refused) return;
+    // Main の許可の照合と同じ比べ方。
+    const { payload } = sent.mock.calls[0]![1];
+    expect(
+      canonicalAgentToolInputDigest(
+        tool,
+        payload,
+        false,
+        "model",
+        "effective",
+      ) === canonicalAgentToolInputDigest(tool, input, true),
+    ).toBe(legacy === null);
+  },
+);
+
+for (const [name, refusal] of Object.entries(refusals)) {
+  it.each([
+    ["ja", refusal, ja],
+    ["en", refusal, en],
+    ...otherFailures.map((message) => ["ja", message, message]),
+  ])(
+    `${name}: 行だけを訳し AI の文を保つ %s %s`,
+    async (language, error, summary) => {
+      i18next.language = language;
+      m.invoke.mockRejectedValueOnce(new Error(error));
+      expect(await run(name)).toMatchObject({ summary, error });
+      expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]);
+    },
+  );
+}
+
+it.each(["ja", "en"] as const)(
+  "delete_event: 行も AI も削除の固定文 %s",
+  async (language) => {
+    i18next.language = language;
+    m.invoke.mockRejectedValueOnce(new Error(refusals.update_event));
+    const text = AGENT_RUN_FIXED_TEXT_LOCALES[language].executionFailed;
+    expect(await run("delete_event")).toMatchObject({
+      summary: text,
+      error: text,
+    });
+  },
+);
 
 it("書込み台帳と入力が過不足なく一致する", () => {
   expect(Object.keys(fixtures).sort()).toEqual(

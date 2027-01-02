@@ -10,9 +10,10 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
+import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
 import {
   beatsBeforeTyping,
-  isUnplacedBeatReadStale,
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -77,6 +78,10 @@ import {
   type DocumentLoadFailure,
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
+import {
+  awaitExclusiveDocumentLeaseReleased,
+  isExclusiveDocumentLeaseActive,
+} from "./document/documentSaveCoordinator";
 import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
 import { recordShownForeshadowMarks } from "./document/shownForeshadowMarks";
 import type { LoadedEditorDocument } from "./document/types";
@@ -613,9 +618,11 @@ export function useEditorPaneDocumentLoad({
             !retainedDraftFor(nextDocumentKey, scope)
               ? { ...nextDocumentKey, storage: "file" }
               : nextDocumentKey;
-          const draft = externalReloadRequested
-            ? undefined
-            : retainedDraftFor(draftKey, scope);
+          // 開いている本文を読み直す時は出さない。選ぶ画面の間に読み直した時は、出し直す。
+          const draft =
+            externalReloadRequested && previousKey
+              ? undefined
+              : retainedDraftFor(draftKey, scope);
           const previous =
             draft && previousSceneSave(draftKey, abandoned.signal, retryLoad);
           if (previous) {
@@ -659,15 +666,19 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            if (
-              isUnplacedBeatReadStale(
-                nodeId,
-                beatReadStart,
-                loaded.unplacedBeatsDoc,
-              )
-            ) {
-              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+            const collate = prepareBeatCollation(
+              nextDocumentKey,
+              beatReadStart,
+              loaded.unplacedBeatsDoc,
+              // 外部 file の場面は選ぶ画面を出さないが、字を下書きが持つのは同じ。
+              externalReloadRequested
+                ? undefined
+                : retainedDraftForLoad(nextDocumentKey, scope),
+              () => editor!.getJSON(),
+            );
+            if (collate) {
+              // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+              // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
               // 本文と版は、この読込みのものをそのまま使う。
               beatLoad?.reread();
               // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
@@ -683,6 +694,7 @@ export function useEditorPaneDocumentLoad({
                   };
                 },
                 isLoadStale,
+                collate,
               )
                 .then((adopted) => {
                   // 帯を出した時は、DB の列が前の基点と違う。「戻す」は出さない。
@@ -825,6 +837,24 @@ export function useEditorPaneDocumentLoad({
             }
             if (restore && !restorable()) {
               // 押した後に基点が変わっていたら、黙って保存済みを開かず、選ぶ画面を出し直す。
+              return retryLoad();
+            }
+            // 取り込みの書込みの間は、下書きを戻さない。戻すと、その書込みの後の読み直しで
+            // 戻した本文が確認なしに消えるため。書込みが終わってから、選び直させる。
+            if (
+              restore &&
+              isExclusiveDocumentLeaseActive({
+                kind: "tree",
+                id: nodeId,
+                storage: "file",
+              })
+            ) {
+              await awaitExclusiveDocumentLeaseReleased(
+                { kind: "tree", id: nodeId, storage: "file" },
+                abandoned.signal,
+              );
+              // 待つ間に画面を閉じたら、選ぶ画面は出し直さない（下書きは残る）。
+              if (abandoned.signal.aborted || isLoadStale()) return;
               return retryLoad();
             }
             // 回答待ちの間は表示中の文書の監視がない。読んだ本文の出所で公開設定を確かめ直す。

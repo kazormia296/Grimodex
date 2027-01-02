@@ -7,29 +7,30 @@
  *
  * Exercises production `runObservationExtractionTask` prompt/parser.
  */
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import yaml from "js-yaml";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   liveApiKey,
+  liveModel,
   runLiveSingleShot,
-  type OpenRouterResponse,
 } from "@/features/chat/agent/aiLiveHarness";
 import {
   CITATION_ID_OBSERVATION_EVIDENCE_MODE,
-  LEGACY_OBSERVATION_EVIDENCE_MODE,
   type ObservationEvidenceMode,
 } from "@/application/narrative-extraction/aiTasks/citationIdObservation";
-import { validateNarrativeEvalCase } from "./caseSchema";
+import {
+  chronicleLiveRun,
+  evidenceModeFromEnv,
+  loadMicroCases,
+  repoRoot,
+} from "./chronicleLive.testSupport";
 import {
   CITATION_ID_OBSERVATION_CHRONICLE_EVAL_VERSIONS,
   OBSERVATION_CHRONICLE_EVAL_VERSIONS,
   prepareObservationEvalCase,
   runProductionObservationExtraction,
 } from "./observationAdapter";
-import type { NarrativeEvalCaseV1 } from "./types";
 import type { NarrativeEvalVersions } from "./replay";
 
 vi.mock("@/features/ai-policy/policyGuard", () => ({
@@ -43,7 +44,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock("@/features/chat/modelRouting", () => ({
   resolveRoleSendOverride: () => ({
     apiVariant: undefined,
-    model: process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna",
+    model: liveModel(),
     provider: "openrouter",
     endpointId: undefined,
   }),
@@ -57,32 +58,6 @@ vi.mock("@/features/tree/treeStore", () => ({
 
 const KEY = liveApiKey();
 const describeLive = KEY ? describe : describe.skip;
-const repoRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../..",
-);
-
-function reasoningEffort(): "minimal" | "low" | "medium" | "high" {
-  const value = process.env.OPENROUTER_REASONING_EFFORT ?? "medium";
-  if (!["minimal", "low", "medium", "high"].includes(value)) {
-    throw new Error(`Unsupported OPENROUTER_REASONING_EFFORT: ${value}`);
-  }
-  return value as "minimal" | "low" | "medium" | "high";
-}
-
-/** Live runs default to the new protocol; legacy is an explicit comparison. */
-function evidenceModeFromEnv(): ObservationEvidenceMode {
-  const value =
-    process.env.NARRATIVE_EVAL_EVIDENCE_MODE ??
-    CITATION_ID_OBSERVATION_EVIDENCE_MODE;
-  if (
-    value !== CITATION_ID_OBSERVATION_EVIDENCE_MODE &&
-    value !== LEGACY_OBSERVATION_EVIDENCE_MODE
-  ) {
-    throw new Error(`Unsupported NARRATIVE_EVAL_EVIDENCE_MODE: ${value}`);
-  }
-  return value;
-}
 
 interface ObservationLiveCaseReport {
   readonly caseId: string;
@@ -105,39 +80,6 @@ interface ObservationLiveCaseReport {
   readonly rawTextDigestLength: number;
 }
 
-async function loadCases(): Promise<NarrativeEvalCaseV1[]> {
-  const source = await readFile(
-    path.join(repoRoot, "evals/narrative/cases/chronicle-micro-v1.yaml"),
-    "utf8",
-  );
-  const corpus = yaml.load(source) as { cases?: unknown[] };
-  const cases = (corpus.cases ?? []).map((candidate) => {
-    const result = validateNarrativeEvalCase(candidate);
-    if (!result.ok) {
-      throw new Error(
-        `Invalid live case: ${result.diagnostics
-          .map((diagnostic) => diagnostic.code)
-          .join(", ")}`,
-      );
-    }
-    return result.value;
-  });
-  const requestedCaseId = process.env.NARRATIVE_EVAL_CASE_ID;
-  const selected = requestedCaseId
-    ? cases.filter((entry) => entry.id === requestedCaseId)
-    : cases;
-  if (requestedCaseId && selected.length !== 1) {
-    throw new Error(`Unknown NARRATIVE_EVAL_CASE_ID: ${requestedCaseId}`);
-  }
-  const rawLimit = process.env.NARRATIVE_EVAL_LIMIT;
-  if (!rawLimit) return selected;
-  const limit = Number(rawLimit);
-  if (!Number.isSafeInteger(limit) || limit <= 0) {
-    throw new Error("NARRATIVE_EVAL_LIMIT must be a positive integer");
-  }
-  return selected.slice(0, limit);
-}
-
 describeLive("Chronicle observation OpenRouter live eval", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -146,10 +88,9 @@ describeLive("Chronicle observation OpenRouter live eval", () => {
   it(
     "runs production observation extraction and asserts parse + exact evidence",
     async () => {
-      const cases = await loadCases();
+      const cases = await loadMicroCases();
       const evidenceMode = evidenceModeFromEnv();
-      const model = process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna";
-      const effort = reasoningEffort();
+      const { request, header } = chronicleLiveRun(KEY);
       const runId = `chronicle-observation-${new Date()
         .toISOString()
         .replace(/[:.]/g, "-")}`;
@@ -167,34 +108,15 @@ describeLive("Chronicle observation OpenRouter live eval", () => {
           evidenceMode,
         });
         let capturedRaw = "";
-        let rawExchange:
-          | {
-              response: OpenRouterResponse;
-              elapsedMs: number;
-            }
-          | undefined;
+        let rawExchange: ReturnType<typeof request>["raw"];
 
         const { evaluation, observations } =
           await runProductionObservationExtraction(
             prepared,
             async (messages) => {
-              const prompt =
-                typeof messages[0]?.content === "string"
-                  ? messages[0].content
-                  : prepared.prompt;
-              const response = await runLiveSingleShot(prompt, {
-                send: {
-                  apiKey: KEY,
-                  model,
-                  reasoning: { effort },
-                  onRawExchange: (exchange) => {
-                    rawExchange = {
-                      response: exchange.response,
-                      elapsedMs: exchange.elapsedMs,
-                    };
-                  },
-                },
-              });
+              const dispatch = request(messages, prepared.prompt);
+              const response = await runLiveSingleShot(...dispatch.args);
+              rawExchange = dispatch.raw;
               capturedRaw = response.text;
               return {
                 text: response.text,
@@ -246,6 +168,7 @@ describeLive("Chronicle observation OpenRouter live eval", () => {
         `${JSON.stringify(
           {
             schemaVersion: 1,
+            ...header,
             runId,
             mode: "chronicle-observation-live",
             evidenceMode,
@@ -266,6 +189,7 @@ describeLive("Chronicle observation OpenRouter live eval", () => {
       console.info(
         JSON.stringify({
           artifactRoot,
+          ...header,
           measured: caseReports.length,
           passed: caseReports.filter((entry) => entry.passed).length,
         }),

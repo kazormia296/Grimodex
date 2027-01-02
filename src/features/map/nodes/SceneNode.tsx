@@ -9,6 +9,7 @@ import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSave,
   flushSynopsisOnClose,
+  SynopsisRowMissingError,
   schedulePendingSynopsisSave,
   synopsisSaveKey,
   type SaveSynopsis,
@@ -578,7 +579,7 @@ function SynopsisEditor({
         delayMs: 2000,
         persist: async (...args) => {
           if ((await onCommit(...args)) === false)
-            throw new Error("There is no row to save");
+            throw new SynopsisRowMissingError();
         },
         onSaved: () => {
           dirtyRef.current = false;

@@ -1,3 +1,35 @@
+import type { PlotReviewInput } from "./aiTasks/plotReviewExtractionCore";
+
+export function estimatePlotReviewInput(
+  input: Pick<
+    PlotReviewInput,
+    | "scenes"
+    | "codexEntries"
+    | "unreadableMark"
+    | "existingThreadNames"
+    | "customInstruction"
+  >,
+) {
+  const totalChars =
+    input.scenes.reduce((sum, scene) => sum + scene.bodyText.length, 0) +
+    input.codexEntries.reduce(
+      (sum, entry) =>
+        sum +
+        (entry.summaryUnreadable
+          ? input.unreadableMark.length
+          : (entry.summary?.length ?? 0)) +
+        entry.content.length +
+        entry.details.reduce(
+          (detailSum, detail) => detailSum + detail.value.length,
+          0,
+        ),
+      0,
+    ) +
+    input.existingThreadNames.reduce((sum, name) => sum + name.length, 0) +
+    input.customInstruction.length;
+  return { scenes: input.scenes.length, totalChars };
+}
+
 export const D4_SEND_LIMITS = {
   maxScenes: 60,
   maxTotalChars: 100_000,

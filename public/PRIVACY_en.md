@@ -101,7 +101,7 @@ The browser consent record does not include manuscripts, prompts, AI responses, 
 
 When the static Web Editor page is requested, its hosting provider may record standard connection information such as IP address, time, and User-Agent. The Web Editor does not send manuscript text to deliver the page.
 
-The Electron application may connect to external services for update checks and semantic-search model downloads. Only paid editions connect for license verification. These communications do not transmit manuscript text, although the destination may record standard connection information.
+The Electron application may connect to external services for update checks and semantic-search model downloads. The packaged app retrieves public model information (context length and capabilities) from GitHub (raw.githubusercontent.com) after launch and every 24 hours. Turn off "Auto-update model information" in the AI settings to stop this. The application makes no license verification requests. These communications do not transmit manuscript text, although the destination may record standard connection information.
 
 ## 7. User choices and deletion
 
@@ -110,6 +110,7 @@ The Electron application may connect to external services for update checks and 
 - A downloaded handoff file must be deleted from the device or storage location where the User saved it.
 - Unsent chat input drafts in the Electron application are deleted when the User clears the input, deletes the conversation or work, or clears the chat history (when the chat history is cleared, text shown in the input at that moment is saved again as a draft for a new chat instead of being deleted; clearing the input deletes it). If a workspace folder was deleted first, quit the application and delete the `Local Storage` folder in the application profile (the user data folder). This may also delete other records stored there, such as display or consent records.
 - Reloading or closing the page removes a BYOK API key held in the Web Editor's runtime memory.
+- On a device where a license was previously activated, `license.json`, which contains the license key, remains in the app profile (user data folder). If you no longer need it, quit the app and delete the file. Editing is not affected.
 - Data already sent to a configured destination is governed by that destination's retention and deletion policy.
 
 ## 8. Contact

@@ -298,6 +298,8 @@ describe("境界（注入だけ・未配線）", () => {
     "agentLanguageModel.ts",
     "agentModelPolicy.ts",
     "agentWire.ts",
+    // 調べ役の loop は owner の配線（mastraResearchTool.ts）が値で読む。同じ検査を当てる。
+    "researchSubagentLoop.ts",
   ].map((file) => ({
     file,
     text: fs.readFileSync(path.join(HERE, file), "utf8"),
@@ -363,6 +365,11 @@ describe("境界（注入だけ・未配線）", () => {
       "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
       // 段 5：送信の結果の型だけを読む（wire の型の import は型だけ。下の検査で固定）。
       "mastraChatStream.ts": ["./mastra/agentWire.js"],
+      // 調べ役の配線：規則（agentLoopRules）と loop の実体（researchSubagentLoop）を値で読む。
+      "mastraResearchTool.ts": [
+        "./mastra/agentLoopRules.js",
+        "./mastra/researchSubagentLoop.js",
+      ],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {

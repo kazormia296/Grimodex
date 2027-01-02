@@ -11,6 +11,7 @@ import {
 } from "@/features/chat/agent/modelLimits";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import { AgentRunCancelledBeforeTransport } from "./agentRunTerminalWord";
 import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
 
 export function shouldUseMastraChatStream(
@@ -20,6 +21,27 @@ export function shouldUseMastraChatStream(
   return (
     MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN && !agentMode && transport === "http"
   );
+}
+
+/**
+ * 受け付ける前に停止したら、照合や IPC の枠の空きを待たずに回を終える。
+ * 裏に残る要求は、IPC の直前の確認が停止を見て送らず、監査も閉じる。
+ */
+export function untilStoppedBeforeSend<T>(
+  request: Promise<T>,
+  signal: AbortSignal,
+  accepted: () => boolean,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => {
+      if (!accepted()) reject(new AgentRunCancelledBeforeTransport());
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+    void request
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", stop));
+  });
 }
 
 // 逐次送信は HTTP と回のどちらも下書きだけを約 30Hz で更新し、終端で同期反映する。
@@ -103,16 +125,21 @@ export function rebuiltSystemRecorder(
   sendSources: ChatSendSources | undefined,
   systemCacheSegments: string[] | undefined,
   record: (text: string) => void,
+  beginStream: () => void,
 ) {
   return (
     sendSources && {
       sendSources,
-      onRebuilt: (next: ChatSystem) =>
-        record(
-          systemCacheSegments && next.cacheSegments
-            ? next.cacheSegments.join("") + (next.volatileTail ?? "")
-            : next.prompt,
-        ),
+      onSendAccepted(next?: ChatSystem) {
+        if (next) {
+          record(
+            systemCacheSegments && next.cacheSegments
+              ? next.cacheSegments.join("") + (next.volatileTail ?? "")
+              : next.prompt,
+          );
+        }
+        beginStream();
+      },
     }
   );
 }
@@ -123,7 +150,6 @@ export async function runMastraChatStream(
   admission: import("./chatTurnMastraEngine").MastraTurnAdmissionInput,
   context: import("./chatTurnMastraEngine").MastraTurnExecutionContext & {
     stream: StreamCallbacks;
-    onRebuilt?: (system: ChatSystem) => void;
   },
   saved: (memorySaved: boolean) => void,
 ) {
@@ -131,21 +157,13 @@ export async function runMastraChatStream(
   if (!attempt) throw new Error("MASTRA_AGENT_TURN_FAILED");
   try {
     if (await attempt.preflight) return;
-    const outcome = await attempt
-      .run({
-        ...context,
-        onSendAccepted: (rebuilt) => {
-          if (rebuilt) context.onRebuilt?.(rebuilt);
-          context.onSendAccepted();
-        },
-      })
-      .catch((error: unknown) => {
-        if (context.isCurrentTurn() && context.isAuthorStopRequested?.()) {
-          context.stream.onDone({ stopReason: "stopped" });
-          return { kind: "cancelled" } as const;
-        }
-        throw error;
-      });
+    const outcome = await attempt.run(context).catch((error: unknown) => {
+      if (context.isCurrentTurn() && context.isAuthorStopRequested?.()) {
+        context.stream.onDone({ stopReason: "stopped" });
+        return { kind: "cancelled" } as const;
+      }
+      throw error;
+    });
     if (outcome.kind === "cancelled") return;
     if (outcome.kind !== "completed")
       throw new Error("MASTRA_AGENT_TURN_FAILED");

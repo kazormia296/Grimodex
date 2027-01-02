@@ -97,6 +97,7 @@ vi.mock("./events.js", async (importOriginal) => {
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
+import { CHRONICLE_EVENT_DATE_REQUIRED } from "../shared/chronicleEventDate.js";
 import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
@@ -1587,6 +1588,42 @@ describe("Mastra の回の記録", () => {
       expect(
         registry.isMastraRunSaving({ senderId: 34, operationId: TURN_A }),
       ).toBe(true);
+    },
+  );
+
+  it.each(["成功", "失敗", "結果不明"] as const)(
+    "同じ応答の後の読みの前に、書込みの%sの後でも年表の控えを捨てる",
+    async (outcome) => {
+      const clear = vi.fn();
+      const cleared: number[] = [];
+      const read = vi.fn(async () => {
+        cleared.push(clear.mock.calls.length);
+        return { text: "read", summary: "read", tokensUsed: 1 };
+      });
+      const response = tools(readName, writeName);
+      const again = { ...response.blocks[0]!, id: "read-again" };
+      const h = writes(recording().runRecording, {
+        responses: [{ ...response, blocks: [...response.blocks, again] }],
+        nativeWriterMethods: {
+          agentForeshadowCreate: async () => {
+            if (outcome === "失敗") throw new Error("write failed");
+            if (outcome === "結果不明") return "broken";
+            return JSON.stringify({ entityId: "clue", undoJournalId: "undo" });
+          },
+        },
+        loadReadBindings: async () =>
+          ({
+            createTurnReadBindings: async () => ({
+              clear,
+              bindings: [
+                { name: readName, description: "read", execute: read },
+              ],
+            }),
+          }) as never,
+      });
+      completed(await h.owner.start(h.newContext().context, h.request));
+      expect(cleared).toHaveLength(2);
+      expect(cleared[1]!).toBeGreaterThan(cleared[0]!);
     },
   );
 
@@ -12821,7 +12858,9 @@ describe("MP-5 main-owned question holds", () => {
       await h.owner.start(context, startRequest(TURN_A, { tools: [name] }));
       expect(failure).toEqual(
         new Error(
-          `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+          field === "startTime"
+            ? CHRONICLE_EVENT_DATE_REQUIRED
+            : `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
         ),
       );
       expect(writer).not.toHaveBeenCalled();

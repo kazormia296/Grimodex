@@ -355,7 +355,7 @@ describe("editorSaveRegistry", () => {
     unregisterDiscardHandler(key, secondaryId, secondaryDiscard);
   });
 
-  it("external reload discards every instance and retained snapshot of only the exact document", () => {
+  it("external reload discards the open instances of only the exact document and keeps the closed drafts that can be offered", () => {
     const key: DocumentKey = {
       kind: "tree",
       id: "scene-reload",
@@ -369,6 +369,7 @@ describe("editorSaveRegistry", () => {
     const firstId = createEditorInstanceId("reload-first");
     const secondId = createEditorInstanceId("reload-second");
     const otherId = createEditorInstanceId("reload-other");
+    const closedId = createEditorInstanceId("reload-closed");
     const firstDiscard = vi.fn();
     const secondDiscard = vi.fn();
     const otherDiscard = vi.fn();
@@ -379,22 +380,25 @@ describe("editorSaveRegistry", () => {
       plainText: "discard me",
       prosemirror: { type: "doc" },
     });
+    retainEditorRecoveryDraft(
+      key,
+      closedId,
+      { plainText: "offer me next", prosemirror: { type: "doc" } },
+      { scope: "workspace", version: 1 },
+    );
     retainEditorRecoveryDraft(otherKey, otherId, {
       plainText: "keep me",
       prosemirror: { type: "doc" },
     });
 
-    discardRegisteredDocumentDrafts(key);
+    expect([...discardRegisteredDocumentDrafts(key)]).toEqual([closedId]);
 
     expect(firstDiscard).toHaveBeenCalledOnce();
     expect(secondDiscard).toHaveBeenCalledOnce();
     expect(otherDiscard).not.toHaveBeenCalled();
-    expect(collectEditorRecoveryDrafts()).toEqual([
-      expect.objectContaining({
-        documentId: "scene-other",
-        plainText: "keep me",
-      }),
-    ]);
+    expect(
+      collectEditorRecoveryDrafts().map(({ plainText }) => plainText),
+    ).toEqual(["offer me next", "keep me"]);
 
     unregisterDiscardHandler(key, firstId, firstDiscard);
     unregisterDiscardHandler(key, secondId, secondDiscard);

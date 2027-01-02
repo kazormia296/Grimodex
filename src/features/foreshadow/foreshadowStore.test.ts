@@ -1,5 +1,6 @@
 import { Schema } from "@tiptap/pm/model";
 import { toast } from "sonner";
+import { sceneHtml } from "@/lib/__fixtures__/sceneBodies";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   reloadForeshadowsAfterCommit,
@@ -12,6 +13,7 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 // ── Fixtures ────────────────────────────────────────────────────────
@@ -103,7 +105,7 @@ vi.mock("./api", () => ({
   reinsertOrphanSetup: vi.fn(),
   proposePastSetups: vi.fn(),
   auditChapter: vi.fn(),
-  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set()),
+  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set(["f-1"])),
   detectRelatedCodex: vi.fn(),
 }));
 
@@ -223,6 +225,7 @@ describe("foreshadowStore", () => {
   beforeEach(() => {
     // 作成と再生の続きは、今の作品が行の作品と同じ時だけ一覧と履歴に入る。
     publishCurrentProjectId("proj-1");
+    useWorkspaceStore.setState({ activeWorkspacePath: "workspace" });
     vi.clearAllMocks();
     mockCreateForeshadow.mockReset();
     mockApplyUndoJournal.mockReset().mockResolvedValue(undefined);
@@ -1662,6 +1665,19 @@ describe("foreshadowStore", () => {
       mockDetectRelatedCodex.mockResolvedValue([]);
       mockAuditChapter.mockResolvedValue([]);
       mockSaveScene.mockResolvedValue(undefined);
+    });
+
+    it("HTML の言及を除いた本文で伏線を監査する", async () => {
+      mockUseSceneStore.getState.mockReturnValue({
+        nodes: [makeChapterScene("s-1", "a0")],
+      } as never);
+      mockLoadSceneContents.mockResolvedValueOnce(
+        new Map([["s-1", sceneHtml]]),
+      );
+      await useForeshadowStore.getState().auditChapter("ch-1");
+      expect(mockAuditChapter.mock.calls[0][0].scenes[0].bodyText).toBe(
+        "前後\n",
+      );
     });
 
     it("実行前に active scene の保存を flush し、検出 relatedCodex を渡す", async () => {

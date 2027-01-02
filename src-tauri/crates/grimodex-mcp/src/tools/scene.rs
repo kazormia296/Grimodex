@@ -466,6 +466,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn html_body_tools_only_show_current_visible_names() {
+        use crate::tools::context::{get_writing_context, GetWritingContextParams};
+
+        let server = make_writable_server(None);
+        seed_mention_targets(&server);
+        let html: String = ["shown", "hid", "gone", "foreign", "shown"]
+            .map(|id| {
+                format!("<span data-id='{id}' data-type='mention' data-label='旧名'>旧名</span>")
+            })
+            .concat();
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p2', 'Other');
+                 INSERT INTO codex_types (id, project_id, slug, label)
+                 VALUES ('c2', 'p2', 'character', 'Character');
+                 INSERT INTO codex_entries (id, project_id, name, type, context_mode)
+                 VALUES ('foreign', 'p2', '別作品', 'character', 'always');",
+            )
+            .unwrap();
+            conn.execute("UPDATE tree_nodes SET content = ?1", [format!("{html}後")])
+                .unwrap();
+        }
+        let expected = "@今の名@今の名後";
+        let one = read_scene(
+            &server,
+            ReadSceneParams {
+                scene_id: Some("s1".into()),
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(scene_bodies(one), [expected]);
+        let before = crate::mention_names::QUERIES.with(std::cell::Cell::get);
+        let batch = read_scenes_batch(
+            &server,
+            ReadScenesBatchParams {
+                scene_ids: Some(vec!["s1".into(), "s2".into()]),
+                parent_id: None,
+                status: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(scene_bodies(batch), [expected; 2]);
+        assert_eq!(
+            crate::mention_names::QUERIES.with(std::cell::Cell::get) - before,
+            1
+        );
+        let context = get_writing_context(
+            &server,
+            GetWritingContextParams {
+                scene_id: "s1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let value = serde_json::to_value(context).unwrap();
+        let text = value["content"][0]["text"].as_str().unwrap();
+        let ctx: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(ctx["scene"]["content"], expected);
+        for omitted in ["秘密", "別作品", "旧名", "hid", "gone", "foreign"] {
+            assert!(!text.contains(omitted), "{omitted}");
+        }
+    }
+
+    #[tokio::test]
     async fn many_mentions_across_scenes_are_named_in_one_lookup() {
         let server = make_writable_server(None);
         seed_mention_targets(&server);

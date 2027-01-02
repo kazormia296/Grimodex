@@ -3,7 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createAutoSave,
-  discardAutoSavesForDocument,
+  discardOpenAutoSavesForDocument,
   flushAllAutoSaves,
   flushAutoSavesForKind,
   hasPendingOrFailedAutoSaveForDocument,
@@ -192,7 +192,7 @@ describe("useAutoSave callback freshness", () => {
     });
     expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
 
-    act(() => discardAutoSavesForDocument(key));
+    act(() => discardAllAutoSaves());
     expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(false);
   });
 
@@ -301,7 +301,7 @@ describe("useAutoSave callback freshness", () => {
     }
   });
 
-  it("explicit document reload discards a failed unmounted AutoSave before global retry", async () => {
+  it("explicit document reload cancels the other AutoSaves and keeps a failed unmounted one without retrying it", async () => {
     const key = {
       kind: "tree",
       id: "scene-reload",
@@ -312,19 +312,49 @@ describe("useAutoSave callback freshness", () => {
       .mockRejectedValueOnce(new Error("mount unavailable"))
       .mockResolvedValue(undefined);
     const { result, unmount } = renderHook(() =>
-      useAutoSave(save, 100, { documentKey: () => key }),
+      useAutoSave(save, 100, {
+        documentKey: () => key,
+        detachedOwner: () => "kept",
+      }),
+    );
+    const droppedSave = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("mount unavailable"))
+      .mockResolvedValue(undefined);
+    const dropped = renderHook(() =>
+      useAutoSave(droppedSave, 100, {
+        documentKey: () => key,
+        detachedOwner: () => "dropped",
+      }),
     );
 
-    act(() => result.current.schedule());
+    act(() => {
+      result.current.schedule();
+      dropped.result.current.schedule();
+    });
     unmount();
+    dropped.unmount();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(save).toHaveBeenCalledOnce();
+    expect(droppedSave).toHaveBeenCalledOnce();
+    const openSave = vi.fn().mockResolvedValue(undefined);
+    const open = renderHook(() =>
+      useAutoSave(openSave, 100, { documentKey: () => key }),
+    );
+    act(() => open.result.current.schedule());
 
-    act(() => discardAutoSavesForDocument(key));
-    await expect(flushAllAutoSaves()).resolves.toBeUndefined();
+    act(() => discardOpenAutoSavesForDocument(key, new Set(["kept"])));
+    await expect(flushAllAutoSaves()).rejects.toThrow("AutoSave is paused");
     expect(save).toHaveBeenCalledOnce();
+    expect(droppedSave).toHaveBeenCalledOnce();
+    expect(openSave).not.toHaveBeenCalled();
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+
+    open.unmount();
+    act(() => discardAllAutoSaves());
+    await expect(flushAllAutoSaves()).resolves.toBeUndefined();
   });
 
   it("explicit discard cancels a paused edit before unmount retirement", async () => {

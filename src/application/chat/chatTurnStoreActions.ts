@@ -35,6 +35,7 @@ import {
   removeTurnRows,
   createDraftStream,
   rebuiltSystemRecorder,
+  untilStoppedBeforeSend,
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
@@ -42,6 +43,7 @@ import {
   isTruncatedStopReason,
   streamAssistantMetadata,
   historyToSend,
+  readSentSummaries,
   sendableHistory,
   continuationReasonAfterTurn,
   agentEndMetadata,
@@ -425,12 +427,11 @@ export function createChatTurnStoreActions(
         commandInstruction,
         options,
       });
-      const captureEligible = captureRouteEligible && Boolean(activeSessionId);
-      if (captureEligible) {
+      if (captureRouteEligible && activeSessionId) {
         const submission: CaptureCurrentChatInputSubmission = {
           submissionId: sendTurnId,
           messageId: userMsg.id,
-          chatSessionId: activeSessionId!,
+          chatSessionId: activeSessionId,
           sceneId: effectiveSceneId!,
           content: userMsg.content,
           createdAt: userMsg.createdAt,
@@ -494,6 +495,10 @@ export function createChatTurnStoreActions(
           return;
         }
       }
+      const notifySendCheck = () => {
+        if (!captureTurn.committed && !options?._retryTurn)
+          options?._onSendCheck?.(sessionIdForPersist);
+      };
       // 遅延読込中の方針変更も、再試行前の共通の確認で拾う。
       let handlers;
       if (useAgentPath || options?._mastraOnly) {
@@ -664,12 +669,24 @@ export function createChatTurnStoreActions(
       };
       const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
       const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
-      const prepareContext = (conversationMessages: ChatMessage[]) => {
+      const isPriorRow = ({ id }: ChatMessage) =>
+        id !== userMsg.id && id !== assistantMsg.id;
+      /** 今回の仮の 2 行を除いた履歴と、それに合わせた文脈を組む。 */
+      const prepareContext = async (shown: ChatMessage[]) => {
         const mentions = agentRun?.captureMentions(options) ?? options;
-        return get().refreshContextLayers({
+        const { restore, summaries } = await readSentSummaries(
+          chatApi,
+          publicWebSearchPath ? null : sessionIdForPersist,
+          shown,
+        );
+        const rows = restore(shown);
+        const history = historyToSend(rows).filter(isPriorRow);
+        if (shouldAbortTurn()) return { rows, history, prepared: null };
+        const prepared = await get().refreshContextLayers({
           purpose: "send",
           turnSessionId: sessionIdForPersist,
-          conversationMessages,
+          conversationMessages: [...history, userMsg],
+          conversationSummaries: summaries,
           outgoingUserMessage: content,
           commandInstruction,
           mentionedSceneIds: mentions?.mentionedSceneIds,
@@ -685,6 +702,7 @@ export function createChatTurnStoreActions(
           isAuthorized: () => !shouldAbortTurn(),
           strict: true,
         });
+        return { rows, history, prepared };
       };
       // 混入した回を先に解放し、再読込みで仮の行を重ね直さない。
       const reloadHistory = () => {
@@ -822,13 +840,7 @@ export function createChatTurnStoreActions(
             if (cancelBeforeTransport()) return;
           }
           if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
-          const summarizedAgentHistory = historyToSend(agentMessages).filter(
-            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
-          );
-          const prepared = await prepareContext([
-            ...summarizedAgentHistory,
-            userMsg,
-          ]);
+          const { history, prepared } = await prepareContext(agentMessages);
           if (cancelBeforeTransport()) return;
           if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
           agentRun?.captureInjection(prepared?.injectionExposure);
@@ -842,7 +854,7 @@ export function createChatTurnStoreActions(
           const fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
           const agentMsgs = buildAgentPayloadMessages({
             systemPrompt: systemPromptForAgent,
-            history: summarizedAgentHistory,
+            history,
             content,
           });
           // Token budget + thinking params
@@ -920,9 +932,7 @@ export function createChatTurnStoreActions(
           // aliases が注入されているエントリ」に対して呼ばれた場合は、
           // executor (DB アクセス) を呼ばずスタブを返す。LLM はプロンプト
           // 指示に従わず再 fetch しがちなため、ランタイム側で受け止める。
-          const agentControl = englishPrompts.agentControl(
-            projectCtx?.language ?? "ja",
-          );
+          const agentControl = englishPrompts.agentControl(projectCtxLang);
           const toolContext = h.createChatTurnToolContext({
             executeTool,
             executeReadOnlyTool,
@@ -1100,6 +1110,7 @@ export function createChatTurnStoreActions(
                     sentAgentContextTokenCount = count;
                   },
                   set,
+                  notifySendCheck,
                   notifyAccepted: () =>
                     captureTurn.notifyAccepted(options?._onAccepted),
                   transitionToAgentRunning: () =>
@@ -1381,7 +1392,6 @@ export function createChatTurnStoreActions(
         return;
       }
 
-      // Normal mode path (existing)
       const cliInput = turnLifecycle.createCliInputRecovery(
         sendControl,
         options,
@@ -1432,18 +1442,6 @@ export function createChatTurnStoreActions(
           if (cancelBeforeTransport()) return;
         }
         if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
-        // 要約後の一覧から今回の仮の2行を除き、App Server の初期履歴と版の計算で二重に扱わない。
-        const priorHistoryMessages = sendableHistory(currentMessages).filter(
-          (message) =>
-            message.id !== userMsg.id && message.id !== assistantMsg.id,
-        );
-
-        const messagesForApi: ChatMessage[] = [
-          ...historyToSend(currentMessages).filter(
-            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
-          ),
-          userMsg,
-        ];
 
         let systemCacheSegments: string[] | undefined;
         let systemVolatileTail: string | undefined;
@@ -1451,10 +1449,14 @@ export function createChatTurnStoreActions(
         let sentContextTokenCount: number | null = null;
 
         if (cancelBeforeTransport()) return;
-        const prepared = await prepareContext(messagesForApi);
+        const { rows, history, prepared } =
+          await prepareContext(currentMessages);
         if (cancelBeforeTransport()) return;
 
         if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
+        // App Server の初期履歴と版の計算に使う。
+        const priorHistoryMessages = sendableHistory(rows).filter(isPriorRow);
+        const messagesForApi: ChatMessage[] = [...history, userMsg];
         const systemPrompt = prepared?.prompt ?? "";
         systemCacheSegments = prepared?.cacheSegments;
         systemVolatileTail = prepared?.volatileTail;
@@ -1550,8 +1552,7 @@ export function createChatTurnStoreActions(
         const codexItems = new Map<string, CodexAppItem>();
         const codexWarnings: string[] = [];
 
-        // Revoke prior same-session authority only after the route and turn
-        // have otherwise reached the existing pre-transport admission point.
+        // 送信準備が済んでから、同じ会話の前の capture を退ける。
         if (!captureRouteEligible) {
           await captureTurn.retirePriorCapture(sessionIdForPersist);
           if (cancelBeforeTransport()) return;
@@ -1559,7 +1560,6 @@ export function createChatTurnStoreActions(
         }
 
         if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
-        // Start streaming — returns a Promise<cleanup_fn>
         await new Promise<void>((resolve, reject) => {
           const draft = createDraftStream(set, assistantMsg.id, isCurrentTurn);
           const flushDelta = draft.flush;
@@ -1568,10 +1568,7 @@ export function createChatTurnStoreActions(
           let turnStreamCleanup: (() => void) | null = null;
           turnRuntime.setPendingDeltaFlusher(flushDelta, sendControl);
           const clearStoppedFinalizer = () =>
-            turnRuntime.clearStoppedStreamFinalizerIf(
-              finalizeStoppedStream,
-              sendControl,
-            );
+            turnRuntime.clearStoppedStreamFinalizerIf(onStop, sendControl);
           const cleanupStream = () => {
             if (!turnStreamCleanup) return;
             turnStreamCleanup();
@@ -1803,19 +1800,10 @@ export function createChatTurnStoreActions(
             },
           };
 
-          const finalizeStoppedStream = () => {
-            callbacks.onDone({ stopReason: "stopped" });
-          };
-          turnRuntime.setStoppedStreamFinalizer(
-            finalizeStoppedStream,
-            sendControl,
-          );
-
-          const sendCheck = rebuiltSystemRecorder(
-            prepared?.sendSources,
-            systemCacheSegments,
-            (text) => (sentSystemPrompt = text),
-          );
+          const onStop = () => callbacks.onDone({ stopReason: "stopped" });
+          turnRuntime.setStoppedStreamFinalizer(onStop, sendControl);
+          const http = !isCodexAppServer && !isCliExec;
+          const checked = http && !mastraChat && !!prepared?.sendSources;
           const beginStream = () => {
             assertTurnAuthority();
             captureTurn.notifyAccepted(options?._onAccepted);
@@ -1823,7 +1811,13 @@ export function createChatTurnStoreActions(
             turnCoordinator.transition(sendControl, "streaming");
             markTransportStarted();
           };
-          if (mastraChat && !isCodexAppServer && !isCliExec) {
+          const sendCheck = rebuiltSystemRecorder(
+            prepared?.sendSources,
+            systemCacheSegments,
+            (text) => (sentSystemPrompt = text),
+            beginStream,
+          );
+          if (mastraChat && http) {
             mastraTurnAdmitted = true;
             void runMastraChatStream(
               turnRuntime,
@@ -1837,6 +1831,7 @@ export function createChatTurnStoreActions(
                 messages: systemPrompt
                   ? apiPayload
                   : [{ role: "system", content: "" }, ...apiPayload],
+                onSendAccepted: beginStream,
                 ...sendCheck,
                 fallbackSystem: systemPrompt,
                 systemCacheSegments: systemCacheSegments ?? null,
@@ -1847,7 +1842,6 @@ export function createChatTurnStoreActions(
                   turnRoute,
                 ),
                 stream: callbacks,
-                onSendAccepted: beginStream,
                 updateContextUsage: (usage) => {
                   sentContextTokenCount = usage.inputTokens;
                 },
@@ -1862,7 +1856,8 @@ export function createChatTurnStoreActions(
               });
             return;
           }
-          beginStream();
+          if (checked) notifySendCheck();
+          else beginStream();
           const streamPromise = isCodexAppServer
             ? codexAppApi.sendCodexAppTurn(
                 {
@@ -1947,7 +1942,12 @@ export function createChatTurnStoreActions(
                   turnRoute?.resolvedOllamaEndpoint ?? null,
                 );
 
-          streamPromise
+          const { signal } = sendControl.abortController;
+          const started = () => transportStarted;
+          (checked
+            ? untilStoppedBeforeSend(streamPromise, signal, started)
+            : streamPromise
+          )
             .then((cleanup) => {
               turnStreamCleanup = cleanup;
               if (callbacksSettled || !isCurrentTurn()) {

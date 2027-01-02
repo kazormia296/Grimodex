@@ -141,6 +141,10 @@ export const summaryBody = (summary: string): string =>
     .replace(/^(?:\s*<!-- gen=[^>]*-->)+/, "")
     .trim();
 
+/** 前の世代の内容を引き継ぐ要約か。途中で切れた要約と、本文の無い要約は引き継がない。 */
+export const inheritsEarlierSummaries = (summary: string): boolean =>
+  !isCutSummary(summary) && !!summaryBody(summary);
+
 /**
  * 送信に並べる要約（世代の順の列から選ぶ）。次の世代の要約は、並べていた要約を入力に含むので、
  * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えず、
@@ -163,6 +167,68 @@ export function summariesToSend<
       .slice(0, -MAX_CUT_SUMMARIES),
   );
   return listed.filter((row) => !olderCuts.has(row));
+}
+
+/**
+ * 要約で置き換えた返答のうち、送る要約（`sent`）のどれにも内容が入っていない物の ID。`summaries` は世代の順の列。
+ * 要約には元の返答の内容が入る。途中で切れていなければ、その時に並べていた要約の内容も引き継ぐ。
+ * 本文の無い要約には何も入っていない。元の行が分からない要約の分は数えない。
+ */
+export function repliesMissingFromSummaries<
+  T extends Pick<ChatSummary, "generation" | "summary" | "sourceMessageIds">,
+>(summaries: readonly T[], sent: readonly T[]): Set<string> {
+  const contents = new Map<T, ReadonlySet<string>>();
+  const contentsOf = (rows: readonly T[]) =>
+    rows.flatMap((row) => [...(contents.get(row) ?? [])]);
+  for (const row of summaries) {
+    const inherited = inheritsEarlierSummaries(row.summary)
+      ? summariesToSend(
+          summaries.filter(({ generation }) => generation < row.generation),
+        )
+      : [];
+    contents.set(
+      row,
+      new Set([
+        ...(summaryBody(row.summary) ? row.sourceMessageIds : []),
+        ...contentsOf(inherited),
+      ]),
+    );
+  }
+  const included = new Set(contentsOf(sent));
+  return new Set(
+    summaries
+      .flatMap(({ sourceMessageIds }) => sourceMessageIds)
+      .filter((id) => !included.has(id)),
+  );
+}
+
+/**
+ * 履歴の `rows` と一緒に送る要約。元の返答が全部、原文のまま `rows` に並ぶ要約は、重なるので外す。要約を
+ * 保存した後、返答を畳む前に止まった時と、別の窓で要約した時に残る。外すと、前の世代から引き継いだ
+ * 返答の内容がどこにも入らなくなる時は、どの要約も外さない。
+ */
+export function summariesToSendBesideRows<
+  T extends Pick<ChatSummary, "generation" | "summary" | "sourceMessageIds">,
+>(
+  summaries: readonly T[],
+  rows: readonly Pick<ChatMessage, "id" | "isSummarized">[],
+): T[] {
+  const unfolded = new Set(
+    rows.filter((row) => !row.isSummarized).map(({ id }) => id),
+  );
+  const all = summariesToSend(summaries);
+  const others = summariesToSend(
+    summaries.filter(
+      ({ sourceMessageIds }) =>
+        sourceMessageIds.length === 0 ||
+        !sourceMessageIds.every((id) => unfolded.has(id)),
+    ),
+  );
+  const missing = repliesMissingFromSummaries(summaries, all);
+  const losesReplies = [...repliesMissingFromSummaries(summaries, others)].some(
+    (id) => !missing.has(id) && !unfolded.has(id),
+  );
+  return losesReplies ? all : others;
 }
 
 export function computeL5UsedTokens(

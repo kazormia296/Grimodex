@@ -3,6 +3,8 @@ import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { computeInputHash } from "./canonicalize";
+import { buildTypoPayload } from "./typoPayloadBuilder";
+import { buildPseudoCommentPayload } from "./pseudoCommentPayloadBuilder";
 import { readExposureInputs } from "./consistencyExposureRead";
 import {
   buildMultiPayload,
@@ -59,6 +61,7 @@ let details: {
   fieldType: string;
 }[] = [];
 let phaseOnly = false;
+let bodies: string[] = [];
 const select = vi.hoisted(() =>
   vi.fn((fields?: object) => ({
     from() {
@@ -70,8 +73,12 @@ const select = vi.hoisted(() =>
     leftJoin() {
       return this;
     },
-    where: async () =>
-      !fields ? candidates : "definitionId" in fields ? details : [],
+    where: async () => {
+      if (!fields) return candidates;
+      if ("content" in fields && bodies.length)
+        return [{ content: bodies.shift() }];
+      return "definitionId" in fields ? details : [];
+    },
   })),
 );
 vi.mock("@/db/client", () => ({ db: { select } }));
@@ -168,6 +175,7 @@ describe("章と作品の校閲の公開指定", () => {
     nodes = initialNodes;
     resolutionMode = "reading";
     candidates = entries;
+    bodies = [];
     details = [];
     phaseOnly = false;
     read.mockReset();
@@ -184,6 +192,103 @@ describe("章と作品の校閲の公開指定", () => {
     "%sの変更を全場面と入力鍵に反映する",
     async (_, change, count) => {
       await checkFiltered(inputs(), inputs(change), [payload[1]], count);
+    },
+  );
+
+  const beat = { type: "sceneBeat", content: [{ type: "text", text: "構成" }] };
+  const generated = {
+    type: "generatedProseBlock",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "生成文" }] },
+    ],
+  };
+  const doc = (...content: object[]) =>
+    JSON.stringify({ type: "doc", content });
+  const withBeats = doc(beat, {
+    type: "blockquote",
+    content: [beat, generated],
+  });
+
+  it.each([true, false])(
+    "読者向けの送信文と入力鍵は生成文だけ（ビートあり=%s）",
+    async (hasBeats) => {
+      const body = hasBeats ? withBeats : doc(generated);
+      bodies = [body, body, body, hasBeats ? doc(beat) : doc()];
+      const expected = { model: "model", scene: "生成文", scope: "scene:s1" };
+      const typo = {
+        ...expected,
+        promptVersion: "typo_detection_v1.2",
+        effectType: "typo_detection",
+      };
+      expect(await buildTypoPayload("s1", "model")).toEqual({
+        sceneText: "生成文\n",
+        inputHash: await computeInputHash(typo),
+      });
+      expect(
+        await buildPseudoCommentPayload("s1", "model", "読者", "説明"),
+      ).toEqual({
+        sceneText: "生成文\n",
+        inputHash: await computeInputHash({
+          ...expected,
+          promptVersion: "pseudo_comment_v2.1",
+          effectType: "pseudo_comment",
+          scope: "scene:s1|persona:読者|brief:説明",
+        }),
+      });
+      const result = await buildMultiPayload(
+        "p",
+        "folder",
+        "folder",
+        "model",
+        "typo_detection",
+      );
+      expect(result.scenes.map(({ scene_text }) => scene_text)).toEqual([
+        "生成文\n",
+        "",
+      ]);
+      expect(result.inputHash).toBe(
+        await computeInputHash({
+          ...typo,
+          scene: "生成文|",
+          scope: "folder:folder",
+        }),
+      );
+    },
+  );
+
+  it.each([
+    ["consistency", "consistency_v1.4"],
+    ["intra_scene_consistency", "intra_scene_consistency_v1.2"],
+    ["review", "review_v1.1"],
+    ["meta_structure", "meta_structure_v1.2"],
+  ] as const)(
+    "%s はビートを含めた送信文と入力鍵を変えない",
+    async (effectType, promptVersion) => {
+      bodies = [withBeats, doc(beat)];
+      read.mockResolvedValue(inputs());
+      const result = await buildMultiPayload(
+        "p",
+        "project",
+        null,
+        "model",
+        effectType,
+      );
+      expect(result.scenes.map(({ scene_text }) => scene_text)).toEqual([
+        "構成構成生成文\n",
+        "構成",
+      ]);
+      expect(result.inputHash).toBe(
+        await computeInputHash({
+          promptVersion,
+          effectType,
+          model: "model",
+          scene: "構成構成生成文|構成",
+          scope: "project:all",
+          ...(effectType === "consistency"
+            ? { codex: [payload, payload] }
+            : {}),
+        }),
+      );
     },
   );
 

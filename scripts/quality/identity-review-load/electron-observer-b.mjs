@@ -23,6 +23,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { ipcMain, safeStorage } from "electron";
 import { installDispatchBlock } from "./dispatch-block.mjs";
+import { installMastraObservation } from "./mastra-observation.mjs";
 import { installPlainTextKeystore } from "./plain-text-keystore.mjs";
 
 if (
@@ -34,6 +35,10 @@ if (
   );
 
 if (process.env.GRIMODEX_IDL_PLAIN_TEXT_KEYSTORE === "1") {
+  globalThis.idlMastraRoundTrips = installMastraObservation(
+    ipcMain,
+    process.env.GRIMODEX_NIR1_PRODUCTION_MAIN,
+  );
   globalThis.idlRealStorageBackend = installPlainTextKeystore(
     safeStorage,
     process.env,

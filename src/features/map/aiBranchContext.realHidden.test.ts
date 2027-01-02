@@ -882,7 +882,10 @@ describe("L7 配線：generateAiBranchCards の呼び元は runAiBranchGeneratio
       .filter((f) => importsIt.test(readFileSync(f, "utf8")))
       .map((f) => relative(SRC, f).split("\\").join("/"))
       .sort();
-    expect(users).toEqual(["features/map/aiBranchContext.ts"]);
+    expect(users).toEqual([
+      "features/ai-verification/singleShotRequests.testSupport.ts",
+      "features/map/aiBranchContext.ts",
+    ]);
   });
 
   it("MapCanvas は runAiBranchGeneration を呼び、project 文脈・pin の取得を自分では呼ばない", () => {

@@ -945,6 +945,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         overrideAgentMode?: boolean;
         mentionedSceneIds?: string[];
         commandInstruction?: string;
+        _onSendCheck?: AgentRunSendOptions["_onSendCheck"];
         _onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
       },
     ): Promise<boolean> => {

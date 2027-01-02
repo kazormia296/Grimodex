@@ -3,6 +3,7 @@
  * 命名は設計書 §Tauri コマンド（想定）に合わせる。
  */
 
+import i18next from "i18next";
 import { invoke, listen } from "@/lib/tauri";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -252,16 +253,28 @@ export async function onPostEffectPartial(
   return listen<PostEffectPartialEvent>("post_effect:partial", handler);
 }
 
+function localizeSendDeadline(message: string): string {
+  return message.replace(/\bsend_deadline_exceeded\b/g, () =>
+    i18next.t("kouetsu.progressToast.sendDeadlineExceeded"),
+  );
+}
+
 export async function onPostEffectDone(
   handler: (e: PostEffectDoneEvent) => void,
 ) {
-  return listen<PostEffectDoneEvent>("post_effect:done", handler);
+  return listen<PostEffectDoneEvent>("post_effect:done", (e) => {
+    const summary = e.summary && localizeSendDeadline(e.summary);
+    handler(summary === e.summary ? e : { ...e, summary });
+  });
 }
 
 export async function onPostEffectError(
   handler: (e: PostEffectErrorEvent) => void,
 ) {
-  return listen<PostEffectErrorEvent>("post_effect:error", handler);
+  return listen<PostEffectErrorEvent>("post_effect:error", (e) => {
+    const error = localizeSendDeadline(e.error);
+    handler(error === e.error ? e : { ...e, error });
+  });
 }
 
 // ---------------------------------------------------------------------------

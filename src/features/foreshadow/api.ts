@@ -16,7 +16,10 @@ import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { getProject } from "@/features/project/api";
-import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import {
+  aiAuditContextForOperation,
+  type AiOperationAuthority,
+} from "@/features/ai-audit/projectScope";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   foreshadows,
@@ -52,7 +55,6 @@ import {
   type OpenForeshadowForContext,
   type SetupLabelInput,
 } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 
 export { normalizeForeshadowRow } from "./normalizeForeshadowRow";
@@ -747,6 +749,8 @@ export async function getSceneForeshadowContext(
   let sceneExcerptFallback: string | null = null;
   const needsFallback = dedupedSetupRows.some((r) => !r.notes?.trim());
   if (needsFallback) {
+    // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+    const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
     const sceneRows = await db
       .select({ content: treeNodes.content })
       .from(treeNodes)
@@ -1316,19 +1320,22 @@ function isValidCandidate(candidate: unknown): candidate is ProposedSetup {
 
 const loadPromptInputs = () => import("./aiPromptInputs");
 
+function foreshadowDispatchGuard(canSend?: () => boolean) {
+  if (!canSend) return;
+  if (!canSend()) throw new Error("send-authority-lost");
+  return { allow: canSend, cancellationReason: "send-authority-lost" };
+}
+
 export async function proposePastSetups(
   req: ProposeRequest,
+  operation: AiOperationAuthority,
+  canSend?: () => boolean,
 ): Promise<ProposedSetup[]> {
   // 分析・提案系の LLM 呼び出し — kouetsu views と同じく analysis で gate する
   // (presentation から独立した correctness 層、policyGuard.ts 参照)。
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return [];
-  let _project;
-  try {
-    _project = await getProject(useTreeStore.getState().projectId);
-  } catch {
-    // ignore
-  }
-  const _lang = _project?.language ?? "ja";
+  const project = await getProject(operation.projectId);
+  const _lang = project?.language ?? "ja";
   await ensurePromptsForLanguage(_lang);
 
   const { proposalInput } = await loadPromptInputs();
@@ -1340,8 +1347,12 @@ export async function proposePastSetups(
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+      ...aiAuditContextForOperation(
+        operation,
+        "foreshadow_propose_past_setups",
+      ),
       pathId: "foreshadow_propose_past_setups",
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1353,6 +1364,7 @@ export async function proposePastSetups(
   );
   // N4: 伏線 setup 提案生成の usage を台帳に記録する。
   void recordAiUsage({
+    projectId: operation.projectId,
     surface: "foreshadow",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,
@@ -1373,33 +1385,35 @@ export async function proposePastSetups(
 
 export interface EvaluateStrengthRequest {
   setupId: string;
-  setupExcerpt: string;
+  sceneId: string;
+  content: string;
   foreshadowIntent: string;
 }
 
 export async function evaluateSetupStrength(
   req: EvaluateStrengthRequest,
+  operation: AiOperationAuthority,
+  canSend?: () => boolean,
 ): Promise<AiEvaluation | null> {
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return null;
-  let _project;
-  try {
-    _project = await getProject(useTreeStore.getState().projectId);
-  } catch {
-    // ignore
-  }
-  const lang = _project?.language ?? "ja";
+  const project = await getProject(operation.projectId);
+  const lang = project?.language ?? "ja";
   await ensurePromptsForLanguage(lang);
   const { strengthInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     lang,
-  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req));
+  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req, lang));
 
   const ovEval = resolveRoleSendOverride("foreshadow_evaluate_setup_strength");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+      ...aiAuditContextForOperation(
+        operation,
+        "foreshadow_evaluate_setup_strength",
+      ),
       pathId: "foreshadow_evaluate_setup_strength",
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1411,6 +1425,7 @@ export async function evaluateSetupStrength(
   );
   // N4: 伏線 setup 評価生成の usage を台帳に記録する。
   void recordAiUsage({
+    projectId: operation.projectId,
     surface: "foreshadow",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,
@@ -1469,6 +1484,7 @@ export async function readAiVisibleForeshadowIds(projectId: string) {
 
 export async function auditChapter(
   req: ChapterAuditRequest,
+  operation: AiOperationAuthority,
   canSend?: () => boolean,
 ): Promise<AuditCandidate[]> {
   if (isNewForeshadowExtractionPipelinePreferred()) {
@@ -1478,7 +1494,7 @@ export async function auditChapter(
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return [];
   let _auditProject;
   try {
-    _auditProject = await getProject(useTreeStore.getState().projectId);
+    _auditProject = await getProject(operation.projectId);
   } catch {
     // ignore
   }
@@ -1494,15 +1510,12 @@ export async function auditChapter(
   ).foreshadow.buildAuditChapterPrompt(await auditInput(req, nonEmptyScenes));
 
   const ovAudit = resolveRoleSendOverride("foreshadow_audit_chapter");
-  if (canSend && !canSend()) throw new Error("send-authority-lost");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+      ...aiAuditContextForOperation(operation, "foreshadow_audit_chapter"),
       pathId: "foreshadow_audit_chapter",
-      ipcDispatchGuard: canSend
-        ? { allow: canSend, cancellationReason: "send-authority-lost" }
-        : undefined,
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1514,6 +1527,7 @@ export async function auditChapter(
   );
   // N4: 章監査生成の usage を台帳に記録する。
   void recordAiUsage({
+    projectId: operation.projectId,
     surface: "foreshadow",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

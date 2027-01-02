@@ -1053,7 +1053,6 @@ fn event_state_version(state: &BulkEventState) -> anyhow::Result<Option<i64>> {
 }
 
 /// 出来事の版を進める書き込みと同じ取引で、一括編集の履歴が持つその版も付け替える。
-/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
 pub(crate) fn rebind_bulk_event_version(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -1061,6 +1060,20 @@ pub(crate) fn rebind_bulk_event_version(
     previous: i64,
     next: i64,
 ) -> anyhow::Result<()> {
+    let versions = BTreeMap::from([(event_id.to_string(), (previous, next))]);
+    rebind_bulk_event_versions(conn, project_id, &versions)
+}
+
+/// 複数の出来事の版を、履歴を 1 回読むだけで付け替える。`versions` は出来事の id → (旧, 新)。
+/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
+pub(crate) fn rebind_bulk_event_versions(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    versions: &BTreeMap<String, (i64, i64)>,
+) -> anyhow::Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
     let rows = conn
         .prepare(
             "SELECT id, before_json, after_json FROM undo_journal
@@ -1082,7 +1095,10 @@ pub(crate) fn rebind_bulk_event_version(
                 continue;
             };
             let mut changed = false;
-            for state in side.events.iter_mut().filter(|s| s.event_id == event_id) {
+            for state in &mut side.events {
+                let Some(&(previous, next)) = versions.get(&state.event_id) else {
+                    continue;
+                };
                 if !matches!(event_state_version(state), Ok(Some(version)) if version == previous) {
                     continue;
                 }
@@ -1371,12 +1387,15 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     // two events deleted by the same action can be restored safely.
     let mut removed_event_ids = Vec::new();
     let mut association_restores = Vec::new();
+    // 版を進めた出来事の (戻した状態が持っていた版, 書いた版)。版は下で書き換わるので先に控える。
+    let mut advanced_versions = BTreeMap::new();
     for (index, (target_state, current_state)) in
         target.events.iter_mut().zip(&current.events).enumerate()
     {
         if let (Some(target_fields), Some(current_fields)) =
             (target_state.fields.as_mut(), current_state.fields.as_ref())
         {
+            let restored = target_fields.version();
             let next = update_event_to_fields(
                 conn,
                 project_id,
@@ -1385,21 +1404,26 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
                 target_fields,
             )?;
             target_state.last_version = next;
+            advanced_versions.insert(target_state.event_id.clone(), (restored, next));
             continue;
         }
         match (&mut target_state.snapshot, &current_state.snapshot) {
             (Some(target_snapshot), Some(current_snapshot)) => {
+                let restored = event_snapshot_version(target_snapshot)?;
                 let expected = event_snapshot_version(current_snapshot)?;
                 let next = checked_next_version(expected)?;
                 apply_event_snapshot(conn, project_id, target_snapshot, Some(next), false)?;
                 set_event_snapshot_version(target_snapshot, next)?;
                 target_state.last_version = next;
+                advanced_versions.insert(target_state.event_id.clone(), (restored, next));
             }
             (Some(target_snapshot), None) => {
+                let restored = event_snapshot_version(target_snapshot)?;
                 let next = checked_next_version(current_state.last_version)?;
                 apply_event_snapshot(conn, project_id, target_snapshot, Some(next), false)?;
                 set_event_snapshot_version(target_snapshot, next)?;
                 target_state.last_version = next;
+                advanced_versions.insert(target_state.event_id.clone(), (restored, next));
                 association_restores.push(index);
             }
             (None, Some(current_snapshot)) => {
@@ -1455,6 +1479,8 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     if updated != 1 {
         anyhow::bail!("chronicle bulk journal state update failed");
     }
+    // 戻した状態を指していた版を、単独の履歴と一括の履歴で付け替える。今の履歴は書き戻した後が対象。
+    crate::agent_writes::rebind_replayed_event_histories(conn, project_id, &advanced_versions)?;
     let after_event_feed = collect_full_event_feed_states(conn, project_id, &feed_event_ids)?;
     let after_scene_feed = collect_full_scene_feed_states(conn, project_id, &feed_scene_ids)?;
     let mut events = narrative_feed_events_with_full_event_states(

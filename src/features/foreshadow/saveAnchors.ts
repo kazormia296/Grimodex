@@ -200,7 +200,11 @@ export async function saveForeshadowAnchors(
       ),
     );
     setups = rawSetups.filter((s) => validIds.has(s.foreshadowId));
-    payoffs = rawPayoffs.filter((p) => validIds.has(p.foreshadowId));
+    // 回収の位置は伏線ごとに 1 つ。段落やルビで離れた時は、本文の保存
+    // （scene_body.rs）と同じく後ろの範囲を使う。
+    payoffs = [
+      ...new Map(rawPayoffs.map((p) => [p.foreshadowId, p])).values(),
+    ].filter((p) => validIds.has(p.foreshadowId));
   }
 
   const rows = await invoke<unknown[]>("foreshadow_save_anchors_for_scene", {

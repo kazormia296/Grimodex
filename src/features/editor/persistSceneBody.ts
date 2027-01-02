@@ -11,6 +11,7 @@ import {
   beatDocFromJson,
   beatDocOf,
   recordUnplacedBeatBasis,
+  trackBodySave,
 } from "@/features/editor/beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
@@ -26,7 +27,10 @@ import {
   getSceneForeshadowBaseVersions,
   saveForeshadowAnchors,
 } from "@/features/foreshadow/saveAnchors";
-import { publishAuthoritativeForeshadowRows } from "@/features/foreshadow/foreshadowStore";
+import {
+  publishAuthoritativeForeshadowRows,
+  setForeshadowBodyWriter,
+} from "@/features/foreshadow/authoritativeRows";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { saveAnnotationAnchors } from "@/features/post-effect/syncAnnotations";
 import { extractBeatMentions } from "@/features/editor/beat/extractBeatMentions";
@@ -864,6 +868,7 @@ export async function persistSceneBody(
             ? { preexistingDraft: true }
             : undefined,
       );
+  trackBodySave(id, committedScene);
   const committed = await committedScene;
   if (committed === SCENE_BODY_NOT_DISPATCHED) return committed;
   const {
@@ -955,3 +960,5 @@ export async function persistSceneBody(
     ...(removedForeshadowMarks && { removedForeshadowMarks }),
   };
 }
+
+setForeshadowBodyWriter(persistSceneBody);

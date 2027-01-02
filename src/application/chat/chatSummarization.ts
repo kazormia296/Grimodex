@@ -13,7 +13,7 @@ import { readUsableSummaries } from "./chatSummaryRestore";
 import * as chatApi from "@/features/chat/chatApi";
 import {
   computeL5UsedTokens,
-  summariesToSend,
+  summariesToSendBesideRows,
   summaryMarkerId,
 } from "@/features/chat/conversationHistory";
 import { ensureTokenizer } from "@/features/chat/contextBuilder";
@@ -115,7 +115,10 @@ export async function maybeRunSummarization(
   const eligibleMessages = sendableHistory(messages).filter(
     (message) => !("summary_id" in parseMetadataRecord(message.metadata)),
   );
-  const summaryTexts = summariesToSend(summaries).map((s) => s.summary);
+  const summaryTexts = summariesToSendBesideRows(
+    summaries,
+    eligibleMessages,
+  ).map((s) => s.summary);
   const l5Used = computeL5UsedTokens(eligibleMessages, summaryTexts, l5Budget);
   const maxGen =
     summaries.length > 0 ? Math.max(...summaries.map((s) => s.generation)) : 0;
@@ -145,6 +148,7 @@ export async function maybeRunSummarization(
     );
     // 依頼に渡す要約の次の世代にする。間に別の窓で作られた要約は、入力に含まない。
     const generation = maxGen + 1;
+    // 送る時に外す要約も入れる。別の窓で畳んだ返答は、この窓の候補に無ければ、ここからしか引き継げない。
     const previousSummary = getPreviousSummaryText(summaries);
     const candidates = await fitSummarizationCandidates(
       selected.filter((message) => savedIds.has(message.id)),

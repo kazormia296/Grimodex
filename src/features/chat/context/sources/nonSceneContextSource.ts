@@ -1416,6 +1416,7 @@ export async function collectNonSceneContext(
     request,
     deps.listSummaries,
     diagnostics,
+    contextDecisions,
   );
   const context: NonSceneContextCollection = {
     promptInput: {

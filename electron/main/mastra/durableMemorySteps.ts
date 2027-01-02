@@ -11,6 +11,7 @@ import {
   durableReadTools,
   missingCodexExposure,
 } from "./durableMemoryHistory.js";
+import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import type {
   MemoryStepCounts,
   MemoryStepFill,
@@ -20,9 +21,11 @@ import type {
 
 type ToolResult = string | { type: "error-text"; value: string };
 
-// 履歴の置換対象とは別に、版の欠けの後も保存物を書き換えない道具だけを許す。
+// 履歴の置換対象とは別に、版が分からない読みの後も保存物を書き換えない道具だけを許す。
+// 調べ役は読みだけの道具を呼ぶ（書込み・質問は子の道具の集まりに無い）ので、ここに足す。
 const allowedAfterMissingExposure = new Set([
   ...durableReadTools,
+  RESEARCH_SUBAGENT_TOOL,
   "get_ui_state",
   "get_app_help_index",
   "get_app_help",

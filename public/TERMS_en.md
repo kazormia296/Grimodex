@@ -89,6 +89,7 @@ By expressly accepting these Terms in the Software and then using the Software, 
 - When verifying the license of the paid version (4.9)
 - When checking for application updates (at startup and upon a manual check from the settings screen, the Software sends a request to its distribution server (GitHub) to retrieve update information; this request includes the Software's current version and operating system type)
 - When downloading the AI models used for semantic search for the first time (the model files are retrieved from the Software's distribution server (GitHub))
+- When retrieving public model information (can be turned off in the AI settings)
 
 Communications to HTTP AI configured by the User may transmit the work data described in this Section. License verification, update checks, and model-file downloads do not transmit work data. Destination operators, including the static Web Editor host, may log connection information such as the IP address, time, and User-Agent.
 

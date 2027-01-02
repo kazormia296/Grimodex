@@ -1,4 +1,15 @@
-/** 注釈位置・入力ハッシュ・検索候補の照合には従来の text ノードだけを使う。 */
+import {
+  escapeHtmlText,
+  hasMentionSpan,
+  mentionIdsInHtml,
+  replaceMentionSpansInHtml,
+} from "./codexMentionSpans.js";
+import { isStoredBodyHtml } from "./storedBodyHtml.js";
+import { htmlText } from "./storedHtmlText.js";
+
+export { tiptapContentFromDb } from "./tiptapContent.js";
+
+/** doc の注釈位置・入力ハッシュ・検索候補の照合には従来の text ノードだけを使う。 */
 export function prosemirrorToText(content: string): string {
   return toPlainText(content, false);
 }
@@ -28,6 +39,14 @@ function mayContainMention(content: string): boolean {
   );
 }
 
+export function isHtmlBody(body: string): boolean {
+  return (
+    typeof body === "string" &&
+    !body.trimStart().startsWith("{") &&
+    (isStoredBodyHtml(body) || hasMentionSpan(body))
+  );
+}
+
 function toPlainText(
   content: string,
   includeRubyBase: boolean,
@@ -38,24 +57,41 @@ function toPlainText(
     return extractText(JSON.parse(content), includeRubyBase, names, onMention);
   } catch {
     // 壊れた doc の保存ラベルや ID を平文として AI に渡さない。
-    return names && mayContainMention(content) ? "" : content;
+    if (names && mayContainMention(content)) return "";
+    if (!isHtmlBody(content)) return content;
+
+    // 手入力の同名の文字列と区別するため、置換した @ の位置を平文化まで引き継ぐ。
+    const mentions = onMention && new Map<number, string>();
+    const html = replaceMentionSpansInHtml(
+      content,
+      (id, at) => {
+        const name = id && names?.get(id);
+        if (!id || !name) return "";
+        mentions?.set(at, id);
+        return `@${escapeHtmlText(name).replaceAll("'", "&#39;")}`;
+      },
+      { dropSceneMentions: true, escapeTextLt: "before-letter" },
+    );
+    return htmlText(
+      html,
+      mentions &&
+        ((at, offset) => {
+          const id = mentions.get(at);
+          if (id) onMention?.(id, offset);
+        }),
+    );
   }
 }
 
 /**
- * DB に保存された本文を TipTap `content` / `setContent` 向けに変換する。
- * シーン・スニペット・Codex は ProseMirror JSON 文字列。`{` で始まらない場合は HTML 等のレガシー文字列としてそのまま渡す。
+ * 関連場面の検索の文に使う本文。Native は保存した本文から同じ文を作り直して照合する
+ * （`saved_related_scene_query`）ので、JSON でない本文は変換しない。
  */
-export function tiptapContentFromDb(
-  raw: string | null | undefined,
-): string | Record<string, unknown> {
-  if (raw == null || raw === "" || raw === "{}") return "";
-  const t = raw.trim();
-  if (!t.startsWith("{")) return raw;
+export function prosemirrorToSavedQueryText(content: string): string {
   try {
-    return JSON.parse(t) as Record<string, unknown>;
+    return extractText(JSON.parse(content), false);
   } catch {
-    return raw;
+    return content;
   }
 }
 
@@ -71,7 +107,7 @@ function codexId({ attrs }: ProseMirrorNode): string | undefined {
   if (typeof attrs?.id === "string" && attrs.id) return attrs.id;
 }
 
-/** 保存された doc の content だけをたどり、本文全体で重複を除く。 */
+/** doc の content と旧形式の HTML から項目の言及を集め、本文全体で重複を除く。 */
 export function mentionIdsInDocs(bodies: Iterable<string>): string[] {
   const ids = new Set<string>();
   function visit(node: ProseMirrorNode) {
@@ -83,11 +119,12 @@ export function mentionIdsInDocs(bodies: Iterable<string>): string[] {
     }
   }
   for (const body of bodies) {
-    if (!mayContainMention(body)) continue;
+    const html = isHtmlBody(body);
+    if (!html && !mayContainMention(body)) continue;
     try {
       visit(JSON.parse(body));
     } catch {
-      // 旧形式の平文は言及を持たない。
+      if (html) for (const id of mentionIdsInHtml(body)) ids.add(id);
     }
   }
   return [...ids];
@@ -114,7 +151,8 @@ function extractText(
   if (!node.content) return "";
   const parts = node.content.map((child) => {
     const part = extractText(child, includeRubyBase, names, onMention, offset);
-    offset += part.length;
+    // 壊れた doc の text は文字列とは限らない。結合後と同じ長さで数える。
+    offset += String(part).length;
     return part;
   });
   if (node.type === "paragraph" || node.type === "heading") {
