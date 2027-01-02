@@ -51,15 +51,43 @@ function parse(...candidates: unknown[]) {
 }
 
 function expectRejected(reason: string, ...invalid: unknown[]) {
+  expectRejectedIn([], reason, ...invalid);
+}
+
+function expectRejectedIn(
+  sceneIds: string[],
+  reason: string,
+  ...invalid: unknown[]
+) {
   expect(parse(...invalid, candidate)).toStrictEqual({
     ok: true,
     outcome: "accepted",
     candidates: [accepted],
-    dropped: invalid.map((_, index) => ({ index, reason })),
+    dropped: invalid.map((_, index) => ({
+      index,
+      reason,
+      ...(sceneIds[index] && { sceneId: sceneIds[index] }),
+    })),
   });
 }
 
 describe("parseForeshadowReviewResponse", () => {
+  it("落ちた候補の引用だけで場面を一つに決められる時だけ ID を残す", () => {
+    const invalid = { ...candidate, title: null };
+    expect(
+      parse(
+        { ...invalid, setups: [payoff] },
+        invalid,
+        { ...invalid, setups: [{ citations: [unknown] }] },
+        { ...candidate, payoffs: [], links: [link] },
+      ).dropped,
+    ).toEqual([
+      { index: 0, reason: "invalid-candidate", sceneId: "scene-b" },
+      { index: 1, reason: "invalid-candidate" },
+      { index: 2, reason: "invalid-candidate" },
+      { index: 3, reason: "invalid-link", sceneId: "scene-a" },
+    ]);
+  });
   it("候補・仕込み・回収の順と対応番号を保ち、意図と関心を分けて場面を引く", () => {
     const links = [
       { setupIndex: 1, payoffIndex: 0 },
@@ -252,7 +280,8 @@ describe("parseForeshadowReviewResponse", () => {
       { ...accepted, ...setupOnly },
       { ...accepted, ...payoffOnly },
     ]);
-    expectRejected(
+    expectRejectedIn(
+      ["scene-a", "scene-b"],
       "invalid-link",
       { ...candidate, payoffs: [] },
       { ...candidate, setups: [] },
@@ -276,7 +305,8 @@ describe("parseForeshadowReviewResponse", () => {
         [key]: [{ ...setup, citations }],
       });
       expectRejected("no-evidence", withCitations());
-      expectRejected(
+      expectRejectedIn(
+        key === "payoffs" ? ["scene-a", "scene-a", "scene-a"] : [],
         "invalid-quote",
         withCitations({ sourceRef: "S0001" }),
         withCitations({ ...first, quote: 1 }),
@@ -348,7 +378,7 @@ describe("parseForeshadowReviewResponse", () => {
       ...missing,
       payoffs: [{ ...payoff, citations: [{ ...second, quote: "" }] }],
     });
-    expectRejected("invalid-quote", {
+    expectRejectedIn(["scene-b"], "invalid-quote", {
       ...candidate,
       setups: [],
       payoffs: [{ ...payoff, citations: [{ ...second, quote: "" }] }],
@@ -614,9 +644,19 @@ describe("parseForeshadowReviewResponse", () => {
     "二つの理由に当たれば $higher を $lower より先に返す",
     ({ higher, lower, both, lowerOnly }) => {
       expect(parse(lowerOnly).dropped).toStrictEqual([
-        { index: 0, reason: lower },
+        {
+          index: 0,
+          reason: lower,
+          ...(lower === "invalid-link" && { sceneId: "scene-b" }),
+        },
       ]);
-      expect(parse(both).dropped).toStrictEqual([{ index: 0, reason: higher }]);
+      expect(parse(both).dropped).toStrictEqual([
+        {
+          index: 0,
+          reason: higher,
+          ...(higher === "invalid-quote" && { sceneId: "scene-b" }),
+        },
+      ]);
     },
   );
 

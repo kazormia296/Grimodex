@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -23,6 +24,11 @@ import {
 } from "@/features/tree/treeStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import {
+  isCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import type { D4GateReason } from "@/application/narrative-extraction/aiTasks/d4SendContract";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -50,7 +56,11 @@ import {
 import { measureSceneCanonicalBodyLength } from "@/application/narrative-extraction/sceneBodyLength";
 import { ChronicleExtractionProgress } from "./ChronicleExtractionProgress";
 import { ChronicleProposalReview } from "./ChronicleProposalReview";
-import { refreshChronicleReview } from "./chronicleExtractionApi";
+import { D4ReviewSection } from "@/features/foreshadow/extraction-ui/D4ReviewSection";
+import {
+  refreshChronicleReview,
+  requestChronicleForeshadowReview,
+} from "./chronicleExtractionApi";
 import { enableChronicleApply } from "./chronicleApplyEnable";
 import { ChronicleEnableApplyDialog } from "./ChronicleEnableApplyDialog";
 import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
@@ -116,6 +126,31 @@ async function readSameSceneApprovedUnapplied(
   }
 }
 
+function reviewNoticeKey(reason: D4GateReason, sameWorkspace: boolean) {
+  if (reason === "changed" && !sameWorkspace) return null;
+  switch (reason) {
+    case "over-estimate":
+      return "foreshadow.reviewExtract.overEstimate";
+    case "undecided-band":
+      return "foreshadow.reviewExtract.undecidedBand";
+    case "no-scenes":
+    case "no-workspace":
+    case "blocked":
+    case "send-refused": // 送信直前の拒否は呼び手が changed / blocked に戻す。
+    case "invalid-response":
+      return null;
+    case "changed":
+    case "recheck-failed":
+    case "invalid-input":
+    case "send-failed":
+    case "truncated":
+      return "foreshadow.reviewExtract.incomplete";
+    default:
+      reason satisfies never;
+      return null;
+  }
+}
+
 interface ChronicleStartNoticeState {
   readonly kinds: readonly ChronicleStartNoticeKind[];
 }
@@ -147,6 +182,23 @@ export function ChronicleExtractDialog({
   );
   const nodes = useTreeStore((s) => s.nodes);
   const runProjection = useChronicleExtractionStore((s) => s.projection);
+  const foreshadowReceiver = useChronicleExtractionStore(
+    (s) => s.foreshadowReceiver,
+  );
+  const review = useChronicleExtractionStore((s) => s.foreshadowReview);
+  const foreshadowOffer = useChronicleExtractionStore((s) => s.foreshadowOffer);
+  const reviewView = review?.view;
+  const sameWorkspace = useSyncExternalStore(
+    subscribeCurrentWorkspaceIdentity,
+    () =>
+      scope !== null &&
+      isCurrentWorkspaceIdentity({
+        path: scope.workspacePath,
+        openRevision: scope.openRevision,
+      }),
+  );
+  const reviewNotice =
+    review?.ok === false && reviewNoticeKey(review.reason, sameWorkspace);
   const recovery = useChronicleExtractionStore((s) => s.recovery);
   const reviewMutationInFlight = useChronicleExtractionStore(
     (s) => s.reviewMutationCount > 0,
@@ -323,6 +375,13 @@ export function ChronicleExtractDialog({
           scope.projectId,
           getCurrentProjectId,
         );
+        void useChronicleExtractionStore
+          .getState()
+          .refreshForeshadowReview(authority)
+          .catch(() => {
+            if (isCurrentMutationAuthority(authority))
+              toast.error(t("common.error"));
+          });
         void refreshChronicleReview(
           () =>
             generationRef.current === generation &&
@@ -365,6 +424,7 @@ export function ChronicleExtractDialog({
     open,
     resetTargetState,
     restoreSavedReview,
+    t,
     scope,
   ]);
 
@@ -559,19 +619,22 @@ export function ChronicleExtractDialog({
           ),
         );
       }
-      await startChronicleExtraction({
-        projectId: session.projectId,
-        folderId: startFolderId,
-        sceneIds: startSceneIds,
-        // フォルダの抽出は、今までどおり sceneScopeMode を渡さない。
-        ...(sceneStart !== null
-          ? { sceneScopeMode: "requested-direct-children" as const }
-          : {}),
-        authority: session.authority,
-        workspacePath: session.scope.workspacePath,
-        openRevision: session.scope.openRevision,
-        existingEvents: buildLiveChronicleExistingEventCatalog(existing),
-      });
+      await startChronicleExtraction(
+        {
+          projectId: session.projectId,
+          folderId: startFolderId,
+          sceneIds: startSceneIds,
+          // フォルダの抽出は、今までどおり sceneScopeMode を渡さない。
+          ...(sceneStart !== null
+            ? { sceneScopeMode: "requested-direct-children" as const }
+            : {}),
+          authority: session.authority,
+          workspacePath: session.scope.workspacePath,
+          openRevision: session.scope.openRevision,
+          existingEvents: buildLiveChronicleExistingEventCatalog(existing),
+        },
+        foreshadowReceiver,
+      );
       if (!isSessionCurrent(session)) {
         clearProjection();
         return;
@@ -615,12 +678,15 @@ export function ChronicleExtractDialog({
 
     clearProjection();
     try {
-      await resumeChronicleExtraction({
-        candidate,
-        authority: session.authority,
-        workspacePath: session.scope.workspacePath,
-        openRevision: session.scope.openRevision,
-      });
+      await resumeChronicleExtraction(
+        {
+          candidate,
+          authority: session.authority,
+          workspacePath: session.scope.workspacePath,
+          openRevision: session.scope.openRevision,
+        },
+        foreshadowReceiver,
+      );
       if (!isSessionCurrent(session)) {
         clearProjection();
       }
@@ -879,7 +945,7 @@ export function ChronicleExtractDialog({
       <DialogContent
         className={
           scopedRunProjection
-            ? "flex max-h-[85vh] max-w-3xl flex-col"
+            ? "flex max-h-[85vh] max-w-3xl flex-col overflow-y-auto"
             : "max-w-lg"
         }
       >
@@ -1118,6 +1184,60 @@ export function ChronicleExtractDialog({
           )}
         </div>
 
+        {open && scopedRunProjection && reviewNotice && (
+          <p role="status" className="text-xs text-destructive">
+            {t(reviewNotice)}
+          </p>
+        )}
+        {open &&
+          scopedRunProjection &&
+          foreshadowOffer &&
+          foreshadowOffer.runId === scopedRunProjection.runId && (
+            <button
+              type="button"
+              onClick={() =>
+                requestChronicleForeshadowReview(foreshadowOffer.runId)
+              }
+              disabled={
+                reviewMutationInFlight ||
+                applyMutationInFlight ||
+                analyzing ||
+                resuming ||
+                discardingRunId !== null
+              }
+              className="self-start rounded border px-2.5 py-1 text-xs hover:bg-muted disabled:opacity-50"
+            >
+              {t("chronicle.extract.requestForeshadowReview", {
+                scenes: foreshadowOffer.sceneCount,
+                chars: foreshadowOffer.charCount,
+              })}
+            </button>
+          )}
+        {open && scopedRunProjection && reviewView && (
+          <D4ReviewSection
+            view={reviewView}
+            disabled={
+              reviewMutationInFlight ||
+              applyMutationInFlight ||
+              analyzing ||
+              resuming ||
+              discardingRunId !== null
+            }
+            onDiscard={(proposalId) => {
+              const authority = captureMutationAuthority(
+                scopedRunProjection.projectId,
+                getCurrentProjectId,
+              );
+              void useChronicleExtractionStore
+                .getState()
+                .discardUnreadable(reviewView, proposalId, authority)
+                .catch(() => {
+                  if (isCurrentMutationAuthority(authority))
+                    toast.error(t("common.error"));
+                });
+            }}
+          />
+        )}
         {open && scopedRunProjection ? (
           <ChronicleProposalReview
             key={reviewGeneration}

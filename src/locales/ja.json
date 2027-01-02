@@ -3769,6 +3769,26 @@
       "aiStrength": "AI評価（careful）",
       "authorStrength": "作者評価"
     },
+    "reviewExtract": {
+      "incomplete": "見直しを完了できませんでした。もう一度見直すと取り込める場合があります。",
+      "overEstimate": "見直す範囲が大きすぎるため、送りませんでした。場面を減らして、もう一度見直してください。",
+      "undecidedBand": "このモデルは伏線の見直しに対応していないため、送りませんでした。別のモデルを選んでください。",
+      "dropped": {
+        "same-scene-only": "この場面だけでは、仕込みと回収の両方を指せません。",
+        "duplicate-child": "同じ引用を持つ印が 2 つあるため、取り込めませんでした。",
+        "ambiguous-quote": "引用の文が本文に 2 か所以上あるため、どこを指すか決められませんでした。",
+        "insufficient-detail": "この伏線は、取り込むための情報がまだ足りません。",
+        "invalid-candidate": "AI の返事の形が読めませんでした",
+        "unknown-existing-foreshadow": "結び付け先の伏線が見つかりません",
+        "candidate-without-setup-or-payoff": "仕込みの場面も回収の場面もありません",
+        "placeholder-evidence": "根拠が本文の文ではなく、仮の言葉になっています",
+        "unknown-source": "どの場面のことか分かりません",
+        "mixed-scene": "根拠が複数の場面にまたがっています",
+        "no-evidence": "根拠になる文がありません",
+        "invalid-quote": "引用が本文と一致しません",
+        "invalid-link": "既存の伏線への結び付け方が正しくありません"
+      }
+    },
     "chapter": {
       "adopt": "伏線として登録",
       "audit": "AI 監査",
@@ -6539,6 +6559,7 @@
       "sceneEmpty": "本文が空のため抽出できません。",
       "sceneUnavailable": "選んだ場面が見つからないか、フォルダに入っていません。選び直してください。",
       "noticePendingReview": "前の組に、取り込みや拒否がまだの提案が{{count}}件あります。前の組の提案は、この組とは別にそのまま保存されています。承認済みで秘密の印を外した提案は、取り込まなくても関連する過去シーンに使われることがあります。",
+      "requestForeshadowReview": "伏線を見直す（{{scenes}} 場面・{{chars}} 字を AI に送ります）",
       "noticeSameSceneApproved": "この場面には、承認済みで取り込んでいない提案があります。抽出し直すと、前の提案と新しい提案の両方が関連場面に使われることがあります。",
       "noticeRestart": "もう一度「解析」を押すと始めます。",
       "bulkApprove": "条件を満たす提案をまとめて承認",
@@ -7076,7 +7097,13 @@
     "previewNote": "開いたときの作品の状態を数えて見せます。自動では何も直さず、AI は使いません。判断は、押したときだけ記録されます。",
     "modeLabel": "モード",
     "principles": "この画面は作品の本文や設定を変えません。再解析はせず、注意への判断を記録するだけです。",
+    "foreshadowProposals": "伏線の提案",
+    "droppedItems": {
+      "count": "取り込めなかった項目 {{count}} 件",
+      "hint": "もう一度見直すと取り込める場合があります。"
+    },
     "unreadableProposal": {
+      "count": "読めなかった提案 {{count}} 件",
       "reasons": {
         "payload": "本文が読めないため、開けません。",
         "envelopeMissing": "付帯情報が無いため、開けません。",

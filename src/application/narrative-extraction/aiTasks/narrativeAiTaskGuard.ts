@@ -1,6 +1,24 @@
 import type { AiFeature } from "@/features/ai-policy/types";
-import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
-import { blockIfUnlicensed } from "@/features/license/gate";
+import {
+  blockIfPolicyOff,
+  isAiFeatureBlockedByPolicy,
+} from "@/features/ai-policy/policyGuard";
+import {
+  blockIfUnlicensed,
+  isWriteRestrictedByLicense,
+} from "@/features/license/gate";
+import { useProjectStore } from "@/features/project/projectStore";
+
+export function isNarrativeAiTaskBlockedFor(
+  feature: AiFeature,
+  projectId: string,
+): boolean {
+  return (
+    !useProjectStore.getState().projects.some(({ id }) => id === projectId) ||
+    isAiFeatureBlockedByPolicy(feature, projectId) ||
+    isWriteRestrictedByLicense()
+  );
+}
 
 /**
  * Narrative IR の AI タスク共通ガード。AI ポリシーとライセンスの両方を
@@ -21,7 +39,12 @@ import { blockIfUnlicensed } from "@/features/license/gate";
  * 評価順は policy が先。ポリシー OFF は「機能を使わない」という利用者自身の
  * 設定で、ライセンス制限より説明として優先されるべきだから。
  */
-export function blockNarrativeAiTask(feature: AiFeature = "analysis"): boolean {
+export function blockNarrativeAiTask(
+  feature: AiFeature = "analysis",
+  projectId?: string,
+): boolean {
+  if (projectId !== undefined)
+    return isNarrativeAiTaskBlockedFor(feature, projectId);
   if (blockIfPolicyOff(feature)) return true;
   // toast id を渡すのは重複抑止のため。1 回のユーザー操作が複数タスクに
   // 展開される経路が実在し（例: 合成タスク → `runStructuredRepairTask`）、

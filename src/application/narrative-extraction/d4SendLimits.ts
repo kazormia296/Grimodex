@@ -1,5 +1,9 @@
 import type { PlotReviewInput } from "./aiTasks/plotReviewExtractionCore";
 
+export function plotScenesWithBody(scenes: PlotReviewInput["scenes"]) {
+  return scenes.filter((scene) => scene.bodyText.trim());
+}
+
 export function estimatePlotReviewInput(
   input: Pick<
     PlotReviewInput,
@@ -10,8 +14,9 @@ export function estimatePlotReviewInput(
     | "customInstruction"
   >,
 ) {
+  const scenes = plotScenesWithBody(input.scenes);
   const totalChars =
-    input.scenes.reduce((sum, scene) => sum + scene.bodyText.length, 0) +
+    scenes.reduce((sum, scene) => sum + scene.bodyText.length, 0) +
     input.codexEntries.reduce(
       (sum, entry) =>
         sum +
@@ -27,7 +32,7 @@ export function estimatePlotReviewInput(
     ) +
     input.existingThreadNames.reduce((sum, name) => sum + name.length, 0) +
     input.customInstruction.length;
-  return { scenes: input.scenes.length, totalChars };
+  return { scenes: scenes.length, totalChars };
 }
 
 export const D4_SEND_LIMITS = {

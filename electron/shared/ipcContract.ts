@@ -1973,7 +1973,7 @@ export interface NapiBackendLike {
   // apiKey は main の safeStorage で解決した平文（napi は keyring を触らない）。
   getAiSettings(): Promise<string>;
   sendChatMessage(
-    args: unknown,
+    args: CommandArgs & { disableRetry429?: boolean },
     settings: unknown,
     apiKey: string,
   ): Promise<string>;
@@ -15469,6 +15469,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   send_chat_message: {
     run: async (b, a, d) => {
       optionalString(a, "expectedOllamaEndpoint", "send_chat_message");
+      if (a.disableRetry429 !== undefined)
+        requireBoolean(a, "disableRetry429", "send_chat_message");
       validateOptionalPositiveU32(
         a,
         "requestMaxOutputTokens",
