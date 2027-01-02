@@ -10,6 +10,7 @@ import {
   recordShownForeshadowMarks,
   removedForeshadowMarks,
 } from "@/features/editor/document/shownForeshadowMarks";
+import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
 import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import * as foreshadowApi from "@/features/foreshadow/api";
 import type {
@@ -48,6 +49,43 @@ function restore() {
     {
       id: "codex",
       kind: "codex-panel",
+      rect: () => null,
+      accepts: () => true,
+      onDrop: async () => {},
+    },
+    { x: 0, y: 0 },
+  );
+}
+
+const newId = "restored-foreshadow:item";
+
+function restoreForeshadow(payoffSceneId: string | null = null) {
+  vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
+    newId,
+    brokenLinks: [],
+  });
+  const { load } = useForeshadowStore.getState();
+  vi.mocked(load).mockImplementationOnce(async () => {
+    useForeshadowStore.setState({
+      items: [
+        {
+          id: newId,
+          projectId: "p",
+          version: 0,
+          payoffSceneId,
+        } as ForeshadowWithLabel,
+      ],
+    });
+  });
+  return pickupAndDispatch(
+    {
+      projectId: "p",
+      subKind: "foreshadow",
+      payload: { originalId: "f" },
+    } as TrashItemData,
+    {
+      id: "foreshadow",
+      kind: "foreshadow-panel",
       rect: () => null,
       accepts: () => true,
       onDrop: async () => {},
@@ -155,19 +193,7 @@ describe("ゴミ箱の復元結果", () => {
       );
       useEditorStore.getState().setEditor(editor);
       recordShownForeshadowMarks(editor);
-      const newId = "restored-foreshadow:item";
       const previous = useForeshadowStore.getState();
-      vi.mocked(restoreStructuralTrashItem).mockResolvedValueOnce({
-        newId,
-        brokenLinks: [],
-      });
-      vi.mocked(previous.load).mockImplementationOnce(async () => {
-        useForeshadowStore.setState({
-          items: [
-            { id: newId, projectId: "p", version: 0 } as ForeshadowWithLabel,
-          ],
-        });
-      });
       vi.spyOn(foreshadowApi, "listSetups").mockResolvedValue([
         {
           id: restored ? "a" : "other",
@@ -177,21 +203,7 @@ describe("ゴミ箱の復元結果", () => {
         } as ForeshadowSetupRow,
       ]);
       try {
-        await pickupAndDispatch(
-          {
-            projectId: "p",
-            subKind: "foreshadow",
-            payload: { originalId: "f" },
-          } as TrashItemData,
-          {
-            id: "foreshadow",
-            kind: "foreshadow-panel",
-            rect: () => null,
-            accepts: () => true,
-            onDrop: async () => {},
-          },
-          { x: 0, y: 0 },
-        );
+        await restoreForeshadow();
         editor.commands.insertContentAt(4, "。");
         const { doc } = editor.state;
         const saved = deriveSceneBodySnapshot(doc, []);
@@ -208,6 +220,54 @@ describe("ゴミ箱の復元結果", () => {
             baseVersion: 1,
           });
         }
+        editor.commands.undo();
+        expect(editor.can().undo()).toBe(false);
+      } finally {
+        useForeshadowStore.setState(previous);
+        useEditorStore.getState().setEditor(null);
+        unregister();
+        editor.destroy();
+      }
+    },
+  );
+
+  it.each([
+    { payoffSceneId: "s", foreshadowId: newId, baseVersion: 0 },
+    { payoffSceneId: "other", foreshadowId: "f", baseVersion: 1 },
+  ])(
+    "開いたまま一字打つと復元先の場面の回収だけを付け替えて保存する（回収先：$payoffSceneId）",
+    async ({ payoffSceneId, foreshadowId, baseVersion }) => {
+      const editor = new Editor({
+        extensions: [StarterKit, ForeshadowPayoffMark],
+        content:
+          '<p><span data-foreshadow-payoff data-fp-id="f" data-fp-version="1">合</span>成文</p>',
+      });
+      const unregister = registerEditorDocument(editor, () =>
+        encodeDocumentKey({ kind: "tree", storage: "database", id: "s" }),
+      );
+      useEditorStore.getState().setEditor(editor);
+      recordShownForeshadowMarks(editor);
+      const previous = useForeshadowStore.getState();
+      // 回収先が別でも、仕込みがあれば開いている場面は照合の対象になる。
+      const setup = {
+        id: "a",
+        sceneId: "s",
+        foreshadowId: newId,
+        isOrphan: false,
+      } as ForeshadowSetupRow;
+      vi.spyOn(foreshadowApi, "listSetups").mockResolvedValue(
+        payoffSceneId === "s" ? [] : [setup],
+      );
+      try {
+        await restoreForeshadow(payoffSceneId);
+        editor.commands.insertContentAt(4, "。");
+        const saved = deriveSceneBodySnapshot(editor.state.doc, []);
+        expect(saved.foreshadowPayoffs).toEqual([
+          { foreshadowId, baseVersion, fromPos: 1, toPos: 2 },
+        ]);
+        expect(saved.foreshadowBaseVersions).toEqual({
+          [foreshadowId]: baseVersion,
+        });
         editor.commands.undo();
         expect(editor.can().undo()).toBe(false);
       } finally {

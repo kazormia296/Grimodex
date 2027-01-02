@@ -808,6 +808,40 @@ describe("foreshadowStore", () => {
       expect(useForeshadowStore.getState().items).toHaveLength(1);
     });
 
+    it("復元先に子があると削除の取り消しだけを外し、全体の履歴は消さない", async () => {
+      const history = useGlobalHistoryStore.getState();
+      const undo = vi.fn(async () => {});
+      history.push({
+        kind: "snippets",
+        label: "前の操作",
+        undo,
+        redo: async () => {},
+      });
+      useForeshadowStore.setState({
+        items: [{ ...makeRow(), label: "planned", setupCount: 1 }],
+      });
+      mockDeleteForeshadow.mockResolvedValueOnce(makeDeleteReceipt());
+      await useForeshadowStore.getState().remove("f-1");
+      mockApplyUndoJournal.mockRejectedValueOnce(
+        new Error("foreshadow version conflict during journal restore"),
+      );
+      const clear = vi.fn(history.clear);
+      useGlobalHistoryStore.setState({ clear });
+      try {
+        await history.undo();
+        expect(mockApplyUndoJournal).toHaveBeenCalledWith(
+          "delete-journal-1",
+          "undo",
+        );
+        expect(clear).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().future).toEqual([]);
+        await history.undo();
+        expect(undo).toHaveBeenCalledOnce();
+      } finally {
+        useGlobalHistoryStore.setState({ clear: history.clear });
+      }
+    });
+
     it("delete history undo は authoritative reload で行不在なら失敗する", async () => {
       const existing = {
         ...makeRow({ intent: "restore me" }),
