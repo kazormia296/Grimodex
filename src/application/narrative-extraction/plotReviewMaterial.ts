@@ -24,10 +24,10 @@ import { D4_SEND_LIMITS, estimatePlotReviewInput } from "./d4SendLimits";
 import {
   belongsToProject,
   buildPlotReviewCatalog,
-  defaultPlotReviewContextServices,
   readPlotReviewContext,
   type PlotReviewContextServices,
 } from "./plotReviewContext";
+import { defaultPlotReviewContextServices } from "@/application/composition/plotReviewContextServices";
 import {
   collectNarrativeExternalSourceUris,
   collectRequestedSceneExternalSourceUris,

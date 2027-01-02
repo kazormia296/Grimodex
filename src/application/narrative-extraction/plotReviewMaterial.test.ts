@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import * as chat from "@/features/chat/chatApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
-import * as plot from "@/features/plot-threads/api";
 import { matchPlotThreadForReview } from "@/features/plot-threads/extraction/existingThreadMatcher";
 import { parsePlotReviewResponse } from "@/features/plot-threads/extraction/plotReviewInput";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -1062,16 +1061,6 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
       vi.spyOn(chat, "sendChatMessageWithThinking"),
       vi.spyOn(chat, "sendChatMessage"),
       vi.spyOn(proposals, "saveProposalSet"),
-      ...(
-        [
-          "createPlotThread",
-          "updatePlotThread",
-          "deletePlotThread",
-          "createPlotThreadLink",
-          "updatePlotThreadLink",
-          "deletePlotThreadLink",
-        ] as const
-      ).map((name) => vi.spyOn(plot, name)),
     ];
     const { recheck } = await fixture().material();
     await recheck();

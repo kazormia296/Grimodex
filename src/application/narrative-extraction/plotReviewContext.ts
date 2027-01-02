@@ -9,27 +9,18 @@ import { resolveAiPhaseMode } from "@/features/codex/context/aiPhaseResolution";
 import { isCodexMentionAttrs } from "@/features/codex/context/codexMentionText";
 import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
 import { detailValueToPlainText } from "@/../electron/shared/readDomain/features/codex/detailValueText";
-import {
-  listCodexEntriesForContext,
-  type CodexContextEntry,
-} from "@/features/codex/api";
+import type {
+  CodexEntryPhase,
+  codexEntries,
+  codexPhaseDetailOverrides,
+} from "@/db/schema";
+import type { PlotPhaseType } from "@/../electron/shared/readDomain/db/schema";
 import {
   createCodexMatcher,
   excludedAliasColumnUnreadable,
   parseAliases,
 } from "@/features/codex/codexMatcher";
-import { listContextDetailsByEntryIds } from "@/features/codex/detailApi";
-import {
-  listDetailOverridesByPhaseIds,
-  listPhasesByEntryIds,
-} from "@/features/codex/phaseApi";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
-import {
-  listPlotThreadLinks,
-  listPlotThreads,
-  type PlotThreadLinkRow,
-  type PlotThreadRow,
-} from "@/features/plot-threads/api";
 import type { ExistingPlotThreadRef } from "@/features/plot-threads/extraction/existingThreadMatcher";
 import type {
   PlotThreadHypothesisPayload,
@@ -45,13 +36,21 @@ import type { D4PlotReviewUnitsInput } from "./d4PlotReviewUnits";
 import { D4_SEND_LIMITS } from "./d4SendLimits";
 import { buildD4SourceSnapshot, type D4SourceInput } from "./d4Source";
 
-type Thread = Pick<PlotThreadRow, "projectId" | "id" | "version" | "name">;
-type Link = Pick<
-  PlotThreadLinkRow,
-  "threadId" | "id" | "version" | "nodeId" | "phaseType"
->;
+type Thread = {
+  projectId: string;
+  id: string;
+  version?: number;
+  name: string;
+};
+type Link = {
+  threadId: string;
+  id: string;
+  version?: number;
+  nodeId: string;
+  phaseType: PlotPhaseType;
+};
 type Entry = Pick<
-  CodexContextEntry,
+  typeof codexEntries.$inferSelect,
   | "projectId"
   | "id"
   | "name"
@@ -62,24 +61,29 @@ type Entry = Pick<
   | "content"
   | "summary"
 >;
+export interface ContextDetailRow {
+  entryId: string;
+  definitionId: string;
+  fieldName: string;
+  fieldType: string;
+  value: string | null;
+}
 
+/**
+ * 読み口は呼び出し側（構成の層）が渡す。この層の中から、機能の API を直接 import しない。
+ */
 export interface PlotReviewContextServices {
   listCodexEntriesForContext: (projectId: string) => Promise<Entry[]>;
-  listContextDetailsByEntryIds: typeof listContextDetailsByEntryIds;
-  listPhasesByEntryIds: typeof listPhasesByEntryIds;
-  listDetailOverridesByPhaseIds: typeof listDetailOverridesByPhaseIds;
+  listContextDetailsByEntryIds: (
+    entryIds: string[],
+  ) => Promise<ContextDetailRow[]>;
+  listPhasesByEntryIds: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
+  listDetailOverridesByPhaseIds: (
+    phaseIds: string[],
+  ) => Promise<(typeof codexPhaseDetailOverrides.$inferSelect)[]>;
   listPlotThreads: (projectId: string) => Promise<Thread[]>;
   listPlotThreadLinks: (projectId: string) => Promise<Link[]>;
 }
-
-export const defaultPlotReviewContextServices: PlotReviewContextServices = {
-  listCodexEntriesForContext,
-  listContextDetailsByEntryIds,
-  listPhasesByEntryIds,
-  listDetailOverridesByPhaseIds,
-  listPlotThreads,
-  listPlotThreadLinks,
-};
 
 export function belongsToProject(row: object, projectId: string) {
   return !("projectId" in row) || row.projectId === projectId;
