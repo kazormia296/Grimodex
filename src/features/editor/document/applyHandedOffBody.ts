@@ -13,7 +13,11 @@ import { ReplaceStep } from "@tiptap/pm/transform";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { peAnnotationIdsKey } from "@/features/post-effect/AnnotationMark";
 import { resetHistory } from "./historyReset";
-import { recordShownForeshadowMarks } from "./shownForeshadowMarks";
+import {
+  carryRemovedForeshadowMarks,
+  recordShownForeshadowMarks,
+  removedForeshadowMarks,
+} from "./shownForeshadowMarks";
 
 /** 作者の書式ではない印。本文の外の行や記帳から付く。 */
 const ROW_MARKS = [
@@ -146,6 +150,7 @@ export function applyHandedOffBody(editor: Editor, content: object): void {
     editor.view.dispatch(tr);
   };
 
+  const removed = removedForeshadowMarks(editor, editor.state.doc);
   const marks = editor.state.tr.setMeta("addToHistory", false);
   const certain = matchRowMarks(marks, next);
   dispatch(marks);
@@ -160,4 +165,5 @@ export function applyHandedOffBody(editor: Editor, content: object): void {
   }
   dispatch(tr);
   recordShownForeshadowMarks(editor);
+  carryRemovedForeshadowMarks(editor, removed);
 }
