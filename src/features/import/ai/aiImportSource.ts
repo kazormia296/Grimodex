@@ -59,7 +59,9 @@ function extensionOf(path: string): string {
 function isSystemFile(path: string): boolean {
   return path
     .split("/")
-    .some((part) => part === "__MACOSX" || part.startsWith("."));
+    .some(
+      (part) => part === "__MACOSX" || (part.startsWith(".") && part !== "."),
+    );
 }
 
 /** Read a zip, a folder, or individual files. Nothing is sent anywhere. */
@@ -209,24 +211,31 @@ const KANA = /[\u3041-\u30fa]/u;
 
 /**
  * Curly quotes and accents of a Western file also decode as Shift_JIS, as
- * single kanji between ASCII letters. Japanese has kana, or runs of kanji.
+ * kanji stuck to an ASCII letter (`It痴 late`). Japanese has kana, or kanji
+ * beside digits, punctuation and line ends (`第1話.txt`).
  */
 function readsAsJapanese(text: string): boolean {
   if (KANA.test(text)) return true;
-  const runs = text.match(/\P{ASCII}+/gu) ?? [];
-  return runs.filter((run) => run.length > 1).length * 2 >= runs.length;
+  const runs = [...text.matchAll(/\P{ASCII}+/gu)];
+  const isLetter = (char: string | undefined): boolean =>
+    /[a-z]/iu.test(char ?? "");
+  const attached = runs.filter(
+    ({ 0: run, index }) =>
+      isLetter(text[index - 1]) || isLetter(text[index + run.length]),
+  );
+  return attached.length * 2 < runs.length || runs.length === 0;
 }
 
 /** Bytes Windows-1252 leaves undefined decode to C1 control characters. */
 function isWesternText(bytes: Uint8Array, text: string): boolean {
   const high = bytes.reduce((count, byte) => count + (byte > 0x7f ? 1 : 0), 0);
-  return high * 4 < bytes.length && !/[\u0080-\u009f]/u.test(text);
+  return high * 5 < bytes.length * 2 && !/[\u0080-\u009f]/u.test(text);
 }
 
 /**
  * BOM first, then strict UTF-8, Shift_JIS, and Windows-1252. The last two are
- * guesses: each is taken only when the result looks like its language, and the
- * confirm step shows a line of it.
+ * guesses: Windows-1252 wins only when the Shift_JIS reading looks wrong and its
+ * own looks right, and the confirm step shows a line of the result.
  */
 export function decodeText(
   bytes: Uint8Array,
@@ -241,19 +250,23 @@ export function decodeText(
             ["shift_jis", "shift_jis"],
             ["windows-1252", "windows-1252"],
           ];
+  let doubtful: { text: string; encoding: AiImportEncoding } | null = null;
   for (const [label, encoding] of attempts) {
     try {
       const text = new TextDecoder(label, { fatal: true }).decode(bytes);
       // NUL never occurs in prose: this is a binary file with a text extension.
       if (text.includes("\0")) continue;
-      if (encoding === "shift_jis" && !readsAsJapanese(text)) continue;
+      if (encoding === "shift_jis" && !readsAsJapanese(text)) {
+        doubtful = { text, encoding };
+        continue;
+      }
       if (encoding === "windows-1252" && !isWesternText(bytes, text)) continue;
       return { text, encoding };
     } catch {
       // Try the next encoding.
     }
   }
-  return null;
+  return doubtful;
 }
 
 function toLines(text: string, format: AiImportFormat): string[] {

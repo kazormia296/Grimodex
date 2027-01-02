@@ -138,7 +138,10 @@ export function buildManuscriptItems(
       chapter.children.push({ kind: "scene", ...own });
     }
   });
-  return items;
+  // A file of headings only is an outline; keep it as one scene, not as nothing.
+  return listScenes(items).length > 0
+    ? items
+    : [{ kind: "scene", ...makeScene(file, 1, lineCount, "") }];
 }
 
 /** Scenes the AI pointed at inside a mixed file. */

@@ -337,6 +337,31 @@ describe("候補の組み立て", () => {
     },
   );
 
+  it("見出しだけの原稿は、1 つの場面として残す", async () => {
+    const index = file("F0001", "目次.txt", ["第一章 旅立ち", "第二章 帰還"]);
+    const send = port({
+      partition: vi.fn(async () =>
+        replied({
+          sections: [1, 2].map((line) => ({
+            line,
+            level: "chapter",
+            title: "",
+          })),
+        }),
+      ),
+    });
+    const { run, done } = start(
+      send,
+      [index],
+      new Map([["F0001", "manuscript"]]),
+    );
+    await done;
+    const [scene, ...others] = listScenes(run.result(untitled).tree);
+    expect(others).toEqual([]);
+    expect(scene!.title).toBe("目次");
+    expect(sceneLines(index, scene!)).toEqual(index.lines);
+  });
+
   it("長い段落は、AI が章の見出しと言っても本文に残す", async () => {
     const prose = "長い段落。".repeat(60);
     const long = file("F0001", "a.txt", ["前。", "", prose, "", "後。", "***"]);

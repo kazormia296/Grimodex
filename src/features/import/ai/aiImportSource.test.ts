@@ -30,6 +30,17 @@ describe("decodeText", () => {
     expect(decodeText(new Uint8Array([0x41, 0x00, 0x42]))).toBeNull();
   });
 
+  it.each([
+    ["第1話.txt", [0x91, 0xe6, 0x31, 0x98, 0x62, 0x2e, 0x74, 0x78, 0x74]],
+    ["1,剣", [0x31, 0x2c, 0x8c, 0x95]],
+    ["設定v2", [0x90, 0xdd, 0x92, 0xe8, 0x76, 0x32]],
+  ])("かなの無い短い日本語 %s を、欧文と取り違えない", (text, bytes) => {
+    expect(decodeText(new Uint8Array(bytes))).toEqual({
+      text,
+      encoding: "shift_jis",
+    });
+  });
+
   it("英語の古い文字コードを、漢字に化けさせない", () => {
     const bytes = (text: string): Uint8Array =>
       Uint8Array.from(text, (char) => {
@@ -40,6 +51,7 @@ describe("decodeText", () => {
       "It’s late. I don’t know, and she’s gone.",
       "“I’m here,” she said. wait—no",
       "Résumé of the café: naïve",
+      "Résumé",
     ]) {
       expect(decodeText(bytes(text))).toEqual({
         text,
@@ -97,6 +109,12 @@ describe("readAiImportSource", () => {
     expect(
       (await readAiImportSource([file("x.zip", renamed)])).files[0]!.path,
     ).toBe("設定.txt");
+    const dotted = zipSync({ "./a.txt": utf8("a"), "b.txt": utf8("b") });
+    expect(
+      (await readAiImportSource([file("x.zip", dotted)])).files.map(
+        ({ path }) => path,
+      ),
+    ).toEqual(["a.txt", "b.txt"]);
     const source = await readAiImportSource([file("作品.zip", zip)]);
     expect(source.suggestedTitle).toBe("作品");
   });

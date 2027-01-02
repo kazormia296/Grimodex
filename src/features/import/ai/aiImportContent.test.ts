@@ -70,6 +70,11 @@ describe("originalContent", () => {
     expect(texts(json)).toEqual(["# 題", "", line]);
   });
 
+  it("飛び番号の箇条書きは、番号を振り直さずに書いたまま残す", () => {
+    const lines = ["1. プロローグ", "3. 決戦"];
+    expect(texts(originalContent(lines, "markdown"))).toEqual(lines);
+  });
+
   it("隠れる文字がない Markdown は書式を保つ", () => {
     const lines = [
       "# 第一章",

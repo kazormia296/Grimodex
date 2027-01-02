@@ -61,10 +61,29 @@ function countLetters(text: string, counts: Map<string, number>, by: number) {
   }
 }
 
+const LIST_NUMBER = /^[\s>]*(\d+)[.)]\s/u;
+
+/** A list counts up by one, so any other numbering would be changed. */
+function renumbers(rows: readonly string[]): boolean {
+  let previous: number | null = null;
+  for (const row of rows) {
+    const number = LIST_NUMBER.exec(row)?.[1];
+    if (number === undefined) {
+      // Blank and indented rows can sit inside one list.
+      if (/^\S/u.test(row)) previous = null;
+      continue;
+    }
+    const value = Number(number);
+    if (previous !== null && value !== previous + 1 && value !== 1) return true;
+    previous = value;
+  }
+  return false;
+}
+
 /**
  * The formatted document, or null when Markdown would hide some of the
- * author's letters (a comment, a reference definition, an unknown tag) or turn
- * an indented paragraph into code. The text then stays exactly as written.
+ * author's letters (a comment, a reference definition, an unknown tag) turn an
+ * indented paragraph into code, or renumber a list. The text then stays exactly as written.
  */
 function markdownDoc(rows: readonly string[]): PmNode | null {
   const source = rows.join("\n");
@@ -85,7 +104,7 @@ function markdownDoc(rows: readonly string[]): PmNode | null {
     node.content?.forEach(visit);
   };
   visit(doc);
-  if (indentedCode) return null;
+  if (indentedCode || renumbers(rows)) return null;
   const written = source
     .replace(FORMATTING_TAG, "")
     .replace(/&#?\w+;/gu, "")
