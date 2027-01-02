@@ -816,6 +816,57 @@ function scheduleForeshadowReview(
   }, 0);
 }
 
+// 抽出の終わりに、見直しを申し出る材料を一つだけ持つ。送るのは作者が押した時だけ。
+let offeredForeshadowReview: {
+  readonly runId: string;
+  readonly request: ChronicleExtractionRequest;
+  readonly result: ChronicleExtractionResult;
+  readonly receivers: ReviewReceivers;
+} | null = null;
+
+function offerForeshadowReview(
+  request: ChronicleExtractionRequest,
+  result: ChronicleExtractionResult,
+  receivers: ReviewReceivers,
+): void {
+  const documents = result.snapshot.documents;
+  if (!receivers.size || !documents.length) return;
+  offeredForeshadowReview = {
+    runId: result.runId,
+    request,
+    result,
+    receivers,
+  };
+  useChronicleExtractionStore.setState({
+    foreshadowOffer: {
+      runId: result.runId,
+      sceneCount: documents.length,
+      charCount: documents.reduce(
+        (total, document) => total + document.canonical.text.length,
+        0,
+      ),
+    },
+  });
+}
+
+/**
+ * 作者が「伏線を見直す」を押したときだけ、申し出た抽出の見直しを送る。
+ * 申し出が無い、または別の抽出の申し出なら何もしない。
+ */
+export function requestChronicleForeshadowReview(runId: string): boolean {
+  const offer = offeredForeshadowReview;
+  if (
+    !offer ||
+    offer.runId !== runId ||
+    useChronicleExtractionStore.getState().foreshadowOffer?.runId !== runId
+  )
+    return false;
+  offeredForeshadowReview = null;
+  useChronicleExtractionStore.setState({ foreshadowOffer: null });
+  scheduleForeshadowReview(offer.request, offer.result, offer.receivers);
+  return true;
+}
+
 /**
  * Launch Chronicle Narrative Extraction Run and project results into the
  * review store. Product default uses Stage AI (`useAi: true`); tests may
@@ -848,7 +899,7 @@ export async function startChronicleExtraction(
     capturedRequest,
   );
   if (completed && capturedRequest.useAi !== false && receive)
-    scheduleForeshadowReview(
+    offerForeshadowReview(
       coordinatorRequest,
       result,
       new Map([[receive, capturedRequest.authority]]),
@@ -1314,7 +1365,7 @@ export async function resumeChronicleExtraction(
   useChronicleExtractionStore
     .getState()
     .beginCandidateResume(captured.candidate.runId);
-  let scheduleReview: (() => void) | undefined;
+  let offerReview: (() => void) | undefined;
   const pending = (async () => {
     try {
       const currentExistingEvents = await revalidateChronicleResumeCandidate(
@@ -1354,8 +1405,8 @@ export async function resumeChronicleExtraction(
         .getState()
         .completeCandidateResume(captured.candidate.runId);
       if (completed && captured.candidate.executionMode === "ai")
-        scheduleReview = () =>
-          scheduleForeshadowReview(coordinatorRequest, result, receivers);
+        offerReview = () =>
+          offerForeshadowReview(coordinatorRequest, result, receivers);
       return { runId: result.runId };
     } catch (error) {
       const errorCode = errorCodeFrom(error, "NEX_CHRONICLE_RESUME_FAILED");
@@ -1397,7 +1448,7 @@ export async function resumeChronicleExtraction(
   try {
     const run = await pending;
     // 完了通知からの合流も含め、受付を閉じる直前に受取口を確定する。
-    scheduleReview?.();
+    offerReview?.();
     return run;
   } finally {
     if (resumeInFlight.get(inFlightKey)?.pending === pending) {

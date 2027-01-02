@@ -64,6 +64,7 @@ import type { CreateChronicleEventProposalPayloadV1 } from "@/features/narrative
 import {
   discardChronicleTaskResumeCandidate,
   discoverChronicleTaskResumeCandidates,
+  requestChronicleForeshadowReview,
   resetChronicleExtractionApiCachesForTests,
   resumeChronicleExtraction,
   startChronicleExtraction,
@@ -328,7 +329,10 @@ describe("Chronicle product cold-start Task recovery", () => {
         .setRecoveryCandidates(SCOPE, [item]);
       const snapshot = {
         documents: [
-          { origin: { kind: "project-node", nodeId: "scene-resume" } },
+          {
+            origin: { kind: "project-node", nodeId: "scene-resume" },
+            canonical: { text: "本文" },
+          },
         ],
       };
       coordinatorMock.mockResolvedValue({
@@ -359,6 +363,12 @@ describe("Chronicle product cold-start Task recovery", () => {
           expect(review).not.toHaveBeenCalled();
           return;
         }
+        // 完了後も見直しは送らず、作者が押したときだけ送る。
+        await vi.waitFor(() =>
+          expect(returned).toHaveBeenCalledWith({ runId: item.runId }),
+        );
+        expect(review).not.toHaveBeenCalled();
+        expect(requestChronicleForeshadowReview(item.runId)).toBe(true);
         await vi.waitFor(() => expect(review).toHaveBeenCalledOnce());
         expect(review).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -401,7 +411,10 @@ describe("Chronicle product cold-start Task recovery", () => {
         ...terminalCoordinatorResult(),
         snapshot: {
           documents: [
-            { origin: { kind: "project-node", nodeId: "scene-resume" } },
+            {
+              origin: { kind: "project-node", nodeId: "scene-resume" },
+              canonical: { text: "本文" },
+            },
           ],
         },
       });
@@ -427,6 +440,7 @@ describe("Chronicle product cold-start Task recovery", () => {
         });
       }
       await Promise.all([resumed, resumeChronicleExtraction(request, second)]);
+      expect(requestChronicleForeshadowReview(item.runId)).toBe(true);
       await new Promise((resolve) => setTimeout(resolve, 0));
       await vi.dynamicImportSettled();
       expect(coordinatorMock).toHaveBeenCalledOnce();

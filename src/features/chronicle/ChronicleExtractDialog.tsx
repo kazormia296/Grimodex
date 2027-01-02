@@ -57,7 +57,10 @@ import { measureSceneCanonicalBodyLength } from "@/application/narrative-extract
 import { ChronicleExtractionProgress } from "./ChronicleExtractionProgress";
 import { ChronicleProposalReview } from "./ChronicleProposalReview";
 import { D4ReviewSection } from "@/features/foreshadow/extraction-ui/D4ReviewSection";
-import { refreshChronicleReview } from "./chronicleExtractionApi";
+import {
+  refreshChronicleReview,
+  requestChronicleForeshadowReview,
+} from "./chronicleExtractionApi";
 import { enableChronicleApply } from "./chronicleApplyEnable";
 import { ChronicleEnableApplyDialog } from "./ChronicleEnableApplyDialog";
 import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
@@ -183,6 +186,7 @@ export function ChronicleExtractDialog({
     (s) => s.foreshadowReceiver,
   );
   const review = useChronicleExtractionStore((s) => s.foreshadowReview);
+  const foreshadowOffer = useChronicleExtractionStore((s) => s.foreshadowOffer);
   const reviewView = review?.view;
   const sameWorkspace = useSyncExternalStore(
     subscribeCurrentWorkspaceIdentity,
@@ -1185,6 +1189,30 @@ export function ChronicleExtractDialog({
             {t(reviewNotice)}
           </p>
         )}
+        {open &&
+          scopedRunProjection &&
+          foreshadowOffer &&
+          foreshadowOffer.runId === scopedRunProjection.runId && (
+            <button
+              type="button"
+              onClick={() =>
+                requestChronicleForeshadowReview(foreshadowOffer.runId)
+              }
+              disabled={
+                reviewMutationInFlight ||
+                applyMutationInFlight ||
+                analyzing ||
+                resuming ||
+                discardingRunId !== null
+              }
+              className="self-start rounded border px-2.5 py-1 text-xs hover:bg-muted disabled:opacity-50"
+            >
+              {t("chronicle.extract.requestForeshadowReview", {
+                scenes: foreshadowOffer.sceneCount,
+                chars: foreshadowOffer.charCount,
+              })}
+            </button>
+          )}
         {open && scopedRunProjection && reviewView && (
           <D4ReviewSection
             view={reviewView}

@@ -5,7 +5,10 @@ import * as modelLimits from "@/features/chat/agent/modelLimits";
 import { toChatMessageResult } from "@/features/chat/chatMessageResult";
 import { FORESHADOW_REVIEW_RESPONSE_VERSION } from "@/prompts/reviewPromptVersions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { startChronicleExtraction } from "./chronicleExtractionApi";
+import {
+  requestChronicleForeshadowReview,
+  startChronicleExtraction,
+} from "./chronicleExtractionApi";
 import {
   resetChronicleExtractionStoreForTests,
   useChronicleExtractionStore,
@@ -139,6 +142,9 @@ async function flushReviewStart() {
 }
 async function startWithReview() {
   const run = await startChronicleExtraction(request, receive);
+  // 抽出が終わっても、見直しは作者が押すまで送らない。
+  expect(reviewChronicleForeshadows).not.toHaveBeenCalled();
+  expect(requestChronicleForeshadowReview(run.runId)).toBe(true);
   await flushReviewStart();
   expect(reviewChronicleForeshadows).toHaveBeenCalledOnce();
   await vi.mocked(reviewChronicleForeshadows).mock.results[0].value;
@@ -533,7 +539,8 @@ it("応答待ちに作品だけが変われば元の作品に利用量を記録�
 
 it("画面の購読を閉じた間の結果を、同じ年表を開き直したときに読める", async () => {
   const close = useChronicleExtractionStore.subscribe(vi.fn());
-  await startChronicleExtraction(request, receive);
+  const run = await startChronicleExtraction(request, receive);
+  expect(requestChronicleForeshadowReview(run.runId)).toBe(true);
   close();
   await flushReviewStart();
   await vi.mocked(reviewChronicleForeshadows).mock.results[0].value;
@@ -561,11 +568,16 @@ it("抽出は見直し開始前に戻り、見直し中の同じ Run は二重�
   receive.mockRejectedValueOnce(new Error());
   const first = startChronicleExtraction(request, receive).then(returned);
   try {
+    await vi.waitFor(() =>
+      expect(returned).toHaveBeenCalledWith({ runId: "run" }),
+    );
+    expect(requestChronicleForeshadowReview("run")).toBe(true);
     await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
-    expect(returned).toHaveBeenCalledWith({ runId: "run" });
     expect(returned).toHaveBeenCalledBefore(reviewChronicleForeshadows);
     await startChronicleExtraction(request, receive);
     await startChronicleExtraction(request, second);
+    // 見直し中の同じ Run は、作者が押しても二重に送らず、受取口だけ合わせる。
+    expect(requestChronicleForeshadowReview("run")).toBe(true);
     await flushReviewStart();
     expect(reviewChronicleForeshadows).toHaveBeenCalledOnce();
     expect(receive).not.toHaveBeenCalled();
@@ -584,6 +596,7 @@ it("見直しの例外で確定を取り消さず同じ Run の予約を解放�
   await expect(startChronicleExtraction(request, receive)).resolves.toEqual({
     runId: "run",
   });
+  expect(requestChronicleForeshadowReview("run")).toBe(true);
   await flushReviewStart();
   expect(useChronicleExtractionStore.getState().foreshadowReview).toEqual({
     ok: false,
@@ -591,7 +604,18 @@ it("見直しの例外で確定を取り消さず同じ Run の予約を解放�
   });
   expect(receive).not.toHaveBeenCalled();
   await startChronicleExtraction(request, receive);
+  // 失敗した見直しは、作者が次の申し出を押したときに消える。
+  expect(requestChronicleForeshadowReview("run")).toBe(true);
   expect(useChronicleExtractionStore.getState().foreshadowReview).toBeNull();
   await vi.waitFor(() => expect(receive).toHaveBeenCalledOnce());
   expect(reviewChronicleForeshadows).toHaveBeenCalledTimes(2);
+});
+
+it("別の抽出の申し出は押しても送らず、同じ申し出は二度送らない", async () => {
+  const run = await startChronicleExtraction(request, receive);
+  expect(requestChronicleForeshadowReview("other-run")).toBe(false);
+  expect(requestChronicleForeshadowReview(run.runId)).toBe(true);
+  expect(requestChronicleForeshadowReview(run.runId)).toBe(false);
+  await flushReviewStart();
+  expect(reviewChronicleForeshadows).toHaveBeenCalledOnce();
 });

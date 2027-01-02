@@ -374,6 +374,10 @@ function seedProjection(
   });
 }
 
+async function requestForeshadowReview(): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: /伏線を見直す/u }));
+}
+
 async function analyze(): Promise<void> {
   fireEvent.change(screen.getByRole("combobox"), {
     target: { value: "folder-a" },
@@ -908,7 +912,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     }
   });
 
-  async function closeBeforeReview(closeDuring: "extraction" | "review") {
+  async function closeBeforeReview(options: { request: boolean }) {
     const { startChronicleExtraction } =
       await import("./chronicleExtractionApi");
     extractionMocks.startChronicleExtraction.mockImplementationOnce(
@@ -931,7 +935,12 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       snapshot: {
         origin: { projectId: SCOPE_A.projectId },
         documents: [
-          { ref: "D000001", origin: { nodeId: "scene-a" }, title: "雨の駅" },
+          {
+            ref: "D000001",
+            origin: { nodeId: "scene-a" },
+            title: "雨の駅",
+            canonical: { text: "雨の駅の本文" },
+          },
         ],
       },
     };
@@ -959,16 +968,25 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     const { rerender } = render(dialog(true));
     await analyze();
     await waitFor(() => expect(coordinator).toHaveBeenCalledOnce());
-    if (closeDuring === "extraction") rerender(dialog(false));
     finishExtraction();
-    await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
-    if (closeDuring === "review") rerender(dialog(false));
-    else expect(useChronicleExtractionStore.getState().projection).toBeNull();
+    if (options.request) {
+      await requestForeshadowReview();
+      await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
+    } else {
+      expect(
+        await screen.findByRole("button", { name: /伏線を見直す/u }),
+      ).toBeVisible();
+      expect(reviewForeshadows).not.toHaveBeenCalled();
+    }
+    rerender(dialog(false));
     return { finish, reopen: () => rerender(dialog(true)) };
   }
 
-  it("抽出待ちに閉じても見直しを一度だけ保存し、投影なしで結果を保持する", async () => {
-    const { finish } = await closeBeforeReview("extraction");
+  it("抽出が終わっても見直しは送らず、作者が押したときだけ送る", async () => {
+    const { finish, reopen } = await closeBeforeReview({ request: false });
+    reopen();
+    await requestForeshadowReview();
+    await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
     finish();
     await waitFor(() =>
       expect(
@@ -976,31 +994,14 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       ).toHaveLength(1),
     );
     expect(saveForeshadowReview).toHaveBeenCalledOnce();
-    expect(useChronicleExtractionStore.getState().projection).toBeNull();
     const current = vi.mocked(saveForeshadowReview).mock.calls[0][3];
     expect(current()).toBe(true);
     publishScope({ ...SCOPE_A, openRevision: 2 });
     expect(current()).toBe(false);
   });
 
-  it("抽出待ちに閉じた後、同じ年表を復元すると見直しを表示する", async () => {
-    const { finish, reopen } = await closeBeforeReview("extraction");
-    finish();
-    await waitFor(() =>
-      expect(
-        useChronicleExtractionStore.getState().foreshadowReview?.view,
-      ).toBeTruthy(),
-    );
-    extractionMocks.restoreChronicleExtractionReview.mockImplementationOnce(
-      async () => seedProjection(),
-    );
-    reopen();
-    expect(await screen.findByText("取り込めなかった項目 1 件")).toBeVisible();
-    expect(screen.getByText(/雨の駅/u)).toBeVisible();
-  });
-
-  it("抽出待ちに閉じた後、作業場を開き直したら見直しを受信も保存もしない", async () => {
-    const { finish } = await closeBeforeReview("extraction");
+  it("作者が押した後、作業場を開き直したら見直しを受信も保存もしない", async () => {
+    const { finish } = await closeBeforeReview({ request: true });
     publishScope({ ...SCOPE_A, openRevision: 2 });
     finish();
     await reviewForeshadows.mock.results[0].value;
@@ -1010,7 +1011,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
   });
 
   it("開始時の保存先には閉じた後でも結果が届き、同じ抽出を開き直すと帯が出る", async () => {
-    const { finish, reopen } = await closeBeforeReview("review");
+    const { finish, reopen } = await closeBeforeReview({ request: true });
     finish();
     await waitFor(() =>
       expect(
@@ -1050,7 +1051,12 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     coordinator.mockResolvedValueOnce({
       runId: "run-1",
       snapshot: {
-        documents: [{ origin: { kind: "project-node", nodeId: "scene-a" } }],
+        documents: [
+          {
+            origin: { kind: "project-node", nodeId: "scene-a" },
+            canonical: { text: "本文" },
+          },
+        ],
       },
       proposals: [proposal.payload],
       savedProposals: [{ ...proposal, proposalKey: "event-1:0" }],
@@ -1072,6 +1078,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     );
     const { rerender } = render(dialog(true));
     await analyze();
+    await requestForeshadowReview();
     try {
       await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
       await waitFor(() =>

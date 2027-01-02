@@ -6627,6 +6627,7 @@
       "sceneEmpty": "This scene has no text, so nothing can be extracted.",
       "sceneUnavailable": "The selected scene was not found or is no longer in a folder. Select it again.",
       "noticePendingReview": "{{count}} proposals from the previous batch have not been imported or rejected yet. They are still saved as they are, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
+      "requestForeshadowReview": "Review foreshadows (sends {{scenes}} scenes, {{chars}} characters to AI)",
       "noticePendingReview_one": "{{count}} proposal from the previous batch has not been imported or rejected yet. It is still saved as it is, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
       "noticePendingReview_other": "{{count}} proposals from the previous batch have not been imported or rejected yet. They are still saved as they are, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
       "noticeSameSceneApproved": "This scene has approved proposals that have not been imported. If you extract it again, both the earlier and the new proposals may be used for related scenes.",

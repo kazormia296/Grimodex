@@ -415,6 +415,16 @@ const EMPTY_FORESHADOW_REVIEW = {
   foreshadowReview: null,
 };
 
+/**
+ * 作者が「伏線を見直す」を押せる抽出の情報。送るのは押した時だけで、
+ * 件数は押す前に見せる（問598）。
+ */
+export interface ForeshadowReviewOffer {
+  readonly runId: string;
+  readonly sceneCount: number;
+  readonly charCount: number;
+}
+
 export interface ForeshadowReceiver {
   save: (
     identity: ChronicleReviewProjectionIdentity,
@@ -430,6 +440,8 @@ interface ChronicleExtractionState {
   // 見直しの view.runId は保存先の ID。復元には元の年表の ID を使う。
   foreshadowReviewIdentity: ChronicleReviewProjectionIdentity | null;
   foreshadowReview: (ForeshadowReviewResult & { view?: D4ReviewView }) | null;
+  /** 作者が押せる見直しの申し出。押すまで AI には送らない。 */
+  foreshadowOffer: ForeshadowReviewOffer | null;
   foreshadowReceiver: ForeshadowReceiver;
   refreshForeshadowReview: (authority: MutationAuthority) => Promise<void>;
   discardUnreadable: (
@@ -586,6 +598,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     applyMutationInFlight: false,
 
     ...EMPTY_FORESHADOW_REVIEW,
+    foreshadowOffer: null,
     foreshadowReceiver: {
       save: async (identity, review, snapshot, authority) => {
         const path = identity.workspacePath;
@@ -707,6 +720,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
       set({
         projection: null,
         ...EMPTY_FORESHADOW_REVIEW,
+        foreshadowOffer: null,
         selectedProposalId: null,
         reviewGeneration: get().reviewGeneration + 1,
         bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
