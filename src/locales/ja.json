@@ -2370,6 +2370,9 @@
       "decisionTrimmed": "予算により除外",
       "decisionShortened": "予算により前を省略",
       "decisionExcluded": "ポリシーにより対象外",
+      "decisionNotInSummary": "送る要約に入っていません",
+      "olderReplies_one": "古い返答 {{count}} 件",
+      "olderReplies_other": "古い返答 {{count}} 件",
       "decisionMore": "他 {{count}} 件",
       "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"

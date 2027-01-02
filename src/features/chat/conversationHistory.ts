@@ -169,6 +169,39 @@ export function summariesToSend<
   return listed.filter((row) => !olderCuts.has(row));
 }
 
+/**
+ * 要約で置き換えた返答のうち、送る要約（`sent`）のどれにも内容が入っていない物の ID。`summaries` は世代の順の列。
+ * 要約には元の返答の内容が入る。途中で切れていなければ、その時に並べていた要約の内容も引き継ぐ。
+ * 本文の無い要約には何も入っていない。元の行が分からない要約の分は数えない。
+ */
+export function repliesMissingFromSummaries<
+  T extends Pick<ChatSummary, "generation" | "summary" | "sourceMessageIds">,
+>(summaries: readonly T[], sent: readonly T[]): Set<string> {
+  const contents = new Map<T, ReadonlySet<string>>();
+  const contentsOf = (rows: readonly T[]) =>
+    rows.flatMap((row) => [...(contents.get(row) ?? [])]);
+  for (const row of summaries) {
+    const inherited = inheritsEarlierSummaries(row.summary)
+      ? summariesToSend(
+          summaries.filter(({ generation }) => generation < row.generation),
+        )
+      : [];
+    contents.set(
+      row,
+      new Set([
+        ...(summaryBody(row.summary) ? row.sourceMessageIds : []),
+        ...contentsOf(inherited),
+      ]),
+    );
+  }
+  const included = new Set(contentsOf(sent));
+  return new Set(
+    summaries
+      .flatMap(({ sourceMessageIds }) => sourceMessageIds)
+      .filter((id) => !included.has(id)),
+  );
+}
+
 export function computeL5UsedTokens(
   messages: ChatMessage[],
   summaries: string[],
