@@ -42,6 +42,7 @@ export const AGENT_APPROVAL_TRANSLATIONS = {
           notLinked: "今：結び付いていない",
           scene: "シーン",
           event: "出来事",
+          kind: { draw: "描く", touch: "触れる", unclassified: "未分類" },
         },
         relation: {
           cause: "原因",
@@ -134,6 +135,7 @@ export const AGENT_APPROVAL_TRANSLATIONS = {
           notLinked: "Now: not linked",
           scene: "Scene",
           event: "Event",
+          kind: { draw: "Draw", touch: "Touch", unclassified: "Unclassified" },
         },
         relation: {
           cause: "Cause",

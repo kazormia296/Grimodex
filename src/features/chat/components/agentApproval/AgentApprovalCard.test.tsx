@@ -593,6 +593,19 @@ describe("AgentApprovalCard", () => {
         event: ref("e1", null),
         toolName: "stamp_scene_event",
         linkedBefore: false,
+        kind: "draw",
+      },
+      {
+        ...link,
+        toolName: "stamp_scene_event",
+        linkedBefore: false,
+        kind: "touch",
+      },
+      {
+        ...link,
+        toolName: "stamp_scene_event",
+        linkedBefore: false,
+        kind: "unclassified",
       },
       { ...link, toolName: "unstamp_scene_event", linkedBefore: true },
       { ...relation, toolName: "add_event_relation", relatedBefore: false },
@@ -701,6 +714,30 @@ describe("AgentApprovalCard", () => {
         (key) => !i18nMock.usedKeys.has(key),
       ),
     ).toEqual([]);
+  });
+
+  it("shows the scene link kind only when provided", async () => {
+    for (const [kind, label] of [
+      ["draw", `${K}.link.kind.draw`],
+      ["touch", `${K}.link.kind.touch`],
+      ["unclassified", `${K}.link.kind.unclassified`],
+      [undefined, null],
+    ] as const) {
+      const card: Card = {
+        layout: "scene_link",
+        toolName: "stamp_scene_event",
+        scene: ref("s1", "第一章"),
+        event: ref("e1", "嵐の夜"),
+        linkedBefore: false,
+        ...(kind ? { kind } : {}),
+      };
+      const { api } = fakeApi(awaiting(card));
+      const view = await mount(api);
+      const content = screen.getByTestId("agent-approval-card");
+      if (label) expect(content).toHaveTextContent(label);
+      else expect(content).not.toHaveTextContent(/chat\.agentApproval\.link\.kind/);
+      view.unmount();
+    }
   });
 
   it("shows link, relation, participant and tree changes", async () => {
