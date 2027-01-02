@@ -76,6 +76,20 @@ vi.mock("@/features/chat/agent/toolWriteAuthorization", () => {
   const module = "../../src/features/chat/agent/toolWriteAuthorization.ts";
   return import(module);
 });
+// 見せ方の確かめは、この試験の対象ではない。送信の経路と許可だけを通す（電子の試験は @/ を解けない）。
+vi.mock("@/features/ai-context/sendVisibilityGuard", () => ({
+  createSendVisibilityGuard: () => ({
+    begin: () => undefined,
+    freeze: () => undefined,
+    unchanged: () => true,
+  }),
+  beginVisibilityGate: (_guard: unknown, allowDispatch?: () => boolean) => ({
+    allow: () => allowDispatch?.() ?? true,
+    mapError: (error: unknown): never => {
+      throw error;
+    },
+  }),
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({}));
 vi.mock("../../src/features/chat/agent/toolWriteInputError", () => ({}));
 vi.mock("@/features/chat/agent/runAgentLoopLazy", () => ({}));

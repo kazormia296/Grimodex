@@ -1,3 +1,10 @@
+import {
+  createSendVisibilityGuard,
+  type SendVisibilityGuard,
+} from "@/features/ai-context/sendVisibilityGuard";
+
+/** 回の中の送信と研究の子が、同じ版の控えを共有するために使う。 */
+export { createSendVisibilityGuard };
 import i18next from "i18next";
 import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import {
@@ -197,6 +204,8 @@ interface ChatResearchSubagentOptions {
   initialCallCount?: number;
   systemPrompt: string;
   limitMessage: string;
+  /** 親の回と共有する見せ方の控え。子の起動時に新しく作らない。 */
+  visibilityGuard?: SendVisibilityGuard;
 }
 
 /** Create the depth-one, read-only child handler owned by one captured chat turn. */
@@ -230,6 +239,7 @@ export function createChatResearchSubagentHandler({
   initialCallCount = 0,
   systemPrompt,
   limitMessage,
+  visibilityGuard,
 }: ChatResearchSubagentOptions) {
   let callCount = initialCallCount;
   const maxCalls = 4;
@@ -310,6 +320,9 @@ export function createChatResearchSubagentHandler({
       : undefined;
     let researchInputTokenDrift = createInputTokenDriftTotals();
     let researchAuditExecutionId = getParentAuditExecutionId();
+    // 研究の子の回の中の送信も、親の回と同じ版の控えで比べる（親の控えが無ければ子で作る）。
+    const researchVisibilityGuard =
+      visibilityGuard ?? createSendVisibilityGuard();
     let childResult: Awaited<ReturnType<typeof runAgentLoop>>;
     try {
       const tools = getResearchSubagentTools();
@@ -345,6 +358,7 @@ export function createChatResearchSubagentHandler({
               operationId,
               executionId,
               parentExecutionId: researchAuditExecutionId,
+              visibilityGuard: researchVisibilityGuard,
             },
             thinkingParams,
             finalized?.transport.systemCacheSegments,

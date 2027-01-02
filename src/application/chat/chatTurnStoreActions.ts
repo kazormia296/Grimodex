@@ -721,6 +721,7 @@ export function createChatTurnStoreActions(
       // 通常モードと同じ L1〜L4 を注入し、Agent は未注入の項目を必要に応じて検索する。
       if (useAgentPath) {
         const h = handlers!;
+        const turnVisibilityGuard = h.createSendVisibilityGuard();
         const { withUiOperationLimit } = h;
         const { rows, update, getMessages } = holdAgentRows(
           sendControl,
@@ -948,6 +949,7 @@ export function createChatTurnStoreActions(
           });
           const runResearchSubagent = h.createChatResearchSubagentHandler({
             set,
+            visibilityGuard: turnVisibilityGuard,
             sendAgentMessage: chatApi.sendAgentMessage,
             research: toolContext.research,
             recordAiUsage,
@@ -1084,6 +1086,7 @@ export function createChatTurnStoreActions(
                 tokenBudgetMessage: agentControl.tokenBudgetMessage,
                 userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
                 sendToLLM: createAgentSendToLLM({
+                  visibilityGuard: turnVisibilityGuard,
                   isSessionVisible: mastraContext.isSessionVisible,
                   turnRoute,
                   xprov,
