@@ -726,6 +726,12 @@ export function takeDeletedRowSnapshots(
   for (const value of receipt.restoreRows ?? []) {
     const row = restoreRowFromWire(value);
     if (row) snapshots.set(row.id, restoreSnapshotOfRow(row, row.id));
+    else
+      debugLog.warn(
+        "tree",
+        "delete row not restorable",
+        "a row the delete returned does not have the restore shape",
+      );
   }
   delete receipt.restoreRows;
   return snapshots;

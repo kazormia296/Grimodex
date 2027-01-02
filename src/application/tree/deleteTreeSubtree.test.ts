@@ -566,7 +566,7 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     expect(testPorts.captureTrash).toHaveBeenCalledWith(
       expect.objectContaining({
         content: "後の本文",
-        node: expect.objectContaining({ synopsis: "後" }),
+        node: expect.objectContaining({ synopsis: "後", intent: "後" }),
       }),
     );
     expect(testPorts.restorePersisted).toHaveBeenCalledWith(

@@ -383,6 +383,7 @@ function withRowFields(
     title: snapshot.title,
     synopsis: snapshot.synopsis ?? null,
     status: snapshot.status ?? null,
+    intent: snapshot.restoreState.intent ?? null,
   };
 }
 
@@ -403,9 +404,9 @@ async function deleteTreeSubtreeWithAuthority(
   const unreadableSnapshots = new Set<string>();
 
   // Read what an Undo must put back. A failed read keeps the older snapshot
-  // (the redo path). On the first delete a scene falls back to its body and the
-  // create fields; the failure is returned when the body of a scene or a note
-  // cannot be read at all, because an Undo would put it back empty.
+  // (the redo path). On the first delete a scene or a note whose row cannot be
+  // read stops the delete: there is no fallback to the body read, because an Undo
+  // would put back values that are not the row's. The failure is returned.
   async function captureSnapshots(
     targets: readonly TreeNodeData[],
     keepOnFailure: boolean,
