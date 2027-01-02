@@ -27,12 +27,14 @@ import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
+  userData: "",
 }));
 
 vi.mock("electron", () => ({
   app: {
     getVersion: () => "0.0.0-test",
-    getPath: () => os.tmpdir(),
+    getPath: (name: string) =>
+      name === "userData" ? mocks.userData : os.tmpdir(),
     getGPUFeatureStatus: () => ({}),
   },
   dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
@@ -84,6 +86,7 @@ const { Backend: NativeBackend } = require(ADDON) as {
 };
 const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
+const mounts: { disposeAll: () => Promise<void> }[] = [];
 
 afterAll(async () => {
   // 保存の後の言及の走査を待ってから閉じる。閉じた後に走ると失敗の記録が出て、
@@ -93,6 +96,7 @@ afterAll(async () => {
   }>("@/lib/quiescenceProviders");
   await flushQuiescenceProviderStage("scoped-mutations");
   delete (globalThis as Record<string, unknown>).window;
+  for (const mount of mounts) await mount.disposeAll();
   for (const backend of backends) {
     const wire = await backend.shutdownWorkspaceLifecycle!();
     expect(JSON.parse(wire).status).toBe("closed");
@@ -155,6 +159,7 @@ async function openSampleScene() {
   roots.push(root);
   const appData = path.join(realpathSync(root), "app-data");
   mkdirSync(appData, { recursive: true });
+  mocks.userData = appData;
 
   mocks.handlers.clear();
   const backend = new NativeBackend(appData);
@@ -162,12 +167,21 @@ async function openSampleScene() {
   const { createProfileEgressGate } = await import("./profileEgress.js");
   const { registerEventBus } = await import("./events.js");
   const { registerIpcRouter } = await import("./ipc.js");
+  const { createExternalMountManager } = await import("./externalMount.js");
+  const { getDefaultProfileDataGuard } =
+    await import("./profileDataGuardDefault.js");
   const { IPC } = await import("../shared/ipcContract.js");
   const gate = await createProfileEgressGate(backend);
   registerEventBus(backend, undefined, gate);
+  // 監視の通知は画面へ配らない（保存の順だけを見る）。
+  const mount = createExternalMountManager(() => undefined, {
+    profileDataGuard: getDefaultProfileDataGuard(),
+    isProfileRestricted: () => gate.restricted || gate.unavailable,
+  });
+  mounts.push(mount);
   registerIpcRouter(
     backend,
-    {} as never,
+    mount.handlers as never,
     undefined,
     undefined,
     { active: false } as never,
