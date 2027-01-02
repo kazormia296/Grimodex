@@ -24,7 +24,7 @@ import {
 } from "../scan/scanStagingProject";
 import type { PlotPhaseType } from "@/db/schema";
 import { aiSummaryDoc, originalContent } from "./aiImportContent";
-import { quotePosition } from "./aiImportStory";
+import { pushRange, quotePosition } from "./aiImportStory";
 import { rangeLines, sceneLines } from "./aiImportPartition";
 import type {
   AiImportCandidates,
@@ -337,7 +337,7 @@ async function writeCandidates(
       if (!nodeId) continue;
       const key = `${nodeId}|${phase}`;
       const marker = markers.get(key) ?? { nodeId, phase, ranges: [] };
-      marker.ranges.push(range);
+      pushRange(marker.ranges, range);
       markers.set(key, marker);
     }
     for (const { nodeId, phase, ranges } of markers.values()) {

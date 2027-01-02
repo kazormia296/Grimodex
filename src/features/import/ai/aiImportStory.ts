@@ -153,7 +153,10 @@ function placeResolver(
 type Found<T> = readonly { readonly fileKey: string; readonly entry: T }[];
 
 /** Add a range, joined with those it overlaps, so no line is saved twice. */
-function pushRange(ranges: AiImportLineRange[], range: AiImportLineRange) {
+export function pushRange(
+  ranges: AiImportLineRange[],
+  range: AiImportLineRange,
+): void {
   let joined = range;
   let at = ranges.length;
   // Joining can reach an earlier range that the new one alone did not.
