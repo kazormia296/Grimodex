@@ -362,6 +362,19 @@ fn plot_thread_refuses_an_aggregate_on_a_different_review_kind() {
 }
 
 #[test]
+fn plot_thread_apply_rejects_a_different_proposal_kind_after_sealing() {
+    let (db, plan) = approved();
+    let request = prepared(&db, &plan);
+    // 封印後に提案の種類だけを変え、準備時とは独立に適用時の照合を確かめる。
+    sql(
+        &db,
+        "UPDATE narrative_proposals SET kind='foreshadow.thread.review' WHERE id='prop'",
+    );
+    refused(apply(&db, request), KIND);
+    assert_eq!(counts(&db), json!([0, 0, 0, 0, 0]));
+}
+
+#[test]
 fn plot_thread_refuses_duplicate_applications_before_sealing() {
     let (db, mut plan) = approved();
     plan.applications.push(plan.applications[0].clone());
@@ -540,7 +553,7 @@ fn plot_thread_rolls_back_failed_second_marker_and_invalid_order() {
     append_thread(&db, "a0");
     sql(&db, "UPDATE plot_threads SET sort_order='!' ");
     let request = prepared(&db, &plan);
-    assert!(apply(&db, request).is_err());
+    refused(apply(&db, request), "invalid tree order key head");
     assert_eq!(counts(&db), json!([1, 0, 0, 0, 0]));
 }
 
