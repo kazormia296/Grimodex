@@ -280,8 +280,13 @@ it("伏線の見直しを専用 run に保存し、その bundle の提案だけ
   const { D4ReviewSection } = await renderer(
     "@/features/foreshadow/extraction-ui/D4ReviewSection",
   );
-  const { createElement } = await import("react");
-  const { renderToStaticMarkup } = await import("react-dom/server");
+  // react の型を Electron の型検査に入れない（DOM の型とぶつかる）。
+  const { createElement } = require("react") as {
+    createElement: (type: unknown, props: unknown) => unknown;
+  };
+  const { renderToStaticMarkup } = require("react-dom/server") as {
+    renderToStaticMarkup: (element: unknown) => string;
+  };
   const { projectId } = seeded;
   const { snapshot } = await buildNarrativeCorpusSnapshot({
     snapshotId: "snapshot",
