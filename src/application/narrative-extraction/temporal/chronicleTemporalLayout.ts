@@ -14,6 +14,7 @@ import {
   type LayoutDate,
 } from "./drawTimeEvidence";
 import { compareStartDates } from "./eventTimeAxisOrder";
+import { cmpKeys } from "@/features/tree/fractionalIndex";
 import { sceneTimeAxisOrder } from "./sceneTimeAxisOrder";
 import type { StoryOrderDomainRow } from "./storyOrderAdapter";
 
@@ -158,6 +159,17 @@ export function buildChronicleTemporalLayout(
   });
   // 借りた場面は前後のグラフ（登録・場面の順を含む）には加えない。
   const scenes = axisScenes.filter((scene) => scene.date !== null);
+  const undatedScenes = axisScenes
+    .filter((scene) => scene.date === null)
+    .sort((a, b) => {
+      if (a.sceneTimeAxisOrder === null)
+        return b.sceneTimeAxisOrder === null ? a.id.localeCompare(b.id) : 1;
+      if (b.sceneTimeAxisOrder === null) return -1;
+      return (
+        cmpKeys(a.sceneTimeAxisOrder, b.sceneTimeAxisOrder) ||
+        a.id.localeCompare(b.id)
+      );
+    });
   const nodes: Node[] = [
     ...events.map((event) => ({
       id: `event:${event.id}`,
@@ -370,6 +382,17 @@ export function buildChronicleTemporalLayout(
       latestStage,
     };
   }
+  sections.push(
+    ...undatedScenes.map(({ id }) => ({
+      id,
+      kind: "scene" as const,
+      stage: maxDepth + 1,
+      earliestStage: maxDepth + 1,
+      latestStage: maxDepth + 1,
+      state: "未定" as const,
+      reasons: [],
+    })),
+  );
   return {
     sections,
     storageEventIds: storageEventIds.sort(),

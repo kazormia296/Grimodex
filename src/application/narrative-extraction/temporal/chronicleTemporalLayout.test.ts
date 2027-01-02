@@ -182,6 +182,36 @@ it("narrows isolated approximate bands without adding before or after pairs", ()
   }
 });
 
+it("keeps undated scenes visible without adding them to the graph", () => {
+  const result = buildChronicleTemporalLayout(
+    input([event("before", 1), event("after", 3)], {
+      scenes: [
+        scene("dated", 2, "exact", "b"),
+        scene("undated-later", null, "unknown", "c"),
+        scene("undated-earlier", null, "unknown", "a"),
+        scene("unset", null, "unknown"),
+      ],
+    }),
+  );
+  expect(result.sections.map(({ id }) => id)).toContain("undated-later");
+  expect(result.sections.map(({ id }) => id)).toContain("undated-earlier");
+  expect(result.sections.map(({ id }) => id)).toContain("unset");
+  expect(
+    result.sections.filter(({ kind }) => kind === "scene").map(({ id }) => id),
+  ).toEqual(["dated", "undated-earlier", "undated-later", "unset"]);
+  expect(result.sections.find(({ id }) => id === "dated")?.stage).toBe(1);
+  expect(
+    result.sections.find(({ id }) => id === "undated-earlier"),
+  ).toMatchObject({
+    stage: 3,
+    reasons: [],
+    state: "未定",
+  });
+  expect(result.sections.flatMap(({ reasons }) => reasons)).not.toContainEqual(
+    expect.objectContaining({ kind: "場面の順" }),
+  );
+});
+
 it("connects dated scenes across a missing date", () => {
   const result = buildChronicleTemporalLayout(
     input([], {
@@ -195,6 +225,7 @@ it("connects dated scenes across a missing date", () => {
   expect(result.sections.map(({ id, stage }) => [id, stage])).toEqual([
     ["s1", 0],
     ["s3", 1],
+    ["s2", 2],
   ]);
   expect(result.sections[0].reasons).toEqual([
     { kind: "場面の順", id: "s1|s3" },

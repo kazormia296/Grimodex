@@ -6,6 +6,7 @@ import {
   resolveChronicleTemporalMode,
 } from "./chronicleTemporalViewModel";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import { buildChronicleTemporalViewLayout } from "./chronicleTemporalViewLayout";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 
 const primaryAxis = scopeDefaultAxes(MAIN_LINE_REFS);
@@ -115,10 +116,28 @@ describe("buildChronicleTemporalViewModel", () => {
     expect(result.sections.find(({ id }) => id === "undated")?.stage).toBe(1);
   });
 
-  it("includes dated scenes only and does not use the event ordinal", () => {
+  it("keeps a scene section in the view when no event row exists", () => {
+    const sceneOnly = {
+      ...inputs,
+      events: [],
+      scenes: [inputs.scenes[1]],
+    };
+    const layout = buildChronicleTemporalViewModel(sceneOnly, [], calendar);
+    const view = buildChronicleTemporalViewLayout(
+      [],
+      layout,
+      [],
+      { left: 0, width: 800 },
+      true,
+    );
+    expect(view.sections.map(({ id }) => id)).toEqual(["undated-scene"]);
+    expect(view.edges).toEqual([]);
+  });
+
+  it("includes undated scenes without changing dated scene positions or using event ordinals", () => {
     const result = buildChronicleTemporalViewModel(inputs, [], calendar);
     expect(result.sections.map(({ id }) => id)).toContain("dated-scene");
-    expect(result.sections.map(({ id }) => id)).not.toContain("undated-scene");
+    expect(result.sections.map(({ id }) => id)).toContain("undated-scene");
     expect(
       result.sections.find(({ id }) => id === "known-a")?.reasons,
     ).toContainEqual({ kind: "日付", id: "event:known-a|scene:dated-scene" });
@@ -167,9 +186,15 @@ describe("buildChronicleTemporalViewModel", () => {
       "dated-scene",
       "unset",
     ]);
-    const baseline = { ...inputs, scenes: [dated] };
-    expect(buildChronicleTemporalViewModel(mixed, [], calendar)).toEqual(
-      buildChronicleTemporalViewModel(baseline, [], calendar),
+    const result = buildChronicleTemporalViewModel(mixed, [], calendar);
+    expect(result.sections.map(({ id }) => id)).toContain("unset");
+    expect(result.sections.map(({ id }) => id)).not.toContain("undated-scene");
+    expect(result.sections.find(({ id }) => id === "dated-scene")?.stage).toBe(
+      buildChronicleTemporalViewModel(
+        { ...inputs, scenes: [dated] },
+        [],
+        calendar,
+      ).sections.find(({ id }) => id === "dated-scene")?.stage,
     );
   });
 
@@ -344,7 +369,10 @@ describe("buildChronicleTemporalViewModel", () => {
       expect(
         result.sections.find(({ id }) => id === "e")?.borrowedSpan,
       ).toEqual(span(2));
-      expect(result.sections.some(({ id }) => id === "empty")).toBe(false);
+      expect(result.sections.find(({ id }) => id === "empty")).toMatchObject({
+        kind: "scene",
+        reasons: [],
+      });
       expect(
         result.sections
           .flatMap(({ reasons }) => reasons)
