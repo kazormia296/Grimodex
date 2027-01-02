@@ -20,7 +20,7 @@ import {
   MASTRA_AGENT_TURN_PROGRESS_EVENT,
   type NapiBackendLike,
 } from "@/../electron/shared/ipcContract";
-import { ensureTokenizer } from "@/features/chat/contextBuilder";
+import * as contextBuilder from "@/features/chat/contextBuilder";
 import * as bridge from "@/lib/tauri";
 import * as engine from "./chatTurnMastraEngine";
 import { holdAgentRows } from "./chatTurnUserRow";
@@ -268,7 +268,7 @@ const events: {
   sendMainEventToWindow(id: number, channel: string, payload: unknown): boolean;
 } = await import(eventsPath);
 // Main の通信検査を有効にする前に renderer のローカル WASM を初期化する。
-await ensureTokenizer();
+await contextBuilder.ensureTokenizer();
 
 beforeAll(async () => {
   engineDependencies = await loadMastraTurnEngineDependencies();
@@ -2243,6 +2243,31 @@ describe("Mastra の道具だけの返答の保存", () => {
       },
     );
 
+    it("Mastra の準備に失敗した回は要約を送らない", async () => {
+      const messages = Array.from({ length: 12 }, (_, i) => ({
+        ...admission.userMessage,
+        id: `history-${i}`,
+        role: i % 2 ? ("assistant" as const) : ("user" as const),
+        content: `history ${i}`,
+      }));
+      useChatStore.setState({ messages });
+      vi.mocked(chatApi.listMessages).mockResolvedValue(messages);
+      const budgets = contextBuilder.allocateLayerBudgets;
+      vi.spyOn(contextBuilder, "allocateLayerBudgets").mockImplementation(
+        (...args) => ({ ...budgets(...args), l5: 1 }),
+      );
+      const summarize = vi
+        .spyOn(chatApi, "sendChatMessageWithThinking")
+        .mockRejectedValue(new Error("unexpected summary"));
+      mastraMocks.flushSceneWrites.mockRejectedValueOnce(new Error("flush"));
+
+      await chat().sendMessage("質問");
+
+      expect(mastraMocks.flushSceneWrites).toHaveBeenCalledOnce();
+      expect(summarize).not.toHaveBeenCalled();
+      expect(chat().error).toBe(i18next.t("common.error"));
+    });
+
     it.each(["capacity", "busy", "preflight", "setup"])(
       "手動送信で Mastra を開始できないときは再送せず汎用の失敗を知らせる: %s",
       async (reason) => {
@@ -3088,6 +3113,60 @@ describe("Mastra の道具だけの返答の保存", () => {
     useChatStore.setState({ messages: [user, original] });
     return useChatStore.getState().regenerate(original.id);
   }
+
+  it.each([false, true])(
+    "Agent オフの初回の Web 検索は門が閉じていれば従来経路に入る（受理前に停止: %s）",
+    async (stop) => {
+      // 門の閉鎖を他の試験と共有しない。
+      const fresh = await vi.importActual<typeof engine>(
+        `./chatTurnMastraEngine.ts?closed=${stop}`,
+      );
+      vi.spyOn(engine, "createMastraTurnAttempt").mockImplementationOnce(
+        fresh.createMastraTurnAttempt,
+      );
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+      });
+      useChatStore.setState({ agentMode: false, ragEnabled: true });
+      mastraMocks.start.mockResolvedValueOnce({
+        kind: "refused",
+        reason: "gate-closed",
+      });
+      vi.mocked(legacy.runAgentLoop).mockRestore();
+      const run = legacy.runAgentLoop;
+      const loop = vi.spyOn(legacy, "runAgentLoop");
+      if (stop)
+        loop.mockImplementationOnce((options) => {
+          useChatStore.getState().stopGeneration();
+          return run(options);
+        });
+      const sendAgent = vi
+        .spyOn(chatApi, "sendAgentMessage")
+        .mockResolvedValue({
+          blocks: [{ type: "text", content: "返事" }],
+          stopReason: "end_turn",
+        });
+      const error = vi.spyOn(toast, "error").mockReturnValue("test");
+      let draft = "質問";
+      await useChatStore.getState().sendMessage(draft, undefined, {
+        _onAccepted: () => {
+          draft = "";
+        },
+      });
+
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(loop).toHaveBeenCalledOnce();
+      expect(sendAgent).toHaveBeenCalledTimes(stop ? 0 : 1);
+      if (!stop) expect(sendAgent.mock.calls[0]![6]?.enabled).toBe(true);
+      expect(draft).toBe(stop ? "質問" : "");
+      expect(error).not.toHaveBeenCalled();
+      expect(useChatStore.getState().error).toBeNull();
+    },
+  );
 
   it.each(["openrouter", "anthropic"] as const)(
     "公開 RAG は開始時の Web 検索設定だけを %s に渡し、検証済みの引用を表示する",
@@ -5417,7 +5496,10 @@ describe("Mastra attempt terminal cleanup", () => {
     await attempt!.preflight;
     const context = executionContext();
 
-    await expect(attempt!.run(context)).resolves.toEqual({ kind: "fallback" });
+    await expect(attempt!.run(context)).resolves.toEqual({
+      kind: "fallback",
+      reason: "gate-closed",
+    });
     expect(context.onLegacyFallback).toHaveBeenCalledOnce();
     expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
     expect(createMastraTurnAttempt(admission, runtime as never)).toBeNull();

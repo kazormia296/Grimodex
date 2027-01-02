@@ -206,7 +206,7 @@ export type MastraTurnResult =
       response: Readonly<Record<string, unknown>>;
       outputTruncatedForContinuation: boolean;
     }
-  | { kind: "fallback" }
+  | { kind: "fallback"; reason?: "gate-closed" }
   | { kind: "cancelled" };
 
 function shouldUse(input: EligibilityInput): boolean {
@@ -442,7 +442,7 @@ export function createMastraTurnAttempt(
 
   return {
     preflight,
-    skip: () => dependencies.summaryDeferred(input.projectId),
+    skip: () => !admitted || dependencies.summaryDeferred(input.projectId),
 
     async run(context) {
       if (!admitted) {
@@ -851,8 +851,9 @@ export function createMastraTurnAttempt(
           admitted = false;
           context.onLegacyFallback();
           release();
-          return context.cancelBeforeTransport()
-            ? { kind: "cancelled" }
+          if (context.cancelBeforeTransport()) return { kind: "cancelled" };
+          return outcome.reason === "gate-closed" && !accepted
+            ? { kind: "fallback", reason: outcome.reason }
             : { kind: "fallback" };
         }
         if (outcome.kind === "context-window-exceeded") {
