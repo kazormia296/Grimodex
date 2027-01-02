@@ -16,6 +16,27 @@ pub(crate) struct PlotEvidence {
 }
 
 impl PlotEvidence {
+    // 破棄の判定では場面を読まない。引用元が消えても封筒の破損ではない。
+    pub(crate) fn check_envelope(kind: &str, digest: &[u8], envelope: &Value) -> Result<()> {
+        if kind == PLOT {
+            ensure!(
+                envelope["proposalSchemaId"] == PLOT_SCHEMA
+                    && digest == grimodex_core::canonical_json_digest(envelope)?.as_bytes(),
+                ENVELOPE
+            );
+            for evidence in rows(envelope, "evidenceSet")? {
+                let id = text(evidence, "sourceKey")?
+                    .strip_prefix("project:scene:")
+                    .ok_or_else(|| anyhow!(ENVELOPE))?;
+                ensure!(!id.is_empty(), ENVELOPE);
+                for field in ["documentRef", "evidenceRef", "quote"] {
+                    text(evidence, field)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn collect(
         &mut self,
         conn: &Connection,
@@ -26,12 +47,6 @@ impl PlotEvidence {
         if proposal["kind"] != PLOT {
             return Ok(());
         }
-        ensure!(
-            envelope["proposalSchemaId"] == PLOT_SCHEMA
-                && proposal["reconciliationEnvelopeDigest"]
-                    == grimodex_core::canonical_json_digest(envelope)?,
-            ENVELOPE
-        );
         let mut freshness = EvidenceFreshness::Fresh;
         let mut quotes = Vec::new();
         for evidence in rows(envelope, "evidenceSet")? {

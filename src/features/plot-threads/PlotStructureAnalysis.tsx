@@ -190,10 +190,7 @@ export function PlotStructureAnalysis() {
             data-testid="plot-structure-review-extract"
             onClick={() => setReviewExtractOpen(true)}
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent/50 focus:outline-none"
-            title={t(
-              "plotThread.reviewExtract.title",
-              "プロットスレッド候補レビュー",
-            )}
+            title={t("plotThread.reviewExtract.button")}
           >
             <ListChecks className="h-3.5 w-3.5" aria-hidden />
             {t("plotThread.reviewExtract.button", "抽出プレビュー")}
@@ -253,10 +250,6 @@ export function PlotStructureAnalysis() {
       <PlotThreadExtractionDialog
         open={reviewExtractOpen}
         onOpenChange={setReviewExtractOpen}
-        phaseLabel={(p) => phaseLabels[p]}
-        documentLabel={(documentRef) =>
-          maps.titleByNodeId.get(documentRef) ?? documentRef
-        }
       />
     </div>
   );

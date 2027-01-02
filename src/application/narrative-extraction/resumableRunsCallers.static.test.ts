@@ -93,6 +93,7 @@ it("年表の再開一覧の製品呼び手は surfacePathId を渡す", () => {
       "src/features/chronicle/chronicleExtractionApi.ts:listResumableRuns",
       "src/features/codex/codexEntityRelationReviewApi.ts:narrativeExtractionListResumableRuns",
       "src/features/codex/codexStructureExtractionApi.ts:listResumableRuns",
+      "src/features/plot-threads/extraction-ui/PlotReviewSession.tsx:narrativeExtractionListResumableRuns",
     ].sort(),
   );
   expect(calls.every(({ args }) => passesSurfacePathId(args))).toBe(true);

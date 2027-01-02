@@ -39,8 +39,21 @@ export async function saveD4PlotReview(
   input: D4PlotReviewUnitsInput,
   binding: NarrativeExtractionWorkspaceBinding,
 ) {
-  const { items, drops, unadopted } = await buildD4PlotReviewUnits(input);
-  if (!items.length) {
+  const {
+    items,
+    drops: excluded,
+    unadopted,
+  } = await buildD4PlotReviewUnits(input);
+  const drops = [...excluded];
+  const candidates = items.flatMap(({ index, unit, anchors }) => {
+    const result = buildD4PlotReviewPayload(unit);
+    if (!result.ok) {
+      drops.push({ index, stage: "review-unit", reason: result.reason });
+      return [];
+    }
+    return [{ payload: result.payload, anchors }];
+  });
+  if (!candidates.length) {
     return {
       outcome:
         input.parse.outcome === "no-candidates"
@@ -50,11 +63,6 @@ export async function saveD4PlotReview(
       unadopted,
     } as const;
   }
-  const candidates = items.map(({ unit, anchors }) => {
-    const result = buildD4PlotReviewPayload(unit);
-    if (!result.ok) throw new Error("NEX_D4_SAVE_PAYLOAD_INVALID");
-    return { payload: result.payload, anchors };
-  });
   const { snapshot } = input;
   const { projectId } = snapshot.origin;
   // 設定や返事の全体を作業の記録に写さない。

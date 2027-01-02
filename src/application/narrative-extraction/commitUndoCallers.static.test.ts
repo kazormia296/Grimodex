@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { expect, it } from "vitest";
 
-// 取り込みの取り消しに製品の呼び手をつなぐ前に、復元をまたぐ取り消しの扱いを決める。
+// 筋の取り消しはその場で取り込んだ一件だけ。復元をまたぐ場合は既存の拒否に従う。
 // 呼び手が増えたらここで気づけるように、名前を書いてよい file を固定する。
 
 const root = resolve(__dirname, "../../..");
@@ -33,6 +33,13 @@ function filesNaming(name: RegExp): string[] {
 }
 
 it.each([
+  [
+    /\bapplyPlotCandidate\b/,
+    [
+      "src/application/narrative-extraction/commitCoordinator.ts",
+      "src/features/plot-threads/extraction-ui/usePlotCandidate.ts",
+    ],
+  ],
   [
     /\bundoCodexCommit\b/,
     ["src/application/narrative-extraction/codexCommitCoordinator.ts"],
