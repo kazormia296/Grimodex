@@ -2596,6 +2596,35 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     },
   );
 
+  it.each(
+    edits.flatMap((what) => [[what, "成功"] as const, [what, "失敗"] as const]),
+  )(
+    "%sの保存の途中に置いたビートを保存せずに閉じ、保存の結果の前に生成の行が入っても（保存の%s）、開き直すと置いたビートを列に戻す",
+    async (what, result) => {
+      const change = edit(what);
+      const view = render(pane(mode));
+      await editable(view.container);
+      const editor = editorIn(view.container);
+      act(() => void change(editor));
+      const [target] = current();
+      const finish = await holdBodySave(result);
+      act(() => void placeBeatAtEnd(editor, ID, target));
+      closeWithoutSaving();
+      view.unmount();
+      const generation = await startGeneration();
+      await generation.finish();
+      await finish();
+      const again = render(pane(mode));
+      await editable(again.container);
+      await loaded();
+      await flush();
+      expect(placedInDb().map(([id]) => id)).not.toContain(target.id);
+      expect(current().map(({ id }) => id)).toContain(target.id);
+      expect(beatsInDb()).toEqual(current());
+      expect(generatedOf(current())).toHaveLength(1);
+    },
+  );
+
   it.each(edits)(
     "手動の保存の途中に%sの保存が後ろに並んだまま保存せずに閉じると、両方の結果が決まった後に DB にある本文と列を、開き直しても保つ",
     async (what) => {

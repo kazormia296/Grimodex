@@ -12,7 +12,11 @@ import {
 } from "@/hooks/useAutoSave";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { getUnplacedBeatBasis, runningBodySave } from "./unplacedBeatBasis";
-import { discardBeatEdits, loadUnplacedBeatDoc } from "./unplacedBeatLoad";
+import {
+  discardBeatEdits,
+  keepBeatsThroughLoad,
+  loadUnplacedBeatDoc,
+} from "./unplacedBeatLoad";
 import { allowBeatDiscard, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 
 /**
@@ -47,24 +51,40 @@ async function discardAfterSave(
   sceneId: string,
   isShared: () => boolean,
 ): Promise<void> {
-  const rows = () => useUnplacedBeatsStore.getState().sceneBeats[sceneId];
+  const rows = () => useUnplacedBeatsStore.getState().sceneBeats[sceneId] ?? [];
   const closed = { rows: rows(), basis: getUnplacedBeatBasis(sceneId) };
-  const isEdited = () => rows() !== closed.rows || isShared();
+  // 閉じた後に足した行（生成・Grid の追加）は捨てる編集に入れず、読み直しの間も残す。
+  const addedSinceClose = () =>
+    rows().filter(({ id }) => !closed.rows.some((row) => row.id === id));
   for (let save = runningSave(key, sceneId); save; ) {
     await save;
     save = runningSave(key, sceneId);
   }
   // 捨てた画面の保存が失敗していても、後で書き直さない。
   resolveRetiringEditorSave(key, instanceId);
-  if (isEdited()) return;
-  // 書けた。書いた列が基点になっているので、その後の編集だけを捨てる。
+  // 別の画面が未保存の間は捨てない。
+  if (isShared()) return;
+  // 結果が決まった後に列を読み直す。書けた時は書いた列（基点）に、失敗した時は DB の列に揃える。
+  // 閉じた後に足した行は残し、捨てる編集（閉じた画面の本文から列へ戻すはずの字）だけを外す。
   if (getUnplacedBeatBasis(sceneId) !== closed.basis) {
-    return discardBeatEdits(sceneId);
+    return keepAddedWhile(addedSinceClose, () => discardBeatEdits(sceneId));
   }
   const { version, unplacedBeatsDoc } = await loadSceneFull(sceneId);
-  if (isEdited()) return;
+  if (isShared()) return;
   allowBeatDiscard(sceneId);
-  loadUnplacedBeatDoc(sceneId, version, unplacedBeatsDoc);
+  keepAddedWhile(addedSinceClose, () =>
+    loadUnplacedBeatDoc(sceneId, version, unplacedBeatsDoc),
+  );
+}
+
+/** 読み直しの間、残す行を登録する。読み直しが終わったら登録を外す。 */
+function keepAddedWhile(added: () => { id: string }[], write: () => void) {
+  const release = keepBeatsThroughLoad(added());
+  try {
+    write();
+  } finally {
+    release();
+  }
 }
 
 /** 閉じた画面の保存か、走っている本文の保存の、結果が決まるまで待つ。無ければ null。 */
