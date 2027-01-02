@@ -3,13 +3,20 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const prepareMock = vi.hoisted(() => vi.fn());
 const applyMock = vi.hoisted(() => vi.fn());
 const statusMock = vi.hoisted(() => vi.fn());
+const undoMock = vi.hoisted(() => vi.fn());
+const redoMock = vi.hoisted(() => vi.fn());
+const scheduleMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./nativeApi", () => ({
   narrativeExtractionPrepareCommit: prepareMock,
   narrativeExtractionApplyCommit: applyMock,
   narrativeExtractionGetCommitStatus: statusMock,
-  narrativeExtractionUndoCommit: vi.fn(),
-  narrativeExtractionRedoCommit: vi.fn(),
+  narrativeExtractionUndoCommit: undoMock,
+  narrativeExtractionRedoCommit: redoMock,
+}));
+
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: scheduleMock,
 }));
 
 vi.mock("./commitCoordinator", () => ({
@@ -20,6 +27,8 @@ import {
   applyCodexCommit,
   CodexCommitScopeChangedError,
   prepareAndApplyCodexCommit,
+  redoCodexCommit,
+  undoCodexCommit,
 } from "./codexCommitCoordinator";
 
 const baseInput = {
@@ -54,6 +63,7 @@ describe("prepareAndApplyCodexCommit status-first retry", () => {
     prepareMock.mockReset();
     applyMock.mockReset();
     statusMock.mockReset();
+    scheduleMock.mockReset();
   });
 
   it("returns stored receipt without prepare when request already applied", async () => {
@@ -80,6 +90,7 @@ describe("prepareAndApplyCodexCommit status-first retry", () => {
     expect(result.applied.idempotentReplay).toBe(true);
     expect(result.applied.commitId).toBe("commit-1");
     expect(result.status.found).toBe(true);
+    expect(scheduleMock).toHaveBeenCalledExactlyOnceWith("p1");
   });
 
   it("runs prepare→apply when status is not found", async () => {
@@ -268,5 +279,40 @@ describe("prepareAndApplyCodexCommit: 送る直前の照合", () => {
     await run();
     expect(prepareMock).toHaveBeenCalledTimes(1);
     expect(applyMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("確定の後の言及の補い", () => {
+  const prepared = { preparedCommitId: "prepared-1", version: 1 };
+  const replay = {
+    projectId: "p1",
+    sessionId: "sess-1",
+    commitId: "commit-1",
+    requestId: "req-2",
+  };
+  const routes = [
+    ["確定", applyMock, () => applyCodexCommit(baseInput, prepared)],
+    ["取り消し", undoMock, () => undoCodexCommit(replay)],
+    ["やり直し", redoMock, () => redoCodexCommit(replay)],
+  ] as const;
+
+  beforeEach(() => {
+    for (const [, native] of routes) native.mockReset();
+    scheduleMock.mockReset();
+  });
+
+  it.each(routes)("%s が書けた後に予約する", async (_, native, run) => {
+    native.mockImplementation(async () => {
+      expect(scheduleMock).not.toHaveBeenCalled();
+      return { commitId: "commit-1" };
+    });
+    await expect(run()).resolves.toEqual({ commitId: "commit-1" });
+    expect(scheduleMock).toHaveBeenCalledExactlyOnceWith("p1");
+  });
+
+  it.each(routes)("%s が失敗したら予約しない", async (_, native, run) => {
+    native.mockRejectedValue(new Error("conflict"));
+    await expect(run()).rejects.toThrow("conflict");
+    expect(scheduleMock).not.toHaveBeenCalled();
   });
 });

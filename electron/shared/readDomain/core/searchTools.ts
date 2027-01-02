@@ -15,6 +15,7 @@ import {
   orderByIds,
   parseTagsCacheNames,
   plainTextExcerpt,
+  readDocMentionNames,
   readMentionText,
   snippetBodyExcerpt,
   snippetSearchText,
@@ -136,10 +137,15 @@ export async function searchScenes(
       .limit(SEARCH_SCENES_LIMIT);
   }
 
+  const names = await readDocMentionNames(
+    ctx,
+    projectId,
+    rows.map((row) => row.content),
+  );
   const content = rows.map((row) => ({
     id: row.id,
     title: row.title,
-    excerpt: plainTextExcerpt(row.content, tokens),
+    excerpt: plainTextExcerpt(row.content, tokens, names),
   }));
   const json = JSON.stringify(content);
   return {

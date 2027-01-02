@@ -238,8 +238,11 @@ describe("seedProjectSettingsFromDefaults", () => {
     mockGlobalSettingsRepository();
   });
 
-  it("既定値に混ざっていても新規作品に提案の印を引き継がない", async () => {
-    const key = "editor.deferredProse.stage-1";
+  it.each([
+    "editor.deferredProse.stage-1",
+    "internal.codex.bodyMentionIndex.v3",
+    "internal.codex.bodyMentionGeneration",
+  ])("既定値に混ざっていても新規作品に %s を引き継がない", async (key) => {
     globalSettingsHarness.setSettings({
       projectDefaults: { [key]: "1", "export.format": "docx" },
     });

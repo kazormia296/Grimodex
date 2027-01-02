@@ -7,7 +7,6 @@ import {
   getAgentToolCallBudgetForContext,
   getEffortForTask,
   getModelCapabilities,
-  getToolTokenBudget,
   getToolTokenBudgetForContext,
   modelSupportsTools,
   resolveModelCapabilities,
@@ -341,13 +340,23 @@ describe("modelSupportsTools", () => {
     expect(modelSupportsTools("ollama/mistral")).toBe(true));
 });
 
-describe("getToolTokenBudget", () => {
-  it("1M モデルは 30% = 300k", () => {
-    expect(getToolTokenBudget("claude-opus-4-6")).toBe(300_000);
-  });
-  it("最低 2000 を保証", () => {
-    expect(getToolTokenBudget("unknown/tiny")).toBeGreaterThanOrEqual(2_000);
-  });
+describe("getToolTokenBudgetForContext", () => {
+  it.each([
+    [1_000_000, 4_096, 298_771],
+    [155_903, 32_000, 37_170],
+    [128_000, 32_000, 28_800],
+    [127_999, 4_096, 37_170],
+    // 最低 2,000。
+    [8_000, 4_096, 2_000],
+    [33_024, 32_000, 2_000],
+  ])(
+    "窓 %i、出力の予約 %i の時、道具の結果は %i まで",
+    (contextWindow, reservation, expected) => {
+      expect(getToolTokenBudgetForContext(contextWindow, reservation)).toBe(
+        expected,
+      );
+    },
+  );
 });
 
 describe("getEffortForTask", () => {
@@ -998,7 +1007,6 @@ describe("getAgentToolCallBudget — model-aware tool-call limit", () => {
 
   it("route で解決済みの context を直接利用できる", () => {
     expect(getAgentToolCallBudgetForContext(131_072)).toBe(12);
-    expect(getToolTokenBudgetForContext(131_072)).toBe(39_321);
   });
 
   it("keeps small / unknown models at the safe floor of 10", () => {

@@ -5,32 +5,9 @@ import {
   listPhaseOverrideValuesByDefinitionIds,
   deleteDefinition,
 } from "./detailApi";
-import { extractPlainText } from "./prosemirrorTextExtractor";
+import { detailValueToPlainText } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 
-/**
- * デティール値をプレーンテキスト化する。
- * text フィールドは PM JSON で保存されるため、parse できた object は
- * テキスト抽出する。parse できない生文字列（dropdown の選択値・
- * codex_reference の ID）はそのまま返す —
- * extractPlainText は invalid JSON に "" を返すので直接は使えない。
- * AI 文脈への注入（chat/校閲）と空判定の正本。
- */
-export function detailValueToPlainText(
-  value: string | null,
-  extractText = extractPlainText,
-): string {
-  if (value == null) return "";
-  const trimmed = value.trim();
-  if (trimmed === "") return "";
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return value;
-  }
-  if (typeof parsed !== "object" || parsed === null) return value;
-  return extractText(trimmed);
-}
+export { detailValueToPlainText };
 
 /** デティール値が「未入力」かを判定する */
 export function isDetailValueEmpty(value: string | null): boolean {

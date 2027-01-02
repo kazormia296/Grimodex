@@ -1,12 +1,15 @@
-/** Verify the generated `.node` is a release artifact with every paid-v2 gate. */
+/** Verify the generated `.node` matches the freeware release configuration. */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const rootDir = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../..",
+);
 const require = createRequire(import.meta.url);
 const nativePath = path.join(
   rootDir,
@@ -20,7 +23,7 @@ try {
   const backend = new Backend(temp);
   assert.equal(typeof backend.getNativeBuildCapabilities, "function");
   assert.deepEqual(JSON.parse(await backend.getNativeBuildCapabilities()), {
-    licensing: true,
+    licensing: false,
     legacyKeyringMigration: true,
     nir1FinalRequestEval: false,
     nir1GraphEval: false,
@@ -31,9 +34,12 @@ try {
     [],
   );
   const license = JSON.parse(await backend.getLicenseState());
-  assert.equal(license.licensingEnabled, true);
+  assert.equal(license.licensingEnabled, false);
+  assert.equal(license.status, "disabled");
+  assert.equal(await backend.runLicenseValidateCycle(), null);
+  assert.equal(existsSync(path.join(temp, "license.json")), false);
   assert.equal(typeof backend.readLegacyApiKeysForMigration, "function");
-  console.log("[release-native] licensing + legacy keyring migration enabled");
+  console.log("[release-native] freeware, legacy keyring migration enabled");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

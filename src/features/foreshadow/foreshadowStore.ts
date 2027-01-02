@@ -17,6 +17,7 @@ import {
   proposePastSetups,
   createForeshadowSetup,
   auditChapter as auditChapterApi,
+  readAiVisibleForeshadowIds,
   detectRelatedCodex,
   type SceneForeshadowInfo,
 } from "./api";
@@ -25,17 +26,28 @@ import {
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
 import { loadSceneContents } from "@/features/tree/api";
-import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  blockHiddenNote,
+  isNoteExclusionPending,
+} from "@/features/tree/noteAiVisibility";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import {
+  getCurrentProjectId,
+  getProjectRevision,
+} from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
+import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
 import {
+  findQuotedRange,
   insertForeshadowText,
   prepareForeshadowBody,
+  prepareSetupBody,
   writeForeshadowBody,
   writePayoffBody,
+  writeSetupBody,
 } from "./foreshadowSceneBody";
 import { createRevision } from "@/features/revision/api";
 import {
@@ -46,12 +58,14 @@ import {
 import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
+import { buildForeshadowsWithLabels } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
 import { deriveLabel } from "./deriveLabel";
 import {
   foreshadowHistoryStep,
   resetForeshadowHistoryStops,
 } from "./historyConflict";
 import { getActiveEditor } from "@/features/editor/editorProjection";
+import { addShownForeshadowSetup } from "@/features/editor/document/shownForeshadowMarks";
 import {
   getActiveTreeSceneId,
   listTreeNodes,
@@ -679,8 +693,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       return;
     }
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       toast.error(
         i18next.t(
           "foreshadow.store.reanchorNoSelection",
@@ -690,6 +705,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { from, to } = range;
     try {
       const row = await reanchorOrphanSetup(
         setupId,
@@ -727,6 +743,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
             baseVersion: row?.version ?? loadedForeshadowVersion(foreshadowId),
           })
           .run();
+        addShownForeshadowSetup(editor, resolved.id);
       }
 
       set((s) => {
@@ -776,8 +793,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       return;
     }
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       toast.error(
         i18next.t(
           "foreshadow.store.reinsertNoSelection",
@@ -787,6 +805,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { from, to } = range;
     try {
       const inserted = await reinsertOrphanSetup(
         setupId,
@@ -807,6 +826,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           baseVersion: inserted.foreshadow.version,
         })
         .run();
+      addShownForeshadowSetup(editor, inserted.setup.id);
 
       const setups = get().setupsByForeshadowId[foreshadowId] ?? [];
       const nextSetups = setups
@@ -1058,14 +1078,48 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       isOrphan: false,
     };
 
-    try {
-      const created = await createForeshadowSetup(
-        setupPayload,
-        loadedForeshadowVersion(foreshadowId),
+    const { sceneId, existingExcerpt } = candidate;
+    const projectId = getCurrentProjectId();
+    // 引用した文が本文にあれば、行をその位置で作り、本文にも印を付ける。
+    const adopt = async (
+      step: <T>(write: () => Promise<T>) => Promise<T> = (write) => write(),
+      requestId = setupId,
+    ) => {
+      const body = existingExcerpt
+        ? await step(() => prepareSetupBody(sceneId, projectId))
+        : null;
+      const range =
+        body &&
+        findQuotedRange(body, existingExcerpt!, {
+          from: setupPayload.fromPos,
+          to: setupPayload.toPos,
+        });
+      const { foreshadow } = await step(() =>
+        createForeshadowSetup(
+          range
+            ? { ...setupPayload, fromPos: range.from, toPos: range.to }
+            : setupPayload,
+          loadedForeshadowVersion(foreshadowId),
+          requestId,
+        ),
       );
-      publishAuthoritativeForeshadowRows([created.foreshadow]);
-
+      publishAuthoritativeForeshadowRows([foreshadow]);
+      if (range) {
+        // 行はもうあるので、本文に書けなくても採用は済んでいる。印は、次に開いた時に
+        // 行の位置へ付く。
+        await writeSetupBody(body, foreshadow, setupId, range).catch((e) =>
+          debugLog.error(
+            "ForeshadowStore",
+            "adoptProposedSetup mark failed",
+            errorDetail(e),
+          ),
+        );
+      }
       await get().loadSetups(foreshadowId);
+    };
+
+    try {
+      await adopt();
 
       set((s) => ({
         proposeResults: {
@@ -1096,10 +1150,14 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetup"),
       async undo() {
+        const body = await step(() => prepareSetupBody(sceneId, projectId));
         const row = await step(() =>
-          deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
+          deleteSetup(setupId, loadedForeshadowVersion(foreshadowId)),
         );
-        if (row) publishAuthoritativeForeshadowRows([row]);
+        if (row) {
+          publishAuthoritativeForeshadowRows([row]);
+          await writeSetupBody(body, row, setupId);
+        }
         await get().loadSetups(foreshadowId);
         // Restore candidate to proposeResults at original index
         set((s) => {
@@ -1111,14 +1169,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const created = await step(() =>
-          createForeshadowSetup(
-            setupPayload,
-            loadedForeshadowVersion(foreshadowId),
-          ),
-        );
-        publishAuthoritativeForeshadowRows([created.foreshadow]);
-        await get().loadSetups(foreshadowId);
+        // 伏線の版が変わっているので、最初の採用の再送とは別の要求にする。
+        await adopt(step, crypto.randomUUID());
         set((s) => ({
           proposeResults: {
             ...s.proposeResults,
@@ -1321,6 +1373,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
   auditChapter: async (chapterId) => {
     if (get().auditingChapterIds.has(chapterId)) return;
+    const projectId = getCurrentProjectId();
+    const revision = getProjectRevision();
+    const inScope = foreshadowScope(projectId);
+    const isCurrent = () => inScope() && getProjectRevision() === revision;
 
     set((s) => ({
       auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
@@ -1353,25 +1409,44 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         { sceneIds: scenes.map((s) => s.sceneId) },
       );
 
-      const { items } = get();
-      const candidates = await auditChapterApi({
-        chapterId,
-        scenes,
-        existingForeshadows: items.map((f) => ({
-          id: f.id,
-          title: f.title,
-          intent: f.intent,
-        })),
-        relatedCodex,
-      });
+      // 仕掛けの判定は保存値に任せ、判定中・依頼文の準備中に始まった除外は送出時にも止める。
+      // 一度外して戻した除外も分かるように、更新の時刻も控える。
+      const hiddenBeforeRead = new Map(
+        listTreeNodes()
+          .filter(isNoteHiddenFromAi)
+          .map((n) => [n.id, n.updatedAt]),
+      );
+      const canSend = () =>
+        isCurrent() &&
+        !listTreeNodes().some(
+          (n) =>
+            n.nodeType === "note" &&
+            (isNoteExclusionPending(n.id) ||
+              (isNoteHiddenFromAi(n) &&
+                (!hiddenBeforeRead.has(n.id) ||
+                  hiddenBeforeRead.get(n.id) !== n.updatedAt))),
+        );
+      if (!canSend()) throw new Error("send-authority-lost");
+      const visible = await readAiVisibleForeshadowIds(projectId);
+      if (!canSend()) throw new Error("send-authority-lost");
+      const existingForeshadows = get()
+        .items.filter((f) => f.projectId === projectId && visible.has(f.id))
+        .map(({ id, title, intent }) => ({ id, title, intent }));
+      const candidates = await auditChapterApi(
+        { chapterId, scenes, existingForeshadows, relatedCodex },
+        canSend,
+      );
 
       set((s) => ({
         auditResults: { ...s.auditResults, [chapterId]: candidates },
       }));
     } catch (e) {
-      toast.error(
-        i18next.t("foreshadow.store.auditFailed", "監査に失敗しました"),
-      );
+      // 作品や作業場を切り替えた後の画面には、前の監査の失敗を出さない。
+      if (isCurrent()) {
+        toast.error(
+          i18next.t("foreshadow.store.auditFailed", "監査に失敗しました"),
+        );
+      }
       debugLog.error("ForeshadowStore", "auditChapter failed", errorDetail(e));
     } finally {
       set((s) => {
@@ -1383,9 +1458,32 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 }));
 
-setAuthoritativeForeshadowRowsSink((rows) => {
+/** 表示中の設置の一覧を読み直し、件数と見出しも合わせる。 */
+async function reloadShownSetups(foreshadowId: string) {
+  await useForeshadowStore.getState().loadSetups(foreshadowId);
+  useForeshadowStore.setState((state) => ({
+    items: state.items.map((item) =>
+      item.id === foreshadowId
+        ? buildForeshadowsWithLabels(
+            [item],
+            state.setupsByForeshadowId[foreshadowId] ?? [],
+          )[0]!
+        : item,
+    ),
+  }));
+}
+
+setAuthoritativeForeshadowRowsSink((rows, setupsMoved) => {
   for (const row of rows) setForeshadowHistoryVersion(row);
   const byId = new Map(rows.map((row) => [row.id, row]));
+  const shown = useForeshadowStore.getState();
+  const moved = shown.items.filter(
+    (item) =>
+      setupsMoved &&
+      shown.setupsByForeshadowId[item.id] &&
+      byId.get(item.id) &&
+      byId.get(item.id)!.version !== item.version,
+  );
   useForeshadowStore.setState((state) => ({
     items: state.items.map((item) => {
       const authoritative = byId.get(item.id);
@@ -1398,4 +1496,5 @@ setAuthoritativeForeshadowRowsSink((rows) => {
         : item;
     }),
   }));
+  for (const { id } of moved) void reloadShownSetups(id);
 });

@@ -254,7 +254,9 @@ export async function buildCodexSnapshot(
     ) {
       return [];
     }
-    const value = detailValueToPlainText(row.detailValue, extractTextNodesOnly);
+    const value = detailValueToPlainText(row.detailValue, {
+      includeRuby: false,
+    });
     return value.trim() === ""
       ? []
       : [
@@ -304,10 +306,9 @@ export async function buildCodexSnapshot(
     }
     const phase = phaseRows.get(row.phaseId);
     if (!phase) continue;
-    const value = detailValueToPlainText(
-      row.phaseDetailValue,
-      extractTextNodesOnly,
-    );
+    const value = detailValueToPlainText(row.phaseDetailValue, {
+      includeRuby: false,
+    });
     if (value.trim() !== "") {
       phase.details.push({
         definitionId: row.phaseDetailId,

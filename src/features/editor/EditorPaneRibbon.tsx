@@ -59,6 +59,7 @@ export function EditorPaneRibbon({
 }: EditorPaneRibbonProps) {
   const { t } = useTranslation();
   const zenMode = useCursorSettingsStore((state) => state.zenMode);
+  const isScene = documentKey?.kind === "tree" && !isNote;
 
   // 打っても入らない理由が分かるよう、Zen でも出す。
   const peerDiffNotice = isLockedByPeerDiff ? (
@@ -79,6 +80,7 @@ export function EditorPaneRibbon({
           nodeId={nodeId}
           documentKey={documentKey}
           editorInstanceId={editorInstanceId}
+          isScene={isScene}
           onKeepMine={onKeepExternalEdit}
           onReload={onReloadExternalEdit}
         />
@@ -95,6 +97,7 @@ export function EditorPaneRibbon({
         nodeId={nodeId}
         documentKey={documentKey}
         editorInstanceId={editorInstanceId}
+        isScene={isScene}
         onKeepMine={onKeepExternalEdit}
         onReload={onReloadExternalEdit}
       />

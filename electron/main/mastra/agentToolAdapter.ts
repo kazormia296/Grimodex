@@ -9,6 +9,7 @@ import {
   agentReadFailureLine,
   agentToolErrorKind,
   isAgentToolGuidanceError,
+  TOOL_INPUT_NOT_OBJECT_MESSAGE,
 } from "../../shared/agentToolFailure.js";
 import { formatToolResult } from "./agentLoopRules.js";
 
@@ -41,6 +42,7 @@ export function createMastraAgentTools(input: {
   readonly bindings: readonly MastraAgentToolBinding[];
   readonly logReadFailure?: (line: string) => void;
   readonly providerIdsBySdkId?: ReadonlyMap<string, string>;
+  readonly malformedToolCalls?: ReadonlySet<string>;
   readonly tokenBudget: number;
   readonly countTokens: (text: string) => number;
   readonly signal: AbortSignal;
@@ -95,12 +97,14 @@ export function createMastraAgentTools(input: {
             };
             if (isStopped()) return stopped();
             input.onToolStart?.({ toolCallId, toolName: name });
-            if (
+            const unavailable =
               binding === undefined ||
               input.isToolDeclared?.(name) === false ||
-              input.steps?.canExecute(toolCallId, name) === false
-            ) {
-              const message = `Tool not available this turn: ${name}`;
+              input.steps?.canExecute(toolCallId, name) === false;
+            if (unavailable || input.malformedToolCalls?.has(sdkId)) {
+              const message = unavailable
+                ? `Tool not available this turn: ${name}`
+                : TOOL_INPUT_NOT_OBJECT_MESSAGE;
               input.onToolResult?.({
                 toolCallId,
                 toolName: name,
@@ -177,6 +181,7 @@ export function createMastraAgentTools(input: {
               input.tokenBudget,
               input.countTokens,
             );
+            result.onDelivered?.(formatted.content);
             input.onToolResult?.({
               toolCallId,
               toolName: name,

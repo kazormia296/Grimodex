@@ -21,6 +21,9 @@ pub const LICENSING_ENABLED: bool = cfg!(feature = "licensing");
 #[serde(rename_all = "camelCase")]
 pub struct LicenseStateDto {
     pub licensing_enabled: bool,
+    /// Display only. This local record never grants or restricts access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_prior_activation: bool,
     pub status: String,
     pub trial_days_remaining: Option<u32>,
     pub grace_days_remaining: Option<u32>,
@@ -33,6 +36,7 @@ pub struct LicenseStateDto {
 pub fn disabled_dto() -> LicenseStateDto {
     LicenseStateDto {
         licensing_enabled: false,
+        has_prior_activation: false,
         status: "disabled".to_string(),
         trial_days_remaining: None,
         grace_days_remaining: None,
@@ -47,6 +51,7 @@ pub fn build_dto(file: &LicenseFile, snapshot: &LicenseSnapshot) -> LicenseState
     let license = file.license.as_ref();
     LicenseStateDto {
         licensing_enabled: true,
+        has_prior_activation: false,
         status: snapshot.status.as_str().to_string(),
         trial_days_remaining: snapshot.trial_days_remaining,
         grace_days_remaining: snapshot.grace_days_remaining,
@@ -178,6 +183,23 @@ impl PolarLicenseClient for PolarClient {
     async fn deactivate(&self, key: &str, activation_id: &str) -> anyhow::Result<()> {
         polar_deactivate(key, activation_id).await
     }
+}
+
+/// Electron shows a thank-you for an existing activation even after validation
+/// stops. Its age is irrelevant. Never register a trial day or expose the key.
+pub fn get_license_state_with_prior_activation(
+    runtime: &LicenseRuntime,
+) -> anyhow::Result<LicenseStateDto> {
+    let mut state = get_license_state(runtime)?;
+    if !state.licensing_enabled {
+        let file = core_license::read_license_file(runtime.path());
+        state.has_prior_activation = file.license.is_some_and(|license| {
+            license.revoked_at.is_none()
+                && !license.activation_id.trim().is_empty()
+                && !license.key.trim().is_empty()
+        });
+    }
+    Ok(state)
 }
 
 pub fn get_license_state(runtime: &LicenseRuntime) -> anyhow::Result<LicenseStateDto> {

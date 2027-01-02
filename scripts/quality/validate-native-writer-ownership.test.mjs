@@ -184,6 +184,35 @@ test("Codex の投影値の書込みは本体の表と指定の path だけ", ()
   );
 });
 
+test("詳細の投影値の書込みは値の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const detail = src + "authorship_feed/base_detail.rs";
+  const allowed = (path) =>
+    isAllowedForWriter(path, "codex.detail", "codex_detail_values");
+  assert.ok(allowed(detail));
+  assert.ok(!allowed(src + "base_detail.rs"));
+  assert.ok(!isAllowedForWriter(detail, "codex.entry", "codex_entries"));
+  assert.ok(
+    !isAllowedForWriter(detail, "codex.phase", "codex_phase_detail_overrides"),
+  );
+  assert.ok(allowed(src + "codex_writes.rs"));
+  assert.ok(allowed(src + "agent_writes.rs"));
+  assert.ok(allowed(src + "domain_writes.rs"));
+});
+
+test("段階の投影値の書込みは段階の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const phase = src + "authorship_feed/phase.rs";
+  assert.ok(isAllowedForWriter(phase, "codex.phase", "codex_entry_phases"));
+  assert.ok(!isAllowedForWriter(phase, "codex.entry", "codex_entries"));
+  assert.ok(
+    !isAllowedForWriter(phase, "codex.phase", "codex_phase_detail_overrides"),
+  );
+  assert.ok(
+    !isAllowedForWriter(src + "phase.rs", "codex.phase", "codex_entry_phases"),
+  );
+});
+
 test("サンプルの作成の許可は、Phase の表の 1 path だけ", () => {
   const seed = "src-tauri/crates/grimodex-db/src/sample_seed.rs";
   assert.ok(isAllowedForWriter(seed, "codex.phase", "codex_entry_phases"));

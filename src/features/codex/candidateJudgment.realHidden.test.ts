@@ -74,6 +74,7 @@ const cand = (surface: string): CodexCandidate => ({
   count: 2,
   firstSceneId: "s1",
   context: "文脈",
+  forAi: { surface, lemma: surface, count: 2, context: "文脈" },
 });
 
 async function put(entry: (typeof E)[keyof typeof E]) {

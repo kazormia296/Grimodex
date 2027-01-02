@@ -24,6 +24,8 @@ interface Props {
   nodeId: string;
   documentKey?: DocumentKey | null;
   editorInstanceId?: EditorInstanceId;
+  /** 場面は本文と未配置ビートを 1 本の帯で扱うので、文を分ける。 */
+  isScene?: boolean;
   /** false を返すと帯を残す（本文の読み直しを頼んだ時は、読込みの成功が帯を外す）。 */
   onKeepMine?: () => void | Promise<void | false>;
   onReload?: () => void | Promise<void>;
@@ -32,6 +34,7 @@ interface Props {
 export function ExternalEditConflictBanner({
   nodeId,
   documentKey,
+  isScene,
   onKeepMine,
   onReload,
 }: Props) {
@@ -83,9 +86,10 @@ export function ExternalEditConflictBanner({
   // 保持が止まった時の知らせ。帯の文が替わった時は、帯（role="alert"）が自分で読まれる。
   const notifyKeepInterrupted = () => {
     if (!useExternalWriteStore.getState().conflicts.includes(conflict)) return;
-    toast.error(t("externalWrite.conflictBody"), {
-      id: `keep-interrupted:${stateKey}`,
-    });
+    const body = isScene
+      ? t("externalWrite.sceneConflictBody")
+      : t("externalWrite.conflictBody");
+    toast.error(body, { id: `keep-interrupted:${stateKey}` });
   };
 
   const handleKeep = async () => {
@@ -114,7 +118,9 @@ export function ExternalEditConflictBanner({
       <p className="flex-1 text-amber-950 dark:text-amber-100">
         {conflict.opType === RETIRED_SAVE_OP_TYPE
           ? t("externalWrite.retiredSaveBody")
-          : t("externalWrite.conflictBody")}
+          : isScene
+            ? t("externalWrite.sceneConflictBody")
+            : t("externalWrite.conflictBody")}
       </p>
       <div className="flex shrink-0 gap-2">
         <button

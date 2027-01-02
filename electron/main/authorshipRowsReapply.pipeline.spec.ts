@@ -703,7 +703,10 @@ it("作品の取込み直後の行を本文と照合する", async () => {
   const { importTree } = await renderer("@/features/import/importApi");
   const id = crypto.randomUUID();
   const content = rich("取込み");
-  const result = await importTree([
+  const { captureImportDestination } = await renderer(
+    "@/features/import/importDestination",
+  );
+  const result = await importTree(captureImportDestination(), [
     { kind: "scene", id, title: id, bodyProseMirror: content },
   ]);
   expect(result.errors).toEqual([]);

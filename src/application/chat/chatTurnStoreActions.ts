@@ -4,6 +4,7 @@ import {
 } from "./chatTurnRouting";
 import {
   buildAgentPayloadMessages,
+  buildChatPayloadMessages,
   contextWindowUsageFromError,
   finalizeConversationTurnPayload,
   finalizedChatTurnContextFields,
@@ -11,7 +12,6 @@ import {
   materializeSystemDeliverySnapshot,
   resolveConversationTurnModelAndBudget,
   snapshotInputTokenRoute,
-  stripToolProtocol,
 } from "./chatTurnPayload";
 import { maybeRunSummarization } from "./chatSummarization";
 import { createAgentSendToLLM } from "./chatAgentSendToLLM";
@@ -41,6 +41,7 @@ import {
   classifyStreamEnd,
   isTruncatedStopReason,
   streamAssistantMetadata,
+  historyToSend,
   sendableHistory,
   continuationReasonAfterTurn,
   agentEndMetadata,
@@ -49,7 +50,7 @@ import {
   parseMetadataRecord,
   turnErrorText,
   markFailedReply,
-  replaceReplyRow,
+  replaceReplyInView,
   userRowApi,
   holdAgentRows,
   withTurnRows,
@@ -292,16 +293,14 @@ export function createChatTurnStoreActions(
       let mastraTurnAdmitted = false;
       const capturedTurnAuthorityIsCurrent = (): boolean =>
         mastraTurnAdmitted && transportStarted
-          ? !shouldAbortTurn()
+          ? !mastraAuthorityLost(sendControl.stopCause !== "author_stop") // 作者の停止だけは含めない。
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       const commitAssistantReplacement = createAssistantReplacement({
         replacementMessageId: preflight.replacementAssistantMessageId,
         defaultMayReplace: capturedTurnAuthorityIsCurrent,
         deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
         removeFromView: (id) =>
-          set((s) => ({
-            messages: replaceReplyRow(s.messages, id, assistantMsg.id),
-          })),
+          replaceReplyInView({ get: ports.get, set }, id, assistantMsg.id),
         logFailure: (error) =>
           debugLog.error(
             "ChatStore",
@@ -310,9 +309,9 @@ export function createChatTurnStoreActions(
           ),
         notifyFailure: () => toast.error(i18next.t("chat.deleteMessageFailed")),
       });
-      const mastraAuthorityLost = (): boolean =>
+      const mastraAuthorityLost = (countStop = true): boolean =>
         turnRuntime.shouldAbortMastraTurn({
-          explicitlyAborted: sendControl.aborted,
+          explicitlyAborted: countStop && sendControl.aborted,
           isCurrentTurn: isCurrentTurn() && queueTurn?.current?.() !== false,
           workspaceIsCurrent: capturedWorkspaceIsCurrent(),
           projectIsCurrent: capturedProjectIsCurrent(),
@@ -823,11 +822,8 @@ export function createChatTurnStoreActions(
             if (cancelBeforeTransport()) return;
           }
           if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
-          const summarizedAgentHistory = sendableHistory(agentMessages).filter(
-            (message) =>
-              message.id !== userMsg.id &&
-              message.id !== assistantMsg.id &&
-              !message.isSummarized,
+          const summarizedAgentHistory = historyToSend(agentMessages).filter(
+            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
           );
           const prepared = await prepareContext([
             ...summarizedAgentHistory,
@@ -898,14 +894,14 @@ export function createChatTurnStoreActions(
               .contextWindow;
           const tokenBudget = getToolTokenBudgetForContext(
             effectiveContextWindow,
+            turnRoute?.outputBudget.responseReservationTokens ?? 0,
           );
           // model-aware なツール呼び出し上限。大窓モデルほど多段探索を許す。
           const maxToolCalls = getAgentToolCallBudgetForContext(
             effectiveContextWindow,
           );
           // run_research（サブエージェント）の 1 ターンあたり呼び出し上限。
-          // 各サブエージェントは独立したループ（高コスト）なので、親予算とは別枠で
-          // 厳しめに絞る。各呼び出しは maxToolCalls も 1 消費する。
+          // 独立したループ（高コスト）なので、別枠で厳しめに絞る。maxToolCalls も 1 消費する。
           let parentAuditExecutionId: string | null = null;
           const agentThinkingParams =
             turnRoute?.thinking ??
@@ -999,8 +995,7 @@ export function createChatTurnStoreActions(
             assertTurnAuthority,
             handleAskUserTool,
             runResearchSubagent,
-            beforeExecute: (name, toolCallId, authorized) =>
-              assistantRow.before(name, toolCallId, authorized),
+            beforeExecute: assistantRow.before,
             fullyInjectedIds,
             chatMessageId: assistantMsg.id,
             approval: {
@@ -1019,6 +1014,7 @@ export function createChatTurnStoreActions(
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
                   ...mastraContext,
+                  assistantRow,
                   questionSceneId,
                   updateAssistant: update,
                   messages: agentMsgs,
@@ -1442,9 +1438,10 @@ export function createChatTurnStoreActions(
             message.id !== userMsg.id && message.id !== assistantMsg.id,
         );
 
-        // APIペイロードを構築（要約済みメッセージを除外）
         const messagesForApi: ChatMessage[] = [
-          ...priorHistoryMessages.filter((message) => !message.isSummarized),
+          ...historyToSend(currentMessages).filter(
+            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
+          ),
           userMsg,
         ];
 
@@ -1480,12 +1477,7 @@ export function createChatTurnStoreActions(
             chatApiVariant,
             aiSettings?.reasoningEffortOverride ?? undefined,
           );
-        const apiPayload = messagesForApi.map((m) => ({
-          role: m.role,
-          // assistant 履歴の擬似ツール記法を除去してからモデルへ戻す（模倣抑止）。
-          content:
-            m.role === "assistant" ? stripToolProtocol(m.content) : m.content,
-        }));
+        const apiPayload = buildChatPayloadMessages(messagesForApi);
         if (systemPrompt)
           apiPayload.unshift({ role: "system", content: systemPrompt });
         // 画面の contextPlan は準備中の変更で古くなるため、この回の値を使う。
@@ -1852,7 +1844,7 @@ export function createChatTurnStoreActions(
                 ...normalTurnLoopOptions(
                   englishPrompts,
                   projectCtx?.language === "en" ? "en" : "ja",
-                  turnRoute?.contextWindow ?? 0,
+                  turnRoute,
                 ),
                 stream: callbacks,
                 onSendAccepted: beginStream,

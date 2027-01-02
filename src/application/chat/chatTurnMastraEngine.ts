@@ -39,6 +39,7 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
+import type { AssistantRowReservation } from "./chatAssistantRowReservation";
 
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
@@ -159,6 +160,8 @@ export interface MastraTurnExecutionContext {
   userQuestionRuntime: ChatUserQuestionRuntime;
   dismissNote: string;
   assertAuthority: () => void;
+  /** 出典に使う返答の行（従来の経路の道具の前の段と同じ物）。道具の無い送信では渡さない。 */
+  assistantRow?: Pick<AssistantRowReservation, "before">;
   signal: AbortSignal;
   checkRunningAuthority: () => void;
   subscribeChat: SubscribeChatState;
@@ -437,13 +440,19 @@ export function createMastraTurnAttempt(
           ? { kind: "cancelled" }
           : { kind: "fallback" };
       }
-      const route = context.route;
+      const { route, assistantRow } = context;
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
+      let rowReservation: Promise<unknown> | undefined;
       const sources = context.sendSources;
-      const omitted = { codex: new Set<string>(), notes: new Set<string>() };
-      const omittedCount = () => omitted.codex.size + omitted.notes.size;
+      const omitted = {
+        codex: new Set<string>(),
+        manualOnly: new Set<string>(),
+        notes: new Set<string>(),
+      };
+      const omittedCount = () =>
+        omitted.codex.size + omitted.manualOnly.size + omitted.notes.size;
       let rebuilt: ChatSystem | undefined;
       const setAssistantContent = (content: string) =>
         context.updateAssistant({ content });
@@ -479,6 +488,16 @@ export function createMastraTurnAttempt(
                 currentSceneId: context.currentSceneId,
               },
               context.isSessionVisible,
+              assistantRow &&
+                ((tool, toolCallId) => {
+                  const reservation = assistantRow.before(
+                    tool,
+                    toolCallId,
+                    true,
+                  );
+                  rowReservation = reservation.catch(() => undefined);
+                  return reservation;
+                }),
             );
         let unwatchVisibility: (() => void) | undefined;
         let sessionVisible: boolean;
@@ -666,12 +685,13 @@ export function createMastraTurnAttempt(
         // 監査は Main が持つので、送らずに組み直しても、画面で閉じる要求は無い。
         const confirmSources = async (sources: ChatSendSources) => {
           const before = omittedCount();
+          const hidden = omitted.codex.size;
           const allow = await dependencies
             .checkSendExclusions(sources, omitted)
             .catch(() => {
               throw new dependencies.AiVisibilityUnconfirmedError();
             });
-          if (omittedCount() === before) {
+          if (omittedCount() === before && omitted.codex.size === hidden) {
             // 除外以外で公開条件が狭まった時は、組み直さずに止める。
             if (!allowSources())
               throw new dependencies.AiVisibilityUnconfirmedError();
@@ -685,7 +705,7 @@ export function createMastraTurnAttempt(
                 system,
               ) as typeof base),
               fullyInjectedIds: base.fullyInjectedIds.filter(
-                (id) => !omitted.codex.has(id),
+                (id) => !omitted.codex.has(id) && !omitted.manualOnly.has(id),
               ),
               // Main は、予算に数える文と先頭の system が同じ時だけ受け付ける。
               loop: { ...base.loop, fallbackSystem: system.prompt },
@@ -841,6 +861,8 @@ export function createMastraTurnAttempt(
         throw error;
       } finally {
         release();
+        // 停止した回でも、始めた行の用意の結果を見てから保存や後始末へ進む。
+        await rowReservation;
       }
     },
 

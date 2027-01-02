@@ -17,7 +17,16 @@ import { releasedCodexResolution } from "@/../electron/shared/readDomain/feature
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { markEnd, markStart } from "@/lib/perfLog";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
+import { mentionIdsInDocs } from "@/lib/prosemirror";
+import {
+  copyBodySource,
+  documentBody,
+  joinBodies,
+  trimmedBody,
+} from "@/features/chat/context/chatBodySources";
+import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
+import { db } from "@/db/client";
+import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import {
   type ChatContextPreparationInput,
   type ChatContextPreparationPort,
@@ -470,6 +479,47 @@ interface SceneContextLoad {
 
 type ReadNote = (id: string) => Promise<TreeNode | undefined>;
 
+type BodyNames = (
+  bodies: Iterable<string>,
+) => Promise<ReadonlyMap<string, string>>;
+
+/** 今の場面の本文から自動選択するノートなど、後で確定する本文にも同じ判定を使う。 */
+function createBodyNames(
+  input: ChatContextPreparationInput,
+  treeNodes: readonly TreeNodeData[],
+  usedIds: Set<string>,
+): BodyNames {
+  const { projectId, effectiveSceneId, activeSceneId } = input;
+  const sceneId = (effectiveSceneId ?? activeSceneId).trim() || null;
+  const multipleSources =
+    input.mentionedSceneIds.length > 0 ||
+    (effectiveSceneId && treeNodes.some((node) => node.nodeType === "note"));
+  let visible: Promise<Map<string, string>> | undefined;
+  return async (bodies) => {
+    const ids = mentionIdsInDocs(bodies);
+    if (!ids.length) return new Map();
+    visible ??= readCodexNames(db, projectId)
+      .then(({ rows }) =>
+        visibleMentionNames(
+          multipleSources ? rows.map(({ id }) => id) : ids,
+          rows,
+          projectId,
+          [sceneId],
+        ),
+      )
+      .catch(() => new Map<string, string>());
+    const names = await visible;
+    const selected = new Map<string, string>();
+    for (const id of ids) {
+      const name = names.get(id);
+      if (!name) continue;
+      selected.set(id, name);
+      usedIds.add(id);
+    }
+    return selected;
+  };
+}
+
 /** 木の本文は作品を開いた時点の値。選んだノートだけ、保存後の行で除外も確かめ直す。 */
 async function readSavedNote(
   id: string,
@@ -512,6 +562,7 @@ async function fetchSceneContext(
   input: ChatContextPreparationInput,
   screenNode: TreeNodeData | undefined,
   readNote: ReadNote,
+  bodyNames: BodyNames,
 ): Promise<SceneContextLoad | null> {
   let node: Awaited<ReturnType<typeof getNode>>;
   try {
@@ -545,15 +596,18 @@ async function fetchSceneContext(
     return null;
   }
   return {
-    scene: {
-      id: node.id,
-      title: node.title,
-      synopsis: node.synopsis ?? undefined,
-      intent: node.intent ?? undefined,
-      content: prosemirrorToSceneText(content ?? ""),
-      contentJson: content ?? "",
-      storyTimeLabel: node.storyTimeLabel ?? null,
-    },
+    scene: documentBody(
+      {
+        id: node.id,
+        title: node.title,
+        synopsis: node.synopsis ?? undefined,
+        intent: node.intent ?? undefined,
+        contentJson: content ?? "",
+        storyTimeLabel: node.storyTimeLabel ?? null,
+      },
+      content ?? "",
+      await bodyNames([content ?? ""]),
+    ),
     excluded: false,
   };
 }
@@ -677,6 +731,7 @@ async function fillSelectedNoteBodies(
   mentioned: ReadonlySet<string>,
   readNote: ReadNote,
   hidden: HiddenNotes,
+  bodyNames: BodyNames,
 ) {
   const { promptInput } = context;
   const { unavailable } = hidden;
@@ -692,22 +747,34 @@ async function fillSelectedNoteBodies(
       if (hidden.ids.has(id)) return;
       const note = automatic.get(id);
       if (note && id === scene?.id && !mentioned.has(id)) {
-        return { ...note, content: scene.content };
+        return { note, content: scene.content };
       }
       const row = await readNote(id);
       if (!row) {
         unavailable.add(id);
         return;
       }
-      if (note && !mentioned.has(id)) {
-        return { ...note, content: prosemirrorToSceneText(row.content) };
-      }
+      if (note && !mentioned.has(id)) return { row, note };
       if (row.contextMode === "always") always.add(id);
       else always.delete(id);
-      return noteContext(row);
+      return { row };
     }),
   );
-  promptInput.noteEntries = notes.filter((note) => note !== undefined);
+  const names = await bodyNames(
+    notes.flatMap((item) => (item?.row ? [item.row.content] : [])),
+  );
+  promptInput.noteEntries = notes
+    .filter((item) => item !== undefined)
+    .map(({ note, row, content }) => {
+      if (!row) {
+        const current = { ...note, content };
+        copyBodySource(promptInput.scene, current);
+        return current;
+      }
+      return note
+        ? documentBody(note, row.content, names)
+        : noteContext(row, names);
+    });
   promptInput.alwaysNoteIds = [...always];
   if (context.stableCodexIds) {
     context.stableCodexIds = context.stableCodexIds.filter(
@@ -741,6 +808,8 @@ async function prepareCapturedScene(
   if (!sceneId) throw new Error("scene context authority mismatch");
   await assertSessionProject(input);
   const screenNodes = captured.source.treeNodes;
+  const bodyMentionIds = new Set<string>();
+  const bodyNames = createBodyNames(input, screenNodes, bodyMentionIds);
   const screenNode = screenNodes.find((node) => node.id === sceneId);
   const { sceneIds, noteIds } = splitTreeMentions(
     input.mentionedSceneIds,
@@ -756,7 +825,7 @@ async function prepareCapturedScene(
     visibility,
     currentNoteMentioned
       ? { scene: excludedSceneContext(sceneId), excluded: false }
-      : fetchSceneContext(sceneId, input, screenNode, readNote),
+      : fetchSceneContext(sceneId, input, screenNode, readNote, bodyNames),
     fetchRequiredProjectContext(input.projectId),
   ]);
   const { ids: hiddenNoteIds, titles: hiddenNoteTitles } = hiddenNotes;
@@ -774,6 +843,7 @@ async function prepareCapturedScene(
     currentNoteMentioned || sceneLoad.excluded || hiddenNoteIds.has(sceneId);
   const scene = sceneExcluded ? excludedSceneContext(sceneId) : sceneLoad.scene;
   const sourceDeps = createProductionSceneSourceDeps({
+    bodyNames,
     projectId: captured.source.projectId,
     sceneId,
     excludedSceneId: sceneExcluded ? sceneId : null,
@@ -843,30 +913,34 @@ async function prepareCapturedScene(
             );
           return rendered;
         },
-        collectRequiredSceneContext: async (sourceRequest) => {
-          const context = await collectSceneContext(
+        collectRequiredSceneContext: (sourceRequest) =>
+          collectSceneContext(
             sourceRequest,
-            input.omitUnboundedConversationContext
-              ? {
-                  ...sourceDeps,
-                  listSummaries: async () => [],
-                  fetchChatRecall: async () => [],
-                }
-              : sourceDeps,
+            {
+              ...sourceDeps,
+              ...(input.omitUnboundedConversationContext && {
+                listSummaries: async () => [],
+                fetchChatRecall: async () => [],
+              }),
+              completeSceneBodies: async (context) => {
+                // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
+                if (currentNoteMentioned)
+                  context.promptInput.scene = excludedSceneContext("");
+                // request の不変コピーには送信用の出所を含めない。
+                copyBodySource(scene, context.promptInput.scene);
+                await fillSelectedNoteBodies(
+                  context,
+                  sourceRequest,
+                  noteIds,
+                  readNote,
+                  hiddenNotes,
+                  bodyNames,
+                );
+                return bodyMentionIds;
+              },
+            },
             AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
-          );
-          // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
-          if (currentNoteMentioned)
-            context.promptInput.scene = excludedSceneContext("");
-          await fillSelectedNoteBodies(
-            context,
-            sourceRequest,
-            noteIds,
-            readNote,
-            hiddenNotes,
-          );
-          return context;
-        },
+          ),
       }),
     },
     {
@@ -889,6 +963,8 @@ async function prepareCapturedNonScene(
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
   const { treeNodes } = captured.sourceSnapshot;
+  const bodyMentionIds = new Set<string>();
+  const bodyNames = createBodyNames(input, treeNodes, bodyMentionIds);
   const { sceneIds, noteIds } = splitTreeMentions(
     input.mentionedSceneIds,
     treeNodes,
@@ -954,21 +1030,29 @@ async function prepareCapturedNonScene(
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
+          bodyNames,
           AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
         ),
-        collectContext: async (sourceRequest, deps) => {
-          const context = await collectNonSceneContext(sourceRequest, deps);
-          if (noteIds.size) {
-            await fillSelectedNoteBodies(
-              context,
-              sourceRequest,
-              noteIds,
-              (id) => readSavedNote(id, input, captured.noteScopeCurrent),
-              hiddenNotes,
-            );
-          }
-          return context;
-        },
+        collectContext: (sourceRequest, deps) =>
+          collectNonSceneContext(sourceRequest, {
+            ...deps,
+            ...(input.omitUnboundedConversationContext && {
+              listSummaries: async () => [],
+            }),
+            async completeSceneBodies(context) {
+              if (noteIds.size) {
+                await fillSelectedNoteBodies(
+                  context,
+                  sourceRequest,
+                  noteIds,
+                  (id) => readSavedNote(id, input, captured.noteScopeCurrent),
+                  hiddenNotes,
+                  bodyNames,
+                );
+              }
+              return bodyMentionIds;
+            },
+          }),
       },
     },
     {
@@ -986,6 +1070,7 @@ async function loadMentionedScenes(
   ids: readonly string[],
   currentSceneId: string | null,
   treeNodes: readonly TreeNodeData[],
+  bodyNames: BodyNames,
 ): Promise<Array<{ id: string; title: string; content: string }>> {
   if (ids.length === 0) return [];
   const nodesById = new Map(treeNodes.map((node) => [node.id, node]));
@@ -1002,9 +1087,14 @@ async function loadMentionedScenes(
   const contents = await loadSceneContents(
     candidates.map((candidate) => candidate.id),
   ).catch(() => new Map<string, string>());
+  const names = await bodyNames(contents.values());
   return candidates.flatMap((candidate) => {
-    const content = prosemirrorToSceneText(contents.get(candidate.id) ?? "");
-    return content ? [{ ...candidate, content }] : [];
+    const scene = documentBody(
+      candidate,
+      contents.get(candidate.id) ?? "",
+      names,
+    );
+    return scene.content ? [scene] : [];
   });
 }
 
@@ -1049,17 +1139,22 @@ function formatAggregatedSceneSynopsis(
   return beats ? `${base}\n${beats}` : base;
 }
 
+type SceneBody = { content: string };
+
 function formatAggregatedSceneWithBody(
   scene: TreeNodeData,
-  body: string,
+  body: SceneBody | undefined,
   activeSceneId: string | null,
-): string {
+): SceneBody {
   const header = `--- ${scene.title}${
     scene.id === activeSceneId ? " [current edit]" : ""
   } ---`;
   const synopsis = scene.synopsis?.trim();
   const synopsisLine = synopsis ? `Synopsis: ${synopsis}\n\n` : "";
-  return `${header}\n${synopsisLine}${body}`;
+  return joinBodies([
+    `${header}\n${synopsisLine}`,
+    body ? trimmedBody(body) : "",
+  ]);
 }
 
 function formatTopLevelScenesSection(
@@ -1080,10 +1175,10 @@ function appendProjectGroupedParts(
   parentId: string | null,
   childrenByParent: Map<string | null, TreeNodeData[]>,
   guard: Set<string>,
-  parts: string[],
+  parts: (string | SceneBody)[],
   mode: "tier1" | "tier2" | "foldersOnly",
   activeSceneId: string | null,
-  bodyBySceneId: Map<string, string>,
+  bodyBySceneId: Map<string, SceneBody>,
   beatSectionBySceneId: Map<string, string>,
 ): void {
   const children = childrenByParent.get(parentId) ?? [];
@@ -1101,7 +1196,7 @@ function appendProjectGroupedParts(
         mode === "tier1"
           ? formatAggregatedSceneWithBody(
               node,
-              (bodyBySceneId.get(node.id) ?? "").trim(),
+              bodyBySceneId.get(node.id),
               activeSceneId,
             )
           : formatAggregatedSceneSynopsis(
@@ -1129,6 +1224,7 @@ function appendProjectGroupedParts(
 }
 
 async function buildAggregatedScene(input: {
+  bodyNames: BodyNames;
   projectId: string;
   anchorId: string;
   anchorTitle: string;
@@ -1209,10 +1305,10 @@ async function buildAggregatedScene(input: {
 
   const buildProjectParts = (
     mode: "tier1" | "tier2" | "foldersOnly",
-    bodyBySceneId: Map<string, string>,
+    bodyBySceneId: Map<string, SceneBody>,
     beatSectionBySceneId: Map<string, string>,
-  ): string[] => {
-    const parts: string[] = [];
+  ) => {
+    const parts: (string | SceneBody)[] = [];
     appendProjectGroupedParts(
       null,
       buildChildrenByParentIndex(allNodes!),
@@ -1237,10 +1333,11 @@ async function buildAggregatedScene(input: {
       );
       return new Map<string, string>();
     });
+    const names = await input.bodyNames(rawBodies.values());
     const bodyBySceneId = new Map(
       descendants.map((scene) => [
         scene.id,
-        prosemirrorToSceneText(rawBodies.get(scene.id) ?? ""),
+        documentBody({}, rawBodies.get(scene.id) ?? "", names),
       ]),
     );
     const parts = isProjectGrouped
@@ -1248,15 +1345,21 @@ async function buildAggregatedScene(input: {
       : descendants.map((scene) =>
           formatAggregatedSceneWithBody(
             scene,
-            (bodyBySceneId.get(scene.id) ?? "").trim(),
+            bodyBySceneId.get(scene.id),
             activeSceneId,
           ),
         );
     if (parts.length === 0) return null;
-    const joined = `${tier1Preface}\n\n${parts.join("\n\n")}`;
+    const joined = joinBodies([tier1Preface, ...parts], "\n\n");
+    const aggregatedScene = {
+      id: anchorId,
+      title: anchorTitle,
+      content: joined.content,
+    };
+    copyBodySource(joined, aggregatedScene);
     return {
-      aggregatedScene: { id: anchorId, title: anchorTitle, content: joined },
-      aggregatedDetected: await detectFromJoined(joined),
+      aggregatedScene,
+      aggregatedDetected: await detectFromJoined(joined.content),
     };
   }
 
@@ -1678,6 +1781,7 @@ function captureTreeNodes(
 }
 
 function createProductionSceneSourceDeps(input: {
+  bodyNames: BodyNames;
   projectId: string;
   sceneId: string;
   /** 今の場面が「AI から除外」のノートなら、その ID。それ以外は null。 */
@@ -1741,7 +1845,12 @@ function createProductionSceneSourceDeps(input: {
     fetchChatRecall,
     loadMentionedScenes: (projectId, ids, currentSceneId) =>
       projectId === input.projectId
-        ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
+        ? loadMentionedScenes(
+            [...ids],
+            currentSceneId,
+            input.treeNodes,
+            input.bodyNames,
+          )
         : Promise.resolve([]),
     listCodexRelations,
     loadMapBoardMarkdown: (request, entries, visibility, exposure) =>
@@ -1827,6 +1936,7 @@ function captureSceneContext(
 function createProductionNonSceneSourceDeps(
   request: NonSceneTurnContextRequest,
   temporalResolution: CapturedNonSceneContext["temporalResolution"],
+  bodyNames: BodyNames,
   exposure?: InjectionExposureEvidence,
 ): NonSceneContextSourceDeps {
   return createNonSceneContextSourceDeps({
@@ -1857,17 +1967,20 @@ function createProductionNonSceneSourceDeps(
         [...ids],
         null,
         request.sourceSnapshot.treeNodes,
+        bodyNames,
       );
     },
     getSnippet,
     buildAggregatedScene: (input) =>
-      buildAggregatedScene(
-        AGENT_RUN_NOTIFY_ENABLED && exposure
-          ? { ...input, projectId: request.projectId, exposure }
-          : { ...input, projectId: request.projectId },
-      ),
+      buildAggregatedScene({
+        ...input,
+        projectId: request.projectId,
+        bodyNames,
+        ...(AGENT_RUN_NOTIFY_ENABLED && exposure ? { exposure } : {}),
+      }),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
+    listSummaries: chatApi.listSummaries,
     listContextDetails: listContextDetailsByEntryIds,
     loadMapBoardMarkdown: (sourceRequest, entries, visibility) =>
       loadMapBoardMarkdown(

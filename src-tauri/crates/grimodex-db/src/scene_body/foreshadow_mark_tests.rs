@@ -5,20 +5,20 @@ use serde_json::Value;
 
 use super::tests::{payload, test_db};
 use super::{
-    save_scene_body_bundle, SaveSceneBodyBundlePayload, SceneForeshadowPayoffInput,
-    SceneForeshadowSetupInput,
+    save_scene_body_bundle, RemovedForeshadowMarks, SaveSceneBodyBundlePayload,
+    SceneForeshadowPayoffInput, SceneForeshadowSetupInput,
 };
 use crate::Database;
 
-fn run(db: &Database, sql: &str) {
+pub(super) fn run(db: &Database, sql: &str) {
     db.execute(sql, &[], "run").expect(sql);
 }
 
-fn rows(db: &Database, sql: &str) -> Vec<serde_json::Map<String, Value>> {
+pub(super) fn rows(db: &Database, sql: &str) -> Vec<serde_json::Map<String, Value>> {
     db.execute(sql, &[], "all").expect(sql)
 }
 
-fn setup(id: &str, foreshadow: &str, from: i64) -> SceneForeshadowSetupInput {
+pub(super) fn setup(id: &str, foreshadow: &str, from: i64) -> SceneForeshadowSetupInput {
     SceneForeshadowSetupInput {
         id: id.into(),
         foreshadow_id: foreshadow.into(),
@@ -28,7 +28,11 @@ fn setup(id: &str, foreshadow: &str, from: i64) -> SceneForeshadowSetupInput {
     }
 }
 
-fn payoff(foreshadow: &str, version: Option<i64>, from: i64) -> SceneForeshadowPayoffInput {
+pub(super) fn payoff(
+    foreshadow: &str,
+    version: Option<i64>,
+    from: i64,
+) -> SceneForeshadowPayoffInput {
     SceneForeshadowPayoffInput {
         foreshadow_id: foreshadow.into(),
         base_version: version,
@@ -38,7 +42,7 @@ fn payoff(foreshadow: &str, version: Option<i64>, from: i64) -> SceneForeshadowP
 }
 
 /// A payload that carries only foreshadow marks and no cached tokens.
-fn marks(
+pub(super) fn marks(
     setups: Vec<SceneForeshadowSetupInput>,
     payoffs: Vec<SceneForeshadowPayoffInput>,
 ) -> SaveSceneBodyBundlePayload {
@@ -49,7 +53,7 @@ fn marks(
     input
 }
 
-fn root(db: &Database, id: &str) -> serde_json::Map<String, Value> {
+pub(super) fn root(db: &Database, id: &str) -> serde_json::Map<String, Value> {
     rows(
         db,
         &format!(
@@ -60,7 +64,7 @@ fn root(db: &Database, id: &str) -> serde_json::Map<String, Value> {
     .remove(0)
 }
 
-fn setup_row(db: &Database, id: &str) -> serde_json::Map<String, Value> {
+pub(super) fn setup_row(db: &Database, id: &str) -> serde_json::Map<String, Value> {
     rows(
         db,
         &format!(
@@ -219,6 +223,19 @@ fn a_split_payoff_keeps_the_last_range_without_churn() {
 }
 
 #[test]
+fn a_split_setup_keeps_the_last_range_without_churn() {
+    let db = test_db();
+    let split = || marks(vec![setup("key", "f2", 6), setup("key", "f2", 11)], vec![]);
+
+    save_scene_body_bundle(&db, split()).expect("split setup");
+    save_scene_body_bundle(&db, split()).expect("save it again");
+
+    assert_eq!(setup_row(&db, "key")["from_pos"], 11);
+    assert_eq!(root(&db, "f2")["version"], 1);
+    assert_eq!(announced(&db, "f2").len(), 1);
+}
+
+#[test]
 fn a_position_held_by_another_row_does_not_refuse_the_save() {
     let db = test_db();
     // The seeded row of f1 sits at 0..1; a second one sits right after it.
@@ -328,7 +345,7 @@ fn setup_marks_on_open(db: &Database) -> Vec<(i64, i64)> {
 }
 
 /// The before and after digests of every announced change of one foreshadow.
-fn announced(db: &Database, foreshadow: &str) -> Vec<(Value, Value)> {
+pub(super) fn announced(db: &Database, foreshadow: &str) -> Vec<(Value, Value)> {
     rows(
         db,
         &format!(
@@ -527,4 +544,176 @@ fn deleting_the_only_setup_text_leaves_the_rows_it_did_not_carry() {
     assert_eq!(setup_row(&db, "unseen")["is_orphan"], 0);
     assert_eq!(setup_row(&db, "elsewhere")["is_orphan"], 0);
     assert_eq!(root(&db, "f2")["version"], 0);
+}
+
+/// A save of the author's editor that lists the marks the author took off.
+fn author_save(
+    setups: Vec<SceneForeshadowSetupInput>,
+    removed_setups: &[&str],
+    removed_payoffs: &[&str],
+) -> SaveSceneBodyBundlePayload {
+    let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect();
+    let mut input = marks(setups, vec![]);
+    input.removed_foreshadow_marks = Some(RemovedForeshadowMarks {
+        setup_ids: owned(removed_setups),
+        foreshadow_ids: owned(removed_payoffs),
+    });
+    input
+}
+
+#[test]
+fn an_empty_list_leaves_a_setup_that_never_had_a_mark() {
+    let db = test_db();
+    // Without the list this save orphans the row: see
+    // `removing_a_marked_range_without_a_token_orphans_the_row`.
+    save_scene_body_bundle(&db, author_save(vec![setup("other", "f2", 8)], &[], &[]))
+        .expect("the author removed nothing");
+
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 0);
+    assert_eq!(root(&db, "f1")["version"], 0);
+}
+
+#[test]
+fn a_listed_setup_is_orphaned_and_its_mark_brings_it_back() {
+    let db = test_db();
+    // The stored body never carried the mark: it came from the row on load.
+    let removed = || author_save(vec![], &["setup-stale"], &[]);
+    save_scene_body_bundle(&db, removed()).expect("remove the marked text");
+    save_scene_body_bundle(&db, removed()).expect("save again");
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 1);
+    assert_eq!(root(&db, "f1")["version"], 1);
+    assert_eq!(announced(&db, "f1").len(), 1);
+
+    let undone = author_save(vec![setup("setup-stale", "f1", 4)], &[], &[]);
+    save_scene_body_bundle(&db, undone).expect("undo the removal");
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 0);
+    assert_eq!(setup_row(&db, "setup-stale")["from_pos"], 4);
+}
+
+#[test]
+fn a_mark_that_returns_over_an_adopted_setup_never_refuses_the_save() {
+    let db = test_db();
+    let removed = author_save(vec![], &["setup-stale"], &[]);
+    save_scene_body_bundle(&db, removed).expect("remove the marked text");
+    let create = serde_json::json!({
+        "requestId": "adopt-1",
+        "sessionId": "session",
+        "eventUid": "event-adopt-1",
+        "origin": "human",
+        "projectId": "p1",
+        "id": "again",
+        "foreshadowId": "f1",
+        "baseVersion": root(&db, "f1")["version"],
+        "sceneId": "s1",
+        "fromPos": 0,
+        "toPos": 1,
+        "kind": "designated_existing",
+        "attribution": "human",
+    });
+    crate::foreshadow::setup_create_ai(
+        &db,
+        serde_json::from_value(create).expect("a create payload"),
+    )
+    .expect("adopt the same words again");
+    let at = |id: &str, from, to| SceneForeshadowSetupInput {
+        to_pos: to,
+        ..setup(id, "f1", from)
+    };
+
+    // An undo in the editor brings the old mark back over the same words.
+    for (from, to) in [(0, 1), (4, 7), (0, 1)] {
+        let both = vec![at("again", from, to), at("setup-stale", from, to)];
+        save_scene_body_bundle(&db, author_save(both, &[], &[])).expect("two rows on one span");
+        for id in ["again", "setup-stale"] {
+            let row = setup_row(&db, id);
+            assert_eq!(row["from_pos"], from);
+            assert_eq!(row["is_orphan"], 0);
+        }
+    }
+    let old_only = vec![at("setup-stale", 0, 1)];
+    save_scene_body_bundle(&db, author_save(old_only, &["again"], &[])).expect("the old mark only");
+    assert_eq!(setup_row(&db, "again")["is_orphan"], 1);
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 0);
+}
+
+#[test]
+fn a_listed_payoff_loses_its_position_and_keeps_its_scene() {
+    let db = test_db();
+    run(
+        &db,
+        "UPDATE foreshadows
+            SET payoff_scene_id = 's1', payoff_from_pos = 6, payoff_to_pos = 9
+          WHERE id = 'f2'",
+    );
+    save_scene_body_bundle(&db, author_save(vec![], &[], &[])).expect("nothing removed");
+    assert_eq!(root(&db, "f2")["payoff_from_pos"], 6);
+
+    save_scene_body_bundle(&db, author_save(vec![], &[], &["f2"])).expect("remove the payoff");
+    assert_eq!(root(&db, "f2")["payoff_from_pos"], Value::Null);
+    assert_eq!(root(&db, "f2")["payoff_scene_id"], "s1");
+}
+
+#[test]
+fn listed_ids_that_do_not_belong_here_change_nothing() {
+    let db = test_db();
+    run(
+        &db,
+        "INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+         VALUES ('s2', 'p1', 'scene', 'Other Scene', '{}')",
+    );
+    run(
+        &db,
+        "UPDATE foreshadows
+            SET payoff_scene_id = 's2', payoff_from_pos = 1, payoff_to_pos = 3
+          WHERE id = 'f2'",
+    );
+    run(&db, "UPDATE foreshadow_setups SET scene_id = 's2'");
+
+    // One mark is still on the text, one row lives in another scene.
+    let listed = author_save(
+        vec![setup("here", "f1", 4)],
+        &["here", "setup-stale", "unknown"],
+        &["f2", "unknown"],
+    );
+    save_scene_body_bundle(&db, listed).expect("the text is saved all the same");
+
+    assert_eq!(setup_row(&db, "here")["is_orphan"], 0);
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 0);
+    assert_eq!(root(&db, "f2")["payoff_from_pos"], 1);
+}
+
+#[test]
+fn an_emptied_body_orphans_every_setup_of_the_scene() {
+    let db = test_db();
+    let mut emptied = author_save(vec![], &[], &[]);
+    emptied.doc_content_size = 2;
+    save_scene_body_bundle(&db, emptied).expect("save an empty body");
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 1);
+}
+
+#[test]
+fn only_the_author_lists_removed_marks_and_other_saves_keep_their_fingerprint() {
+    let plain = serde_json::to_value(marks(vec![], vec![])).expect("a payload");
+    assert!(plain.get("removedForeshadowMarks").is_none());
+
+    let db = test_db();
+    let mut ai = author_save(vec![], &["setup-stale"], &[]);
+    ai.origin = crate::narrative_extraction::change_feed::NarrativeChangeOrigin::AiApply;
+    save_scene_body_bundle(&db, ai).expect_err("an AI write knows nothing of the editor");
+    let blank = author_save(vec![], &[""], &[]);
+    save_scene_body_bundle(&db, blank).expect_err("a blank id");
+    for apply in [
+        super::apply_prose_stage_with_scene_body,
+        super::revert_prose_stage_with_scene_body,
+    ] {
+        let mut body = author_save(vec![], &["setup-stale"], &[]);
+        body.base_version = Some(0);
+        let staged = super::ApplyProseStagePayload {
+            staging_id: "ps1".into(),
+            body,
+        };
+        let error = apply(&db, staged).expect_err("a proposal step");
+        assert!(error.to_string().contains("author's own saves"), "{error}");
+    }
+    assert_eq!(setup_row(&db, "setup-stale")["is_orphan"], 0);
 }

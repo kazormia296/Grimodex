@@ -24,6 +24,8 @@ import { listNodes, loadSceneContents } from "@/features/tree/api";
 import { listCodexEntriesForRename, listCodexMatchTargets } from "../api";
 import { listCodexRelations } from "../codexRelationApi";
 import { useCodexStore } from "../codexStore";
+import { getDetailTextSchema } from "../detailTextSchema";
+import { scheduleMentionBackfill } from "../mentionBackfill";
 import { enqueueRescan } from "../mentionRescanQueue";
 import type { CodexMatchTarget } from "../codexMatcher";
 import {
@@ -45,9 +47,11 @@ import {
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { publishForeshadowsMovedWithBody } from "@/features/foreshadow/authoritativeRows";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
+import { isDetailDocument } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
@@ -97,6 +101,20 @@ function getDocSchema(): Schema {
     );
   }
   return cachedSchema;
+}
+
+/**
+ * 詳細の文書は、欄の編集器と同じ schema で組み直し、欄に無い属性を保存値に足さない。
+ * 欄の schema で読めない文書（言及など）だけ、本文の schema で読む。
+ */
+function detailSchemaFor(json: string): Schema {
+  const schema = getDetailTextSchema();
+  try {
+    ProseMirrorNode.fromJSON(schema, JSON.parse(json));
+    return schema;
+  } catch {
+    return getDocSchema();
+  }
 }
 
 /** ProseMirror content can be stored as a JSON string or an already-parsed object. */
@@ -235,13 +253,29 @@ export async function gatherRenameSources(
     .where(eq(codexDetailDefinitions.projectId, projectId));
   for (const r of detailRows) {
     if (r.fieldType !== "text" || !r.value) continue;
-    sources.push({
-      kind: "codex-detail",
+    const source = {
+      kind: "codex-detail" as const,
       refId: r.entryId,
       baseVersion: r.version,
       refLabel: r.fieldName,
       detailDefinitionId: r.definitionId,
-      text: r.value,
+    };
+    if (!isDetailDocument(r.value)) {
+      sources.push({ ...source, text: r.value });
+      continue;
+    }
+    // 文書は文字だけを探す。JSON の key や属性の値は名前ではない。
+    const flat = flattenJson(
+      r.value,
+      detailSchemaFor(r.value),
+      `codex-detail ${r.entryId}/${r.definitionId}`,
+    );
+    if (!flat) continue;
+    sources.push({
+      ...source,
+      text: flat.text,
+      isRubyByOffset: flat.isRubyByOffset,
+      rawContent: r.value,
     });
   }
 
@@ -411,8 +445,8 @@ export async function applyRenamePropagation(
     } else if (PM_DOC_KINDS.has(source.kind) && source.rawContent) {
       oldValue = source.rawContent;
       const doc = ProseMirrorNode.fromJSON(
-        schema,
-        JSON.parse(source.rawContent),
+        source.kind === "codex-detail" ? detailSchemaFor(oldValue) : schema,
+        JSON.parse(oldValue),
       );
       const res = applyReplacementsToDoc(doc, spans, newName);
       if (res.applied === 0) continue;
@@ -501,6 +535,7 @@ export async function applyRenamePropagation(
     // Re-establish body-mention rows/highlights stripped by the rename commit's
     // own enqueueRescan (which ran with the NEW name before the prose existed).
     void enqueueRescan(entryId);
+    scheduleMentionBackfill(projectId);
   };
 
   const summary = JSON.stringify({ entryId, oldName, newName, applied });
@@ -626,6 +661,7 @@ export async function applyRenamePropagation(
             originalUndoJournalId = undoJournalId;
           }
           setInverseVersions(forward, undoUpdates, result);
+          publishForeshadowsMovedWithBody(result);
           return result;
         },
         project: async () => {
@@ -656,6 +692,7 @@ export async function applyRenamePropagation(
             },
           });
           setInverseVersions(undoUpdates, forward, result);
+          publishForeshadowsMovedWithBody(result);
           return result;
         },
         project: async () => {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import i18next from "@/lib/i18n";
 
 // update_foreshadow の返事を、実物の agent-write（foreshadow.ts）を通して見る。
 // 差し替えるのは Tauri の invoke・読み直し（getForeshadow）・store と、道具の周辺の重い依存だけ。
@@ -184,6 +185,57 @@ describe("update_foreshadow の返事", () => {
     expect.soft(h.items).toStrictEqual([storedRow]);
     expect(h.invoke).not.toHaveBeenCalled();
     expect(h.getForeshadow).not.toHaveBeenCalled();
+  });
+
+  it("事前確認後に書込みで断られた時も未発見と同じ返事になる", async () => {
+    h.placement.mockResolvedValueOnce({ rows: [] });
+    const missing = await update("missing", 1);
+    h.invoke.mockRejectedValueOnce(
+      new Error("foreshadow not found in project"),
+    );
+    expect(await update("f1", 1)).toStrictEqual(missing);
+    expect(h.invoke).toHaveBeenCalledOnce();
+    expect(h.getForeshadow).not.toHaveBeenCalled();
+  });
+
+  it("再送も除外を確かめ、見えなくなったら再び書込みを呼ばない", async () => {
+    const first = await update("f1", 1);
+    expect(await update("f1", 1)).toStrictEqual(first);
+    expect(h.invoke.mock.calls[1]![1].payload.requestId).toBe(
+      h.invoke.mock.calls[0]![1].payload.requestId,
+    );
+    h.placement.mockResolvedValue({
+      rows: [["f1", 0, "p1", null, "note", "hidden"]],
+    });
+    expect((await update("f1", 1)).error).toBe(
+      "foreshadow not found in project",
+    );
+    expect(h.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("更新前の読みの失敗では ID と原因に依存しない文で止まる", async () => {
+    const message = i18next.t("aiVisibility.unconfirmed");
+    expect(message).toBeTruthy();
+    for (const id of ["f1", "another"]) {
+      h.placement.mockRejectedValueOnce(new Error(`private: ${id}`));
+      expect.soft(await update(id, 1)).toMatchObject({
+        content: null,
+        error: message,
+        summary: message,
+      });
+    }
+    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.getForeshadow).not.toHaveBeenCalled();
+  });
+
+  it("確定後の可視性の読みの失敗では入力の欄だけを返す", async () => {
+    h.placement
+      .mockResolvedValueOnce({ rows: [["f1", null, null, null, null, null]] })
+      .mockRejectedValueOnce(new Error("private"));
+    const result = await update("f1", 1);
+    expect(result.error).toBeUndefined();
+    expect(result.content).toStrictEqual({ id: "f1", payoffConfirmed: true });
+    expect(h.invoke).toHaveBeenCalledOnce();
   });
 
   it("手動のみのノートの伏線は更新でき、読み直した題は返さない", async () => {

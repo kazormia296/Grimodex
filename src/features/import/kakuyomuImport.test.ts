@@ -26,7 +26,12 @@ it("カクヨム: 本文中の【通知】以降も同じ場面に入る", async
     }),
   );
   expect(parsed.warnings).toEqual([]);
-  expect(await importTree(parsed.tree)).toMatchObject({
+  expect(
+    await importTree(
+      { projectId: "p", language: "ja", workspace: null },
+      parsed.tree,
+    ),
+  ).toMatchObject({
     errors: [],
     imported: 2,
   });

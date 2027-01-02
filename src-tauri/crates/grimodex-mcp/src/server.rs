@@ -249,7 +249,7 @@ impl GrimodexServer {
     /// アプリ側での再アクティベートを MCP の再起動なしで反映するため
     /// (`reload_policy` と同じ思想。write 呼び出しは低頻度なので I/O は許容)。
     ///
-    /// licensing feature 無効ビルド (ベータ) では常に許可。fail-soft:
+    /// licensing feature 無効ビルド (無償版・開発版) では常に許可。fail-soft:
     /// license.json の欠損・破損・パス解決不能は許可側に倒す (read 側が
     /// default = 試用初期状態を返すため)。
     pub fn ensure_license_allows_write(&self) -> Result<(), ErrorData> {
@@ -752,7 +752,7 @@ fn deny_unadmitted_call() -> Result<CallToolResult, ErrorData> {
     Err(ErrorData::invalid_params(D2A_EGRESS_DENIED_MARKER, None))
 }
 
-#[cfg(all(test, feature = "licensing"))]
+#[cfg(test)]
 mod license_tests {
     use super::*;
     use grimodex_core::license::{ActivatedLicense, LicenseFile};
@@ -776,7 +776,7 @@ mod license_tests {
     }
 
     #[test]
-    fn injected_revoked_file_reaches_the_server_write_gate() {
+    fn revoked_license_blocks_writes_only_in_licensed_builds() {
         let root = std::env::temp_dir().join(format!(
             "grimodex-mcp-server-license-{}",
             uuid::Uuid::new_v4()
@@ -796,7 +796,10 @@ mod license_tests {
         grimodex_core::license::write_license_file(&path, &file).expect("write revoked fixture");
 
         let server = server_with_license_path(path);
+        #[cfg(feature = "licensing")]
         assert!(server.ensure_license_allows_write().is_err());
+        #[cfg(not(feature = "licensing"))]
+        assert!(server.ensure_license_allows_write().is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 

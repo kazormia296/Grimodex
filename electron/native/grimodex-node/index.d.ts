@@ -106,10 +106,6 @@ export declare class Backend {
   savePostEffectDispatchSceneResult(owner: string, key: PostEffectSceneKey, parsed: { effectType: 'review' | 'intent_drift' | 'timeline_consistency'; live: false; data: { findings: Record<string, unknown>[] } } | { effectType: 'pseudo_comment'; live: boolean; data: { comments: Record<string, unknown>[] } } | { effectType: 'typo_detection'; live: false; data: { issues: Record<string, unknown>[] } } | { effectType: 'consistency'; live: false; data: { violations: Record<string, unknown>[] } } | { effectType: 'intra_scene_consistency'; live: false; data: { pairs: Record<string, unknown>[] } } | { effectType: 'impact_review'; live: false; data: { judgments: Record<string, unknown>[] } } | { effectType: 'meta_structure'; live: false; data: { lenses: Record<string, unknown>[] } }): Promise<SavedPostEffectScene>
   finishPostEffectRun(owner: string, abnormal?: { message: string } | null): Promise<{ status: 'completed' | 'failed' | 'cancelled'; annotationCount: number; summary: string | null }>
   requestPostEffectRunAbort(runId: string, projectId: string, caller: Parameters<Backend['preparePostEffectRun']>[2]): Promise<{ changed: boolean }>
-  savePostEffectSceneResult(owner: string, sceneKey: string, parsed: any): Promise<SavedPostEffectScene>
-  finishPostEffectFailure(owner: string, sceneKey: string | undefined | null, kind: string, message: string): Promise<void>
-  appendPostEffectSceneAudit(owner: string, sceneKey: string, responseText: string, detectedModel?: string | undefined | null, failureText?: string | undefined | null): Promise<void>
-  sendPostEffectRequest(owner: string, sceneKey: string, args: any, settings: any, apiKey: string): Promise<string>
   /**
    * `app_data_dir` は Electron main の `app.getPath("userData")` を明示注入
    * (§4.2 / §6.8 — Phase 2 は `GrimodexElectronDev` 名で動かし、Tauri の
@@ -205,10 +201,7 @@ export declare class Backend {
    * IPC and contains no user data.
    */
   getNativeBuildCapabilities(): Promise<string>
-  /**
-   * 常時exportするライセンス状態IPC。feature無効buildでは共有crateが
-   * exact disabled DTOを返し、license.jsonには一切触れない。
-   */
+  /** 認証無効時も、お礼の表示用に端末の認証記録の有無だけを読み取る。 */
   getLicenseState(): Promise<string>
   /** Polar activate → atomic license.json更新。HTTP await中にfile lockは保持しない。 */
   activateLicense(key: string): Promise<string>

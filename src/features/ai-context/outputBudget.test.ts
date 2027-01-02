@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import reasoningModelNames from "./__fixtures__/reasoning-model-names.json";
 import {
   anthropicThinkingAlwaysOn,
+  isReasoningModelName,
   resolveOutputBudgetPlan,
 } from "./outputBudget";
 
@@ -35,7 +37,71 @@ describe("anthropicThinkingAlwaysOn", () => {
   });
 });
 
+describe("isReasoningModelName", () => {
+  it.each(reasoningModelNames.reasoning)("%s は推論するモデル", (model) => {
+    expect(isReasoningModelName(model)).toBe(true);
+  });
+
+  it.each(reasoningModelNames.other)("「%s」は数えない", (model) => {
+    expect(isReasoningModelName(model)).toBe(false);
+  });
+});
+
 describe("resolveOutputBudgetPlan", () => {
+  it.each([
+    // 推論を頼む時だけ、窓が足りれば広げる。
+    ["openrouter", "anthropic/claude-opus-5-5", 128_000, true, 32_000],
+    ["openrouter", "anthropic/claude-opus-5-5", 127_999, true, 4_096],
+    ["openrouter", "anthropic/claude-opus-5-5", 128_000, false, 4_096],
+    ["openrouter", "anthropic/claude-opus-5-5", 128_000, undefined, 4_096],
+    // 手元の機械で動く Ollama と、窓が分からないモデルは広げない。
+    ["ollama", "qwen3", 262_144, true, 4_096],
+    ["ollama", "gpt-6-local", 262_144, true, 4_096],
+    ["openrouter", "vendor/unknown", 8_000, true, 4_096],
+    // gpt の世代 6 以降は、名前で決める。窓が足りない時は広げない。
+    ["openrouter", "openai/gpt-6-luna", 128_000, undefined, 32_000],
+    ["openrouter", "openai/gpt-6-luna", 127_999, undefined, 4_096],
+    ["openrouter", "openai/gpt-7-mini", 127_999, undefined, 4_096],
+    ["openai", "gpt-6-luna", 128_000, false, 32_000],
+    ["openrouter", "openai/gpt-6-chat", 128_000, undefined, 4_096],
+    // 今までの名前は、窓を問わない。
+    ["openrouter", "deepseek/deepseek-r1", 64_000, undefined, 32_000],
+    ["openai", "gpt-5", 64_000, undefined, 32_000],
+    ["ollama", "deepseek-r1:8b", 64_000, undefined, 32_000],
+  ] as const)(
+    "%s の %s（窓 %i、推論 %s）の出力の上限は %i",
+    (provider, model, contextWindow, reasoningEnabled, expected) => {
+      for (const apiVariant of model.includes("gpt-6")
+        ? [null, "responses"]
+        : [null]) {
+        expect(
+          resolveOutputBudgetPlan({
+            provider,
+            model,
+            apiVariant,
+            contextWindow,
+            thinking: { reasoningEnabled },
+          }),
+        ).toMatchObject({
+          requestMaxOutputTokens: expected,
+          responseReservationTokens: expected,
+        });
+      }
+    },
+  );
+
+  it("推論の分を取る時も、モデルの最大出力を超えない", () => {
+    expect(
+      resolveOutputBudgetPlan({
+        provider: "openrouter",
+        model: "vendor/reasoner",
+        contextWindow: 131_072,
+        modelMaxOutputTokens: 16_384,
+        thinking: { reasoningEnabled: true },
+      }).requestMaxOutputTokens,
+    ).toBe(16_384);
+  });
+
   it.each(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"])(
     "gives %s room for thinking whether or not thinking params are sent",
     (model) => {

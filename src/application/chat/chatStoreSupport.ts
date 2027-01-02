@@ -220,6 +220,7 @@ export {
   createAssistantReplacement,
   createAssistantRowReservation,
   replacesOriginalReply,
+  historyToSend,
   sendableHistory,
   parseMetadataRecord,
 } from "./chatAssistantRowReservation";
@@ -238,7 +239,7 @@ export {
   removeTurnRows,
   markFailedReply,
   mentionedScenesMetadata,
-  replaceReplyRow,
+  replaceReplyInView,
   retryOptions,
   settleReplyRow,
   userRowApi,

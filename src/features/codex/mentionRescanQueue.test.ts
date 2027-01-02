@@ -38,7 +38,9 @@ vi.mock("./codexMatchTargets", () => ({
     { id: "entry", name: "アリス", type: "character" },
   ],
 }));
+const fingerprint = vi.hoisted(() => ({ current: "" }));
 vi.mock("./bodyMentionIndexState", () => ({
+  readBodyMentionFingerprint: async () => fingerprint.current,
   recordBodyMentionScans: vi.fn(),
 }));
 vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
@@ -88,7 +90,16 @@ describe("本文の言及の再走査", () => {
       .mockImplementation(async (_id, _content, _entries, assertCanWrite) => {
         assertCanWrite?.();
       });
-    writeMarkers.mockReset().mockResolvedValue(undefined);
+    writeMarkers.mockReset().mockResolvedValue(true);
+    fingerprint.current = "before";
+  });
+
+  it("走査の途中で指紋が変わっても、走査の前の指紋で印を書く", async () => {
+    scanScene.mockImplementation(async () => {
+      fingerprint.current = "later";
+    });
+    await enqueueRescan();
+    expect(writeMarkers.mock.calls.map(([, used]) => used)).toEqual(["before"]);
   });
 
   afterEach(() => {
@@ -235,7 +246,7 @@ describe("本文の言及の再走査", () => {
   it("静止の口は実行中の印を待ち、書けなくても静止を失敗させない", async () => {
     setScenes(21);
     const marker = deferred();
-    writeMarkers.mockReturnValueOnce(marker.promise);
+    writeMarkers.mockReturnValueOnce(marker.promise.then(() => false));
     const running = enqueueRescan();
     let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
     try {

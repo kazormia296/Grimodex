@@ -4,13 +4,11 @@ import { connectionTestBackend } from "./mastraConnectionTest.js";
 import { generateConnectionTest } from "./mastra/agentRuntime.js";
 import * as mastraLoader from "./mastraAgentLoader.js";
 
-it("門が開いたら Anthropic の失敗文に提供元の本文を含める", async () => {
+it("門が開いていても Main は Native の失敗文をそのまま返す", async () => {
   const load = vi
     .spyOn(mastraLoader, "loadMastraConnectionTest")
     .mockReturnValue(generateConnectionTest);
-  const providerBody =
-    '{"type":"authentication_error","message":"invalid key"}';
-  const failure = `AI request failed (401): ${providerBody}`;
+  const failure = "HTTP status client error (401 Unauthorized)";
   const sendChatMessage = vi
     .fn<NonNullable<NapiBackendLike["sendChatMessage"]>>()
     .mockRejectedValue(new Error(failure));
@@ -32,6 +30,17 @@ it("門が開いたら Anthropic の失敗文に提供元の本文を含める",
   ).rejects.toMatchObject({ message: failure });
   expect(load).toHaveBeenCalledWith(true);
   expect(sendChatMessage).toHaveBeenCalledOnce();
+});
+
+it("引数が object でない道具を返した接続の確認は失敗にする", async () => {
+  const blocks = [
+    { type: "tool_use", id: "call", name: "list_events", input: "x" },
+  ];
+  await expect(
+    generateConnectionTest("anthropic", async () =>
+      JSON.stringify({ blocks, stopReason: "tool_use" }),
+    ),
+  ).rejects.toThrow(/malformed tool_use block/);
 });
 
 it("門が閉なら callerIdentity を列挙不可のまま元の引数を渡す", async () => {

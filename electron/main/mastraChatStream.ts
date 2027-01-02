@@ -30,7 +30,7 @@ export async function sendMastraChatStream(
   const unregister = tap.register(streamId, ({ channel, payload }) => {
     const data = payload as Record<string, unknown>;
     if (channel === "chat:stream-chunk") {
-      if (invalid || signal.aborted) return;
+      if (invalid) return;
       const delta = data.delta;
       if (
         typeof delta !== "string" ||
@@ -44,7 +44,8 @@ export async function sendMastraChatStream(
         thinking += delta;
       } else if (delta) {
         text += delta;
-        publish(delta);
+        // 停止の後は画面に出さない。本文は、最後まで届いた応答の記録に使う。
+        if (!signal.aborted) publish(delta);
       }
       return;
     }

@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { getSchema } from "@tiptap/core";
+import { Editor, getSchema } from "@tiptap/core";
 import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -85,6 +85,13 @@ type Backend = NapiBackendLike & {
   shutdownWorkspaceLifecycle(): Promise<string>;
 };
 
+type RenameParams = {
+  projectId: string;
+  entryId: string;
+  oldName: string;
+  newName: string;
+};
+
 interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
@@ -114,6 +121,16 @@ interface RendererModules {
       id: string,
       baseVersion: number,
       projectId: string,
+    ): Promise<unknown>;
+    createForeshadowSetup(
+      data: {
+        id: string;
+        foreshadowId: string;
+        sceneId: string;
+        fromPos: number;
+        toPos: number;
+      },
+      baseVersion: number,
     ): Promise<unknown>;
     setSetupStrength(
       setupId: string,
@@ -155,7 +172,43 @@ interface RendererModules {
     saveEditorDocument(
       binding: TreeBinding,
       doc: ProseMirrorNode,
+      services?: undefined,
+      options?: { removedForeshadowMarks?: unknown },
     ): Promise<{ binding: TreeBinding }>;
+  };
+  "@/features/editor/document/shownForeshadowMarks": {
+    recordShownForeshadowMarks(editor: Editor): void;
+    removedForeshadowMarks(editor: Editor, doc: ProseMirrorNode): unknown;
+  };
+  "@/features/editor/document/sceneSidecars": {
+    loadSceneSidecars(sceneId: string, projectId: string): Promise<unknown>;
+    applySceneSidecars(
+      editor: Editor,
+      sceneId: string,
+      sidecars: unknown,
+      isCancelled: () => boolean,
+    ): string;
+  };
+  "@/features/codex/api": {
+    createCodexEntry(data: {
+      id: string;
+      projectId: string;
+      type: string;
+      name: string;
+    }): Promise<unknown>;
+  };
+  "@/features/codex/rename/renameEngine": {
+    prepareRenamePropagation(params: RenameParams): Promise<{
+      occurrences: unknown[];
+    }>;
+    applyRenamePropagation(
+      params: RenameParams & { selected: unknown[] },
+    ): Promise<{ applied: number }>;
+  };
+  "@/store/globalHistoryStore": {
+    useGlobalHistoryStore: {
+      getState(): { undo(): Promise<void>; redo(): Promise<void> };
+    };
   };
   "@/lib/quiescenceProviders": {
     flushQuiescenceProviderStage(stage: "scoped-mutations"): Promise<void>;
@@ -173,6 +226,9 @@ const PROJECT = "default-project";
 let root: string | undefined;
 let backend: Backend | undefined;
 let schema: Schema;
+let extensions: NonNullable<
+  ConstructorParameters<typeof Editor>[0]
+>["extensions"];
 
 function dispatchToMain(channel: string, ...args: unknown[]) {
   const handler = mocks.handlers.get(channel);
@@ -244,7 +300,8 @@ beforeAll(async () => {
   const { ForeshadowPayoffMark } = await renderer(
     "@/features/foreshadow/marks/ForeshadowPayoffMark",
   );
-  schema = getSchema([StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark]);
+  extensions = [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark];
+  schema = getSchema(extensions);
 });
 
 afterAll(async () => {
@@ -323,11 +380,20 @@ const setup = (id: string, version?: number): Run["marks"] => [
   ],
 ];
 
-async function save(binding: TreeBinding, next: ProseMirrorNode) {
+async function save(
+  binding: TreeBinding,
+  next: ProseMirrorNode,
+  removedForeshadowMarks?: unknown,
+) {
   const { saveEditorDocument } = await renderer(
     "@/features/editor/document/saveEditorDocument",
   );
-  const result = await saveEditorDocument(binding, next);
+  const result = await saveEditorDocument(
+    binding,
+    next,
+    undefined,
+    removedForeshadowMarks ? { removedForeshadowMarks } : {},
+  );
   const [stored] = await rows<{ content: string }>(
     "SELECT content FROM tree_nodes WHERE id = ?",
     [binding.id],
@@ -482,6 +548,153 @@ it("最後の設置を消した後に取り消すと、古い一覧の「破棄�
   await discard();
   expect(await stored()).toEqual([]);
   expect(shown()).toEqual([]);
+});
+
+it("一括変更で名前の長さが変わっても、印は同じ文字に付いたまま開いて保存できる", async () => {
+  await foreshadow("bulk-renamed");
+  await save(
+    await scene("scene-bulk-renamed"),
+    doc(
+      { text: "太郎は銀の" },
+      { text: "鍵", marks: setup("bulk-renamed") },
+      { text: "を拾う" },
+    ),
+  );
+  const names = {
+    projectId: PROJECT,
+    entryId: "hero",
+    oldName: "太郎",
+    newName: "次郎丸",
+  };
+  const codex = await renderer("@/features/codex/api");
+  await codex.createCodexEntry({
+    id: names.entryId,
+    projectId: PROJECT,
+    type: "character",
+    name: names.newName,
+  });
+  const rename = await renderer("@/features/codex/rename/renameEngine");
+  const { occurrences } = await rename.prepareRenamePropagation(names);
+  expect(
+    await rename.applyRenamePropagation({ ...names, selected: occurrences }),
+  ).toEqual({ applied: 1 });
+  const position = async () => (await setupRows("bulk-renamed"))[0];
+  expect(await position()).toEqual({ from_pos: 7, is_orphan: 0 });
+  const { useGlobalHistoryStore } = await renderer(
+    "@/store/globalHistoryStore",
+  );
+  await useGlobalHistoryStore.getState().undo();
+  expect(await position()).toEqual({ from_pos: 6, is_orphan: 0 });
+  await useGlobalHistoryStore.getState().redo();
+  expect(await position()).toEqual({ from_pos: 7, is_orphan: 0 });
+
+  // 開いて、印より前に打って保存する。
+  const sidecars = await renderer("@/features/editor/document/sceneSidecars");
+  const [stored] = await rows<{ content: string; version: number }>(
+    "SELECT content, version FROM tree_nodes WHERE id = 'scene-bulk-renamed'",
+  );
+  const editor = new Editor({
+    extensions,
+    content: JSON.parse(stored!.content),
+  });
+  sidecars.applySceneSidecars(
+    editor,
+    "scene-bulk-renamed",
+    await sidecars.loadSceneSidecars("scene-bulk-renamed", PROJECT),
+    () => false,
+  );
+  const marked: string[] = [];
+  editor.state.doc.descendants((node) => {
+    if (node.marks.length > 0) marked.push(node.text ?? "");
+  });
+  expect(marked).toEqual(["鍵"]);
+  editor.commands.insertContentAt(1, "夜、");
+  await save(
+    {
+      kind: "tree",
+      id: "scene-bulk-renamed",
+      nodeType: "scene",
+      storage: "database",
+      loadedVersion: stored!.version,
+    },
+    editor.state.doc,
+  );
+  editor.destroy();
+  expect(await position()).toEqual({ from_pos: 9, is_orphan: 0 });
+});
+
+it("行から付けた印は、作者が消して保存した時だけ孤立し、取り消すと戻る", async () => {
+  const id = "scene-row-marks";
+  const text = "銀の鍵を拾い、赤い糸を結ぶ。";
+  let binding = await save(await scene(id), doc({ text }));
+  const api = await renderer("@/features/foreshadow/api");
+  const place = async (name: string, fromPos: number) => {
+    const { version } = (await foreshadow(name)) as { version: number };
+    await api.createForeshadowSetup(
+      {
+        id: `setup-${name}`,
+        foreshadowId: name,
+        sceneId: id,
+        fromPos,
+        toPos: fromPos + 1,
+      },
+      version,
+    );
+  };
+  await place("row-key", 3);
+  await place("row-thread", 10);
+
+  const sidecars = await renderer("@/features/editor/document/sceneSidecars");
+  const shown = await renderer(
+    "@/features/editor/document/shownForeshadowMarks",
+  );
+  const editor = new Editor({ extensions, content: doc({ text }).toJSON() });
+  sidecars.applySceneSidecars(
+    editor,
+    id,
+    await sidecars.loadSceneSidecars(id, PROJECT),
+    () => false,
+  );
+  shown.recordShownForeshadowMarks(editor);
+  // 開いた後に、印の無い行ができた。
+  await place("row-later", 1);
+
+  const saveShown = async () => {
+    const { doc: next } = editor.state;
+    binding = await save(
+      binding,
+      next,
+      shown.removedForeshadowMarks(editor, next),
+    );
+    shown.recordShownForeshadowMarks(editor);
+  };
+  const orphans = async () =>
+    Object.fromEntries(
+      (
+        await rows<{ foreshadow_id: string; is_orphan: number }>(
+          "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE scene_id = ?",
+          [id],
+        )
+      ).map((row) => [row.foreshadow_id, row.is_orphan]),
+    );
+
+  editor.commands.deleteRange({ from: 3, to: 4 });
+  await saveShown();
+  expect(await orphans()).toEqual({
+    "row-key": 1,
+    "row-thread": 0,
+    "row-later": 0,
+  });
+
+  editor.commands.undo();
+  await saveShown();
+  expect(await orphans()).toEqual({
+    "row-key": 0,
+    "row-thread": 0,
+    "row-later": 0,
+  });
+  expect(await setupRows("row-key")).toEqual([{ from_pos: 3, is_orphan: 0 }]);
+  editor.destroy();
 });
 
 it("移した回収は、移す前の場面の残りの印では戻らない", async () => {

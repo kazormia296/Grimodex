@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Editor } from "@tiptap/react";
+import { Schema } from "@tiptap/pm/model";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
 
 const { mockLoad, mockCreate, ALL_LABEL_ITEMS } = vi.hoisted(() => {
@@ -139,10 +140,24 @@ vi.mock("./foreshadowStore", () => {
 
 import { ForeshadowMarkPopover } from "./ForeshadowMarkPopover";
 
-function makeEditor(): Editor {
+const schema = new Schema({
+  nodes: {
+    doc: { content: "paragraph+" },
+    paragraph: { content: "text*" },
+    text: {},
+  },
+});
+
+function makeEditor(
+  selection = { from: 1, to: 5 },
+  text = "あいうえお",
+): Editor {
   return {
     state: {
-      selection: { from: 0, to: 5 },
+      selection,
+      doc: schema.node("doc", null, [
+        schema.node("paragraph", null, [schema.text(text)]),
+      ]),
     },
     view: {
       coordsAtPos: () => ({ left: 100, bottom: 200, top: 180, right: 110 }),
@@ -242,5 +257,25 @@ describe("ForeshadowMarkPopover - setup モードはフィルタしない", () =
     await waitFor(() => {
       expect(screen.getByText("新規伏線を作成して追加")).toBeInTheDocument();
     });
+  });
+
+  it("選んだ範囲の端が字の途中なら、その字を含めて印を付ける", async () => {
+    // 「𠮷」は 2〜4。
+    const half = makeEditor({ from: 3, to: 5 }, "あ𠮷いう");
+    const chain = {
+      setTextSelection: vi.fn(() => chain),
+      setMark: vi.fn(() => chain),
+      run: vi.fn(() => true),
+    };
+    Object.assign(half, { chain: () => chain });
+    useCursorSettingsStore.setState({
+      foreshadowPickerOpen: true,
+      foreshadowPickerInitialMode: "setup",
+    });
+
+    render(<ForeshadowMarkPopover editor={half} />);
+    fireEvent.click(await screen.findByText("計画中の伏線"));
+
+    expect(chain.setTextSelection).toHaveBeenCalledWith({ from: 2, to: 5 });
   });
 });

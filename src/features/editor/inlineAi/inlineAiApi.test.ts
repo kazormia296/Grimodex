@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
 import {
   buildSystemPrompt,
   buildUserPrompt,
@@ -106,8 +111,9 @@ describe("buildUserPrompt", () => {
   });
 });
 
-describe("インライン AI のストリームエラー", () => {
+describe("インライン AI のストリーム", () => {
   beforeEach(() => {
+    vi.mocked(recordAiUsage).mockClear();
     useTreeStore.setState({ projectId: "project" });
   });
 
@@ -116,6 +122,38 @@ describe("インライン AI のストリームエラー", () => {
       projectId: useTreeStore.getInitialState().projectId,
     });
     vi.mocked(sendInlineAiStream).mockReset();
+  });
+
+  it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+    vi.mocked(sendInlineAiStream).mockImplementationOnce(
+      async (_, _audit, callbacks) => {
+        callbacks.onDispatch?.();
+        useTreeStore.setState({ projectId: "other" });
+        callbacks.onDone({
+          stopReason: "end_turn",
+          inputTokens: 1,
+          outputTokens: 2,
+        });
+        return vi.fn<() => void>();
+      },
+    );
+    await generateInlineAi(cmd, ctx(), vi.fn());
+    expect(recordAiUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "project" }),
+    );
+  });
+
+  it("開始前の中止は作品がなくても送信も記録もしない", async () => {
+    useTreeStore.setState({ projectId: "" });
+    const result = await generateInlineAi(
+      cmd,
+      ctx(),
+      vi.fn(),
+      AbortSignal.abort(),
+    );
+    expect(result.stopReason).toBe("stopped");
+    expect(sendInlineAiStream).not.toHaveBeenCalled();
+    expect(recordAiUsage).not.toHaveBeenCalled();
   });
 
   it("IPC キューが Phase 本文を拒否したら専用の例外をそのまま返す", async () => {

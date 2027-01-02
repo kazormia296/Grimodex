@@ -3,12 +3,33 @@ import {
   captureSceneDeletion,
 } from "@/features/trash-bin/captureHooks";
 import { afterLinkRestore } from "@/features/trash-bin/restoreLinks";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: vi.fn(),
+}));
 vi.mock("@/features/trash-bin/restoreLinks", () => ({
   afterLinkRestore: vi.fn(),
 }));
 import { debugLog } from "@/lib/debugLog";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { toast } from "sonner";
+import * as pendingGuard from "@/features/editor/inlineAi/pendingGuard";
+import {
+  _resetPendingSynopsisSavesForTests,
+  schedulePendingSynopsisSave,
+} from "@/features/editor/pendingSynopsisSaves";
+import * as autoSave from "@/hooks/useAutoSave";
+import * as workspace from "@/runtime/workspaceIdentity";
+import i18next from "@/lib/i18n";
 import * as api from "./api";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
@@ -61,6 +82,7 @@ vi.mock("./api", () => ({
   })),
   loadSceneContent: vi.fn().mockResolvedValue(""),
   loadTreeNodeRestoreSnapshot: vi.fn().mockResolvedValue(null),
+  checkTreeNodeRestoreRows: vi.fn().mockResolvedValue(undefined),
   findNodeIdBySourceUri: vi.fn().mockResolvedValue(null),
   saveSceneContent: vi.fn().mockResolvedValue(undefined),
 }));
@@ -340,6 +362,32 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
     );
   });
 
+  it("場面を入れ直した時だけ、途中で止まった取り消しの後にも言及の補いを予約する", async () => {
+    const folder = { ...baseNode, id: "chapter" };
+    const scene = {
+      ...baseNode,
+      id: "inside",
+      parentId: folder.id,
+      nodeType: "scene" as const,
+    };
+    const last = { ...scene, id: "last" };
+    vi.mocked(scheduleMentionBackfill).mockClear();
+    useTreeStore.setState({ nodes: [folder, scene, last] });
+    await useTreeStore.getState().deleteNode(folder.id);
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    const create = vi.mocked(api.createNode);
+    create
+      .mockResolvedValueOnce(undefined as never)
+      .mockRejectedValueOnce(new Error("stopped"));
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
+    create
+      .mockResolvedValueOnce(undefined as never)
+      .mockRejectedValueOnce(new Error("stopped"));
+    await expect(command.undo()).rejects.toThrow("stopped");
+    expect(scheduleMentionBackfill).toHaveBeenCalledTimes(1);
+  });
+
   it("章の場面別の控えを使い、取り消しの結果をまとめて知らせる", async () => {
     const folder = { ...baseNode, id: "chapter" };
     const children = ["a", "b"].map((id) => ({
@@ -376,6 +424,7 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
       if (prefix === "redo") await command.redo();
       vi.mocked(api.createNode).mockClear();
       vi.mocked(afterLinkRestore).mockClear();
+      vi.mocked(scheduleMentionBackfill).mockClear();
       for (const node of [folder, ...children]) {
         vi.mocked(api.createNode).mockResolvedValueOnce({
           ...node,
@@ -393,6 +442,9 @@ describe("treeStore.deleteNode Phase scene-time invalidation", () => {
         "proj-1",
         expect.objectContaining({ skippedLinks: [skipped, skipped] }),
       );
+      expect(vi.mocked(scheduleMentionBackfill).mock.calls).toEqual([
+        ["proj-1"],
+      ]);
     }
   });
 
@@ -860,13 +912,14 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     });
   });
 
-  it("falls back to the create fields when the snapshot cannot be read", async () => {
+  it("falls back to the create fields when a scene's snapshot cannot be read", async () => {
     vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValue(
       new Error("db unavailable"),
     );
     vi.mocked(api.loadSceneContent).mockResolvedValue("scene-body");
-    await deleteAndUndo([sceneNode, noteNode]);
+    await deleteAndUndo([sceneNode]);
     const calls = vi.mocked(api.createNode).mock.calls;
+    expect(calls).toHaveLength(1);
     for (const call of calls) {
       expect(call[1]).not.toHaveProperty("restoreState");
     }
@@ -884,6 +937,9 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     } as never);
     const history = useGlobalHistoryStore.getState;
     const tree = useTreeStore.getState;
+    vi.mocked(api.updateNode).mockResolvedValueOnce({
+      title: "改題",
+    } as never);
     await tree().updateNodeTitle(sceneNode.id, "改題");
     await tree().deleteNode(sceneNode.id);
     await history().undo();
@@ -1173,6 +1229,406 @@ describe("treeStore delete result", () => {
   });
 });
 
+describe("保存待ちの入力がある項目の削除", () => {
+  let unsaved: Set<string>;
+  // 閉じた画面に下書きだけが残る項目。
+  let closed: Set<string>;
+  const flush = vi.spyOn(autoSave, "flushAutoSavesForEntity");
+  const pending = vi.spyOn(autoSave, "hasPendingOrFailedAutoSaveForEntity");
+  const open = vi.spyOn(autoSave, "hasUnsavedOpenEditorForEntity");
+  const pause = vi.spyOn(autoSave, "pauseClosedDraftsForEntity");
+  const guard = vi.spyOn(pendingGuard, "guardInlineAiPending");
+  const revision = vi.spyOn(workspace, "getWorkspaceBindingRevision");
+
+  beforeEach(() => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+      ],
+    });
+    unsaved = new Set(["A", "INNER"]);
+    closed = new Set();
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
+    pending.mockImplementation((_kind, id) => unsaved.has(id));
+    open.mockImplementation((_kind, id) => unsaved.has(id) && !closed.has(id));
+    flush.mockImplementation(async (_kind, id) => void unsaved.delete(id));
+    guard.mockReturnValue(false);
+    revision.mockReturnValue(1);
+  });
+  afterEach(() => {
+    for (const spy of [flush, pending, open, pause, guard, revision])
+      spy.mockReset();
+  });
+  afterAll(() => {
+    for (const spy of [flush, pending, open, pause, guard, revision])
+      spy.mockRestore();
+  });
+
+  const remove = {
+    章: () => useTreeStore.getState().deleteNode("F"),
+    まとめて: () => useTreeStore.getState().deleteNodes(["A", "F"]),
+  };
+  const both = ["章", "まとめて"] as const;
+
+  it.each(both)("%s：中の入力まで保存してから読み、削除する", async (kind) => {
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockImplementation(async () => {
+      expect(unsaved.has("INNER")).toBe(false);
+      return null;
+    });
+    vi.mocked(api.checkTreeNodeRestoreRows).mockImplementationOnce(async () =>
+      expect([...unsaved]).toEqual([]),
+    );
+    await expect(remove[kind]()).resolves.toBe(true);
+    expect(flush.mock.calls).toEqual(
+      (kind === "章" ? ["INNER"] : ["A", "INNER"]).map((id) => ["tree", id]),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each(both)(
+    "%s：1 つでも保存できなければ何も削除せず、1 回だけ知らせる",
+    async (kind) => {
+      flush.mockImplementation(async (_kind, id) => {
+        if (id === "INNER") throw new Error("save");
+        unsaved.delete(id);
+      });
+      await expect(remove[kind]()).resolves.toBe(false);
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed")],
+      ]);
+    },
+  );
+
+  it("保存を待つ間に、選んだ別の項目へ打たれた時は削除しない", async () => {
+    flush.mockImplementation(async (_kind, id) => {
+      unsaved.delete(id);
+      if (id === "INNER") unsaved.add("A");
+    });
+    await expect(remove.まとめて()).resolves.toBe(false);
+    expect(api.deleteNode).not.toHaveBeenCalled();
+  });
+
+  it.each(both)(
+    "%s：閉じた画面の下書きは 1 回だけ保存を試み、保存できなくても削除する",
+    async (kind) => {
+      closed.add("INNER");
+      flush.mockImplementation(async (_kind, id) => {
+        if (id === "INNER") throw new Error("save");
+        unsaved.delete(id);
+      });
+      await expect(remove[kind]()).resolves.toBe(true);
+      expect(flush.mock.calls.filter(([, id]) => id === "INNER")).toHaveLength(
+        1,
+      );
+      expect(useTreeStore.getState().nodes.map(({ id }) => id)).toEqual(
+        kind === "章" ? ["A"] : [],
+      );
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("閉じた画面の下書きは、消した時と入れ直す前に、書かれない状態にする", async () => {
+    const order: string[] = [];
+    pause.mockImplementation(async (_kind, id) => {
+      // 走っている途中の保存が終わるまで、入れ直さない。
+      await new Promise((done) => setTimeout(done));
+      order.push(`止める ${id}`);
+    });
+    vi.mocked(api.deleteNode).mockImplementationOnce(async () => {
+      order.push("削除");
+      return {
+        changeEventUid: "event",
+        maintenanceTransactionId: "transaction",
+        undoJournalId: "journal",
+        deletedIds: ["F", "INNER"],
+      };
+    });
+    vi.mocked(api.createNode).mockImplementation(async (node) => {
+      order.push(`入れ直す ${node.id}`);
+      return node as never;
+    });
+    await expect(remove.章()).resolves.toBe(true);
+    await useGlobalHistoryStore.getState().undo();
+    expect(order).toEqual([
+      "削除",
+      "止める F",
+      "止める INNER",
+      "止める F",
+      "入れ直す F",
+      "止める INNER",
+      "入れ直す INNER",
+    ]);
+  });
+
+  it.each([
+    ["閉じた画面の下書きを保存できなくても、削除する", true],
+    ["開いている画面の入力を保存できなければ、削除しない", false],
+  ])("削除のやり直し：%s", async (_name, draftOnly) => {
+    vi.mocked(api.createNode).mockImplementation(async (node) => node as never);
+    await expect(remove.章()).resolves.toBe(true);
+    await useGlobalHistoryStore.getState().undo();
+    unsaved.add("INNER");
+    if (draftOnly) closed.add("INNER");
+    flush.mockReset().mockRejectedValue(new Error("save"));
+    vi.mocked(api.deleteNode).mockClear();
+
+    await useGlobalHistoryStore.getState().redo();
+
+    // やり直しは、どの項目にも書き終えを呼ぶ。保存待ちの無い F の失敗では止めない。
+    expect(flush.mock.calls.map(([, id]) => id)).toEqual(["F", "INNER"]);
+    expect(api.deleteNode).toHaveBeenCalledTimes(draftOnly ? 1 : 0);
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.map(({ id }) => id)
+        .sort(),
+    ).toEqual(draftOnly ? ["A"] : ["A", "F", "INNER"]);
+    expect(vi.mocked(toast.error).mock.calls).toEqual(
+      draftOnly ? [] : [[i18next.t("map.history.draftFlushFailed")]],
+    );
+  });
+
+  it("削除のやり直し：保存を待つ間に、書き終えた項目へ打たれた時は削除しない", async () => {
+    vi.mocked(api.createNode).mockImplementation(async (node) => node as never);
+    useTreeStore.setState(({ nodes }) => ({
+      nodes: [...nodes, { ...baseNode, id: "LAST", parentId: "F" }],
+    }));
+    unsaved.clear();
+    await expect(remove.章()).resolves.toBe(true);
+    await useGlobalHistoryStore.getState().undo();
+    unsaved = new Set(["INNER", "LAST"]);
+    flush.mockReset().mockImplementation(async (_kind, id) => {
+      unsaved.delete(id);
+      if (unsaved.size === 0) unsaved.add(flush.mock.calls[0]![1]);
+    });
+    vi.mocked(api.deleteNode).mockClear();
+
+    await useGlobalHistoryStore.getState().redo();
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [i18next.t("map.history.draftFlushFailed")],
+    ]);
+  });
+
+  it.each(both)(
+    "%s：あらすじと狙いも保存してから削除し、開いている欄の分を保存できない時だけ削除しない",
+    async (kind) => {
+      unsaved.clear();
+      let failing = true;
+      let onScreen = true;
+      const persist = vi.fn(async () => {
+        if (failing) throw new Error("save");
+      });
+      const type = () =>
+        schedulePendingSynopsisSave({
+          key: "tree-synopsis\u0000INNER",
+          owner: Symbol("欄"),
+          value: "あらすじ",
+          persist,
+          isOpen: () => onScreen,
+        });
+      try {
+        type();
+        await expect(remove[kind]()).resolves.toBe(false);
+        expect(api.deleteNode).not.toHaveBeenCalled();
+        expect(vi.mocked(toast.error).mock.calls).toEqual([
+          [i18next.t("tree.errors.deleteFailed")],
+        ]);
+        // 保存できるようになれば、書き終えてから削除する。
+        failing = false;
+        persist.mockClear();
+        vi.mocked(api.deleteNode).mockImplementationOnce(async () => {
+          expect(persist).toHaveBeenCalledOnce();
+          return undefined as never;
+        });
+        await expect(remove[kind]()).resolves.toBe(true);
+
+        // 閉じた欄に残る失敗では止めない。
+        useTreeStore.setState({
+          nodes: [
+            { ...baseNode, id: "A", nodeType: "scene" as const },
+            { ...baseNode, id: "F", nodeType: "folder" as const },
+            {
+              ...baseNode,
+              id: "INNER",
+              parentId: "F",
+              nodeType: "note" as const,
+            },
+          ],
+        });
+        failing = true;
+        onScreen = false;
+        type();
+        await expect(remove[kind]()).resolves.toBe(true);
+        expect(toast.error).toHaveBeenCalledOnce();
+      } finally {
+        _resetPendingSynopsisSavesForTests();
+      }
+    },
+  );
+
+  it("削除のやり直し：開いている欄のあらすじを保存できなければ、削除しない", async () => {
+    vi.mocked(api.createNode).mockImplementation(async (node) => node as never);
+    unsaved.clear();
+    await expect(remove.章()).resolves.toBe(true);
+    const history = useGlobalHistoryStore.getState;
+    await history().undo();
+    vi.mocked(api.deleteNode).mockClear();
+    schedulePendingSynopsisSave({
+      key: "tree-synopsis\u0000INNER",
+      owner: Symbol("欄"),
+      value: "あらすじ",
+      persist: () => Promise.reject(new Error("save")),
+    });
+    try {
+      await history().redo();
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(history().canRedo).toBe(true);
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("map.history.draftFlushFailed")],
+      ]);
+    } finally {
+      _resetPendingSynopsisSavesForTests();
+    }
+  });
+
+  it("閉じた画面の本文を保存できなくても、あらすじは保存してから削除する", async () => {
+    unsaved = new Set(["INNER"]);
+    closed.add("INNER");
+    flush.mockRejectedValue(new Error("save"));
+    const persist = vi.fn().mockResolvedValue(undefined);
+    schedulePendingSynopsisSave({
+      key: "tree-synopsis\u0000INNER",
+      owner: Symbol("欄"),
+      value: "あらすじ",
+      persist,
+    });
+    try {
+      await expect(remove.章()).resolves.toBe(true);
+      expect(persist).toHaveBeenCalledOnce();
+    } finally {
+      _resetPendingSynopsisSavesForTests();
+    }
+  });
+
+  it("まとめての削除の途中で木から外れた項目に入力が残っていても、残りを削除する", async () => {
+    flush.mockImplementation(async (_kind, id) => {
+      if (id === "INNER") {
+        useTreeStore.setState(({ nodes }) => ({
+          nodes: nodes.filter((node) => node.id === "A"),
+        }));
+        throw new Error("save");
+      }
+      unsaved.delete(id);
+    });
+    await expect(remove.まとめて()).resolves.toBe(true);
+    expect(vi.mocked(api.deleteNode).mock.calls.map(([id]) => id)).toEqual([
+      "A",
+    ]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  describe("木に無い保管中の場面", () => {
+    const archived = vi.fn(async () => true);
+    const removeArchived = () =>
+      useTreeStore.getState().deleteNode("KEPT", {
+        withArchivedScene: archived,
+      });
+    beforeEach(() => {
+      unsaved = new Set(["KEPT"]);
+      archived.mockClear();
+    });
+
+    it("保存を済ませてから削除へ進む", async () => {
+      archived.mockImplementationOnce(async () => unsaved.size === 0);
+      await expect(removeArchived()).resolves.toBe(true);
+      expect(flush.mock.calls).toEqual([["tree", "KEPT"]]);
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("開いている画面の入力を保存できなければ、削除せずに知らせる", async () => {
+      flush.mockRejectedValue(new Error("save"));
+      await expect(removeArchived()).resolves.toBe(false);
+      expect(archived).not.toHaveBeenCalled();
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed")],
+      ]);
+    });
+
+    it("閉じた画面の下書きは、保存できなくても削除へ進む", async () => {
+      closed.add("KEPT");
+      flush.mockRejectedValue(new Error("save"));
+      await expect(removeArchived()).resolves.toBe(true);
+      expect(archived).toHaveBeenCalledOnce();
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+  });
+
+  it("保存を待つ間に章へ移った項目の入力が残っていれば削除しない", async () => {
+    flush.mockImplementation(async (_kind, id) => {
+      unsaved.delete(id);
+      useTreeStore.setState(({ nodes }) => ({
+        nodes: nodes.map((node) =>
+          node.id === "A" ? { ...node, parentId: "F" } : node,
+        ),
+      }));
+    });
+    await expect(remove.章()).resolves.toBe(false);
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  it("保存を待つ間に項目が木から外れていたら、知らせを出さない", async () => {
+    flush.mockImplementation(async () => {
+      useTreeStore.setState(({ nodes }) => ({
+        nodes: nodes.filter((node) => node.id === "A"),
+      }));
+      throw new Error("save");
+    });
+    await expect(remove.章()).resolves.toBe(false);
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["作品", true],
+    ["作品", false],
+    ["作業場", true],
+    ["作業場", false],
+  ])(
+    "保存を待つ間に%sが変わったら、削除も知らせもしない（保存の成功: %s）",
+    async (changed, succeeds) => {
+      flush.mockImplementation(async (_kind, id) => {
+        if (changed === "作品") useTreeStore.setState({ projectId: "next" });
+        else revision.mockReturnValue(2);
+        if (!succeeds) throw new Error("save");
+        unsaved.delete(id);
+      });
+      await expect(remove.章()).resolves.toBe(false);
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(both)("%s：AI の提案が保留中なら保存も始めない", async (kind) => {
+    guard.mockReturnValue(true);
+    await expect(remove[kind]()).resolves.toBe(false);
+    expect(flush).not.toHaveBeenCalled();
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each(both)("%s：保存待ちが無ければ保存を呼ばない", async (kind) => {
+    unsaved.clear();
+    await expect(remove[kind]()).resolves.toBe(true);
+    expect(flush).not.toHaveBeenCalled();
+  });
+});
+
 describe("treeStore deleteNodes over a selection", () => {
   it("skips an id that went with an earlier item's subtree and deletes the rest", async () => {
     // 展開した F の配下に S1・S2、その後ろに T。選択は F・S1・S2・T の順。
@@ -1189,6 +1645,132 @@ describe("treeStore deleteNodes over a selection", () => {
     ).resolves.toBe(true);
     const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
     expect(deleted).toEqual(["F", "T"]);
+    expect(useTreeStore.getState().nodes).toEqual([]);
+  });
+
+  it.each([
+    { name: "選んだメモ", unreadable: "N", bodyToo: false },
+    { name: "選んだ章の中のメモ", unreadable: "INNER", bodyToo: false },
+    { name: "選んだ場面の行と本文", unreadable: "S", bodyToo: true },
+  ])(
+    "$name を読めない時は、どの項目も削除せずに 1 回だけ知らせる",
+    async ({ unreadable, bodyToo }) => {
+      const nodes = [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "N", nodeType: "note" as const },
+        { ...baseNode, id: "S", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+      ];
+      useTreeStore.setState({ nodes });
+      const row = vi.mocked(api.loadTreeNodeRestoreSnapshot);
+      const body = vi.mocked(api.loadSceneContent);
+      vi.mocked(api.checkTreeNodeRestoreRows).mockRejectedValueOnce(
+        new Error("read"),
+      );
+      row.mockImplementation(async (id) => {
+        if (id === unreadable) throw new Error("read");
+        return null;
+      });
+      body.mockImplementation(async (id) => {
+        if (bodyToo && id === unreadable) throw new Error("read");
+        return "";
+      });
+      try {
+        await expect(
+          useTreeStore.getState().deleteNodes(["A", "N", "S", "F"]),
+        ).resolves.toBe(false);
+      } finally {
+        row.mockReset().mockResolvedValue(null);
+        body.mockReset().mockResolvedValue("");
+      }
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(captureSceneDeletion).not.toHaveBeenCalled();
+      expect(useTreeStore.getState().nodes).toEqual(nodes);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed"), { description: "Error: read" }],
+      ]);
+    },
+  );
+
+  it("まとめての削除の前に、中の項目も含めて 1 回で読む", async () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+        { ...baseNode, id: "OTHER", nodeType: "scene" as const },
+      ],
+    });
+    const check = vi.mocked(api.checkTreeNodeRestoreRows);
+    check.mockImplementationOnce(async () => {
+      expect(api.loadTreeNodeRestoreSnapshot).not.toHaveBeenCalled();
+      expect(api.deleteNode).not.toHaveBeenCalled();
+    });
+    await expect(useTreeStore.getState().deleteNodes(["A", "F"])).resolves.toBe(
+      true,
+    );
+    expect(check.mock.calls).toEqual([[["A", "INNER"]]]);
+  });
+
+  it.each(["作品", "作業場"])(
+    "読む間に%sが変わったら、削除も知らせもしない",
+    async (changed) => {
+      useTreeStore.setState({
+        nodes: ["A", "B"].map((id) => ({
+          ...baseNode,
+          id,
+          nodeType: "scene" as const,
+        })),
+      });
+      const revision = vi.spyOn(workspace, "getWorkspaceBindingRevision");
+      revision.mockReturnValue(1);
+      vi.mocked(api.checkTreeNodeRestoreRows).mockImplementationOnce(
+        async () => {
+          if (changed === "作品") useTreeStore.setState({ projectId: "next" });
+          else revision.mockReturnValue(2);
+          throw new Error("read");
+        },
+      );
+      const body = vi.mocked(api.loadSceneContent);
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValueOnce(
+        new Error("read"),
+      );
+      body.mockRejectedValueOnce(new Error("read"));
+      try {
+        await expect(
+          useTreeStore.getState().deleteNodes(["A", "B"]),
+        ).resolves.toBe(false);
+      } finally {
+        revision.mockRestore();
+      }
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("まとめての削除では、行を読めない場面も本文を読めれば削除する", async () => {
+    useTreeStore.setState({
+      nodes: ["A", "B"].map((id) => ({
+        ...baseNode,
+        id,
+        nodeType: "scene" as const,
+      })),
+    });
+    const row = vi.mocked(api.loadTreeNodeRestoreSnapshot);
+    row.mockRejectedValue(new Error("read"));
+    vi.mocked(api.checkTreeNodeRestoreRows).mockRejectedValueOnce(
+      new Error("read"),
+    );
+    try {
+      await expect(
+        useTreeStore.getState().deleteNodes(["A", "B"]),
+      ).resolves.toBe(true);
+    } finally {
+      row.mockReset().mockResolvedValue(null);
+    }
+    expect(toast.error).not.toHaveBeenCalled();
     expect(useTreeStore.getState().nodes).toEqual([]);
   });
 

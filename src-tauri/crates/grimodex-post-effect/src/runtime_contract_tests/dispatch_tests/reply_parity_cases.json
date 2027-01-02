@@ -1,0 +1,413 @@
+[
+  {
+    "effect": "consistency",
+    "live": false,
+    "raw": "{\"violations\":[{\"entry_id\":\"x\",\"found_text\":\"本文\",\"source_field\":\"name\",\"confidence\":\"high\"}]}",
+    "data": {
+      "violations": [
+        {
+          "entry_id": "x",
+          "found_text": "本文",
+          "source_field": "name",
+          "confidence": "high"
+        }
+      ]
+    }
+  },
+  {
+    "effect": "consistency",
+    "live": false,
+    "raw": "{\"violations\":[{\"entry_id\":\"x\",\"found_text\":\"本\"},{\"entry_id\":\"y\",\"found_text\":\"文\",\"source_field\":[],\"source_excerpt\":1,\"expected_value\":false,\"detail_name\":{},\"confidence\":0.8,\"extra\":[1]},null,{}]}",
+    "data": {
+      "violations": [
+        { "entry_id": "x", "found_text": "本" },
+        { "entry_id": "y", "found_text": "文", "extra": [1] },
+        { "entry_id": "" },
+        { "entry_id": "" }
+      ]
+    }
+  },
+  {
+    "effect": "consistency",
+    "live": false,
+    "raw": "{\"violations\":[false,{\"entry_id\":null},{\"entry_id\":9}]}",
+    "data": {
+      "violations": [{ "entry_id": "" }, { "entry_id": "" }, { "entry_id": "" }]
+    }
+  },
+  {
+    "effect": "consistency",
+    "live": false,
+    "raw": "{}",
+    "data": { "violations": [] }
+  },
+  {
+    "effect": "intra_scene_consistency",
+    "live": false,
+    "raw": "{\"pairs\":[{\"a\":{\"found_text\":\"本\"},\"b\":{\"found_text\":\"文\"},\"reason\":\"逆\"}]}",
+    "data": {
+      "pairs": [
+        {
+          "a": { "found_text": "本" },
+          "b": { "found_text": "文" },
+          "reason": "逆"
+        }
+      ]
+    }
+  },
+  {
+    "effect": "intra_scene_consistency",
+    "live": false,
+    "raw": "{\"pairs\":[{\"a\":{\"found_text\":\"本\"},\"b\":{\"found_text\":\"文\"}},{\"a\":{\"found_text\":\"本文\",\"found_context\":[],\"other\":1},\"b\":{\"found_text\":false,\"found_context\":{}},\"confidence\":1,\"reason\":true},[],{\"a\":null,\"b\":2}]}",
+    "data": {
+      "pairs": [
+        { "a": { "found_text": "本" }, "b": { "found_text": "文" } },
+        {
+          "a": { "found_text": "本文", "other": 1 },
+          "b": { "found_text": "" }
+        },
+        { "a": { "found_text": "" }, "b": { "found_text": "" } },
+        { "a": { "found_text": "" }, "b": { "found_text": "" } }
+      ]
+    }
+  },
+  {
+    "effect": "intra_scene_consistency",
+    "live": false,
+    "raw": "{\"pairs\":[{},true,{\"a\":{\"found_text\":null},\"b\":[]}]}",
+    "data": {
+      "pairs": [
+        { "a": { "found_text": "" }, "b": { "found_text": "" } },
+        { "a": { "found_text": "" }, "b": { "found_text": "" } },
+        { "a": { "found_text": "" }, "b": { "found_text": "" } }
+      ]
+    }
+  },
+  {
+    "effect": "intra_scene_consistency",
+    "live": false,
+    "raw": "{}",
+    "data": { "pairs": [] }
+  },
+  {
+    "effect": "typo_detection",
+    "live": false,
+    "raw": "{\"issues\":[{\"found_text\":\"文\",\"suggestion\":\"字\",\"category\":\"other\"}]}",
+    "data": {
+      "issues": [
+        { "found_text": "文", "suggestion": "字", "category": "other" }
+      ]
+    }
+  },
+  {
+    "effect": "typo_detection",
+    "live": false,
+    "raw": "{\"issues\":[{\"found_text\":\"本\"},{\"found_text\":\"文\",\"confidence\":1,\"suggestion\":{},\"category\":false,\"found_context\":[],\"reason\":null},{\"found_text\":\"本\"},3,{}]}",
+    "data": {
+      "issues": [
+        { "found_text": "本" },
+        { "found_text": "文", "reason": null },
+        { "found_text": "本" },
+        { "found_text": "" },
+        { "found_text": "" }
+      ]
+    }
+  },
+  {
+    "effect": "typo_detection",
+    "live": false,
+    "raw": "{\"issues\":[[],{\"found_text\":null},{\"found_text\":1}]}",
+    "data": {
+      "issues": [
+        { "found_text": "" },
+        { "found_text": "" },
+        { "found_text": "" }
+      ]
+    }
+  },
+  {
+    "effect": "typo_detection",
+    "live": false,
+    "raw": "{}",
+    "data": { "issues": [] }
+  },
+  {
+    "effect": "review",
+    "live": false,
+    "raw": "<think>{}</think>```json\n{\"findings\":[{\"title\":\"構成\",\"found_text\":\"本文\"}],\"extra\":true}\n```",
+    "data": { "findings": [{ "title": "構成", "found_text": "本文" }] }
+  },
+  {
+    "effect": "review",
+    "live": false,
+    "raw": "{\"findings\":[{\"title\":\"構成\"},{\"title\":1,\"found_text\":\"本文\",\"confidence\":0.5,\"reason\":{},\"severity\":false,\"note\":[],\"extra\":3},null,{}]}",
+    "data": {
+      "findings": [
+        { "title": "構成" },
+        { "found_text": "本文", "extra": 3 },
+        { "title": "" },
+        { "title": "" }
+      ]
+    }
+  },
+  {
+    "effect": "review",
+    "live": false,
+    "raw": "{\"findings\":[true,{\"title\":null,\"found_text\":null}]}",
+    "data": {
+      "findings": [{ "title": "" }, { "title": "", "found_text": null }]
+    }
+  },
+  {
+    "effect": "review",
+    "live": false,
+    "raw": "{}",
+    "data": { "findings": [] }
+  },
+  {
+    "effect": "intent_drift",
+    "live": false,
+    "raw": "{\"findings\":[{\"found_text\":\"本文\",\"note\":\"意図\"}]}",
+    "data": { "findings": [{ "found_text": "本文", "note": "意図" }] }
+  },
+  {
+    "effect": "intent_drift",
+    "live": false,
+    "raw": "{\"findings\":[{\"title\":\"意図\"},{\"found_text\":\"文\",\"title\":null,\"note\":{},\"found_context\":false,\"severity\":1,\"reason\":[]},\"字\",{}]}",
+    "data": {
+      "findings": [
+        { "title": "意図" },
+        { "found_text": "文", "title": null },
+        { "title": "" },
+        { "title": "" }
+      ]
+    }
+  },
+  {
+    "effect": "intent_drift",
+    "live": false,
+    "raw": "{\"findings\":[[],{\"title\":1,\"found_text\":{}}]}",
+    "data": { "findings": [{ "title": "" }, { "title": "" }] }
+  },
+  {
+    "effect": "intent_drift",
+    "live": false,
+    "raw": "{}",
+    "data": { "findings": [] }
+  },
+  {
+    "effect": "timeline_consistency",
+    "live": false,
+    "raw": "{\"findings\":[{\"title\":\"順序\",\"relation\":\"causality\",\"cause_scene_id\":\"scene-next\"}]}",
+    "data": {
+      "findings": [
+        {
+          "title": "順序",
+          "relation": "causality",
+          "cause_scene_id": "scene-next"
+        }
+      ]
+    }
+  },
+  {
+    "effect": "timeline_consistency",
+    "live": false,
+    "raw": "{\"findings\":[{\"title\":\"順序\"},{\"found_text\":\"本\",\"relation\":[],\"cause_scene_id\":1,\"note\":false,\"confidence\":{}},false,{}]}",
+    "data": {
+      "findings": [
+        { "title": "順序" },
+        { "found_text": "本" },
+        { "title": "" },
+        { "title": "" }
+      ]
+    }
+  },
+  {
+    "effect": "timeline_consistency",
+    "live": false,
+    "raw": "{\"findings\":[0,{\"found_text\":false}]}",
+    "data": { "findings": [{ "title": "" }, { "title": "" }] }
+  },
+  {
+    "effect": "timeline_consistency",
+    "live": false,
+    "raw": "{}",
+    "data": { "findings": [] }
+  },
+  {
+    "effect": "impact_review",
+    "live": false,
+    "raw": "{\"judgments\":[{\"found_text\":\"scene\",\"contradiction_score\":0.8}]}",
+    "data": {
+      "judgments": [{ "found_text": "scene", "contradiction_score": 0.8 }]
+    }
+  },
+  {
+    "effect": "impact_review",
+    "live": false,
+    "raw": "{\"judgments\":[{\"found_text\":\"scene\",\"contradiction_score\":null},{\"found_text\":\"own\",\"contradiction_score\":\"1\",\"reason\":[],\"confidence\":1,\"found_context\":{},\"severity\":false},1,{}]}",
+    "data": {
+      "judgments": [
+        { "found_text": "scene", "contradiction_score": null },
+        { "found_text": "own" },
+        { "found_text": "" },
+        { "found_text": "" }
+      ]
+    }
+  },
+  {
+    "effect": "impact_review",
+    "live": false,
+    "raw": "{\"judgments\":[false,{\"found_text\":[]}]}",
+    "data": { "judgments": [{ "found_text": "" }, { "found_text": "" }] }
+  },
+  {
+    "effect": "impact_review",
+    "live": false,
+    "raw": "{}",
+    "data": { "judgments": [] }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": false,
+    "raw": "{\"comments\":[{\"content\":\"次は？\",\"found_text\":\"文\"}]}",
+    "data": { "comments": [{ "content": "次は？", "found_text": "文" }] }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": false,
+    "raw": "{\"comments\":[{\"content\":\"次は？\"},{\"content\":\"続き\",\"found_text\":1,\"found_context\":{},\"confidence\":[],\"reason\":false},null,{}]}",
+    "data": {
+      "comments": [
+        { "content": "次は？" },
+        { "content": "続き" },
+        { "content": "" },
+        { "content": "" }
+      ]
+    }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": false,
+    "raw": "{\"comments\":[1,{\"content\":null},{\"content\":true}]}",
+    "data": {
+      "comments": [{ "content": "" }, { "content": "" }, { "content": "" }]
+    }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": false,
+    "raw": "{}",
+    "data": { "comments": [] }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": true,
+    "raw": "{\"comments\":[{\"content\":\" 次は？ \",\"found_text\":\" 文 \"}]}",
+    "data": { "comments": [{ "content": " 次は？ ", "found_text": " 文 " }] }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": true,
+    "raw": "{\"comments\":[{\"content\":\"今？\"},{\"content\":\"続き\",\"found_text\":[],\"found_context\":1,\"severity\":{},\"reason\":true},false,{}]}",
+    "data": {
+      "comments": [
+        { "content": "今？" },
+        { "content": "続き" },
+        { "content": "" },
+        { "content": "" }
+      ]
+    }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": true,
+    "raw": "{\"comments\":[[],{\"content\":{}}]}",
+    "data": { "comments": [{ "content": "" }, { "content": "" }] }
+  },
+  {
+    "effect": "pseudo_comment",
+    "live": true,
+    "raw": "{}",
+    "data": { "comments": [] }
+  },
+  {
+    "effect": "meta_structure",
+    "live": false,
+    "raw": "{\"lenses\":[{\"lens_type\":\"plot_structure\",\"metrics\":{\"tension\":0.5},\"finding\":\"山\"},{\"lens_type\":\"pacing\",\"metrics\":null}]}",
+    "data": {
+      "lenses": [
+        {
+          "lens_type": "plot_structure",
+          "metrics": { "tension": 0.5 },
+          "finding": "山"
+        },
+        { "lens_type": "pacing", "metrics": null }
+      ]
+    }
+  },
+  {
+    "effect": "meta_structure",
+    "live": false,
+    "raw": "{\"lenses\":[{\"lens_type\":\"plot_structure\"},{\"lens_type\":\"pacing\",\"finding\":1,\"severity\":false,\"confidence\":{}},{\"lens_type\":\"other\",\"metrics\":[]},null,{}]}",
+    "data": {
+      "lenses": [
+        { "lens_type": "plot_structure" },
+        { "lens_type": "pacing" },
+        { "lens_type": "other" },
+        { "lens_type": "" },
+        { "lens_type": "" }
+      ]
+    }
+  },
+  {
+    "effect": "meta_structure",
+    "live": false,
+    "raw": "{\"lenses\":[true,{\"lens_type\":[]},{\"lens_type\":null}]}",
+    "data": {
+      "lenses": [{ "lens_type": "" }, { "lens_type": "" }, { "lens_type": "" }]
+    }
+  },
+  {
+    "effect": "meta_structure",
+    "live": false,
+    "raw": "{}",
+    "data": { "lenses": [] }
+  },
+  {
+    "effect": "meta_structure",
+    "live": false,
+    "raw": "{\"lenses\":[{\"lens_type\":\"plot_structure\",\"metrics\":[1],\"finding\":\"山\"},{\"lens_type\":\"pacing\",\"metrics\":3}]}",
+    "data": {
+      "lenses": [
+        { "lens_type": "plot_structure", "finding": "山" },
+        { "lens_type": "pacing" }
+      ]
+    }
+  },
+  { "effect": "review", "live": false, "raw": "", "data": null },
+  {
+    "effect": "review",
+    "live": false,
+    "raw": "{\"issues\":[],\"note\":true}",
+    "data": null
+  },
+  {
+    "effect": "timeline_consistency",
+    "live": false,
+    "raw": "[]",
+    "data": null
+  },
+  {
+    "effect": "impact_review",
+    "live": false,
+    "raw": "{\"judgments\":null}",
+    "data": null
+  },
+  {
+    "effect": "meta_structure",
+    "live": false,
+    "raw": "{\"lenses\":false}",
+    "data": null
+  }
+]

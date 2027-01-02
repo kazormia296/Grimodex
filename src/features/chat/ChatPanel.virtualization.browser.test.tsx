@@ -58,7 +58,6 @@ vi.mock("./chatApi", () => ({
   unpinCodexEntry: vi.fn(() => Promise.resolve()),
   unpinCodexEntriesByIds: vi.fn(() => Promise.resolve()),
   listSummaries: vi.fn(() => Promise.resolve([])),
-  getSummaryGeneration: vi.fn(() => Promise.resolve(0)),
   addSummary: vi.fn(() => Promise.resolve()),
   markMessagesSummarized: vi.fn(() => Promise.resolve()),
 }));
@@ -240,6 +239,39 @@ describe("ChatPanel virtualization (real Chromium)", () => {
 
     await waitFor(() => {
       expect(distanceFromBottom(scroller)).toBeLessThan(120);
+    });
+  });
+
+  it("要約で畳んでいた行が一覧に出たら、読んでいた位置に関わらず末尾を見せる", async () => {
+    useChatStore.setState((s) => ({
+      messages: s.messages.map((row, i) =>
+        i < 80 ? { ...row, isSummarized: 1 } : row,
+      ),
+    }));
+    renderPanel();
+    const scroller = await screen.findByTestId("chat-scroll-container");
+    await anchorTranscriptAtBottom(scroller);
+    act(() => {
+      scroller.scrollTop = scroller.scrollHeight / 2;
+      fireEvent.scroll(scroller);
+    });
+    await settleFrames(4);
+    expect(distanceFromBottom(scroller)).toBeGreaterThan(120);
+
+    act(() => {
+      useChatStore.setState((s) => ({
+        messages: s.messages.map((row) => ({ ...row, isSummarized: 0 })),
+      }));
+    });
+    await settleFrames(4);
+    await waitFor(() => {
+      expect(distanceFromBottom(scroller)).toBeLessThan(120);
+      const viewport = scroller.getBoundingClientRect();
+      const last = screen
+        .getByTestId(`chat-message-m${TOTAL - 1}`)
+        .getBoundingClientRect();
+      expect(last.top).toBeLessThan(viewport.bottom);
+      expect(last.bottom).toBeGreaterThan(viewport.top);
     });
   });
 

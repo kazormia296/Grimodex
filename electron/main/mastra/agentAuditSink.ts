@@ -100,7 +100,9 @@ export interface MainAgentAuditSink extends AgentAuditSink<MainAgentAuditHandle>
   /** 利用者が止めた実行。送信の前に止めた時と、送信の中で止めた時に使う */
   cancel(
     handle: MainAgentAuditHandle,
-    input: { readonly reason: "user-stop" | "stopped" },
+    input: {
+      readonly reason: "user-stop" | "user-stop-during-send" | "stopped";
+    },
   ): Promise<void>;
   /**
    * The ambiguous terminal of an execution Main cannot close with an observed
@@ -458,9 +460,14 @@ export function createMainAgentAuditSink(
         buildAiAuditCancelledEvents(
           contextOf(handle),
           await sanitizeAiAuditDiagnostic(
-            input.reason === "stopped"
-              ? "research sub-agent stopped by the user (before or during the send)"
-              : `main agent turn stopped by the user before the send to Native: ${input.reason}`,
+            {
+              stopped:
+                "research sub-agent stopped by the user (before or during the send)",
+              "user-stop":
+                "main agent turn stopped by the user before the send to Native: user-stop",
+              "user-stop-during-send":
+                "main agent turn stopped by the user during the send",
+            }[input.reason],
             "reason",
           ),
           {},

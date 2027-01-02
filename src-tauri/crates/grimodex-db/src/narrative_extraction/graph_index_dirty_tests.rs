@@ -200,6 +200,7 @@ fn body_payload(scene: &str, tag: &str, updated_at: &str) -> SaveSceneBodyBundle
         annotation_anchors: vec![],
         beat_mentions: vec![],
         beat_pov_overrides: vec![],
+        removed_foreshadow_marks: None,
         doc_content_size: 0,
     }
 }

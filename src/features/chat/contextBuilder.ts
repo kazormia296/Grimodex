@@ -23,7 +23,7 @@ import { createContextPlan } from "@/features/ai-context/types";
 import type { ApprovedCodexRanker } from "./context/approvedCodexRank";
 import { wrapDataLayer, wrapPromptLayer } from "./context/promptLayer";
 export { escapeReservedTags, wrapDataLayer } from "./context/promptLayer";
-import { sanitizeSceneContent } from "./context/sceneContent";
+import { sceneBodySections } from "./context/sceneContent";
 export { sanitizeSceneContent } from "./context/sceneContent";
 import type {
   ContextDecision,
@@ -1340,25 +1340,9 @@ function buildSystemPromptWithActiveTokenMode(
     }
     if (lines.length > 1) l3Text += lines.join("\n");
   }
-  if (input.scene.content) {
-    l3Text += `${s.headers.sceneBody}\n${sanitizeSceneContent(input.scene.content)}`;
-  }
-  // @scene メンションされたシーン本文を per-message pin として注入。
-  // 現在シーンと同一 id は重複させないよう除外する (呼び出し側でも除外想定)。
-  if (input.mentionedScenes && input.mentionedScenes.length > 0) {
-    const blocks: string[] = [s.headers.mentionedScenes];
-    for (const ms of input.mentionedScenes) {
-      if (ms.id === input.scene.id) continue;
-      const body = sanitizeSceneContent(ms.content ?? "");
-      blocks.push(
-        `${s.headers.mentionedSceneHeader}${ms.title}${s.headers.mentionedSceneBody}${body}`,
-      );
-    }
-    // ヘッダ + 少なくとも 1 件のブロックが揃ったときのみ追記
-    if (blocks.length > 1) {
-      l3Text += blocks.join("\n\n");
-    }
-  }
+  const bodies = sceneBodySections(input, s);
+  l3Text += bodies.text;
+  const sectionEnd = l3Text.length;
   const tab = input.activeTabContent;
   if (tab) {
     const typeLabel = tab.type === "codex" ? "Codex" : "Snippet";
@@ -1844,8 +1828,8 @@ function buildSystemPromptWithActiveTokenMode(
   };
 
   let trimmedLayers: string[] | undefined;
+  let sceneDecisions: ContextDecision[] = [];
 
-  // Apply trimToFit if contextWindow and conversationTokens are both provided
   if (
     input.contextWindow !== undefined &&
     input.conversationTokens !== undefined
@@ -1853,9 +1837,8 @@ function buildSystemPromptWithActiveTokenMode(
     const responseReservation =
       input.outputReservationTokens ??
       computeResponseReservation(input.contextWindow, input.maxOutputTokens);
-    // タグラッパーと境界リマインダーは trim 後に付加されるため、その分を
-    // 予算から先に差し引く。定数文字列なので countTokens はキャッシュヒットする。
-    // 空レイヤーはラッパーを出さないので非空レイヤーぶんだけ予約する。
+    // タグラッパーと境界リマインダーは trim 後に付加されるため、予算から先に差し引く。
+    // 定数文字列なので countTokens はキャッシュヒットする。空レイヤーの分は予約しない。
     const wrapperOverhead = (tag: string) =>
       countTokens(`\n<${tag}>\n\n</${tag}>`);
     // Every rendered route is measured again below. Reserve fixed wrappers for
@@ -1917,18 +1900,31 @@ function buildSystemPromptWithActiveTokenMode(
     });
     effectiveL1 = result.trimmedTexts.l1Text;
     effectiveL2 = result.trimmedTexts.l2Text;
-    effectiveL3 = trimActiveTabMark(result.trimmedTexts.l3Text, tab);
+    effectiveFocusText = result.trimmedTexts.focusText ?? "";
+    // trimRequiredFocus は主題の先頭を残し、末尾に「…」を 1 文字足す。
+    const threadEnd =
+      input.focusSubject?.kind === "thread" && effectiveFocusText !== focusText
+        ? Math.max(
+            0,
+            input.focusSubject.body.trimEnd().length -
+              (focusText.length - effectiveFocusText.length) -
+              1,
+          )
+        : undefined;
+    const keptL3 = result.trimmedTexts.l3Text;
+    const tabLength = l3Text.length - sectionEnd;
+    bodies.capture?.(l3Text, tabLength, keptL3, threadEnd);
+    sceneDecisions =
+      bodies.trimmed?.(effectiveL3, tabLength, keptL3, countTokens) ?? [];
+    effectiveL3 = trimActiveTabMark(keptL3, tab);
     effectiveL5 = result.trimmedTexts.l5Text;
     effectiveL6 = result.trimmedTexts.l6Text;
     effectiveRag = result.trimmedTexts.ragText ?? "";
     effectivePlotThread = result.trimmedTexts.plotThreadScenesText ?? "";
     effectiveChronicle = result.trimmedTexts.chronicleSnapshotText ?? "";
     effectiveEpisodic = result.trimmedTexts.episodicText ?? "";
-    effectiveFocusText = result.trimmedTexts.focusText ?? "";
     effectiveAuthorPolicyText = result.trimmedTexts.authorPolicyText ?? "";
-    if (result.trimmedLayers.length > 0) {
-      trimmedLayers = result.trimmedLayers;
-    }
+    if (result.trimmedLayers.length > 0) trimmedLayers = result.trimmedLayers;
   }
 
   /** Materialize the exact provider-facing representation for one selected L4
@@ -2129,7 +2125,11 @@ function buildSystemPromptWithActiveTokenMode(
   const contextPlan = createContextPlan({
     requestId: input.contextRequestId ?? "context-builder:l4",
     items: selectedL4Items,
-    decisions: [...(input.contextDecisions ?? []), ...l4Decisions],
+    decisions: [
+      ...(input.contextDecisions ?? []),
+      ...sceneDecisions,
+      ...l4Decisions,
+    ],
     usage: l4PlanUsage,
   });
 

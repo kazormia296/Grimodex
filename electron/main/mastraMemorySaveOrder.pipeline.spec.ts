@@ -19,13 +19,19 @@ import {
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
-import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
+import {
+  HOLD_EVENT_STICKIES,
+  RESERVE_REPLY_ROW,
+  type MastraAgentTurnStartRequest,
+} from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import {
   AGENT_APPROVAL_FIXED_TEXT_LOCALES,
   AGENT_RUN_FIXED_TEXT_LOCALES,
 } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../shared/agentToolFailure.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { mastraApprovalArgsTooLarge } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
@@ -48,6 +54,14 @@ import { createProfileEgressGate } from "./profileEgress.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 
 const windows = vi.hoisted(() => vi.fn((): unknown[] => []));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("electron", () => ({
   BrowserWindow: { getAllWindows: windows },
   dialog: {},
@@ -87,7 +101,7 @@ type Write = {
   }[];
 };
 
-async function fixture(open = true, emptyResource = false) {
+async function fixture(open = true, emptyResource = false, detached = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "memory-order-"));
   const appData = path.join(root, "app");
   await mkdir(appData);
@@ -175,6 +189,17 @@ async function fixture(open = true, emptyResource = false) {
     async () => reply,
   );
   const stream = vi.fn<(args: CommandArgs) => Promise<void>>();
+  const observe = vi.fn(async (..._args: unknown[]) =>
+    JSON.stringify({
+      blocks: [
+        {
+          type: "text",
+          content: "<observations>\n* 🟡 A note.\n</observations>",
+        },
+      ],
+      stopReason: "end_turn",
+    }),
+  );
   const start = vi.fn((input: unknown) => native.agentRunStart(input));
   const read = vi.fn((input: unknown) => native.memoryMessageRead(input));
   const writes: Write[] = [];
@@ -230,17 +255,7 @@ async function fixture(open = true, emptyResource = false) {
     get(target, prop) {
       if (prop === "sendAgentMessage") return send;
       if (prop === "sendChatMessageStream") return stream;
-      if (prop === "sendChatMessage")
-        return async () =>
-          JSON.stringify({
-            blocks: [
-              {
-                type: "text",
-                content: "<observations>\n* 🟡 A note.\n</observations>",
-              },
-            ],
-            stopReason: "end_turn",
-          });
+      if (prop === "sendChatMessage") return observe;
       if (prop === "agentRunStart") return start;
       if (prop === "memoryMessageRead") return read;
       if (
@@ -292,10 +307,13 @@ async function fixture(open = true, emptyResource = false) {
         { issuer: "mastra" },
       ),
     sendQuestion: (_, payload) => {
-      question.resolve(payload);
+      if (payload.toolName === HOLD_EVENT_STICKIES)
+        queueMicrotask(() => void owner.answer(context, screenAnswer(payload)));
+      else question.resolve(payload);
       return true;
     },
     open,
+    ...(detached && { sessionPlanToolsOpen: true, detachedApprovalOpen: true }),
     backend,
     profile,
     memoryOwner,
@@ -395,6 +413,7 @@ async function fixture(open = true, emptyResource = false) {
     request,
     send,
     stream,
+    observe,
     start,
     read,
     before,
@@ -414,6 +433,31 @@ async function fixture(open = true, emptyResource = false) {
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** 作者が要約を入れ、送信先に同意した状態にする。 */
+async function allowSummary(f: Fixture) {
+  const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
+    f.request.route;
+  const selection = {
+    provider,
+    model,
+    endpointId,
+    apiVariant,
+    expectedOllamaEndpoint,
+  };
+  const { identity } = JSON.parse(
+    await f.native.mastraMemoryConsentStatus!("memory_observer", selection),
+  );
+  await f.native.mastraMemoryConsentAccept!(
+    "memory_observer",
+    selection,
+    identity,
+  );
+  await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+    key: "observationalMemory",
+    value: true,
+  });
+}
 
 async function verifyWrites(f: Fixture) {
   const runId = (await f.run())?.run_id;
@@ -593,6 +637,85 @@ it("Agent オフも作品の記憶を初回に作り、想起と既存文脈を�
   );
 });
 
+it("Agent の回は、要約が働かない時に画面の履歴を送り、今回だけを保存する", async () => {
+  const f = await fixture();
+  const row = (text: string, at: number) =>
+    f.native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES (?,?,'user',?,?)",
+      [
+        randomUUID(),
+        f.request.chatSessionId,
+        text,
+        new Date(1000 * at).toISOString(),
+      ],
+      "run",
+    );
+  await row("画面の履歴にある行", 1);
+  await row("画面の履歴に無い行", 2);
+  const request = {
+    ...f.request,
+    messages: [
+      f.request.messages[0]!,
+      { role: "user" as const, content: "画面の履歴にある行" },
+      { role: "assistant" as const, content: "返事" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(f.send.mock.calls[0]![0].messages).toEqual(request.messages);
+  expect(f.read).not.toHaveBeenCalledWith(
+    expect.objectContaining({ operation: "turnHistory" }),
+  );
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as {
+    events: {
+      eventType: string;
+      payload: { request?: { messages?: unknown } };
+    }[];
+  };
+  expect(
+    events
+      .filter(({ eventType }) => eventType === "request.prepared")
+      .map(({ payload }) => payload.request?.messages),
+  ).toEqual([request.messages]);
+  const saved = f.writes.flatMap(({ messages }) => messages ?? []);
+  expect(saved.map(({ role }) => role)).toEqual(["user", "assistant"]);
+  expect(
+    await f.db
+      .prepare("SELECT content FROM chat_messages WHERE session_id=?")
+      .all(request.chatSessionId),
+  ).toHaveLength(4);
+});
+
+it("要約が働かない回は、画面の履歴を含めて枠を数え、超える時は送らない", async () => {
+  const f = await fixture();
+  const request = {
+    ...f.request,
+    messages: [
+      f.request.messages[0]!,
+      {
+        role: "user" as const,
+        content: "長".repeat(f.request.loop.contextWindow),
+      },
+      { role: "assistant" as const, content: "返事" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  expect(await f.generate(request)).toMatchObject({
+    status: "context-window-exceeded",
+  });
+  expect(f.send).not.toHaveBeenCalled();
+});
+
 it.each([
   "complete",
   "tool",
@@ -646,27 +769,7 @@ it.each([
       return reply;
     });
   if (mode === "observe") {
-    const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
-      f.request.route;
-    const selection = {
-      provider,
-      model,
-      endpointId,
-      apiVariant,
-      expectedOllamaEndpoint,
-    };
-    const { identity } = JSON.parse(
-      await f.native.mastraMemoryConsentStatus!("memory_observer", selection),
-    );
-    await f.native.mastraMemoryConsentAccept!(
-      "memory_observer",
-      selection,
-      identity,
-    );
-    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
-      key: "observationalMemory",
-      value: true,
-    });
+    await allowSummary(f);
     await f.native.agentRunStart({
       ...f.pastKey,
       projectId: f.request.projectId,
@@ -767,6 +870,72 @@ it.each([
       ? 2
       : 0,
   );
+});
+
+it("要約を作った会話の次の回は、要約と、要約の後の発言を送る", async () => {
+  const f = await fixture(true, true);
+  await allowSummary(f);
+  await f.native.dbExecute(
+    "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES (?,?,'user',?,?)",
+    [
+      "old",
+      f.request.chatSessionId,
+      `old-question ${"word ".repeat(36_000)}`,
+      "2026-01-01T00:00:00.000Z",
+    ],
+    "run",
+  );
+  for (const round of [1, 2]) {
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [{ type: "text", content: `answer-${round}` }],
+        stopReason: "end_turn",
+      }),
+    );
+    const turn = {
+      ...f.request,
+      turnId: randomUUID(),
+      userMessageId: `user-${round}`,
+      chatMessageId: `reply-${round}`,
+      messages: [
+        f.request.messages[0]!,
+        { role: "user" as const, content: "画面の履歴の発言" },
+        { role: "assistant" as const, content: "画面の履歴の返答" },
+        { role: "user" as const, content: `question-${round}` },
+      ],
+      loop: { ...f.request.loop, contextWindow: 500_000 },
+    };
+    const result = await f.generate(turn);
+    expect(result).toMatchObject({ status: "completed", memorySaved: true });
+    await f.finish(turn, f.context, "completed", result);
+  }
+  // 1 回目の質問までが要約の材料になり、その後の返答から先をそのまま送る。
+  expect(f.observe).toHaveBeenCalledOnce();
+  const observed = JSON.stringify(f.observe.mock.calls[0]);
+  for (const text of ["old-question", "question-1"])
+    expect(observed).toContain(text);
+  const conversations = f.send.mock.calls.map(([{ messages }]) => {
+    const [system, ...conversation] = messages;
+    expect(system).toMatchObject({
+      role: "system",
+      content: expect.stringContaining("A note."),
+    });
+    expect(system!.content).not.toContain("old-question");
+    return conversation;
+  });
+  // 要約の後に続ける時の、SDK の案内の文。
+  const reminder = {
+    role: "user",
+    content: expect.stringMatching(/^<system-reminder>/),
+  };
+  expect(conversations).toEqual([
+    [reminder, { role: "user", content: "question-1" }],
+    [
+      reminder,
+      { role: "assistant", content: "answer-1" },
+      { role: "user", content: "question-2" },
+    ],
+  ]);
 });
 
 const argsLimit = AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES;
@@ -1066,7 +1235,7 @@ it.each([
     const resultDigest = (text: string) =>
       `sha256:${createHash("sha256").update(JSON.stringify(text)).digest("hex")}`;
     const rejected = AGENT_RUN_FIXED_TEXT_LOCALES[language].rejected;
-    const checkSend = ({ messages }: AgentWireArgs, recalled = false) => {
+    const checkSend = ({ messages }: AgentWireArgs) => {
       expect(JSON.stringify(messages).includes(synopsis)).toBe(!memory);
       expect(
         messages.flatMap((m) =>
@@ -1077,14 +1246,7 @@ it.each([
         messages.filter(({ role }) => role === "tool_result"),
       ).toMatchObject([
         ...(memory ? [refusal(large.id, tooLarge)] : []),
-        ...(waits
-          ? [
-              refusal(
-                mixed ? exact.id : large.id,
-                recalled ? resultDigest(rejected) : rejected,
-              ),
-            ]
-          : []),
+        ...(waits ? [refusal(mixed ? exact.id : large.id, rejected)] : []),
         ...(mixed ? [{ toolUseId: read.id, isError: false }] : []),
       ]);
     };
@@ -1159,6 +1321,8 @@ it.each([
         );
         expect(invocations[0].args).toEqual(marker);
         expect(invocations[0].errorText).toBe(resultDigest(tooLarge));
+        if (mixed)
+          expect(invocations[1].errorText).toBe(resultDigest(rejected));
       }
     }
     checkSend(f.send.mock.calls[1]![0]);
@@ -1170,6 +1334,8 @@ it.each([
       })),
     ).toEqual(uses.map(({ name, input }) => ({ name, params: input })));
     if (memory && !fallback) {
+      // 保存した行を次の回に送るのは、要約が働く回。
+      await allowSummary(f);
       const next = {
         ...request,
         turnId: randomUUID(),
@@ -1181,7 +1347,19 @@ it.each([
         status: "completed",
         memorySaved: true,
       });
-      checkSend(f.send.mock.calls[2]![0], true);
+      const sent = f.send.mock.calls[2]![0];
+      expect(f.observe).toHaveBeenCalledTimes(Number(mixed));
+      if (mixed) {
+        // 上限ちょうどの引数は要約の基準を超えるので、行の代わりに要約を送る。
+        const text = JSON.stringify(sent.messages);
+        expect(text).toContain("A note.");
+        expect(text).not.toContain(edge);
+        expect(
+          sent.messages.flatMap((m) =>
+            m.role === "assistant" ? (m.toolUses ?? []) : [],
+          ),
+        ).toEqual([]);
+      } else checkSend(sent);
       await f.finish(next, f.context, "completed", recalled);
     }
   },
@@ -1286,6 +1464,8 @@ it("大きさで断った ID を次の応答が承認の引数に使い、作者
   ).toEqual(inputs);
   await f.finish(request, f.context, "completed", result);
 
+  // 保存した行を次の回に送るのは、要約が働く回。
+  await allowSummary(f);
   const next = {
     ...request,
     turnId: randomUUID(),
@@ -1359,6 +1539,8 @@ it.each([
       title: "Event",
       startTime: 0,
     });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const rows = (sql: string) => f.db.prepare(sql).all();
     const undoEntries = async () =>
       (await rows("SELECT * FROM undo_journal")).length;
@@ -1460,6 +1642,236 @@ it.each([
 
     await f.finish(request, f.context, "completed", result);
     await verifyWrites({ ...f, request });
+  },
+  60_000,
+);
+
+it.each([
+  "approved",
+  "read-then-approved",
+  "refused",
+  "expired",
+  "stopped",
+] as const)(
+  "切り出した承認を待つ間に段と返事を保存し、決着後に回を閉じる: %s",
+  async (decision) => {
+    const f = await fixture(true, false, true);
+    const { projectId, native, context, db } = f;
+    const request = { ...f.request, tools: ["delete_event"] as const };
+    await native.authorMemorySettingSet!(f.workspace, projectId, {
+      key: "workingMemory",
+      value: true,
+    });
+    const work = (payload: object) =>
+      native.sessionWorkMain!({
+        projectId,
+        chatSessionId: request.chatSessionId,
+        ...payload,
+      });
+    await work({
+      op: "update_plan_agent",
+      update: {
+        kind: "add_tasks",
+        planId: "plan",
+        tasks: [
+          { taskId: "a", title: "A", expectsWrite: true },
+          { taskId: "b", title: "B", expectsWrite: false },
+        ],
+      },
+    });
+    await work({
+      op: "set_task_status_agent",
+      taskId: "a",
+      expectedTaskVersion: 0,
+      status: "in_progress",
+    });
+    const eventId = randomUUID();
+    await native.agentEventCreate!({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: randomUUID(),
+          sessionId: "writer",
+          executionId: randomUUID(),
+          mainOwnedProvenanceId: randomUUID(),
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: "Event",
+      startTime: 0,
+    });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
+    const refused = decision === "refused";
+    const send = native.agentEventDelete!.bind(native);
+    const remove = vi.spyOn(native, "agentEventDelete");
+    if (refused) {
+      // 最後の照合の後、Native が書く前に、作者が題名を自分の物にする。
+      remove.mockImplementationOnce(async (...args) => {
+        await db
+          .prepare(
+            "UPDATE narrative_field_authority SET owner_kind='human' WHERE entity_id=? AND field_path='/title'",
+          )
+          .run(eventId);
+        return send(...args);
+      });
+    }
+    const generation = vi.spyOn(f.memoryOwner, "withTurn");
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          {
+            type: "tool_use",
+            id: "delete",
+            name: "delete_event",
+            input: { eventId },
+          },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+    const readNext = decision === "read-then-approved";
+    if (readNext) {
+      f.send.mockResolvedValueOnce(
+        JSON.stringify({
+          blocks: [
+            {
+              type: "tool_use",
+              id: "plan",
+              name: "get_session_plan",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        }),
+      );
+    }
+    const turn = f.generate(request);
+    onTestFinished(async () => {
+      f.owner.forceStopForProfileEgress();
+      await turn.catch(() => undefined);
+    });
+    await Promise.race([
+      vi.waitFor(() => expect(f.approvalNotice).toHaveBeenCalledOnce(), {
+        timeout: 30_000,
+      }),
+      turn.then(() => {
+        throw new Error("承認が開かなかった");
+      }),
+    ]);
+    const { interactionId } = f.approvalNotice.mock.calls[0]![2] as {
+      interactionId: string;
+    };
+    expect((await f.run())?.status).toBe("running");
+    await generation.mock.results[0]!.value;
+    expect(f.send).toHaveBeenCalledTimes(readNext ? 3 : 2);
+    expect(f.owner.activeTurnCount()).toBe(1);
+    expect((await f.run())?.status).toBe("running");
+    await verifyWrites(f);
+    // SDK の返事の ID は、開始要求の chatMessageId とは別。
+    expect(
+      await db
+        .prepare(
+          "SELECT content FROM chat_messages WHERE session_id=? AND role='assistant'",
+        )
+        .all(request.chatSessionId),
+    ).toContainEqual({ content: expect.stringContaining("response") });
+    const saved = await db
+      .prepare(
+        "SELECT checkpoint_step,tool_call_ledger FROM agent_runs WHERE turn_id=?",
+      )
+      .get(request.turnId);
+    expect(saved?.checkpoint_step).toBe(readNext ? 2 : 1);
+    if (readNext) {
+      expect(JSON.parse(String(saved?.tool_call_ledger))).toMatchObject([
+        {
+          toolCallId: "delete",
+          name: "delete_event",
+          capabilityState: "awaiting_approval",
+        },
+        { toolCallId: "plan", name: "get_session_plan" },
+      ]);
+      expect(f.send.mock.calls[2]![0].messages).toContainEqual(
+        expect.objectContaining({
+          role: "tool_result",
+          toolUseId: "plan",
+          isError: false,
+        }),
+      );
+    }
+    const interaction = () =>
+      db
+        .prepare(
+          "SELECT status FROM agent_run_interactions WHERE interaction_id=?",
+        )
+        .get(interactionId);
+    const link = () =>
+      db
+        .prepare(
+          "SELECT outcome FROM session_work_task_links WHERE task_id='a' AND ref_id=?",
+        )
+        .get(interactionId);
+    expect(await interaction()).toEqual({ status: "pending" });
+    expect(await link()).toEqual({ outcome: "pending_approval" });
+    expect(remove).not.toHaveBeenCalled();
+    const stopped = decision === "stopped";
+    const approved = decision === "approved" || readNext || refused;
+    const deleted = approved && !refused;
+    if (stopped) {
+      expect(f.owner.cancel(context, { turnId: request.turnId })).toMatchObject(
+        { found: true },
+      );
+    } else {
+      const clock =
+        !approved &&
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30 * 60_000);
+      try {
+        expect(
+          f.approval.answer({
+            senderId: context.sender.id,
+            projectId,
+            interactionId,
+            decision: "approved",
+          }),
+        ).toBe(approved ? "accepted" : "unknown");
+      } finally {
+        if (clock) clock.mockRestore();
+      }
+    }
+    const result = await turn;
+    expect(result).toMatchObject({
+      status: "completed",
+      memorySaved: true,
+      loopResult: { stoppedReason: stopped ? "aborted" : "completed" },
+    });
+    await f.finish(
+      request,
+      context,
+      stopped ? "author_stop" : "completed",
+      result,
+    );
+    expect(await interaction()).toEqual({
+      status: approved ? "resolved" : stopped ? "cancelled" : "expired",
+    });
+    expect(await link()).toEqual({
+      outcome: deleted ? "confirmed" : "failed",
+    });
+    expect(remove).toHaveBeenCalledTimes(approved ? 1 : 0);
+    expect(
+      await db.prepare("SELECT id FROM events WHERE id=?").all(eventId),
+    ).toHaveLength(deleted ? 0 : 1);
+    if (stopped) {
+      const next = {
+        ...request,
+        turnId: randomUUID(),
+        chatMessageId: randomUUID(),
+        userMessageId: randomUUID(),
+      };
+      const following = await f.generate(next);
+      expect(following.status).toBe("completed");
+      await f.finish(next, context, "completed", following);
+    }
   },
   60_000,
 );
@@ -1642,6 +2054,72 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.send).not.toHaveBeenCalled();
 });
 
+it("引数が object でない読みは実行せず、記憶つきの回と記録を最後まで続ける", async () => {
+  const f = await fixture();
+  const name = "list_events";
+  const raw = "not-an-object-argument";
+  f.send.mockResolvedValueOnce(
+    JSON.stringify({
+      blocks: [
+        { type: "tool_use", id: "bad", name, input: [raw] },
+        { type: "tool_use", id: "good", name, input: { kind: "birth" } },
+      ],
+      stopReason: "tool_use",
+    }),
+  );
+  const request = {
+    ...f.request,
+    tools: [name] as const,
+    loop: { ...f.request.loop, contextWindow: 500_000 },
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+  expect(f.send).toHaveBeenCalledTimes(2);
+  expect(
+    f.send.mock.calls[1]![0].messages.filter(
+      ({ role }) => role === "tool_result",
+    ),
+  ).toMatchObject([
+    {
+      toolUseId: "bad",
+      isError: true,
+      content: `Error: ${TOOL_INPUT_NOT_OBJECT_MESSAGE}`,
+    },
+    { toolUseId: "good", isError: false },
+  ]);
+  const saved = await f.db
+    .prepare("SELECT tool_call_ledger FROM agent_runs WHERE turn_id=?")
+    .get(request.turnId);
+  expect(JSON.parse(String(saved!.tool_call_ledger))).toMatchObject([
+    {
+      toolCallId: "bad",
+      argsDigest: createHash("sha256").update("{}").digest("hex"),
+    },
+    { toolCallId: "good" },
+  ]);
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as { events: { eventType: string; payload: object }[] };
+  expect(
+    events.find(({ eventType }) => eventType === "response.completed")?.payload,
+  ).toMatchObject({ response: { blocks: [{ id: "bad", input: {} }, {}] } });
+  // 元の引数の中身は、監査・段の記録・記憶のどれにも書かない。
+  const parts = await f.db
+    .prepare("SELECT parts_json FROM mastra_message_parts")
+    .all();
+  expect(parts.length).toBeGreaterThan(0);
+  expect(
+    JSON.stringify([events, saved, parts, f.send.mock.calls]),
+  ).not.toContain(raw);
+  await f.finish(request, f.context, "completed", result);
+});
+
 it("保存件数が同じでも今回の返答 ID が返らなければ画面が保存する", async () => {
   const f = await fixture();
   f.before.mockImplementationOnce(async ({ messages }) => {
@@ -1768,18 +2246,42 @@ it.each([
   }
   if (state === "discarded") {
     const other = f.contextFor(8);
-    for (let i = 0; i < 2; i++) {
+    const system = f.request.messages[0]!;
+    const turns = [
+      // 要約が働かない回は、画面の履歴だけを送る。
+      { summary: false, text: "次の回", reply: "次の返事", stored: [] },
+      // 要約が働く回は、保存した行を読んで送る。捨てた行は入らない。
+      {
+        summary: true,
+        text: "その次の回",
+        reply: "その次の返事",
+        stored: ["次の回", "次の返事"],
+      },
+    ];
+    for (const { summary, text, reply, stored } of turns) {
+      if (summary) await allowSummary(f);
       const next = {
         ...f.request,
         turnId: randomUUID(),
         chatMessageId: randomUUID(),
         userMessageId: randomUUID(),
+        messages: [system, { role: "user" as const, content: text }],
       };
+      f.send.mockResolvedValueOnce(
+        JSON.stringify({
+          blocks: [{ type: "text", content: reply }],
+          stopReason: "end_turn",
+        }),
+      );
       const reads = f.read.mock.calls.length;
-      expect(await f.generate(next, other)).toMatchObject({
-        status: "completed",
-      });
-      expect(f.read.mock.calls.length).toBeGreaterThan(reads);
+      const result = await f.generate(next, other);
+      expect(result).toMatchObject({ status: "completed", memorySaved: true });
+      expect(f.read.mock.calls.length > reads).toBe(summary);
+      expect(
+        f.send.mock.lastCall![0].messages.flatMap((message) =>
+          message.role === "system" ? [] : [message.content],
+        ),
+      ).toEqual([...stored, text]);
       expect(f.writes.at(-1)).toMatchObject({
         runId: (await f.run(next.turnId))?.run_id,
         turnId: next.turnId,
@@ -1787,10 +2289,68 @@ it.each([
       expect(JSON.parse(f.results.at(-1)!)).not.toHaveProperty(
         "refusedNewMessages",
       );
-      await f.finish(next, other);
+      await f.finish(next, other, "completed", result);
     }
     await absent();
   }
   // 保存を止めている間に終端が来て、その後で保存を放す試験。処理器の失敗は 2 回受ける。
   expect(logs.reasons).toHaveLength(2);
 });
+
+it.each([
+  ["create_snippet", "snippets", { title: "断片", content: "内容" }],
+  ["create_codex_entry", "codex_entries", { name: "項目", type: "character" }],
+] as const)(
+  "%s：記憶つきの回でも、置いた行を出典にして作り、返答の本文は 1 つの行だけに入る",
+  async (name, table, input) => {
+    const f = await fixture();
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [{ type: "tool_use", id: "make", name, input }],
+        stopReason: "tool_use",
+      }),
+    );
+    const { chatMessageId, chatSessionId } = f.request;
+    const turn = f.generate({
+      ...f.request,
+      tools: [name],
+      loop: { ...f.request.loop, contextWindow: 500000 },
+    });
+    const { requestId, toolCallId } = await f.question.promise;
+    await f.native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content) VALUES (?,?,'assistant','')",
+      [chatMessageId, chatSessionId],
+      "run",
+    );
+    await f.owner.answer(f.context, {
+      requestId,
+      result: {
+        toolCallId,
+        name: RESERVE_REPLY_ROW,
+        content: null,
+        summary: "",
+        tokensUsed: 0,
+      },
+    });
+    expect(await turn).toMatchObject({
+      status: "completed",
+      memorySaved: true,
+      loopResult: {
+        finalText: "response",
+        toolCallRecords: [{ resultSummary: `${name} completed` }],
+      },
+    });
+    const made = await f.db
+      .prepare(`SELECT source_chat_message_id AS source FROM ${table}`)
+      .all();
+    expect(made).toEqual([{ source: chatMessageId }]);
+    const replies = (await f.db
+      .prepare(
+        "SELECT id, content FROM chat_messages WHERE session_id=? AND role='assistant'",
+      )
+      .all(chatSessionId)) as { id: string; content: string }[];
+    expect(replies.filter(({ content }) => content)).toEqual([
+      { id: expect.any(String), content: "response" },
+    ]);
+  },
+);

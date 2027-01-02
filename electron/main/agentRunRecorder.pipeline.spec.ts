@@ -35,9 +35,12 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import { deferred } from "../test-fixtures/deferred.js";
@@ -106,6 +109,14 @@ vi.mock("electron", () => ({
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("./windows.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./windows.js")>()),
   getWindow: ipc.getWindow,
@@ -3283,6 +3294,8 @@ it.each(
         startTime: 0,
       });
     }
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const isSceneLink =
       toolName === "stamp_scene_event" || toolName === "unstamp_scene_event";
     const sceneId = "approval-scene";
@@ -3547,6 +3560,18 @@ it.each(
             secrets: { resolveApiKeyForRequest: () => "fixture" },
             appVersion: "0.0.0-test",
             sendWriteCompleted: () => true,
+            sendQuestion: (_, question) => {
+              if (question.toolName !== HOLD_EVENT_STICKIES) return false;
+              queueMicrotask(
+                () =>
+                  void invoke(
+                    { sender },
+                    MASTRA_AGENT_TURN_ANSWER_COMMAND,
+                    screenAnswer(question),
+                  ),
+              );
+              return true;
+            },
             approval: mainApproval && { ...mainApproval.approval, recorder },
             issueWriteCapabilities: async (_senderId, args, modelResponse) =>
               mainApproval
@@ -3641,9 +3666,12 @@ it.each(
                   await expect(
                     binding.execute(forged, context),
                   ).rejects.toThrow(
-                    mainApproval
-                      ? AGENT_APPROVAL_FIXED_TEXT_LOCALES.ja.notOpened
-                      : /WRITE_CAPABILITY_MISSING/,
+                    // 削除した出来事は読んだ記録からも外すので、読みの案内で断る。
+                    toolName === "delete_event"
+                      ? /get_event_detail/
+                      : mainApproval
+                        ? AGENT_APPROVAL_FIXED_TEXT_LOCALES.ja.notOpened
+                        : /WRITE_CAPABILITY_MISSING/,
                   );
                 },
               }),
@@ -3752,8 +3780,11 @@ it.each(
         { relationCount: denied ? 0 : 1, journalCount: denied ? 0 : 1 },
       ]);
     }
-    expect(consumePolicyReads).toHaveBeenCalledTimes(fromApproval ? 1 : 0);
-    if (fromApproval)
+    // Mastra の回で削除をもう一度呼ぶと、窓を開く前に読みの案内で断るので、方針は読まない。
+    const secondRead =
+      fromApproval && !(mainApproval && toolName === "delete_event");
+    expect(consumePolicyReads).toHaveBeenCalledTimes(secondRead ? 1 : 0);
+    if (secondRead)
       expect(consumePolicyReads).toHaveBeenCalledWith([projectId]);
     // Mastra の承認（表示する窓がある）だけ、承認を開く前に一回の確認の読みがある。
     const windowOpenRead = mainApproval !== undefined && scenario === "承認";

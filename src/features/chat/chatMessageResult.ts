@@ -2,6 +2,7 @@ import type { ChatResponsePayload } from "./singleShotTransport";
 
 export interface ChatMessageResult {
   text: string;
+  stopReason?: string;
   thinkingBlocks: Array<{
     thinking: string;
     summary?: string;
@@ -39,6 +40,7 @@ export function toChatMessageResult(
     });
   return {
     text,
+    stopReason: response.stopReason,
     thinkingBlocks,
     inputTokens: response.inputTokens,
     outputTokens: response.outputTokens,

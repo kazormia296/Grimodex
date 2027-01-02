@@ -20,8 +20,9 @@ vi.mock("@/features/ai-policy/policyGuard", () => ({
 vi.mock("@/features/settings/settingsStore", () => ({
   useSettingsStore: { getState: () => ({ get: () => "" }) },
 }));
+const tree = vi.hoisted(() => ({ projectId: "p1" }));
 vi.mock("@/features/tree/treeStore", () => ({
-  useTreeStore: { getState: () => ({ projectId: "p1" }) },
+  useTreeStore: { getState: () => tree },
 }));
 import {
   parseEventProposals,
@@ -121,6 +122,7 @@ describe("buildExtractEventsPrompt", () => {
 
 describe("proposeEvents", () => {
   beforeEach(() => {
+    tree.projectId = "p1";
     mockSend.mockReset();
     mockBlock.mockReset();
     mockBlock.mockReturnValue(false);
@@ -133,6 +135,22 @@ describe("proposeEvents", () => {
       apiVariant: "chat_completions",
       endpointId: null,
     });
+  });
+
+  it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+    mockSend.mockImplementationOnce(async () => {
+      tree.projectId = "p2";
+      return { text: '{"events":[]}' };
+    });
+    await proposeEvents({
+      scenes: [
+        { sceneId: "s1", title: "場面", bodyText: "本文", orderIndex: 0 },
+      ],
+      existingTitles: [],
+    });
+    expect(mockRecord).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "p1" }),
+    );
   });
 
   it("policy off なら送信も記録もせず空", async () => {

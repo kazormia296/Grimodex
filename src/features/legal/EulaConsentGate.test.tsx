@@ -50,4 +50,10 @@ describe("EulaConsentGate", () => {
     expect(await screen.findByTestId("eula-dialog")).toBeTruthy();
     expect(screen.queryByTestId("eula-consent-loading")).toBeNull();
   });
+
+  it("v2.0 に同意済みでも無償版の規約への再同意を求める", async () => {
+    setAcceptedVersion("2.0");
+    render(<EulaConsentGate />);
+    expect(await screen.findByTestId("eula-dialog")).toBeTruthy();
+  });
 });

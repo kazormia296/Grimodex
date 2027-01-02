@@ -27,6 +27,12 @@ pub(crate) struct FeedTarget {
     pub(crate) changed_paths: Vec<String>,
 }
 
+enum ExclusionReason {
+    ChainBroken,
+    NotTextField,
+    UnsupportedNode,
+}
+
 struct ProjectedTarget {
     object_key: Value,
     change_kind: &'static str,
@@ -221,6 +227,8 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
     Ok(event_count)
 }
 
+mod base_detail;
 mod codex_entry;
+mod phase;
 #[cfg(test)]
 mod tests;

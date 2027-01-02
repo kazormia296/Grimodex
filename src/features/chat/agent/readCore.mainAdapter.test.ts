@@ -88,6 +88,7 @@ import {
 } from "@/../electron/main/mastraRead/typed";
 import type { MainIssuedCallerIdentity } from "@/../electron/main/profileEgress";
 import type { NapiBackendLike } from "@/../electron/shared/ipcContract";
+import { createAgentToolLoop } from "@/../electron/shared/agentEventReads";
 import {
   CoreProjectRequiredError,
   type CoreReadContext,
@@ -132,7 +133,12 @@ import {
   resolveCodexAiVisibility,
 } from "@/../electron/shared/readDomain/core/codexVisibility";
 import { resolveCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
-import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/api";
+import {
+  getSceneForeshadowContext,
+  listForeshadowsWithLabels,
+  listOpenForeshadowsForContext,
+  readForeshadowListWithLabelsWire,
+} from "@/features/foreshadow/api";
 import { executeReadOnlyTool, executeTool } from "./toolExecutors";
 import { formatAgentLoopToolResult } from "./agentLoopResume";
 import { LEGACY_CHRONICLE_READ_CONTEXT } from "./chronicleReadContext";
@@ -282,7 +288,11 @@ const typedBackend = {
         ? []
         : await read(
             "SELECT foreshadow_id, is_orphan, strength, ai_strength, ai_reasoning " +
-              `FROM foreshadow_setups WHERE foreshadow_id IN (${ids.map(() => "?").join(", ")})`,
+              `FROM foreshadow_setups WHERE foreshadow_id IN (${ids.map(() => "?").join(", ")})
+               AND NOT EXISTS (SELECT 1 FROM tree_nodes tn
+                 WHERE tn.id = foreshadow_setups.scene_id
+                   AND (tn.archived_at IS NOT NULL OR NOT (tn.node_type <> 'note'
+                     OR COALESCE(tn.context_mode, 'mentioned') IN ('always', 'mentioned', 'suppress'))))`,
             ids,
           );
     return JSON.stringify({ foreshadows, setups });
@@ -306,7 +316,7 @@ const typedBackend = {
       ids.length === 0
         ? []
         : await read(
-            "SELECT foreshadow_id, is_orphan, strength, ai_strength, ai_reasoning " +
+            "SELECT foreshadow_id, is_orphan, strength, ai_strength, ai_reasoning, scene_id " +
               `FROM foreshadow_setups WHERE foreshadow_id IN (${ids.map(() => "?").join(", ")})`,
             ids,
           );
@@ -793,6 +803,62 @@ describe("共有 core の伏線 2 本が main の経路で読むもの（PR-5b�
     );
   });
 
+  it("除外ノートの弱い仕掛けを足しても、AI の一覧と場面の分類は変わらない", async () => {
+    setLegacyReadWorkspaceIdentity();
+    await seedLegacyReadFixture();
+    const run = (sql: string, params: string[] = []) =>
+      invoke("db_execute", { sql, params, method: "run" });
+    const projectId = "label-project";
+    await run(`INSERT INTO projects (id, title, language, created_at, updated_at)
+      VALUES ('label-project', 'labels', 'ja', 1, 1)`);
+    await run(`INSERT INTO tree_nodes
+      (id, project_id, node_type, title, sort_order, context_mode, created_at, updated_at)
+      VALUES ('hidden-note', 'label-project', 'note', 'hidden', 'a0', 'hidden', 1, 1),
+             ('manual-note', 'label-project', 'note', 'manual', 'a1', 'suppress', 1, 1),
+             ('payoff', 'label-project', 'scene', 'end', 'a2', null, 1, 1)`);
+    await run(`INSERT INTO foreshadows
+      (id, project_id, title, load_bearing, payoff_scene_id, payoff_confirmed, abandoned, secret, created_at, updated_at)
+      VALUES ('label-f', 'label-project', 'f', 'critical', 'payoff', 0, 0, 0, 1, 1)`);
+    await setLegacyReadWorld({ projectId, activeSceneId: "payoff" });
+    const add = (node: string, strength: string) =>
+      run(
+        `INSERT INTO foreshadow_setups
+        (id, semantic_key, foreshadow_id, scene_id, from_pos, to_pos, kind, strength,
+         attribution, is_orphan, created_at, updated_at)
+        VALUES (?, ?, 'label-f', ?, 0, 1, 'designated_existing', ?, 'human', 0, 1, 1)`,
+        [node, node, node, strength],
+      );
+    const author = async () =>
+      (await listForeshadowsWithLabels(projectId)).items[0];
+    const ai = async () => {
+      const [open] = await listOpenForeshadowsForContext(projectId);
+      const [payoff] = (await getSceneForeshadowContext("payoff")).payoffs;
+      const list = await executors.list_open_foreshadows({
+        includeSettled: true,
+      });
+      return { open, payoff, all: list.content };
+    };
+    await add("manual-note", "overt");
+    const before = await ai();
+    expect(before).toMatchObject({
+      open: { setupCount: 1, derivedLabel: "seeded" },
+      payoff: { derivedLabel: "seeded", strength: "overt" },
+      all: [{ id: "label-f", setupCount: 1 }],
+    });
+    expect(await author()).toMatchObject({ setupCount: 1, label: "seeded" });
+    await add("hidden-note", "subtle");
+    expect(await author()).toMatchObject({
+      setupCount: 2,
+      label: "critical_weak",
+    });
+    expect(await ai()).toEqual(before);
+    expect
+      .soft((await executors.list_open_foreshadows({})).content)
+      .toMatchObject([{ id: "label-f", setupCount: 1 }]);
+    await run("DELETE FROM foreshadow_setups WHERE id = 'manual-note'");
+    expect(await ai()).toEqual({ open: undefined, payoff: undefined, all: [] });
+  });
+
   it("project が空なら foreshadowOpen を呼ばずに止まる", async () => {
     setLegacyReadWorkspaceIdentity();
     await seedLegacyReadFixture();
@@ -891,6 +957,7 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
             tokenizer,
             toolDefinitions: [{ name, description: name }],
             resultTokenCap,
+            eventReads: createAgentToolLoop(),
           });
           try {
             const bindingResult = await main.bindings[0]!.execute(params, {

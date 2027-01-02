@@ -910,6 +910,10 @@ describe("調べ役の監査", () => {
       "user-stop",
       "main agent turn stopped by the user before the send to Native: user-stop",
     ],
+    [
+      "user-stop-during-send",
+      "main agent turn stopped by the user during the send",
+    ],
   ] as const)("取消しの理由を区別する: %s", async (reason, text) => {
     const { sink, calls } = makeSink(
       undefined,

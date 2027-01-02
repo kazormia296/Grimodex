@@ -2573,6 +2573,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             input.now,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, input.project_id)?;
 
     merge_codex_authorship_spans(
         conn,
@@ -3290,6 +3291,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         inserted == 1,
         "Codex delete restore did not insert its root"
     );
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
 
     for child in &cascade.children {
         let child_id = child
@@ -7821,6 +7823,10 @@ pub fn agent_foreshadow_update_with_request_impl(
     agent_foreshadow_update_with_context_impl(db, payload, request_id, surface, None)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("foreshadow not found in project")]
+struct ForeshadowNotFound;
+
 fn agent_foreshadow_update_with_context_impl(
     db: &Database,
     payload: AgentForeshadowUpdatePayload,
@@ -7855,7 +7861,15 @@ fn agent_foreshadow_update_with_context_impl(
     .collect::<Vec<_>>();
     let authority_updated_at = chrono::Utc::now().to_rfc3339();
     db.with_conn(|conn| {
+        let is_visible = |conn: &rusqlite::Connection| {
+            if matches!(surface, "manual" | "import") {
+                return Ok(true);
+            }
+            crate::foreshadow::is_visible_to_ai(conn, &payload.project_id, &payload.foreshadow_id)
+        };
+        // 取引内では再送結果が先なので、後から除外された再送は道具の事前確認で断る。
         let before_change = |conn: &rusqlite::Connection| {
+            anyhow::ensure!(is_visible(conn)?, ForeshadowNotFound);
             preflight_agent_field_authority(
                 conn,
                 &payload.project_id,
@@ -7911,10 +7925,13 @@ fn agent_foreshadow_update_with_context_impl(
                 before_change,
                 append,
             )
-            .map_err(|error| anyhow::anyhow!("agent_foreshadow_update: {error:#}"))?;
-        result
-            .ok_or_else(|| anyhow::anyhow!("foreshadow not found in project"))
-            .and_then(agent_write_result_json)
+            .map_err(|error| match error.downcast::<ForeshadowNotFound>() {
+                Ok(missing) => anyhow::Error::new(missing),
+                // 版の照合は可視の確認より先なので、除外中は版を返さず未発見にそろえる。
+                Err(_) if matches!(is_visible(conn), Ok(false)) => ForeshadowNotFound.into(),
+                Err(error) => anyhow::anyhow!("agent_foreshadow_update: {error:#}"),
+            })?;
+        agent_write_result_json(result.ok_or(ForeshadowNotFound)?)
     })
 }
 
@@ -11777,6 +11794,68 @@ pub fn agent_event_delete_with_request_impl(
     agent_event_delete_with_request_and_authority_impl(db, payload, request_id, None, via)
 }
 
+// 出来事が消えた後は、不一致だけを「見つからない」と扱い、読み取りの失敗は返す。
+fn replay_idempotent_event(
+    db: &Database,
+    surface: Option<&str>,
+    request_id: &str,
+    domain: &str,
+    conflict_marker: &str,
+    request_hash: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<Value>> {
+    if surface != Some("mcp") || request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let request = IdempotencyRequest {
+        domain,
+        request_id: Some(request_id),
+        payload_hash: &request_hash()?,
+        conflict_marker,
+    };
+    match db.with_conn(|conn| {
+        let Some(existing) = load_idempotent_response(conn, &request)? else {
+            return Ok(None);
+        };
+        ensure_mcp_replay_surface(conn, &existing, surface, conflict_marker)?;
+        Ok(Some(existing))
+    }) {
+        Err(error) if error.to_string().contains(conflict_marker) => Ok(None),
+        result => result,
+    }
+}
+
+/// 出来事が無い時にだけ呼ぶ。同じ MCP の更新の、保存済みの結果だけを返す。
+pub fn agent_event_update_replay(
+    db: &Database,
+    payload: &AgentEventUpdatePayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_update",
+        "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+        || event_update_request_hash(payload),
+    )
+}
+
+/// 出来事が無い時にだけ呼ぶ。同じ MCP の参加者の設定の、保存済みの結果だけを返す。
+pub fn agent_event_participants_replay(
+    db: &Database,
+    payload: &AgentEventParticipantsPayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_participants",
+        "AGENT_EVENT_PARTICIPANTS_IDEMPOTENCY_CONFLICT",
+        || event_participants_request_hash(payload),
+    )
+}
+
 /// MCP の出来事の削除の再送を、保存された結果で返す。
 ///
 /// 出来事が無い時にだけ呼ぶ。要求の番号・作品・道具・引数の要約（ハッシュ）が全部同じで、
@@ -11787,36 +11866,14 @@ pub fn agent_event_delete_replay(
     payload: &AgentEventIdPayload,
     request_id: &str,
 ) -> anyhow::Result<Option<Value>> {
-    if payload.surface.as_deref() != Some("mcp") {
-        return Ok(None);
-    }
-    let payload_hash = event_delete_request_hash(payload)?;
-    let request = IdempotencyRequest {
-        domain: "agent_event_delete",
-        request_id: Some(request_id),
-        payload_hash: &payload_hash,
-        conflict_marker: "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
-    };
-    // 不一致は従来の断り方に任せる（None）。読み取りの失敗は握りつぶさず、writer と同じく返す。
-    let is_mismatch = |error: &anyhow::Error| error.to_string().contains(request.conflict_marker);
-    db.with_conn(|conn| {
-        let existing = match load_idempotent_response(conn, &request) {
-            Ok(Some(existing)) => existing,
-            Ok(None) => return Ok(None),
-            Err(error) if is_mismatch(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        match ensure_mcp_replay_surface(
-            conn,
-            &existing,
-            payload.surface.as_deref(),
-            request.conflict_marker,
-        ) {
-            Ok(()) => Ok(Some(existing)),
-            Err(error) if is_mismatch(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    })
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_delete",
+        "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
+        || event_delete_request_hash(payload),
+    )
 }
 
 pub fn agent_event_delete_with_authority_impl(
@@ -13007,6 +13064,42 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
     })
 }
 
+fn replay_event_journal(
+    db: &Database,
+    surface: Option<&str>,
+    request_id: &str,
+    conflict_marker: &str,
+    request_hash: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<Value>> {
+    if surface != Some("mcp") || request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let hash = request_hash()?;
+    db.with_conn(|conn| {
+        match existing_request_result(conn, request_id, &hash, conflict_marker, surface) {
+            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
+            Ok(None) => Ok(None),
+            Err(error) if error.to_string().contains(conflict_marker) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+/// 出来事が無い時にだけ呼ぶ。在る時は、今の結び付きも照合する writer を使う。
+pub fn agent_scene_event_replay(
+    db: &Database,
+    payload: &AgentSceneEventPayload,
+    link: bool,
+) -> anyhow::Result<Option<Value>> {
+    replay_event_journal(
+        db,
+        payload.surface.as_deref(),
+        &payload.request_id,
+        "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+        || scene_event_request_hash(payload, link, None),
+    )
+}
+
 const EVENT_RELATION_CONFLICT: &str = "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT";
 
 /// 原因か結果が消えた後、同じ MCP 要求の保存済みの結果だけを返す。
@@ -13015,24 +13108,13 @@ pub fn agent_event_relation_replay(
     payload: &AgentEventRelationPayload,
     add: bool,
 ) -> anyhow::Result<Option<Value>> {
-    if payload.surface.as_deref() != Some("mcp") || payload.request_id.trim().is_empty() {
-        return Ok(None);
-    }
-    let request_hash = event_relation_request_hash(payload, add)?;
-    db.with_conn(|conn| {
-        match existing_request_result(
-            conn,
-            &payload.request_id,
-            &request_hash,
-            EVENT_RELATION_CONFLICT,
-            payload.surface.as_deref(),
-        ) {
-            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
-            Ok(None) => Ok(None),
-            Err(error) if error.to_string().contains(EVENT_RELATION_CONFLICT) => Ok(None),
-            Err(error) => Err(error),
-        }
-    })
+    replay_event_journal(
+        db,
+        payload.surface.as_deref(),
+        &payload.request_id,
+        EVENT_RELATION_CONFLICT,
+        || event_relation_request_hash(payload, add),
+    )
 }
 
 pub fn agent_event_relation_mutate_impl(
@@ -16078,6 +16160,7 @@ pub(crate) mod tests {
             tracked_codex_create_payload(&project_id, "codex-feed-rollback", "Must roll back", 8),
         )
         .expect_err("Feed append failure must abort the full tracked write");
+        assert_eq!(body_mention_generation(&db, &project_id), None);
         assert!(error
             .to_string()
             .contains("forced agent Change Feed failure"));
@@ -18792,6 +18875,74 @@ pub(crate) mod tests {
         expected_after["version"] = Value::from(4);
         assert_eq!(restored_after, expected_after);
         assert_eq!(created["version"], 1);
+    }
+
+    fn body_mention_generation(db: &Database, project_id: &str) -> Option<String> {
+        db.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                    rusqlite::params![
+                        project_id,
+                        grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .expect("read the body mention generation")
+    }
+
+    #[test]
+    fn only_inserting_a_codex_entry_renews_its_projects_body_mention_generation() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let other = insert_project(&db);
+        let entry = "indexed-entry";
+        let replay = |journal: &Value, direction: &str| {
+            agent_undo_journal_impl(
+                &db,
+                undo_payload(
+                    &project,
+                    journal["undoJournalId"].as_str().expect("journal"),
+                    direction,
+                ),
+            )
+            .expect("replay the journal");
+        };
+        let mut seen = vec![body_mention_generation(&db, &project)];
+        assert_eq!(seen, [None]);
+        let mut step = |label: &str, renewed: bool| {
+            let now = body_mention_generation(&db, &project);
+            if renewed {
+                assert!(now.is_some() && !seen.contains(&now), "{label}");
+                seen.push(now);
+            } else {
+                assert_eq!(seen.last(), Some(&now), "{label}");
+            }
+        };
+
+        let created = tracked_codex_create(&db, &project, entry, "before", 6);
+        step("create", true);
+        let deleted = agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project.clone(),
+                session_id: "sess".to_string(),
+                surface: None,
+                entry_id: entry.to_string(),
+                base_version: 1,
+            },
+        )
+        .expect("tracked codex delete");
+        step("delete", false);
+        replay(&deleted, "undo");
+        step("undo of a delete", true);
+        replay(&created, "undo");
+        step("undo of a create", false);
+        replay(&created, "redo");
+        step("redo of a create", true);
+        assert_eq!(body_mention_generation(&db, &other), None);
     }
 
     #[test]
