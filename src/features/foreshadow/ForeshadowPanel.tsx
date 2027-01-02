@@ -510,7 +510,7 @@ export function ForeshadowPanel() {
       {activeTab === "radar" && (
         <div
           data-testid="foreshadow-radar-tab-content"
-          className="flex-1 overflow-y-auto"
+          className="flex-1 overflow-y-auto gx-corner-scroll"
         >
           <ForeshadowRadarTab />
         </div>
@@ -520,7 +520,7 @@ export function ForeshadowPanel() {
       {activeTab === "chapter" && (
         <div
           data-testid="foreshadow-chapter-tab-content"
-          className="flex-1 overflow-y-auto"
+          className="flex-1 overflow-y-auto gx-corner-scroll"
         >
           <ForeshadowChapterTab />
         </div>
@@ -588,7 +588,7 @@ export function ForeshadowPanel() {
       )}
 
       {activeTab === "list" && (
-        <div className="flex-1 overflow-y-auto">
+        <div className="flex-1 overflow-y-auto gx-corner-scroll">
           {isLoading && (
             <ForeshadowItemSkeletonList testId="foreshadow-panel-loading" />
           )}

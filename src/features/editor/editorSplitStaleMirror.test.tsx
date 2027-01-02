@@ -2600,11 +2600,13 @@ describe.each(["linear", "別の pane"] as const)(
       await releaseB();
 
       // 再試行は自動保存の間隔の後に走る。上限（10 秒）は待たない。
-      if (target === "別の pane") {
-        fireEvent.click(await screen.findByText("sceneLoad.openSavedBody"));
-      }
+      // 残った下書きの帯では「保存済みを開く」を選ぶ（下書きは残る）。中央も通しも同じ。
       await waitFor(
-        () => expect(harness.editors[receiverIndex]?.isEditable).toBe(true),
+        () => {
+          const choice = screen.queryByText("sceneLoad.openSavedBody");
+          if (choice) fireEvent.click(choice);
+          expect(harness.editors[receiverIndex]?.isEditable).toBe(true);
+        },
         { timeout: 6_000 },
       );
       await loadedEditor(receiverIndex, "start.");

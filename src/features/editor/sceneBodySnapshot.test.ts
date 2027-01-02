@@ -14,7 +14,14 @@ function mark(name: string, attrs: Record<string, unknown>) {
 }
 
 function docWithForeshadowMarks(...marks: ReturnType<typeof mark>[]) {
-  const text = { type: { name: "text" }, isText: true, text: "abc", marks };
+  const text = {
+    type: { name: "text" },
+    isText: true,
+    isInline: true,
+    text: "abc",
+    nodeSize: 3,
+    marks,
+  };
   return {
     descendants: (visit: (node: unknown, pos: number) => void) =>
       visit(text, 1),
@@ -95,6 +102,8 @@ describe("deriveSceneBodySnapshot", () => {
       type: { name: "text" },
       attrs: {},
       isText: true,
+      isInline: true,
+      nodeSize: "本文".length,
       text: "本文",
       textContent: "本文",
       marks: [
@@ -191,12 +200,16 @@ describe("deriveSceneBodySnapshot", () => {
     const beatTexts = (["ai", "unknown", "human"] as const).map((source) => ({
       type: { name: "text" },
       isText: true,
+      isInline: true,
+      nodeSize: source.length,
       text: source,
       marks: [mark("authorship", { source })],
     }));
     const bodyText = {
       type: { name: "text" },
       isText: true,
+      isInline: true,
+      nodeSize: "本文".length,
       text: "本文",
       marks: [mark("authorship", { source: "ai" })],
     };
@@ -227,6 +240,8 @@ describe("deriveSceneBodySnapshot", () => {
       type: { name: "text" },
       attrs: {},
       isText: true,
+      isInline: true,
+      nodeSize: "abc".length,
       text: "abc",
       textContent: "abc",
       marks: [mark("authorship", { source: "ai" })],
@@ -257,6 +272,8 @@ describe("deriveSceneBodySnapshot", () => {
         type: { name: "text" },
         attrs: {},
         isText: true,
+        isInline: true,
+        nodeSize: "legacy".length,
         text: "legacy",
         textContent: "legacy",
         marks: [mark("authorship", { source: "human", timestamp: null })],
@@ -436,6 +453,8 @@ describe("注釈の引用（段落をまたぐ）", () => {
       type: { name: "text" },
       attrs: {},
       isText: true,
+      isInline: true,
+      nodeSize: "段".length,
       text: "段",
       marks: underline,
     };
@@ -443,6 +462,8 @@ describe("注釈の引用（段落をまたぐ）", () => {
       type: { name: "text" },
       attrs: {},
       isText: true,
+      isInline: true,
+      nodeSize: "落".length,
       text: "落",
       marks: underline,
     };

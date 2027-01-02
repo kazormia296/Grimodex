@@ -365,7 +365,10 @@ import { runGridBeatMutation } from "./beat/gridBeatMutationQueue";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
 import { useLinearEditorStore } from "./linearEditorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { saveScene } from "@/features/editor/editorSaveRegistry";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  saveScene,
+} from "@/features/editor/editorSaveRegistry";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
@@ -443,6 +446,8 @@ function renderBlock({
 }
 
 beforeEach(() => {
+  // 前の試験が残した下書きで、次の読込みが選ぶ帯を出さないように空にする。
+  _resetRetainedEditorRecoveryDraftsForTests();
   mockLoadSceneFull.mockReset();
   mockLoadAuthorshipSpans.mockReset();
   mockLoadAuthorshipSpans.mockResolvedValue([]);

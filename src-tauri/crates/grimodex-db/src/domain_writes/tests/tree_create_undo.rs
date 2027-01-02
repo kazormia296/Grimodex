@@ -414,6 +414,7 @@ fn tree_create_undo_refuses_stickies_and_snippet_links() {
             scene_id: Some("linked".into()),
             source_chat_message_id: None,
             canonical_payload: None,
+            require_scan_staging: false,
         },
     )
     .unwrap();

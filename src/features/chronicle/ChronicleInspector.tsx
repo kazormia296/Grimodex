@@ -462,7 +462,7 @@ export function ChronicleInspector({
       >
         <span className="h-8 w-[3px] rounded-full bg-border group-hover:bg-muted-foreground/60" />
       </div>
-      <div className="min-h-0 min-w-0 flex-1 overflow-auto">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto gx-corner-scroll">
         <div className="flex flex-col gap-3 p-3.5">
           {isScene && (
             <ExternalEditConflictBanner

@@ -97,11 +97,34 @@ vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
     return notifications.enabled;
   },
 }));
-const mastraMocks = vi.hoisted(() => ({ start: vi.fn(), cancel: vi.fn() }));
+const mastraMocks = vi.hoisted(() => ({
+  start: vi.fn(),
+  cancel: vi.fn(),
+  listenQuestion: vi.fn(async () => () => {}),
+  listenProgress: vi.fn(async () => () => {}),
+}));
 vi.mock("@/lib/mastraAgentTurn", () => ({
   startMastraAgentTurn: mastraMocks.start,
   cancelMastraAgentTurn: mastraMocks.cancel,
+  listenMastraAgentTurnQuestion: mastraMocks.listenQuestion,
+  listenMastraAgentTurnProgress: mastraMocks.listenProgress,
 }));
+// Mastra の回を作るのは、試験が明示的に有効にした時だけにする（既定は従来の経路）。
+const mastraTurnEngine = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/application/chat/chatTurnMastraEngine", async (original) => {
+  const actual =
+    await original<typeof import("@/application/chat/chatTurnMastraEngine")>();
+  return {
+    ...actual,
+    createMastraTurnAttempt: (
+      ...args: Parameters<typeof actual.createMastraTurnAttempt>
+    ) =>
+      mastraTurnEngine.enabled ? actual.createMastraTurnAttempt(...args) : null,
+  };
+});
+afterEach(() => {
+  mastraTurnEngine.enabled = false;
+});
 vi.mock("./useChatSessionLifecycle", () => ({
   useChatSessionLifecycle: vi.fn(),
 }));
@@ -1905,6 +1928,8 @@ describe.each(["http", "cli"] as const)("関係の道の再送（%s）", (transp
       it.each(["hidden", "changed", "missing", "unavailable"] as const)(
         "最初の判定が %s なら受付・送信・保存をせず入力を保つ",
         async (kind) => {
+          // Mastra の回を実際に作る前提にし、受付の前の判定で止まって開始に届かないことを確かめる。
+          mastraTurnEngine.enabled = true;
           const send = setup(transport).mockReset();
           const agent = vi.spyOn(legacy, "runAgentLoop");
           useChatStore.setState({ agentMode });

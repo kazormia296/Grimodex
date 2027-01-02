@@ -128,7 +128,7 @@ export function LayoutDnDHighlightOverlay() {
             ref={highlightRef}
             className="h-full w-full"
             style={{
-              borderRadius: 6,
+              borderRadius: "var(--gx-panel-radius)",
               border: `2px dashed ${RING_COLOR}`,
               boxShadow: `0 0 16px 3px ${GLOW_COLOR}`,
               background: "oklch(0.55 0.22 264 / 0.08)",

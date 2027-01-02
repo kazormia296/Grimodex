@@ -8,6 +8,7 @@
  */
 import type { Editor, JSONContent } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
+import { snippetSource } from "@/features/snippets/snippetSource";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import {
@@ -104,13 +105,16 @@ function authoredContent(
   return { type: "text", text, marks: [authorshipMark(source)] };
 }
 
-/** source を持たない項目と知らない値は human。 */
+/** source を持たない項目と知らない値は human。取り込んだ断片は本文の印で unknown。 */
 function structureItemSource(item: TrashItemData): AuthorshipSource {
   if (item.subKind !== "snippet") return "human";
-  const { contentSource } = item.payload as SnippetPayload;
-  return contentSource === "ai" || contentSource === "unknown"
-    ? contentSource
-    : "human";
+  const payload = item.payload as SnippetPayload;
+  return payload.contentSource === "unknown"
+    ? "unknown"
+    : snippetSource({
+        content: payload.body ?? "",
+        contentSource: payload.contentSource,
+      });
 }
 
 /**

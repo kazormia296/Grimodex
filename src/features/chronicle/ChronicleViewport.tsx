@@ -1964,7 +1964,8 @@ export function ChronicleViewport({
       {/* スクロールバー */}
       <div
         data-testid="chronicle-scrollbar"
-        className="flex h-4 flex-none border-t border-border/60"
+        // つまみ（上 16px）の下の 8px は、カードの角丸につまみの端が欠けないための余白。
+        className="flex h-6 flex-none border-t border-border/60 pb-2"
       >
         <div
           className="flex-none border-r border-border"

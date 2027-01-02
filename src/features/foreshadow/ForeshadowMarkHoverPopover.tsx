@@ -140,7 +140,7 @@ export function ForeshadowMarkHoverPopover({ editor, containerRef }: Props) {
     const { tr } = editor.state;
     let removed = false;
     editor.state.doc.descendants((node, pos) => {
-      if (!node.isText) return;
+      if (!node.isInline) return;
       const hasMark = node.marks.some((m) => {
         if (target.kind === "setup") {
           return (

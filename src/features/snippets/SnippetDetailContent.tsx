@@ -47,7 +47,7 @@ import {
   copyWithAttribution,
   handleCopyWithAttribution,
 } from "@/lib/clipboardAttribution";
-import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
+import { snippetSource } from "@/features/snippets/snippetSource";
 import type { Snippet } from "./api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
@@ -1128,7 +1128,7 @@ export function SnippetDetailContent({
     if (unreadableRef.current) return;
     // 保存形式の HTML（<p> のタグ）ではなく doc の JSON を渡す。読むのは store 側。
     const content = editor ? JSON.stringify(editor.getJSON()) : snippet.content;
-    const source = (snippet.contentSource as "ai" | "human") ?? "human";
+    const source = snippetSource(snippet);
     const success = insertFromSnippet(
       snippet.id,
       content,
@@ -1155,7 +1155,7 @@ export function SnippetDetailContent({
           : undefined;
       await copyWithAttribution(
         exportPlainText(raw, liveDoc),
-        (snippet.contentSource as AuthorshipSource) ?? "human",
+        snippetSource(snippet),
       );
       toast.success(t("snippets.copied"));
     } catch {
@@ -1168,7 +1168,7 @@ export function SnippetDetailContent({
   const sourceKey: keyof typeof SOURCE_ICON =
     snippet.contentSource === "ai"
       ? "ai"
-      : snippet.contentSource === "human"
+      : snippet.contentSource === "human" && snippetSource(snippet) === "human"
         ? "human"
         : "unknown";
   const SourceIcon = SOURCE_ICON[sourceKey];
@@ -1177,7 +1177,9 @@ export function SnippetDetailContent({
       ? t("snippets.detail.sourceAi")
       : sourceKey === "human"
         ? t("snippets.detail.sourceHuman")
-        : t("snippets.detail.sourceManual");
+        : snippetSource(snippet) === "unknown"
+          ? t("snippets.detail.sourceUnknown")
+          : t("snippets.detail.sourceManual");
 
   return (
     <div
@@ -1324,13 +1326,8 @@ export function SnippetDetailContent({
 
       {/* ===== Body ===== */}
       <div
-        className="flex-1 space-y-3 overflow-y-auto px-7 py-3"
-        onCopy={(e) =>
-          handleCopyWithAttribution(
-            e,
-            (snippet.contentSource as AuthorshipSource) ?? "human",
-          )
-        }
+        className="flex-1 space-y-3 overflow-y-auto px-7 py-3 gx-corner-scroll"
+        onCopy={(e) => handleCopyWithAttribution(e, snippetSource(snippet))}
       >
         <div>
           <div className="mb-1 flex items-center justify-end">

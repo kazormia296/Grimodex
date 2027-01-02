@@ -148,7 +148,7 @@ describe("Mastra Memory flag M seam", () => {
           turn({ backend, projectId: "p1", chatSessionId: "s1" }),
         ),
     );
-    expect(result).toEqual({ memorySaved: false });
+    expect(result).toEqual({ memorySaved: false, hasSavedMessages: false });
 
     const memory = mocks.configs[0]?.memory;
     expect(memory).toBeInstanceOf(Memory);

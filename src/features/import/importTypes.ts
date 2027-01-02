@@ -4,7 +4,8 @@ export type ImportSource =
   | "kakuyomu"
   | "markdown"
   | "novel"
-  | "scan";
+  | "scan"
+  | "ai";
 
 /** Markdown import input shape within the Markdown flow. */
 export type MarkdownImportMode = "single" | "multi";

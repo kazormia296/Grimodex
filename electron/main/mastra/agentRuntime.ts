@@ -244,7 +244,7 @@ export interface MastraAgentRuntime {
    */
   runTurn(
     input: MastraAgentTurnInput,
-  ): Promise<void | { memorySaved: boolean }>;
+  ): Promise<void | { memorySaved: boolean; hasSavedMessages: boolean }>;
 }
 
 // 監査は画面が開始済み。Agent の履歴・道具・監査を加えず、model だけを使う。
@@ -329,11 +329,14 @@ function createMastraLogger(sink: MastraAgentLogSink): MastraLogger {
 // 履歴の読取りや保存要求だけでは、今回の返答を保存した証拠にならない。
 class TurnMemoryStorage extends NativeMemoryStorage {
   readonly savedReplyIds = new Set<string>();
+  hasSavedMessages = false;
 
   override async saveMessages(
     args: Parameters<NativeMemoryStorage["saveMessages"]>[0],
   ) {
     const saved = await super.saveMessages(args);
+    // 終端は回全体の保存有無、画面の保存省略は今回の返答 ID で判定する。
+    this.hasSavedMessages ||= saved.messages.length > 0;
     // 同じ ID を再保存した場合は最後の応答を使う。
     for (const message of args.messages) this.savedReplyIds.delete(message.id);
     for (const message of saved.messages) {
@@ -861,6 +864,7 @@ function createRuntime(
       if (storage) {
         const reply = result.response.dbMessages?.at(-1);
         return {
+          hasSavedMessages: storage.hasSavedMessages,
           memorySaved:
             reply?.role === "assistant" &&
             !!reply.id &&

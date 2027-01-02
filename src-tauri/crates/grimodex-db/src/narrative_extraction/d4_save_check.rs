@@ -1,3 +1,6 @@
+mod plot_evidence;
+pub(super) use plot_evidence::PlotEvidence;
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, ensure, Result};
@@ -457,22 +460,34 @@ mod position_tests {
     }
 }
 
-fn cited_scene_digest(conn: &Connection, project: &str, id: &str) -> Result<String> {
-    ensure!(
-        crate::domain_writes::is_live_scene(conn, project, id)?,
-        "NEX_SOURCE_MISSING: sourceKey"
-    );
-    let storage: String = conn
+struct CitedScene {
+    title: Option<String>,
+    digest: Option<String>,
+}
+
+fn cited_scene(conn: &Connection, project: &str, id: &str) -> Result<Option<CitedScene>> {
+    if !crate::domain_writes::is_live_scene(conn, project, id)? {
+        return Ok(None);
+    }
+    Ok(conn
         .prepare_cached(
-            "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=?2 AND node_type='scene'
+            "SELECT content, title FROM tree_nodes WHERE id=?1 AND project_id=?2 AND node_type='scene'
              AND (context_mode IS NULL OR context_mode <> 'hidden')",
         )?
-        .query_row([id, project], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| anyhow!("NEX_SOURCE_MISSING: sourceKey"))?;
-    // D4 の Source View と同じく、本文中の sceneBeat も含める。
-    let body = try_scene_canonical_text(&storage).ok_or_else(|| anyhow!(ENVELOPE))?;
-    Ok(format!("sha256:{}", hex::encode(Sha256::digest(body))))
+        .query_row([id, project], |r| {
+            // 保存時も開き直す時も、本文中の sceneBeat を含める。
+            let digest = try_scene_canonical_text(&r.get::<_, String>(0)?)
+                .map(|body| format!("sha256:{}", hex::encode(Sha256::digest(body))));
+            Ok(CitedScene { title: r.get(1)?, digest })
+        })
+        .optional()?)
+}
+
+fn cited_scene_digest(conn: &Connection, project: &str, id: &str) -> Result<String> {
+    cited_scene(conn, project, id)?
+        .ok_or_else(|| anyhow!("NEX_SOURCE_MISSING: sourceKey"))?
+        .digest
+        .ok_or_else(|| anyhow!(ENVELOPE))
 }
 
 // 版と範囲の検証後、同じ書き込み取引で引用元だけを封筒に結び付ける。
@@ -750,3 +765,6 @@ pub(super) fn check_approval(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod plot_review_tests;

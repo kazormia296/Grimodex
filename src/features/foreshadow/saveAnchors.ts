@@ -28,7 +28,7 @@ export function getSceneForeshadowBaseVersions(
   const versions = new Map(sceneForeshadowBaseVersions.get(sceneId) ?? []);
   if (doc) {
     doc.descendants((node) => {
-      if (!node.isText) return;
+      if (!node.isInline) return;
       for (const mark of node.marks) {
         if (
           mark.type.name !== "foreshadowSetup" &&
@@ -78,7 +78,7 @@ export function extractSetupAnchors(
 ): SetupAnchorExtract[] {
   const result: SetupAnchorExtract[] = [];
   doc.descendants((node, pos) => {
-    if (!node.isText) return;
+    if (!node.isInline) return;
     const mark = node.marks.find((m) => m.type.name === "foreshadowSetup");
     if (!mark) return;
     const { setupId, foreshadowId, baseVersion } = mark.attrs as {
@@ -96,7 +96,7 @@ export function extractSetupAnchors(
         `Foreshadow setup '${foreshadowId}' has no valid baseVersion; reload the scene before saving`,
       );
     }
-    const len = node.text?.length ?? 0;
+    const len = node.nodeSize;
     const previous = result.at(-1);
     if (
       previous?.id === setupId &&
@@ -126,7 +126,7 @@ export function extractPayoffAnchors(
 ): PayoffAnchorExtract[] {
   const result: PayoffAnchorExtract[] = [];
   doc.descendants((node, pos) => {
-    if (!node.isText) return;
+    if (!node.isInline) return;
     const mark = node.marks.find((m) => m.type.name === "foreshadowPayoff");
     if (!mark) return;
     const { foreshadowId, baseVersion } = mark.attrs as {
@@ -143,7 +143,7 @@ export function extractPayoffAnchors(
         `Foreshadow payoff '${foreshadowId}' has no valid baseVersion; reload the scene before saving`,
       );
     }
-    const len = node.text?.length ?? 0;
+    const len = node.nodeSize;
     const previous = result.at(-1);
     if (
       previous?.foreshadowId === foreshadowId &&
@@ -270,7 +270,7 @@ export function unsetForeshadowPayoffMarksByForeshadowIds(
     if (!payoffType) return;
     const toRemove: { from: number; to: number }[] = [];
     tr.doc.descendants((node, pos) => {
-      if (!node.isText) return;
+      if (!node.isInline) return;
       const mark = node.marks.find((m) => m.type === payoffType);
       if (mark && idSet.has(mark.attrs.foreshadowId as string)) {
         toRemove.push({ from: pos, to: pos + node.nodeSize });
@@ -301,7 +301,7 @@ export function refreshForeshadowPayoffMarkVersions(
       version: number;
     }> = [];
     tr.doc.descendants((node, pos) => {
-      if (!node.isText) return;
+      if (!node.isInline) return;
       for (const markType of markTypes) {
         const mark = node.marks.find(
           (candidate) => candidate.type === markType,

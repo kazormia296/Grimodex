@@ -22,3 +22,4 @@ ADRの採択は実装完了、runtimeの有効化、公開Gateの通過を意味
 | 014 | [場面の情報をエディタに統合する（チップ行と統合ペイン）](014-scene-information-in-editor.md) |
 | 015 | [作者の同定訂正を規則として再利用する](015-author-identity-corrections.md) |
 | 016 | [単一の書き手の正本と、共同編集・外部の版管理への非対応](016-single-writer-authority.md) |
+| 017 | [作品全体の写しを渡すクラウド同期](017-cloud-sync-by-whole-snapshot.md) |

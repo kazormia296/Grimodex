@@ -1786,6 +1786,46 @@ describe("Mastra の回の記録", () => {
     },
   );
 
+  it.each([
+    [0, "record_failed"],
+    [1, "completed"],
+  ] as const)(
+    "記憶の保存が拒否も例外もなく %i 行だった回の終端は %s",
+    async (count, target) => {
+      const request = startRequest(TURN_A);
+      const { recorder, runRecording } = recording();
+      const write = vi.fn(async ({ messages }: { messages: unknown[] }) =>
+        JSON.stringify({ messages: messages.slice(0, count) }),
+      );
+      const h = harness({
+        runRecording,
+        loadRuntime: () => import("./mastra/agentRuntime.js"),
+        memoryOwner: new MemoryRuntimeOwner({
+          memoryResourceRead: async () => '{"id":"resource"}',
+          memoryThreadRead: async () =>
+            JSON.stringify({
+              id: request.chatSessionId,
+              resourceId: "resource",
+            }),
+          memoryMessageRead: async () =>
+            '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+          memoryMessageWrite: write,
+        } as unknown as NativeMemoryBackend),
+      });
+      const result = completed(
+        await h.owner.start(h.newContext().context, request),
+      );
+      expect(write).toHaveBeenCalledOnce();
+      expect(write.mock.calls[0]![0].messages).toMatchObject([
+        { role: "user" },
+        { role: "assistant" },
+      ]);
+      expect(result.memorySaved).toBe(false);
+      const key = recorder.start.mock.calls[0]![0];
+      expect(registry.mastraTerminalTarget(key, "completed")).toBe(target);
+    },
+  );
+
   it("記憶の保存失敗があっても AI 側で失敗した回は provider_error で閉じる", async () => {
     const { runRecording, recorder } = recording();
     const h = harness({

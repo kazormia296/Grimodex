@@ -155,7 +155,13 @@ function ok<T>(envelope: Envelope): T {
   return envelope.value as T;
 }
 
-type Row = { id: string; title?: string; name?: string };
+type Row = {
+  id: string;
+  title?: string;
+  name?: string;
+  nodeType?: string;
+  content?: unknown;
+};
 type Write = (...args: unknown[]) => Promise<unknown>;
 
 // Renderer modules are loaded by specifier so that their types stay out of the
@@ -380,6 +386,173 @@ describe("Scan import publish pipeline", () => {
     expect(await chronicle.getEvent!(projectId, EVENT)).toBeNull();
   });
 
+  it("AI import: saves every kind to a hidden project, publishes it, and leaves the open project alone", async () => {
+    const current = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    await current.publishCurrentProjectId!(openProjectId);
+    const tree = await renderer("@/features/tree/api");
+    const codex = await renderer("@/features/codex/api");
+    const snippets = await renderer("@/features/snippets/api");
+    const projects = await renderer("@/features/project/api");
+    const { applyAiImport } = await renderer(
+      "@/features/import/ai/applyAiImport",
+    );
+    const openNodes = (await tree.listNodes!(openProjectId)) as Row[];
+    const text = (stored: unknown): string[] =>
+      (
+        JSON.parse(stored as string) as {
+          content: { content?: { text: string }[] }[];
+        }
+      ).content.map((block) =>
+        (block.content ?? []).map((node) => node.text).join(""),
+      );
+    const markSources = (stored: unknown): string[] =>
+      [...(stored as string).matchAll(/"source":"(\w+)"/gu)].map(
+        (match) => match[1]!,
+      );
+    const body = ["第一章", "　朝だった。", "", "「おはよう」"];
+    const range = (fileKey: string, startLine: number, endLine: number) => ({
+      fileKey,
+      startLine,
+      endLine,
+    });
+    const file = (key: string, name: string, lines: string[]) => ({
+      key,
+      path: name,
+      format: "text",
+      encoding: "utf-8",
+      lines,
+      charCount: lines.join("").length,
+    });
+    const input = {
+      title: "取り込み",
+      language: "ja",
+      model: "model-x",
+      notesFolderTitle: "取り込んだノート",
+      isCurrent: () => true,
+      files: [
+        file("F0001", "本文.txt", body),
+        file("F0002", "設定.txt", [
+          "神崎零：左利きの騎士。",
+          "伏線メモ",
+          "夕焼け",
+        ]),
+      ],
+      selected: {
+        tree: [
+          {
+            kind: "folder",
+            id: id(201),
+            title: "第一章",
+            children: [
+              {
+                kind: "scene",
+                id: id(202),
+                title: "第一章",
+                range: range("F0001", 1, 4),
+                titleFromFirstLine: true,
+              },
+            ],
+          },
+        ],
+        codex: [
+          {
+            id: id(203),
+            type: "character",
+            name: "神崎零",
+            aliases: ["零"],
+            description: "左利きの騎士。",
+            sources: [range("F0002", 1, 1)],
+            evidence: [range("F0002", 1, 1)],
+          },
+        ],
+        notes: [
+          { id: id(204), title: "メモ", range: range("F0002", 2, 2) },
+          { id: id(205), title: "全体", range: range("F0002", 1, 3) },
+        ],
+        snippets: [{ id: id(206), title: "空", range: range("F0002", 3, 3) }],
+      },
+    };
+    const saved = (await applyAiImport!(input)) as { projectId: string };
+    expect(saved).toMatchObject({ scenes: 1, codex: 1, notes: 2, snippets: 1 });
+    expect(saved).not.toHaveProperty("openError");
+
+    // Every attempt writes new ids, so rows are found by what they are.
+    const rows = (await tree.listNodes!(saved.projectId)) as Row[];
+    const savedNode = (type: string, title: string): Promise<unknown> =>
+      tree.getNode!(
+        rows.find((row) => row.nodeType === type && row.title === title)!.id,
+      ) as Promise<unknown>;
+    const scene = (await savedNode("scene", "第一章")) as Record<
+      string,
+      unknown
+    >;
+    expect(text(scene.content)).toEqual(body.slice(1));
+    expect(new Set(markSources(scene.content))).toEqual(new Set(["unknown"]));
+    expect(await savedNode("note", "メモ")).toMatchObject({
+      nodeType: "note",
+      contextMode: "suppress",
+    });
+    const entry = (await codex.getCodexEntry!(
+      saved.projectId,
+      ((await codex.listCodexEntries!(saved.projectId)) as Row[])[0]!.id,
+    )) as Record<string, unknown>;
+    expect(text(entry.summary)).toEqual(["左利きの騎士。"]);
+    expect(markSources(entry.summary)).toEqual(["ai"]);
+    expect(text(entry.content)).toEqual(["神崎零：左利きの騎士。"]);
+    expect(markSources(entry.content)).toEqual(["unknown"]);
+    const [snippet, ...others] = (await snippets.listSnippets!(
+      saved.projectId,
+    )) as Row[];
+    expect(others).toEqual([]);
+    expect(snippet!.title).toBe("空");
+    expect(markSources(snippet!.content)).toEqual(["unknown"]);
+    expect(await tree.listNodes!(openProjectId)).toEqual(openNodes);
+
+    // A switch part-way leaves no project, published or hidden.
+    const before = ((await projects.listProjects!()) as Row[]).length;
+    let writes = 0;
+    await expect(
+      applyAiImport!({
+        ...input,
+        selected: {
+          ...input.selected,
+          tree: [],
+          notes: [],
+          codex: input.selected.codex.map((entryOf) => ({
+            ...entryOf,
+            id: id(213),
+          })),
+          snippets: [{ ...input.selected.snippets[0]!, id: id(216) }],
+        },
+        isCurrent: () => (writes += 1) < 3,
+      }),
+    ).rejects.toThrow("changed");
+    expect((await projects.listProjects!()) as Row[]).toHaveLength(before);
+    const settings = ok<{ rows: unknown[] }>(
+      await rig.route("db_execute", {
+        sql: "SELECT project_id FROM project_settings WHERE key = 'scan.import.state'",
+        params: [],
+        method: "all",
+      }),
+    );
+    expect(settings.rows).toEqual([]);
+
+    // The snippet writer itself refuses a project that is not staging.
+    await expect(
+      snippets.createSnippet!(
+        {
+          id: id(220),
+          projectId: openProjectId,
+          title: "probe",
+          content: "{}",
+        },
+        { scanStagingImport: true },
+      ),
+    ).rejects.toThrow("SCAN_STAGING_REQUIRED");
+  });
+
   it("refuses a staging write outside an unpublished scan import", async () => {
     const current = await renderer(
       "@/application/project/currentProjectAuthority",
@@ -395,6 +568,28 @@ describe("Scan import publish pipeline", () => {
       title: "Staging",
       language: "ja",
     });
+    // A staging entry takes a summary document only when the AI wrote it all.
+    const { aiSummaryDoc } = await renderer(
+      "@/features/import/ai/aiImportContent",
+    );
+    const aiSummary = (await aiSummaryDoc!("説明", null)) as string;
+    const createEntry = (summary: string) =>
+      codex.createCodexEntry!(
+        {
+          id: crypto.randomUUID(),
+          projectId: STAGING,
+          type: "character",
+          name: "probe",
+          summary,
+        },
+        { scanStagingImport: true, summaryForm: "stored" },
+      );
+    await createEntry(aiSummary);
+    for (const source of ["human", "unknown"]) {
+      await expect(
+        createEntry(aiSummary.replace('"ai"', `"${source}"`)),
+      ).rejects.toThrow("summaryForm");
+    }
     const nodesOf = async (owner: string) =>
       (await tree.listNodes!(owner)) as Row[];
     const publishedNodes = await nodesOf(projectId);

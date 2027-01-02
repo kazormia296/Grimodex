@@ -98,7 +98,7 @@ export function WritingStatsPanel({ isActive = true }: SlotPanelProps = {}) {
           </button>
         }
       />
-      <div className="flex-1 overflow-y-auto p-3">
+      <div className="flex-1 overflow-y-auto p-3 gx-corner-scroll">
         {!stats || stats.totalEvents === 0 ? (
           <p className="text-xs text-muted-foreground">
             {t("writingStats.noData")}

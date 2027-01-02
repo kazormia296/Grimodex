@@ -8,6 +8,9 @@ interface ImportDropzoneProps {
   accept: string;
   hint?: string;
   directory?: boolean;
+  /** Replaces the zip-only wording. */
+  label?: string;
+  multiple?: boolean;
   onFile: (file: File) => void;
   onFiles?: (files: FileList) => void;
 }
@@ -16,6 +19,8 @@ export function ImportDropzone({
   accept,
   hint,
   directory,
+  label,
+  multiple,
   onFile,
   onFiles,
 }: ImportDropzoneProps) {
@@ -50,11 +55,12 @@ export function ImportDropzone({
         onDragOver={(e) => e.preventDefault()}
       >
         <Upload className="h-8 w-8 opacity-50" />
-        <span>{t("import.dropzone")}</span>
+        <span>{label ?? t("import.dropzone")}</span>
         {hint && <span className="text-xs">{hint}</span>}
         <input
           type="file"
           accept={accept}
+          multiple={multiple}
           {...(directory ? { webkitdirectory: "", multiple: true } : {})}
           className="hidden"
           onChange={(e) => {

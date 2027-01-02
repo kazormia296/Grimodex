@@ -2,13 +2,18 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
-import { defaultImportTarget, type ImportTarget } from "./importTarget";
+import {
+  defaultImportTarget,
+  isGenericImportAdapterPreferred,
+  type ImportTarget,
+} from "./importTarget";
 import { ImportTargetPanel } from "./importShared";
 import { NovelcrafterImportFlow } from "./flows/NovelcrafterImportFlow";
 import { KakuyomuImportFlow } from "./flows/KakuyomuImportFlow";
 import { MarkdownImportFlow } from "./flows/MarkdownImportFlow";
 import { NovelImportFlow } from "./flows/NovelImportFlow";
 import { ScanImportFlow } from "./flows/ScanImportFlow";
+import { AiImportFlow } from "./flows/AiImportFlow";
 import { ImportScopeDefaultOption } from "@/features/scene-scope-default/ImportScopeDefaultOption";
 import type { ScopeDefaultImportChoice } from "@/features/scene-scope-default/importApply";
 
@@ -23,6 +28,8 @@ const SOURCES: ImportSource[] = [
   "markdown",
   "novel",
   "scan",
+  // Closed until all three stages of the AI import are in.
+  ...(isGenericImportAdapterPreferred() ? (["ai"] as const) : []),
 ];
 
 const DIALOG_PANEL_CLASS =
@@ -123,6 +130,8 @@ export function ImportDialogBody({
         return t("import.source.novel");
       case "scan":
         return t("import.source.scan");
+      case "ai":
+        return t("import.source.ai");
     }
   };
 
@@ -162,14 +171,14 @@ export function ImportDialogBody({
           ))}
         </div>
 
-        {source !== "scan" && (
+        {source !== "scan" && source !== "ai" && (
           <ImportTargetPanel
             importTarget={importTarget}
             onImportTargetChange={setImportTarget}
             disabled={interactionLocked}
           />
         )}
-        {source !== "scan" && (
+        {source !== "scan" && source !== "ai" && (
           <ImportScopeDefaultOption
             importTarget={importTarget}
             checked={applyScopeDefault !== false}
@@ -222,6 +231,13 @@ export function ImportDialogBody({
           )}
           {source === "scan" && (
             <ScanImportFlow
+              onClose={handleClose}
+              onComplete={handleImportComplete}
+              onBusyChange={handleBusyChange}
+            />
+          )}
+          {source === "ai" && (
+            <AiImportFlow
               onClose={handleClose}
               onComplete={handleImportComplete}
               onBusyChange={handleBusyChange}

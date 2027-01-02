@@ -6,16 +6,14 @@ import type { Node } from "@tiptap/pm/model";
 export function stripForeshadowMarks(fragment: Fragment): Fragment {
   const nodes: Node[] = [];
   fragment.forEach((node) => {
-    if (node.isText) {
-      const filtered = node.marks.filter(
-        (m) =>
-          m.type.name !== "foreshadowSetup" &&
-          m.type.name !== "foreshadowPayoff",
-      );
-      nodes.push(node.mark(filtered));
-    } else {
-      nodes.push(node.copy(stripForeshadowMarks(node.content)));
-    }
+    const filtered = node.marks.filter(
+      (m) =>
+        m.type.name !== "foreshadowSetup" && m.type.name !== "foreshadowPayoff",
+    );
+    const content = node.isText
+      ? node
+      : node.copy(stripForeshadowMarks(node.content));
+    nodes.push(content.mark(filtered));
   });
   return Fragment.from(nodes);
 }

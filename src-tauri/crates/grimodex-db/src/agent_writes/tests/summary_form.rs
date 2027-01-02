@@ -372,7 +372,12 @@ fn stored_update_requires_canonical_bytes_before_any_write() {
 #[test]
 fn human_create_normalizes_empty_document() {
     let db = setup();
-    write(&db, payload(0, r#"{"type": "doc"}"#, true), context(&db, Human)).unwrap();
+    write(
+        &db,
+        payload(0, r#"{"type": "doc"}"#, true),
+        context(&db, Human),
+    )
+    .unwrap();
     assert_eq!(raw(&db), "");
 }
 
@@ -578,4 +583,49 @@ fn interactive_agent_route_accepts_only_default_input() {
     let db = setup();
     forward(&db, create("元"), AiApply).unwrap();
     forward(&db, update(1, "新"), AiApply).unwrap();
+}
+
+#[test]
+fn scan_create_accepts_a_document_only_when_the_ai_wrote_all_of_it() {
+    let staging = || {
+        let db = setup();
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO project_settings (project_id,key,value) VALUES ('project','scan.import.state','staging')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        db
+    };
+    let text = |text: &str, source: Option<&str>| match source {
+        Some(source) => json!({"type":"text","text":text,
+            "marks":[{"type":"authorship","attrs":{"source":source}}]}),
+        None => json!({"type":"text","text":text}),
+    };
+    let summary = |texts: &[Value]| {
+        json!({"type":"doc","content":[{"type":"paragraph","content":texts}]}).to_string()
+    };
+    let input = |value: &str| {
+        let mut input = payload(0, value, true);
+        input["requireScanStaging"] = json!(true);
+        input
+    };
+
+    let db = staging();
+    let ai = summary(&[text("説明", Some("ai"))]);
+    write(&db, input(&ai), context(&db, Import)).unwrap();
+    check_mark(&raw(&db), "説明", "ai");
+
+    for refused_value in [
+        summary(&[text("説明", Some("ai")), text("作者", None)]),
+        summary(&[text("説明", Some("ai")), text("作者", Some("human"))]),
+        json!({"type":"doc","content":[{"type":"paragraph","content":[{
+            "type":"text","text":"説明","marks":[
+                {"type":"authorship","attrs":{"source":"ai"}},
+                {"type":"authorship","attrs":{"source":"human"}}]}]}]})
+        .to_string(),
+        EMPTY_DOC.to_owned(),
+    ] {
+        let db = staging();
+        refused(&db, input(&refused_value), context(&db, Import));
+    }
 }

@@ -6,6 +6,7 @@ import {
   resolveChronicleTemporalMode,
 } from "./chronicleTemporalViewModel";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
+import { buildChronicleTemporalViewLayout } from "./chronicleTemporalViewLayout";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
 
 const primaryAxis = scopeDefaultAxes(MAIN_LINE_REFS);
@@ -115,10 +116,28 @@ describe("buildChronicleTemporalViewModel", () => {
     expect(result.sections.find(({ id }) => id === "undated")?.stage).toBe(1);
   });
 
-  it("includes dated scenes only and does not use the event ordinal", () => {
+  it("keeps a scene section in the view when no event row exists", () => {
+    const sceneOnly = {
+      ...inputs,
+      events: [],
+      scenes: [inputs.scenes[1]],
+    };
+    const layout = buildChronicleTemporalViewModel(sceneOnly, [], calendar);
+    const view = buildChronicleTemporalViewLayout(
+      [],
+      layout,
+      [],
+      { left: 0, width: 800 },
+      true,
+    );
+    expect(view.sections.map(({ id }) => id)).toEqual(["undated-scene"]);
+    expect(view.edges).toEqual([]);
+  });
+
+  it("includes undated scenes without changing dated scene positions or using event ordinals", () => {
     const result = buildChronicleTemporalViewModel(inputs, [], calendar);
     expect(result.sections.map(({ id }) => id)).toContain("dated-scene");
-    expect(result.sections.map(({ id }) => id)).not.toContain("undated-scene");
+    expect(result.sections.map(({ id }) => id)).toContain("undated-scene");
     expect(
       result.sections.find(({ id }) => id === "known-a")?.reasons,
     ).toContainEqual({ kind: "日付", id: "event:known-a|scene:dated-scene" });
@@ -167,9 +186,15 @@ describe("buildChronicleTemporalViewModel", () => {
       "dated-scene",
       "unset",
     ]);
-    const baseline = { ...inputs, scenes: [dated] };
-    expect(buildChronicleTemporalViewModel(mixed, [], calendar)).toEqual(
-      buildChronicleTemporalViewModel(baseline, [], calendar),
+    const result = buildChronicleTemporalViewModel(mixed, [], calendar);
+    expect(result.sections.map(({ id }) => id)).toContain("unset");
+    expect(result.sections.map(({ id }) => id)).not.toContain("undated-scene");
+    expect(result.sections.find(({ id }) => id === "dated-scene")?.stage).toBe(
+      buildChronicleTemporalViewModel(
+        { ...inputs, scenes: [dated] },
+        [],
+        calendar,
+      ).sections.find(({ id }) => id === "dated-scene")?.stage,
     );
   });
 
@@ -209,7 +234,7 @@ describe("buildChronicleTemporalViewModel", () => {
         calendar,
       );
 
-    it("場面の期間を出来事が借り、前後の線を足さず場面の段に置く", () => {
+    it("場面の期間を出来事が借り、場面の前後の線も引き継ぐ", () => {
       const e = draw("e", null, "s");
       const s = scene("s", 2, 4);
       const snapshot = structuredClone({ e, s });
@@ -219,7 +244,9 @@ describe("buildChronicleTemporalViewModel", () => {
       expect(borrower).toMatchObject({
         stage: 1,
         borrowedSpan: span(2, 4),
-        reasons: [{ kind: "間に起きる" }],
+        reasons: expect.arrayContaining([
+          expect.objectContaining({ kind: "間に起きる" }),
+        ]),
       });
       expect(
         result.sections.find(({ id }) => id === "s")?.reasons,
@@ -302,7 +329,8 @@ describe("buildChronicleTemporalViewModel", () => {
           right: { id: "scene:b", span: span(4) },
         },
       ]);
-      expect(result.storageEventIds).toEqual(["e"]);
+      expect(result.storageEventIds).toEqual([]);
+      expect(result.sections.find(({ id }) => id === "e")?.state).toBe("決定");
       expect(
         layout([draw("e", null, "a", "b")], [...disjoint].reverse()),
       ).toEqual(result);
@@ -344,7 +372,10 @@ describe("buildChronicleTemporalViewModel", () => {
       expect(
         result.sections.find(({ id }) => id === "e")?.borrowedSpan,
       ).toEqual(span(2));
-      expect(result.sections.some(({ id }) => id === "empty")).toBe(false);
+      expect(result.sections.find(({ id }) => id === "empty")).toMatchObject({
+        kind: "scene",
+        reasons: [],
+      });
       expect(
         result.sections
           .flatMap(({ reasons }) => reasons)

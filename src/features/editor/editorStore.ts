@@ -1,3 +1,4 @@
+import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { create } from "zustand";
 import type { Editor } from "@tiptap/core";
 import { Selection } from "@tiptap/pm/state";
@@ -37,7 +38,7 @@ interface EditorState {
   insertFromSnippet: (
     snippetId: string,
     content: string,
-    source: "ai" | "human",
+    source: AuthorshipSource,
     originalContent: string | null,
     dropPos?: number,
     sourceChatMessageId?: string | null,
@@ -185,7 +186,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
     insertFromSnippet: (
       snippetId: string,
       content: string,
-      source: "ai" | "human",
+      source: AuthorshipSource,
       originalContent: string | null,
       dropPos?: number,
       sourceChatMessageId?: string | null,

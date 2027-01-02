@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChronicleTemporalLayoutResult } from "@/application/narrative-extraction/temporal/chronicleTemporalLayout";
 import type { EventRow } from "./api";
+import { formatChronicleDate, type ChronicleCalendar } from "./chronicleTime";
 import type { LayoutLane } from "./chronicleLayout";
 import {
   ChronicleSceneOrder,
@@ -27,6 +28,7 @@ interface ChronicleTemporalViewProps extends Partial<ChronicleSceneOrderProps> {
   selectedEventId: string | null;
   onSelectEvent: (id: string) => void;
   showEdges?: boolean;
+  calendar?: ChronicleCalendar;
 }
 
 export function ChronicleTemporalView({
@@ -61,8 +63,9 @@ function ChronicleTemporalGraph({
   selectedEventId,
   onSelectEvent,
   showEdges = true,
+  calendar,
 }: ChronicleTemporalViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const arrowId = `temporal-arrow-${useId().replace(/:/g, "")}`;
   const containerRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({ left: 0, width: 0 });
@@ -88,12 +91,18 @@ function ChronicleTemporalGraph({
       ),
     [events, layout, lanes, viewport, showEdges],
   );
+  const drawGroups = new Map<string, string>();
+  for (const section of view.sections) {
+    for (const reason of section.reasons) {
+      if (reason.kind === "間に起きる") drawGroups.set(section.id, reason.id);
+    }
+  }
 
   return (
     <div
       ref={containerRef}
       data-testid="chronicle-temporal-view"
-      className="min-h-0 flex-1 overflow-auto"
+      className="min-h-0 flex-1 overflow-auto gx-corner-scroll"
       onScroll={(event) =>
         setViewport({
           left: event.currentTarget.scrollLeft,
@@ -181,32 +190,45 @@ function ChronicleTemporalGraph({
           </svg>
           {view.sections.flatMap((section) => {
             const event = view.eventById.get(section.eventId);
-            if (!event) return [];
+            if (!event && section.kind !== "scene") return [];
+            const title = event?.title ?? "";
             const ids = view.sectionLanes.get(section.id) ?? [];
             const rowIds = ids.length ? ids : ["__unassigned"];
             return rowIds.map((rowId, index) => (
               <button
                 key={`${section.id}:${rowId}`}
+                data-draw-group={drawGroups.get(section.id)}
                 type="button"
                 data-testid={
                   index === 0 ? `temporal-node-${section.id}` : undefined
                 }
                 aria-pressed={selectedEventId === section.eventId}
                 onClick={() => onSelectEvent(section.eventId)}
-                className={`absolute z-[1] max-w-40 truncate rounded border px-2 py-1 text-left text-xs ${selectedEventId === section.eventId ? "border-primary bg-accent text-foreground" : "border-border bg-card text-foreground hover:bg-accent"}`}
+                className={`absolute z-[1] max-w-64 whitespace-normal rounded border px-2 py-1 text-left text-xs ${selectedEventId === section.eventId ? "border-primary bg-accent text-foreground" : "border-border bg-card text-foreground hover:bg-accent"}`}
                 style={{
                   left: view.xFor(section.stage),
                   top: (view.nodeY.get(`${section.id}:${rowId}`) ?? 16) - 9,
                 }}
-                title={event.title}
+                title={title}
               >
                 {section.kind === "scene"
                   ? t("chronicle.extract.scene", "場面：{{title}}", {
                       title:
-                        event.title ||
-                        t("chronicle.untitledScene", "無題のシーン"),
+                        title || t("chronicle.untitledScene", "無題のシーン"),
                     })
-                  : event.title || t("chronicle.untitled", "無題のイベント")}
+                  : title || t("chronicle.untitled", "無題のイベント")}
+                {section.borrowedSpan && (
+                  <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                    {t("chronicle.temporalBorrowed", "借りた")}
+                    {calendar &&
+                      ` ${formatChronicleDate(Math.floor(section.borrowedSpan.start / 1440), null, "day", calendar, i18n.resolvedLanguage?.startsWith("en") ? "en" : "ja")}–${formatChronicleDate(Math.floor((section.borrowedSpan.end - 1) / 1440), null, "day", calendar, i18n.resolvedLanguage?.startsWith("en") ? "en" : "ja")}`}
+                  </span>
+                )}
+                {drawGroups.has(section.id) && (
+                  <span className="ms-2 rounded bg-primary/10 px-1 text-[10px] text-primary">
+                    {t("chronicle.temporalDrawGroup", "描くまとまり")}
+                  </span>
+                )}
                 {provisionalEventIds?.has(section.eventId) && (
                   <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
                     {t(
@@ -219,6 +241,72 @@ function ChronicleTemporalGraph({
             ));
           })}
         </div>
+        {layout.drawConflicts && layout.drawConflicts.length > 0 && (
+          <section
+            data-testid="temporal-draw-conflicts"
+            className="border-t border-border p-3"
+          >
+            <h3 className="mb-2 text-xs font-medium text-muted-foreground">
+              {t("chronicle.temporalConflict", "食い違い")}
+            </h3>
+            <div className="flex flex-wrap gap-2">
+              {layout.drawConflicts.flatMap((conflict, index) =>
+                [conflict.left, conflict.right].flatMap((position) => {
+                  const section = view.sections.find(
+                    ({ id }) => id === position.id,
+                  );
+                  const event = section && view.eventById.get(section.eventId);
+                  if (!section || !event) return [];
+                  return [
+                    <button
+                      key={`${index}:${position.id}`}
+                      type="button"
+                      data-testid={`temporal-conflict-${index}-${position.id}`}
+                      aria-pressed={selectedEventId === section.eventId}
+                      onClick={() => onSelectEvent(section.eventId)}
+                      className="max-w-64 whitespace-normal rounded border border-destructive/50 px-2 py-1 text-left text-xs"
+                    >
+                      <span className="me-1 text-destructive">
+                        {t("chronicle.temporalConflictMark", "食い違い")}
+                      </span>
+                      {section.kind === "scene"
+                        ? t("chronicle.extract.scene", "場面：{{title}}", {
+                            title:
+                              event.title ||
+                              t("chronicle.untitledScene", "無題のシーン"),
+                          })
+                        : event.title ||
+                          t("chronicle.untitled", "無題のイベント")}
+                      {calendar && (
+                        <span className="ms-1 text-[10px] text-muted-foreground">
+                          {formatChronicleDate(
+                            Math.floor(position.span.start / 1440),
+                            null,
+                            "day",
+                            calendar,
+                            i18n.resolvedLanguage?.startsWith("en")
+                              ? "en"
+                              : "ja",
+                          )}
+                          –
+                          {formatChronicleDate(
+                            Math.floor((position.span.end - 1) / 1440),
+                            null,
+                            "day",
+                            calendar,
+                            i18n.resolvedLanguage?.startsWith("en")
+                              ? "en"
+                              : "ja",
+                          )}
+                        </span>
+                      )}
+                    </button>,
+                  ];
+                }),
+              )}
+            </div>
+          </section>
+        )}
         {view.storageEvents.length > 0 && (
           <section
             data-testid="temporal-storage"

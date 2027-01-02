@@ -226,8 +226,6 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
     const zoom = useTimelineStore((s) => s.zoom);
     const scrollOffset = useTimelineStore((s) => s.scrollOffset);
     const setScrollOffset = useTimelineStore((s) => s.setScrollOffset);
-    // .gx-panel の角丸 + overflow-hidden が水平スクロールバーの左右端を
-    // 切るため、下方向に少し逃がして角丸をクリアする。
     const svgRef = useRef<SVGSVGElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const isRestoringRef = useRef(false);
@@ -1935,7 +1933,7 @@ export const TimelineViewport = forwardRef<HTMLDivElement, Props>(
           <div
             ref={setContainerRef}
             data-testid="timeline-scroll-container"
-            className={`h-full w-full overflow-x-auto overflow-y-auto pb-2${
+            className={`h-full w-full overflow-x-auto overflow-y-auto pb-2 gx-corner-scroll${
               isPanning ? " cursor-grabbing [&_*]:!cursor-grabbing" : ""
             }`}
             onScroll={handleScroll}
