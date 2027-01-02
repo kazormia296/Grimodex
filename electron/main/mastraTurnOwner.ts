@@ -888,6 +888,17 @@ export function createMastraTurnOwner(
   const bySession = new Map<string, Turn>();
   /** Attached turns and detached turns with a Native send, read or write in flight. */
   const slots = new Set<Turn>();
+  // 枠を取る前の開始も、待っている窓から停止できるようにする。
+  const slotWaiters = new Map<
+    string,
+    {
+      previous: Turn;
+      senderId: number;
+      windowId: number;
+      resolve: () => void;
+      reject: (error: Error) => void;
+    }
+  >();
   /**
    * Turns a forced abort detached from their caller whose ambiguous terminal is
    * still being written. The caller's `finally` takes a turn out of `attached`
@@ -943,6 +954,9 @@ export function createMastraTurnOwner(
     ) {
       turn.slotReleased = true;
       slots.delete(turn);
+      for (const waiter of slotWaiters.values()) {
+        if (waiter.previous === turn) waiter.resolve();
+      }
     }
   };
 
@@ -2616,7 +2630,12 @@ export function createMastraTurnOwner(
       throw new Error("MASTRA_AGENT_TURN_FAILED");
     if (switchDepth > 0 || options.memoryOwner?.accepting === false)
       return refusal("busy");
-    if (attached.has(request.turnId) || active) return refusal("busy");
+    if (
+      attached.has(request.turnId) ||
+      slotWaiters.has(request.turnId) ||
+      active
+    )
+      return refusal("busy");
     if (senderCount(sender.id) >= perSenderMax || slots.size >= totalMax)
       return refusal("capacity");
     return null;
@@ -2686,6 +2705,41 @@ export function createMastraTurnOwner(
     )
       throw new Error("MASTRA_AGENT_TURN_FAILED");
     const busy = busyRefusal(context, request);
+    if (busy?.status === "refused" && busy.reason !== "capacity") return busy;
+    const previous = [...slots].find(
+      (turn) => turn.finished && turn.chatSessionId === request.chatSessionId,
+    );
+    if (previous) {
+      // 書込みだけでなく、Native の送信と読取りも終えて枠を返すまで待つ。
+      const waiting = new Promise<void>((resolve, reject) => {
+        slotWaiters.set(request.turnId, {
+          previous,
+          senderId: sender.id,
+          windowId: win.id,
+          resolve,
+          reject,
+        });
+      });
+      const detach = listenForSenderExit(context, () => {
+        slotWaiters
+          .get(request.turnId)
+          ?.reject(new MastraTurnAborted("sender-gone"));
+      });
+      try {
+        if ((await raceDeadline(waiting, forcedBoundMs)) === TIMED_OUT)
+          throw new Error("MASTRA_AGENT_TURN_FAILED");
+      } finally {
+        detach();
+        slotWaiters.delete(request.turnId);
+      }
+      // 待つ間に公開条件や送信先が変わり得るため、画面で確かめ直す。
+      return {
+        status: "refused",
+        command: "start",
+        reason: "busy",
+        waitedForSlot: true,
+      };
+    }
     if (busy !== null) return busy;
     const uiTools = request.tools.some((name) =>
       (MASTRA_UI_TOOL_NAMES as readonly string[]).includes(name),
@@ -4693,7 +4747,8 @@ export function createMastraTurnOwner(
     context: MastraTurnInvokeContext,
     request: MastraAgentTurnCancelRequest,
   ): MastraAgentTurnCancelResult {
-    const turn = attached.get(request.turnId);
+    const turn =
+      attached.get(request.turnId) ?? slotWaiters.get(request.turnId);
     // Only the sender that started a turn (in its own window) can stop it.
     if (
       turn === undefined ||
@@ -4701,6 +4756,11 @@ export function createMastraTurnOwner(
       turn.windowId !== context.win?.id
     ) {
       return { status: "ok", turnId: request.turnId, found: false };
+    }
+    if ("previous" in turn) {
+      const stop = request.sessionVisible === undefined;
+      if (stop) turn.reject(new MastraTurnCancelled());
+      return { status: "ok", turnId: request.turnId, found: stop };
     }
     if (request.sessionVisible !== undefined) {
       turn.sessionVisible = request.sessionVisible;
