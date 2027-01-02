@@ -253,6 +253,10 @@ pub fn normalize_summary_for_storage(
 }
 
 pub fn normalize_stored_summary(value: &str, current: Option<&str>) -> Option<String> {
+    // 読めない文書（単独のサロゲート、深すぎる入れ子）は、平文として包まず拒む。
+    if !is_valid_stored_summary(value) {
+        return None;
+    }
     if value.is_empty() {
         return Some(String::new());
     }
@@ -795,6 +799,20 @@ mod tests {
             r#" { "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"春"}]}] } "#,
         ] {
             assert_eq!(normalize_stored_summary(value, None), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn normalize_stored_summary_rejects_unreadable_documents() {
+        let lone_surrogate = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"\ud800"}]}]}"#;
+        let deep = format!(
+            r#"{{"type":"doc","content":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        for value in [lone_surrogate.to_owned(), deep] {
+            assert!(!is_valid_stored_summary(&value), "{value}");
+            assert_eq!(normalize_stored_summary(&value, None), None, "{value}");
         }
     }
 
