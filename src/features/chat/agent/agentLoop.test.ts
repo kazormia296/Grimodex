@@ -12,6 +12,7 @@ import {
   renderAgentToolPayloads,
 } from "../../../../electron/shared/agentPayloadRenderer";
 import {
+  ContextWindowExceededError,
   finalizeTurnPayload,
   type TurnPayloadProvider,
   type TurnToolProtocol,
@@ -641,6 +642,41 @@ describe("runAgentLoop — tool_result content shaping", () => {
     expect(content.startsWith('{"text":"' + "x".repeat(16))).toBe(true);
     expect(content.length).toBeLessThan(100);
   });
+
+  it("切った結果は切った後の数で予算に入れ、次の応答の道具も実行する", async () => {
+    const sendToLLM = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce(toolUseResponse("search_codex"))
+      .mockResolvedValueOnce(toolUseResponse("search_codex"))
+      .mockResolvedValueOnce(endResponse());
+    // 1 件目だけが予算 400 を超え、上限 100 で切れる。
+    const executeTool = vi
+      .fn<AgentLoopOptions["executeTool"]>()
+      .mockResolvedValueOnce(
+        toolResult({ content: { text: "x".repeat(400) }, tokensUsed: 411 }),
+      )
+      .mockResolvedValueOnce(toolResult({ tokensUsed: 11 }));
+    const progress: number[] = [];
+
+    const result = await runAgentLoop(
+      baseOptions({
+        sendToLLM,
+        executeTool,
+        tokenBudget: 400,
+        onProgress: ({ tokensUsed }) => void progress.push(tokensUsed),
+      }),
+    );
+
+    const sent = secondTurnToolResult(sendToLLM)!.content.length;
+    expect(sent).toBeLessThan(411);
+    expect(executeTool).toHaveBeenCalledTimes(2);
+    expect(result.stoppedReason).toBe("completed");
+    expect(result.toolCallRecords.map((row) => row.tokensUsed)).toEqual([
+      sent,
+      11,
+    ]);
+    expect(progress).toEqual([0, sent, sent, sent + 11]);
+  });
 });
 
 describe("runAgentLoop — 窓の超過", () => {
@@ -806,6 +842,46 @@ describe("runAgentLoop — 窓の超過", () => {
       finalText: "done",
     });
     expect(sizes).toHaveLength(1);
+  });
+
+  it("予算で切った結果が 2 回の応答にたまって窓を超える時も、答えまで進む", async () => {
+    const sizes: number[] = [];
+    const sendToLLM = vi.fn<AgentLoopOptions["sendToLLM"]>(async (messages) => {
+      const used = JSON.stringify(messages).length;
+      if (used > 1_000)
+        throw new ContextWindowExceededError({
+          systemTokens: 0,
+          conversationTokens: used,
+          toolTokens: 0,
+          envelopeTokens: 0,
+          safetyMarginTokens: 0,
+          inputTokens: used,
+          outputReservedTokens: 0,
+          reservedTotalTokens: used,
+          remainingTokens: 1_000 - used,
+        });
+      sizes.push(used);
+      const last = messages.at(-1);
+      return last?.role === "user" && last.content === "TOKEN_LIMIT"
+        ? endResponse()
+        : toolUseResponse("search_codex", `read-${sizes.length}`);
+    });
+    const executeTool = vi.fn(async (_name: string, toolCallId: string) =>
+      toolResult({
+        toolCallId,
+        content: "x".repeat(5_000),
+        tokensUsed: 5_000,
+      }),
+    );
+    const result = await runAgentLoop(
+      baseOptions({ sendToLLM, executeTool, tokenBudget: 1_600 }),
+    );
+    expect(result).toMatchObject({
+      stoppedReason: "limit_tokens",
+      finalText: "done",
+    });
+    expect(executeTool).toHaveBeenCalledTimes(2);
+    expect(sizes).toHaveLength(3);
   });
 
   it("切る結果が無い送信と、窓のほかの失敗は、そのまま失敗する", async () => {

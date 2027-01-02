@@ -1636,10 +1636,11 @@ describe("T-a runtime tool adapter", () => {
     }
   });
 
-  it("executes a selected tool, derives the step limit, caps its result, and reports the original token count", async () => {
+  it("executes a selected tool, derives the step limit, caps its result, and reports the token count of the capped text", async () => {
     const sent: AgentWireArgs[] = [];
     const events: unknown[] = [];
     const resultText = JSON.stringify("abcdefghijklmno");
+    const cappedText = '"abcd...[truncated: 元 17 tokens]';
     const binding: MastraAgentToolBinding = {
       name: "search_events",
       description: "selected owner description",
@@ -1693,7 +1694,7 @@ describe("T-a runtime tool adapter", () => {
         {
           toolCallId: "call-1",
           toolName: "search_events",
-          tokens: 123,
+          tokens: cappedText.length,
           summary: "found",
         },
       ],
@@ -1703,7 +1704,7 @@ describe("T-a runtime tool adapter", () => {
     );
     expect(toolResult).toMatchObject({
       role: "tool_result",
-      content: '"abcd...[truncated: 元 17 tokens]',
+      content: cappedText,
       isError: false,
     });
   });
