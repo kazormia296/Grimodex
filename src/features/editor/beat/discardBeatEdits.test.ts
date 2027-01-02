@@ -4,6 +4,7 @@ import type {
   DocumentKey,
   EditorInstanceId,
 } from "@/features/editor/document/documentKey";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { loadSceneFull } from "@/features/tree/api";
 import { discardBeatEditsOnClose } from "./discardBeatEdits";
 import {
@@ -69,6 +70,7 @@ describe("discardBeatEditsOnClose: 閉じた後に列が変わった時", () => 
     useUnplacedBeatsStore.getState().resetForProject();
     clearAllUnplacedBeatBases();
     vi.mocked(loadSceneFull).mockReset();
+    useEditorSessionStore.getState().resetForProject();
   });
 
   it("残った行を変えても、本文へ置いた字を列へ戻す（変えた行は置き換えない）", async () => {
@@ -82,6 +84,35 @@ describe("discardBeatEditsOnClose: 閉じた後に列が変わった時", () => 
       "changed",
     );
     expect(ids().filter((id) => id === "b")).toHaveLength(1);
+  });
+
+  it("読んでいる間に別の画面が未保存になったら、本文へ置いた字を列へ戻さない", async () => {
+    const dbRows = [makeBeat("a", "a"), makeBeat("b", "b"), makeBeat("c", "c")];
+    recordUnplacedBeatBasis(ID, 1, beatDocOf(dbRows));
+    vi.mocked(loadSceneFull).mockImplementation(async () => {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(KEY, true, "other-editor" as EditorInstanceId);
+      return {
+        content: "",
+        unplacedBeatsDoc: JSON.stringify(dbRows),
+        projectId: "project",
+        version: 2,
+      } as never;
+    });
+    setLoadedBeats(ID, [makeBeat("a", "a"), makeBeat("c", "c")]);
+    const finish = holdSave();
+    discardBeatEditsOnClose(KEY, INSTANCE);
+    useUnplacedBeatsStore
+      .getState()
+      .setBeats(ID, [makeBeat("a", "changed"), makeBeat("c", "c")], "user");
+    finish();
+    await vi.waitFor(() => expect(loadSceneFull).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ids()).not.toContain("b");
+    useEditorSessionStore
+      .getState()
+      .setDocumentDirty(KEY, false, "other-editor" as EditorInstanceId);
   });
 
   it("壊れた行が一つあっても、ほかの本文へ置いた字は列へ戻す", async () => {
