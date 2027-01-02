@@ -1,6 +1,4 @@
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
-
-type Span = { id: string; start: number; end: number };
+export type Span = { id: string; start: number; end: number };
 export type Body = { content: string };
 
 // 画面や保存に渡す本文とは別に、本文に出した名前の位置だけを持つ。
@@ -11,15 +9,12 @@ export function copyBodySource(from: object, to: object) {
   if (spans) sources.set(to, spans);
 }
 
-export function documentBody<T extends object>(
+/** 本文と、本文に出した名前の位置を組にする。 */
+export function bodyWithSpans<T extends object>(
   fields: T,
-  doc: string,
-  names: ReadonlyMap<string, string>,
+  content: string,
+  spans: Span[],
 ): T & Body {
-  const spans: Span[] = [];
-  const content = prosemirrorToSceneText(doc, names, (id, start) => {
-    spans.push({ id, start, end: start + 1 + names.get(id)!.length });
-  });
   const body = { ...fields, content };
   // 途中で読めなくなった本文は空になり、位置だけが残る。
   if (content && spans.length) sources.set(body, spans);

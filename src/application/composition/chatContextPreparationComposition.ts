@@ -20,10 +20,10 @@ import { markEnd, markStart } from "@/lib/perfLog";
 import { mentionIdsInDocs } from "@/lib/prosemirror";
 import {
   copyBodySource,
-  documentBody,
   joinBodies,
   trimmedBody,
 } from "@/features/chat/context/chatBodySources";
+import { documentBody } from "@/features/chat/context/chatDocumentBody";
 import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
 import { db } from "@/db/client";
 import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
