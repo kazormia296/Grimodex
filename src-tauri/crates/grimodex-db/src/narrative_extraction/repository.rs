@@ -5022,6 +5022,7 @@ pub fn get_run_review_bundle(
         let mut proposals = Vec::new();
         // D4 only: proposals of the set whose current revision cannot be read.
         let mut unreadable: Vec<Value> = Vec::new();
+        let mut plot_evidence = super::d4_save_check::PlotEvidence::default();
         if let Some(set) = proposal_set.as_ref() {
             let proposal_set_id = set
                 .get("proposalSetId")
@@ -5071,8 +5072,7 @@ pub fn get_run_review_bundle(
                   ORDER BY p.created_at ASC, p.id ASC"
             };
             let mut proposal_stmt = conn.prepare(proposal_query)?;
-            // Only the current Chronicle hints read the envelope. Other rows drop it
-            // here and keep just the schema version that the proposal value carries.
+            // 筋の引用は現行版ごとに取り出し、封筒そのものは返さない。
             let mut rows: Vec<Value> = Vec::new();
             let mut envelopes: Vec<Value> = Vec::new();
             let mut stored_rows = proposal_stmt.query(params![proposal_set_id])?;
@@ -5093,6 +5093,9 @@ pub fn get_run_review_bundle(
                     }
                 }
                 let (proposal, envelope) = row_to_proposal_value(row)?;
+                if d4_run {
+                    plot_evidence.collect(conn, &project_id, &proposal, &envelope)?;
+                }
                 rows.push(proposal);
                 if current_chronicle_spec {
                     envelopes.push(envelope);
@@ -5237,6 +5240,9 @@ pub fn get_run_review_bundle(
         });
         if d4_run {
             bundle["unreadable"] = Value::Array(unreadable);
+            if !plot_evidence.by_revision.is_empty() {
+                bundle["plotEvidenceByRevision"] = Value::Object(plot_evidence.by_revision);
+            }
         }
         Ok(bundle)
     })

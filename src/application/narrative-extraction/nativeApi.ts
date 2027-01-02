@@ -331,7 +331,22 @@ export interface ReconciliationEnvelopeInheritance {
   readonly expectedEnvelopeDigest: string;
 }
 
+export interface PlotReviewEvidence {
+  readonly freshness: "fresh" | "stale" | "source-missing" | "unknown";
+  readonly quotes: readonly {
+    readonly evidenceRef: string;
+    readonly documentRef: string;
+    readonly sceneId: string;
+    readonly sceneTitle: string | null;
+    readonly quote: string;
+  }[];
+}
+
 export interface GetRunReviewBundleResult {
+  readonly plotEvidenceByRevision?: Readonly<
+    Record<string, PlotReviewEvidence>
+  >;
+  readonly unreadable?: readonly { proposalId: string; code: string }[];
   readonly runId: string;
   readonly projectId: string;
   readonly artifacts: readonly ReviewBundleArtifact[];
