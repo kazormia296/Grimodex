@@ -349,6 +349,130 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
     });
 
+    const KEY = "tree-synopsis\u0000s1";
+    const conflict = new Error("TREE_NODE_VERSION_MISMATCH: version conflict");
+    /** 欄 1 つ。`close` で画面から無くなる。 */
+    const openField = (base: string | null = "元の値") => {
+      const owner = Symbol("欄");
+      const persist = vi.fn((..._args: unknown[]) => Promise.resolve());
+      const onError = vi.fn();
+      let open = true;
+      const type = (value: string) =>
+        schedulePendingSynopsisSave({
+          key: KEY,
+          owner,
+          value,
+          persist,
+          onError,
+          isOpen: () => open,
+          base,
+        });
+      return { type, persist, onError, close: () => void (open = false) };
+    };
+    const kept = () => collectQuiescenceProviderRecovery();
+
+    it.each([
+      ["保存の途中", 1000],
+      ["保存の前", 0],
+    ])(
+      "閉じた欄の%sに別の欄で打っても、書けなかった前の入力を持ち、1 回だけ知らせる",
+      async (_when, wait) => {
+        const first = openField();
+        const next = openField();
+        let reject!: (error: Error) => void;
+        first.persist.mockReturnValueOnce(
+          new Promise<void>((_resolve, onReject) => {
+            reject = onReject;
+          }),
+        );
+        first.type("前の入力");
+        await vi.advanceTimersByTimeAsync(wait);
+        first.close();
+        next.type("次の入力");
+        reject?.(new Error("disk"));
+        await settle();
+        expect(next.persist.mock.calls).toEqual([["次の入力"]]);
+        expect(kept()).toEqual([entry(KEY, "前の入力")]);
+        expect(first.onError).toHaveBeenCalledOnce();
+        expect(next.onError).not.toHaveBeenCalled();
+      },
+    );
+
+    it("同じ場面の欄が 2 つ開いている時、片方の失敗を、もう片方の入力で捨てない", async () => {
+      const first = openField();
+      const second = openField();
+      first.persist.mockRejectedValue(new Error("disk"));
+      first.type("一つめの欄");
+      await settle();
+      second.type("二つめの欄");
+      await settle();
+      expect(second.persist.mock.calls).toEqual([["二つめの欄"]]);
+      expect(kept()).toEqual([entry(KEY, "一つめの欄")]);
+      // 文が見えている欄で続けて打った時は、その入力に替わる。
+      first.persist.mockResolvedValue(undefined);
+      first.type("一つめの欄の続き");
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+      expect(kept()).toEqual([]);
+    });
+
+    it("同じ欄の続きの入力は、失敗した前の入力を持たずに替える", async () => {
+      const field = openField();
+      field.persist.mockRejectedValueOnce(new Error("disk"));
+      field.type("途中");
+      await settle();
+      field.type("途中まで打った文");
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+      expect(kept()).toEqual([]);
+    });
+
+    it("閉じた後の再試行は、打つ前の値の時だけ書き、違えば持って繰り返さない", async () => {
+      const field = openField();
+      field.persist.mockRejectedValueOnce(new Error("disk"));
+      field.type("古い入力");
+      await settle();
+      field.close();
+      field.persist.mockRejectedValue(conflict);
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      expect(field.persist.mock.calls).toEqual([
+        ["古い入力"],
+        ["古い入力", { expected: "元の値" }],
+      ]);
+      expect(kept()).toEqual([entry(KEY)]);
+      expect(hasPendingSynopsisSaveForNode("s1")).toBe(false);
+    });
+
+    it("前の入力を書けた後の再試行は、その値と比べる", async () => {
+      const field = openField(null);
+      field.type("前半");
+      await vi.advanceTimersByTimeAsync(999);
+      field.persist.mockImplementationOnce(async () => {
+        field.type("前半と後半");
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      field.persist.mockRejectedValueOnce(new Error("disk"));
+      await settle();
+      field.close();
+      await flushPendingSynopsisSaves();
+      expect(field.persist.mock.calls).toEqual([
+        ["前半"],
+        ["前半と後半"],
+        ["前半と後半", { expected: "前半" }],
+      ]);
+      expect(kept()).toEqual([]);
+    });
+
+    it("閉じた欄の同じ失敗は、書き終えを繰り返しても 1 回だけ知らせる", async () => {
+      const field = openField();
+      field.persist.mockRejectedValue(new Error("disk"));
+      field.type("古い入力");
+      field.close();
+      for (let i = 0; i < 3; i++)
+        await expect(flushPendingSynopsisSaves()).rejects.toThrow("disk");
+      expect(field.persist).toHaveBeenCalledTimes(3);
+      expect(field.onError).toHaveBeenCalledOnce();
+    });
+
     it("走っている途中の保存の終わりを待ってから持つ", async () => {
       let reject!: (error: Error) => void;
       const key = "tree-synopsis\u0000s1";

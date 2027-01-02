@@ -13,6 +13,7 @@ import {
   type InlineSynopsisEditorHandle,
 } from "./InlineSynopsisEditor";
 import { createRef } from "react";
+import { toast } from "sonner";
 import {
   collectQuiescenceProviderRecovery,
   flushQuiescenceProviderStage,
@@ -400,6 +401,53 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
       });
     },
   );
+
+  it("前の場面の保存の終わりは、替わった場面で打った入力を取り消さない", async () => {
+    const write = deferred<void>();
+    updateSynopsis.mockReturnValueOnce(write.promise);
+    const at = (nodeId: string, text: string) => (
+      <InlineSynopsisEditor nodeId={nodeId} synopsis={text} />
+    );
+    const type = (from: string, value: string) => {
+      fireEvent.click(screen.getByText(from));
+      const field = screen.getByRole("textbox");
+      fireEvent.change(field, { target: { value } });
+      return field;
+    };
+    const view = render(at("s1", "One"));
+    fireEvent.blur(type("One", "One typed"));
+    view.rerender(at("s2", "Two"));
+    const next = type("Two", "Two typed");
+    await act(async () => write.resolve());
+    expect(next).toHaveValue("Two typed");
+    await act(() => flushPendingSynopsisSavesForNode("s2"));
+    expect(updateSynopsis.mock.calls).toEqual([
+      ["s1", "One typed"],
+      ["s2", "Two typed"],
+    ]);
+  });
+
+  it("欄を閉じた後に保存に失敗した時も、1 回だけ知らせる", async () => {
+    updateSynopsis.mockRejectedValue(new Error("disk"));
+    const view = render(
+      <InlineSynopsisEditor nodeId="s1" synopsis="Original" alwaysEditing />,
+    );
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Typed" },
+    });
+    view.unmount();
+    const save = () => flushPendingSynopsisSavesForNode("s1");
+    await expect(save()).rejects.toThrow("disk");
+    await expect(save()).rejects.toThrow("disk");
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      ["Synopsis の保存に失敗しました"],
+    ]);
+    expect(updateSynopsis.mock.calls.at(-1)).toEqual([
+      "s1",
+      "Typed",
+      { expected: "Original" },
+    ]);
+  });
 
   it("別の場面に替わって同じ場面に来ても、前の入力を開いている欄の物として数えない", async () => {
     updateSynopsis.mockRejectedValue(new Error("disk"));

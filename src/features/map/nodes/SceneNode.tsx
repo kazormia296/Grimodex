@@ -9,6 +9,7 @@ import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSave,
   schedulePendingSynopsisSave,
+  type SaveSynopsis,
 } from "@/features/editor/pendingSynopsisSaves";
 import { toast } from "sonner";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
@@ -33,7 +34,7 @@ export interface SceneNodeData {
     title: string,
     context?: LatestValueDraftPersistContext,
   ) => void | Promise<void>;
-  onSynopsisChange?: (synopsis: string) => void | Promise<boolean | void>;
+  onSynopsisChange?: SaveSynopsis;
   onOpen?: () => void;
   onBranchFrom?: (dir: "left" | "right") => void;
   [key: string]: unknown;
@@ -531,7 +532,7 @@ function SynopsisEditor({
   d: SceneNodeData;
   selected: boolean;
   borderColor: string;
-  onCommit: (synopsis: string) => Promise<boolean | void>;
+  onCommit: SaveSynopsis;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
@@ -580,8 +581,8 @@ function SynopsisEditor({
         owner: saveOwnerRef.current,
         value: v,
         delayMs: 2000,
-        persist: async (synopsis) => {
-          if ((await onCommit(synopsis)) === false)
+        persist: async (...args) => {
+          if ((await onCommit(...args)) === false)
             throw new Error("There is no row to save");
           dirtyRef.current = false;
         },
@@ -591,9 +592,10 @@ function SynopsisEditor({
           );
         },
         isOpen: () => openSaveKeyRef.current === saveKey,
+        base: d.synopsis,
       });
     },
-    [onCommit, saveKey, t],
+    [d.synopsis, onCommit, saveKey, t],
   );
 
   return (
@@ -762,8 +764,8 @@ export const SceneNode = memo(function SceneNode({
   );
 
   const handleSynopsisCommit = useCallback(
-    async (synopsis: string) => {
-      if ((await d.onSynopsisChange?.(synopsis)) === false) return false;
+    async (...args: Parameters<SaveSynopsis>) => {
+      if ((await d.onSynopsisChange?.(...args)) === false) return false;
       setEditMode("none");
     },
     [d],

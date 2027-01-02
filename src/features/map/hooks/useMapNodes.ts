@@ -20,6 +20,7 @@ import { layoutFingerprint } from "../layouts/layoutFingerprint";
 import type { LayoutUserEdge } from "../layouts/types";
 import type { MapNodePositionRecord, ShowFlags } from "../types";
 import type { TreeNodeData } from "@/features/tree/treeStore";
+import type { SaveSynopsis } from "@/features/editor/pendingSynopsisSaves";
 import type { CodexEntry } from "@/features/codex/api";
 import type { MapAiBranch, MapFrame, MapSticky } from "@/db/schema";
 import type { Snippet } from "@/features/snippets/api";
@@ -130,7 +131,10 @@ interface UseMapNodesInput {
   setForceLayoutRunning: (v: boolean) => void;
   setForceAlpha: (v: number) => void;
   updateNodeTitle: (id: string, title: string) => Promise<void>;
-  updateSynopsis: (id: string, synopsis: string) => Promise<boolean | void>;
+  updateSynopsis: (
+    id: string,
+    ...args: Parameters<SaveSynopsis>
+  ) => ReturnType<SaveSynopsis>;
   groupDraggingRef: React.MutableRefObject<Set<string>>;
   persistingRef: React.MutableRefObject<Set<string>>;
   deletingStickyIds?: Set<string>;
@@ -426,8 +430,8 @@ export function useMapNodes({
                 onTitleChange: async (title: string) => {
                   await nodeCallbacksRef.current.updateNodeTitle(n.id, title);
                 },
-                onSynopsisChange: (synopsis: string) =>
-                  nodeCallbacksRef.current.updateSynopsis(n.id, synopsis),
+                onSynopsisChange: (...args: Parameters<SaveSynopsis>) =>
+                  nodeCallbacksRef.current.updateSynopsis(n.id, ...args),
                 onOpen: () => {
                   openEditorDocument(
                     {

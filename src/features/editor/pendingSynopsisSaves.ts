@@ -2,6 +2,7 @@ import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
+import { isVersionConflictError } from "@/lib/versionConflict";
 
 const DEFAULT_SAVE_DELAY_MS = 1000;
 const MAX_DRAIN_ROUNDS = 50;
@@ -10,13 +11,33 @@ export const INTENT_SAVE_KEY = "custom-inline-synopsis";
 
 export type PendingSynopsisSaveOwner = symbol;
 
+/**
+ * 行が無くて書けなかった時は false。`expected` がある時は、項目の値がそれと違えば、
+ * 書かずに版の食い違いとして失敗する。
+ */
+export type SaveSynopsis = (
+  text: string,
+  options?: { expected: string | null },
+) => Promise<boolean | void>;
+
+type PersistSynopsis = (...args: Parameters<SaveSynopsis>) => Promise<void>;
+
 interface PendingSynopsisSave {
   owner: PendingSynopsisSaveOwner;
   value: string;
-  persist: (value: string) => Promise<void>;
+  persist: PersistSynopsis;
   onError?: (error: unknown) => void;
   isOpen?: () => boolean;
+  /** 打ち始めた時に項目にあった値。同じ欄の前の入力を書けた後は、その値。 */
+  base?: string | null;
   cancelled: boolean;
+  failedBefore?: boolean;
+}
+
+interface HeldSynopsisDraft {
+  key: string;
+  owner: PendingSynopsisSaveOwner;
+  value: string;
 }
 
 interface FailedSynopsisSave {
@@ -34,8 +55,8 @@ interface SynopsisSaveSlot {
 }
 
 const slotsByKey = new Map<string, SynopsisSaveSlot>();
-/** 閉じた欄で保存できず、選ばれるまで書かない入力。全体の書き終えは、これがある間は失敗する。 */
-let heldDrafts: readonly { key: string; value: string }[] = [];
+/** 保存できず、自動では書かない入力。全体の書き終えは、これがある間は失敗する。 */
+let heldDrafts: readonly HeldSynopsisDraft[] = [];
 let draftGeneration = 0;
 const changeListeners = new Set<() => void>();
 
@@ -64,7 +85,7 @@ export function hasPendingSynopsisSaveForNode(nodeId: string): boolean {
 export function hasUnsavedOpenSynopsisForNode(nodeId: string): boolean {
   return slotsOfNode(nodeId).some((slot) =>
     [slot.pending, slot.failed?.request, slot.runningRequest].some(
-      (request) => request && (request.isOpen?.() ?? true),
+      (request) => request && isOpen(request),
     ),
   );
 }
@@ -82,7 +103,7 @@ export async function flushPendingSynopsisSavesForNode(
 }
 
 /**
- * 閉じた欄に残る失敗を、選ばれるまで書かない入力として持つ。後の書き終えで、
+ * 閉じた欄に残る失敗を、自動では書かない入力として持つ。後の書き終えで、
  * 入れ直した項目や、後から書いた値（`written`）を知らせ無しに置き換えないため。
  * `written` と同じ文は、もう書けているので持たない。
  */
@@ -99,22 +120,33 @@ export function holdClosedSynopsisFailures(
   for (const slot of [...slotsByKey.values()]) {
     if (matches(slot.key)) holdClosedFailure(slot);
   }
-  const kept = heldDrafts.filter(
-    (draft) => draft.value !== written || !matches(draft.key),
-  );
-  if (kept.length === heldDrafts.length) return;
-  draftGeneration++;
-  heldDrafts = kept;
-  notifyChange();
+  releaseHeld((draft) => draft.value === written && matches(draft.key));
 }
 
 function holdClosedFailure(slot: SynopsisSaveSlot): void {
   const request = slot.failed?.request;
-  if (!request || (request.isOpen?.() ?? true)) return;
-  draftGeneration++;
+  if (!request || isOpen(request)) return;
   slot.failed = null;
-  heldDrafts = [...heldDrafts, { key: slot.key, value: request.value }];
+  hold(slot, request);
   cleanupSlotIfIdle(slot);
+}
+
+function isOpen(request: PendingSynopsisSave): boolean {
+  return request.isOpen?.() ?? true;
+}
+
+function hold(slot: SynopsisSaveSlot, request: PendingSynopsisSave): void {
+  draftGeneration++;
+  const { owner, value } = request;
+  heldDrafts = [...heldDrafts, { key: slot.key, owner, value }];
+  notifyChange();
+}
+
+function releaseHeld(matches: (draft: HeldSynopsisDraft) => boolean): void {
+  const kept = heldDrafts.filter((draft) => !matches(draft));
+  if (kept.length === heldDrafts.length) return;
+  draftGeneration++;
+  heldDrafts = kept;
   notifyChange();
 }
 
@@ -168,6 +200,10 @@ function cleanupSlotIfIdle(slot: SynopsisSaveSlot): void {
 }
 
 function reportFailure(request: PendingSynopsisSave, error: unknown): void {
+  // 閉じた欄の失敗を知らせるのは 1 回だけ。書き終えのたびには繰り返さない。
+  const repeated = request.failedBefore && !isOpen(request);
+  request.failedBefore = true;
+  if (repeated) return;
   try {
     request.onError?.(error);
   } catch {
@@ -177,7 +213,13 @@ function reportFailure(request: PendingSynopsisSave, error: unknown): void {
 
 function executeSave(request: PendingSynopsisSave): Promise<void> {
   try {
-    return Promise.resolve(request.persist(request.value));
+    const { value, base: expected } = request;
+    // A retry after the field closed must not replace a value written since.
+    return Promise.resolve(
+      request.failedBefore && !isOpen(request) && expected !== undefined
+        ? request.persist(value, { expected })
+        : request.persist(value),
+    );
   } catch (error) {
     return Promise.reject(error);
   }
@@ -209,12 +251,21 @@ function startSlot(slot: SynopsisSaveSlot): Promise<void> {
         }
       }
       slot.failed = null;
+      if (slot.pending?.owner === request.owner)
+        slot.pending.base = request.value;
+      releaseHeld(
+        ({ key, value }) => key === slot.key && value === request.value,
+      );
     })
     .catch((error: unknown): never => {
       // A superseding edit is the value strict quiescence must protect. An
       // older failed attempt must neither veto nor overwrite that latest edit.
-      if (!request.cancelled && slot.pending === null) {
-        slot.failed = { request, error };
+      // An edit typed in another field did not show this value, so keep it.
+      const superseded = slot.pending?.owner === request.owner;
+      if (!request.cancelled && !superseded) {
+        if (slot.pending || (!isOpen(request) && isVersionConflictError(error)))
+          hold(slot, request);
+        else slot.failed = { request, error };
         reportFailure(request, error);
       }
       throw error;
@@ -240,19 +291,30 @@ export function schedulePendingSynopsisSave(options: {
   key: string;
   owner: PendingSynopsisSaveOwner;
   value: string;
-  persist: (value: string) => Promise<void>;
+  persist: PersistSynopsis;
   onError?: (error: unknown) => void;
   /** 打った欄がまだ画面にあるか。渡さなければ、ある物として扱う。 */
   isOpen?: () => boolean;
+  /** 今、項目にある値。渡せば、閉じた後の再試行はこの値の時だけ書く。 */
+  base?: string | null;
   delayMs?: number;
 }): void {
-  // A failure left by a closed field was not on screen while this value was typed.
-  const previous = slotsByKey.get(options.key);
-  if (previous) holdClosedFailure(previous);
   const slot = getSlot(options.key);
   if (slot.timer) clearTimeout(slot.timer);
 
-  // A new authoritative value supersedes any retained failure.
+  const typed = [slot.pending, slot.failed?.request, slot.runningRequest];
+  const sameField = typed.find((request) => request?.owner === options.owner);
+  // A new authoritative value supersedes what the same field typed before. A
+  // value typed in another field was not on screen there, so it is kept.
+  const other = slot.pending ?? slot.failed?.request;
+  if (other && other.owner !== options.owner) {
+    hold(slot, other);
+    if (!other.failedBefore)
+      reportFailure(other, new Error("Replaced before it was saved"));
+  }
+  releaseHeld(
+    ({ key, owner }) => key === options.key && owner === options.owner,
+  );
   draftGeneration++;
   slot.failed = null;
   slot.pending = {
@@ -261,6 +323,7 @@ export function schedulePendingSynopsisSave(options: {
     persist: options.persist,
     onError: options.onError,
     isOpen: options.isOpen,
+    base: sameField ? sameField.base : options.base,
     cancelled: false,
   };
   slot.timer = setTimeout(() => {
@@ -278,6 +341,7 @@ export function cancelPendingSynopsisSave(
   key: string,
   owner: PendingSynopsisSaveOwner,
 ): void {
+  releaseHeld((draft) => draft.key === key && draft.owner === owner);
   const slot = slotsByKey.get(key);
   if (!slot) return;
 

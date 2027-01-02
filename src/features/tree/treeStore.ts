@@ -234,6 +234,11 @@ export interface TreeNodeMutationOptions {
   preexistingDraft?: boolean;
 }
 
+interface SynopsisWriteOptions extends TreeNodeMutationOptions {
+  /** 項目の今の値がこれと違えば、書かずに版の食い違いとして失敗する。 */
+  expected?: string | null;
+}
+
 const CHRONICLE_DATE_KEYS = [
   "chronicleStartTime",
   "chronicleStartMinute",
@@ -850,10 +855,14 @@ interface TreeState {
   updateSynopsis: (
     id: string,
     synopsis: string,
-    options?: TreeNodeMutationOptions,
+    options?: SynopsisWriteOptions,
   ) => Promise<boolean | void>;
   /** 行が無く、何も書けなかった時は false。 */
-  updateIntent: (id: string, intent: string) => Promise<boolean | void>;
+  updateIntent: (
+    id: string,
+    intent: string,
+    options?: SynopsisWriteOptions,
+  ) => Promise<boolean | void>;
   setStatus: (id: string, status: SceneStatus) => Promise<void>;
   moveNode: (
     id: string | readonly string[],
@@ -1003,10 +1012,17 @@ export function nextSortOrder(
 function updateNodeWithMutationOptions(
   id: string,
   patch: Parameters<typeof api.updateNode>[1],
-  options?: TreeNodeMutationOptions,
+  options?: SynopsisWriteOptions,
 ): ReturnType<typeof api.updateNode> {
-  return options?.preexistingDraft === true
-    ? api.updateNode(id, patch, { preexistingDraft: true })
+  const field = "intent" in patch ? "intent" : "synopsis";
+  const writeOptions = {
+    ...(options?.preexistingDraft === true && { preexistingDraft: true }),
+    ...(options?.expected !== undefined && {
+      expectedFields: { [field]: options.expected },
+    }),
+  };
+  return Object.keys(writeOptions).length > 0
+    ? api.updateNode(id, patch, writeOptions)
     : api.updateNode(id, patch);
 }
 
@@ -2091,9 +2107,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     return persisted !== undefined;
   },
 
-  async updateIntent(id, intent) {
+  async updateIntent(id, intent, options) {
     const oldIntent = get().nodes.find((n) => n.id === id)?.intent ?? null;
-    const persisted = await api.updateNode(id, { intent });
+    const persisted = await updateNodeWithMutationOptions(
+      id,
+      { intent },
+      options,
+    );
     if (persisted) holdClosedSynopsisFailures(id, "intent", intent);
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let intentAfterWrite =

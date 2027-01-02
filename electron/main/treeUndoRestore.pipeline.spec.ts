@@ -268,7 +268,11 @@ interface RendererModules {
     useTreeStore: {
       getState(): Record<
         TreeTextUpdate,
-        (id: string, text: string) => Promise<boolean | void>
+        (
+          id: string,
+          text: string,
+          options?: { expected: string | null },
+        ) => Promise<boolean | void>
       > & {
         reloadTreeOrThrow(projectId: string): Promise<void>;
         deleteNode(id: string): Promise<boolean>;
@@ -312,10 +316,15 @@ interface RendererModules {
       key: string;
       owner: symbol;
       value: string;
-      persist: (value: string) => Promise<void>;
+      persist: (
+        value: string,
+        options?: { expected: string | null },
+      ) => Promise<void>;
       isOpen?: () => boolean;
+      base?: string | null;
     }): void;
     flushPendingSynopsisSavesForNode(nodeId: string): Promise<void>;
+    hasPendingSynopsisSaveForNode(nodeId: string): boolean;
     flushPendingSynopsisSaves(): Promise<void>;
     _resetPendingSynopsisSavesForTests(): void;
   };
@@ -976,7 +985,7 @@ describe("tree text history against the current Native row", () => {
         key: `typed\u0000${id}`,
         owner: Symbol("欄"),
         value: "B",
-        persist: (value) => tree[update](id, value),
+        persist: async (value) => void (await tree[update](id, value)),
       });
       expect(await tree.deleteNode(id)).toBe(true);
       expect(history().past).toHaveLength(2);
@@ -1003,11 +1012,61 @@ describe("tree text history against the current Native row", () => {
         key: `typed\u0000${id}`,
         owner: Symbol("欄"),
         value: "B",
-        persist: (value) => tree[update](id, value),
+        persist: async (value) => void (await tree[update](id, value)),
       });
       await history().redo();
       expect(await read()).toMatchObject({ [field]: "B" });
       expect(history().past).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["synopsis", "updateSynopsis", "tree-synopsis"],
+    ["intent", "updateIntent", "custom-inline-synopsis"],
+  ] as const)(
+    "%s：閉じた欄で保存できなかった入力は、取り消しとやり直しの後の値を書き換えない",
+    async (field, update, kind) => {
+      const { id, history, tree, read } = await setup();
+      const saves = await renderer("@/features/editor/pendingSynopsisSaves");
+      const flush = saves.flushPendingSynopsisSaves;
+      let offline = true;
+      const typeAndClose = async (base: string) => {
+        offline = true;
+        saves.schedulePendingSynopsisSave({
+          key: `${kind}\u0000${id}`,
+          owner: Symbol("欄"),
+          value: "C",
+          persist: async (...args) => {
+            if (offline) throw new Error("offline");
+            await tree[update](id, ...args);
+          },
+          isOpen: () => false,
+          base,
+        });
+        await expect(flush()).rejects.toThrow("offline");
+        offline = false;
+      };
+      try {
+        await tree[update](id, "B");
+        await typeAndClose("B");
+        await history().undo();
+        await expect(flush()).rejects.toThrow();
+        expect(await read()).toMatchObject({ [field]: "A" });
+
+        saves._resetPendingSynopsisSavesForTests();
+        await typeAndClose("A");
+        await history().redo();
+        await expect(flush()).rejects.toThrow();
+        expect(await read()).toMatchObject({ [field]: "B" });
+
+        // 打つ前の値のままなら、後の書き終えで保存する。
+        saves._resetPendingSynopsisSavesForTests();
+        await typeAndClose("B");
+        await flush();
+        expect(await read()).toMatchObject({ [field]: "C" });
+      } finally {
+        saves._resetPendingSynopsisSavesForTests();
+      }
     },
   );
 
@@ -1052,6 +1111,7 @@ describe("tree text history against the current Native row", () => {
           await tree[update](id, "B");
         }
         expect(await tree.deleteNode(id)).toBe(true);
+        expect(saves.hasPendingSynopsisSaveForNode(id)).toBe(false);
         offline = false;
         if (when === "削除の後") await typeAndClose();
         await expect(saves.flushPendingSynopsisSaves()).rejects.toThrow();

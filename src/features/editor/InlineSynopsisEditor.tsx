@@ -14,6 +14,7 @@ import {
   flushPendingSynopsisSave,
   INTENT_SAVE_KEY,
   schedulePendingSynopsisSave,
+  type SaveSynopsis,
 } from "./pendingSynopsisSaves";
 
 export interface InlineSynopsisEditorHandle {
@@ -24,7 +25,7 @@ interface InlineSynopsisEditorProps {
   nodeId: string;
   synopsis: string | null;
   /** When set, persists via this callback instead of updateSynopsis. */
-  onSave?: (text: string) => Promise<boolean | void>;
+  onSave?: SaveSynopsis;
   saveFailedLabel?: string;
   placeholder?: string;
   rows?: number;
@@ -38,10 +39,22 @@ interface InlineSynopsisEditorProps {
   textareaClassName?: string;
 }
 
+function saveKeyOf({ nodeId, onSave }: InlineSynopsisEditorProps): string {
+  return [onSave ? INTENT_SAVE_KEY : "tree-synopsis", nodeId].join("\u0000");
+}
+
+/** 場面が替わると欄を作り直す。前の場面の入力や編集の途中を、次の場面に持ち越さない。 */
 export const InlineSynopsisEditor = forwardRef<
   InlineSynopsisEditorHandle,
   InlineSynopsisEditorProps
->(function InlineSynopsisEditor(
+>(function InlineSynopsisEditor(props, ref) {
+  return <SynopsisField key={saveKeyOf(props)} {...props} ref={ref} />;
+});
+
+const SynopsisField = forwardRef<
+  InlineSynopsisEditorHandle,
+  InlineSynopsisEditorProps
+>(function SynopsisField(
   {
     nodeId,
     synopsis,
@@ -63,10 +76,11 @@ export const InlineSynopsisEditor = forwardRef<
   const latestScheduledValueRef = useRef<string | null>(null);
   const hasQueuedSaveRef = useRef(false);
   const persist = useCallback(
-    async (text: string) => {
+    async (...args: Parameters<SaveSynopsis>) => {
+      const [text] = args;
       const saved = await (onSave
-        ? onSave(text)
-        : updateSynopsis(nodeId, text));
+        ? onSave(...args)
+        : updateSynopsis(nodeId, ...args));
       if (saved === false) throw new Error("There is no row to save");
       if (latestScheduledValueRef.current === text) {
         latestScheduledValueRef.current = null;
@@ -75,9 +89,7 @@ export const InlineSynopsisEditor = forwardRef<
     },
     [onSave, updateSynopsis, nodeId],
   );
-  const saveKey = [onSave ? INTENT_SAVE_KEY : "tree-synopsis", nodeId].join(
-    "\u0000",
-  );
+  const saveKey = saveKeyOf({ nodeId, onSave, synopsis });
 
   const [isEditing, setIsEditing] = useState(alwaysEditing);
   const [editText, setEditText] = useState(synopsis ?? "");
@@ -85,22 +97,10 @@ export const InlineSynopsisEditor = forwardRef<
   const composingRef = useRef(false);
   const synopsisRef = useRef(synopsis);
   const mountedRef = useRef(false);
-  const shownSaveKeyRef = useRef(saveKey);
-  const activeSaveKeyRef = useRef(saveKey);
   synopsisRef.current = synopsis;
-  activeSaveKeyRef.current = saveKey;
 
   // Sync when synopsis changes externally (also in alwaysEditing mode for AI-generated values)
   useEffect(() => {
-    if (shownSaveKeyRef.current !== saveKey) {
-      // 別の場面に替わった。前の場面の入力はその場面の保存に任せ、この欄の物とは数えない。
-      shownSaveKeyRef.current = saveKey;
-      saveOwnerRef.current = Symbol(saveKey);
-      latestScheduledValueRef.current = null;
-      hasQueuedSaveRef.current = false;
-      setEditText(synopsis ?? "");
-      return;
-    }
     const shouldSyncExternalValue =
       !isEditing || (alwaysEditing && !hasQueuedSaveRef.current);
     if (shouldSyncExternalValue) {
@@ -118,21 +118,17 @@ export const InlineSynopsisEditor = forwardRef<
 
   const reportSaveFailure = useCallback(
     (_error: unknown) => {
-      if (!mountedRef.current || activeSaveKeyRef.current !== saveKey) {
-        return;
-      }
       toast.error(
         saveFailedLabel ??
           t("tree.synopsis.saveFailed", "Synopsis の保存に失敗しました"),
       );
+      if (!mountedRef.current) return;
       // Keep the active editor focused so the draft remains recoverable.
       setTimeout(() => {
-        if (mountedRef.current && activeSaveKeyRef.current === saveKey) {
-          textareaRef.current?.focus();
-        }
+        if (mountedRef.current) textareaRef.current?.focus();
       }, 0);
     },
-    [saveFailedLabel, saveKey, t],
+    [saveFailedLabel, t],
   );
 
   // React cleanup cannot await, but the registry starts the write
@@ -190,14 +186,14 @@ export const InlineSynopsisEditor = forwardRef<
       }
       latestScheduledValueRef.current = trimmed;
       hasQueuedSaveRef.current = true;
-      const owner = saveOwnerRef.current;
       schedulePendingSynopsisSave({
         key: saveKey,
-        owner,
+        owner: saveOwnerRef.current,
         value: trimmed,
         persist,
         onError: reportSaveFailure,
-        isOpen: () => mountedRef.current && saveOwnerRef.current === owner,
+        isOpen: () => mountedRef.current,
+        base: synopsisRef.current,
       });
     },
     [persist, reportSaveFailure, saveKey],
