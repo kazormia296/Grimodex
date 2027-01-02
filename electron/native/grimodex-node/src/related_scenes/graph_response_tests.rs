@@ -233,11 +233,13 @@ fn available_bytes_only_append_the_requalified_seed_for_the_extended_form() {
         },
         "pov",
     ));
-    let extended = wire_of(response("query", current));
+    let mut extended = wire_of(response("query", current));
+    let seed = extended.as_object_mut().unwrap().remove("seed").unwrap();
     assert_eq!(
-        extended["seed"].to_string(),
+        seed.to_string(),
         r#"{"entityId":"entry","name":"Current","stage":"pov"}"#
     );
+    assert_eq!(extended.to_string(), original.to_string());
 }
 
 #[test]
